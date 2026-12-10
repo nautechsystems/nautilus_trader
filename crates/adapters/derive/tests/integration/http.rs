@@ -159,7 +159,10 @@ async fn handle_get_instrument(
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
-    handle(uri.path(), state, headers, body).await
+    let target = uri
+        .path_and_query()
+        .map_or(uri.path(), |value| value.as_str());
+    handle(target, state, headers, body).await
 }
 
 async fn handle_order(
@@ -351,6 +354,29 @@ async fn test_get_instrument_posts_instrument_name(#[case] prefix: &str) {
     assert_eq!(captured.body, json!({"instrument_name": "ETH-PERP"}));
     assert_eq!(instrument.instrument_name, "ETH-PERP");
     assert_eq!(instrument.instrument_type, DeriveInstrumentType::Perp);
+}
+
+#[rstest]
+#[case::slash('/')]
+#[case::backslash('\\')]
+#[tokio::test]
+async fn test_rest_base_url_preserves_query_after_appending_method(#[case] separator: char) {
+    let state = TestServerState::with_success_response();
+    let row = load_json("perps/instrument_eth.json");
+    *state.response_body.lock().await = json!({"id": 1, "result": row});
+    let addr = start_mock_server(state.clone()).await;
+    let url = format!("{}/v3{separator}?token=demo%2Btoken/", base_url(addr));
+    let client = DeriveHttpClient::new(url, Some(5), None, None).unwrap();
+
+    let instrument = client.get_instrument("ETH-PERP").await.unwrap();
+    let captured = state.captured().await;
+
+    assert_eq!(
+        captured.path,
+        "/v3/public/get_instrument?token=demo%2Btoken/"
+    );
+    assert_eq!(captured.body, json!({"instrument_name": "ETH-PERP"}));
+    assert_eq!(instrument.instrument_name, "ETH-PERP");
 }
 
 #[rstest]
@@ -981,9 +1007,10 @@ async fn test_timeout_surfaces_as_transport_error() {
 #[tokio::test]
 async fn test_read_retry_uses_venue_error_code(#[case] code: i64, #[case] attempts: usize) {
     let state = TestServerState::with_success_response();
+    let data = json!({"detail": "Venue diagnostic"});
     *state.response_body.lock().await = json!({
         "id": 1,
-        "error": {"code": code, "message": "Venue response", "data": null},
+        "error": {"code": code, "message": "Venue response", "data": data},
     });
     let addr = start_mock_server(state.clone()).await;
     let mut retry_config = http_retry_config(1, 1, 1);
@@ -993,7 +1020,20 @@ async fn test_read_retry_uses_venue_error_code(#[case] code: i64, #[case] attemp
     let error = client.get_instrument("ETH-PERP").await.unwrap_err();
     let requests = state.captured_all().await;
 
-    assert!(matches!(error, DeriveHttpError::JsonRpc { code: actual, .. } if actual == code));
+    let DeriveHttpError::JsonRpc {
+        code: actual,
+        message,
+        data: actual_data,
+        retry_after,
+    } = error
+    else {
+        panic!("expected JSON-RPC error, received {error:?}");
+    };
+
+    assert_eq!(actual, code);
+    assert_eq!(message, "Venue response");
+    assert_eq!(actual_data, Some(data));
+    assert_eq!(retry_after, None);
     assert_eq!(requests.len(), attempts);
 
     for request in requests {

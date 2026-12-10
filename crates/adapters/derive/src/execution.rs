@@ -94,7 +94,7 @@ use crate::{
     common::{
         consts::{
             DECIMAL_SCALE, DERIVE_ACCOUNT_REGISTRATION_TIMEOUT_SECS, DERIVE_VENUE,
-            MIN_SIGNATURE_TTL, TRIGGER_ORDER_SIGNATURE_TTL, WS_REQUEST_TIMEOUT,
+            TRIGGER_ORDER_SIGNATURE_TTL, WS_REQUEST_TIMEOUT,
         },
         credential::DeriveCredential,
         enums::{
@@ -109,7 +109,7 @@ use crate::{
         },
         retry::{http_retry_config, is_write_outcome_ambiguous_ws},
     },
-    config::DeriveExecutionClientConfig,
+    config::{DeriveExecutionClientConfig, validate_signature_expiry},
     http::{
         DeriveCredentials, DeriveHttpClient, DeriveHttpError,
         models::{
@@ -155,7 +155,6 @@ const DERIVE_SUPPORTED_ORDER_TYPES: &[OrderType] = &[
 ];
 
 const DERIVE_PRIVATE_PAGE_SIZE: u32 = 500;
-const CANCEL_ON_DISCONNECT_CONFIRMATION_TIMEOUT: Duration = Duration::from_secs(30);
 const RECONNECT_HISTORY_OVERLAP: DurationNanos = DurationNanos::from_mins(1);
 
 /// Live execution client for Derive.
@@ -217,6 +216,7 @@ impl DeriveExecutionClient {
             config.subaccount_id,
             config.environment,
         )?;
+        let signing = resolve_signing_context(&credential, &config)?;
 
         let http_credentials = DeriveCredentials::new(
             credential.wallet_address().to_string(),
@@ -252,8 +252,6 @@ impl DeriveExecutionClient {
         // The handle shares the client's command channel, which survives the
         // reconnect swap, so it stays valid for the client's lifetime.
         let ws_exec = ws_client.execution_handle();
-
-        let signing = resolve_signing_context(&credential, &config)?;
 
         let clock = get_atomic_clock_realtime();
 
@@ -1175,6 +1173,8 @@ impl DeriveExecutionClient {
         }
 
         let mut setup_client = create_ws_client(&self.config, &self.credential)?;
+        let timeout_secs = self.config.cancel_on_disconnect_confirmation_timeout_secs;
+
         let setup_result = async {
             setup_client
                 .connect()
@@ -1185,7 +1185,7 @@ impl DeriveExecutionClient {
                 .await
                 .context("failed to enable Derive cancel-on-disconnect")?;
 
-            let confirmation = time::timeout(CANCEL_ON_DISCONNECT_CONFIRMATION_TIMEOUT, async {
+            let confirmation = time::timeout(Duration::from_secs(timeout_secs), async {
                 loop {
                     let settings: AccountSettings = self
                         .http_client
@@ -1206,8 +1206,7 @@ impl DeriveExecutionClient {
 
             Box::pin(confirmation).await.with_context(|| {
                 format!(
-                    "Derive cancel-on-disconnect was not confirmed within {} seconds",
-                    CANCEL_ON_DISCONNECT_CONFIRMATION_TIMEOUT.as_secs(),
+                    "Derive cancel-on-disconnect was not confirmed within {timeout_secs} seconds"
                 )
             })?
         }
@@ -1457,6 +1456,18 @@ impl ExecutionClient for DeriveExecutionClient {
 
     fn venue(&self) -> Venue {
         *DERIVE_VENUE
+    }
+
+    fn supports_order_status_query(&self, instrument_id: InstrumentId) -> bool {
+        instrument_id.venue == *DERIVE_VENUE
+            && matches_instrument_scope(
+                instrument_id.symbol.as_str(),
+                self.config.load_ids.as_deref(),
+            )
+    }
+
+    fn provides_bulk_position_coverage(&self, instrument_id: InstrumentId) -> bool {
+        self.supports_order_status_query(instrument_id)
     }
 
     fn oms_type(&self) -> OmsType {
@@ -2730,6 +2741,8 @@ fn create_ws_client(
     if let Some(secs) = config.ws_timeout_secs {
         ws_client.set_request_timeout(Duration::from_secs(secs));
     }
+
+    ws_client.set_connect_timeout(Duration::from_secs(config.ws_connect_timeout_secs));
 
     Ok(ws_client)
 }
@@ -5059,15 +5072,18 @@ fn linked_submit_successor<'a>(
 }
 
 fn instrument_in_scope(instrument_name: &str, load_ids: Option<&[InstrumentId]>) -> bool {
-    let included = load_ids
-        .filter(|ids| !ids.is_empty())
-        .is_none_or(|ids| ids.iter().any(|id| id.symbol.as_str() == instrument_name));
-
+    let included = matches_instrument_scope(instrument_name, load_ids);
     if !included {
         log::debug!("Skipping Derive record for out-of-scope instrument {instrument_name}");
     }
 
     included
+}
+
+fn matches_instrument_scope(instrument_name: &str, load_ids: Option<&[InstrumentId]>) -> bool {
+    load_ids
+        .filter(|ids| !ids.is_empty())
+        .is_none_or(|ids| ids.iter().any(|id| id.symbol.as_str() == instrument_name))
 }
 
 #[derive(Debug, Default)]
@@ -7609,16 +7625,7 @@ fn normal_order_signature_expiry(
     clock: &'static AtomicTime,
     signature_expiry_secs: u64,
 ) -> anyhow::Result<i64> {
-    let min_ttl_secs = MIN_SIGNATURE_TTL.as_secs();
-    if signature_expiry_secs <= min_ttl_secs {
-        anyhow::bail!(
-            "signature_expiry_secs {signature_expiry_secs}s must be greater than the Derive minimum {min_ttl_secs}s"
-        );
-    }
-
-    if signature_expiry_secs > 120 * 24 * 60 * 60 {
-        anyhow::bail!("signature_expiry_secs exceeds the Derive maximum of 120 days");
-    }
+    validate_signature_expiry(signature_expiry_secs)?;
 
     let now_secs_u64 = clock.get_time_ns().as_u64() / 1_000_000_000;
 
@@ -7741,7 +7748,7 @@ mod tests {
         common::{
             consts::{
                 ACTION_TYPEHASH, DERIVE, DOMAIN_SEPARATOR_MAINNET, DOMAIN_SEPARATOR_TESTNET,
-                TRADE_MODULE_ADDRESS_MAINNET, TRADE_MODULE_ADDRESS_TESTNET,
+                MIN_SIGNATURE_TTL, TRADE_MODULE_ADDRESS_MAINNET, TRADE_MODULE_ADDRESS_TESTNET,
             },
             enums::{DeriveEnvironment, DeriveOrderStatus, DeriveOrderType},
         },
@@ -8112,6 +8119,32 @@ mod tests {
             trade_module_address: Some("0x000000000000000000000000000000000000bbbb".to_string()),
             max_fee_per_contract: Some(dec!(1000)),
             ..DeriveExecutionClientConfig::default()
+        }
+    }
+
+    #[rstest]
+    #[case::unset(None, true)]
+    #[case::empty(Some(vec![]), true)]
+    #[case::restricted(Some(vec![InstrumentId::from("ETH-PERP.DERIVE")]), false)]
+    fn test_reconciliation_coverage(
+        #[case] load_ids: Option<Vec<InstrumentId>>,
+        #[case] btc: bool,
+    ) {
+        let config = DeriveExecutionClientConfig {
+            load_ids,
+            ..test_config()
+        };
+
+        let client = DeriveExecutionClient::new(test_core(), config).unwrap();
+
+        for (id, expected) in [
+            ("ETH-PERP.DERIVE", true),
+            ("BTC-PERP.DERIVE", btc),
+            ("ETH-PERP.BINANCE", false),
+        ] {
+            let id = InstrumentId::from(id);
+            assert_eq!(client.supports_order_status_query(id), expected);
+            assert_eq!(client.provides_bulk_position_coverage(id), expected);
         }
     }
 
@@ -8568,6 +8601,7 @@ mod tests {
     #[case(None, "max_fee_per_contract is required")]
     #[case(Some(dec!(0)), "max_fee_per_contract must be greater than zero")]
     #[case(Some(dec!(-1)), "max_fee_per_contract must be greater than zero")]
+    #[case(Some(dec!(1000.0000000000001)), "invalid max_fee_per_contract: financial input exceeds 12 fractional digits")]
     fn test_new_rejects_invalid_max_fee_per_contract(
         #[case] max_fee_per_contract: Option<Decimal>,
         #[case] expected: &str,
@@ -8578,6 +8612,33 @@ mod tests {
         let err = DeriveExecutionClient::new(test_core(), config).expect_err("must reject");
 
         assert_eq!(err.to_string(), expected);
+    }
+
+    #[rstest]
+    #[case::ttl_minimum(|config: &mut DeriveExecutionClientConfig| {
+        config.signature_expiry_secs = 10;
+        config.cancel_on_disconnect = true;
+    }, "signature_expiry_secs 10s must be greater than the Derive minimum 10s")]
+    #[case::ttl_maximum(|config: &mut DeriveExecutionClientConfig| config.signature_expiry_secs = 10_368_001, "signature_expiry_secs exceeds the Derive maximum of 120 days")]
+    #[case::overflow_ws_timeout(|config: &mut DeriveExecutionClientConfig| config.ws_timeout_secs = Some(u64::MAX), "invalid ws_timeout_secs: exceeds the supported clock range")]
+    #[case::overflow_cod_timeout(|config: &mut DeriveExecutionClientConfig| {
+        config.cancel_on_disconnect = true;
+        config.cancel_on_disconnect_confirmation_timeout_secs = u64::MAX;
+    }, "invalid cancel_on_disconnect_confirmation_timeout_secs: exceeds the supported clock range")]
+    #[case::slippage(|config: &mut DeriveExecutionClientConfig| config.market_order_slippage_bps = 10_000, "market_order_slippage_bps must be less than 10000")]
+    #[case::wallet_limit(|config: &mut DeriveExecutionClientConfig| config.max_matching_requests_per_second = Some(0), "invalid max_matching_requests_per_second: must be greater than zero")]
+    #[case::instrument_limit(|config: &mut DeriveExecutionClientConfig| config.max_per_instrument_matching_requests_per_second = Some(0), "invalid max_per_instrument_matching_requests_per_second: must be greater than zero")]
+    #[case::malformed_wallet(|config: &mut DeriveExecutionClientConfig| config.wallet_address = Some("INVALID_WALLET_SENTINEL".to_string()), "invalid wallet_address, expected a 20-byte hex address")]
+    fn test_new_rejects_invalid_trading_config(
+        #[case] configure: fn(&mut DeriveExecutionClientConfig),
+        #[case] expected: &str,
+    ) {
+        let mut config = test_config();
+        configure(&mut config);
+
+        let error = DeriveExecutionClient::new(test_core(), config).unwrap_err();
+
+        assert_eq!(format!("{error:#}"), expected);
     }
 
     #[rstest]

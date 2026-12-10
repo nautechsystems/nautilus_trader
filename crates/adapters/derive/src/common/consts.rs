@@ -119,6 +119,9 @@ pub const HEADER_DERIVE_SIGNATURE: &str = "X-DeriveSignature";
 /// The v3 minimum order signature lifetime is ten seconds.
 pub const MIN_SIGNATURE_TTL: Duration = Duration::from_secs(10);
 
+/// Maximum signature TTL for ordinary orders.
+pub const MAX_SIGNATURE_TTL: Duration = Duration::from_secs(120 * 24 * 60 * 60);
+
 /// Signature TTL used for Derive trigger orders.
 ///
 /// The 31-day lifetime stays below the v3 120-day maximum for non-MMP orders.
@@ -134,6 +137,9 @@ pub const HTTP_TIMEOUT: Duration = Duration::from_secs(10);
 pub const HTTP_MAX_RETRIES: u32 = 3;
 pub const HTTP_RETRY_DELAY_INITIAL_MS: u64 = 100;
 pub const HTTP_RETRY_DELAY_MAX_MS: u64 = 5_000;
+
+/// Default deadline for confirming cancel-on-disconnect through REST.
+pub const CANCEL_ON_DISCONNECT_CONFIRMATION_TIMEOUT_SECS: u64 = 30;
 
 /// Default timeout for blocking on account registration during execution
 /// client `connect()`.

@@ -48,7 +48,7 @@ use nautilus_live::{
 use nautilus_network::{
     ConnectionUrl, SocketState, SocketStateSink,
     backoff::ExponentialBackoff,
-    http::create_standard_nautilus_headers,
+    http::{Url, create_standard_nautilus_headers},
     mode::{ConnectionMode, ReconnectRequestOutcome},
     ratelimiter::clock::MonotonicClock,
     websocket::{
@@ -258,6 +258,7 @@ pub struct DeriveWebSocketClient {
     send_task: Arc<SharedTaskSlot<()>>,
     recovery_task: Arc<SharedTaskSlot<()>>,
     shutdown_errors: Vec<String>,
+    connect_timeout: Duration,
     request_timeout: Duration,
     conn_id: Arc<ArcSwap<String>>,
     rate_limiter: Arc<WsRateLimiter>,
@@ -391,6 +392,7 @@ impl DeriveWebSocketClient {
             send_task: Arc::new(SharedTaskSlot::new()),
             recovery_task: Arc::new(SharedTaskSlot::new()),
             shutdown_errors: Vec::new(),
+            connect_timeout: RECONNECT_TIMEOUT,
             request_timeout: WS_REQUEST_TIMEOUT,
             conn_id: Arc::new(ArcSwap::from_pointee(UUID4::new().to_string())),
             rate_limiter,
@@ -438,6 +440,10 @@ impl DeriveWebSocketClient {
     /// Must be called before `connect()`. Defaults to `WS_REQUEST_TIMEOUT`.
     pub fn set_request_timeout(&mut self, timeout: Duration) {
         self.request_timeout = timeout;
+    }
+
+    pub(crate) fn set_connect_timeout(&mut self, timeout: Duration) {
+        self.connect_timeout = timeout;
     }
 
     /// Returns `true` when credentials are configured and the venue has
@@ -490,13 +496,15 @@ impl DeriveWebSocketClient {
 
         let (epoch_handler, raw_rx) = channel_epoch_message_handler();
         let headers = create_standard_nautilus_headers();
+        let url = Url::parse(self.url.expose())
+            .map_err(|_| DeriveWsError::transport("invalid Derive WebSocket URL"))?;
 
         let cfg = WebSocketConfig {
-            url: self.url.expose().to_owned(),
+            url: url.into(),
             headers,
             heartbeat_interval_secs: Some(WS_HEARTBEAT_SECS),
             heartbeat_payload: None,
-            connect_timeout_ms: Some(RECONNECT_TIMEOUT.as_millis() as u64),
+            connect_timeout_ms: Some(self.connect_timeout.as_millis() as u64),
             reconnect_delay_initial_ms: Some(RECONNECT_BASE_BACKOFF.as_millis() as u64),
             reconnect_delay_max_ms: Some(RECONNECT_MAX_BACKOFF.as_millis() as u64),
             reconnect_backoff_factor: Some(RECONNECT_BACKOFF_FACTOR),

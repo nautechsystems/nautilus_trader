@@ -41,13 +41,13 @@ use nautilus_common::{
     messages::{
         DataEvent,
         data::{
-            BarsResponse, DataResponse, FundingRatesResponse, InstrumentResponse,
-            InstrumentsResponse, OptionChainReferencePriceResponse, QuotesResponse, RequestBars,
-            RequestFundingRates, RequestInstrument, RequestInstruments,
-            RequestOptionChainReferencePrice, RequestQuotes, RequestTrades, SubscribeBookDeltas,
-            SubscribeBookDepth, SubscribeFundingRates, SubscribeIndexPrices, SubscribeMarkPrices,
-            SubscribeOptionGreeks, SubscribeQuotes, SubscribeTrades, TradesResponse,
-            UnsubscribeBookDeltas, UnsubscribeBookDepth, UnsubscribeFundingRates,
+            BarsResponse, DataRequestFailed, DataResponse, FundingRatesResponse,
+            InstrumentResponse, InstrumentsResponse, OptionChainReferencePriceResponse,
+            QuotesResponse, RequestBars, RequestFundingRates, RequestInstrument,
+            RequestInstruments, RequestOptionChainReferencePrice, RequestQuotes, RequestTrades,
+            SubscribeBookDeltas, SubscribeBookDepth, SubscribeFundingRates, SubscribeIndexPrices,
+            SubscribeMarkPrices, SubscribeOptionGreeks, SubscribeQuotes, SubscribeTrades,
+            TradesResponse, UnsubscribeBookDeltas, UnsubscribeBookDepth, UnsubscribeFundingRates,
             UnsubscribeIndexPrices, UnsubscribeMarkPrices, UnsubscribeOptionGreeks,
             UnsubscribeQuotes, UnsubscribeTrades,
         },
@@ -85,6 +85,7 @@ use crate::{
             DeriveInstrumentType, DeriveOrderbookDepth, DeriveOrderbookGroup, DeriveTickerInterval,
         },
         parse::{format_instrument_id, format_venue_symbol, parse_derive_instrument_any},
+        retry::http_retry_config,
     },
     config::DeriveDataClientConfig,
     http::{DeriveHttpClient, query::PaginationCursor},
@@ -154,11 +155,17 @@ impl DeriveDataClient {
             .as_ref()
             .map(|value| value.expose_secret().to_owned());
 
+        let retry_config = http_retry_config(
+            config.max_retries,
+            config.retry_delay_initial_ms,
+            config.retry_delay_max_ms,
+        );
+
         let http_client = DeriveHttpClient::new(
             config.rest_url(),
             Some(config.http_timeout_secs),
             proxy_url.clone(),
-            None,
+            Some(retry_config),
         )?;
 
         let provider = DeriveInstrumentProvider::with_expired(
@@ -190,6 +197,8 @@ impl DeriveDataClient {
         if let Some(secs) = config.ws_timeout_secs {
             ws_client.set_request_timeout(Duration::from_secs(secs));
         }
+
+        ws_client.set_connect_timeout(Duration::from_secs(config.ws_connect_timeout_secs));
 
         let session_tasks = TaskGroup::new();
         let pending_tasks = TaskGroup::new();
@@ -445,7 +454,7 @@ impl DeriveDataClient {
                     let result = tokio::select! {
                         biased;
                         () = cancellation.cancelled() => return,
-                        result = fetch_instrument_definitions(&http_client, currency, include_expired) => result,
+                        result = fetch_instrument_definitions(&http_client, Some(currency), include_expired) => result,
                     };
 
                     match result {
@@ -836,9 +845,14 @@ impl DeriveDataClient {
         }
 
         let currency = currency_from_instrument_id(&instrument_id)?;
-        let definitions = fetch_instrument_definitions(&http_client, currency, include_expired)
-            .await
-            .with_context(|| format!("failed to lazy-load Derive instruments for {currency}"))?;
+
+        let definitions =
+            fetch_instrument_definitions(&http_client, Some(currency), include_expired)
+                .await
+                .with_context(|| {
+                    format!("failed to lazy-load Derive instruments for {currency}")
+                })?;
+
         let loaded = parse_instrument_definitions(definitions);
         let found = loaded
             .iter()
@@ -1977,13 +1991,12 @@ impl DataClient for DeriveDataClient {
     }
 
     fn request_instruments(&self, request: RequestInstruments) -> anyhow::Result<()> {
-        let currencies = self.provider.currencies().to_vec();
-        if currencies.is_empty() {
-            anyhow::bail!(
-                "Derive request_instruments requires at least one configured currency \
-                 (DeriveDataClientConfig::currencies)"
-            );
-        }
+        let currencies = self.provider.currencies();
+        let currencies = if currencies.is_empty() {
+            vec![None]
+        } else {
+            currencies.iter().cloned().map(Some).collect()
+        };
 
         let http_client = self.http_client.clone();
         let include_expired = self.config.include_expired;
@@ -2005,14 +2018,29 @@ impl DataClient for DeriveDataClient {
             let _refresh_guard = instrument_refresh_lock.lock().await;
 
             let mut all_instruments = Vec::new();
+            let mut fetch_error = None;
 
             for currency in currencies {
-                match fetch_instrument_definitions(&http_client, &currency, include_expired).await {
-                    Ok(definitions) => {
+                let result = fetch_instrument_definitions(
+                    &http_client,
+                    currency.as_deref(),
+                    include_expired,
+                )
+                .await;
+
+                match (currency, result) {
+                    (_, Ok(definitions)) => {
                         all_instruments.extend(parse_instrument_definitions(definitions));
                     }
-                    Err(e) => {
-                        log::error!("Failed to fetch Derive instruments for {currency}: {e:?}");
+                    (Some(currency), Err(e)) => {
+                        log::error!(
+                            "Failed to fetch Derive instruments for {currency}: {}",
+                            e.redacted_message()
+                        );
+                    }
+                    (None, Err(e)) => {
+                        fetch_error = Some(e);
+                        break;
                     }
                 }
             }
@@ -2020,6 +2048,23 @@ impl DataClient for DeriveDataClient {
             let _guard = subscription_lock.lock();
 
             if cancellation.is_cancelled() {
+                return Ok(());
+            }
+
+            if let Some(e) = fetch_error {
+                let failure = DataRequestFailed {
+                    request_id,
+                    reason: format!(
+                        "Failed to fetch Derive instruments for all currencies: {}",
+                        e.redacted_message()
+                    ),
+                    response: None,
+                };
+
+                if let Err(e) = sender.send(DataEvent::RequestFailed(failure)) {
+                    log::error!("Failed to send Derive instruments request failure: {e}");
+                }
+
                 return Ok(());
             }
 

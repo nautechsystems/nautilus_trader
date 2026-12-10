@@ -118,7 +118,7 @@ impl DeriveInstrumentProvider {
 
         for currency in currencies {
             let definitions =
-                fetch_instrument_definitions(&self.http_client, currency, expired).await?;
+                fetch_instrument_definitions(&self.http_client, Some(currency), expired).await?;
             instruments.extend(parse_instrument_definitions(definitions));
         }
 
@@ -235,9 +235,9 @@ pub(crate) fn parse_instrument_definitions(
 
 pub(crate) async fn fetch_instrument_definitions(
     http_client: &DeriveHttpClient,
-    currency: &str,
+    currency: Option<&str>,
     expired: bool,
-) -> anyhow::Result<Vec<DeriveInstrument>> {
+) -> Result<Vec<DeriveInstrument>, DeriveHttpError> {
     let (mut definitions, options, erc20s) =
         Box::pin(async {
             tokio::try_join!(
@@ -287,12 +287,12 @@ pub(crate) async fn fetch_instrument_definitions(
 // the other product types still load.
 async fn fetch_instruments_if_listed(
     http_client: &DeriveHttpClient,
-    currency: &str,
+    currency: Option<&str>,
     instrument_type: DeriveInstrumentType,
     expired: bool,
 ) -> Result<Vec<DeriveInstrument>, DeriveHttpError> {
     match http_client
-        .get_instruments(currency, instrument_type, expired)
+        .get_instruments_filtered(currency, instrument_type, expired)
         .await
     {
         Ok(rows) => Ok(rows),

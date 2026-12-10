@@ -104,6 +104,7 @@ struct RestState {
     ticker_response: Arc<tokio::sync::Mutex<Value>>,
     ticker_calls: Arc<tokio::sync::Mutex<Vec<Value>>>,
     instruments_response: Arc<tokio::sync::Mutex<Option<Value>>>,
+    fail_instrument_product: Option<&'static str>,
     instruments_gate: Arc<tokio::sync::Mutex<Option<Arc<tokio::sync::Semaphore>>>>,
     instrument_response: Arc<tokio::sync::Mutex<Value>>,
     instrument_calls: Arc<tokio::sync::Mutex<Vec<Value>>>,
@@ -200,6 +201,22 @@ async fn handle_get_instruments(
 
     if let Some(gate) = gate {
         let _permit = gate.acquire().await.unwrap();
+    }
+
+    if state.fail_instrument_product.is_some()
+        && parsed_body["instrument_type"].as_str() == state.fail_instrument_product
+    {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({
+                "error": {
+                    "code": 9002,
+                    "message": "DERIVE_MESSAGE_SENTINEL",
+                    "data": {"detail": "DERIVE_DATA_SENTINEL"},
+                },
+            })),
+        )
+            .into_response();
     }
 
     let mut response = response;
@@ -695,6 +712,7 @@ fn config(rest_addr: SocketAddr, ws_addr: SocketAddr) -> DeriveDataClientConfig 
         include_expired: false,
         auto_load_missing_instruments: true,
         transport_backend: TransportBackend::default(),
+        ..Default::default()
     }
 }
 
@@ -1785,35 +1803,259 @@ async fn test_quote_resubscribe_does_not_merge_pre_unsubscribe_cache() {
 
 #[rstest]
 #[tokio::test]
-async fn test_connect_rejects_blank_only_currencies() {
+async fn test_constructor_rejects_blank_only_currencies() {
     let rest_addr = start_rest_server(RestState::default()).await;
     let ws_addr = start_ws_server(WsState::default()).await;
     let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
     replace_data_event_sender(tx);
     let mut cfg = config(rest_addr, ws_addr);
     cfg.currencies = vec![" ".to_string()];
-    let mut client = DeriveDataClient::new(*DERIVE_CLIENT_ID, cfg).unwrap();
-
-    let error = client.connect().await.unwrap_err();
+    let error = DeriveDataClient::new(*DERIVE_CLIENT_ID, cfg).unwrap_err();
 
     assert_eq!(
         error.root_cause().to_string(),
-        "DeriveInstrumentProvider requires at least one currency",
+        "invalid currencies: entries must not be blank",
     );
 }
 
 #[rstest]
+#[case::disabled(0, 1)]
+#[case::enabled(1, 2)]
 #[tokio::test]
-async fn test_request_instruments_returns_err_for_empty_currencies() {
+async fn test_data_config_applies_retry_count(#[case] retries: u32, #[case] attempts: usize) {
+    let rest_state = RestState {
+        fail_instrument_product: Some("perp"),
+        ..Default::default()
+    };
+
+    let rest_addr = start_rest_server(rest_state.clone()).await;
+    let ws_addr = start_ws_server(WsState::default()).await;
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    replace_data_event_sender(tx);
+
+    let cfg = DeriveDataClientConfig {
+        currencies: vec!["ETH".to_string()],
+        max_retries: retries,
+        retry_delay_initial_ms: 1,
+        retry_delay_max_ms: 1,
+        ..config(rest_addr, ws_addr)
+    };
+
+    let mut client = DeriveDataClient::new(*DERIVE_CLIENT_ID, cfg).unwrap();
+
+    let error = client.connect().await.unwrap_err();
+    let requests = rest_state.requests().await;
+    let perp_requests = requests
+        .iter()
+        .filter(|request| request.body["instrument_type"] == "perp");
+
+    assert_eq!(error.to_string(), "failed to load Derive instruments");
+    assert_eq!(perp_requests.count(), attempts);
+}
+
+#[tokio::test]
+async fn test_data_config_bounds_websocket_handshake() {
+    let rest_addr = start_rest_server(RestState::default()).await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ws_addr = listener.local_addr().unwrap();
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    replace_data_event_sender(tx);
+
+    let cfg = DeriveDataClientConfig {
+        ws_connect_timeout_secs: 1,
+        ..config(rest_addr, ws_addr)
+    };
+
+    let mut client = DeriveDataClient::new(*DERIVE_CLIENT_ID, cfg).unwrap();
+
+    let connect = async {
+        let (result, _) = tokio::join!(client.connect(), listener.accept());
+        result.unwrap_err()
+    };
+
+    let error = tokio::time::timeout(Duration::from_secs(5), connect)
+        .await
+        .expect("configured WebSocket dial timeout must expire");
+
+    assert!(
+        format!("{error:#}").contains("connection timed out after 1s"),
+        "{error:#}"
+    );
+}
+
+#[rstest]
+#[case::sockudo(TransportBackend::Sockudo)]
+#[case::tungstenite(TransportBackend::Tungstenite)]
+#[tokio::test]
+async fn test_websocket_override_accepts_uppercase_scheme(#[case] backend: TransportBackend) {
+    let rest_addr = start_rest_server(RestState::default()).await;
+    let ws_state = WsState::default();
+    let ws_addr = start_ws_server(ws_state.clone()).await;
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    replace_data_event_sender(tx);
+
+    let cfg = DeriveDataClientConfig {
+        base_url_ws: Some(format!("WS://{ws_addr}/ws").into()),
+        transport_backend: backend,
+        ..config(rest_addr, ws_addr)
+    };
+
+    let mut client = DeriveDataClient::new(*DERIVE_CLIENT_ID, cfg).unwrap();
+    client.connect().await.unwrap();
+    wait_until_async(
+        || async { ws_state.connection_count.load(Ordering::SeqCst) == 1 },
+        Duration::from_secs(3),
+    )
+    .await;
+    client.disconnect().await.unwrap();
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_request_instruments_without_currencies_discovers_all_products() {
     let rest_state = RestState::default();
     let ws_state = WsState::default();
     let rest_addr = start_rest_server(rest_state.clone()).await;
     let ws_addr = start_ws_server(ws_state.clone()).await;
-    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel::<DataEvent>();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<DataEvent>();
     replace_data_event_sender(tx);
 
-    let mut cfg = config(rest_addr, ws_addr);
-    cfg.currencies = Vec::new();
+    let cfg = config(rest_addr, ws_addr);
+    let mut client = DeriveDataClient::new(*DERIVE_CLIENT_ID, cfg).unwrap();
+    client.connect().await.unwrap();
+    assert!(rest_state.requests().await.is_empty());
+
+    let request = RequestInstruments::new(
+        None,
+        None,
+        Some(*DERIVE_CLIENT_ID),
+        None,
+        UUID4::new(),
+        UnixNanos::default(),
+        None,
+    );
+
+    let request_id = request.request_id;
+    client.request_instruments(request).unwrap();
+
+    let DataResponse::Instruments(response) = recv_response(&mut rx).await else {
+        panic!("expected instruments response");
+    };
+
+    let ids: Vec<_> = response
+        .data
+        .iter()
+        .map(|instrument| instrument.id())
+        .collect();
+    let requests = rest_state.requests().await;
+
+    let mut products: Vec<_> = requests
+        .iter()
+        .map(|request| {
+            assert!(request.body.get("currency").is_none());
+            request.body["instrument_type"].as_str().unwrap()
+        })
+        .collect();
+
+    products.sort_unstable();
+
+    assert_eq!(response.correlation_id, request_id);
+    assert_eq!(
+        ids,
+        [
+            InstrumentId::from("ETH-PERP.DERIVE"),
+            InstrumentId::from("ETH-20260627-3500-C.DERIVE")
+        ]
+    );
+    assert_eq!(products, ["erc20", "option", "perp"]);
+    client.disconnect().await.unwrap();
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_request_instruments_without_currencies_reports_retry_exhaustion() {
+    let rest_state = RestState {
+        fail_instrument_product: Some("perp"),
+        ..Default::default()
+    };
+
+    let rest_addr = start_rest_server(rest_state.clone()).await;
+    let ws_addr = start_ws_server(WsState::default()).await;
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    replace_data_event_sender(tx);
+
+    let cfg = DeriveDataClientConfig {
+        max_retries: 1,
+        retry_delay_initial_ms: 1,
+        retry_delay_max_ms: 1,
+        ..config(rest_addr, ws_addr)
+    };
+
+    let mut client = DeriveDataClient::new(*DERIVE_CLIENT_ID, cfg).unwrap();
+    client.connect().await.unwrap();
+
+    let request = RequestInstruments::new(
+        None,
+        None,
+        Some(*DERIVE_CLIENT_ID),
+        None,
+        UUID4::new(),
+        UnixNanos::default(),
+        None,
+    );
+
+    let request_id = request.request_id;
+    client.request_instruments(request).unwrap();
+
+    let event = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .expect("instruments request did not complete")
+        .expect("data event channel closed");
+
+    let DataEvent::RequestFailed(failure) = event else {
+        panic!("expected instruments request failure, received {event:?}");
+    };
+
+    client.disconnect().await.unwrap();
+
+    let requests = rest_state.requests().await;
+    let perp = requests
+        .iter()
+        .filter(|request| request.body["instrument_type"] == "perp");
+
+    assert_eq!(failure.request_id, request_id);
+    assert_eq!(
+        failure.reason,
+        "Failed to fetch Derive instruments for all currencies: JSON-RPC error 9002"
+    );
+    assert!(failure.response.is_none());
+    assert_eq!(perp.count(), 2);
+    assert!(rx.try_recv().is_err());
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_request_instruments_redacts_configured_currency_failure() {
+    let _capture = crate::client_logging::capture_logs().await;
+
+    let rest_state = RestState {
+        fail_instrument_product: Some("perp"),
+        ..Default::default()
+    };
+
+    let rest_addr = start_rest_server(rest_state).await;
+    let ws_addr = start_ws_server(WsState::default()).await;
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    replace_data_event_sender(tx);
+
+    let cfg = DeriveDataClientConfig {
+        currencies: vec!["ETH".to_string()],
+        max_retries: 1,
+        retry_delay_initial_ms: 1,
+        retry_delay_max_ms: 1,
+        ..config(rest_addr, ws_addr)
+    };
+
     let client = DeriveDataClient::new(*DERIVE_CLIENT_ID, cfg).unwrap();
 
     let request = RequestInstruments::new(
@@ -1826,14 +2068,35 @@ async fn test_request_instruments_returns_err_for_empty_currencies() {
         None,
     );
 
-    let err = client
-        .request_instruments(request)
-        .expect_err("must reject empty currencies");
-    let msg = err.to_string();
-    assert!(
-        msg.contains("requires at least one configured currency"),
-        "{msg}"
-    );
+    let request_id = request.request_id;
+    client.request_instruments(request).unwrap();
+
+    let DataResponse::Instruments(response) = recv_response(&mut rx).await else {
+        panic!("expected instruments response");
+    };
+
+    let messages = crate::client_logging::messages();
+    assert_eq!(response.correlation_id, request_id);
+    assert!(response.data.is_empty());
+    assert!(messages.iter().all(|(_, message)| {
+        !message.contains("DERIVE_MESSAGE_SENTINEL") && !message.contains("DERIVE_DATA_SENTINEL")
+    }));
+    assert!(messages.iter().any(|(level, message)| {
+        *level == log::Level::Trace
+            && message.starts_with(
+                "Operation 'public/get_all_instruments' attempt 1 failed, retrying in ",
+            )
+            && message.ends_with(": JSON-RPC error 9002")
+    }));
+    assert!(messages.iter().any(|(level, message)| {
+        *level == log::Level::Trace
+            && message
+                == "Operation 'public/get_all_instruments' retries exhausted after 2 attempts: JSON-RPC error 9002"
+    }));
+    assert!(messages.iter().any(|(level, message)| {
+        *level == log::Level::Error
+            && message == "Failed to fetch Derive instruments for ETH: JSON-RPC error 9002"
+    }));
 }
 
 fn request_trades(instrument_id: InstrumentId, limit: Option<usize>) -> RequestTrades {
@@ -5136,7 +5399,7 @@ async fn test_request_instruments_refreshes_v3_metadata() {
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<DataEvent>();
     replace_data_event_sender(tx);
     let mut cfg = config(rest_addr, ws_addr);
-    cfg.currencies = vec![" ETH ".to_string(), " ".to_string()];
+    cfg.currencies = vec![" ETH ".to_string()];
     let client = DeriveDataClient::new(*DERIVE_CLIENT_ID, cfg).unwrap();
     let mut row = load_json("perps/instrument_eth.json");
     row["perp_details"]

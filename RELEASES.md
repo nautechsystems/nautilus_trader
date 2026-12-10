@@ -12,6 +12,9 @@ Released on TBD (UTC).
 - Added Aperiodic aggregate discovery, history, and live data for Binance USD-M, OKX, and Hyperliquid
 - Added Aperiodic all-symbol WebSocket subscriptions in Rust and Python for entitled plans
 - Added Architect AX index price subscriptions
+- Added Derive data-client REST retry settings and WebSocket handshake timeouts for both clients
+- Added Derive configurable cancel-on-disconnect confirmation deadline
+- Added Derive `request_instruments` support for all listed instruments when `currencies` is empty
 - Added Hyperliquid `instrument_provider` filters by market type, base, quote, and symbol
 
 ### Breaking Changes
@@ -28,6 +31,8 @@ Released on TBD (UTC).
 - Changed Bybit startup to skip Rust `futures_leverages` in portfolio margin. Omit `margin_mode` to keep the mode
 - Changed Deribit `DeribitHttpError` to add `retry_after` and retry-control variants. Update exhaustive matches
 - Changed Deribit `parse_position_status_report` to return `Result` for an unknown direction or zero-rounded size
+- Changed Derive to reject blank currency entries and zero matching limits. Omit entries or limits to use defaults
+- Changed Derive Rust client configs to add retry and deadline fields. Use builders or `..Default::default()` for unset fields
 - Changed IB option setup. Use one instrument ID per OCC contract for data and execution (#5623), thanks @jweltmer
 - Changed Kalshi to leave funding and trading status checks to the venue; expect `OrderRejected`, not `OrderDenied`
 - Changed Lighter `DAY` expiry to UTC midnight. Submit at least 301 s early and match nonzero expiries in native groups
@@ -96,6 +101,10 @@ Released on TBD (UTC).
 - Fixed Deribit position reports treating an unknown direction or a size that rounds to zero as flat
 - Fixed ExecTester one-shot limit repricing to use the instrument tick scheme
 - Fixed Derive fallback cancels affecting orders on other instruments that share the same label
+- Fixed Derive scoped reconciliation inferring flat positions for excluded instruments
+- Fixed Derive execution accepting opposite-network overrides for official API hosts
+- Fixed Derive REST base URLs with query strings producing incorrect RPC paths
+- Fixed Derive deferring rejection of invalid timeouts, proxies, and order settings until connect or submit
 - Fixed Hyperliquid order queries inferring fills without fees when a matching fill's fee is outside the `Money` range
 - Fixed Hyperliquid open-order checks inferring fills without recovering available venue trades and fees
 - Fixed Hyperliquid orders outside the product scope delaying periodic reconciliation (#5850), thanks @graceyangfan

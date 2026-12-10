@@ -15,23 +15,36 @@
 
 //! Configuration structures for the Derive adapter.
 
-use nautilus_common::config::{ConfigError, ConfigResult, check_unique_values};
+use std::time::Duration;
+
+use nautilus_common::{
+    config::{ConfigError, ConfigResult, check_unique_values},
+    live::dst::time::Instant,
+};
 use nautilus_core::string::secret::SecretString;
 use nautilus_live::book::DEFAULT_BOOK_SNAPSHOT_TIMEOUT_SECS;
 use nautilus_model::identifiers::{AccountId, InstrumentId};
-use nautilus_network::websocket::TransportBackend;
+use nautilus_network::{
+    backoff::ExponentialBackoff,
+    http::Url,
+    websocket::{TransportBackend, proxy::ProxyTarget},
+};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
 use crate::{
     common::{
         consts::{
-            DERIVE_VENUE, HTTP_MAX_RETRIES, HTTP_RETRY_DELAY_INITIAL_MS, HTTP_RETRY_DELAY_MAX_MS,
+            CANCEL_ON_DISCONNECT_CONFIRMATION_TIMEOUT_SECS, DERIVE_VENUE, HTTP_MAX_RETRIES,
+            HTTP_RETRY_DELAY_INITIAL_MS, HTTP_RETRY_DELAY_MAX_MS, HTTP_TIMEOUT, MAX_SIGNATURE_TTL,
+            MIN_SIGNATURE_TTL, RECONNECT_TIMEOUT,
         },
         enums::DeriveEnvironment,
+        retry::http_retry_config,
         urls,
     },
     providers::normalize_currency,
+    signing::encoding::decimal_to_scaled_u256,
 };
 
 /// Configuration for the Derive data client.
@@ -57,7 +70,7 @@ pub struct DeriveDataClientConfig {
     /// Optional proxy URL for HTTP and WebSocket transports.
     pub proxy_url: Option<SecretString>,
     /// HTTP timeout in seconds.
-    #[builder(default = 10)]
+    #[builder(default = HTTP_TIMEOUT.as_secs())]
     pub http_timeout_secs: u64,
     /// Optional per-operation WebSocket timeout in seconds (login, subscribe,
     /// reads, writes). When unset, the low-level `WS_REQUEST_TIMEOUT` applies.
@@ -88,6 +101,18 @@ pub struct DeriveDataClientConfig {
     /// WebSocket transport backend (defaults to `Sockudo`).
     #[builder(default)]
     pub transport_backend: TransportBackend,
+    /// Maximum retries for idempotent REST reads.
+    #[builder(default = HTTP_MAX_RETRIES)]
+    pub max_retries: u32,
+    /// Initial REST retry delay in milliseconds.
+    #[builder(default = HTTP_RETRY_DELAY_INITIAL_MS)]
+    pub retry_delay_initial_ms: u64,
+    /// Maximum REST retry backoff in milliseconds, before applying any server retry hint.
+    #[builder(default = HTTP_RETRY_DELAY_MAX_MS)]
+    pub retry_delay_max_ms: u64,
+    /// Deadline in seconds for each initial or reconnect WebSocket transport attempt.
+    #[builder(default = RECONNECT_TIMEOUT.as_secs())]
+    pub ws_connect_timeout_secs: u64,
 }
 
 #[cfg(feature = "python")]
@@ -102,6 +127,10 @@ nautilus_core::impl_pyo3_config_getters!(DeriveDataClientConfig {
     include_expired: bool,
     auto_load_missing_instruments: bool,
     transport_backend: TransportBackend,
+    max_retries: u32,
+    retry_delay_initial_ms: u64,
+    retry_delay_max_ms: u64,
+    ws_connect_timeout_secs: u64,
 });
 
 impl Default for DeriveDataClientConfig {
@@ -116,20 +145,32 @@ impl DeriveDataClientConfig {
         Self::default()
     }
 
-    /// Validates that configured currency entries contain no duplicates.
-    ///
-    /// Nonblank currencies must also be distinct after trimming.
+    /// Validates data client settings.
     ///
     /// # Errors
     ///
-    /// Returns an error if currency entries repeat or nonblank entries match after trimming.
+    /// Returns an error if currency entries are blank or duplicated, or if URLs, timeouts,
+    /// or retry delays are invalid.
     pub fn validate(&self) -> ConfigResult<()> {
-        check_unique_values("currencies", &self.currencies)?;
-        let normalized: Vec<_> = self
-            .currencies
-            .iter()
-            .filter_map(|currency| normalize_currency(currency))
-            .collect();
+        validate_endpoints(&self.base_url_rest, &self.base_url_ws, None)?;
+        validate_proxy(&self.proxy_url)?;
+        validate_timeouts(
+            self.http_timeout_secs,
+            self.ws_timeout_secs,
+            self.ws_connect_timeout_secs,
+        )?;
+        validate_retry_delays(self.retry_delay_initial_ms, self.retry_delay_max_ms)?;
+
+        let mut normalized = Vec::with_capacity(self.currencies.len());
+
+        for currency in &self.currencies {
+            let currency = normalize_currency(currency).ok_or_else(|| {
+                ConfigError::invalid_value("currencies", "entries must not be blank")
+            })?;
+
+            normalized.push(currency);
+        }
+
         check_unique_values("currencies", &normalized)
     }
 
@@ -189,7 +230,7 @@ pub struct DeriveExecutionClientConfig {
     /// Optional proxy URL for HTTP and WebSocket transports.
     pub proxy_url: Option<SecretString>,
     /// HTTP timeout in seconds.
-    #[builder(default = 10)]
+    #[builder(default = HTTP_TIMEOUT.as_secs())]
     pub http_timeout_secs: u64,
     /// Maximum number of retry attempts for HTTP requests.
     #[builder(default = HTTP_MAX_RETRIES)]
@@ -246,10 +287,14 @@ pub struct DeriveExecutionClientConfig {
     /// 15 minutes. False leaves the wallet setting unchanged. Shutdown never disables the setting.
     #[builder(default)]
     pub cancel_on_disconnect: bool,
-    /// Instruments included in reconciliation. `None` or empty includes every instrument.
-    /// Bulk-load their currencies through data-client `currencies` and set `reconciliation_instrument_ids`
-    /// to the same set so omitted positions are not treated as flat.
+    /// Instruments included in reconciliation. `None` or empty includes every Derive instrument.
     pub load_ids: Option<Vec<InstrumentId>>,
+    /// Deadline in seconds for each initial or reconnect WebSocket transport attempt.
+    #[builder(default = RECONNECT_TIMEOUT.as_secs())]
+    pub ws_connect_timeout_secs: u64,
+    /// Deadline in seconds for confirming the wallet setting through REST after enabling it.
+    #[builder(default = CANCEL_ON_DISCONNECT_CONFIRMATION_TIMEOUT_SECS)]
+    pub cancel_on_disconnect_confirmation_timeout_secs: u64,
 }
 
 #[cfg(feature = "python")]
@@ -274,6 +319,8 @@ nautilus_core::impl_pyo3_config_getters!(DeriveExecutionClientConfig {
     max_per_instrument_matching_requests_per_second: Option<u32>,
     cancel_on_disconnect: bool,
     load_ids: Option<Vec<InstrumentId>>,
+    ws_connect_timeout_secs: u64,
+    cancel_on_disconnect_confirmation_timeout_secs: u64,
 });
 
 impl Default for DeriveExecutionClientConfig {
@@ -310,12 +357,25 @@ impl DeriveExecutionClientConfig {
     ///
     /// # Errors
     ///
-    /// Returns an error if:
-    /// - `max_fee_per_contract` is missing or not greater than zero.
-    /// - Cancel-on-disconnect uses a signature expiry greater than 15 minutes.
-    /// - `load_ids` repeats an instrument or includes another venue.
+    /// Returns an error if connectivity, retry, instrument scope, or order settings are invalid.
     pub fn validate(&self) -> anyhow::Result<()> {
         self.validate_load_ids()?;
+        validate_endpoints(
+            &self.base_url_rest,
+            &self.base_url_ws,
+            Some(self.environment),
+        )?;
+        validate_proxy(&self.proxy_url)?;
+        validate_timeouts(
+            self.http_timeout_secs,
+            self.ws_timeout_secs,
+            self.ws_connect_timeout_secs,
+        )?;
+        validate_retry_delays(self.retry_delay_initial_ms, self.retry_delay_max_ms)?;
+        validate_timeout(
+            "cancel_on_disconnect_confirmation_timeout_secs",
+            self.cancel_on_disconnect_confirmation_timeout_secs,
+        )?;
 
         let Some(max_fee_per_contract) = self.max_fee_per_contract else {
             anyhow::bail!("max_fee_per_contract is required");
@@ -325,10 +385,34 @@ impl DeriveExecutionClientConfig {
             anyhow::bail!("max_fee_per_contract must be greater than zero");
         }
 
+        decimal_to_scaled_u256(max_fee_per_contract)
+            .map_err(|reason| ConfigError::invalid_value("max_fee_per_contract", reason))?;
+
+        validate_signature_expiry(self.signature_expiry_secs)?;
+
         if self.cancel_on_disconnect && self.signature_expiry_secs > 15 * 60 {
             anyhow::bail!(
                 "cancel_on_disconnect requires signature_expiry_secs at most 900 seconds"
             );
+        }
+
+        if self.market_order_slippage_bps >= 10_000 {
+            anyhow::bail!("market_order_slippage_bps must be less than 10000");
+        }
+
+        for (field, value) in [
+            (
+                "max_matching_requests_per_second",
+                self.max_matching_requests_per_second,
+            ),
+            (
+                "max_per_instrument_matching_requests_per_second",
+                self.max_per_instrument_matching_requests_per_second,
+            ),
+        ] {
+            if value == Some(0) {
+                return Err(ConfigError::invalid_value(field, "must be greater than zero").into());
+            }
         }
 
         Ok(())
@@ -369,6 +453,149 @@ impl DeriveExecutionClientConfig {
     }
 }
 
+fn validate_endpoints(
+    rest: &Option<SecretString>,
+    ws: &Option<SecretString>,
+    execution_environment: Option<DeriveEnvironment>,
+) -> ConfigResult<()> {
+    for (field, value, schemes, default_url) in [
+        (
+            "base_url_rest",
+            rest,
+            ["http", "https"],
+            urls::rest_url as fn(DeriveEnvironment) -> &'static str,
+        ),
+        ("base_url_ws", ws, ["ws", "wss"], urls::ws_url),
+    ] {
+        let Some(value) = value else { continue };
+
+        let raw = value.expose_secret();
+
+        let endpoint = Url::parse(raw)
+            .ok()
+            .filter(|url| url.has_host() && schemes.contains(&url.scheme()))
+            .filter(|_| {
+                !raw.bytes()
+                    .any(|byte| byte.is_ascii_control() || byte == b' ')
+            })
+            .ok_or_else(|| {
+                ConfigError::invalid_value(
+                    field,
+                    format!(
+                        "expected a {}:// or {}:// URL with a host",
+                        schemes[0], schemes[1]
+                    ),
+                )
+            })?;
+
+        let Some(environment) = execution_environment else {
+            continue;
+        };
+
+        let opposite = match environment {
+            DeriveEnvironment::Mainnet => DeriveEnvironment::Testnet,
+            DeriveEnvironment::Testnet => DeriveEnvironment::Mainnet,
+        };
+
+        let opposite_url = Url::parse(default_url(opposite)).expect("valid Derive URL");
+        if endpoint.host_str().map(|host| host.trim_end_matches('.')) == opposite_url.host_str() {
+            return Err(ConfigError::invalid_value(
+                field,
+                format!("points to Derive {opposite:?}, expected {environment:?}"),
+            ));
+        }
+    }
+
+    Ok(())
+}
+
+fn validate_proxy(proxy: &Option<SecretString>) -> ConfigResult<()> {
+    if let Some(value) = proxy {
+        ProxyTarget::parse(value.expose_secret()).map_err(|_| {
+            ConfigError::invalid_value(
+                "proxy_url",
+                "expected an http:// or https:// proxy URL with a host",
+            )
+        })?;
+    }
+
+    Ok(())
+}
+
+fn validate_timeouts(
+    http_secs: u64,
+    ws_secs: Option<u64>,
+    ws_connect_secs: u64,
+) -> ConfigResult<()> {
+    validate_timeout("http_timeout_secs", http_secs)?;
+
+    if let Some(secs) = ws_secs {
+        validate_timeout("ws_timeout_secs", secs)?;
+    }
+
+    validate_timeout("ws_connect_timeout_secs", ws_connect_secs)?;
+    if ws_connect_secs.checked_mul(1_000).is_none() {
+        return Err(ConfigError::invalid_value(
+            "ws_connect_timeout_secs",
+            "exceeds the millisecond range",
+        ));
+    }
+
+    Ok(())
+}
+
+fn validate_timeout(field: &str, secs: u64) -> ConfigResult<()> {
+    if secs == 0 {
+        return Err(ConfigError::invalid_value(
+            field,
+            "must be greater than zero",
+        ));
+    }
+
+    if Instant::now()
+        .checked_add(Duration::from_secs(secs))
+        .is_none()
+    {
+        return Err(ConfigError::invalid_value(
+            field,
+            "exceeds the supported clock range",
+        ));
+    }
+
+    Ok(())
+}
+
+fn validate_retry_delays(initial_ms: u64, max_ms: u64) -> ConfigResult<()> {
+    let policy = http_retry_config(0, initial_ms, max_ms);
+    ExponentialBackoff::new(
+        Duration::from_millis(policy.initial_delay_ms),
+        Duration::from_millis(policy.max_delay_ms),
+        policy.backoff_factor,
+        policy.jitter_ms,
+        policy.immediate_first,
+    )
+    .map_err(|e| {
+        ConfigError::invalid_value("retry_delay_initial_ms / retry_delay_max_ms", e.to_string())
+    })?;
+
+    Ok(())
+}
+
+pub(crate) fn validate_signature_expiry(secs: u64) -> anyhow::Result<()> {
+    let min_ttl_secs = MIN_SIGNATURE_TTL.as_secs();
+    if secs <= min_ttl_secs {
+        anyhow::bail!(
+            "signature_expiry_secs {secs}s must be greater than the Derive minimum {min_ttl_secs}s"
+        );
+    }
+
+    if secs > MAX_SIGNATURE_TTL.as_secs() {
+        anyhow::bail!("signature_expiry_secs exceeds the Derive maximum of 120 days");
+    }
+
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use nautilus_common::config::ConfigError;
@@ -376,6 +603,61 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
+
+    #[rstest]
+    #[case::blank_rest(|config: &mut DeriveDataClientConfig| config.base_url_rest = Some(" ".into()), "invalid base_url_rest:")]
+    #[case::whitespace_rest(|config: &mut DeriveDataClientConfig| config.base_url_rest = Some("https://example.test ".into()), "invalid base_url_rest:")]
+    #[case::malformed_ws(|config: &mut DeriveDataClientConfig| config.base_url_ws = Some("https://example.test/v3".into()), "invalid base_url_ws:")]
+    #[case::whitespace_ws(|config: &mut DeriveDataClientConfig| config.base_url_ws = Some("wss://example.test/v3/ws ".into()), "invalid base_url_ws:")]
+    #[case::socks_proxy(|config: &mut DeriveDataClientConfig| config.proxy_url = Some("socks5://example.test:1080".into()), "invalid proxy_url:")]
+    #[case::zero_http(|config: &mut DeriveDataClientConfig| config.http_timeout_secs = 0, "invalid http_timeout_secs:")]
+    #[case::overflow_http(|config: &mut DeriveDataClientConfig| config.http_timeout_secs = u64::MAX, "invalid http_timeout_secs: exceeds the supported clock range")]
+    #[case::zero_ws(|config: &mut DeriveDataClientConfig| config.ws_timeout_secs = Some(0), "invalid ws_timeout_secs:")]
+    #[case::zero_ws_connect(|config: &mut DeriveDataClientConfig| config.ws_connect_timeout_secs = 0, "invalid ws_connect_timeout_secs:")]
+    #[case::overflow_ws_connect(|config: &mut DeriveDataClientConfig| config.ws_connect_timeout_secs = u64::MAX, "invalid ws_connect_timeout_secs:")]
+    #[case::zero_retry_delay(|config: &mut DeriveDataClientConfig| { config.max_retries = 0; config.retry_delay_initial_ms = 0; }, "invalid retry_delay_initial_ms / retry_delay_max_ms:")]
+    #[case::reversed_retry_delays(|config: &mut DeriveDataClientConfig| config.retry_delay_max_ms = 1, "invalid retry_delay_initial_ms / retry_delay_max_ms:")]
+    fn test_data_config_rejects_invalid_connectivity(
+        #[case] configure: fn(&mut DeriveDataClientConfig),
+        #[case] expected: &str,
+    ) {
+        let mut config = DeriveDataClientConfig::default();
+        configure(&mut config);
+
+        let error = config.validate().unwrap_err();
+
+        assert!(error.to_string().starts_with(expected), "{error}");
+    }
+
+    #[rstest]
+    #[case::rest(
+        DeriveEnvironment::Mainnet,
+        Some("https://testnet.api.derive.xyz/v3"),
+        None,
+        "invalid base_url_rest: points to Derive Testnet, expected Mainnet"
+    )]
+    #[case::websocket(
+        DeriveEnvironment::Testnet,
+        None,
+        Some("wss://API.DERIVE.XYZ.:8443/v3/ws"),
+        "invalid base_url_ws: points to Derive Mainnet, expected Testnet"
+    )]
+    fn test_execution_rejects_opposite_network_endpoint(
+        #[case] environment: DeriveEnvironment,
+        #[case] rest: Option<&str>,
+        #[case] ws: Option<&str>,
+        #[case] expected: &str,
+    ) {
+        let config = DeriveExecutionClientConfig {
+            environment,
+            base_url_rest: rest.map(Into::into),
+            base_url_ws: ws.map(Into::into),
+            max_fee_per_contract: Some(Decimal::ONE),
+            ..Default::default()
+        };
+
+        assert_eq!(config.validate().unwrap_err().to_string(), expected);
+    }
 
     #[rstest]
     #[case::unset(None)]
@@ -749,7 +1031,6 @@ mod tests {
 
     #[rstest]
     #[case::trimmed(vec!["BTC", "ETH", " BTC "], true)]
-    #[case::blank(vec!["", ""], true)]
     #[case::distinct(vec![" ETH ", "BTC"], false)]
     fn test_currencies_normalized_uniqueness(#[case] values: Vec<&str>, #[case] duplicate: bool) {
         let currencies: Vec<_> = values.into_iter().map(str::to_string).collect();

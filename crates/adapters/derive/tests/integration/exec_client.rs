@@ -1346,6 +1346,7 @@ fn test_config(rest: SocketAddr, ws: SocketAddr) -> DeriveExecutionClientConfig 
         max_per_instrument_matching_requests_per_second: None,
         cancel_on_disconnect: false,
         load_ids: None,
+        ..Default::default()
     }
 }
 
@@ -2210,12 +2211,13 @@ async fn test_cancel_on_disconnect_confirmation_timeout_never_opens_execution_so
     let mut tc =
         build_client_with_config(rest_state.clone(), ws_state.clone(), None, |mut config| {
             config.cancel_on_disconnect = true;
+            config.cancel_on_disconnect_confirmation_timeout_secs = 1;
             config
         })
         .await;
 
     let result = {
-        let startup = tokio::time::timeout(Duration::from_secs(35), tc.client.connect());
+        let startup = tokio::time::timeout(Duration::from_secs(5), tc.client.connect());
         tokio::pin!(startup);
         let retry_interval = Duration::from_millis(250);
         let mut observations = tokio::time::interval(Duration::from_millis(10));
@@ -2249,7 +2251,7 @@ async fn test_cancel_on_disconnect_confirmation_timeout_never_opens_execution_so
 
     assert_eq!(
         error.to_string(),
-        "Derive cancel-on-disconnect was not confirmed within 30 seconds"
+        "Derive cancel-on-disconnect was not confirmed within 1 seconds"
     );
     assert!(!tc.client.is_connected());
     assert_eq!(
@@ -4103,74 +4105,35 @@ async fn test_global_matching_allowance_gates_distinct_instrument_until_window_r
 }
 
 #[rstest]
-#[case(MIN_SIGNATURE_TTL.as_secs(), "must be greater than the Derive minimum")]
-#[case(MIN_SIGNATURE_TTL.as_secs() - 1, "must be greater than the Derive minimum")]
+#[case::minimum(MIN_SIGNATURE_TTL.as_secs(), "signature_expiry_secs 10s must be greater than the Derive minimum 10s")]
+#[case::below_minimum(MIN_SIGNATURE_TTL.as_secs() - 1, "signature_expiry_secs 9s must be greater than the Derive minimum 10s")]
+#[case::above_maximum(
+    10_368_001,
+    "signature_expiry_secs exceeds the Derive maximum of 120 days"
+)]
+#[case::overflow(i64::MAX as u64, "signature_expiry_secs exceeds the Derive maximum of 120 days")]
 #[tokio::test]
-async fn test_submit_order_rejects_signature_ttl_minimum_or_lower_before_posting(
+async fn test_execution_client_rejects_invalid_signature_ttl_before_bootstrap(
     #[case] signature_expiry_secs: u64,
-    #[case] reason_fragment: &str,
+    #[case] expected: &'static str,
 ) {
     let rest_state = RestState::default();
     let ws_state = WsState::default();
+    let rest_addr = start_rest_server(rest_state.clone()).await;
+    let ws_addr = start_ws_server(ws_state.clone()).await;
 
-    let mut tc = build_client_with_config(rest_state, ws_state.clone(), None, |mut config| {
-        config.signature_expiry_secs = signature_expiry_secs;
-        config
-    })
-    .await;
+    let config = DeriveExecutionClientConfig {
+        signature_expiry_secs,
+        ..test_config(rest_addr, ws_addr)
+    };
 
-    tc.client.connect().await.expect("connect succeeds");
+    let core = build_core(Rc::new(RefCell::new(Cache::default())));
 
-    let instrument_id = InstrumentId::from("ETH-PERP.DERIVE");
-    let client_order_id = ClientOrderId::from("STRAT-BAD-TTL-1");
-    let order = build_limit_order(
-        instrument_id,
-        client_order_id,
-        OrderSide::Buy,
-        Price::from("3500.00"),
-        Quantity::from("1.000"),
-    );
-    tc.cache
-        .borrow_mut()
-        .add_order(order.clone(), None, None, false)
-        .expect("cache insert");
+    let error = DeriveExecutionClient::new(core, config).unwrap_err();
 
-    tc.client
-        .submit_order(submit_cmd(&order))
-        .expect("submit Ok");
-
-    let _ = drain_until(
-        &mut tc.rx,
-        |event| matches!(event, ExecutionEvent::Order(OrderEventAny::Submitted(_))),
-        "OrderSubmitted event",
-    )
-    .await;
-    let event = drain_until(
-        &mut tc.rx,
-        |event| matches!(event, ExecutionEvent::Order(OrderEventAny::Rejected(_))),
-        "OrderRejected event",
-    )
-    .await;
-
-    if let ExecutionEvent::Order(OrderEventAny::Rejected(rejected)) = event {
-        assert_eq!(rejected.client_order_id, order.client_order_id());
-        assert!(!rejected.due_post_only);
-        assert!(
-            rejected.reason.contains("order expiry validation failed")
-                && rejected.reason.contains(reason_fragment),
-            "unexpected reject reason: {}",
-            rejected.reason,
-        );
-    } else {
-        unreachable!();
-    }
-
-    assert!(
-        ws_state.submitted_orders.lock().await.is_empty(),
-        "invalid signature TTL must not post private/order",
-    );
-
-    tc.client.disconnect().await.expect("disconnect");
+    assert_eq!(error.to_string(), expected);
+    assert!(rest_state.get_subaccount_calls.lock().await.is_empty());
+    assert!(ws_state.request_methods.lock().await.is_empty());
 }
 
 #[rstest]
@@ -8843,103 +8806,6 @@ async fn test_modify_order_denies_missing_cached_order_with_canonical_reason() {
     }
 
     tc.client.stop().expect("stop");
-}
-
-#[rstest]
-#[case(
-    MIN_SIGNATURE_TTL.as_secs(),
-    "must be greater than the Derive minimum"
-)]
-#[case(
-    MIN_SIGNATURE_TTL.as_secs() - 1,
-    "must be greater than the Derive minimum"
-)]
-#[case(i64::MAX as u64, "exceeds the Derive maximum")]
-#[tokio::test]
-async fn test_modify_order_denies_invalid_signature_ttl_before_posting_replace(
-    #[case] signature_expiry_secs: u64,
-    #[case] reason_fragment: &str,
-) {
-    let rest_state = RestState::default();
-    let ws_state = WsState::default();
-
-    let mut tc = build_client_with_config(rest_state, ws_state.clone(), None, |mut config| {
-        config.signature_expiry_secs = signature_expiry_secs;
-        config
-    })
-    .await;
-
-    tc.client.connect().await.expect("connect succeeds");
-
-    let instrument_id = InstrumentId::from("ETH-PERP.DERIVE");
-    let client_order_id = ClientOrderId::from("STRAT-MOD-BAD-TTL");
-    let order = build_limit_order(
-        instrument_id,
-        client_order_id,
-        OrderSide::Buy,
-        Price::from("3500.00"),
-        Quantity::from("1.000"),
-    );
-    tc.cache
-        .borrow_mut()
-        .add_order(order.clone(), None, None, false)
-        .expect("cache insert");
-    let _ = drain_until(
-        &mut tc.rx,
-        |e| matches!(e, ExecutionEvent::Account(_)),
-        "initial AccountState",
-    )
-    .await;
-
-    let cmd = ModifyOrder::new(
-        TraderId::from("TRADER-001"),
-        Some(ClientId::from("DERIVE")),
-        StrategyId::from("S-1"),
-        instrument_id,
-        client_order_id,
-        Some(VenueOrderId::from("ord-stale-overflow")),
-        Some(Quantity::from("2.000")),
-        Some(Price::from("3505.00")),
-        None,
-        UUID4::new(),
-        UnixNanos::default(),
-        None,
-        None,
-    );
-
-    tc.client.modify_order(cmd).expect("modify_order Ok");
-
-    let event = drain_until(
-        &mut tc.rx,
-        |e| matches!(e, ExecutionEvent::Order(OrderEventAny::ModifyDenied(_))),
-        "OrderModifyDenied event",
-    )
-    .await;
-
-    if let ExecutionEvent::Order(OrderEventAny::ModifyDenied(rejected)) = event {
-        let reason = rejected.reason.as_str();
-        assert!(
-            reason.contains("replace expiry validation failed") && reason.contains(reason_fragment),
-            "unexpected reject reason: {reason}",
-        );
-        assert_eq!(
-            rejected.venue_order_id.map(|v| v.as_str().to_string()),
-            Some("ord-stale-overflow".to_string()),
-        );
-    } else {
-        unreachable!();
-    }
-
-    assert!(
-        ws_state.replace_orders.lock().await.is_empty(),
-        "invalid signature TTL must not post private/replace",
-    );
-    assert!(
-        ws_state.cancelled_orders.lock().await.is_empty(),
-        "invalid signature TTL must not fall back to private/cancel",
-    );
-
-    tc.client.disconnect().await.expect("disconnect");
 }
 
 #[rstest]

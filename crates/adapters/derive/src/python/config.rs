@@ -46,6 +46,10 @@ impl DeriveDataClientConfig {
         transport_backend = None,
         book_snapshot_timeout_secs = None,
         book_stale_threshold_secs = None,
+        max_retries = None,
+        retry_delay_initial_ms = None,
+        retry_delay_max_ms = None,
+        ws_connect_timeout_secs = None,
     ))]
     #[expect(clippy::too_many_arguments)]
     fn py_new(
@@ -62,6 +66,10 @@ impl DeriveDataClientConfig {
         transport_backend: Option<TransportBackend>,
         book_snapshot_timeout_secs: Option<u64>,
         book_stale_threshold_secs: Option<u64>,
+        max_retries: Option<u32>,
+        retry_delay_initial_ms: Option<u64>,
+        retry_delay_max_ms: Option<u64>,
+        ws_connect_timeout_secs: Option<u64>,
     ) -> PyResult<Self> {
         let defaults = Self::default();
 
@@ -83,6 +91,12 @@ impl DeriveDataClientConfig {
             auto_load_missing_instruments: auto_load_missing_instruments
                 .unwrap_or(defaults.auto_load_missing_instruments),
             transport_backend: transport_backend.unwrap_or(defaults.transport_backend),
+            max_retries: max_retries.unwrap_or(defaults.max_retries),
+            retry_delay_initial_ms: retry_delay_initial_ms
+                .unwrap_or(defaults.retry_delay_initial_ms),
+            retry_delay_max_ms: retry_delay_max_ms.unwrap_or(defaults.retry_delay_max_ms),
+            ws_connect_timeout_secs: ws_connect_timeout_secs
+                .unwrap_or(defaults.ws_connect_timeout_secs),
         };
 
         config.validate().map_err(config_error_to_pyvalue_err)?;
@@ -143,6 +157,8 @@ impl DeriveExecutionClientConfig {
         transport_backend = None,
         cancel_on_disconnect = None,
         load_ids = None,
+        ws_connect_timeout_secs = None,
+        cancel_on_disconnect_confirmation_timeout_secs = None,
     ))]
     #[expect(clippy::too_many_arguments)]
     fn py_new(
@@ -170,6 +186,8 @@ impl DeriveExecutionClientConfig {
         transport_backend: Option<TransportBackend>,
         cancel_on_disconnect: Option<bool>,
         load_ids: Option<Vec<InstrumentId>>,
+        ws_connect_timeout_secs: Option<u64>,
+        cancel_on_disconnect_confirmation_timeout_secs: Option<u64>,
     ) -> PyResult<Self> {
         let defaults = Self::default();
 
@@ -200,6 +218,11 @@ impl DeriveExecutionClientConfig {
             max_per_instrument_matching_requests_per_second,
             cancel_on_disconnect: cancel_on_disconnect.unwrap_or(defaults.cancel_on_disconnect),
             load_ids,
+            ws_connect_timeout_secs: ws_connect_timeout_secs
+                .unwrap_or(defaults.ws_connect_timeout_secs),
+            cancel_on_disconnect_confirmation_timeout_secs:
+                cancel_on_disconnect_confirmation_timeout_secs
+                    .unwrap_or(defaults.cancel_on_disconnect_confirmation_timeout_secs),
         };
 
         config

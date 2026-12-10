@@ -49,7 +49,7 @@ pub(crate) fn resolve_signing_context(
     let wallet_address: Address = credential
         .wallet_address()
         .parse()
-        .with_context(|| format!("invalid wallet address `{}`", credential.wallet_address()))?;
+        .map_err(|_| anyhow::anyhow!("invalid wallet_address, expected a 20-byte hex address"))?;
     let signer: PrivateKeySigner = credential
         .session_key()
         .parse()

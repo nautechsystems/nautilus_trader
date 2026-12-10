@@ -108,8 +108,8 @@ Derive instruments use the native venue symbol with the venue suffix `.DERIVE`:
 - Perpetual: `ETH-PERP.DERIVE`, `BTC-PERP.DERIVE`.
 - Option: `ETH-20260626-3000-C.DERIVE` (currency, expiry, strike, kind).
 
-The first hyphen-separated segment of the symbol is the underlying currency. The provider
-fetches every page of `public/get_all_instruments` for each product type and configured currency.
+The first hyphen-separated segment of the symbol is the underlying currency. Instrument discovery
+paginates `public/get_all_instruments` by product type and filters by `currencies` when set.
 Subscribing to a new currency triggers a lazy REST fetch when `auto_load_missing_instruments`
 is enabled (the default).
 
@@ -333,7 +333,7 @@ and prioritize ongoing maintenance.
 | Capability                     | Supported | Notes                                                                   |
 | ------------------------------ | --------- | ----------------------------------------------------------------------- |
 | Request instrument (REST)      | ✓         | `public/get_instrument`; loads one instrument into the local cache.     |
-| Request all instruments (REST) | ✓         | Paginated `public/get_all_instruments` for each currency.               |
+| Request all instruments (REST) | ✓         | Paginated `public/get_all_instruments`, optionally scoped by currency.  |
 | Instrument subscription        | -         | *Not supported.* Configure `currencies` for periodic REST refresh.      |
 | Order book deltas (L2_MBP)     | ✓         | Channel: `orderbook.{instrument}.{group}.{depth}`.                      |
 | Order book depth (L2_MBP)      | ✓         | Same order book channel with `depth=10`.                                |
@@ -554,8 +554,10 @@ averages are available, and the earliest native creation timestamp as the accept
 ### Startup reconciliation
 
 Set execution-client `load_ids` to restrict reconciliation to specific instrument IDs. `None` or an empty
-list includes every instrument. Bulk-load their currencies through data-client `currencies`, and set
-`reconciliation_instrument_ids` to the same set so continuous checks do not treat omitted positions as flat.
+list includes every Derive instrument. Bulk-load their currencies through data-client `currencies`.
+Continuous reconciliation preserves excluded positions when the snapshot omits them and skips
+targeted status queries for this client's orders on excluded instruments.
+`reconciliation_instrument_ids` can apply a further filter at the engine level.
 
 1. **Load the portfolio.** The execution client publishes account state and loads the instrument definitions
    required by the in-scope native portfolio and this client's cached active orders, including owned orders
@@ -832,10 +834,11 @@ exec_config = DeriveExecutionClientConfig(
 
 With this option enabled:
 
-- **Startup**: the client enables wallet-wide COD, waits up to 30 seconds for account confirmation, and
-  authenticates a fresh execution connection before becoming ready. Setup or login failure closes the
-  connections and fails startup without disabling the wallet setting. Allow the node's connection timeout
-  for confirmation and normal startup; its default is 60 seconds.
+- **Startup**: the client enables wallet-wide COD and waits up to
+  `cancel_on_disconnect_confirmation_timeout_secs` (30 seconds by default) for confirmation.
+  It then authenticates a fresh execution connection before becoming ready. Setup or login failure
+  closes the connections and fails startup. The wallet setting persists if Derive applied it.
+  Set the node connection timeout, which defaults to 60 seconds, to cover confirmation and regular startup.
 - **Orders**: eligible submissions and replacements carry `mmp: true`. Signature expiry must be at most
   900 seconds; the default is 600. IOC, FOK, market, and trigger orders keep their existing MMP flags.
   MMP tags also apply any existing MMP thresholds and freeze rules; the adapter does not configure or reset MMP.
@@ -1350,6 +1353,22 @@ class before subscribing to derivative-specific feeds.
 
 ## Configuration
 
+### Endpoint selection and deadlines
+
+Explicit REST and WebSocket URLs override the defaults for the selected environment. Execution rejects
+overrides that name the other Derive environment's official host. Use matching deployments for both
+transports when supplying custom gateways. REST gateway query parameters are preserved on RPC requests.
+
+Set `proxy_url` to a full HTTP or HTTPS proxy URL to use it for both transports. When unset,
+REST honors the system proxy settings and WebSocket connects directly.
+
+- Set positive values for HTTP, WebSocket, and cancel-on-disconnect confirmation deadlines.
+- `http_timeout_secs` bounds the transport request. Retryable REST reads also have a 60-second
+  attempt deadline that includes pacing, and a 180-second total retry budget.
+- `max_retries=0` sends at most one read attempt. Set a positive initial delay and a maximum
+  at least as large. `Retry-After` can exceed the configured backoff maximum. If the server delay
+  exceeds the remaining retry budget, the client returns the original error.
+
 ### Data client configuration options
 
 Class/struct: `DeriveDataClientConfig`.
@@ -1362,10 +1381,14 @@ Class/struct: `DeriveDataClientConfig`.
 | `environment`                      | `Mainnet` | Network selector (`MAINNET` or `TESTNET` in Python).                                        |
 | `http_timeout_secs`                | `10`      | REST request timeout in seconds.                                                            |
 | `ws_timeout_secs`                  | `None`    | Per-operation WebSocket timeout (login, subscribe, read, write) in seconds. Unset uses 10s. |
+| `ws_connect_timeout_secs`          | `15`      | WebSocket handshake timeout per connection attempt, in seconds.                             |
+| `max_retries`                      | `3`       | Retries for idempotent REST reads.                                                          |
+| `retry_delay_initial_ms`           | `100`     | Initial REST retry delay in milliseconds.                                                   |
+| `retry_delay_max_ms`               | `5,000`   | Maximum REST retry backoff in milliseconds.                                                 |
 | `book_snapshot_timeout_secs`       | `10`      | Snapshot wait in seconds; `0` disables deadlines.                                           |
 | `book_stale_threshold_secs`        | `120`     | Seconds without an advancing snapshot before recovery; `0` disables this timer.             |
 | `update_instruments_interval_mins` | `60`      | Interval (minutes) between instrument refreshes. `0` disables periodic refresh.             |
-| `currencies`                       | `[]`      | Currencies to bulk-load on connect. Empty means lazy-load on demand.                        |
+| `currencies`                       | `[]`      | Currencies to bulk-load on connect and refresh. Empty lazy-loads on demand.                 |
 | `include_expired`                  | `false`   | Merge live and expired option listings from `public/get_all_instruments`.                   |
 | `auto_load_missing_instruments`    | `true`    | Lazy-load an unknown instrument before sending a subscribe request.                         |
 | `transport_backend`                | `Sockudo` | WebSocket transport backend (`Sockudo` or `Tungstenite`).                                   |
@@ -1373,7 +1396,8 @@ Class/struct: `DeriveDataClientConfig`.
 The data client refreshes instrument definitions for configured currencies after each refresh interval
 and publishes new or changed definitions. Subscribe to the funding rate stream for current rates.
 A failed refresh leaves cached definitions available and retries at the next interval. Empty `currencies`
-disables periodic refresh.
+disables periodic refresh. An explicit `request_instruments` with empty `currencies` fetches
+every listed spot, perpetual, and option instrument. Blank currency entries are invalid.
 
 :::warning
 **`auto_load_missing_instruments` covers subscribe commands only.** Before requesting quotes,
@@ -1401,42 +1425,40 @@ Class/struct: `DeriveExecutionClientConfig`.
 
 #### Connectivity and retries
 
-| Option                   | Default   | Description                                                                                 |
-| ------------------------ | --------- | ------------------------------------------------------------------------------------------- |
-| `base_url_rest`          | `None`    | Override for the REST base URL.                                                             |
-| `base_url_ws`            | `None`    | Override for the WebSocket base URL.                                                        |
-| `proxy_url`              | `None`    | Optional proxy URL for HTTP and WebSocket transports.                                       |
-| `environment`            | `Mainnet` | Network selector (`MAINNET` or `TESTNET` in Python).                                        |
-| `http_timeout_secs`      | `10`      | REST request timeout in seconds.                                                            |
-| `ws_timeout_secs`        | `None`    | Per-operation WebSocket timeout (login, subscribe, read, write) in seconds. Unset uses 10s. |
-| `transport_backend`      | `Sockudo` | WebSocket transport backend (`Sockudo` or `Tungstenite`).                                   |
-| `max_retries`            | `3`       | Retry attempts for idempotent REST reads. Order writes are sent once and never replayed.    |
-| `retry_delay_initial_ms` | `100`     | Initial retry delay in milliseconds.                                                        |
-| `retry_delay_max_ms`     | `5,000`   | Maximum backoff delay in milliseconds.                                                      |
+| Option                    | Default   | Description                                                                                 |
+| ------------------------- | --------- | ------------------------------------------------------------------------------------------- |
+| `base_url_rest`           | `None`    | Override for the REST base URL.                                                             |
+| `base_url_ws`             | `None`    | Override for the WebSocket base URL.                                                        |
+| `proxy_url`               | `None`    | Optional proxy URL for HTTP and WebSocket transports.                                       |
+| `environment`             | `Mainnet` | Network selector (`MAINNET` or `TESTNET` in Python).                                        |
+| `http_timeout_secs`       | `10`      | REST request timeout in seconds.                                                            |
+| `ws_timeout_secs`         | `None`    | Per-operation WebSocket timeout (login, subscribe, read, write) in seconds. Unset uses 10s. |
+| `ws_connect_timeout_secs` | `15`      | WebSocket handshake timeout per connection attempt, in seconds.                             |
+| `transport_backend`       | `Sockudo` | WebSocket transport backend (`Sockudo` or `Tungstenite`).                                   |
+| `max_retries`             | `3`       | Retry attempts for idempotent REST reads. Order writes are sent once and never replayed.    |
+| `retry_delay_initial_ms`  | `100`     | Initial REST retry delay in milliseconds.                                                   |
+| `retry_delay_max_ms`      | `5,000`   | Maximum REST retry backoff in milliseconds.                                                 |
 
 The adapter always enables `nautilus-network/transport-sockudo`. Set `transport_backend`
 to `Tungstenite` to select the alternative backend.
 
-For HTTP reads, `Retry-After` sets a minimum delay that can exceed `retry_delay_max_ms`.
-If that delay does not fit within the remaining 180-second retry budget, the client returns the
-original error without retrying.
-
 #### Order signing and pricing
 
 :::warning
-`max_fee_per_contract` is required and must be greater than zero. Execution-client construction
-fails before creating venue clients when the field is missing or non-positive.
+`max_fee_per_contract` is required. Use a positive value with at most 12 fractional digits.
+The execution client rejects an invalid fee cap during construction.
 :::
 
-| Option                      | Default  | Description                                                                         |
-| --------------------------- | -------- | ----------------------------------------------------------------------------------- |
-| `max_fee_per_contract`      | Required | Positive per-contract USDC fee cap signed into each order.                          |
-| `domain_separator`          | `None`   | Optional EIP-712 domain separator override.                                         |
-| `action_typehash`           | `None`   | Optional EIP-712 action typehash override.                                          |
-| `trade_module_address`      | `None`   | Optional Trade module contract address override.                                    |
-| `signature_expiry_secs`     | `600`    | Order/replace TTL; see [signature expiry](#signature-expiry). Triggers use 31 days. |
-| `market_order_slippage_bps` | `50`     | Slippage bound for market-order limit prices.                                       |
-| `cancel_on_disconnect`      | `False`  | Protect resting limit orders; see [cancel on disconnect](#cancel-on-disconnect).    |
+| Option                                           | Default  | Description                                                                         |
+| ------------------------------------------------ | -------- | ----------------------------------------------------------------------------------- |
+| `max_fee_per_contract`                           | Required | Positive per-contract USDC fee cap signed into each order.                          |
+| `domain_separator`                               | `None`   | Optional EIP-712 domain separator override.                                         |
+| `action_typehash`                                | `None`   | Optional EIP-712 action typehash override.                                          |
+| `trade_module_address`                           | `None`   | Optional Trade module contract address override.                                    |
+| `signature_expiry_secs`                          | `600`    | Order/replace TTL; see [signature expiry](#signature-expiry). Triggers use 31 days. |
+| `market_order_slippage_bps`                      | `50`     | Slippage bound for market-order limit prices. Use [0, 10000) basis points.          |
+| `cancel_on_disconnect`                           | `False`  | Protect resting limit orders; see [cancel on disconnect](#cancel-on-disconnect).    |
+| `cancel_on_disconnect_confirmation_timeout_secs` | `30`     | REST confirmation deadline after enabling cancel-on-disconnect, in seconds.         |
 
 Set `max_fee_per_contract` for the intended instruments and order sizes. For a crossing order,
 the cap must exceed the resting-order fee bound plus the flat taker fee divided by fill size.
@@ -1449,7 +1471,7 @@ Calculate the cap for the instrument, price, and size using
 
 #### Matching request limits
 
-Both limits default to **1 request per second** when unset. Set negotiated values independently:
+Both limits default to **1 request per second** when unset. Set positive negotiated values independently:
 the wallet allowance uses fixed windows, and instrument credit refills continuously. Clients for
 the same wallet on the same API host share the first explicit settings. Verify live request budgets
 before raising the wallet allowance. Instrument budgets are not discoverable with `public/getRateLimits`.
@@ -1461,8 +1483,8 @@ before raising the wallet allowance. Instrument budgets are not discoverable wit
 
 #### Credential environment variables
 
-The `wallet_address`, `session_key`, and `subaccount_id` fall back to environment variables when
-unset:
+Explicit credentials take precedence per field. An unset field falls back to its environment
+variable for the selected network. An explicit blank wallet address or session key fails validation.
 
 | Field            | Mainnet variable             | Testnet variable                     |
 | ---------------- | ---------------------------- | ------------------------------------ |
@@ -1548,9 +1570,6 @@ let config = DeriveExecutionClientConfig {
 
 ## Known limitations
 
-- `request_instruments` requires at least one configured currency in `DeriveDataClientConfig::currencies`. The
-  adapter filters `public/get_all_instruments` by each configured currency and does not enumerate the currency
-  universe.
 - The venue does not push instrument status, instrument close, or candle subscriptions. The instrument
   definition carries `is_active` and the scheduled activation/deactivation timestamps, and bars are REST-only.
 - The book snapshot REST endpoint and historical book deltas / historical quote endpoints

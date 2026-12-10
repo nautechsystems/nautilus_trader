@@ -36,7 +36,7 @@ use nautilus_core::string::secret::{REDACTED, SecretString, zeroize_json_value};
 use nautilus_network::{
     ConnectionUrl,
     http::{
-        HttpClient, HttpClientError, HttpRedirectPolicy, HttpResponse, Method, RETRY_AFTER,
+        HttpClient, HttpClientError, HttpRedirectPolicy, HttpResponse, Method, RETRY_AFTER, Url,
         create_standard_nautilus_headers, parse_retry_after,
     },
     retry::{RetryConfig, RetryManager},
@@ -127,7 +127,7 @@ pub struct DeriveHttpClient {
     credentials: Option<DeriveCredentials>,
     next_id: Arc<AtomicU64>,
     timeout_secs: u64,
-    retry_manager: Arc<RetryManager<DeriveHttpError>>,
+    retry_manager: Arc<RetryManager<HttpRetryError>>,
     rate_limiter: Arc<DeriveRateLimiter>,
 }
 
@@ -148,7 +148,7 @@ impl DeriveHttpClient {
     ) -> Result<Self> {
         let timeout_secs = timeout_secs.unwrap_or_else(|| HTTP_TIMEOUT.as_secs());
         let client = build_client(timeout_secs, proxy_url)?;
-        let base_url = trim_trailing_slash(base_url.into());
+        let base_url = normalize_base_url(base_url.into());
         let rate_limiter = Arc::new(DeriveRateLimiter::shared(&base_url, None, None, None));
 
         let retry_config = retry_config.unwrap_or_else(|| {
@@ -195,7 +195,7 @@ impl DeriveHttpClient {
         Ok(client)
     }
 
-    /// Returns the configured base URL (no trailing slash).
+    /// Returns the base URL with its path normalized and trailing slashes removed.
     #[must_use]
     pub fn base_url(&self) -> &str {
         self.base_url.expose()
@@ -328,18 +328,29 @@ impl DeriveHttpClient {
         instrument_type: DeriveInstrumentType,
         expired: bool,
     ) -> Result<Vec<DeriveInstrument>> {
+        self.get_instruments_filtered(Some(currency), instrument_type, expired)
+            .await
+    }
+
+    pub(crate) async fn get_instruments_filtered(
+        &self,
+        currency: Option<&str>,
+        instrument_type: DeriveInstrumentType,
+        expired: bool,
+    ) -> Result<Vec<DeriveInstrument>> {
         let mut instruments = Vec::new();
         let mut names = HashSet::new();
         let mut pages = PaginationCursor::new_public();
 
         loop {
-            let params = serde_json::json!({
-                "currency": currency,
-                "instrument_type": instrument_type,
-                "expired": expired,
-                "page": pages.page(),
-                "page_size": 1000,
-            });
+            let params = GetInstrumentsParams {
+                currency,
+                instrument_type,
+                expired,
+                page: pages.page(),
+                page_size: 1000,
+            };
+
             let result: DeriveInstrumentsResult = self
                 .send_public("public/get_all_instruments", &params)
                 .await?;
@@ -762,11 +773,9 @@ impl DeriveHttpClient {
         P: Serialize + ?Sized,
         R: DeserializeOwned,
     {
-        let url = format!(
-            "{}/{}",
-            self.base_url.expose(),
-            method.trim_start_matches('/')
-        );
+        let (base, suffix) = split_url_suffix(self.base_url.expose());
+        let method_path = method.trim_start_matches('/');
+        let url = format!("{base}/{method_path}{suffix}");
         let mut body_value = serde_json::to_value(params).map_err(DeriveHttpError::from)?;
         let body = serde_json::to_string(&body_value).map_err(DeriveHttpError::from);
 
@@ -830,13 +839,14 @@ impl DeriveHttpClient {
             self.retry_manager
                 .invocation(
                     method,
-                    attempt,
-                    should_retry_http_error,
-                    DeriveHttpError::Retry,
+                    || async { attempt().await.map_err(HttpRetryError) },
+                    |e| should_retry_http_error(&e.0),
+                    |e| HttpRetryError(DeriveHttpError::Retry(e)),
                 )
-                .retry_delay(&DeriveHttpError::retry_after)
+                .retry_delay(&|e| e.0.retry_after())
                 .execute()
                 .await
+                .map_err(|e| e.0)
         } else {
             attempt().await
         }
@@ -855,6 +865,20 @@ impl DeriveHttpClient {
     }
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("{}", .0.redacted_message())]
+struct HttpRetryError(DeriveHttpError);
+
+#[derive(Serialize)]
+struct GetInstrumentsParams<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    currency: Option<&'a str>,
+    instrument_type: DeriveInstrumentType,
+    expired: bool,
+    page: u32,
+    page_size: u32,
+}
+
 fn build_client(
     timeout_secs: u64,
     proxy_url: Option<String>,
@@ -869,12 +893,18 @@ fn build_client(
         .build()
 }
 
-fn trim_trailing_slash(url: String) -> String {
-    if url.ends_with('/') {
-        url.trim_end_matches('/').to_string()
+fn normalize_base_url(url: String) -> String {
+    let url = Url::parse(&url).map_or(url, String::from);
+    let (base, suffix) = split_url_suffix(&url);
+    if base.ends_with('/') {
+        format!("{}{suffix}", base.trim_end_matches('/'))
     } else {
         url
     }
+}
+
+fn split_url_suffix(url: &str) -> (&str, &str) {
+    url.split_at(url.find(['?', '#']).unwrap_or(url.len()))
 }
 
 fn decode_envelope<R: DeserializeOwned>(
