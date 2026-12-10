@@ -91,6 +91,7 @@ pub struct PendingRemoval {
 /// and no-op deltas (nothing changed) when a follow-up delta arrives.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DeltaSnapshot {
+    pub venue_order_id: Option<VenueOrderId>,
     pub qty: Quantity,
     pub filled: Quantity,
     pub limit_price: Option<Decimal>,
@@ -99,12 +100,14 @@ pub struct DeltaSnapshot {
 
 impl DeltaSnapshot {
     pub(crate) fn new(
+        venue_order_id: VenueOrderId,
         qty: Quantity,
         filled: Quantity,
         limit_price: Option<Decimal>,
         stop_price: Option<Decimal>,
     ) -> Self {
         Self {
+            venue_order_id: Some(venue_order_id),
             qty,
             filled,
             limit_price,
@@ -382,6 +385,7 @@ impl WsDispatchState {
     /// Registers an order identity. Called by the execution client at order
     /// submission time, before any WebSocket events for the order can arrive.
     pub fn register_identity(&self, client_order_id: ClientOrderId, identity: OrderIdentity) {
+        self.delta_snapshots.remove(&client_order_id);
         self.order_identities.insert(client_order_id, identity);
     }
 
@@ -724,6 +728,13 @@ impl WsDispatchState {
         client_order_id: &ClientOrderId,
     ) -> Option<DeltaSnapshot> {
         self.delta_snapshots.get(client_order_id).map(|r| *r)
+    }
+
+    pub(crate) fn invalidate_delta_links(&self) {
+        // Keep the last terms for amendments that still echo a client order ID
+        for mut snapshot in self.delta_snapshots.iter_mut() {
+            snapshot.venue_order_id = None;
+        }
     }
 
     /// Returns the shape kept for an untracked spot order, if any.

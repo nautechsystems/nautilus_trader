@@ -76,6 +76,17 @@ use crate::{
 /// Topics use colon format: `feed:symbol` (e.g., `trades:PF_ETHUSD`).
 pub const KRAKEN_FUTURES_WS_TOPIC_DELIMITER: char = ':';
 
+pub(crate) struct FuturesExecutionMessage {
+    pub(crate) message: KrakenFuturesWsMessage,
+    pub(crate) fills_ready: bool,
+}
+
+enum Output {
+    Messages,
+    Books,
+    Execution(tokio::sync::mpsc::UnboundedSender<FuturesExecutionMessage>),
+}
+
 /// WebSocket client for the Kraken Futures v1 streaming API.
 #[derive(Debug)]
 pub struct KrakenFuturesWebSocketClient {
@@ -307,14 +318,23 @@ impl KrakenFuturesWebSocketClient {
 
     /// Connects to the WebSocket server.
     pub async fn connect(&mut self) -> Result<(), KrakenWsError> {
-        self.connect_inner(false).await
+        self.connect_inner(Output::Messages).await
     }
 
     pub(crate) async fn connect_books(&mut self) -> Result<(), KrakenWsError> {
-        self.connect_inner(true).await
+        self.connect_inner(Output::Books).await
     }
 
-    async fn connect_inner(&mut self, manage_books: bool) -> Result<(), KrakenWsError> {
+    pub(crate) async fn connect_execution(
+        &mut self,
+    ) -> Result<tokio::sync::mpsc::UnboundedReceiver<FuturesExecutionMessage>, KrakenWsError> {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        self.connect_inner(Output::Execution(tx)).await?;
+        Ok(rx)
+    }
+
+    async fn connect_inner(&mut self, output: Output) -> Result<(), KrakenWsError> {
+        let manage_books = matches!(output, Output::Books);
         let connect_lock = Arc::clone(&self.connect_lock);
         let _connect_guard = connect_lock.lock().await;
 
@@ -386,7 +406,7 @@ impl KrakenFuturesWebSocketClient {
         let (out_tx, out_rx) = tokio::sync::mpsc::unbounded_channel();
         let (book_tx, book_rx) = tokio::sync::mpsc::unbounded_channel();
         let (book_cmd_tx, book_cmd_rx) = tokio::sync::mpsc::unbounded_channel();
-        self.out_rx = (!manage_books).then_some(Arc::new(out_rx));
+        self.out_rx = matches!(output, Output::Messages).then_some(Arc::new(out_rx));
         self.book_out_rx = manage_books.then_some(book_rx);
         *self.book_cmd_tx.write() = manage_books.then_some(book_cmd_tx);
 
@@ -429,12 +449,15 @@ impl KrakenFuturesWebSocketClient {
                 handler.manage_books(book_cmd_rx, book_tx.clone());
             }
 
-            let send = |msg, stream| {
-                if manage_books {
-                    book_tx.send(BookMessage::Data(msg, stream)).is_ok()
-                } else {
-                    out_tx.send(msg).is_ok()
-                }
+            let send = |message, stream, fills_ready| match &output {
+                Output::Messages => out_tx.send(message).is_ok(),
+                Output::Books => book_tx.send(BookMessage::Data(message, stream)).is_ok(),
+                Output::Execution(tx) => tx
+                    .send(FuturesExecutionMessage {
+                        message,
+                        fills_ready,
+                    })
+                    .is_ok(),
             };
 
             let mut pending_resubscribe = false;
@@ -489,7 +512,7 @@ impl KrakenFuturesWebSocketClient {
                             }
                         }
 
-                        if !send(KrakenFuturesWsMessage::Reconnected, None) {
+                        if !send(KrakenFuturesWsMessage::Reconnected, None, false) {
                             log::debug!("Output channel closed");
                             break;
                         }
@@ -537,7 +560,7 @@ impl KrakenFuturesWebSocketClient {
                     }
                     Some(msg) => {
                         let stream = handler.book_stream(&msg);
-                        if !send(msg, stream) {
+                        if !send(msg, stream, handler.fills_ready()) {
                             log::debug!("Output channel closed");
                             break;
                         }

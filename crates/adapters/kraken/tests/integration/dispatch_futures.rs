@@ -35,6 +35,7 @@ use nautilus_kraken::{
         },
     },
 };
+use nautilus_live::ExecutionEventEmitter;
 use nautilus_model::{
     enums::{LiquiditySide, OrderSide, OrderStatus, OrderType},
     events::{OrderEventAny, order::spec::OrderPendingUpdateSpec},
@@ -2636,4 +2637,541 @@ fn test_futures_partial_removal_without_client_id_is_skipped() {
         drain_events(&mut rx).is_empty(),
         "unresolved partial-fill removal must not emit a terminal report"
     );
+}
+
+fn dispatch_delta(
+    delta: &KrakenFuturesOpenOrdersDelta,
+    state: &WsDispatchState,
+    emitter: &ExecutionEventEmitter,
+    instruments: &Arc<AtomicMap<InstrumentId, InstrumentAny>>,
+    venue_client_map: &Arc<AtomicMap<String, ClientOrderId>>,
+) {
+    dispatch::futures::open_orders_delta(
+        delta,
+        state,
+        emitter,
+        instruments,
+        &empty_string_map(),
+        &empty_instrument_id_map(),
+        venue_client_map,
+        &empty_quantity_map(),
+        account_id(),
+        UnixNanos::default(),
+    );
+}
+
+fn dispatch_fills(
+    fills: &KrakenFuturesFillsDelta,
+    state: &WsDispatchState,
+    emitter: &ExecutionEventEmitter,
+    instruments: &Arc<AtomicMap<InstrumentId, InstrumentAny>>,
+    venue_client_map: &Arc<AtomicMap<String, ClientOrderId>>,
+) {
+    dispatch::futures::fills_delta(
+        fills,
+        state,
+        emitter,
+        instruments,
+        &empty_string_map(),
+        venue_client_map,
+        account_id(),
+        UnixNanos::default(),
+    );
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "test cases share dispatch inputs and vary order identity and quantity"
+)]
+fn place_linked_tracked_order(
+    state: &WsDispatchState,
+    emitter: &ExecutionEventEmitter,
+    rx: &mut tokio::sync::mpsc::UnboundedReceiver<ExecutionEvent>,
+    instruments: &Arc<AtomicMap<InstrumentId, InstrumentAny>>,
+    venue_client_map: &Arc<AtomicMap<String, ClientOrderId>>,
+    client_order_id: &str,
+    venue_order_id: &str,
+    quantity: Decimal,
+) -> ClientOrderId {
+    let cid = register_tracked_identity(state, client_order_id, &quantity.to_string());
+    let placement = make_open_orders_delta(
+        false,
+        Some("new_placed_order_by_user"),
+        quantity,
+        Decimal::ZERO,
+        Some(client_order_id),
+        venue_order_id,
+    );
+    dispatch_delta(&placement, state, emitter, instruments, venue_client_map);
+
+    let events = drain_events(rx);
+    assert!(
+        matches!(
+            events.as_slice(),
+            [ExecutionEvent::Order(OrderEventAny::Accepted(_))]
+        ),
+        "expected the placement Accepted, was {events:?}"
+    );
+    assert_eq!(venue_client_map.load().get(venue_order_id), Some(&cid));
+
+    cid
+}
+
+#[rstest]
+#[case::modify_ack(dec!(71000), Some(Price::from("71000.0")))]
+#[case::no_op_repeat(dec!(70000), None)]
+fn test_futures_update_without_a_valid_echo_applies_to_a_linked_tracked_order(
+    #[case] limit_price: Decimal,
+    #[case] expected_price: Option<Price>,
+    #[values(None, Some(""), Some("   "), Some("ordre-\u{e9}t\u{e9}"))] echo: Option<&str>,
+) {
+    let (emitter, mut rx) = test_emitter();
+    let state = Arc::new(WsDispatchState::new());
+    let instruments = instruments_with(make_futures_perpetual());
+    let venue_client_map = empty_string_map();
+    let cid = place_linked_tracked_order(
+        &state,
+        &emitter,
+        &mut rx,
+        &instruments,
+        &venue_client_map,
+        "uuid-link-update",
+        "v-link-update",
+        dec!(0.001),
+    );
+
+    let mut update = make_open_orders_delta(
+        false,
+        None,
+        dec!(0.001),
+        Decimal::ZERO,
+        echo,
+        "v-link-update",
+    );
+    update.order.limit_price = Some(limit_price);
+    dispatch_delta(&update, &state, &emitter, &instruments, &venue_client_map);
+
+    let events = drain_events(&mut rx);
+
+    match expected_price {
+        Some(price) => {
+            let [ExecutionEvent::Order(OrderEventAny::Updated(updated))] = events.as_slice() else {
+                panic!("expected OrderUpdated, was {events:?}");
+            };
+
+            assert_eq!(updated.client_order_id, cid);
+            assert_eq!(updated.price, Some(price));
+        }
+        None => assert!(events.is_empty(), "expected no events, was {events:?}"),
+    }
+}
+
+#[rstest]
+fn test_futures_partial_fill_update_without_a_valid_echo_fills_a_linked_tracked_order_once(
+    #[values(None, Some(""), Some("   "), Some("ordre-\u{e9}t\u{e9}"))] echo: Option<&str>,
+    #[values(true, false)] fills_first: bool,
+) {
+    let (emitter, mut rx) = test_emitter();
+    let state = Arc::new(WsDispatchState::new());
+    let instruments = instruments_with(make_futures_perpetual());
+    let venue_client_map = empty_string_map();
+    let cid = place_linked_tracked_order(
+        &state,
+        &emitter,
+        &mut rx,
+        &instruments,
+        &venue_client_map,
+        "uuid-link-partial",
+        "v-link-partial",
+        dec!(0.001),
+    );
+
+    let partial = make_open_orders_delta(
+        false,
+        Some("partial_fill"),
+        dec!(0.0005),
+        dec!(0.0005),
+        echo,
+        "v-link-partial",
+    );
+    let fills =
+        make_fills_delta_with_qty(None, "v-link-partial", "trade-link-partial", dec!(0.0005));
+
+    if fills_first {
+        dispatch_fills(&fills, &state, &emitter, &instruments, &venue_client_map);
+        dispatch_delta(&partial, &state, &emitter, &instruments, &venue_client_map);
+    } else {
+        dispatch_delta(&partial, &state, &emitter, &instruments, &venue_client_map);
+        dispatch_fills(&fills, &state, &emitter, &instruments, &venue_client_map);
+    }
+
+    let events = drain_events(&mut rx);
+
+    let [ExecutionEvent::Order(OrderEventAny::Filled(filled))] = events.as_slice() else {
+        panic!("expected a single OrderFilled, was {events:?}");
+    };
+
+    assert_eq!(filled.client_order_id, cid);
+    assert_eq!(filled.last_qty, Quantity::from("0.0005"));
+    assert!(state.lookup_identity(&cid).is_some());
+    assert!(!state.filled_orders.contains(&cid));
+}
+
+#[rstest]
+fn test_futures_delta_without_an_echo_for_a_stale_link_skips_a_tracked_order_reusing_its_id(
+    #[values(true, false)] tracked_placed: bool,
+    #[values(false, true)] previously_tracked: bool,
+) {
+    let (emitter, mut rx) = test_emitter();
+    let state = Arc::new(WsDispatchState::new());
+    let instruments = instruments_with(make_futures_perpetual());
+    let venue_client_map = empty_string_map();
+    let external = make_open_orders_delta(
+        false,
+        Some("new_placed_order_by_user"),
+        dec!(0.001),
+        Decimal::ZERO,
+        Some("uuid-reused"),
+        "v-external",
+    );
+
+    if previously_tracked {
+        let cid = register_tracked_identity(&state, "uuid-reused", "0.001");
+        dispatch_delta(&external, &state, &emitter, &instruments, &venue_client_map);
+        assert!(matches!(
+            drain_events(&mut rx).as_slice(),
+            [ExecutionEvent::Order(OrderEventAny::Accepted(_))]
+        ));
+        state.cleanup_terminal(&cid);
+    } else {
+        dispatch_delta(&external, &state, &emitter, &instruments, &venue_client_map);
+        assert!(matches!(
+            drain_events(&mut rx).as_slice(),
+            [ExecutionEvent::Report(ExecutionReport::Order(_))]
+        ));
+    }
+
+    let cid = if tracked_placed {
+        place_linked_tracked_order(
+            &state,
+            &emitter,
+            &mut rx,
+            &instruments,
+            &venue_client_map,
+            "uuid-reused",
+            "v-local",
+            dec!(0.002),
+        )
+    } else {
+        register_tracked_identity(&state, "uuid-reused", "0.002")
+    };
+
+    assert_eq!(venue_client_map.load().get("v-external"), Some(&cid));
+
+    let delta = make_open_orders_delta(
+        false,
+        Some("edited_by_user"),
+        dec!(0.0021),
+        Decimal::ZERO,
+        None,
+        "v-external",
+    );
+
+    dispatch_delta(&delta, &state, &emitter, &instruments, &venue_client_map);
+    let events = drain_events(&mut rx);
+
+    let [ExecutionEvent::Report(ExecutionReport::Order(report))] = events.as_slice() else {
+        panic!("expected an order status report, was {events:?}");
+    };
+
+    assert_eq!(report.client_order_id, None);
+    assert_eq!(report.venue_order_id, VenueOrderId::from("v-external"));
+    assert!(state.lookup_identity(&cid).is_some());
+    assert!(state.pending_removal(&cid).is_none());
+}
+
+#[rstest]
+#[case::first_delta_already_filled(None, dec!(0.002), dec!(0.0005), "v-partial", "new_placed_order_by_user")]
+#[case::first_delta_reduced(None, dec!(0.001), Decimal::ZERO, "v-reduced", "new_placed_order_by_user")]
+#[case::first_delta_amended(None, dec!(0.002), Decimal::ZERO, "v-amended", "edited_by_user")]
+#[case::conflicting_venue_id(Some("v-original"), dec!(0.002), Decimal::ZERO, "v-other", "new_placed_order_by_user")]
+fn test_futures_no_echo_update_reconciles_without_a_confirmed_venue_link(
+    #[case] original_venue_order_id: Option<&str>,
+    #[case] qty: Decimal,
+    #[case] filled: Decimal,
+    #[case] venue_order_id: &str,
+    #[case] reason: &str,
+) {
+    let (emitter, mut rx) = test_emitter();
+    let state = WsDispatchState::new();
+    let instruments = instruments_with(make_futures_perpetual());
+    let venue_client_map = empty_string_map();
+    let client_order_id = "uuid-unconfirmed-link";
+    let submitted_qty = dec!(0.002);
+
+    if let Some(original_venue_order_id) = original_venue_order_id {
+        place_linked_tracked_order(
+            &state,
+            &emitter,
+            &mut rx,
+            &instruments,
+            &venue_client_map,
+            client_order_id,
+            original_venue_order_id,
+            submitted_qty,
+        );
+    } else {
+        register_tracked_identity(&state, client_order_id, &submitted_qty.to_string());
+    }
+
+    let mut delta = make_open_orders_delta(
+        false,
+        Some(reason),
+        qty - filled,
+        filled,
+        Some(client_order_id),
+        venue_order_id,
+    );
+    delta.order.limit_price = Some(dec!(71000));
+    dispatch_delta(&delta, &state, &emitter, &instruments, &venue_client_map);
+
+    delta.order.cli_ord_id = None;
+    drain_events(&mut rx);
+    dispatch_delta(&delta, &state, &emitter, &instruments, &venue_client_map);
+
+    let events = drain_events(&mut rx);
+
+    let [ExecutionEvent::Report(ExecutionReport::Order(report))] = events.as_slice() else {
+        panic!("expected an order status report, was {events:?}");
+    };
+
+    assert_eq!(report.client_order_id, None);
+    assert_eq!(report.venue_order_id, VenueOrderId::new(venue_order_id));
+    assert_eq!(report.quantity.as_decimal(), qty);
+    assert_eq!(report.filled_qty.as_decimal(), filled);
+    assert_eq!(report.price, Some(Price::from("71000.0")));
+}
+
+#[rstest]
+#[case::missing_instrument("trade-dropped", None)]
+#[case::unknown_instrument("trade-dropped", Some("PF_UNKNOWN"))]
+#[case::invalid_trade_id("", Some(FUTURES_PRODUCT))]
+fn test_futures_partial_fill_update_reconciles_after_a_dropped_fill(
+    #[case] trade_id: &str,
+    #[case] instrument: Option<&str>,
+) {
+    let (emitter, mut rx) = test_emitter();
+    let state = WsDispatchState::new();
+    let instruments = instruments_with(make_futures_perpetual());
+    let venue_client_map = empty_string_map();
+    let venue_order_id = "v-dropped-fill";
+    place_linked_tracked_order(
+        &state,
+        &emitter,
+        &mut rx,
+        &instruments,
+        &venue_client_map,
+        "uuid-dropped-fill",
+        venue_order_id,
+        dec!(0.002),
+    );
+
+    let mut fills = make_fills_delta_with_qty(None, venue_order_id, trade_id, dec!(0.0005));
+    fills.fills[0].instrument = instrument.map(Ustr::from);
+    dispatch_fills(&fills, &state, &emitter, &instruments, &venue_client_map);
+
+    let partial = make_open_orders_delta(
+        false,
+        Some("partial_fill"),
+        dec!(0.0015),
+        dec!(0.0005),
+        None,
+        venue_order_id,
+    );
+    dispatch_delta(&partial, &state, &emitter, &instruments, &venue_client_map);
+
+    let events = drain_events(&mut rx);
+
+    let [ExecutionEvent::Report(ExecutionReport::Order(report))] = events.as_slice() else {
+        panic!("expected an order status report, was {events:?}");
+    };
+
+    assert_eq!(report.client_order_id, None);
+    assert_eq!(report.venue_order_id, VenueOrderId::new(venue_order_id));
+    assert_eq!(report.order_status, OrderStatus::PartiallyFilled);
+    assert_eq!(report.quantity, Quantity::from("0.002"));
+    assert_eq!(report.filled_qty, Quantity::from("0.0005"));
+}
+
+#[rstest]
+#[case::ordinary("cancelled_by_user", true)]
+#[case::partial_fill("partial_fill", false)]
+fn test_futures_linked_removal_without_an_echo_retains_its_report_behavior(
+    #[case] reason: &str,
+    #[case] report_expected: bool,
+) {
+    let (emitter, mut rx) = test_emitter();
+    let state = Arc::new(WsDispatchState::new());
+    let instruments = instruments_with(make_futures_perpetual());
+    let venue_client_map = empty_string_map();
+    let cid = place_linked_tracked_order(
+        &state,
+        &emitter,
+        &mut rx,
+        &instruments,
+        &venue_client_map,
+        "uuid-linked-removal",
+        "v-linked-removal",
+        dec!(0.001),
+    );
+    let removal = make_open_orders_delta(
+        true,
+        Some(reason),
+        dec!(0.0006),
+        dec!(0.0004),
+        None,
+        "v-linked-removal",
+    );
+
+    dispatch_delta(&removal, &state, &emitter, &instruments, &venue_client_map);
+
+    let events = drain_events(&mut rx);
+    if report_expected {
+        let [ExecutionEvent::Report(ExecutionReport::Order(report))] = events.as_slice() else {
+            panic!("expected the cancellation report, was {events:?}");
+        };
+
+        assert_eq!(report.client_order_id, None);
+        assert_eq!(
+            report.venue_order_id,
+            VenueOrderId::from("v-linked-removal")
+        );
+        assert_eq!(report.order_status, OrderStatus::Canceled);
+        assert_eq!(report.filled_qty, Quantity::from("0.0004"));
+    } else {
+        assert!(events.is_empty(), "expected no events, was {events:?}");
+    }
+
+    assert!(state.pending_removal(&cid).is_none());
+}
+
+#[rstest]
+#[case::size_reduction_with_fill_in_flight(dec!(0.0002), true)]
+#[case::terminal_delta_before_fill(dec!(0.0001), false)]
+fn test_futures_terminal_delta_without_an_echo_uses_reconciliation(
+    #[case] order_qty: Decimal,
+    #[case] fills_first: bool,
+) {
+    let (emitter, mut rx) = test_emitter();
+    let state = Arc::new(WsDispatchState::new());
+    let instruments = instruments_with(make_futures_perpetual());
+    let venue_client_map = empty_string_map();
+    let cid = place_linked_tracked_order(
+        &state,
+        &emitter,
+        &mut rx,
+        &instruments,
+        &venue_client_map,
+        "uuid-linked-reduction",
+        "v-linked-reduction",
+        order_qty,
+    );
+
+    if fills_first {
+        let fills =
+            make_fills_delta_with_qty(None, "v-linked-reduction", "trade-reduction", dec!(0.0001));
+        dispatch_fills(&fills, &state, &emitter, &instruments, &venue_client_map);
+        assert!(matches!(
+            drain_events(&mut rx).as_slice(),
+            [ExecutionEvent::Order(OrderEventAny::Filled(_))]
+        ));
+    }
+
+    let reduction = make_open_orders_delta(
+        false,
+        Some("edited_by_user"),
+        Decimal::ZERO,
+        dec!(0.0001),
+        None,
+        "v-linked-reduction",
+    );
+    dispatch_delta(
+        &reduction,
+        &state,
+        &emitter,
+        &instruments,
+        &venue_client_map,
+    );
+
+    let events = drain_events(&mut rx);
+
+    let [ExecutionEvent::Report(ExecutionReport::Order(report))] = events.as_slice() else {
+        panic!("expected the terminal status report, was {events:?}");
+    };
+
+    assert_eq!(report.client_order_id, None);
+    assert_eq!(
+        report.venue_order_id,
+        VenueOrderId::new("v-linked-reduction")
+    );
+    assert_eq!(report.order_status, OrderStatus::Filled);
+    assert_eq!(report.quantity, Quantity::from("0.0001"));
+    assert_eq!(report.filled_qty, Quantity::from("0.0001"));
+    assert_eq!(
+        state.previous_filled_qty(&cid),
+        fills_first.then(|| Quantity::from("0.0001"))
+    );
+}
+
+#[rstest]
+fn test_futures_size_changes_without_an_echo_stay_on_reconciliation_after_a_reduction() {
+    let (emitter, mut rx) = test_emitter();
+    let state = Arc::new(WsDispatchState::new());
+    let instruments = instruments_with(make_futures_perpetual());
+    let venue_client_map = empty_string_map();
+    let client_order_id = "uuid-linked-resize";
+    let venue_order_id = "v-linked-resize";
+    place_linked_tracked_order(
+        &state,
+        &emitter,
+        &mut rx,
+        &instruments,
+        &venue_client_map,
+        client_order_id,
+        venue_order_id,
+        dec!(0.003),
+    );
+
+    for (qty, echo) in [
+        (dec!(0.002), None),
+        (dec!(0.003), None),
+        (dec!(0.003), Some(client_order_id)),
+        (dec!(0.003), None),
+    ] {
+        let delta = make_open_orders_delta(
+            false,
+            Some("edited_by_user"),
+            qty,
+            Decimal::ZERO,
+            echo,
+            venue_order_id,
+        );
+        dispatch_delta(&delta, &state, &emitter, &instruments, &venue_client_map);
+
+        let events = drain_events(&mut rx);
+
+        if echo.is_some() {
+            assert!(events.is_empty(), "expected no-op echo, was {events:?}");
+            continue;
+        }
+
+        let [ExecutionEvent::Report(ExecutionReport::Order(report))] = events.as_slice() else {
+            panic!("expected a reconciliation report for quantity {qty}, was {events:?}");
+        };
+
+        assert_eq!(report.client_order_id, None);
+        assert_eq!(report.venue_order_id, VenueOrderId::new(venue_order_id));
+        assert_eq!(report.order_status, OrderStatus::Accepted);
+        assert_eq!(report.quantity.as_decimal(), qty);
+    }
 }

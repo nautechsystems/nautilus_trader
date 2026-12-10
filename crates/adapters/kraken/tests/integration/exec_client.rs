@@ -16753,6 +16753,153 @@ async fn test_ambiguous_single_cancel_failure_emits_no_refusal(
     .await;
 }
 
+#[derive(PartialEq)]
+enum FuturesFillStream {
+    Continuous,
+    SocketDrop,
+    ExplicitReconnect,
+    SnapshotAfterPlacement,
+}
+
+#[rstest]
+#[case::continuous(FuturesFillStream::Continuous)]
+#[case::socket_drop(FuturesFillStream::SocketDrop)]
+#[case::explicit_reconnect(FuturesFillStream::ExplicitReconnect)]
+#[case::snapshot_after_placement(FuturesFillStream::SnapshotAfterPlacement)]
+#[tokio::test]
+async fn test_futures_partial_fill_update_without_echo_uses_the_ready_stream(
+    #[case] stream: FuturesFillStream,
+) {
+    let fills_snapshot = r#"{"feed":"fills_snapshot","fills":[]}"#;
+    let continuous = stream == FuturesFillStream::Continuous;
+    let (mut client, mut rx, cache, state) =
+        connected_client_with_command_responses(CommandResponses::default()).await;
+    let client_order_id = ClientOrderId::new("reconnect-partial");
+    let venue_order_id = VenueOrderId::new("F-RECONNECT-PARTIAL");
+    let instrument_id = test_instrument_id();
+    let order = OrderTestBuilder::new(OrderType::Limit)
+        .trader_id(test_trader_id())
+        .strategy_id(test_strategy_id())
+        .instrument_id(instrument_id)
+        .client_order_id(client_order_id)
+        .side(OrderSide::Buy)
+        .quantity(Quantity::from("5"))
+        .price(Price::from("50000"))
+        .build();
+    cache
+        .borrow_mut()
+        .add_order(order.clone(), None, None, false)
+        .unwrap();
+    client.submit_order(submit_order_command(&order)).unwrap();
+
+    if stream != FuturesFillStream::SnapshotAfterPlacement {
+        state
+            .ws_message_tx
+            .send(fills_snapshot.to_string())
+            .unwrap();
+    }
+
+    let mut delta: Value =
+        serde_json::from_str(&load_test_data("ws_futures_open_orders_delta.json")).unwrap();
+    delta["order"]["qty"] = json!(5);
+    delta["order"]["limit_price"] = json!(50000);
+    delta["order"]["direction"] = json!(0);
+    delta["order"]["order_id"] = json!(venue_order_id.as_str());
+    delta["order"]["cli_ord_id"] = json!(client_order_id.as_str());
+    state.ws_message_tx.send(delta.to_string()).unwrap();
+
+    let accepted = recv_until(&mut rx, |event| {
+        matches!(event, ExecutionEvent::Order(OrderEventAny::Accepted(_)))
+    })
+    .await;
+
+    match stream {
+        FuturesFillStream::SocketDrop => {
+            state.ws_message_tx.send(WS_DROP.to_string()).unwrap();
+            wait_for_count(&state.ws_connection_count, 2).await;
+        }
+        FuturesFillStream::ExplicitReconnect => {
+            client.disconnect().await.unwrap();
+            client.connect().await.unwrap();
+        }
+        FuturesFillStream::Continuous | FuturesFillStream::SnapshotAfterPlacement => {}
+    }
+
+    if !continuous {
+        state
+            .ws_message_tx
+            .send(fills_snapshot.to_string())
+            .unwrap();
+    }
+
+    let cumulative = if continuous { 1 } else { 2 };
+    let remaining = 5 - cumulative;
+    let mut fills: Value =
+        serde_json::from_str(&load_test_data("ws_futures_fills_delta.json")).unwrap();
+    let fill = &mut fills["fills"][0];
+    fill["instrument"] = json!(instrument_id.symbol.as_str());
+    fill["qty"] = json!(1);
+    fill["price"] = json!(49999);
+    fill["remaining_order_qty"] = json!(remaining);
+    fill["order_id"] = json!(venue_order_id.as_str());
+    fill["cli_ord_id"] = json!(client_order_id.as_str());
+
+    delta["order"]["qty"] = json!(remaining);
+    delta["order"]["filled"] = json!(cumulative);
+    delta["order"].as_object_mut().unwrap().remove("cli_ord_id");
+    delta["reason"] = json!("partial_fill");
+    let messages = if continuous {
+        [delta.to_string(), fills.to_string()]
+    } else {
+        [fills.to_string(), delta.to_string()]
+    };
+
+    for message in messages {
+        state.ws_message_tx.send(message).unwrap();
+    }
+
+    let filled = recv_until(&mut rx, |event| {
+        matches!(
+            event,
+            ExecutionEvent::Order(OrderEventAny::Filled(_))
+                | ExecutionEvent::Report(ExecutionReport::Order(_))
+        )
+    })
+    .await;
+
+    let ExecutionEvent::Order(OrderEventAny::Accepted(accepted)) = accepted else {
+        unreachable!();
+    };
+
+    let ExecutionEvent::Order(OrderEventAny::Filled(filled)) = filled else {
+        panic!("Expected a trade from the fills stream, was {filled:?}");
+    };
+
+    assert_eq!(accepted.client_order_id, client_order_id);
+    assert_eq!(accepted.venue_order_id, venue_order_id);
+    assert_eq!(filled.client_order_id, client_order_id);
+    assert_eq!(filled.venue_order_id, venue_order_id);
+    assert_eq!(filled.last_qty, Quantity::from("1"));
+
+    if !continuous {
+        let report = recv_until(&mut rx, |event| {
+            matches!(event, ExecutionEvent::Report(ExecutionReport::Order(_)))
+        })
+        .await;
+
+        let ExecutionEvent::Report(ExecutionReport::Order(report)) = report else {
+            unreachable!();
+        };
+
+        assert_eq!(report.client_order_id, None);
+        assert_eq!(report.venue_order_id, venue_order_id);
+        assert_eq!(report.instrument_id, instrument_id);
+        assert_eq!(report.order_status, OrderStatus::PartiallyFilled);
+        assert_eq!(report.quantity, Quantity::from("5"));
+        assert_eq!(report.filled_qty, Quantity::from("2"));
+    }
+}
+
 #[rstest]
 #[case(SingleCancelResponse::Success)]
 #[case(SingleCancelResponse::StructuredReject)]
