@@ -11402,6 +11402,82 @@ async fn test_spot_structured_submit_rejection_emits_rejected() {
     assert_eq!(state.submit_request_count.load(Ordering::Relaxed), 1);
 }
 
+fn spot_sparse_order_frame(index: usize, venue_order_id: &str) -> String {
+    captured_restored_order_frame(index, |exec| {
+        assert!(exec.get("symbol").is_none() && exec.get("cl_ord_id").is_none());
+        exec["order_id"] = json!(venue_order_id);
+    })
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_spot_rest_submit_links_a_sparse_cancel_frame() {
+    let (client, mut rx, cache, state) =
+        connected_spot_client_with_command_responses(CommandResponses::default()).await;
+    let client_order_id = ClientOrderId::from("spot-rest-sparse-cancel");
+    let order = add_spot_limit_order_to_cache(&cache, client_order_id);
+    let instrument_id = order.instrument_id();
+    let venue_order_id = VenueOrderId::from("S-SUBMIT");
+    let frame = spot_sparse_order_frame(4, venue_order_id.as_str());
+
+    client.submit_order(submit_order_command(&order)).unwrap();
+
+    // Replay the sparse frame until the REST reply has linked it to the submitted order
+    let mut placement = None;
+    wait_until_async(
+        || {
+            placement = std::iter::from_fn(|| rx.try_recv().ok()).find(|event| {
+                matches!(
+                    event,
+                    ExecutionEvent::Order(OrderEventAny::Accepted(_) | OrderEventAny::Rejected(_))
+                )
+            });
+
+            if placement.is_none() {
+                state.ws_message_tx.send(frame.clone()).unwrap();
+            }
+
+            std::future::ready(placement.is_some())
+        },
+        Duration::from_secs(5),
+    )
+    .await;
+
+    let Some(ExecutionEvent::Order(OrderEventAny::Accepted(accepted))) = placement else {
+        panic!("Unexpected placement event: {placement:?}");
+    };
+
+    let canceled = recv_until(&mut rx, |event| {
+        matches!(event, ExecutionEvent::Order(OrderEventAny::Canceled(_)))
+    })
+    .await;
+
+    let ExecutionEvent::Order(OrderEventAny::Canceled(canceled)) = canceled else {
+        panic!("Unexpected cancel event: {canceled:?}");
+    };
+
+    assert_eq!(
+        accepted.ts_event,
+        UnixNanos::from(1_767_225_603_000_000_000)
+    );
+    assert_eq!(
+        (
+            accepted.client_order_id,
+            accepted.venue_order_id,
+            accepted.instrument_id
+        ),
+        (client_order_id, venue_order_id, instrument_id),
+    );
+    assert_eq!(
+        (
+            canceled.client_order_id,
+            canceled.venue_order_id,
+            canceled.instrument_id
+        ),
+        (client_order_id, Some(venue_order_id), instrument_id),
+    );
+}
+
 #[rstest]
 #[case::first_connect(0)]
 #[case::after_reconnect(1)]
@@ -15779,6 +15855,110 @@ async fn test_spot_whole_batch_submit_failure_does_not_reject_children() {
     assert_no_order_event_matching(&mut rx, |event| matches!(event, OrderEventAny::Rejected(_)))
         .await;
     assert_eq!(state.batch_submit_request_count.load(Ordering::Relaxed), 1);
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_spot_rest_batch_links_each_request_before_the_next_response() {
+    let (client, mut rx, cache, state) =
+        connected_spot_client_with_command_responses(CommandResponses {
+            batch_submit: BatchSubmitResponse::Mixed,
+            ..Default::default()
+        })
+        .await;
+
+    let first_id = ClientOrderId::from("spot-list-eth-001");
+    let placed_id = ClientOrderId::from("spot-list-btc-001");
+    let rejected_id = ClientOrderId::from("spot-list-btc-002");
+    let eth = InstrumentId::from("ETH/USDT.KRAKEN");
+    let btc = test_spot_instrument_id();
+
+    let orders = [
+        add_spot_limit_order_on_instrument_to_cache(&cache, first_id, eth),
+        add_spot_limit_order_to_cache(&cache, placed_id),
+        add_spot_limit_order_to_cache(&cache, rejected_id),
+    ];
+
+    let (release, released) = tokio::sync::oneshot::channel();
+    hold_response_for_message(
+        &state,
+        "/0/private/AddOrderBatch",
+        spot_sparse_order_frame(1, "S-SUBMIT"),
+        released,
+    )
+    .await;
+
+    client
+        .submit_order_list(submit_order_list_command(
+            "SPOT-LIST-PER-REQUEST",
+            btc,
+            &orders,
+        ))
+        .unwrap();
+
+    let first = recv_until(&mut rx, |event| {
+        matches!(
+            event,
+            ExecutionEvent::Order(OrderEventAny::Accepted(_) | OrderEventAny::Rejected(_))
+        )
+    })
+    .await;
+
+    release.send(()).expect("batch response was not held");
+
+    let rejected = recv_until(&mut rx, |event| {
+        matches!(
+            event,
+            ExecutionEvent::Order(OrderEventAny::Accepted(_) | OrderEventAny::Rejected(_))
+        )
+    })
+    .await;
+
+    state
+        .ws_message_tx
+        .send(spot_sparse_order_frame(1, "S-BATCH-0"))
+        .unwrap();
+
+    let second = recv_until(&mut rx, |event| {
+        matches!(
+            event,
+            ExecutionEvent::Order(OrderEventAny::Accepted(_) | OrderEventAny::Rejected(_))
+        )
+    })
+    .await;
+
+    let ExecutionEvent::Order(OrderEventAny::Accepted(first)) = first else {
+        panic!("Unexpected placement event: {first:?}");
+    };
+
+    let ExecutionEvent::Order(OrderEventAny::Rejected(rejected)) = rejected else {
+        panic!("Unexpected rejection event: {rejected:?}");
+    };
+
+    let ExecutionEvent::Order(OrderEventAny::Accepted(second)) = second else {
+        panic!("Unexpected placement event: {second:?}");
+    };
+
+    let ts_event = UnixNanos::from(1_767_225_601_000_000_000);
+    assert_eq!(first.ts_event, ts_event);
+    assert_eq!(second.ts_event, ts_event);
+    assert_eq!(
+        (
+            first.client_order_id,
+            first.venue_order_id,
+            first.instrument_id
+        ),
+        (first_id, VenueOrderId::from("S-SUBMIT"), eth),
+    );
+    assert_eq!(rejected.client_order_id, rejected_id);
+    assert_eq!(
+        (
+            second.client_order_id,
+            second.venue_order_id,
+            second.instrument_id
+        ),
+        (placed_id, VenueOrderId::from("S-BATCH-0"), btc),
+    );
 }
 
 #[rstest]

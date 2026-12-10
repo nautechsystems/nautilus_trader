@@ -497,6 +497,18 @@ impl WsDispatchState {
         self.filled_orders.insert(cid);
     }
 
+    pub(crate) fn cache_submitted_order(
+        &self,
+        venue_order_id: VenueOrderId,
+        client_order_id: ClientOrderId,
+    ) {
+        // Hold the identity through publication so terminal dispatch cannot remove it and
+        // evict the venue ID before the REST task inserts the binding
+        if let Some(_identity) = self.order_identities.get(&client_order_id) {
+            self.cache_order_client_id(venue_order_id.as_str(), client_order_id);
+        }
+    }
+
     /// Caches the symbol for a venue `order_id` if not already present.
     ///
     /// Atomic via [`DashMap::entry`] so concurrent callers cannot overwrite an
@@ -1029,6 +1041,26 @@ mod tests {
             !state.insert_accepted(cid),
             "second insert must report already present (atomic dedup)",
         );
+    }
+
+    #[rstest]
+    #[case::still_tracked(false, Some(ClientOrderId::new("spot-submitted")))]
+    #[case::terminal(true, None)]
+    fn test_cache_submitted_order_only_while_tracked(
+        #[case] terminal: bool,
+        #[case] expected: Option<ClientOrderId>,
+    ) {
+        let state = WsDispatchState::new();
+        let cid = ClientOrderId::new("spot-submitted");
+        let vid = VenueOrderId::new("S-SUBMIT");
+        state.register_identity(cid, make_identity());
+        if terminal {
+            state.cleanup_terminal(&cid);
+        }
+
+        state.cache_submitted_order(vid, cid);
+
+        assert_eq!(state.lookup_order_client_id(vid.as_str()), expected);
     }
 
     #[rstest]

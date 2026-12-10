@@ -85,7 +85,7 @@ use crate::{
     config::KrakenExecutionClientConfig,
     http::{
         KrakenSpotCancelOrderBatchParams, KrakenSpotCancelOrderParamsBuilder, KrakenSpotHttpClient,
-        spot::client::KRAKEN_SPOT_DEFAULT_RATE_LIMIT_PER_SECOND,
+        spot::{client::KRAKEN_SPOT_DEFAULT_RATE_LIMIT_PER_SECOND, models::SpotBatchOrderResponse},
     },
     websocket::{
         dispatch::{
@@ -477,7 +477,9 @@ impl KrakenSpotExecutionClient {
                 .await;
 
             match result {
-                Ok(_) => {}
+                Ok(venue_order_id) => {
+                    dispatch_state.cache_submitted_order(venue_order_id, client_order_id);
+                }
                 Err(e) => match command_failure_from_submit_error(&e) {
                     CommandFailure::Ambiguous(reason) => {
                         log::warn!(
@@ -1012,20 +1014,18 @@ impl KrakenSpotExecutionClient {
         let spot_account_type = self.config.spot_account_type;
 
         self.spawn_task("submit_order_list", async move {
-            let results = http
-                .send_order_batches(order_tuples, spot_account_type)
-                .await;
+            let settle = |idx: usize, result: anyhow::Result<SpotBatchOrderResponse>| {
+                let (strategy_id, instrument_id, client_order_id) = order_meta[idx];
 
-            for (result, (strategy_id, instrument_id, client_order_id)) in
-                results.into_iter().zip(&order_meta)
-            {
                 let outcome = match result {
                     Ok(item) => command_failure_from_spot_batch_item(item),
                     Err(e) => Err(command_failure_from_spot_batch_error(&e)),
                 };
 
                 match outcome {
-                    Ok(()) => {}
+                    Ok(venue_order_id) => {
+                    dispatch_state.cache_submitted_order(venue_order_id, client_order_id);
+                }
                     Err(CommandFailure::Ambiguous(reason)) => {
                         log::warn!(
                             "submit_order_list outcome is ambiguous for client_order_id={client_order_id}: {reason}"
@@ -1038,18 +1038,21 @@ impl KrakenSpotExecutionClient {
                         let ts_event = clock.get_time_ns();
                         let due_post_only = reason.contains("POST_ONLY_REJECTED")
                             || reason.contains(KRAKEN_SPOT_POST_ONLY_ERROR);
-                        dispatch_state.cleanup_terminal(client_order_id);
+                        dispatch_state.cleanup_terminal(&client_order_id);
                         emitter.emit_order_rejected_event(
-                            *strategy_id,
-                            *instrument_id,
-                            *client_order_id,
+                            strategy_id,
+                            instrument_id,
+                            client_order_id,
                             &format!("submit_order_list batch item rejected: {reason}"),
                             ts_event,
                             due_post_only,
                         );
                     }
                 }
-            }
+            };
+
+            http.send_order_batches(order_tuples, spot_account_type, settle)
+                .await;
             Ok(())
         });
     }

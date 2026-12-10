@@ -129,15 +129,20 @@ fn execution_inner(
 ) {
     // Resolve the trading symbol. Per Kraken's executions docs, follow-up
     // frames (`new`, `amended`, `restated`, `status`) carry only changed
-    // fields and omit `symbol`. We cache the symbol from the first frame for
-    // the venue order id and consult it here when the current frame omits it.
+    // fields and omit `symbol`. Recover it from the venue order's cached symbol
+    // or the identity linked by its REST submission.
     let cached_symbol;
     let symbol = match exec.symbol.as_deref() {
         Some(s) => {
             state.cache_order_symbol(&exec.order_id, s);
             s
         }
-        None => match state.lookup_order_symbol(&exec.order_id) {
+        None => match state.lookup_order_symbol(&exec.order_id).or_else(|| {
+            let cid = state.lookup_order_client_id(&exec.order_id)?;
+            state
+                .lookup_identity(&cid)
+                .map(|identity| identity.instrument_id.symbol.to_string())
+        }) {
             Some(s) => {
                 cached_symbol = s;
                 cached_symbol.as_str()
