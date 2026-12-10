@@ -3378,6 +3378,56 @@ async fn test_request_bars_emits_response_with_records() {
 
 #[rstest]
 #[tokio::test]
+#[ignore = "requires Derive public testnet network access"]
+async fn test_request_bars_testnet() {
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<DataEvent>();
+    replace_data_event_sender(tx);
+
+    let config = DeriveDataClientConfig {
+        environment: DeriveEnvironment::Testnet,
+        currencies: vec![" ETH ".to_string()],
+        ..Default::default()
+    };
+
+    let mut client = DeriveDataClient::new(*DERIVE_CLIENT_ID, config).unwrap();
+    let validation = async {
+        client.connect().await.unwrap();
+        let bar_type = BarType::from("ETH-PERP.DERIVE-1-HOUR-LAST-EXTERNAL");
+        let end = Timestamp::now().as_second();
+        let request = request_bars_window(
+            bar_type,
+            Some(datetime_from_secs(end - 86_400)),
+            Some(datetime_from_secs(end)),
+            Some(2),
+        );
+        let request_id = request.request_id;
+        client.request_bars(request).unwrap();
+
+        let DataResponse::Bars(response) =
+            recv_response_within(&mut rx, Duration::from_secs(30)).await
+        else {
+            panic!("expected testnet bars response");
+        };
+
+        assert_eq!(response.correlation_id, request_id);
+        assert_eq!(response.client_id, *DERIVE_CLIENT_ID);
+        assert_eq!(response.bar_type, bar_type);
+
+        let [earlier, later] = &response.data[..] else {
+            panic!("expected two closed testnet bars");
+        };
+
+        assert!(earlier.ts_event < later.ts_event);
+        assert!(later.ts_event <= response.ts_init);
+    };
+
+    let result = tokio::time::timeout(Duration::from_secs(45), validation).await;
+    client.disconnect().await.unwrap();
+    result.expect("testnet bar validation exceeds 45 seconds");
+}
+
+#[rstest]
+#[tokio::test]
 async fn test_request_bars_excludes_forming_bucket() {
     let rest_state = RestState::default();
     let ws_state = WsState::default();
@@ -3564,8 +3614,10 @@ async fn test_request_bars_drops_response_on_rest_error() {
 }
 
 #[rstest]
+#[case::all_valid(false)]
+#[case::invalid_earliest(true)]
 #[tokio::test]
-async fn test_request_bars_walks_multiple_pages_to_start() {
+async fn test_request_bars_walks_multiple_pages_to_start(#[case] invalid_earliest: bool) {
     // Three pages of three 1-minute bars; the mock keys responses by the
     // request's `end_timestamp` so the test fails fast if the backwards-walk
     // math changes (next end_ts must equal earliest_bucket - 1).
@@ -3574,15 +3626,19 @@ async fn test_request_bars_walks_multiple_pages_to_start() {
     let period: i64 = 60;
     let start_secs: i64 = 1_700_000_000;
     let end_secs: i64 = start_secs + period * 8;
+    let mut earliest = candle_json(start_secs + period * 6);
+    if invalid_earliest {
+        earliest["volume_contracts"] = json!("-1.0");
+    }
 
     {
         let mut pages = rest_state.candles_pages.lock().await;
         pages.insert(
             end_secs,
             Value::Array(vec![
-                candle_json(start_secs + period * 6),
-                candle_json(start_secs + period * 7),
                 candle_json(start_secs + period * 8),
+                earliest,
+                candle_json(start_secs + period * 7),
             ]),
         );
         pages.insert(
@@ -3626,17 +3682,12 @@ async fn test_request_bars_walks_multiple_pages_to_start() {
         panic!("expected bars response");
     };
 
-    assert_eq!(bars.data.len(), 9);
-
-    for (i, bar) in bars.data.iter().enumerate() {
-        let expected_secs = start_secs + period * (i as i64 + 1);
-
-        assert_eq!(
-            bar.ts_event,
-            UnixNanos::from((expected_secs as u64) * 1_000_000_000),
-            "bar {i} ts_event mismatch",
-        );
-    }
+    let expected_timestamps: Vec<_> = (1..=9)
+        .filter(|i| !invalid_earliest || *i != 7)
+        .map(|i| UnixNanos::from(((start_secs + period * i) as u64) * 1_000_000_000))
+        .collect();
+    let timestamps: Vec<_> = bars.data.iter().map(|bar| bar.ts_event).collect();
+    assert_eq!(timestamps, expected_timestamps);
 
     let calls = rest_state.candles_calls().await;
     assert_eq!(calls.len(), 3);

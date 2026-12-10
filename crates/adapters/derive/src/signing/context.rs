@@ -57,21 +57,18 @@ pub(crate) fn resolve_signing_context(
 
     let domain_str = config
         .domain_separator
-        .clone()
-        .unwrap_or_else(|| domain_separator_for(config.environment).to_string());
-    let domain_separator = parse_b256_const(&domain_str, "domain_separator")?;
+        .as_deref()
+        .unwrap_or_else(|| domain_separator_for(config.environment));
+    let domain_separator = parse_b256_const(domain_str, "domain_separator")?;
 
-    let typehash_str = config
-        .action_typehash
-        .clone()
-        .unwrap_or_else(|| ACTION_TYPEHASH.to_string());
-    let action_typehash = parse_b256_const(&typehash_str, "action_typehash")?;
+    let typehash_str = config.action_typehash.as_deref().unwrap_or(ACTION_TYPEHASH);
+    let action_typehash = parse_b256_const(typehash_str, "action_typehash")?;
 
     let module_str = config
         .trade_module_address
-        .clone()
-        .unwrap_or_else(|| trade_module_address_for(config.environment).to_string());
-    let trade_module_address = parse_address_const(&module_str, "trade_module_address")?;
+        .as_deref()
+        .unwrap_or_else(|| trade_module_address_for(config.environment));
+    let trade_module_address = parse_address_const(module_str, "trade_module_address")?;
 
     let max_fee_per_contract = config
         .max_fee_per_contract

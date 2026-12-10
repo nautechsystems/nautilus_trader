@@ -145,11 +145,9 @@ pub(crate) fn parse_derive_order_to_report_with_precision(
     let trigger_reject_message = order
         .trigger_reject_message
         .as_deref()
-        .filter(|message| !message.is_empty())
-        .map(str::to_string);
-    let cancel_reason = trigger_reject_message
-        .clone()
-        .unwrap_or_else(|| order.cancel_reason.to_string());
+        .filter(|message| !message.is_empty());
+    let cancel_reason =
+        trigger_reject_message.map_or_else(|| order.cancel_reason.to_string(), str::to_owned);
     if order.order_status == DeriveOrderStatus::Cancelled
         || (order.order_status == DeriveOrderStatus::Rejected
             && (trigger_reject_message.is_some()

@@ -312,7 +312,10 @@ fn resolve_load_filters(
         .and_then(|map| {
             map.get("currency")
                 .map(|currency| vec![currency.clone()])
-                .or_else(|| map.get("currencies").map(|value| split_currencies(value)))
+                .or_else(|| {
+                    map.get("currencies")
+                        .map(|value| value.split(',').map(ToOwned::to_owned).collect())
+                })
         })
         .unwrap_or_else(|| default_currencies.to_vec());
 
@@ -338,10 +341,6 @@ fn resolve_expired_filter(
         .transpose()
         .map_err(|e| anyhow::anyhow!("invalid Derive `expired` filter: {e}"))
         .map(|value| value.unwrap_or(default_expired))
-}
-
-fn split_currencies(value: &str) -> Vec<String> {
-    normalize_currencies(value.split(',').map(ToOwned::to_owned).collect())
 }
 
 fn normalize_currencies(currencies: Vec<String>) -> Vec<String> {

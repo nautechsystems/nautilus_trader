@@ -1357,8 +1357,10 @@ impl DeriveWebSocketSubscriptionHandle {
         cancel: Option<CancellationToken>,
         epoch: Option<u64>,
     ) -> Result<()> {
+        let topic = DeriveWsChannel::from(channel.clone());
+
         let params = WsSubscribeParams {
-            channels: vec![DeriveWsChannel::from(channel.clone())],
+            channels: vec![topic.clone()],
         };
 
         self.remember_subscription(&channel);
@@ -1418,19 +1420,12 @@ impl DeriveWebSocketSubscriptionHandle {
             let result: WsUnsubscribeResult = decode_default_result(&value)?;
 
             // The data client's channel registry retains ownership during replacement
-            let topic = DeriveWsChannel::from(channel.clone());
-
-            if result
-                .status
-                .get(&topic)
-                .is_some_and(|status| status.as_str() == "ok")
-                && !result.remaining_subscriptions.contains(&topic)
-            {
-                Ok(())
-            } else {
+            if unsubscribe_failure(&result, &topic).is_some() {
                 Err(DeriveWsError::Subscription {
                     details: format!("{channel}: unsubscribe not confirmed"),
                 })
+            } else {
+                Ok(())
             }
         }
     }
@@ -2595,13 +2590,10 @@ fn unsubscribe_outcome(
 
     for channel in requested {
         let topic = channel.to_string();
-        match result.status.get(channel) {
-            Some(status) if status == "ok" && !result.remaining_subscriptions.contains(channel) => {
-                subscriptions.confirm_unsubscribe(&topic);
-            }
-            Some(status) if status == "ok" => failures.push(format!("{topic}: still subscribed")),
-            Some(status) => failures.push(format!("{topic}: {status}")),
-            None => failures.push(format!("{topic}: missing channel status")),
+        if let Some(reason) = unsubscribe_failure(result, channel) {
+            failures.push(format!("{topic}: {reason}"));
+        } else {
+            subscriptions.confirm_unsubscribe(&topic);
         }
     }
 
@@ -2611,6 +2603,18 @@ fn unsubscribe_outcome(
         Err(DeriveWsError::Subscription {
             details: failures.join(", "),
         })
+    }
+}
+
+fn unsubscribe_failure(
+    result: &WsUnsubscribeResult,
+    channel: &DeriveWsChannel,
+) -> Option<&'static str> {
+    match result.status.get(channel).map(Ustr::as_str) {
+        Some("ok") if result.remaining_subscriptions.contains(channel) => Some("still subscribed"),
+        Some("ok") => None,
+        Some(status) => Some(status),
+        None => Some("missing channel status"),
     }
 }
 
@@ -2985,8 +2989,10 @@ mod tests {
     }
 
     #[rstest]
+    #[case::confirmed(true)]
+    #[case::still_subscribed(false)]
     #[tokio::test]
-    async fn test_replay_ack_cannot_open_queued_book_replacement() {
+    async fn test_replay_ack_cannot_open_queued_book_replacement(#[case] confirmed: bool) {
         let tracker = BookSyncTracker::default();
         let channel = "orderbook.ETH-USDC.1.10";
         let now = Instant::now();
@@ -3033,9 +3039,16 @@ mod tests {
         let ack: Value =
             serde_json::from_str(include_str!("../../test_data/spot/ws_subscribe_ack.json"))
                 .unwrap();
-        tokio::time::timeout(Duration::from_secs(1), async {
-            tokio::join!(async { request.await.unwrap() }, async {
-                for method in [methods::PUBLIC_UNSUBSCRIBE, methods::PUBLIC_SUBSCRIBE] {
+
+        let methods = if confirmed {
+            &[methods::PUBLIC_UNSUBSCRIBE, methods::PUBLIC_SUBSCRIBE][..]
+        } else {
+            &[methods::PUBLIC_UNSUBSCRIBE][..]
+        };
+
+        let (outcome, ()) = tokio::time::timeout(Duration::from_secs(1), async {
+            tokio::join!(request, async {
+                for &method in methods {
                     let HandlerCommand::Request {
                         method: actual_method,
                         params,
@@ -3060,20 +3073,34 @@ mod tests {
                     let result = if method == methods::PUBLIC_SUBSCRIBE {
                         current.gate.open();
                         ack["result"].clone()
-                    } else {
+                    } else if confirmed {
                         serde_json::json!({"status": {channel: "ok"}, "remaining_subscriptions": []})
+                    } else {
+                        serde_json::json!({"status": {channel: "ok"}, "remaining_subscriptions": [channel]})
                     };
                     response_tx
                         .send(Ok(serde_json::value::to_raw_value(&result).unwrap()))
                         .unwrap();
                 }
-            });
+            })
         })
         .await
         .unwrap();
 
-        assert!(tracker.record_snapshot(channel, 101, None, now));
-        assert!(recovery.is_accepted());
+        if confirmed {
+            outcome.unwrap();
+            assert!(tracker.record_snapshot(channel, 101, None, now));
+        } else {
+            let Err(DeriveWsError::Subscription { details }) = outcome else {
+                panic!("expected failed unsubscribe, was {outcome:?}");
+            };
+
+            assert_eq!(details, format!("{channel}: unsubscribe not confirmed"));
+            assert!(cmd_rx.try_recv().is_err());
+            assert!(handle.has_subscription(channel));
+        }
+
+        assert_eq!(recovery.is_accepted(), confirmed);
     }
 
     #[tokio::test]
@@ -3394,6 +3421,38 @@ mod tests {
         );
     }
 
+    #[rstest]
+    fn test_unsubscribe_outcome_clears_successes_after_failure() {
+        let failed = "ticker_slim.ETH-PERP.1000";
+        let confirmed = "ticker_slim.BTC-PERP.1000";
+        let subscriptions = SubscriptionState::new('.');
+        for topic in [failed, confirmed] {
+            subscriptions.mark_subscribe(topic);
+            subscriptions.confirm_subscribe(topic);
+            subscriptions.mark_unsubscribe(topic);
+        }
+
+        let channels = [
+            DeriveWsChannel::from(failed),
+            DeriveWsChannel::from(confirmed),
+        ];
+
+        let response = serde_json::from_value(serde_json::json!({
+            "status": {failed: "denied", confirmed: "ok"},
+            "remaining_subscriptions": [failed],
+        }))
+        .unwrap();
+
+        let error = unsubscribe_outcome(&channels, &response, &subscriptions).unwrap_err();
+
+        let DeriveWsError::Subscription { details } = error else {
+            panic!("expected subscription failure, was {error:?}");
+        };
+
+        assert_eq!(details, format!("{failed}: denied"));
+        assert_eq!(subscriptions.pending_unsubscribe_topics(), vec![failed]);
+    }
+
     #[tokio::test]
     #[ignore = "requires Derive public testnet network access"]
     async fn test_live_testnet_unsubscribe_acknowledgement() {
@@ -3423,6 +3482,17 @@ mod tests {
             Duration::from_secs(15),
         )
         .await;
+        ws.subscribe_ticker("ETH-PERP", "1000").await.unwrap();
+        assert!(
+            ws.subscription_handle()
+                .has_subscription("ticker_slim.ETH-PERP.1000")
+        );
+        ws.unsubscribe_ticker("ETH-PERP", "1000").await.unwrap();
+        assert!(
+            !ws.subscription_handle()
+                .has_subscription("ticker_slim.ETH-PERP.1000")
+        );
+        assert!(ws.subscriptions.pending_unsubscribe_topics().is_empty());
         ws.disconnect().await.unwrap();
         let subscribe: Value = serde_json::from_str(subscribe.unwrap().get()).unwrap();
         let unsubscribe: Value = serde_json::from_str(unsubscribe.unwrap().get()).unwrap();

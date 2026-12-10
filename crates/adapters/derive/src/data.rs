@@ -1805,11 +1805,13 @@ impl DataClient for DeriveDataClient {
                     }
                 };
 
-                if records.is_empty() {
-                    break;
-                }
-
                 records.sort_by_key(|r| r.timestamp_bucket);
+
+                let Some(first) = records.first() else {
+                    break;
+                };
+
+                let earliest = first.timestamp_bucket;
 
                 let has_new = records
                     .iter()
@@ -1821,52 +1823,39 @@ impl DataClient for DeriveDataClient {
 
                 let ts_init = clock.get_time_ns();
                 let mut page_bars = Vec::with_capacity(records.len());
-                let mut earliest_ts: Option<i64> = None;
-
                 for record in &records {
                     let bucket = record.timestamp_bucket;
-                    if earliest_ts.is_none_or(|ts| bucket < ts) {
-                        earliest_ts = Some(bucket);
-                    }
-
                     if seen_timestamps.contains(&bucket) {
                         continue;
                     }
 
-                    match parse_candle_record(
+                    let bar = match parse_candle_record(
                         record,
                         bar_type,
                         price_precision,
                         size_precision,
                         ts_init,
                     ) {
-                        Ok(bar) => {
-                            seen_timestamps.insert(bucket);
-
-                            if bar.ts_event <= request_time {
-                                page_bars.push(bar);
-                            }
+                        Ok(bar) => bar,
+                        Err(e) => {
+                            log::warn!(
+                                "Failed to parse Derive candle for {bar_type} at {bucket}: {e}",
+                            );
+                            continue;
                         }
-                        Err(e) => log::warn!(
-                            "Failed to parse Derive candle for {bar_type} at {bucket}: {e}",
-                        ),
+                    };
+
+                    seen_timestamps.insert(bucket);
+
+                    if bar.ts_event <= request_time {
+                        page_bars.push(bar);
                     }
                 }
 
                 total_bars += page_bars.len();
                 pages.push(page_bars);
 
-                if let Some(cap) = limit
-                    && total_bars >= cap
-                {
-                    break;
-                }
-
-                let Some(earliest) = earliest_ts else {
-                    break;
-                };
-
-                if earliest <= start_ts {
+                if limit.is_some_and(|cap| total_bars >= cap) || earliest <= start_ts {
                     break;
                 }
 
@@ -2394,13 +2383,7 @@ impl SubscriptionLifecycle {
             return false;
         };
 
-        self.dispatch.deactivate(owner, removed.channel_empty);
-        if removed.channel_empty
-            && let Some(channel) = &removed.channel
-        {
-            self.dispatch.book_sync.remove(channel);
-        }
-
+        self.dispatch.deactivate(owner, &removed);
         true
     }
 
@@ -2408,13 +2391,7 @@ impl SubscriptionLifecycle {
         let _guard = self.lock.lock();
         let mut state = self.registry.state.lock();
         let removed = state.remove(owner)?;
-        self.dispatch.deactivate(owner, removed.channel_empty);
-        if removed.channel_empty
-            && let Some(channel) = &removed.channel
-        {
-            self.dispatch.book_sync.remove(channel);
-        }
-
+        self.dispatch.deactivate(owner, &removed);
         Some(removed)
     }
 
@@ -2455,7 +2432,7 @@ impl SubscriptionDispatchState {
         }
     }
 
-    fn deactivate(&self, owner: ChannelOwner, channel_empty: bool) {
+    fn deactivate(&self, owner: ChannelOwner, removed: &RemovedSubscription) {
         match owner {
             ChannelOwner::BookDeltas(instrument_id) => {
                 self.active_book_delta_channels.remove(&instrument_id);
@@ -2472,13 +2449,19 @@ impl SubscriptionDispatchState {
                     self.quote_cache.lock().remove(&instrument_id);
                 }
 
-                if channel_empty {
+                if removed.channel_empty {
                     self.active_ticker_channels.remove(&instrument_id);
                 }
             }
             ChannelOwner::Trades(instrument_id) => {
                 self.active_trade_subs.remove(&instrument_id);
             }
+        }
+
+        if removed.channel_empty
+            && let Some(channel) = &removed.channel
+        {
+            self.book_sync.remove(channel);
         }
     }
 
@@ -3050,11 +3033,7 @@ fn truncated_payload_snippet(raw: &str) -> String {
         return raw.to_string();
     }
 
-    let mut end = MAX_LEN;
-    while end > 0 && !raw.is_char_boundary(end) {
-        end -= 1;
-    }
-
+    let end = raw.floor_char_boundary(MAX_LEN);
     format!("{}...(truncated)", &raw[..end])
 }
 
@@ -3263,10 +3242,10 @@ mod tests {
     #[rstest]
     fn test_truncated_payload_snippet_truncates_long_ascii_payload() {
         let big = json!({"msg": "x".repeat(1024)}).to_string();
-        let snippet = truncated_payload_snippet(&big);
-        assert!(snippet.ends_with("...(truncated)"));
-        // Body before the suffix capped near the 512-byte target.
-        assert!(snippet.len() <= 512 + "...(truncated)".len());
+        assert_eq!(
+            truncated_payload_snippet(&big),
+            format!("{}...(truncated)", &big[..512]),
+        );
     }
 
     #[rstest]
@@ -3286,10 +3265,10 @@ mod tests {
             "test premise: 512 must be mid-codepoint",
         );
 
-        let snippet = truncated_payload_snippet(&raw);
-        assert!(snippet.ends_with("...(truncated)"));
-        let body_len = snippet.len() - "...(truncated)".len();
-        assert!(body_len <= 512);
+        assert_eq!(
+            truncated_payload_snippet(&raw),
+            format!("{}...(truncated)", &raw[..511]),
+        );
     }
 
     fn subscription_payload(channel: &str, data: &Value) -> WsSubscriptionPayload {

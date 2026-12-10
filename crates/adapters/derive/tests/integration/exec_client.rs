@@ -8297,6 +8297,22 @@ async fn test_cancel_all_orders_without_side_cancels_matching_triggers() {
     )
     .await;
 
+    let request_methods = ws_state.request_methods.lock().await;
+    let cancel_methods: Vec<_> = request_methods
+        .iter()
+        .flatten()
+        .filter(|method| method.starts_with("private/cancel"))
+        .map(String::as_str)
+        .collect();
+    assert_eq!(
+        cancel_methods,
+        [
+            "private/cancel_trigger_order",
+            "private/cancel_by_instrument"
+        ],
+    );
+    drop(request_methods);
+
     assert_eq!(
         ws_state.cancelled_trigger_orders.lock().await.as_slice(),
         &[json!({
