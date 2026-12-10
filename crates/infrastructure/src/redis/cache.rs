@@ -46,7 +46,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use ahash::AHashMap;
+use ahash::{AHashMap, AHashSet};
 use anyhow::Context;
 use base64::{Engine, prelude::BASE64_STANDARD};
 use bytes::Bytes;
@@ -87,7 +87,9 @@ use nautilus_model::{
     position::Position,
     types::{Currency, Money, Price},
 };
-use redis::{AsyncCommands, Pipeline, RedisResult, aio::ConnectionManager};
+use redis::{
+    AsyncCommands, ExistenceCheck, Pipeline, RedisResult, SetOptions, aio::ConnectionManager,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use ustr::Ustr;
@@ -273,7 +275,7 @@ pub enum DatabaseOperation {
     #[cfg(feature = "defi")]
     Defi {
         codes: Vec<String>,
-        references: Vec<String>,
+        references: Vec<Currency>,
         migration: Option<InstrumentMigration>,
         reply: SyncSender<anyhow::Result<()>>,
     },
@@ -305,6 +307,8 @@ pub struct DatabaseCommand {
     pub key: Option<String>,
     /// The data payload for the operation.
     pub payload: Option<Vec<Bytes>>,
+    /// The currencies the payload references, stored with it unless the database holds them.
+    pub currencies: Vec<Currency>,
 }
 
 impl DatabaseCommand {
@@ -315,6 +319,7 @@ impl DatabaseCommand {
             op_type,
             key: Some(key),
             payload,
+            currencies: Vec::new(),
         }
     }
 
@@ -325,6 +330,7 @@ impl DatabaseCommand {
             op_type: DatabaseOperation::Close,
             key: None,
             payload: None,
+            currencies: Vec::new(),
         }
     }
 }
@@ -479,6 +485,7 @@ impl RedisCacheDatabase {
             op_type: DatabaseOperation::Flush(reply_tx),
             key: None,
             payload: None,
+            currencies: Vec::new(),
         };
         self.tx
             .send(cmd)
@@ -623,7 +630,7 @@ impl RedisCacheDatabase {
         key: String,
         codes: Vec<String>,
         payloads: Vec<Bytes>,
-        references: Vec<String>,
+        references: Vec<Currency>,
         migration: Option<InstrumentMigration>,
     ) -> anyhow::Result<()> {
         let (reply, receiver) = mpsc::sync_channel(1);
@@ -1129,10 +1136,17 @@ async fn drain_buffer(
             )
         {
             flush_pending_pipeline(writer, &mut pipe, &mut has_pending_ops).await;
-            let result =
-                execute_account_command(writer, config, trader_key, id, msg.op_type, msg.payload)
-                    .await
-                    .with_context(|| format!("Failed to persist account {id}"));
+            let result = execute_account_command(
+                writer,
+                config,
+                trader_key,
+                id,
+                msg.op_type,
+                msg.payload,
+                &msg.currencies,
+            )
+            .await
+            .with_context(|| format!("Failed to persist account {id}"));
             writer.record_result(result);
 
             continue;
@@ -1159,14 +1173,22 @@ async fn drain_buffer(
             DatabaseOperation::Close => panic!("Close command should not be drained"),
             DatabaseOperation::Flush(_) => panic!("Flush command should not be drained"),
             operation => {
-                let result = append_pipeline_command(
+                let result = insert_missing_currencies(
                     &mut pipe,
                     trader_key,
-                    collection,
-                    &key,
-                    &operation,
-                    msg.payload,
-                );
+                    config.encoding,
+                    &msg.currencies,
+                )
+                .and_then(|()| {
+                    append_pipeline_command(
+                        &mut pipe,
+                        trader_key,
+                        collection,
+                        &key,
+                        &operation,
+                        msg.payload,
+                    )
+                });
 
                 match result {
                     Ok(()) => has_pending_ops = true,
@@ -1186,6 +1208,7 @@ async fn execute_account_command(
     account_id: &str,
     operation: DatabaseOperation,
     payload: Option<Vec<Bytes>>,
+    currencies: &[Currency],
 ) -> anyhow::Result<()> {
     let account = AccountKey::new(trader_key, AccountId::new_checked(account_id)?);
 
@@ -1208,7 +1231,14 @@ async fn execute_account_command(
         .and_then(<[_]>::first)
         .context("missing account event payload")?;
     account
-        .append(writer, config.encoding, payload, insert)
+        .append(
+            writer,
+            config.encoding,
+            trader_key,
+            payload,
+            currencies,
+            insert,
+        )
         .await
 }
 
@@ -1229,7 +1259,9 @@ impl AccountKey {
         &self,
         writer: &mut CacheWriter,
         encoding: SerializationEncoding,
+        trader_key: &str,
         payload: &Bytes,
+        currencies: &[Currency],
         insert: bool,
     ) -> anyhow::Result<()> {
         let incoming = DatabaseQueries::account_event_id(encoding, payload, &self.key, self.id)?;
@@ -1243,19 +1275,17 @@ impl AccountKey {
             }
         }
 
+        let mut pipe = redis::pipe();
+        pipe.atomic();
+        insert_missing_currencies(&mut pipe, trader_key, encoding, currencies)?;
+
         if insert {
-            writer
-                .con
-                .rpush::<_, _, ()>(&self.key, payload.as_ref())
-                .await?;
+            insert_list(&mut pipe, &self.key, payload);
         } else {
-            writer
-                .con
-                .rpush_exists::<_, _, ()>(&self.key, payload.as_ref())
-                .await?;
+            update_list(&mut pipe, &self.key, payload);
         }
 
-        Ok(())
+        writer.write_pipeline(&pipe).await
     }
 
     async fn purge(
@@ -1505,6 +1535,33 @@ fn insert(pipe: &mut Pipeline, collection: &str, key: &str, value: &[Bytes]) -> 
     }
 }
 
+/// Adds to a record's transaction the currencies it references that the database does not hold, so
+/// a lost currency write cannot leave the record without them.
+fn insert_missing_currencies(
+    pipe: &mut Pipeline,
+    trader_key: &str,
+    encoding: SerializationEncoding,
+    currencies: &[Currency],
+) -> anyhow::Result<()> {
+    for currency in currencies {
+        // A token's record is stored only once its contract is checked, see `write_defi`
+        #[cfg(feature = "defi")]
+        if currency.code.contains('@') {
+            continue;
+        }
+
+        let key = format!("{trader_key}{REDIS_DELIMITER}{CURRENCIES}{REDIS_DELIMITER}{currency}");
+        let record = DatabaseQueries::serialize_payload(encoding, &CurrencyRecord::from(currency))?;
+        pipe.set_options(
+            key,
+            record,
+            SetOptions::default().conditional_set(ExistenceCheck::NX),
+        );
+    }
+
+    Ok(())
+}
+
 fn insert_index(pipe: &mut Pipeline, key: &str, value: &[Bytes]) -> anyhow::Result<()> {
     let index_key = get_index_key(key)?;
     match index_key {
@@ -1672,6 +1729,26 @@ fn delete_string(pipe: &mut Pipeline, key: &str) {
     pipe.del(key);
 }
 
+fn instrument_currencies(instrument: &InstrumentAny) -> Vec<Currency> {
+    distinct_currencies(
+        [
+            instrument.base_currency(),
+            instrument.strike_currency(),
+            Some(instrument.quote_currency()),
+            Some(instrument.settlement_currency()),
+        ]
+        .into_iter()
+        .flatten(),
+    )
+}
+
+fn distinct_currencies(currencies: impl Iterator<Item = Currency>) -> Vec<Currency> {
+    let mut seen = AHashSet::new();
+    currencies
+        .filter(|currency| seen.insert(*currency))
+        .collect()
+}
+
 fn full_redis_key(trader_key: &str, key: &str) -> String {
     format!("{trader_key}{REDIS_DELIMITER}{key}")
 }
@@ -1819,7 +1896,7 @@ impl RedisCacheDatabaseAdapter {
             format!("instruments:{}", instrument.id()),
             codes,
             payloads,
-            crate::defi::currency_references(instrument),
+            instrument_currencies(instrument),
             migration,
         )
     }
@@ -1834,7 +1911,23 @@ impl RedisCacheDatabaseAdapter {
         key: String,
         payload: Option<Vec<Bytes>>,
     ) -> anyhow::Result<()> {
-        let op = DatabaseCommand::new(op_type, key, payload);
+        self.send(DatabaseCommand::new(op_type, key, payload))
+    }
+
+    /// Sends a record with the currencies it references.
+    fn send_record(
+        &self,
+        op_type: DatabaseOperation,
+        key: String,
+        payload: Vec<u8>,
+        currencies: Vec<Currency>,
+    ) -> anyhow::Result<()> {
+        let mut op = DatabaseCommand::new(op_type, key, Some(vec![Bytes::from(payload)]));
+        op.currencies = currencies;
+        self.send(op)
+    }
+
+    fn send(&self, op: DatabaseCommand) -> anyhow::Result<()> {
         self.database
             .tx
             .send(op)
@@ -1845,13 +1938,20 @@ impl RedisCacheDatabaseAdapter {
         self.send_command(DatabaseOperation::Update, key, Some(vec![payload]))
     }
 
-    fn serialize_account_event(&self, account: &AccountAny) -> anyhow::Result<Bytes> {
+    fn write_account_event(
+        &self,
+        op_type: DatabaseOperation,
+        account: &AccountAny,
+    ) -> anyhow::Result<()> {
+        let account_id = account.id();
         let event: AccountState = account.last_event().ok_or_else(|| {
-            anyhow::anyhow!("Cannot persist account with no events: {}", account.id())
+            anyhow::anyhow!("Cannot persist account with no events: {account_id}")
         })?;
 
+        let key = format!("{ACCOUNTS}{REDIS_DELIMITER}{account_id}");
         let payload = self.database.serialize_payload(&event)?;
-        Ok(Bytes::from(payload))
+        let currencies = distinct_currencies(event.currencies());
+        self.send_record(op_type, key, payload, currencies)
     }
 
     fn serialize_order_event(&self, order_event: &OrderEventAny) -> anyhow::Result<Bytes> {
@@ -2295,7 +2395,8 @@ impl CacheDatabaseAdapter for RedisCacheDatabaseAdapter {
         {
             let key = format!("{INSTRUMENTS}{REDIS_DELIMITER}{}", instrument.id());
             let payload = self.database.serialize_payload(instrument)?;
-            self.database.insert(key, Some(vec![Bytes::from(payload)]))
+            let currencies = instrument_currencies(instrument);
+            self.send_record(DatabaseOperation::Insert, key, payload, currencies)
         }
     }
 
@@ -2324,11 +2425,7 @@ impl CacheDatabaseAdapter for RedisCacheDatabaseAdapter {
     }
 
     fn add_account(&self, account: &AccountAny) -> anyhow::Result<()> {
-        let account_id = account.id();
-        let key = format!("{ACCOUNTS}{REDIS_DELIMITER}{account_id}");
-
-        let payload = self.serialize_account_event(account)?;
-        self.database.insert(key, Some(vec![payload]))
+        self.write_account_event(DatabaseOperation::Insert, account)
     }
 
     fn add_order(&self, order: &OrderAny, client_id: Option<ClientId>) -> anyhow::Result<()> {
@@ -2564,10 +2661,7 @@ impl CacheDatabaseAdapter for RedisCacheDatabaseAdapter {
     }
 
     fn update_account(&self, account: &AccountAny) -> anyhow::Result<()> {
-        let account_id = account.id();
-        let key = format!("{ACCOUNTS}{REDIS_DELIMITER}{account_id}");
-        let payload = self.serialize_account_event(account)?;
-        self.append_list(key, payload)
+        self.write_account_event(DatabaseOperation::Update, account)
     }
 
     fn update_order(&self, order_event: &OrderEventAny) -> anyhow::Result<()> {

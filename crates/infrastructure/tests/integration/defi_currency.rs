@@ -384,7 +384,13 @@ mod redis_tests {
         cache::{RedisCacheConfig, RedisCacheDatabase, RedisCacheDatabaseAdapter},
         queries::DatabaseQueries,
     };
-    use nautilus_model::{events::OrderSnapshot, identifiers::TraderId};
+    use nautilus_model::{
+        accounts::AccountAny,
+        enums::AccountType,
+        events::{AccountState, OrderSnapshot},
+        identifiers::{AccountId, TraderId},
+        types::AccountBalance,
+    };
     use redis::AsyncCommands;
     use rstest::rstest;
 
@@ -843,6 +849,73 @@ mod redis_tests {
             &conflict_instrument(823_126, precision == 18),
             823_126,
         );
+    }
+
+    /// A token instrument's write stores the other currency it references, unless one is stored.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn token_instrument_stores_its_other_currency() {
+        let key = format!("DEFI-{}", UUID4::new());
+        let mut database = adapter(&key, SerializationEncoding::Json).await;
+        let quote = Currency::new("ZZREF", 6, 0, "Reference", CurrencyType::Crypto);
+        let InstrumentAny::CurrencyPair(mut pair) = instrument(823_160, true) else {
+            unreachable!();
+        };
+        Currency::register(quote, false).unwrap();
+        pair.quote_currency = quote;
+        let first = pair.clone().into_any();
+        pair.quote_currency.name = "Renamed".into();
+
+        database.add_instrument(&first).unwrap();
+        database.add_instrument(&pair.into_any()).unwrap();
+
+        let currencies = database.load_currencies().await;
+        let trader_key = database.database.trader_key.clone();
+        let mut con = database.database.con.clone();
+        let keys: Vec<String> = con.keys(format!("{trader_key}:*")).await.unwrap();
+        let _: () = con.del(&keys).await.unwrap();
+        database.close().unwrap();
+
+        assert_eq!(currencies.unwrap()[&quote.code].name, quote.name);
+        assert_eq!(
+            keys.len(),
+            4,
+            "instrument, contract and two currencies: {keys:?}"
+        );
+    }
+
+    /// A token's record is stored only with its contract, which an account write does not check.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn account_write_stores_no_token_record() {
+        let mut database = adapter(
+            &format!("DEFI-{}", UUID4::new()),
+            SerializationEncoding::Json,
+        )
+        .await;
+        let token = definitions(823_170)[0].currency().unwrap();
+        let account = AccountAny::from(AccountState::new(
+            AccountId::from("WALLET-001"),
+            AccountType::Wallet,
+            vec![AccountBalance::new(
+                Money::zero(token),
+                Money::zero(token),
+                Money::zero(token),
+            )],
+            vec![],
+            true,
+            UUID4::new(),
+            UnixNanos::default(),
+            UnixNanos::default(),
+            None,
+        ));
+
+        database.add_account(&account).unwrap();
+        let trader_key = database.database.trader_key.clone();
+        let mut con = database.database.con.clone();
+        database.close().unwrap();
+
+        let keys: Vec<String> = con.keys(format!("{trader_key}:*")).await.unwrap();
+        let _: () = con.del(&keys).await.unwrap();
+        assert_eq!(keys, [format!("{trader_key}:accounts:{}", account.id())]);
     }
 
     #[rstest]
