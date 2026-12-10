@@ -113,6 +113,7 @@ Released on TBD (UTC).
 - Reduced allocations in queued callback dispatch
 - Reduced stack use for empty callback drains
 - Refined live execution report collection, missing-order checks, and fill reconciliation
+- Refined message bus subscription lookup, endpoint dispatch, topic getters, and backing shutdown
 - Optimized backtest `LAST` and `MID` bar execution by skipping unused trade ID generation
 - Optimized backtest command settlement by skipping empty callback drains
 - Optimized in-order queued callback insertion

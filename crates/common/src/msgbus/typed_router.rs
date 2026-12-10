@@ -261,6 +261,38 @@ impl<T: 'static> TopicRouter<T> {
 
     /// Publishes a message to all handlers subscribed to matching patterns.
     pub fn publish(&mut self, topic: MStr<Topic>, message: &T) {
+        for handler in self.matching_handlers(topic) {
+            handler.handle(message);
+        }
+    }
+
+    /// Returns cloned handlers matching a topic for safe out-of-borrow calling.
+    ///
+    /// Use this when handlers may need to access the message bus during execution.
+    /// Note: Allocates a Vec on each call. For hot paths, prefer the thread-local
+    /// buffer pattern used by `publish_*` functions.
+    pub fn get_matching_handlers(&mut self, topic: MStr<Topic>) -> Vec<TypedHandler<T>> {
+        self.matching_handlers(topic).cloned().collect()
+    }
+
+    /// Gets cached matching indices for a topic, if available.
+    fn get_matching_indices(&self, topic: MStr<Topic>) -> Option<&[usize]> {
+        self.topic_cache.get(&topic).map(SmallVec::as_slice)
+    }
+
+    /// Fills a buffer with handlers matching a topic.
+    pub(crate) fn fill_matching_handlers(
+        &mut self,
+        topic: MStr<Topic>,
+        buf: &mut SmallVec<[TypedHandler<T>; 64]>,
+    ) {
+        buf.extend(self.matching_handlers(topic).cloned());
+    }
+
+    fn matching_handlers(
+        &mut self,
+        topic: MStr<Topic>,
+    ) -> impl ExactSizeIterator<Item = &TypedHandler<T>> {
         // Split borrow to avoid copying indices
         let Self {
             subscriptions,
@@ -271,64 +303,7 @@ impl<T: 'static> TopicRouter<T> {
             .entry(topic)
             .or_insert_with(|| Self::find_matches(subscriptions, topic));
         let subscriptions = subscriptions.as_slice();
-        for &idx in indices.iter() {
-            subscriptions[idx].handler.handle(message);
-        }
-    }
-
-    /// Returns cloned handlers matching a topic for safe out-of-borrow calling.
-    ///
-    /// Use this when handlers may need to access the message bus during execution.
-    /// Note: Allocates a Vec on each call. For hot paths, prefer the thread-local
-    /// buffer pattern used by `publish_*` functions.
-    pub fn get_matching_handlers(&mut self, topic: MStr<Topic>) -> Vec<TypedHandler<T>> {
-        let indices: SmallVec<[usize; 64]> = self
-            .get_or_compute_matching_indices(topic)
-            .iter()
-            .copied()
-            .collect();
-        indices
-            .into_iter()
-            .map(|idx| self.subscriptions[idx].handler.clone())
-            .collect()
-    }
-
-    /// Gets cached matching indices for a topic, if available.
-    fn get_matching_indices(&self, topic: MStr<Topic>) -> Option<&[usize]> {
-        self.topic_cache.get(&topic).map(SmallVec::as_slice)
-    }
-
-    /// Gets or computes matching subscription indices for a topic.
-    fn get_or_compute_matching_indices(&mut self, topic: MStr<Topic>) -> &[usize] {
-        let Self {
-            subscriptions,
-            topic_cache,
-        } = self;
-
-        topic_cache
-            .entry(topic)
-            .or_insert_with(|| Self::find_matches(subscriptions, topic))
-            .as_slice()
-    }
-
-    /// Fills a buffer with handlers matching a topic.
-    pub(crate) fn fill_matching_handlers(
-        &mut self,
-        topic: MStr<Topic>,
-        buf: &mut SmallVec<[TypedHandler<T>; 64]>,
-    ) {
-        let Self {
-            subscriptions,
-            topic_cache,
-        } = self;
-
-        let indices = topic_cache
-            .entry(topic)
-            .or_insert_with(|| Self::find_matches(subscriptions, topic));
-        let subscriptions = subscriptions.as_slice();
-        for &idx in indices.iter() {
-            buf.push(subscriptions[idx].handler.clone());
-        }
+        indices.iter().map(|&idx| &subscriptions[idx].handler)
     }
 
     /// Finds subscription indices matching a topic (without caching).
@@ -481,6 +456,41 @@ mod tests {
         order.borrow_mut().clear();
         router.publish(topic, &42);
         assert_eq!(*order.borrow(), vec!["wildcard-b", "exact-a", "exact-b"]);
+    }
+
+    #[rstest]
+    fn test_get_matching_handlers_returns_owned_handlers_in_delivery_order() {
+        let mut router = TopicRouter::<u32>::new();
+        let received = Rc::new(RefCell::new(Vec::new()));
+        let exact_received = received.clone();
+        let exact = TypedHandler::from_with_id("exact", move |value: &u32| {
+            exact_received.borrow_mut().push(("exact", *value));
+        });
+
+        let wildcard_received = received.clone();
+        let wildcard = TypedHandler::from_with_id("wildcard", move |value: &u32| {
+            wildcard_received.borrow_mut().push(("wildcard", *value));
+        });
+
+        let unrelated = TypedHandler::from_with_id("unrelated", |_: &u32| unreachable!());
+
+        router.subscribe("data.quotes".into(), exact, 1);
+        router.subscribe("data.other".into(), unrelated, 3);
+        router.subscribe("data.*".into(), wildcard, 2);
+
+        let topic = "data.quotes".into();
+        let handlers = router.get_matching_handlers(topic);
+        router.remove_handler("data.*".into(), "wildcard".into());
+        router.publish(topic, &21);
+
+        for handler in handlers {
+            handler.handle(&42);
+        }
+
+        assert_eq!(
+            *received.borrow(),
+            [("exact", 21), ("wildcard", 42), ("exact", 42)]
+        );
     }
 
     #[rstest]

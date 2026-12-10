@@ -709,10 +709,10 @@ impl MessageBus {
     /// Returns an error if the `topic` is not a valid topic string.
     pub fn subscriptions_count<T: AsRef<str>>(&self, topic: T) -> anyhow::Result<usize> {
         let topic = MStr::<Topic>::topic(topic)?;
-        Ok(self
-            .topics
-            .get(&topic)
-            .map_or_else(|| self.find_topic_matches(topic).len(), Vec::len))
+        Ok(self.topics.get(&topic).map_or_else(
+            || Self::find_topic_matches(&self.subscriptions, topic).count(),
+            Vec::len,
+        ))
     }
 
     /// Returns active subscriptions.
@@ -794,34 +794,10 @@ impl MessageBus {
         self.correlation_index.remove(correlation_id)
     }
 
-    /// Finds the subscriptions with pattern matching the `topic`.
-    fn find_topic_matches(&self, topic: MStr<Topic>) -> Vec<Subscription> {
-        self.subscriptions
-            .iter()
-            .filter_map(|sub| {
-                if is_matching_backtracking(topic, sub.pattern) {
-                    Some(sub.clone())
-                } else {
-                    None
-                }
-            })
-            .collect()
-    }
-
-    /// Finds the subscriptions which match the `topic` and caches the
-    /// results in the `patterns` map.
+    /// Returns subscriptions matching the `topic` in delivery order, caching the result.
     #[must_use]
     pub fn matching_subscriptions<T: Into<MStr<Topic>>>(&mut self, topic: T) -> Vec<Subscription> {
-        self.inner_matching_subscriptions(topic.into())
-    }
-
-    fn inner_matching_subscriptions(&mut self, topic: MStr<Topic>) -> Vec<Subscription> {
-        self.topics.get(&topic).cloned().unwrap_or_else(|| {
-            let mut matches = self.find_topic_matches(topic);
-            matches.sort_by(Subscription::delivery_order);
-            self.topics.insert(topic, matches.clone());
-            matches
-        })
+        self.get_or_cache_topic_matches(topic.into()).to_vec()
     }
 
     /// Fills a buffer with handlers matching a topic.
@@ -830,19 +806,29 @@ impl MessageBus {
         topic: MStr<Topic>,
         buf: &mut SmallVec<[ShareableMessageHandler; 64]>,
     ) {
-        if let Some(subs) = self.topics.get(&topic) {
-            for sub in subs {
-                buf.push(sub.handler.clone());
-            }
-        } else {
-            let mut matches = self.find_topic_matches(topic);
-            matches.sort_by(Subscription::delivery_order);
-            for sub in &matches {
-                buf.push(sub.handler.clone());
-            }
-
-            self.topics.insert(topic, matches);
+        for sub in self.get_or_cache_topic_matches(topic) {
+            buf.push(sub.handler.clone());
         }
+    }
+
+    fn get_or_cache_topic_matches(&mut self, topic: MStr<Topic>) -> &[Subscription] {
+        let subscriptions = &self.subscriptions;
+        self.topics.entry(topic).or_insert_with(|| {
+            let mut matches: Vec<_> = Self::find_topic_matches(subscriptions, topic)
+                .cloned()
+                .collect();
+            matches.sort_by(Subscription::delivery_order);
+            matches
+        })
+    }
+
+    fn find_topic_matches(
+        subscriptions: &AHashSet<Subscription>,
+        topic: MStr<Topic>,
+    ) -> impl Iterator<Item = &Subscription> {
+        subscriptions
+            .iter()
+            .filter(move |sub| is_matching_backtracking(topic, sub.pattern))
     }
 
     /// Registers a response handler for a specific correlation ID.
@@ -1519,7 +1505,7 @@ mod tests {
         assert_eq!(msgbus.borrow().subscriptions().len(), 3);
 
         let topic = "data.quotes.BINANCE.ETHUSDT";
-        assert_eq!(msgbus.borrow().find_topic_matches(topic.into()).len(), 2);
+        assert_eq!(msgbus.borrow().subscriptions_count(topic).unwrap(), 2);
 
         let matches = msgbus.borrow_mut().matching_subscriptions(topic);
         assert_eq!(matches.len(), 2);

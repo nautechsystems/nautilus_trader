@@ -396,7 +396,25 @@ macro_rules! define_switchboard {
                 }
             )*
         }
+
+        define_wrappers! {
+            $($method($($arg_name: $arg_ty),*) -> MStr<Topic>),*
+        }
     };
+}
+
+macro_rules! define_wrappers {
+    ($($method:ident($($arg_name:ident: $arg_ty:ty),*) -> $ret:ty),* $(,)?) => {
+        $(
+            #[must_use]
+            pub fn $method($($arg_name: $arg_ty),*) -> $ret {
+                get_message_bus()
+                    .borrow_mut()
+                    .switchboard
+                    .$method($($arg_name),*)
+            }
+        )*
+    }
 }
 
 define_switchboard! {
@@ -678,38 +696,7 @@ impl MessagingSwitchboard {
     }
 }
 
-macro_rules! define_wrappers {
-    ($($method:ident($($arg_name:ident: $arg_ty:ty),*) -> $ret:ty),* $(,)?) => {
-        $(
-            #[must_use]
-            pub fn $method($($arg_name: $arg_ty),*) -> $ret {
-                get_message_bus()
-                    .borrow_mut()
-                    .switchboard
-                    .$method($($arg_name),*)
-            }
-        )*
-    }
-}
-
 define_wrappers! {
-    get_custom_topic(data_type: &DataType) -> MStr<Topic>,
-    get_instruments_topic(venue: Venue) -> MStr<Topic>,
-    get_instrument_topic(instrument_id: InstrumentId) -> MStr<Topic>,
-    get_book_deltas_topic(instrument_id: InstrumentId) -> MStr<Topic>,
-    get_book_depth_topic(instrument_id: InstrumentId) -> MStr<Topic>,
-    get_book_snapshots_topic(instrument_id: InstrumentId, interval_ms: NonZeroUsize) -> MStr<Topic>,
-    get_quotes_topic(instrument_id: InstrumentId) -> MStr<Topic>,
-    get_trades_topic(instrument_id: InstrumentId) -> MStr<Topic>,
-    get_bars_topic(bar_type: BarType) -> MStr<Topic>,
-    get_mark_price_topic(instrument_id: InstrumentId) -> MStr<Topic>,
-    get_index_price_topic(instrument_id: InstrumentId) -> MStr<Topic>,
-    get_funding_rate_topic(instrument_id: InstrumentId) -> MStr<Topic>,
-    get_funding_settlement_topic(instrument_id: InstrumentId) -> MStr<Topic>,
-    get_instrument_status_topic(instrument_id: InstrumentId) -> MStr<Topic>,
-    get_instrument_close_topic(instrument_id: InstrumentId) -> MStr<Topic>,
-    get_option_greeks_topic(instrument_id: InstrumentId) -> MStr<Topic>,
-    get_option_chain_topic(series_id: OptionSeriesId) -> MStr<Topic>,
     get_pipeline_custom_topic(data_type: &DataType) -> MStr<Topic>,
     get_pipeline_book_deltas_topic(instrument_id: InstrumentId) -> MStr<Topic>,
     get_pipeline_book_depth_topic(instrument_id: InstrumentId) -> MStr<Topic>,
@@ -722,22 +709,6 @@ define_wrappers! {
     get_pipeline_instrument_status_topic(instrument_id: InstrumentId) -> MStr<Topic>,
     get_pipeline_option_greeks_topic(instrument_id: InstrumentId) -> MStr<Topic>,
     get_pipeline_instrument_close_topic(instrument_id: InstrumentId) -> MStr<Topic>,
-    get_order_submitted_topic(instrument_id: InstrumentId) -> MStr<Topic>,
-    get_order_rejected_topic(instrument_id: InstrumentId) -> MStr<Topic>,
-    get_order_pending_update_topic(instrument_id: InstrumentId) -> MStr<Topic>,
-    get_order_pending_cancel_topic(instrument_id: InstrumentId) -> MStr<Topic>,
-    get_order_modify_denied_topic(instrument_id: InstrumentId) -> MStr<Topic>,
-    get_order_modify_rejected_topic(instrument_id: InstrumentId) -> MStr<Topic>,
-    get_order_cancel_denied_topic(instrument_id: InstrumentId) -> MStr<Topic>,
-    get_order_cancel_rejected_topic(instrument_id: InstrumentId) -> MStr<Topic>,
-    get_order_canceled_topic(instrument_id: InstrumentId) -> MStr<Topic>,
-    get_order_filled_topic(instrument_id: InstrumentId) -> MStr<Topic>,
-    get_order_fill_voided_topic(instrument_id: InstrumentId) -> MStr<Topic>,
-    get_order_fill_declined_topic(instrument_id: InstrumentId) -> MStr<Topic>,
-    get_snapshot_order_topic(client_order_id: ClientOrderId) -> MStr<Topic>,
-    get_snapshot_position_topic(position_id: PositionId) -> MStr<Topic>,
-    get_event_order_topic(strategy_id: StrategyId) -> MStr<Topic>,
-    get_event_position_topic(strategy_id: StrategyId) -> MStr<Topic>,
 }
 
 /// Returns a wildcard subscription pattern that matches all instrument topics
@@ -837,7 +808,7 @@ mod tests {
     use rstest::*;
 
     use super::*;
-    use crate::msgbus::matching::is_matching_backtracking;
+    use crate::msgbus::{MessageBus, matching::is_matching_backtracking};
 
     #[fixture]
     fn switchboard() -> MessagingSwitchboard {
@@ -882,6 +853,32 @@ mod tests {
         let expected_topic = "reconciliation.raw.PositionStatusReport".into();
         let result = MessagingSwitchboard::reconciliation_raw_position_status_report_topic();
         assert_eq!(result, expected_topic);
+    }
+
+    #[rstest]
+    fn test_topic_wrappers_use_the_active_switchboard(instrument_id: InstrumentId) {
+        let bus = MessageBus::default().register_message_bus();
+        let data_type = DataType::new("ExampleDataType", None, None);
+        let interval_ms = NonZeroUsize::new(500).unwrap();
+
+        let custom = get_custom_topic(&data_type);
+        let quote = get_quotes_topic(instrument_id);
+        let snapshots = get_book_snapshots_topic(instrument_id, interval_ms);
+
+        assert_eq!(custom.as_ref(), "data.ExampleDataType");
+        assert_eq!(quote.as_ref(), "data.quotes.XCME.ESZ24");
+        assert_eq!(snapshots.as_ref(), "data.book.snapshots.XCME.ESZ24.500");
+
+        let bus = bus.borrow();
+        let switchboard = bus.switchboard();
+        assert_eq!(switchboard.custom_topics.get(&data_type), Some(&custom));
+        assert_eq!(switchboard.quote_topics.get(&instrument_id), Some(&quote));
+        assert_eq!(
+            switchboard
+                .book_snapshots_topics
+                .get(&(instrument_id, interval_ms)),
+            Some(&snapshots)
+        );
     }
 
     #[rstest]

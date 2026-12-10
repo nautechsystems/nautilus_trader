@@ -101,9 +101,7 @@ impl<T: 'static> EndpointMap<T> {
     ///
     /// Logs an error if no handler is registered for the endpoint.
     pub fn send(&self, endpoint: MStr<Endpoint>, message: &T) {
-        if let Some(handler) = self.handlers.get(&endpoint) {
-            handler.handle(message);
-        } else {
+        if !self.try_send(endpoint, message) {
             log::error!("send: no registered endpoint '{endpoint}'");
         }
     }
@@ -200,9 +198,7 @@ impl<T: 'static> IntoEndpointMap<T> {
     ///
     /// Logs an error if no handler is registered for the endpoint.
     pub fn send(&self, endpoint: MStr<Endpoint>, message: T) {
-        if let Some(handler) = self.handlers.get(&endpoint) {
-            handler.handle(message);
-        } else {
+        if let Err(_undelivered) = self.try_send(endpoint, message) {
             log::error!("send: no registered endpoint '{endpoint}'");
         }
     }
@@ -230,12 +226,70 @@ impl<T: 'static> IntoEndpointMap<T> {
 
 #[cfg(test)]
 mod tests {
-    use std::{cell::RefCell, rc::Rc};
+    use std::{cell::RefCell, process::Command, rc::Rc};
 
     use rstest::rstest;
     use ustr::Ustr;
 
     use super::*;
+
+    #[rstest]
+    fn test_send_logs_missing_endpoint() {
+        const CHILD: &str = "NAUTILUS_TEST_ENDPOINT_SEND_LOG_CHILD";
+
+        // The crate's logging tests also use the process-wide logger
+        if std::env::var(CHILD).as_deref() != Ok("1") {
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "msgbus::typed_endpoints::tests::test_send_logs_missing_endpoint",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let diagnostics = String::from_utf8(output.stderr).unwrap();
+            assert!(output.status.success(), "{diagnostics}");
+            assert_eq!(
+                diagnostics.lines().collect::<Vec<_>>(),
+                [
+                    "send: no registered endpoint 'Missing.borrowed'",
+                    "send: no registered endpoint 'Missing.owned'",
+                ]
+            );
+            return;
+        }
+
+        log::set_logger(&EndpointErrorLog).unwrap();
+        log::set_max_level(log::LevelFilter::Error);
+
+        let mut borrowed = EndpointMap::new();
+        let mut owned = IntoEndpointMap::new();
+        let registered = "Registered.endpoint".into();
+        borrowed.register(registered, TypedHandler::from(|_: &i32| {}));
+        owned.register(registered, TypedIntoHandler::from(|_: i32| {}));
+
+        borrowed.send(registered, &17);
+        owned.send(registered, 29);
+        borrowed.send("Missing.borrowed".into(), &41);
+        owned.send("Missing.owned".into(), 53);
+    }
+
+    struct EndpointErrorLog;
+
+    impl log::Log for EndpointErrorLog {
+        fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
+            metadata.level() == log::Level::Error
+        }
+
+        fn log(&self, record: &log::Record<'_>) {
+            if self.enabled(record.metadata()) {
+                eprintln!("{}", record.args());
+            }
+        }
+
+        fn flush(&self) {}
+    }
 
     #[rstest]
     fn test_endpoint_map_register_and_send() {

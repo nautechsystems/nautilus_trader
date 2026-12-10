@@ -125,17 +125,13 @@ pub trait MessageBusExternalIngress {
     fn close(&mut self);
 }
 
-type SharedMessageBusBacking = Rc<RefCell<Box<dyn MessageBusBacking>>>;
-type SharedMessageBusCloseState = Rc<Cell<bool>>;
-
 /// Wraps a message bus backing for external egress installation.
 #[must_use]
 pub fn external_egress_from_backing(
     backing: Box<dyn MessageBusBacking>,
 ) -> Box<dyn MessageBusExternalEgress> {
     Box::new(BackingExternalEgress {
-        backing: Rc::new(RefCell::new(backing)),
-        closed: Rc::new(Cell::new(false)),
+        backing: Rc::new(SharedBacking::new(backing)),
     })
 }
 
@@ -148,58 +144,70 @@ pub fn external_io_from_backing(
     Box<dyn MessageBusExternalEgress>,
     Box<dyn MessageBusExternalIngress>,
 ) {
-    let backing = Rc::new(RefCell::new(backing));
-    let closed = Rc::new(Cell::new(false));
+    let backing = Rc::new(SharedBacking::new(backing));
 
     (
         Box::new(BackingExternalEgress {
             backing: backing.clone(),
-            closed: closed.clone(),
         }),
-        Box::new(BackingExternalIngress { backing, closed }),
+        Box::new(BackingExternalIngress { backing }),
     )
 }
 
 struct BackingExternalEgress {
-    backing: SharedMessageBusBacking,
-    closed: SharedMessageBusCloseState,
+    backing: Rc<SharedBacking>,
 }
 
 impl MessageBusExternalEgress for BackingExternalEgress {
     fn is_closed(&self) -> bool {
-        self.backing.borrow().is_closed()
+        self.backing.inner.borrow().is_closed()
     }
 
     fn publish(&self, message: BusMessage) {
-        self.backing.borrow().publish(message);
+        self.backing.inner.borrow().publish(message);
     }
 
     fn close(&mut self) {
-        if !self.closed.replace(true) {
-            self.backing.borrow_mut().close();
-        }
+        self.backing.close();
     }
 }
 
 #[cfg(feature = "live")]
 struct BackingExternalIngress {
-    backing: SharedMessageBusBacking,
-    closed: SharedMessageBusCloseState,
+    backing: Rc<SharedBacking>,
 }
 
 #[cfg(feature = "live")]
 impl MessageBusExternalIngress for BackingExternalIngress {
     fn is_closed(&self) -> bool {
-        self.backing.borrow().is_closed()
+        self.backing.inner.borrow().is_closed()
     }
 
     fn take_receiver(&mut self) -> anyhow::Result<MessageBusExternalReceiver> {
-        self.backing.borrow_mut().take_receiver()
+        self.backing.inner.borrow_mut().take_receiver()
     }
 
     fn close(&mut self) {
-        if !self.closed.replace(true) {
-            self.backing.borrow_mut().close();
+        self.backing.close();
+    }
+}
+
+struct SharedBacking {
+    inner: RefCell<Box<dyn MessageBusBacking>>,
+    close_started: Cell<bool>,
+}
+
+impl SharedBacking {
+    fn new(backing: Box<dyn MessageBusBacking>) -> Self {
+        Self {
+            inner: RefCell::new(backing),
+            close_started: Cell::new(false),
+        }
+    }
+
+    fn close(&self) {
+        if !self.close_started.replace(true) {
+            self.inner.borrow_mut().close();
         }
     }
 }
@@ -212,13 +220,16 @@ mod tests {
     };
 
     use bytes::Bytes;
+    use nautilus_core::UUID4;
+    use nautilus_model::identifiers::TraderId;
     use rstest::*;
+    use ustr::Ustr;
 
     use super::{MessageBusBacking, external_egress_from_backing, external_io_from_backing};
     use crate::{
         enums::SerializationEncoding,
         msgbus::{
-            BusMessage, BusPayloadType,
+            BusMessage, BusMessageSource, BusPayloadType,
             MessageBusExternalIngress as ReexportedMessageBusExternalIngress,
         },
     };
@@ -357,28 +368,42 @@ mod tests {
         let backing = CapturingPublishBacking {
             publications: publications.clone(),
             closed: closed.clone(),
-            close_count,
+            close_count: close_count.clone(),
         };
 
         let mut egress = external_egress_from_backing(Box::new(backing));
-        let message = BusMessage::with_str_topic(
+        let mut message = BusMessage::with_str_topic(
             "events/data",
             BusPayloadType::QuoteTick,
             Bytes::from_static(b"payload"),
-            SerializationEncoding::Json,
+            SerializationEncoding::MsgPack,
         );
+        message.source = Some(BusMessageSource {
+            publisher_id: TraderId::from("PUBLISHER-001"),
+            instance_id: UUID4::new(),
+            stream: Ustr::from("publisher.data"),
+            sequence: 42,
+        });
 
         egress.publish(message.clone());
+        egress.close();
         egress.close();
 
         let publications = publications.borrow();
         assert_eq!(publications.len(), 1);
         assert_eq!(publications[0].topic, message.topic);
+        assert_eq!(publications[0].payload_type, message.payload_type);
+        assert_eq!(publications[0].payload, message.payload);
+        assert_eq!(publications[0].encoding, message.encoding);
+        assert_eq!(publications[0].source, message.source);
         assert!(closed.get());
+        assert_eq!(close_count.get(), 1);
     }
 
     #[rstest]
-    fn test_external_io_from_backing_closes_shared_backing_once() {
+    #[case::egress_first(false)]
+    #[case::ingress_first(true)]
+    fn test_external_io_from_backing_closes_shared_backing_once(#[case] ingress_first: bool) {
         let publications = Rc::new(RefCell::new(Vec::new()));
         let closed = Rc::new(Cell::new(false));
         let close_count = Rc::new(Cell::new(0));
@@ -390,9 +415,15 @@ mod tests {
         };
 
         let (mut egress, mut ingress) = external_io_from_backing(Box::new(backing));
-
-        egress.close();
-        ingress.close();
+        if ingress_first {
+            ingress.close();
+            assert_eq!(close_count.get(), 1);
+            egress.close();
+        } else {
+            egress.close();
+            assert_eq!(close_count.get(), 1);
+            ingress.close();
+        }
 
         assert_eq!(close_count.get(), 1);
     }
