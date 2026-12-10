@@ -146,7 +146,7 @@ use responses::{
 use serde_json::Value;
 use spread_quote::SpreadQuoteState;
 #[cfg(feature = "streaming")]
-use streaming::CatalogMap;
+use streaming::{BacktestCatalogReads, CatalogMap};
 use time_range::{
     TimeRangePipelineState, has_time_range_pipeline_params, is_time_range_pipeline_variant,
 };
@@ -235,6 +235,8 @@ pub struct DataEngine {
     response_count: u64,
     #[cfg(feature = "streaming")]
     catalogs: CatalogMap,
+    #[cfg(feature = "streaming")]
+    backtest_catalog_reads: BacktestCatalogReads,
     #[cfg(feature = "defi")]
     pub(crate) pool_updaters: AHashMap<InstrumentId, Rc<PoolUpdater>>,
     #[cfg(feature = "defi")]
@@ -319,6 +321,8 @@ impl DataEngine {
             response_count: 0,
             #[cfg(feature = "streaming")]
             catalogs: CatalogMap::new(),
+            #[cfg(feature = "streaming")]
+            backtest_catalog_reads: BacktestCatalogReads::default(),
             #[cfg(feature = "defi")]
             pool_updaters: AHashMap::new(),
             #[cfg(feature = "defi")]
@@ -584,6 +588,9 @@ impl DataEngine {
     }
 
     fn clear_request_state(&mut self) {
+        #[cfg(feature = "streaming")]
+        self.cancel_backtest_catalog_reads();
+
         self.request_bar_aggregations.clear();
         self.request_book_events.clear();
         self.inflight_requests.clear();
@@ -601,6 +608,9 @@ impl DataEngine {
 
     /// Disposes the engine, stopping all clients and canceling any timers.
     pub fn dispose(&mut self) {
+        #[cfg(feature = "streaming")]
+        self.cancel_backtest_catalog_reads();
+
         self.unsubscribe_all_option_chains();
 
         for client in self.get_clients_mut() {

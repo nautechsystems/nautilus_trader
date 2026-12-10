@@ -120,6 +120,7 @@ Released on TBD (UTC).
 - Optimized checked component access when acquiring the first guard
 - Optimized HEDGING portfolio updates with many closed positions when realized PnL needs no currency conversion (#5730)
 - Optimized Architect AX funding rate polling with one poller for all subscribed instruments
+- Improved single-instrument quote and trade requests in streaming backtests with catalog worker reads, thanks @faysou
 - Improved Derive market orders to price from the cached quote without a REST request
 - Improved Derive single-instrument ticker requests to use `public/get_ticker`
 - Refined Lighter history pagination, WebSocket control handling, and execution recovery

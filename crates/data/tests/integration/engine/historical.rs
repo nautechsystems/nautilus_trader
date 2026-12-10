@@ -15,6 +15,430 @@
 
 use super::*;
 
+#[cfg(feature = "streaming")]
+mod catalog_worker {
+    use std::{
+        collections::VecDeque,
+        sync::{
+            Arc, Mutex,
+            atomic::{AtomicBool, Ordering},
+            mpsc,
+        },
+        thread::{self, ThreadId},
+        time::{Duration, Instant},
+    };
+
+    use nautilus_model::data::{DataBatch, NautilusDataType, NautilusRecordType};
+    use nautilus_persistence::catalog::{
+        session::{DataBatchQuery, DataBatchQueryResult},
+        traits::{CatalogReader, CatalogWriter, DataCatalog, RecordBatch},
+        types::{CatalogInstrumentQuery, CatalogQuery},
+        worker::CatalogReadTimeout,
+    };
+
+    use super::*;
+
+    #[derive(Clone, Debug)]
+    struct ScriptedQuoteCatalog {
+        rows: VecDeque<Result<QuoteTick, &'static str>>,
+        owner: ThreadId,
+        opened: Arc<AtomicBool>,
+        stall: Option<CatalogStall>,
+    }
+
+    impl Drop for ScriptedQuoteCatalog {
+        fn drop(&mut self) {
+            if thread::current().id() != self.owner {
+                let _ = self.wait_for_release(CatalogStallAt::Drop);
+                let _ = self.wait_for_release(CatalogStallAt::Close);
+            }
+        }
+    }
+
+    impl DataBatchQuery for ScriptedQuoteCatalog {
+        fn next_batch(&mut self) -> anyhow::Result<Option<DataBatch>> {
+            if self.rows.is_empty() {
+                self.wait_for_release(CatalogStallAt::Pull)?;
+            }
+
+            let reject = self
+                .stall
+                .as_ref()
+                .is_some_and(|stall| stall.at == CatalogStallAt::Close);
+            self.rows
+                .pop_front()
+                .map(|row| {
+                    row.map(|quote| {
+                        if reject {
+                            DataBatch::Trade(Vec::new().into())
+                        } else {
+                            DataBatch::Quote(vec![quote].into())
+                        }
+                    })
+                    .map_err(|e| anyhow::anyhow!(e))
+                })
+                .transpose()
+        }
+    }
+
+    impl CatalogReader for ScriptedQuoteCatalog {
+        fn fork_query_catalog(&self) -> anyhow::Result<Option<DataCatalog>> {
+            Ok(Some(Box::new(self.clone())))
+        }
+
+        fn reset_session(&mut self) {}
+
+        fn instruments(
+            &mut self,
+            _: &CatalogInstrumentQuery,
+        ) -> anyhow::Result<Vec<InstrumentAny>> {
+            unreachable!()
+        }
+
+        fn query_batch(&mut self, _: &CatalogQuery) -> anyhow::Result<DataBatch> {
+            anyhow::bail!("Expected a worker-owned batch session")
+        }
+
+        fn query_batch_session(
+            &mut self,
+            _: &CatalogQuery,
+            _: Option<usize>,
+        ) -> anyhow::Result<DataBatchQueryResult> {
+            anyhow::ensure!(
+                thread::current().id() != self.owner,
+                "Catalog session opened on the requesting thread"
+            );
+            self.opened.store(true, Ordering::Relaxed);
+            self.wait_for_release(CatalogStallAt::Open)?;
+            let mut session = self.clone();
+            session
+                .stall
+                .take_if(|stall| stall.at == CatalogStallAt::Drop);
+            self.stall
+                .take_if(|stall| stall.at == CatalogStallAt::Close);
+            Ok(Box::new(session))
+        }
+
+        fn get_missing_intervals_for_request(
+            &mut self,
+            _: UnixNanos,
+            _: UnixNanos,
+            _: NautilusDataType,
+            _: Option<&str>,
+        ) -> anyhow::Result<Vec<(u64, u64)>> {
+            Ok(Vec::new())
+        }
+    }
+
+    impl ScriptedQuoteCatalog {
+        fn wait_for_release(&self, at: CatalogStallAt) -> anyhow::Result<()> {
+            if let Some(stall) = &self.stall
+                && stall.at == at
+            {
+                stall.entered.send(())?;
+                stall.release.lock().unwrap().recv()?;
+            }
+
+            Ok(())
+        }
+    }
+
+    #[derive(Clone, Debug)]
+    struct CatalogStall {
+        at: CatalogStallAt,
+        entered: mpsc::Sender<()>,
+        release: Arc<Mutex<mpsc::Receiver<()>>>,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum CatalogStallAt {
+        Open,
+        Pull,
+        Close,
+        Drop,
+    }
+
+    impl CatalogWriter for ScriptedQuoteCatalog {
+        fn write_instruments(&mut self, _: &[InstrumentAny]) -> anyhow::Result<()> {
+            unreachable!()
+        }
+
+        fn write_data(
+            &mut self,
+            _: &[Data],
+            _: Option<UnixNanos>,
+            _: Option<UnixNanos>,
+            _: Option<Params>,
+        ) -> anyhow::Result<()> {
+            unreachable!()
+        }
+
+        fn write_records(
+            &mut self,
+            _: NautilusRecordType,
+            _: &[RecordBatch],
+            _: Option<Params>,
+        ) -> anyhow::Result<()> {
+            unreachable!()
+        }
+
+        fn record_empty_coverage(
+            &mut self,
+            _: NautilusDataType,
+            _: Option<&str>,
+            _: UnixNanos,
+            _: UnixNanos,
+        ) -> anyhow::Result<()> {
+            unreachable!()
+        }
+    }
+
+    #[rstest]
+    #[case::empty(Vec::new(), false, None)]
+    #[case::partial_failure(vec![Ok(0), Err("Catalog page is unreadable")], false, Some("Catalog page is unreadable"))]
+    #[case::equal_timestamps(vec![Ok(1), Ok(0)], false, None)]
+    #[case::reset(vec![Ok(0)], true, None)]
+    fn test_backtest_catalog_leg_settlement(
+        #[case] pages: Vec<Result<usize, &'static str>>,
+        #[case] reset: bool,
+        #[case] failure: Option<&str>,
+        stub_msgbus: Rc<RefCell<MessageBus>>,
+        clock: Rc<RefCell<VirtualClock>>,
+        cache: Rc<RefCell<Cache>>,
+    ) {
+        let _ = stub_msgbus;
+        clock.borrow_mut().set_time(UnixNanos::from(41));
+        let mut engine = DataEngine::new(clock, cache, None);
+        let instrument_id = InstrumentId::from("AUD/USD.SIM");
+        let mut first = pipeline_quote(instrument_id, 23);
+        first.bid_price = Price::from("1.00001");
+        let mut second = first;
+        second.bid_price = Price::from("1.00002");
+        let quotes = [first, second];
+        let rows = pages
+            .into_iter()
+            .map(|page| page.map(|index| quotes[index]))
+            .collect::<VecDeque<_>>();
+        let expected = rows.iter().filter_map(|row| row.ok()).collect::<Vec<_>>();
+        let opened = Arc::new(AtomicBool::new(false));
+        engine.register_catalog(
+            Box::new(ScriptedQuoteCatalog {
+                rows,
+                owner: thread::current().id(),
+                opened: Arc::clone(&opened),
+                stall: None,
+            }),
+            None,
+        );
+
+        engine.set_backtest_catalog_reads_active(true);
+
+        let root = UUID4::new();
+        let (handler, saver) = get_typed_message_saving_handler::<DataResponseEnvelope>(None);
+        msgbus::register_response_handler(&root, handler);
+        request_catalog_quotes(&mut engine, instrument_id, root, None);
+        assert!(saver.get_messages().is_empty());
+
+        if reset {
+            engine.reset();
+        }
+
+        settle_catalog_reads(&mut engine, Instant::now() + Duration::from_secs(5)).unwrap();
+
+        assert_eq!(engine.request_pipeline_count(), 0);
+        assert_eq!(opened.load(Ordering::Relaxed), !reset);
+        let replies = saver.get_messages();
+
+        if reset {
+            assert!(replies.is_empty());
+            return;
+        }
+
+        let [reply] = replies.as_slice() else {
+            panic!("Expected one reply, found {replies:?}");
+        };
+
+        assert_eq!(reply.correlation_id(), &root);
+        assert!(reply.completed());
+        assert_eq!(reply.failure_reason(), failure);
+
+        let Some(DataResponse::Quotes(response)) = reply.response() else {
+            panic!("Expected a quote response, found {reply:?}");
+        };
+
+        assert_eq!(response.data.as_ref(), expected);
+        assert_eq!(response.start, Some(UnixNanos::from(11)));
+        assert_eq!(response.end, Some(UnixNanos::from(37)));
+    }
+
+    #[rstest]
+    #[case::open(CatalogStallAt::Open)]
+    #[case::pull(CatalogStallAt::Pull)]
+    #[case::rejected_batch(CatalogStallAt::Close)]
+    #[case::drop(CatalogStallAt::Drop)]
+    fn test_catalog_settlement_timeout_returns_before_blocked_backend(
+        #[case] at: CatalogStallAt,
+        stub_msgbus: Rc<RefCell<MessageBus>>,
+        clock: Rc<RefCell<VirtualClock>>,
+        cache: Rc<RefCell<Cache>>,
+    ) {
+        let _ = stub_msgbus;
+        let ts_init = UnixNanos::from(41);
+        clock.borrow_mut().set_time(ts_init);
+        let engine_clock = Rc::clone(&clock);
+        let mut engine = DataEngine::new(engine_clock, cache, None);
+        let instrument_id = InstrumentId::from("AUD/USD.SIM");
+        let (entered, wait_entered) = mpsc::channel();
+        let (release, wait_release) = mpsc::channel();
+        let (finished, wait_finished) = mpsc::channel();
+        engine.register_catalog(
+            Box::new(ScriptedQuoteCatalog {
+                rows: VecDeque::from([Ok(pipeline_quote(instrument_id, 23))]),
+                owner: thread::current().id(),
+                opened: Arc::new(AtomicBool::new(false)),
+                stall: Some(CatalogStall {
+                    at,
+                    entered,
+                    release: Arc::new(Mutex::new(wait_release)),
+                }),
+            }),
+            None,
+        );
+
+        let release_backend = thread::spawn(move || {
+            let entered = wait_entered.recv_timeout(Duration::from_secs(5));
+            let finished = wait_finished.recv_timeout(Duration::from_secs(5));
+            let _ = release.send(());
+            (entered, finished)
+        });
+
+        engine.set_backtest_catalog_reads_active(true);
+        let root = UUID4::new();
+        request_catalog_quotes(&mut engine, instrument_id, root, None);
+        assert_eq!(engine.request_pipeline_count(), 1);
+        let deadline = Instant::now() + Duration::from_secs(1);
+
+        if at == CatalogStallAt::Drop {
+            msgbus::register_response_handler(
+                &root,
+                TypedHandler::from(move |_: &DataResponseEnvelope| {
+                    thread::sleep(deadline.saturating_duration_since(Instant::now()));
+                }),
+            );
+        }
+
+        let result = settle_catalog_reads(&mut engine, deadline);
+        engine.cancel_backtest_catalog_reads();
+        finished.send(()).unwrap();
+        let (entered, finished) = release_backend.join().unwrap();
+
+        assert_eq!(entered, Ok(()));
+        assert_eq!(finished, Ok(()));
+        assert!(result.unwrap_err().is::<CatalogReadTimeout>());
+        assert_eq!(engine.request_pipeline_count(), 0);
+        assert_eq!(
+            engine.response_count(),
+            u64::from(at == CatalogStallAt::Drop)
+        );
+        assert_eq!(clock.borrow().timestamp_ns(), ts_init);
+    }
+
+    #[rstest]
+    #[case::terminal_timeout(false, true)]
+    #[case::paged_timeout(true, true)]
+    #[case::paged_completion(true, false)]
+    fn test_catalog_settlement_checks_after_response(
+        #[case] paged: bool,
+        #[case] timeout: bool,
+        stub_msgbus: Rc<RefCell<MessageBus>>,
+        clock: Rc<RefCell<VirtualClock>>,
+        cache: Rc<RefCell<Cache>>,
+    ) {
+        let _ = stub_msgbus;
+        clock.borrow_mut().set_time(UnixNanos::from(41));
+        let mut engine = DataEngine::new(clock, cache, None);
+        let instrument_id = InstrumentId::from("AUD/USD.SIM");
+        engine.register_catalog(
+            Box::new(ScriptedQuoteCatalog {
+                rows: VecDeque::from([Ok(pipeline_quote(instrument_id, 23))]),
+                owner: thread::current().id(),
+                opened: Arc::new(AtomicBool::new(false)),
+                stall: None,
+            }),
+            None,
+        );
+
+        let root = UUID4::new();
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let completions = Rc::new(RefCell::new(Vec::new()));
+        let captured = Rc::clone(&completions);
+        msgbus::register_response_handler(
+            &root,
+            TypedHandler::from(move |reply: &DataResponseEnvelope| {
+                captured.borrow_mut().push(reply.completed());
+
+                if timeout {
+                    thread::sleep(deadline.saturating_duration_since(Instant::now()));
+                }
+            }),
+        );
+
+        engine.set_backtest_catalog_reads_active(true);
+
+        let params = paged.then(|| {
+            serde_json::from_value(serde_json::json!({
+                "time_range_generator": "",
+                "durations_seconds": [1],
+            }))
+            .unwrap()
+        });
+
+        request_catalog_quotes(&mut engine, instrument_id, root, params);
+        let result = settle_catalog_reads(&mut engine, deadline);
+
+        if timeout {
+            assert!(result.unwrap_err().is::<CatalogReadTimeout>());
+            assert_eq!(completions.borrow().as_slice(), [!paged]);
+            assert_eq!(engine.response_count(), 1);
+        } else {
+            result.unwrap();
+            assert_eq!(completions.borrow().as_slice(), [false, true]);
+        }
+
+        assert_eq!(engine.time_range_pipeline_count(), 0);
+    }
+
+    fn settle_catalog_reads(engine: &mut DataEngine, deadline: Instant) -> anyhow::Result<()> {
+        engine.settle_backtest_catalog_reads(
+            |worker, query, accept| worker.try_read_batches(query, deadline, accept),
+            || {
+                anyhow::ensure!(Instant::now() < deadline, CatalogReadTimeout);
+                Ok(())
+            },
+        )
+    }
+
+    fn request_catalog_quotes(
+        engine: &mut DataEngine,
+        instrument_id: InstrumentId,
+        root: UUID4,
+        params: Option<Params>,
+    ) {
+        engine
+            .execute_request(RequestCommand::Quotes(RequestQuotes::new(
+                instrument_id,
+                Some(UnixNanos::from(11).to_datetime_utc()),
+                Some(UnixNanos::from(37).to_datetime_utc()),
+                None,
+                None,
+                root,
+                UnixNanos::from(41),
+                params,
+            )))
+            .unwrap();
+    }
+}
+
 #[rstest]
 fn test_mixed_instrument_historical_quotes_cache_by_row(
     stub_msgbus: Rc<RefCell<MessageBus>>,

@@ -957,8 +957,8 @@ mod tests {
         runner::{
             DataCommandSender, SyncDataCommandSender, SyncTradingCommandSender,
             TradingCommandMessage, TradingCommandSender, capture_trading_cmd, clear_command_queues,
-            data_cmd_queue_is_empty, drain_data_cmd_queue, drain_trading_cmd_queue,
-            trading_cmd_is_dispatching, trading_cmd_queue_is_empty,
+            data_cmd_queue_is_empty, drain_data_cmd_queue, drain_data_cmd_queue_with,
+            drain_trading_cmd_queue, trading_cmd_is_dispatching, trading_cmd_queue_is_empty,
         },
         timer::{TimeEvent, TimeEventHandler},
     };
@@ -2969,6 +2969,89 @@ bus.subscribe('dispatch.*', raw, priority=100)
         assert_eq!(roots[1].delivered.get(), 1);
         assert_eq!(parent.chain().delivered.get(), 0);
         assert_eq!(failure(), None);
+    }
+
+    #[rstest]
+    #[case::success(false)]
+    #[case::settlement_error(true)]
+    fn data_command_hooks_preserve_settlement_order_and_context(#[case] reject: bool) {
+        clear().unwrap();
+        let first = rooted_context();
+        let second = rooted_context();
+        let trace = Rc::new(RefCell::new(Vec::new()));
+        let commands = Rc::clone(&trace);
+        let current_root = || DISPATCH.with_borrow(|state| state.current.as_ref().map(Rc::as_ptr));
+        let record = |tag| trace.borrow_mut().push((tag, current_root()));
+
+        msgbus::register_data_command_endpoint(
+            MessagingSwitchboard::data_engine_execute(),
+            TypedIntoHandler::from(move |command| {
+                let tag = if command == data_command(1) {
+                    "first command"
+                } else {
+                    assert_eq!(command, data_command(2));
+                    "second command"
+                };
+
+                commands.borrow_mut().push((tag, current_root()));
+            }),
+        );
+
+        first.with_chain(|| SyncDataCommandSender.execute(data_command(1)));
+        second.with_chain(|| SyncDataCommandSender.execute(data_command(2)));
+
+        let first_root = Some(Rc::as_ptr(first.chain()));
+        let second_root = Some(Rc::as_ptr(second.chain()));
+        assert_ne!(first_root, second_root);
+
+        let result = drain_data_cmd_queue_with(
+            || {
+                record("armed");
+                current_root()
+            },
+            |root| {
+                assert_eq!(root, current_root());
+                record("settled");
+                anyhow::ensure!(!reject, "Settlement failed");
+                Ok(())
+            },
+        );
+
+        if reject {
+            assert_eq!(result.unwrap_err().to_string(), "Settlement failed");
+            assert_eq!(
+                trace.borrow().as_slice(),
+                [
+                    ("armed", first_root),
+                    ("first command", first_root),
+                    ("settled", first_root),
+                ]
+            );
+            assert_eq!(current_root(), None);
+            drain_data_cmd_queue_with(
+                || record("armed"),
+                |()| {
+                    record("settled");
+                    Ok(())
+                },
+            )
+            .unwrap();
+        } else {
+            result.unwrap();
+        }
+
+        assert_eq!(
+            trace.borrow().as_slice(),
+            [
+                ("armed", first_root),
+                ("first command", first_root),
+                ("settled", first_root),
+                ("armed", second_root),
+                ("second command", second_root),
+                ("settled", second_root),
+            ]
+        );
+        assert_eq!(current_root(), None);
     }
 
     #[rstest]

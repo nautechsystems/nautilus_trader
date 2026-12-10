@@ -13,16 +13,19 @@
 //  limitations under the License.
 // -------------------------------------------------------------------------------------------------
 
+use std::collections::VecDeque;
+
 use ahash::{AHashMap, AHashSet};
+use anyhow::Context;
 use indexmap::IndexMap;
 use jiff::Timestamp;
 use nautilus_common::messages::data::{
     BarsResponse, BookDeltasResponse, BookDepthResponse, CustomDataResponse, DataRequestFailed,
-    DataResponse, FundingRatesResponse, InstrumentResponse, InstrumentsResponse, QuotesResponse,
-    RequestBars, RequestBookDeltas, RequestBookDepth, RequestCommand, RequestCustomData,
-    RequestFundingRates, RequestInstrument, RequestInstruments, RequestQuotes, RequestTrades,
-    SubscribeBars, SubscribeCommand, SubscribeCustomData, SubscribeQuotes, SubscribeTrades,
-    TradesResponse,
+    DataResponse, DataResponseEnvelope, FundingRatesResponse, InstrumentResponse,
+    InstrumentsResponse, QuotesResponse, RequestBars, RequestBookDeltas, RequestBookDepth,
+    RequestCommand, RequestCustomData, RequestFundingRates, RequestInstrument, RequestInstruments,
+    RequestQuotes, RequestTrades, SubscribeBars, SubscribeCommand, SubscribeCustomData,
+    SubscribeQuotes, SubscribeTrades, TradesResponse,
 };
 use nautilus_core::{
     Params, UUID4, UnixNanos,
@@ -36,7 +39,10 @@ use nautilus_model::{
     identifiers::{ClientId, InstrumentId, Venue},
     instruments::{Instrument, InstrumentAny},
 };
-use nautilus_persistence::catalog::traits::{CatalogInstrumentQuery, CatalogQuery, DataCatalog};
+use nautilus_persistence::catalog::{
+    traits::{CatalogInstrumentQuery, CatalogQuery, DataCatalog},
+    worker::{CatalogReadTimeout, CatalogWorker},
+};
 use serde_json::Value;
 use ustr::Ustr;
 
@@ -653,6 +659,13 @@ impl DataEngine {
             return Ok(());
         }
 
+        let worker_eligible = self.backtest_catalog_reads.active
+            && match &parent {
+                RequestCommand::Quotes(cmd) => cmd.instrument_ids.len() == 1,
+                RequestCommand::Trades(cmd) => cmd.instrument_ids.len() == 1,
+                _ => false,
+            };
+
         self.new_request_pipeline(parent, plan.len());
         for leg in &plan {
             self.register_request_pipeline_leg(leg.request_id(), parent_id);
@@ -660,11 +673,10 @@ impl DataEngine {
 
         for leg in plan {
             let request_id = leg.request_id();
-
             let result = match leg {
-                RequestLeg::Catalog { request, catalog } => self
-                    .query_catalog_leg(&request, catalog)
-                    .map(|response| self.response(response)),
+                RequestLeg::Catalog { request, catalog } => {
+                    self.dispatch_catalog_leg(request, catalog, worker_eligible)
+                }
                 RequestLeg::Client(request) => self.dispatch_request_to_client(request).map(|_| ()),
                 RequestLeg::Response(response) => {
                     self.response(response);
@@ -684,62 +696,241 @@ impl DataEngine {
         Ok(())
     }
 
+    /// Enables worker-backed reads while the backtest can settle catalog replies.
+    #[doc(hidden)]
+    pub fn set_backtest_catalog_reads_active(&mut self, active: bool) {
+        self.backtest_catalog_reads.active = active;
+    }
+
+    /// Completes pending reads using the backtest's synchronous reader.
+    ///
+    /// Calls `check` after delivering a reply and before continuing a time-range request.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the worker times out or `check` fails.
+    #[doc(hidden)]
+    pub fn settle_backtest_catalog_reads(
+        &mut self,
+        mut read: impl FnMut(
+            &CatalogWorker,
+            CatalogQuery,
+            &mut dyn FnMut(DataBatch) -> anyhow::Result<()>,
+        ) -> anyhow::Result<()>,
+        check: impl Fn() -> anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
+        self.backtest_catalog_reads.time_range_continuations = Some(VecDeque::new());
+
+        while let Some(leg) = self.backtest_catalog_reads.pending.pop_front() {
+            let catalog = leg.catalog;
+            let request_id = *leg.request.request_id();
+            let result = self
+                .settle_catalog_leg(leg, &mut read)
+                .and_then(|()| self.resume_backtest_time_range_requests(&check));
+
+            if let Err(e) = result {
+                for (_, worker) in self.backtest_catalog_reads.workers.drain() {
+                    worker.abandon();
+                }
+
+                self.clear_request_state();
+                return Err(e.context(format!(
+                    "Timed out settling catalog {catalog} for request {request_id}"
+                )));
+            }
+        }
+
+        self.backtest_catalog_reads.time_range_continuations = None;
+        Ok(())
+    }
+
+    fn resume_backtest_time_range_requests(
+        &mut self,
+        check: impl Fn() -> anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
+        loop {
+            check()?;
+
+            let Some((parent_id, data_received)) = self
+                .backtest_catalog_reads
+                .time_range_continuations
+                .as_mut()
+                .and_then(VecDeque::pop_front)
+            else {
+                return Ok(());
+            };
+
+            self.continue_time_range_pipeline_request(parent_id, data_received);
+        }
+    }
+
+    /// Discards pending catalog reads and stops their workers.
+    #[doc(hidden)]
+    pub fn cancel_backtest_catalog_reads(&mut self) {
+        let reads = &mut self.backtest_catalog_reads;
+        reads.active = false;
+        reads.time_range_continuations = None;
+        reads.pending.clear();
+        reads.workers.clear();
+    }
+
+    pub(super) fn defer_backtest_time_range_request(
+        &mut self,
+        parent_id: UUID4,
+        data_received: bool,
+    ) -> bool {
+        let Some(continuations) = &mut self.backtest_catalog_reads.time_range_continuations else {
+            return false;
+        };
+
+        continuations.push_back((parent_id, data_received));
+        true
+    }
+
+    fn dispatch_catalog_leg(
+        &mut self,
+        leg: RequestCommand,
+        catalog: Ustr,
+        worker_eligible: bool,
+    ) -> anyhow::Result<()> {
+        let context = self.catalog_response_context(&leg);
+
+        if worker_eligible && self.prepare_backtest_catalog_worker(catalog)? {
+            self.backtest_catalog_reads
+                .pending
+                .push_back(BacktestCatalogLeg {
+                    request: leg,
+                    catalog,
+                    context,
+                });
+
+            return Ok(());
+        }
+
+        let response = self.query_catalog_leg(&leg, catalog, context)?;
+        self.response(response);
+        Ok(())
+    }
+
+    fn prepare_backtest_catalog_worker(&mut self, name: Ustr) -> anyhow::Result<bool> {
+        let reads = &mut self.backtest_catalog_reads;
+        if reads.workers.contains_key(&name) {
+            return Ok(true);
+        }
+
+        let catalog = self.catalogs.get(&name).ok_or_else(|| {
+            anyhow::anyhow!("Catalog {name} disappeared between intervals query and read")
+        })?;
+
+        let Some(catalog) = catalog.fork_query_catalog()? else {
+            return Ok(false);
+        };
+
+        let worker = CatalogWorker::try_start_for_reads(catalog)
+            .with_context(|| format!("failed to start the worker for catalog {name}"))?;
+
+        reads.workers.insert(name, worker);
+        Ok(true)
+    }
+
+    fn settle_catalog_leg(
+        &mut self,
+        leg: BacktestCatalogLeg,
+        read: &mut impl FnMut(
+            &CatalogWorker,
+            CatalogQuery,
+            &mut dyn FnMut(DataBatch) -> anyhow::Result<()>,
+        ) -> anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
+        let BacktestCatalogLeg {
+            request,
+            catalog,
+            context,
+        } = leg;
+        let request_id = *request.request_id();
+        let mut received = false;
+
+        let worker = self
+            .backtest_catalog_reads
+            .workers
+            .remove(&catalog)
+            .expect("pending catalog read has a worker");
+
+        let result = tick_catalog_query(&request, context)
+            .and_then(|query| {
+                read(&worker, query, &mut |batch| {
+                    let response = tick_catalog_response(&request, Some(batch), context)?;
+                    self.response_envelope(DataResponseEnvelope::new(response, false, None));
+                    received = true;
+                    Ok(())
+                })
+            })
+            .and_then(|()| {
+                if received {
+                    Ok(DataResponseEnvelope::terminal(request_id, None))
+                } else {
+                    tick_catalog_response(&request, None, context)
+                        .map(|response| DataResponseEnvelope::new(response, true, None))
+                }
+            });
+
+        self.backtest_catalog_reads.workers.insert(catalog, worker);
+
+        match result {
+            Err(e) if e.is::<CatalogReadTimeout>() => Err(e),
+            result => {
+                match result {
+                    Ok(envelope) => self.response_envelope(envelope),
+                    Err(e) => self.request_failed(DataRequestFailed {
+                        request_id,
+                        reason: e.to_string(),
+                        response: None,
+                    }),
+                }
+
+                Ok(())
+            }
+        }
+    }
+
+    fn catalog_response_context(&mut self, leg: &RequestCommand) -> CatalogResponseContext {
+        let ts_init = self.clock.borrow().timestamp_ns();
+
+        CatalogResponseContext {
+            start: request_start(leg)
+                .map(datetime_to_unix_nanos_or_zero)
+                .expect("catalog leg has bounded start"),
+            end: request_end(leg)
+                .map(datetime_to_unix_nanos_or_zero)
+                .expect("catalog leg has bounded end"),
+            client_id: self
+                .get_client(leg.client_id(), leg.venue())
+                .map(|value| value.client_id()),
+            ts_init,
+        }
+    }
+
     fn query_catalog_leg(
         &mut self,
         leg: &RequestCommand,
         catalog_name: Ustr,
+        context: CatalogResponseContext,
     ) -> anyhow::Result<DataResponse> {
-        let start_ns = request_start(leg)
-            .map(datetime_to_unix_nanos_or_zero)
-            .expect("catalog leg has bounded start");
-        let end_ns = request_end(leg)
-            .map(datetime_to_unix_nanos_or_zero)
-            .expect("catalog leg has bounded end");
-        let ts_init = self.clock.borrow().timestamp_ns();
-        let client_id = leg.client_id().copied();
-        let venue = leg.venue().copied();
-        let used_client_id = self
-            .get_client(client_id.as_ref(), venue.as_ref())
-            .map(|value| value.client_id());
+        let CatalogResponseContext {
+            start: start_ns,
+            end: end_ns,
+            client_id: used_client_id,
+            ts_init,
+        } = context;
 
         let catalog = self.catalogs.get_mut(&catalog_name).ok_or_else(|| {
             anyhow::anyhow!("Catalog {catalog_name} disappeared between intervals query and read")
         })?;
 
         match leg {
-            RequestCommand::Quotes(cmd) => {
-                let data = quotes_from_query_result(
-                    catalog.query_batch(
-                        &CatalogQuery::new(NautilusDataType::QuoteTick)
-                            .with_identifiers(Some(vec![cmd.single_instrument_id()?.to_string()]))
-                            .with_range(Some(start_ns), Some(end_ns)),
-                    )?,
-                )?;
-                Ok(build_quotes_catalog_response(
-                    cmd,
-                    data,
-                    start_ns,
-                    end_ns,
-                    used_client_id,
-                    ts_init,
-                ))
-            }
-            RequestCommand::Trades(cmd) => {
-                let data = trades_from_query_result(
-                    catalog.query_batch(
-                        &CatalogQuery::new(NautilusDataType::TradeTick)
-                            .with_identifiers(Some(vec![cmd.single_instrument_id()?.to_string()]))
-                            .with_range(Some(start_ns), Some(end_ns)),
-                    )?,
-                )?;
-                Ok(build_trades_catalog_response(
-                    cmd,
-                    data,
-                    start_ns,
-                    end_ns,
-                    used_client_id,
-                    ts_init,
-                ))
+            RequestCommand::Quotes(_) | RequestCommand::Trades(_) => {
+                let batch = catalog.query_batch(&tick_catalog_query(leg, context)?)?;
+                tick_catalog_response(leg, Some(batch), context)
             }
             RequestCommand::FundingRates(cmd) => {
                 let data = funding_rates_from_query_result(
@@ -1127,6 +1318,29 @@ fn response_instrument_batches<T: Copy>(
         .collect()
 }
 
+#[derive(Debug, Default)]
+pub(super) struct BacktestCatalogReads {
+    active: bool,
+    time_range_continuations: Option<VecDeque<(UUID4, bool)>>,
+    pending: VecDeque<BacktestCatalogLeg>,
+    workers: AHashMap<Ustr, CatalogWorker>,
+}
+
+#[derive(Debug)]
+struct BacktestCatalogLeg {
+    request: RequestCommand,
+    catalog: Ustr,
+    context: CatalogResponseContext,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct CatalogResponseContext {
+    start: UnixNanos,
+    end: UnixNanos,
+    client_id: Option<ClientId>,
+    ts_init: UnixNanos,
+}
+
 struct CatalogCoverage {
     catalog: Ustr,
     missing: Vec<(u64, u64)>,
@@ -1237,6 +1451,56 @@ fn catalog_missing_intervals(
         key.catalog_data_type(),
         key.identifier.as_deref(),
     )
+}
+
+fn tick_catalog_query(
+    leg: &RequestCommand,
+    context: CatalogResponseContext,
+) -> anyhow::Result<CatalogQuery> {
+    let key = request_identifier(leg)
+        .ok_or_else(|| anyhow::anyhow!("Catalog tick query requires one instrument"))?;
+    Ok(CatalogQuery::new(key.data_type)
+        .with_identifiers(key.identifier.map(|identifier| vec![identifier]))
+        .with_range(Some(context.start), Some(context.end)))
+}
+
+fn tick_catalog_response(
+    leg: &RequestCommand,
+    batch: Option<DataBatch>,
+    context: CatalogResponseContext,
+) -> anyhow::Result<DataResponse> {
+    let CatalogResponseContext {
+        start,
+        end,
+        client_id,
+        ts_init,
+    } = context;
+
+    match leg {
+        RequestCommand::Quotes(cmd) => Ok(build_quotes_catalog_response(
+            cmd,
+            batch
+                .map(quotes_from_query_result)
+                .transpose()?
+                .unwrap_or_else(|| Vec::new().into()),
+            start,
+            end,
+            client_id,
+            ts_init,
+        )),
+        RequestCommand::Trades(cmd) => Ok(build_trades_catalog_response(
+            cmd,
+            batch
+                .map(trades_from_query_result)
+                .transpose()?
+                .unwrap_or_else(|| Vec::new().into()),
+            start,
+            end,
+            client_id,
+            ts_init,
+        )),
+        _ => anyhow::bail!("Catalog tick reply requires a quote or trade request"),
+    }
 }
 
 fn quotes_from_query_result(data: DataBatch) -> anyhow::Result<BatchView<QuoteTick>> {

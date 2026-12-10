@@ -14,11 +14,18 @@
 // -------------------------------------------------------------------------------------------------
 
 //! The core `BacktestEngine` for backtesting on historical data.
+//!
+//! Streaming backtests settle worker-backed catalog reads before dispatching the next data
+//! command or advancing simulated time. The backtest runner sets one wall-clock deadline per
+//! command and waits for worker replies on synchronous channels. The data engine processes each
+//! reply synchronously and defers paging until the runner checks the deadline.
 
+#[cfg(feature = "streaming")]
+use std::time::{Duration, Instant};
 use std::{
     any::Any,
     cell::{Cell, RefCell},
-    fmt::Debug,
+    fmt::{Debug, Display},
     panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
     rc::{Rc, Weak},
     sync::Arc,
@@ -27,6 +34,8 @@ use std::{
 use ahash::{AHashMap, AHashSet};
 use indexmap::IndexMap;
 use nautilus_analysis::{PortfolioStatistics, analyzer::PortfolioAnalyzer};
+#[cfg(feature = "streaming")]
+use nautilus_common::runner::drain_data_cmd_queue_with;
 use nautilus_common::{
     actor::{self, CallbackDispatchError, DataActor, DataActorNative, QueuedCallbackScope},
     cache::Cache,
@@ -61,6 +70,8 @@ use nautilus_model::{
     instruments::{Instrument, InstrumentAny},
     position::Position,
 };
+#[cfg(feature = "streaming")]
+use nautilus_persistence::catalog::worker::CatalogReadTimeout;
 use nautilus_portfolio::portfolio::is_snapshot_timer;
 #[cfg(feature = "python")]
 use nautilus_system::trader::Trader;
@@ -85,6 +96,8 @@ use crate::{
 
 const CALLBACK_DRAIN_BUDGET: usize = 1024;
 const SKIPPED_PRECISION_MISMATCH: &str = "execution.skipped_precision_mismatch";
+#[cfg(feature = "streaming")]
+const CATALOG_READ_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// Core backtesting engine for running event-driven strategy backtests on historical data.
 ///
@@ -105,6 +118,8 @@ pub struct BacktestEngine {
     accumulator: TimeEventAccumulator,
     run_config_id: Option<String>,
     run_id: Option<UUID4>,
+    #[cfg(feature = "streaming")]
+    replay_mode: ReplayMode,
     venues: IndexMap<Venue, Rc<RefCell<SimulatedExchange>>>,
     exec_clients: Vec<BacktestExecutionClient>,
     initial_instruments: Option<AHashMap<InstrumentId, InitialInstrument>>,
@@ -131,12 +146,7 @@ pub struct BacktestEngine {
     backtest_end: Option<UnixNanos>,
     precision_skip_warned: Cell<bool>,
     funding_error: Option<String>,
-    liquidation_error: Option<String>,
-}
-
-struct InitialInstrument {
-    definition: InstrumentAny,
-    venue_registered: bool,
+    terminal_error: Option<TerminalRunError>,
 }
 
 impl Debug for BacktestEngine {
@@ -184,6 +194,8 @@ impl BacktestEngine {
             accumulator: TimeEventAccumulator::new(),
             run_config_id: None,
             run_id: None,
+            #[cfg(feature = "streaming")]
+            replay_mode: ReplayMode::OneShot,
             venues: IndexMap::new(),
             exec_clients: Vec::new(),
             initial_instruments: None,
@@ -210,7 +222,7 @@ impl BacktestEngine {
             backtest_end: None,
             precision_skip_warned: Cell::new(false),
             funding_error: None,
-            liquidation_error: None,
+            terminal_error: None,
         })
     }
 
@@ -271,6 +283,13 @@ impl BacktestEngine {
     #[must_use]
     pub const fn run_finished(&self) -> Option<UnixNanos> {
         self.run_finished
+    }
+
+    pub(crate) const fn catalog_read_timed_out(&self) -> bool {
+        matches!(
+            self.terminal_error,
+            Some(TerminalRunError::CatalogRead(_) | TerminalRunError::CatalogOutputSeal(_))
+        )
     }
 
     /// Returns the last backtest range start, if any.
@@ -751,9 +770,10 @@ impl BacktestEngine {
     /// Callback dispatch failures abort the run and stop the trader and engines, including when
     /// a failure is already latched before entry. An account rejecting a fill's balance update,
     /// such as a cash balance going negative without borrowing, also aborts the run.
-    /// Unsupported liquidation precision aborts the run and requires a reset. If a native panic
-    /// escapes replay or finalization, the engine discards pending callbacks and propagates the
-    /// panic. Later calls to `run` or `end` return an error until a successful reset.
+    /// Unsupported liquidation precision and a catalog read timeout abort the run and require a
+    /// reset. If a native panic escapes replay or finalization, the engine discards pending
+    /// callbacks and propagates the panic. Later calls to `run` or `end` return an error until a
+    /// successful reset.
     pub fn run(
         &mut self,
         start: Option<UnixNanos>,
@@ -802,7 +822,7 @@ impl BacktestEngine {
             anyhow::bail!("{error}");
         }
 
-        if let Some(error) = &self.liquidation_error {
+        if let Some(error) = &self.terminal_error {
             anyhow::bail!("{error}");
         }
 
@@ -815,10 +835,13 @@ impl BacktestEngine {
 
         if let Err(e) = self.run_impl(start, end, run_config_id, streaming) {
             let callback_error = actor::callback_failure();
-            if callback_error.is_some()
+
+            if is_catalog_read_timeout(&e) {
+                self.abort_catalog_read(&e);
+            } else if callback_error.is_some()
                 || e.is::<CallbackDispatchError>()
                 || self.funding_error.is_some()
-                || self.liquidation_error.is_some()
+                || self.terminal_error.is_some()
                 || self.kernel.portfolio.borrow().balance_error().is_some()
                 || self
                     .venues
@@ -863,6 +886,16 @@ impl BacktestEngine {
         let start_ns = start.unwrap_or_else(|| self.ts_first.unwrap_or_default());
         let end_ns = end.unwrap_or_else(|| self.ts_last_data.unwrap_or(start_ns));
         anyhow::ensure!(start_ns <= end_ns, "start was > end");
+
+        #[cfg(feature = "streaming")]
+        {
+            self.replay_mode = if streaming {
+                ReplayMode::Streaming
+            } else {
+                ReplayMode::OneShot
+            };
+        }
+
         self.end_ns = end_ns;
         self.last_ns = start_ns;
         self.last_module_ns = None;
@@ -1005,7 +1038,7 @@ impl BacktestEngine {
         // Drain on_start data subscriptions so aggregators subscribe before the first data
         // point, else internal aggregation drops the first tick. Trading/exec stay queued
         loop {
-            drain_data_cmd_queue();
+            self.drain_data_commands()?;
             let callbacks_pending = actor::drain_callbacks(CALLBACK_DRAIN_BUDGET)?;
             if data_cmd_queue_is_empty() && !callbacks_pending {
                 break;
@@ -1259,7 +1292,7 @@ impl BacktestEngine {
         self.kernel.exec_engine.borrow_mut().stop();
         self.discard_run_work();
 
-        if self.liquidation_error.is_some()
+        if matches!(self.terminal_error, Some(TerminalRunError::Liquidation(_)))
             && let Err(e) = self.kernel.close_streaming_writer()
         {
             log::error!("Failed to seal streaming output after liquidation error: {e}");
@@ -1270,7 +1303,28 @@ impl BacktestEngine {
         logging_clock_set_realtime_mode();
     }
 
-    fn discard_run_work(&self) {
+    fn abort_catalog_read(&mut self, error: &anyhow::Error) {
+        self.terminal_error = Some(TerminalRunError::CatalogRead(error.to_string()));
+
+        for strategy_id in self.running_strategy_ids() {
+            if let Err(e) = stop_component(&strategy_id.inner()) {
+                log::error!("Failed to stop strategy {strategy_id} after catalog timeout: {e}");
+            }
+        }
+
+        self.abort_run();
+    }
+
+    #[cfg_attr(
+        not(feature = "streaming"),
+        expect(
+            clippy::needless_pass_by_ref_mut,
+            reason = "Discard also resets replay mode when streaming is enabled"
+        )
+    )]
+    fn discard_run_work(&mut self) {
+        #[cfg(feature = "streaming")]
+        self.cancel_catalog_reads();
         clear_command_queues();
 
         // Order events buffered by the aborted run must not reach a later settlement
@@ -1291,19 +1345,23 @@ impl BacktestEngine {
     /// fill's balance update, collecting component state fails, the cache backing reports a DeFi
     /// currency integrity error, a simulation module cannot produce its diagnostics, or a value
     /// used in liquidation or portfolio analysis exceeds the supported float precision. Callback
-    /// errors, balance rejections, and unsupported liquidation precision trigger abort cleanup.
+    /// errors and balance rejections trigger abort cleanup. Unsupported liquidation precision
+    /// and a catalog read timeout also require a reset.
     pub fn end(&mut self) -> anyhow::Result<()> {
         self.with_queued_callbacks(Self::finish_run)
     }
 
     fn finish_run(&mut self) -> anyhow::Result<()> {
-        if let Some(error) = &self.liquidation_error {
+        if let Some(error) = &self.terminal_error {
             anyhow::bail!("{error}");
         }
 
         self.end_impl().map_err(|e| {
-            if e.is::<CallbackDispatchError>()
-                || self.liquidation_error.is_some()
+            if is_catalog_read_timeout(&e) {
+                self.abort_catalog_read(&e);
+                e
+            } else if e.is::<CallbackDispatchError>()
+                || self.terminal_error.is_some()
                 || self.kernel.portfolio.borrow().balance_error().is_some()
                 || self
                     .venues
@@ -1403,9 +1461,17 @@ impl BacktestEngine {
             .values()
             .try_for_each(|exchange| exchange.borrow().log_diagnostics());
         let callback_result = callback_result.and_then(|()| self.drain_command_queues());
+
+        // Leave output sealing to reset after a catalog timeout
+        if callback_result.as_ref().is_err_and(is_catalog_read_timeout) {
+            return callback_result;
+        }
+
         self.kernel.portfolio.borrow_mut().finalize_equity_curve();
 
         // Stop engines
+        #[cfg(feature = "streaming")]
+        self.cancel_catalog_reads();
         self.kernel.data_engine.borrow_mut().stop();
         self.kernel.risk_engine.borrow_mut().stop();
         self.kernel.exec_engine.borrow_mut().stop();
@@ -1457,13 +1523,19 @@ impl BacktestEngine {
     /// # Errors
     ///
     /// Returns an error if ending the run, stopping a strategy, restoring instruments, resetting
-    /// a venue or trader, reopening the streaming writer, or clearing callback ownership fails.
+    /// a venue or trader, closing or reopening the streaming writer, or clearing callback
+    /// ownership fails.
     ///
     /// Release any outstanding clock or order factory borrow and retry. If framework component
     /// state cannot be cleared, component reset hooks are skipped. A failing hook leaves its
-    /// component in `Resetting`.
+    /// component in `Resetting`. If sealing streaming output fails during reset after a catalog
+    /// timeout, create a new engine to replay.
     pub fn reset(&mut self) -> anyhow::Result<()> {
         log::debug!("Resetting");
+
+        if let Some(TerminalRunError::CatalogOutputSeal(error)) = &self.terminal_error {
+            anyhow::bail!("{error}");
+        }
 
         drop(
             self.kernel
@@ -1472,7 +1544,18 @@ impl BacktestEngine {
                 .map_err(|e| anyhow::anyhow!("Cannot reset kernel clock: {e}"))?,
         );
         self.kernel.trader.borrow().check_backtest_reset()?;
+
+        if self.catalog_read_timed_out()
+            && let Err(e) = self.kernel.close_streaming_writer()
+        {
+            let message = format!("{e}. Create a new backtest engine to replay");
+            self.terminal_error = Some(TerminalRunError::CatalogOutputSeal(message.clone()));
+            anyhow::bail!(message);
+        }
+
         let mut result = self.stop_for_reset();
+        #[cfg(feature = "streaming")]
+        self.cancel_catalog_reads();
 
         // Stop and reset engines
         self.kernel.data_engine.borrow_mut().stop();
@@ -1525,7 +1608,6 @@ impl BacktestEngine {
         self.backtest_end = None;
         self.precision_skip_warned.set(false);
         self.funding_error = None;
-        self.liquidation_error = None;
         self.iteration = 0;
         self.force_stop = false;
         self.last_ns = UnixNanos::default();
@@ -1539,7 +1621,6 @@ impl BacktestEngine {
         // Reset all iterator cursors to beginning (data persists)
         self.data_iterator.reset_all_cursors();
 
-        // `end` closed the streaming writer, so the next run needs it open again
         result = result.and(self.kernel.reopen_streaming_writer());
         clear_command_queues();
         result = result.and(actor::clear_callbacks().map_err(Into::into));
@@ -1547,6 +1628,7 @@ impl BacktestEngine {
         log::info!("Reset");
 
         if result.is_ok() {
+            self.terminal_error = None;
             self.panicked = false;
         }
 
@@ -1786,10 +1868,10 @@ impl BacktestEngine {
     ///
     /// # Errors
     ///
-    /// Returns an error if liquidation failed or observable state cannot be projected into the
-    /// canonical schema.
+    /// Returns an error if liquidation failed, a catalog read timed out, or observable state
+    /// cannot be projected into the canonical schema.
     pub fn get_canonical_result(&self) -> anyhow::Result<CanonicalBacktestResult> {
-        if let Some(error) = &self.liquidation_error {
+        if let Some(error) = &self.terminal_error {
             anyhow::bail!("{error}");
         }
 
@@ -2568,7 +2650,7 @@ impl BacktestEngine {
                 Ok(Some(plan)) => plans.push((exchange, plan)),
                 Ok(None) => (),
                 Err(e) => {
-                    self.liquidation_error = Some(e.to_string());
+                    self.terminal_error = Some(TerminalRunError::Liquidation(e.to_string()));
                     return Err(e);
                 }
             }
@@ -2619,7 +2701,7 @@ impl BacktestEngine {
         // The command drains stop at a latched callback failure, which the event drain reports
         loop {
             drain_trading_cmd_queue();
-            drain_data_cmd_queue();
+            self.drain_data_commands()?;
             self.check_exchange_errors()?;
             self.drain_exec_client_events()?;
             self.check_balance_error()?;
@@ -2635,6 +2717,55 @@ impl BacktestEngine {
             }
         }
         Ok(())
+    }
+
+    #[cfg_attr(
+        not(feature = "streaming"),
+        expect(
+            clippy::unused_self,
+            clippy::unnecessary_wraps,
+            reason = "Both replay paths call the same command drain"
+        )
+    )]
+    fn drain_data_commands(&self) -> anyhow::Result<()> {
+        #[cfg(feature = "streaming")]
+        if matches!(self.replay_mode, ReplayMode::Streaming) {
+            return drain_data_cmd_queue_with(
+                || {
+                    self.kernel
+                        .data_engine
+                        .borrow_mut()
+                        .set_backtest_catalog_reads_active(true);
+                    Instant::now() + CATALOG_READ_TIMEOUT // dst-ok: wall-clock deadline before dispatch
+                },
+                |deadline| {
+                    let mut engine = self.kernel.data_engine.borrow_mut();
+
+                    let result = engine.settle_backtest_catalog_reads(
+                        |worker, query, accept| worker.try_read_batches(query, deadline, accept),
+                        || {
+                            anyhow::ensure!(Instant::now() < deadline, CatalogReadTimeout); // dst-ok: wall-clock deadline
+                            Ok(())
+                        },
+                    );
+
+                    engine.set_backtest_catalog_reads_active(false);
+                    result
+                },
+            );
+        }
+
+        drain_data_cmd_queue();
+        Ok(())
+    }
+
+    #[cfg(feature = "streaming")]
+    fn cancel_catalog_reads(&mut self) {
+        self.replay_mode = ReplayMode::OneShot;
+        self.kernel
+            .data_engine
+            .borrow_mut()
+            .cancel_backtest_catalog_reads();
     }
 
     fn init_command_senders() {
@@ -2892,6 +3023,17 @@ impl BacktestEngine {
     }
 }
 
+#[cfg(feature = "streaming")]
+enum ReplayMode {
+    OneShot,
+    Streaming,
+}
+
+struct InitialInstrument {
+    definition: InstrumentAny,
+    venue_registered: bool,
+}
+
 #[derive(Clone, Copy, Debug)]
 struct ResultCounts {
     events: usize,
@@ -2909,6 +3051,34 @@ struct ClockSnapshot {
 impl ClockSnapshot {
     fn iter(&self) -> impl Iterator<Item = &Rc<RefCell<dyn Clock>>> {
         std::iter::once(&self.clock).chain(self.components.iter())
+    }
+}
+
+enum TerminalRunError {
+    Liquidation(String),
+    CatalogRead(String),
+    CatalogOutputSeal(String),
+}
+
+impl Display for TerminalRunError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (Self::Liquidation(message)
+        | Self::CatalogRead(message)
+        | Self::CatalogOutputSeal(message)) = self;
+        f.write_str(message)
+    }
+}
+
+fn is_catalog_read_timeout(error: &anyhow::Error) -> bool {
+    #[cfg(feature = "streaming")]
+    {
+        error.is::<CatalogReadTimeout>()
+    }
+
+    #[cfg(not(feature = "streaming"))]
+    {
+        let _ = error;
+        false
     }
 }
 
@@ -4464,7 +4634,7 @@ mod tests {
         assert_eq!(engine.run_finished(), finished);
 
         engine.reset().unwrap();
-        assert!(engine.liquidation_error.is_none());
+        assert!(engine.terminal_error.is_none());
 
         #[cfg(feature = "streaming")]
         {
@@ -6987,11 +7157,13 @@ mod tests {
     }
 
     #[rstest]
-    #[case(false)]
-    #[case(true)]
+    #[case::oneshot(false, false)]
+    #[case::streaming(true, false)]
+    #[case::after_catalog_timeout(true, true)]
     fn test_reset_returns_component_failure_after_cleanup(
         crypto_perpetual_ethusdt: CryptoPerpetual,
         #[case] streaming: bool,
+        #[case] catalog_timeout: bool,
     ) {
         let mut engine = create_engine();
         let instrument = InstrumentAny::CryptoPerpetual(crypto_perpetual_ethusdt);
@@ -7027,6 +7199,11 @@ mod tests {
         assert!(engine.data_iterator.is_done());
         assert_eq!(engine.run_config_id.as_deref(), Some("reset-test"));
 
+        let timeout = anyhow::anyhow!("catalog timeout");
+        if catalog_timeout {
+            engine.abort_catalog_read(&timeout);
+        }
+
         let result = engine.reset();
 
         assert_eq!(engine.run_config_id, None);
@@ -7048,6 +7225,118 @@ mod tests {
             ComponentState::Resetting
         );
         assert_eq!(result.unwrap_err().to_string(), "synthetic reset failure");
+
+        if catalog_timeout {
+            let time = engine.kernel.clock.borrow().timestamp_ns();
+            let error = engine
+                .run(Some(quote.ts_init), Some(quote.ts_init), None, true)
+                .unwrap_err();
+            assert_eq!(error.to_string(), timeout.to_string());
+            assert_eq!(engine.kernel.clock.borrow().timestamp_ns(), time);
+        }
+    }
+
+    #[cfg(feature = "streaming")]
+    #[rstest]
+    #[case::sealed(false)]
+    #[case::seal_failure(true)]
+    fn test_catalog_timeout_reset_seals_streaming_output(
+        crypto_perpetual_ethusdt: CryptoPerpetual,
+        #[case] fail_seal: bool,
+    ) {
+        use nautilus_system::config::{RotationConfig, StreamingConfig};
+
+        let directory = tempfile::tempdir().unwrap();
+        let instance_id = UUID4::new();
+
+        let config = BacktestEngineConfig {
+            instance_id: Some(instance_id),
+            streaming: Some(StreamingConfig::new(
+                directory.path().to_string_lossy().into_owned(),
+                None,
+                1_000,
+                false,
+                RotationConfig::NoRotation,
+            )),
+            bypass_logging: true,
+            run_analysis: false,
+            ..Default::default()
+        };
+
+        let mut engine = BacktestEngine::new(config).unwrap();
+        let instrument_id = crypto_perpetual_ethusdt.id();
+        let timestamp = UnixNanos::from(1_000_000_000);
+
+        let quote = QuoteTick::new(
+            instrument_id,
+            Price::from("999.00"),
+            Price::from("1000.00"),
+            Quantity::from("1.000"),
+            Quantity::from("2.000"),
+            timestamp,
+            timestamp,
+        );
+
+        let topic = get_quotes_topic(instrument_id);
+        let quotes = directory
+            .path()
+            .join("backtest")
+            .join(instance_id.to_string())
+            .join("quotes");
+
+        engine
+            .run(Some(timestamp), Some(timestamp), None, true)
+            .unwrap();
+        msgbus::publish_quote(topic, &quote);
+        engine.abort_catalog_read(&CatalogReadTimeout.into());
+
+        let read_files = || {
+            std::fs::read_dir(&quotes)
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .collect::<Vec<_>>()
+        };
+
+        if fail_seal {
+            let [partial] = read_files().try_into().unwrap();
+            let destination = partial.with_extension("");
+            std::fs::create_dir(&destination).unwrap();
+            let reset_error = engine.reset().unwrap_err().to_string();
+            assert!(reset_error.contains("Failed to close streaming writer"));
+            assert!(reset_error.ends_with("Create a new backtest engine to replay"));
+
+            std::fs::remove_dir(&destination).unwrap();
+            let retry_error = engine.reset().unwrap_err().to_string();
+            let next_time = UnixNanos::from(2_000_000_000);
+            let replay_error = engine
+                .run(Some(next_time), Some(next_time), None, true)
+                .unwrap_err()
+                .to_string();
+
+            assert_eq!(retry_error, reset_error);
+            assert_eq!(replay_error, reset_error);
+            assert_eq!(engine.kernel.clock.borrow().timestamp_ns(), timestamp);
+            return;
+        }
+
+        engine.reset().unwrap();
+        let [first] = read_files().try_into().unwrap();
+        let first_bytes = std::fs::read(&first).unwrap();
+
+        engine
+            .run(Some(timestamp), Some(timestamp), None, true)
+            .unwrap();
+        msgbus::publish_quote(topic, &quote);
+        engine.end().unwrap();
+
+        let files = read_files();
+        assert_eq!(files.len(), 2);
+        assert!(
+            files.iter().all(|file| {
+                file.extension().and_then(std::ffi::OsStr::to_str) == Some("feather")
+            })
+        );
+        assert_eq!(std::fs::read(first).unwrap(), first_bytes);
     }
 
     #[rstest]

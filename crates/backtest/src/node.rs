@@ -602,7 +602,14 @@ fn stream_chunks<I: Iterator<Item = anyhow::Result<Data>>>(
         engine
             .add_data(chunk, None, false, true)
             .map_err(|e| end_after_load_failure(engine, started, e))?;
-        engine.run(next_start, end, Some(config.id().to_string()), true)?;
+        if let Err(e) = engine.run(next_start, end, Some(config.id().to_string()), true) {
+            if engine.catalog_read_timed_out() {
+                engine.clear_data();
+            }
+
+            return Err(e);
+        }
+
         engine.clear_data();
         started = true;
 

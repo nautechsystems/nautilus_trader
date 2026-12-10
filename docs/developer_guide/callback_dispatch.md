@@ -680,6 +680,12 @@ Each `drain_command_queues` iteration skips its final callback drain only when t
 and the drain would succeed without latching a failure. This boundary also delivers callbacks
 queued by venue modules before command settlement.
 
+In streaming backtests, worker-backed catalog replies for single-instrument quote and trade requests settle
+under the originating data command's callback context. The backtest holds simulated time until the
+catalog segment completes. Settlement has a 120-second wall-clock deadline per data command. A timeout
+fails the run and requires an engine reset before replay can resume. The read-only worker releases its
+resources when the in-flight catalog call returns.
+
 Backtests also run the [completed-operation turns](#completed-operation-boundaries).
 
 A latched failure stops settlement before the next queued command or buffered order event. Undispatched

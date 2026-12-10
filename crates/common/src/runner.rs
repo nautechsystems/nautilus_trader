@@ -435,23 +435,47 @@ impl DataCommandSender for SyncDataCommandSender {
 ///
 /// Panics if a command handler panics; remaining commands in the collected batch are then dropped.
 pub fn drain_data_cmd_queue() {
+    let _ = drain_data_cmd_queue_with(|| {}, |()| Ok(()));
+}
+
+/// Runs both hooks around each data command under that command's callback context.
+///
+/// Passes the first hook's return value to the settlement hook.
+///
+/// # Errors
+///
+/// Returns an error if the settlement hook fails, leaving undispatched commands queued.
+///
+/// # Panics
+///
+/// Panics if the command handler or either hook panics.
+#[doc(hidden)]
+pub fn drain_data_cmd_queue_with<T>(
+    mut before_dispatch: impl FnMut() -> T,
+    mut after_dispatch: impl FnMut(T) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
     DATA_CMD_QUEUE.with(|queue| {
+        let mut result = Ok(());
         DispatchQueue::drain(queue, |mut commands| {
             let endpoint = MessagingSwitchboard::data_engine_execute();
 
             while let Some(mut queued) = commands.next() {
-                if callback_failure().is_some() {
+                if result.is_err() || callback_failure().is_some() {
                     requeue_cmds(queue, queued, commands);
                     return;
                 }
 
                 let command = queued.command.take().expect("queued command is present");
-                queued
-                    .context
-                    .with_chain(|| msgbus::send_data_command(endpoint, command));
+                result = queued.context.with_chain(|| {
+                    let state = before_dispatch();
+                    msgbus::send_data_command(endpoint, command);
+                    after_dispatch(state)
+                });
             }
         });
-    });
+
+        result
+    })
 }
 
 struct QueuedDataCommand {
