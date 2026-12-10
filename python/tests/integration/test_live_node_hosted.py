@@ -155,10 +155,10 @@ def test_startup_signal_reaches_actor_after_strategy_returns(launch: str) -> Non
         try:
             if launch == "async":
 
-                async def hosted():
+                async def hosted(node: LiveNode) -> None:
                     await node.run_async()
 
-                asyncio.run(hosted())
+                asyncio.run(hosted(node))
             else:
                 node.run()
 
@@ -166,10 +166,15 @@ def test_startup_signal_reaches_actor_after_strategy_returns(launch: str) -> Non
         finally:
             deadline.cancel()
             deadline.join()
-            node.dispose()
+            try:
+                node.dispose()
+            finally:
+                # Release process ownership on this thread even if Python retains the frame
+                del node
 
     if launch == "worker":
         asyncio.run(asyncio.to_thread(run))
+        build_node("SIGNAL-003").dispose()
     else:
         run()
 
