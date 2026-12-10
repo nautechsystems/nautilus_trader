@@ -557,11 +557,7 @@ impl OrderRequestState {
             return;
         };
 
-        if self
-            .dispatch_state
-            .hold_acceptance(&client_order_id, venue_order_id)
-            || !self.dispatch_state.insert_accepted(client_order_id)
-        {
+        if !self.dispatch_state.insert_accepted(client_order_id) {
             return;
         }
 

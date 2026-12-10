@@ -59,15 +59,6 @@ pub(crate) struct SpotOrderShape {
     triggered: bool,
 }
 
-/// What first told the engine of a spot order this client does not track.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum UntrackedSpotAck {
-    /// A report the stream sent of the order.
-    Stream,
-    /// An acceptance dispatch sent with the `txid` its REST submit response returned.
-    RestSubmit,
-}
-
 /// Dispatches a Kraken Spot v2 execution message.
 #[expect(clippy::too_many_arguments)]
 pub fn execution(
@@ -138,15 +129,20 @@ fn execution_inner(
 ) {
     // Resolve the trading symbol. Per Kraken's executions docs, follow-up
     // frames (`new`, `amended`, `restated`, `status`) carry only changed
-    // fields and omit `symbol`. We cache the symbol from the first frame for
-    // the venue order id and consult it here when the current frame omits it.
+    // fields and omit `symbol`. Recover it from the venue order's cached symbol
+    // or the identity linked by its REST submission.
     let cached_symbol;
     let symbol = match exec.symbol.as_deref() {
         Some(s) => {
             state.cache_order_symbol(&exec.order_id, s);
             s
         }
-        None => match state.lookup_order_symbol(&exec.order_id) {
+        None => match state.lookup_order_symbol(&exec.order_id).or_else(|| {
+            let cid = state.lookup_order_client_id(&exec.order_id)?;
+            state
+                .lookup_identity(&cid)
+                .map(|identity| identity.instrument_id.symbol.to_string())
+        }) {
             Some(s) => {
                 cached_symbol = s;
                 cached_symbol.as_str()
@@ -277,24 +273,8 @@ fn execution_inner(
                     account_id,
                     ts_init,
                 );
-            } else if withholds_placement_report(exec, &report, state) {
-                log::debug!(
-                    "Skipping placement report of Kraken Spot order {}: dispatch holds or has sent \
-                     its acceptance",
-                    exec.order_id,
-                );
-            } else if exec.exec_id.is_some()
-                && resolved_id.is_some_and(|cid| state.has_command_before_acceptance(&cid))
-            {
-                settle_held_acceptance(&report, true, state, emitter);
-                route_held_fill(
-                    exec, report, instrument, state, emitter, account_id, ts_init,
-                );
-                return;
             } else {
-                settle_held_acceptance(&report, exec.exec_id.is_some(), state, emitter);
                 emitter.send_order_status_report(report);
-                state.record_untracked_spot_ack(&exec.order_id, UntrackedSpotAck::Stream);
             }
         }
         Err(e) => log::error!("Failed to parse order status report: {e}"),
@@ -333,40 +313,6 @@ fn execution_inner(
             }
             Err(e) => log::error!("Failed to parse fill report: {e}"),
         }
-    }
-}
-
-/// Sends the engine the trade of an untracked order whose acceptance dispatch holds together with
-/// the frame's report of the order. The engine holds such an order pending a command without its
-/// venue order ID, so from the report alone it would infer the fill, which the trade's own report
-/// would then add again. A trade that fails to parse leaves the report to go alone, from which the
-/// engine infers the fill once.
-fn route_held_fill(
-    exec: &KrakenWsExecutionData,
-    report: OrderStatusReport,
-    instrument: &InstrumentAny,
-    state: &WsDispatchState,
-    emitter: &ExecutionEventEmitter,
-    account_id: AccountId,
-    ts_init: UnixNanos,
-) {
-    let mut fill = match parse_ws_fill_report(exec, instrument, account_id, ts_init) {
-        Ok(fill) => fill,
-        Err(e) => {
-            log::error!("Failed to parse fill report: {e}");
-            emitter.send_order_status_report(report);
-            state.record_untracked_spot_ack(&exec.order_id, UntrackedSpotAck::Stream);
-            return;
-        }
-    };
-    fill.client_order_id = report.client_order_id;
-    let trade_id = fill.trade_id;
-    let bundled = ExecutionReport::OrderWithFills(Box::new(report), vec![fill]);
-
-    match state.route_trade(trade_id, || emitter.try_send_execution_report(bundled)) {
-        Ok(true) => state.record_untracked_spot_ack(&exec.order_id, UntrackedSpotAck::Stream),
-        Ok(false) => log::debug!("Skipping duplicate spot fill: trade_id={trade_id}"),
-        Err(e) => log::warn!("{e}"),
     }
 }
 
@@ -477,17 +423,6 @@ fn route_shaped_report(
     state: &WsDispatchState,
     emitter: &ExecutionEventEmitter,
 ) {
-    if fill.is_none() && withholds_placement_report(exec, &status, state) {
-        log::debug!(
-            "Skipping placement report of Kraken Spot order {}: dispatch holds or has sent its \
-             acceptance",
-            exec.order_id,
-        );
-        state.store_spot_order_shape(&exec.order_id, shape);
-        return;
-    }
-
-    settle_held_acceptance(&status, fill.is_some(), state, emitter);
     let trade_id = fill.as_ref().map(|fill| fill.trade_id);
     // Apply order terms before fills even when REST has already booked fills this stream missed
     let report = ExecutionReport::OrderWithFills(Box::new(status), fill.into_iter().collect());
@@ -498,69 +433,9 @@ fn route_shaped_report(
     };
 
     match result {
-        Ok(true) => {
-            state.store_spot_order_shape(&exec.order_id, shape);
-            state.record_untracked_spot_ack(&exec.order_id, UntrackedSpotAck::Stream);
-        }
+        Ok(true) => state.store_spot_order_shape(&exec.order_id, shape),
         Ok(false) => log::debug!("Skipping duplicate external spot fill: {trade_id:?}"),
         Err(e) => log::warn!("{e}"),
-    }
-}
-
-/// Returns whether dispatch withholds a report of an untracked order that only states its
-/// placement: one of an order whose acceptance dispatch holds, which keeps the venue order ID the
-/// frame names for that acceptance, or one of an order its REST submit response accepted, which
-/// the engine holds accepted under the same venue order ID. The engine reads a placement report of
-/// an order pending cancel as the cancel's failure, and a placement frame can state a
-/// quote-quantity order's quantity in base units, which it would apply as a change of terms.
-fn withholds_placement_report(
-    exec: &KrakenWsExecutionData,
-    report: &OrderStatusReport,
-    state: &WsDispatchState,
-) -> bool {
-    if !matches!(
-        exec.exec_type,
-        KrakenExecType::PendingNew | KrakenExecType::New
-    ) || !matches!(
-        report.order_status,
-        OrderStatus::Submitted | OrderStatus::Accepted
-    ) || !report.filled_qty.is_zero()
-    {
-        return false;
-    }
-
-    report
-        .client_order_id
-        .is_some_and(|cid| state.hold_acceptance(&cid, report.venue_order_id))
-        || state.untracked_spot_ack(&exec.order_id) == Some(UntrackedSpotAck::RestSubmit)
-}
-
-/// Prepares the engine for a report of an untracked order whose acceptance dispatch holds: a fill
-/// takes the order past the acceptance, and a close takes the acceptance first.
-fn settle_held_acceptance(
-    report: &OrderStatusReport,
-    has_fill: bool,
-    state: &WsDispatchState,
-    emitter: &ExecutionEventEmitter,
-) {
-    let Some(client_order_id) = report.client_order_id else {
-        return;
-    };
-
-    if has_fill {
-        state.record_held_fill(&client_order_id, report.venue_order_id);
-    } else if matches!(
-        report.order_status,
-        OrderStatus::Canceled | OrderStatus::Expired
-    ) {
-        state.accept_held_order_before_close(
-            emitter,
-            &client_order_id,
-            report.venue_order_id,
-            report.account_id,
-            report.ts_last,
-            report.ts_init,
-        );
     }
 }
 
@@ -699,35 +574,13 @@ fn status_tracked(
     if matches!(
         exec_type,
         KrakenExecType::Amended | KrakenExecType::Restated
-    ) && (state.emitted_accepted.contains(&client_order_id)
-        || (!state.in_startup_read()
-            && matches!(
-                report.order_status,
-                OrderStatus::Accepted | OrderStatus::PartiallyFilled
-            )))
+    ) && state.emitted_accepted.contains(&client_order_id)
     {
         // During the startup read the new terms go as a report, which the node applies in stream
         // order with the order's fill reports
         if state.in_startup_read() {
             restate_tracked_as_report(report, client_order_id, identity, state, emitter);
             return;
-        }
-
-        // As a trigger or a close does, an amendment of an open order no acceptance has reached
-        // yet accepts it first, unless dispatch holds the acceptance for a command still pending,
-        // which the update leaves pending. A frame stating such an order triggered or closed goes
-        // to its status below.
-        if !state.hold_acceptance(&client_order_id, venue_order_id) {
-            ensure_accepted_emitted(
-                client_order_id,
-                venue_order_id,
-                account_id,
-                identity,
-                state,
-                emitter,
-                ts_event,
-                ts_init,
-            );
         }
 
         if states_order_qty {
@@ -757,10 +610,6 @@ fn status_tracked(
 
     match report.order_status {
         OrderStatus::Accepted => {
-            if state.hold_acceptance(&client_order_id, venue_order_id) {
-                return;
-            }
-
             if !state.insert_accepted(client_order_id) {
                 // Already accepted; this is a redundant New / Restated / Status
                 // exec. The strategy already saw OrderAccepted; nothing to emit.
@@ -797,9 +646,7 @@ fn status_tracked(
             }
 
             // Stop / take-profit transition. Synthesize Accepted first if the
-            // venue compressed placement and trigger into one message. An acceptance dispatch
-            // holds goes too: the engine cannot trigger an order pending cancel, and a trigger
-            // ends the order's pending commands in any case.
+            // venue compressed placement and trigger into one message.
             ensure_accepted_emitted(
                 client_order_id,
                 venue_order_id,
@@ -840,26 +687,16 @@ fn status_tracked(
                 state.cleanup_terminal(&client_order_id);
                 return;
             }
-
-            if !state.accept_held_order_before_close(
-                emitter,
-                &client_order_id,
+            ensure_accepted_emitted(
+                client_order_id,
                 venue_order_id,
                 account_id,
+                identity,
+                state,
+                emitter,
                 ts_event,
                 ts_init,
-            ) {
-                ensure_accepted_emitted(
-                    client_order_id,
-                    venue_order_id,
-                    account_id,
-                    identity,
-                    state,
-                    emitter,
-                    ts_event,
-                    ts_init,
-                );
-            }
+            );
             let canceled = OrderCanceled::new(
                 trader_id,
                 identity.strategy_id,
@@ -881,26 +718,16 @@ fn status_tracked(
                 state.cleanup_terminal(&client_order_id);
                 return;
             }
-
-            if !state.accept_held_order_before_close(
-                emitter,
-                &client_order_id,
+            ensure_accepted_emitted(
+                client_order_id,
                 venue_order_id,
                 account_id,
+                identity,
+                state,
+                emitter,
                 ts_event,
                 ts_init,
-            ) {
-                ensure_accepted_emitted(
-                    client_order_id,
-                    venue_order_id,
-                    account_id,
-                    identity,
-                    state,
-                    emitter,
-                    ts_event,
-                    ts_init,
-                );
-            }
+            );
             let expired = OrderExpired::new(
                 trader_id,
                 identity.strategy_id,
@@ -1254,19 +1081,16 @@ fn fill_tracked(
         return;
     }
 
-    // A fill leaves a pending command pending, which the held acceptance would end
-    if !state.record_held_fill(&client_order_id, report.venue_order_id) {
-        ensure_accepted_emitted(
-            client_order_id,
-            report.venue_order_id,
-            account_id,
-            identity,
-            state,
-            emitter,
-            report.ts_event,
-            ts_init,
-        );
-    }
+    ensure_accepted_emitted(
+        client_order_id,
+        report.venue_order_id,
+        account_id,
+        identity,
+        state,
+        emitter,
+        report.ts_event,
+        ts_init,
+    );
 
     let filled = fill_report_to_order_filled(
         report,

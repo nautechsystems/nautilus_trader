@@ -730,65 +730,6 @@ ID for it, or includes an error for it. The executions stream or reconciliation
 resolves those orders. When the response reports a batch failure without a result
 array or any per-order results, each order is rejected with Kraken's error.
 
-Over REST, a successful `AddOrder` response accepts the order with the `txid` it
-returns, as a WebSocket `add_order` response does with its `order_id`.
-`AddOrderBatch` returns one result per order in request order and echoes no
-client order ID, so the adapter matches its results by position only when the
-response holds exactly one result per order. An order whose result carries a
-valid `txid` is accepted, one whose result carries only an error is rejected,
-and any other result leaves the order in flight. A REST order list goes out as
-one request per pair, split at the batch limit, one request after another, and
-each request's results are sent to the engine before the next request goes out.
-
-The response's `txid` is linked to the order, a quote-quantity order included
-while no frame has reported it, so a later executions frame that names the
-order by `order_id` alone resolves it even when its `pending_new` frame was
-lost. Unless the order has a quote quantity, no acceptance is sent once the
-executions stream has accepted or closed it. For a quote-quantity order, whose
-frames reach the engine as reports, none is sent once a frame has reported it,
-open or closed. Once the response accepts a quote-quantity order, its placement
-frames are not reported, since one can state the quantity in base units, which
-the engine would apply as a change of terms. A closing frame states that
-quantity in base units or not at all, and the engine applies it before the
-close.
-
-While the engine holds a Spot order pending cancel or pending update without
-its venue order ID, as when the command was sent, or was still queued for the
-client, while the `AddOrder` response was pending, no acceptance of the order
-reaches the engine until the command's outcome does, since the engine reads an
-acceptance as the failure of a pending command. The adapter withholds the
-acceptance of the REST response, of a WebSocket `add_order` response and of
-the stream's `new` frame, and the placement reports of a quote-quantity order,
-keeping the `txid` they name. An acceptance already sent when the engine marks
-the order pending still ends the command. A command that reaches the client
-while the engine holds the order submitted holds no acceptance, as with a
-`CancelAllOrders` command, which marks no order pending; a strategy-only
-cancel-all sends each order's cancel, which does. A refused command releases
-the acceptance unless a fill has reached the engine, which leaves the order
-partly filled. An `amended` frame applies its terms and leaves a later cancel
-pending, and a fill leaves the command pending while it gives the engine the
-`txid`. A quote-quantity order's trade reaches the engine with its frame's
-report, from which alone the engine would infer the fill a second time. A
-`canceled` or `expired` frame accepts the order before closing it unless a fill
-has reached the engine, so the closed order keeps its `txid`. A trigger accepts
-the order and ends its pending command, since the engine cannot trigger an
-order pending cancel.
-
-When the command's confirmation is lost, the in-flight check's `query_order`
-finds the order by the held `txid` among open orders and orders closed since a
-minute before the node created it, and takes the closed row when both reads
-return one. An open row stating the order accepted on its terms is not
-reported, as the engine ignores such a report for an order whose venue order ID
-it holds, so the order stays pending and the check queries again. A closed row
-without fills is reported after the held acceptance. A row with fills is
-reported with the order's trades from `TradesHistory` once they account for its
-filled quantity, so the trade's executions frame arriving later counts nothing
-again; until then the row is not reported. The open-order check, when
-`open_check_interval_secs` enables it, reconciles a held order's open row as it
-does any order's, and the engine ignores an unchanged row only for an order
-whose venue order ID it holds, so the row ends the pending command once
-`open_check_threshold_ms` has passed since the order's last update.
-
 The per-call `params={"use_ws_trade": False}` override forces a single
 command through REST regardless of the configured default. Set it on
 `SubmitOrder`, `ModifyOrder`, `CancelOrder`, `SubmitOrderList`, or
@@ -872,13 +813,10 @@ a later real fill to the inferred fill, so it can apply as a second fill and ove
 mass status at the next startup corrects it.
 
 A successful submit or edit response naming the order only by such an ID leaves the outcome ambiguous: the command is
-not rejected, and the streams or reconciliation resolve the order. A REST submit that timed out is likewise ambiguous.
-The in-flight check's `query_order` needs a venue order ID, so if a submitted order's stream frames are lost too and no
-open check (`open_check_interval_secs`) links it before the in-flight retries run out,
-`SubmissionRecoveryPolicy::ResolveLocally` closes it locally, even while the venue holds it. The default
-`SubmissionRecoveryPolicy::RetainUnresolved` instead leaves it unresolved for later venue evidence. Spot order reports
-read over REST carry no client order ID, so for Spot neither an open check nor a single-order lookup links such an
-order, and startup reconciliation imports its venue row as an external order.
+not rejected, and the streams or reconciliation resolve the order. The in-flight check's `query_order` needs a venue
+order ID, so if a submitted order's stream frames are lost too and no open check (`open_check_interval_secs`) reads it
+before the in-flight retries run out, `SubmissionRecoveryPolicy::ResolveLocally` closes it locally, even while the venue
+holds it. The default `SubmissionRecoveryPolicy::RetainUnresolved` instead leaves it unresolved for later venue evidence.
 
 A trade or fill ID that is empty, blank, not ASCII, or longer than 36 characters is handled like an unrepresentable
 venue order ID: a report row carrying one counts as unparsable, and a stream fill or public trade carrying one is
@@ -886,8 +824,7 @@ dropped. A client order ID echo that is not a valid ID, which another tool on th
 the order is identified by its venue order ID alone. A frame naming an empty or blank symbol finds no instrument, as
 one naming an unknown symbol does.
 
-`query_order` reads open orders only, so it emits no report for an order the venue has closed, unless the order's
-acceptance is held for a pending command. Under
+`query_order` reads open orders only, so it emits no report for an order the venue has closed. Under
 `RetainUnresolved`, a cancel or modify timeout restores the prior order status. When periodic open-order checks
 are enabled, bulk history in full-history mode or a targeted status query in open-only mode can recover the
 lost terminal update, subject to the configured lookback.
@@ -914,11 +851,6 @@ the order:
   and acceptance times. Futures history pages are newest first, so a page that hands
   back a continuation token reaches back to its oldest event. A spot closed-order read
   stopped at its page cap rules out none.
-- A Spot read finds an order only by its venue order ID, since the order reports
-  it reads over REST carry no client order ID. For an order whose acceptance is
-  held for a pending command, the lookup uses the `txid` the hold keeps. For any
-  other Spot order without a venue order ID, a complete read answers that the
-  venue has no such order.
 
 In full-history mode, an order a read cannot rule out is deferred again on every open-order check. In open-only
 mode, another targeted attempt requires a fresh missing-check budget. On Futures each such lookup draws one
