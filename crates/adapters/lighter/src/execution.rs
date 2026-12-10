@@ -140,7 +140,7 @@ use crate::{
     signing::{
         auth_token::{build_auth_token_for, fresh_k},
         curve::Scalar,
-        nonce::{NonceAllocation, NonceError},
+        nonce::{NonceAllocation, NonceError, NonceManager},
         tx::{
             ApproveIntegratorTxInfo, CancelAllOrdersTxInfo, CancelOrderTxInfo,
             CreateGroupedOrdersTxInfo, CreateOrderTxInfo, L2TxAttributes, ModifyOrderTxInfo,
@@ -1854,43 +1854,17 @@ impl LighterExecutionClient {
             return;
         }
 
-        let inflight = Arc::clone(&self.nonce_recovery_inflight);
-        let http_client = self.http_client.clone();
-        let dispatch = self.dispatch.clone();
-        let nonce_submission_gate = Arc::clone(&self.nonce_submission_gate);
-        let account_index = credential.account_index();
-        let api_key_index = credential.api_key_index();
+        let recovery = recover_nonce_window(
+            self.http_client.clone(),
+            Arc::clone(&self.dispatch.nonce_manager),
+            Arc::clone(&self.nonce_submission_gate),
+            Arc::clone(&self.nonce_recovery_inflight),
+            credential.account_index(),
+            credential.api_key_index(),
+        );
 
         self.spawn_task("nonce_window_recovery", async move {
-            let _refresh_guard = nonce_submission_gate.write().await;
-            let result = http_client
-                .get_next_nonce(account_index, api_key_index)
-                .await;
-            inflight.store(false, Ordering::Release);
-
-            match result {
-                Ok(response) => {
-                    // Monotonic sync, not `refresh`: a hard reset could
-                    // reissue nonces already signed into in-flight txs.
-                    let _ = dispatch.nonce_manager.sync_from_venue(
-                        account_index,
-                        api_key_index,
-                        response.nonce,
-                    );
-                    log::debug!(
-                        "Resynced Lighter nonce baseline after skip-window exhaustion: \
-                         account_index={account_index}, api_key_index={api_key_index}, \
-                         next_nonce={}",
-                        response.nonce,
-                    );
-                }
-                Err(e) => {
-                    log::error!(
-                        "Failed to resync Lighter nonce after skip-window exhaustion: {e}",
-                    );
-                }
-            }
-
+            recovery.await;
             Ok(())
         });
     }
@@ -3773,41 +3747,16 @@ impl FanoutDispatchContext {
             return;
         }
 
-        let inflight = Arc::clone(&self.nonce_recovery_inflight);
-        let http_client = self.http_client.clone();
-        let dispatch = self.dispatch.clone();
-        let nonce_submission_gate = Arc::clone(&self.nonce_submission_gate);
-        let account_index = self.credential.account_index();
-        let api_key_index = self.credential.api_key_index();
+        let recovery = recover_nonce_window(
+            self.http_client.clone(),
+            Arc::clone(&self.dispatch.nonce_manager),
+            Arc::clone(&self.nonce_submission_gate),
+            Arc::clone(&self.nonce_recovery_inflight),
+            self.credential.account_index(),
+            self.credential.api_key_index(),
+        );
 
-        let future = async move {
-            let _refresh_guard = nonce_submission_gate.write().await;
-            let result = http_client
-                .get_next_nonce(account_index, api_key_index)
-                .await;
-            inflight.store(false, Ordering::Release);
-
-            match result {
-                Ok(response) => {
-                    let _ = dispatch.nonce_manager.sync_from_venue(
-                        account_index,
-                        api_key_index,
-                        response.nonce,
-                    );
-                    log::debug!(
-                        "Resynced Lighter nonce baseline after skip-window exhaustion: \
-                         account_index={account_index}, api_key_index={api_key_index}, \
-                         next_nonce={}",
-                        response.nonce,
-                    );
-                }
-                Err(e) => {
-                    log::error!("Failed to resync Lighter nonce after skip-window exhaustion: {e}");
-                }
-            }
-        };
-
-        if let Err(e) = self.pending_tasks.spawn(future) {
+        if let Err(e) = self.pending_tasks.spawn(recovery) {
             self.nonce_recovery_inflight.store(false, Ordering::Release);
             log::warn!("Skipping Lighter nonce recovery after shutdown began: {e}");
         }
@@ -4380,6 +4329,37 @@ impl FanoutDispatchContext {
                 Some(command_id),
             ),
             _ => {}
+        }
+    }
+}
+
+async fn recover_nonce_window(
+    http_client: LighterHttpClient,
+    nonce_manager: Arc<NonceManager>,
+    submission_gate: Arc<tokio::sync::RwLock<()>>,
+    inflight: Arc<AtomicBool>,
+    account_index: i64,
+    api_key_index: u8,
+) {
+    let _refresh_guard = submission_gate.write().await;
+    let result = http_client
+        .get_next_nonce(account_index, api_key_index)
+        .await;
+    inflight.store(false, Ordering::Release);
+
+    match result {
+        Ok(response) => {
+            // Monotonic sync, not `refresh`: a hard reset could
+            // reissue nonces already signed into in-flight txs.
+            let _ = nonce_manager.sync_from_venue(account_index, api_key_index, response.nonce);
+            log::debug!(
+                "Resynced Lighter nonce baseline after skip-window exhaustion: \
+                 account_index={account_index}, api_key_index={api_key_index}, next_nonce={}",
+                response.nonce,
+            );
+        }
+        Err(e) => {
+            log::error!("Failed to resync Lighter nonce after skip-window exhaustion: {e}");
         }
     }
 }
@@ -12170,68 +12150,9 @@ fn warn_held_terminal(cloid: ClientOrderId, dispatch: &WsDispatchState, stage: &
 
 async fn recover_terminal_reports(sweep: &OrderReportSweep, context: &AckedOrderProbeContext) {
     for (index, report) in &sweep.orders {
-        let filled = report.order_status == OrderStatus::Filled;
-        if !filled
-            && !matches!(
-                report.order_status,
-                OrderStatus::Canceled | OrderStatus::Expired
-            )
-        {
-            continue;
-        }
-
-        if filled
-            && !context.dispatch.restore_cached_order(
-                report.venue_order_id,
-                *index,
-                report.instrument_id,
-            )
-        {
-            continue;
-        }
-
-        let Some(cloid) = context
-            .dispatch
-            .resolve_client_order_index_for_venue(*index, report.venue_order_id)
-        else {
+        let Some(cloid) = terminal_report_recovery_cloid(*index, report, context) else {
             continue;
         };
-
-        let Some(identity) = context.dispatch.order_identity(&cloid) else {
-            continue;
-        };
-
-        if identity.child_fill_baseline().is_some() || identity.has_inferred_fills() {
-            continue;
-        }
-
-        let held = identity.venue_order_id() == Some(report.venue_order_id)
-            && context
-                .dispatch
-                .terminals_pending
-                .lock()
-                .contains_key(&cloid);
-
-        if held {
-            let events = context.dispatch.order_events.lock();
-            release_terminal(cloid, false, &context.dispatch, &context.emitter, &events);
-        }
-
-        let accounted = identity.filled_qty();
-        let needs_trades = if filled {
-            report.filled_qty.as_decimal() > accounted
-        } else {
-            held && terminal_report_recovery_due(
-                &context.dispatch,
-                &cloid,
-                report.venue_order_id,
-                accounted,
-            )
-        };
-
-        if !needs_trades {
-            continue;
-        }
 
         let Some(market_index) = context.registry.market_index(&report.instrument_id) else {
             continue;
@@ -12254,6 +12175,66 @@ async fn recover_terminal_reports(sweep: &OrderReportSweep, context: &AckedOrder
             );
         }
     }
+}
+
+fn terminal_report_recovery_cloid(
+    index: i64,
+    report: &OrderStatusReport,
+    context: &AckedOrderProbeContext,
+) -> Option<ClientOrderId> {
+    let filled = report.order_status == OrderStatus::Filled;
+    if !filled
+        && !matches!(
+            report.order_status,
+            OrderStatus::Canceled | OrderStatus::Expired
+        )
+    {
+        return None;
+    }
+
+    if filled
+        && !context.dispatch.restore_cached_order(
+            report.venue_order_id,
+            index,
+            report.instrument_id,
+        )
+    {
+        return None;
+    }
+
+    let cloid = context
+        .dispatch
+        .resolve_client_order_index_for_venue(index, report.venue_order_id)?;
+    let identity = context.dispatch.order_identity(&cloid)?;
+    if identity.child_fill_baseline().is_some() || identity.has_inferred_fills() {
+        return None;
+    }
+
+    let held = identity.venue_order_id() == Some(report.venue_order_id)
+        && context
+            .dispatch
+            .terminals_pending
+            .lock()
+            .contains_key(&cloid);
+
+    if held {
+        let events = context.dispatch.order_events.lock();
+        release_terminal(cloid, false, &context.dispatch, &context.emitter, &events);
+    }
+
+    let accounted = identity.filled_qty();
+    let needs_trades = if filled {
+        report.filled_qty.as_decimal() > accounted
+    } else {
+        held && terminal_report_recovery_due(
+            &context.dispatch,
+            &cloid,
+            report.venue_order_id,
+            accounted,
+        )
+    };
+
+    needs_trades.then_some(cloid)
 }
 
 async fn recover_report_fills(

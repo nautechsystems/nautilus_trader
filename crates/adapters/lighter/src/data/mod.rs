@@ -1493,73 +1493,70 @@ impl DataClient for LighterDataClient {
                 return;
             }
 
-            match result.and_then(|response| http.parse_instrument_details(&response, publish)) {
-                Ok(instruments_with_status) => {
-                    let instruments: Vec<InstrumentAny> = instruments_with_status
-                        .iter()
-                        .map(|(instrument, _)| instrument.clone())
-                        .collect();
-
-                    if publish {
-                        instruments_cache.rcu(|map| {
-                            for instrument in &instruments {
-                                map.insert(instrument.id(), instrument.clone());
-                            }
-                        });
-
-                        let ws_cache: Vec<(i64, InstrumentAny)> = instruments
-                            .iter()
-                            .filter_map(|i| {
-                                registry.market_index(&i.id()).map(|idx| (idx, i.clone()))
-                            })
-                            .collect();
-
-                        if !ws_cache.is_empty() {
-                            ws.cache_instruments(ws_cache);
-                        }
-
-                        status_cache.clear();
-                        let ts_init = clock.get_time_ns();
-
-                        for (instrument, status) in &instruments_with_status {
-                            cache_lighter_instrument_status(
-                                &status_cache,
-                                instrument.id(),
-                                *status,
-                            );
-                            emit_lighter_instrument_status_if_subscribed(
-                                &sender,
-                                &status_subscriptions,
-                                instrument.id(),
-                                *status,
-                                ts_init,
-                                ts_init,
-                            );
-                        }
-
-                        for instrument in &instruments {
-                            emit_lighter_instrument(&sender, instrument);
-                        }
-                    }
-
-                    let response = DataResponse::Instruments(InstrumentsResponse::new(
-                        request_id,
-                        client_id,
-                        venue,
-                        instruments,
-                        start_nanos,
-                        end_nanos,
-                        clock.get_time_ns(),
-                        params,
-                    ));
-
-                    if let Err(e) = sender.send(DataEvent::Response(response)) {
-                        log::error!("Failed to send instruments response: {e}");
-                    }
-                }
+            let instruments_with_status = match result
+                .and_then(|response| http.parse_instrument_details(&response, publish))
+            {
+                Ok(parsed) => parsed,
                 Err(e) => {
                     log::error!("Failed to fetch Lighter instruments: {e:?}");
+                    return;
                 }
+            };
+
+            let instruments: Vec<InstrumentAny> = instruments_with_status
+                .iter()
+                .map(|(instrument, _)| instrument.clone())
+                .collect();
+
+            if publish {
+                instruments_cache.rcu(|map| {
+                    for instrument in &instruments {
+                        map.insert(instrument.id(), instrument.clone());
+                    }
+                });
+
+                let ws_cache: Vec<(i64, InstrumentAny)> = instruments
+                    .iter()
+                    .filter_map(|i| registry.market_index(&i.id()).map(|idx| (idx, i.clone())))
+                    .collect();
+
+                if !ws_cache.is_empty() {
+                    ws.cache_instruments(ws_cache);
+                }
+
+                status_cache.clear();
+                let ts_init = clock.get_time_ns();
+
+                for (instrument, status) in &instruments_with_status {
+                    cache_lighter_instrument_status(&status_cache, instrument.id(), *status);
+                    emit_lighter_instrument_status_if_subscribed(
+                        &sender,
+                        &status_subscriptions,
+                        instrument.id(),
+                        *status,
+                        ts_init,
+                        ts_init,
+                    );
+                }
+
+                for instrument in &instruments {
+                    emit_lighter_instrument(&sender, instrument);
+                }
+            }
+
+            let response = DataResponse::Instruments(InstrumentsResponse::new(
+                request_id,
+                client_id,
+                venue,
+                instruments,
+                start_nanos,
+                end_nanos,
+                clock.get_time_ns(),
+                params,
+            ));
+
+            if let Err(e) = sender.send(DataEvent::Response(response)) {
+                log::error!("Failed to send instruments response: {e}");
             }
         });
 
@@ -1599,51 +1596,52 @@ impl DataClient for LighterDataClient {
                 return;
             }
 
-            match result
+            let (instrument, status) = match result
                 .and_then(|response| http.parse_instrument_detail(response, instrument_id, publish))
             {
-                Ok((instrument, status)) => {
-                    if publish {
-                        instruments_cache.rcu(|map| {
-                            map.insert(instrument.id(), instrument.clone());
-                        });
-
-                        if let Some(market_index) = registry.market_index(&instrument.id()) {
-                            ws.cache_instrument(market_index, instrument.clone());
-                        }
-
-                        cache_lighter_instrument_status(&status_cache, instrument.id(), status);
-                        let ts_init = clock.get_time_ns();
-                        emit_lighter_instrument_status_if_subscribed(
-                            &sender,
-                            &status_subscriptions,
-                            instrument.id(),
-                            status,
-                            ts_init,
-                            ts_init,
-                        );
-
-                        emit_lighter_instrument(&sender, &instrument);
-                    }
-
-                    let response = DataResponse::Instrument(Box::new(InstrumentResponse::new(
-                        request_id,
-                        client_id,
-                        instrument.id(),
-                        instrument,
-                        start_nanos,
-                        end_nanos,
-                        clock.get_time_ns(),
-                        params,
-                    )));
-
-                    if let Err(e) = sender.send(DataEvent::Response(response)) {
-                        log::error!("Failed to send instrument response: {e}");
-                    }
-                }
+                Ok(parsed) => parsed,
                 Err(e) => {
                     log::error!("Failed to fetch Lighter instrument {instrument_id}: {e:?}");
+                    return;
                 }
+            };
+
+            if publish {
+                instruments_cache.rcu(|map| {
+                    map.insert(instrument.id(), instrument.clone());
+                });
+
+                if let Some(market_index) = registry.market_index(&instrument.id()) {
+                    ws.cache_instrument(market_index, instrument.clone());
+                }
+
+                cache_lighter_instrument_status(&status_cache, instrument.id(), status);
+                let ts_init = clock.get_time_ns();
+                emit_lighter_instrument_status_if_subscribed(
+                    &sender,
+                    &status_subscriptions,
+                    instrument.id(),
+                    status,
+                    ts_init,
+                    ts_init,
+                );
+
+                emit_lighter_instrument(&sender, &instrument);
+            }
+
+            let response = DataResponse::Instrument(Box::new(InstrumentResponse::new(
+                request_id,
+                client_id,
+                instrument.id(),
+                instrument,
+                start_nanos,
+                end_nanos,
+                clock.get_time_ns(),
+                params,
+            )));
+
+            if let Err(e) = sender.send(DataEvent::Response(response)) {
+                log::error!("Failed to send instrument response: {e}");
             }
         });
 

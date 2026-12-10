@@ -15,7 +15,7 @@
 
 //! Raw and domain HTTP clients for Lighter REST endpoints.
 
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{collections::HashMap, ops::RangeInclusive, sync::Arc, time::Duration};
 
 use jiff::Timestamp;
 use nautilus_core::{
@@ -58,10 +58,11 @@ use crate::{
         },
         models::{
             LighterAccountDetail, LighterAccountsResponse, LighterCandle, LighterCandles,
-            LighterFundings, LighterMakerOnlyApiKeys, LighterNextNonce, LighterOrderBook,
-            LighterOrderBookDetails, LighterOrderBookOrders, LighterOrderBooks, LighterOrders,
-            LighterResultCode, LighterSendTxBatchRequest, LighterSendTxBatchResponse,
-            LighterSendTxRequest, LighterSendTxResponse, LighterTrade, LighterTrades, LighterTx,
+            LighterFunding, LighterFundings, LighterMakerOnlyApiKeys, LighterNextNonce,
+            LighterOrderBook, LighterOrderBookDetails, LighterOrderBookOrders, LighterOrderBooks,
+            LighterOrders, LighterResultCode, LighterSendTxBatchRequest,
+            LighterSendTxBatchResponse, LighterSendTxRequest, LighterSendTxResponse, LighterTrade,
+            LighterTrades, LighterTx,
         },
         parse::{
             parse_candle_bar, parse_funding_rate_update,
@@ -1164,60 +1165,29 @@ impl LighterHttpClient {
         let interval_ms = resolution.interval_millis();
         let now = Timestamp::now();
 
-        if let (Some(start), Some(end)) = (start, end)
-            && start >= end
-        {
-            return Err(LighterHttpError::Parse(format!(
-                "invalid bar request range: start={start}, end={end}",
-            )));
-        }
-
-        let end = end.unwrap_or(now).min(now);
-
-        if let Some(start) = start
-            && start >= end
-        {
+        let Some(range) = HistoryRange::new(
+            start,
+            end,
+            now,
+            limit.map(|n| n as usize),
+            DEFAULT_BARS_LIMIT,
+            interval_ms,
+            "bar",
+        )?
+        else {
             return Ok(Vec::new());
-        }
+        };
 
-        let requested_limit = limit.filter(|n| *n > 0).map(|n| n as usize);
-        let target_limit = requested_limit.unwrap_or(DEFAULT_BARS_LIMIT);
-        let start_was_unspecified = start.is_none();
-        let end_ms = end.as_millisecond().max(0);
         let now_ms = now.as_millisecond();
-
-        if end_ms == 0 {
-            return Ok(Vec::new());
-        }
-
-        let start_ms = start.map_or_else(
-            || {
-                let lookback_bars = target_limit.saturating_add(1);
-                let lookback_bars = i64::try_from(lookback_bars).unwrap_or(i64::MAX);
-                let lookback_ms = interval_ms.saturating_mul(lookback_bars);
-                end_ms.saturating_sub(lookback_ms)
-            },
-            |dt| dt.as_millisecond().max(0),
-        );
-
-        if start_ms >= end_ms {
-            return Ok(Vec::new());
-        }
-
         let mut bars = Vec::new();
-        let mut cursor_ms = start_ms;
+        let mut cursor_ms = range.start_ms;
         let mut pages = 0_usize;
         let page_span_ms = interval_ms.saturating_mul(i64::from(LIGHTER_CANDLES_MAX_LIMIT));
-
-        while cursor_ms < end_ms && pages < MAX_BAR_REQUEST_PAGES {
-            if !start_was_unspecified
-                && let Some(limit) = requested_limit
-                && bars.len() >= limit
-            {
-                break;
-            }
-
-            let window_end_ms = cursor_ms.saturating_add(page_span_ms).min(end_ms);
+        while cursor_ms < range.end_ms
+            && pages < MAX_BAR_REQUEST_PAGES
+            && !range.limit_reached(bars.len())
+        {
+            let window_end_ms = cursor_ms.saturating_add(page_span_ms).min(range.end_ms);
             if window_end_ms <= cursor_ms {
                 break;
             }
@@ -1240,25 +1210,17 @@ impl LighterHttpClient {
                     .map_err(|e| LighterHttpError::Parse(e.to_string()))?;
 
                 if bar_start_ms < cursor_ms
-                    || bar_start_ms >= end_ms
+                    || bar_start_ms >= range.end_ms
                     || bar_start_ms.saturating_add(interval_ms) > now_ms
-                {
-                    continue;
-                }
-
-                if bars
-                    .last()
-                    .is_some_and(|last: &Bar| last.ts_event == bar.ts_event)
+                    || bars
+                        .last()
+                        .is_some_and(|last: &Bar| last.ts_event == bar.ts_event)
                 {
                     continue;
                 }
 
                 bars.push(bar);
-
-                if !start_was_unspecified
-                    && let Some(limit) = requested_limit
-                    && bars.len() >= limit
-                {
+                if range.limit_reached(bars.len()) {
                     break;
                 }
             }
@@ -1267,21 +1229,7 @@ impl LighterHttpClient {
             pages += 1;
         }
 
-        let limit_satisfied =
-            !start_was_unspecified && requested_limit.is_some_and(|limit| bars.len() >= limit);
-
-        if pages >= MAX_BAR_REQUEST_PAGES && cursor_ms < end_ms && !limit_satisfied {
-            return Err(LighterHttpError::HistoryIncomplete {
-                data_type: "bar",
-                pages,
-            });
-        }
-
-        if start_was_unspecified && bars.len() > target_limit {
-            bars = bars.split_off(bars.len() - target_limit);
-        }
-
-        Ok(bars)
+        range.finish(bars, cursor_ms, pages, MAX_BAR_REQUEST_PAGES, "bar")
     }
 
     /// Requests historical funding rates and parses them into Nautilus updates.
@@ -1314,63 +1262,34 @@ impl LighterHttpClient {
         let interval_ms = resolution.interval_millis();
         let now = Timestamp::now();
 
-        if let (Some(start), Some(end)) = (start, end)
-            && start >= end
-        {
-            return Err(LighterHttpError::Parse(format!(
-                "invalid funding request range: start={start}, end={end}",
-            )));
-        }
-
-        let end = end.unwrap_or(now).min(now);
-
-        if let Some(start) = start
-            && start >= end
-        {
+        let Some(range) = HistoryRange::new(
+            start,
+            end,
+            now,
+            limit,
+            DEFAULT_FUNDING_RATES_LIMIT,
+            interval_ms,
+            "funding",
+        )?
+        else {
             return Ok(Vec::new());
-        }
-
-        let requested_limit = limit.filter(|n| *n > 0);
-        let target_limit = requested_limit.unwrap_or(DEFAULT_FUNDING_RATES_LIMIT);
-        let start_was_unspecified = start.is_none();
-        let end_ms = end.as_millisecond().max(0);
-        if end_ms == 0 {
-            return Ok(Vec::new());
-        }
-
-        let start_ms = start.map_or_else(
-            || {
-                let lookback_rows = target_limit.saturating_add(1);
-                let lookback_rows = i64::try_from(lookback_rows).unwrap_or(i64::MAX);
-                let lookback_ms = interval_ms.saturating_mul(lookback_rows);
-                end_ms.saturating_sub(lookback_ms)
-            },
-            |dt| dt.as_millisecond().max(0),
-        );
-
-        if start_ms >= end_ms {
-            return Ok(Vec::new());
-        }
+        };
 
         let ts_init = self.generate_ts_init();
         let interval = Some(resolution.interval_minutes());
         let mut funding_rates = Vec::new();
-        let mut cursor_ms = start_ms;
+        let mut cursor_ms = range.start_ms;
         let mut pages = 0_usize;
         // `cap - 1`, not `cap`: the endpoint excludes `end_timestamp`, so a
         // full-cap span with `count_back = cap` would drop the row at the cursor.
         let page_span_ms =
             interval_ms.saturating_mul(i64::from(LIGHTER_FUNDINGS_MAX_LIMIT.saturating_sub(1)));
 
-        while cursor_ms < end_ms && pages < MAX_FUNDING_REQUEST_PAGES {
-            if !start_was_unspecified
-                && let Some(limit) = requested_limit
-                && funding_rates.len() >= limit
-            {
-                break;
-            }
-
-            let window_end_ms = cursor_ms.saturating_add(page_span_ms).min(end_ms);
+        while cursor_ms < range.end_ms
+            && pages < MAX_FUNDING_REQUEST_PAGES
+            && !range.limit_reached(funding_rates.len())
+        {
+            let window_end_ms = cursor_ms.saturating_add(page_span_ms).min(range.end_ms);
             if window_end_ms <= cursor_ms {
                 break;
             }
@@ -1385,21 +1304,14 @@ impl LighterHttpClient {
 
             let response = self.get_fundings(&query).await?;
 
-            let mut page = Vec::with_capacity(response.fundings.len());
-            for funding in &response.fundings {
-                let update = parse_funding_rate_update(funding, instrument.id(), interval, ts_init)
-                    .map_err(LighterHttpError::from)?;
-                let timestamp_ms = i64::try_from(update.ts_event.as_u64() / 1_000_000)
-                    .map_err(|e| LighterHttpError::Parse(e.to_string()))?;
+            let page = parse_funding_rates_in_range(
+                &response.fundings,
+                instrument.id(),
+                interval,
+                ts_init,
+                cursor_ms..=range.end_ms,
+            )?;
 
-                if timestamp_ms < cursor_ms || timestamp_ms > end_ms {
-                    continue;
-                }
-
-                page.push(update);
-            }
-
-            page.sort_by_key(|rate| rate.ts_event);
             for update in page {
                 if funding_rates
                     .last()
@@ -1409,11 +1321,7 @@ impl LighterHttpClient {
                 }
 
                 funding_rates.push(update);
-
-                if !start_was_unspecified
-                    && let Some(limit) = requested_limit
-                    && funding_rates.len() >= limit
-                {
+                if range.limit_reached(funding_rates.len()) {
                     break;
                 }
             }
@@ -1422,21 +1330,13 @@ impl LighterHttpClient {
             pages += 1;
         }
 
-        let limit_satisfied = !start_was_unspecified
-            && requested_limit.is_some_and(|limit| funding_rates.len() >= limit);
-
-        if pages >= MAX_FUNDING_REQUEST_PAGES && cursor_ms < end_ms && !limit_satisfied {
-            return Err(LighterHttpError::HistoryIncomplete {
-                data_type: "funding rate",
-                pages,
-            });
-        }
-
-        if start_was_unspecified && funding_rates.len() > target_limit {
-            funding_rates = funding_rates.split_off(funding_rates.len() - target_limit);
-        }
-
-        Ok(funding_rates)
+        range.finish(
+            funding_rates,
+            cursor_ms,
+            pages,
+            MAX_FUNDING_REQUEST_PAGES,
+            "funding rate",
+        )
     }
 
     /// Requests all instruments from Lighter order book metadata.
@@ -1666,6 +1566,112 @@ impl LighterHttpClient {
     }
 }
 
+fn parse_funding_rates_in_range(
+    fundings: &[LighterFunding],
+    instrument_id: InstrumentId,
+    interval: Option<u16>,
+    ts_init: UnixNanos,
+    range_ms: RangeInclusive<i64>,
+) -> LighterHttpResult<Vec<FundingRateUpdate>> {
+    let mut page = Vec::with_capacity(fundings.len());
+    for funding in fundings {
+        let update = parse_funding_rate_update(funding, instrument_id, interval, ts_init)
+            .map_err(LighterHttpError::from)?;
+        let timestamp_ms = i64::try_from(update.ts_event.as_u64() / 1_000_000)
+            .map_err(|e| LighterHttpError::Parse(e.to_string()))?;
+
+        if range_ms.contains(&timestamp_ms) {
+            page.push(update);
+        }
+    }
+
+    page.sort_by_key(|rate| rate.ts_event);
+    Ok(page)
+}
+
+struct HistoryRange {
+    start_ms: i64,
+    end_ms: i64,
+    limit: HistoryLimit,
+}
+
+enum HistoryLimit {
+    Earliest(Option<usize>),
+    Latest(usize),
+}
+
+impl HistoryRange {
+    fn new(
+        start: Option<Timestamp>,
+        end: Option<Timestamp>,
+        now: Timestamp,
+        limit: Option<usize>,
+        default_limit: usize,
+        interval_ms: i64,
+        data_type: &str,
+    ) -> LighterHttpResult<Option<Self>> {
+        if let (Some(start), Some(end)) = (start, end)
+            && start >= end
+        {
+            return Err(LighterHttpError::Parse(format!(
+                "invalid {data_type} request range: start={start}, end={end}",
+            )));
+        }
+
+        let end = end.unwrap_or(now).min(now);
+
+        if start.is_some_and(|start| start >= end) {
+            return Ok(None);
+        }
+
+        let end_ms = end.as_millisecond().max(0);
+        if end_ms == 0 {
+            return Ok(None);
+        }
+
+        let limit = limit.filter(|n| *n > 0);
+        let (start_ms, limit) = if let Some(start) = start {
+            (start.as_millisecond().max(0), HistoryLimit::Earliest(limit))
+        } else {
+            let limit = limit.unwrap_or(default_limit);
+            let lookback = i64::try_from(limit.saturating_add(1)).unwrap_or(i64::MAX);
+            let start_ms = end_ms.saturating_sub(interval_ms.saturating_mul(lookback));
+            (start_ms, HistoryLimit::Latest(limit))
+        };
+
+        Ok((start_ms < end_ms).then_some(Self {
+            start_ms,
+            end_ms,
+            limit,
+        }))
+    }
+
+    fn limit_reached(&self, rows: usize) -> bool {
+        matches!(self.limit, HistoryLimit::Earliest(Some(limit)) if rows >= limit)
+    }
+
+    fn finish<T>(
+        &self,
+        mut rows: Vec<T>,
+        cursor_ms: i64,
+        pages: usize,
+        page_cap: usize,
+        data_type: &'static str,
+    ) -> LighterHttpResult<Vec<T>> {
+        if pages >= page_cap && cursor_ms < self.end_ms && !self.limit_reached(rows.len()) {
+            return Err(LighterHttpError::HistoryIncomplete { data_type, pages });
+        }
+
+        if let HistoryLimit::Latest(limit) = self.limit
+            && rows.len() > limit
+        {
+            rows = rows.split_off(rows.len() - limit);
+        }
+
+        Ok(rows)
+    }
+}
+
 fn venue_error(code: i32, message: Option<&str>, default_message: &str) -> LighterHttpError {
     LighterHttpError::Venue {
         code: i64::from(code),
@@ -1678,6 +1684,32 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
+
+    #[rstest]
+    #[case::equal_future_bounds(3_000, 3_000, true)]
+    #[case::valid_future_range(3_000, 4_000, false)]
+    fn test_history_range_distinguishes_invalid_and_empty_requests(
+        #[case] start_ms: i64,
+        #[case] end_ms: i64,
+        #[case] invalid: bool,
+    ) {
+        let start = Timestamp::from_millisecond(start_ms).unwrap();
+        let end = Timestamp::from_millisecond(end_ms).unwrap();
+        let now = Timestamp::from_millisecond(2_000).unwrap();
+        let result = HistoryRange::new(Some(start), Some(end), now, None, 10, 1_000, "bar");
+        if invalid {
+            let Some(LighterHttpError::Parse(message)) = result.err() else {
+                panic!("expected a history range parse error");
+            };
+
+            assert_eq!(
+                message,
+                format!("invalid bar request range: start={start}, end={end}")
+            );
+        } else {
+            assert!(result.is_ok_and(|range| range.is_none()));
+        }
+    }
 
     #[rstest]
     fn test_parse_response_does_not_register_live_markets() {
