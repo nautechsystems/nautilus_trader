@@ -65,6 +65,7 @@ pub(crate) fn validate_marker(instrument: &dyn Instrument, codes: &[String]) -> 
     Ok(())
 }
 
+#[cfg(feature = "postgres")]
 pub(crate) fn currency_references(instrument: &dyn Instrument) -> Vec<String> {
     let mut references = [
         instrument.base_currency(),

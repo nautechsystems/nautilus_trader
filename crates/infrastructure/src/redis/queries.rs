@@ -243,7 +243,7 @@ impl DatabaseQueries {
         key: &str,
         codes: &[String],
         payloads: &[Bytes],
-        references: &[String],
+        references: &[Currency],
         migration: Option<&InstrumentMigration>,
     ) -> anyhow::Result<()> {
         let instrument = key.starts_with("instruments:");
@@ -263,16 +263,13 @@ impl DatabaseQueries {
         let contracts = Self::contract_bindings(trader_key, encoding, &payloads[..codes.len()])?;
         let contract_offset = keys.len();
         keys.extend(contracts.iter().map(|(key, _)| key.clone()));
-        let write_count = keys.len();
-        let references = references
-            .iter()
-            .filter(|code| !codes.contains(code))
-            .collect::<Vec<_>>();
+        let mut references = references.to_vec();
+        references.retain(|currency| !codes.iter().any(|code| currency.code == code.as_str()));
         let reference_offset = keys.len();
         keys.extend(
             references
                 .iter()
-                .map(|code| format!("{trader_key}:currencies:{code}")),
+                .map(|currency| format!("{trader_key}:currencies:{currency}")),
         );
 
         for _ in 0..4 {
@@ -291,7 +288,11 @@ impl DatabaseQueries {
             )
             .await?;
 
-            Self::check_currency_references(encoding, &previous[reference_offset..])?;
+            let reference_records = Self::check_currency_references(
+                encoding,
+                &references,
+                &previous[reference_offset..],
+            )?;
 
             if instrument {
                 Self::check_instrument_replacement(
@@ -313,7 +314,10 @@ impl DatabaseQueries {
                     .map(|(_, code)| Bytes::copy_from_slice(code.as_bytes())),
             );
 
-            replacement.resize(keys.len(), Bytes::new());
+            // Store the references with the record, so a lost currency write cannot leave the record
+            // without them
+            replacement.extend(reference_records);
+
             // Compare every snapshot before the single MSET, so a conflict writes nothing
             let mut command = redis::cmd("EVAL");
             command
@@ -322,7 +326,7 @@ impl DatabaseQueries {
                     -- Keep command error codes intact on Redis 6.x
                     local value = redis.pcall('GET', KEYS[i])
                     if type(value) == 'table' and value.err then return value end
-                    local offset = 1 + (i - 1) * 3
+                    local offset = (i - 1) * 3
                     if ARGV[offset + 1] == '0' then
                         if value then return 0 end
                     elseif value ~= ARGV[offset + 2] then
@@ -330,17 +334,16 @@ impl DatabaseQueries {
                     end
                 end
                 local values = {}
-                for i = 1, tonumber(ARGV[1]) do
+                for i = 1, #KEYS do
                     values[#values + 1] = KEYS[i]
-                    values[#values + 1] = ARGV[(i - 1) * 3 + 4]
+                    values[#values + 1] = ARGV[i * 3]
                 end
                 redis.call('MSET', unpack(values))
                 return 1
             ",
                 )
                 .arg(keys.len())
-                .arg(&keys)
-                .arg(write_count);
+                .arg(&keys);
 
             for (old, new) in previous.iter().zip(&replacement) {
                 command
@@ -358,12 +361,22 @@ impl DatabaseQueries {
         anyhow::bail!("Token dependencies changed concurrently; retry the write")
     }
 
+    /// Returns the record to store for each reference: the one stored, or a new one.
     #[cfg(feature = "defi")]
     fn check_currency_references(
         encoding: SerializationEncoding,
+        references: &[Currency],
         previous: &[Option<Bytes>],
-    ) -> anyhow::Result<()> {
-        for bytes in previous.iter().flatten() {
+    ) -> anyhow::Result<Vec<Bytes>> {
+        let mut records = Vec::with_capacity(references.len());
+
+        for (currency, stored) in references.iter().zip(previous) {
+            let Some(bytes) = stored else {
+                let record = CurrencyRecord::from(currency);
+                records.push(Bytes::from(Self::serialize_payload(encoding, &record)?));
+                continue;
+            };
+
             let value: Value =
                 Self::deserialize_payload(encoding, bytes).map_err(integrity_error)?;
 
@@ -372,9 +385,11 @@ impl DatabaseQueries {
                     "Instrument token dependencies differ from persisted currency definitions",
                 ));
             }
+
+            records.push(bytes.clone());
         }
 
-        Ok(())
+        Ok(records)
     }
 
     #[cfg(feature = "defi")]

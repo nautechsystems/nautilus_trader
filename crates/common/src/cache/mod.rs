@@ -2618,16 +2618,6 @@ impl Cache {
         Ok(())
     }
 
-    /// The currencies an account state references: its balances, its margins and its base currency.
-    fn state_currencies(state: &AccountState) -> impl Iterator<Item = Currency> + '_ {
-        state
-            .balances
-            .iter()
-            .map(|balance| balance.currency)
-            .chain(state.margins.iter().map(|margin| margin.currency))
-            .chain(state.base_currency)
-    }
-
     /// Persists the currencies an account references, so a restart can restore them.
     ///
     /// An account can hold collateral in a currency no instrument carries, and a `Currency`
@@ -2639,7 +2629,7 @@ impl Cache {
             return Ok(());
         };
 
-        for currency in Self::state_currencies(&state) {
+        for currency in state.currencies() {
             self.add_currency(currency)?;
         }
 
@@ -3692,7 +3682,7 @@ impl Cache {
         // Retain an account taken out by the caller even if a referenced currency fails validation
         let currencies: Vec<Currency> = account
             .last_event()
-            .map_or_default(|state| Self::state_currencies(&state).collect());
+            .map_or_default(|state| state.currencies().collect());
         self.cache_account_owned(account);
 
         for currency in currencies {
@@ -3735,7 +3725,7 @@ impl Cache {
 
         // The event carries every currency the account references after it, so the account
         // itself is not cloned on this path.
-        for currency in Self::state_currencies(event) {
+        for currency in event.currencies() {
             self.add_currency(currency)?;
         }
 
