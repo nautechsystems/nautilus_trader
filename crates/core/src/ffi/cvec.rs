@@ -194,7 +194,6 @@ impl Display for CVec {
 ////////////////////////////////////////////////////////////////////////////////
 
 /// Construct a new *empty* [`CVec`] value for use as initialiser/sentinel in foreign code.
-#[cfg(feature = "ffi")]
 #[unsafe(no_mangle)]
 pub extern "C" fn cvec_new() -> CVec {
     abort_on_panic(CVec::empty)

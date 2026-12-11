@@ -109,7 +109,7 @@ pub fn deserialize_optional<'de, D: Deserializer<'de>>(
 /// - Representing the value requires rounding.
 pub fn deserialize_json<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Decimal, D::Error> {
     let raw = Box::<RawValue>::deserialize(deserializer)?;
-    parse_json(&raw).map_err(D::Error::custom)
+    parse_json(&raw)
 }
 
 /// Deserializes an optional exact JSON decimal, accepting null as `None`.
@@ -123,7 +123,7 @@ pub fn deserialize_optional_json<'de, D: Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Option<Decimal>, D::Error> {
     Option::<Box<RawValue>>::deserialize(deserializer)?
-        .map(|raw| parse_json(&raw).map_err(D::Error::custom))
+        .map(|raw| parse_json(&raw))
         .transpose()
 }
 
@@ -246,9 +246,9 @@ pub fn parse(value: &str) -> Result<Decimal, rust_decimal::Error> {
     Decimal::try_from_i128_with_scale(if negative { -mantissa } else { mantissa }, scale)
 }
 
-fn parse_json(raw: &RawValue) -> Result<Decimal, String> {
-    let text = json_token_text(raw).map_err(|e| e.to_string())?;
-    parse(&text).map_err(|e| e.to_string())
+fn parse_json<E: Error>(raw: &RawValue) -> Result<Decimal, E> {
+    let text = json_token_text(raw).map_err(E::custom)?;
+    parse(&text).map_err(E::custom)
 }
 
 struct ExactDecimalVisitor;

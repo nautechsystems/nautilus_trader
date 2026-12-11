@@ -46,10 +46,7 @@ use std::{
 #[cfg(all(feature = "simulation", madsim))]
 use madsim::{runtime::Runtime, time::TimeHandle};
 
-use crate::{
-    DurationNanos, UnixNanos,
-    datetime::{NANOSECONDS_IN_MICROSECOND, NANOSECONDS_IN_MILLISECOND, NANOSECONDS_IN_SECOND},
-};
+use crate::{DurationNanos, UnixNanos, datetime::NANOSECONDS_IN_SECOND};
 
 /// Global atomic time in **real-time mode** for use across the system.
 ///
@@ -243,13 +240,13 @@ impl AtomicTime {
     /// Returns the current time as microseconds.
     #[must_use]
     pub fn get_time_us(&self) -> u64 {
-        self.get_time_ns().as_u64() / NANOSECONDS_IN_MICROSECOND
+        self.get_time_ns().as_micros()
     }
 
     /// Returns the current time as milliseconds.
     #[must_use]
     pub fn get_time_ms(&self) -> u64 {
-        self.get_time_ns().as_u64() / NANOSECONDS_IN_MILLISECOND
+        self.get_time_ns().as_millis()
     }
 
     /// Returns the current time as seconds.
@@ -783,6 +780,14 @@ mod tests {
     fn test_get_time_static_mode_returns_exact_seconds() {
         let time = AtomicTime::new(false, UnixNanos::from(1_000_000_000_000_000_000));
         assert_eq!(time.get_time(), 1_000_000_000.0);
+    }
+
+    #[rstest]
+    fn test_get_time_us_and_ms_static_mode_truncate() {
+        let time = AtomicTime::new(false, UnixNanos::from(1_234_567_890_123_456_789));
+
+        assert_eq!(time.get_time_us(), 1_234_567_890_123_456);
+        assert_eq!(time.get_time_ms(), 1_234_567_890_123);
     }
 
     #[rstest]

@@ -84,12 +84,12 @@ pub fn linear_weight(x1: f64, x2: f64, x: f64) -> f64 {
 
 /// Performs linear interpolation using a weight factor.
 ///
-/// Given ordinates `y1` and `y2` and a weight `x1_diff`, computes the
-/// interpolated value using the formula: `y1 + x1_diff * (y2 - y1)`.
+/// Given ordinates `y1` and `y2` and a `weight`, computes the
+/// interpolated value using the formula: `y1 + weight * (y2 - y1)`.
 #[inline]
 #[must_use]
-pub fn linear_weighting(y1: f64, y2: f64, x1_diff: f64) -> f64 {
-    x1_diff.mul_add(y2 - y1, y1)
+pub fn linear_weighting(y1: f64, y2: f64, weight: f64) -> f64 {
+    weight.mul_add(y2 - y1, y1)
 }
 
 /// Finds the position for interpolation in a sorted array.
@@ -102,17 +102,11 @@ pub fn linear_weighting(y1: f64, y2: f64, x1_diff: f64) -> f64 {
 /// - For empty arrays, returns 0
 /// - For single-element arrays, always returns index 0, regardless of whether `x > xs[0]`
 /// - For values below the minimum, returns 0
-/// - For values at or above the maximum, returns `xs.len() - 1`
+/// - For values above the maximum, returns `xs.len() - 1`
 #[inline]
 #[must_use]
 pub fn pos_search(x: f64, xs: &[f64]) -> usize {
-    if xs.is_empty() {
-        return 0;
-    }
-
-    let n_elem = xs.len();
-    let pos = xs.partition_point(|&val| val < x);
-    pos.saturating_sub(1).min(n_elem - 1)
+    xs.partition_point(|&val| val < x).saturating_sub(1)
 }
 
 /// Evaluates the quadratic Lagrange polynomial defined by three points.
@@ -156,9 +150,15 @@ pub fn quad_polynomial(x: f64, x0: f64, x1: f64, x2: f64, y0: f64, y1: f64, y2: 
 
 /// Performs quadratic interpolation for the point `x` given vectors of abscissas `xs` and ordinates `ys`.
 ///
+/// `xs` must be sorted in ascending order; the result for unsorted `xs` is meaningless. A point
+/// at or beyond either end of `xs` returns that end's ordinate.
+///
 /// # Panics
 ///
-/// Panics if `xs.len() < 3` or `xs.len() != ys.len()`.
+/// Panics if:
+/// - The length of `xs` is less than 3 or differs from the length of `ys`.
+/// - The point `x` is NaN, or a value that the polynomial evaluation uses is non-finite.
+/// - Two abscissas that the polynomial evaluation uses are too close for stable interpolation.
 #[must_use]
 pub fn quadratic_interpolation(x: f64, xs: &[f64], ys: &[f64]) -> f64 {
     let n_elem = xs.len();

@@ -88,9 +88,7 @@ impl UUID4 {
         #[cfg(not(all(feature = "simulation", madsim)))]
         rand::rng().fill_bytes(&mut bytes);
 
-        bytes[6] = (bytes[6] & 0x0f) | 0x40; // Set the version to 4
-        bytes[8] = (bytes[8] & 0x3f) | 0x80; // Set the variant to RFC 4122
-
+        set_v4_bits(&mut bytes);
         bytes
     }
 
@@ -100,8 +98,7 @@ impl UUID4 {
     /// so any 16 bytes produce a valid v4 UUID.
     #[must_use]
     pub fn from_bytes(mut bytes: [u8; 16]) -> Self {
-        bytes[6] = (bytes[6] & 0x0f) | 0x40;
-        bytes[8] = (bytes[8] & 0x3f) | 0x80;
+        set_v4_bits(&mut bytes);
 
         Self {
             value: format_uuid4_bytes(bytes),
@@ -299,6 +296,11 @@ impl<'de> Deserialize<'de> for UUID4 {
         let uuid4_str: std::borrow::Cow<'de, str> = Deserialize::deserialize(deserializer)?;
         uuid4_str.as_ref().parse().map_err(serde::de::Error::custom)
     }
+}
+
+fn set_v4_bits(bytes: &mut [u8; 16]) {
+    bytes[6] = (bytes[6] & 0x0f) | 0x40; // Set the version to 4
+    bytes[8] = (bytes[8] & 0x3f) | 0x80; // Set the variant to RFC 4122
 }
 
 fn format_uuid4_bytes(bytes: [u8; 16]) -> [u8; UUID4_LEN] {

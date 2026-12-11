@@ -63,13 +63,14 @@ pub unsafe fn pystr_to_string(ptr: *mut ffi::PyObject) -> String {
 ///
 /// # Panics
 ///
-/// Panics if `ptr` is null.
+/// Panics if:
+/// - The pointer `ptr` is null.
+/// - The C string contains invalid UTF-8.
 #[must_use]
 pub unsafe fn cstr_to_ustr(ptr: *const c_char) -> Ustr {
-    assert!(!ptr.is_null(), "`ptr` was NULL");
     // SAFETY: Caller guarantees ptr is valid per function contract
-    let cstr = unsafe { CStr::from_ptr(ptr) };
-    Ustr::from(cstr.to_str().expect("CStr::from_ptr failed"))
+    let value = unsafe { cstr_as_str(ptr) };
+    Ustr::from(value)
 }
 
 /// Convert a C string pointer into a borrowed byte slice.

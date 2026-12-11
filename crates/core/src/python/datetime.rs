@@ -30,6 +30,8 @@ use crate::{
 
 /// Converts seconds to nanoseconds (ns), rounding to the nearest nanosecond.
 ///
+/// Returns 0 for a negative input.
+///
 /// # Errors
 ///
 /// Returns an error if `secs` is non-finite or cannot be represented as `u64` nanoseconds.
@@ -40,6 +42,8 @@ pub fn py_secs_to_nanos(secs: f64) -> PyResult<u64> {
 }
 
 /// Converts seconds to milliseconds (ms), rounding to the nearest millisecond.
+///
+/// Returns 0 for a negative input.
 ///
 /// # Errors
 ///
@@ -129,7 +133,9 @@ pub fn py_unix_nanos_to_iso8601(
 ///
 /// # Errors
 ///
-/// Returns an error if the date is invalid.
+/// Returns an error if:
+/// - The date is invalid.
+/// - The weekday falls before the UNIX epoch or past the `UnixNanos` range.
 #[gen_stub_pyfunction(module = "nautilus_trader.core")]
 #[pyfunction(name = "last_weekday_nanos")]
 pub fn py_last_weekday_nanos(year: i32, month: u32, day: u32) -> PyResult<u64> {

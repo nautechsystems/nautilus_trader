@@ -21,11 +21,14 @@
 
 use std::{
     collections::hash_map::DefaultHasher,
-    ffi::{CStr, c_char},
+    ffi::c_char,
     hash::{Hash, Hasher},
 };
 
-use crate::{UUID4, ffi::abort_on_panic};
+use crate::{
+    UUID4,
+    ffi::{abort_on_panic, string::cstr_as_str},
+};
 
 /// Generate a new random (version-4) UUID and return it by value.
 #[unsafe(no_mangle)]
@@ -41,14 +44,15 @@ pub extern "C" fn uuid4_new() -> UUID4 {
 ///
 /// # Panics
 ///
-/// Panics if `ptr` cannot be cast to a valid C string.
+/// Panics if:
+/// - The pointer `ptr` is null.
+/// - The C string contains invalid UTF-8.
+/// - The string is not a valid RFC 4122 version 4 UUID.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn uuid4_from_cstr(ptr: *const c_char) -> UUID4 {
     abort_on_panic(|| {
-        assert!(!ptr.is_null(), "`ptr` was NULL");
         // SAFETY: Caller guarantees ptr is valid per function contract
-        let cstr = unsafe { CStr::from_ptr(ptr) };
-        let value = cstr.to_str().expect("Failed to convert C string to UTF-8");
+        let value = unsafe { cstr_as_str(ptr) };
         UUID4::from(value)
     })
 }
@@ -80,7 +84,7 @@ pub extern "C" fn uuid4_hash(uuid: &UUID4) -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use std::ffi::CString;
+    use std::ffi::{CStr, CString};
 
     use rstest::*;
     use uuid::{self, Uuid};

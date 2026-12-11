@@ -168,11 +168,7 @@ impl StackStr {
     /// - `bytes` exceeds 36 bytes (excluding trailing null terminator).
     pub fn from_bytes(bytes: &[u8]) -> CorrectnessResult<Self> {
         // Strip trailing null terminator if present
-        let bytes = if bytes.last() == Some(&0) {
-            &bytes[..bytes.len() - 1]
-        } else {
-            bytes
-        };
+        let bytes = bytes.strip_suffix(&[0]).unwrap_or(bytes);
 
         let s = std::str::from_utf8(bytes).map_err(|e| CorrectnessError::PredicateViolation {
             message: format!("Invalid UTF-8: {e}"),

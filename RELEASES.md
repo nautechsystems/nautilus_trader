@@ -78,6 +78,9 @@ Released on TBD (UTC).
 - Fixed Python execution clients dropping instrument updates during startup (#5716), thanks for reporting @wmysteel
 - Fixed Arrow display panics in `defi` builds for high-precision balances, margins, and order prices
 - Fixed Arrow display of sentinel prices in order status reports to emit `NaN`
+- Fixed `UnixNanos` parsing and date arithmetic reporting overflowing timestamps as negative
+- Fixed `UnixNanos` parsing of an empty string reporting out of range instead of an invalid format
+- Fixed `min_increment_precision_from_str` disagreeing with the plain decimal form for scientific notation
 - Fixed Aperiodic WebSocket Slippage row loss when `slippage_mean` cannot be represented exactly as a `Decimal`
 - Fixed Aperiodic WebSocket replay gaps caused by stopping after the first truncated page
 - Fixed Architect AX loading delisted instruments into the instrument catalog
@@ -132,6 +135,7 @@ Released on TBD (UTC).
 - Reduced stack use for empty callback drains
 - Refined live execution report collection, missing-order checks, and fill reconciliation
 - Refined message bus subscription lookup, endpoint dispatch, topic getters, and backing shutdown
+- Refined core time conversions, decimal deserialization, and FFI string conversions
 - Optimized backtest `LAST` and `MID` bar execution by skipping unused trade ID generation
 - Optimized backtest command settlement by skipping empty callback drains
 - Optimized in-order queued callback insertion

@@ -34,11 +34,7 @@ use serde_json::Value;
 pub fn serialize(value: &mut Value, iso8601: bool) -> anyhow::Result<()> {
     match value {
         Value::Object(map) => {
-            let string_info = has_string_info(map);
-            for (key, value) in map
-                .iter_mut()
-                .filter(|(key, _)| !is_opaque(key, string_info))
-            {
+            for (key, value) in rewritable_entries(map) {
                 if is_timestamp(key)
                     && let Some(nanos) = value
                         .as_u64()
@@ -80,11 +76,7 @@ pub fn serialize(value: &mut Value, iso8601: bool) -> anyhow::Result<()> {
 pub fn deserialize(value: &mut Value) -> anyhow::Result<()> {
     match value {
         Value::Object(map) => {
-            let string_info = has_string_info(map);
-            for (key, value) in map
-                .iter_mut()
-                .filter(|(key, _)| !is_opaque(key, string_info))
-            {
+            for (key, value) in rewritable_entries(map) {
                 if is_timestamp(key)
                     && let Value::String(text) = value
                 {
@@ -115,15 +107,15 @@ fn is_timestamp(key: &str) -> bool {
     key.starts_with("ts_") || matches!(key, "expire_time" | "expire_time_ns")
 }
 
-fn has_string_info(map: &serde_json::Map<String, Value>) -> bool {
-    matches!(
+fn rewritable_entries(
+    map: &mut serde_json::Map<String, Value>,
+) -> impl Iterator<Item = (&String, &mut Value)> {
+    let string_info = matches!(
         map.get("type").and_then(Value::as_str),
         Some("OrderFilled" | "OrderFillVoided")
-    )
-}
-
-fn is_opaque(key: &str, string_info: bool) -> bool {
-    key == "exec_algorithm_params" || (string_info && key == "info")
+    );
+    map.iter_mut()
+        .filter(move |(key, _)| *key != "exec_algorithm_params" && !(string_info && *key == "info"))
 }
 
 #[cfg(test)]
@@ -164,6 +156,36 @@ mod tests {
             error.to_string(),
             "timestamp is outside the unsigned nanosecond range"
         );
+    }
+
+    #[rstest]
+    #[case("OrderFilled", serde_json::json!(123))]
+    #[case("OrderFillVoided", serde_json::json!(123))]
+    #[case("OrderAccepted", serde_json::json!("123"))]
+    fn test_serialize_preserves_info_map_only_for_fill_events(
+        #[case] event_type: &str,
+        #[case] expected_ts: Value,
+    ) {
+        let mut value = serde_json::json!({"type": event_type, "info": {"ts_venue": 123}});
+
+        serialize(&mut value, false).unwrap();
+
+        assert_eq!(value["info"]["ts_venue"], expected_ts);
+    }
+
+    #[rstest]
+    #[case("OrderFilled", serde_json::json!("123"))]
+    #[case("OrderFillVoided", serde_json::json!("123"))]
+    #[case("OrderAccepted", serde_json::json!(123))]
+    fn test_deserialize_preserves_info_map_only_for_fill_events(
+        #[case] event_type: &str,
+        #[case] expected_ts: Value,
+    ) {
+        let mut value = serde_json::json!({"type": event_type, "info": {"ts_venue": "123"}});
+
+        deserialize(&mut value).unwrap();
+
+        assert_eq!(value["info"]["ts_venue"], expected_ts);
     }
 
     #[rstest]

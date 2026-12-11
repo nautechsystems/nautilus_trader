@@ -154,7 +154,6 @@ where
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn precision_from_cstr(ptr: *const c_char) -> u8 {
     abort_on_panic(|| {
-        assert!(!ptr.is_null(), "`ptr` was NULL");
         // SAFETY: Caller guarantees ptr is valid per function contract
         let s = unsafe { cstr_as_str(ptr) };
         precision_from_v1_str(s)
@@ -173,7 +172,6 @@ pub unsafe extern "C" fn precision_from_cstr(ptr: *const c_char) -> u8 {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn min_increment_precision_from_cstr(ptr: *const c_char) -> u8 {
     abort_on_panic(|| {
-        assert!(!ptr.is_null(), "`ptr` was NULL");
         // SAFETY: Caller guarantees ptr is valid per function contract
         let s = unsafe { cstr_as_str(ptr) };
         min_increment_precision_from_str(s)
