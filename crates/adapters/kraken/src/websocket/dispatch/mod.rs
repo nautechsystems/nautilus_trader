@@ -319,8 +319,9 @@ pub struct WsDispatchState {
     /// Terminal spot frames whose symbol dispatch could not resolve, kept for the REST reply that
     /// links their order.
     ///
-    /// Spot dispatch holds this lock through each frame, and a REST reply while it links its order,
-    /// so such a frame either resolves through the link or is kept for it.
+    /// Spot dispatch holds this lock through each frame, and a REST reply while it links its order
+    /// and dispatches the order's close, so such a frame either resolves through the link or is
+    /// kept for it.
     unlinked_closes: Mutex<UnlinkedCloses>,
     /// The client's startup read, open from connect until the client's startup mass status takes
     /// it, or a failed mass status or a trading command, which the trader sends only after startup

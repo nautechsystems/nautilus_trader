@@ -71,8 +71,31 @@ pub fn execution(
     account_id: AccountId,
     ts_init: UnixNanos,
 ) {
-    let mut unlinked_closes = state.unlinked_closes.lock();
+    execution_locked(
+        exec,
+        state,
+        &mut state.unlinked_closes.lock(),
+        emitter,
+        instruments,
+        truncated_id_map,
+        order_qty_cache,
+        account_id,
+        ts_init,
+    );
+}
 
+#[expect(clippy::too_many_arguments)]
+fn execution_locked(
+    exec: &KrakenWsExecutionData,
+    state: &WsDispatchState,
+    unlinked_closes: &mut UnlinkedCloses,
+    emitter: &ExecutionEventEmitter,
+    instruments: &Arc<AtomicMap<InstrumentId, InstrumentAny>>,
+    truncated_id_map: &Arc<AtomicMap<String, ClientOrderId>>,
+    order_qty_cache: &Arc<AtomicMap<String, Decimal>>,
+    account_id: AccountId,
+    ts_init: UnixNanos,
+) {
     if let Some(order_type) = exec.order_type {
         state.record_venue_order_type(&exec.order_id, order_type);
     }
@@ -80,7 +103,7 @@ pub fn execution(
     execution_inner(
         exec,
         state,
-        &mut unlinked_closes,
+        unlinked_closes,
         emitter,
         instruments,
         truncated_id_map,
@@ -115,16 +138,15 @@ pub(crate) fn link_submitted_order(
     account_id: AccountId,
     ts_init: UnixNanos,
 ) {
-    let close = {
-        let mut unlinked_closes = state.unlinked_closes.lock();
-        state.cache_submitted_order(venue_order_id, client_order_id);
-        unlinked_closes.remove(&venue_order_id.to_string())
-    };
+    // Held until the close is dispatched, since another reply can clear the links at capacity
+    let mut unlinked_closes = state.unlinked_closes.lock();
+    state.cache_submitted_order(venue_order_id, client_order_id);
 
-    if let Some(exec) = close {
-        execution(
+    if let Some(exec) = unlinked_closes.remove(&venue_order_id.to_string()) {
+        execution_locked(
             &exec,
             state,
+            &mut unlinked_closes,
             emitter,
             instruments,
             truncated_id_map,
@@ -1203,7 +1225,7 @@ mod tests {
     use rust_decimal_macros::dec;
     use serde_json::json;
 
-    use super::*;
+    use super::{super::DEDUP_CAPACITY, *};
     use crate::websocket::dispatch::SentPrices;
 
     /// A buy of 1 in `order_type`, GTC and accepted, with the given limit and `LastPrice` trigger.
@@ -2402,6 +2424,53 @@ mod tests {
         assert_eq!(canceled, ORDERS);
         assert!(state.order_client_id_cache.is_empty());
         assert!(state.order_identities.is_empty());
+    }
+
+    /// A reply clears every link when it finds them at capacity, so it may not link its order while
+    /// another reply has yet to dispatch the close it took.
+    #[rstest]
+    fn test_rest_replies_settle_their_sparse_closes_at_link_capacity() {
+        const TASKS: usize = 4;
+        const ORDERS: usize = 3_000;
+
+        let (emitter, mut rx) = emitter(true);
+        let state = WsDispatchState::new();
+
+        // One link short of capacity, so a second order's link clears a first
+        for i in 1..DEDUP_CAPACITY {
+            state.cache_order_client_id(&format!("OPEN-{i}"), ClientOrderId::new("O-OPEN"));
+        }
+
+        let orders: Vec<_> = (0..ORDERS)
+            .map(|i| (format!("V-{i}"), ClientOrderId::new(format!("O-{i}"))))
+            .collect();
+
+        for (vid, cid) in &orders {
+            register_submitted(&state, *cid);
+            dispatch(&sparse_frame(vid, "canceled", 0.0), &state, &emitter);
+        }
+
+        let turn = Barrier::new(TASKS);
+
+        std::thread::scope(|scope| {
+            for task in 0..TASKS {
+                let (turn, orders, state, emitter) = (&turn, &orders, &state, &emitter);
+                scope.spawn(move || {
+                    turn.wait();
+
+                    for (vid, cid) in orders.iter().skip(task).step_by(TASKS) {
+                        reply(vid, *cid, state, emitter);
+                    }
+                });
+            }
+        });
+
+        let canceled = drain(&mut rx)
+            .iter()
+            .filter(|event| matches!(event, ExecutionEvent::Order(OrderEventAny::Canceled(_))))
+            .count();
+        assert_eq!(canceled, orders.len());
+        assert!(state.unlinked_closes.lock().is_empty());
     }
 
     #[rstest]
