@@ -74,8 +74,6 @@ pub const HYPERLIQUID_POST_ONLY_WOULD_MATCH: &str =
     "Post only order would have immediately matched";
 pub const HYPERLIQUID_BUILDER_FEE_NOT_APPROVED: &str = "Builder fee has not been approved";
 
-pub(crate) const HYPERLIQUID_UNFILLED_REMAINDER_CANCELED: &str = "Unfilled remainder canceled";
-
 /// Hyperliquid supported order types.
 ///
 /// # Notes

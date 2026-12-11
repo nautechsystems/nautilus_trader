@@ -39,7 +39,6 @@ use super::messages::{
 };
 use crate::{
     common::{
-        consts::HYPERLIQUID_UNFILLED_REMAINDER_CANCELED,
         converters::hyperliquid_time_in_force_to_nautilus,
         enums::{HyperliquidFillDirection, HyperliquidTimeInForce},
         parse::{
@@ -388,7 +387,7 @@ pub fn parse_ws_order_status_report(
     if let Some(reason) = order.status.rejection_reason() {
         report = report.with_cancel_reason(reason.to_string());
     } else if remainder_canceled {
-        report = report.with_cancel_reason(HYPERLIQUID_UNFILLED_REMAINDER_CANCELED.to_string());
+        report = report.with_cancel_reason("Unfilled remainder canceled".to_string());
     }
 
     // Omit limit_px on venue-filled updates so reconciliation does not infer fills at limit price
@@ -848,8 +847,7 @@ mod tests {
         assert!(report.price.is_none());
         assert_eq!(
             report.cancel_reason.as_deref(),
-            (expected_status == OrderStatus::Canceled)
-                .then_some(HYPERLIQUID_UNFILLED_REMAINDER_CANCELED)
+            (expected_status == OrderStatus::Canceled).then_some("Unfilled remainder canceled")
         );
     }
 

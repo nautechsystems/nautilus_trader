@@ -181,9 +181,9 @@ impl ModifyChain {
 /// for `OrderAccepted`, `OrderTriggered`, and `OrderFilled` emissions, and
 /// carries the GH-3827 cancel-replace state (`cached_venue_order_ids` and
 /// `pending_modify_keys`). Cancels released from a modify chain queue in
-/// `released_cancels` until the WebSocket consumer loop applies them. A cancel
-/// or rejection with undispatched fills waits for them, then releases the unfilled
-/// remainder through the same cancel queue. Fill totals are retained per venue order ID so
+/// `released_cancels` until the WebSocket consumer loop applies them. A cancel or rejection
+/// with undispatched fills waits for them, then releases the unfilled remainder
+/// through the same cancel queue. Fill totals are retained per venue order ID so
 /// fills on an earlier leg cannot satisfy a later leg's reported filled quantity.
 #[derive(Debug)]
 pub struct WsDispatchState {
@@ -319,23 +319,21 @@ impl WsDispatchState {
         }
 
         self.record_filled_qty(client_order_id, order.filled_qty());
-        self.order_filled_qty_by_venue
-            .lock()
-            .remove(&client_order_id);
-
-        let mut recorded_from_events = false;
+        let mut fills = AHashMap::new();
 
         for event in order.events_ref() {
             if let OrderEventAny::Filled(fill) = event {
-                self.record_venue_filled_qty(client_order_id, fill.venue_order_id, fill.last_qty);
+                let quantity = fills
+                    .entry(fill.venue_order_id)
+                    .or_insert_with(|| Quantity::zero(fill.last_qty.precision));
+                *quantity = *quantity + fill.last_qty;
                 self.check_and_insert_trade(fill.trade_id);
-                recorded_from_events = true;
             }
         }
 
-        if !recorded_from_events && let Some(venue_order_id) = order.venue_order_id() {
-            self.record_venue_filled_qty(client_order_id, venue_order_id, order.filled_qty());
-        }
+        self.order_filled_qty_by_venue
+            .lock()
+            .insert(client_order_id, fills);
     }
 
     /// Returns a copy of the context for the given client order id, if any.
@@ -727,20 +725,6 @@ impl WsDispatchState {
         self.order_filled_qty.insert(client_order_id, qty);
     }
 
-    fn record_venue_filled_qty(
-        &self,
-        client_order_id: ClientOrderId,
-        venue_order_id: VenueOrderId,
-        qty: Quantity,
-    ) {
-        let mut orders = self.order_filled_qty_by_venue.lock();
-        let fills = orders.entry(client_order_id).or_default();
-        let quantity = fills
-            .entry(venue_order_id)
-            .or_insert_with(|| Quantity::zero(qty.precision));
-        *quantity = *quantity + qty;
-    }
-
     /// Returns the previously recorded cumulative filled quantity, if any.
     #[must_use]
     pub fn previous_filled_qty(&self, client_order_id: &ClientOrderId) -> Option<Quantity> {
@@ -1003,7 +987,14 @@ pub fn dispatch_order_fill(
     emitter.send_order_event(OrderEventAny::Filled(filled));
 
     state.record_filled_qty(client_order_id, cumulative);
-    state.record_venue_filled_qty(client_order_id, report.venue_order_id, report.last_qty);
+    {
+        let mut orders = state.order_filled_qty_by_venue.lock();
+        let fills = orders.entry(client_order_id).or_default();
+        let quantity = fills
+            .entry(report.venue_order_id)
+            .or_insert_with(|| Quantity::zero(report.last_qty.precision));
+        *quantity = *quantity + report.last_qty;
+    }
 
     // Cumulative now includes this fill, so the reduce sizes against the true remaining
     if let Some((target, sent_request)) = promoted_corrective {
@@ -1604,9 +1595,7 @@ fn park_pending_cancel(
         return false;
     }
 
-    if !report.filled_qty.is_zero()
-        && filled_qty_for_venue(state, client_order_id, report.venue_order_id) < report.filled_qty
-    {
+    if filled_qty_for_venue(state, client_order_id, report.venue_order_id) < report.filled_qty {
         pending
             .entry(client_order_id)
             .and_modify(|pending| retain_pending_report(pending, report))
@@ -2346,121 +2335,5 @@ mod tests {
         assert!(held);
         assert_eq!(released_cancels(&state), vec![]);
         assert!(!state.has_pending_modify(&cid));
-    }
-
-    #[rstest]
-    #[case::stop_market(OrderType::StopMarket, None, None)]
-    #[case::limit_uses_modify_price(OrderType::Limit, Some("56730.0"), Some("56740.0"))]
-    #[case::limit_preserves_precision(OrderType::Limit, Some("56730"), Some("56740.25"))]
-    fn test_canceled_replacement_without_price_promotes_and_waits_for_fills(
-        #[case] order_type: OrderType,
-        #[case] cached_price: Option<&str>,
-        #[case] expected_price: Option<&str>,
-    ) {
-        let (emitter, mut rx) = test_emitter();
-        let state = WsDispatchState::new();
-        let cid = ClientOrderId::new("O-REPLACE-NO-PRICE");
-        let mut context = make_context(cid);
-        context.identity.order_type = order_type;
-        context.price = cached_price.map(Price::from);
-        state.register_context(context);
-        state.insert_accepted(cid);
-        state.record_venue_order_id(cid, VenueOrderId::new("100"));
-        state.mark_pending_modify(cid, VenueOrderId::new("100"), Quantity::from("0.0001"));
-        if let Some(target_px) = expected_price {
-            let mut req = sample_request(Decimal::from(1));
-            req.price = target_px.parse().unwrap();
-            state.stash_modify_request(cid, req);
-        }
-
-        let mut canceled = canceled_report(cid, "101");
-        canceled.order_type = order_type;
-        canceled.filled_qty = Quantity::from("0.00004");
-        assert_eq!(
-            dispatch_order_event(&canceled, &state, &emitter, UnixNanos::default()),
-            DispatchOutcome::Skip,
-        );
-
-        let fill = FillReport::new(
-            AccountId::from("HYPERLIQUID-001"),
-            context.identity.instrument_id,
-            VenueOrderId::new("101"),
-            TradeId::new("T-REPLACE-1"),
-            OrderSide::Buy,
-            Quantity::from("0.00004"),
-            Price::from("56740.0"),
-            Money::from("0.10 USD"),
-            LiquiditySide::Taker,
-            Some(cid),
-            None,
-            UnixNanos::default(),
-            UnixNanos::default(),
-            None,
-        );
-        dispatch_order_fill(&fill, &state, &emitter, UnixNanos::default());
-
-        for released in released_cancels(&state) {
-            dispatch_order_event(&released, &state, &emitter, UnixNanos::default());
-        }
-
-        let mut events = Vec::new();
-        while let Ok(event) = rx.try_recv() {
-            events.push(event);
-        }
-        let [
-            ExecutionEvent::Order(OrderEventAny::Updated(updated)),
-            ExecutionEvent::Order(OrderEventAny::Filled(_)),
-            ExecutionEvent::Order(OrderEventAny::Canceled(_)),
-        ] = events.as_slice()
-        else {
-            panic!("expected Updated, Filled, Canceled: {events:?}");
-        };
-        assert_eq!(updated.venue_order_id, Some(VenueOrderId::new("101")));
-        assert_eq!(updated.price, expected_price.map(Price::from));
-    }
-
-    #[rstest]
-    fn test_promotion_clears_parked_cancel_for_old_leg() {
-        let (emitter, mut rx) = test_emitter();
-        let state = WsDispatchState::new();
-        let cid = ClientOrderId::new("O-EXT-MOD-PARKED");
-        let mut context = make_context(cid);
-        context.price = Some(Price::from("56730.0"));
-        state.register_context(context);
-        state.insert_accepted(cid);
-        state.record_venue_order_id(cid, VenueOrderId::new("100"));
-
-        let mut old_cancel = canceled_report(cid, "100");
-        old_cancel.filled_qty = Quantity::from("0.00004");
-        assert_eq!(
-            dispatch_order_event(&old_cancel, &state, &emitter, UnixNanos::default()),
-            DispatchOutcome::Skip,
-        );
-
-        let mut new_accept = canceled_report(cid, "101");
-        new_accept.order_status = OrderStatus::Accepted;
-        new_accept.price = Some(Price::from("56740.0"));
-        assert_eq!(
-            dispatch_order_event(&new_accept, &state, &emitter, UnixNanos::default()),
-            DispatchOutcome::Tracked,
-        );
-
-        let new_cancel = canceled_report(cid, "101");
-        assert_eq!(
-            dispatch_order_event(&new_cancel, &state, &emitter, UnixNanos::default()),
-            DispatchOutcome::Tracked,
-        );
-
-        let mut events = Vec::new();
-        while let Ok(event) = rx.try_recv() {
-            events.push(event);
-        }
-        assert!(matches!(
-            events.as_slice(),
-            [
-                ExecutionEvent::Order(OrderEventAny::Updated(_)),
-                ExecutionEvent::Order(OrderEventAny::Canceled(_)),
-            ]
-        ));
     }
 }

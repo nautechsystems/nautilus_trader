@@ -495,9 +495,8 @@ fn is_unchanged_accepted_report_during_pending_command(
 /// Sets a zero placeholder price tagged [`RECONCILIATION_PRICE_UNKNOWN_TAG`] on an external
 /// limit order initialized without a price.
 ///
-/// Applies to filled or canceled reports, or unfilled rejected or expired reports, when
-/// `has_fills` is false.
-/// The tagged placeholder cannot price inferred fills, so real executions can arrive later.
+/// Applies to filled or canceled reports, or rejected or expired reports with zero filled quantity,
+/// when `has_fills` is false. The placeholder cannot price inferred fills.
 pub fn initialize_external_order_price(
     initialized: &mut OrderInitialized,
     report: &OrderStatusReport,
