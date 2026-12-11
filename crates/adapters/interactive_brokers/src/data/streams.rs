@@ -41,6 +41,7 @@ use nautilus_model::{
     types::Quantity,
 };
 use parking_lot::Mutex;
+use thiserror::Error;
 use tokio_util::sync::CancellationToken;
 
 use crate::{
@@ -59,10 +60,39 @@ use crate::{
     data_types::InteractiveBrokersSubscriptionIdle,
 };
 
+#[derive(Debug, PartialEq, Eq)]
 enum StreamAction {
     Continue,
     Stop,
     Resubscribe,
+    /// IB refused the subscription with an error that does not change on retry; the stream
+    /// loop stops instead of resubscribing.
+    TerminalRefusal {
+        code: i32,
+        message: String,
+    },
+}
+
+/// How the stream loop finished.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum StreamExit {
+    /// Cancelled, or the data channel closed.
+    Ended,
+    /// IB refused the subscription with a standing refusal; the loop stopped.
+    TerminalRefusal { code: i32, message: String },
+}
+
+/// Why a bars subscription task failed.
+#[derive(Debug, Error)]
+pub(super) enum BarsStreamError {
+    /// IB refused a keepUpToDate subscription with an error that does not change on
+    /// retry; the subscription will never produce data.
+    #[error("IB refused the subscription with {code} ({message})")]
+    TerminalRefusal { code: i32, message: String },
+    /// Any other failure: an adapter-side error, or a stream error on a 5-second bars
+    /// subscription.
+    #[error(transparent)]
+    Other(#[from] anyhow::Error),
 }
 
 struct StreamContext {
@@ -197,9 +227,29 @@ impl SubscriptionMonitor {
 
 async fn run_stream<S, Subscribe, Process>(
     context: &StreamContext,
+    subscribe_fn: Subscribe,
+    process_fn: Process,
+) -> anyhow::Result<()>
+where
+    S: CancellableStream,
+    Subscribe: for<'a> FnMut(&'a StreamContext) -> StreamFuture<'a, anyhow::Result<S>>,
+    Process: for<'a> FnMut(
+        &'a mut S,
+        &'a StreamContext,
+        u64,
+    ) -> StreamFuture<'a, anyhow::Result<StreamAction>>,
+{
+    run_stream_with_exit(context, subscribe_fn, process_fn)
+        .await
+        .map(|_| ())
+}
+
+/// Runs the subscribe-process-resubscribe loop and reports how it ended.
+async fn run_stream_with_exit<S, Subscribe, Process>(
+    context: &StreamContext,
     mut subscribe_fn: Subscribe,
     mut process_fn: Process,
-) -> anyhow::Result<()>
+) -> anyhow::Result<StreamExit>
 where
     S: CancellableStream,
     Subscribe: for<'a> FnMut(&'a StreamContext) -> StreamFuture<'a, anyhow::Result<S>>,
@@ -219,7 +269,7 @@ where
 
     loop {
         if !wait_for_connection_or_cancel(context).await {
-            return Ok(());
+            return Ok(StreamExit::Ended);
         }
 
         let mut subscription = match subscribe_fn(context).await {
@@ -230,14 +280,18 @@ where
                     context.instrument_id,
                 );
                 tokio::select! {
-                    () = context.cancellation_token.cancelled() => return Ok(()),
+                    () = context.cancellation_token.cancelled() => return Ok(StreamExit::Ended),
                     () = tokio::time::sleep(HISTORICAL_BAR_RETRY_DELAY) => continue,
                 }
             }
         };
 
         match process_fn(&mut subscription, context, farm_generation).await? {
-            StreamAction::Stop | StreamAction::Continue => return Ok(()),
+            StreamAction::Stop | StreamAction::Continue => return Ok(StreamExit::Ended),
+            StreamAction::TerminalRefusal { code, message } => {
+                subscription.cancel().await;
+                return Ok(StreamExit::TerminalRefusal { code, message });
+            }
             StreamAction::Resubscribe => {
                 subscription.cancel().await;
 
@@ -251,7 +305,7 @@ where
 
                 if context.client.is_connected() {
                     tokio::select! {
-                        () = context.cancellation_token.cancelled() => return Ok(()),
+                        () = context.cancellation_token.cancelled() => return Ok(StreamExit::Ended),
                         () = tokio::time::sleep(HISTORICAL_BAR_RETRY_DELAY) => {}
                     }
                 }
@@ -477,6 +531,15 @@ impl DataFarmConnectionState {
         self.state.lock().degraded_farms.insert(farm);
     }
 
+    /// Returns `true` while a farm of `kind` has reported broken and not yet recovered.
+    fn is_farm_degraded(&self, kind: DataFarmKind) -> bool {
+        let state = self.state.lock();
+        state.degraded_farms.iter().any(|farm| farm.kind == kind)
+            || state
+                .degraded_scopes
+                .contains(&DataFarmRecoveryScope::from(kind))
+    }
+
     fn mark_ok(&self, farm: &DataFarmIdentity) -> bool {
         let mut state = self.state.lock();
 
@@ -543,6 +606,69 @@ impl DataFarmConnectionState {
 fn is_subscription_disconnected_error(error: &Error) -> bool {
     matches!(error, Error::ConnectionReset)
         || matches!(error, Error::Notice(notice) if notice.code == SUBSCRIPTION_DISCONNECTED_CODE)
+}
+
+// IB codes that end a keepUpToDate bars subscription for good. Each is IB's response to the
+// request itself, about the contract or the account's market data entitlements, so the same
+// request gets the same response on every retry. The related code 10167 ("Requested market
+// data is not subscribed. Displaying delayed market data.") is deliberately not included: the
+// account lacks the entitlement but the delayed fallback is on, so the stream stays up and
+// delivers delayed bars; ibapi 5.0 reports it as a notice, not an error.
+
+/// 200 - sent by IB with either of two messages: "No security definition has been found for
+/// the request" and "The contract description specified for `<Symbol>` is ambiguous". Terminal
+/// only while no security-definition farm is reported broken, since a broken farm can be what
+/// is responding.
+const REFUSAL_NO_SECURITY_DEFINITION: i32 = 200;
+
+/// 354 - the wire text begins "Requested market data is not subscribed." No entitlement and no
+/// delayed fallback.
+const REFUSAL_MARKET_DATA_NOT_SUBSCRIBED: i32 = 354;
+
+/// 10168 - "Requested market data is not subscribed. Delayed market data is not enabled."
+/// No entitlement, and the delayed fallback is switched off.
+const REFUSAL_DELAYED_DATA_NOT_ENABLED: i32 = 10168;
+
+/// Returns `true` if `code` is a standing refusal that ends a keepUpToDate bars
+/// subscription for good.
+const fn is_terminal_refusal_code(code: i32, secdef_farm_degraded: bool) -> bool {
+    match code {
+        REFUSAL_NO_SECURITY_DEFINITION => !secdef_farm_degraded,
+        REFUSAL_MARKET_DATA_NOT_SUBSCRIBED | REFUSAL_DELAYED_DATA_NOT_ENABLED => true,
+        _ => false,
+    }
+}
+
+/// Returns the action that ends a keepUpToDate bars attempt whose stream yielded `error`,
+/// or closed without one (`None`).
+///
+/// A stream ends for one of two reasons: something recoverable (a farm blip, a connection
+/// reset, a transient server error), or a standing refusal that gets the same response on
+/// every retry: an entitlement the account does not hold, or a contract the server does
+/// not know. Retrying the second kind is pointless, and each retry is a
+/// `reqHistoricalData` request, which IB paces, so those refusals end the stream.
+/// Everything else is resubscribed, because a wrong terminal call turns a recoverable
+/// drop into a permanently dead subscription. 200 is terminal only while
+/// `secdef_farm_degraded` is `false`, in case a broken security definition farm is what
+/// is responding.
+///
+/// Only `Err` items are classified; ibapi 5.0 delivers its data advisory codes (2188,
+/// 10089, 10090, 10091, 10167) as `Ok(Notice)`, and 317 as depth reset data. Considered
+/// and excluded: 10182 (farm disconnect, handled by data-farm recovery before this),
+/// 10197 (clears once the competing session ends), 162 / 165 / 366 (historical data
+/// service errors, frequently transient).
+fn bars_stream_end_action(error: Option<&Error>, secdef_farm_degraded: bool) -> StreamAction {
+    match error {
+        Some(Error::Notice(notice))
+            if is_terminal_refusal_code(notice.code, secdef_farm_degraded) =>
+        {
+            StreamAction::TerminalRefusal {
+                code: notice.code,
+                message: notice.message.clone(),
+            }
+        }
+        _ => StreamAction::Resubscribe,
+    }
 }
 
 async fn wait_for_data_farm_recovery_or_cancel(
@@ -767,7 +893,7 @@ pub(super) async fn handle_historical_bars_subscription(
     cancellation_token: CancellationToken,
     data_farm_state: Arc<DataFarmConnectionState>,
     stream_config: StreamConfig,
-) -> anyhow::Result<()> {
+) -> Result<(), BarsStreamError> {
     tracing::debug!("Starting historical bars subscription for {}", bar_type);
     let first_start_ns = resolve_historical_bar_start_ns(start_ns, clock.get_time_ns());
 
@@ -798,8 +924,9 @@ pub(super) async fn handle_historical_bars_subscription(
     } else {
         TradingHours::Extended
     };
+    let bar_size = bar_type_to_historical_bar_size(bar_type)?;
 
-    run_stream(
+    let exit = run_stream_with_exit(
         &context,
         |context| {
             let contract = contract.clone();
@@ -814,7 +941,7 @@ pub(super) async fn handle_historical_bars_subscription(
                 );
                 context
                     .client
-                    .historical_data(&contract, bar_type_to_historical_bar_size(bar_type)?)
+                    .historical_data(&contract, bar_size)
                     .duration(duration)
                     .what_to_show(what_to_show)
                     .trading_hours(trading_hours)
@@ -836,7 +963,14 @@ pub(super) async fn handle_historical_bars_subscription(
             ))
         },
     )
-    .await
+    .await?;
+
+    match exit {
+        StreamExit::Ended => Ok(()),
+        StreamExit::TerminalRefusal { code, message } => {
+            Err(BarsStreamError::TerminalRefusal { code, message })
+        }
+    }
 }
 
 async fn process_historical_bar_stream<S>(
@@ -939,19 +1073,29 @@ where
                         return Ok(StreamAction::Resubscribe);
                     }
                     Some(Err(e)) => {
-                        tracing::warn!(
-                            "Historical bars subscription ended for {}: {:?}",
-                            bar_type,
-                            e,
-                        );
-                        return Ok(StreamAction::Resubscribe);
+                        let secdef_degraded = context
+                            .data_farm_state
+                            .is_farm_degraded(DataFarmKind::SecurityDefinition);
+                        let action = bars_stream_end_action(Some(&e), secdef_degraded);
+                        // A terminal refusal is logged once, at error level, by `subscribe_bars`
+                        if action == StreamAction::Resubscribe {
+                            tracing::warn!(
+                                "Historical bars subscription ended for {}: {:?}",
+                                bar_type,
+                                e,
+                            );
+                        }
+                        return Ok(action);
                     }
                     None => {
                         tracing::warn!(
                             "Historical bars subscription ended unexpectedly for {}",
                             bar_type,
                         );
-                        return Ok(StreamAction::Resubscribe);
+                        let secdef_degraded = context
+                            .data_farm_state
+                            .is_farm_degraded(DataFarmKind::SecurityDefinition);
+                        return Ok(bars_stream_end_action(None, secdef_degraded));
                     }
                 }
             }
@@ -3990,6 +4134,99 @@ mod tests {
             }
             other => panic!("unexpected event: {other:?}"),
         }
+    }
+
+    #[rstest]
+    #[case::no_security_definition(200)]
+    #[case::market_data_not_subscribed(354)]
+    #[case::delayed_data_not_enabled(10168)]
+    fn test_terminal_refusal_codes_are_terminal(#[case] code: i32) {
+        assert!(super::is_terminal_refusal_code(code, false));
+    }
+
+    #[rstest]
+    fn test_no_security_definition_is_not_terminal_while_the_secdef_farm_is_degraded() {
+        assert!(!super::is_terminal_refusal_code(200, true));
+        assert!(super::is_terminal_refusal_code(354, true));
+        assert!(super::is_terminal_refusal_code(10168, true));
+    }
+
+    #[rstest]
+    // Data advisories, which ibapi routes as Ok(Notice)
+    #[case::advisory_up_to_the_second(2188)]
+    #[case::advisory_api_subscription(10089)]
+    #[case::advisory_displaying_delayed(10167)]
+    // Farm disconnect, handled by data-farm recovery
+    #[case::subscription_disconnected(10182)]
+    // Clears when the competing session ends
+    #[case::competing_live_session(10197)]
+    // Historical service errors: service-side and frequently transient
+    #[case::historical_service_error(162)]
+    #[case::historical_query_error(165)]
+    // Connectivity loss, which clears when the connection is restored
+    #[case::connectivity_lost(1100)]
+    fn test_non_refusal_codes_stay_transient(#[case] code: i32) {
+        assert!(!super::is_terminal_refusal_code(code, false));
+    }
+
+    #[rstest]
+    fn test_bars_stream_end_action_stops_on_a_terminal_refusal() {
+        let error = Error::Notice(notice(354, "Requested market data is not subscribed."));
+
+        assert_eq!(
+            super::bars_stream_end_action(Some(&error), false),
+            StreamAction::TerminalRefusal {
+                code: 354,
+                message: "Requested market data is not subscribed.".to_string(),
+            }
+        );
+    }
+
+    #[rstest]
+    fn test_bars_stream_end_action_resubscribes_on_200_while_the_secdef_farm_is_degraded() {
+        let error = Error::Notice(notice(
+            200,
+            "No security definition has been found for the request",
+        ));
+
+        assert_eq!(
+            super::bars_stream_end_action(Some(&error), true),
+            StreamAction::Resubscribe
+        );
+        assert!(matches!(
+            super::bars_stream_end_action(Some(&error), false),
+            StreamAction::TerminalRefusal { code: 200, .. }
+        ));
+    }
+
+    #[rstest]
+    #[case::historical_service_error(Some(Error::Notice(notice(162, "service error"))))]
+    #[case::advisory_displaying_delayed(Some(Error::Notice(notice(10167, "delayed"))))]
+    #[case::connection_reset(Some(Error::ConnectionReset))]
+    #[case::stream_closed(None)]
+    fn test_bars_stream_end_action_resubscribes_on_everything_else(#[case] error: Option<Error>) {
+        assert_eq!(
+            super::bars_stream_end_action(error.as_ref(), false),
+            StreamAction::Resubscribe
+        );
+    }
+
+    #[rstest]
+    fn test_data_farm_state_tracks_a_degraded_secdef_farm() {
+        let state = DataFarmConnectionState::default();
+        assert!(!state.is_farm_degraded(DataFarmKind::SecurityDefinition));
+
+        state.handle_notice(&notice(
+            2157,
+            "Sec-def data farm connection is broken:secdefnj",
+        ));
+
+        assert!(state.is_farm_degraded(DataFarmKind::SecurityDefinition));
+        assert!(!state.is_farm_degraded(DataFarmKind::MarketData));
+
+        state.handle_notice(&notice(2158, "Sec-def data farm connection is OK:secdefnj"));
+
+        assert!(!state.is_farm_degraded(DataFarmKind::SecurityDefinition));
     }
 
     #[tokio::test]

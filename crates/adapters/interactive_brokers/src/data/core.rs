@@ -76,11 +76,12 @@ use super::{
     },
     parse::{is_expected_tick_drop, log_tick_parse_error},
     streams::{
-        DataFarmConnectionState, StreamConfig, handle_historical_bars_subscription,
-        handle_index_price_subscription, handle_market_depth_subscription,
-        handle_option_greeks_subscription, handle_quote_subscription,
-        handle_realtime_bars_subscription, handle_tick_by_tick_quote_subscription,
-        handle_trade_subscription, monitor_data_farm_notices,
+        BarsStreamError, DataFarmConnectionState, StreamConfig,
+        handle_historical_bars_subscription, handle_index_price_subscription,
+        handle_market_depth_subscription, handle_option_greeks_subscription,
+        handle_quote_subscription, handle_realtime_bars_subscription,
+        handle_tick_by_tick_quote_subscription, handle_trade_subscription,
+        monitor_data_farm_notices,
     },
 };
 use crate::{
@@ -1202,6 +1203,7 @@ impl DataClient for InteractiveBrokersDataClient {
                         stream_config,
                     )
                     .await
+                    .map_err(BarsStreamError::Other)
                 } else {
                     handle_historical_bars_subscription(
                         client_clone,
@@ -1225,8 +1227,19 @@ impl DataClient for InteractiveBrokersDataClient {
                     .await
                 };
 
-                if let Err(e) = result {
-                    tracing::error!("Bars subscription error for {}: {:?}", bar_type, e);
+                match result {
+                    Ok(()) => {}
+                    Err(BarsStreamError::TerminalRefusal { code, message }) => {
+                        tracing::error!(
+                            "Bars subscription for {} stopped on IB refusal {} ({}); unregistered, no data will arrive",
+                            bar_type,
+                            code,
+                            message
+                        );
+                    }
+                    Err(BarsStreamError::Other(e)) => {
+                        tracing::error!("Bars subscription error for {}: {:?}", bar_type, e);
+                    }
                 }
 
                 guard.release();

@@ -208,6 +208,13 @@ stream policy without treating a farm outage as a socket failure. TWS resets the
 realtime after a reconnect. The notice monitor restores the configured frozen or delayed mode before releasing
 recovered subscriptions.
 
+One exception: for bars that IB keeps up to date (`keepUpToDate` historical requests), IB codes 354 ("Not
+subscribed to requested market data") and 10168 ("Requested market data is not subscribed. Delayed market
+data is not enabled") end the subscription without retry, as does 200 ("No security definition has been
+found for the request") unless a security-definition farm is reported broken at the time. These responses
+do not change on retry, and each retry is a `reqHistoricalData` request, which IB paces. The adapter logs the
+stop at error level and releases its registration; nothing is reported to the subscriber.
+
 Order-bound error frames arrive on the order update stream as notices with the originating order or request
 ID. The transport's routing layer delivers these notices instead of a decoded message variant. Thus, the
 update stream stays alive across error frames.
@@ -224,14 +231,16 @@ stateDiagram-v2
     Waiting --> Subscribing: transport_connected
     Streaming --> [*]: unsubscribe
     Waiting --> [*]: unsubscribe
+    Streaming --> [*]: terminal_refusal
 ```
 
-Quotes, trades, depth, bars, option greeks, and index prices follow this lifecycle. Before a depth
-stream applies data from a replacement subscription, it clears the existing book so stale levels
-cannot survive. If the order update stream ends or yields an error, the execution client drops the
-subscription, waits, and binds it again, retrying a failed bind; order events between the end and
-the re-bind are not replayed. If the ibapi transport has shut down, or the global notice stream
-ends, the execution client reports disconnected instead of appearing healthy with a dead stream.
+Quotes, trades, depth, bars, option greeks, and index prices follow this lifecycle; only keepUpToDate
+bars take the `terminal_refusal` exit. Before a depth stream applies data from a replacement
+subscription, it clears the existing book so stale levels cannot survive. If the order update stream
+ends or yields an error, the execution client drops the subscription, waits, and binds it again,
+retrying a failed bind; order events between the end and the re-bind are not replayed. If the ibapi
+transport has shut down, or the global notice stream ends, the execution client reports disconnected
+instead of appearing healthy with a dead stream.
 
 ### Order identity and cancellation
 
