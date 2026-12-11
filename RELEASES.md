@@ -20,8 +20,11 @@ Released on TBD (UTC).
 ### Breaking Changes
 
 - Removed Architect AX `AxInstrument.state`; use `delisted_at` for delisting and `InstrumentStatus` for trading state
-- Changed backtest and live runs to queue actor, strategy, and execution algorithm callbacks; calls return before them
+- Changed backtest and live runs to deliver canonical actor, strategy, and execution algorithm event callbacks after the publishing operation completes
+- Changed fatal callback dispatch failures to stop strategies without a market exit. Check and manage venue exposure before restarting a live node
 - Changed handlers to read a cache that can hold later events; use the event payload for what the event did
+- Changed Rust accessors such as `PyDataActor::actor_id()` and `PyDataActor::set_actor_id()` to return `PyResult`. Propagate or handle access errors
+- Removed `Deref` from `PyDataActor`. Call `actor_id()` and `state()` directly on the facade
 - Changed `Trader::add_py_execution_algorithm_instance` to drop `wrapper`; call `set_python_instance` first
 - Changed `PyExecutionAlgorithm` actor and algorithm traits to `PyExecutionAlgorithmInner`; use it in trait bounds
 - Changed Python components to reject most direct Rust lifecycle, state, market exit, and order list calls; use `Trader`

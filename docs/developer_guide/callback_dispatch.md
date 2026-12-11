@@ -529,11 +529,11 @@ event loop.
   no event loop to deliver queued callbacks.
 - **Python**: The Python `LiveNode` has no standalone start.
 
+Standalone `AsyncRunner::run` uses the thread's delivery selection, which defaults to synchronous.
+Its loop also drains pending callbacks when the caller selects queued delivery.
+
 During a run, queued delivery applies to all canonical publications on the node's thread, including
-publications from other host tasks while `run_async` is suspended. Publishing a callback alone does
-not wake the node. During normal operation, the node drains it on a later loop iteration after a
-channel event, timer, or other selected input wakes the loop. An idle running node checks for stop
-every 100 ms. Shutdown disables that timer.
+publications from other host tasks while `run_async` is suspended.
 
 The run restores the previous selection on return, unwind, or drop. After abandonment or a startup
 abort with pending callbacks, dispose of the node before publishing again on the same thread.
@@ -709,10 +709,10 @@ callback cleanup. A normal end (`end_impl`) drains residual work before clearing
 ### Live running loops
 
 Live running loops drain one bounded callback batch before selecting the next event and yield when callbacks
-are pending. Pending callbacks resume without another channel message. Stop signals stay eligible between
-batches. If stop wins, the trader stops before the next pass. Pending deliveries still perform
-required maintenance, and hooks that require a running component skip the event. Between batches,
-`LiveNode` polls ready timers, reports, and channels in their usual priority order.
+are pending. When a batch leaves callbacks pending, the loop can resume draining without another channel
+message. Stop signals stay eligible between batches. If stop wins, the trader stops before the next pass.
+Pending deliveries still perform required maintenance, and hooks that require a running component skip
+the event. Between batches, `LiveNode` polls ready timers, reports, and channels in their usual priority order.
 
 On callback failure:
 
