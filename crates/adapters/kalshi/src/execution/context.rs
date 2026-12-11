@@ -5024,6 +5024,7 @@ mod tests {
         assert_eq!(plan.result.status(), OrderStatus::Accepted);
         state.apply_plans(vec![plan], &emitter).unwrap();
         let mut filled_events = 0;
+
         while let Ok(event) = output.try_recv() {
             if matches!(event, ExecutionEvent::Order(OrderEventAny::Filled(_))) {
                 filled_events += 1;
