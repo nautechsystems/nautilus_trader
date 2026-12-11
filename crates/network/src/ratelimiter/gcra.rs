@@ -63,8 +63,7 @@ impl<P: clock::Reference> NotUntil<P> {
     /// that are made in the meantime).
     #[inline]
     pub fn earliest_possible(&self) -> P {
-        let tat: Nanos = self.state.tat;
-        self.start + tat
+        self.start + self.state.tat
     }
 
     /// Returns the minimum amount of time from the time that the
@@ -87,7 +86,7 @@ impl<P: clock::Reference> NotUntil<P> {
 
 impl<P: clock::Reference> Display for NotUntil<P> {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> Result<(), std::fmt::Error> {
-        write!(f, "rate-limited until {:?}", self.start + self.state.tat)
+        write!(f, "rate-limited until {:?}", self.earliest_possible())
     }
 }
 

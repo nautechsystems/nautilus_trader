@@ -20,7 +20,9 @@
 //! without delay. A rolling-window throttle enforces a minimum attempt spacing once reconnects flap,
 //! bounding the attempt rate when the stability reset would otherwise restore an immediate reconnect.
 
-use std::{collections::VecDeque, pin::pin, sync::atomic::AtomicU8, time::Duration};
+use std::{
+    collections::VecDeque, ops::RangeInclusive, pin::pin, sync::atomic::AtomicU8, time::Duration,
+};
 
 #[cfg(all(feature = "simulation", madsim))]
 use madsim::rand::Rng;
@@ -37,6 +39,9 @@ pub(crate) const RECONNECT_STABILITY_THRESHOLD: Duration = Duration::from_secs(1
 /// One second keeps a single client under the strictest new-connection rate among supported
 /// venues (Binance permits 300 connections per 5 minutes per IP; OKX permits 3 per second).
 pub(crate) const RECONNECT_MIN_DELAY: Duration = Duration::from_secs(1);
+
+// Config validation checks this range so a factor it accepts also passes `ExponentialBackoff::new`
+pub(crate) const BACKOFF_FACTOR_RANGE: RangeInclusive<f64> = 1.0..=100.0;
 
 /// The number of reconnect attempts inside [`RECONNECT_MIN_DELAY_WINDOW`] that trips the minimum
 /// delay.
@@ -134,7 +139,12 @@ impl ExponentialBackoff {
             delay_max.as_nanos() <= u128::from(u64::MAX),
             "delay_max exceeds maximum representable duration (≈584 years)",
         )?;
-        check_in_range_inclusive_f64(factor, 1.0, 100.0, "factor")?;
+        check_in_range_inclusive_f64(
+            factor,
+            *BACKOFF_FACTOR_RANGE.start(),
+            *BACKOFF_FACTOR_RANGE.end(),
+            "factor",
+        )?;
 
         Ok(Self {
             delay_initial,

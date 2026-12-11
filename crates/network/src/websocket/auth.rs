@@ -194,14 +194,7 @@ impl AuthTracker {
     /// The state is always updated even if no receiver is waiting (e.g., after
     /// a timeout), since the server has confirmed authentication.
     pub fn succeed(&self) {
-        let mut guard = self.tx.lock();
-        self.state
-            .store(AuthState::Authenticated.as_u8(), Ordering::Release);
-        self.state_notify.notify_waiters();
-
-        if let Some(sender) = guard.take() {
-            let _ = sender.send(Ok(()));
-        }
+        self.complete(AuthState::Authenticated, Ok(()));
     }
 
     /// Marks the current authentication attempt as failed.
@@ -213,14 +206,16 @@ impl AuthTracker {
     /// The state is always updated even if no receiver is waiting, since the
     /// server has rejected authentication or future auth is impossible.
     pub fn fail(&self, error: impl Into<String>) {
-        let message = error.into();
+        self.complete(AuthState::Failed, Err(error.into()));
+    }
+
+    fn complete(&self, state: AuthState, result: Result<(), String>) {
         let mut guard = self.tx.lock();
-        self.state
-            .store(AuthState::Failed.as_u8(), Ordering::Release);
+        self.state.store(state.as_u8(), Ordering::Release);
         self.state_notify.notify_waiters();
 
         if let Some(sender) = guard.take() {
-            let _ = sender.send(Err(message));
+            let _ = sender.send(result);
         }
     }
 

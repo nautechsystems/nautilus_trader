@@ -157,11 +157,7 @@ impl Add<Nanos> for Instant {
 
 impl Reference for Instant {
     fn duration_since(&self, earlier: Self) -> Nanos {
-        if earlier < *self {
-            (*self - earlier).into()
-        } else {
-            Nanos::from(Duration::new(0, 0))
-        }
+        self.saturating_duration_since(earlier).into()
     }
 
     fn saturating_sub(&self, duration: Nanos) -> Self {

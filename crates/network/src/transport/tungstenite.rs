@@ -74,10 +74,9 @@ impl TryFrom<Message> for tungstenite::Message {
     /// Returns an error if a `Text` payload is not valid UTF-8.
     fn try_from(value: Message) -> Result<Self, Self::Error> {
         Ok(match value {
-            Message::Text(bytes) => match Utf8Bytes::try_from(bytes) {
-                Ok(text) => Self::Text(text),
-                Err(_) => return Err(TransportError::InvalidUtf8),
-            },
+            Message::Text(bytes) => {
+                Self::Text(Utf8Bytes::try_from(bytes).map_err(|_| TransportError::InvalidUtf8)?)
+            }
             Message::Binary(bytes) => Self::Binary(bytes),
             Message::Ping(bytes) => Self::Ping(bytes),
             Message::Pong(bytes) => Self::Pong(bytes),

@@ -425,24 +425,19 @@ where
         TransportError::Handshake("proxy CONNECT response was not valid UTF-8".to_string())
     })?;
 
-    let status_line = text.lines().next().ok_or_else(|| {
-        TransportError::Handshake("proxy CONNECT response missing status line".to_string())
-    })?;
+    let malformed = || {
+        TransportError::Handshake("proxy CONNECT response has a malformed status line".to_string())
+    };
 
     // Expect: `HTTP/1.1 200 Connection established` (or any 2xx).
+    let status_line = text.lines().next().ok_or_else(malformed)?;
     let mut parts = status_line.splitn(3, ' ');
-
-    let version = parts.next().ok_or_else(|| {
-        TransportError::Handshake("proxy CONNECT response has a malformed status line".to_string())
-    })?;
 
     // The version gates the status branch below: without this check a malformed line such as
     // `NOT-HTTP 503 ...` would yield a retryable `ProxyConnectRejected` rather than staying a
     // permanent handshake failure.
-    if !matches!(version, "HTTP/1.0" | "HTTP/1.1") {
-        return Err(TransportError::Handshake(
-            "proxy CONNECT response has a malformed status line".to_string(),
-        ));
+    if !matches!(parts.next(), Some("HTTP/1.0" | "HTTP/1.1")) {
+        return Err(malformed());
     }
 
     // Parsed as a `StatusCode` rather than a bare `u16` for the same reason the version is
@@ -450,11 +445,7 @@ where
     // HTTP does not, normalizing `0503` to `503`.
     let status_code = parts
         .next()
-        .ok_or_else(|| {
-            TransportError::Handshake(
-                "proxy CONNECT response has a malformed status line".to_string(),
-            )
-        })?
+        .ok_or_else(malformed)?
         .parse::<http::StatusCode>()
         .map_err(|_| {
             TransportError::Handshake(

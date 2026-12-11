@@ -17,16 +17,11 @@ use std::time::Duration;
 
 use turmoil::Builder;
 
-#[allow(dead_code)]
 const SOAK_START_ENV: &str = "NAUTILUS_TURMOIL_SOAK_START";
-#[allow(dead_code)]
 const SOAK_COUNT_ENV: &str = "NAUTILUS_TURMOIL_SOAK_COUNT";
-#[allow(dead_code)]
 const SOAK_PROGRESS_INTERVAL_ENV: &str = "NAUTILUS_TURMOIL_SOAK_PROGRESS_INTERVAL";
-#[allow(dead_code)]
 const DEFAULT_SOAK_PROGRESS_INTERVAL: u64 = 100;
 
-#[allow(dead_code)]
 #[derive(Clone, Debug)]
 pub(crate) struct SeedSweep {
     next_seed: u64,
@@ -61,7 +56,6 @@ pub(crate) fn seeded_builder(seed: u64) -> Builder {
     builder
 }
 
-#[allow(dead_code)]
 #[must_use]
 pub(crate) fn seeded_builder_with_duration(seed: u64, duration: Duration) -> Builder {
     let mut builder = seeded_builder(seed);
@@ -69,7 +63,6 @@ pub(crate) fn seeded_builder_with_duration(seed: u64, duration: Duration) -> Bui
     builder
 }
 
-#[allow(dead_code)]
 #[must_use]
 pub(crate) fn stressed_builder(seed: u64, duration: Duration) -> Builder {
     let mut builder = seeded_builder_with_duration(seed, duration);
@@ -80,7 +73,6 @@ pub(crate) fn stressed_builder(seed: u64, duration: Duration) -> Builder {
 }
 
 #[must_use]
-#[allow(dead_code)]
 pub(crate) fn seed_sweep_from_env() -> SeedSweep {
     SeedSweep {
         next_seed: env_u64(SOAK_START_ENV).unwrap_or(0),
@@ -89,7 +81,6 @@ pub(crate) fn seed_sweep_from_env() -> SeedSweep {
     }
 }
 
-#[allow(dead_code)]
 pub(crate) fn log_soak_seed(label: &str, iteration: u64, seed: u64) {
     let interval = env_u64(SOAK_PROGRESS_INTERVAL_ENV)
         .unwrap_or(DEFAULT_SOAK_PROGRESS_INTERVAL)
@@ -103,7 +94,6 @@ pub(crate) fn log_soak_seed(label: &str, iteration: u64, seed: u64) {
     }
 }
 
-#[allow(dead_code)]
 fn env_u64(name: &str) -> Option<u64> {
     std::env::var(name)
         .ok()

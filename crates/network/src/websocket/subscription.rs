@@ -45,7 +45,7 @@ use ustr::Ustr;
 ///
 /// An empty string in the symbol set indicates a channel-level subscription
 /// that applies to all symbols for that channel.
-pub(crate) static CHANNEL_LEVEL_MARKER: LazyLock<Ustr> = LazyLock::new(|| Ustr::from(""));
+static CHANNEL_LEVEL_MARKER: LazyLock<Ustr> = LazyLock::new(|| Ustr::from(""));
 
 /// Read-only snapshot of subscription topics grouped by channel.
 ///
@@ -74,12 +74,14 @@ impl Deref for SubscriptionSnapshot {
 ///
 /// # State management
 ///
-/// The tracker maintains desired subscription intent and three acknowledgment states:
+/// The tracker maintains three acknowledgment states:
 ///
-/// - **Desired**: Topics that should be active, independent of response ordering or connection.
 /// - **Confirmed**: Subscriptions acknowledged by the server and expected to stream data.
 /// - **Pending subscribe**: Subscribe requests awaiting server acknowledgment.
 /// - **Pending unsubscribe**: Unsubscribe requests awaiting server acknowledgment.
+///
+/// Desired topics are the confirmed and pending subscribe topics. They should be active
+/// independent of response ordering or connection.
 ///
 /// Late subscribe acknowledgments do not revive cancelled intent, and stale unsubscribe
 /// acknowledgments do not remove a later resubscription.
@@ -104,7 +106,6 @@ pub struct SubscriptionState {
     confirmed: Arc<DashMap<Ustr, AHashSet<Ustr>>>,
     pending_subscribe: Arc<DashMap<Ustr, AHashSet<Ustr>>>,
     pending_unsubscribe: Arc<DashMap<Ustr, AHashSet<Ustr>>>,
-    desired: Arc<DashMap<Ustr, AHashSet<Ustr>>>,
     reference_counts: Arc<DashMap<Ustr, NonZeroUsize>>,
     state_lock: Arc<RwLock<()>>,
     delimiter: char,
@@ -118,7 +119,6 @@ impl SubscriptionState {
             confirmed: Arc::new(DashMap::new()),
             pending_subscribe: Arc::new(DashMap::new()),
             pending_unsubscribe: Arc::new(DashMap::new()),
-            desired: Arc::new(DashMap::new()),
             reference_counts: Arc::new(DashMap::new()),
             state_lock: Arc::new(RwLock::new(())),
             delimiter,
@@ -168,7 +168,6 @@ impl SubscriptionState {
         self.confirmed.is_empty()
             && self.pending_subscribe.is_empty()
             && self.pending_unsubscribe.is_empty()
-            && self.desired.is_empty()
     }
 
     /// Returns true if a channel:symbol pair is subscribed (confirmed or pending subscribe).
@@ -224,7 +223,6 @@ impl SubscriptionState {
     pub fn mark_subscribe(&self, topic: &str) {
         let _guard = self.state_lock.write();
         let (channel, symbol) = split_topic(topic, self.delimiter);
-        track_topic(&self.desired, channel, symbol);
 
         // If already confirmed, don't re-add to pending (idempotent)
         if is_tracked(&self.confirmed, channel, symbol) {
@@ -249,7 +247,7 @@ impl SubscriptionState {
         let (channel, symbol) = split_topic(topic, self.delimiter);
 
         // If already desired, no action needed
-        if !track_topic(&self.desired, channel, symbol) {
+        if self.is_desired(channel, symbol) {
             return false;
         }
 
@@ -268,8 +266,7 @@ impl SubscriptionState {
     pub fn confirm_subscribe(&self, topic: &str) {
         let _guard = self.state_lock.write();
         let (channel, symbol) = split_topic(topic, self.delimiter);
-
-        if !is_tracked(&self.desired, channel, symbol)
+        if !self.is_desired(channel, symbol)
             || is_tracked(&self.pending_unsubscribe, channel, symbol)
         {
             return;
@@ -286,7 +283,6 @@ impl SubscriptionState {
     pub fn mark_unsubscribe(&self, topic: &str) {
         let _guard = self.state_lock.write();
         let (channel, symbol) = split_topic(topic, self.delimiter);
-        untrack_topic(&self.desired, channel, symbol);
         track_topic(&self.pending_unsubscribe, channel, symbol);
         untrack_topic(&self.confirmed, channel, symbol);
         untrack_topic(&self.pending_subscribe, channel, symbol);
@@ -319,8 +315,7 @@ impl SubscriptionState {
     pub fn mark_failure(&self, topic: &str) {
         let _guard = self.state_lock.write();
         let (channel, symbol) = split_topic(topic, self.delimiter);
-
-        if !is_tracked(&self.desired, channel, symbol)
+        if !self.is_desired(channel, symbol)
             || is_tracked(&self.pending_unsubscribe, channel, symbol)
         {
             return;
@@ -344,14 +339,15 @@ impl SubscriptionState {
         let mut topics = self.topics_from_map(&self.confirmed);
         topics.extend(self.topics_from_map(&self.pending_subscribe));
 
-        self.confirmed.clear();
-        self.pending_subscribe.clear();
-        self.pending_unsubscribe.clear();
-
-        for topic in &topics {
-            let (channel, symbol) = split_topic(topic, self.delimiter);
-            track_topic(&self.pending_subscribe, channel, symbol);
+        for entry in self.confirmed.iter() {
+            self.pending_subscribe
+                .entry(*entry.key())
+                .or_default()
+                .extend(entry.value());
         }
+
+        self.confirmed.clear();
+        self.pending_unsubscribe.clear();
 
         topics
     }
@@ -443,8 +439,12 @@ impl SubscriptionState {
         self.confirmed.clear();
         self.pending_subscribe.clear();
         self.pending_unsubscribe.clear();
-        self.desired.clear();
         self.reference_counts.clear();
+    }
+
+    fn is_desired(&self, channel: &str, symbol: Option<&str>) -> bool {
+        is_tracked(&self.confirmed, channel, symbol)
+            || is_tracked(&self.pending_subscribe, channel, symbol)
     }
 
     // Converts a subscription map to sorted topic strings
@@ -1273,7 +1273,6 @@ mod tests {
         let confirmed = state.confirmed();
         let pending_subscribe = state.pending_subscribe();
         let pending_unsubscribe = state.pending_unsubscribe();
-        let desired = snapshot(&state.desired);
         let prefix = format!("unknown_ack_{operation}_{channel_known}_{symbol_known}_{has_symbol}");
 
         let channel = if channel_known {
@@ -1306,7 +1305,6 @@ mod tests {
         assert_eq!(state.confirmed(), confirmed);
         assert_eq!(state.pending_subscribe(), pending_subscribe);
         assert_eq!(state.pending_unsubscribe(), pending_unsubscribe);
-        assert_eq!(snapshot(&state.desired), desired);
         assert_eq!(state.reference_counts.len(), 1);
         assert_eq!(state.get_reference_count("cache_confirmed.active"), 2);
     }
@@ -1539,6 +1537,20 @@ mod tests {
         assert!(final_topics.iter().any(|i| i == "confirmed.BTCUSDT"));
         assert!(final_topics.iter().any(|i| i == "pending.ETHUSDT"));
         assert!(!final_topics.iter().any(|i| i == "cancelled.XRPUSDT"));
+    }
+
+    #[rstest]
+    fn test_reset_after_reconnect_merges_symbols_within_channel() {
+        let state = SubscriptionState::new('.');
+        state.mark_subscribe("trades.BTCUSDT");
+        state.confirm_subscribe("trades.BTCUSDT");
+        state.mark_subscribe("trades.ETHUSDT");
+
+        let topics = state.reset_after_reconnect();
+
+        let expected = ["trades.BTCUSDT".to_string(), "trades.ETHUSDT".to_string()];
+        assert_eq!(topics, expected);
+        assert_eq!(state.pending_subscribe_topics(), expected);
     }
 
     #[rstest]

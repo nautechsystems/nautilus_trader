@@ -34,7 +34,10 @@ use nautilus_core::string::secret::REDACTED;
 use tokio_tungstenite::tungstenite::stream::Mode;
 
 use super::types::TcpMessageHandler;
-use crate::error::{NetworkConfigError, NetworkConfigResult};
+use crate::{
+    backoff::BACKOFF_FACTOR_RANGE,
+    error::{NetworkConfigError, NetworkConfigResult},
+};
 
 /// Application keepalive for a raw TCP socket.
 ///
@@ -150,10 +153,15 @@ impl SocketConfig {
     ///
     /// # Errors
     ///
-    /// Returns an error if `url` is empty, the heartbeat interval or a reconnection timing field is
-    /// not positive, `reconnect_backoff_factor` is outside `[1.0, 100.0]`,
-    /// `reconnect_delay_initial_ms` exceeds `reconnect_delay_max_ms`, or `writer_capacity` is
-    /// outside `[1, Semaphore::MAX_PERMITS]`.
+    /// Returns an error if:
+    /// - The URL is empty or whitespace.
+    /// - The `writer_capacity` is outside `[1, Semaphore::MAX_PERMITS]`.
+    /// - Any of the heartbeat interval, `connect_timeout_ms`, `heartbeat_timeout_secs`,
+    ///   `reconnect_delay_initial_ms`, or `reconnect_delay_max_ms` is zero.
+    /// - Both heartbeat settings are set and `heartbeat_timeout_secs` does not exceed the
+    ///   heartbeat interval.
+    /// - The `reconnect_backoff_factor` is outside `[1.0, 100.0]`.
+    /// - The `reconnect_delay_initial_ms` exceeds `reconnect_delay_max_ms`.
     pub fn validate(&self) -> NetworkConfigResult<()> {
         let mut errors = Vec::new();
         if let Err(e) = crate::writer::validate_capacity(self.writer_capacity) {
@@ -210,11 +218,15 @@ impl SocketConfig {
         }
 
         if let Some(factor) = self.reconnect_backoff_factor
-            && !(1.0..=100.0).contains(&factor)
+            && !BACKOFF_FACTOR_RANGE.contains(&factor)
         {
             errors.push(NetworkConfigError::invalid(
                 "reconnect_backoff_factor",
-                format!("must be in range [1.0, 100.0], was {factor}"),
+                format!(
+                    "must be in range [{:?}, {:?}], was {factor}",
+                    BACKOFF_FACTOR_RANGE.start(),
+                    BACKOFF_FACTOR_RANGE.end()
+                ),
             ));
         }
 
@@ -373,9 +385,12 @@ mod tests {
             .validate()
             .expect_err("invalid backoff factor should be rejected");
 
-        assert!(
-            matches!(err, NetworkConfigError::Invalid { field, .. } if field == "reconnect_backoff_factor")
-        );
+        assert!(matches!(
+            err,
+            NetworkConfigError::Invalid { field, reason }
+                if field == "reconnect_backoff_factor"
+                    && reason == format!("must be in range [1.0, 100.0], was {factor}")
+        ));
     }
 
     #[rstest]

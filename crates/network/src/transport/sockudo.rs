@@ -110,46 +110,45 @@ where
             return Err(TransportError::ConnectionClosed);
         }
 
-        let parsed = match handshake::parse_response(&buf) {
-            Ok(parsed) => parsed,
+        let (res, consumed) = match handshake::parse_response(&buf) {
+            Ok(Some(parsed)) => parsed,
+            Ok(None) => continue,
             Err(e) => {
                 let status = rejected_upgrade_status(&e, &buf);
-                log_handshake_response(host, &e, &buf, status);
+                log_handshake_response(host, &e, buf.len(), status);
                 return Err(
                     status.map_or_else(|| TransportError::from(e), TransportError::UpgradeRejected)
                 );
             }
         };
 
-        if let Some((res, consumed)) = parsed {
-            let accept = res.accept.ok_or_else(|| {
-                let e = SockudoError::HandshakeFailed("missing Sec-WebSocket-Accept");
-                log_handshake_response(host, &e, &buf, None);
-                TransportError::from(e)
-            })?;
+        let accept = res.accept.ok_or_else(|| {
+            let e = SockudoError::HandshakeFailed("missing Sec-WebSocket-Accept");
+            log_handshake_response(host, &e, buf.len(), None);
+            TransportError::from(e)
+        })?;
 
-            if !handshake::validate_accept_key(&key, accept) {
-                let e = SockudoError::HandshakeFailed("invalid Sec-WebSocket-Accept");
-                log_handshake_response(host, &e, &buf, None);
-                return Err(e.into());
-            }
-
-            let res_protocol = res.protocol.map(String::from);
-            let res_extensions = res.extensions.map(String::from);
-
-            let leftover = if consumed < buf.len() {
-                Some(buf.split_off(consumed).freeze())
-            } else {
-                None
-            };
-
-            return Ok(HandshakeResult {
-                path: path.to_string(),
-                protocol: res_protocol,
-                extensions: res_extensions,
-                leftover,
-            });
+        if !handshake::validate_accept_key(&key, accept) {
+            let e = SockudoError::HandshakeFailed("invalid Sec-WebSocket-Accept");
+            log_handshake_response(host, &e, buf.len(), None);
+            return Err(e.into());
         }
+
+        let res_protocol = res.protocol.map(String::from);
+        let res_extensions = res.extensions.map(String::from);
+
+        let leftover = if consumed < buf.len() {
+            Some(buf.split_off(consumed).freeze())
+        } else {
+            None
+        };
+
+        return Ok(HandshakeResult {
+            path: path.to_string(),
+            protocol: res_protocol,
+            extensions: res_extensions,
+            leftover,
+        });
     }
 }
 
@@ -183,9 +182,12 @@ fn rejected_upgrade_status(err: &SockudoError, buf: &[u8]) -> Option<u16> {
 // `host` names the endpoint so a node running several connections shows which one failed. It is
 // the `Host` header built from the URL authority, so it carries no userinfo, path, or signed
 // query; the request path stays out of the message for that reason.
-fn log_handshake_response(host: &str, err: &SockudoError, buf: &BytesMut, status: Option<u16>) {
-    let response_bytes = buf.len();
-
+fn log_handshake_response(
+    host: &str,
+    err: &SockudoError,
+    response_bytes: usize,
+    status: Option<u16>,
+) {
     match status {
         Some(status) if retryable_status(status) => log::warn!(
             "Sockudo handshake rejected by {host} with retryable status {status}; response bytes={response_bytes}"

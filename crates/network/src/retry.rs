@@ -361,10 +361,9 @@ where
                 delay = delay.max(minimum_delay);
             }
 
-            if let Some(max_elapsed_ms) = self.config.max_elapsed_ms {
+            if let Some(max_elapsed) = max_elapsed {
                 let elapsed = start_time.elapsed();
-                let remaining = Duration::from_millis(max_elapsed_ms).saturating_sub(elapsed);
-
+                let remaining = max_elapsed.saturating_sub(elapsed);
                 if remaining.is_zero() {
                     if minimum_delay.is_some() {
                         return Err(e);
@@ -404,16 +403,7 @@ where
             // Yield even on zero-delay to avoid busy-wait loop
             if delay.is_zero() {
                 tokio::task::yield_now().await;
-
-                if minimum_delay.is_some() {
-                    last_delayed_error = Some(e);
-                }
-
-                attempt += 1;
-                continue;
-            }
-
-            if let Some(token) = cancellation_token {
+            } else if let Some(token) = cancellation_token {
                 tokio::select! {
                     biased;
                     () = dst::time::sleep(delay) => {},
@@ -485,7 +475,7 @@ where
 }
 
 #[cfg(test)]
-mod test_utils {
+mod test_errors {
     use super::RetryError;
 
     #[derive(Debug, thiserror::Error)]
@@ -528,7 +518,7 @@ mod tests {
     #[cfg(not(all(feature = "simulation", madsim)))]
     use tokio::task::{spawn, yield_now};
 
-    use super::{test_utils::*, *};
+    use super::{test_errors::*, *};
     use crate::dst::time;
 
     const MAX_WAIT_ITERS: usize = 10_000;
@@ -1950,7 +1940,7 @@ mod proptest_tests {
 
     #[cfg(not(all(feature = "simulation", madsim)))]
     use super::tests::{advance_until, yield_until};
-    use super::{test_utils::*, tests::advance_clock, *};
+    use super::{test_errors::*, tests::advance_clock, *};
     use crate::dst::time;
 
     // Each proptest case constructs a runtime to drive the manager via

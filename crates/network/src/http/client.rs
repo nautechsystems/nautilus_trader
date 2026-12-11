@@ -382,7 +382,6 @@ impl HttpClient {
         headers: Option<HashMap<String, String>>,
         on_headers: impl FnOnce(StatusCode, &HeaderMap),
     ) -> Result<HttpResponse, HttpClientError> {
-        self.await_rate_limits(None).await;
         // Keep the callback out of the shared buffered request future to limit its size
         let headers = self.client.buffered_request_headers(headers);
         let stream = self
@@ -390,10 +389,7 @@ impl HttpClient {
             .send_stream_internal(Method::GET, url, Some(params), Some(headers), None, None)
             .await?;
         on_headers(stream.status(), stream.headers());
-        self.client
-            .consume_response(stream.response, stream.deadline, false)
-            .await
-            .map_err(|e| response_error(e, stream.origin.as_deref()))
+        self.client.consume_stream(stream, false).await
     }
 
     /// Sends a POST and skips reading the body when the final status matches `skip_body_status`.
@@ -409,7 +405,6 @@ impl HttpClient {
         body: Option<Vec<u8>>,
         skip_body_status: StatusCode,
     ) -> Result<HttpResponse, HttpClientError> {
-        self.await_rate_limits(None).await;
         let headers = self.client.buffered_request_headers(Some(headers));
         let stream = self
             .client
@@ -431,10 +426,7 @@ impl HttpClient {
             });
         }
 
-        self.client
-            .consume_response(stream.response, stream.deadline, false)
-            .await
-            .map_err(|e| response_error(e, stream.origin.as_deref()))
+        self.client.consume_stream(stream, false).await
     }
 
     /// Sends a GET request and returns its response body as a stream.
@@ -450,7 +442,6 @@ impl HttpClient {
     ///
     /// Returns an error if request preparation, connection, or response headers fail or time out.
     pub async fn get_stream(&self, url: String) -> Result<HttpResponseStream, HttpClientError> {
-        self.await_rate_limits(None).await;
         self.client
             .send_stream_internal::<[(String, String); 0]>(
                 Method::GET,
@@ -599,7 +590,7 @@ pub struct InnerHttpClient {
     redact_url: bool,
     #[cfg(not(all(feature = "simulation", madsim)))]
     redirect_policy: HttpRedirectPolicy,
-    pub(crate) response_headers: Arc<[(String, HeaderName)]>,
+    response_headers: Arc<[(String, HeaderName)]>,
     pub(crate) max_response_bytes: usize,
     pub(crate) max_decompressed_bytes: usize,
 }
@@ -718,10 +709,7 @@ impl InnerHttpClient {
         let stream = self
             .send_stream_internal(method, url, query, Some(headers), body, timeout_secs)
             .await?;
-        let result = self
-            .consume_response(stream.response, stream.deadline, is_head)
-            .await;
-        result.map_err(|e| response_error(e, stream.origin.as_deref()))
+        self.consume_stream(stream, is_head).await
     }
 
     fn buffered_request_headers(
@@ -751,7 +739,7 @@ impl InnerHttpClient {
         timeout_secs: Option<u64>,
     ) -> Result<HttpResponseStream, HttpClientError> {
         let mut url =
-            Url::parse(url).map_err(|e| HttpClientError::from(format!("URL parse error: {e}")))?;
+            Url::parse(url).map_err(|e| HttpClientError::Error(format!("URL parse error: {e}")))?;
         if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
             return Err(HttpClientError::Error(
                 "unsupported HTTP URL scheme or hostname".into(),
@@ -759,28 +747,8 @@ impl InnerHttpClient {
         }
 
         let mut header_map = self.headers.clone();
-
-        if let Ok(username) = percent_encoding::percent_decode_str(url.username()).decode_utf8() {
-            let password = url.password().and_then(|password| {
-                percent_encoding::percent_decode_str(password)
-                    .decode_utf8()
-                    .ok()
-            });
-
-            if !username.is_empty() || password.is_some() {
-                let mut value = HeaderValue::from_str(&format!(
-                    "Basic {}",
-                    BASE64.encode(format!(
-                        "{username}:{}",
-                        password.as_deref().unwrap_or_default()
-                    ))
-                ))
-                .map_err(|e| HttpClientError::Error(e.to_string()))?;
-                value.set_sensitive(true);
-                header_map.insert(http::header::AUTHORIZATION, value);
-                let _ = url.set_username("");
-                let _ = url.set_password(None);
-            }
+        if let Some(authorization) = take_url_credentials(&mut url)? {
+            header_map.insert(http::header::AUTHORIZATION, authorization);
         }
 
         let extra_header_count = headers.as_ref().map_or(0, HashMap::len);
@@ -788,9 +756,9 @@ impl InnerHttpClient {
         if let Some(headers) = headers {
             for (key, value) in headers {
                 let key = HeaderName::from_bytes(key.as_bytes())
-                    .map_err(|e| HttpClientError::from(format!("Invalid header name: {e}")))?;
+                    .map_err(|e| HttpClientError::Error(format!("Invalid header name: {e}")))?;
                 let value = HeaderValue::from_bytes(value.as_bytes())
-                    .map_err(|e| HttpClientError::from(format!("Invalid header value: {e}")))?;
+                    .map_err(|e| HttpClientError::Error(format!("Invalid header value: {e}")))?;
 
                 if header_map.insert(key.clone(), value).is_some() {
                     log::trace!("Replaced duplicate request header '{key}'");
@@ -860,6 +828,16 @@ impl InnerHttpClient {
         };
 
         result.map_err(|e| response_error(e, origin.as_deref()))
+    }
+
+    async fn consume_stream(
+        &self,
+        stream: HttpResponseStream,
+        is_head: bool,
+    ) -> Result<HttpResponse, HttpClientError> {
+        self.consume_response(stream.response, stream.deadline, is_head)
+            .await
+            .map_err(|e| response_error(e, stream.origin.as_deref()))
     }
 
     async fn consume_response<B>(
@@ -947,6 +925,35 @@ impl InnerHttpClient {
 enum RequestBody {
     Plain(Vec<u8>),
     Secret(SecretString),
+}
+
+fn take_url_credentials(url: &mut Url) -> Result<Option<HeaderValue>, HttpClientError> {
+    let Ok(username) = percent_encoding::percent_decode_str(url.username()).decode_utf8() else {
+        return Ok(None);
+    };
+
+    let password = url.password().and_then(|password| {
+        percent_encoding::percent_decode_str(password)
+            .decode_utf8()
+            .ok()
+    });
+
+    if username.is_empty() && password.is_none() {
+        return Ok(None);
+    }
+
+    let mut value = HeaderValue::from_str(&format!(
+        "Basic {}",
+        BASE64.encode(format!(
+            "{username}:{}",
+            password.as_deref().unwrap_or_default()
+        ))
+    ))
+    .map_err(|e| HttpClientError::Error(e.to_string()))?;
+    value.set_sensitive(true);
+    let _ = url.set_username("");
+    let _ = url.set_password(None);
+    Ok(Some(value))
 }
 
 fn request_deadline(
@@ -1242,7 +1249,7 @@ mod tests {
         sync::oneshot,
     };
 
-    use super::*;
+    use super::{content_encoding_tests::gzip, *};
     use crate::logging::tests::capture_logs;
 
     #[rstest]
@@ -1377,6 +1384,12 @@ mod tests {
         Router::new()
             .route("/get", get(|| async { "hello-world!" }))
             .route("/post", post(|body: Bytes| async move { body }))
+            .route(
+                "/post-gzip",
+                post(|body: Bytes| async move {
+                    ([(http::header::CONTENT_ENCODING, "gzip")], gzip(&body))
+                }),
+            )
             .route("/patch", patch(|body: Bytes| async move { body }))
             .route("/delete", delete(|| async { StatusCode::OK }))
             .route("/capture", any(capture_request))
@@ -2733,6 +2746,108 @@ mod tests {
 
         assert!(result.is_err());
         assert!(matches!(result, Err(HttpClientError::InvalidProxy(_))));
+    }
+
+    #[rstest]
+    fn test_http_client_rejects_proxy_scheme_without_matcher_support() {
+        let result = HttpClient::builder()
+            .proxy_url("ftp://proxy.example:21".to_string())
+            .build();
+
+        assert!(
+            matches!(result, Err(HttpClientError::InvalidProxy(ref message)) if message == "proxy URL is malformed")
+        );
+    }
+
+    #[rstest]
+    #[case::name("bad header", "value", "Invalid header name: invalid HTTP header name")]
+    #[case::value(
+        "x-test",
+        "bad\nvalue",
+        "Invalid header value: failed to parse header value"
+    )]
+    #[tokio::test]
+    async fn test_request_rejects_invalid_header(
+        #[case] name: &str,
+        #[case] value: &str,
+        #[case] expected: &str,
+    ) {
+        let client = HttpClient::builder()
+            .use_system_proxy(false)
+            .build()
+            .unwrap();
+        let headers = HashMap::from([(name.to_string(), value.to_string())]);
+
+        let error = client
+            .request(
+                Method::GET,
+                "http://127.0.0.1:9/get".to_string(),
+                None,
+                Some(headers),
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap_err();
+
+        assert!(
+            matches!(error, HttpClientError::Error(ref message) if message == expected),
+            "{error:?}"
+        );
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn test_request_skips_url_credentials_that_are_not_utf8() {
+        let addr = start_test_server().await.unwrap();
+        let client = HttpClient::builder()
+            .use_system_proxy(false)
+            .build()
+            .unwrap();
+
+        let response = client
+            .request(
+                Method::GET,
+                format!("http://%FF@{addr}/headers"),
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(
+            (response.status.as_u16(), response.body),
+            (200, Bytes::from_static(b"absent\n*/*"))
+        );
+    }
+
+    #[rstest]
+    #[case::plain("post")]
+    #[case::gzip("post-gzip")]
+    #[tokio::test]
+    async fn test_post_skipping_body_on_status_reads_other_statuses(#[case] route: &str) {
+        let addr = start_test_server().await.unwrap();
+        let client = HttpClient::builder()
+            .use_system_proxy(false)
+            .build()
+            .unwrap();
+
+        let response = client
+            .post_skipping_body_on_status(
+                &format!("http://{addr}/{route}"),
+                HashMap::new(),
+                Some(b"echo-body".to_vec()),
+                StatusCode::TOO_MANY_REQUESTS,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(response.status.as_u16(), 200);
+        assert_eq!(response.body.as_ref(), b"echo-body");
     }
 
     #[tokio::test]
