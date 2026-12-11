@@ -986,7 +986,6 @@ impl FeedHandler {
                 .pending_unsubscribe_acks
                 .entry(key.clone())
                 .or_default() += 1;
-            self.connection_subscriptions.remove(&key);
         }
 
         self.connection_subscriptions.insert(key.clone());
