@@ -495,8 +495,9 @@ fn is_unchanged_accepted_report_during_pending_command(
 /// Sets a zero placeholder price tagged [`RECONCILIATION_PRICE_UNKNOWN_TAG`] on an external
 /// limit order initialized without a price.
 ///
-/// Applies only when the report is canceled, rejected, or expired with zero filled quantity
-/// and `has_fills` is false.
+/// Applies to filled or canceled reports, or unfilled rejected or expired reports, when
+/// `has_fills` is false.
+/// The tagged placeholder cannot price inferred fills, so real executions can arrive later.
 pub fn initialize_external_order_price(
     initialized: &mut OrderInitialized,
     report: &OrderStatusReport,
@@ -518,11 +519,11 @@ pub fn initialize_external_order_price(
 pub(crate) fn needs_external_order_price_placeholder(report: &OrderStatusReport) -> bool {
     report.price.is_none()
         && report.order_type == OrderType::Limit
-        && matches!(
-            report.order_status,
-            OrderStatus::Canceled | OrderStatus::Rejected | OrderStatus::Expired
-        )
-        && report.filled_qty.is_zero()
+        && match report.order_status {
+            OrderStatus::Filled | OrderStatus::Canceled => true,
+            OrderStatus::Rejected | OrderStatus::Expired => report.filled_qty.is_zero(),
+            _ => false,
+        }
 }
 
 /// Generates the appropriate order events for an external order and order status report.

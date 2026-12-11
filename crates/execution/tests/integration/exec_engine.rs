@@ -27891,6 +27891,110 @@ fn test_authoritative_external_partial_status_keeps_order_quantity(
     assert_eq!(positions[0].quantity, Quantity::from(100_000));
 }
 
+#[rstest]
+#[case::partial_ioc(OrderStatus::Canceled, 40_000)]
+#[case::filled(OrderStatus::Filled, 100_000)]
+fn test_external_terminal_limit_without_price_preserves_real_fills(
+    mut execution_engine: ExecutionEngine,
+    #[case] status: OrderStatus,
+    #[case] filled_qty: u32,
+    #[values(false, true)] requires_authoritative_fills: bool,
+    #[values(false, true)] bundled: bool,
+) {
+    let account_id = AccountId::from("SYN-001");
+    execution_engine
+        .cache()
+        .borrow_mut()
+        .add_account(cash_account_for(account_id).into())
+        .unwrap();
+    execution_engine
+        .register_client(Box::new(LifecycleExecutionClient {
+            client_id: ClientId::from("SYN"),
+            error_message: None,
+            calls: Rc::new(RefCell::new(Vec::new())),
+            connected: true,
+            requires_authoritative_fills,
+        }))
+        .unwrap();
+
+    let mut instrument = audusd_sim();
+    instrument.id = InstrumentId::from("AUD/USD.SYN");
+    execution_engine
+        .cache()
+        .borrow_mut()
+        .add_instrument(instrument.clone().into())
+        .unwrap();
+    let client_order_id = ClientOrderId::from("O-TERMINAL-NO-PRICE");
+    let venue_order_id = VenueOrderId::from("V-TERMINAL-NO-PRICE");
+    let mut report = create_order_status_report(
+        Some(client_order_id),
+        venue_order_id,
+        instrument.id(),
+        status,
+        Quantity::from(100_000),
+        Quantity::from(filled_qty),
+    );
+    report.account_id = account_id;
+    report.price = None;
+    report.time_in_force = TimeInForce::Ioc;
+
+    if bundled {
+        execution_engine.reconcile_order_with_fills(&report, &[]);
+    } else {
+        execution_engine.reconcile_order_status_report(&report);
+    }
+
+    {
+        let cache = execution_engine.cache().borrow();
+        let order = cache.order(&client_order_id).unwrap();
+        assert_eq!(order.order_type(), OrderType::Limit);
+        assert_eq!(order.quantity(), Quantity::from(100_000));
+        assert_eq!(order.filled_qty(), Quantity::zero(0));
+        assert!(order.trade_ids().is_empty());
+        assert_eq!(
+            order.status(),
+            if requires_authoritative_fills || status == OrderStatus::Filled {
+                OrderStatus::Accepted
+            } else {
+                OrderStatus::Canceled
+            },
+        );
+        assert_eq!(cache.positions_total_count(None, None, None, None, None), 0);
+    }
+
+    let fill = create_fill_report_with_account(
+        account_id,
+        instrument.id(),
+        Some(client_order_id),
+        venue_order_id,
+        TradeId::from("T-TERMINAL-NO-PRICE"),
+        Quantity::from(filled_qty),
+        Price::from("1.23456"),
+    );
+    execution_engine.reconcile_fill_report(&fill);
+    execution_engine.reconcile_fill_report(&fill);
+    execution_engine.reconcile_order_status_report(&report);
+
+    let cache = execution_engine.cache().borrow();
+    let order = cache.order(&client_order_id).unwrap();
+    assert_eq!(order.order_type(), OrderType::Limit);
+    assert_eq!(order.time_in_force(), TimeInForce::Ioc);
+    assert!(!order.is_reduce_only());
+    assert_eq!(order.quantity(), Quantity::from(100_000));
+    assert_eq!(order.filled_qty(), Quantity::from(filled_qty));
+    assert_eq!(order.status(), status);
+    assert_eq!(order.avg_px(), Some(dec!(1.23456)));
+    assert_eq!(order.trade_ids(), vec![&fill.trade_id]);
+    assert_eq!(
+        order.commissions().get(&Currency::USD()),
+        Some(&Money::from("0.10 USD")),
+    );
+    let positions = cache.positions_open(None, None, None, None, None);
+    assert_eq!(positions.len(), 1);
+    assert_eq!(positions[0].quantity, Quantity::from(filled_qty));
+    assert_eq!(positions[0].avg_px_open, dec!(1.23456));
+}
+
 struct LifecycleExecutionClient {
     requires_authoritative_fills: bool,
     client_id: ClientId,
