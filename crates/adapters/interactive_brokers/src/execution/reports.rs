@@ -799,6 +799,7 @@ impl<'a> FillReportCollector<'a> {
             self.evidence.missing_commissions.push(MissingCommission {
                 execution_id,
                 venue_order_id,
+                instrument_id,
             });
         }
 

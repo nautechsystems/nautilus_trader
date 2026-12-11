@@ -567,6 +567,11 @@ reports and the other orders to restore the position or leave it unresolved. A b
 reports the history as incomplete. This recovery requires position reconciliation for the affected
 instruments. When position reports are filtered out, startup cannot restore or verify their exposure.
 
+An option expiry or assignment can appear among the executions with no order behind it, so IB
+returns no order report for it. When no open order matches it and the position snapshot shows the
+contract flat, the snapshot is its terminal evidence: startup proceeds and the position report
+decides. Any other execution whose order report is missing still fails startup.
+
 Position updates do not create synthetic order status reports. If IB returns a position without
 matching order or fill history, the execution engine can adopt the position from the position report
 alone by creating its internal reconciliation fill. This preserves the report boundary: the adapter

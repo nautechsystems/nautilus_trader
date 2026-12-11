@@ -7352,6 +7352,7 @@ fn test_fill_report_collector_marks_instrument_missing_on_execution_without_comm
         vec![MissingCommission {
             execution_id: MES_SESSION_EXECUTIONS[0].0.to_string(),
             venue_order_id: VenueOrderId::from("PERM-1560507249"),
+            instrument_id: Some(InstrumentId::from("MESZ6.CME")),
         }]
     );
 }
@@ -7775,6 +7776,131 @@ fn test_startup_proceeds_on_flat_account_with_execution_missing_commission() {
     );
 }
 
+// An option expiry comes through `reqExecutions` with no order object, so no order report
+// exists for it. When the position snapshot shows the contract flat, that is the terminal
+// evidence: startup proceeds and the position report decides (#5859)
+#[rstest]
+fn test_startup_reconciles_expiry_execution_without_order_report() {
+    let (client, _, cache) = create_test_execution_client();
+    let mes = InstrumentAny::from(create_test_mes_instrument());
+    client
+        .instrument_provider
+        .insert_test_instrument(mes.clone(), MES_CONTRACT_ID, 1);
+    cache.borrow_mut().add_instrument(mes.clone()).unwrap();
+
+    let context = report_context(&client);
+    let cmd = create_test_fills_cmd();
+    let mut collector = FillReportCollector::new(&context, &cmd, UnixNanos::default());
+    collector.push(Ok(Executions::ExecutionData(
+        create_test_mes_execution_data(0),
+    )));
+    let (evidence, _) = collector.finish();
+
+    let order_evidence = OrderEvidence {
+        reports: Vec::new(),
+        open_order_ids: AHashSet::new(),
+        skipped_completed_orders_in_window: false,
+    };
+
+    let mass_status = client
+        .assemble_mass_status(
+            UnixNanos::new(2),
+            None,
+            order_evidence,
+            evidence,
+            Vec::new(),
+        )
+        .unwrap();
+
+    assert!(!mass_status.reports_complete());
+    assert!(mass_status.order_reports().is_empty());
+    assert!(mass_status.fill_reports().is_empty());
+
+    let positions = mass_status.position_reports();
+    let [flat] = positions[&mes.id()].as_slice() else {
+        panic!("expected one synthesized flat MES position report");
+    };
+
+    assert_eq!(flat.position_side, PositionSide::Flat);
+    assert_eq!(flat.signed_decimal_qty, Decimal::ZERO);
+
+    let unresolved = reconcile_startup_snapshot(client, &cache, &mass_status);
+    assert!(unresolved.is_empty(), "{unresolved:?}");
+    let cache = cache.borrow();
+    assert!(
+        cache
+            .client_order_id(&VenueOrderId::from("PERM-1560507249"))
+            .is_none()
+    );
+    assert!(
+        cache
+            .positions_open(None, Some(&mes.id()), None, None, None)
+            .is_empty()
+    );
+}
+
+// Same as above, with the flatness reported explicitly rather than synthesized from snapshot
+// coverage
+#[rstest]
+fn test_startup_reconciles_expiry_execution_with_explicit_flat_position() {
+    let (client, _, cache) = create_test_execution_client();
+    let mes = InstrumentAny::from(create_test_mes_instrument());
+    client
+        .instrument_provider
+        .insert_test_instrument(mes.clone(), MES_CONTRACT_ID, 1);
+    cache.borrow_mut().add_instrument(mes.clone()).unwrap();
+
+    let context = report_context(&client);
+    let cmd = create_test_fills_cmd();
+    let mut collector = FillReportCollector::new(&context, &cmd, UnixNanos::default());
+    collector.push(Ok(Executions::ExecutionData(
+        create_test_mes_execution_data(0),
+    )));
+    let (evidence, _) = collector.finish();
+
+    let order_evidence = OrderEvidence {
+        reports: Vec::new(),
+        open_order_ids: AHashSet::new(),
+        skipped_completed_orders_in_window: false,
+    };
+
+    let position_reports = vec![PositionStatusReport::new(
+        client.core.account_id,
+        mes.id(),
+        PositionSide::Flat,
+        Quantity::from(0),
+        UnixNanos::default(),
+        UnixNanos::default(),
+        None,
+        None,
+        None,
+    )];
+
+    let mass_status = client
+        .assemble_mass_status(
+            UnixNanos::new(2),
+            None,
+            order_evidence,
+            evidence,
+            position_reports,
+        )
+        .unwrap();
+
+    assert!(!mass_status.reports_complete());
+    assert!(mass_status.fill_reports().is_empty());
+
+    let positions = mass_status.position_reports();
+    let [flat] = positions[&mes.id()].as_slice() else {
+        panic!("expected one flat MES position report");
+    };
+
+    assert_eq!(flat.position_side, PositionSide::Flat);
+    assert_eq!(flat.signed_decimal_qty, Decimal::ZERO);
+
+    let unresolved = reconcile_startup_snapshot(client, &cache, &mass_status);
+    assert!(unresolved.is_empty(), "{unresolved:?}");
+}
+
 #[rstest]
 #[case::unchanged(4, 39_409.375, false)]
 #[case::quantity_changed(5, 39_409.375, true)]
@@ -7836,6 +7962,7 @@ fn test_startup_covers_each_leg_of_a_deferred_combo() {
         missing_commissions: vec![MissingCommission {
             execution_id: String::from("exec-spread-leg-missing-fee"),
             venue_order_id,
+            instrument_id: Some(create_test_leg_instrument()),
         }],
         ..Default::default()
     };

@@ -161,6 +161,8 @@ pub(crate) struct FillEvidence {
 pub(crate) struct MissingCommission {
     pub(crate) execution_id: String,
     pub(crate) venue_order_id: VenueOrderId,
+    /// The execution's instrument, when it could be resolved.
+    pub(crate) instrument_id: Option<InstrumentId>,
 }
 
 impl FillEvidence {

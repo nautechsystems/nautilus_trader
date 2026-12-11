@@ -112,7 +112,7 @@ pub(super) use super::{
 };
 use super::{
     incarnations::OrderIncarnationGroup,
-    parse::{FillEvidence, parse_order_data_to_report},
+    parse::{FillEvidence, MissingCommission, parse_order_data_to_report},
 };
 use crate::common::spreads::parse_spread_instrument_id_to_legs;
 pub(super) use crate::{
@@ -2376,6 +2376,9 @@ impl InteractiveBrokersExecutionClient {
                 &order_reports,
                 &open_order_ids,
                 &deferred_orders,
+                &fill_evidence.missing_commissions,
+                &position_reports,
+                &self.instrument_provider,
             )?;
             let reported_instruments: AHashSet<InstrumentId> = position_reports
                 .iter()
@@ -2445,10 +2448,20 @@ impl InteractiveBrokersExecutionClient {
         Ok(mass_status)
     }
 
+    /// Confirms deferred orders terminal and returns the instruments they affect.
+    ///
+    /// IB expiry and assignment executions come through `reqExecutions` without an order
+    /// object, so no order report exists to confirm them terminal (#5859). Their terminal
+    /// evidence is the position snapshot: every affected contract flat. Any other missing
+    /// order report still fails startup, because a fill for a live contract could otherwise
+    /// leave untracked exposure.
     fn deferred_order_instruments(
         order_reports: &[OrderStatusReport],
         open_order_ids: &AHashSet<VenueOrderId>,
         deferred_orders: &AHashSet<VenueOrderId>,
+        missing_commissions: &[MissingCommission],
+        position_reports: &[PositionStatusReport],
+        instrument_provider: &Arc<InteractiveBrokersInstrumentProvider>,
     ) -> anyhow::Result<AHashSet<InstrumentId>> {
         let mut instruments = AHashSet::new();
 
@@ -2458,22 +2471,58 @@ impl InteractiveBrokersExecutionClient {
                 "Cannot reconcile working IB order {venue_order_id} with a missing commission report",
             );
 
-            let report = order_reports
+            if let Some(report) = order_reports
                 .iter()
                 .find(|report| report.venue_order_id == *venue_order_id)
-                .with_context(|| format!(
+            {
+                anyhow::ensure!(
+                    report.order_status.is_closed(),
+                    "Cannot reconcile working IB order {venue_order_id} with a missing commission report",
+                );
+
+                if let Ok(legs) = parse_spread_instrument_id_to_legs(&report.instrument_id) {
+                    instruments.extend(legs.into_iter().map(|(instrument_id, _)| instrument_id));
+                } else {
+                    instruments.insert(report.instrument_id);
+                }
+                continue;
+            }
+
+            let instrument_id = missing_commissions
+                .iter()
+                .find(|missing| missing.venue_order_id == *venue_order_id)
+                .and_then(|missing| missing.instrument_id)
+                .with_context(|| {
+                    format!("Cannot confirm IB order {venue_order_id} with a missing commission report is terminal")
+                })?;
+
+            let affected: Vec<InstrumentId> =
+                match parse_spread_instrument_id_to_legs(&instrument_id) {
+                    Ok(legs) => legs
+                        .into_iter()
+                        .map(|(instrument_id, _)| instrument_id)
+                        .collect(),
+                    Err(_) => vec![instrument_id],
+                };
+
+            for affected_id in affected {
+                let mut saw_position_report = false;
+                for position in position_reports
+                    .iter()
+                    .filter(|report| report.instrument_id == affected_id)
+                {
+                    saw_position_report = true;
+                    anyhow::ensure!(
+                        position.signed_decimal_qty.is_zero(),
+                        "Cannot confirm IB order {venue_order_id} with a missing commission report is terminal",
+                    );
+                }
+                anyhow::ensure!(
+                    saw_position_report
+                        || instrument_provider.has_position_report_coverage(affected_id),
                     "Cannot confirm IB order {venue_order_id} with a missing commission report is terminal",
-                ))?;
-
-            anyhow::ensure!(
-                report.order_status.is_closed(),
-                "Cannot reconcile working IB order {venue_order_id} with a missing commission report",
-            );
-
-            if let Ok(legs) = parse_spread_instrument_id_to_legs(&report.instrument_id) {
-                instruments.extend(legs.into_iter().map(|(instrument_id, _)| instrument_id));
-            } else {
-                instruments.insert(report.instrument_id);
+                );
+                instruments.insert(affected_id);
             }
         }
 
