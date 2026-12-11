@@ -2667,7 +2667,7 @@ mod tests {
 
         let all = subscriptions.all_topics();
         assert_eq!(all.len(), 1);
-        assert!(all.contains(&topic.to_string()));
+        assert!(all.iter().any(|i| i == topic));
     }
 
     #[rstest]
@@ -2696,7 +2696,7 @@ mod tests {
 
         let all = subscriptions.all_topics();
         assert_eq!(all.len(), 1);
-        assert!(all.contains(&topic.to_string()));
+        assert!(all.iter().any(|i| i == topic));
     }
 
     #[rstest]
@@ -2740,9 +2740,9 @@ mod tests {
         let topics_to_restore = subscriptions.all_topics();
 
         assert_eq!(topics_to_restore.len(), 2);
-        assert!(topics_to_restore.contains(&trade_btc.to_string()));
-        assert!(topics_to_restore.contains(&trade_eth.to_string()));
-        assert!(!topics_to_restore.contains(&book_btc.to_string()));
+        assert!(topics_to_restore.iter().any(|i| i == trade_btc));
+        assert!(topics_to_restore.iter().any(|i| i == trade_eth));
+        assert!(!topics_to_restore.iter().any(|i| i == book_btc));
     }
 
     #[tokio::test]

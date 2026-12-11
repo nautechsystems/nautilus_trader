@@ -24203,9 +24203,21 @@ fn test_start_purge_timers_registers_when_configured() {
         .into_iter()
         .map(String::from)
         .collect::<Vec<_>>();
-    assert!(names.contains(&"ExecEngine_PURGE_CLOSED_ORDERS".to_string()));
-    assert!(names.contains(&"ExecEngine_PURGE_CLOSED_POSITIONS".to_string()));
-    assert!(names.contains(&"ExecEngine_PURGE_ACCOUNT_EVENTS".to_string()));
+    assert!(
+        names
+            .iter()
+            .any(|i: &String| i == "ExecEngine_PURGE_CLOSED_ORDERS")
+    );
+    assert!(
+        names
+            .iter()
+            .any(|i: &String| i == "ExecEngine_PURGE_CLOSED_POSITIONS")
+    );
+    assert!(
+        names
+            .iter()
+            .any(|i: &String| i == "ExecEngine_PURGE_ACCOUNT_EVENTS")
+    );
     assert_eq!(clock.borrow().timer_count(), 3);
 }
 
@@ -24257,9 +24269,21 @@ fn test_start_purge_timers_overflowing_interval_skipped() {
         .into_iter()
         .map(String::from)
         .collect::<Vec<_>>();
-    assert!(!names.contains(&"ExecEngine_PURGE_CLOSED_ORDERS".to_string()));
-    assert!(names.contains(&"ExecEngine_PURGE_CLOSED_POSITIONS".to_string()));
-    assert!(names.contains(&"ExecEngine_PURGE_ACCOUNT_EVENTS".to_string()));
+    assert!(
+        !names
+            .iter()
+            .any(|i: &String| i == "ExecEngine_PURGE_CLOSED_ORDERS")
+    );
+    assert!(
+        names
+            .iter()
+            .any(|i: &String| i == "ExecEngine_PURGE_CLOSED_POSITIONS")
+    );
+    assert!(
+        names
+            .iter()
+            .any(|i: &String| i == "ExecEngine_PURGE_ACCOUNT_EVENTS")
+    );
     assert_eq!(clock.borrow().timer_count(), 2);
 }
 
@@ -24285,9 +24309,21 @@ fn test_start_purge_timers_first_event_time_overflow_skipped() {
         .into_iter()
         .map(String::from)
         .collect::<Vec<_>>();
-    assert!(names.contains(&"ExecEngine_PURGE_CLOSED_ORDERS".to_string()));
-    assert!(!names.contains(&"ExecEngine_PURGE_CLOSED_POSITIONS".to_string()));
-    assert!(names.contains(&"ExecEngine_PURGE_ACCOUNT_EVENTS".to_string()));
+    assert!(
+        names
+            .iter()
+            .any(|i: &String| i == "ExecEngine_PURGE_CLOSED_ORDERS")
+    );
+    assert!(
+        !names
+            .iter()
+            .any(|i: &String| i == "ExecEngine_PURGE_CLOSED_POSITIONS")
+    );
+    assert!(
+        names
+            .iter()
+            .any(|i: &String| i == "ExecEngine_PURGE_ACCOUNT_EVENTS")
+    );
     assert_eq!(clock.borrow().timer_count(), 2);
 }
 

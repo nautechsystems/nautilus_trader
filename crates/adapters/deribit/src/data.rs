@@ -719,7 +719,7 @@ impl DeribitDataClient {
                 });
                 counts.is_empty()
             } else {
-                leg_ids = Vec::new();
+                leg_ids.clear();
                 false
             };
 

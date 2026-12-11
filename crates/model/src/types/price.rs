@@ -2227,8 +2227,8 @@ mod property_tests {
             }
         }
 
-        /// Property: checked_add agrees with Add when bounds and sentinel guards hold,
-        /// and returns None otherwise.
+        /// Property: `checked_add` agrees with `Add` when bounds and sentinel guards hold,
+        /// and returns `None` otherwise.
         #[rstest]
         fn prop_price_checked_add_matches_spec(
             a in price_value_strategy(),
@@ -2245,8 +2245,8 @@ mod property_tests {
             prop_assert_eq!(p_a.checked_add(p_b), expected);
         }
 
-        /// Property: checked_sub agrees with Sub when bounds and sentinel guards hold,
-        /// and returns None otherwise.
+        /// Property: `checked_sub` agrees with `Sub` when bounds and sentinel guards hold,
+        /// and returns `None` otherwise.
         #[rstest]
         fn prop_price_checked_sub_matches_spec(
             a in price_value_strategy(),
@@ -2265,7 +2265,7 @@ mod property_tests {
     }
 
     proptest! {
-        /// Property: as_decimal scale always matches precision
+        /// Property: `as_decimal` scale always matches precision
         #[rstest]
         fn prop_price_as_decimal_preserves_precision(
             (precision, raw) in valid_precision_raw_strategy()
@@ -2276,7 +2276,7 @@ mod property_tests {
             prop_assert_eq!(decimal.scale(), u32::from(precision));
         }
 
-        /// Property: as_decimal and Display produce the same string
+        /// Property: `as_decimal` and `Display` produce the same string
         #[rstest]
         fn prop_price_as_decimal_matches_display(
             value in price_value_strategy().prop_filter("Reasonable values", |&x| x.abs() < 1e6),
@@ -2289,7 +2289,7 @@ mod property_tests {
             prop_assert_eq!(display_str, decimal_str);
         }
 
-        /// Property: from_decimal roundtrip preserves exact value
+        /// Property: `from_decimal` roundtrip preserves exact value
         #[rstest]
         fn prop_price_from_decimal_roundtrip(
             (precision, raw) in valid_precision_raw_strategy()

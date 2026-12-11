@@ -579,7 +579,7 @@ mod tests {
             }
         }
 
-        /// `ct_select` picks `a` for mask 0 and `b` for mask u64::MAX.
+        /// `ct_select` picks `a` for mask `0` and `b` for mask `u64::MAX`
         #[rstest]
         fn prop_ct_select_picks_branch(a in arb_fp(), b in arb_fp()) {
             prop_assert_eq!(Fp::ct_select(0, a, b), a);

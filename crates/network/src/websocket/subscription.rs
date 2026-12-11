@@ -726,7 +726,7 @@ mod tests {
 
         for topic in &special_topics {
             assert!(
-                all_topics.contains(&(*topic).to_string()),
+                all_topics.iter().any(|i| i == (*topic)),
                 "Missing topic: {topic}"
             );
         }
@@ -740,7 +740,7 @@ mod tests {
         state.mark_subscribe("channel.symbol.extra");
         state.confirm_subscribe("channel.symbol.extra");
         let topics = state.all_topics();
-        assert!(topics.contains(&"channel.symbol.extra".to_string()));
+        assert!(topics.iter().any(|i| i == "channel.symbol.extra"));
 
         // Topic with leading delimiter (empty channel, symbol is "channel")
         state.mark_subscribe(".channel");
@@ -761,10 +761,10 @@ mod tests {
         // Verify all are retrievable (note: "channel." becomes "channel")
         let all = state.all_topics();
         assert_eq!(all.len(), 4);
-        assert!(all.contains(&"channel.symbol.extra".to_string()));
-        assert!(all.contains(&".channel".to_string()));
-        assert!(all.contains(&"channel".to_string())); // "channel." treated as channel-level
-        assert!(all.contains(&"tickers".to_string()));
+        assert!(all.iter().any(|i| i == "channel.symbol.extra"));
+        assert!(all.iter().any(|i| i == ".channel"));
+        assert!(all.iter().any(|i| i == "channel")); // "channel." treated as channel-level
+        assert!(all.iter().any(|i| i == "tickers"));
     }
 
     #[rstest]
@@ -1115,7 +1115,7 @@ mod tests {
         // Topic available for reconnect
         let all = state.all_topics();
         assert_eq!(all.len(), 1);
-        assert!(all.contains(&"tickers.BTCUSDT".to_string()));
+        assert!(all.iter().any(|i| i == "tickers.BTCUSDT"));
     }
 
     #[rstest]
@@ -1158,7 +1158,7 @@ mod tests {
         // Topic should be in all_topics (for reconnect)
         let all = state.all_topics();
         assert_eq!(all.len(), 1);
-        assert!(all.contains(&"tickers.BTCUSDT".to_string()));
+        assert!(all.iter().any(|i| i == "tickers.BTCUSDT"));
     }
 
     #[rstest]
@@ -1459,9 +1459,9 @@ mod tests {
         // Simulate disconnect - topics should be available for resubscription
         let topics_to_resubscribe = state.all_topics();
         assert_eq!(topics_to_resubscribe.len(), 3);
-        assert!(topics_to_resubscribe.contains(&"tickers.BTCUSDT".to_string()));
-        assert!(topics_to_resubscribe.contains(&"tickers.ETHUSDT".to_string()));
-        assert!(topics_to_resubscribe.contains(&"orderbook".to_string()));
+        assert!(topics_to_resubscribe.iter().any(|i| i == "tickers.BTCUSDT"));
+        assert!(topics_to_resubscribe.iter().any(|i| i == "tickers.ETHUSDT"));
+        assert!(topics_to_resubscribe.iter().any(|i| i == "orderbook"));
 
         // On reconnect, mark all as pending again
         for topic in &topics_to_resubscribe {
@@ -1501,9 +1501,9 @@ mod tests {
         assert_eq!(state.len(), 1); // Only confirmed.BTCUSDT
         let all = state.all_topics();
         assert_eq!(all.len(), 2); // confirmed + pending_subscribe (not pending_unsubscribe)
-        assert!(all.contains(&"confirmed.BTCUSDT".to_string()));
-        assert!(all.contains(&"pending.ETHUSDT".to_string()));
-        assert!(!all.contains(&"cancelled.XRPUSDT".to_string())); // Should NOT be included
+        assert!(all.iter().any(|i| i == "confirmed.BTCUSDT"));
+        assert!(all.iter().any(|i| i == "pending.ETHUSDT"));
+        assert!(!all.iter().any(|i| i == "cancelled.XRPUSDT")); // Should NOT be included
 
         // Simulate disconnect and reconnect
         let topics_to_resubscribe = state.reset_after_reconnect();
@@ -1536,9 +1536,9 @@ mod tests {
         assert_eq!(state.len(), 2); // Both confirmed
         let final_topics = state.all_topics();
         assert_eq!(final_topics.len(), 2);
-        assert!(final_topics.contains(&"confirmed.BTCUSDT".to_string()));
-        assert!(final_topics.contains(&"pending.ETHUSDT".to_string()));
-        assert!(!final_topics.contains(&"cancelled.XRPUSDT".to_string()));
+        assert!(final_topics.iter().any(|i| i == "confirmed.BTCUSDT"));
+        assert!(final_topics.iter().any(|i| i == "pending.ETHUSDT"));
+        assert!(!final_topics.iter().any(|i| i == "cancelled.XRPUSDT"));
     }
 
     #[rstest]
@@ -2268,7 +2268,7 @@ mod tests {
                 }
             }
 
-            /// Property: all_topics() always equals confirmed ∪ pending_subscribe.
+            /// Property: `all_topics()` is the union of `confirmed` and `pending_subscribe`
             #[rstest]
             fn prop_all_topics_is_union(
                 operations in prop::collection::vec(operation_strategy(), 1..50)
@@ -2294,7 +2294,7 @@ mod tests {
                 }
             }
 
-            /// Property: clear() resets to empty state.
+            /// Property: `clear()` resets to empty state
             #[rstest]
             fn prop_clear_resets_completely(
                 operations in prop::collection::vec(operation_strategy(), 1..30)

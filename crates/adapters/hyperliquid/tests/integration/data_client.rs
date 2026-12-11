@@ -1413,9 +1413,21 @@ async fn test_data_client_emits_hip3_instruments() {
     assert_eq!(standard_perp_symbols.len(), 3);
     assert_eq!(hip3_symbols.len(), 3);
     assert_eq!(spot_symbols.len(), 1);
-    assert!(hip3_symbols.contains(&"xyz:XYZ100-USD-PERP".to_string()));
-    assert!(hip3_symbols.contains(&"xyz:TSLA-USD-PERP".to_string()));
-    assert!(hip3_symbols.contains(&"xyz:NVDA-USD-PERP".to_string()));
+    assert!(
+        hip3_symbols
+            .iter()
+            .any(|i: &String| i == "xyz:XYZ100-USD-PERP")
+    );
+    assert!(
+        hip3_symbols
+            .iter()
+            .any(|i: &String| i == "xyz:TSLA-USD-PERP")
+    );
+    assert!(
+        hip3_symbols
+            .iter()
+            .any(|i: &String| i == "xyz:NVDA-USD-PERP")
+    );
     assert!(hip3_settlements.contains(&("xyz:TSLA-USD-PERP".to_string(), "USDH".to_string(),)));
 
     client.disconnect().await.unwrap();
@@ -5268,9 +5280,9 @@ async fn test_request_funding_rates_emits_data_response_from_mock() {
             assert_eq!(response.data.len(), 3, "fixture carries three entries");
 
             let rates: Vec<_> = response.data.iter().map(|u| u.rate.to_string()).collect();
-            assert!(rates.contains(&"0.0000125".to_string()));
-            assert!(rates.contains(&"-0.0000081".to_string()));
-            assert!(rates.contains(&"0.0000033".to_string()));
+            assert!(rates.iter().any(|i: &String| i == "0.0000125"));
+            assert!(rates.iter().any(|i: &String| i == "-0.0000081"));
+            assert!(rates.iter().any(|i: &String| i == "0.0000033"));
 
             for update in response.data.iter() {
                 assert_eq!(update.interval, Some(60), "Hyperliquid funds hourly");

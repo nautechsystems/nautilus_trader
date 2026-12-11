@@ -4669,7 +4669,7 @@ impl InstrumentFilters {
                     value
                         .as_str()
                         .map(str::to_ascii_uppercase)
-                        .ok_or_else(&invalid)
+                        .ok_or_else(invalid)
                 })
                 .collect(),
             Some(_) => Err(invalid()),

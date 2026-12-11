@@ -469,8 +469,16 @@ async fn test_request_instruments_includes_spreads_when_enabled() {
     assert_eq!(spread_ids.len(), 2);
     assert_eq!(rpi_info.get_u64("okx_rpi_min_level"), Some(5));
     assert_eq!(rpi_info.get_str("okx_rpi_min_px_band"), Some("20"));
-    assert!(spread_ids.contains(&"ETH-USD-SWAP_ETH-USD-231229.OKX".to_string()));
-    assert!(spread_ids.contains(&"BTC-USDT_BTC-USDT-SWAP.OKX".to_string()));
+    assert!(
+        spread_ids
+            .iter()
+            .any(|i: &String| i == "ETH-USD-SWAP_ETH-USD-231229.OKX")
+    );
+    assert!(
+        spread_ids
+            .iter()
+            .any(|i: &String| i == "BTC-USDT_BTC-USDT-SWAP.OKX")
+    );
     assert_eq!(instrument_queries.len(), 1);
     assert_eq!(
         instrument_queries[0].get("instType").map(String::as_str),

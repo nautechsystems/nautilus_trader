@@ -1300,7 +1300,7 @@ async fn test_subscribe_single_stream() {
     .await;
 
     let streams = state.subscribed_streams().await;
-    assert!(streams.contains(&"btcusdt@aggTrade".to_string()));
+    assert!(streams.iter().any(|i: &String| i == "btcusdt@aggTrade"));
 
     client.close().await.unwrap();
 }
@@ -1337,9 +1337,9 @@ async fn test_subscribe_multiple_streams() {
     .await;
 
     let streams = state.subscribed_streams().await;
-    assert!(streams.contains(&"btcusdt@aggTrade".to_string()));
-    assert!(streams.contains(&"ethusdt@aggTrade".to_string()));
-    assert!(streams.contains(&"btcusdt@depth@100ms".to_string()));
+    assert!(streams.iter().any(|i: &String| i == "btcusdt@aggTrade"));
+    assert!(streams.iter().any(|i: &String| i == "ethusdt@aggTrade"));
+    assert!(streams.iter().any(|i: &String| i == "btcusdt@depth@100ms"));
 
     client.close().await.unwrap();
 }
@@ -1380,15 +1380,15 @@ async fn test_unsubscribe_stream() {
     wait_until_async(
         || async {
             let streams = state.subscribed_streams().await;
-            !streams.contains(&"btcusdt@aggTrade".to_string())
+            !streams.iter().any(|i: &String| i == "btcusdt@aggTrade")
         },
         Duration::from_secs(5),
     )
     .await;
 
     let streams = state.subscribed_streams().await;
-    assert!(!streams.contains(&"btcusdt@aggTrade".to_string()));
-    assert!(streams.contains(&"ethusdt@aggTrade".to_string()));
+    assert!(!streams.iter().any(|i: &String| i == "btcusdt@aggTrade"));
+    assert!(streams.iter().any(|i: &String| i == "ethusdt@aggTrade"));
 
     client.close().await.unwrap();
 }
@@ -1904,9 +1904,13 @@ async fn test_subscribe_futures_specific_streams() {
     .await;
 
     let subscribed = state.subscribed_streams().await;
-    assert!(subscribed.contains(&"btcusdt@markPrice".to_string()));
-    assert!(subscribed.contains(&"btcusdt@kline_1m".to_string()));
-    assert!(subscribed.contains(&"btcusdt@bookTicker".to_string()));
+    assert!(subscribed.iter().any(|i: &String| i == "btcusdt@markPrice"));
+    assert!(subscribed.iter().any(|i: &String| i == "btcusdt@kline_1m"));
+    assert!(
+        subscribed
+            .iter()
+            .any(|i: &String| i == "btcusdt@bookTicker")
+    );
 
     client.close().await.unwrap();
 }

@@ -874,7 +874,7 @@ mod tests {
             prop_assert_eq!(Fp5::try_from_le_bytes(bytes).unwrap(), a);
         }
 
-        /// `ct_select` picks `a` for mask 0 and `b` for mask u64::MAX.
+        /// `ct_select` picks `a` for mask `0` and `b` for mask `u64::MAX`
         #[rstest]
         fn prop_ct_select_picks_branch(a in arb_fp5(), b in arb_fp5()) {
             prop_assert_eq!(Fp5::ct_select(0, a, b), a);

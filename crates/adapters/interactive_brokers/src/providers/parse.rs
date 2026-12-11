@@ -568,11 +568,302 @@ fn parse_contract_size_rules(
     ))
 }
 
+/// Parse index contract (IND).
+///
+/// Note: Indices are typically not directly tradable. This creates a `CurrencyPair`
+/// representation as a placeholder until `IndexInstrument` type is available.
+fn parse_index_contract(
+    details: &ibapi::contracts::ContractDetails,
+    instrument_id: InstrumentId,
+) -> anyhow::Result<InstrumentAny> {
+    let price_precision = tick_size_to_precision(details.min_tick);
+    let (size_precision, size_increment, _) = parse_contract_size_rules(details, 1.0)?;
+    let timestamp = get_atomic_clock_realtime().get_time_ns();
+
+    let instrument = IndexInstrument::builder()
+        .instrument_id(instrument_id)
+        .raw_symbol(Symbol::new_checked(details.contract.local_symbol.as_str())?)
+        .currency(Currency::from_str(details.contract.currency.as_str())?)
+        .price_precision(price_precision)
+        .size_precision(size_precision)
+        .price_increment(Price::new_checked(details.min_tick, price_precision)?)
+        .size_increment(size_increment)
+        .info(ib_contract_info(details))
+        .ts_event(timestamp)
+        .ts_init(timestamp)
+        .build()?;
+
+    Ok(InstrumentAny::from(instrument))
+}
+
+/// Parse a spread instrument ID into an `OptionSpread` instrument.
+///
+/// This implements the same logic as Python's `parse_spread_instrument_id`.
+/// Uses contract details from the first leg to determine spread properties.
+///
+/// # Errors
+///
+/// Returns an error if parsing fails.
+pub fn parse_spread_instrument_id(
+    instrument_id: InstrumentId,
+    leg_contract_details: &[(&ibapi::contracts::ContractDetails, i32)],
+    timestamp_ns: Option<UnixNanos>,
+) -> anyhow::Result<OptionSpread> {
+    if leg_contract_details.is_empty() {
+        anyhow::bail!("leg_contract_details must be provided");
+    }
+
+    // Use contract details from first leg
+    let (first_details, _) = leg_contract_details[0];
+    let first_contract = &first_details.contract;
+
+    // Extract properties from the first leg contract details
+    let currency = Currency::from(first_contract.currency.to_string());
+    let underlying = if first_details.under_symbol.is_empty() {
+        Ustr::from(first_contract.symbol.as_str())
+    } else {
+        Ustr::from(first_details.under_symbol.as_str())
+    };
+
+    // Parse multiplier
+    let multiplier_str = first_contract.multiplier.clone();
+    let multiplier =
+        Quantity::from_str(&multiplier_str).unwrap_or_else(|_| Quantity::new(100.0, 0)); // Default to 100 for options
+
+    // Determine asset class based on security type
+    let asset_class = match first_contract.security_type {
+        ibapi::contracts::SecurityType::FuturesOption => AssetClass::Index, // Futures options
+        _ => AssetClass::Equity,                                            // Equity options
+    };
+
+    // Calculate price precision and increment from the finest leg tick.
+    let min_tick = leg_contract_details
+        .iter()
+        .map(|(details, _)| details.min_tick)
+        .fold(first_details.min_tick, f64::min);
+    let price_precision = tick_size_to_precision(min_tick);
+    let price_increment = Price::new(min_tick, price_precision);
+
+    // Use provided timestamp or current time
+    let timestamp = timestamp_ns.unwrap_or_else(|| get_atomic_clock_realtime().get_time_ns());
+
+    // For options spreads, lot size equals multiplier (same as individual option contracts)
+    let lot_size = multiplier;
+
+    // Create the spread instrument
+    let spread = OptionSpread::builder()
+        .instrument_id(instrument_id)
+        .raw_symbol(Symbol::from(instrument_id.symbol.as_str()))
+        .asset_class(asset_class)
+        .underlying(underlying)
+        .strategy_type(Ustr::from("SPREAD"))
+        // activation_ns (spreads don't have single activation dates)
+        .activation_ns(UnixNanos::new(0))
+        // expiration_ns (spreads don't have single expiration dates)
+        .expiration_ns(UnixNanos::new(0))
+        .currency(currency)
+        .price_precision(price_precision)
+        .price_increment(price_increment)
+        .multiplier(multiplier)
+        .lot_size(lot_size)
+        .margin_init(Decimal::ZERO)
+        .margin_maint(Decimal::ZERO)
+        .ts_event(timestamp)
+        .ts_init(timestamp)
+        .build()?;
+
+    Ok(spread)
+}
+
+pub fn parse_option_spread_instrument_id(
+    instrument_id: InstrumentId,
+    leg_contract_details: &[(&ibapi::contracts::ContractDetails, i32)],
+    bag_contract: Option<&ibapi::contracts::Contract>,
+    timestamp_ns: Option<UnixNanos>,
+) -> anyhow::Result<OptionSpread> {
+    let mut spread = parse_spread_instrument_id(instrument_id, leg_contract_details, timestamp_ns)?;
+    spread.info = bag_contract
+        .map(ib_contract_info_for_contract)
+        .map(nautilus_core::Params::new);
+    Ok(spread)
+}
+
+pub fn parse_futures_spread_instrument_id(
+    instrument_id: InstrumentId,
+    leg_contract_details: &[(&ibapi::contracts::ContractDetails, i32)],
+    bag_contract: Option<&ibapi::contracts::Contract>,
+    timestamp_ns: Option<UnixNanos>,
+) -> anyhow::Result<FuturesSpread> {
+    if leg_contract_details.is_empty() {
+        anyhow::bail!("leg_contract_details must be provided");
+    }
+
+    let (first_details, _) = leg_contract_details[0];
+    let first_contract = &first_details.contract;
+    let currency = Currency::from(first_contract.currency.to_string());
+    let underlying = if first_details.under_symbol.is_empty() {
+        Ustr::from(first_contract.symbol.as_str())
+    } else {
+        Ustr::from(first_details.under_symbol.as_str())
+    };
+
+    let multiplier =
+        Quantity::from_str(&first_contract.multiplier).unwrap_or_else(|_| Quantity::new(1.0, 0));
+    let min_tick = leg_contract_details
+        .iter()
+        .map(|(details, _)| details.min_tick)
+        .fold(first_details.min_tick, f64::min);
+    let price_precision = tick_size_to_precision(min_tick);
+    let price_increment = Price::new(min_tick, price_precision);
+    let timestamp = timestamp_ns.unwrap_or_else(|| get_atomic_clock_realtime().get_time_ns());
+
+    Ok(FuturesSpread::builder()
+        .instrument_id(instrument_id)
+        .raw_symbol(Symbol::from(instrument_id.symbol.as_str()))
+        .asset_class(AssetClass::Index)
+        .underlying(underlying)
+        .strategy_type(Ustr::from("SPREAD"))
+        .activation_ns(UnixNanos::new(0))
+        .expiration_ns(UnixNanos::new(0))
+        .currency(currency)
+        .price_precision(price_precision)
+        .price_increment(price_increment)
+        .multiplier(multiplier)
+        .lot_size(Quantity::new(1.0, 0))
+        .margin_init(Decimal::ZERO)
+        .margin_maint(Decimal::ZERO)
+        .maybe_info(
+            bag_contract
+                .map(ib_contract_info_for_contract)
+                .map(nautilus_core::Params::new),
+        )
+        .ts_event(timestamp)
+        .ts_init(timestamp)
+        .build()?)
+}
+
+pub fn parse_spread_instrument_any(
+    instrument_id: InstrumentId,
+    leg_contract_details: &[(&ibapi::contracts::ContractDetails, i32)],
+    bag_contract: Option<&ibapi::contracts::Contract>,
+    timestamp_ns: Option<UnixNanos>,
+) -> anyhow::Result<InstrumentAny> {
+    let has_future = leg_contract_details.iter().any(|(details, _)| {
+        matches!(
+            details.contract.security_type,
+            SecurityType::Future | SecurityType::ContinuousFuture
+        )
+    });
+
+    if has_future {
+        Ok(InstrumentAny::from(parse_futures_spread_instrument_id(
+            instrument_id,
+            leg_contract_details,
+            bag_contract,
+            timestamp_ns,
+        )?))
+    } else {
+        Ok(InstrumentAny::from(parse_option_spread_instrument_id(
+            instrument_id,
+            leg_contract_details,
+            bag_contract,
+            timestamp_ns,
+        )?))
+    }
+}
+
+/// Parse CFD contract (CFD).
+fn parse_cfd_contract(
+    details: &ibapi::contracts::ContractDetails,
+    instrument_id: InstrumentId,
+) -> anyhow::Result<InstrumentAny> {
+    let price_precision = tick_size_to_precision(details.min_tick);
+    let (size_precision, size_increment, min_quantity) = parse_contract_size_rules(details, 1.0)?;
+    let timestamp = get_atomic_clock_realtime().get_time_ns();
+
+    let base_currency = details
+        .contract
+        .local_symbol
+        .contains('.')
+        .then(|| Currency::from_str(details.contract.symbol.as_str()))
+        .transpose()?;
+
+    let instrument = Cfd::builder()
+        .instrument_id(instrument_id)
+        .raw_symbol(Symbol::new_checked(details.contract.local_symbol.as_str())?)
+        .asset_class(sec_type_to_asset_class(
+            details.under_security_type.as_str(),
+        ))
+        .maybe_base_currency(base_currency)
+        .quote_currency(Currency::from_str(details.contract.currency.as_str())?)
+        .price_precision(price_precision)
+        .size_precision(size_precision)
+        .price_increment(Price::new_checked(details.min_tick, price_precision)?)
+        .size_increment(size_increment)
+        .maybe_min_quantity(min_quantity)
+        .info(ib_contract_info(details))
+        .ts_event(timestamp)
+        .ts_init(timestamp)
+        .build()?;
+
+    Ok(InstrumentAny::from(instrument))
+}
+
+/// Parse commodity contract (CMDTY).
+fn parse_commodity_contract(
+    details: &ibapi::contracts::ContractDetails,
+    instrument_id: InstrumentId,
+) -> anyhow::Result<InstrumentAny> {
+    let price_precision = tick_size_to_precision(details.min_tick);
+    let (size_precision, size_increment, min_quantity) = parse_contract_size_rules(details, 1.0)?;
+    let timestamp = get_atomic_clock_realtime().get_time_ns();
+
+    let instrument = Commodity::builder()
+        .instrument_id(instrument_id)
+        .raw_symbol(Symbol::new_checked(details.contract.local_symbol.as_str())?)
+        .asset_class(AssetClass::Commodity)
+        .quote_currency(Currency::from_str(details.contract.currency.as_str())?)
+        .price_precision(price_precision)
+        .size_precision(size_precision)
+        .price_increment(Price::new_checked(details.min_tick, price_precision)?)
+        .size_increment(size_increment)
+        .maybe_min_quantity(min_quantity)
+        .info(ib_contract_info(details))
+        .ts_event(timestamp)
+        .ts_init(timestamp)
+        .build()?;
+
+    Ok(InstrumentAny::from(instrument))
+}
+
+/// Parse bond contract (BOND).
+fn parse_bond_contract(
+    details: &ibapi::contracts::ContractDetails,
+    instrument_id: InstrumentId,
+) -> anyhow::Result<InstrumentAny> {
+    // Use Equity as a placeholder until Bond type is available in Rust model
+    // Note: This is a limitation of the current Nautilus Rust model, not the IB adapter
+    let price_precision = tick_size_to_precision(details.min_tick);
+    let timestamp = get_atomic_clock_realtime().get_time_ns();
+
+    // ISIN could be extracted from `security_id` if needed
+    let instrument = Equity::builder()
+        .instrument_id(instrument_id)
+        .raw_symbol(Symbol::new_checked(details.contract.local_symbol.as_str())?)
+        .currency(Currency::from_str(details.contract.currency.as_str())?)
+        .price_precision(price_precision)
+        .price_increment(Price::new_checked(details.min_tick, price_precision)?)
+        // Standard lot size for bonds
+        .lot_size(Quantity::new(1.0, 0))
+        .info(ib_contract_info(details))
+        .ts_event(timestamp)
+        .ts_init(timestamp)
+        .build()?;
+
+    Ok(InstrumentAny::from(instrument))
+}
+
 #[cfg(test)]
-#[allow(
-    clippy::items_after_test_module,
-    reason = "private parser tests remain beside the contract helpers they exercise"
-)]
 mod tests {
     use ibapi::contracts::{
         Contract, ContractDetails, Currency, Exchange, OptionRight, SecurityType, Symbol,
@@ -1220,299 +1511,4 @@ mod tests {
         assert_eq!(option.id(), instrument_id);
         assert_eq!(option.raw_symbol(), NautilusSymbol::from("EW1F6 P5000"));
     }
-}
-
-/// Parse index contract (IND).
-///
-/// Note: Indices are typically not directly tradable. This creates a `CurrencyPair`
-/// representation as a placeholder until `IndexInstrument` type is available.
-fn parse_index_contract(
-    details: &ibapi::contracts::ContractDetails,
-    instrument_id: InstrumentId,
-) -> anyhow::Result<InstrumentAny> {
-    let price_precision = tick_size_to_precision(details.min_tick);
-    let (size_precision, size_increment, _) = parse_contract_size_rules(details, 1.0)?;
-    let timestamp = get_atomic_clock_realtime().get_time_ns();
-
-    let instrument = IndexInstrument::builder()
-        .instrument_id(instrument_id)
-        .raw_symbol(Symbol::new_checked(details.contract.local_symbol.as_str())?)
-        .currency(Currency::from_str(details.contract.currency.as_str())?)
-        .price_precision(price_precision)
-        .size_precision(size_precision)
-        .price_increment(Price::new_checked(details.min_tick, price_precision)?)
-        .size_increment(size_increment)
-        .info(ib_contract_info(details))
-        .ts_event(timestamp)
-        .ts_init(timestamp)
-        .build()?;
-
-    Ok(InstrumentAny::from(instrument))
-}
-
-/// Parse a spread instrument ID into an `OptionSpread` instrument.
-///
-/// This implements the same logic as Python's `parse_spread_instrument_id`.
-/// Uses contract details from the first leg to determine spread properties.
-///
-/// # Errors
-///
-/// Returns an error if parsing fails.
-pub fn parse_spread_instrument_id(
-    instrument_id: InstrumentId,
-    leg_contract_details: &[(&ibapi::contracts::ContractDetails, i32)],
-    timestamp_ns: Option<UnixNanos>,
-) -> anyhow::Result<OptionSpread> {
-    if leg_contract_details.is_empty() {
-        anyhow::bail!("leg_contract_details must be provided");
-    }
-
-    // Use contract details from first leg
-    let (first_details, _) = leg_contract_details[0];
-    let first_contract = &first_details.contract;
-
-    // Extract properties from the first leg contract details
-    let currency = Currency::from(first_contract.currency.to_string());
-    let underlying = if first_details.under_symbol.is_empty() {
-        Ustr::from(first_contract.symbol.as_str())
-    } else {
-        Ustr::from(first_details.under_symbol.as_str())
-    };
-
-    // Parse multiplier
-    let multiplier_str = first_contract.multiplier.clone();
-    let multiplier =
-        Quantity::from_str(&multiplier_str).unwrap_or_else(|_| Quantity::new(100.0, 0)); // Default to 100 for options
-
-    // Determine asset class based on security type
-    let asset_class = match first_contract.security_type {
-        ibapi::contracts::SecurityType::FuturesOption => AssetClass::Index, // Futures options
-        _ => AssetClass::Equity,                                            // Equity options
-    };
-
-    // Calculate price precision and increment from the finest leg tick.
-    let min_tick = leg_contract_details
-        .iter()
-        .map(|(details, _)| details.min_tick)
-        .fold(first_details.min_tick, f64::min);
-    let price_precision = tick_size_to_precision(min_tick);
-    let price_increment = Price::new(min_tick, price_precision);
-
-    // Use provided timestamp or current time
-    let timestamp = timestamp_ns.unwrap_or_else(|| get_atomic_clock_realtime().get_time_ns());
-
-    // For options spreads, lot size equals multiplier (same as individual option contracts)
-    let lot_size = multiplier;
-
-    // Create the spread instrument
-    let spread = OptionSpread::builder()
-        .instrument_id(instrument_id)
-        .raw_symbol(Symbol::from(instrument_id.symbol.as_str()))
-        .asset_class(asset_class)
-        .underlying(underlying)
-        .strategy_type(Ustr::from("SPREAD"))
-        // activation_ns (spreads don't have single activation dates)
-        .activation_ns(UnixNanos::new(0))
-        // expiration_ns (spreads don't have single expiration dates)
-        .expiration_ns(UnixNanos::new(0))
-        .currency(currency)
-        .price_precision(price_precision)
-        .price_increment(price_increment)
-        .multiplier(multiplier)
-        .lot_size(lot_size)
-        .margin_init(Decimal::ZERO)
-        .margin_maint(Decimal::ZERO)
-        .ts_event(timestamp)
-        .ts_init(timestamp)
-        .build()?;
-
-    Ok(spread)
-}
-
-pub fn parse_option_spread_instrument_id(
-    instrument_id: InstrumentId,
-    leg_contract_details: &[(&ibapi::contracts::ContractDetails, i32)],
-    bag_contract: Option<&ibapi::contracts::Contract>,
-    timestamp_ns: Option<UnixNanos>,
-) -> anyhow::Result<OptionSpread> {
-    let mut spread = parse_spread_instrument_id(instrument_id, leg_contract_details, timestamp_ns)?;
-    spread.info = bag_contract
-        .map(ib_contract_info_for_contract)
-        .map(nautilus_core::Params::new);
-    Ok(spread)
-}
-
-pub fn parse_futures_spread_instrument_id(
-    instrument_id: InstrumentId,
-    leg_contract_details: &[(&ibapi::contracts::ContractDetails, i32)],
-    bag_contract: Option<&ibapi::contracts::Contract>,
-    timestamp_ns: Option<UnixNanos>,
-) -> anyhow::Result<FuturesSpread> {
-    if leg_contract_details.is_empty() {
-        anyhow::bail!("leg_contract_details must be provided");
-    }
-
-    let (first_details, _) = leg_contract_details[0];
-    let first_contract = &first_details.contract;
-    let currency = Currency::from(first_contract.currency.to_string());
-    let underlying = if first_details.under_symbol.is_empty() {
-        Ustr::from(first_contract.symbol.as_str())
-    } else {
-        Ustr::from(first_details.under_symbol.as_str())
-    };
-
-    let multiplier =
-        Quantity::from_str(&first_contract.multiplier).unwrap_or_else(|_| Quantity::new(1.0, 0));
-    let min_tick = leg_contract_details
-        .iter()
-        .map(|(details, _)| details.min_tick)
-        .fold(first_details.min_tick, f64::min);
-    let price_precision = tick_size_to_precision(min_tick);
-    let price_increment = Price::new(min_tick, price_precision);
-    let timestamp = timestamp_ns.unwrap_or_else(|| get_atomic_clock_realtime().get_time_ns());
-
-    Ok(FuturesSpread::builder()
-        .instrument_id(instrument_id)
-        .raw_symbol(Symbol::from(instrument_id.symbol.as_str()))
-        .asset_class(AssetClass::Index)
-        .underlying(underlying)
-        .strategy_type(Ustr::from("SPREAD"))
-        .activation_ns(UnixNanos::new(0))
-        .expiration_ns(UnixNanos::new(0))
-        .currency(currency)
-        .price_precision(price_precision)
-        .price_increment(price_increment)
-        .multiplier(multiplier)
-        .lot_size(Quantity::new(1.0, 0))
-        .margin_init(Decimal::ZERO)
-        .margin_maint(Decimal::ZERO)
-        .maybe_info(
-            bag_contract
-                .map(ib_contract_info_for_contract)
-                .map(nautilus_core::Params::new),
-        )
-        .ts_event(timestamp)
-        .ts_init(timestamp)
-        .build()?)
-}
-
-pub fn parse_spread_instrument_any(
-    instrument_id: InstrumentId,
-    leg_contract_details: &[(&ibapi::contracts::ContractDetails, i32)],
-    bag_contract: Option<&ibapi::contracts::Contract>,
-    timestamp_ns: Option<UnixNanos>,
-) -> anyhow::Result<InstrumentAny> {
-    let has_future = leg_contract_details.iter().any(|(details, _)| {
-        matches!(
-            details.contract.security_type,
-            SecurityType::Future | SecurityType::ContinuousFuture
-        )
-    });
-
-    if has_future {
-        Ok(InstrumentAny::from(parse_futures_spread_instrument_id(
-            instrument_id,
-            leg_contract_details,
-            bag_contract,
-            timestamp_ns,
-        )?))
-    } else {
-        Ok(InstrumentAny::from(parse_option_spread_instrument_id(
-            instrument_id,
-            leg_contract_details,
-            bag_contract,
-            timestamp_ns,
-        )?))
-    }
-}
-
-/// Parse CFD contract (CFD).
-fn parse_cfd_contract(
-    details: &ibapi::contracts::ContractDetails,
-    instrument_id: InstrumentId,
-) -> anyhow::Result<InstrumentAny> {
-    let price_precision = tick_size_to_precision(details.min_tick);
-    let (size_precision, size_increment, min_quantity) = parse_contract_size_rules(details, 1.0)?;
-    let timestamp = get_atomic_clock_realtime().get_time_ns();
-
-    let base_currency = details
-        .contract
-        .local_symbol
-        .contains('.')
-        .then(|| Currency::from_str(details.contract.symbol.as_str()))
-        .transpose()?;
-
-    let instrument = Cfd::builder()
-        .instrument_id(instrument_id)
-        .raw_symbol(Symbol::new_checked(details.contract.local_symbol.as_str())?)
-        .asset_class(sec_type_to_asset_class(
-            details.under_security_type.as_str(),
-        ))
-        .maybe_base_currency(base_currency)
-        .quote_currency(Currency::from_str(details.contract.currency.as_str())?)
-        .price_precision(price_precision)
-        .size_precision(size_precision)
-        .price_increment(Price::new_checked(details.min_tick, price_precision)?)
-        .size_increment(size_increment)
-        .maybe_min_quantity(min_quantity)
-        .info(ib_contract_info(details))
-        .ts_event(timestamp)
-        .ts_init(timestamp)
-        .build()?;
-
-    Ok(InstrumentAny::from(instrument))
-}
-
-/// Parse commodity contract (CMDTY).
-fn parse_commodity_contract(
-    details: &ibapi::contracts::ContractDetails,
-    instrument_id: InstrumentId,
-) -> anyhow::Result<InstrumentAny> {
-    let price_precision = tick_size_to_precision(details.min_tick);
-    let (size_precision, size_increment, min_quantity) = parse_contract_size_rules(details, 1.0)?;
-    let timestamp = get_atomic_clock_realtime().get_time_ns();
-
-    let instrument = Commodity::builder()
-        .instrument_id(instrument_id)
-        .raw_symbol(Symbol::new_checked(details.contract.local_symbol.as_str())?)
-        .asset_class(AssetClass::Commodity)
-        .quote_currency(Currency::from_str(details.contract.currency.as_str())?)
-        .price_precision(price_precision)
-        .size_precision(size_precision)
-        .price_increment(Price::new_checked(details.min_tick, price_precision)?)
-        .size_increment(size_increment)
-        .maybe_min_quantity(min_quantity)
-        .info(ib_contract_info(details))
-        .ts_event(timestamp)
-        .ts_init(timestamp)
-        .build()?;
-
-    Ok(InstrumentAny::from(instrument))
-}
-
-/// Parse bond contract (BOND).
-fn parse_bond_contract(
-    details: &ibapi::contracts::ContractDetails,
-    instrument_id: InstrumentId,
-) -> anyhow::Result<InstrumentAny> {
-    // Use Equity as a placeholder until Bond type is available in Rust model
-    // Note: This is a limitation of the current Nautilus Rust model, not the IB adapter
-    let price_precision = tick_size_to_precision(details.min_tick);
-    let timestamp = get_atomic_clock_realtime().get_time_ns();
-
-    // ISIN could be extracted from `security_id` if needed
-    let instrument = Equity::builder()
-        .instrument_id(instrument_id)
-        .raw_symbol(Symbol::new_checked(details.contract.local_symbol.as_str())?)
-        .currency(Currency::from_str(details.contract.currency.as_str())?)
-        .price_precision(price_precision)
-        .price_increment(Price::new_checked(details.min_tick, price_precision)?)
-        // Standard lot size for bonds
-        .lot_size(Quantity::new(1.0, 0))
-        .info(ib_contract_info(details))
-        .ts_event(timestamp)
-        .ts_init(timestamp)
-        .build()?;
-
-    Ok(InstrumentAny::from(instrument))
 }

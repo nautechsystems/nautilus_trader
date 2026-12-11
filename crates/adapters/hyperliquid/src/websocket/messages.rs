@@ -1106,6 +1106,72 @@ pub struct WsBboData {
     pub bbo: [Option<WsLevelData>; 2], // [bid, ask]
 }
 
+/// Nautilus WebSocket message wrapper for routing to execution engine.
+///
+/// Wraps parsed messages from the handler.
+///
+/// All parsing happens in the handler layer, with parsed Nautilus domain objects.
+/// passed through to the Python layer.
+#[derive(Clone, Debug)]
+pub enum NautilusWsMessage {
+    /// Execution reports (order status and fills).
+    ExecutionReports(Vec<ExecutionReport>),
+    /// Parsed trade ticks.
+    Trades(Vec<TradeTick>),
+    /// Parsed quote tick (from BBO).
+    Quote(QuoteTick),
+    /// Parsed order book deltas.
+    Deltas(OrderBookDeltas),
+    /// Reconstructed compact book, retaining whether the venue supplied a snapshot.
+    CompactBook {
+        deltas: OrderBookDeltas,
+        depth: Option<Box<OrderBookDepth>>,
+        is_snapshot: bool,
+        output_gate: SnapshotGate,
+    },
+    /// Parsed order book depth-10 snapshot.
+    Depth(Box<OrderBookDepth>),
+    /// An order book frame that failed to parse, leaving the instrument's book out of sync.
+    BookInvalid {
+        instrument_id: InstrumentId,
+        output_gate: Option<SnapshotGate>,
+    },
+    /// Parsed candle/bar.
+    Candle(Bar),
+    /// Mark price update.
+    MarkPrice(MarkPriceUpdate),
+    /// Index price update.
+    IndexPrice(IndexPriceUpdate),
+    /// Funding rate update.
+    FundingRate(FundingRateUpdate),
+    /// Custom data (e.g. allMids).
+    CustomData(Data),
+    /// Error occurred.
+    Error(String),
+    /// WebSocket reconnected.
+    Reconnected,
+    /// Default perp dex account state.
+    ClearinghouseState(ClearinghouseState),
+    /// Spot balances and holds.
+    SpotState(SpotClearinghouseState),
+}
+
+/// Execution report wrapper for order status and fill reports.
+///
+/// This enum allows both order status updates and fill reports.
+/// to be sent through the execution engine.
+#[derive(Clone, Debug)]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "the variant size gap only crosses the threshold when high-precision widens the raw types"
+)]
+pub enum ExecutionReport {
+    /// Order status report.
+    Order(OrderStatusReport),
+    /// Fill report.
+    Fill(FillReport),
+}
+
 #[cfg(test)]
 mod tests {
     use rstest::rstest;
@@ -1782,70 +1848,4 @@ mod tests {
         assert_eq!(value["px"], serde_json::Value::from("66653.0"));
         assert_eq!(value["sz"], serde_json::Value::from("0.001"));
     }
-}
-
-/// Nautilus WebSocket message wrapper for routing to execution engine.
-///
-/// Wraps parsed messages from the handler.
-///
-/// All parsing happens in the handler layer, with parsed Nautilus domain objects.
-/// passed through to the Python layer.
-#[derive(Clone, Debug)]
-pub enum NautilusWsMessage {
-    /// Execution reports (order status and fills).
-    ExecutionReports(Vec<ExecutionReport>),
-    /// Parsed trade ticks.
-    Trades(Vec<TradeTick>),
-    /// Parsed quote tick (from BBO).
-    Quote(QuoteTick),
-    /// Parsed order book deltas.
-    Deltas(OrderBookDeltas),
-    /// Reconstructed compact book, retaining whether the venue supplied a snapshot.
-    CompactBook {
-        deltas: OrderBookDeltas,
-        depth: Option<Box<OrderBookDepth>>,
-        is_snapshot: bool,
-        output_gate: SnapshotGate,
-    },
-    /// Parsed order book depth-10 snapshot.
-    Depth(Box<OrderBookDepth>),
-    /// An order book frame that failed to parse, leaving the instrument's book out of sync.
-    BookInvalid {
-        instrument_id: InstrumentId,
-        output_gate: Option<SnapshotGate>,
-    },
-    /// Parsed candle/bar.
-    Candle(Bar),
-    /// Mark price update.
-    MarkPrice(MarkPriceUpdate),
-    /// Index price update.
-    IndexPrice(IndexPriceUpdate),
-    /// Funding rate update.
-    FundingRate(FundingRateUpdate),
-    /// Custom data (e.g. allMids).
-    CustomData(Data),
-    /// Error occurred.
-    Error(String),
-    /// WebSocket reconnected.
-    Reconnected,
-    /// Default perp dex account state.
-    ClearinghouseState(ClearinghouseState),
-    /// Spot balances and holds.
-    SpotState(SpotClearinghouseState),
-}
-
-/// Execution report wrapper for order status and fill reports.
-///
-/// This enum allows both order status updates and fill reports.
-/// to be sent through the execution engine.
-#[derive(Clone, Debug)]
-#[allow(
-    clippy::large_enum_variant,
-    reason = "the variant size gap only crosses the threshold when high-precision widens the raw types"
-)]
-pub enum ExecutionReport {
-    /// Order status report.
-    Order(OrderStatusReport),
-    /// Fill report.
-    Fill(FillReport),
 }

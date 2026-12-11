@@ -1049,9 +1049,9 @@ async fn test_domain_http_cache_instruments() {
 
     let cached_symbols = client.get_cached_symbols();
     assert_eq!(cached_symbols.len(), 3);
-    assert!(cached_symbols.contains(&"EURUSD-PERP".to_string()));
-    assert!(cached_symbols.contains(&"XAU-PERP".to_string()));
-    assert!(cached_symbols.contains(&"NVDA-PERP".to_string()));
+    assert!(cached_symbols.iter().any(|i| i == "EURUSD-PERP"));
+    assert!(cached_symbols.iter().any(|i| i == "XAU-PERP"));
+    assert!(cached_symbols.iter().any(|i| i == "NVDA-PERP"));
 }
 
 #[rstest]

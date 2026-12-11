@@ -645,11 +645,11 @@ fn test_rpc_reconnect_mid_restore_cancel_recovers_both_types() {
             "Connection {idx} should see exactly two subscribes"
         );
         assert!(
-            names.contains(&"newHeads".to_string()),
+            names.iter().any(|i: &String| i == "newHeads"),
             "Connection {idx} should subscribe blocks once"
         );
         assert!(
-            names.contains(&"logs".to_string()),
+            names.iter().any(|i: &String| i == "logs"),
             "Connection {idx} should subscribe pool logs once"
         );
     }

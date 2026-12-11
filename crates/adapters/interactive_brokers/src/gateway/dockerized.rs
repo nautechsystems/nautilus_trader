@@ -179,7 +179,7 @@ impl DockerizedIBGateway {
         })
     }
 
-    /// Create a new DockerizedIBGateway from configuration.
+    /// Creates a `DockerizedIBGateway` from configuration.
     ///
     /// # Errors
     ///

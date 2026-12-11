@@ -24,7 +24,7 @@ FLAMEGRAPH_VERSION = $(shell bash scripts/cargo-tool-version.sh flamegraph)
 LYCHEE_VERSION = $(shell bash scripts/cargo-tool-version.sh lychee)
 # Shared and NautilusTrader-specific tool versions
 PREK_VERSION = $(shell bash scripts/tool-version.sh prek)
-NIGHTLY_TOOLCHAIN = $(shell bash scripts/tool-version.sh miri) # Pinned nightly, shared with Miri
+NIGHTLY_TOOLCHAIN = $(shell bash scripts/tool-version.sh miri)
 DOCSRS_TOOLCHAIN = $(shell bash scripts/tool-version.sh nightly)
 SOCKET_CLI_VERSION = $(shell bash scripts/tool-version.sh socket-cli)
 TOKEI_VERSION = $(shell bash scripts/tool-version.sh tokei)
@@ -683,6 +683,8 @@ install-uv:  #-- Install or upgrade uv to the version pinned in the shared tool 
 
 .PHONY: install-tools
 install-tools: check-binstall-installed install-uv  #-- Install required development tools at shared and local pinned versions
+	toolchain=$$(bash scripts/rust-toolchain.sh) && \
+		rustup component add --toolchain "$$toolchain" clippy rust-analyzer
 	cargo binstall cargo-binstall --version $(CARGO_BINSTALL_VERSION) --no-confirm --locked \
 	&& bash scripts/install-security-tools.sh \
 	&& cargo install cargo-codspeed --version $(CARGO_CODSPEED_VERSION) --locked \
@@ -698,6 +700,11 @@ install-tools: check-binstall-installed install-uv  #-- Install required develop
 	&& cargo install rust-code-analysis-cli --version $(RUST_CODE_ANALYSIS_VERSION) --locked \
 	&& cargo install tokei --version $(TOKEI_VERSION) --locked \
 	&& cargo binstall prek --version $(PREK_VERSION) --no-confirm --locked
+
+.PHONY: install-nightly-tools
+install-nightly-tools:  #-- Install the pinned nightly toolchain for Miri and Clippy
+	rustup toolchain install "$(NIGHTLY_TOOLCHAIN)" --profile minimal \
+		--component clippy,miri,rust-src --no-self-update
 
 #== Security
 

@@ -2975,8 +2975,8 @@ async fn test_request_order_status_reports_calls_both_endpoints() {
         "Should have 3 orders total (respecting limit)"
     );
     // At minimum we should see the first 2 realtime orders from USDT
-    assert!(order_ids.contains(&"open-order-1-USDT".to_string()));
-    assert!(order_ids.contains(&"open-order-2-USDT".to_string()));
+    assert!(order_ids.iter().any(|i| i == "open-order-1-USDT"));
+    assert!(order_ids.iter().any(|i| i == "open-order-2-USDT"));
 }
 
 #[rstest]
@@ -3359,20 +3359,20 @@ async fn test_request_order_status_reports_combines_orders_from_each_settle_coin
     );
 
     assert!(
-        order_ids.contains(&"open-order-1-USDT".to_string()),
+        order_ids.iter().any(|i| i == "open-order-1-USDT"),
         "Should contain open-order-1-USDT from USDT settle coin"
     );
     assert!(
-        order_ids.contains(&"open-order-2-USDT".to_string()),
+        order_ids.iter().any(|i| i == "open-order-2-USDT"),
         "Should contain open-order-2-USDT from USDT settle coin"
     );
 
     assert!(
-        order_ids.contains(&"open-order-1-USDC".to_string()),
+        order_ids.iter().any(|i| i == "open-order-1-USDC"),
         "Should contain open-order-1-USDC from USDC settle coin"
     );
     assert!(
-        order_ids.contains(&"open-order-2-USDC".to_string()),
+        order_ids.iter().any(|i| i == "open-order-2-USDC"),
         "Should contain open-order-2-USDC from USDC settle coin"
     );
 }

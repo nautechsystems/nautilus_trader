@@ -1347,7 +1347,7 @@ mod tests {
         assert_eq!(get_tick_scheme(name), Some(TickScheme::Fixed(scheme)));
         let names = list_tick_schemes();
         assert!(names.windows(2).all(|pair| pair[0] < pair[1]));
-        assert!(names.contains(&name.to_string()));
+        assert!(names.iter().any(|i| i == name));
     }
 
     #[rstest]

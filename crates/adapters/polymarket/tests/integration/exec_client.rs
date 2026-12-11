@@ -21765,17 +21765,14 @@ async fn test_group_cancel_preserves_completed_chunks_on_later_failure(
         [120, 120],
     );
 
-    let expected_pairs = root_cause.map_or_else(
-        || expected_pairs,
-        |cause| {
-            bodies
-                .iter()
-                .flat_map(|body| body.as_array().unwrap())
-                .map(|id| (client_ids[id.as_str().unwrap()], Some(cause)))
-                .chain(unsent_ids.iter().map(|id| (*id, Some(cause))))
-                .collect::<Vec<_>>()
-        },
-    );
+    let expected_pairs = root_cause.map_or(expected_pairs, |cause| {
+        bodies
+            .iter()
+            .flat_map(|body| body.as_array().unwrap())
+            .map(|id| (client_ids[id.as_str().unwrap()], Some(cause)))
+            .chain(unsent_ids.iter().map(|id| (*id, Some(cause))))
+            .collect::<Vec<_>>()
+    });
 
     let expected_outcomes = expected_pairs
         .into_iter()

@@ -2659,9 +2659,9 @@ async fn test_request_trade_ticks_respects_start_boundary() {
 
     // Trades at 01:44 and 01:42 are before the start boundary and must be filtered out.
     let ids: Vec<_> = ticks.iter().map(|t| t.trade_id.to_string()).collect();
-    assert!(ids.contains(&"t-1".to_string()));
-    assert!(ids.contains(&"t-2".to_string()));
-    assert!(ids.contains(&"t-3".to_string()));
-    assert!(!ids.contains(&"t-4".to_string()));
-    assert!(!ids.contains(&"t-5".to_string()));
+    assert!(ids.iter().any(|i: &String| i == "t-1"));
+    assert!(ids.iter().any(|i: &String| i == "t-2"));
+    assert!(ids.iter().any(|i: &String| i == "t-3"));
+    assert!(!ids.iter().any(|i: &String| i == "t-4"));
+    assert!(!ids.iter().any(|i: &String| i == "t-5"));
 }

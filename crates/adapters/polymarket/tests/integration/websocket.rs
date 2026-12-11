@@ -823,11 +823,11 @@ async fn test_unsubscribe_market_removes_assets_from_reconnect_set() {
     let assets = state.subscribed_assets.lock().await.clone();
 
     assert!(
-        assets.contains(&TEST_ASSET_ID.to_string()),
+        assets.iter().any(|i: &String| i == TEST_ASSET_ID),
         "asset_id should be re-subscribed after reconnect"
     );
     assert!(
-        !assets.contains(&TEST_ASSET_ID_2.to_string()),
+        !assets.iter().any(|i: &String| i == TEST_ASSET_ID_2),
         "unsubscribed asset_id_2 must not appear after reconnect"
     );
 
@@ -888,11 +888,11 @@ async fn test_reconnect_resubscribes_all_market_assets() {
 
     let assets = state.subscribed_assets.lock().await.clone();
     assert!(
-        assets.contains(&TEST_ASSET_ID.to_string()),
+        assets.iter().any(|i: &String| i == TEST_ASSET_ID),
         "asset_id must be resubscribed after reconnect"
     );
     assert!(
-        assets.contains(&TEST_ASSET_ID_2.to_string()),
+        assets.iter().any(|i: &String| i == TEST_ASSET_ID_2),
         "asset_id_2 must be resubscribed after reconnect"
     );
     let payloads = state.received_market_payloads.lock().await;

@@ -292,7 +292,7 @@ impl BinanceExecutionClientConfig {
             use_position_ids,
             oms_type,
             default_taker_fee: default_taker_fee
-                .map_or_else(|| Ok(defaults.default_taker_fee), Decimal::try_from)
+                .map_or(Ok(defaults.default_taker_fee), Decimal::try_from)
                 .unwrap_or(defaults.default_taker_fee),
             proxy_url: proxy_url.map(SecretString::from).or(defaults.proxy_url),
             recv_window_ms: recv_window_ms.unwrap_or(defaults.recv_window_ms),

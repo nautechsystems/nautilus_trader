@@ -331,13 +331,25 @@ mod tests {
     fn test_betfair_ticker_schema() {
         let schema = BetfairTicker::get_schema(None);
         let field_names: Vec<_> = schema.fields().iter().map(|f| f.name().clone()).collect();
-        assert!(field_names.contains(&"instrument_id".to_string()));
-        assert!(field_names.contains(&"last_traded_price".to_string()));
-        assert!(field_names.contains(&"traded_volume".to_string()));
-        assert!(field_names.contains(&"starting_price_near".to_string()));
-        assert!(field_names.contains(&"starting_price_far".to_string()));
-        assert!(field_names.contains(&"ts_event".to_string()));
-        assert!(field_names.contains(&"ts_init".to_string()));
+        assert!(field_names.iter().any(|i: &String| i == "instrument_id"));
+        assert!(
+            field_names
+                .iter()
+                .any(|i: &String| i == "last_traded_price")
+        );
+        assert!(field_names.iter().any(|i: &String| i == "traded_volume"));
+        assert!(
+            field_names
+                .iter()
+                .any(|i: &String| i == "starting_price_near")
+        );
+        assert!(
+            field_names
+                .iter()
+                .any(|i: &String| i == "starting_price_far")
+        );
+        assert!(field_names.iter().any(|i: &String| i == "ts_event"));
+        assert!(field_names.iter().any(|i: &String| i == "ts_init"));
     }
 
     #[cfg(feature = "arrow")]
@@ -345,10 +357,10 @@ mod tests {
     fn test_betfair_starting_price_schema() {
         let schema = BetfairStartingPrice::get_schema(None);
         let field_names: Vec<_> = schema.fields().iter().map(|f| f.name().clone()).collect();
-        assert!(field_names.contains(&"instrument_id".to_string()));
-        assert!(field_names.contains(&"bsp".to_string()));
-        assert!(field_names.contains(&"ts_event".to_string()));
-        assert!(field_names.contains(&"ts_init".to_string()));
+        assert!(field_names.iter().any(|i: &String| i == "instrument_id"));
+        assert!(field_names.iter().any(|i: &String| i == "bsp"));
+        assert!(field_names.iter().any(|i: &String| i == "ts_event"));
+        assert!(field_names.iter().any(|i: &String| i == "ts_init"));
     }
 
     #[cfg(feature = "arrow")]
@@ -356,13 +368,13 @@ mod tests {
     fn test_betfair_bsp_book_delta_schema() {
         let schema = BetfairBspBookDelta::get_schema(None);
         let field_names: Vec<_> = schema.fields().iter().map(|f| f.name().clone()).collect();
-        assert!(field_names.contains(&"instrument_id".to_string()));
-        assert!(field_names.contains(&"action".to_string()));
-        assert!(field_names.contains(&"side".to_string()));
-        assert!(field_names.contains(&"price".to_string()));
-        assert!(field_names.contains(&"size".to_string()));
-        assert!(field_names.contains(&"ts_event".to_string()));
-        assert!(field_names.contains(&"ts_init".to_string()));
+        assert!(field_names.iter().any(|i: &String| i == "instrument_id"));
+        assert!(field_names.iter().any(|i: &String| i == "action"));
+        assert!(field_names.iter().any(|i: &String| i == "side"));
+        assert!(field_names.iter().any(|i: &String| i == "price"));
+        assert!(field_names.iter().any(|i: &String| i == "size"));
+        assert!(field_names.iter().any(|i: &String| i == "ts_event"));
+        assert!(field_names.iter().any(|i: &String| i == "ts_init"));
         assert_eq!(
             schema.field_with_name("action").unwrap().data_type(),
             &nautilus_serialization::arrow::enum_dictionary_data_type(),
@@ -378,8 +390,8 @@ mod tests {
     fn test_betfair_sequence_completed_schema() {
         let schema = BetfairSequenceCompleted::get_schema(None);
         let field_names: Vec<_> = schema.fields().iter().map(|f| f.name().clone()).collect();
-        assert!(field_names.contains(&"ts_event".to_string()));
-        assert!(field_names.contains(&"ts_init".to_string()));
+        assert!(field_names.iter().any(|i: &String| i == "ts_event"));
+        assert!(field_names.iter().any(|i: &String| i == "ts_init"));
     }
 
     #[cfg(feature = "arrow")]
@@ -387,11 +399,11 @@ mod tests {
     fn test_betfair_order_voided_schema() {
         let schema = BetfairOrderVoided::get_schema(None);
         let field_names: Vec<_> = schema.fields().iter().map(|f| f.name().clone()).collect();
-        assert!(field_names.contains(&"instrument_id".to_string()));
-        assert!(field_names.contains(&"client_order_id".to_string()));
-        assert!(field_names.contains(&"venue_order_id".to_string()));
-        assert!(field_names.contains(&"size_voided".to_string()));
-        assert!(field_names.contains(&"reason".to_string()));
+        assert!(field_names.iter().any(|i: &String| i == "instrument_id"));
+        assert!(field_names.iter().any(|i: &String| i == "client_order_id"));
+        assert!(field_names.iter().any(|i: &String| i == "venue_order_id"));
+        assert!(field_names.iter().any(|i: &String| i == "size_voided"));
+        assert!(field_names.iter().any(|i: &String| i == "reason"));
     }
 
     #[rstest]
@@ -428,14 +440,14 @@ mod tests {
     fn test_betfair_race_runner_data_schema() {
         let schema = BetfairRaceRunnerData::get_schema(None);
         let field_names: Vec<_> = schema.fields().iter().map(|f| f.name().clone()).collect();
-        assert!(field_names.contains(&"race_id".to_string()));
-        assert!(field_names.contains(&"market_id".to_string()));
-        assert!(field_names.contains(&"selection_id".to_string()));
-        assert!(field_names.contains(&"latitude".to_string()));
-        assert!(field_names.contains(&"longitude".to_string()));
-        assert!(field_names.contains(&"speed".to_string()));
-        assert!(field_names.contains(&"progress".to_string()));
-        assert!(field_names.contains(&"stride_frequency".to_string()));
+        assert!(field_names.iter().any(|i: &String| i == "race_id"));
+        assert!(field_names.iter().any(|i: &String| i == "market_id"));
+        assert!(field_names.iter().any(|i: &String| i == "selection_id"));
+        assert!(field_names.iter().any(|i: &String| i == "latitude"));
+        assert!(field_names.iter().any(|i: &String| i == "longitude"));
+        assert!(field_names.iter().any(|i: &String| i == "speed"));
+        assert!(field_names.iter().any(|i: &String| i == "progress"));
+        assert!(field_names.iter().any(|i: &String| i == "stride_frequency"));
     }
 
     #[cfg(feature = "arrow")]
@@ -443,15 +455,15 @@ mod tests {
     fn test_betfair_race_progress_schema() {
         let schema = BetfairRaceProgress::get_schema(None);
         let field_names: Vec<_> = schema.fields().iter().map(|f| f.name().clone()).collect();
-        assert!(field_names.contains(&"race_id".to_string()));
-        assert!(field_names.contains(&"market_id".to_string()));
-        assert!(field_names.contains(&"gate_name".to_string()));
-        assert!(field_names.contains(&"sectional_time".to_string()));
-        assert!(field_names.contains(&"running_time".to_string()));
-        assert!(field_names.contains(&"speed".to_string()));
-        assert!(field_names.contains(&"progress".to_string()));
-        assert!(field_names.contains(&"order".to_string()));
-        assert!(field_names.contains(&"jumps".to_string()));
+        assert!(field_names.iter().any(|i: &String| i == "race_id"));
+        assert!(field_names.iter().any(|i: &String| i == "market_id"));
+        assert!(field_names.iter().any(|i: &String| i == "gate_name"));
+        assert!(field_names.iter().any(|i: &String| i == "sectional_time"));
+        assert!(field_names.iter().any(|i: &String| i == "running_time"));
+        assert!(field_names.iter().any(|i: &String| i == "speed"));
+        assert!(field_names.iter().any(|i: &String| i == "progress"));
+        assert!(field_names.iter().any(|i: &String| i == "order"));
+        assert!(field_names.iter().any(|i: &String| i == "jumps"));
     }
 
     #[cfg(feature = "arrow")]
@@ -459,10 +471,14 @@ mod tests {
     fn test_betfair_cricket_match_schema() {
         let schema = BetfairCricketMatch::get_schema(None);
         let field_names: Vec<_> = schema.fields().iter().map(|f| f.name().clone()).collect();
-        assert!(field_names.contains(&"event_id".to_string()));
-        assert!(field_names.contains(&"market_id".to_string()));
-        assert!(field_names.contains(&"match_stats".to_string()));
-        assert!(field_names.contains(&"incident_list_wrapper".to_string()));
+        assert!(field_names.iter().any(|i: &String| i == "event_id"));
+        assert!(field_names.iter().any(|i: &String| i == "market_id"));
+        assert!(field_names.iter().any(|i: &String| i == "match_stats"));
+        assert!(
+            field_names
+                .iter()
+                .any(|i: &String| i == "incident_list_wrapper")
+        );
     }
 
     #[rstest]

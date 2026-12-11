@@ -744,7 +744,7 @@ mod tests {
 
         let filter = config.stream_market_ids_filter.as_ref().unwrap();
         assert_eq!(filter.len(), 2);
-        assert!(filter.contains(&"1.234567".to_string()));
+        assert!(filter.iter().any(|i| i == "1.234567"));
     }
 
     #[rstest]

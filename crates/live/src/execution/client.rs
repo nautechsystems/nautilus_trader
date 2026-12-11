@@ -1463,8 +1463,9 @@ mod tests {
 
             assert!(reservation.as_mut().poll(context).is_pending());
             assert!(client.report_collecting.get());
-            let mut overlapping =
-                Box::pin(client.collect_report(ExecutionReportTask::new(async { Ok(89) }, Ok)));
+            let mut overlapping = std::pin::pin!(
+                client.collect_report(ExecutionReportTask::new(async { Ok(89) }, Ok))
+            );
 
             let std::task::Poll::Ready(Err(rejected)) = overlapping.as_mut().poll(context) else {
                 panic!("overlapping collection was not rejected");
@@ -1500,7 +1501,7 @@ mod tests {
         let task = ExecutionReportTask {
             collection: Box::pin(async {}),
             finish: Box::new(move || {
-                let mut overlapping = Box::pin(
+                let mut overlapping = std::pin::pin!(
                     client_for_finish
                         .collect_report(ExecutionReportTask::new(async { Ok(71) }, Ok)),
                 );

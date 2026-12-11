@@ -871,739 +871,6 @@ impl HyperliquidExchangeResponse {
 /// The success status string returned by the Hyperliquid exchange API.
 pub const RESPONSE_STATUS_OK: &str = "ok";
 
-#[cfg(test)]
-mod tests {
-    use rstest::rstest;
-    use rust_decimal_macros::dec;
-    use serde_json::json;
-
-    use super::*;
-    use crate::http::query::ExchangeAction;
-
-    #[rstest]
-    #[case(0)]
-    #[case(1)]
-    #[case(2)]
-    #[case(3)]
-    fn test_leverage_margin_wire_contract(#[case] case_index: usize) {
-        let fixture: serde_json::Value =
-            serde_json::from_str(include_str!("../../test_data/leverage_margin_actions.json"))
-                .unwrap();
-        let case = &fixture["cases"][case_index];
-        let expected_json = case["json"].as_str().unwrap();
-        let expected_bytes = hex::decode(case["msgpack"].as_str().unwrap()).unwrap();
-        let action: HyperliquidExchangeAction = serde_json::from_str(expected_json).unwrap();
-
-        let legacy = match action {
-            HyperliquidExchangeAction::UpdateLeverage {
-                asset,
-                is_cross,
-                leverage,
-            } => ExchangeAction::update_leverage(asset, is_cross, leverage),
-            HyperliquidExchangeAction::UpdateIsolatedMargin {
-                asset,
-                is_buy,
-                ntli,
-            } => ExchangeAction::update_isolated_margin(asset, is_buy, ntli),
-            _ => panic!("unexpected fixture action"),
-        };
-
-        let bytes = rmp_serde::to_vec_named(&action).unwrap();
-        let roundtrip: HyperliquidExchangeAction = rmp_serde::from_slice(&bytes).unwrap();
-
-        assert_eq!(serde_json::to_string(&action).unwrap(), expected_json);
-        assert_eq!(serde_json::to_string(&legacy).unwrap(), expected_json);
-        assert_eq!(bytes, expected_bytes);
-        assert_eq!(rmp_serde::to_vec_named(&legacy).unwrap(), expected_bytes);
-        assert_eq!(roundtrip, action);
-    }
-
-    #[rstest]
-    fn test_signature_serialization_and_debug_redaction() {
-        let signature = HyperliquidSignature::new(
-            "0x1111111111111111111111111111111111111111111111111111111111111111".to_string(),
-            "0x2222222222222222222222222222222222222222222222222222222222222222".to_string(),
-            27,
-        );
-        let wire = serde_json::to_value(&signature).unwrap();
-        let debug = format!("{signature:?}");
-
-        assert_eq!(wire["r"], signature.r.expose_secret());
-        assert_eq!(wire["s"], signature.s.expose_secret());
-        assert_eq!(wire["v"], signature.v);
-        assert_eq!(debug.matches(REDACTED).count(), 2);
-        assert!(!debug.contains(signature.r.expose_secret()));
-        assert!(!debug.contains(signature.s.expose_secret()));
-    }
-
-    #[rstest]
-    fn test_exchange_action_request_debug_redacts_signature() {
-        let request = HyperliquidExchangeActionRequest {
-            action: HyperliquidExchangeAction::Noop,
-            nonce: 1_700_000_000_000,
-            signature: SecretString::from("0xsigned-action"),
-            vault_address: Some("0xvault".to_string()),
-            expires_after: Some(1_700_000_001_000),
-        };
-        let wire = serde_json::to_value(&request).unwrap();
-        let debug = format!("{request:?}");
-
-        assert_eq!(wire["signature"], "0xsigned-action");
-        assert_eq!(wire["nonce"], 1_700_000_000_000_u64);
-        assert!(debug.contains(REDACTED));
-        assert!(!debug.contains("0xsigned-action"));
-    }
-
-    #[rstest]
-    fn test_meta_deserialization() {
-        let json = r#"{"universe": [{"name": "BTC", "szDecimals": 5}]}"#;
-
-        let meta: HyperliquidMeta = serde_json::from_str(json).unwrap();
-
-        assert_eq!(meta.universe.len(), 1);
-        assert_eq!(meta.universe[0].name, "BTC");
-        assert_eq!(meta.universe[0].sz_decimals, 5);
-    }
-
-    #[rstest]
-    fn test_funding_history_entry_with_premium() {
-        let json = r#"{
-            "coin": "BTC",
-            "fundingRate": "0.0000125",
-            "premium": "0.00029005",
-            "time": 1769908800000
-        }"#;
-
-        let entry: HyperliquidFundingHistoryEntry = serde_json::from_str(json).unwrap();
-
-        assert_eq!(entry.coin, "BTC");
-        assert_eq!(entry.funding_rate, dec!(0.0000125));
-        assert_eq!(entry.premium, Some(dec!(0.00029005)));
-        assert_eq!(entry.time, 1_769_908_800_000);
-    }
-
-    #[rstest]
-    fn test_funding_history_entry_without_premium() {
-        // `premium` is optional in the venue response; it must deserialize
-        // to `None` when absent rather than fail.
-        let json = r#"{
-            "coin": "BTC",
-            "fundingRate": "0.0000033",
-            "time": 1769916000000
-        }"#;
-
-        let entry: HyperliquidFundingHistoryEntry = serde_json::from_str(json).unwrap();
-
-        assert!(entry.premium.is_none());
-        assert_eq!(entry.funding_rate, dec!(0.0000033));
-    }
-
-    #[rstest]
-    fn test_recent_trade_deserializes() {
-        // The venue payload carries `hash`/`users` fields the model ignores.
-        let json = r#"{
-            "coin": "BTC",
-            "side": "B",
-            "px": "104250.0",
-            "sz": "0.0123",
-            "hash": "0xabc",
-            "time": 1769916000000,
-            "tid": 987654321,
-            "users": ["0xbuyer", "0xseller"]
-        }"#;
-
-        let trade: HyperliquidRecentTrade = serde_json::from_str(json).unwrap();
-
-        assert_eq!(trade.coin, "BTC");
-        assert_eq!(trade.side, HyperliquidSide::Buy);
-        assert_eq!(trade.px, dec!(104250.0));
-        assert_eq!(trade.sz, dec!(0.0123));
-        assert_eq!(trade.time, 1_769_916_000_000);
-        assert_eq!(trade.tid, 987_654_321);
-    }
-
-    #[rstest]
-    fn test_order_status_deserializes_frontend_market_tif() {
-        let status: HyperliquidOrderStatus =
-            crate::common::testing::load_test_data("http_order_status_frontend_market.json");
-        let entry = status.into_order().expect("order status entry");
-
-        assert_eq!(entry.order.oid, 1);
-        assert_eq!(
-            entry.order.tif,
-            Some(HyperliquidTimeInForce::FrontendMarket)
-        );
-        assert_eq!(entry.status, HyperliquidOrderStatusEnum::Filled);
-    }
-
-    #[rstest]
-    fn test_historical_order_deserializes_liquidation_market_tif() {
-        let entry: HyperliquidOrderStatusEntry =
-            crate::common::testing::load_test_data("http_historical_order_liquidation_market.json");
-
-        assert_eq!(entry.order.oid, 42);
-        assert_eq!(
-            entry.order.tif,
-            Some(HyperliquidTimeInForce::LiquidationMarket)
-        );
-        assert_eq!(entry.status, HyperliquidOrderStatusEnum::Filled);
-    }
-
-    #[rstest]
-    fn test_user_fill_deserializes_tid_and_builder_fee() {
-        let json = r#"{
-            "coin": "BTC",
-            "px": "60000.5",
-            "sz": "0.001",
-            "side": "B",
-            "time": 1704470400000,
-            "startPosition": "0",
-            "dir": "Open Long",
-            "closedPnl": "1.25",
-            "hash": "0xabc",
-            "oid": 7001,
-            "crossed": true,
-            "fee": "0.02",
-            "feeToken": "USDC",
-            "tid": 9001,
-            "builderFee": "0.001"
-        }"#;
-
-        let fill: HyperliquidFill = serde_json::from_str(json).unwrap();
-
-        assert_eq!(fill.coin, "BTC");
-        assert_eq!(fill.oid, 7001);
-        assert_eq!(fill.tid, 9001);
-        assert_eq!(fill.builder_fee, Some(dec!(0.001)));
-        assert_eq!(fill.fee, dec!(0.02));
-    }
-
-    #[rstest]
-    fn test_user_fill_defaults_missing_tid_and_builder_fee() {
-        let json = r#"{
-            "coin": "ETH",
-            "px": "2500.25",
-            "sz": "0.5",
-            "side": "A",
-            "time": 1704470401000,
-            "startPosition": "1.0",
-            "dir": "Close Long",
-            "closedPnl": "2.5",
-            "hash": "0xdef",
-            "oid": 8002,
-            "crossed": false,
-            "fee": "0.01",
-            "feeToken": "USDC"
-        }"#;
-
-        let fill: HyperliquidFill = serde_json::from_str(json).unwrap();
-
-        assert_eq!(fill.oid, 8002);
-        assert_eq!(fill.tid, 0);
-        assert_eq!(fill.builder_fee, None);
-        assert_eq!(fill.fee, dec!(0.01));
-        assert!(!fill.crossed);
-    }
-
-    #[rstest]
-    fn test_perp_asset_hip3_fields() {
-        let json = r#"{
-            "name": "xyz:TSLA",
-            "szDecimals": 3,
-            "maxLeverage": 10,
-            "onlyIsolated": true,
-            "growthMode": "enabled",
-            "marginMode": "strictIsolated"
-        }"#;
-
-        let asset: PerpAsset = serde_json::from_str(json).unwrap();
-
-        assert_eq!(asset.name, "xyz:TSLA");
-        assert_eq!(asset.sz_decimals, 3);
-        assert_eq!(asset.max_leverage, Some(10));
-        assert_eq!(asset.only_isolated, Some(true));
-        assert_eq!(asset.growth_mode.as_deref(), Some("enabled"));
-        assert_eq!(asset.margin_mode.as_deref(), Some("strictIsolated"));
-    }
-
-    #[rstest]
-    fn test_perp_asset_hip3_fields_absent() {
-        let json = r#"{"name": "BTC", "szDecimals": 5}"#;
-
-        let asset: PerpAsset = serde_json::from_str(json).unwrap();
-
-        assert_eq!(asset.growth_mode, None);
-        assert_eq!(asset.margin_mode, None);
-    }
-
-    #[rstest]
-    fn test_outcome_meta_defaults_missing_side_specs() {
-        let json = r#"{
-            "outcomes": [
-                {
-                    "outcome": 123,
-                    "name": "Recurring",
-                    "description": "class:priceBinary|underlying:HYPE|expiry:20260310-1100|targetPrice:34.5|period:3m"
-                }
-            ]
-        }"#;
-
-        let meta: OutcomeMeta = serde_json::from_str(json).unwrap();
-
-        assert_eq!(meta.outcomes.len(), 1);
-        assert_eq!(meta.outcomes[0].outcome, 123);
-        assert!(meta.outcomes[0].side_specs.is_empty());
-    }
-
-    #[rstest]
-    fn test_l2_book_deserialization() {
-        let json = r#"{"coin": "BTC", "levels": [[{"px": "50000", "sz": "1.5"}], [{"px": "50100", "sz": "2.0"}]], "time": 1234567890}"#;
-
-        let book: HyperliquidL2Book = serde_json::from_str(json).unwrap();
-
-        assert_eq!(book.coin, "BTC");
-        assert_eq!(book.levels.len(), 2);
-        assert_eq!(book.time, 1_234_567_890);
-    }
-
-    #[rstest]
-    fn test_exchange_response_deserialization() {
-        let json = r#"{"status": "ok", "response": {"type": "order"}}"#;
-
-        let response: HyperliquidExchangeResponse = serde_json::from_str(json).unwrap();
-        assert!(response.is_ok());
-    }
-
-    #[rstest]
-    fn test_spot_clearinghouse_state_deserialization() {
-        let json = r#"{
-            "balances": [
-                {"coin": "USDC", "token": 0, "total": "14.625485", "hold": "0.0", "entryNtl": "0.0"},
-                {"coin": "PURR", "token": 1, "total": "2000", "hold": "100", "entryNtl": "1234.56"}
-            ]
-        }"#;
-
-        let state: SpotClearinghouseState = serde_json::from_str(json).unwrap();
-
-        assert_eq!(state.balances.len(), 2);
-        let usdc = &state.balances[0];
-        assert_eq!(usdc.coin, "USDC");
-        assert_eq!(usdc.token, Some(0));
-        assert_eq!(usdc.total.to_string(), "14.625485");
-        assert_eq!(usdc.hold, rust_decimal::Decimal::ZERO);
-        assert_eq!(usdc.free().to_string(), "14.625485");
-        assert_eq!(usdc.avg_entry_px(), None);
-
-        let purr = &state.balances[1];
-        assert_eq!(purr.coin, "PURR");
-        assert_eq!(purr.token, Some(1));
-        assert_eq!(purr.free().to_string(), "1900");
-        assert_eq!(
-            purr.avg_entry_px().unwrap(),
-            rust_decimal_macros::dec!(0.61728)
-        );
-    }
-
-    #[rstest]
-    fn test_spot_balance_outcome_side_token_lacks_token_field() {
-        // HIP-4 outcome side tokens come back without `token` from the venue
-        let json = r#"{"coin": "+250", "total": "0.0", "hold": "0.0", "entryNtl": "0.0"}"#;
-        let balance: SpotBalance = serde_json::from_str(json).unwrap();
-        assert_eq!(balance.coin, "+250");
-        assert_eq!(balance.token, None);
-    }
-
-    #[rstest]
-    fn test_spot_clearinghouse_state_empty() {
-        let json = r#"{"balances": []}"#;
-        let state: SpotClearinghouseState = serde_json::from_str(json).unwrap();
-        assert!(state.balances.is_empty());
-    }
-
-    #[rstest]
-    fn test_spot_balance_handles_missing_entry_ntl() {
-        let json = r#"{"coin": "HYPE", "token": 150, "total": "5", "hold": "0"}"#;
-        let balance: SpotBalance = serde_json::from_str(json).unwrap();
-        assert_eq!(balance.entry_ntl, None);
-        assert_eq!(balance.avg_entry_px(), None);
-    }
-
-    #[rstest]
-    fn test_msgpack_serialization_matches_python() {
-        // Test that msgpack serialization includes the "type" tag properly.
-        // Python SDK serializes: {"type": "order", "orders": [...], "grouping": "na"}
-        // We need to verify rmp_serde::to_vec_named produces the same format.
-
-        let action = HyperliquidExchangeAction::Order {
-            orders: vec![],
-            grouping: HyperliquidExchangeGrouping::Na,
-            builder: None,
-        };
-
-        // First verify JSON is correct
-        let json = serde_json::to_string(&action).unwrap();
-        assert!(
-            json.contains(r#""type":"order""#),
-            "JSON should have type tag: {json}"
-        );
-
-        // Serialize with msgpack
-        let msgpack_bytes = rmp_serde::to_vec_named(&action).unwrap();
-
-        // Decode back to a generic Value to inspect the structure
-        let decoded: serde_json::Value = rmp_serde::from_slice(&msgpack_bytes).unwrap();
-
-        // The decoded value should have a "type" field
-        assert!(
-            decoded.get("type").is_some(),
-            "MsgPack should have type tag. Decoded: {decoded:?}"
-        );
-        assert_eq!(
-            decoded.get("type").unwrap().as_str().unwrap(),
-            "order",
-            "Type should be 'order'"
-        );
-        assert!(decoded.get("orders").is_some(), "Should have orders field");
-        assert!(
-            decoded.get("grouping").is_some(),
-            "Should have grouping field"
-        );
-    }
-
-    #[rstest]
-    fn test_cancel_action_serialization(
-        #[values(None, Some(false), Some(true))] fast: Option<bool>,
-        #[values(false, true)] by_cloid: bool,
-    ) {
-        let (action, name) = if by_cloid {
-            (
-                HyperliquidExchangeAction::CancelByCloid {
-                    cancels: vec![HyperliquidExchangeCancelByCloidRequest {
-                        asset: 7,
-                        cloid: Cloid::from_hex("0x0123456789abcdef0123456789abcdef").unwrap(),
-                    }],
-                    fast,
-                },
-                "cancel_by_cloid",
-            )
-        } else {
-            (
-                HyperliquidExchangeAction::Cancel {
-                    cancels: vec![HyperliquidExchangeCancelOrderRequest {
-                        asset: 7,
-                        oid: 12345,
-                    }],
-                    fast,
-                },
-                "cancel",
-            )
-        };
-
-        let fixtures: serde_json::Value =
-            serde_json::from_str(include_str!("../../test_data/cancel_actions.json")).unwrap();
-        let expected = &fixtures[name][if fast == Some(true) { "fast" } else { "normal" }];
-        let json = serde_json::to_value(&action).unwrap();
-        let msgpack = rmp_serde::to_vec_named(&action).unwrap();
-
-        assert_eq!(json, expected["json"]);
-        assert_eq!(hex::encode(msgpack), expected["msgpack"].as_str().unwrap());
-    }
-
-    #[rstest]
-    fn test_order_response_normal_tpsl_with_waiting_children() {
-        // `normalTpsl` bracket: the entry rests with an oid, while the SL/TP
-        // children come back as bare strings until the parent fills or the
-        // trigger fires.
-        let json = r#"{
-            "statuses": [
-                {"resting": {"oid": 446050656712}},
-                "waitingForFill",
-                "waitingForTrigger"
-            ]
-        }"#;
-
-        let data: HyperliquidExchangeOrderResponseData = serde_json::from_str(json).unwrap();
-        assert_eq!(data.statuses.len(), 3);
-
-        assert!(matches!(
-            data.statuses[0],
-            HyperliquidExchangeOrderStatus::Resting { ref resting } if resting.oid == 446_050_656_712
-        ));
-        assert!(matches!(
-            data.statuses[1],
-            HyperliquidExchangeOrderStatus::Tag(HyperliquidExchangeOrderStatusTag::WaitingForFill)
-        ));
-        assert!(matches!(
-            data.statuses[2],
-            HyperliquidExchangeOrderStatus::Tag(
-                HyperliquidExchangeOrderStatusTag::WaitingForTrigger
-            )
-        ));
-    }
-
-    #[rstest]
-    fn test_user_outcome_split_serialization() {
-        let action = HyperliquidExchangeAction::UserOutcome {
-            op: HyperliquidExchangeUserOutcomeOp::SplitOutcome(
-                HyperliquidExchangeSplitOutcomeParams {
-                    outcome: 1,
-                    amount: dec!(123.0),
-                },
-            ),
-        };
-
-        let value: serde_json::Value = serde_json::to_value(&action).unwrap();
-        assert_eq!(
-            value,
-            json!({
-                "type": "userOutcome",
-                "splitOutcome": { "outcome": 1, "amount": "123.0" }
-            })
-        );
-    }
-
-    #[rstest]
-    fn test_user_outcome_split_msgpack_roundtrip() {
-        let action = HyperliquidExchangeAction::UserOutcome {
-            op: HyperliquidExchangeUserOutcomeOp::SplitOutcome(
-                HyperliquidExchangeSplitOutcomeParams {
-                    outcome: 4,
-                    amount: dec!(10),
-                },
-            ),
-        };
-
-        let bytes = rmp_serde::to_vec_named(&action).unwrap();
-        let decoded: serde_json::Value = rmp_serde::from_slice(&bytes).unwrap();
-        assert_eq!(
-            decoded,
-            json!({
-                "type": "userOutcome",
-                "splitOutcome": { "outcome": 4, "amount": "10" }
-            })
-        );
-    }
-
-    #[rstest]
-    fn test_hyperliquid_level_serializes_decimals_as_strings() {
-        // Decimal fields must serialize back to the string wire form, not a
-        // JSON number.
-        let level = HyperliquidLevel {
-            px: dec!(98450.5),
-            sz: dec!(2.5),
-        };
-        let value = serde_json::to_value(&level).unwrap();
-        assert_eq!(value, json!({ "px": "98450.5", "sz": "2.5" }));
-    }
-
-    #[rstest]
-    fn test_user_outcome_merge_outcome_serialization() {
-        let action = HyperliquidExchangeAction::UserOutcome {
-            op: HyperliquidExchangeUserOutcomeOp::MergeOutcome(
-                HyperliquidExchangeMergeOutcomeParams {
-                    outcome: 1,
-                    amount: Some(dec!(5.0)),
-                },
-            ),
-        };
-        let value: serde_json::Value = serde_json::to_value(&action).unwrap();
-        assert_eq!(
-            value,
-            json!({
-                "type": "userOutcome",
-                "mergeOutcome": { "outcome": 1, "amount": "5.0" }
-            })
-        );
-    }
-
-    #[rstest]
-    fn test_user_outcome_merge_outcome_null_amount_means_max() {
-        let action = HyperliquidExchangeAction::UserOutcome {
-            op: HyperliquidExchangeUserOutcomeOp::MergeOutcome(
-                HyperliquidExchangeMergeOutcomeParams {
-                    outcome: 7,
-                    amount: None,
-                },
-            ),
-        };
-        let value: serde_json::Value = serde_json::to_value(&action).unwrap();
-        assert_eq!(
-            value,
-            json!({
-                "type": "userOutcome",
-                "mergeOutcome": { "outcome": 7, "amount": null }
-            })
-        );
-    }
-
-    #[rstest]
-    fn test_user_outcome_merge_question_serialization() {
-        let action = HyperliquidExchangeAction::UserOutcome {
-            op: HyperliquidExchangeUserOutcomeOp::MergeQuestion(
-                HyperliquidExchangeMergeQuestionParams {
-                    question: 9,
-                    amount: Some(dec!(2.0)),
-                },
-            ),
-        };
-        let value: serde_json::Value = serde_json::to_value(&action).unwrap();
-        assert_eq!(
-            value,
-            json!({
-                "type": "userOutcome",
-                "mergeQuestion": { "question": 9, "amount": "2.0" }
-            })
-        );
-    }
-
-    #[rstest]
-    fn test_user_outcome_merge_question_null_amount_means_max() {
-        let action = HyperliquidExchangeAction::UserOutcome {
-            op: HyperliquidExchangeUserOutcomeOp::MergeQuestion(
-                HyperliquidExchangeMergeQuestionParams {
-                    question: 9,
-                    amount: None,
-                },
-            ),
-        };
-        let value: serde_json::Value = serde_json::to_value(&action).unwrap();
-        assert_eq!(
-            value,
-            json!({
-                "type": "userOutcome",
-                "mergeQuestion": { "question": 9, "amount": null }
-            })
-        );
-    }
-
-    #[rstest]
-    fn test_user_outcome_negate_outcome_serialization() {
-        let action = HyperliquidExchangeAction::UserOutcome {
-            op: HyperliquidExchangeUserOutcomeOp::NegateOutcome(
-                HyperliquidExchangeNegateOutcomeParams {
-                    question: 9,
-                    outcome: 52,
-                    amount: dec!(1.5),
-                },
-            ),
-        };
-        let value: serde_json::Value = serde_json::to_value(&action).unwrap();
-        assert_eq!(
-            value,
-            json!({
-                "type": "userOutcome",
-                "negateOutcome": { "question": 9, "outcome": 52, "amount": "1.5" }
-            })
-        );
-    }
-
-    #[rstest]
-    fn test_modify_target_serializes_numeric_oid() {
-        let request = modify_request_with_target(HyperliquidExchangeModifyTarget::Oid(12345));
-        let value: serde_json::Value = serde_json::to_value(request).unwrap();
-
-        assert_eq!(value["oid"], json!(12345));
-    }
-
-    #[rstest]
-    fn test_modify_target_serializes_cloid() {
-        let cloid = Cloid::from_hex("0x1234567890abcdef1234567890abcdef").unwrap();
-        let request = modify_request_with_target(HyperliquidExchangeModifyTarget::Cloid(cloid));
-        let value: serde_json::Value = serde_json::to_value(request).unwrap();
-
-        assert_eq!(value["oid"], json!("0x1234567890abcdef1234567890abcdef"));
-    }
-
-    #[rstest]
-    #[case("51000.00", "0.2500", "52000.000", "51000", "0.25", "52000")]
-    #[case("0.00", "0.0000", "-0.000", "0", "0", "0")]
-    #[case("-12.3400", "2.500", "-10.0100", "-12.34", "2.5", "-10.01")]
-    #[case(
-        "0.0000000000000000000000000001",
-        "1.000",
-        "10.0100",
-        "0.0000000000000000000000000001",
-        "1",
-        "10.01"
-    )]
-    #[case(
-        "79228162514264337593543950335",
-        "0.2500",
-        "52000.00",
-        "79228162514264337593543950335",
-        "0.25",
-        "52000"
-    )]
-    fn test_order_decimals_serialize_without_trailing_zeros(
-        #[case] price: &str,
-        #[case] size: &str,
-        #[case] trigger_price: &str,
-        #[case] expected_price: &str,
-        #[case] expected_size: &str,
-        #[case] expected_trigger_price: &str,
-        #[values(false, true)] is_market: bool,
-    ) {
-        let request = HyperliquidExchangePlaceOrderRequest {
-            asset: 7,
-            is_buy: false,
-            price: price.parse().unwrap(),
-            size: size.parse().unwrap(),
-            reduce_only: true,
-            kind: HyperliquidExchangeOrderKind::Trigger {
-                trigger: HyperliquidExchangeTriggerParams {
-                    is_market,
-                    trigger_px: trigger_price.parse().unwrap(),
-                    tpsl: HyperliquidExchangeTpSl::Tp,
-                },
-            },
-            cloid: Some(Cloid::from_hex("0x1234567890abcdef1234567890abcdef").unwrap()),
-        };
-
-        let expected = json!({
-            "a": 7, "b": false, "p": expected_price, "s": expected_size, "r": true,
-            "t": {"trigger": {"isMarket": is_market, "triggerPx": expected_trigger_price, "tpsl": "tp"}},
-            "c": "0x1234567890abcdef1234567890abcdef",
-        });
-        let canonical: HyperliquidExchangePlaceOrderRequest =
-            serde_json::from_value(expected.clone()).unwrap();
-        let json = serde_json::to_value(&request).unwrap();
-        let msgpack = rmp_serde::to_vec_named(&request).unwrap();
-        let decoded: serde_json::Value = rmp_serde::from_slice(&msgpack).unwrap();
-
-        assert_eq!(json, expected);
-        assert_eq!(decoded, expected);
-        assert_eq!(msgpack, rmp_serde::to_vec_named(&canonical).unwrap());
-        assert_eq!(
-            serde_json::to_vec(&request).unwrap(),
-            serde_json::to_vec(&canonical).unwrap()
-        );
-        assert_eq!(request.price.to_string(), price);
-        assert_eq!(request.size.to_string(), size);
-        assert_eq!(canonical, request);
-    }
-
-    fn modify_request_with_target(
-        oid: HyperliquidExchangeModifyTarget,
-    ) -> HyperliquidExchangeModifyOrderRequest {
-        HyperliquidExchangeModifyOrderRequest {
-            oid,
-            order: HyperliquidExchangePlaceOrderRequest {
-                asset: 0,
-                is_buy: true,
-                price: dec!(51000),
-                size: dec!(0.2),
-                reduce_only: false,
-                kind: HyperliquidExchangeOrderKind::Limit {
-                    limit: HyperliquidExchangeLimitParams {
-                        tif: HyperliquidExchangeTif::Gtc,
-                    },
-                },
-                cloid: None,
-            },
-        }
-    }
-}
-
 /// Time-in-force for limit orders in exchange endpoint.
 ///
 /// These values must match exactly what Hyperliquid expects for proper serialization.
@@ -2437,7 +1704,6 @@ impl SpotBalance {
     #[must_use]
     pub fn avg_entry_px(&self) -> Option<Decimal> {
         let entry_ntl = self.entry_ntl?;
-
         if entry_ntl.is_zero() || self.total.is_zero() {
             return None;
         }
@@ -2493,4 +1759,744 @@ where
     S: Serializer,
 {
     serialize_decimal_as_str(&decimal.normalize(), serializer)
+}
+
+#[cfg(test)]
+mod tests {
+    use rstest::rstest;
+    use rust_decimal_macros::dec;
+    use serde_json::json;
+
+    use super::*;
+    use crate::http::query::ExchangeAction;
+
+    #[rstest]
+    #[case(0)]
+    #[case(1)]
+    #[case(2)]
+    #[case(3)]
+    fn test_leverage_margin_wire_contract(#[case] case_index: usize) {
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("../../test_data/leverage_margin_actions.json"))
+                .unwrap();
+        let case = &fixture["cases"][case_index];
+        let expected_json = case["json"].as_str().unwrap();
+        let expected_bytes = hex::decode(case["msgpack"].as_str().unwrap()).unwrap();
+        let action: HyperliquidExchangeAction = serde_json::from_str(expected_json).unwrap();
+        let legacy = match action {
+            HyperliquidExchangeAction::UpdateLeverage {
+                asset,
+                is_cross,
+                leverage,
+            } => ExchangeAction::update_leverage(asset, is_cross, leverage),
+            HyperliquidExchangeAction::UpdateIsolatedMargin {
+                asset,
+                is_buy,
+                ntli,
+            } => ExchangeAction::update_isolated_margin(asset, is_buy, ntli),
+            _ => panic!("unexpected fixture action"),
+        };
+
+        let bytes = rmp_serde::to_vec_named(&action).unwrap();
+        let roundtrip: HyperliquidExchangeAction = rmp_serde::from_slice(&bytes).unwrap();
+
+        assert_eq!(serde_json::to_string(&action).unwrap(), expected_json);
+        assert_eq!(serde_json::to_string(&legacy).unwrap(), expected_json);
+        assert_eq!(bytes, expected_bytes);
+        assert_eq!(rmp_serde::to_vec_named(&legacy).unwrap(), expected_bytes);
+        assert_eq!(roundtrip, action);
+    }
+
+    #[rstest]
+    fn test_signature_serialization_and_debug_redaction() {
+        let signature = HyperliquidSignature::new(
+            "0x1111111111111111111111111111111111111111111111111111111111111111".to_string(),
+            "0x2222222222222222222222222222222222222222222222222222222222222222".to_string(),
+            27,
+        );
+
+        let wire = serde_json::to_value(&signature).unwrap();
+        let debug = format!("{signature:?}");
+
+        assert_eq!(wire["r"], signature.r.expose_secret());
+        assert_eq!(wire["s"], signature.s.expose_secret());
+        assert_eq!(wire["v"], signature.v);
+        assert_eq!(debug.matches(REDACTED).count(), 2);
+        assert!(!debug.contains(signature.r.expose_secret()));
+        assert!(!debug.contains(signature.s.expose_secret()));
+    }
+
+    #[rstest]
+    fn test_exchange_action_request_debug_redacts_signature() {
+        let request = HyperliquidExchangeActionRequest {
+            action: HyperliquidExchangeAction::Noop,
+            nonce: 1_700_000_000_000,
+            signature: SecretString::from("0xsigned-action"),
+            vault_address: Some("0xvault".to_string()),
+            expires_after: Some(1_700_000_001_000),
+        };
+
+        let wire = serde_json::to_value(&request).unwrap();
+        let debug = format!("{request:?}");
+
+        assert_eq!(wire["signature"], "0xsigned-action");
+        assert_eq!(wire["nonce"], 1_700_000_000_000_u64);
+        assert!(debug.contains(REDACTED));
+        assert!(!debug.contains("0xsigned-action"));
+    }
+
+    #[rstest]
+    fn test_meta_deserialization() {
+        let json = r#"{"universe": [{"name": "BTC", "szDecimals": 5}]}"#;
+
+        let meta: HyperliquidMeta = serde_json::from_str(json).unwrap();
+
+        assert_eq!(meta.universe.len(), 1);
+        assert_eq!(meta.universe[0].name, "BTC");
+        assert_eq!(meta.universe[0].sz_decimals, 5);
+    }
+
+    #[rstest]
+    fn test_funding_history_entry_with_premium() {
+        let json = r#"{
+            "coin": "BTC",
+            "fundingRate": "0.0000125",
+            "premium": "0.00029005",
+            "time": 1769908800000
+        }"#;
+
+        let entry: HyperliquidFundingHistoryEntry = serde_json::from_str(json).unwrap();
+
+        assert_eq!(entry.coin, "BTC");
+        assert_eq!(entry.funding_rate, dec!(0.0000125));
+        assert_eq!(entry.premium, Some(dec!(0.00029005)));
+        assert_eq!(entry.time, 1_769_908_800_000);
+    }
+
+    #[rstest]
+    fn test_funding_history_entry_without_premium() {
+        // `premium` is optional in the venue response; it must deserialize
+        // to `None` when absent rather than fail.
+        let json = r#"{
+            "coin": "BTC",
+            "fundingRate": "0.0000033",
+            "time": 1769916000000
+        }"#;
+
+        let entry: HyperliquidFundingHistoryEntry = serde_json::from_str(json).unwrap();
+
+        assert!(entry.premium.is_none());
+        assert_eq!(entry.funding_rate, dec!(0.0000033));
+    }
+
+    #[rstest]
+    fn test_recent_trade_deserializes() {
+        // The venue payload carries `hash`/`users` fields the model ignores.
+        let json = r#"{
+            "coin": "BTC",
+            "side": "B",
+            "px": "104250.0",
+            "sz": "0.0123",
+            "hash": "0xabc",
+            "time": 1769916000000,
+            "tid": 987654321,
+            "users": ["0xbuyer", "0xseller"]
+        }"#;
+
+        let trade: HyperliquidRecentTrade = serde_json::from_str(json).unwrap();
+
+        assert_eq!(trade.coin, "BTC");
+        assert_eq!(trade.side, HyperliquidSide::Buy);
+        assert_eq!(trade.px, dec!(104250.0));
+        assert_eq!(trade.sz, dec!(0.0123));
+        assert_eq!(trade.time, 1_769_916_000_000);
+        assert_eq!(trade.tid, 987_654_321);
+    }
+
+    #[rstest]
+    fn test_order_status_deserializes_frontend_market_tif() {
+        let status: HyperliquidOrderStatus =
+            crate::common::testing::load_test_data("http_order_status_frontend_market.json");
+        let entry = status.into_order().expect("order status entry");
+
+        assert_eq!(entry.order.oid, 1);
+        assert_eq!(
+            entry.order.tif,
+            Some(HyperliquidTimeInForce::FrontendMarket)
+        );
+        assert_eq!(entry.status, HyperliquidOrderStatusEnum::Filled);
+    }
+
+    #[rstest]
+    fn test_historical_order_deserializes_liquidation_market_tif() {
+        let entry: HyperliquidOrderStatusEntry =
+            crate::common::testing::load_test_data("http_historical_order_liquidation_market.json");
+
+        assert_eq!(entry.order.oid, 42);
+        assert_eq!(
+            entry.order.tif,
+            Some(HyperliquidTimeInForce::LiquidationMarket)
+        );
+        assert_eq!(entry.status, HyperliquidOrderStatusEnum::Filled);
+    }
+
+    #[rstest]
+    fn test_user_fill_deserializes_tid_and_builder_fee() {
+        let json = r#"{
+            "coin": "BTC",
+            "px": "60000.5",
+            "sz": "0.001",
+            "side": "B",
+            "time": 1704470400000,
+            "startPosition": "0",
+            "dir": "Open Long",
+            "closedPnl": "1.25",
+            "hash": "0xabc",
+            "oid": 7001,
+            "crossed": true,
+            "fee": "0.02",
+            "feeToken": "USDC",
+            "tid": 9001,
+            "builderFee": "0.001"
+        }"#;
+
+        let fill: HyperliquidFill = serde_json::from_str(json).unwrap();
+
+        assert_eq!(fill.coin, "BTC");
+        assert_eq!(fill.oid, 7001);
+        assert_eq!(fill.tid, 9001);
+        assert_eq!(fill.builder_fee, Some(dec!(0.001)));
+        assert_eq!(fill.fee, dec!(0.02));
+    }
+
+    #[rstest]
+    fn test_user_fill_defaults_missing_tid_and_builder_fee() {
+        let json = r#"{
+            "coin": "ETH",
+            "px": "2500.25",
+            "sz": "0.5",
+            "side": "A",
+            "time": 1704470401000,
+            "startPosition": "1.0",
+            "dir": "Close Long",
+            "closedPnl": "2.5",
+            "hash": "0xdef",
+            "oid": 8002,
+            "crossed": false,
+            "fee": "0.01",
+            "feeToken": "USDC"
+        }"#;
+
+        let fill: HyperliquidFill = serde_json::from_str(json).unwrap();
+
+        assert_eq!(fill.oid, 8002);
+        assert_eq!(fill.tid, 0);
+        assert_eq!(fill.builder_fee, None);
+        assert_eq!(fill.fee, dec!(0.01));
+        assert!(!fill.crossed);
+    }
+
+    #[rstest]
+    fn test_perp_asset_hip3_fields() {
+        let json = r#"{
+            "name": "xyz:TSLA",
+            "szDecimals": 3,
+            "maxLeverage": 10,
+            "onlyIsolated": true,
+            "growthMode": "enabled",
+            "marginMode": "strictIsolated"
+        }"#;
+
+        let asset: PerpAsset = serde_json::from_str(json).unwrap();
+
+        assert_eq!(asset.name, "xyz:TSLA");
+        assert_eq!(asset.sz_decimals, 3);
+        assert_eq!(asset.max_leverage, Some(10));
+        assert_eq!(asset.only_isolated, Some(true));
+        assert_eq!(asset.growth_mode.as_deref(), Some("enabled"));
+        assert_eq!(asset.margin_mode.as_deref(), Some("strictIsolated"));
+    }
+
+    #[rstest]
+    fn test_perp_asset_hip3_fields_absent() {
+        let json = r#"{"name": "BTC", "szDecimals": 5}"#;
+
+        let asset: PerpAsset = serde_json::from_str(json).unwrap();
+
+        assert_eq!(asset.growth_mode, None);
+        assert_eq!(asset.margin_mode, None);
+    }
+
+    #[rstest]
+    fn test_outcome_meta_defaults_missing_side_specs() {
+        let json = r#"{
+            "outcomes": [
+                {
+                    "outcome": 123,
+                    "name": "Recurring",
+                    "description": "class:priceBinary|underlying:HYPE|expiry:20260310-1100|targetPrice:34.5|period:3m"
+                }
+            ]
+        }"#;
+
+        let meta: OutcomeMeta = serde_json::from_str(json).unwrap();
+
+        assert_eq!(meta.outcomes.len(), 1);
+        assert_eq!(meta.outcomes[0].outcome, 123);
+        assert!(meta.outcomes[0].side_specs.is_empty());
+    }
+
+    #[rstest]
+    fn test_l2_book_deserialization() {
+        let json = r#"{"coin": "BTC", "levels": [[{"px": "50000", "sz": "1.5"}], [{"px": "50100", "sz": "2.0"}]], "time": 1234567890}"#;
+
+        let book: HyperliquidL2Book = serde_json::from_str(json).unwrap();
+
+        assert_eq!(book.coin, "BTC");
+        assert_eq!(book.levels.len(), 2);
+        assert_eq!(book.time, 1_234_567_890);
+    }
+
+    #[rstest]
+    fn test_exchange_response_deserialization() {
+        let json = r#"{"status": "ok", "response": {"type": "order"}}"#;
+
+        let response: HyperliquidExchangeResponse = serde_json::from_str(json).unwrap();
+        assert!(response.is_ok());
+    }
+
+    #[rstest]
+    fn test_spot_clearinghouse_state_deserialization() {
+        let json = r#"{
+            "balances": [
+                {"coin": "USDC", "token": 0, "total": "14.625485", "hold": "0.0", "entryNtl": "0.0"},
+                {"coin": "PURR", "token": 1, "total": "2000", "hold": "100", "entryNtl": "1234.56"}
+            ]
+        }"#;
+
+        let state: SpotClearinghouseState = serde_json::from_str(json).unwrap();
+
+        assert_eq!(state.balances.len(), 2);
+        let usdc = &state.balances[0];
+        assert_eq!(usdc.coin, "USDC");
+        assert_eq!(usdc.token, Some(0));
+        assert_eq!(usdc.total.to_string(), "14.625485");
+        assert_eq!(usdc.hold, rust_decimal::Decimal::ZERO);
+        assert_eq!(usdc.free().to_string(), "14.625485");
+        assert_eq!(usdc.avg_entry_px(), None);
+
+        let purr = &state.balances[1];
+        assert_eq!(purr.coin, "PURR");
+        assert_eq!(purr.token, Some(1));
+        assert_eq!(purr.free().to_string(), "1900");
+        assert_eq!(
+            purr.avg_entry_px().unwrap(),
+            rust_decimal_macros::dec!(0.61728)
+        );
+    }
+
+    #[rstest]
+    fn test_spot_balance_outcome_side_token_lacks_token_field() {
+        // HIP-4 outcome side tokens come back without `token` from the venue
+        let json = r#"{"coin": "+250", "total": "0.0", "hold": "0.0", "entryNtl": "0.0"}"#;
+        let balance: SpotBalance = serde_json::from_str(json).unwrap();
+        assert_eq!(balance.coin, "+250");
+        assert_eq!(balance.token, None);
+    }
+
+    #[rstest]
+    fn test_spot_clearinghouse_state_empty() {
+        let json = r#"{"balances": []}"#;
+        let state: SpotClearinghouseState = serde_json::from_str(json).unwrap();
+        assert!(state.balances.is_empty());
+    }
+
+    #[rstest]
+    fn test_spot_balance_handles_missing_entry_ntl() {
+        let json = r#"{"coin": "HYPE", "token": 150, "total": "5", "hold": "0"}"#;
+        let balance: SpotBalance = serde_json::from_str(json).unwrap();
+        assert_eq!(balance.entry_ntl, None);
+        assert_eq!(balance.avg_entry_px(), None);
+    }
+
+    #[rstest]
+    fn test_msgpack_serialization_matches_python() {
+        // Test that msgpack serialization includes the "type" tag properly.
+        // Python SDK serializes: {"type": "order", "orders": [...], "grouping": "na"}
+        // We need to verify rmp_serde::to_vec_named produces the same format.
+
+        let action = HyperliquidExchangeAction::Order {
+            orders: vec![],
+            grouping: HyperliquidExchangeGrouping::Na,
+            builder: None,
+        };
+
+        // First verify JSON is correct
+        let json = serde_json::to_string(&action).unwrap();
+        assert!(
+            json.contains(r#""type":"order""#),
+            "JSON should have type tag: {json}"
+        );
+
+        // Serialize with msgpack
+        let msgpack_bytes = rmp_serde::to_vec_named(&action).unwrap();
+
+        // Decode back to a generic Value to inspect the structure
+        let decoded: serde_json::Value = rmp_serde::from_slice(&msgpack_bytes).unwrap();
+
+        // The decoded value should have a "type" field
+        assert!(
+            decoded.get("type").is_some(),
+            "MsgPack should have type tag. Decoded: {decoded:?}"
+        );
+        assert_eq!(
+            decoded.get("type").unwrap().as_str().unwrap(),
+            "order",
+            "Type should be 'order'"
+        );
+        assert!(decoded.get("orders").is_some(), "Should have orders field");
+        assert!(
+            decoded.get("grouping").is_some(),
+            "Should have grouping field"
+        );
+    }
+
+    #[rstest]
+    fn test_cancel_action_serialization(
+        #[values(None, Some(false), Some(true))] fast: Option<bool>,
+        #[values(false, true)] by_cloid: bool,
+    ) {
+        let (action, name) = if by_cloid {
+            (
+                HyperliquidExchangeAction::CancelByCloid {
+                    cancels: vec![HyperliquidExchangeCancelByCloidRequest {
+                        asset: 7,
+                        cloid: Cloid::from_hex("0x0123456789abcdef0123456789abcdef").unwrap(),
+                    }],
+                    fast,
+                },
+                "cancel_by_cloid",
+            )
+        } else {
+            (
+                HyperliquidExchangeAction::Cancel {
+                    cancels: vec![HyperliquidExchangeCancelOrderRequest {
+                        asset: 7,
+                        oid: 12345,
+                    }],
+                    fast,
+                },
+                "cancel",
+            )
+        };
+
+        let fixtures: serde_json::Value =
+            serde_json::from_str(include_str!("../../test_data/cancel_actions.json")).unwrap();
+        let expected = &fixtures[name][if fast == Some(true) { "fast" } else { "normal" }];
+        let json = serde_json::to_value(&action).unwrap();
+        let msgpack = rmp_serde::to_vec_named(&action).unwrap();
+
+        assert_eq!(json, expected["json"]);
+        assert_eq!(hex::encode(msgpack), expected["msgpack"].as_str().unwrap());
+    }
+
+    #[rstest]
+    fn test_order_response_normal_tpsl_with_waiting_children() {
+        // `normalTpsl` bracket: the entry rests with an oid, while the SL/TP
+        // children come back as bare strings until the parent fills or the
+        // trigger fires.
+        let json = r#"{
+            "statuses": [
+                {"resting": {"oid": 446050656712}},
+                "waitingForFill",
+                "waitingForTrigger"
+            ]
+        }"#;
+
+        let data: HyperliquidExchangeOrderResponseData = serde_json::from_str(json).unwrap();
+        assert_eq!(data.statuses.len(), 3);
+
+        assert!(matches!(
+            data.statuses[0],
+            HyperliquidExchangeOrderStatus::Resting { ref resting } if resting.oid == 446_050_656_712
+        ));
+        assert!(matches!(
+            data.statuses[1],
+            HyperliquidExchangeOrderStatus::Tag(HyperliquidExchangeOrderStatusTag::WaitingForFill)
+        ));
+        assert!(matches!(
+            data.statuses[2],
+            HyperliquidExchangeOrderStatus::Tag(
+                HyperliquidExchangeOrderStatusTag::WaitingForTrigger
+            )
+        ));
+    }
+
+    #[rstest]
+    fn test_user_outcome_split_serialization() {
+        let action = HyperliquidExchangeAction::UserOutcome {
+            op: HyperliquidExchangeUserOutcomeOp::SplitOutcome(
+                HyperliquidExchangeSplitOutcomeParams {
+                    outcome: 1,
+                    amount: dec!(123.0),
+                },
+            ),
+        };
+
+        let value: serde_json::Value = serde_json::to_value(&action).unwrap();
+        assert_eq!(
+            value,
+            json!({
+                "type": "userOutcome",
+                "splitOutcome": { "outcome": 1, "amount": "123.0" }
+            })
+        );
+    }
+
+    #[rstest]
+    fn test_user_outcome_split_msgpack_roundtrip() {
+        let action = HyperliquidExchangeAction::UserOutcome {
+            op: HyperliquidExchangeUserOutcomeOp::SplitOutcome(
+                HyperliquidExchangeSplitOutcomeParams {
+                    outcome: 4,
+                    amount: dec!(10),
+                },
+            ),
+        };
+
+        let bytes = rmp_serde::to_vec_named(&action).unwrap();
+        let decoded: serde_json::Value = rmp_serde::from_slice(&bytes).unwrap();
+        assert_eq!(
+            decoded,
+            json!({
+                "type": "userOutcome",
+                "splitOutcome": { "outcome": 4, "amount": "10" }
+            })
+        );
+    }
+
+    #[rstest]
+    fn test_hyperliquid_level_serializes_decimals_as_strings() {
+        // Decimal fields must serialize back to the string wire form, not a
+        // JSON number.
+        let level = HyperliquidLevel {
+            px: dec!(98450.5),
+            sz: dec!(2.5),
+        };
+
+        let value = serde_json::to_value(&level).unwrap();
+        assert_eq!(value, json!({ "px": "98450.5", "sz": "2.5" }));
+    }
+
+    #[rstest]
+    fn test_user_outcome_merge_outcome_serialization() {
+        let action = HyperliquidExchangeAction::UserOutcome {
+            op: HyperliquidExchangeUserOutcomeOp::MergeOutcome(
+                HyperliquidExchangeMergeOutcomeParams {
+                    outcome: 1,
+                    amount: Some(dec!(5.0)),
+                },
+            ),
+        };
+
+        let value: serde_json::Value = serde_json::to_value(&action).unwrap();
+        assert_eq!(
+            value,
+            json!({
+                "type": "userOutcome",
+                "mergeOutcome": { "outcome": 1, "amount": "5.0" }
+            })
+        );
+    }
+
+    #[rstest]
+    fn test_user_outcome_merge_outcome_null_amount_means_max() {
+        let action = HyperliquidExchangeAction::UserOutcome {
+            op: HyperliquidExchangeUserOutcomeOp::MergeOutcome(
+                HyperliquidExchangeMergeOutcomeParams {
+                    outcome: 7,
+                    amount: None,
+                },
+            ),
+        };
+
+        let value: serde_json::Value = serde_json::to_value(&action).unwrap();
+        assert_eq!(
+            value,
+            json!({
+                "type": "userOutcome",
+                "mergeOutcome": { "outcome": 7, "amount": null }
+            })
+        );
+    }
+
+    #[rstest]
+    fn test_user_outcome_merge_question_serialization() {
+        let action = HyperliquidExchangeAction::UserOutcome {
+            op: HyperliquidExchangeUserOutcomeOp::MergeQuestion(
+                HyperliquidExchangeMergeQuestionParams {
+                    question: 9,
+                    amount: Some(dec!(2.0)),
+                },
+            ),
+        };
+
+        let value: serde_json::Value = serde_json::to_value(&action).unwrap();
+        assert_eq!(
+            value,
+            json!({
+                "type": "userOutcome",
+                "mergeQuestion": { "question": 9, "amount": "2.0" }
+            })
+        );
+    }
+
+    #[rstest]
+    fn test_user_outcome_merge_question_null_amount_means_max() {
+        let action = HyperliquidExchangeAction::UserOutcome {
+            op: HyperliquidExchangeUserOutcomeOp::MergeQuestion(
+                HyperliquidExchangeMergeQuestionParams {
+                    question: 9,
+                    amount: None,
+                },
+            ),
+        };
+
+        let value: serde_json::Value = serde_json::to_value(&action).unwrap();
+        assert_eq!(
+            value,
+            json!({
+                "type": "userOutcome",
+                "mergeQuestion": { "question": 9, "amount": null }
+            })
+        );
+    }
+
+    #[rstest]
+    fn test_user_outcome_negate_outcome_serialization() {
+        let action = HyperliquidExchangeAction::UserOutcome {
+            op: HyperliquidExchangeUserOutcomeOp::NegateOutcome(
+                HyperliquidExchangeNegateOutcomeParams {
+                    question: 9,
+                    outcome: 52,
+                    amount: dec!(1.5),
+                },
+            ),
+        };
+
+        let value: serde_json::Value = serde_json::to_value(&action).unwrap();
+        assert_eq!(
+            value,
+            json!({
+                "type": "userOutcome",
+                "negateOutcome": { "question": 9, "outcome": 52, "amount": "1.5" }
+            })
+        );
+    }
+
+    #[rstest]
+    fn test_modify_target_serializes_numeric_oid() {
+        let request = modify_request_with_target(HyperliquidExchangeModifyTarget::Oid(12345));
+        let value: serde_json::Value = serde_json::to_value(request).unwrap();
+
+        assert_eq!(value["oid"], json!(12345));
+    }
+
+    #[rstest]
+    fn test_modify_target_serializes_cloid() {
+        let cloid = Cloid::from_hex("0x1234567890abcdef1234567890abcdef").unwrap();
+        let request = modify_request_with_target(HyperliquidExchangeModifyTarget::Cloid(cloid));
+        let value: serde_json::Value = serde_json::to_value(request).unwrap();
+
+        assert_eq!(value["oid"], json!("0x1234567890abcdef1234567890abcdef"));
+    }
+
+    #[rstest]
+    #[case("51000.00", "0.2500", "52000.000", "51000", "0.25", "52000")]
+    #[case("0.00", "0.0000", "-0.000", "0", "0", "0")]
+    #[case("-12.3400", "2.500", "-10.0100", "-12.34", "2.5", "-10.01")]
+    #[case(
+        "0.0000000000000000000000000001",
+        "1.000",
+        "10.0100",
+        "0.0000000000000000000000000001",
+        "1",
+        "10.01"
+    )]
+    #[case(
+        "79228162514264337593543950335",
+        "0.2500",
+        "52000.00",
+        "79228162514264337593543950335",
+        "0.25",
+        "52000"
+    )]
+    fn test_order_decimals_serialize_without_trailing_zeros(
+        #[case] price: &str,
+        #[case] size: &str,
+        #[case] trigger_price: &str,
+        #[case] expected_price: &str,
+        #[case] expected_size: &str,
+        #[case] expected_trigger_price: &str,
+        #[values(false, true)] is_market: bool,
+    ) {
+        let request = HyperliquidExchangePlaceOrderRequest {
+            asset: 7,
+            is_buy: false,
+            price: price.parse().unwrap(),
+            size: size.parse().unwrap(),
+            reduce_only: true,
+            kind: HyperliquidExchangeOrderKind::Trigger {
+                trigger: HyperliquidExchangeTriggerParams {
+                    is_market,
+                    trigger_px: trigger_price.parse().unwrap(),
+                    tpsl: HyperliquidExchangeTpSl::Tp,
+                },
+            },
+            cloid: Some(Cloid::from_hex("0x1234567890abcdef1234567890abcdef").unwrap()),
+        };
+
+        let expected = json!({
+            "a": 7, "b": false, "p": expected_price, "s": expected_size, "r": true,
+            "t": {"trigger": {"isMarket": is_market, "triggerPx": expected_trigger_price, "tpsl": "tp"}},
+            "c": "0x1234567890abcdef1234567890abcdef",
+        });
+        let canonical: HyperliquidExchangePlaceOrderRequest =
+            serde_json::from_value(expected.clone()).unwrap();
+        let json = serde_json::to_value(&request).unwrap();
+        let msgpack = rmp_serde::to_vec_named(&request).unwrap();
+        let decoded: serde_json::Value = rmp_serde::from_slice(&msgpack).unwrap();
+
+        assert_eq!(json, expected);
+        assert_eq!(decoded, expected);
+        assert_eq!(msgpack, rmp_serde::to_vec_named(&canonical).unwrap());
+        assert_eq!(
+            serde_json::to_vec(&request).unwrap(),
+            serde_json::to_vec(&canonical).unwrap()
+        );
+        assert_eq!(request.price.to_string(), price);
+        assert_eq!(request.size.to_string(), size);
+        assert_eq!(canonical, request);
+    }
+
+    fn modify_request_with_target(
+        oid: HyperliquidExchangeModifyTarget,
+    ) -> HyperliquidExchangeModifyOrderRequest {
+        HyperliquidExchangeModifyOrderRequest {
+            oid,
+            order: HyperliquidExchangePlaceOrderRequest {
+                asset: 0,
+                is_buy: true,
+                price: dec!(51000),
+                size: dec!(0.2),
+                reduce_only: false,
+                kind: HyperliquidExchangeOrderKind::Limit {
+                    limit: HyperliquidExchangeLimitParams {
+                        tif: HyperliquidExchangeTif::Gtc,
+                    },
+                },
+                cloid: None,
+            },
+        }
+    }
 }

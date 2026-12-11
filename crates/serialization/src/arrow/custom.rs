@@ -127,248 +127,6 @@ fn assert_custom_schema(type_name: &str, schema: &Schema) {
     validate_custom_arrow_schema(type_name, schema, true).unwrap();
 }
 
-#[cfg(test)]
-mod tests {
-    use std::sync::Arc;
-
-    use arrow::{
-        array::{Array, ArrayData, FixedSizeListArray, Int64Array, ListArray, ListViewArray},
-        buffer::{Buffer, NullBuffer},
-        datatypes::{DataType, Field, Schema, TimeUnit},
-        record_batch::RecordBatch,
-    };
-    use nautilus_model::{
-        data::{CustomDataTrait, Data, registry::encode_custom_to_arrow, stubs::StubRemoteData},
-        enums::AggressorSide as TestSide,
-        identifiers::InstrumentId as TestInstrumentId,
-        types::{Currency, Money as TestMoney, Price as TestPrice},
-    };
-    use rstest::rstest;
-    use rust_decimal_macros::dec;
-
-    use super::{
-        CustomDataSerialize, assert_custom_schema, ensure_custom_data_registered,
-        validate_required_list_child, validate_required_list_values,
-    };
-    use crate::{
-        arrow::{
-            ArrowSchemaProvider, DecodeDataFromRecordBatch, EncodeToRecordBatch, json_string_field,
-        },
-        arrow_custom_data_remote,
-    };
-
-    // nautilus-import-ok: the macro resolves exported fields through the defining crate
-    arrow_custom_data_remote!(nautilus_model::data::stubs::StubRemoteData);
-
-    #[rstest]
-    #[case::none(false)]
-    #[case::some(true)]
-    fn remote_custom_data_round_trip(#[case] optional_price: bool) {
-        let price = TestPrice::from("123.45");
-
-        let original = StubRemoteData {
-            instrument_id: TestInstrumentId::from("ES.GLBX"),
-            price,
-            optional_price: optional_price.then(|| TestPrice::from("67.890")),
-            side: TestSide::Sell,
-            params: serde_json::from_value(serde_json::json!({"scenario": "shocked"})).unwrap(),
-            balances: vec![
-                TestMoney::from_decimal(dec!(7.25), Currency::USD()).unwrap(),
-                TestMoney::from_decimal(dec!(-9.5), Currency::EUR()).unwrap(),
-            ],
-            curve: vec![0.25, 1.0, 3.5],
-            ts_event: 17.into(),
-            ts_init: 23.into(),
-        };
-
-        ensure_custom_data_registered::<StubRemoteData>();
-        let payload: Arc<dyn CustomDataTrait> = Arc::new(original.clone());
-        let payloads = [payload];
-        let encoded = original.encode_record_batch(&payloads).unwrap();
-        let registered = encode_custom_to_arrow("StubRemoteData", &payloads)
-            .unwrap()
-            .unwrap();
-        let metadata = original.metadata();
-        let batch = StubRemoteData::encode_batch(&metadata, &[&original]).unwrap();
-        let schema = batch.schema();
-        let expected_fields = vec![
-            Field::new("instrument_id", DataType::Utf8, false),
-            Field::new("price", DataType::Decimal128(38, 16), true),
-            Field::new("optional_price", DataType::Decimal128(38, 16), true),
-            Field::new(
-                "side",
-                DataType::Dictionary(Box::new(DataType::Int8), Box::new(DataType::Utf8)),
-                false,
-            ),
-            json_string_field("params", false),
-            json_string_field("balances", false),
-            Field::new(
-                "curve",
-                DataType::List(Arc::new(Field::new("item", DataType::Float64, true))),
-                false,
-            ),
-            Field::new(
-                "ts_event",
-                DataType::Timestamp(TimeUnit::Nanosecond, Some("UTC".into())),
-                false,
-            ),
-            Field::new(
-                "ts_init",
-                DataType::Timestamp(TimeUnit::Nanosecond, Some("UTC".into())),
-                false,
-            ),
-        ];
-        let decoded = StubRemoteData::decode_data_batch(&schema.metadata().into(), batch).unwrap();
-
-        let [Data::Custom(custom)] = decoded.as_slice() else {
-            panic!("expected one native custom data value");
-        };
-
-        let restored = custom
-            .data
-            .as_any()
-            .downcast_ref::<StubRemoteData>()
-            .unwrap();
-
-        assert_eq!(encoded, registered);
-        assert_eq!(schema.fields(), Schema::new(expected_fields).fields());
-        assert_eq!(schema.metadata(), &metadata);
-        assert_eq!(StubRemoteData::get_schema(None).fields(), schema.fields());
-        assert_eq!(
-            schema.metadata().get("price_precision"),
-            Some(&"2".to_string())
-        );
-        assert_eq!(custom.data_type.type_name(), "StubRemoteData");
-        assert_eq!(restored, &original);
-    }
-
-    #[rstest]
-    fn custom_schema_allows_vec_u8_binary() {
-        let schema = Schema::new(vec![Field::new("payload", DataType::Binary, false)]);
-
-        assert_custom_schema("BinaryPayload", &schema);
-    }
-
-    #[rstest]
-    #[should_panic(
-        expected = "custom write schema `OpaquePayload` contains opaque byte field `item`: FixedSizeBinary(8)"
-    )]
-    fn custom_schema_rejects_nested_opaque_bytes() {
-        let child = Field::new("item", DataType::FixedSizeBinary(8), false);
-        let schema = Schema::new(vec![Field::new(
-            "values",
-            DataType::List(std::sync::Arc::new(child)),
-            false,
-        )]);
-
-        assert_custom_schema("OpaquePayload", &schema);
-    }
-
-    #[rstest]
-    fn required_list_rejects_null_child_value() {
-        let item = Field::new("item", DataType::Int64, false);
-        let values = Int64Array::from(vec![Some(1), None]);
-
-        let error = validate_required_list_child("values", &item, &values, std::iter::once((0, 2)))
-            .unwrap_err();
-
-        assert_eq!(
-            error.to_string(),
-            "Error parsing `custom_data`: field 'values': required list element 1 is null"
-        );
-    }
-
-    #[rstest]
-    fn required_fixed_size_list_allows_null_child_under_null_outer_row() {
-        let child = Arc::new(Field::new("item", DataType::Int64, false));
-        let values = Int64Array::from(vec![Some(1), Some(2), None, None, Some(5), Some(6)]);
-        let nulls = NullBuffer::from(vec![true, false, true]);
-        let list =
-            FixedSizeListArray::try_new(Arc::clone(&child), 2, Arc::new(values), Some(nulls))
-                .unwrap();
-        let schema = Schema::new(vec![Field::new(
-            "values",
-            DataType::FixedSizeList(child, 2),
-            true,
-        )]);
-        let batch = RecordBatch::try_new(Arc::new(schema), vec![Arc::new(list)]).unwrap();
-
-        validate_required_list_values(&batch).unwrap();
-    }
-
-    #[rstest]
-    #[allow(
-        unsafe_code,
-        reason = "storage can declare a non-nullable child while slots hold nulls; arrow's safe constructors reject building such data"
-    )]
-    fn required_list_allows_unreferenced_null_child_after_slice() {
-        let child = Arc::new(Field::new("item", DataType::Int64, false));
-        let values = Int64Array::from(vec![Some(1), Some(2), None]);
-        let data = unsafe {
-            ArrayData::builder(DataType::List(Arc::clone(&child)))
-                .len(3)
-                .add_buffer(Buffer::from_slice_ref([0_i32, 1, 2, 3]))
-                .add_child_data(values.into_data())
-                .build_unchecked()
-        };
-        let list = ListArray::from(data).slice(0, 2);
-        let schema = Schema::new(vec![Field::new("values", DataType::List(child), false)]);
-        let batch = RecordBatch::try_new(Arc::new(schema), vec![Arc::new(list)]).unwrap();
-
-        validate_required_list_values(&batch).unwrap();
-    }
-
-    #[rstest]
-    #[allow(
-        unsafe_code,
-        reason = "storage can declare a non-nullable child while slots hold nulls; arrow's safe constructors reject building such data"
-    )]
-    fn required_list_rejects_null_child_referenced_by_valid_row() {
-        let child = Arc::new(Field::new("item", DataType::Int64, false));
-        let values = Int64Array::from(vec![Some(1), None]);
-        let data = unsafe {
-            ArrayData::builder(DataType::List(Arc::clone(&child)))
-                .len(2)
-                .add_buffer(Buffer::from_slice_ref([0_i32, 1, 2]))
-                .add_child_data(values.into_data())
-                .build_unchecked()
-        };
-        let list = ListArray::from(data);
-        let schema = Schema::new(vec![Field::new("values", DataType::List(child), false)]);
-        let batch = RecordBatch::try_new(Arc::new(schema), vec![Arc::new(list)]).unwrap();
-
-        let error = validate_required_list_values(&batch).unwrap_err();
-
-        assert_eq!(
-            error.to_string(),
-            "Error parsing `custom_data`: field 'values': required list element 1 is null"
-        );
-    }
-
-    #[rstest]
-    fn required_list_view_rejects_referenced_null_child_value() {
-        let child = Arc::new(Field::new("item", DataType::Int64, false));
-        let values = Int64Array::from(vec![Some(1), None, Some(3)]);
-        let data = ArrayData::builder(DataType::ListView(Arc::clone(&child)))
-            .len(2)
-            .add_buffer(Buffer::from_slice_ref([0_i32, 1]))
-            .add_buffer(Buffer::from_slice_ref([1_i32, 2]))
-            .add_child_data(values.into_data())
-            .build()
-            .unwrap();
-        let list = ListViewArray::from(data);
-        let schema = Schema::new(vec![Field::new("values", DataType::ListView(child), false)]);
-        let batch = RecordBatch::try_new(Arc::new(schema), vec![Arc::new(list)]).unwrap();
-
-        let error = validate_required_list_values(&batch).unwrap_err();
-
-        assert_eq!(
-            error.to_string(),
-            "Error parsing `custom_data`: field 'values': required list element 1 is null"
-        );
-    }
-}
-
 /// Decoder for custom data types that are identified at runtime by metadata (e.g. `type_name`).
 ///
 /// Only Rust-registered custom types (e.g. `RustTestCustomData`, `MacroYieldCurveData`) can be
@@ -662,5 +420,254 @@ impl DecodeDataFromRecordBatch for CustomDataDecoder {
             .into_iter()
             .map(Data::Custom)
             .collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use arrow::{
+        array::{Array, ArrayData, FixedSizeListArray, Int64Array, ListArray, ListViewArray},
+        buffer::{Buffer, NullBuffer},
+        datatypes::{DataType, Field, Schema, TimeUnit},
+        record_batch::RecordBatch,
+    };
+    use nautilus_model::{
+        data::{CustomDataTrait, Data, registry::encode_custom_to_arrow, stubs::StubRemoteData},
+        enums::AggressorSide as TestSide,
+        identifiers::InstrumentId as TestInstrumentId,
+        types::{Currency, Money as TestMoney, Price as TestPrice},
+    };
+    use rstest::rstest;
+    use rust_decimal_macros::dec;
+
+    use super::{
+        CustomDataSerialize, assert_custom_schema, ensure_custom_data_registered,
+        validate_required_list_child, validate_required_list_values,
+    };
+    use crate::{
+        arrow::{
+            ArrowSchemaProvider, DecodeDataFromRecordBatch, EncodeToRecordBatch, json_string_field,
+        },
+        arrow_custom_data_remote,
+    };
+
+    // nautilus-import-ok: the macro resolves exported fields through the defining crate
+    arrow_custom_data_remote!(nautilus_model::data::stubs::StubRemoteData);
+
+    #[rstest]
+    #[case::none(false)]
+    #[case::some(true)]
+    fn remote_custom_data_round_trip(#[case] optional_price: bool) {
+        let price = TestPrice::from("123.45");
+
+        let original = StubRemoteData {
+            instrument_id: TestInstrumentId::from("ES.GLBX"),
+            price,
+            optional_price: optional_price.then(|| TestPrice::from("67.890")),
+            side: TestSide::Sell,
+            params: serde_json::from_value(serde_json::json!({"scenario": "shocked"})).unwrap(),
+            balances: vec![
+                TestMoney::from_decimal(dec!(7.25), Currency::USD()).unwrap(),
+                TestMoney::from_decimal(dec!(-9.5), Currency::EUR()).unwrap(),
+            ],
+            curve: vec![0.25, 1.0, 3.5],
+            ts_event: 17.into(),
+            ts_init: 23.into(),
+        };
+
+        ensure_custom_data_registered::<StubRemoteData>();
+        let payload: Arc<dyn CustomDataTrait> = Arc::new(original.clone());
+        let payloads = [payload];
+        let encoded = original.encode_record_batch(&payloads).unwrap();
+        let registered = encode_custom_to_arrow("StubRemoteData", &payloads)
+            .unwrap()
+            .unwrap();
+        let metadata = original.metadata();
+        let batch = StubRemoteData::encode_batch(&metadata, &[&original]).unwrap();
+        let schema = batch.schema();
+        let expected_fields = vec![
+            Field::new("instrument_id", DataType::Utf8, false),
+            Field::new("price", DataType::Decimal128(38, 16), true),
+            Field::new("optional_price", DataType::Decimal128(38, 16), true),
+            Field::new(
+                "side",
+                DataType::Dictionary(Box::new(DataType::Int8), Box::new(DataType::Utf8)),
+                false,
+            ),
+            json_string_field("params", false),
+            json_string_field("balances", false),
+            Field::new(
+                "curve",
+                DataType::List(Arc::new(Field::new("item", DataType::Float64, true))),
+                false,
+            ),
+            Field::new(
+                "ts_event",
+                DataType::Timestamp(TimeUnit::Nanosecond, Some("UTC".into())),
+                false,
+            ),
+            Field::new(
+                "ts_init",
+                DataType::Timestamp(TimeUnit::Nanosecond, Some("UTC".into())),
+                false,
+            ),
+        ];
+        let decoded = StubRemoteData::decode_data_batch(&schema.metadata().into(), batch).unwrap();
+
+        let [Data::Custom(custom)] = decoded.as_slice() else {
+            panic!("expected one native custom data value");
+        };
+
+        let restored = custom
+            .data
+            .as_any()
+            .downcast_ref::<StubRemoteData>()
+            .unwrap();
+
+        assert_eq!(encoded, registered);
+        assert_eq!(schema.fields(), Schema::new(expected_fields).fields());
+        assert_eq!(schema.metadata(), &metadata);
+        assert_eq!(StubRemoteData::get_schema(None).fields(), schema.fields());
+        assert_eq!(
+            schema.metadata().get("price_precision"),
+            Some(&"2".to_string())
+        );
+        assert_eq!(custom.data_type.type_name(), "StubRemoteData");
+        assert_eq!(restored, &original);
+    }
+
+    #[rstest]
+    fn custom_schema_allows_vec_u8_binary() {
+        let schema = Schema::new(vec![Field::new("payload", DataType::Binary, false)]);
+
+        assert_custom_schema("BinaryPayload", &schema);
+    }
+
+    #[rstest]
+    #[should_panic(
+        expected = "custom write schema `OpaquePayload` contains opaque byte field `item`: FixedSizeBinary(8)"
+    )]
+    fn custom_schema_rejects_nested_opaque_bytes() {
+        let child = Field::new("item", DataType::FixedSizeBinary(8), false);
+
+        let schema = Schema::new(vec![Field::new(
+            "values",
+            DataType::List(std::sync::Arc::new(child)),
+            false,
+        )]);
+
+        assert_custom_schema("OpaquePayload", &schema);
+    }
+
+    #[rstest]
+    fn required_list_rejects_null_child_value() {
+        let item = Field::new("item", DataType::Int64, false);
+        let values = Int64Array::from(vec![Some(1), None]);
+
+        let error = validate_required_list_child("values", &item, &values, std::iter::once((0, 2)))
+            .unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            "Error parsing `custom_data`: field 'values': required list element 1 is null"
+        );
+    }
+
+    #[rstest]
+    fn required_fixed_size_list_allows_null_child_under_null_outer_row() {
+        let child = Arc::new(Field::new("item", DataType::Int64, false));
+        let values = Int64Array::from(vec![Some(1), Some(2), None, None, Some(5), Some(6)]);
+        let nulls = NullBuffer::from(vec![true, false, true]);
+        let list =
+            FixedSizeListArray::try_new(Arc::clone(&child), 2, Arc::new(values), Some(nulls))
+                .unwrap();
+
+        let schema = Schema::new(vec![Field::new(
+            "values",
+            DataType::FixedSizeList(child, 2),
+            true,
+        )]);
+
+        let batch = RecordBatch::try_new(Arc::new(schema), vec![Arc::new(list)]).unwrap();
+
+        validate_required_list_values(&batch).unwrap();
+    }
+
+    #[rstest]
+    #[allow(
+        unsafe_code,
+        reason = "storage can declare a non-nullable child while slots hold nulls; arrow's safe constructors reject building such data"
+    )]
+    fn required_list_allows_unreferenced_null_child_after_slice() {
+        let child = Arc::new(Field::new("item", DataType::Int64, false));
+        let values = Int64Array::from(vec![Some(1), Some(2), None]);
+
+        let data = unsafe {
+            ArrayData::builder(DataType::List(Arc::clone(&child)))
+                .len(3)
+                .add_buffer(Buffer::from_slice_ref([0_i32, 1, 2, 3]))
+                .add_child_data(values.into_data())
+                .build_unchecked()
+        };
+
+        let list = ListArray::from(data).slice(0, 2);
+        let schema = Schema::new(vec![Field::new("values", DataType::List(child), false)]);
+        let batch = RecordBatch::try_new(Arc::new(schema), vec![Arc::new(list)]).unwrap();
+
+        validate_required_list_values(&batch).unwrap();
+    }
+
+    #[rstest]
+    #[allow(
+        unsafe_code,
+        reason = "storage can declare a non-nullable child while slots hold nulls; arrow's safe constructors reject building such data"
+    )]
+    fn required_list_rejects_null_child_referenced_by_valid_row() {
+        let child = Arc::new(Field::new("item", DataType::Int64, false));
+        let values = Int64Array::from(vec![Some(1), None]);
+
+        let data = unsafe {
+            ArrayData::builder(DataType::List(Arc::clone(&child)))
+                .len(2)
+                .add_buffer(Buffer::from_slice_ref([0_i32, 1, 2]))
+                .add_child_data(values.into_data())
+                .build_unchecked()
+        };
+
+        let list = ListArray::from(data);
+        let schema = Schema::new(vec![Field::new("values", DataType::List(child), false)]);
+        let batch = RecordBatch::try_new(Arc::new(schema), vec![Arc::new(list)]).unwrap();
+
+        let error = validate_required_list_values(&batch).unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            "Error parsing `custom_data`: field 'values': required list element 1 is null"
+        );
+    }
+
+    #[rstest]
+    fn required_list_view_rejects_referenced_null_child_value() {
+        let child = Arc::new(Field::new("item", DataType::Int64, false));
+        let values = Int64Array::from(vec![Some(1), None, Some(3)]);
+        let data = ArrayData::builder(DataType::ListView(Arc::clone(&child)))
+            .len(2)
+            .add_buffer(Buffer::from_slice_ref([0_i32, 1]))
+            .add_buffer(Buffer::from_slice_ref([1_i32, 2]))
+            .add_child_data(values.into_data())
+            .build()
+            .unwrap();
+        let list = ListViewArray::from(data);
+        let schema = Schema::new(vec![Field::new("values", DataType::ListView(child), false)]);
+        let batch = RecordBatch::try_new(Arc::new(schema), vec![Arc::new(list)]).unwrap();
+
+        let error = validate_required_list_values(&batch).unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            "Error parsing `custom_data`: field 'values': required list element 1 is null"
+        );
     }
 }

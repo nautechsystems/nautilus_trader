@@ -114,8 +114,15 @@ This installs:
 - **NautilusTrader Cargo CLI** pinned in `tools.toml`: `tokei` (line counter).
 - **Prebuilt binaries** pinned in `.nautilus-engineering/tools.toml`: `prek` (pre-commit runner) and
   `osv-scanner` (vulnerability scanner).
+- **Clippy and rust-analyzer** for the stable toolchain pinned in `rust-toolchain.toml`.
 - **uv**, installed at the shared pinned version. The supported local uv minor series is defined in
   `python/pyproject.toml`.
+
+To install the pinned nightly with Miri and Clippy, run the following command.
+
+```bash
+make install-nightly-tools
+```
 
 Fuzz targets also require a Rust nightly toolchain at runtime because `cargo-fuzz` uses
 `libfuzzer-sys` and unstable compiler flags:

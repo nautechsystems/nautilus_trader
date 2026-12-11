@@ -1571,7 +1571,7 @@ mod proptest_tests {
             prop_assert_eq!(tracker.is_authenticated(), expected_auth);
         }
 
-        /// Verifies that begin() always clears the failed flag regardless of
+        /// Verifies that `begin()` always clears the failed flag regardless of
         /// prior state, so a new auth attempt starts clean.
         #[rstest]
         fn test_begin_always_clears_failed(
@@ -1594,7 +1594,7 @@ mod proptest_tests {
             prop_assert_eq!(tracker.auth_state(), AuthState::Unauthenticated);
         }
 
-        /// Verifies that succeed() always transitions to Authenticated,
+        /// Verifies that `succeed()` always transitions to `Authenticated`,
         /// regardless of prior state.
         #[rstest]
         fn test_succeed_always_sets_authenticated(

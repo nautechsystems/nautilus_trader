@@ -2322,8 +2322,8 @@ mod property_tests {
             }
         }
 
-        /// Property: checked_add agrees with raw checked_add when result is in bounds and
-        /// currencies match; returns None when out of bounds.
+        /// Property: `checked_add` agrees with raw `checked_add` when the result is in bounds
+        /// and currencies match. It returns `None` when the result is out of bounds.
         #[rstest]
         fn prop_money_checked_add_matches_spec(
             raw1 in MONEY_RAW_MIN..=MONEY_RAW_MAX,
@@ -2339,8 +2339,8 @@ mod property_tests {
             prop_assert_eq!(m1.checked_add(m2), expected);
         }
 
-        /// Property: checked_sub agrees with raw checked_sub when result is in bounds and
-        /// currencies match; returns None when out of bounds.
+        /// Property: `checked_sub` agrees with raw `checked_sub` when the result is in bounds
+        /// and currencies match. It returns `None` when the result is out of bounds.
         #[rstest]
         fn prop_money_checked_sub_matches_spec(
             raw1 in MONEY_RAW_MIN..=MONEY_RAW_MAX,

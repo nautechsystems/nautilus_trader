@@ -1565,7 +1565,7 @@ mod tests {
         }
 
         /// `sign_tx` followed by `verify` succeeds for any well-formed
-        /// CreateOrder body and any non-zero canonical nonce / secret key.
+        /// `CreateOrder` body and any non-zero canonical nonce / secret key.
         #[rstest]
         fn prop_sign_then_verify_for_arbitrary_tx(
             tx in arb_create_order(),

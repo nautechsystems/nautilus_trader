@@ -227,8 +227,8 @@ impl DataEngine {
 
             self.finish_historical_bar_aggregator(&key, has_live_handlers);
 
-            let keep_running = if has_live_handlers {
-                match self.setup_bar_aggregator(bar_type, false, aggregator_request_id) {
+            let keep_running = has_live_handlers
+                && match self.setup_bar_aggregator(bar_type, false, aggregator_request_id) {
                     Ok(()) => true,
                     Err(e) => {
                         log::error!(
@@ -236,10 +236,7 @@ impl DataEngine {
                         );
                         false
                     }
-                }
-            } else {
-                false
-            };
+                };
 
             if let Some(aggregator) = self.bar_aggregators.get(&key) {
                 aggregator.borrow_mut().set_is_running(keep_running);

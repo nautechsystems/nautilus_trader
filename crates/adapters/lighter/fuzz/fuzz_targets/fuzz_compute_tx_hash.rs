@@ -8,7 +8,7 @@
 //! field values.
 //!
 //! The 90-byte input is unpacked into the full body + attribute set:
-//! 4 bytes chain_id, 8 + 1 + 8 + 8 context, 8 + 8 + 8 + 4 + 1 + 1 + 1 + 1 +
+//! 4 bytes `chain_id`, 8 + 1 + 8 + 8 context, 8 + 8 + 8 + 4 + 1 + 1 + 1 + 1 +
 //! 4 + 8 order, 8 + 4 + 4 + 1 attributes - totaling 90 bytes.
 
 use nautilus_lighter::signing::tx::{

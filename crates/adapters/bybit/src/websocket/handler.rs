@@ -2251,13 +2251,15 @@ mod tests {
             handler
                 .subscriptions
                 .pending_subscribe_topics()
-                .contains(&"publicTrade.BTCUSDT".to_string())
+                .iter()
+                .any(|i| i == "publicTrade.BTCUSDT")
         );
         assert!(
             !handler
                 .subscriptions
                 .pending_subscribe_topics()
-                .contains(&"orderbook.50.BTCUSDT".to_string())
+                .iter()
+                .any(|i| i == "orderbook.50.BTCUSDT")
         );
     }
 
@@ -2280,8 +2282,8 @@ mod tests {
         // Orderbook should be marked as failed (back to pending for retry)
         // Trade should remain pending (unaffected)
         let pending = handler.subscriptions.pending_subscribe_topics();
-        assert!(pending.contains(&"orderbook.50.BTCUSDT".to_string()));
-        assert!(pending.contains(&"publicTrade.BTCUSDT".to_string()));
+        assert!(pending.iter().any(|i| i == "orderbook.50.BTCUSDT"));
+        assert!(pending.iter().any(|i| i == "publicTrade.BTCUSDT"));
     }
 
     #[rstest]
@@ -2305,7 +2307,7 @@ mod tests {
 
         // Topic should still be in pending (mark_failure moves confirmed -> pending)
         let pending = handler.subscriptions.pending_subscribe_topics();
-        assert!(pending.contains(&"invalid.topic.BTCUSDT".to_string()));
+        assert!(pending.iter().any(|i| i == "invalid.topic.BTCUSDT"));
     }
 
     #[rstest]
@@ -2326,7 +2328,7 @@ mod tests {
         handler.handle_subscription_error(&resp);
 
         let pending = handler.subscriptions.pending_subscribe_topics();
-        assert!(!pending.contains(&"tickers.ETHUSDT".to_string()));
+        assert!(!pending.iter().any(|i| i == "tickers.ETHUSDT"));
         let symbols = handler.subscriptions.confirmed();
         let entry = symbols
             .get(&Ustr::from("tickers"))

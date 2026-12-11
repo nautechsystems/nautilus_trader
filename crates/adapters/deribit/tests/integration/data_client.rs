@@ -1751,9 +1751,9 @@ async fn test_data_client_subscribe_combo_legs_after_lazy_loading_combo() {
         || async {
             let subscribed = subscription_event_trade_symbols(&state, true).await;
 
-            subscribed.contains(&"BTC-COMBO-1".to_string())
-                && subscribed.contains(&"BTC-PERPETUAL".to_string())
-                && subscribed.contains(&"BTC-27DEC24".to_string())
+            subscribed.iter().any(|i: &String| i == "BTC-COMBO-1")
+                && subscribed.iter().any(|i: &String| i == "BTC-PERPETUAL")
+                && subscribed.iter().any(|i: &String| i == "BTC-27DEC24")
         },
         TEST_TIMEOUT,
     )

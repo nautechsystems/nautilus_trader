@@ -1691,9 +1691,7 @@ mod tests {
         assert_eq!(manifest.start_ts_init, UnixNanos::from(1_000));
         assert_eq!(manifest.end_ts_init, None);
         assert!(
-            manifest
-                .feature_flags
-                .contains(&"retention=full".to_string()),
+            manifest.feature_flags.iter().any(|i| i == "retention=full"),
             "feature_flags must record the retention mode, was {:?}",
             manifest.feature_flags,
         );

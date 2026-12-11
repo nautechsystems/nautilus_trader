@@ -421,6 +421,20 @@ pub enum DeribitBookMsgType {
     Change,
 }
 
+/// Deribit heartbeat types.
+#[derive(
+    Clone, Debug, PartialEq, Eq, Hash, AsRefStr, Display, EnumString, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum DeribitHeartbeatType {
+    /// Server heartbeat notification.
+    #[serde(rename = "heartbeat")]
+    Heartbeat,
+    /// Server requesting client response.
+    #[serde(rename = "test_request")]
+    TestRequest,
+}
+
 #[cfg(test)]
 mod tests {
     use rstest::rstest;
@@ -463,18 +477,4 @@ mod tests {
         assert!(!DeribitWsChannel::requires_auth("platform_state"));
         assert!(!DeribitWsChannel::requires_auth("announcements"));
     }
-}
-
-/// Deribit heartbeat types.
-#[derive(
-    Clone, Debug, PartialEq, Eq, Hash, AsRefStr, Display, EnumString, Serialize, Deserialize,
-)]
-#[serde(rename_all = "snake_case")]
-pub enum DeribitHeartbeatType {
-    /// Server heartbeat notification.
-    #[serde(rename = "heartbeat")]
-    Heartbeat,
-    /// Server requesting client response.
-    #[serde(rename = "test_request")]
-    TestRequest,
 }

@@ -4336,9 +4336,9 @@ async fn test_spot_restored_order_completes_with_each_offline_fill_applied_once(
     if matches!(offline, OfflineFill::Inferred) {
         assert_eq!(trade_ids.len(), 3, "{trade_ids:?}");
         assert!(
-            trade_ids.contains(&RESTORED_CACHED_TRADE_ID.to_string())
-                && trade_ids.contains(&RESTORED_TRADE_ID.to_string())
-                && !trade_ids.contains(&RESTORED_OFFLINE_TRADE_ID.to_string()),
+            trade_ids.iter().any(|i| i == RESTORED_CACHED_TRADE_ID)
+                && trade_ids.iter().any(|i| i == RESTORED_TRADE_ID)
+                && !trade_ids.iter().any(|i| i == RESTORED_OFFLINE_TRADE_ID),
             "{trade_ids:?}"
         );
     } else {
@@ -4547,9 +4547,9 @@ async fn test_spot_restored_order_skipped_by_reconciliation_closes_at_its_cumula
     let trade_ids: Vec<String> = cached.trade_ids().iter().map(ToString::to_string).collect();
     assert_eq!(trade_ids.len(), 3, "{trade_ids:?}");
     assert!(
-        trade_ids.contains(&RESTORED_CACHED_TRADE_ID.to_string())
-            && trade_ids.contains(&RESTORED_TRADE_ID.to_string())
-            && !trade_ids.contains(&RESTORED_OFFLINE_TRADE_ID.to_string()),
+        trade_ids.iter().any(|i| i == RESTORED_CACHED_TRADE_ID)
+            && trade_ids.iter().any(|i| i == RESTORED_TRADE_ID)
+            && !trade_ids.iter().any(|i| i == RESTORED_OFFLINE_TRADE_ID),
         "{trade_ids:?}"
     );
 }
@@ -16444,16 +16444,16 @@ async fn test_spot_cancel_all_includes_submitted_orders_within_instrument_scope(
 
     // A submitted order has no venue ID yet, so Kraken requires it under `cl_ord_ids`.
     assert!(
-        cl_ord_ids.contains(&"submitted-001".to_string()),
+        cl_ord_ids.iter().any(|i: &String| i == "submitted-001"),
         "a submitted order must be cancelled by client order ID: orders={orders:?} cl_ord_ids={cl_ord_ids:?}"
     );
     assert!(
-        !orders.contains(&"submitted-001".to_string()),
+        !orders.iter().any(|i: &String| i == "submitted-001"),
         "a client order ID must not be sent as a transaction ID: orders={orders:?}"
     );
     assert!(
-        !orders.contains(&"submitted-other".to_string())
-            && !cl_ord_ids.contains(&"submitted-other".to_string()),
+        !orders.iter().any(|i: &String| i == "submitted-other")
+            && !cl_ord_ids.iter().any(|i: &String| i == "submitted-other"),
         "another instrument must stay untouched: orders={orders:?} cl_ord_ids={cl_ord_ids:?}"
     );
 }
@@ -16586,15 +16586,15 @@ async fn test_spot_cancel_all_unsided_scopes_to_requested_instrument() {
 
     // An accepted order carries a venue ID, which Kraken expects under `orders`.
     assert!(
-        orders.contains(&"V-TARGET".to_string()),
+        orders.iter().any(|i: &String| i == "V-TARGET"),
         "orders={orders:?} cl_ord_ids={cl_ord_ids:?}"
     );
     assert!(
-        !cl_ord_ids.contains(&"V-TARGET".to_string()),
+        !cl_ord_ids.iter().any(|i: &String| i == "V-TARGET"),
         "a transaction ID must not be sent as a client order ID: cl_ord_ids={cl_ord_ids:?}"
     );
     assert!(
-        !orders.contains(&"V-OTHER".to_string()),
+        !orders.iter().any(|i: &String| i == "V-OTHER"),
         "an order on another instrument must be untouched: orders={orders:?}"
     );
     assert_eq!(
