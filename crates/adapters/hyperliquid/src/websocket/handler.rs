@@ -587,7 +587,11 @@ impl FeedHandler {
                         Message::Text(text) => {
                             if text == RECONNECTED {
                                 let epoch = self.client.as_ref().map_or(0, WebSocketClient::connection_epoch);
-                                if self.client.is_some() && epoch == self.connection_epoch {
+
+                                // An old marker can arrive after another writer swap, before activation
+                                if self.client.as_ref().is_some_and(|client| {
+                                    !client.is_active() || epoch == self.connection_epoch
+                                }) {
                                     continue;
                                 }
                                 self.connection_subscriptions.clear();
@@ -2430,8 +2434,11 @@ pub(super) mod tests {
         handler
     }
 
+    #[rstest]
+    #[case::adopted(false)]
+    #[case::reconnecting(true)]
     #[tokio::test]
-    async fn reconnect_marker_is_ignored_for_an_adopted_epoch() {
+    async fn reconnect_marker_requires_a_new_active_epoch(#[case] reconnecting: bool) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("ws://{}", listener.local_addr().unwrap());
         let server = tokio::spawn(async move {
@@ -2447,12 +2454,20 @@ pub(super) mod tests {
             .unwrap();
         let mut handler = compact_handler();
         handler.connection_epoch = client.connection_epoch();
+
+        if reconnecting {
+            handler.connection_epoch = handler.connection_epoch.wrapping_sub(1);
+            assert!(client.request_reconnect());
+        }
+
+        let processed_epoch = handler.connection_epoch;
         handler.client = Some(client);
         let (raw_tx, raw_rx) = tokio::sync::mpsc::unbounded_channel();
         handler.raw_rx = raw_rx;
         raw_tx.send(Message::Text(RECONNECTED.into())).unwrap();
 
         assert!(handler.next().now_or_never().is_none());
+        assert_eq!(handler.connection_epoch, processed_epoch);
         handler.client.as_ref().unwrap().disconnect().await;
         server.abort();
     }
