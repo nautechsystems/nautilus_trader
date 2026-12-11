@@ -2649,11 +2649,10 @@ impl HyperliquidWebSocketClient {
             .rate_limits
             .reserve_subscription(self.client_id, &subscription)
             .map_err(anyhow::Error::msg)?;
-        let was_desired = self.subscriptions.all_topics().contains(&key);
-        self.subscriptions.mark_subscribe(&key);
+        let newly_desired = self.subscriptions.try_mark_subscribe(&key);
 
         if let Err(e) = cmd_tx.send(command(subscription)) {
-            if !was_desired {
+            if newly_desired {
                 self.subscriptions.mark_unsubscribe(&key);
                 self.subscriptions.confirm_unsubscribe(&key);
             }
