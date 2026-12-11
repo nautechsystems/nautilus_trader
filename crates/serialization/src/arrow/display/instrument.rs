@@ -45,7 +45,7 @@ use super::{
     bool_field, float64_field, money_to_f64, price_to_f64, quantity_to_f64, timestamp_field,
     uint8_field, unix_nanos_to_i64, utf8_field,
 };
-use crate::arrow::timestamp_data_type;
+use crate::arrow::{instrument::instrument_type_name, timestamp_data_type};
 
 /// Returns the display-mode Arrow schema for [`InstrumentAny`].
 #[must_use]
@@ -90,30 +90,6 @@ pub fn instrument_schema() -> Schema {
         timestamp_field("ts_event", false),
         timestamp_field("ts_init", false),
     ])
-}
-
-/// Returns a stable name for the [`InstrumentAny`] variant.
-fn instrument_type_name(instrument: &InstrumentAny) -> &'static str {
-    match instrument {
-        InstrumentAny::Betting(_) => "BettingInstrument",
-        InstrumentAny::BinaryOption(_) => "BinaryOption",
-        InstrumentAny::Cfd(_) => "Cfd",
-        InstrumentAny::Commodity(_) => "Commodity",
-        InstrumentAny::CryptoFuture(_) => "CryptoFuture",
-        InstrumentAny::CryptoFuturesSpread(_) => "CryptoFuturesSpread",
-        InstrumentAny::CryptoOption(_) => "CryptoOption",
-        InstrumentAny::CryptoOptionSpread(_) => "CryptoOptionSpread",
-        InstrumentAny::CryptoPerpetual(_) => "CryptoPerpetual",
-        InstrumentAny::CurrencyPair(_) => "CurrencyPair",
-        InstrumentAny::Equity(_) => "Equity",
-        InstrumentAny::FuturesContract(_) => "FuturesContract",
-        InstrumentAny::FuturesSpread(_) => "FuturesSpread",
-        InstrumentAny::IndexInstrument(_) => "IndexInstrument",
-        InstrumentAny::OptionContract(_) => "OptionContract",
-        InstrumentAny::OptionSpread(_) => "OptionSpread",
-        InstrumentAny::PerpetualContract(_) => "PerpetualContract",
-        InstrumentAny::TokenizedAsset(_) => "TokenizedAsset",
-    }
 }
 
 /// Encodes instruments as a display-friendly Arrow [`RecordBatch`].
@@ -283,9 +259,10 @@ mod tests {
             InstrumentAny,
             stubs::{
                 betting, binary_option, btcusd_bybit, cfd_gold, commodity_gold,
-                crypto_future_btcusdt, crypto_option_btc_deribit, crypto_perpetual_ethusdt,
-                currency_pair_btcusdt, equity_aapl, futures_contract_es, futures_spread_es,
-                index_instrument_spx, option_contract_appl, option_spread,
+                crypto_future_btcusdt, crypto_futures_spread_btc_deribit,
+                crypto_option_btc_deribit, crypto_option_spread_btc_deribit,
+                crypto_perpetual_ethusdt, currency_pair_btcusdt, equity_aapl, futures_contract_es,
+                futures_spread_es, index_instrument_spx, option_contract_appl, option_spread,
                 perpetual_contract_eurusd, tokenized_asset_aaplx,
             },
         },
@@ -315,6 +292,10 @@ mod tests {
                 "CryptoFuture",
             ),
             (
+                InstrumentAny::CryptoFuturesSpread(crypto_futures_spread_btc_deribit()),
+                "CryptoFuturesSpread",
+            ),
+            (
                 InstrumentAny::CryptoOption(crypto_option_btc_deribit(
                     3,
                     1,
@@ -322,6 +303,10 @@ mod tests {
                     Quantity::from("0.1"),
                 )),
                 "CryptoOption",
+            ),
+            (
+                InstrumentAny::CryptoOptionSpread(crypto_option_spread_btc_deribit()),
+                "CryptoOptionSpread",
             ),
             (
                 InstrumentAny::CryptoPerpetual(crypto_perpetual_ethusdt()),
@@ -508,7 +493,7 @@ mod tests {
     #[rstest]
     fn test_encode_instruments_all_variant_names() {
         let variants = all_variants();
-        assert_eq!(variants.len(), 16, "all InstrumentAny variants covered");
+        assert_eq!(variants.len(), 18, "all InstrumentAny variants covered");
 
         let instruments: Vec<InstrumentAny> = variants.iter().map(|(v, _)| v.clone()).collect();
         let batch = encode_instruments(&instruments).unwrap();

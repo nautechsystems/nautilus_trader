@@ -23,7 +23,6 @@ use arrow::{
     error::ArrowError,
     record_batch::RecordBatch,
 };
-use nautilus_core::Params;
 use nautilus_model::{
     enums::AssetClass,
     identifiers::{InstrumentId, Symbol},
@@ -34,13 +33,16 @@ use nautilus_model::{
             register_tick_scheme,
         },
     },
-    types::{money::Money, price::Price, quantity::Quantity},
+    types::{price::Price, quantity::Quantity},
 };
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use ustr::Ustr;
 
-use super::validate_required_instrument_columns;
+use super::{
+    decode_info, encode_info, optional_money_value, optional_parsed_value, optional_str_value,
+    validate_required_instrument_columns,
+};
 use crate::arrow::{
     ArrowSchemaProvider, EncodeToRecordBatch, EncodingError, KEY_INSTRUMENT_ID,
     KEY_PRICE_PRECISION, KEY_SIZE_PRECISION, extract_column, extract_column_by_name,
@@ -131,53 +133,23 @@ impl EncodeToRecordBatch for BinaryOption {
             activation_ns_builder.append_value(bo.activation_ns.as_u64());
             expiration_ns_builder.append_value(bo.expiration_ns.as_u64());
 
-            if let Some(outcome) = bo.outcome {
-                outcome_builder.append_value(outcome);
-            } else {
-                outcome_builder.append_null();
-            }
+            outcome_builder.append_option(bo.outcome);
 
-            if let Some(desc) = bo.description {
-                description_builder.append_value(desc);
-            } else {
-                description_builder.append_null();
-            }
+            description_builder.append_option(bo.description);
 
-            if let Some(max_qty) = bo.max_quantity {
-                max_quantity_builder.append_value(max_qty.to_string());
-            } else {
-                max_quantity_builder.append_null();
-            }
+            max_quantity_builder.append_option(bo.max_quantity.map(|max_qty| max_qty.to_string()));
 
-            if let Some(min_qty) = bo.min_quantity {
-                min_quantity_builder.append_value(min_qty.to_string());
-            } else {
-                min_quantity_builder.append_null();
-            }
+            min_quantity_builder.append_option(bo.min_quantity.map(|min_qty| min_qty.to_string()));
 
-            if let Some(max_notional) = bo.max_notional {
-                max_notional_builder.append_value(max_notional.to_string());
-            } else {
-                max_notional_builder.append_null();
-            }
+            max_notional_builder
+                .append_option(bo.max_notional.map(|max_notional| max_notional.to_string()));
 
-            if let Some(min_notional) = bo.min_notional {
-                min_notional_builder.append_value(min_notional.to_string());
-            } else {
-                min_notional_builder.append_null();
-            }
+            min_notional_builder
+                .append_option(bo.min_notional.map(|min_notional| min_notional.to_string()));
 
-            if let Some(max_price) = bo.max_price {
-                max_price_builder.append_value(max_price.to_string());
-            } else {
-                max_price_builder.append_null();
-            }
+            max_price_builder.append_option(bo.max_price.map(|max_price| max_price.to_string()));
 
-            if let Some(min_price) = bo.min_price {
-                min_price_builder.append_value(min_price.to_string());
-            } else {
-                min_price_builder.append_null();
-            }
+            min_price_builder.append_option(bo.min_price.map(|min_price| min_price.to_string()));
 
             margin_init_builder.append_value(bo.margin_init.to_string());
             margin_maint_builder.append_value(bo.margin_maint.to_string());
@@ -200,20 +172,7 @@ impl EncodeToRecordBatch for BinaryOption {
 
             event_id_builder.append_option(bo.event_id.as_ref().map(Ustr::as_str));
 
-            if let Some(ref info) = bo.info {
-                match serde_json::to_string(info) {
-                    Ok(json) => {
-                        info_builder.append_value(json);
-                    }
-                    Err(e) => {
-                        return Err(ArrowError::InvalidArgumentError(format!(
-                            "Failed to serialize info dict to JSON: {e}"
-                        )));
-                    }
-                }
-            } else {
-                info_builder.append_null();
-            }
+            info_builder.append_option(encode_info(bo.info.as_ref())?);
 
             ts_event_builder.append_value(bo.ts_event.as_u64());
             ts_init_builder.append_value(bo.ts_init.as_u64());
@@ -362,83 +321,16 @@ pub fn decode_binary_option_batch(
         let margin_maint = Decimal::from_str(margin_maint_values.value(i))
             .map_err(|e| EncodingError::ParseError("margin_maint", format!("row {i}: {e}")))?;
 
-        let max_quantity =
-            if max_quantity_values.is_null(i) {
-                None
-            } else {
-                let max_qty_str = max_quantity_values
-                    .as_any()
-                    .downcast_ref::<StringArray>()
-                    .ok_or_else(|| {
-                        EncodingError::ParseError("max_quantity", format!("row {i}: invalid type"))
-                    })?
-                    .value(i);
-                Some(Quantity::from_str(max_qty_str).map_err(|e| {
-                    EncodingError::ParseError("max_quantity", format!("row {i}: {e}"))
-                })?)
-            };
+        let max_quantity = optional_parsed_value(Some(max_quantity_values), "max_quantity", i)?;
 
-        let min_quantity =
-            if min_quantity_values.is_null(i) {
-                None
-            } else {
-                let min_qty_str = min_quantity_values
-                    .as_any()
-                    .downcast_ref::<StringArray>()
-                    .ok_or_else(|| {
-                        EncodingError::ParseError("min_quantity", format!("row {i}: invalid type"))
-                    })?
-                    .value(i);
-                Some(Quantity::from_str(min_qty_str).map_err(|e| {
-                    EncodingError::ParseError("min_quantity", format!("row {i}: {e}"))
-                })?)
-            };
+        let min_quantity = optional_parsed_value(Some(min_quantity_values), "min_quantity", i)?;
 
-        let outcome = if outcome_values.is_null(i) {
-            None
-        } else {
-            let outcome_str = outcome_values
-                .as_any()
-                .downcast_ref::<StringArray>()
-                .ok_or_else(|| {
-                    EncodingError::ParseError("outcome", format!("row {i}: invalid type"))
-                })?
-                .value(i);
-            Some(Ustr::from(outcome_str))
-        };
+        let outcome = optional_str_value(Some(outcome_values), "outcome", i)?.map(Ustr::from);
 
-        let description = if description_values.is_null(i) {
-            None
-        } else {
-            let desc_str = description_values
-                .as_any()
-                .downcast_ref::<StringArray>()
-                .ok_or_else(|| {
-                    EncodingError::ParseError("description", format!("row {i}: invalid type"))
-                })?
-                .value(i);
-            Some(Ustr::from(desc_str))
-        };
+        let description =
+            optional_str_value(Some(description_values), "description", i)?.map(Ustr::from);
 
-        let info = if info_values.is_null(i) {
-            None
-        } else {
-            let info_json = info_values
-                .as_any()
-                .downcast_ref::<StringArray>()
-                .ok_or_else(|| EncodingError::ParseError("info", format!("row {i}: invalid type")))?
-                .value(i);
-
-            match serde_json::from_str::<Params>(info_json) {
-                Ok(info_dict) => Some(info_dict),
-                Err(e) => {
-                    return Err(EncodingError::ParseError(
-                        "info",
-                        format!("row {i}: failed to deserialize JSON: {e}"),
-                    ));
-                }
-            }
-        };
+        let info = decode_info(info_values, i)?;
 
         let ts_event = nautilus_core::UnixNanos::from(ts_event_values.value(i));
         let ts_init = nautilus_core::UnixNanos::from(ts_init_values.value(i));
@@ -452,23 +344,9 @@ pub fn decode_binary_option_batch(
                 EncodingError::ParseError("tick_scheme_definition", format!("row {i}: {e}"))
             })?;
 
-        let max_notional = match max_notional_values {
-            Some(column) if !column.is_null(i) => {
-                Some(Money::from_str_exact(column.value(i)).map_err(|e| {
-                    EncodingError::ParseError("max_notional", format!("row {i}: {e}"))
-                })?)
-            }
-            _ => None,
-        };
+        let max_notional = optional_money_value(max_notional_values, "max_notional", i)?;
 
-        let min_notional = match min_notional_values {
-            Some(column) if !column.is_null(i) => {
-                Some(Money::from_str_exact(column.value(i)).map_err(|e| {
-                    EncodingError::ParseError("min_notional", format!("row {i}: {e}"))
-                })?)
-            }
-            _ => None,
-        };
+        let min_notional = optional_money_value(min_notional_values, "min_notional", i)?;
 
         let binary_option = BinaryOption::builder()
             .instrument_id(id)
@@ -487,16 +365,8 @@ pub fn decode_binary_option_batch(
             .maybe_min_quantity(min_quantity)
             .maybe_max_notional(max_notional)
             .maybe_min_notional(min_notional)
-            .maybe_max_price(super::optional_price_value(
-                max_price_values,
-                "max_price",
-                i,
-            )?)
-            .maybe_min_price(super::optional_price_value(
-                min_price_values,
-                "min_price",
-                i,
-            )?)
+            .maybe_max_price(optional_parsed_value(max_price_values, "max_price", i)?)
+            .maybe_min_price(optional_parsed_value(min_price_values, "min_price", i)?)
             .margin_init(margin_init)
             .margin_maint(margin_maint)
             .maybe_tick_scheme(tick_scheme)

@@ -63,9 +63,8 @@ impl EncodeToRecordBatch for TradeTick {
         let mut trade_id_builder = StringBuilder::new();
         let mut ts_event_builder = UInt64Array::builder(data.len());
         let mut ts_init_builder = UInt64Array::builder(data.len());
-
         for tick in data.iter().map(std::borrow::Borrow::borrow) {
-            trade_id_builder.append_value(tick.trade_id.to_string());
+            trade_id_builder.append_value(tick.trade_id.as_str());
             ts_event_builder.append_value(tick.ts_event.as_u64());
             ts_init_builder.append_value(tick.ts_init.as_u64());
         }
@@ -146,31 +145,13 @@ impl DecodeFromRecordBatch for TradeTick {
             .data_type()
             == &DataType::Utf8View
         {
-            extract_column::<StringViewArray>(cols, "trade_id", 3, DataType::Utf8View)?
-                .iter()
-                .enumerate()
-                .map(|(i, id)| {
-                    let id = id.ok_or_else(|| {
-                        EncodingError::ParseError("trade_id", format!("NULL value at row {i}"))
-                    })?;
-
-                    TradeId::new_checked(id)
-                        .map_err(|e| EncodingError::ParseError("trade_id", format!("row {i}: {e}")))
-                })
-                .collect::<Result<Vec<_>, _>>()?
+            decode_trade_ids(
+                extract_column::<StringViewArray>(cols, "trade_id", 3, DataType::Utf8View)?.iter(),
+            )?
         } else {
-            extract_column::<StringArray>(cols, "trade_id", 3, DataType::Utf8)?
-                .iter()
-                .enumerate()
-                .map(|(i, id)| {
-                    let id = id.ok_or_else(|| {
-                        EncodingError::ParseError("trade_id", format!("NULL value at row {i}"))
-                    })?;
-
-                    TradeId::new_checked(id)
-                        .map_err(|e| EncodingError::ParseError("trade_id", format!("row {i}: {e}")))
-                })
-                .collect::<Result<Vec<_>, _>>()?
+            decode_trade_ids(
+                extract_column::<StringArray>(cols, "trade_id", 3, DataType::Utf8)?.iter(),
+            )?
         };
 
         let result: Result<Vec<Self>, EncodingError> = (0..record_batch.num_rows())
@@ -212,6 +193,21 @@ impl DecodeDataFromRecordBatch for TradeTick {
         let ticks: Vec<Self> = Self::decode_batch(metadata, record_batch)?;
         Ok(ticks.into_iter().map(Data::from).collect())
     }
+}
+
+fn decode_trade_ids<'a>(
+    ids: impl Iterator<Item = Option<&'a str>>,
+) -> Result<Vec<TradeId>, EncodingError> {
+    ids.enumerate()
+        .map(|(i, id)| {
+            let id = id.ok_or_else(|| {
+                EncodingError::ParseError("trade_id", format!("NULL value at row {i}"))
+            })?;
+
+            TradeId::new_checked(id)
+                .map_err(|e| EncodingError::ParseError("trade_id", format!("row {i}: {e}")))
+        })
+        .collect()
 }
 
 #[cfg(test)]

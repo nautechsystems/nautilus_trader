@@ -25,7 +25,7 @@ use arrow::{
 };
 use nautilus_model::events::AccountState;
 
-use super::{bool_field, timestamp_field, unix_nanos_to_i64, utf8_field};
+use super::{bool_field, money_to_f64, timestamp_field, unix_nanos_to_i64, utf8_field};
 use crate::arrow::timestamp_data_type;
 
 /// Returns the display-mode Arrow schema for [`AccountState`].
@@ -51,9 +51,9 @@ fn balances_to_json(state: &AccountState) -> String {
         .map(|b| {
             serde_json::json!({
                 "currency": b.currency.to_string(),
-                "total": b.total.as_f64(),
-                "locked": b.locked.as_f64(),
-                "free": b.free.as_f64(),
+                "total": money_to_f64(&b.total),
+                "locked": money_to_f64(&b.locked),
+                "free": money_to_f64(&b.free),
             })
         })
         .collect();
@@ -68,8 +68,8 @@ fn margins_to_json(state: &AccountState) -> String {
             serde_json::json!({
                 "instrument_id": m.instrument_id.map(|id| id.to_string()),
                 "currency": m.currency.to_string(),
-                "initial": m.initial.as_f64(),
-                "maintenance": m.maintenance.as_f64(),
+                "initial": money_to_f64(&m.initial),
+                "maintenance": money_to_f64(&m.maintenance),
             })
         })
         .collect();
@@ -139,7 +139,7 @@ mod tests {
     use nautilus_model::{
         enums::AccountType,
         identifiers::AccountId,
-        types::{AccountBalance, Currency, Money},
+        types::{AccountBalance, Currency, MarginBalance, Money, money::MoneyRaw},
     };
     use rstest::rstest;
 
@@ -185,8 +185,14 @@ mod tests {
 
     #[rstest]
     fn test_encode_account_states_values() {
-        let states = vec![make_account_state(1_000_000)];
-        let batch = encode_account_states(&states).unwrap();
+        let mut state = make_account_state(1_000_000);
+        let currency = Currency::USD();
+        state.margins = vec![MarginBalance::new(
+            Money::new(100.0, currency),
+            Money::new(50.0, currency),
+            None,
+        )];
+        let batch = encode_account_states(&[state]).unwrap();
 
         assert_eq!(batch.num_rows(), 1);
 
@@ -210,6 +216,11 @@ mod tests {
             .as_any()
             .downcast_ref::<StringArray>()
             .unwrap();
+        let margins_col = batch
+            .column(4)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
 
         assert_eq!(account_id_col.value(0), "SIM-001");
         assert!(!is_reported_col.value(0));
@@ -221,6 +232,105 @@ mod tests {
         assert!((balances[0]["total"].as_f64().unwrap() - 10_000.0).abs() < 1e-9);
         assert!((balances[0]["locked"].as_f64().unwrap() - 1_000.0).abs() < 1e-9);
         assert!((balances[0]["free"].as_f64().unwrap() - 9_000.0).abs() < 1e-9);
+
+        let margins: Vec<serde_json::Value> = serde_json::from_str(margins_col.value(0)).unwrap();
+        assert_eq!(margins.len(), 1);
+        assert!((margins[0]["initial"].as_f64().unwrap() - 100.0).abs() < 1e-9);
+        assert!((margins[0]["maintenance"].as_f64().unwrap() - 50.0).abs() < 1e-9);
+    }
+
+    #[rstest]
+    fn test_encode_account_states_wei_precision_amounts() {
+        // Precisions above 16 store raws at their own scale, so 3e18 at precision 18 is 3.0
+        let wei = |raw: MoneyRaw| {
+            let mut money = Money::from_raw(raw, Currency::USD());
+            money.currency.precision = 18;
+            money
+        };
+
+        let mut state = make_account_state(1_000);
+        state.balances[0].total = wei(3_000_000_000_000_000_000);
+        state.balances[0].locked = wei(1_250_000_000_000_000_000);
+        state.balances[0].free = wei(1_750_000_000_000_000_000);
+        state.margins = vec![MarginBalance::new(
+            wei(500_000_000_000_000_000),
+            wei(250_000_000_000_000_000),
+            None,
+        )];
+
+        let batch = encode_account_states(&[state]).unwrap();
+        let balances_col = batch
+            .column(3)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        let margins_col = batch
+            .column(4)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        let balances: Vec<serde_json::Value> = serde_json::from_str(balances_col.value(0)).unwrap();
+        let margins: Vec<serde_json::Value> = serde_json::from_str(margins_col.value(0)).unwrap();
+
+        assert_eq!(
+            [
+                &balances[0]["total"],
+                &balances[0]["locked"],
+                &balances[0]["free"],
+                &margins[0]["initial"],
+                &margins[0]["maintenance"],
+            ],
+            [
+                &serde_json::json!(3.0),
+                &serde_json::json!(1.25),
+                &serde_json::json!(1.75),
+                &serde_json::json!(0.5),
+                &serde_json::json!(0.25),
+            ]
+        );
+    }
+
+    #[rstest]
+    fn test_encode_account_states_pathological_money_precision_is_null() {
+        let mut state = make_account_state(1_000);
+        let currency = Currency::USD();
+        state.margins = vec![MarginBalance::new(
+            Money::new(100.0, currency),
+            Money::new(50.0, currency),
+            None,
+        )];
+        let balance = &mut state.balances[0];
+        balance.total.currency.precision = 200;
+        balance.locked.currency.precision = 200;
+        balance.free.currency.precision = 200;
+        let margin = &mut state.margins[0];
+        margin.initial.currency.precision = 200;
+        margin.maintenance.currency.precision = 200;
+
+        let batch = encode_account_states(&[state]).unwrap();
+        let balances_col = batch
+            .column(3)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        let margins_col = batch
+            .column(4)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        let balances: Vec<serde_json::Value> = serde_json::from_str(balances_col.value(0)).unwrap();
+        let margins: Vec<serde_json::Value> = serde_json::from_str(margins_col.value(0)).unwrap();
+
+        assert_eq!(
+            [
+                balances[0].get("total"),
+                balances[0].get("locked"),
+                balances[0].get("free"),
+                margins[0].get("initial"),
+                margins[0].get("maintenance"),
+            ],
+            [Some(&serde_json::Value::Null); 5]
+        );
     }
 
     #[rstest]

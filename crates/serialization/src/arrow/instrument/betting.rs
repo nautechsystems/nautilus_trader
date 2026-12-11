@@ -32,7 +32,7 @@ use nautilus_core::Params;
 use nautilus_model::{
     identifiers::{InstrumentId, Symbol},
     instruments::betting::BettingInstrument,
-    types::{money::Money, price::Price, quantity::Quantity},
+    types::{price::Price, quantity::Quantity},
 };
 #[allow(unused)]
 use rust_decimal::Decimal;
@@ -40,7 +40,10 @@ use rust_decimal::Decimal;
 use serde_json::Value;
 use ustr::Ustr;
 
-use super::validate_required_instrument_columns;
+use super::{
+    decode_info, encode_info, optional_money_value, optional_parsed_value,
+    validate_required_instrument_columns,
+};
 use crate::arrow::{
     ArrowSchemaProvider, EncodeToRecordBatch, EncodingError, KEY_INSTRUMENT_ID,
     KEY_PRICE_PRECISION, KEY_SIZE_PRECISION, extract_column, extract_column_by_name,
@@ -170,65 +173,28 @@ impl EncodeToRecordBatch for BettingInstrument {
             price_increment_builder.append_value(bi.price_increment.to_string());
             size_increment_builder.append_value(bi.size_increment.to_string());
 
-            if let Some(max_quantity) = bi.max_quantity {
-                max_quantity_builder.append_value(max_quantity.to_string());
-            } else {
-                max_quantity_builder.append_null();
-            }
+            max_quantity_builder
+                .append_option(bi.max_quantity.map(|max_quantity| max_quantity.to_string()));
 
-            if let Some(min_quantity) = bi.min_quantity {
-                min_quantity_builder.append_value(min_quantity.to_string());
-            } else {
-                min_quantity_builder.append_null();
-            }
+            min_quantity_builder
+                .append_option(bi.min_quantity.map(|min_quantity| min_quantity.to_string()));
 
-            if let Some(max_notional) = bi.max_notional {
-                max_notional_builder.append_value(max_notional.to_string());
-            } else {
-                max_notional_builder.append_null();
-            }
+            max_notional_builder
+                .append_option(bi.max_notional.map(|max_notional| max_notional.to_string()));
 
-            if let Some(min_notional) = bi.min_notional {
-                min_notional_builder.append_value(min_notional.to_string());
-            } else {
-                min_notional_builder.append_null();
-            }
+            min_notional_builder
+                .append_option(bi.min_notional.map(|min_notional| min_notional.to_string()));
 
-            if let Some(max_price) = bi.max_price {
-                max_price_builder.append_value(max_price.to_string());
-            } else {
-                max_price_builder.append_null();
-            }
+            max_price_builder.append_option(bi.max_price.map(|max_price| max_price.to_string()));
 
-            if let Some(min_price) = bi.min_price {
-                min_price_builder.append_value(min_price.to_string());
-            } else {
-                min_price_builder.append_null();
-            }
+            min_price_builder.append_option(bi.min_price.map(|min_price| min_price.to_string()));
 
             margin_init_builder.append_value(bi.margin_init.to_string());
             margin_maint_builder.append_value(bi.margin_maint.to_string());
 
-            if let Some(tick_scheme) = bi.tick_scheme {
-                tick_scheme_builder.append_value(tick_scheme);
-            } else {
-                tick_scheme_builder.append_null();
-            }
+            tick_scheme_builder.append_option(bi.tick_scheme);
 
-            if let Some(ref info) = bi.info {
-                match serde_json::to_string(info) {
-                    Ok(json) => {
-                        info_builder.append_value(json);
-                    }
-                    Err(e) => {
-                        return Err(ArrowError::InvalidArgumentError(format!(
-                            "Failed to serialize info dict to JSON: {e}"
-                        )));
-                    }
-                }
-            } else {
-                info_builder.append_null();
-            }
+            info_builder.append_option(encode_info(bi.info.as_ref())?);
 
             ts_event_builder.append_value(bi.ts_event.as_u64());
             ts_init_builder.append_value(bi.ts_init.as_u64());
@@ -407,48 +373,16 @@ pub fn decode_betting_instrument_batch(
         let margin_maint = Decimal::from_str(margin_maint_values.value(i))
             .map_err(|e| EncodingError::ParseError("margin_maint", format!("row {i}: {e}")))?;
 
-        let info = if info_values.is_null(i) {
-            None
-        } else {
-            let info_json = info_values
-                .as_any()
-                .downcast_ref::<StringArray>()
-                .ok_or_else(|| EncodingError::ParseError("info", format!("row {i}: invalid type")))?
-                .value(i);
-
-            match serde_json::from_str::<Params>(info_json) {
-                Ok(info_dict) => Some(info_dict),
-                Err(e) => {
-                    return Err(EncodingError::ParseError(
-                        "info",
-                        format!("row {i}: failed to deserialize JSON: {e}"),
-                    ));
-                }
-            }
-        };
+        let info = decode_info(info_values, i)?;
 
         let ts_event = nautilus_core::UnixNanos::from(ts_event_values.value(i));
         let ts_init = nautilus_core::UnixNanos::from(ts_init_values.value(i));
 
         let tick_scheme = optional_ustr_value(tick_scheme_values, i);
 
-        let max_notional = match max_notional_values {
-            Some(column) if !column.is_null(i) => {
-                Some(Money::from_str_exact(column.value(i)).map_err(|e| {
-                    EncodingError::ParseError("max_notional", format!("row {i}: {e}"))
-                })?)
-            }
-            _ => None,
-        };
+        let max_notional = optional_money_value(max_notional_values, "max_notional", i)?;
 
-        let min_notional = match min_notional_values {
-            Some(column) if !column.is_null(i) => {
-                Some(Money::from_str_exact(column.value(i)).map_err(|e| {
-                    EncodingError::ParseError("min_notional", format!("row {i}: {e}"))
-                })?)
-            }
-            _ => None,
-        };
+        let min_notional = optional_money_value(min_notional_values, "min_notional", i)?;
 
         let betting_instrument = BettingInstrument::builder()
             .instrument_id(id)
@@ -474,28 +408,20 @@ pub fn decode_betting_instrument_batch(
             .size_precision(size_prec)
             .price_increment(price_increment)
             .size_increment(size_increment)
-            .maybe_max_quantity(super::optional_quantity_value(
+            .maybe_max_quantity(optional_parsed_value(
                 max_quantity_values,
                 "max_quantity",
                 i,
             )?)
-            .maybe_min_quantity(super::optional_quantity_value(
+            .maybe_min_quantity(optional_parsed_value(
                 min_quantity_values,
                 "min_quantity",
                 i,
             )?)
             .maybe_max_notional(max_notional)
             .maybe_min_notional(min_notional)
-            .maybe_max_price(super::optional_price_value(
-                max_price_values,
-                "max_price",
-                i,
-            )?)
-            .maybe_min_price(super::optional_price_value(
-                min_price_values,
-                "min_price",
-                i,
-            )?)
+            .maybe_max_price(optional_parsed_value(max_price_values, "max_price", i)?)
+            .maybe_min_price(optional_parsed_value(min_price_values, "min_price", i)?)
             .margin_init(margin_init)
             .margin_maint(margin_maint)
             .maybe_tick_scheme(tick_scheme)

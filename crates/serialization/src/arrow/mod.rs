@@ -1615,19 +1615,7 @@ pub fn book_deltas_to_arrow_record_batch_bytes(
 pub fn book_depths_to_arrow_record_batch_bytes(
     data: &[OrderBookDepth],
 ) -> Result<RecordBatch, EncodingError> {
-    if data.is_empty() {
-        return Err(EncodingError::EmptyData);
-    }
-    let metadata = OrderBookDepth::chunk_metadata(data);
-
-    if let Some(index) = data
-        .iter()
-        .position(|depth| !depth.matches_chunk_metadata(&metadata))
-    {
-        return Err(EncodingError::MixedMetadata { index });
-    }
-
-    OrderBookDepth::encode_batch(&metadata, data).map_err(EncodingError::ArrowError)
+    encode_batch_with_metadata(data)
 }
 
 /// Converts a vector of `QuoteTick` into an Arrow `RecordBatch`.
@@ -1749,7 +1737,10 @@ where
     }
 
     let metadata = T::chunk_metadata(data);
-    if let Some(index) = data.iter().position(|value| value.metadata() != metadata) {
+    if let Some(index) = data
+        .iter()
+        .position(|value| !value.matches_chunk_metadata(&metadata))
+    {
         return Err(EncodingError::MixedMetadata { index });
     }
 

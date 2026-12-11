@@ -76,6 +76,8 @@ Released on TBD (UTC).
 - Fixed duplicate Redis position writes when replaying legacy flip openings and ignored fills
 - Fixed Python `None` becoming `"None"` in instrument provider filters and plug-in configuration
 - Fixed Python execution clients dropping instrument updates during startup (#5716), thanks for reporting @wmysteel
+- Fixed Arrow display panics in `defi` builds for high-precision balances, margins, and order prices
+- Fixed Arrow display of sentinel prices in order status reports to emit `NaN`
 - Fixed Aperiodic WebSocket Slippage row loss when `slippage_mean` cannot be represented exactly as a `Decimal`
 - Fixed Aperiodic WebSocket replay gaps caused by stopping after the first truncated page
 - Fixed Architect AX loading delisted instruments into the instrument catalog
@@ -126,6 +128,7 @@ Released on TBD (UTC).
 
 - Reduced allocations in trading command dispatch, backtest queue draining, and initial order event lookup
 - Reduced allocations in queued callback dispatch
+- Reduced allocations in `InstrumentAny` and `TradeTick` Arrow encoding
 - Reduced stack use for empty callback drains
 - Refined live execution report collection, missing-order checks, and fill reconciliation
 - Refined message bus subscription lookup, endpoint dispatch, topic getters, and backing shutdown

@@ -18,19 +18,19 @@
 use std::{borrow::Borrow, collections::HashMap, str::FromStr, sync::Arc};
 
 use arrow::{
-    array::{Array, StringArray, StringBuilder, UInt8Array, UInt64Array},
+    array::{StringArray, StringBuilder, UInt8Array, UInt64Array},
     datatypes::{DataType, Field, Schema},
     error::ArrowError,
     record_batch::RecordBatch,
 };
-use nautilus_core::{Params, UnixNanos};
+use nautilus_core::UnixNanos;
 use nautilus_model::{
     identifiers::{InstrumentId, Symbol},
     instruments::index_instrument::IndexInstrument,
     types::{price::Price, quantity::Quantity},
 };
 
-use super::validate_required_instrument_columns;
+use super::{decode_info, encode_info, validate_required_instrument_columns};
 use crate::arrow::{
     ArrowSchemaProvider, EncodeToRecordBatch, EncodingError, KEY_INSTRUMENT_ID,
     KEY_PRICE_PRECISION, extract_column, extract_column_by_name,
@@ -88,26 +88,9 @@ impl EncodeToRecordBatch for IndexInstrument {
             size_precision_builder.append_value(index.size_precision);
             size_increment_builder.append_value(index.size_increment.to_string());
 
-            if let Some(tick_scheme) = index.tick_scheme {
-                tick_scheme_builder.append_value(tick_scheme);
-            } else {
-                tick_scheme_builder.append_null();
-            }
+            tick_scheme_builder.append_option(index.tick_scheme);
 
-            if let Some(ref info) = index.info {
-                match serde_json::to_string(info) {
-                    Ok(json) => {
-                        info_builder.append_value(json);
-                    }
-                    Err(e) => {
-                        return Err(ArrowError::InvalidArgumentError(format!(
-                            "Failed to serialize info dict to JSON: {e}"
-                        )));
-                    }
-                }
-            } else {
-                info_builder.append_null();
-            }
+            info_builder.append_option(encode_info(index.info.as_ref())?);
 
             ts_event_builder.append_value(index.ts_event.as_u64());
             ts_init_builder.append_value(index.ts_init.as_u64());
@@ -199,25 +182,7 @@ pub fn decode_index_instrument_batch(
         let size_increment = Quantity::from_str(size_increment_values.value(i))
             .map_err(|e| EncodingError::ParseError("size_increment", format!("row {i}: {e}")))?;
 
-        let info = if info_values.is_null(i) {
-            None
-        } else {
-            let info_json = info_values
-                .as_any()
-                .downcast_ref::<StringArray>()
-                .ok_or_else(|| EncodingError::ParseError("info", format!("row {i}: invalid type")))?
-                .value(i);
-
-            match serde_json::from_str::<Params>(info_json) {
-                Ok(info_dict) => Some(info_dict),
-                Err(e) => {
-                    return Err(EncodingError::ParseError(
-                        "info",
-                        format!("row {i}: failed to deserialize JSON: {e}"),
-                    ));
-                }
-            }
-        };
+        let info = decode_info(info_values, i)?;
 
         let ts_event = UnixNanos::from(ts_event_values.value(i));
         let ts_init = UnixNanos::from(ts_init_values.value(i));

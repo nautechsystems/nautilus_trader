@@ -20,8 +20,7 @@ use nautilus_model::events::{OrderSnapshot, PositionSnapshot};
 
 use super::{
     ArrowSchemaProvider, DecodeTypedFromRecordBatch, EncodeToRecordBatch, EncodingError,
-    KEY_INSTRUMENT_ID,
-    json::{JsonFieldSpec, decode_batch, encode_batch, metadata_for_type, schema_for_type},
+    json::{JsonFieldSpec, decode_batch, encode_batch, instrument_metadata, schema_for_type},
 };
 
 const ORDER_SNAPSHOT_FIELDS: &[JsonFieldSpec] = &[
@@ -102,12 +101,6 @@ const POSITION_SNAPSHOT_FIELDS: &[JsonFieldSpec] = &[
     JsonFieldSpec::utf8_json("replay_state", true),
 ];
 
-fn instrument_metadata(type_name: &'static str, instrument_id: &str) -> HashMap<String, String> {
-    let mut metadata = metadata_for_type(type_name);
-    metadata.insert(KEY_INSTRUMENT_ID.to_string(), instrument_id.to_string());
-    metadata
-}
-
 macro_rules! impl_snapshot_arrow {
     ($type:ty, $type_name:expr, $fields:expr) => {
         impl ArrowSchemaProvider for $type {
@@ -133,7 +126,7 @@ macro_rules! impl_snapshot_arrow {
             }
 
             fn metadata(&self) -> HashMap<String, String> {
-                instrument_metadata($type_name, &self.instrument_id.to_string())
+                instrument_metadata($type_name, self.instrument_id)
             }
         }
 

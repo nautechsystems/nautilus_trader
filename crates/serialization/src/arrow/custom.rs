@@ -38,7 +38,7 @@ use nautilus_model::data::{
     get_arrow_schema, validate_custom_arrow_schema,
 };
 
-use super::{ArrowSchemaProvider, DecodeDataFromRecordBatch, EncodeToRecordBatch};
+use super::{ArrowSchemaProvider, DecodeDataFromRecordBatch, EncodeToRecordBatch, KEY_TYPE_NAME};
 
 /// Trait for custom data types that support Arrow schema and record batch encoding.
 /// Used as a type bound by the `#[arrow_custom_data]` macro; catalog encoding goes through
@@ -142,7 +142,7 @@ impl ArrowSchemaProvider for CustomDataDecoder {
         metadata: Option<std::collections::HashMap<String, String>>,
     ) -> arrow::datatypes::Schema {
         if let Some(metadata) = metadata
-            && let Some(type_name) = metadata.get("type_name")
+            && let Some(type_name) = metadata.get(KEY_TYPE_NAME)
             && let Some(schema) = get_arrow_schema(type_name)
         {
             let schema = (*schema).clone();
@@ -238,7 +238,7 @@ impl CustomDataDecoder {
         record_batch: &RecordBatch,
     ) -> Result<Vec<CustomData>, super::EncodingError> {
         let type_name = metadata
-            .get("type_name")
+            .get(KEY_TYPE_NAME)
             .cloned()
             .unwrap_or_else(|| "Unknown".to_string());
 

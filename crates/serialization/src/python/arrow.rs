@@ -42,7 +42,7 @@ use pyo3::{
 };
 
 use crate::arrow::{
-    ArrowSchemaProvider, DecodeFromRecordBatch, DecodeTypedFromRecordBatch, EncodeToRecordBatch,
+    ArrowSchemaProvider, DecodeTypedFromRecordBatch, EncodeToRecordBatch,
     bars_to_arrow_record_batch_bytes, book_deltas_to_arrow_record_batch_bytes,
     book_depths_to_arrow_record_batch_bytes, encode_batch_with_metadata,
     index_prices_to_arrow_record_batch_bytes, instrument_closes_to_arrow_record_batch_bytes,
@@ -181,22 +181,15 @@ pub fn get_arrow_schema_bytes(py: Python<'_>, cls: &Bound<'_, PyType>) -> PyResu
 /// - Arrow encoding or IPC serialization fails.
 #[pyo3_stub_gen::derive::gen_stub_pyfunction(module = "nautilus_trader.serialization")]
 #[pyfunction]
-#[expect(clippy::missing_panics_doc)] // Guarded by empty check
 pub fn pyobjects_to_arrow_record_batch_bytes(
     py: Python,
     data: Vec<Bound<'_, PyAny>>,
 ) -> PyResult<Py<PyBytes>> {
-    if data.is_empty() {
+    let Some(first) = data.first() else {
         return Err(to_pyvalue_err("Empty data"));
-    }
+    };
 
-    let data_type: String = data
-        .first()
-        .unwrap() // SAFETY: Unwrap safe as already checked that `data` not empty
-        .getattr("__class__")?
-        .getattr("__name__")?
-        .extract()?;
-
+    let data_type: String = first.getattr("__class__")?.getattr("__name__")?.extract()?;
     match data_type.as_str() {
         stringify!(OrderBookDelta) => {
             let deltas = pyobjects_to_book_deltas(data)?;
@@ -463,19 +456,7 @@ pub fn py_option_greeks_from_arrow_record_batch_bytes(
     _py: Python,
     data: Vec<u8>,
 ) -> PyResult<Vec<OptionGreeks>> {
-    let cursor = Cursor::new(data);
-    let reader = StreamReader::try_new(cursor, None).map_err(to_pyruntime_err)?;
-
-    let mut results = Vec::new();
-
-    for batch_result in reader {
-        let batch = batch_result.map_err(to_pyruntime_err)?;
-        let metadata = batch.schema().metadata().into();
-        let decoded = OptionGreeks::decode_batch(&metadata, batch).map_err(to_pyvalue_err)?;
-        results.extend(decoded);
-    }
-
-    Ok(results)
+    decode_ipc_records(data)
 }
 
 /// Decodes Arrow IPC bytes into a list of `InstrumentStatus`.
@@ -489,16 +470,17 @@ pub fn py_instrument_status_from_arrow_record_batch_bytes(
     _py: Python,
     data: Vec<u8>,
 ) -> PyResult<Vec<InstrumentStatus>> {
-    let cursor = Cursor::new(data);
-    let reader = StreamReader::try_new(cursor, None).map_err(to_pyruntime_err)?;
+    decode_ipc_records(data)
+}
 
+fn decode_ipc_records<T: DecodeTypedFromRecordBatch>(data: Vec<u8>) -> PyResult<Vec<T>> {
+    let reader = StreamReader::try_new(Cursor::new(data), None).map_err(to_pyruntime_err)?;
     let mut results = Vec::new();
 
     for batch_result in reader {
         let batch = batch_result.map_err(to_pyruntime_err)?;
         let metadata = batch.schema().metadata().into();
-        let decoded =
-            InstrumentStatus::decode_typed_batch(&metadata, batch).map_err(to_pyvalue_err)?;
+        let decoded = T::decode_typed_batch(&metadata, batch).map_err(to_pyvalue_err)?;
         results.extend(decoded);
     }
 
@@ -647,6 +629,7 @@ mod tests {
                 py_instrument_status_to_arrow_record_batch_bytes(py, vec![]).unwrap_err(),
                 py_option_greeks_to_arrow_record_batch_bytes(py, vec![]).unwrap_err(),
                 py_instrument_closes_to_arrow_record_batch_bytes(py, vec![]).unwrap_err(),
+                pyobjects_to_arrow_record_batch_bytes(py, vec![]).unwrap_err(),
             ];
 
             for error in errors {

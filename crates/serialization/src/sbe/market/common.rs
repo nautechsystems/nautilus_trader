@@ -18,8 +18,8 @@ use std::num::NonZero;
 use nautilus_core::UnixNanos;
 use nautilus_model::{
     enums::{
-        AggregationSource, AggressorSide, BarAggregation, BookAction, FromU8, FromU16,
-        GreeksConvention, InstrumentCloseType, MarketStatusAction, OrderSide, PriceType,
+        AggregationSource, AggressorSide, BarAggregation, BookAction, FromU16, GreeksConvention,
+        InstrumentCloseType, MarketStatusAction, OrderSide, PriceType,
     },
     identifiers::{InstrumentId, Symbol, Venue},
     types::{Price, Quantity, fixed::FIXED_PRECISION, price::PriceRaw, quantity::QuantityRaw},
@@ -28,7 +28,9 @@ use rust_decimal::Decimal;
 use ustr::Ustr;
 
 use super::{
-    super::{MAX_GROUP_SIZE, SbeCursor, SbeDecodeError, SbeEncodeError, SbeWriter},
+    super::{
+        GroupSize16Encoding, MAX_GROUP_SIZE, SbeCursor, SbeDecodeError, SbeEncodeError, SbeWriter,
+    },
     MARKET_SCHEMA_ID, MARKET_SCHEMA_VERSION,
 };
 use crate::numeric::{raw_to_wire, wire_to_raw};
@@ -44,9 +46,9 @@ pub(super) const DEPTH10_LEVEL_COUNT: usize = 10;
 pub(super) const DEPTH10_COUNTS_BLOCK_LENGTH: usize =
     DEPTH10_LEVEL_COUNT * std::mem::size_of::<u32>();
 pub(super) const HEADER_LENGTH: usize = 8;
-pub(super) const GROUP_HEADER_16_LENGTH: usize = 4;
+pub(super) const GROUP_HEADER_16_LENGTH: usize = GroupSize16Encoding::ENCODED_LENGTH;
 
-const VAR_STRING16_MAX_LEN: usize = (u16::MAX - 1) as usize;
+const VAR_STRING16_MAX_LEN: usize = (VAR_STRING16_NULL - 1) as usize;
 
 #[derive(Clone, Copy, Debug)]
 pub(in crate::sbe) struct MessageHeader {
@@ -164,11 +166,7 @@ pub(super) fn encode_decimal(writer: &mut SbeWriter<'_>, value: &Decimal) {
 }
 
 pub(super) fn decode_decimal(cursor: &mut SbeCursor<'_>) -> Result<Decimal, SbeDecodeError> {
-    let bytes = cursor.read_bytes(DECIMAL_BLOCK_LENGTH as usize)?;
-    let bytes: [u8; DECIMAL_BLOCK_LENGTH as usize] = bytes
-        .try_into()
-        .map_err(|_| SbeDecodeError::InvalidValue { field: "Decimal" })?;
-    Ok(Decimal::deserialize(bytes))
+    Ok(Decimal::deserialize(cursor.read_u128_le()?.to_le_bytes()))
 }
 
 #[inline]
@@ -338,20 +336,12 @@ pub(super) fn decode_optional_bool(
 pub(super) fn decode_aggressor_side(
     cursor: &mut SbeCursor<'_>,
 ) -> Result<AggressorSide, SbeDecodeError> {
-    let value = cursor.read_u8()?;
-    AggressorSide::from_u8(value).ok_or(SbeDecodeError::InvalidEnumValue {
-        type_name: "AggressorSide",
-        value: u16::from(value),
-    })
+    decode_enum_u8(cursor, "AggressorSide", AggressorSide::from_repr)
 }
 
 #[inline]
 pub(super) fn decode_book_action(cursor: &mut SbeCursor<'_>) -> Result<BookAction, SbeDecodeError> {
-    let value = cursor.read_u8()?;
-    BookAction::from_u8(value).ok_or(SbeDecodeError::InvalidEnumValue {
-        type_name: "BookAction",
-        value: u16::from(value),
-    })
+    decode_enum_u8(cursor, "BookAction", BookAction::from_repr)
 }
 
 #[inline]
@@ -373,21 +363,17 @@ pub(super) fn decode_order_side(
 pub(super) fn decode_instrument_close_type(
     cursor: &mut SbeCursor<'_>,
 ) -> Result<InstrumentCloseType, SbeDecodeError> {
-    let value = cursor.read_u8()?;
-    InstrumentCloseType::from_u8(value).ok_or(SbeDecodeError::InvalidEnumValue {
-        type_name: "InstrumentCloseType",
-        value: u16::from(value),
-    })
+    decode_enum_u8(
+        cursor,
+        "InstrumentCloseType",
+        InstrumentCloseType::from_repr,
+    )
 }
 
 pub(super) fn decode_greeks_convention(
     cursor: &mut SbeCursor<'_>,
 ) -> Result<GreeksConvention, SbeDecodeError> {
-    let value = cursor.read_u8()?;
-    GreeksConvention::from_repr(value as usize).ok_or(SbeDecodeError::InvalidEnumValue {
-        type_name: "GreeksConvention",
-        value: u16::from(value),
-    })
+    decode_enum_u8(cursor, "GreeksConvention", GreeksConvention::from_repr)
 }
 
 pub(super) fn decode_market_status_action(
@@ -403,27 +389,28 @@ pub(super) fn decode_market_status_action(
 pub(super) fn decode_aggregation_source(
     cursor: &mut SbeCursor<'_>,
 ) -> Result<AggregationSource, SbeDecodeError> {
-    let value = cursor.read_u8()?;
-    AggregationSource::from_repr(value as usize).ok_or(SbeDecodeError::InvalidEnumValue {
-        type_name: "AggregationSource",
-        value: u16::from(value),
-    })
+    decode_enum_u8(cursor, "AggregationSource", AggregationSource::from_repr)
 }
 
 pub(super) fn decode_bar_aggregation(
     cursor: &mut SbeCursor<'_>,
 ) -> Result<BarAggregation, SbeDecodeError> {
-    let value = cursor.read_u8()?;
-    BarAggregation::from_repr(value as usize).ok_or(SbeDecodeError::InvalidEnumValue {
-        type_name: "BarAggregation",
-        value: u16::from(value),
-    })
+    decode_enum_u8(cursor, "BarAggregation", BarAggregation::from_repr)
 }
 
 pub(super) fn decode_price_type(cursor: &mut SbeCursor<'_>) -> Result<PriceType, SbeDecodeError> {
+    decode_enum_u8(cursor, "PriceType", PriceType::from_repr)
+}
+
+#[inline]
+fn decode_enum_u8<T>(
+    cursor: &mut SbeCursor<'_>,
+    type_name: &'static str,
+    from_repr: impl Fn(usize) -> Option<T>,
+) -> Result<T, SbeDecodeError> {
     let value = cursor.read_u8()?;
-    PriceType::from_repr(value as usize).ok_or(SbeDecodeError::InvalidEnumValue {
-        type_name: "PriceType",
+    from_repr(usize::from(value)).ok_or(SbeDecodeError::InvalidEnumValue {
+        type_name,
         value: u16::from(value),
     })
 }
@@ -442,6 +429,46 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
+
+    type DecodeEnum = fn(&[u8]) -> Result<(), SbeDecodeError>;
+
+    #[rstest]
+    #[case::aggressor_side(
+        |buf: &[u8]| decode_aggressor_side(&mut SbeCursor::new(buf)).map(drop),
+        "AggressorSide"
+    )]
+    #[case::book_action(|buf: &[u8]| decode_book_action(&mut SbeCursor::new(buf)).map(drop), "BookAction")]
+    #[case::instrument_close_type(
+        |buf: &[u8]| decode_instrument_close_type(&mut SbeCursor::new(buf)).map(drop),
+        "InstrumentCloseType"
+    )]
+    #[case::greeks_convention(
+        |buf: &[u8]| decode_greeks_convention(&mut SbeCursor::new(buf)).map(drop),
+        "GreeksConvention"
+    )]
+    #[case::aggregation_source(
+        |buf: &[u8]| decode_aggregation_source(&mut SbeCursor::new(buf)).map(drop),
+        "AggregationSource"
+    )]
+    #[case::bar_aggregation(
+        |buf: &[u8]| decode_bar_aggregation(&mut SbeCursor::new(buf)).map(drop),
+        "BarAggregation"
+    )]
+    #[case::price_type(|buf: &[u8]| decode_price_type(&mut SbeCursor::new(buf)).map(drop), "PriceType")]
+    fn test_decode_enum_rejects_unknown_value(
+        #[case] decode: DecodeEnum,
+        #[case] type_name: &'static str,
+    ) {
+        let result = decode(&[u8::MAX]);
+
+        assert_eq!(
+            result,
+            Err(SbeDecodeError::InvalidEnumValue {
+                type_name,
+                value: u16::from(u8::MAX),
+            })
+        );
+    }
 
     #[rstest]
     #[case(-1)]
