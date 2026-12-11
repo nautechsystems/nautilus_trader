@@ -906,6 +906,14 @@ impl PrivateState {
                 );
             }
 
+            // Coverage is per notice. A fill row for another venue order stays in the snapshot.
+            if let Some(expected) = notice.order {
+                anyhow::ensure!(
+                    fill.order_id.as_str() == expected.as_str(),
+                    "REST recovery does not yet cover received fill identities"
+                );
+            }
+
             notice.ts_event = timestamp(&fill.created_time)?;
         }
 
@@ -4913,6 +4921,184 @@ mod tests {
                 .unwrap_err()
                 .to_string(),
             "REST recovery does not yet cover received fill identities"
+        );
+    }
+
+    #[rstest]
+    fn rest_fill_with_a_different_venue_order_id_keeps_the_notice_pending() {
+        let instrument = instrument();
+        let mut resting = source(&instrument, OrderSide::Buy);
+        resting.fill_count_fp = FixedPoint(Decimal::ZERO);
+        resting.remaining_count_fp = FixedPoint(Decimal::from(2));
+        resting.yes_price_dollars = FixedPoint(Decimal::new(600_000, 6));
+        resting.no_price_dollars = FixedPoint(Decimal::new(400_000, 6));
+        let client_id = ClientOrderId::from("client-a");
+        let expected_order = VenueOrderId::from(resting.order_id.as_str());
+        let mut state = state(
+            submitted(&instrument, OrderSide::Buy, "client-a"),
+            &instrument,
+        );
+        let (emitter, mut output) = emitter();
+        state
+            .acknowledge(
+                client_id,
+                expected_order,
+                timestamp(&resting.created_time).unwrap(),
+                Decimal::ZERO,
+                &emitter,
+            )
+            .unwrap();
+        assert!(matches!(
+            output.try_recv().unwrap(),
+            ExecutionEvent::Order(OrderEventAny::Accepted(event))
+                if event.client_order_id == client_id && event.venue_order_id == expected_order
+        ));
+        assert!(output.try_recv().is_err());
+
+        let mut message =
+            serde_json::from_str::<Value>(include_str!("../../test_data/websocket_messages.json"))
+                .unwrap()["fill_native"]
+                .clone();
+        let ws_ts_ms = 1_792_112_523_000_u64;
+        message["msg"]["trade_id"] = "current-fill".into();
+        message["msg"]["fill_id"] = "current-fill".into();
+        message["msg"]["order_id"] = serde_json::json!(resting.order_id);
+        message["msg"]["market_ticker"] = serde_json::json!(resting.ticker);
+        message["msg"]["ts_ms"] = serde_json::json!(ws_ts_ms);
+        let message = serde_json::from_value(message).unwrap();
+        state.notice(&message, false).unwrap();
+        let cutoff = state.begin_recovery();
+        let trade_id = TradeId::from("current-fill");
+        let ws_ts = UnixNanos::from(ws_ts_ms * 1_000_000);
+
+        let fixtures: Value =
+            serde_json::from_str(include_str!("../../test_data/rest_responses.json")).unwrap();
+        let mut candidate: Fill =
+            serde_json::from_value(fixtures["fills"]["fills"][0].clone()).unwrap();
+        candidate.fill_id = "current-fill".into();
+        candidate.trade_id = "current-fill".into();
+        candidate.ticker = resting.ticker.clone();
+        candidate.market_ticker = resting.ticker.clone();
+        candidate.book_side = resting.book_side;
+        candidate.outcome_side = resting.outcome_side;
+        candidate.yes_price_dollars = resting.yes_price_dollars;
+        candidate.no_price_dollars = resting.no_price_dollars;
+        candidate.count_fp = FixedPoint(Decimal::new(75, 2));
+        candidate.order_id = "order-b".into();
+        let rest_ts = timestamp(&candidate.created_time).unwrap();
+        assert_ne!(ws_ts, rest_ts);
+
+        let snapshot = super::super::KalshiExecutionSnapshot {
+            orders: vec![resting.clone()],
+            fills: vec![candidate.clone()],
+            positions: Vec::new(),
+            positions_settled: Vec::new(),
+            cutoff: serde_json::from_value(fixtures["cutoff"].clone()).unwrap(),
+            lookback_start: Some(state.start),
+            ts_init: UnixNanos::from(543),
+        };
+        assert_eq!(
+            state
+                .check_notices(&snapshot, &[], &RecoveryNotices::default(), cutoff,)
+                .unwrap_err()
+                .to_string(),
+            "REST recovery does not yet cover received fill identities"
+        );
+        assert_eq!(snapshot.fills.len(), 1);
+        assert_eq!(snapshot.fills[0].order_id, "order-b");
+        assert_eq!(state.notices_fills[&trade_id].order, Some(expected_order));
+        assert_eq!(state.notices_fills[&trade_id].ts_event, ws_ts);
+
+        let waiting = snapshot
+            .fills
+            .iter()
+            .filter(|fill| fill.order_id == resting.order_id)
+            .count();
+        assert_eq!(waiting, 0);
+        let plan = state
+            .plan_order(&resting, &[], &instrument, &emitter, UnixNanos::from(543))
+            .unwrap()
+            .unwrap();
+        assert!(plan.fresh.is_empty());
+        assert_eq!(plan.result.filled_qty().as_decimal(), Decimal::ZERO);
+        assert_eq!(plan.result.status(), OrderStatus::Accepted);
+        state.apply_plans(vec![plan], &emitter).unwrap();
+        let mut filled_events = 0;
+        while let Ok(event) = output.try_recv() {
+            if matches!(event, ExecutionEvent::Order(OrderEventAny::Filled(_))) {
+                filled_events += 1;
+            }
+        }
+        assert_eq!(filled_events, 0);
+        assert_eq!(
+            state.orders[&client_id].order.filled_qty().as_decimal(),
+            Decimal::ZERO
+        );
+        assert_eq!(state.notices_fills[&trade_id].order, Some(expected_order));
+
+        let mut matched = candidate;
+        matched.order_id = resting.order_id.clone();
+        let mut filled_source = resting;
+        filled_source.fill_count_fp = matched.count_fp;
+        filled_source.remaining_count_fp = FixedPoint(Decimal::new(125, 2));
+        let report = reports::fill(
+            &matched,
+            &instrument,
+            emitter.account_id(),
+            &filled_source,
+            UnixNanos::from(544),
+        )
+        .unwrap();
+        let plan = state
+            .plan_order(
+                &filled_source,
+                std::slice::from_ref(&report),
+                &instrument,
+                &emitter,
+                UnixNanos::from(544),
+            )
+            .unwrap()
+            .unwrap();
+        let snapshot = super::super::KalshiExecutionSnapshot {
+            orders: vec![filled_source],
+            fills: vec![matched.clone()],
+            positions: Vec::new(),
+            positions_settled: Vec::new(),
+            cutoff: serde_json::from_value(fixtures["cutoff"].clone()).unwrap(),
+            lookback_start: Some(state.start),
+            ts_init: UnixNanos::from(544),
+        };
+        state
+            .check_notices(
+                &snapshot,
+                std::slice::from_ref(&plan),
+                &RecoveryNotices::default(),
+                cutoff,
+            )
+            .unwrap();
+        assert_eq!(state.notices_fills[&trade_id].order, Some(expected_order));
+        state.apply_plans(vec![plan], &emitter).unwrap();
+        state.clear_notices(cutoff);
+        assert!(!state.notices_fills.contains_key(&trade_id));
+
+        let mut events = Vec::new();
+        while let Ok(event) = output.try_recv() {
+            events.push(event);
+        }
+        assert_eq!(events.len(), 1);
+        let ExecutionEvent::Order(OrderEventAny::Filled(filled)) = &events[0] else {
+            panic!("expected one owned OrderFilled");
+        };
+        assert_eq!(filled.client_order_id, client_id);
+        assert_eq!(filled.venue_order_id, expected_order);
+        assert_eq!(filled.trade_id, TradeId::from(matched.fill_id.as_str()));
+        assert_eq!(filled.ts_event, timestamp(&matched.created_time).unwrap());
+        assert_eq!(filled.last_qty.as_decimal(), matched.count_fp.0);
+        assert_eq!(filled.last_px.as_decimal(), matched.yes_price_dollars.0);
+        assert_eq!(filled.commission.unwrap().as_decimal(), matched.fee_cost.0);
+        assert_eq!(
+            state.orders[&client_id].order.filled_qty().as_decimal(),
+            matched.count_fp.0
         );
     }
 
