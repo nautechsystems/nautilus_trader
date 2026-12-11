@@ -336,14 +336,18 @@ pub fn parse_ws_order_status_report(
         .order
         .tif
         .map_or(TimeInForce::Gtc, hyperliquid_time_in_force_to_nautilus);
-    let order_status = OrderStatus::from(order.status);
+    let venue_status = OrderStatus::from(order.status);
 
     // orig_sz is the original order quantity, sz is the remaining quantity
     let orig_qty = parse_quantity(order.order.orig_sz, instrument, "order.orig_sz")?;
     let remaining_qty = parse_quantity(order.order.sz, instrument, "order.sz")?;
     let filled_qty = orig_qty - orig_qty.min(remaining_qty);
-
-    let price = parse_price(order.order.limit_px, instrument, "order.limitPx")?;
+    let remainder_canceled = venue_status == OrderStatus::Filled && filled_qty < orig_qty;
+    let order_status = if remainder_canceled {
+        OrderStatus::Canceled
+    } else {
+        venue_status
+    };
 
     let ts_accepted = millis_to_nanos(order.order.timestamp)?;
     let ts_last = millis_to_nanos(order.status_timestamp)?;
@@ -379,9 +383,17 @@ pub fn parse_ws_order_status_report(
 
     if let Some(reason) = order.status.rejection_reason() {
         report = report.with_cancel_reason(reason.to_string());
+    } else if remainder_canceled {
+        report = report.with_cancel_reason("Unfilled remainder canceled".to_string());
     }
 
-    report = report.with_price(price);
+    if !matches!(
+        venue_status,
+        OrderStatus::Filled | OrderStatus::PartiallyFilled
+    ) {
+        let price = parse_price(order.order.limit_px, instrument, "order.limitPx")?;
+        report = report.with_price(price);
+    }
 
     if is_conditional && let Some(trigger_px) = order.order.trigger_px {
         let trigger_price = parse_price(trigger_px, instrument, "order.triggerPx")?;
@@ -796,6 +808,46 @@ mod tests {
 
         assert_eq!(report.order_status, OrderStatus::Rejected);
         assert_eq!(report.cancel_reason.as_deref(), Some(expected_reason));
+    }
+
+    #[rstest]
+    #[case("Ioc", "0.005", OrderStatus::Canceled, "0.010")]
+    #[case("Gtc", "0.005", OrderStatus::Canceled, "0.010")]
+    #[case("Ioc", "0.0", OrderStatus::Filled, "0.015")]
+    #[case("Ioc", "0.0001", OrderStatus::Filled, "0.015")]
+    fn test_parse_ws_order_status_report_filled_with_remainder(
+        #[case] tif: &str,
+        #[case] sz: &str,
+        #[case] expected_status: OrderStatus,
+        #[case] expected_filled: &str,
+    ) {
+        let order_data: WsOrderData = serde_json::from_value(serde_json::json!({
+            "order": {
+                "coin": "BTC", "side": "B", "limitPx": "50000.0", "sz": sz,
+                "oid": 12345, "timestamp": 1_704_470_400_000_u64, "origSz": "0.015",
+                "cloid": "test-ioc-partial", "tif": tif,
+            },
+            "status": "filled",
+            "statusTimestamp": 1_704_470_400_000_u64,
+        }))
+        .unwrap();
+
+        let report = parse_ws_order_status_report(
+            &order_data,
+            &create_test_instrument(),
+            AccountId::new("HYPERLIQUID-001"),
+            UnixNanos::default(),
+        )
+        .unwrap();
+
+        assert_eq!(report.order_status, expected_status);
+        assert_eq!(report.quantity, Quantity::from("0.015"));
+        assert_eq!(report.filled_qty, Quantity::from(expected_filled));
+        assert!(report.price.is_none());
+        assert_eq!(
+            report.cancel_reason.as_deref(),
+            (expected_status == OrderStatus::Canceled).then_some("Unfilled remainder canceled")
+        );
     }
 
     #[rstest]

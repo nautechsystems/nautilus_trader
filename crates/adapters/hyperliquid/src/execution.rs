@@ -7253,16 +7253,21 @@ mod tests {
     }
 
     #[rstest]
-    #[case::fill_before_status(2, None, "0.00005")]
-    #[case::status_before_fill(0, None, "0.00005")]
-    #[case::status_between_fills(1, None, "0.00005")]
-    #[case::dispatch_fill_evidence(2, None, "0")]
-    #[case::post_before_fill(0, Some(true), "0.00005")]
-    #[case::post_after_fill(2, Some(true), "0")]
-    #[case::post_success_before_fill(0, Some(false), "0.00005")]
-    #[case::post_success_after_fill(2, Some(false), "0.00005")]
+    #[case::fill_before_status(OrderStatus::Rejected, 2, None, "0.00005")]
+    #[case::status_before_fill(OrderStatus::Rejected, 0, None, "0.00005")]
+    #[case::status_between_fills(OrderStatus::Rejected, 1, None, "0.00005")]
+    #[case::dispatch_fill_evidence(OrderStatus::Rejected, 2, None, "0")]
+    #[case::post_before_fill(OrderStatus::Rejected, 0, Some(true), "0.00005")]
+    #[case::post_after_fill(OrderStatus::Rejected, 2, Some(true), "0")]
+    #[case::post_success_before_fill(OrderStatus::Rejected, 0, Some(false), "0.00005")]
+    #[case::post_success_after_fill(OrderStatus::Rejected, 2, Some(false), "0.00005")]
+    #[case::cancel_fill_before_status(OrderStatus::Canceled, 2, None, "0.00005")]
+    #[case::cancel_status_before_fill(OrderStatus::Canceled, 0, None, "0.00005")]
+    #[case::cancel_status_between_fills(OrderStatus::Canceled, 1, None, "0.00005")]
+    #[case::cancel_post_success_before_fill(OrderStatus::Canceled, 0, Some(false), "0.00005")]
     #[tokio::test]
     async fn test_partial_fill_rejection_preserves_order_and_position(
+        #[case] status: OrderStatus,
         #[case] fills_before_status: usize,
         #[case] post_rejection: Option<bool>,
         #[case] report_filled_qty: &str,
@@ -7343,8 +7348,11 @@ mod tests {
             fills.push(fill);
         }
 
-        let mut rejection = make_status_report(Some(cid.as_str()), "100", OrderStatus::Rejected);
+        let mut rejection = make_status_report(Some(cid.as_str()), "100", status);
         rejection.filled_qty = Quantity::from(report_filled_qty);
+        if status == OrderStatus::Canceled {
+            rejection.cancel_reason = Some("Unfilled remainder canceled".to_string());
+        }
 
         let mut reports: Vec<_> = fills[..fills_before_status]
             .iter()
@@ -7466,7 +7474,14 @@ mod tests {
             match event {
                 ExecutionEvent::Order(event) => {
                     assert!(!matches!(event, OrderEventAny::Rejected(_)));
-                    terminal_count += usize::from(matches!(event, OrderEventAny::Canceled(_)));
+                    if let OrderEventAny::Canceled(canceled) = &event {
+                        assert_eq!(
+                            canceled.reason,
+                            (status == OrderStatus::Canceled)
+                                .then(|| Ustr::from("Unfilled remainder canceled")),
+                        );
+                        terminal_count += 1;
+                    }
                     engine.process(&event);
                 }
                 ExecutionEvent::Report(report) => engine.reconcile_execution_report(&report),
