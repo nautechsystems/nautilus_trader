@@ -436,7 +436,9 @@ impl FeedHandler {
                             self.unsubscribe(subscriptions).await;
                         }
                         HandlerCommand::Resubscribe { subscription } => {
-                            if self.subscriptions.all_topics().contains(&subscription_to_key(&subscription)) {
+                            let key = subscription_to_key(&subscription);
+                            if self.subscriptions.all_topics().contains(&key) {
+                                self.subscriptions.mark_failure(&key);
                                 self.unsubscribe(vec![subscription.clone()]).await;
                                 self.subscribe(vec![subscription]).await;
                             }
@@ -585,11 +587,12 @@ impl FeedHandler {
                         Message::Text(text) => {
                             if text == RECONNECTED {
                                 let epoch = self.client.as_ref().map_or(0, WebSocketClient::connection_epoch);
-                                if epoch != self.connection_epoch {
-                                    self.connection_subscriptions.clear();
-                                    self.pending_unsubscribe_acks.clear();
-                                    self.connection_epoch = epoch;
+                                if self.client.is_some() && epoch == self.connection_epoch {
+                                    continue;
                                 }
+                                self.connection_subscriptions.clear();
+                                self.pending_unsubscribe_acks.clear();
+                                self.connection_epoch = epoch;
                                 self.compact_books.clear();
                                 log::info!("Received RECONNECTED sentinel");
                                 return Some(NautilusWsMessage::Reconnected);
@@ -2228,7 +2231,7 @@ pub(super) mod tests {
     };
 
     use ahash::{AHashMap, AHashSet};
-    use futures_util::FutureExt;
+    use futures_util::{FutureExt, StreamExt};
     use log::{Level, LevelFilter, Log, Metadata, Record};
     use nautilus_common::cache::fifo::FifoCacheMap;
     use nautilus_core::{AtomicTime, nanos::UnixNanos};
@@ -2243,7 +2246,7 @@ pub(super) mod tests {
         RECONNECTED,
         error::SendError,
         retry::{RetryConfig, RetryError, RetryManager},
-        websocket::SubscriptionState,
+        websocket::{SubscriptionState, WebSocketClient, WebSocketConfig},
     };
     use parking_lot::Mutex;
     use rstest::rstest;
@@ -2425,6 +2428,33 @@ pub(super) mod tests {
         );
         handler.instruments.insert(Ustr::from("BTC"), btc_perp());
         handler
+    }
+
+    #[tokio::test]
+    async fn reconnect_marker_is_ignored_for_an_adopted_epoch() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut socket = tokio_tungstenite::accept_async(socket).await.unwrap();
+            while socket.next().await.is_some() {}
+        });
+        let client = WebSocketClient::builder()
+            .config(WebSocketConfig::builder().url(url).build().unwrap())
+            .message_handler(Arc::new(|_| {}))
+            .connect()
+            .await
+            .unwrap();
+        let mut handler = compact_handler();
+        handler.connection_epoch = client.connection_epoch();
+        handler.client = Some(client);
+        let (raw_tx, raw_rx) = tokio::sync::mpsc::unbounded_channel();
+        handler.raw_rx = raw_rx;
+        raw_tx.send(Message::Text(RECONNECTED.into())).unwrap();
+
+        assert!(handler.next().now_or_never().is_none());
+        handler.client.as_ref().unwrap().disconnect().await;
+        server.abort();
     }
 
     #[rstest]
