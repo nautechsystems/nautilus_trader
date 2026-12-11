@@ -248,6 +248,7 @@ pub(super) struct FeedHandler {
     client: Option<WebSocketClient>,
     connection_epoch: u64,
     connection_subscriptions: AHashSet<String>,
+    pending_unsubscribe_acks: AHashMap<String, usize>,
     cmd_rx: tokio::sync::mpsc::UnboundedReceiver<HandlerCommand>,
     cmd_tx: Arc<tokio::sync::RwLock<tokio::sync::mpsc::UnboundedSender<HandlerCommand>>>,
     raw_rx: tokio::sync::mpsc::UnboundedReceiver<Message>,
@@ -307,6 +308,7 @@ impl FeedHandler {
             client: None,
             connection_epoch: 0,
             connection_subscriptions: AHashSet::new(),
+            pending_unsubscribe_acks: AHashMap::new(),
             cmd_rx,
             cmd_tx,
             raw_rx,
@@ -585,6 +587,7 @@ impl FeedHandler {
                                 let epoch = self.client.as_ref().map_or(0, WebSocketClient::connection_epoch);
                                 if epoch != self.connection_epoch {
                                     self.connection_subscriptions.clear();
+                                    self.pending_unsubscribe_acks.clear();
                                     self.connection_epoch = epoch;
                                 }
                                 self.compact_books.clear();
@@ -610,6 +613,18 @@ impl FeedHandler {
                                         match data.method.as_str() {
                                             "subscribe" => self.subscriptions.confirm_subscribe(&key),
                                             "unsubscribe" => {
+                                                let completed = self.pending_unsubscribe_acks.get_mut(&key)
+                                                    .is_some_and(|pending| {
+                                                        *pending -= 1;
+                                                        *pending == 0
+                                                    });
+                                                if !completed {
+                                                    continue;
+                                                }
+                                                self.pending_unsubscribe_acks.remove(&key);
+                                                if self.connection_subscriptions.contains(&key) {
+                                                    continue;
+                                                }
                                                 let _guard = self.cmd_tx.write().await;
                                                 let was_pending = self
                                                     .subscriptions
@@ -960,6 +975,10 @@ impl FeedHandler {
                 subscription: subscription.clone(),
             };
             self.send_book_request(&request, rate_keys, epoch).await?;
+            *self
+                .pending_unsubscribe_acks
+                .entry(key.clone())
+                .or_default() += 1;
             self.connection_subscriptions.remove(&key);
         }
 
@@ -981,7 +1000,9 @@ impl FeedHandler {
             if !self.connection_subscriptions.contains(&key) {
                 let _guard = self.cmd_tx.write().await;
 
-                if !self.subscriptions.all_topics().contains(&key) {
+                if !self.pending_unsubscribe_acks.contains_key(&key)
+                    && !self.subscriptions.all_topics().contains(&key)
+                {
                     self.subscriptions.confirm_unsubscribe(&key);
                     self.rate_limits.release_subscription(self.client_id, &key);
                 }
@@ -997,6 +1018,10 @@ impl FeedHandler {
                         self.compact_write_failed(compact);
                         log::error!("Error unsubscribing from {key}: {e}");
                     } else {
+                        *self
+                            .pending_unsubscribe_acks
+                            .entry(key.clone())
+                            .or_default() += 1;
                         self.connection_subscriptions.remove(&key);
                     }
                 }
@@ -2203,6 +2228,7 @@ pub(super) mod tests {
     };
 
     use ahash::{AHashMap, AHashSet};
+    use futures_util::FutureExt;
     use log::{Level, LevelFilter, Log, Metadata, Record};
     use nautilus_common::cache::fifo::FifoCacheMap;
     use nautilus_core::{AtomicTime, nanos::UnixNanos};
@@ -3586,9 +3612,8 @@ pub(super) mod tests {
             Arc::clone(&limits),
             1,
         );
-        raw_tx
-            .send(Message::Text(
-                json!({
+        let ack = Message::Text(
+            json!({
                     "channel": "subscriptionResponse",
                     "data": {
                         "method": "unsubscribe",
@@ -3597,11 +3622,40 @@ pub(super) mod tests {
                             "coin": "RELEASED",
                         },
                     },
-                })
-                .to_string()
-                .into(),
-            ))
+            })
+            .to_string()
+            .into(),
+        );
+        let probe = SubscriptionRequest::Trades {
+            coin: Ustr::from("PENDING-ACK"),
+        };
+
+        // A temporary teardown's ACK must not settle a later final unsubscribe
+        handler
+            .connection_subscriptions
+            .insert(released_key.clone());
+        handler
+            .pending_unsubscribe_acks
+            .insert(released_key.clone(), 1);
+        raw_tx.send(ack.clone()).unwrap();
+        assert!(handler.next().now_or_never().is_none());
+        assert!(limits.reserve_subscription(2, &probe).is_err());
+
+        // A repeated unsubscribe must wait for all outstanding wire teardowns
+        handler.connection_subscriptions.remove(&released_key);
+        handler.pending_unsubscribe_acks.insert(released_key, 2);
+        cmd_tx
+            .send(HandlerCommand::Unsubscribe {
+                subscriptions: vec![released],
+            })
             .unwrap();
+        assert!(handler.next().now_or_never().is_none());
+        assert!(limits.reserve_subscription(2, &probe).is_err());
+        raw_tx.send(ack.clone()).unwrap();
+        assert!(handler.next().now_or_never().is_none());
+        assert!(limits.reserve_subscription(2, &probe).is_err());
+
+        raw_tx.send(ack).unwrap();
         drop(raw_tx);
         drop(cmd_tx);
 
