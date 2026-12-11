@@ -443,7 +443,8 @@ impl HyperliquidWebSocketClient {
         let account_id = self.account_id;
         let subscriptions = self.subscriptions.clone();
         let book_streams = self.book_streams.clone();
-        let cmd_tx_for_reconnect = Arc::clone(&self.cmd_tx);
+        let cmd_tx_for_reconnect = cmd_tx.clone();
+        let command_sender = Arc::clone(&self.cmd_tx);
         let cloid_cache = Arc::clone(&self.cloid_cache);
         let post_router = Arc::clone(&self.post_router);
         let rate_limits = Arc::clone(&self.rate_limits);
@@ -454,7 +455,7 @@ impl HyperliquidWebSocketClient {
             let mut handler = FeedHandler::new(
                 signal,
                 cmd_rx,
-                Arc::clone(&cmd_tx_for_reconnect),
+                Arc::clone(&command_sender),
                 raw_rx,
                 out_tx,
                 account_id,
@@ -465,7 +466,7 @@ impl HyperliquidWebSocketClient {
                 client_id,
             );
 
-            let resubscribe_all = |cmd_tx: &tokio::sync::mpsc::UnboundedSender<HandlerCommand>| {
+            let resubscribe_all = || {
                 let topics = subscriptions.all_topics();
                 if topics.is_empty() {
                     log::debug!("No active subscriptions to restore after reconnection");
@@ -498,7 +499,7 @@ impl HyperliquidWebSocketClient {
                                 *mantissa = options.mantissa;
                             }
 
-                            if let Err(e) = cmd_tx.send(HandlerCommand::Subscribe {
+                            if let Err(e) = cmd_tx_for_reconnect.send(HandlerCommand::Subscribe {
                                 subscriptions: vec![subscription],
                             }) {
                                 log::error!("Failed to send resubscribe command: {e}");
@@ -517,15 +518,14 @@ impl HyperliquidWebSocketClient {
                 match handler.next().await {
                     Some(NautilusWsMessage::Reconnected) => {
                         log::info!("WebSocket reconnected");
-                        let cmd_tx = cmd_tx_for_reconnect.write().await;
+                        let _guard = command_sender.write().await;
                         let pending_unsubscribe = subscriptions.pending_unsubscribe_topics();
                         rate_limits.release_subscriptions(
                             client_id,
                             pending_unsubscribe.iter().map(String::as_str),
                         );
                         subscriptions.reset_after_reconnect();
-                        resubscribe_all(&cmd_tx);
-                        drop(cmd_tx);
+                        resubscribe_all();
 
                         if handler.send(NautilusWsMessage::Reconnected).is_err() {
                             if handler.is_stopped() {
@@ -4186,9 +4186,6 @@ pub(crate) mod tests {
             n_sig_figs: Some(5),
             mantissa: Some(2),
         };
-        client
-            .send_subscription(&cmd_tx, subscription.clone())
-            .unwrap();
         let _write = client
             .enqueue_book_write(
                 &cmd_tx,
