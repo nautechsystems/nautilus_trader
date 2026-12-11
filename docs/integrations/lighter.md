@@ -965,6 +965,9 @@ While the WebSocket stays connected, `query_order` checks the signed transaction
 market or IOC limit order without a venue order ID. It uses the receipt to find the exact terminal
 order and recover its outcome. If the terminal row or a fully filled order's trade history is still
 incomplete, the order stays in `SUBMITTED` for a later query.
+If an acknowledgement arrives after nonce recovery releases the transaction's nonce, the adapter
+uses its receipt probe to identify the order. If the probe exhausts its retries, later reports stay
+deferred until the venue order ID is known, for example from a private account update.
 
 Resolved or superseded cancels stop their probes, including requests waiting for REST quota.
 When a cancel transaction executes, recovery retries missing or nonterminal order status within the same three lookups.
@@ -1487,19 +1490,23 @@ subscriptions start replaying.
 
 ### Nonce recovery
 
-Execution reconnect fetches a nonce baseline from `GET /api/v1/nextNonce`. Single submit, modify, and cancel
-commands cannot sign until refresh or its background retry installs the new connection's baseline.
-Batch commands wait for readiness, including those received during refresh.
+Automatic WebSocket reconnect and invalid-nonce recovery fetch a baseline from `GET /api/v1/nextNonce`.
+While the venue nonce overlaps an unanswered transaction, single commands that sign transactions are
+denied and batch commands wait. Recovery resumes when the venue nonce advances, a matching receipt
+confirms a failed create or account-wide cancellation, or the signed transaction expires. Expiry
+recovery waits for a clock margin before reading the venue nonce again. Keep the execution host clock
+synchronized.
 
 Within a session:
 
 - Admission acknowledgements and applied transaction updates advance the local nonce window.
-- A definitive rejection or pre-handoff failure rolls back its nonce only while that nonce is the latest
-  issued and above the local baseline.
+- A definitive rejection or pre-handoff failure rolls back its nonce only while its transaction holds
+  the most recent allocation.
 - Stale state triggers a `GET /api/v1/nextNonce` resync.
 
-Outcomes that may have reached the venue retain their pending nonce and order identity for WebSocket
-or reconciliation recovery.
+Use one execution writer per API key, including maintenance tools. Nonce tracking is local to the
+execution session. After stopping the client, reconcile outstanding transactions before reusing
+the same API key.
 
 ### Account stream readiness
 

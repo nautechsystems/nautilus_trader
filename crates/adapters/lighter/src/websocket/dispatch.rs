@@ -118,6 +118,7 @@ pub(crate) struct OrderIdentity {
 struct OrderIdentityBinding {
     venue_order_id: Option<VenueOrderId>,
     submission_nonce: Option<i64>,
+    require_venue_order_id: bool,
     external_venue_ids: AHashSet<VenueOrderId>,
     create_resolution: CreateResolution,
     trigger_price: Option<Price>,
@@ -579,6 +580,7 @@ pub(crate) struct PendingSendTx {
     pub(crate) kind: PendingSendTxKind,
     pub(crate) submitted_at: UnixNanos,
     pub(crate) nonce: i64,
+    pub(crate) nonce_hold_until: Option<i64>,
     pub(crate) nonce_allocation_id: u64,
     pub(crate) api_key_index: u8,
     pub(crate) tx_hash: String,
@@ -619,17 +621,30 @@ pub(crate) enum PendingSendTxKind {
 }
 
 impl PendingSendTxKind {
+    fn ioc_create(&self) -> Option<(&OrderAny, i64)> {
+        let Self::Create {
+            order,
+            client_order_index,
+        } = self
+        else {
+            return None;
+        };
+
+        (!order.is_post_only()
+            && (order.order_type() == OrderType::Market
+                || (order.order_type() == OrderType::Limit
+                    && order.time_in_force() == TimeInForce::Ioc)))
+            .then_some((order.as_ref(), *client_order_index))
+    }
+
     pub(crate) fn is_ioc_create_for(
         &self,
         instrument_id: InstrumentId,
         client_order_id: ClientOrderId,
     ) -> bool {
-        matches!(self, Self::Create { order, .. }
-            if order.instrument_id() == instrument_id
-                && order.client_order_id() == client_order_id
-                && !order.is_post_only()
-                && (order.order_type() == OrderType::Market
-                    || (order.order_type() == OrderType::Limit && order.time_in_force() == TimeInForce::Ioc)))
+        self.ioc_create().is_some_and(|(order, _)| {
+            order.instrument_id() == instrument_id && order.client_order_id() == client_order_id
+        })
     }
 
     pub(crate) fn creates(&self) -> impl Iterator<Item = (&OrderAny, i64)> {
@@ -1387,7 +1402,7 @@ impl WsDispatchState {
         queue.remove(position)
     }
 
-    /// Remove a pending entry by connection epoch and nonce.
+    #[cfg(test)]
     pub(crate) fn remove_pending_sendtx_by_nonce(
         &self,
         connection_epoch: u64,
@@ -1418,14 +1433,28 @@ impl WsDispatchState {
         q.remove(pos)
     }
 
-    /// Drain pending entries owned by one disconnected connection.
-    pub(crate) fn drain_pending_sendtx(&self, connection_epoch: u64) -> Vec<PendingSendTx> {
-        let mut queue = self.pending_sendtx.lock();
-        let (drained, retained) = std::mem::take(&mut *queue)
-            .into_iter()
-            .partition(|pending| pending.connection_epoch == connection_epoch);
-        *queue = retained;
-        drained.into()
+    pub(crate) fn release_pending_nonce(&self, api_key_index: u8, nonce: i64, tx_hash: &str) {
+        if let Some(pending) = self.pending_sendtx.lock().iter_mut().find(|pending| {
+            pending.api_key_index == api_key_index
+                && pending.nonce == nonce
+                && tx_hash_matches(&pending.tx_hash, tx_hash)
+        }) {
+            self.release_nonce_hold(pending);
+        }
+    }
+
+    pub(crate) fn release_nonce_hold(&self, pending: &mut PendingSendTx) {
+        if let Some((order, client_order_index)) = pending.kind.ioc_create()
+            && let Some(identity) = self.order_identities.get(&order.client_order_id())
+            && identity.client_order_index == client_order_index
+        {
+            let mut binding = identity.binding.lock();
+            if binding.submission_nonce == Some(pending.nonce) {
+                binding.require_venue_order_id = true;
+            }
+        }
+
+        pending.nonce_hold_until = None;
     }
 
     pub(crate) fn take_pending_sendtx(&self) -> Vec<PendingSendTx> {
@@ -3166,13 +3195,18 @@ impl OrderReportLookup {
                     .and_then(|voi| voi.as_str().parse::<i64>().ok())
             });
 
+        // Check the queue first so a concurrent acknowledgement cannot hide the guard
         if target_venue_index.is_none()
             && let Some(cloid) = client_order_id
-            && dispatch
+            && (dispatch
                 .pending_sendtx
                 .lock()
                 .iter()
                 .any(|pending| pending.kind.is_ioc_create_for(instrument_id, *cloid))
+                || dispatch.order_identity(cloid).is_some_and(|identity| {
+                    identity.instrument_id == instrument_id
+                        && identity.binding.lock().require_venue_order_id
+                }))
         {
             anyhow::bail!("Lighter order report deferred pending the unanswered IOC receipt");
         }
@@ -3798,6 +3832,16 @@ mod tests {
 
         pub(crate) fn pop_pending_sendtx_head(&self) -> Option<PendingSendTx> {
             self.pending_sendtx.lock().pop_front()
+        }
+
+        /// Drain pending entries owned by one disconnected connection.
+        pub(crate) fn drain_pending_sendtx(&self, connection_epoch: u64) -> Vec<PendingSendTx> {
+            let mut queue = self.pending_sendtx.lock();
+            let (drained, retained) = std::mem::take(&mut *queue)
+                .into_iter()
+                .partition(|pending| pending.connection_epoch == connection_epoch);
+            *queue = retained;
+            drained.into()
         }
 
         pub(crate) fn pending_sendtx_len(&self) -> usize {
@@ -5529,6 +5573,7 @@ mod tests {
             },
             submitted_at: UnixNanos::from(submitted_at_ns),
             nonce,
+            nonce_hold_until: Some(i64::MAX),
             nonce_allocation_id: 0,
             api_key_index: 0,
             tx_hash: format!("hash{nonce:02x}"),
@@ -5542,6 +5587,7 @@ mod tests {
             kind: PendingSendTxKind::Other,
             submitted_at: UnixNanos::from(submitted_at_ns),
             nonce,
+            nonce_hold_until: Some(i64::MAX),
             nonce_allocation_id: 0,
             api_key_index: 0,
             tx_hash: format!("hash{nonce:02x}"),
