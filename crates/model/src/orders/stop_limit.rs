@@ -671,7 +671,6 @@ mod tests {
 
     #[rstest]
     fn test_initialize(audusd_sim: CurrencyPair) {
-        // ---------------------------------------------------------------------
         let order = OrderTestBuilder::new(OrderType::StopLimit)
             .instrument_id(audusd_sim.id)
             .side(OrderSide::Buy)

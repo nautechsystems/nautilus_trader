@@ -157,10 +157,6 @@ async fn send_book_gap_frames(
     }
 }
 
-// ------------------------------------------------------------------------------------------------
-// Test Server State
-// ------------------------------------------------------------------------------------------------
-
 #[derive(Clone, Default)]
 struct TestServerState {
     connection_count: Arc<tokio::sync::Mutex<usize>>,
@@ -199,10 +195,6 @@ impl TestServerState {
         self.subscription_events.lock().await.clear();
     }
 }
-
-// ------------------------------------------------------------------------------------------------
-// Mock WebSocket Handler
-// ------------------------------------------------------------------------------------------------
 
 async fn handle_ws_upgrade(
     ws: WebSocketUpgrade,

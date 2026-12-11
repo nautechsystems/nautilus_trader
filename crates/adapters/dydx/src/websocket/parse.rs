@@ -502,10 +502,6 @@ fn convert_ws_position_to_http(
     })
 }
 
-// ---------------------------------------------------------------------------
-//  Market data parsing functions
-// ---------------------------------------------------------------------------
-
 /// Parses an orderbook snapshot into [`OrderBookDeltas`].
 ///
 /// # Errors

@@ -135,7 +135,6 @@ impl OrderTestBuilder {
         self.trader_id.unwrap_or_else(TraderId::test_default)
     }
 
-    // ----------- StrategyId ----------
     pub fn strategy_id(&mut self, strategy_id: StrategyId) -> &mut Self {
         self.strategy_id = Some(strategy_id);
         self
@@ -145,7 +144,6 @@ impl OrderTestBuilder {
         self.strategy_id.unwrap_or_else(StrategyId::test_default)
     }
 
-    // ----------- InstrumentId ----------
     pub fn instrument_id(&mut self, instrument_id: InstrumentId) -> &mut Self {
         self.instrument_id = Some(instrument_id);
         self
@@ -155,7 +153,6 @@ impl OrderTestBuilder {
         self.instrument_id.expect("Instrument ID not set")
     }
 
-    // ----------- ClientOrderId ----------
     pub fn client_order_id(&mut self, client_order_id: ClientOrderId) -> &mut Self {
         self.client_order_id = Some(client_order_id);
         self
@@ -166,7 +163,6 @@ impl OrderTestBuilder {
             .unwrap_or_else(ClientOrderId::test_default)
     }
 
-    // ----------- OrderSide ----------
     pub fn side(&mut self, side: OrderSide) -> &mut Self {
         self.side = Some(side);
         self
@@ -176,7 +172,6 @@ impl OrderTestBuilder {
         self.side.unwrap_or(OrderSide::Buy)
     }
 
-    // ----------- Quantity ----------
     pub fn quantity(&mut self, quantity: Quantity) -> &mut Self {
         self.quantity = Some(quantity);
         self
@@ -186,7 +181,6 @@ impl OrderTestBuilder {
         self.quantity.expect("Order quantity not set")
     }
 
-    // ----------- Price ----------
     pub fn price(&mut self, price: Price) -> &mut Self {
         self.price = Some(price);
         self
@@ -196,7 +190,6 @@ impl OrderTestBuilder {
         self.price.expect("Price not set")
     }
 
-    // ----------- TriggerPrice ----------
     pub fn trigger_price(&mut self, trigger_price: Price) -> &mut Self {
         self.trigger_price = Some(trigger_price);
         self
@@ -206,7 +199,6 @@ impl OrderTestBuilder {
         self.trigger_price.expect("Trigger price not set")
     }
 
-    // ----------- ActivationPrice ----------
     pub fn activation_price(&mut self, activation_price: Price) -> &mut Self {
         self.activation_price = Some(activation_price);
         self
@@ -216,7 +208,6 @@ impl OrderTestBuilder {
         self.activation_price
     }
 
-    // ----------- TriggerType ----------
     pub fn trigger_type(&mut self, trigger_type: TriggerType) -> &mut Self {
         self.trigger_type = Some(trigger_type);
         self
@@ -226,7 +217,6 @@ impl OrderTestBuilder {
         self.trigger_type.unwrap_or(TriggerType::Default)
     }
 
-    // ----------- LimitOffset ----------
     pub fn limit_offset(&mut self, limit_offset: Decimal) -> &mut Self {
         self.limit_offset = Some(limit_offset);
         self
@@ -236,7 +226,6 @@ impl OrderTestBuilder {
         self.limit_offset.expect("Limit offset not set")
     }
 
-    // ----------- TrailingOffset ----------
     pub fn trailing_offset(&mut self, trailing_offset: Decimal) -> &mut Self {
         self.trailing_offset = Some(trailing_offset);
         self
@@ -246,7 +235,6 @@ impl OrderTestBuilder {
         self.trailing_offset.expect("Trailing offset not set")
     }
 
-    // ----------- TrailingOffsetType ----------
     pub fn trailing_offset_type(&mut self, trailing_offset_type: TrailingOffsetType) -> &mut Self {
         self.trailing_offset_type = Some(trailing_offset_type);
         self
@@ -257,7 +245,6 @@ impl OrderTestBuilder {
             .expect("Trailing offset type not set")
     }
 
-    // ----------- TimeInForce ----------
     pub fn time_in_force(&mut self, time_in_force: TimeInForce) -> &mut Self {
         self.time_in_force = Some(time_in_force);
         self
@@ -267,7 +254,6 @@ impl OrderTestBuilder {
         self.time_in_force.unwrap_or(TimeInForce::Gtc)
     }
 
-    // ----------- ExpireTime ----------
     pub fn expire_time(&mut self, expire_time: UnixNanos) -> &mut Self {
         self.expire_time = Some(expire_time);
         self
@@ -277,7 +263,6 @@ impl OrderTestBuilder {
         self.expire_time
     }
 
-    // ----------- DisplayQty ----------
     pub fn display_qty(&mut self, display_qty: Quantity) -> &mut Self {
         self.display_qty = Some(display_qty);
         self
@@ -287,7 +272,6 @@ impl OrderTestBuilder {
         self.display_qty
     }
 
-    // ----------- EmulationTrigger ----------
     pub fn emulation_trigger(&mut self, emulation_trigger: TriggerType) -> &mut Self {
         self.emulation_trigger = Some(emulation_trigger);
         self
@@ -297,7 +281,6 @@ impl OrderTestBuilder {
         self.emulation_trigger
     }
 
-    // ----------- TriggerInstrumentId ----------
     pub fn trigger_instrument_id(&mut self, trigger_instrument_id: InstrumentId) -> &mut Self {
         self.trigger_instrument_id = Some(trigger_instrument_id);
         self
@@ -307,7 +290,6 @@ impl OrderTestBuilder {
         self.trigger_instrument_id
     }
 
-    // ----------- OrderListId ----------
     pub fn order_list_id(&mut self, order_list_id: OrderListId) -> &mut Self {
         self.order_list_id = Some(order_list_id);
         self
@@ -317,7 +299,6 @@ impl OrderTestBuilder {
         self.order_list_id
     }
 
-    // ----------- LinkedOrderIds ----------
     pub fn linked_order_ids(&mut self, linked_order_ids: Vec<ClientOrderId>) -> &mut Self {
         self.linked_order_ids = Some(linked_order_ids);
         self
@@ -327,7 +308,6 @@ impl OrderTestBuilder {
         self.linked_order_ids.clone()
     }
 
-    // ----------- ParentOrderId ----------
     pub fn parent_order_id(&mut self, parent_order_id: ClientOrderId) -> &mut Self {
         self.parent_order_id = Some(parent_order_id);
         self
@@ -337,7 +317,6 @@ impl OrderTestBuilder {
         self.parent_order_id
     }
 
-    // ----------- ExecAlgorithmId ----------
     pub fn exec_algorithm_id(&mut self, exec_algorithm_id: ExecAlgorithmId) -> &mut Self {
         self.exec_algorithm_id = Some(exec_algorithm_id);
         self
@@ -347,7 +326,6 @@ impl OrderTestBuilder {
         self.exec_algorithm_id
     }
 
-    // ----------- ExecAlgorithmParams ----------
     pub fn exec_algorithm_params(
         &mut self,
         exec_algorithm_params: IndexMap<Ustr, Ustr>,
@@ -360,7 +338,6 @@ impl OrderTestBuilder {
         self.exec_algorithm_params.clone()
     }
 
-    // ----------- ExecSpawnId ----------
     pub fn exec_spawn_id(&mut self, exec_spawn_id: ClientOrderId) -> &mut Self {
         self.exec_spawn_id = Some(exec_spawn_id);
         self
@@ -370,7 +347,6 @@ impl OrderTestBuilder {
         self.exec_spawn_id
     }
 
-    // ----------- Tags ----------
     pub fn tags(&mut self, tags: Vec<Ustr>) -> &mut Self {
         self.tags = Some(tags);
         self
@@ -380,7 +356,6 @@ impl OrderTestBuilder {
         self.tags.clone()
     }
 
-    // ----------- InitId ----------
     pub fn init_id(&mut self, init_id: UUID4) -> &mut Self {
         self.init_id = Some(init_id);
         self
@@ -390,7 +365,6 @@ impl OrderTestBuilder {
         self.init_id.unwrap_or_default()
     }
 
-    // ----------- TsInit ----------
     pub fn ts_init(&mut self, ts_init: UnixNanos) -> &mut Self {
         self.ts_init = Some(ts_init);
         self
@@ -400,7 +374,6 @@ impl OrderTestBuilder {
         self.ts_init.unwrap_or_default()
     }
 
-    // ----------- ReduceOnly ----------
     pub fn reduce_only(&mut self, reduce_only: bool) -> &mut Self {
         self.reduce_only = Some(reduce_only);
         self
@@ -410,7 +383,6 @@ impl OrderTestBuilder {
         self.reduce_only.unwrap_or(false)
     }
 
-    // ----------- PostOnly ----------
     pub fn post_only(&mut self, post_only: bool) -> &mut Self {
         self.post_only = Some(post_only);
         self
@@ -420,7 +392,6 @@ impl OrderTestBuilder {
         self.post_only.unwrap_or(false)
     }
 
-    // ----------- QuoteQuantity ----------
     pub fn quote_quantity(&mut self, quote_quantity: bool) -> &mut Self {
         self.quote_quantity = Some(quote_quantity);
         self
@@ -430,7 +401,6 @@ impl OrderTestBuilder {
         self.quote_quantity.unwrap_or(false)
     }
 
-    // ----------- ContingencyType ----------
     pub fn contingency_type(&mut self, contingency_type: ContingencyType) -> &mut Self {
         self.contingency_type = Some(contingency_type);
         self

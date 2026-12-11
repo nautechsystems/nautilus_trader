@@ -77,10 +77,6 @@ use crate::types::{price::PriceRaw, quantity::QuantityRaw};
 #[allow(unsafe_code)]
 pub static HIGH_PRECISION_MODE: u8 = cfg!(feature = "high-precision") as u8;
 
-// -----------------------------------------------------------------------------
-// FIXED_PRECISION
-// -----------------------------------------------------------------------------
-
 #[cfg(feature = "high-precision")]
 /// The maximum fixed-point precision.
 pub const FIXED_PRECISION: u8 = 16;
@@ -98,10 +94,6 @@ pub(crate) const MAX_PRECISION: u8 = WEI_PRECISION;
 #[cfg(not(feature = "defi"))]
 pub(crate) const MAX_PRECISION: u8 = FIXED_PRECISION;
 
-// -----------------------------------------------------------------------------
-// PRECISION_BYTES (size of integer backing the fixed-point values)
-// -----------------------------------------------------------------------------
-
 #[cfg(feature = "high-precision")]
 /// The width in bytes for fixed-point value types in high-precision mode (128-bit).
 pub const PRECISION_BYTES: i32 = 16;
@@ -112,10 +104,6 @@ pub const PRECISION_BYTES: i32 = 8;
 
 /// The Arrow data type name for fixed-point value types.
 pub const FIXED_DECIMAL: &str = "Decimal128(38, 16)";
-
-// -----------------------------------------------------------------------------
-// FIXED_SCALAR
-// -----------------------------------------------------------------------------
 
 #[cfg(feature = "high-precision")]
 pub(crate) const FIXED_SCALAR_RAW: QuantityRaw = 10_000_000_000_000_000;
@@ -131,10 +119,6 @@ pub const FIXED_SCALAR: f64 = 10_000_000_000_000_000.0;
 /// The scalar value corresponding to the maximum precision (10^9).
 pub const FIXED_SCALAR: f64 = 1_000_000_000.0;
 
-// -----------------------------------------------------------------------------
-// PRECISION_DIFF_SCALAR
-// -----------------------------------------------------------------------------
-
 #[cfg(feature = "high-precision")]
 /// The scalar representing the difference between high-precision and standard-precision modes.
 pub const PRECISION_DIFF_SCALAR: f64 = 10_000_000.0; // 10^(16-9)
@@ -142,10 +126,6 @@ pub const PRECISION_DIFF_SCALAR: f64 = 10_000_000.0; // 10^(16-9)
 #[cfg(not(feature = "high-precision"))]
 /// The scalar representing the difference between high-precision and standard-precision modes.
 pub const PRECISION_DIFF_SCALAR: f64 = 1.0;
-
-// -----------------------------------------------------------------------------
-// POWERS_OF_10 (lookup table for fast validation)
-// -----------------------------------------------------------------------------
 
 /// Precomputed powers of 10 for fast scale lookup.
 ///
@@ -177,8 +157,6 @@ const _: () = assert!(
     (FIXED_PRECISION as usize) < POWERS_OF_10.len(),
     "FIXED_PRECISION exceeds POWERS_OF_10 table size"
 );
-
-// -----------------------------------------------------------------------------
 
 /// The maximum precision that can be safely used with f64-based constructors.
 ///
@@ -464,10 +442,6 @@ const _: () = {
     assert!(max_remainder.checked_mul(max_remainder).is_some());
 };
 
-// -----------------------------------------------------------------------------
-// Raw value validation
-// -----------------------------------------------------------------------------
-
 /// Returns `true` if validation should be skipped, `false` to proceed.
 ///
 /// Validation is skipped when precision >= `FIXED_PRECISION` because every bit of the raw
@@ -639,9 +613,6 @@ pub fn check_fixed_raw_i64(raw: i64, precision: u8) -> anyhow::Result<()> {
     Ok(())
 }
 
-// -----------------------------------------------------------------------------
-// Raw value correction functions
-// -----------------------------------------------------------------------------
 // These functions round raw values to the nearest valid multiple of the scale
 // factor for a given precision. This is needed when reading data from catalogs
 // or other sources that may have been created with floating-point precision
@@ -1716,10 +1687,6 @@ mod tests {
         let result = fixed_u128_to_f64(value);
         assert_eq!(result, (value as f64) / FIXED_SCALAR);
     }
-
-    // -------------------------------------------------------------------------
-    // Raw value validation tests (high-precision: FIXED_PRECISION = 16)
-    // -------------------------------------------------------------------------
 
     #[rstest]
     #[case(0, 0)] // Zero is always valid

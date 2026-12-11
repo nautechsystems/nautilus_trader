@@ -96,17 +96,11 @@ use crate::deserialization::StringInput;
 #[cfg(feature = "defi")]
 use crate::types::fixed::MAX_FLOAT_PRECISION;
 
-// -----------------------------------------------------------------------------
-// QuantityRaw
-// -----------------------------------------------------------------------------
-
 #[cfg(feature = "high-precision")]
 pub type QuantityRaw = u128;
 
 #[cfg(not(feature = "high-precision"))]
 pub type QuantityRaw = u64;
-
-// -----------------------------------------------------------------------------
 
 /// The maximum raw quantity integer value.
 ///
@@ -122,10 +116,6 @@ pub static QUANTITY_RAW_MAX: QuantityRaw =
 /// The sentinel value for an unset or null quantity.
 pub const QUANTITY_UNDEF: QuantityRaw = QuantityRaw::MAX;
 
-// -----------------------------------------------------------------------------
-// QUANTITY_MAX
-// -----------------------------------------------------------------------------
-
 #[cfg(feature = "high-precision")]
 /// The maximum valid quantity value that can be represented.
 pub const QUANTITY_MAX: f64 = 34_028_236_692_093.0;
@@ -133,8 +123,6 @@ pub const QUANTITY_MAX: f64 = 34_028_236_692_093.0;
 #[cfg(not(feature = "high-precision"))]
 /// The maximum valid quantity value that can be represented.
 pub const QUANTITY_MAX: f64 = 18_446_744_073.0;
-
-// -----------------------------------------------------------------------------
 
 /// The minimum valid quantity value that can be represented.
 pub const QUANTITY_MIN: f64 = 0.0;

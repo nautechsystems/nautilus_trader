@@ -83,10 +83,6 @@ use crate::deserialization::StringInput;
 #[cfg(feature = "defi")]
 use crate::types::fixed::MAX_FLOAT_PRECISION;
 
-// -----------------------------------------------------------------------------
-// PriceRaw
-// -----------------------------------------------------------------------------
-
 // Use 128-bit integers when either `high-precision` or `defi` features are enabled. This is
 // required for the extended 18-decimal wei precision used in DeFi contexts.
 
@@ -95,8 +91,6 @@ pub type PriceRaw = i128;
 
 #[cfg(not(feature = "high-precision"))]
 pub type PriceRaw = i64;
-
-// -----------------------------------------------------------------------------
 
 /// The maximum raw price integer value.
 ///
@@ -128,10 +122,6 @@ pub const PRICE_UNDEF: PriceRaw = PriceRaw::MAX;
 /// The sentinel value for an error or invalid price.
 pub const PRICE_ERROR: PriceRaw = PriceRaw::MIN;
 
-// -----------------------------------------------------------------------------
-// PRICE_MAX
-// -----------------------------------------------------------------------------
-
 /// The maximum valid price value that can be represented.
 #[cfg(feature = "high-precision")]
 pub const PRICE_MAX: f64 = 17_014_118_346_046.0;
@@ -140,10 +130,6 @@ pub const PRICE_MAX: f64 = 17_014_118_346_046.0;
 /// The maximum valid price value that can be represented.
 pub const PRICE_MAX: f64 = 9_223_372_036.0;
 
-// -----------------------------------------------------------------------------
-// PRICE_MIN
-// -----------------------------------------------------------------------------
-
 #[cfg(feature = "high-precision")]
 /// The minimum valid price value that can be represented.
 pub const PRICE_MIN: f64 = -17_014_118_346_046.0;
@@ -151,8 +137,6 @@ pub const PRICE_MIN: f64 = -17_014_118_346_046.0;
 #[cfg(not(feature = "high-precision"))]
 /// The minimum valid price value that can be represented.
 pub const PRICE_MIN: f64 = -9_223_372_036.0;
-
-// -----------------------------------------------------------------------------
 
 /// The sentinel `Price` representing an error, returned by C FFI functions that
 /// cannot signal errors through `Option` or `Result`.

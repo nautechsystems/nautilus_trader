@@ -1,9 +1,8 @@
 # cargo-deny configuration
 # https://embarkstudios.github.io/cargo-deny/
 
-# =============================================================================
 # Dependency Graph Configuration
-# =============================================================================
+
 [graph]
 all-features = true
 no-default-features = false
@@ -11,9 +10,8 @@ no-default-features = false
 [output]
 feature-depth = 1
 
-# =============================================================================
 # Security Advisories
-# =============================================================================
+
 [advisories]
 unmaintained = "workspace"
 unused-ignored-advisory = "deny"
@@ -25,9 +23,8 @@ ignore = [
   { id = "RUSTSEC-2026-0387", reason = "crypto-bigint timing leaks in signing, accepted pending an upstream-compatible fix" },
 ]
 
-# =============================================================================
 # License Configuration
-# =============================================================================
+
 [licenses]
 # Licenses compatible with LGPL-3.0
 allow = [
@@ -77,9 +74,8 @@ license-files = []
 ignore = true
 registries = []
 
-# =============================================================================
 # Banned/Duplicate Crates
-# =============================================================================
+
 [bans]
 # Deny multiple versions of the same crate to catch new duplicates we introduce.
 # Known transitive duplicates from upstream are allowlisted in `skip` below.
@@ -188,9 +184,8 @@ skip = [
 
 skip-tree = []
 
-# =============================================================================
 # Dependency Sources
-# =============================================================================
+
 [sources]
 # Only allow dependencies from crates.io
 unknown-registry = "deny"

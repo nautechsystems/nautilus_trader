@@ -5351,7 +5351,6 @@ async fn test_request_order_status_reports_tp_sl_orders() {
     assert!(sl_report.reduce_only);
 }
 
-// -------------------------------------------------------------------------------------------------
 // User API endpoints (/v5/user/*) wire-up tests
 //
 // These tests verify the client-layer wiring of the user-management endpoints:
@@ -5362,7 +5361,6 @@ async fn test_request_order_status_reports_tp_sl_orders() {
 //   - responses decode into the typed DTOs.
 // Deserialization details are covered by the unit tests in
 // `src/http/models.rs` and are not duplicated here.
-// -------------------------------------------------------------------------------------------------
 
 #[derive(Clone, Default)]
 struct UserApiCapture {
@@ -6038,10 +6036,6 @@ async fn test_fetch_all_sub_api_keys_walks_cursor() {
         "second page must carry cursor: {log:?}"
     );
 }
-
-// -------------------------------------------------------------------------------------------------
-// Withdrawal endpoints (/v5/asset/withdraw/*) tests
-// -------------------------------------------------------------------------------------------------
 
 #[derive(Clone, Default)]
 struct WithdrawServerState {

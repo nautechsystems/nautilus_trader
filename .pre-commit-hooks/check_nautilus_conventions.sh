@@ -2,11 +2,10 @@
 # Enforces Nautilus conventions:
 # 1. Nautilus domain types should not be fully qualified in code
 #    (identifiers, data types, enums, etc. should be imported and used directly)
-# 2. Box-style banner comments are not allowed
-# 3. std::fmt conventions: import Debug/Display (use as `impl Debug`/`impl Display`),
+# 2. std::fmt conventions: import Debug/Display (use as `impl Debug`/`impl Display`),
 #    but fully qualify std::fmt::Formatter and std::fmt::Result (do not import them)
-# 4. debug_struct should always use stringify! macro for its value
-# 5. Deprecated Atomic::fetch_update is banned (renamed to try_update upstream)
+# 3. debug_struct should always use stringify! macro for its value
+# 4. Deprecated Atomic::fetch_update is banned (renamed to try_update upstream)
 #
 # Use '// nautilus-import-ok' comment to allow specific exceptions
 
@@ -132,35 +131,6 @@ else
   fi
 
 fi # end of if [[ -z "$output" ]]
-
-# Check for box-style banner comments
-echo "Checking for box-style banner comments..."
-
-BANNER_VIOLATIONS=0
-banner_output=$(rg_workspace -n --no-heading '^\s*// ={5,}' crates --type rust 2> /dev/null || true)
-
-if [[ -n "$banner_output" ]]; then
-  echo
-  while IFS= read -r line; do
-    if [[ "$line" =~ ^([^:]+):([0-9]+):(.*)$ ]]; then
-      file="${BASH_REMATCH[1]}"
-      line_num="${BASH_REMATCH[2]}"
-      line_content="${BASH_REMATCH[3]}"
-      echo -e "${RED}Error:${NC} Box-style banner comment in $file:$line_num"
-      echo "  ${line_content:0:80}"
-      BANNER_VIOLATIONS=$((BANNER_VIOLATIONS + 1))
-    fi
-  done <<< "$banner_output"
-
-  echo
-  echo -e "${RED}Found $BANNER_VIOLATIONS box-style banner comment(s)${NC}"
-  echo
-  echo -e "${YELLOW}To fix:${NC} Remove box-style banners (// ====...====)"
-  echo "Use module structure, impl blocks, or doc comments instead"
-  echo "See: docs/developer_guide/rust.md#box-style-banner-comments"
-else
-  echo "No box-style banner comments found"
-fi
 
 # Check for std::fmt convention violations
 echo "Checking for std::fmt convention violations..."
@@ -509,7 +479,7 @@ else
 fi
 
 # Exit with error if any violations found
-if [ $VIOLATIONS -gt 0 ] || [ $BANNER_VIOLATIONS -gt 0 ] || [ $FMT_VIOLATIONS -gt 0 ] || [ "$GOT_VIOLATIONS" -gt 0 ] || [ $MACRO_VIOLATIONS -gt 0 ] || [ $MODULE_VIOLATIONS -gt 0 ] || [ $FETCH_UPDATE_VIOLATIONS -gt 0 ]; then
+if [ $VIOLATIONS -gt 0 ] || [ $FMT_VIOLATIONS -gt 0 ] || [ "$GOT_VIOLATIONS" -gt 0 ] || [ $MACRO_VIOLATIONS -gt 0 ] || [ $MODULE_VIOLATIONS -gt 0 ] || [ $FETCH_UPDATE_VIOLATIONS -gt 0 ]; then
   exit 1
 fi
 

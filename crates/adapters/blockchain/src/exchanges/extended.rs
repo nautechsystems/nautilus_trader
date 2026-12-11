@@ -36,7 +36,7 @@ use crate::{
 pub struct DexExtended {
     /// The core domain Dex object being extended.
     pub dex: SharedDex,
-    // === HyperSync parsers ===
+
     /// Function to parse pool creation events from HyperSync logs.
     pub parse_pool_created_event_hypersync_fn:
         Option<fn(HypersyncLog) -> anyhow::Result<PoolCreatedEvent>>,
@@ -64,7 +64,8 @@ pub struct DexExtended {
     /// Function to parse `CollectProtocol` events from HyperSync logs.
     pub parse_fee_protocol_collect_event_hypersync_fn:
         Option<fn(SharedDex, &HypersyncLog) -> anyhow::Result<FeeProtocolCollectEvent>>,
-    // === RPC parsers (hex-decode, standard Ethereum format) ===
+
+    // RPC parsers decode standard Ethereum log hex
     /// Function to parse pool creation events from RPC logs.
     pub parse_pool_created_event_rpc_fn: Option<fn(&RpcLog) -> anyhow::Result<PoolCreatedEvent>>,
     /// Function to parse initialize events from RPC logs.

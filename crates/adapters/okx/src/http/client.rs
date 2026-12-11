@@ -4598,7 +4598,6 @@ impl OKXHttpClient {
                     .map_err(anyhow::Error::new)?
             };
 
-            // --- Fallbacks on empty page ---
             if raw.is_empty() {
                 // LATEST: retry same cursor via history, then step back a page-interval before giving up
                 if matches!(mode, Mode::Latest)
@@ -4649,7 +4648,6 @@ impl OKXHttpClient {
                     break;
                 }
             }
-            // --- end fallbacks ---
 
             pages += 1;
 

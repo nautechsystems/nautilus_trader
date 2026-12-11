@@ -1,9 +1,8 @@
 # OSV-Scanner configuration
 # https://google.github.io/osv-scanner/configuration/
 
-# =============================================================================
 # Ignored Vulnerabilities
-# =============================================================================
+#
 # Ignored advisories that are already tracked/accepted in deny.toml or have
 # no available fixes. These are acknowledged risks with documented reasons.
 

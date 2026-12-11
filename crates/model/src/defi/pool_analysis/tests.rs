@@ -1874,8 +1874,6 @@ fn test_uni_pool_profiler_initial_state(uni_pool_profiler: PoolProfiler) {
     assert_eq!(uni_pool_profiler.liquidity_utilization_rate(), 1.0);
 }
 
-// ---------- TEST MINTS ABOVE CURRENT PRICE ----------
-
 #[rstest]
 fn test_mint_above_current_price(mut uni_pool_profiler: PoolProfiler) {
     let lower_tick = -22980;
@@ -2435,8 +2433,6 @@ fn test_does_not_clear_position_fee_growth_snapshot_if_no_more_liquidity(
     assert_eq!(medium_fee_pool_profiler.analytics.total_mints, 2);
 }
 
-// ---------- TEST MINTS INCLUDING CURRENT PRICE ----------
-
 #[rstest]
 fn test_mint_if_range_includes_current_price(mut uni_pool_profiler: PoolProfiler) {
     let lower_tick = PoolTick::get_min_tick(TICK_SPACING) + TICK_SPACING;
@@ -2532,8 +2528,6 @@ fn test_mint_then_burning_and_collecting(mut uni_pool_profiler: PoolProfiler) {
     assert_eq!(uni_pool_profiler.get_total_active_positions(), 1); // Only init position
     assert_eq!(uni_pool_profiler.get_total_inactive_positions(), 0); // Cleaned up
 }
-
-// ---------- TEST MINTS BELOW CURRENT PRICE ----------
 
 #[rstest]
 fn test_mint_below_current_price_when_token1_only_changed(mut uni_pool_profiler: PoolProfiler) {
@@ -2727,8 +2721,6 @@ fn test_collect_works_with_multiple_lps(mut empty_low_fee_pool_profiler: PoolPro
     assert_eq!(position1.tokens_owed_0, 333_333_333_333_334);
 }
 
-// ---------- WORKS ACROSS LARGE FEE INCREASES ----------
-
 #[rstest]
 fn test_fee_growth_just_before_cap_binds(mut empty_low_fee_pool_profiler: PoolProfiler) {
     // https://github.com/Uniswap/v3-core/blob/main/test/UniswapV3Pool.spec.ts#L974
@@ -2830,8 +2822,6 @@ fn test_fee_growth_well_after_cap_binds(mut empty_low_fee_pool_profiler: PoolPro
     assert_eq!(position.tokens_owed_0, u128::MAX);
     assert_eq!(position.tokens_owed_1, 0);
 }
-
-// ---------- WORKS ACROSS OVERFLOW BOUNDARIES ----------
 
 #[rstest]
 fn test_fee_growth_wrap_accrues_from_high_position_snapshot(
@@ -3060,8 +3050,6 @@ fn test_flash_increases_fee_growth_by_expected_amount(mut medium_fee_pool_profil
     assert_eq!(medium_fee_pool_profiler.analytics.total_flashes, 1);
 }
 
-// ---------- ACTIVE LIQUIDITY AND TICK CROSSING TESTS WHEN SWAPPING ----------
-
 #[rstest]
 fn test_swap_crossing_tick_down_activates_position(mut uni_pool_profiler: PoolProfiler) {
     // Initial state: current tick is -23028, liquidity is 3161
@@ -3198,7 +3186,6 @@ fn test_swap_crossing_tick_up_activates_position(mut uni_pool_profiler: PoolProf
     assert_eq!(uni_pool_profiler.analytics.total_fee_collects, 0);
 }
 
-// ----------- SWAP TESTING ----------
 // https://github.com/Uniswap/v3-core/blob/main/test/UniswapV3Pool.swaps.spec.ts
 
 #[derive(Clone, Debug)]

@@ -34,6 +34,10 @@ structure, testing, formatting, and linting requirements.
 6. Keep comments concise. Favor clarity and only explain the non-obvious - *less is more*.
 7. Avoid emoji symbols in text.
 
+Avoid decorative banner and separator comments in source and configuration files. The banner check
+exempts copyright and license headers. Set file-specific exceptions on the banner hook in
+`.pre-commit-config.yaml`.
+
 ### Doc comment mood
 
 Write Rust doc comments in the **indicative mood**, for example, *"Returns a cached client."* This

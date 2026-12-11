@@ -307,6 +307,15 @@ repos:
         files: "\\.rs$"
         pass_filenames: false
 
+      - id: check-banner-comments
+        name: Check banner comments
+        entry: uv run --script .pre-commit-hooks/check_banner_comments.py
+        language: system
+        files: >-
+          (?x)(\.(bash|sh|rs|pyi?|toml|ya?ml|m?js|sql|dockerfile)$|
+          (^|/)(Makefile|Dockerfile[^/]*|CODEOWNERS)$)
+        exclude: "(^Cargo\\.toml$|(^|/)generated/)"
+
       - id: check-docs-conventions
         name: check docs conventions
         description: Enforces documentation conventions

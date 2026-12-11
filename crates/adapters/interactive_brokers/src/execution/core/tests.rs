@@ -6801,10 +6801,6 @@ async fn test_inline_reports_report_not_connected_while_disconnected() {
     assert_eq!(error.to_string(), "IB client not connected");
 }
 
-// -------------------------------------------------------------------------------------------------
-// Position reports
-// -------------------------------------------------------------------------------------------------
-
 fn create_test_position_report(
     instrument_id: InstrumentId,
     side: PositionSide,
@@ -6885,10 +6881,6 @@ fn test_upsert_position_report_keeps_latest_quantity_for_changed_position() {
     assert_eq!(reports[0].position_side, PositionSide::Flat);
     assert_eq!(reports[0].signed_decimal_qty, Decimal::ZERO);
 }
-
-// -------------------------------------------------------------------------------------------------
-// Fill evidence
-// -------------------------------------------------------------------------------------------------
 
 fn create_test_commission_report(execution_id: &str, commission: f64) -> CommissionReport {
     CommissionReport {

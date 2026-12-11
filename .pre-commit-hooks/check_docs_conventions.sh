@@ -173,9 +173,7 @@ check_feature_docs() {
   VIOLATIONS=$((VIOLATIONS + 1))
 }
 
-# =============================================================================
 # Rust doc sections: `# Panics` and `# Errors` (crates/**/*.rs)
-# =============================================================================
 
 # One awk pass reads every file with a matching heading and reports each
 # violation as a kind, line, function name, and path record; the path comes
@@ -483,9 +481,7 @@ while IFS= read -r manifest; do
   check_feature_docs "$crate_dir/$lib_path" "# Feature Flags" true "$expected"
 done < <(rg_workspace --files crates -g Cargo.toml 2> /dev/null | LC_ALL=C sort)
 
-# =============================================================================
 # Markdown table checks (docs/**/*.md)
-# =============================================================================
 
 # One ripgrep pass per rule; each hit is reported as file:line:content. Hidden
 # files are included because the replaced find walk scanned them.
@@ -510,9 +506,7 @@ report_markdown_hits "Soft hyphen (U+00AD)" '\x{00AD}'
 # Table lines ending with a trailing hyphen on a word fragment
 report_markdown_hits "Trailing hyphen at end of table line" '^\|.*[a-z]-\s*$'
 
-# =============================================================================
 # Documentation site URL shape
-# =============================================================================
 
 # nautilustrader.io serves docs pages as directory URLs; the `.html` form 404s.
 # RELEASES.md is excluded because its entries record links as they were published, and

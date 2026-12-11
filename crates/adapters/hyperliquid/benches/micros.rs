@@ -55,7 +55,7 @@ use crate::{
     },
 };
 
-// ----- decode-only (whichever JSON tokenizer is active via features) --------
+// Use the JSON tokenizer selected by the active features
 
 fn bench_decode_trade(c: &mut Criterion) {
     let mut group = c.benchmark_group("decode_only");
@@ -80,7 +80,7 @@ fn bench_decode_book(c: &mut Criterion) {
     group.finish();
 }
 
-// ----- parse-only (skip JSON; start from pre-decoded typed input) -----------
+// Decode the input before measuring parse costs
 
 fn bench_parse_trade(c: &mut Criterion) {
     let instrument = btc_perp();
@@ -122,8 +122,6 @@ fn bench_parse_book_deltas(c: &mut Criterion) {
     });
     group.finish();
 }
-
-// ----- atomic costs: Decimal / Price / Quantity construction ---------------
 
 fn bench_decimal_from_str(c: &mut Criterion) {
     let s = "98450.5";
@@ -214,8 +212,6 @@ fn bench_data_converter_ws_snapshot(c: &mut Criterion) {
         });
     });
 }
-
-// ----- dispatch breakdown ----------------------------------------------------
 
 fn context(client_order_id: ClientOrderId) -> OrderContext {
     OrderContext {

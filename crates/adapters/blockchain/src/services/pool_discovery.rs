@@ -269,7 +269,6 @@ impl<'a> PoolDiscoveryService<'a> {
                     // Buffer the pool for later processing
                     pool_events_buffer.push(pool);
 
-                    // ==== RPC FLUSHING (small batches) ====
                     if token_rpc_buffer.len() >= token_rpc_batch_size {
                         let fetched_tokens = self
                             .fetch_and_cache_tokens_in_memory(&mut token_rpc_buffer)
@@ -279,7 +278,6 @@ impl<'a> PoolDiscoveryService<'a> {
                         token_db_buffer.extend(fetched_tokens);
                     }
 
-                    // ==== DB FLUSHING (large batches) ====
                     // Process pools when buffer is full
                     if pool_events_buffer.len() >= POOL_DB_BATCH_SIZE {
                         // 1. Fetch any remaining tokens in RPC buffer (needed for pool construction)
@@ -312,7 +310,6 @@ impl<'a> PoolDiscoveryService<'a> {
                     }
                 }
 
-                // ==== FINAL FLUSH (all remaining data) ====
                 // 1. Fetch any remaining tokens
                 if !token_rpc_buffer.is_empty() {
                     let fetched_tokens = self

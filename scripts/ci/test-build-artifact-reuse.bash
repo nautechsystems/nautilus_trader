@@ -694,10 +694,12 @@ script_test_release="$CASE_ROOT/script-test.release"
   [[ "$first_dot" == . ]] || fail "The first dot was not visible while a later script waited"
 } < <(run_quiet_script_tests '' "$script_test_release")
 
-if script_test_output=$(run_quiet_script_tests .pre-commit-hooks/test_check_cargo_conventions.sh); then
+fail_script=.pre-commit-hooks/test_check_cargo_conventions.sh
+if script_test_output=$(run_quiet_script_tests "$fail_script"); then
   fail "Quiet script tests did not propagate failure"
 fi
-[[ "$script_test_output" == *"$script_test_heading"$'\n.\n'*'Mock script-test output: .pre-commit-hooks/test_check_cargo_conventions.sh'* ]] ||
+expected_dots=$(awk -v fail_script="$fail_script" '$0 == fail_script { exit } { printf "." }' "$script_test_log")
+[[ "$script_test_output" == *"$script_test_heading"$'\n'"$expected_dots"$'\n'*"Mock script-test output: $fail_script"* ]] ||
   fail "Quiet script tests did not finish the progress line before displaying a failure"
 
 run_pre_flight() {

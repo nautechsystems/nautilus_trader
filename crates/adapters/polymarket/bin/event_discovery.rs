@@ -47,7 +47,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let http_client = PolymarketGammaHttpClient::new(None, 60, RetryConfig::default())?;
     let provider = PolymarketInstrumentProvider::new(http_client.clone(), None)?;
 
-    // ---- Step 1: List available tags ----
     println!("=== Available Tags ===\n");
 
     let tags = provider.list_tags().await?;
@@ -63,7 +62,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     println!("\nTotal: {} tags\n", tags.len());
 
-    // ---- Step 2: Query events with full params via raw HTTP client ----
     println!("=== Featured High-Volume Events ===\n");
 
     let event_params = GetGammaEventsParams {
@@ -157,7 +155,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         println!();
     }
 
-    // ---- Step 3: Load instruments via EventParamsFilter ----
     println!("=== Instruments via EventParamsFilter ===\n");
 
     let filter = EventParamsFilter::new(GetGammaEventsParams {
