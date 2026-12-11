@@ -851,7 +851,8 @@ mod redis_tests {
         );
     }
 
-    /// A token instrument's write stores the other currency it references, unless one is stored.
+    /// A token instrument's write stores the other currency it references, and leaves one already
+    /// stored as it is, expiration included.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn token_instrument_stores_its_other_currency() {
         let key = format!("DEFI-{}", UUID4::new());
@@ -866,16 +867,21 @@ mod redis_tests {
         pair.quote_currency.name = "Renamed".into();
 
         database.add_instrument(&first).unwrap();
+        let trader_key = database.database.trader_key.clone();
+        let quote_key = format!("{trader_key}:currencies:{}", quote.code);
+        let mut con = database.database.con.clone();
+        let stored: bool = con.expire(&quote_key, 3_600).await.unwrap();
         database.add_instrument(&pair.into_any()).unwrap();
 
         let currencies = database.load_currencies().await;
-        let trader_key = database.database.trader_key.clone();
-        let mut con = database.database.con.clone();
+        let expires_in: i64 = con.ttl(&quote_key).await.unwrap();
         let keys: Vec<String> = con.keys(format!("{trader_key}:*")).await.unwrap();
         let _: () = con.del(&keys).await.unwrap();
         database.close().unwrap();
 
+        assert!(stored);
         assert_eq!(currencies.unwrap()[&quote.code].name, quote.name);
+        assert!(expires_in > 0, "{expires_in}");
         assert_eq!(
             keys.len(),
             4,

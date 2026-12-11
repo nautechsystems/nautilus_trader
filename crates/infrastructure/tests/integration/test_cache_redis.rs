@@ -5389,7 +5389,7 @@ mod serial_tests {
         }
     }
 
-    /// The currencies stored with a record leave one already stored as it is.
+    /// The currencies stored with a record leave one already stored as it is, expiration included.
     #[rstest]
     #[case::instrument("ZZLW7", false)]
     #[case::account("ZZLW8", true)]
@@ -5404,6 +5404,16 @@ mod serial_tests {
         };
 
         adapter.add_currency(&stored).unwrap();
+        let key = format!("{}:currencies:{code}", adapter.database.trader_key);
+        let mut con = adapter.database.con.clone();
+        wait_until_async(
+            || {
+                let (mut con, key) = (con.clone(), key.clone());
+                async move { con.expire::<_, bool>(key, 3_600).await.unwrap() }
+            },
+            Duration::from_secs(5),
+        )
+        .await;
 
         if account {
             adapter
@@ -5418,10 +5428,12 @@ mod serial_tests {
         adapter.close().unwrap();
         let mut restarted = connect_redis_cache_adapter().await.unwrap();
         let loaded = restarted.load_currency(&currency.code).await.unwrap();
+        let expires_in: i64 = con.ttl(&key).await.unwrap();
         restarted.flush().unwrap();
         restarted.close().unwrap();
 
         assert_eq!(loaded.unwrap().name, stored.name);
+        assert!(expires_in > 0, "{expires_in}");
     }
 
     /// A code containing the key delimiter round-trips through the bulk load.
