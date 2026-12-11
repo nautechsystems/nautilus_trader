@@ -74,6 +74,7 @@ use nautilus_model::{
 };
 use parking_lot::Mutex;
 use tokio_util::sync::CancellationToken;
+use ustr::Ustr;
 
 use super::{
     NEW_MARKET_EMPTY_RECHECK_DELAY, NEW_MARKET_EMPTY_RECHECK_MAX_ATTEMPTS,
@@ -84,6 +85,7 @@ use super::{
     },
     runtime::is_instrument_expired_and_not_reported_open,
     spawn_task,
+    tick_recovery::TickRecovery,
 };
 use crate::{
     book::{
@@ -109,8 +111,9 @@ use crate::{
     websocket::{
         error::PolymarketWsError,
         messages::{
-            MarketWsMessage, PolymarketMarketResolved, PolymarketNewMarket, PolymarketQuote,
-            PolymarketWsMessage,
+            MarketWsMessage, PolymarketBestBidAsk, PolymarketBookSnapshot,
+            PolymarketMarketResolved, PolymarketNewMarket, PolymarketQuote, PolymarketQuotes,
+            PolymarketTickSizeChange, PolymarketTrade, PolymarketWsMessage,
         },
         parse::{
             parse_book_deltas, parse_book_snapshot, parse_price, parse_quote_from_best_bid_ask,
@@ -365,854 +368,897 @@ fn reject_book_snapshot(
 
 fn handle_market_message(message: MarketWsMessage, ctx: &WsMessageContext) {
     match message {
-        MarketWsMessage::Book(snap) => {
-            let token_id = snap.asset_id;
-            let meta = match ctx.subscriptions.token_meta.get(&token_id) {
-                Some(m) => *m,
-                None => {
-                    log::debug!("No instrument for token_id {token_id}");
-                    return;
-                }
-            };
+        MarketWsMessage::Book(snap) => handle_book_snapshot(&snap, ctx),
+        MarketWsMessage::PriceChange(quotes) => handle_price_changes(&quotes, ctx),
+        MarketWsMessage::LastTradePrice(trade) => handle_last_trade_price(&trade, ctx),
+        MarketWsMessage::TickSizeChange(change) => handle_tick_size_change(&change, ctx),
+        MarketWsMessage::NewMarket(nm) => handle_new_market(*nm, ctx),
+        MarketWsMessage::MarketResolved(resolved) => handle_market_resolution(resolved, ctx),
+        MarketWsMessage::BestBidAsk(bba) => handle_best_bid_ask(&bba, ctx),
+    }
+}
 
-            let instrument_id = meta.instrument_id;
-            if is_terminal_condition(ctx, instrument_id) {
-                return;
-            }
+fn handle_book_snapshot(snap: &PolymarketBookSnapshot, ctx: &WsMessageContext) {
+    let token_id = snap.asset_id;
 
-            let ts_event = match parse_timestamp_ms(&snap.timestamp) {
-                Ok(timestamp) => timestamp,
-                Err(e) => {
-                    log::error!("Failed to parse book snapshot timestamp: {e}");
-                    reject_book_snapshot(
-                        ctx,
-                        instrument_id,
-                        PolymarketWsError::InvalidSnapshot(e.to_string()),
-                        "after invalid snapshot timestamp",
-                    );
-                    return;
-                }
-            };
+    let Some(meta) = lookup_token_meta(ctx, token_id) else {
+        return;
+    };
 
-            if let Some(book) = ctx.subscriptions.order_books.get(&instrument_id)
-                && ts_event < book.ts_last
-            {
-                log::debug!(
-                    "Ignoring stale book snapshot for {instrument_id}: ts_event={ts_event} < ts_last={}",
-                    book.ts_last
-                );
-                return;
-            }
+    let instrument_id = meta.instrument_id;
+    if is_terminal_condition(ctx, instrument_id) {
+        return;
+    }
 
-            let mut integrity = ctx.subscriptions.book_integrity.lock();
-
-            let Some(meta) = ctx
-                .subscriptions
-                .token_meta
-                .get(&token_id)
-                .map(|meta| *meta)
-            else {
-                return;
-            };
-
-            let mut state = if ctx.subscriptions.active_delta_subs.contains(&instrument_id) {
-                Some(integrity.entry(instrument_id).or_default())
-            } else {
-                integrity.get_mut(&instrument_id)
-            };
-
-            if let Some(state) = state.as_mut()
-                && let Some(book) = ctx.subscriptions.order_books.get(&instrument_id)
-            {
-                state.record_publication(book.ts_last);
-            }
-
-            let rejection = state.as_deref().and_then(|state| {
-                let prices = snap
-                    .bids
-                    .iter()
-                    .chain(&snap.asks)
-                    .map(|level| level.price.as_str());
-                state.snapshot_rejection(
-                    ts_event,
-                    snap.hash.as_deref(),
-                    snap.tick_size.as_deref(),
-                    prices,
-                    || {
-                        ctx.subscriptions.book_sync.book_gated(instrument_id)
-                            || !ctx
-                                .subscriptions
-                                .book_sync
-                                .has_accepted_snapshot(instrument_id)
-                    },
-                )
-            });
-
-            match rejection {
-                Some(SnapshotRejection::Stale) => {
-                    ctx.subscriptions
-                        .book_sync
-                        .reject_stale_snapshot_if_subscribed(
-                            &ctx.subscriptions.active_delta_subs,
-                            instrument_id,
-                        );
-                    return;
-                }
-                Some(SnapshotRejection::Recover(reason)) => {
-                    drop(integrity);
-                    reject_book_snapshot(
-                        ctx,
-                        instrument_id,
-                        PolymarketWsError::InvalidSnapshot(reason.into()),
-                        "after rejected tick-recovery snapshot",
-                    );
-                    return;
-                }
-                None => {}
-            }
-
-            let verified = match verify_book_snapshot_hash(
-                &snap,
-                meta.min_order_size.as_deref(),
-                meta.neg_risk,
-            ) {
-                Ok(verified) => verified,
-                Err(e) => {
-                    log::error!("Rejected book snapshot for {instrument_id}: {e}");
-
-                    if let Some(state) = state {
-                        state.rearm_tick_check();
-                        ctx.subscriptions.order_books.remove(&instrument_id);
-                    }
-
-                    drop(integrity);
-                    reject_book_snapshot(
-                        ctx,
-                        instrument_id,
-                        PolymarketWsError::InvalidSnapshot(e.to_string()),
-                        "after snapshot hash verification failure",
-                    );
-                    return;
-                }
-            };
-
-            let ts_init = ctx.clock.get_time_ns();
-            if ctx.subscriptions.active_delta_subs.contains(&instrument_id) {
-                // Only a usable snapshot may complete recovery: parse and apply
-                // first, then record. Recording an unusable snapshot would let
-                // every replay mint a fresh episode and resubscribe forever.
-                // A successful apply stages the new baseline instead of
-                // committing it: the local book must not move until the
-                // tracker accepts, or a rejected snapshot would desynchronize
-                // later diffs from the consumer.
-                let staged = match parse_book_snapshot(
-                    &snap,
-                    instrument_id,
-                    meta.price_precision,
-                    meta.size_precision,
-                    ts_init,
-                ) {
-                    Ok(deltas) => match comparison_book(ctx, instrument_id)
-                        .filter(|book| book.update_count > 0)
-                    {
-                        Some(book) => {
-                            let mut scratch = book.clone();
-                            drop(book);
-
-                            match apply_snapshot_and_diff(&mut scratch, &deltas) {
-                                Ok(effective) => Some((effective, scratch)),
-                                Err(e) => {
-                                    log::error!(
-                                        "Failed to apply book snapshot for {instrument_id}: {e}"
-                                    );
-                                    None
-                                }
-                            }
-                        }
-                        None => {
-                            let mut book = OrderBook::new(instrument_id, BookType::L2_MBP);
-                            match book.apply_deltas(&deltas) {
-                                Ok(()) => Some((Some(deltas), book)),
-                                Err(e) => {
-                                    log::error!(
-                                        "Failed to apply book snapshot for {instrument_id}: {e}"
-                                    );
-                                    None
-                                }
-                            }
-                        }
-                    },
-                    Err(e) => {
-                        log::error!("Failed to parse book snapshot for {instrument_id}: {e}");
-                        None
-                    }
-                };
-
-                match staged {
-                    Some((emit, baseline)) => {
-                        // An obsolete snapshot (a send still in flight) must
-                        // not seed the book or emit deltas, but quote handling
-                        // below still runs: quotes are an independent
-                        // subscription.
-                        if ctx.subscriptions.book_sync.record_snapshot_if_subscribed(
-                            &ctx.subscriptions.active_delta_subs,
-                            instrument_id,
-                            Instant::now(),
-                        ) {
-                            ctx.subscriptions
-                                .order_books
-                                .insert(instrument_id, baseline);
-
-                            if let Some(state) = state.as_mut() {
-                                state.observe(ts_event);
-                                state.record_publication(ts_event);
-                                state.accept_snapshot(ts_event, verified);
-                            }
-
-                            if let Some(deltas) = emit {
-                                publish_book_deltas(&ctx.data_sender, deltas, state);
-                            }
-                        }
-                    }
-                    None => {
-                        // The snapshot could not seed the book; without an
-                        // accepted snapshot the book stays gated inside the
-                        // current episode.
-                        reject_book_snapshot(
-                            ctx,
-                            instrument_id,
-                            PolymarketWsError::InvalidSnapshot(
-                                "Book snapshot could not be applied".to_string(),
-                            ),
-                            "after snapshot application failure",
-                        );
-                    }
-                }
-            }
-
-            if ctx.subscriptions.active_quote_subs.contains(&instrument_id) {
-                let price_increment = {
-                    let instruments = ctx.instruments.load();
-
-                    let Some(instrument) = instruments.get(&instrument_id) else {
-                        log::error!("No instrument for {instrument_id}");
-                        return;
-                    };
-
-                    instrument.price_increment()
-                };
-
-                match parse_quote_from_snapshot(
-                    &snap,
-                    instrument_id,
-                    meta.price_precision,
-                    meta.size_precision,
-                    price_increment,
-                    ctx.drop_quotes_missing_side,
-                    ts_init,
-                ) {
-                    Ok(Some(quote)) => emit_quote_if_changed(ctx, instrument_id, quote, true),
-                    Ok(None) => {}
-                    Err(e) => log::error!("Failed to parse quote from snapshot: {e}"),
-                }
-            }
+    let ts_event = match parse_timestamp_ms(&snap.timestamp) {
+        Ok(timestamp) => timestamp,
+        Err(e) => {
+            log::error!("Failed to parse book snapshot timestamp: {e}");
+            reject_book_snapshot(
+                ctx,
+                instrument_id,
+                PolymarketWsError::InvalidSnapshot(e.to_string()),
+                "after invalid snapshot timestamp",
+            );
+            return;
         }
+    };
 
-        MarketWsMessage::PriceChange(quotes) => {
-            let ts_init = ctx.clock.get_time_ns();
+    if let Some(book) = ctx.subscriptions.order_books.get(&instrument_id)
+        && ts_event < book.ts_last
+    {
+        log::debug!(
+            "Ignoring stale book snapshot for {instrument_id}: ts_event={ts_event} < ts_last={}",
+            book.ts_last
+        );
+        return;
+    }
 
-            let ts_event = match parse_timestamp_ms(&quotes.timestamp) {
-                Ok(ts) => ts,
-                Err(e) => {
-                    log::error!("Failed to parse price change timestamp: {e}");
-                    return;
-                }
-            };
+    let mut integrity = ctx.subscriptions.book_integrity.lock();
 
-            let mut resolved = Vec::with_capacity(quotes.price_changes.len());
-            let mut groups: Vec<Vec<&PolymarketQuote>> = Vec::new();
-            let mut group_indices = AHashMap::with_capacity(quotes.price_changes.len());
-            for change in &quotes.price_changes {
-                let token_id = change.asset_id;
-                let meta = match ctx.subscriptions.token_meta.get(&token_id) {
-                    Some(m) => *m,
-                    None => {
-                        log::debug!("No instrument for token_id {token_id}");
-                        continue;
-                    }
-                };
+    let Some(meta) = ctx
+        .subscriptions
+        .token_meta
+        .get(&token_id)
+        .map(|meta| *meta)
+    else {
+        return;
+    };
 
-                let group_index = match group_indices.get(&meta.instrument_id) {
-                    Some(index) => *index,
-                    None => {
-                        let index = groups.len();
-                        groups.push(Vec::new());
-                        group_indices.insert(meta.instrument_id, index);
-                        index
-                    }
-                };
+    let mut state = if ctx.subscriptions.active_delta_subs.contains(&instrument_id) {
+        Some(integrity.entry(instrument_id).or_default())
+    } else {
+        integrity.get_mut(&instrument_id)
+    };
 
-                groups[group_index].push(change);
-                resolved.push((group_index, meta, change));
-            }
+    if let Some(state) = state.as_mut()
+        && let Some(book) = ctx.subscriptions.order_books.get(&instrument_id)
+    {
+        state.record_publication(book.ts_last);
+    }
 
-            for (group_index, meta, change) in resolved {
-                let instrument_id = meta.instrument_id;
-                if is_terminal_condition(ctx, instrument_id) {
-                    continue;
-                }
-
-                if let Some(book) = comparison_book(ctx, instrument_id)
-                    && ts_event < book.ts_last
-                {
-                    log::warn!(
-                        "Ignoring stale price change for {instrument_id}: ts_event={ts_event} < ts_last={}",
-                        book.ts_last,
-                    );
-                    continue;
-                }
-
-                let changes = std::mem::take(&mut groups[group_index]);
-                if !changes.is_empty()
-                    && ctx.subscriptions.active_delta_subs.contains(&instrument_id)
-                {
-                    for changes in changes.chunk_by(|left, right| left.hash == right.hash) {
-                        handle_book_changes(ctx, meta, changes, ts_event, ts_init);
-                    }
-                }
-
-                if ctx.subscriptions.active_quote_subs.contains(&instrument_id) {
-                    let integrity = ctx.subscriptions.book_integrity.lock();
-                    if integrity.get(&instrument_id).is_some_and(|state| {
-                        state.quote_tick_mismatch(
-                            ts_event,
-                            change.best_bid.as_deref(),
-                            change.best_ask.as_deref(),
-                        )
-                    }) {
-                        continue;
-                    }
-
-                    let Some(grid) = quote_grid(ctx, instrument_id) else {
-                        log::error!("No instrument for {instrument_id}");
-                        continue;
-                    };
-
-                    // Clone and drop guard before emit to avoid DashMap deadlock
-                    let last_quote = ctx
+    let rejection = state.as_deref().and_then(|state| {
+        let prices = snap
+            .bids
+            .iter()
+            .chain(&snap.asks)
+            .map(|level| level.price.as_str());
+        state.snapshot_rejection(
+            ts_event,
+            snap.hash.as_deref(),
+            snap.tick_size.as_deref(),
+            prices,
+            || {
+                ctx.subscriptions.book_sync.book_gated(instrument_id)
+                    || !ctx
                         .subscriptions
-                        .last_quotes
-                        .get(&instrument_id)
-                        .map(|r| *r);
+                        .book_sync
+                        .has_accepted_snapshot(instrument_id)
+            },
+        )
+    });
 
-                    match parse_quote_from_price_change(
-                        change,
-                        instrument_id,
-                        grid.price_precision,
-                        grid.size_precision,
-                        grid.price_increment,
-                        ctx.drop_quotes_missing_side,
-                        last_quote.as_ref(),
-                        ts_event,
-                        ts_init,
-                    ) {
-                        Ok(Some(quote)) => {
-                            emit_quote_if_changed(ctx, instrument_id, quote, true);
-                        }
-                        Ok(None) => {}
-                        Err(e) => {
-                            log::error!("Failed to parse quote from price change: {e}");
-                        }
-                    }
-                }
-            }
-        }
-
-        MarketWsMessage::LastTradePrice(trade) => {
-            let token_id = trade.asset_id;
-            let meta = match ctx.subscriptions.token_meta.get(&token_id) {
-                Some(m) => *m,
-                None => {
-                    log::debug!("No instrument for token_id {token_id}");
-                    return;
-                }
-            };
-
-            let instrument_id = meta.instrument_id;
-            if is_terminal_condition(ctx, instrument_id) {
-                return;
-            }
-
-            if ctx.subscriptions.active_trade_subs.contains(&instrument_id) {
-                let ts_init = ctx.clock.get_time_ns();
-
-                match parse_trade_tick(
-                    &trade,
+    match rejection {
+        Some(SnapshotRejection::Stale) => {
+            ctx.subscriptions
+                .book_sync
+                .reject_stale_snapshot_if_subscribed(
+                    &ctx.subscriptions.active_delta_subs,
                     instrument_id,
-                    meta.price_precision,
-                    meta.size_precision,
-                    ts_init,
-                ) {
-                    Ok(tick) => {
-                        if let Err(e) = ctx
-                            .data_sender
-                            .send(DataEvent::Data(NautilusData::Trade(tick)))
-                        {
-                            log::error!("Failed to emit trade tick: {e}");
-                        }
-                    }
-                    Err(e) => log::error!("Failed to parse trade tick: {e}"),
+                );
+            return;
+        }
+        Some(SnapshotRejection::Recover(reason)) => {
+            drop(integrity);
+            reject_book_snapshot(
+                ctx,
+                instrument_id,
+                PolymarketWsError::InvalidSnapshot(reason.into()),
+                "after rejected tick-recovery snapshot",
+            );
+            return;
+        }
+        None => {}
+    }
+
+    let verified =
+        match verify_book_snapshot_hash(snap, meta.min_order_size.as_deref(), meta.neg_risk) {
+            Ok(verified) => verified,
+            Err(e) => {
+                log::error!("Rejected book snapshot for {instrument_id}: {e}");
+
+                if let Some(state) = state {
+                    state.rearm_tick_check();
+                    ctx.subscriptions.order_books.remove(&instrument_id);
                 }
+
+                drop(integrity);
+                reject_book_snapshot(
+                    ctx,
+                    instrument_id,
+                    PolymarketWsError::InvalidSnapshot(e.to_string()),
+                    "after snapshot hash verification failure",
+                );
+                return;
+            }
+        };
+
+    let ts_init = ctx.clock.get_time_ns();
+    if ctx.subscriptions.active_delta_subs.contains(&instrument_id) {
+        // Only a usable snapshot may complete recovery: parse and apply
+        // first, then record. Recording an unusable snapshot would let
+        // every replay mint a fresh episode and resubscribe forever.
+        // A successful apply stages the new baseline instead of
+        // committing it: the local book must not move until the
+        // tracker accepts, or a rejected snapshot would desynchronize
+        // later diffs from the consumer.
+        let staged = stage_book_snapshot(snap, ctx, instrument_id, meta, ts_init);
+
+        publish_snapshot_deltas(ctx, instrument_id, staged, ts_event, verified, state);
+    }
+
+    if ctx.subscriptions.active_quote_subs.contains(&instrument_id) {
+        publish_snapshot_quote(snap, ctx, instrument_id, meta, ts_init);
+    }
+}
+
+fn stage_book_snapshot(
+    snap: &PolymarketBookSnapshot,
+    ctx: &WsMessageContext,
+    instrument_id: InstrumentId,
+    meta: TokenMeta,
+    ts_init: UnixNanos,
+) -> Option<(Option<OrderBookDeltas>, OrderBook)> {
+    let deltas = match parse_book_snapshot(
+        snap,
+        instrument_id,
+        meta.price_precision,
+        meta.size_precision,
+        ts_init,
+    ) {
+        Ok(deltas) => deltas,
+        Err(e) => {
+            log::error!("Failed to parse book snapshot for {instrument_id}: {e}");
+            return None;
+        }
+    };
+
+    let staged = if let Some(book) =
+        comparison_book(ctx, instrument_id).filter(|book| book.update_count > 0)
+    {
+        let mut scratch = book.clone();
+        drop(book);
+
+        apply_snapshot_and_diff(&mut scratch, &deltas).map(|effective| (effective, scratch))
+    } else {
+        let mut book = OrderBook::new(instrument_id, BookType::L2_MBP);
+        book.apply_deltas(&deltas).map(|()| (Some(deltas), book))
+    };
+
+    match staged {
+        Ok(staged) => Some(staged),
+        Err(e) => {
+            log::error!("Failed to apply book snapshot for {instrument_id}: {e}");
+            None
+        }
+    }
+}
+
+fn publish_snapshot_deltas(
+    ctx: &WsMessageContext,
+    instrument_id: InstrumentId,
+    staged: Option<(Option<OrderBookDeltas>, OrderBook)>,
+    ts_event: UnixNanos,
+    verified: bool,
+    mut state: Option<&mut BookIntegrity>,
+) {
+    let Some((emit, baseline)) = staged else {
+        // An unusable snapshot leaves the book gated inside the current episode
+        reject_book_snapshot(
+            ctx,
+            instrument_id,
+            PolymarketWsError::InvalidSnapshot("Book snapshot could not be applied".to_string()),
+            "after snapshot application failure",
+        );
+        return;
+    };
+
+    // An obsolete snapshot cannot seed the book or emit deltas while a send is in flight.
+    // Quotes use an independent subscription and are handled by the caller.
+    if !ctx.subscriptions.book_sync.record_snapshot_if_subscribed(
+        &ctx.subscriptions.active_delta_subs,
+        instrument_id,
+        Instant::now(),
+    ) {
+        return;
+    }
+
+    ctx.subscriptions
+        .order_books
+        .insert(instrument_id, baseline);
+
+    if let Some(state) = state.as_mut() {
+        state.observe(ts_event);
+        state.record_publication(ts_event);
+        state.accept_snapshot(ts_event, verified);
+    }
+
+    if let Some(deltas) = emit {
+        publish_book_deltas(&ctx.data_sender, deltas, state);
+    }
+}
+
+fn publish_snapshot_quote(
+    snap: &PolymarketBookSnapshot,
+    ctx: &WsMessageContext,
+    instrument_id: InstrumentId,
+    meta: TokenMeta,
+    ts_init: UnixNanos,
+) {
+    let price_increment = {
+        let instruments = ctx.instruments.load();
+
+        let Some(instrument) = instruments.get(&instrument_id) else {
+            log::error!("No instrument for {instrument_id}");
+            return;
+        };
+
+        instrument.price_increment()
+    };
+
+    match parse_quote_from_snapshot(
+        snap,
+        instrument_id,
+        meta.price_precision,
+        meta.size_precision,
+        price_increment,
+        ctx.drop_quotes_missing_side,
+        ts_init,
+    ) {
+        Ok(Some(quote)) => emit_quote_if_changed(ctx, instrument_id, quote, true),
+        Ok(None) => {}
+        Err(e) => log::error!("Failed to parse quote from snapshot: {e}"),
+    }
+}
+
+fn handle_price_changes(quotes: &PolymarketQuotes, ctx: &WsMessageContext) {
+    let ts_init = ctx.clock.get_time_ns();
+
+    let ts_event = match parse_timestamp_ms(&quotes.timestamp) {
+        Ok(ts) => ts,
+        Err(e) => {
+            log::error!("Failed to parse price change timestamp: {e}");
+            return;
+        }
+    };
+
+    let mut resolved = Vec::with_capacity(quotes.price_changes.len());
+    let mut groups: Vec<Vec<&PolymarketQuote>> = Vec::new();
+    let mut group_indices = AHashMap::with_capacity(quotes.price_changes.len());
+    for change in &quotes.price_changes {
+        let token_id = change.asset_id;
+
+        let Some(meta) = lookup_token_meta(ctx, token_id) else {
+            continue;
+        };
+
+        let group_index = *group_indices.entry(meta.instrument_id).or_insert_with(|| {
+            let index = groups.len();
+            groups.push(Vec::new());
+            index
+        });
+
+        groups[group_index].push(change);
+        resolved.push((group_index, meta, change));
+    }
+
+    for (group_index, meta, change) in resolved {
+        let instrument_id = meta.instrument_id;
+        if is_terminal_condition(ctx, instrument_id) {
+            continue;
+        }
+
+        if let Some(book) = comparison_book(ctx, instrument_id)
+            && ts_event < book.ts_last
+        {
+            log::warn!(
+                "Ignoring stale price change for {instrument_id}: ts_event={ts_event} < ts_last={}",
+                book.ts_last,
+            );
+            continue;
+        }
+
+        let changes = std::mem::take(&mut groups[group_index]);
+        if !changes.is_empty() && ctx.subscriptions.active_delta_subs.contains(&instrument_id) {
+            for changes in changes.chunk_by(|left, right| left.hash == right.hash) {
+                handle_book_changes(ctx, meta, changes, ts_event, ts_init);
             }
         }
 
-        MarketWsMessage::TickSizeChange(change) => {
-            let token_id = change.asset_id;
-            let tick_size: rust_decimal::Decimal = match change.new_tick_size.parse() {
-                Ok(d) => d,
-                Err(e) => {
-                    log::error!(
-                        "Failed to parse new tick size '{}': {e}",
-                        change.new_tick_size
-                    );
-                    return;
+        publish_price_change_quote(change, ctx, instrument_id, ts_event, ts_init);
+    }
+}
+
+fn publish_price_change_quote(
+    change: &PolymarketQuote,
+    ctx: &WsMessageContext,
+    instrument_id: InstrumentId,
+    ts_event: UnixNanos,
+    ts_init: UnixNanos,
+) {
+    if !ctx.subscriptions.active_quote_subs.contains(&instrument_id) {
+        return;
+    }
+
+    let integrity = ctx.subscriptions.book_integrity.lock();
+    if integrity.get(&instrument_id).is_some_and(|state| {
+        state.quote_tick_mismatch(
+            ts_event,
+            change.best_bid.as_deref(),
+            change.best_ask.as_deref(),
+        )
+    }) {
+        return;
+    }
+
+    let Some(grid) = quote_grid(ctx, instrument_id) else {
+        log::error!("No instrument for {instrument_id}");
+        return;
+    };
+
+    // Clone and drop guard before emit to avoid DashMap deadlock
+    let last_quote = ctx
+        .subscriptions
+        .last_quotes
+        .get(&instrument_id)
+        .map(|r| *r);
+
+    match parse_quote_from_price_change(
+        change,
+        instrument_id,
+        grid.price_precision,
+        grid.size_precision,
+        grid.price_increment,
+        ctx.drop_quotes_missing_side,
+        last_quote.as_ref(),
+        ts_event,
+        ts_init,
+    ) {
+        Ok(Some(quote)) => {
+            emit_quote_if_changed(ctx, instrument_id, quote, true);
+        }
+        Ok(None) => {}
+        Err(e) => {
+            log::error!("Failed to parse quote from price change: {e}");
+        }
+    }
+}
+
+fn handle_last_trade_price(trade: &PolymarketTrade, ctx: &WsMessageContext) {
+    let token_id = trade.asset_id;
+
+    let Some(meta) = lookup_token_meta(ctx, token_id) else {
+        return;
+    };
+
+    let instrument_id = meta.instrument_id;
+    if is_terminal_condition(ctx, instrument_id) {
+        return;
+    }
+
+    if ctx.subscriptions.active_trade_subs.contains(&instrument_id) {
+        let ts_init = ctx.clock.get_time_ns();
+
+        match parse_trade_tick(
+            trade,
+            instrument_id,
+            meta.price_precision,
+            meta.size_precision,
+            ts_init,
+        ) {
+            Ok(tick) => {
+                if let Err(e) = ctx
+                    .data_sender
+                    .send(DataEvent::Data(NautilusData::Trade(tick)))
+                {
+                    log::error!("Failed to emit trade tick: {e}");
                 }
-            };
-
-            let ts_event = match parse_timestamp_ms(&change.timestamp) {
-                Ok(ts) => ts,
-                Err(e) => {
-                    log::error!("Failed to parse tick size change timestamp: {e}");
-                    return;
-                }
-            };
-
-            if let Err(e) = crate::http::parse::tick_relative_price_bounds(tick_size) {
-                log::error!("Invalid tick size '{}': {e}", change.new_tick_size);
-                return;
             }
+            Err(e) => log::error!("Failed to parse trade tick: {e}"),
+        }
+    }
+}
 
-            let mut update_state = ctx.instrument_update_state.lock();
-            if update_state.is_stale_tick(&token_id, ts_event) {
-                log::debug!(
-                    "Ignoring stale tick size change for {} at {}",
-                    change.asset_id,
-                    change.timestamp,
-                );
-                return;
-            }
-
-            let meta = ctx
-                .subscriptions
-                .token_meta
-                .get(&token_id)
-                .map(|meta| *meta);
-
-            if meta.is_some_and(|meta| is_terminal_condition(ctx, meta.instrument_id)) {
-                return;
-            }
-
-            update_state.record_live_tick(token_id, tick_size, ts_event);
-
-            let Some(meta) = meta else {
-                log::debug!("Recorded tick size change before instrument load for {token_id}");
-                return;
-            };
-
-            let Some(current) = ctx.instruments.get_cloned(&meta.instrument_id) else {
-                return;
-            };
-
-            // A newer duplicate still advances live provenance for stale-event rejection.
-            if current.price_increment().as_decimal() == tick_size {
-                log::debug!(
-                    "Ignoring duplicate tick size change for {}: {} -> {}",
-                    change.asset_id,
-                    change.old_tick_size,
-                    change.new_tick_size,
-                );
-                return;
-            }
-
-            log::debug!(
-                "Tick size changed for {}: {} -> {}",
-                change.asset_id,
-                change.old_tick_size,
+fn handle_tick_size_change(change: &PolymarketTickSizeChange, ctx: &WsMessageContext) {
+    let token_id = change.asset_id;
+    let tick_size: rust_decimal::Decimal = match change.new_tick_size.parse() {
+        Ok(d) => d,
+        Err(e) => {
+            log::error!(
+                "Failed to parse new tick size '{}': {e}",
                 change.new_tick_size
             );
-
-            let ts_init = ctx.clock.get_time_ns();
-
-            let rebuilt = match rebuild_instrument_with_tick_size(
-                &current,
-                &change.new_tick_size,
-                ts_event,
-                ts_init,
-            ) {
-                Ok(instrument) => instrument,
-                Err(e) => {
-                    log::error!("Failed to rebuild instrument for tick size change: {e}");
-                    return;
-                }
-            };
-
-            if !apply_live_instrument_locked(
-                &ctx.subscriptions.closed_condition_ids,
-                &update_state,
-                &ctx.instruments,
-                &ctx.subscriptions.token_meta,
-                &rebuilt,
-                |instrument| {
-                    if let Err(e) = ctx
-                        .data_sender
-                        .send(DataEvent::Data(instrument.clone().into()))
-                    {
-                        log::error!("Failed to emit rebuilt instrument: {e}");
-                    }
-                },
-            ) {
-                return;
-            }
-
-            drop(update_state);
-
-            ctx.subscriptions.reset_tick_book(
-                meta.instrument_id,
-                token_id.as_str(),
-                BookIntegrity::expect_tick(tick_size, ts_event),
-                ctx.book_snapshot_timeout,
-                &ctx.tasks,
-                ctx.subscriptions.book_integrity.lock(),
-            );
+            return;
         }
+    };
 
-        MarketWsMessage::NewMarket(nm) => {
-            if !ctx.subscriptions.subscribe_new_markets {
-                log::trace!("Ignoring new market event (subscribe_new_markets=false)");
+    let ts_event = match parse_timestamp_ms(&change.timestamp) {
+        Ok(ts) => ts,
+        Err(e) => {
+            log::error!("Failed to parse tick size change timestamp: {e}");
+            return;
+        }
+    };
+
+    if let Err(e) = crate::http::parse::tick_relative_price_bounds(tick_size) {
+        log::error!("Invalid tick size '{}': {e}", change.new_tick_size);
+        return;
+    }
+
+    let mut update_state = ctx.instrument_update_state.lock();
+    if update_state.is_stale_tick(&token_id, ts_event) {
+        log::debug!(
+            "Ignoring stale tick size change for {} at {}",
+            change.asset_id,
+            change.timestamp,
+        );
+        return;
+    }
+
+    let meta = ctx
+        .subscriptions
+        .token_meta
+        .get(&token_id)
+        .map(|meta| *meta);
+
+    if meta.is_some_and(|meta| is_terminal_condition(ctx, meta.instrument_id)) {
+        return;
+    }
+
+    update_state.record_live_tick(token_id, tick_size, ts_event);
+
+    let Some(meta) = meta else {
+        log::debug!("Recorded tick size change before instrument load for {token_id}");
+        return;
+    };
+
+    let Some(current) = ctx.instruments.get_cloned(&meta.instrument_id) else {
+        return;
+    };
+
+    // A newer duplicate still advances live provenance for stale-event rejection.
+    if current.price_increment().as_decimal() == tick_size {
+        log::debug!(
+            "Ignoring duplicate tick size change for {}: {} -> {}",
+            change.asset_id,
+            change.old_tick_size,
+            change.new_tick_size,
+        );
+        return;
+    }
+
+    log::debug!(
+        "Tick size changed for {}: {} -> {}",
+        change.asset_id,
+        change.old_tick_size,
+        change.new_tick_size
+    );
+
+    let ts_init = ctx.clock.get_time_ns();
+    let rebuilt =
+        match rebuild_instrument_with_tick_size(&current, &change.new_tick_size, ts_event, ts_init)
+        {
+            Ok(instrument) => instrument,
+            Err(e) => {
+                log::error!("Failed to rebuild instrument for tick size change: {e}");
                 return;
             }
+        };
 
-            if let Some(ref nf) = ctx.new_market_filter
-                && !nf.accept_new_market(&nm)
+    if !apply_live_instrument_locked(
+        &ctx.subscriptions.closed_condition_ids,
+        &update_state,
+        &ctx.instruments,
+        &ctx.subscriptions.token_meta,
+        &rebuilt,
+        |instrument| {
+            if let Err(e) = ctx
+                .data_sender
+                .send(DataEvent::Data(instrument.clone().into()))
             {
-                log::debug!("New market slug={} rejected by new_market_filter", nm.slug);
-                return;
+                log::error!("Failed to emit rebuilt instrument: {e}");
             }
+        },
+    ) {
+        return;
+    }
 
-            let dedupe_key = new_market_dedupe_key(&nm);
-            let fetch_condition_id = new_market_fetch_condition_id(&nm);
-            let slug = nm.slug;
+    drop(update_state);
 
-            if ctx
-                .new_market_inflight_keys
-                .insert(dedupe_key.clone(), ())
-                .is_some()
-            {
-                log::debug!(
-                    "Deduped new market event key='{dedupe_key}' slug='{slug}' (fetch already in-flight)",
-                );
-                return;
-            }
+    ctx.subscriptions.reset_tick_book(
+        meta.instrument_id,
+        token_id.as_str(),
+        BookIntegrity::expect_tick(tick_size, ts_event),
+        ctx.book_snapshot_timeout,
+        &ctx.tasks,
+        ctx.subscriptions.book_integrity.lock(),
+    );
+}
 
-            let recovery = super::tick_recovery::TickRecovery {
-                clob: ctx.clob_client.clone(),
-                ctx: ctx.resolve_context(),
-                state: ctx.instrument_update_state.clone(),
-                tasks: ctx.tasks.clone(),
-                book_timeout: ctx.book_snapshot_timeout,
-            };
+fn handle_new_market(nm: PolymarketNewMarket, ctx: &WsMessageContext) {
+    if !ctx.subscriptions.subscribe_new_markets {
+        log::trace!("Ignoring new market event (subscribe_new_markets=false)");
+        return;
+    }
 
-            let gamma_client = ctx.gamma_client.clone();
-            let filters = ctx.filters.clone();
-            let token_meta = ctx.subscriptions.token_meta.clone();
-            let instruments = ctx.instruments.clone();
-            let instrument_update_state = ctx.instrument_update_state.clone();
-            let closed_condition_ids = ctx.subscriptions.closed_condition_ids.clone();
-            let data_sender = ctx.data_sender.clone();
-            let clock = ctx.clock;
-            let cancellation = ctx.cancellation_token.clone();
-            let inflight_keys = ctx.new_market_inflight_keys.clone();
-            let fetch_semaphore = ctx.new_market_fetch_semaphore.clone();
-            let active = nm.active;
+    if let Some(ref nf) = ctx.new_market_filter
+        && !nf.accept_new_market(&nm)
+    {
+        log::debug!("New market slug={} rejected by new_market_filter", nm.slug);
+        return;
+    }
 
-            let tasks = ctx.tasks.clone();
+    let dedupe_key = new_market_dedupe_key(&nm);
+    let fetch_condition_id = new_market_fetch_condition_id(&nm);
+    let slug = nm.slug;
 
-            let inflight_guard = NewMarketInflightGuard::new(inflight_keys, dedupe_key.clone());
-            let future = async move {
-                let _inflight_guard = inflight_guard;
-                let _permit = tokio::select! {
-                    permit = fetch_semaphore.clone().acquire_owned() => {
-                        match permit {
-                            Ok(permit) => permit,
-                            Err(_) => {
-                                log::debug!("New market fetch semaphore closed");
-                                return;
-                            }
-                        }
-                    }
-                    () = cancellation.cancelled() => {
-                        log::debug!("New market fetch for '{slug}' cancelled before acquire");
+    if ctx
+        .new_market_inflight_keys
+        .insert(dedupe_key.clone(), ())
+        .is_some()
+    {
+        log::debug!(
+            "Deduped new market event key='{dedupe_key}' slug='{slug}' (fetch already in-flight)",
+        );
+        return;
+    }
+
+    let recovery = TickRecovery {
+        clob: ctx.clob_client.clone(),
+        ctx: ctx.resolve_context(),
+        state: ctx.instrument_update_state.clone(),
+        tasks: ctx.tasks.clone(),
+        book_timeout: ctx.book_snapshot_timeout,
+    };
+
+    let gamma_client = ctx.gamma_client.clone();
+    let filters = ctx.filters.clone();
+    let inflight_keys = ctx.new_market_inflight_keys.clone();
+    let fetch_semaphore = ctx.new_market_fetch_semaphore.clone();
+
+    let action = if nm.active {
+        MarketStatusAction::Trading
+    } else {
+        MarketStatusAction::PreOpen
+    };
+
+    let tasks = ctx.tasks.clone();
+
+    let inflight_guard = NewMarketInflightGuard::new(inflight_keys, dedupe_key.clone());
+    let future = async move {
+        let _inflight_guard = inflight_guard;
+        let cancellation = &recovery.ctx.cancellation_token;
+        let _permit = tokio::select! {
+            permit = fetch_semaphore.clone().acquire_owned() => {
+                match permit {
+                    Ok(permit) => permit,
+                    Err(_) => {
+                        log::debug!("New market fetch semaphore closed");
                         return;
                     }
-                };
-
-                let snapshot = Arc::clone(&instruments.load());
-
-                let result = if let Some(condition_id) = fetch_condition_id {
-                    let mut attempt = 0_usize;
-
-                    loop {
-                        let params = GetGammaMarketsParams {
-                            condition_ids: Some(vec![condition_id.clone()]),
-                            ..Default::default()
-                        };
-
-                        let fetch =
-                            gamma_client.request_instruments_by_params_with_transient(params);
-
-                        let attempt_result = tokio::select! {
-                            r = fetch => r,
-                            () = cancellation.cancelled() => {
-                                log::debug!("New market fetch for '{slug}' cancelled during shutdown");
-                                return;
-                            }
-                        };
-
-                        match attempt_result {
-                            Ok((instruments, transient)) => {
-                                if !instruments.is_empty() {
-                                    break Ok(instruments);
-                                }
-
-                                let transient_hit =
-                                    transient.iter().any(|cid| cid == &condition_id);
-
-                                if attempt < NEW_MARKET_EMPTY_RECHECK_MAX_ATTEMPTS {
-                                    attempt += 1;
-
-                                    let reason = if transient_hit {
-                                        "transient hydration"
-                                    } else {
-                                        "empty result"
-                                    };
-
-                                    log::debug!(
-                                        "New market empty fetch retry {attempt}/{NEW_MARKET_EMPTY_RECHECK_MAX_ATTEMPTS} for key='{dedupe_key}' slug='{slug}' ({reason})",
-                                    );
-
-                                    tokio::select! {
-                                        () = tokio::time::sleep(NEW_MARKET_EMPTY_RECHECK_DELAY) => {}
-                                        () = cancellation.cancelled() => {
-                                            log::debug!("New market fetch for '{slug}' cancelled during retry delay");
-                                            return;
-                                        }
-                                    }
-                                    continue;
-                                }
-
-                                log::warn!(
-                                    "New market fetch returned no instruments for key='{dedupe_key}' slug='{slug}' after {NEW_MARKET_EMPTY_RECHECK_MAX_ATTEMPTS} recheck attempt(s)",
-                                );
-                                return;
-                            }
-                            Err(e) => break Err(e),
-                        }
-                    }
-                } else {
-                    log::warn!(
-                        "New market slug='{slug}' missing condition identifiers; falling back to slug query",
-                    );
-                    tokio::select! {
-                        r = gamma_client.request_instruments_by_slugs_with_retry(vec![slug.clone()]) => r,
-                        () = cancellation.cancelled() => {
-                            log::debug!("New market slug fallback fetch for '{slug}' cancelled during shutdown");
-                            return;
-                        }
-                    }
-                };
-
-                match result {
-                    Ok(new_instruments) => {
-                        let checks = recovery.observe_batch(&snapshot, &new_instruments);
-                        for inst in new_instruments {
-                            if cancellation.is_cancelled() {
-                                log::debug!("New market processing cancelled during shutdown");
-                                return;
-                            }
-
-                            let instrument_id = inst.id();
-                            let fetched_closed = market_closed(&inst) == Some(true);
-
-                            let Ok(SelectedInstrument {
-                                update_state,
-                                instrument,
-                                replace,
-                            }) = select_current_instrument(
-                                &instrument_update_state,
-                                &instruments,
-                                &snapshot,
-                                &inst,
-                                |instrument| filters.iter().all(|f| f.accept(instrument)),
-                                &cancellation,
-                            )
-                            else {
-                                log::debug!("New market instrument {instrument_id} not admitted");
-                                continue;
-                            };
-
-                            if is_instrument_expired_and_not_reported_open(
-                                &instrument,
-                                clock.get_time_ns(),
-                            ) {
-                                log::debug!(
-                                    "Skipping expired new market instrument {} during cache update",
-                                    instrument.id()
-                                );
-                                continue;
-                            }
-
-                            apply_live_instrument(
-                                &closed_condition_ids,
-                                &update_state,
-                                &instruments,
-                                &token_meta,
-                                replace,
-                                &instrument,
-                                |instrument| {
-                                    if let Some(instrument) = instrument
-                                        && let Err(e) = data_sender
-                                            .send(DataEvent::Data(instrument.clone().into()))
-                                    {
-                                        log::error!(
-                                            "Failed to emit new market instrument {instrument_id}: {e}"
-                                        );
-                                    }
-
-                                    if fetched_closed {
-                                        return;
-                                    }
-
-                                    // Emit instrument status based on WS active flag
-                                    let ts_now = clock.get_time_ns();
-
-                                    let action = if active {
-                                        MarketStatusAction::Trading
-                                    } else {
-                                        MarketStatusAction::PreOpen
-                                    };
-
-                                    let status = InstrumentStatus::new(
-                                        instrument_id,
-                                        action,
-                                        ts_now,
-                                        ts_now,
-                                        None,
-                                        None,
-                                        None,
-                                        None,
-                                        None,
-                                    );
-
-                                    if let Err(e) = data_sender.send(DataEvent::Data(
-                                        NautilusData::InstrumentStatus(status),
-                                    )) {
-                                        log::error!(
-                                            "Failed to emit instrument status for {instrument_id}: {e}"
-                                        );
-                                    }
-                                },
-                            );
-                        }
-
-                        recovery.schedule(checks);
-                    }
-                    Err(e) => {
-                        log::warn!("Failed to fetch instruments for new market slug '{slug}': {e}");
-                    }
                 }
-            };
-
-            spawn_task(&tasks, future);
-        }
-
-        MarketWsMessage::MarketResolved(resolved) => handle_market_resolution(resolved, ctx),
-
-        MarketWsMessage::BestBidAsk(bba) => {
-            let token_id = bba.asset_id;
-            let meta = match ctx.subscriptions.token_meta.get(&token_id) {
-                Some(m) => *m,
-                None => {
-                    log::debug!("No instrument for token_id {token_id}");
-                    return;
-                }
-            };
-
-            let instrument_id = meta.instrument_id;
-            if is_terminal_condition(ctx, instrument_id)
-                || !ctx.subscriptions.active_quote_subs.contains(&instrument_id)
-            {
+            }
+            () = cancellation.cancelled() => {
+                log::debug!("New market fetch for '{slug}' cancelled before acquire");
                 return;
             }
+        };
 
-            let ts_init = ctx.clock.get_time_ns();
+        let snapshot = Arc::clone(&recovery.ctx.instruments.load());
 
-            let ts_event = match parse_timestamp_ms(&bba.timestamp) {
-                Ok(ts) => ts,
-                Err(e) => {
-                    log::error!("Failed to parse best bid/ask timestamp: {e}");
-                    return;
+        let result = fetch_new_market_instruments(
+            &gamma_client,
+            cancellation,
+            &dedupe_key,
+            &slug,
+            fetch_condition_id,
+        )
+        .await;
+
+        match result {
+            Ok(Some(new_instruments)) => {
+                publish_new_market_instruments(
+                    &recovery,
+                    &snapshot,
+                    new_instruments,
+                    &filters,
+                    action,
+                );
+            }
+            Ok(None) => {}
+            Err(e) => {
+                log::warn!("Failed to fetch instruments for new market slug '{slug}': {e}");
+            }
+        }
+    };
+
+    spawn_task(&tasks, future);
+}
+
+async fn fetch_new_market_instruments(
+    gamma_client: &PolymarketGammaHttpClient,
+    cancellation: &CancellationToken,
+    dedupe_key: &str,
+    slug: &str,
+    fetch_condition_id: Option<String>,
+) -> anyhow::Result<Option<Vec<InstrumentAny>>> {
+    if let Some(condition_id) = fetch_condition_id {
+        let mut attempt = 0_usize;
+
+        loop {
+            let params = GetGammaMarketsParams {
+                condition_ids: Some(vec![condition_id.clone()]),
+                ..Default::default()
+            };
+
+            let fetch = gamma_client.request_instruments_by_params_with_transient(params);
+
+            let attempt_result = tokio::select! {
+                r = fetch => r,
+                () = cancellation.cancelled() => {
+                    log::debug!("New market fetch for '{slug}' cancelled during shutdown");
+                    return Ok(None);
                 }
             };
 
-            let _publication = ctx.subscriptions.book_integrity.lock();
-            let last_quote = ctx
-                .subscriptions
-                .last_quotes
-                .get(&instrument_id)
-                .map(|quote| *quote);
+            match attempt_result {
+                Ok((instruments, transient)) => {
+                    if !instruments.is_empty() {
+                        return Ok(Some(instruments));
+                    }
 
-            let Some(grid) = quote_grid(ctx, instrument_id) else {
-                log::error!("No instrument for {instrument_id}");
-                return;
-            };
+                    let transient_hit = transient.iter().any(|cid| cid == &condition_id);
 
-            let last_tops = last_quote.map_or((None, None), |quote| {
-                (
-                    Some((quote.bid_price, quote.bid_size)),
-                    Some((quote.ask_price, quote.ask_size)),
-                )
-            });
+                    if attempt < NEW_MARKET_EMPTY_RECHECK_MAX_ATTEMPTS {
+                        attempt += 1;
 
-            let (bid_top, ask_top) = match comparison_book(ctx, instrument_id) {
-                Some(book) if book.ts_last > ts_event => {
-                    log::trace!("Ignoring best bid/ask older than local book for {instrument_id}");
-                    return;
+                        let reason = if transient_hit {
+                            "transient hydration"
+                        } else {
+                            "empty result"
+                        };
+
+                        log::debug!(
+                            "New market empty fetch retry {attempt}/{NEW_MARKET_EMPTY_RECHECK_MAX_ATTEMPTS} for key='{dedupe_key}' slug='{slug}' ({reason})",
+                        );
+
+                        tokio::select! {
+                            () = tokio::time::sleep(NEW_MARKET_EMPTY_RECHECK_DELAY) => {}
+                            () = cancellation.cancelled() => {
+                                log::debug!("New market fetch for '{slug}' cancelled during retry delay");
+                                return Ok(None);
+                            }
+                        }
+                        continue;
+                    }
+
+                    log::warn!(
+                        "New market fetch returned no instruments for key='{dedupe_key}' slug='{slug}' after {NEW_MARKET_EMPTY_RECHECK_MAX_ATTEMPTS} recheck attempt(s)",
+                    );
+                    return Ok(None);
                 }
-                Some(book) if !ctx.subscriptions.book_sync.book_gated(instrument_id) => (
-                    book.best_bid_price().zip(book.best_bid_size()),
-                    book.best_ask_price().zip(book.best_ask_size()),
-                ),
-                _ => last_tops,
-            };
-
-            match parse_quote_from_best_bid_ask(
-                &bba,
-                instrument_id,
-                grid.price_precision,
-                grid.size_precision,
-                grid.price_increment,
-                ctx.drop_quotes_missing_side,
-                bid_top,
-                ask_top,
-                ts_event,
-                ts_init,
-            ) {
-                Ok(Some(quote)) => emit_quote_if_changed(ctx, instrument_id, quote, false),
-                Ok(None) => {}
-                Err(e) => log::error!("Failed to parse quote from best bid/ask: {e}"),
+                Err(e) => return Err(e),
+            }
+        }
+    } else {
+        log::warn!(
+            "New market slug='{slug}' missing condition identifiers; falling back to slug query",
+        );
+        tokio::select! {
+            r = gamma_client.request_instruments_by_slugs_with_retry(vec![slug.to_string()]) => r.map(Some),
+            () = cancellation.cancelled() => {
+                log::debug!("New market slug fallback fetch for '{slug}' cancelled during shutdown");
+                Ok(None)
             }
         }
     }
+}
+
+fn publish_new_market_instruments(
+    recovery: &TickRecovery,
+    snapshot: &AHashMap<InstrumentId, InstrumentAny>,
+    new_instruments: Vec<InstrumentAny>,
+    filters: &[Arc<dyn InstrumentFilter>],
+    action: MarketStatusAction,
+) {
+    let ctx = &recovery.ctx;
+    let checks = recovery.observe_batch(snapshot, &new_instruments);
+    for inst in new_instruments {
+        if ctx.cancellation_token.is_cancelled() {
+            log::debug!("New market processing cancelled during shutdown");
+            return;
+        }
+
+        let instrument_id = inst.id();
+        let fetched_closed = market_closed(&inst) == Some(true);
+
+        let Ok(SelectedInstrument {
+            update_state,
+            instrument,
+            replace,
+        }) = select_current_instrument(
+            &recovery.state,
+            &ctx.instruments,
+            snapshot,
+            &inst,
+            |instrument| filters.iter().all(|f| f.accept(instrument)),
+            &ctx.cancellation_token,
+        )
+        else {
+            log::debug!("New market instrument {instrument_id} not admitted");
+            continue;
+        };
+
+        if is_instrument_expired_and_not_reported_open(&instrument, ctx.clock.get_time_ns()) {
+            log::debug!(
+                "Skipping expired new market instrument {} during cache update",
+                instrument.id()
+            );
+            continue;
+        }
+
+        apply_live_instrument(
+            &ctx.subscriptions.closed_condition_ids,
+            &update_state,
+            &ctx.instruments,
+            &ctx.subscriptions.token_meta,
+            replace,
+            &instrument,
+            |instrument| {
+                if let Some(instrument) = instrument
+                    && let Err(e) = ctx
+                        .data_sender
+                        .send(DataEvent::Data(instrument.clone().into()))
+                {
+                    log::error!("Failed to emit new market instrument {instrument_id}: {e}");
+                }
+
+                if fetched_closed {
+                    return;
+                }
+
+                let ts_now = ctx.clock.get_time_ns();
+
+                let status = InstrumentStatus::new(
+                    instrument_id,
+                    action,
+                    ts_now,
+                    ts_now,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                );
+
+                if let Err(e) = ctx
+                    .data_sender
+                    .send(DataEvent::Data(NautilusData::InstrumentStatus(status)))
+                {
+                    log::error!("Failed to emit instrument status for {instrument_id}: {e}");
+                }
+            },
+        );
+    }
+
+    recovery.schedule(checks);
+}
+
+fn handle_best_bid_ask(bba: &PolymarketBestBidAsk, ctx: &WsMessageContext) {
+    let token_id = bba.asset_id;
+
+    let Some(meta) = lookup_token_meta(ctx, token_id) else {
+        return;
+    };
+
+    let instrument_id = meta.instrument_id;
+    if is_terminal_condition(ctx, instrument_id)
+        || !ctx.subscriptions.active_quote_subs.contains(&instrument_id)
+    {
+        return;
+    }
+
+    let ts_init = ctx.clock.get_time_ns();
+
+    let ts_event = match parse_timestamp_ms(&bba.timestamp) {
+        Ok(ts) => ts,
+        Err(e) => {
+            log::error!("Failed to parse best bid/ask timestamp: {e}");
+            return;
+        }
+    };
+
+    let _publication = ctx.subscriptions.book_integrity.lock();
+    let last_quote = ctx
+        .subscriptions
+        .last_quotes
+        .get(&instrument_id)
+        .map(|quote| *quote);
+
+    let Some(grid) = quote_grid(ctx, instrument_id) else {
+        log::error!("No instrument for {instrument_id}");
+        return;
+    };
+
+    let last_tops = last_quote.map_or((None, None), |quote| {
+        (
+            Some((quote.bid_price, quote.bid_size)),
+            Some((quote.ask_price, quote.ask_size)),
+        )
+    });
+
+    let (bid_top, ask_top) = match comparison_book(ctx, instrument_id) {
+        Some(book) if book.ts_last > ts_event => {
+            log::trace!("Ignoring best bid/ask older than local book for {instrument_id}");
+            return;
+        }
+        Some(book) if !ctx.subscriptions.book_sync.book_gated(instrument_id) => (
+            book.best_bid_price().zip(book.best_bid_size()),
+            book.best_ask_price().zip(book.best_ask_size()),
+        ),
+        _ => last_tops,
+    };
+
+    match parse_quote_from_best_bid_ask(
+        bba,
+        instrument_id,
+        grid.price_precision,
+        grid.size_precision,
+        grid.price_increment,
+        ctx.drop_quotes_missing_side,
+        bid_top,
+        ask_top,
+        ts_event,
+        ts_init,
+    ) {
+        Ok(Some(quote)) => emit_quote_if_changed(ctx, instrument_id, quote, false),
+        Ok(None) => {}
+        Err(e) => log::error!("Failed to parse quote from best bid/ask: {e}"),
+    }
+}
+
+fn lookup_token_meta(ctx: &WsMessageContext, token_id: Ustr) -> Option<TokenMeta> {
+    let meta = ctx
+        .subscriptions
+        .token_meta
+        .get(&token_id)
+        .map(|meta| *meta);
+
+    if meta.is_none() {
+        log::debug!("No instrument for token_id {token_id}");
+    }
+
+    meta
 }
 
 fn handle_market_resolution(resolved: PolymarketMarketResolved, ctx: &WsMessageContext) {
@@ -2766,15 +2812,17 @@ mod tests {
     }
 
     #[rstest]
-    #[case::open(false, false, false)]
-    #[case::terminal(true, false, false)]
-    #[case::filtered(false, true, false)]
-    #[case::fetched_closed(false, false, true)]
+    #[case::open(false, false, false, MarketStatusAction::Trading)]
+    #[case::pre_open(false, false, false, MarketStatusAction::PreOpen)]
+    #[case::terminal(true, false, false, MarketStatusAction::Trading)]
+    #[case::filtered(false, true, false, MarketStatusAction::Trading)]
+    #[case::fetched_closed(false, false, true, MarketStatusAction::Trading)]
     #[tokio::test]
     async fn new_market_emits_status_after_definition_is_superseded(
         #[case] terminal: bool,
         #[case] reject_current: bool,
         #[case] fetched_closed: bool,
+        #[case] expected_action: MarketStatusAction,
     ) {
         let release = Arc::new(tokio::sync::Semaphore::new(0));
 
@@ -2808,7 +2856,11 @@ mod tests {
         }
 
         handle_market_message(
-            make_new_market_with_condition("superseded-definition", TEST_CONDITION_ID, true),
+            make_new_market_with_condition(
+                "superseded-definition",
+                TEST_CONDITION_ID,
+                expected_action == MarketStatusAction::Trading,
+            ),
             &ctx,
         );
         wait_until_async(
@@ -2848,7 +2900,7 @@ mod tests {
                 panic!("expected only instrument status, was {event:?}");
             };
 
-            assert_eq!(status.action, MarketStatusAction::Trading);
+            assert_eq!(status.action, expected_action);
             assert!(delivered.insert(status.instrument_id));
         }
 
@@ -4747,60 +4799,62 @@ mod tests {
     }
 
     #[rstest]
+    #[case::condition_id(TEST_CONDITION_ID, Some(TEST_CONDITION_ID))]
+    #[case::slug("", None)]
     #[tokio::test]
-    async fn new_market_cancellation_during_fetch_cleans_inflight_slug() {
-        let state = NewMarketFetchTestServerState {
-            response_delay_ms: 500,
-            ..NewMarketFetchTestServerState::default()
-        };
+    async fn new_market_cancellation_during_fetch_cleans_inflight_slug(
+        #[case] condition_id: &str,
+        #[case] expected_condition_id: Option<&str>,
+    ) {
+        let release = Arc::new(tokio::sync::Semaphore::new(0));
+        let market = gamma_market_recheck_fixture_value();
 
-        let addr = start_new_market_test_server(state.clone()).await;
-        let gamma_base_url = format!("http://{addr}");
-        let (mut ctx, _data_rx) = make_ws_ctx_with_gamma_base_url(&gamma_base_url);
+        let state = ScriptedAutoLoadServerState::new(
+            vec![ScriptedAutoLoadReply::gated(
+                serde_json::json!([market]),
+                release,
+            )],
+            vec![],
+        );
+
+        let addr = start_scripted_auto_load_test_server(state.clone()).await;
+        let (mut ctx, mut data_rx) = make_ws_ctx();
+        ctx.gamma_client = gated_gamma_client(addr);
         ctx.subscriptions.subscribe_new_markets = true;
         ctx.new_market_fetch_semaphore = Arc::new(tokio::sync::Semaphore::new(1));
 
-        let slug = "eth-updown-5m-cancel";
-        let dedupe_key = "cond:cond-eth-updown-5m-cancel";
-        handle_market_message(make_new_market(slug, true), &ctx);
+        handle_market_message(
+            make_new_market_with_condition("eth-updown-5m-cancel", condition_id, true),
+            &ctx,
+        );
+        wait_until_async(
+            || async { !state.queries.lock().is_empty() },
+            StdDuration::from_secs(5),
+        )
+        .await;
 
-        let deadline_started = tokio::time::Instant::now() + Duration::from_secs(2);
-
-        loop {
-            let started = state.inflight_requests.load(Ordering::SeqCst) > 0
-                && ctx.new_market_inflight_keys.contains_key(dedupe_key);
-
-            if started {
-                break;
-            }
-
-            assert!(
-                tokio::time::Instant::now() < deadline_started,
-                "timed out waiting for in-flight fetch to begin"
-            );
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+        assert_eq!(ctx.new_market_inflight_keys.len(), 1);
+        assert_eq!(ctx.new_market_fetch_semaphore.available_permits(), 0);
 
         ctx.cancellation_token.cancel();
+        wait_until_async(
+            || async {
+                ctx.task_group
+                    .as_ref()
+                    .expect("owned task group")
+                    .all_finished()
+            },
+            StdDuration::from_secs(5),
+        )
+        .await;
 
-        let deadline_cleanup = tokio::time::Instant::now() + Duration::from_secs(2);
-
-        loop {
-            if ctx.new_market_inflight_keys.is_empty() {
-                break;
-            }
-
-            assert!(
-                tokio::time::Instant::now() < deadline_cleanup,
-                "expected in-flight key cleanup after cancellation during fetch"
-            );
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-
-        assert!(
-            state.max_inflight_requests.load(Ordering::SeqCst) <= 1,
-            "fetch concurrency exceeded configured cap during cancellation path"
-        );
+        let queries = state.queries.lock();
+        assert_eq!(queries.len(), 1);
+        assert_eq!(queries[0].condition_ids.as_deref(), expected_condition_id);
+        assert!(ctx.new_market_inflight_keys.is_empty());
+        assert_eq!(ctx.new_market_fetch_semaphore.available_permits(), 1);
+        assert!(ctx.instruments.is_empty());
+        assert!(data_rx.try_recv().is_err());
     }
 
     #[rstest]
@@ -5527,13 +5581,24 @@ mod tests {
         PolymarketDataClient,
         tokio::sync::mpsc::UnboundedReceiver<DataEvent>,
     ) {
+        let base_url = format!("http://{addr}");
+        let gamma = PolymarketGammaHttpClient::new(Some(base_url), 5, RetryConfig::default())
+            .expect("gamma client");
+        create_test_client_with_gamma(addr, gamma, subscribe_new_markets)
+    }
+
+    fn create_test_client_with_gamma(
+        addr: SocketAddr,
+        gamma: PolymarketGammaHttpClient,
+        subscribe_new_markets: bool,
+    ) -> (
+        PolymarketDataClient,
+        tokio::sync::mpsc::UnboundedReceiver<DataEvent>,
+    ) {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         replace_data_event_sender(tx);
 
         let base_url = format!("http://{addr}");
-        let gamma =
-            PolymarketGammaHttpClient::new(Some(base_url.clone()), 5, RetryConfig::default())
-                .expect("gamma client");
         let clob_public =
             PolymarketClobPublicClient::new(Some(base_url.clone()), 5).expect("clob client");
         let data_api =
@@ -5567,6 +5632,18 @@ mod tests {
         .unwrap();
 
         (client, rx)
+    }
+
+    fn gated_gamma_client(addr: SocketAddr) -> PolymarketGammaHttpClient {
+        PolymarketGammaHttpClient::new(
+            Some(format!("http://{addr}")),
+            30,
+            RetryConfig {
+                max_retries: 0,
+                ..Default::default()
+            },
+        )
+        .expect("gamma client")
     }
 
     fn make_local_test_client() -> PolymarketDataClient {
@@ -12963,12 +13040,15 @@ mod tests {
             "66666666666666666666666666666666666666666666666666666666666666667",
             true,
         );
-        let delay = Duration::from_millis(250);
+        let release_last = Arc::new(tokio::sync::Semaphore::new(0));
 
         let (open_replies, closed_replies, queries_before_second_load) = if open_completes_last {
             (
                 vec![
-                    ScriptedAutoLoadReply::delayed(serde_json::json!([open_market]), delay),
+                    ScriptedAutoLoadReply::gated(
+                        serde_json::json!([open_market]),
+                        release_last.clone(),
+                    ),
                     ScriptedAutoLoadReply::ok(serde_json::json!([])),
                 ],
                 vec![ScriptedAutoLoadReply::ok(serde_json::json!([
@@ -12982,9 +13062,9 @@ mod tests {
                     ScriptedAutoLoadReply::ok(serde_json::json!([])),
                     ScriptedAutoLoadReply::ok(serde_json::json!([open_market])),
                 ],
-                vec![ScriptedAutoLoadReply::delayed(
+                vec![ScriptedAutoLoadReply::gated(
                     serde_json::json!([closed_market]),
-                    delay,
+                    release_last.clone(),
                 )],
                 2,
             )
@@ -12992,7 +13072,8 @@ mod tests {
 
         let state = ScriptedAutoLoadServerState::new(open_replies, closed_replies);
         let addr = start_scripted_auto_load_test_server(state.clone()).await;
-        let (mut client, mut data_rx) = create_test_client(addr);
+        let gamma = gated_gamma_client(addr);
+        let (mut client, mut data_rx) = create_test_client_with_gamma(addr, gamma, false);
         client.config.auto_load_debounce_ms = 0;
         client.config.auto_load_max_retries = 0;
         let instrument_id = fixture_instrument_id(CONDITION, TOKEN);
@@ -13014,11 +13095,38 @@ mod tests {
                 let state = state.clone();
                 async move { state.queries.lock().len() >= queries_before_second_load }
             },
-            StdDuration::from_secs(3),
+            StdDuration::from_secs(5),
         )
         .await;
 
         client.queue_pending_load(instrument_id);
+
+        wait_until_async(
+            || async {
+                if open_completes_last {
+                    client
+                        .subscriptions
+                        .closed_condition_ids
+                        .lock()
+                        .contains(CONDITION)
+                        && !client
+                            .subscriptions
+                            .active_quote_subs
+                            .contains(&instrument_id)
+                } else {
+                    client
+                        .instruments
+                        .get_cloned(&instrument_id)
+                        .is_some_and(|instrument| {
+                            crate::filters::market_closed(&instrument) == Some(false)
+                        })
+                }
+            },
+            StdDuration::from_secs(5),
+        )
+        .await;
+
+        release_last.add_permits(1);
 
         wait_until_async(
             || {
@@ -13034,12 +13142,29 @@ mod tests {
                             .active_quote_subs
                             .contains(&instrument_id)
                         && !client.instruments.load().contains_key(&instrument_id)
+                        && client.tasks.all_finished()
                 }
             },
-            StdDuration::from_secs(3),
+            StdDuration::from_secs(5),
         )
         .await;
 
+        let closed_filters = if open_completes_last {
+            [None, None, Some("true")]
+        } else {
+            [None, Some("true"), None]
+        };
+
+        let expected_queries = closed_filters.map(|closed| ExpiredAutoLoadQuery {
+            condition_ids: Some(CONDITION.to_string()),
+            closed: closed.map(str::to_string),
+        });
+
+        assert_eq!(state.queries.lock().as_slice(), expected_queries);
+        assert_eq!(
+            state.completed_replies.load(Ordering::SeqCst),
+            expected_queries.len()
+        );
         assert!(
             !client
                 .subscriptions

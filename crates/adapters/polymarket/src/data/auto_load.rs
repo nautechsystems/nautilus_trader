@@ -23,11 +23,12 @@ use std::{
 
 use ahash::{AHashMap, AHashSet};
 use nautilus_common::messages::DataEvent;
-use nautilus_core::AtomicMap;
+use nautilus_core::{AtomicMap, time::AtomicTime};
 use nautilus_model::{
     identifiers::InstrumentId,
     instruments::{Instrument, InstrumentAny},
 };
+use tokio_util::sync::CancellationToken;
 
 use super::{
     PolymarketDataClient,
@@ -37,12 +38,15 @@ use super::{
     },
     spawn_task,
     subscriptions::resolve_token_id_from,
+    tick_recovery::TickRecovery,
 };
 use crate::{
     common::{consts::GAMMA_CONDITION_IDS_BATCH_SIZE, parse::validate_data_market_version},
-    filters::market_closed,
+    filters::{InstrumentFilter, market_closed},
     http::{
-        gamma::parse_markets_with_transient, models::GammaMarket, parse::is_market_closed,
+        gamma::{PolymarketGammaHttpClient, parse_markets_with_transient},
+        models::GammaMarket,
+        parse::is_market_closed,
         query::GetGammaMarketsParams,
     },
     providers::extract_condition_id,
@@ -64,6 +68,13 @@ enum AutoLoadOutcome {
 }
 
 impl AutoLoadOutcome {
+    fn instruments(&self) -> &[InstrumentAny] {
+        match self {
+            Self::Open(instruments) | Self::Closed { instruments, .. } => instruments,
+            Self::Unsupported | Self::Unknown => &[],
+        }
+    }
+
     fn needs_transient_hydration(&self) -> bool {
         matches!(
             self,
@@ -77,28 +88,11 @@ impl AutoLoadOutcome {
 
 struct AutoLoadScheduledGuard {
     scheduled: Arc<AtomicBool>,
-    armed: bool,
-}
-
-impl AutoLoadScheduledGuard {
-    fn new(scheduled: Arc<AtomicBool>) -> Self {
-        Self {
-            scheduled,
-            armed: true,
-        }
-    }
-
-    fn release(&mut self) {
-        if self.armed {
-            self.scheduled.store(false, Ordering::Release);
-            self.armed = false;
-        }
-    }
 }
 
 impl Drop for AutoLoadScheduledGuard {
     fn drop(&mut self) {
-        self.release();
+        self.scheduled.store(false, Ordering::Release);
     }
 }
 
@@ -177,24 +171,16 @@ impl PolymarketDataClient {
             return;
         }
 
-        let subscriptions = self.subscriptions.clone();
-        let pending = self.subscriptions.pending_auto_loads.clone();
-        let closed_condition_ids = self.subscriptions.closed_condition_ids.clone();
-        let scheduled = self.auto_load_scheduled.clone();
         let debounce_ms = self.config.auto_load_debounce_ms;
         let max_retries = self.config.auto_load_max_retries;
         let base_secs = self.config.auto_load_retry_delay_initial_secs;
         let max_secs = self.config.auto_load_retry_delay_max_secs;
         let http = self.provider.http_client().clone();
-        let resolve_ctx = self.resolution_context();
         let filters = self.provider.filters();
-        let instruments = self.instruments.clone();
-        let instrument_update_state = self.instrument_update_state.clone();
-        let token_meta = self.subscriptions.token_meta.clone();
-        let data_sender = self.data_sender.clone();
-        let cancellation = self.cancellation_token.clone();
-        let scheduled_guard = AutoLoadScheduledGuard::new(scheduled);
-        let snapshot_timeout = Duration::from_secs(self.config.book_snapshot_timeout_secs);
+
+        let scheduled_guard = AutoLoadScheduledGuard {
+            scheduled: self.auto_load_scheduled.clone(),
+        };
 
         let recovery = match self.tick_recovery() {
             Ok(recovery) => recovery,
@@ -205,10 +191,11 @@ impl PolymarketDataClient {
         };
 
         let spawner = recovery.tasks.clone();
-        let monitor_spawner = spawner.clone();
-
         let future = async move {
-            let mut scheduled_guard = scheduled_guard;
+            let resolve_ctx = &recovery.ctx;
+            let subscriptions = &resolve_ctx.subscriptions;
+            let instruments = &resolve_ctx.instruments;
+            let cancellation = &resolve_ctx.cancellation_token;
 
             // Coalesce concurrent misses into one Gamma call.
             tokio::select! {
@@ -218,8 +205,8 @@ impl PolymarketDataClient {
 
             // Drain pending and release `scheduled` so new misses spawn a fresh
             // task in parallel rather than piggybacking on this batch's budget.
-            let mut batch = std::mem::take(&mut *pending.lock());
-            scheduled_guard.release();
+            let mut batch = std::mem::take(&mut *subscriptions.pending_auto_loads.lock());
+            drop(scheduled_guard);
 
             if batch.is_empty() {
                 return;
@@ -257,111 +244,22 @@ impl PolymarketDataClient {
 
                 // Gamma caps `condition_ids=` filters at ~100; classify every
                 // condition independently before mutating runtime state.
-                let mut outcomes: AHashMap<String, AutoLoadOutcome> = condition_ids
-                    .iter()
-                    .cloned()
-                    .map(|condition_id| (condition_id, AutoLoadOutcome::Unknown))
-                    .collect();
-                let mut transient: AHashSet<String> = AHashSet::new();
-                let mut failed_condition_ids: AHashSet<String> = AHashSet::new();
-                let mut batch_returned_any = false;
+                let mut lookup = AutoLoadLookup::new(&condition_ids);
                 let snapshot = Arc::clone(&instruments.load());
 
-                for chunk in condition_ids.chunks(GAMMA_CONDITION_IDS_BATCH_SIZE) {
-                    let params = GetGammaMarketsParams {
-                        condition_ids: Some(chunk.to_vec()),
-                        ..Default::default()
-                    };
-
-                    let normal_result = tokio::select! {
-                        result = http.request_markets_by_params(params) => result,
-                        () = cancellation.cancelled() => return,
-                    };
-
-                    if cancellation.is_cancelled() {
-                        return;
-                    }
-
-                    match normal_result {
-                        Ok(mut markets) => {
-                            markets.retain(|market| chunk.contains(&market.condition_id));
-                            batch_returned_any |= !markets.is_empty();
-                            let (insts, trans) = parse_markets_with_transient(
-                                &markets,
-                                resolve_ctx.clock.get_time_ns(),
-                            );
-
-                            let classified_condition_ids: AHashSet<String> = insts
-                                .iter()
-                                .filter_map(|instrument| {
-                                    extract_condition_id(&instrument.id()).ok()
-                                })
-                                .chain(
-                                    markets
-                                        .iter()
-                                        .filter(|market| {
-                                            validate_data_market_version(market.version.as_deref())
-                                                .is_err()
-                                        })
-                                        .map(|market| market.condition_id.clone()),
-                                )
-                                .collect();
-
-                            let probe_condition_ids: Vec<String> = chunk
-                                .iter()
-                                .filter(|id| !classified_condition_ids.contains(*id))
-                                .cloned()
-                                .collect();
-
-                            record_auto_load_outcomes(&mut outcomes, &markets, insts);
-                            transient.extend(trans);
-
-                            if probe_condition_ids.is_empty() {
-                                continue;
-                            }
-
-                            let closed_result = tokio::select! {
-                                result = query_positive_closed_markets(&http, &probe_condition_ids) => result,
-                                () = cancellation.cancelled() => return,
-                            };
-
-                            if cancellation.is_cancelled() {
-                                return;
-                            }
-
-                            match closed_result {
-                                Ok(markets) => {
-                                    batch_returned_any |= !markets.is_empty();
-                                    let (closed_instruments, closed_transient) =
-                                        parse_markets_with_transient(
-                                            &markets,
-                                            resolve_ctx.clock.get_time_ns(),
-                                        );
-                                    transient.extend(closed_transient);
-                                    record_auto_load_outcomes(
-                                        &mut outcomes,
-                                        &markets,
-                                        closed_instruments,
-                                    );
-                                }
-                                Err(e) => {
-                                    log::warn!(
-                                        "Auto-load closed-market probe failed for {} condition_id(s): {e:?}",
-                                        probe_condition_ids.len(),
-                                    );
-                                    failed_condition_ids.extend(probe_condition_ids);
-                                }
-                            }
-                        }
-                        Err(e) => {
-                            log::warn!(
-                                "Auto-load batch failed for chunk of {} condition_id(s): {e:?}",
-                                chunk.len(),
-                            );
-                            failed_condition_ids.extend(chunk.iter().cloned());
-                        }
-                    }
+                if !lookup
+                    .fetch(&http, &condition_ids, resolve_ctx.clock, cancellation)
+                    .await
+                {
+                    return;
                 }
+
+                let AutoLoadLookup {
+                    outcomes,
+                    transient,
+                    failed_condition_ids,
+                    returned_any,
+                } = lookup;
 
                 if cancellation.is_cancelled() {
                     return;
@@ -386,14 +284,9 @@ impl PolymarketDataClient {
                 let observed = outcomes
                     .iter()
                     .filter(|(id, outcome)| !should_retry_hydration(id, outcome))
-                    .filter_map(|(_, outcome)| match outcome {
-                        AutoLoadOutcome::Open(loaded) => Some(loaded),
-                        AutoLoadOutcome::Closed { instruments, .. } => Some(instruments),
-                        AutoLoadOutcome::Unsupported | AutoLoadOutcome::Unknown => None,
-                    })
-                    .flatten()
+                    .flat_map(|(_, outcome)| outcome.instruments())
                     .filter(|instrument| {
-                        should_apply_auto_load(&instruments, &batch, instrument.id())
+                        should_apply_auto_load(instruments, &batch, instrument.id())
                     });
 
                 let checks = recovery.observe_batch(&snapshot, observed);
@@ -410,20 +303,12 @@ impl PolymarketDataClient {
                         );
                     }
 
-                    let loaded = match outcome {
-                        AutoLoadOutcome::Open(loaded) => {
-                            if cancellation.is_cancelled() {
-                                continue;
-                            }
+                    if matches!(outcome, AutoLoadOutcome::Open(_)) && cancellation.is_cancelled() {
+                        continue;
+                    }
 
-                            loaded
-                        }
-                        AutoLoadOutcome::Closed { instruments, .. } => instruments,
-                        AutoLoadOutcome::Unsupported | AutoLoadOutcome::Unknown => continue,
-                    };
-
-                    for instrument in loaded.iter().filter(|instrument| {
-                        should_apply_auto_load(&instruments, &batch, instrument.id())
+                    for instrument in outcome.instruments().iter().filter(|instrument| {
+                        should_apply_auto_load(instruments, &batch, instrument.id())
                     }) {
                         let instrument_id = instrument.id();
 
@@ -433,95 +318,22 @@ impl PolymarketDataClient {
                             continue;
                         }
 
-                        let admission = {
-                            let SelectedInstrument {
-                                update_state,
-                                instrument,
-                                replace,
-                            } = match select_current_instrument(
-                                &instrument_update_state,
-                                &instruments,
-                                &snapshot,
-                                instrument,
-                                |instrument| filters.iter().all(|f| f.accept(instrument)),
-                                &cancellation,
-                            ) {
-                                Ok(selected) => selected,
-                                Err(InstrumentSelectionError::Filtered) => {
-                                    log::debug!(
-                                        "Auto-loaded instrument {instrument_id} filtered out"
-                                    );
-                                    subscriptions
-                                        .discard_filtered_instrument(instrument_id, &batch);
-                                    continue;
-                                }
-                                Err(InstrumentSelectionError::Unavailable) => continue,
-                            };
-
-                            apply_live_instrument(
-                                &closed_condition_ids,
-                                &update_state,
-                                &instruments,
-                                &token_meta,
-                                replace,
-                                &instrument,
-                                |instrument| {
-                                    if let Some(instrument) = instrument
-                                        && let Err(e) = data_sender
-                                            .send(DataEvent::Data(instrument.clone().into()))
-                                    {
-                                        log::error!(
-                                            "Failed to emit auto-loaded instrument {instrument_id}: {e}"
-                                        );
-                                    }
-                                },
-                            );
-
-                            let admitted =
-                                instruments.get_cloned(&instrument_id).unwrap_or(instrument);
-                            admit_data_resolution_instrument(&resolve_ctx, admitted)
-                        };
-
-                        admission.await;
+                        apply_auto_loaded_instrument(
+                            &recovery, &snapshot, &filters, &batch, instrument,
+                        )
+                        .await;
                     }
 
-                    if let AutoLoadOutcome::Closed { resolution, .. } = outcome {
-                        if let Some(resolution) = resolution {
-                            tokio::select! {
-                                _ = apply_watched_condition_resolution(
-                                    &resolve_ctx,
-                                    resolution,
-                                ) => {}
-                                () = cancellation.cancelled() => return,
-                            }
-                        }
-
-                        if !subscriptions
-                            .mark_closed(condition_id, Some(&cancellation))
-                            .await
-                        {
-                            return;
-                        }
-
-                        if cancellation.is_cancelled() {
-                            return;
-                        }
-
-                        publish_cached_condition_closed(
+                    if let AutoLoadOutcome::Closed { resolution, .. } = outcome
+                        && !retire_auto_loaded_condition(
+                            &recovery,
                             condition_id,
-                            &instrument_update_state,
-                            &instruments,
-                            &data_sender,
-                            resolve_ctx.clock,
-                        );
-
-                        subscriptions
-                            .retire_condition(
-                                condition_id,
-                                batch.iter().copied(),
-                                Some(&cancellation),
-                            )
-                            .await;
+                            resolution.as_ref(),
+                            &batch,
+                        )
+                        .await
+                    {
+                        return;
                     }
                 }
 
@@ -561,13 +373,13 @@ impl PolymarketDataClient {
                     match outcomes.get(&condition_id) {
                         Some(AutoLoadOutcome::Open(_)) => {
                             if loaded_ids.contains(id)
-                                && let Ok(token_id) = resolve_token_id_from(&instruments, *id)
+                                && let Ok(token_id) = resolve_token_id_from(instruments, *id)
                             {
                                 resolve_ctx.sync_ws_subscription(*id, token_id).await;
                                 subscriptions.monitor_book_snapshot(
                                     *id,
-                                    snapshot_timeout,
-                                    &monitor_spawner,
+                                    recovery.book_timeout,
+                                    &recovery.tasks,
                                 );
                             } else {
                                 next_batch.insert(*id);
@@ -593,7 +405,7 @@ impl PolymarketDataClient {
                 }
 
                 if attempt >= max_retries {
-                    let absent_reason = if batch_returned_any {
+                    let absent_reason = if returned_any {
                         "Gamma returned no market for condition_id"
                     } else {
                         "Gamma returned no markets for batch query"
@@ -652,6 +464,229 @@ impl PolymarketDataClient {
 
         spawn_task(&spawner, future);
     }
+}
+
+#[derive(Debug)]
+struct AutoLoadLookup {
+    outcomes: AHashMap<String, AutoLoadOutcome>,
+    transient: AHashSet<String>,
+    failed_condition_ids: AHashSet<String>,
+    returned_any: bool,
+}
+
+impl AutoLoadLookup {
+    fn new(condition_ids: &[String]) -> Self {
+        let outcomes = condition_ids
+            .iter()
+            .cloned()
+            .map(|condition_id| (condition_id, AutoLoadOutcome::Unknown))
+            .collect();
+
+        Self {
+            outcomes,
+            transient: AHashSet::new(),
+            failed_condition_ids: AHashSet::new(),
+            returned_any: false,
+        }
+    }
+
+    async fn fetch(
+        &mut self,
+        http: &PolymarketGammaHttpClient,
+        condition_ids: &[String],
+        clock: &AtomicTime,
+        cancellation: &CancellationToken,
+    ) -> bool {
+        for chunk in condition_ids.chunks(GAMMA_CONDITION_IDS_BATCH_SIZE) {
+            let params = GetGammaMarketsParams {
+                condition_ids: Some(chunk.to_vec()),
+                ..Default::default()
+            };
+
+            let normal_result = tokio::select! {
+                result = http.request_markets_by_params(params) => result,
+                () = cancellation.cancelled() => return false,
+            };
+
+            if cancellation.is_cancelled() {
+                return false;
+            }
+
+            let mut markets = match normal_result {
+                Ok(markets) => markets,
+                Err(e) => {
+                    log::warn!(
+                        "Auto-load batch failed for chunk of {} condition_id(s): {e:?}",
+                        chunk.len(),
+                    );
+                    self.failed_condition_ids.extend(chunk.iter().cloned());
+                    continue;
+                }
+            };
+
+            markets.retain(|market| chunk.contains(&market.condition_id));
+            self.returned_any |= !markets.is_empty();
+            let (instruments, transient) =
+                parse_markets_with_transient(&markets, clock.get_time_ns());
+
+            let classified_condition_ids: AHashSet<String> = instruments
+                .iter()
+                .filter_map(|instrument| extract_condition_id(&instrument.id()).ok())
+                .chain(
+                    markets
+                        .iter()
+                        .filter(|market| {
+                            validate_data_market_version(market.version.as_deref()).is_err()
+                        })
+                        .map(|market| market.condition_id.clone()),
+                )
+                .collect();
+
+            let probe_condition_ids: Vec<String> = chunk
+                .iter()
+                .filter(|id| !classified_condition_ids.contains(*id))
+                .cloned()
+                .collect();
+
+            record_auto_load_outcomes(&mut self.outcomes, &markets, instruments);
+            self.transient.extend(transient);
+
+            if probe_condition_ids.is_empty() {
+                continue;
+            }
+
+            let closed_result = tokio::select! {
+                result = query_positive_closed_markets(http, &probe_condition_ids) => result,
+                () = cancellation.cancelled() => return false,
+            };
+
+            if cancellation.is_cancelled() {
+                return false;
+            }
+
+            match closed_result {
+                Ok(markets) => {
+                    self.returned_any |= !markets.is_empty();
+                    let (instruments, transient) =
+                        parse_markets_with_transient(&markets, clock.get_time_ns());
+                    self.transient.extend(transient);
+                    record_auto_load_outcomes(&mut self.outcomes, &markets, instruments);
+                }
+                Err(e) => {
+                    log::warn!(
+                        "Auto-load closed-market probe failed for {} condition_id(s): {e:?}",
+                        probe_condition_ids.len(),
+                    );
+                    self.failed_condition_ids.extend(probe_condition_ids);
+                }
+            }
+        }
+
+        true
+    }
+}
+
+async fn apply_auto_loaded_instrument(
+    recovery: &TickRecovery,
+    snapshot: &AHashMap<InstrumentId, InstrumentAny>,
+    filters: &[Arc<dyn InstrumentFilter>],
+    batch: &AHashSet<InstrumentId>,
+    fetched: &InstrumentAny,
+) {
+    let ctx = &recovery.ctx;
+    let instrument_id = fetched.id();
+
+    let admission = {
+        let SelectedInstrument {
+            update_state,
+            instrument,
+            replace,
+        } = match select_current_instrument(
+            &recovery.state,
+            &ctx.instruments,
+            snapshot,
+            fetched,
+            |instrument| filters.iter().all(|f| f.accept(instrument)),
+            &ctx.cancellation_token,
+        ) {
+            Ok(selected) => selected,
+            Err(InstrumentSelectionError::Filtered) => {
+                log::debug!("Auto-loaded instrument {instrument_id} filtered out");
+                ctx.subscriptions
+                    .discard_filtered_instrument(instrument_id, batch);
+                return;
+            }
+            Err(InstrumentSelectionError::Unavailable) => return,
+        };
+
+        apply_live_instrument(
+            &ctx.subscriptions.closed_condition_ids,
+            &update_state,
+            &ctx.instruments,
+            &ctx.subscriptions.token_meta,
+            replace,
+            &instrument,
+            |instrument| {
+                if let Some(instrument) = instrument
+                    && let Err(e) = ctx
+                        .data_sender
+                        .send(DataEvent::Data(instrument.clone().into()))
+                {
+                    log::error!("Failed to emit auto-loaded instrument {instrument_id}: {e}");
+                }
+            },
+        );
+
+        let admitted = ctx
+            .instruments
+            .get_cloned(&instrument_id)
+            .unwrap_or(instrument);
+        admit_data_resolution_instrument(ctx, admitted)
+    };
+
+    admission.await;
+}
+
+async fn retire_auto_loaded_condition(
+    recovery: &TickRecovery,
+    condition_id: &str,
+    resolution: Option<&StrictResolvedMarket>,
+    batch: &AHashSet<InstrumentId>,
+) -> bool {
+    let ctx = &recovery.ctx;
+    let cancellation = &ctx.cancellation_token;
+
+    if let Some(resolution) = resolution {
+        tokio::select! {
+            _ = apply_watched_condition_resolution(ctx, resolution) => {}
+            () = cancellation.cancelled() => return false,
+        }
+    }
+
+    if !ctx
+        .subscriptions
+        .mark_closed(condition_id, Some(cancellation))
+        .await
+    {
+        return false;
+    }
+
+    if cancellation.is_cancelled() {
+        return false;
+    }
+
+    publish_cached_condition_closed(
+        condition_id,
+        &recovery.state,
+        &ctx.instruments,
+        &ctx.data_sender,
+        ctx.clock,
+    );
+
+    ctx.subscriptions
+        .retire_condition(condition_id, batch.iter().copied(), Some(cancellation))
+        .await;
+    true
 }
 
 fn should_apply_auto_load(

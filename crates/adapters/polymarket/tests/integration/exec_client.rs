@@ -10990,6 +10990,154 @@ async fn test_modify_order_waits_for_canceled_status_before_replacing() {
     assert_no_execution_event(&mut rx).await;
 }
 
+enum CancelStatusReply {
+    Missing,
+    Live,
+    WrongOrder,
+    HttpError,
+}
+
+#[rstest]
+#[case::missing(
+    CancelStatusReply::Missing,
+    2,
+    "Canceled order is unavailable for final fill reconciliation"
+)]
+#[case::nonterminal(
+    CancelStatusReply::Live,
+    2,
+    "Canceled order reconciliation returned Accepted; replacement not submitted"
+)]
+#[case::wrong_order(
+    CancelStatusReply::WrongOrder,
+    1,
+    "Canceled order reconciliation failed: provider venue order 0xwrong-order does not match requested venue order 0xmodify-unverified-cancel"
+)]
+#[case::lookup_error(
+    CancelStatusReply::HttpError,
+    1,
+    "Failed to reconcile canceled order: Failed to fetch order status: HTTP error 400: order lookup failed"
+)]
+#[tokio::test]
+async fn test_modify_order_rejects_unverified_terminal_status(
+    #[case] reply: CancelStatusReply,
+    #[case] expected_lookups: usize,
+    #[case] expected_reason: &str,
+) {
+    let state = TestServerState::default();
+    state.single_order_request_gate.enable();
+    let old_venue_order_id = "0xmodify-unverified-cancel";
+    *state.cancel_response.lock().await = Some(json!({
+        "canceled": [old_venue_order_id],
+        "not_canceled": {}
+    }));
+
+    let response = match reply {
+        CancelStatusReply::Missing => Value::Null,
+        CancelStatusReply::Live => {
+            let mut order =
+                canceled_order_response(old_venue_order_id, "10.0000", "0.0000", "0.5000");
+            order["status"] = json!("LIVE");
+            order
+        }
+        CancelStatusReply::WrongOrder => {
+            canceled_order_response("0xwrong-order", "10.0000", "0.0000", "0.5000")
+        }
+        CancelStatusReply::HttpError => {
+            state
+                .single_order_response_statuses
+                .lock()
+                .await
+                .push_back(StatusCode::BAD_REQUEST);
+            Value::Null
+        }
+    };
+
+    *state.single_order_response.lock().await = Some(response);
+
+    let addr = start_mock_server(state.clone()).await;
+    let mut config = create_test_exec_config_with_retries(addr, 1);
+    config.http_timeout_secs = 30;
+    let (mut client, mut rx, cache) = create_test_execution_client_from_config(config);
+    client.start().unwrap();
+
+    let instrument_id = InstrumentId::from("TEST-TOKEN.POLYMARKET");
+    add_instrument_to_cache_with_size_precision(&cache, instrument_id, 4);
+    let quantity = Quantity::from("10.0000");
+    let mut order = make_limit_order_at_price_and_quantity(
+        "O-MODIFY-UNVERIFIED-CANCEL",
+        instrument_id,
+        OrderSide::Buy,
+        false,
+        false,
+        false,
+        TimeInForce::Gtc,
+        Price::from("0.5000"),
+        quantity,
+    );
+    cache
+        .borrow_mut()
+        .add_order(order.clone(), None, None, false)
+        .unwrap();
+    submit_and_accept_order(&cache, &mut order, old_venue_order_id);
+
+    let venue_order_id = Some(VenueOrderId::from(old_venue_order_id));
+    let modify_cmd = make_modify_cmd(
+        "O-MODIFY-UNVERIFIED-CANCEL",
+        instrument_id,
+        Some(Quantity::from("12.0000")),
+        None,
+    );
+    let cause = modify_cmd.command_id;
+    mark_order_pending_update(&cache, &mut order, cause);
+
+    client.modify_order(modify_cmd).unwrap();
+
+    let status_path = format!("/data/order/{old_venue_order_id}");
+
+    for lookup in 1..=expected_lookups {
+        wait_until_async(
+            || async { state.single_order_request_gate.started() == lookup },
+            Duration::from_secs(5),
+        )
+        .await;
+        assert_eq!(*state.last_path.lock().await, status_path);
+        state.single_order_request_gate.release();
+    }
+
+    let rejected = assert_order_event(recv_execution_event(&mut rx).await, "ModifyRejected");
+
+    let OrderEventAny::ModifyRejected(event) = &rejected else {
+        unreachable!("assert_order_event checked the variant");
+    };
+
+    assert_eq!(event.client_order_id, order.client_order_id());
+    assert_eq!(event.instrument_id, instrument_id);
+    assert_eq!(event.venue_order_id, venue_order_id);
+    assert_eq!(event.causation_id, Some(cause));
+    assert_eq!(event.reason.as_str(), expected_reason);
+    cache.borrow_mut().update_order(&rejected).unwrap();
+
+    let canceled = assert_order_event(recv_execution_event(&mut rx).await, "Canceled");
+    let order = cache.borrow_mut().update_order(&canceled).unwrap();
+
+    assert_eq!(order.status(), OrderStatus::Canceled);
+    assert_eq!(order.venue_order_id(), venue_order_id);
+    assert_eq!(order.quantity(), quantity);
+    assert_eq!(order.filled_qty(), Quantity::from("0.0000"));
+    assert_eq!(*state.cancel_delete_count.lock().await, 1);
+    assert_eq!(
+        *state.last_body.lock().await,
+        Some(json!({"orderID": old_venue_order_id}))
+    );
+    assert_eq!(
+        state.single_order_get_count.load(Ordering::Acquire),
+        expected_lookups
+    );
+    assert_eq!(*state.order_post_count.lock().await, 0);
+    assert_no_execution_event(&mut rx).await;
+}
+
 #[rstest]
 #[tokio::test]
 async fn test_cancel_order_before_replacement_preserves_pending_cancel_through_modify_rejection() {

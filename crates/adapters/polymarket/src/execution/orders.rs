@@ -18,7 +18,7 @@ use std::{sync::Arc, time::Duration};
 use anyhow::Context;
 use futures_util::{FutureExt, StreamExt, future::BoxFuture, stream::FuturesUnordered};
 use nautilus_common::messages::execution::{ModifyOrder, SubmitOrder, SubmitOrderList};
-use nautilus_core::{UUID4, UnixNanos, string::secret::SecretString, time::AtomicTime};
+use nautilus_core::{AtomicMap, UUID4, UnixNanos, string::secret::SecretString, time::AtomicTime};
 use nautilus_live::execution::{context::OrderContext, failure::CommandFailure};
 use nautilus_model::{
     enums::{LiquiditySide, OrderSide, OrderStatus, OrderType, TimeInForce},
@@ -26,9 +26,11 @@ use nautilus_model::{
     identifiers::VenueOrderId,
     instruments::{Instrument, InstrumentAny},
     orders::{Order, OrderAny},
+    reports::OrderStatusReport,
     types::{Money, Price, Quantity},
 };
 use rust_decimal::Decimal;
+use ustr::Ustr;
 
 use super::{
     PolymarketExecutionClient,
@@ -51,7 +53,10 @@ use super::{
         handle_order_response, handle_single_order_response, handle_unknown_submit_result,
         reject_submit_order,
     },
-    submitter::{UnknownSubmitError, immediate_rejection_reason, submit_response_venue_order_id},
+    submitter::{
+        OrderSubmitter, UnknownSubmitError, immediate_rejection_reason,
+        submit_response_venue_order_id,
+    },
     types::{BatchLimitOrderContext, LimitOrderSubmitRequest, classify_http_command_failure},
 };
 use crate::{
@@ -978,8 +983,12 @@ impl PolymarketExecutionClient {
         let api_key = SecretString::from(self.secrets.credential.api_key_str().to_string());
         let load_ids = self.config.reconciliation_load_ids().map(Vec::from);
         let max_status_retries = self.config.max_retries;
-        let status_retry_delay_initial_ms = self.config.retry_delay_initial_ms;
-        let status_retry_delay_max_ms = self.config.retry_delay_max_ms;
+
+        let status_retry_delays_ms = (
+            self.config.retry_delay_initial_ms,
+            self.config.retry_delay_max_ms,
+        );
+
         let spawn_failure_order = order.clone();
         let command_id = cmd.command_id;
 
@@ -1129,82 +1138,30 @@ impl PolymarketExecutionClient {
                 settlement: settlement.clone(),
             };
 
-            let mut status_retry_count = 0;
-            let mut status_retry_delay_ms =
-                status_retry_delay_initial_ms.min(status_retry_delay_max_ms);
+            let scope = TargetOrderReportScope::new(
+                instrument_id,
+                venue_order_id,
+                Some(client_order_id),
+                Some(&order),
+                Some(venue_leg_qty),
+            );
 
-            let report = loop {
-                let report = match submitter.get_order(&venue_order_id_str).await {
-                    Ok(Some(provider_order)) => match build_target_order_report(
-                        &provider_order,
-                        &token_instruments,
-                        &fill_context,
-                        TargetOrderReportScope::new(
-                            instrument_id,
-                            venue_order_id,
-                            Some(client_order_id),
-                            Some(&order),
-                            Some(venue_leg_qty),
-                        ),
-                        clock.get_time_ns(),
-                    ) {
-                        Ok(report) => Some(report),
-                        Err(e) => {
-                            reject_modify(
-                                &format!("Canceled order reconciliation failed: {e}"),
-                                true,
-                                true,
-                            );
-                            return Ok(());
-                        }
-                    },
-                    Ok(None) => None,
-                    Err(e) => {
-                        reject_modify(
-                            &format!("Failed to reconcile canceled order: {e}"),
-                            true,
-                            true,
-                        );
-                        return Ok(());
-                    }
-                };
-
-                match report {
-                    Some(report)
-                        if matches!(
-                            report.order_status,
-                            OrderStatus::Canceled | OrderStatus::Filled
-                        ) =>
-                    {
-                        break report;
-                    }
-                    Some(report) if status_retry_count == max_status_retries => {
-                        reject_modify(
-                            &format!(
-                                "Canceled order reconciliation returned {:?}; replacement not submitted",
-                                report.order_status
-                            ),
-                            true,
-                            report.order_status != OrderStatus::Filled,
-                        );
-                        return Ok(());
-                    }
-                    None if status_retry_count == max_status_retries => {
-                        reject_modify(
-                            "Canceled order is unavailable for final fill reconciliation",
-                            true,
-                            true,
-                        );
-                        return Ok(());
-                    }
-                    Some(_) | None => {}
+            let report = match poll_canceled_order_status(
+                &submitter,
+                &venue_order_id_str,
+                &token_instruments,
+                &fill_context,
+                scope,
+                max_status_retries,
+                status_retry_delays_ms,
+            )
+            .await
+            {
+                Ok(report) => report,
+                Err(reason) => {
+                    reject_modify(&reason, true, true);
+                    return Ok(());
                 }
-
-                tokio::time::sleep(Duration::from_millis(status_retry_delay_ms)).await;
-                status_retry_count += 1;
-                status_retry_delay_ms = status_retry_delay_ms
-                    .saturating_mul(2)
-                    .min(status_retry_delay_max_ms);
             };
 
             let trades = match http_client.get_trades(GetTradesParams::default()).await {
@@ -1548,6 +1505,66 @@ where
             result = &mut operation => return result,
             _ = follow_ups.next(), if !follow_ups.is_empty() => {}
         }
+    }
+}
+
+async fn poll_canceled_order_status(
+    submitter: &OrderSubmitter,
+    venue_order_id: &str,
+    instruments: &AtomicMap<Ustr, Arc<InstrumentAny>>,
+    fill_context: &FillContext<'_>,
+    scope: TargetOrderReportScope<'_>,
+    max_retries: u32,
+    (initial_delay_ms, max_delay_ms): (u64, u64),
+) -> Result<OrderStatusReport, String> {
+    let mut attempt = 0;
+    let mut delay_ms = initial_delay_ms.min(max_delay_ms);
+
+    loop {
+        let provider_order = submitter
+            .get_order(venue_order_id)
+            .await
+            .map_err(|e| format!("Failed to reconcile canceled order: {e}"))?;
+
+        let report = provider_order
+            .map(|order| {
+                build_target_order_report(
+                    &order,
+                    instruments,
+                    fill_context,
+                    scope,
+                    fill_context.clock.get_time_ns(),
+                )
+                .map_err(|e| format!("Canceled order reconciliation failed: {e}"))
+            })
+            .transpose()?;
+
+        match report {
+            Some(report)
+                if matches!(
+                    report.order_status,
+                    OrderStatus::Canceled | OrderStatus::Filled
+                ) =>
+            {
+                return Ok(report);
+            }
+            Some(report) if attempt == max_retries => {
+                return Err(format!(
+                    "Canceled order reconciliation returned {:?}; replacement not submitted",
+                    report.order_status,
+                ));
+            }
+            None if attempt == max_retries => {
+                return Err(
+                    "Canceled order is unavailable for final fill reconciliation".to_string(),
+                );
+            }
+            Some(_) | None => {}
+        }
+
+        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+        attempt += 1;
+        delay_ms = delay_ms.saturating_mul(2).min(max_delay_ms);
     }
 }
 
