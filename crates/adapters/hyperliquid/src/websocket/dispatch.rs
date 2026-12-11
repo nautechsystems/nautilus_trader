@@ -297,7 +297,7 @@ impl WsDispatchState {
     pub(crate) fn restore_order(&self, order: &OrderAny) {
         let client_order_id = order.client_order_id();
         if order.is_closed() {
-            for event in order.events() {
+            for event in order.events_ref() {
                 if let OrderEventAny::Filled(fill) = event {
                     self.check_and_insert_trade(fill.trade_id);
                 }
@@ -325,7 +325,7 @@ impl WsDispatchState {
 
         let mut recorded_from_events = false;
 
-        for event in order.events() {
+        for event in order.events_ref() {
             if let OrderEventAny::Filled(fill) = event {
                 self.record_venue_filled_qty(client_order_id, fill.venue_order_id, fill.last_qty);
                 self.check_and_insert_trade(fill.trade_id);
@@ -1164,6 +1164,7 @@ fn promote_cancel_replace(
     state.update_context_price(&client_order_id, price);
     // Claim the front intent; the next queued modify advances to this replacement
     state.claim_front_modify(&client_order_id, venue_order_id);
+    state.pending_cancels.lock().remove(&client_order_id);
 
     let updated = OrderUpdated::new(
         emitter.trader_id(),
@@ -1609,7 +1610,9 @@ fn park_pending_cancel(
         return true;
     }
 
-    pending.contains_key(&client_order_id)
+    pending
+        .get(&client_order_id)
+        .is_some_and(|existing| existing.venue_order_id == report.venue_order_id)
 }
 
 fn retain_pending_report(pending: &mut OrderStatusReport, report: &OrderStatusReport) {
@@ -2409,5 +2412,50 @@ mod tests {
         };
         assert_eq!(updated.venue_order_id, Some(VenueOrderId::new("101")));
         assert_eq!(updated.price, expected_price.map(Price::from));
+    }
+
+    #[rstest]
+    fn test_promotion_clears_parked_cancel_for_old_leg() {
+        let (emitter, mut rx) = test_emitter();
+        let state = WsDispatchState::new();
+        let cid = ClientOrderId::new("O-EXT-MOD-PARKED");
+        let mut context = make_context(cid);
+        context.price = Some(Price::from("56730.0"));
+        state.register_context(context);
+        state.insert_accepted(cid);
+        state.record_venue_order_id(cid, VenueOrderId::new("100"));
+
+        let mut old_cancel = canceled_report(cid, "100");
+        old_cancel.filled_qty = Quantity::from("0.00004");
+        assert_eq!(
+            dispatch_order_event(&old_cancel, &state, &emitter, UnixNanos::default()),
+            DispatchOutcome::Skip,
+        );
+
+        let mut new_accept = canceled_report(cid, "101");
+        new_accept.order_status = OrderStatus::Accepted;
+        new_accept.price = Some(Price::from("56740.0"));
+        assert_eq!(
+            dispatch_order_event(&new_accept, &state, &emitter, UnixNanos::default()),
+            DispatchOutcome::Tracked,
+        );
+
+        let new_cancel = canceled_report(cid, "101");
+        assert_eq!(
+            dispatch_order_event(&new_cancel, &state, &emitter, UnixNanos::default()),
+            DispatchOutcome::Tracked,
+        );
+
+        let mut events = Vec::new();
+        while let Ok(event) = rx.try_recv() {
+            events.push(event);
+        }
+        assert!(matches!(
+            events.as_slice(),
+            [
+                ExecutionEvent::Order(OrderEventAny::Updated(_)),
+                ExecutionEvent::Order(OrderEventAny::Canceled(_)),
+            ]
+        ));
     }
 }
