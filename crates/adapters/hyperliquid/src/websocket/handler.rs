@@ -105,8 +105,8 @@ pub enum HandlerCommand {
     /// Writes a book subscription on the current connection, opening `gate` once written.
     ///
     /// With `replace`, sends the unsubscribe first so the venue restarts the stream with a
-    /// snapshot. The write runs while the subscription remains desired; `cancel` only keeps
-    /// the gate closed.
+    /// snapshot, unless the connection does not carry the stream. The write runs while the
+    /// subscription remains desired; `cancel` only keeps the gate closed.
     WriteBook {
         subscription: SubscriptionRequest,
         replace: bool,
@@ -250,7 +250,7 @@ pub(super) struct FeedHandler {
     connection_subscriptions: AHashSet<String>,
     pending_unsubscribe_acks: AHashMap<String, usize>,
     cmd_rx: tokio::sync::mpsc::UnboundedReceiver<HandlerCommand>,
-    cmd_tx: Arc<tokio::sync::RwLock<tokio::sync::mpsc::UnboundedSender<HandlerCommand>>>,
+    cmd_lock: Arc<tokio::sync::RwLock<tokio::sync::mpsc::UnboundedSender<HandlerCommand>>>,
     raw_rx: tokio::sync::mpsc::UnboundedReceiver<Message>,
     cmd_closed: bool,
     raw_closed: bool,
@@ -288,7 +288,7 @@ impl FeedHandler {
     pub(super) fn new(
         signal: Arc<AtomicBool>,
         cmd_rx: tokio::sync::mpsc::UnboundedReceiver<HandlerCommand>,
-        cmd_tx: Arc<tokio::sync::RwLock<tokio::sync::mpsc::UnboundedSender<HandlerCommand>>>,
+        cmd_lock: Arc<tokio::sync::RwLock<tokio::sync::mpsc::UnboundedSender<HandlerCommand>>>,
         raw_rx: tokio::sync::mpsc::UnboundedReceiver<Message>,
         out_tx: tokio::sync::mpsc::UnboundedSender<NautilusWsMessage>,
         account_id: Option<AccountId>,
@@ -310,7 +310,7 @@ impl FeedHandler {
             connection_subscriptions: AHashSet::new(),
             pending_unsubscribe_acks: AHashMap::new(),
             cmd_rx,
-            cmd_tx,
+            cmd_lock,
             raw_rx,
             cmd_closed: false,
             raw_closed: false,
@@ -436,12 +436,9 @@ impl FeedHandler {
                             self.unsubscribe(subscriptions).await;
                         }
                         HandlerCommand::Resubscribe { subscription } => {
-                            let key = subscription_to_key(&subscription);
-                            if self.subscriptions.all_topics().contains(&key) {
-                                self.subscriptions.mark_failure(&key);
-                                self.unsubscribe(vec![subscription.clone()]).await;
-                                self.subscribe(vec![subscription]).await;
-                            }
+                            self.subscriptions.mark_failure(&subscription_to_key(&subscription));
+                            self.unsubscribe(vec![subscription.clone()]).await;
+                            self.subscribe(vec![subscription]).await;
                         }
                         HandlerCommand::WriteBook {
                             subscription,
@@ -620,19 +617,18 @@ impl FeedHandler {
                                         match data.method.as_str() {
                                             "subscribe" => self.subscriptions.confirm_subscribe(&key),
                                             "unsubscribe" => {
-                                                let completed = self.pending_unsubscribe_acks.get_mut(&key)
-                                                    .is_some_and(|pending| {
-                                                        *pending -= 1;
-                                                        *pending == 0
-                                                    });
-                                                if !completed {
+                                                let Some(pending) = self.pending_unsubscribe_acks.get_mut(&key) else {
+                                                    continue;
+                                                };
+                                                *pending -= 1;
+                                                if *pending > 0 {
                                                     continue;
                                                 }
                                                 self.pending_unsubscribe_acks.remove(&key);
                                                 if self.connection_subscriptions.contains(&key) {
                                                     continue;
                                                 }
-                                                let _guard = self.cmd_tx.write().await;
+                                                let _guard = self.cmd_lock.write().await;
                                                 let was_pending = self
                                                     .subscriptions
                                                     .pending_unsubscribe_topics()
@@ -1004,7 +1000,7 @@ impl FeedHandler {
             self.all_mids_data_types.apply(&subscription, false);
 
             if !self.connection_subscriptions.contains(&key) {
-                let _guard = self.cmd_tx.write().await;
+                let _guard = self.cmd_lock.write().await;
 
                 if !self.pending_unsubscribe_acks.contains_key(&key)
                     && !self.subscriptions.all_topics().contains(&key)
@@ -3538,9 +3534,8 @@ pub(super) mod tests {
 
         LOG_CAPTURE.clear();
 
-        handler
-            .subscriptions
-            .mark_subscribe(&super::subscription_to_key(&subscription));
+        let key = super::subscription_to_key(&subscription);
+        handler.subscriptions.mark_subscribe(&key);
         cmd_tx
             .send(HandlerCommand::Subscribe {
                 subscriptions: vec![subscription.clone()],

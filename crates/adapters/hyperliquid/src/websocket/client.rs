@@ -440,7 +440,7 @@ impl HyperliquidWebSocketClient {
         let subscriptions = self.subscriptions.clone();
         let book_streams = self.book_streams.clone();
         let cmd_tx_for_reconnect = cmd_tx.clone();
-        let command_sender = Arc::clone(&self.cmd_tx);
+        let cmd_lock = Arc::clone(&self.cmd_tx);
         let cloid_cache = Arc::clone(&self.cloid_cache);
         let post_router = Arc::clone(&self.post_router);
         let rate_limits = Arc::clone(&self.rate_limits);
@@ -451,7 +451,7 @@ impl HyperliquidWebSocketClient {
             let mut handler = FeedHandler::new(
                 signal,
                 cmd_rx,
-                Arc::clone(&command_sender),
+                Arc::clone(&cmd_lock),
                 raw_rx,
                 out_tx,
                 account_id,
@@ -514,7 +514,7 @@ impl HyperliquidWebSocketClient {
                 match handler.next().await {
                     Some(NautilusWsMessage::Reconnected) => {
                         log::info!("WebSocket reconnected");
-                        let _guard = command_sender.write().await;
+                        let _guard = cmd_lock.write().await;
                         let pending_unsubscribe = subscriptions.pending_unsubscribe_topics();
                         rate_limits.release_subscriptions(
                             client_id,
@@ -1605,7 +1605,7 @@ impl HyperliquidWebSocketClient {
     ///
     /// A stream already open for depth snapshots is replaced so the book starts from a fresh
     /// snapshot. Returns without registering when `cancel` has already fired, and stops waiting
-    /// once it fires; a queued write still completes so the venue matches the registry.
+    /// once it fires; a queued write still runs while the subscription remains desired.
     pub(crate) async fn subscribe_book_gated(
         &self,
         instrument_id: InstrumentId,
