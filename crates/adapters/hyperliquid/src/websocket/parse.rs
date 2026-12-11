@@ -343,6 +343,7 @@ pub fn parse_ws_order_status_report(
     let orig_qty = parse_quantity(order.order.orig_sz, instrument, "order.orig_sz")?;
     let remaining_qty = parse_quantity(order.order.sz, instrument, "order.sz")?;
     let filled_qty = orig_qty - orig_qty.min(remaining_qty);
+
     // The venue marks an order `filled` once it stops executing, with `sz` holding any remainder
     // it canceled (seen on IOC orders). A filled report would leave that remainder open.
     let remainder_canceled = venue_status == OrderStatus::Filled && filled_qty < orig_qty;
@@ -390,7 +391,7 @@ pub fn parse_ws_order_status_report(
         report = report.with_cancel_reason(HYPERLIQUID_UNFILLED_REMAINDER_CANCELED.to_string());
     }
 
-    // Omit limit_px on venue-filled updates so reconciliation does not infer fills at limit price.
+    // Omit limit_px on venue-filled updates so reconciliation does not infer fills at limit price
     if venue_status != OrderStatus::Filled {
         let price = parse_price(order.order.limit_px, instrument, "order.limitPx")?;
         report = report.with_price(price);

@@ -5407,7 +5407,9 @@ mod tests {
     };
     use crate::{
         common::{
-            consts::{HYPERLIQUID_CLIENT_ID, HYPERLIQUID_VENUE},
+            consts::{
+                HYPERLIQUID_CLIENT_ID, HYPERLIQUID_UNFILLED_REMAINDER_CANCELED, HYPERLIQUID_VENUE,
+            },
             enums::{HyperliquidEnvironment, HyperliquidProductType},
             parse::make_fill_trade_id,
             testing::load_test_data,
@@ -7344,8 +7346,7 @@ mod tests {
         let mut status_report = make_status_report(Some(cid.as_str()), "100", status);
         status_report.filled_qty = Quantity::from(report_filled_qty);
         if status == OrderStatus::Canceled {
-            status_report.cancel_reason =
-                Some(crate::common::consts::HYPERLIQUID_UNFILLED_REMAINDER_CANCELED.to_string());
+            status_report.cancel_reason = Some(HYPERLIQUID_UNFILLED_REMAINDER_CANCELED.to_string());
             status_report.price = None;
         }
 
@@ -7472,9 +7473,8 @@ mod tests {
                     if let OrderEventAny::Canceled(canceled) = &event {
                         assert_eq!(
                             canceled.reason,
-                            (status == OrderStatus::Canceled).then(|| Ustr::from(
-                                crate::common::consts::HYPERLIQUID_UNFILLED_REMAINDER_CANCELED
-                            )),
+                            (status == OrderStatus::Canceled)
+                                .then(|| Ustr::from(HYPERLIQUID_UNFILLED_REMAINDER_CANCELED)),
                         );
                         terminal_count += 1;
                     }
@@ -7516,23 +7516,28 @@ mod tests {
     }
 
     #[rstest]
-    fn test_restored_partially_filled_order_cancels_without_parking() {
+    #[case::open(false)]
+    #[case::closed(true)]
+    fn test_restored_partially_filled_order_cancels_without_parking(#[case] closed: bool) {
         let (emitter, mut rx) = test_emitter();
         let cid = ClientOrderId::new("O-RESTORED-PARTIAL");
         let mut order = limit_order_with_flags(cid.as_str(), false, false);
         let prior = WsDispatchState::new();
         prior.register_context(OrderContext::from(&order));
-        super::dispatch_order_fill(
-            &make_fill_report_with_qty(
-                Some(cid.as_str()),
-                "100",
-                "T-PRIOR",
-                Quantity::from("0.00004"),
-            ),
-            &prior,
-            &emitter,
-            UnixNanos::default(),
+        let prior_fill = make_fill_report_with_qty(
+            Some(cid.as_str()),
+            "100",
+            "T-PRIOR",
+            Quantity::from("0.00004"),
         );
+        super::dispatch_order_fill(&prior_fill, &prior, &emitter, UnixNanos::default());
+
+        let mut canceled = make_status_report(Some(cid.as_str()), "100", OrderStatus::Canceled);
+        canceled.filled_qty = Quantity::from("0.00004");
+        canceled.price = None;
+        if closed {
+            super::dispatch_order_event(&canceled, &prior, &emitter, UnixNanos::default());
+        }
 
         for event in drain_events(&mut rx) {
             if let ExecutionEvent::Order(event) = event {
@@ -7543,17 +7548,34 @@ mod tests {
         let restored = WsDispatchState::new();
         restored.restore_order(&order);
 
-        let mut canceled = make_status_report(Some(cid.as_str()), "100", OrderStatus::Canceled);
-        canceled.filled_qty = Quantity::from("0.00004");
-        canceled.price = None;
         let outcome =
             super::dispatch_order_event(&canceled, &restored, &emitter, UnixNanos::default());
 
-        assert_eq!(outcome, super::DispatchOutcome::Tracked);
-        assert!(matches!(
-            drain_events(&mut rx).as_slice(),
-            [ExecutionEvent::Order(OrderEventAny::Canceled(_))]
-        ));
+        if closed {
+            assert_eq!(outcome, super::DispatchOutcome::Skip);
+            assert!(drain_events(&mut rx).is_empty());
+            assert_eq!(
+                super::dispatch_order_fill(&prior_fill, &restored, &emitter, UnixNanos::default()),
+                super::DispatchOutcome::Skip,
+            );
+            let late = make_fill_report_with_qty(
+                Some(cid.as_str()),
+                "100",
+                "T-LATE",
+                Quantity::from("0.00001"),
+            );
+            assert_eq!(
+                super::dispatch_order_fill(&late, &restored, &emitter, UnixNanos::default()),
+                super::DispatchOutcome::External,
+            );
+        } else {
+            assert_eq!(outcome, super::DispatchOutcome::Tracked);
+            assert!(matches!(
+                drain_events(&mut rx).as_slice(),
+                [ExecutionEvent::Order(OrderEventAny::Canceled(_))]
+            ));
+        }
+
         assert!(futures_util::FutureExt::now_or_never(restored.recv_released_cancels()).is_none());
         assert!(restored.lookup_context(&cid).is_none());
     }
