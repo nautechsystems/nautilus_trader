@@ -7248,6 +7248,89 @@ mod tests {
     }
 
     #[rstest]
+    fn test_restored_stop_fill_promotion_preserves_modified_trigger(
+        #[values("0.4", "1")] last_qty: &str,
+    ) {
+        let (emitter, mut rx) = test_emitter();
+        let cid = ClientOrderId::new("O-RESTORED-STOP-TRIGGER");
+        let order = stop_order(cid.as_str(), true, None, None, None);
+        let OrderEventAny::Initialized(mut initialized) = order.last_event().clone() else {
+            panic!("expected initialized stop order");
+        };
+        initialized.trigger_price = Some(Price::from("2800"));
+        let mut order =
+            OrderAny::from_events(vec![OrderEventAny::Initialized(initialized)]).unwrap();
+        let prior = WsDispatchState::new();
+        prior.register_context(OrderContext::from(&order));
+        super::dispatch_order_event(
+            &make_status_report(Some(cid.as_str()), "100", OrderStatus::Accepted),
+            &prior,
+            &emitter,
+            UnixNanos::default(),
+        );
+
+        for event in drain_events(&mut rx) {
+            if let ExecutionEvent::Order(event) = event {
+                order.apply(event).unwrap();
+            }
+        }
+
+        let state = WsDispatchState::new();
+        state.restore_order(&order);
+        assert!(state.lookup_context(&cid).unwrap().price.is_none());
+        state.mark_pending_modify(cid, VenueOrderId::new("100"), order.quantity());
+        let mut request = super::order_to_hyperliquid_request_with_optional_decimals(
+            &order,
+            1,
+            Some(2),
+            false,
+            100,
+            None,
+        )
+        .unwrap();
+        let HyperliquidExchangeOrderKind::Trigger { trigger } = &mut request.kind else {
+            panic!("expected trigger request");
+        };
+        trigger.trigger_px = "2790.25".parse().unwrap();
+        state.stash_modify_request(cid, request);
+
+        let mut fill = make_fill_report_with_qty(
+            Some(cid.as_str()),
+            "101",
+            "T-RESTORED-STOP",
+            Quantity::from(last_qty),
+        );
+        fill.instrument_id = order.instrument_id();
+        fill.order_side = order.order_side();
+        fill.last_px = Price::from("2789.25");
+        super::dispatch_order_fill(&fill, &state, &emitter, UnixNanos::default());
+
+        let mut accepted = make_status_report(Some(cid.as_str()), "101", OrderStatus::Accepted);
+        accepted.trigger_price = Some(Price::from("2790.25"));
+        super::dispatch_order_event(&accepted, &state, &emitter, UnixNanos::default());
+
+        let events = drain_events(&mut rx);
+        assert!(matches!(
+            events.as_slice(),
+            [
+                ExecutionEvent::Order(OrderEventAny::Updated(_)),
+                ExecutionEvent::Order(OrderEventAny::Filled(_)),
+            ]
+        ));
+
+        for event in events {
+            if let ExecutionEvent::Order(event) = event {
+                order.apply(event).unwrap();
+            }
+        }
+
+        assert_eq!(order.venue_order_id(), Some(VenueOrderId::new("101")));
+        assert_eq!(order.trigger_price(), Some(Price::from("2790.25")));
+        assert_eq!(order.slippage(), Some(Decimal::from(1)));
+        assert_eq!(order.filled_qty(), Quantity::from(last_qty));
+    }
+
+    #[rstest]
     #[case::fill_before_status(OrderStatus::Rejected, 2, None, "0.00005")]
     #[case::status_before_fill(OrderStatus::Rejected, 0, None, "0.00005")]
     #[case::status_between_fills(OrderStatus::Rejected, 1, None, "0.00005")]

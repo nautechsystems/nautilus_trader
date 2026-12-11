@@ -96,7 +96,7 @@ use ustr::Ustr;
 
 use crate::{
     common::consts::HYPERLIQUID_POST_ONLY_WOULD_MATCH,
-    http::models::HyperliquidExchangePlaceOrderRequest,
+    http::models::{HyperliquidExchangeOrderKind, HyperliquidExchangePlaceOrderRequest},
 };
 
 pub const DEDUP_CAPACITY: usize = 10_000;
@@ -1159,6 +1159,14 @@ fn promote_cancel_replace(
     ts_event: UnixNanos,
     ts_init: UnixNanos,
 ) {
+    let trigger_price = trigger_price.or_else(|| {
+        let request = state.modify_request(&client_order_id)?;
+        let HyperliquidExchangeOrderKind::Trigger { trigger } = request.kind else {
+            return None;
+        };
+        Price::from_decimal(trigger.trigger_px).ok()
+    });
+
     state.record_venue_order_id(client_order_id, venue_order_id);
     state.update_context_quantity(&client_order_id, quantity);
     state.update_context_price(&client_order_id, price);
@@ -1575,11 +1583,7 @@ fn resolve_promotion_price(
     context: &OrderContext,
 ) -> Result<Option<Price>, ()> {
     let price = report_price
-        .or_else(|| {
-            modify_request
-                .zip(context.price)
-                .and_then(|(r, cached)| Price::from_decimal_dp(r.price, cached.precision).ok())
-        })
+        .or_else(|| modify_request.and_then(|request| Price::from_decimal(request.price).ok()))
         .or(context.price);
 
     if LIMIT_ORDER_TYPES.contains(&context.identity.order_type) && price.is_none() {
@@ -2347,6 +2351,7 @@ mod tests {
     #[rstest]
     #[case::stop_market(OrderType::StopMarket, None, None)]
     #[case::limit_uses_modify_price(OrderType::Limit, Some("56730.0"), Some("56740.0"))]
+    #[case::limit_preserves_precision(OrderType::Limit, Some("56730"), Some("56740.25"))]
     fn test_canceled_replacement_without_price_promotes_and_waits_for_fills(
         #[case] order_type: OrderType,
         #[case] cached_price: Option<&str>,
