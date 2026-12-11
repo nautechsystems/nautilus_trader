@@ -64,7 +64,6 @@ struct TestServerState {
     fail_next_subscriptions: Arc<tokio::sync::Mutex<Vec<String>>>,
     drop_next_connection: Arc<AtomicBool>,
     next_upgrade_delay_ms: Arc<AtomicU64>,
-    next_upgrade_gate: Arc<tokio::sync::Mutex<Option<tokio::sync::oneshot::Receiver<()>>>>,
     send_initial_ping: Arc<AtomicBool>,
     received_pong: Arc<AtomicBool>,
     last_pong: Arc<tokio::sync::Mutex<Option<Vec<u8>>>>,
@@ -81,7 +80,6 @@ impl Default for TestServerState {
             fail_next_subscriptions: Arc::new(tokio::sync::Mutex::new(Vec::new())),
             drop_next_connection: Arc::new(AtomicBool::new(false)),
             next_upgrade_delay_ms: Arc::new(AtomicU64::new(0)),
-            next_upgrade_gate: Arc::new(tokio::sync::Mutex::new(None)),
             send_initial_ping: Arc::new(AtomicBool::new(false)),
             received_pong: Arc::new(AtomicBool::new(false)),
             last_pong: Arc::new(tokio::sync::Mutex::new(None)),
@@ -137,11 +135,6 @@ async fn handle_ws_upgrade(
     ws: WebSocketUpgrade,
     State(state): State<Arc<TestServerState>>,
 ) -> Response {
-    let gate = state.next_upgrade_gate.lock().await.take();
-    if let Some(gate) = gate {
-        let _ = gate.await;
-    }
-
     let upgrade_delay_ms = state.next_upgrade_delay_ms.swap(0, Ordering::Relaxed);
     if upgrade_delay_ms > 0 {
         tokio::time::sleep(Duration::from_millis(upgrade_delay_ms)).await;
@@ -1680,8 +1673,7 @@ async fn test_unsubscribe_during_reconnect_does_not_reach_replacement_socket() {
     )
     .await;
 
-    let (resume, gate) = tokio::sync::oneshot::channel();
-    *state.next_upgrade_gate.lock().await = Some(gate);
+    state.delay_next_upgrade(Duration::from_millis(500));
     assert!(client.request_reconnect());
     client.unsubscribe_quotes(btc).await.unwrap();
     client
@@ -1693,8 +1685,6 @@ async fn test_unsubscribe_during_reconnect_does_not_reach_replacement_socket() {
         .await
         .unwrap();
     state.subscriptions.lock().await.clear();
-    state.unsubscriptions.lock().await.clear();
-    resume.send(()).unwrap();
 
     wait_until_async(
         || async {

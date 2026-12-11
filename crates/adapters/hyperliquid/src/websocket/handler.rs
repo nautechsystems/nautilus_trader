@@ -105,8 +105,8 @@ pub enum HandlerCommand {
     /// Writes a book subscription on the current connection, opening `gate` once written.
     ///
     /// With `replace`, sends the unsubscribe first so the venue restarts the stream with a
-    /// snapshot. The write runs while the subscription remains desired; `cancel` only keeps
-    /// the gate closed.
+    /// snapshot, unless the connection does not carry the stream. The write runs while the
+    /// subscription remains desired; `cancel` only keeps the gate closed.
     WriteBook {
         subscription: SubscriptionRequest,
         replace: bool,
@@ -250,7 +250,7 @@ pub(super) struct FeedHandler {
     connection_subscriptions: AHashSet<String>,
     pending_unsubscribe_acks: AHashMap<String, usize>,
     cmd_rx: tokio::sync::mpsc::UnboundedReceiver<HandlerCommand>,
-    cmd_tx: Arc<tokio::sync::RwLock<tokio::sync::mpsc::UnboundedSender<HandlerCommand>>>,
+    cmd_lock: Arc<tokio::sync::RwLock<tokio::sync::mpsc::UnboundedSender<HandlerCommand>>>,
     raw_rx: tokio::sync::mpsc::UnboundedReceiver<(u64, Message)>,
     cmd_closed: bool,
     raw_closed: bool,
@@ -289,7 +289,7 @@ impl FeedHandler {
     pub(super) fn new(
         signal: Arc<AtomicBool>,
         cmd_rx: tokio::sync::mpsc::UnboundedReceiver<HandlerCommand>,
-        cmd_tx: Arc<tokio::sync::RwLock<tokio::sync::mpsc::UnboundedSender<HandlerCommand>>>,
+        cmd_lock: Arc<tokio::sync::RwLock<tokio::sync::mpsc::UnboundedSender<HandlerCommand>>>,
         raw_rx: tokio::sync::mpsc::UnboundedReceiver<(u64, Message)>,
         out_tx: tokio::sync::mpsc::UnboundedSender<(NautilusWsMessage, Option<u64>)>,
         account_id: Option<AccountId>,
@@ -311,7 +311,7 @@ impl FeedHandler {
             connection_subscriptions: AHashSet::new(),
             pending_unsubscribe_acks: AHashMap::new(),
             cmd_rx,
-            cmd_tx,
+            cmd_lock,
             raw_rx,
             cmd_closed: false,
             raw_closed: false,
@@ -438,12 +438,9 @@ impl FeedHandler {
                             self.unsubscribe(subscriptions).await;
                         }
                         HandlerCommand::Resubscribe { subscription } => {
-                            let key = subscription_to_key(&subscription);
-                            if self.subscriptions.all_topics().contains(&key) {
-                                self.subscriptions.mark_failure(&key);
-                                self.unsubscribe(vec![subscription.clone()]).await;
-                                self.subscribe(vec![subscription]).await;
-                            }
+                            self.subscriptions.mark_failure(&subscription_to_key(&subscription));
+                            self.unsubscribe(vec![subscription.clone()]).await;
+                            self.subscribe(vec![subscription]).await;
                         }
                         HandlerCommand::WriteBook {
                             subscription,
@@ -588,11 +585,11 @@ impl FeedHandler {
                     match raw_msg {
                         Message::Text(text) => {
                             if text == RECONNECTED {
-                                let epoch = self.client.as_ref().map_or(0, WebSocketClient::connection_epoch);
-
-                                // An old marker can arrive after another writer swap, before activation
+                                // An old marker can arrive after another writer swap, whose connection sends its own
                                 if self.client.as_ref().is_some_and(|client| {
-                                    !client.is_active() || epoch == self.connection_epoch
+                                    !client.is_active()
+                                        || client.connection_epoch() != epoch
+                                        || epoch == self.connection_epoch
                                 }) {
                                     continue;
                                 }
@@ -623,19 +620,18 @@ impl FeedHandler {
                                         match data.method.as_str() {
                                             "subscribe" => self.subscriptions.confirm_subscribe(&key),
                                             "unsubscribe" => {
-                                                let completed = self.pending_unsubscribe_acks.get_mut(&key)
-                                                    .is_some_and(|pending| {
-                                                        *pending -= 1;
-                                                        *pending == 0
-                                                    });
-                                                if !completed {
+                                                let Some(pending) = self.pending_unsubscribe_acks.get_mut(&key) else {
+                                                    continue;
+                                                };
+                                                *pending -= 1;
+                                                if *pending > 0 {
                                                     continue;
                                                 }
                                                 self.pending_unsubscribe_acks.remove(&key);
                                                 if self.connection_subscriptions.contains(&key) {
                                                     continue;
                                                 }
-                                                let _guard = self.cmd_tx.write().await;
+                                                let _guard = self.cmd_lock.write().await;
                                                 let was_pending = self
                                                     .subscriptions
                                                     .pending_unsubscribe_topics()
@@ -1007,7 +1003,7 @@ impl FeedHandler {
             self.all_mids_data_types.apply(&subscription, false);
 
             if !self.connection_subscriptions.contains(&key) {
-                let _guard = self.cmd_tx.write().await;
+                let _guard = self.cmd_lock.write().await;
 
                 if !self.pending_unsubscribe_acks.contains_key(&key)
                     && !self.subscriptions.all_topics().contains(&key)
@@ -2524,10 +2520,15 @@ pub(super) mod tests {
     }
 
     #[rstest]
-    #[case::adopted(false)]
-    #[case::reconnecting(true)]
+    #[case::adopted(0, 0, false)]
+    #[case::superseded(2, 1, false)]
+    #[case::reconnecting(1, 0, true)]
     #[tokio::test]
-    async fn reconnect_marker_requires_a_new_active_epoch(#[case] reconnecting: bool) {
+    async fn reconnect_marker_requires_a_new_active_epoch(
+        #[case] processed_lag: u64,
+        #[case] marker_lag: u64,
+        #[case] reconnecting: bool,
+    ) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("ws://{}", listener.local_addr().unwrap());
         let server = tokio::spawn(async move {
@@ -2542,18 +2543,21 @@ pub(super) mod tests {
             .await
             .unwrap();
         let mut handler = compact_handler();
-        handler.connection_epoch = client.connection_epoch();
+        let epoch = client.connection_epoch();
+        let processed_epoch = epoch.wrapping_sub(processed_lag);
+        let marker_epoch = epoch.wrapping_sub(marker_lag);
+        handler.connection_epoch = processed_epoch;
 
         if reconnecting {
-            handler.connection_epoch = handler.connection_epoch.wrapping_sub(1);
             assert!(client.request_reconnect());
         }
 
-        let processed_epoch = handler.connection_epoch;
         handler.client = Some(client);
         let (raw_tx, raw_rx) = tokio::sync::mpsc::unbounded_channel();
         handler.raw_rx = raw_rx;
-        raw_tx.send(Message::Text(RECONNECTED.into())).unwrap();
+        raw_tx
+            .send((marker_epoch, Message::Text(RECONNECTED.into())))
+            .unwrap();
 
         assert!(handler.next().now_or_never().is_none());
         assert_eq!(handler.connection_epoch, processed_epoch);
@@ -3634,9 +3638,8 @@ pub(super) mod tests {
 
         LOG_CAPTURE.clear();
 
-        handler
-            .subscriptions
-            .mark_subscribe(&super::subscription_to_key(&subscription));
+        let key = super::subscription_to_key(&subscription);
+        handler.subscriptions.mark_subscribe(&key);
         cmd_tx
             .send(HandlerCommand::Subscribe {
                 subscriptions: vec![subscription.clone()],
@@ -3752,8 +3755,10 @@ pub(super) mod tests {
             Arc::clone(&limits),
             1,
         );
-        let ack = Message::Text(
-            json!({
+        let ack = (
+            0,
+            Message::Text(
+                json!({
                     "channel": "subscriptionResponse",
                     "data": {
                         "method": "unsubscribe",
@@ -3762,9 +3767,10 @@ pub(super) mod tests {
                             "coin": "RELEASED",
                         },
                     },
-            })
-            .to_string()
-            .into(),
+                })
+                .to_string()
+                .into(),
+            ),
         );
         let probe = SubscriptionRequest::Trades {
             coin: Ustr::from("PENDING-ACK"),
@@ -3777,7 +3783,7 @@ pub(super) mod tests {
         handler
             .pending_unsubscribe_acks
             .insert(released_key.clone(), 1);
-        raw_tx.send((0, ack.clone())).unwrap();
+        raw_tx.send(ack.clone()).unwrap();
         assert!(handler.next().now_or_never().is_none());
         assert!(limits.reserve_subscription(2, &probe).is_err());
 
@@ -3791,11 +3797,11 @@ pub(super) mod tests {
             .unwrap();
         assert!(handler.next().now_or_never().is_none());
         assert!(limits.reserve_subscription(2, &probe).is_err());
-        raw_tx.send((0, ack.clone())).unwrap();
+        raw_tx.send(ack.clone()).unwrap();
         assert!(handler.next().now_or_never().is_none());
         assert!(limits.reserve_subscription(2, &probe).is_err());
 
-        raw_tx.send((0, ack)).unwrap();
+        raw_tx.send(ack).unwrap();
         drop(raw_tx);
         drop(cmd_tx);
 
