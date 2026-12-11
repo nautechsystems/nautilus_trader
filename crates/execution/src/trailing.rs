@@ -158,6 +158,9 @@ pub fn trailing_stop_calculate(
 
 /// Calculates the trailing stop price using the last traded price.
 ///
+/// A [`TrailingOffsetType::BasisPoints`] offset is a share of the magnitude of `last`, so the
+/// price stays on the protective side of `last` when `last` is negative.
+///
 /// # Errors
 ///
 /// Returns an error if the offset type is unsupported or the calculated price cannot be
@@ -172,7 +175,7 @@ pub fn trailing_stop_calculate_with_last(
     let last = last.as_decimal();
     let offset = match trailing_offset_type {
         TrailingOffsetType::Price => offset,
-        TrailingOffsetType::BasisPoints => last * offset / Decimal::from(10_000),
+        TrailingOffsetType::BasisPoints => last.abs() * offset / Decimal::from(10_000),
         TrailingOffsetType::Ticks => offset * price_increment.as_decimal(),
         _ => {
             return Err(TrailingStopError::UnsupportedOffsetType(
@@ -774,6 +777,32 @@ mod tests {
         .unwrap();
 
         assert_eq!(price, expected);
+    }
+
+    // A basis-point offset is a share of the price's magnitude, so a trailing stop stays on its
+    // protective side of a negative price: a BUY above it, a SELL below it
+    #[rstest]
+    #[case::sell_negative(OrderSide::Sell, "-100.00", "-101.00")]
+    #[case::buy_negative(OrderSide::Buy, "-100.00", "-99.00")]
+    #[case::sell_zero(OrderSide::Sell, "0.00", "0.00")]
+    #[case::buy_zero(OrderSide::Buy, "0.00", "0.00")]
+    #[case::sell_positive(OrderSide::Sell, "100.00", "99.00")]
+    #[case::buy_positive(OrderSide::Buy, "100.00", "101.00")]
+    fn test_calculate_with_last_basis_points_is_a_share_of_the_price_magnitude(
+        #[case] side: OrderSide,
+        #[case] last: &str,
+        #[case] expected: &str,
+    ) {
+        let price = trailing_stop_calculate_with_last(
+            Price::from("0.01"),
+            TrailingOffsetType::BasisPoints,
+            side,
+            dec!(100),
+            Price::from(last),
+        )
+        .unwrap();
+
+        assert_eq!(price, Price::from(expected));
     }
 
     #[rstest]
