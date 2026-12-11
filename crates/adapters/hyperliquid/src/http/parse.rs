@@ -44,7 +44,9 @@ use super::models::{
 };
 use crate::{
     common::{
-        consts::{ASSET_INDEX_INFO_KEY, HYPERLIQUID_VENUE},
+        consts::{
+            ASSET_INDEX_INFO_KEY, HYPERLIQUID_UNFILLED_REMAINDER_CANCELED, HYPERLIQUID_VENUE,
+        },
         converters::hyperliquid_time_in_force_to_nautilus,
         enums::{
             HyperliquidFillDirection, HyperliquidOrderStatus as HyperliquidOrderStatusEnum,
@@ -1087,7 +1089,7 @@ pub fn parse_order_status_report_from_basic(
     if let Some(reason) = status.rejection_reason() {
         report = report.with_cancel_reason(reason.to_string());
     } else if remainder_canceled {
-        report = report.with_cancel_reason("Unfilled remainder canceled".to_string());
+        report = report.with_cancel_reason(HYPERLIQUID_UNFILLED_REMAINDER_CANCELED.to_string());
     }
 
     // Only set price for orders the venue did not report as filled. For filled orders, the

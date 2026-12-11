@@ -39,6 +39,7 @@ use super::messages::{
 };
 use crate::{
     common::{
+        consts::HYPERLIQUID_UNFILLED_REMAINDER_CANCELED,
         converters::hyperliquid_time_in_force_to_nautilus,
         enums::{HyperliquidFillDirection, HyperliquidTimeInForce},
         parse::{
@@ -342,6 +343,8 @@ pub fn parse_ws_order_status_report(
     let orig_qty = parse_quantity(order.order.orig_sz, instrument, "order.orig_sz")?;
     let remaining_qty = parse_quantity(order.order.sz, instrument, "order.sz")?;
     let filled_qty = orig_qty - orig_qty.min(remaining_qty);
+    // The venue marks an order `filled` once it stops executing, with `sz` holding any remainder
+    // it canceled (seen on IOC orders). A filled report would leave that remainder open.
     let remainder_canceled = venue_status == OrderStatus::Filled && filled_qty < orig_qty;
     let order_status = if remainder_canceled {
         OrderStatus::Canceled
@@ -384,13 +387,11 @@ pub fn parse_ws_order_status_report(
     if let Some(reason) = order.status.rejection_reason() {
         report = report.with_cancel_reason(reason.to_string());
     } else if remainder_canceled {
-        report = report.with_cancel_reason("Unfilled remainder canceled".to_string());
+        report = report.with_cancel_reason(HYPERLIQUID_UNFILLED_REMAINDER_CANCELED.to_string());
     }
 
-    if !matches!(
-        venue_status,
-        OrderStatus::Filled | OrderStatus::PartiallyFilled
-    ) {
+    // Omit limit_px on venue-filled updates so reconciliation does not infer fills at limit price.
+    if venue_status != OrderStatus::Filled {
         let price = parse_price(order.order.limit_px, instrument, "order.limitPx")?;
         report = report.with_price(price);
     }
@@ -846,7 +847,8 @@ mod tests {
         assert!(report.price.is_none());
         assert_eq!(
             report.cancel_reason.as_deref(),
-            (expected_status == OrderStatus::Canceled).then_some("Unfilled remainder canceled")
+            (expected_status == OrderStatus::Canceled)
+                .then_some(HYPERLIQUID_UNFILLED_REMAINDER_CANCELED)
         );
     }
 

@@ -392,14 +392,7 @@ impl HyperliquidExecutionClient {
             .cache_client_order_id_cloid(client_order_id, cloid);
         self.ws_client
             .cache_cloid_mapping(Ustr::from(&cloid.to_hex()), client_order_id);
-        self.ws_dispatch_state
-            .register_context(OrderContext::from(order));
-
-        if let Some(venue_order_id) = order.venue_order_id() {
-            self.ws_dispatch_state
-                .record_venue_order_id(client_order_id, venue_order_id);
-            self.ws_dispatch_state.insert_accepted(client_order_id);
-        }
+        self.ws_dispatch_state.restore_order(order);
     }
 
     /// Creates a new [`HyperliquidExecutionClient`].
@@ -7266,7 +7259,7 @@ mod tests {
     #[case::cancel_status_between_fills(OrderStatus::Canceled, 1, None, "0.00005")]
     #[case::cancel_post_success_before_fill(OrderStatus::Canceled, 0, Some(false), "0.00005")]
     #[tokio::test]
-    async fn test_partial_fill_rejection_preserves_order_and_position(
+    async fn test_partial_fill_terminal_preserves_order_and_position(
         #[case] status: OrderStatus,
         #[case] fills_before_status: usize,
         #[case] post_rejection: Option<bool>,
@@ -7348,10 +7341,12 @@ mod tests {
             fills.push(fill);
         }
 
-        let mut rejection = make_status_report(Some(cid.as_str()), "100", status);
-        rejection.filled_qty = Quantity::from(report_filled_qty);
+        let mut status_report = make_status_report(Some(cid.as_str()), "100", status);
+        status_report.filled_qty = Quantity::from(report_filled_qty);
         if status == OrderStatus::Canceled {
-            rejection.cancel_reason = Some("Unfilled remainder canceled".to_string());
+            status_report.cancel_reason =
+                Some(crate::common::consts::HYPERLIQUID_UNFILLED_REMAINDER_CANCELED.to_string());
+            status_report.price = None;
         }
 
         let mut reports: Vec<_> = fills[..fills_before_status]
@@ -7359,8 +7354,8 @@ mod tests {
             .cloned()
             .map(ExecutionReport::Fill)
             .collect();
-        reports.push(ExecutionReport::Order(rejection.clone()));
-        reports.push(ExecutionReport::Order(rejection.clone()));
+        reports.push(ExecutionReport::Order(status_report.clone()));
+        reports.push(ExecutionReport::Order(status_report.clone()));
         for report in reports {
             handle_execution_report(
                 report,
@@ -7440,7 +7435,7 @@ mod tests {
             }
         }
 
-        let mut replay = rejection;
+        let mut replay = status_report;
         replay.client_order_id = Some(ClientOrderId::new(cloid_for(cid.as_str()).as_str()));
         let (skipped, _) = handle_execution_report(
             ExecutionReport::Order(replay),
@@ -7477,8 +7472,9 @@ mod tests {
                     if let OrderEventAny::Canceled(canceled) = &event {
                         assert_eq!(
                             canceled.reason,
-                            (status == OrderStatus::Canceled)
-                                .then(|| Ustr::from("Unfilled remainder canceled")),
+                            (status == OrderStatus::Canceled).then(|| Ustr::from(
+                                crate::common::consts::HYPERLIQUID_UNFILLED_REMAINDER_CANCELED
+                            )),
                         );
                         terminal_count += 1;
                     }
@@ -7517,6 +7513,49 @@ mod tests {
         assert!(state.lookup_context(&cid).is_none());
         assert_eq!(state.previous_filled_qty(&cid), None);
         assert_eq!(ws_client.get_cloid_mapping(&cloid_for(cid.as_str())), None);
+    }
+
+    #[rstest]
+    fn test_restored_partially_filled_order_cancels_without_parking() {
+        let (emitter, mut rx) = test_emitter();
+        let cid = ClientOrderId::new("O-RESTORED-PARTIAL");
+        let mut order = limit_order_with_flags(cid.as_str(), false, false);
+        let prior = WsDispatchState::new();
+        prior.register_context(OrderContext::from(&order));
+        super::dispatch_order_fill(
+            &make_fill_report_with_qty(
+                Some(cid.as_str()),
+                "100",
+                "T-PRIOR",
+                Quantity::from("0.00004"),
+            ),
+            &prior,
+            &emitter,
+            UnixNanos::default(),
+        );
+
+        for event in drain_events(&mut rx) {
+            if let ExecutionEvent::Order(event) = event {
+                order.apply(event).unwrap();
+            }
+        }
+
+        let restored = WsDispatchState::new();
+        restored.restore_order(&order);
+
+        let mut canceled = make_status_report(Some(cid.as_str()), "100", OrderStatus::Canceled);
+        canceled.filled_qty = Quantity::from("0.00004");
+        canceled.price = None;
+        let outcome =
+            super::dispatch_order_event(&canceled, &restored, &emitter, UnixNanos::default());
+
+        assert_eq!(outcome, super::DispatchOutcome::Tracked);
+        assert!(matches!(
+            drain_events(&mut rx).as_slice(),
+            [ExecutionEvent::Order(OrderEventAny::Canceled(_))]
+        ));
+        assert!(futures_util::FutureExt::now_or_never(restored.recv_released_cancels()).is_none());
+        assert!(restored.lookup_context(&cid).is_none());
     }
 
     fn assert_fills_preserved(
