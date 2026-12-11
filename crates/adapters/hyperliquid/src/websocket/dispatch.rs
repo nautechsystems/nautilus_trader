@@ -181,9 +181,9 @@ impl ModifyChain {
 /// for `OrderAccepted`, `OrderTriggered`, and `OrderFilled` emissions, and
 /// carries the GH-3827 cancel-replace state (`cached_venue_order_ids` and
 /// `pending_modify_keys`). Cancels released from a modify chain queue in
-/// `released_cancels` until the WebSocket consumer loop applies them. A rejection
-/// with undispatched fills waits for them, then releases the unfilled remainder
-/// through the same cancel queue. Fill totals are retained per venue order ID so
+/// `released_cancels` until the WebSocket consumer loop applies them. A cancel
+/// or rejection with undispatched fills waits for them, then releases the unfilled
+/// remainder through the same cancel queue. Fill totals are retained per venue order ID so
 /// fills on an earlier leg cannot satisfy a later leg's reported filled quantity.
 #[derive(Debug)]
 pub struct WsDispatchState {
@@ -1385,6 +1385,10 @@ fn handle_canceled(
         return DispatchOutcome::Skip;
     }
 
+    if park_pending_cancel(report, client_order_id, state) {
+        return DispatchOutcome::Skip;
+    }
+
     if !claim_terminal_order(client_order_id, state, report.order_status) {
         return DispatchOutcome::Skip;
     }
@@ -1411,7 +1415,7 @@ fn handle_canceled(
         false,
         Some(venue_order_id),
         Some(report.account_id),
-        None,
+        report.cancel_reason.as_deref().map(Ustr::from),
     );
     emitter.send_order_event(OrderEventAny::Canceled(canceled));
 
@@ -1480,23 +1484,8 @@ fn handle_rejected(
         return DispatchOutcome::Skip;
     }
 
-    {
-        // Check and park atomically so the final fill cannot miss the pending rejection
-        let mut pending = state.pending_rejections.lock();
-        if !report.filled_qty.is_zero()
-            && filled_qty_for_venue(state, client_order_id, report.venue_order_id)
-                < report.filled_qty
-        {
-            pending
-                .entry(client_order_id)
-                .and_modify(|pending| retain_rejection_report(pending, report))
-                .or_insert_with(|| report.clone());
-            return DispatchOutcome::Skip;
-        }
-
-        if pending.contains_key(&client_order_id) {
-            return DispatchOutcome::Skip;
-        }
+    if park_pending_cancel(report, client_order_id, state) {
+        return DispatchOutcome::Skip;
     }
 
     if !report.filled_qty.is_zero()
@@ -1531,6 +1520,26 @@ fn handle_rejected(
     emitter.send_order_event(OrderEventAny::Rejected(rejected));
     state.cleanup_terminal(&client_order_id);
     DispatchOutcome::Tracked
+}
+
+fn park_pending_cancel(
+    report: &OrderStatusReport,
+    client_order_id: ClientOrderId,
+    state: &WsDispatchState,
+) -> bool {
+    // Check and park atomically so the final fill cannot miss the pending report
+    let mut pending = state.pending_rejections.lock();
+    if !report.filled_qty.is_zero()
+        && filled_qty_for_venue(state, client_order_id, report.venue_order_id) < report.filled_qty
+    {
+        pending
+            .entry(client_order_id)
+            .and_modify(|pending| retain_rejection_report(pending, report))
+            .or_insert_with(|| report.clone());
+        return true;
+    }
+
+    pending.contains_key(&client_order_id)
 }
 
 fn retain_rejection_report(pending: &mut OrderStatusReport, report: &OrderStatusReport) {
