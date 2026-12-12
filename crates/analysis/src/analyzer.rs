@@ -51,6 +51,8 @@ use crate::{
 
 pub type Statistic = Arc<dyn PortfolioStatistic<Item = f64> + Send + Sync>;
 
+type DailyCloses = BTreeMap<UnixNanos, (UnixNanos, f64)>;
+
 /// Analyzes portfolio performance and calculates various statistics.
 ///
 /// The `PortfolioAnalyzer` tracks account balances, positions, and realized PnLs
@@ -605,7 +607,7 @@ impl PortfolioAnalyzer {
         }
 
         let mut currency = None;
-        let mut equity_by_account: AHashMap<AccountId, BTreeMap<UnixNanos, f64>> = AHashMap::new();
+        let mut equity_by_account: AHashMap<AccountId, DailyCloses> = AHashMap::new();
 
         for snapshot in snapshots {
             if !expected_accounts.contains(&snapshot.account_id) {
@@ -643,7 +645,14 @@ impl PortfolioAnalyzer {
 
             let daily_equity = equity_by_account.entry(snapshot.account_id).or_default();
             let day_start = Self::snapshot_day_start(snapshot, daily_equity.is_empty());
-            daily_equity.insert(day_start, equity.as_f64());
+
+            // Keep the latest event, preserving input order for ties
+            if daily_equity
+                .get(&day_start)
+                .is_none_or(|(ts_event, _)| snapshot.ts_event >= *ts_event)
+            {
+                daily_equity.insert(day_start, (snapshot.ts_event, equity.as_f64()));
+            }
         }
 
         if equity_by_account.len() != expected_accounts.len() {
@@ -656,7 +665,7 @@ impl PortfolioAnalyzer {
 
     fn aggregate_daily_equity(
         expected_accounts: &IndexSet<AccountId>,
-        equity_by_account: &AHashMap<AccountId, BTreeMap<UnixNanos, f64>>,
+        equity_by_account: &AHashMap<AccountId, DailyCloses>,
     ) -> Option<BTreeMap<UnixNanos, f64>> {
         let first_day = equity_by_account
             .values()
@@ -673,7 +682,7 @@ impl PortfolioAnalyzer {
 
         loop {
             for account_id in expected_accounts {
-                if let Some(equity) = equity_by_account
+                if let Some((_, equity)) = equity_by_account
                     .get(account_id)
                     .and_then(|values| values.get(&current_day))
                 {
@@ -1669,6 +1678,41 @@ mod tests {
         assert_eq!(values.len(), 2);
         assert!(approx_eq!(f64, values[0], 0.1, epsilon = 1e-12));
         assert!(approx_eq!(f64, values[1], 0.1, epsilon = 1e-12));
+    }
+
+    #[rstest]
+    #[case::ordered(1, 2, 0.2)]
+    #[case::out_of_order(2, 1, 0.1)]
+    #[case::midnight_close(NANOSECONDS_IN_DAY, 1, 0.1)]
+    #[case::same_timestamp(1, 1, 0.2)]
+    fn test_snapshot_returns_use_latest_event_per_day(
+        #[case] first_offset: u64,
+        #[case] second_offset: u64,
+        #[case] expected: f64,
+    ) {
+        let account_id = AccountId::new("SIM-001");
+        let currency = Currency::USD();
+        let day = 2 * NANOSECONDS_IN_DAY;
+        let snapshots = [
+            (100, day - 1),
+            (110, day + first_offset),
+            (120, day + second_offset),
+        ]
+        .map(|(equity, ts)| {
+            create_portfolio_snapshot(account_id, Decimal::from(equity), currency, ts)
+        });
+
+        let returns = PortfolioAnalyzer::calculate_snapshot_returns(&[account_id], &snapshots)
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(returns.len(), 1);
+        assert!(approx_eq!(
+            f64,
+            returns[&UnixNanos::from(day)],
+            expected,
+            epsilon = 1e-12
+        ));
     }
 
     #[rstest]
