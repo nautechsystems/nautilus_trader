@@ -96,7 +96,7 @@ use ustr::Ustr;
 
 use crate::{
     common::consts::HYPERLIQUID_POST_ONLY_WOULD_MATCH,
-    http::models::{HyperliquidExchangeOrderKind, HyperliquidExchangePlaceOrderRequest},
+    http::models::HyperliquidExchangePlaceOrderRequest,
 };
 
 pub const DEDUP_CAPACITY: usize = 10_000;
@@ -903,7 +903,12 @@ pub fn dispatch_order_fill(
         let target = state.pending_modify_target_qty(&client_order_id);
         let sent_request = state.modify_request(&client_order_id);
         // Prefer the modify target price over the stale cached context price
-        let Ok(price) = resolve_promotion_price(None, sent_request.as_ref(), &context) else {
+        let price = sent_request
+            .as_ref()
+            .zip(context.price)
+            .and_then(|(r, cached)| Price::from_decimal_dp(r.price, cached.precision).ok())
+            .or(context.price);
+        let Some(price) = price else {
             log::warn!(
                 "Cannot promote cancel-replace for {client_order_id} from fill: no target \
                  or cached price; buffering until the replacement ACCEPTED arrives",
@@ -1061,9 +1066,8 @@ fn handle_accepted(
             return DispatchOutcome::Skip;
         }
 
-        let sent_request = state.modify_request(&client_order_id);
-        let Ok(price) = resolve_promotion_price(report.price, sent_request.as_ref(), context)
-        else {
+        let price = report.price.or(context.price);
+        let Some(price) = price else {
             log::warn!(
                 "Cannot emit OrderUpdated for cancel-replace {client_order_id}: \
                  no price on report and no cached price on context",
@@ -1075,6 +1079,7 @@ fn handle_accepted(
         // fall back when no marker (external modify).
         let target_total_qty = state.pending_modify_target_qty(&client_order_id);
         let updated_quantity = target_total_qty.unwrap_or(report.quantity);
+        let sent_request = state.modify_request(&client_order_id);
 
         promote_cancel_replace(
             client_order_id,
@@ -1144,23 +1149,15 @@ fn promote_cancel_replace(
     emitter: &ExecutionEventEmitter,
     venue_order_id: VenueOrderId,
     account_id: AccountId,
-    price: Option<Price>,
+    price: Price,
     quantity: Quantity,
     trigger_price: Option<Price>,
     ts_event: UnixNanos,
     ts_init: UnixNanos,
 ) {
-    let trigger_price = trigger_price.or_else(|| {
-        let request = state.modify_request(&client_order_id)?;
-        let HyperliquidExchangeOrderKind::Trigger { trigger } = request.kind else {
-            return None;
-        };
-        Price::from_decimal(trigger.trigger_px).ok()
-    });
-
     state.record_venue_order_id(client_order_id, venue_order_id);
     state.update_context_quantity(&client_order_id, quantity);
-    state.update_context_price(&client_order_id, price);
+    state.update_context_price(&client_order_id, Some(price));
     // Claim the front intent; the next queued modify advances to this replacement
     state.claim_front_modify(&client_order_id, venue_order_id);
     state.pending_cancels.lock().remove(&client_order_id);
@@ -1177,7 +1174,9 @@ fn promote_cancel_replace(
         false,
         Some(venue_order_id),
         Some(account_id),
-        price.filter(|_| LIMIT_ORDER_TYPES.contains(&context.identity.order_type)),
+        LIMIT_ORDER_TYPES
+            .contains(&context.identity.order_type)
+            .then_some(price),
         trigger_price,
         None,
         false,
@@ -1228,8 +1227,7 @@ pub fn promote_replacement_from_query(
         return false;
     };
 
-    let sent_request = state.modify_request(&client_order_id);
-    let Ok(price) = resolve_promotion_price(report.price, sent_request.as_ref(), &context) else {
+    let Some(price) = report.price.or(context.price) else {
         log::warn!(
             "Cannot promote cancel-replace from query for {client_order_id}: \
              no price on report and no cached price on context",
@@ -1389,9 +1387,7 @@ fn handle_canceled(
             return DispatchOutcome::Skip;
         }
 
-        let sent_request = state.modify_request(&client_order_id);
-        let Ok(price) = resolve_promotion_price(report.price, sent_request.as_ref(), context)
-        else {
+        let Some(price) = report.price.or(context.price) else {
             log::warn!(
                 "Cannot promote canceled replacement for {client_order_id}: no report or cached price",
             );
@@ -1566,22 +1562,6 @@ fn handle_rejected(
     emitter.send_order_event(OrderEventAny::Rejected(rejected));
     state.cleanup_terminal(&client_order_id);
     DispatchOutcome::Tracked
-}
-
-fn resolve_promotion_price(
-    report_price: Option<Price>,
-    modify_request: Option<&HyperliquidExchangePlaceOrderRequest>,
-    context: &OrderContext,
-) -> Result<Option<Price>, ()> {
-    let price = report_price
-        .or_else(|| modify_request.and_then(|request| Price::from_decimal(request.price).ok()))
-        .or(context.price);
-
-    if LIMIT_ORDER_TYPES.contains(&context.identity.order_type) && price.is_none() {
-        return Err(());
-    }
-
-    Ok(price)
 }
 
 fn park_pending_cancel(
