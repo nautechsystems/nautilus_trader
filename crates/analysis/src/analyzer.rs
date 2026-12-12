@@ -1681,25 +1681,30 @@ mod tests {
     }
 
     #[rstest]
-    #[case::ordered(1, 2, 0.2)]
-    #[case::out_of_order(2, 1, 0.1)]
-    #[case::midnight_close(NANOSECONDS_IN_DAY, 1, 0.1)]
-    #[case::same_timestamp(1, 1, 0.2)]
+    #[case::ordered((1, 2), (2, 3), 0.2)]
+    #[case::out_of_order((2, 3), (1, 4), 0.1)]
+    #[case::midnight_close((NANOSECONDS_IN_DAY, NANOSECONDS_IN_DAY), (1, NANOSECONDS_IN_DAY + 1), 0.1)]
+    #[case::same_timestamp((1, 3), (1, 2), 0.2)]
     fn test_snapshot_returns_use_latest_event_per_day(
-        #[case] first_offset: u64,
-        #[case] second_offset: u64,
+        #[case] first_offsets: (u64, u64),
+        #[case] second_offsets: (u64, u64),
         #[case] expected: f64,
     ) {
         let account_id = AccountId::new("SIM-001");
         let currency = Currency::USD();
         let day = 2 * NANOSECONDS_IN_DAY;
+        let (first_event, first_init) = first_offsets;
+        let (second_event, second_init) = second_offsets;
         let snapshots = [
-            (100, day - 1),
-            (110, day + first_offset),
-            (120, day + second_offset),
+            (100, day - 1, day - 1),
+            (110, day + first_event, day + first_init),
+            (120, day + second_event, day + second_init),
         ]
-        .map(|(equity, ts)| {
-            create_portfolio_snapshot(account_id, Decimal::from(equity), currency, ts)
+        .map(|(equity, ts_event, ts_init)| {
+            let mut snapshot =
+                create_portfolio_snapshot(account_id, Decimal::from(equity), currency, ts_event);
+            snapshot.ts_init = UnixNanos::from(ts_init);
+            snapshot
         });
 
         let returns = PortfolioAnalyzer::calculate_snapshot_returns(&[account_id], &snapshots)
