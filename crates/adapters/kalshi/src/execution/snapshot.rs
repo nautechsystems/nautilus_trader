@@ -25,7 +25,11 @@ use nautilus_core::{
     datetime::{NANOSECONDS_IN_SECOND, try_datetime_to_unix_nanos},
     time::get_atomic_clock_realtime,
 };
-use nautilus_model::{identifiers::InstrumentId, instruments::BinaryOption, orders::OrderAny};
+use nautilus_model::{
+    identifiers::{InstrumentId, VenueOrderId},
+    instruments::BinaryOption,
+    orders::OrderAny,
+};
 
 use crate::{
     common::enums::{OrderStatusFilter, PositionSettlementStatus},
@@ -195,6 +199,7 @@ pub(super) async fn collect_recovery_snapshot(
     start: UnixNanos,
     tracked: &[InstrumentId],
     owned: &[OrderAny],
+    fill_notice_order: impl Fn(&Fill) -> Option<VenueOrderId>,
 ) -> Result<KalshiExecutionSnapshot, KalshiHttpError> {
     use nautilus_model::orders::Order as _;
 
@@ -265,7 +270,16 @@ pub(super) async fn collect_recovery_snapshot(
         .await?;
     }
 
-    recover_order_fills(http, account, &orders, owned, &cutoff, &mut fills).await?;
+    recover_order_fills(
+        http,
+        account,
+        &orders,
+        owned,
+        &cutoff,
+        &mut fills,
+        fill_notice_order,
+    )
+    .await?;
     let orders = retain_orders(orders, &fills, Some(start), owned)?;
     let positions = collect_positions_current(http, account, None, max_pages).await?;
     let mut targets: HashSet<_> = tracked.iter().map(|id| id.symbol.to_string()).collect();
@@ -334,6 +348,7 @@ async fn recover_order_fills(
     owned: &[OrderAny],
     cutoff: &HistoricalCutoff,
     fills: &mut Vec<Fill>,
+    fill_notice_order: impl Fn(&Fill) -> Option<VenueOrderId>,
 ) -> Result<(), KalshiHttpError> {
     use nautilus_model::orders::Order as _;
     let mut retained: HashMap<_, _> = fills
@@ -372,9 +387,27 @@ async fn recover_order_fills(
         )
         .await?
         {
-            if fill.order_id == order.order_id {
-                merge(&mut retained, fill.fill_id.clone(), fill)?;
+            if fill.order_id != order.order_id {
+                continue;
             }
+
+            // An order-scoped read can lag the account-wide attribution for the same fill
+            if let Some(existing) = retained.get_mut(&fill.fill_id)
+                && existing.order_id != fill.order_id
+                && existing.ticker == fill.ticker
+                && let Some(expected) = fill_notice_order(&fill)
+            {
+                if fill.order_id == expected.as_str() {
+                    *existing = fill;
+                    continue;
+                }
+
+                if existing.order_id == expected.as_str() {
+                    continue;
+                }
+            }
+
+            merge(&mut retained, fill.fill_id.clone(), fill)?;
         }
     }
 
