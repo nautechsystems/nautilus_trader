@@ -2218,11 +2218,13 @@ async fn reconnect_resolves_provisional_trade_from_rest() {
 // The trade matches while the user stream is down, so only REST reports it. The submit
 // response lands either while the stream is still reconnecting or after it has reconnected.
 #[rstest]
-#[case::post_completes_before_reconnect(true)]
-#[case::post_completes_after_reconnect(false)]
+#[case::post_completes_before_reconnect(true, false)]
+#[case::post_completes_after_reconnect(false, false)]
+#[case::older_partial_fill(true, true)]
 #[tokio::test]
 async fn reconnect_discovers_trade_missed_during_stream_outage(
     #[case] post_before_reconnect: bool,
+    #[case] partial: bool,
 ) {
     let mut h = harness::Harness::build_with_cache(seed_taker_fee_schedule).await;
     let declined = record_declined_fills();
@@ -2281,19 +2283,42 @@ async fn reconnect_discovers_trade_missed_during_stream_outage(
 
     let blocked = reports_block(&mut h).await;
     let status_while_blocked = cached_order(&h, &order).status();
-    serve_rest_trades(&h, &[user_trade("ws_user_trade_full.json", "CONFIRMED")]).await;
+
+    let (trade_file, trade_id, quantity, commission, status, venue_status) = if partial {
+        (
+            "ws_user_trade.json",
+            "trade-0xabcdef1234",
+            "25.0000",
+            "0.125 pUSD",
+            OrderStatus::PartiallyFilled,
+            "LIVE",
+        )
+    } else {
+        (
+            "ws_user_trade_full.json",
+            "trade-0xfull",
+            "100.0000",
+            "0.5 pUSD",
+            OrderStatus::Filled,
+            "MATCHED",
+        )
+    };
+
+    let trade = user_trade(trade_file, "CONFIRMED");
+    serve_rest_trades(&h, std::slice::from_ref(&trade)).await;
     let mut venue_order = load_json("http_open_order.json");
-    venue_order["status"] = json!("MATCHED");
-    venue_order["size_matched"] = json!("100.0000");
+    venue_order
+        .as_object_mut()
+        .unwrap()
+        .remove("associate_trades");
+    venue_order["status"] = json!(venue_status);
+    venue_order["size_matched"] = json!(quantity);
     *h.mock_state.single_order_response.lock().await = Some(venue_order);
 
     let filled = h
-        .pump_until(DEADLINE, |cache| {
-            order_reached(cache, &order, OrderStatus::Filled)
-        })
+        .pump_until(DEADLINE, |cache| order_reached(cache, &order, status))
         .await;
 
-    h.pump_for(Duration::from_millis(200)).await;
     let resumed = reports_resume(&mut h).await;
 
     assert!(post_held, "submit POST was not held");
@@ -2319,16 +2344,17 @@ async fn reconnect_discovers_trade_missed_during_stream_outage(
         .collect();
 
     assert_eq!(fills.len(), 1);
-    assert_eq!(fills[0].trade_id, TradeId::from("trade-0xfull"));
+    assert_eq!(cached.status(), status);
+    assert_eq!(fills[0].trade_id, TradeId::from(trade_id));
     assert_eq!(
         fills[0].venue_order_id,
         VenueOrderId::from(DEFAULT_ACCEPTED_ORDER_ID)
     );
-    assert_eq!(fills[0].last_qty, Quantity::from("100.0000"));
+    assert_eq!(fills[0].last_qty, Quantity::from(quantity));
     assert_eq!(fills[0].last_px, Price::from("0.5000"));
     assert_eq!(fills[0].liquidity_side, LiquiditySide::Taker);
-    assert_eq!(fills[0].commission, Some(Money::from("0.5 pUSD")));
-    assert_eq!(cached.filled_qty(), Quantity::from("100.0000"));
+    assert_eq!(fills[0].commission, Some(Money::from(commission)));
+    assert_eq!(cached.filled_qty(), Quantity::from(quantity));
     assert_eq!(*declined.borrow(), Vec::<OrderEventAny>::new());
 }
 

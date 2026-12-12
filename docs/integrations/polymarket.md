@@ -1633,10 +1633,10 @@ restart the node to clear it.
 
 **Quantity and cancellation**:
 
-A hard fault withholds the quantity normalization and FAK remainder cancellation that confirmation would
-authorize, including the fully matched `associate_trades` update. The confirmed venue outcome stays in place,
-and an applied fill keeps its quantity, price, and commission apart from that owed void. A cancellation,
-expiry, or rejection that the venue reports still applies. One inferred from a `MATCHED` underfill does not.
+A hard fault withholds the terminal quantity normalization and FAK remainder cancellation that
+confirmation would authorize. The confirmed venue outcome stays in place, and an applied fill keeps
+its quantity, price, and commission apart from that owed void. A cancellation, expiry, or rejection
+that the venue reports still applies. One inferred from a `MATCHED` underfill does not.
 
 **Settlement records**:
 
@@ -2049,37 +2049,34 @@ predecessor link, so an empty-cache restart loses chain identity. With default r
   `Filled` covers recovered fills only; original size, limit price, time in force, and cancellation
   status stay unknown.
 - **History limits**: A complete window can omit older predecessor fills because recovery follows each
-  live order's own trade references. Synthetic fills can restore exposure, but holdings cannot recover
+  live order's own venue order ID. Synthetic fills can restore exposure, but holdings cannot recover
   missing trade IDs, order terms, or historical commissions.
 
 #### Recovering fills outside the lookback
 
-For a bounded lookback, the adapter recovers unapplied trades referenced by each in-scope open
-order's `associate_trades`:
+1. When an order includes `associate_trades`, the adapter validates those references even if the
+   order reports zero matched shares. It reuses trades in the window, skips references already
+   applied to the cached venue order, and fetches missing references by trade ID without a time filter.
+1. If an open order was created at or before the lookback boundary and its matched quantity remains
+   unaccounted for, the adapter queries older authenticated trades for its market. The query spans
+   the earliest such order's creation time and the lookback boundary. The adapter matches maker and
+   taker legs by venue order ID and validates ownership, instrument, side, and settlement.
 
-- Reuses trades returned within the window and fetches missing references by trade ID without a
-  time filter.
-- Validates the trade ID, order leg, ownership, instrument, and side before admitting a confirmed
-  fill. Duplicate references and overlapping history produce one fill per order leg and trade ID.
-- Skips lookups for references already applied to the cached venue order. Their quantities, trade
-  IDs, and commissions remain in its history and are not appended again. Applied fills returned
-  within the window still pass through position reconciliation.
+Repeated observations contribute one fill per order leg and trade ID. Applied fills returned within
+the window still pass through position reconciliation.
 
-Missing uncached references require serial requests and can exceed the node's `timeout_reconciliation`
-(30 seconds by default), failing startup. Increase the timeout when restoring orders with many
-older references.
+Both recovery steps issue requests in sequence. If they exceed the node's
+`timeout_reconciliation` (30 seconds by default), startup fails. Increase the timeout when
+restoring orders with extensive older history.
 
-Missing unapplied references, contradictory evidence, and request failures fail mass status rather
-than publish incomplete recovery.
-
-References require validation regardless of the matched counter. Before capping a bounded
-open-order report, the adapter rejects a matched quantity below its
-combined confirmed and cached fill evidence, counting each fill once.
+Mass status fails on missing unapplied references, failed trade ID lookups, or contradictory
+evidence. It also fails if confirmed and cached fills exceed an open order's matched quantity.
+If an older market query fails or the fill history remains short, mass status preserves the active
+orders and recovered fills and marks the window [incomplete](#completeness-checks).
 
 Recovery restores a resting BUY or SELL order's older partial fill with the same [trade ID as live
 fills](#trade-id-derivation), execution price, and reconstructed commission before later completion
-adds the remaining quantity. Wallet holdings do not establish which order filled. If the venue
-omits trade references, matched quantity stays capped to confirmed evidence and fills applied in core.
+adds the remaining quantity. Wallet holdings do not establish which order filled.
 
 Session mode uses the same recovery but omits wallet-wide positions. On an empty cache, startup
 restores historical order fills without opening a session position.
@@ -2118,10 +2115,12 @@ preserves their history. The cache's in-session purge methods skip open orders a
 
 A bounded mass status is complete only when:
 
+- Every required older market query succeeds.
 - Every in-scope historical fill maps to an instrument.
 - Every in-window confirmed maker trade has an owned maker order.
 - Every in-scope confirmed trade has an event time.
 - Every fill is backed by an order report or an eligible cached order.
+- Confirmed and cached fills account for every open order's matched quantity.
 
 An eligible cached order must match the fill's account and instrument and carry its venue order ID.
 An earlier ID from an [order modification](#order-modification) counts only if the fill is already
@@ -2343,10 +2342,10 @@ venue commission, when `generate_missing_orders` is enabled.
 
 ### Terminal order handling
 
-Terminal quantity normalization triggers from the `MATCHED` order update for resting maker
-orders, or directly on the confirming taker trade for atomic FOK orders. It emits a reconciliation
-`OrderUpdated` which lowers the order quantity to the cumulative venue fill. It does not emit a
-fill and does not change positions, balances, or commissions.
+[Terminal quantity normalization](#terminal-quantity-normalization) starts from a `MATCHED` order
+update for resting orders, or directly from the confirming taker trade for atomic FOK orders. It
+emits only a reconciliation `OrderUpdated` that lowers the order quantity to the cumulative venue fill.
+Positions, balances, and commissions stay unchanged.
 
 IOC maps to venue FAK. Once a taker trade confirms, every positive difference between the
 submitted share quantity and the cumulative filled quantity is an unfilled remainder which the venue
@@ -3142,13 +3141,17 @@ not retry a quarantined trade.
 
 #### Terminal quantity normalization
 
-For a fully matched order, terminal quantity normalization waits for every trade ID in the order's
-`associate_trades` list to confirm before lowering the order quantity to its actual fills. A hard-faulted
-trade in that list does not release it. See [Settlement faults](#settlement-faults).
+For a tracked resting order, the adapter lowers the order quantity to its actual fills when the
+`MATCHED` update and settlement evidence agree:
 
-REST recovery of a confirmed trade after a WebSocket gap applies the same order-only normalization.
-If a `MATCHED` WebSocket update omits `associate_trades`, the adapter does not infer finality. The
-next REST reconciliation recovers the residual after the trade reaches `CONFIRMED`.
+- With a populated `associate_trades` list, every listed trade must confirm.
+- With an absent, null, or empty list, confirmed maker or taker fills for that venue order ID must
+  equal both `size_matched` and the tracked filled quantity. A REST-confirmed cancellation,
+  a WebSocket cancellation or expiry, or a replacement prevents correction for that venue order.
+
+A hard fault withholds the correction. See [Settlement faults](#settlement-faults). If the
+quantities disagree or a leg remains unsettled, the adapter defers the correction. A later
+`MATCHED` update or a confirmed trade over WebSocket or REST can resolve the gap.
 
 ### Subscription limits
 

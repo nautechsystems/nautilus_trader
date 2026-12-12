@@ -299,6 +299,14 @@ impl OrderFillTrackerMap {
         &self,
         venue_order_id: &VenueOrderId,
     ) -> Option<Quantity> {
+        self.check_terminal_quantity_normalization_if(venue_order_id, |_| true)
+    }
+
+    pub(crate) fn check_terminal_quantity_normalization_if(
+        &self,
+        venue_order_id: &VenueOrderId,
+        authorizes: impl FnOnce(Quantity) -> bool,
+    ) -> Option<Quantity> {
         let mut guard = self.inner.lock();
         let s = guard.orders.get(venue_order_id)?;
         if s.cumulative_filled >= s.submitted_qty {
@@ -307,6 +315,10 @@ impl OrderFillTrackerMap {
 
         let leaves = s.submitted_qty.as_decimal() - s.cumulative_filled.as_decimal();
         if leaves > Decimal::ZERO && leaves < DUST_SNAP_THRESHOLD_DEC {
+            if !authorizes(s.cumulative_filled) {
+                return None;
+            }
+
             let filled_qty = s.prior_filled + s.cumulative_filled;
 
             log::debug!(

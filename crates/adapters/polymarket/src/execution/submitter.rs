@@ -350,6 +350,7 @@ impl OrderSubmitter {
             .retry_delay(&Error::retry_after)
             .execute()
             .await
+            .inspect(|response| self.settlement.note_rest_cancellations(&response.canceled))
     }
 
     /// Cancels all orders for one outcome token with retry on transient failures.
@@ -379,6 +380,7 @@ impl OrderSubmitter {
             .retry_delay(&Error::retry_after)
             .execute()
             .await
+            .inspect(|response| self.settlement.note_rest_cancellations(&response.canceled))
     }
 
     /// Cancels multiple orders with retry on transient failures.
@@ -470,7 +472,8 @@ impl OrderSubmitter {
             )
             .retry_delay(&Error::retry_after)
             .execute()
-            .await;
+            .await
+            .inspect(|response| self.settlement.note_rest_cancellations(&response.canceled));
 
         (result, attempted.load(Ordering::Acquire))
     }
@@ -1149,17 +1152,26 @@ mod tests {
         );
         post_submission(&submitter, kind).await.unwrap();
         force_trade_fault(&settlement, "cancel-trade", "terminal conflict");
+        let canceled_order_id = VenueOrderId::from(
+            "0xb816482a1234567890abcdef1234567890abcdef1234567890abcdef12345678",
+        );
+        assert_eq!(
+            settlement.terminal_confirmed_fill_quantity(&canceled_order_id),
+            Some(Decimal::ZERO)
+        );
+
         let response = submitter
-            .cancel_order("0xb816482a1234567890abcdef1234567890abcdef1234567890abcdef12345678")
+            .cancel_order(canceled_order_id.as_str())
             .await
             .unwrap();
         server.abort();
 
-        assert_eq!(
-            response.canceled,
-            vec!["0xb816482a1234567890abcdef1234567890abcdef1234567890abcdef12345678"]
-        );
+        assert_eq!(response.canceled, vec![canceled_order_id.to_string()]);
         assert_eq!(response.not_canceled, ahash::AHashMap::new());
+        assert_eq!(
+            settlement.terminal_confirmed_fill_quantity(&canceled_order_id),
+            None
+        );
         assert_eq!(posts.load(Ordering::Relaxed), 1);
         assert_eq!(cancels.load(Ordering::Relaxed), 1);
     }

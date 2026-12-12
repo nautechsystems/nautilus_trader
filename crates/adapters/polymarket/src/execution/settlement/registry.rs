@@ -61,6 +61,14 @@ pub(crate) struct CollectedFillReports {
     pub(crate) venue_trade_ids: AHashMap<TradeId, String>,
 }
 
+impl CollectedFillReports {
+    pub(crate) fn push(&mut self, report: FillReport, venue_trade_id: &str) {
+        self.venue_trade_ids
+            .insert(report.trade_id, venue_trade_id.to_string());
+        self.reports.push(report);
+    }
+}
+
 /// Registry state guarded by one mutex.
 ///
 /// `session_orders` holds the venue orders noted in the current stream session. It is bounded;
@@ -72,6 +80,7 @@ struct RegistryInner {
     session: u64,
     session_orders: FifoCache<VenueOrderId, 100_000>,
     open_orders: AHashMap<ClientOrderId, (VenueOrderId, InstrumentId)>,
+    rest_canceled_orders: AHashSet<VenueOrderId>,
     records: AHashMap<String, SettlementRecord>,
     leg_trade_ids: AHashMap<TradeId, String>,
     unbound_legs: AHashMap<TradeId, SettlementLeg>,
@@ -91,6 +100,7 @@ impl Default for RegistryInner {
             session: 0,
             session_orders: FifoCache::new(),
             open_orders: AHashMap::new(),
+            rest_canceled_orders: AHashSet::new(),
             records: AHashMap::new(),
             leg_trade_ids: AHashMap::new(),
             unbound_legs: AHashMap::new(),
@@ -224,6 +234,14 @@ impl SettlementRegistry {
         } else if venue_order_id != expected_venue_order_id {
             inner.session_orders.add(venue_order_id);
         }
+    }
+
+    pub(crate) fn note_rest_cancellations(&self, canceled: &[String]) {
+        self.inner.lock().rest_canceled_orders.extend(
+            canceled
+                .iter()
+                .filter_map(|id| VenueOrderId::new_checked(id).ok()),
+        );
     }
 
     /// Records that the engine holds `client_order_id` open under `venue_order_id`.
@@ -655,6 +673,47 @@ impl SettlementRegistry {
         self.inner.lock().records.values().any(|record| {
             record.hard_fault.is_some() && faulted_record_touches_order(record, venue_order_id)
         })
+    }
+
+    pub(crate) fn terminal_confirmed_fill_quantity(
+        &self,
+        venue_order_id: &VenueOrderId,
+    ) -> Option<Decimal> {
+        let inner = self.inner.lock();
+        if inner.rest_canceled_orders.contains(venue_order_id) {
+            return None;
+        }
+
+        let mut quantity = Decimal::ZERO;
+
+        for record in inner.records.values() {
+            if record.hard_fault.is_some() && faulted_record_touches_order(record, venue_order_id) {
+                return None;
+            }
+
+            for leg in record
+                .legs
+                .iter()
+                .filter(|leg| leg.venue_order_id == *venue_order_id)
+            {
+                match record.settlement {
+                    SettlementState::Provisional | SettlementState::Quarantined => return None,
+                    SettlementState::StreamConfirmed | SettlementState::RestConfirmed => {
+                        if leg.venue_evidence
+                            && matches!(
+                                leg.application,
+                                LegApplication::FillPending | LegApplication::FillObserved
+                            )
+                        {
+                            quantity += leg.last_qty.as_decimal();
+                        }
+                    }
+                    SettlementState::RestFailed => {}
+                }
+            }
+        }
+
+        Some(quantity)
     }
 
     /// Returns whether the registry holds evidence or an observed fill for the trade.
@@ -1259,6 +1318,10 @@ fn admit_provisional_evidence(
         return false;
     }
 
+    if admitted.status == PolymarketTradeStatus::Confirmed {
+        confirm_observed_legs(record, &admitted.legs);
+    }
+
     record
         .legs
         .extend(new_legs.iter().map(SettlementLeg::from_admitted));
@@ -1414,7 +1477,24 @@ fn enter_rest_confirmed(
         return;
     }
 
+    confirm_observed_legs(record, admitted);
     inner.settled_on_arrival.extend(settled_on_arrival);
+}
+
+fn confirm_observed_legs(record: &mut SettlementRecord, admitted: &[AdmittedLeg]) {
+    for leg in record
+        .legs
+        .iter_mut()
+        .filter(|leg| !leg.venue_evidence && leg.application == LegApplication::FillObserved)
+    {
+        if let Some(incoming) = admitted
+            .iter()
+            .find(|incoming| !leg_evidence_conflicts(leg, incoming, true))
+        {
+            leg.venue_evidence = true;
+            leg.taker_fee_basis = incoming.taker_fee_basis;
+        }
+    }
 }
 
 fn enter_rest_failed(

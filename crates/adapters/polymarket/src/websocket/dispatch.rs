@@ -544,6 +544,26 @@ impl WsDispatchState {
                 )
             })
     }
+
+    fn blocks_terminal_quantity_normalization(
+        &self,
+        venue_order_id: VenueOrderId,
+        client_order_id: ClientOrderId,
+    ) -> bool {
+        self.replaced_venue_order_id(venue_order_id)
+            || self.terminal_cancel_reports.contains_key(&venue_order_id)
+            || self
+                .closed_modify_venue_order_ids
+                .contains_key(&venue_order_id)
+            || matches!(
+                self.pending_commands.get(&client_order_id),
+                Some(PendingCommand::Modify {
+                    old_venue_order_id,
+                    cancel_ts: Some(_),
+                    ..
+                }) if *old_venue_order_id == venue_order_id
+            )
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -588,6 +608,7 @@ pub(crate) struct ModifyPromotionActivity {
 #[derive(Clone, Debug)]
 struct PendingTerminalOrder {
     trade_ids: Vec<String>,
+    matched_qty: Decimal,
     ts_event: UnixNanos,
 }
 
@@ -787,19 +808,53 @@ fn dispatch_order_update(
         }
     }
 
-    if status.status == PolymarketOrderStatus::Matched
-        && let Some(trade_ids) = order.associate_trades.clone().filter(|ids| !ids.is_empty())
-    {
-        state.pending_terminal_orders.insert(
+    if status.status == PolymarketOrderStatus::Matched {
+        note_pending_terminal_order(
+            order,
+            context.map(|context| context.time_in_force),
             venue_order_id,
-            PendingTerminalOrder {
-                trade_ids,
-                ts_event,
-            },
+            ts_event,
+            state,
         );
-
         emit_quantity_normalization_if_ready(venue_order_id, ctx, state);
     }
+}
+
+fn note_pending_terminal_order(
+    order: &PolymarketUserOrder,
+    time_in_force: Option<TimeInForce>,
+    venue_order_id: VenueOrderId,
+    ts_event: UnixNanos,
+    state: &mut WsDispatchState,
+) {
+    let trade_ids = order.associate_trades.as_deref().unwrap_or_default();
+    let matched_qty = if trade_ids.is_empty() {
+        let matched_qty = parse_decimal_exact(&order.size_matched).unwrap_or_default();
+        if matched_qty <= Decimal::ZERO
+            || !matches!(time_in_force, Some(TimeInForce::Gtc | TimeInForce::Gtd))
+            || state
+                .pending_terminal_orders
+                .get(&venue_order_id)
+                .is_some_and(|previous| {
+                    !previous.trade_ids.is_empty() || previous.matched_qty >= matched_qty
+                })
+        {
+            return;
+        }
+
+        matched_qty
+    } else {
+        Decimal::ZERO
+    };
+
+    state.pending_terminal_orders.insert(
+        venue_order_id,
+        PendingTerminalOrder {
+            trade_ids: trade_ids.to_vec(),
+            matched_qty,
+            ts_event,
+        },
+    );
 }
 
 /// Takes the buffered fills released by an order status update and reports whether the order is
@@ -955,47 +1010,59 @@ fn emit_buffered_fill_report(buffered: BufferedFill, ctx: &WsDispatchContext<'_>
     ctx.settlement.note_leg_reported(&trade_id);
 }
 
-fn is_ready_for_terminal_normalization(
-    venue_order_id: &VenueOrderId,
-    ctx: &WsDispatchContext<'_>,
-    state: &WsDispatchState,
-) -> bool {
-    state
-        .pending_terminal_orders
-        .get(venue_order_id)
-        .is_some_and(|pending| {
-            pending
-                .trade_ids
-                .iter()
-                .all(|trade_id| ctx.settlement.authorizes_terminal_bookkeeping(trade_id))
-        })
-}
-
 fn emit_quantity_normalization_if_ready(
     venue_order_id: VenueOrderId,
     ctx: &WsDispatchContext<'_>,
     state: &mut WsDispatchState,
 ) {
-    if !is_ready_for_terminal_normalization(&venue_order_id, ctx, state)
-        || ctx.settlement.blocks_terminal_bookkeeping(&venue_order_id)
-    {
-        return;
-    }
-
-    let Some(pending) = state.pending_terminal_orders.remove(&venue_order_id) else {
+    let Some(pending) = state.pending_terminal_orders.get(&venue_order_id) else {
         return;
     };
 
     let Some(context) = ctx.order_contexts.get(&venue_order_id) else {
-        log::warn!("Cannot normalize terminal order {venue_order_id} without a local context");
         return;
     };
 
-    if let Some(quantity) = ctx
-        .fill_tracker
-        .check_terminal_quantity_normalization(&venue_order_id)
-    {
-        emit_terminal_quantity_update(&context, venue_order_id, quantity, pending.ts_event, ctx);
+    let quantity = if pending.trade_ids.is_empty() {
+        if state.blocks_terminal_quantity_normalization(
+            venue_order_id,
+            context.identity.client_order_id,
+        ) || ctx.order_contexts.is_closed(venue_order_id)
+        {
+            return;
+        }
+
+        ctx.fill_tracker
+            .check_terminal_quantity_normalization_if(&venue_order_id, |filled| {
+                let filled = filled.as_decimal();
+                filled == pending.matched_qty
+                    && ctx
+                        .settlement
+                        .terminal_confirmed_fill_quantity(&venue_order_id)
+                        == Some(filled)
+            })
+    } else {
+        if !pending
+            .trade_ids
+            .iter()
+            .all(|id| ctx.settlement.authorizes_terminal_bookkeeping(id))
+            || ctx.settlement.blocks_terminal_bookkeeping(&venue_order_id)
+        {
+            return;
+        }
+
+        ctx.fill_tracker
+            .check_terminal_quantity_normalization(&venue_order_id)
+    };
+
+    if pending.trade_ids.is_empty() && quantity.is_none() {
+        return;
+    }
+
+    let ts_event = pending.ts_event;
+    state.pending_terminal_orders.remove(&venue_order_id);
+    if let Some(quantity) = quantity {
+        emit_terminal_quantity_update(&context, venue_order_id, quantity, ts_event, ctx);
     }
 }
 
@@ -2061,7 +2128,7 @@ mod tests {
         enums::{AccountType, LiquiditySide, OrderSide, OrderStatus},
         events::OrderEventAny,
         identifiers::{ClientOrderId, InstrumentId, StrategyId, TraderId},
-        orders::{Order, builder::OrderTestBuilder},
+        orders::{Order, builder::OrderTestBuilder, stubs::TestOrderEventStubs},
         types::{Currency, Money},
     };
     use rstest::rstest;
@@ -4873,6 +4940,267 @@ mod tests {
             rest.status = PolymarketTradeStatus::Confirmed;
             rest
         }
+
+        fn resting_match_without_associations(&self) -> PolymarketUserOrder {
+            let mut order: PolymarketUserOrder = load("ws_user_order_matched.json");
+            order.associate_trades = None;
+            order.original_size = "25.005".to_string();
+            order.size_matched = self.trade.size.clone();
+            order
+        }
+    }
+
+    #[rstest]
+    #[case::stream_confirmation(false)]
+    #[case::rest_confirmation(true)]
+    fn test_resting_match_normalizes_restored_confirmed_fill_once(#[case] rest_confirms: bool) {
+        let mut harness = TerminalFaultHarness::new(TimeInForce::Gtc, "25.005", "O-RESTORED");
+        let settlement = SettlementRegistry::new(AccountId::from("POLY-001"));
+        settlement.mark_live();
+        settlement.hydrate_fill(&harness.fill);
+        let order = UserWsMessage::Order(harness.resting_match_without_associations());
+        harness.trade.status = PolymarketTradeStatus::Confirmed;
+        let trade = UserWsMessage::Trade(harness.trade.clone());
+
+        let ctx = WsDispatchContext {
+            settlement: &settlement,
+            ..harness.ctx()
+        };
+
+        let mut state = WsDispatchState::default();
+
+        dispatch_user_message(&order, &ctx, &mut state);
+        assert!(
+            state
+                .pending_terminal_orders
+                .contains_key(&harness.venue_order_id)
+        );
+
+        if rest_confirms {
+            let rest: PolymarketTradeReport = load("http_trade_report.json");
+            apply_rest_trade_evidence(&rest, &ctx, &mut state);
+        } else {
+            dispatch_user_message(&trade, &ctx, &mut state);
+        }
+
+        let mut instrument = instrument_for_trade(&harness.trade);
+        set_taker_fee_rate(&mut instrument, dec!(0.12));
+        harness
+            .token_instruments
+            .insert(harness.trade.asset_id, Arc::new(instrument));
+        dispatch_user_message(&trade, &ctx, &mut state);
+        assert_eq!(
+            settlement_state(&settlement, &harness.trade.id),
+            Some(if rest_confirms {
+                SettlementState::RestConfirmed
+            } else {
+                SettlementState::StreamConfirmed
+            })
+        );
+        assert_eq!(trade_hard_fault(&settlement, &harness.trade.id), None);
+        settlement.ensure_resolved(None, "replay").unwrap();
+
+        let ExecutionEvent::Order(OrderEventAny::Updated(updated)) =
+            harness.receiver.try_recv().unwrap()
+        else {
+            panic!("expected terminal quantity update without reapplying the restored fill");
+        };
+
+        assert_eq!(updated.quantity, Quantity::from("25.000000"));
+        assert_eq!(updated.venue_order_id, Some(harness.venue_order_id));
+        assert!(updated.reconciliation);
+        assert!(harness.receiver.try_recv().is_err());
+    }
+
+    #[rstest]
+    #[case::cancel("cancel")]
+    #[case::rest_cancel("rest_cancel")]
+    #[case::pending_rest_cancel("pending_rest_cancel")]
+    #[case::hard_fault("hard_fault")]
+    #[case::quarantined("quarantined")]
+    fn test_resting_match_preserves_later_order_or_settlement_evidence(#[case] evidence: &str) {
+        let mut harness = TerminalFaultHarness::new(TimeInForce::Gtc, "25.005", "O-TERMINAL");
+        let order = UserWsMessage::Order(harness.resting_match_without_associations());
+        let mut state = WsDispatchState::default();
+
+        dispatch_user_message(&order, &harness.ctx(), &mut state);
+        assert!(harness.receiver.try_recv().is_err());
+
+        if evidence == "hard_fault" {
+            apply_rest_trade_evidence(&harness.contradicting_rest(), &harness.ctx(), &mut state);
+            assert_fault_retained(&harness);
+        } else if evidence == "quarantined" {
+            harness.trade.status = PolymarketTradeStatus::Failed;
+            let failed = UserWsMessage::Trade(harness.trade.clone());
+            dispatch_user_message(&failed, &harness.ctx(), &mut state);
+            assert_eq!(
+                settlement_state(&harness.settlement, &harness.trade.id),
+                Some(SettlementState::Quarantined)
+            );
+        } else if matches!(evidence, "rest_cancel" | "pending_rest_cancel") {
+            let client_order_id = ClientOrderId::from("O-TERMINAL");
+            let venue_order_id = harness.venue_order_id;
+            let ts_event = UnixNanos::from(1_703_875_201_000_000_000_u64);
+            assert!(state.begin_modify(
+                client_order_id,
+                venue_order_id,
+                harness.fill.instrument_id
+            ));
+            assert!(state.confirm_modify_cancel(client_order_id, venue_order_id, ts_event));
+
+            if evidence == "rest_cancel" {
+                assert_eq!(
+                    state.finish_modify_without_replacement(
+                        client_order_id,
+                        venue_order_id,
+                        true,
+                        ts_event
+                    ),
+                    Some((venue_order_id, Some(ts_event)))
+                );
+            }
+        } else {
+            let mut cancel: PolymarketUserOrder = load("ws_user_order_cancellation.json");
+            cancel.id.clone_from(&harness.trade.taker_order_id);
+            let cancel = UserWsMessage::Order(cancel);
+            dispatch_user_message(&cancel, &harness.ctx(), &mut state);
+
+            let ExecutionEvent::Order(OrderEventAny::Canceled(canceled)) =
+                harness.receiver.try_recv().unwrap()
+            else {
+                panic!("expected venue cancellation");
+            };
+
+            assert_eq!(canceled.venue_order_id, Some(harness.venue_order_id));
+        }
+
+        harness.trade.status = PolymarketTradeStatus::Confirmed;
+        let trade = UserWsMessage::Trade(harness.trade.clone());
+        dispatch_user_message(&trade, &harness.ctx(), &mut state);
+        dispatch_user_message(&order, &harness.ctx(), &mut state);
+        assert!(harness.receiver.try_recv().is_err());
+        assert_eq!(
+            harness
+                .fill_tracker
+                .get_cumulative_filled(&harness.venue_order_id),
+            Some(Quantity::from("25.000000"))
+        );
+    }
+
+    #[rstest]
+    fn test_resting_match_normalizes_during_unconfirmed_modify_cancel() {
+        let mut harness = TerminalFaultHarness::new(TimeInForce::Gtc, "25.005", "O-TERMINAL");
+        let mut state = WsDispatchState::default();
+        let client_order_id = ClientOrderId::from("O-TERMINAL");
+        let venue_order_id = harness.venue_order_id;
+        assert!(state.begin_modify(client_order_id, venue_order_id, harness.fill.instrument_id));
+        let order = UserWsMessage::Order(harness.resting_match_without_associations());
+        harness.trade.status = PolymarketTradeStatus::Confirmed;
+        let trade = UserWsMessage::Trade(harness.trade.clone());
+        dispatch_user_message(&order, &harness.ctx(), &mut state);
+        dispatch_user_message(&trade, &harness.ctx(), &mut state);
+
+        let ExecutionEvent::Order(OrderEventAny::Updated(updated)) =
+            harness.receiver.try_recv().unwrap()
+        else {
+            panic!("expected terminal quantity update during an unconfirmed cancel");
+        };
+
+        assert_eq!(updated.quantity, Quantity::from("25.000000"));
+        assert_eq!(updated.venue_order_id, Some(venue_order_id));
+        assert!(updated.reconciliation);
+        assert!(harness.receiver.try_recv().is_err());
+    }
+
+    #[rstest]
+    fn test_resting_match_requires_exact_confirmed_quantity() {
+        let mut harness = TerminalFaultHarness::new(TimeInForce::Gtc, "25.005", "O-TERMINAL");
+        let mut state = WsDispatchState::default();
+        let mut stale = harness.resting_match_without_associations();
+        stale.size_matched = "24.995".to_string();
+        dispatch_user_message(&UserWsMessage::Order(stale), &harness.ctx(), &mut state);
+        harness.trade.status = PolymarketTradeStatus::Confirmed;
+        let trade = UserWsMessage::Trade(harness.trade.clone());
+        dispatch_user_message(&trade, &harness.ctx(), &mut state);
+
+        assert!(harness.receiver.try_recv().is_err());
+        assert_eq!(
+            harness
+                .fill_tracker
+                .get_cumulative_filled(&harness.venue_order_id),
+            Some(Quantity::from("25.000000"))
+        );
+
+        let matched = UserWsMessage::Order(harness.resting_match_without_associations());
+        dispatch_user_message(&matched, &harness.ctx(), &mut state);
+
+        let ExecutionEvent::Order(OrderEventAny::Updated(updated)) =
+            harness.receiver.try_recv().unwrap()
+        else {
+            panic!("expected terminal quantity update after the matched quantity agrees");
+        };
+
+        assert_eq!(updated.quantity, Quantity::from("25.000000"));
+        assert_eq!(updated.venue_order_id, Some(harness.venue_order_id));
+        assert!(updated.reconciliation);
+        assert!(harness.receiver.try_recv().is_err());
+    }
+
+    #[rstest]
+    fn test_confirmed_rest_cancel_preserves_partial_fill_until_stream_cancel() {
+        let mut harness = TerminalFaultHarness::new(TimeInForce::Gtc, "25.005", "O-TERMINAL");
+        let mut state = WsDispatchState::default();
+        let mut order = OrderTestBuilder::new(OrderType::Limit)
+            .instrument_id(harness.fill.instrument_id)
+            .client_order_id(harness.fill.client_order_id)
+            .strategy_id(harness.fill.strategy_id)
+            .side(OrderSide::Buy)
+            .price(Price::from("0.5"))
+            .quantity(Quantity::from("25.005"))
+            .build();
+        order
+            .apply(TestOrderEventStubs::submitted(
+                &order,
+                harness.fill.account_id,
+            ))
+            .unwrap();
+        order
+            .apply(TestOrderEventStubs::accepted(
+                &order,
+                harness.fill.account_id,
+                harness.venue_order_id,
+            ))
+            .unwrap();
+        order
+            .apply(OrderEventAny::Filled(harness.fill.clone()))
+            .unwrap();
+
+        let matched = UserWsMessage::Order(harness.resting_match_without_associations());
+        dispatch_user_message(&matched, &harness.ctx(), &mut state);
+        harness
+            .settlement
+            .note_rest_cancellations(&[harness.venue_order_id.to_string()]);
+        harness.trade.status = PolymarketTradeStatus::Confirmed;
+        let trade = UserWsMessage::Trade(harness.trade.clone());
+        dispatch_user_message(&trade, &harness.ctx(), &mut state);
+        assert!(harness.receiver.try_recv().is_err());
+        assert_eq!(order.status(), OrderStatus::PartiallyFilled);
+
+        let mut cancel: PolymarketUserOrder = load("ws_user_order_cancellation.json");
+        cancel.id.clone_from(&harness.trade.taker_order_id);
+        dispatch_user_message(&UserWsMessage::Order(cancel), &harness.ctx(), &mut state);
+
+        let ExecutionEvent::Order(canceled @ OrderEventAny::Canceled(_)) =
+            harness.receiver.try_recv().unwrap()
+        else {
+            panic!("expected the stream cancellation");
+        };
+
+        order.apply(canceled).unwrap();
+        assert_eq!(order.status(), OrderStatus::Canceled);
+        assert_eq!(order.filled_qty(), Quantity::from("25.000000"));
+        assert_eq!(order.quantity(), Quantity::from("25.005"));
+        assert!(harness.receiver.try_recv().is_err());
     }
 
     fn assert_no_fault_bookkeeping(events: &[ExecutionEvent]) {
@@ -5854,15 +6182,88 @@ mod tests {
     }
 
     #[rstest]
-    fn test_confirmed_trade_normalizes_pending_matched_quantity() {
-        let mut order: PolymarketUserOrder = load("ws_user_order_matched.json");
+    #[case::associated(
+        "populated",
+        false,
+        false,
+        "100.0",
+        PolymarketTradeStatus::Confirmed,
+        true
+    )]
+    #[case::missing_before_order(
+        "missing",
+        true,
+        false,
+        "99.995",
+        PolymarketTradeStatus::Confirmed,
+        true
+    )]
+    #[case::null_maker_after_order(
+        "null",
+        false,
+        true,
+        "99.995",
+        PolymarketTradeStatus::Confirmed,
+        true
+    )]
+    #[case::empty_short_history(
+        "empty",
+        false,
+        false,
+        "100.0",
+        PolymarketTradeStatus::Confirmed,
+        false
+    )]
+    #[case::provisional_then_confirmed(
+        "empty",
+        true,
+        false,
+        "99.995",
+        PolymarketTradeStatus::Matched,
+        true
+    )]
+    #[case::failed("missing", false, true, "99.995", PolymarketTradeStatus::Failed, false)]
+    fn test_confirmed_trade_normalizes_pending_matched_quantity(
+        #[case] associations: &str,
+        #[case] trade_first: bool,
+        #[case] maker: bool,
+        #[case] size_matched: &str,
+        #[case] status: PolymarketTradeStatus,
+        #[case] normalizes: bool,
+    ) {
+        let mut order_json: serde_json::Value = load("ws_user_order_matched.json");
         let mut trade: PolymarketUserTrade = load("ws_user_trade.json");
+
+        match associations {
+            "missing" => {
+                _ = order_json
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("associate_trades");
+            }
+            "null" => order_json["associate_trades"] = serde_json::Value::Null,
+            "empty" => order_json["associate_trades"] = serde_json::json!([]),
+            "populated" => order_json["associate_trades"] = serde_json::json!([trade.id]),
+            other => panic!("unexpected association case {other}"),
+        }
+
+        order_json["size_matched"] = serde_json::json!(size_matched);
+        let order: PolymarketUserOrder = serde_json::from_value(order_json).unwrap();
         let instrument = instrument_for_trade(&trade);
-        order.associate_trades = Some(vec![trade.id.clone()]);
         trade.size = "99.995".to_string();
         trade.price = order.price.clone();
         trade.maker_orders[0].matched_amount = dec!(99.995);
         trade.maker_orders[0].price = trade.price.parse().unwrap();
+        trade.status = status;
+        if maker {
+            trade.trader_side = crate::common::enums::PolymarketLiquiditySide::Maker;
+            trade.taker_order_id = trade.maker_orders[0].order_id.clone();
+            trade.side = PolymarketOrderSide::Sell;
+            trade.maker_orders[0].order_id = order.id.clone();
+            trade.maker_orders[0].maker_address = trade.maker_address.to_string();
+            trade.maker_orders[0].owner = trade.owner.to_string();
+            trade.maker_orders[0].side = Some(PolymarketOrderSide::Buy);
+        }
 
         let token_instruments = AtomicMap::new();
         token_instruments.insert(order.asset_id, Arc::new(instrument.clone()));
@@ -5908,28 +6309,57 @@ mod tests {
 
         let mut state = WsDispatchState::default();
 
-        dispatch_user_message(&UserWsMessage::Order(order), &ctx, &mut state);
-        assert!(receiver.try_recv().is_err());
+        let order = UserWsMessage::Order(order);
 
-        dispatch_user_message(&UserWsMessage::Trade(trade), &ctx, &mut state);
-
-        let real_fill = receiver.try_recv().expect("expected confirmed venue fill");
-        let normalized = receiver
-            .try_recv()
-            .expect("expected quantity normalization");
-
-        match (real_fill, normalized) {
-            (
-                ExecutionEvent::Order(OrderEventAny::Filled(real)),
-                ExecutionEvent::Order(OrderEventAny::Updated(updated)),
-            ) => {
-                assert_eq!(real.last_qty, Quantity::from("99.995"));
-                assert_eq!(updated.quantity, Quantity::from("99.995"));
-                assert!(updated.reconciliation);
-            }
-            other => panic!("expected fill then quantity update, was {other:?}"),
+        if trade_first {
+            dispatch_user_message(&UserWsMessage::Trade(trade.clone()), &ctx, &mut state);
         }
 
+        dispatch_user_message(&order, &ctx, &mut state);
+
+        if !trade_first {
+            assert!(receiver.try_recv().is_err());
+            dispatch_user_message(&UserWsMessage::Trade(trade.clone()), &ctx, &mut state);
+        }
+
+        if status != PolymarketTradeStatus::Failed {
+            let ExecutionEvent::Order(OrderEventAny::Filled(real)) = receiver.try_recv().unwrap()
+            else {
+                panic!("expected order fill before normalization");
+            };
+
+            assert_eq!(real.venue_order_id, venue_order_id);
+            assert_eq!(real.last_qty, Quantity::from("99.995"));
+            assert_eq!(real.last_px, Price::from("0.50"));
+        }
+
+        if status == PolymarketTradeStatus::Matched {
+            assert!(receiver.try_recv().is_err());
+            assert!(state.pending_terminal_orders.get(&venue_order_id).is_some());
+            trade.status = PolymarketTradeStatus::Confirmed;
+            dispatch_user_message(&UserWsMessage::Trade(trade.clone()), &ctx, &mut state);
+        }
+
+        if normalizes {
+            let ExecutionEvent::Order(OrderEventAny::Updated(updated)) =
+                receiver.try_recv().unwrap()
+            else {
+                panic!("expected terminal quantity update");
+            };
+
+            assert_eq!(updated.venue_order_id, Some(venue_order_id));
+            assert_eq!(updated.quantity, Quantity::from("99.995"));
+            assert_eq!(
+                updated.ts_event,
+                UnixNanos::from(1_703_875_201_000_000_000_u64)
+            );
+            assert!(updated.reconciliation);
+        } else {
+            assert!(state.pending_terminal_orders.get(&venue_order_id).is_some());
+        }
+
+        dispatch_user_message(&UserWsMessage::Trade(trade), &ctx, &mut state);
+        dispatch_user_message(&order, &ctx, &mut state);
         assert!(receiver.try_recv().is_err());
     }
 
