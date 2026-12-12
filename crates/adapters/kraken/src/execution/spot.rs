@@ -425,6 +425,31 @@ impl KrakenSpotExecutionClient {
         self.submit_via_rest(order, task_name, leverage);
     }
 
+    /// Returns the function that links a submitted order to the venue order ID of its REST reply.
+    fn submitted_order_linker(&self) -> impl Fn(VenueOrderId, ClientOrderId) + Send + Sync + use<> {
+        let emitter = self.emitter.clone();
+        let instruments = self.instruments.clone();
+        let order_qty_cache = self.order_qty_cache.clone();
+        let truncated_id_map = self.truncated_id_map.clone();
+        let dispatch_state = self.ws_dispatch_state.clone();
+        let account_id = self.core.account_id;
+        let clock = self.clock;
+
+        move |venue_order_id, client_order_id| {
+            dispatch::spot::link_submitted_order(
+                venue_order_id,
+                client_order_id,
+                &dispatch_state,
+                &emitter,
+                &instruments,
+                &truncated_id_map,
+                &order_qty_cache,
+                account_id,
+                clock.get_time_ns(),
+            );
+        }
+    }
+
     fn submit_via_rest(&self, order: &OrderAny, task_name: &'static str, leverage: Option<u16>) {
         let account_id = self.core.account_id;
         let client_order_id = order.client_order_id();
@@ -449,6 +474,7 @@ impl KrakenSpotExecutionClient {
         let emitter = self.emitter.clone();
         let clock = self.clock;
         let dispatch_state = self.ws_dispatch_state.clone();
+        let link_order = self.submitted_order_linker();
         let spot_account_type = self.config.spot_account_type;
 
         self.spawn_task(task_name, async move {
@@ -477,9 +503,7 @@ impl KrakenSpotExecutionClient {
                 .await;
 
             match result {
-                Ok(venue_order_id) => {
-                    dispatch_state.cache_submitted_order(venue_order_id, client_order_id);
-                }
+                Ok(venue_order_id) => link_order(venue_order_id, client_order_id),
                 Err(e) => match command_failure_from_submit_error(&e) {
                     CommandFailure::Ambiguous(reason) => {
                         log::warn!(
@@ -1011,6 +1035,7 @@ impl KrakenSpotExecutionClient {
         let emitter = self.emitter.clone();
         let clock = self.clock;
         let dispatch_state = self.ws_dispatch_state.clone();
+        let link_order = self.submitted_order_linker();
         let spot_account_type = self.config.spot_account_type;
 
         self.spawn_task("submit_order_list", async move {
@@ -1023,9 +1048,7 @@ impl KrakenSpotExecutionClient {
                 };
 
                 match outcome {
-                    Ok(venue_order_id) => {
-                    dispatch_state.cache_submitted_order(venue_order_id, client_order_id);
-                }
+                    Ok(venue_order_id) => link_order(venue_order_id, client_order_id),
                     Err(CommandFailure::Ambiguous(reason)) => {
                         log::warn!(
                             "submit_order_list outcome is ambiguous for client_order_id={client_order_id}: {reason}"
