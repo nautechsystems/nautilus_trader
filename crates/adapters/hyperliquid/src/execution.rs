@@ -5383,10 +5383,7 @@ mod tests {
             VenueOrderId,
         },
         instruments::{CryptoPerpetual, Instrument, InstrumentAny},
-        orders::{
-            Order, OrderAny, builder::OrderTestBuilder, limit::LimitOrder,
-            stop_market::StopMarketOrder, stubs::TestOrderEventStubs,
-        },
+        orders::{Order, OrderAny, limit::LimitOrder, stop_market::StopMarketOrder},
         reports::{FillReport, OrderStatusReport},
         types::{AccountBalance, Currency, Money, Price, Quantity},
     };
@@ -7249,32 +7246,17 @@ mod tests {
     }
 
     #[rstest]
-    #[case::stop_market(OrderType::StopMarket, None, None)]
-    #[case::limit_preserves_precision(OrderType::Limit, Some("56730"), Some("56740.25"))]
-    fn test_canceled_replacement_without_price_promotes_and_waits_for_fills(
-        #[case] order_type: OrderType,
-        #[case] cached_price: Option<&str>,
-        #[case] expected_price: Option<&str>,
-    ) {
+    fn test_canceled_replacement_promotes_and_waits_for_fills() {
         let (emitter, mut rx) = test_emitter();
         let state = WsDispatchState::new();
-        let cid = ClientOrderId::new("O-REPLACE-NO-PRICE");
-        let mut context = test_context(cid);
-        context.identity.order_type = order_type;
-        context.price = cached_price.map(Price::from);
-        state.register_context(context);
+        let cid = ClientOrderId::new("O-REPLACE-PARTIAL");
+        state.register_context(test_context(cid));
         state.insert_accepted(cid);
         state.record_venue_order_id(cid, VenueOrderId::new("100"));
         state.mark_pending_modify(cid, VenueOrderId::new("100"), Quantity::from("0.0001"));
-        if let Some(target_px) = expected_price {
-            let mut req = limit_request(Decimal::from(1));
-            req.price = target_px.parse().unwrap();
-            state.stash_modify_request(cid, req);
-        }
 
         let mut canceled = make_status_report(Some(cid.as_str()), "101", OrderStatus::Canceled);
-        canceled.order_type = order_type;
-        canceled.price = None;
+        canceled.price = Some(Price::from("56740.0"));
         canceled.filled_qty = Quantity::from("0.00004");
         assert_eq!(
             super::dispatch_order_event(&canceled, &state, &emitter, UnixNanos::default()),
@@ -7307,7 +7289,7 @@ mod tests {
             panic!("expected Updated, Filled, Canceled: {events:?}");
         };
         assert_eq!(updated.venue_order_id, Some(VenueOrderId::new("101")));
-        assert_eq!(updated.price, expected_price.map(Price::from));
+        assert_eq!(updated.price, canceled.price);
     }
 
     #[rstest]
@@ -7347,84 +7329,6 @@ mod tests {
                 ExecutionEvent::Order(OrderEventAny::Canceled(_)),
             ]
         ));
-    }
-
-    #[rstest]
-    fn test_restored_stop_fill_promotion_preserves_modified_trigger(
-        #[values("0.4", "1")] last_qty: &str,
-    ) {
-        let (emitter, mut rx) = test_emitter();
-        let cid = ClientOrderId::new("O-RESTORED-STOP-TRIGGER");
-        let mut order = OrderTestBuilder::new(OrderType::StopMarket)
-            .instrument_id("ETH-USD-PERP.HYPERLIQUID".into())
-            .client_order_id(cid)
-            .side(OrderSide::Sell)
-            .quantity(Quantity::from(1))
-            .trigger_price(Price::from("2800"))
-            .trigger_type(TriggerType::LastPrice)
-            .reduce_only(true)
-            .build();
-        order
-            .apply(TestOrderEventStubs::accepted(
-                &order,
-                AccountId::from("HYPERLIQUID-001"),
-                VenueOrderId::new("100"),
-            ))
-            .unwrap();
-
-        let state = WsDispatchState::new();
-        state.restore_order(&order);
-        assert!(state.lookup_context(&cid).unwrap().price.is_none());
-        state.mark_pending_modify(cid, VenueOrderId::new("100"), order.quantity());
-        let mut request = super::order_to_hyperliquid_request_with_optional_decimals(
-            &order,
-            1,
-            Some(2),
-            false,
-            100,
-            None,
-        )
-        .unwrap();
-        let HyperliquidExchangeOrderKind::Trigger { trigger } = &mut request.kind else {
-            panic!("expected trigger request");
-        };
-        trigger.trigger_px = "2790.25".parse().unwrap();
-        state.stash_modify_request(cid, request);
-
-        let mut fill = make_fill_report_with_qty(
-            Some(cid.as_str()),
-            "101",
-            "T-RESTORED-STOP",
-            Quantity::from(last_qty),
-        );
-        fill.instrument_id = order.instrument_id();
-        fill.order_side = order.order_side();
-        fill.last_px = Price::from("2789.25");
-        super::dispatch_order_fill(&fill, &state, &emitter, UnixNanos::default());
-
-        let mut accepted = make_status_report(Some(cid.as_str()), "101", OrderStatus::Accepted);
-        accepted.trigger_price = Some(Price::from("2790.25"));
-        super::dispatch_order_event(&accepted, &state, &emitter, UnixNanos::default());
-
-        let events = drain_events(&mut rx);
-        assert!(matches!(
-            events.as_slice(),
-            [
-                ExecutionEvent::Order(OrderEventAny::Updated(_)),
-                ExecutionEvent::Order(OrderEventAny::Filled(_)),
-            ]
-        ));
-
-        for event in events {
-            if let ExecutionEvent::Order(event) = event {
-                order.apply(event).unwrap();
-            }
-        }
-
-        assert_eq!(order.venue_order_id(), Some(VenueOrderId::new("101")));
-        assert_eq!(order.trigger_price(), Some(Price::from("2790.25")));
-        assert_eq!(order.slippage(), Some(Decimal::from(1)));
-        assert_eq!(order.filled_qty(), Quantity::from(last_qty));
     }
 
     #[rstest]
@@ -7527,7 +7431,6 @@ mod tests {
         status_report.filled_qty = Quantity::from(report_filled_qty);
         if status == OrderStatus::Canceled {
             status_report.cancel_reason = Some("Unfilled remainder canceled".to_string());
-            status_report.price = None;
         }
 
         let mut reports: Vec<_> = fills[..fills_before_status]
@@ -7714,7 +7617,6 @@ mod tests {
 
         let mut canceled = make_status_report(Some(cid.as_str()), "100", OrderStatus::Canceled);
         canceled.filled_qty = Quantity::from("0.00004");
-        canceled.price = None;
         if closed {
             super::dispatch_order_event(&canceled, &prior, &emitter, UnixNanos::default());
         }

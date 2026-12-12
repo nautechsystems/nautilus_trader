@@ -27800,18 +27800,9 @@ fn test_reconciliation_requires_authoritative_fills(
 }
 
 #[rstest]
-#[case::partial(OrderStatus::PartiallyFilled, 40_000, true)]
-#[case::partial_ioc(OrderStatus::Canceled, 40_000, false)]
-#[case::partial_ioc_authoritative(OrderStatus::Canceled, 40_000, true)]
-#[case::filled(OrderStatus::Filled, 100_000, false)]
-#[case::filled_authoritative(OrderStatus::Filled, 100_000, true)]
-fn test_external_order_status_preserves_real_fills(
+fn test_authoritative_external_partial_status_keeps_order_quantity(
     mut execution_engine: ExecutionEngine,
     #[values(false, true)] instrument_available: bool,
-    #[case] status: OrderStatus,
-    #[case] filled_qty: u32,
-    #[case] requires_authoritative_fills: bool,
-    #[values(false, true)] bundled: bool,
 ) {
     let client_id = ClientId::from("SYN");
     let account_id = AccountId::from("SYN-001");
@@ -27826,7 +27817,7 @@ fn test_external_order_status_preserves_real_fills(
             error_message: None,
             calls: Rc::new(RefCell::new(Vec::new())),
             connected: true,
-            requires_authoritative_fills,
+            requires_authoritative_fills: true,
         }))
         .unwrap();
 
@@ -27847,22 +27838,12 @@ fn test_external_order_status_preserves_real_fills(
         Some(client_order_id),
         venue_order_id,
         instrument.id(),
-        status,
+        OrderStatus::PartiallyFilled,
         Quantity::from(100_000),
-        Quantity::from(filled_qty),
+        Quantity::from(40_000),
     );
     report.account_id = account_id;
-    if status.is_closed() {
-        report.price = None;
-        report.time_in_force = TimeInForce::Ioc;
-    }
-
-    if bundled {
-        execution_engine.reconcile_order_with_fills(&report, &[]);
-    } else {
-        execution_engine.reconcile_order_status_report(&report);
-    }
-
+    execution_engine.reconcile_order_status_report(&report);
     if !instrument_available {
         let cache = execution_engine.cache().borrow();
         assert!(!cache.order_exists(&client_order_id));
@@ -27875,73 +27856,39 @@ fn test_external_order_status_preserves_real_fills(
         let order = cache.order(&client_order_id).unwrap();
         assert_eq!(order.quantity(), Quantity::from(100_000));
         assert_eq!(order.filled_qty(), Quantity::zero(0));
-        assert!(order.trade_ids().is_empty());
-        assert_eq!(
-            order.status(),
-            if requires_authoritative_fills || status == OrderStatus::Filled {
-                OrderStatus::Accepted
-            } else {
-                OrderStatus::Canceled
-            },
-        );
-        assert_eq!(cache.positions_total_count(None, None, None, None, None), 0);
+        assert_eq!(order.status(), OrderStatus::Accepted);
     }
 
-    let fills = if status.is_closed() {
-        vec![("T-FIRST", filled_qty)]
-    } else {
-        vec![("T-FIRST", 40_000), ("T-SECOND", 60_000)]
-    };
-
-    for (trade_id, quantity) in &fills {
+    for (trade_id, quantity) in [("T-FIRST", 40_000), ("T-SECOND", 60_000)] {
         let fill = create_fill_report_with_account(
             account_id,
             instrument.id(),
             Some(client_order_id),
             venue_order_id,
-            TradeId::from(*trade_id),
-            Quantity::from(*quantity),
-            Price::from("1.23456"),
+            TradeId::from(trade_id),
+            Quantity::from(quantity),
+            Price::from("1.00000"),
         );
         execution_engine.reconcile_fill_report(&fill);
         execution_engine.reconcile_fill_report(&fill);
     }
-    execution_engine.reconcile_order_status_report(&report);
 
-    let expected_qty = Quantity::from(fills.iter().map(|(_, qty)| *qty).sum::<u32>());
-    let expected_trades: Vec<_> = fills.iter().map(|(id, _)| TradeId::from(*id)).collect();
     let cache = execution_engine.cache().borrow();
     let order = cache.order(&client_order_id).unwrap();
-    assert_eq!(order.order_type(), OrderType::Limit);
-    assert_eq!(order.time_in_force(), report.time_in_force);
-    assert!(!order.is_reduce_only());
     assert_eq!(order.quantity(), Quantity::from(100_000));
-    assert_eq!(order.filled_qty(), expected_qty);
-    assert_eq!(
-        order.status(),
-        if status.is_closed() {
-            status
-        } else {
-            OrderStatus::Filled
-        },
-    );
-    assert_eq!(order.avg_px(), Some(dec!(1.23456)));
+    assert_eq!(order.filled_qty(), Quantity::from(100_000));
+    assert_eq!(order.status(), OrderStatus::Filled);
     assert_eq!(
         order.trade_ids(),
-        expected_trades.iter().collect::<Vec<_>>()
+        vec![&TradeId::from("T-FIRST"), &TradeId::from("T-SECOND")]
     );
     assert_eq!(
         order.commissions().get(&Currency::USD()),
-        Some(&Money::from(if status.is_closed() {
-            "0.10 USD"
-        } else {
-            "0.20 USD"
-        })),
+        Some(&Money::from("0.20 USD"))
     );
     let positions = cache.positions_open(None, None, None, None, None);
     assert_eq!(positions.len(), 1);
-    assert_eq!(positions[0].quantity, expected_qty);
-    assert_eq!(positions[0].avg_px_open, dec!(1.23456));
+    assert_eq!(positions[0].quantity, Quantity::from(100_000));
 }
 
 struct LifecycleExecutionClient {

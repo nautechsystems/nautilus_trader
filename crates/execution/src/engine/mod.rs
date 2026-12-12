@@ -1826,7 +1826,6 @@ impl ExecutionEngine {
 
         if order.is_none()
             && needs_external_order_price_placeholder(report)
-            && report.filled_qty.is_zero()
             && fills.iter().all(|fill| fill.last_qty.is_zero())
         {
             self.create_external_order(report, instrument.as_ref());

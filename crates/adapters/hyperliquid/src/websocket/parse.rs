@@ -352,6 +352,8 @@ pub fn parse_ws_order_status_report(
         venue_status
     };
 
+    let price = parse_price(order.order.limit_px, instrument, "order.limitPx")?;
+
     let ts_accepted = millis_to_nanos(order.order.timestamp)?;
     let ts_last = millis_to_nanos(order.status_timestamp)?;
 
@@ -390,11 +392,7 @@ pub fn parse_ws_order_status_report(
         report = report.with_cancel_reason("Unfilled remainder canceled".to_string());
     }
 
-    // Omit limit_px on venue-filled updates so reconciliation does not infer fills at limit price
-    if venue_status != OrderStatus::Filled {
-        let price = parse_price(order.order.limit_px, instrument, "order.limitPx")?;
-        report = report.with_price(price);
-    }
+    report = report.with_price(price);
 
     if is_conditional && let Some(trigger_px) = order.order.trigger_px {
         let trigger_price = parse_price(trigger_px, instrument, "order.triggerPx")?;
@@ -844,7 +842,7 @@ mod tests {
         assert_eq!(report.order_status, expected_status);
         assert_eq!(report.quantity, Quantity::from("0.015"));
         assert_eq!(report.filled_qty, Quantity::from(expected_filled));
-        assert!(report.price.is_none());
+        assert_eq!(report.price, Some(Price::from("50000.00")));
         assert_eq!(
             report.cancel_reason.as_deref(),
             (expected_status == OrderStatus::Canceled).then_some("Unfilled remainder canceled")
