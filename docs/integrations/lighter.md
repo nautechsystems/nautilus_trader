@@ -440,9 +440,9 @@ Deltas and depth share a recovery episode for each market:
 Recovery never ends in a failed state. Rejected replacements and subscriptions replayed after reconnect keep
 retrying at the growing interval. A late snapshot still restores the book.
 
-A venue subscription failure other than rate limiting fails a waiting initial subscribe call, even during recovery.
-Recovery continues only if another consumer remains. Later subscriptions start afresh; other markets
-recover independently.
+A venue rejection attributed to the book (`30012`) fails a waiting initial subscribe call, even
+during recovery. Recovery continues only if another consumer remains. Later subscriptions start
+afresh, and other markets recover independently.
 
 See [Order book recovery ownership](../developer_guide/adapters.md#order-book-recovery-ownership)
 for the shared recovery machinery and adapter responsibilities.
@@ -1400,13 +1400,6 @@ available in the venue's rolling minute (Lighter Core, per
 [`sendTx`](https://docs.lighter.xyz/api/transactions/sendtx)). Premium accounts return it; the adapter does
 not use it for pacing, which still uses `sendtx_quota_per_min`.
 
-Clients with identical WebSocket URL strings share a 200-message/minute non-transaction control limiter. The default
-data URL's `readonly=true` separates it from execution. Budget combined control traffic within the per-IP limit.
-
-Each connection's subscription gate permits 35 unacknowledged requests, governed by acknowledgement latency,
-not send rate. It does not enforce the venue's 50-message per-IP ceiling across connections.
-`sendTx` and `sendTxBatch` consume neither the client-message bucket nor the venue inflight cap.
-
 The tier limits below apply to [Lighter Mainnet](https://apidocs.lighter.xyz/docs/rate-limits).
 For Robinhood quotas, use its [account-tier table](#robinhood-mainnet).
 
@@ -1469,24 +1462,50 @@ Robinhood's dedicated rate-limit reference.
 
 ### Transport limits
 
-| Endpoint or transport                  | Limit               | Notes                                                            |
-| -------------------------------------- | ------------------- | ---------------------------------------------------------------- |
-| `/api/v1/trades`                       | 100 rows            | Adapter paginates reconciliation at this cap.                    |
-| `/api/v1/accountInactiveOrders`        | 100 rows            | Adapter follows `next_cursor` at this cap.                       |
-| `/api/v1/orderBookOrders`              | 250 orders per side | Adapter aggregates these orders into L2 price levels.            |
-| `/api/v1/candles`                      | 500 rows            | Adapter caps REST bar pages at this venue maximum.               |
-| `/api/v1/fundings`                     | 750 rows            | Venue cap; adapter requests 100 rows per page.                   |
-| WebSocket connections                  | 255 / IP            | Venue limit.                                                     |
-| WebSocket subscriptions / connection   | 500                 | Venue limit.                                                     |
-| WebSocket subscriptions / IP           | 5,000               | Venue limit.                                                     |
-| WebSocket unique accounts / connection | 500                 | Venue limit.                                                     |
-| WebSocket unique accounts / IP         | 5,000               | Venue limit.                                                     |
-| WebSocket connections / minute         | 255                 | Venue limit.                                                     |
-| WebSocket client messages / minute     | 200                 | Paces non-tx frames; heartbeat pings bypass it.                  |
-| WebSocket inflight messages            | 50 / IP             | Subscription gate allows 35 outstanding requests per connection. |
-| WebSocket `sendTxBatch` batch size     | 15 txs              | Adapter cap per request; larger commands split into batches.     |
-| WebSocket keepalive                    | 2 minutes           | Adapter sends heartbeats every 30 seconds.                       |
-| WebSocket outbound command queue       | Not capped          | Paced before writes; no queue-depth cap.                         |
+| Endpoint or transport              | Limit               | Notes                                                        |
+| ---------------------------------- | ------------------- | ------------------------------------------------------------ |
+| `/api/v1/trades`                   | 100 rows            | Adapter paginates reconciliation at this cap.                |
+| `/api/v1/accountInactiveOrders`    | 100 rows            | Adapter follows `next_cursor` at this cap.                   |
+| `/api/v1/orderBookOrders`          | 250 orders per side | Adapter aggregates these orders into L2 price levels.        |
+| `/api/v1/candles`                  | 500 rows            | Adapter caps REST bar pages at this venue maximum.           |
+| `/api/v1/fundings`                 | 750 rows            | Venue cap; adapter requests 100 rows per page.               |
+| WebSocket `sendTxBatch` batch size | 15 txs              | Adapter cap per request; larger commands split into batches. |
+| WebSocket keepalive                | 2 minutes           | Adapter sends heartbeats every 30 seconds.                   |
+| WebSocket outbound command queue   | Not capped          | Paced before writes; no queue-depth cap.                     |
+
+### WebSocket limits
+
+[Lighter Core mainnet](https://docs.lighter.xyz/developers/reference/rate-limits#websocket-limits)
+shares these limits across connections from the same IP.
+
+| Core mainnet tier                    | Connections | Subscriptions | Unique accounts | Client messages per minute |
+| ------------------------------------ | ----------- | ------------- | --------------- | -------------------------- |
+| Default                              | 50          | 1,000         | 200             | 200                        |
+| Premium/Advanced (1,000+ staked LIT) | 255         | 5,000         | 5,000           | 1,000                      |
+| Builder                              | 255         | 10,000        | 10,000          | 10,000                     |
+
+Unauthenticated connections, Standard and Plus accounts, and Premium/Advanced accounts below the
+staking threshold use the default tier. Higher limits require [connection authentication](#private-authentication)
+and a qualifying master account. The adapter uses the default tier. All tiers allow 1,000 subscriptions
+per connection and 50 in-flight messages per IP.
+[Robinhood Chain](https://docs.lighter.xyz/developers/reference/rate-limits#websocket-limits-1) has
+separate limits.
+
+Subscriptions, authentication messages, and JSON pings count toward the client-message budget.
+The adapter sends WebSocket ping frames for heartbeats, which are exempt. `sendTx` and `sendTxBatch`
+use the transaction budget and are exempt from the client-message and in-flight limits. Opening a
+WebSocket consumes REST quota (`GET /stream`, weight 90).
+
+The adapter shares a control-message limiter within each process across clients with identical
+WebSocket URLs. It allows a burst of 50 messages and refills at 200 per minute. The default data URL
+includes `readonly=true`, so it uses a separate limiter from execution. Budget combined traffic
+across clients and processes sharing an IP, including room for reconnects.
+
+Each socket admits up to 35 unacknowledged subscribe requests. Budget the venue's 50 in-flight messages
+across all sockets on the IP. A message-rate (`30009`) or in-flight (`30010`) rejection triggers
+[book recovery](#retry-limits-and-reconnects) for pending books. Other pending subscriptions retry up
+to five times before the current attempt fails. A failed replay keeps its subscription intent for
+the next reconnect.
 
 ### Historical request limits
 
@@ -1530,6 +1549,11 @@ last update falls outside `open_check_lookback_mins`, which defaults to 60 minut
 closes, including `1012`, use the same reconnect path.
 
 ### Private authentication
+
+The adapter authenticates private channel subscriptions after the WebSocket opens. It leaves the
+connection unauthenticated. Lighter uses [connection authentication](https://docs.lighter.xyz/api/websocket#connection)
+for higher limits. Keep auth tokens out of `base_url_ws` because Rust config debug output includes the
+full URL and its query parameters.
 
 Private auth tokens last at most 8 hours. The adapter mints 7-hour tokens and rotates and resubscribes
 every 6 hours. Transparent reconnect mints a fresh token and resubscribes account streams after tracked

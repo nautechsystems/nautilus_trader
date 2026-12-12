@@ -77,8 +77,9 @@ use crate::{
         consts::{
             LIGHTER_ERROR_CODE_ALREADY_SUBSCRIBED, LIGHTER_ERROR_CODE_INTEGRATOR_NOT_APPROVED,
             LIGHTER_ERROR_CODE_TX_RANGE, LIGHTER_ERROR_CODE_WS_RATE_LIMITED,
-            LIGHTER_ERROR_CODE_WS_SUBSCRIBE_FAILED, LIGHTER_INTEGRATOR_APPROVAL_DOCS_URL,
-            SUBSCRIBE_INFLIGHT_MAX, SUBSCRIBE_RETRY_BASE_BACKOFF, SUBSCRIBE_RETRY_MAX,
+            LIGHTER_ERROR_CODE_WS_SUBSCRIBE_FAILED, LIGHTER_ERROR_CODE_WS_TOO_MANY_INFLIGHT,
+            LIGHTER_INTEGRATOR_APPROVAL_DOCS_URL, SUBSCRIBE_INFLIGHT_MAX,
+            SUBSCRIBE_RETRY_BASE_BACKOFF, SUBSCRIBE_RETRY_MAX,
         },
         enums::LighterCandleResolution,
         rate_limit::LIGHTER_WS_MESSAGE_RATE_LIMIT_KEY,
@@ -1064,6 +1065,12 @@ impl FeedHandler {
         self.subscriptions.confirm_unsubscribe(topic.as_str());
         if let Some(attempt) = self.subscription_attempts.remove(&topic) {
             let attempts = attempt.retries + 1;
+            if attempt.response_txs.is_empty() && attempt.pending_response_txs.is_empty() {
+                log::warn!(
+                    "Lighter subscribe error: {topic} failed after {attempts} attempts: {message}"
+                );
+            }
+
             for response_tx in attempt
                 .response_txs
                 .into_iter()
@@ -1180,18 +1187,31 @@ impl FeedHandler {
             return (true, None);
         }
 
-        let subscription_code = subscription_error_code(value);
-        if subscription_code == Some(LIGHTER_ERROR_CODE_WS_RATE_LIMITED) {
-            self.retry_inflight_subscriptions(&format!(
-                "venue rejected the WebSocket subscribe with code \
-                 {LIGHTER_ERROR_CODE_WS_RATE_LIMITED}",
-            ));
-            return (true, None);
-        }
+        match (kind, subscription_error_code(value)) {
+            (CTRL_TYPE_SEND_TX, Some(LIGHTER_ERROR_CODE_WS_TOO_MANY_INFLIGHT)) => {
+                return (true, parse_send_tx_response(value));
+            }
+            (
+                _,
+                Some(
+                    code @ (LIGHTER_ERROR_CODE_WS_RATE_LIMITED
+                    | LIGHTER_ERROR_CODE_WS_TOO_MANY_INFLIGHT),
+                ),
+            ) => {
+                if code == LIGHTER_ERROR_CODE_WS_TOO_MANY_INFLIGHT {
+                    log::warn!("Lighter WebSocket in-flight limit reached (code={code})");
+                }
 
-        if subscription_code == Some(LIGHTER_ERROR_CODE_WS_SUBSCRIBE_FAILED) {
-            self.handle_subscribe_failure(value);
-            return (true, None);
+                self.retry_inflight_subscriptions(&format!(
+                    "venue rejected the WebSocket subscribe with code {code}",
+                ));
+                return (true, None);
+            }
+            (_, Some(LIGHTER_ERROR_CODE_WS_SUBSCRIBE_FAILED)) => {
+                self.handle_subscribe_failure(value);
+                return (true, None);
+            }
+            _ => {}
         }
 
         match kind {
@@ -2526,7 +2546,9 @@ mod tests {
                 if (record.level() == Level::Debug
                     && message.starts_with("Sending Lighter unsubscribe"))
                     || (record.level() == Level::Warn
-                        && message.starts_with("Lighter subscribe error"))
+                        && (message.starts_with("Lighter subscribe error")
+                            || message.starts_with("Lighter WebSocket error frame")
+                            || message.starts_with("Lighter WebSocket in-flight limit")))
                 {
                     self.messages.lock().push(message);
                 }
@@ -3336,6 +3358,18 @@ mod tests {
         handler.handle_control_value(&json!({
             "code": 30012, "channel": "trade/999", "auth": SECRET_MARKER,
         }));
+        handler.handle_control_value(&json!({"error": {"code": 30010, "message": SECRET_MARKER}}));
+        assert!(OUTBOUND_LOG_CAPTURE.messages().iter().any(|message| {
+            message == "Lighter WebSocket in-flight limit reached (code=30010)"
+        }));
+
+        let (topic, _) = mark_subscription_inflight(&mut handler, LighterWsChannel::Trade(7), None);
+        handler
+            .subscription_attempts
+            .get_mut(&topic)
+            .unwrap()
+            .retries = SUBSCRIBE_RETRY_MAX;
+        handler.handle_control_value(&json!({"error": {"code": 30010, "message": SECRET_MARKER}}));
 
         let messages = OUTBOUND_LOG_CAPTURE.messages();
 
@@ -3356,6 +3390,11 @@ mod tests {
         }));
         assert!(messages.iter().any(|message| {
             message == "Lighter subscribe error code=30012 channel=trade/999: no matching inflight subscription"
+        }));
+        assert!(messages.iter().any(|message| {
+            message
+                == "Lighter subscribe error: trade:7 failed after 6 attempts: \
+                        venue rejected the WebSocket subscribe with code 30010"
         }));
     }
 
@@ -4061,6 +4100,44 @@ mod tests {
         let (_, msg) = handle_control_text(&mut handler, &payload);
         match msg.expect("SendTxRejected emitted") {
             NautilusWsMessage::SendTxRejected { tx_hash, .. } => {
+                assert_eq!(tx_hash.as_deref(), Some("0000abcd"));
+            }
+            other => panic!("expected SendTxRejected, was {other:?}"),
+        }
+    }
+
+    #[rstest]
+    fn handle_control_text_sendtx_inflight_limit_preserves_subscription() {
+        let mut handler = make_handler_with_account();
+        let (topic, generation) =
+            mark_subscription_inflight(&mut handler, LighterWsChannel::Trade(7), None);
+        let payload = serde_json::json!({
+            "type": "jsonapi/sendtx",
+            "id": "tx:0000abcd",
+            "code": 30010,
+            "message": "Too many in-flight messages",
+        })
+        .to_string();
+
+        let (matched, msg) = handle_control_text(&mut handler, &payload);
+
+        assert!(matched);
+        assert_eq!(handler.inflight_subs.get(&topic), Some(&generation));
+        assert_eq!(handler.subscription_attempts[&topic].generation, generation);
+        assert!(handler.subscription_retries.is_empty());
+
+        match msg.expect("SendTxRejected emitted") {
+            NautilusWsMessage::SendTxRejected {
+                connection_epoch,
+                source,
+                code,
+                message,
+                tx_hash,
+            } => {
+                assert_eq!(connection_epoch, 0);
+                assert_eq!(source, SendTxRejectionSource::Ack);
+                assert_eq!(code, Some(30010));
+                assert_eq!(message, "Too many in-flight messages");
                 assert_eq!(tx_hash.as_deref(), Some("0000abcd"));
             }
             other => panic!("expected SendTxRejected, was {other:?}"),
@@ -6145,6 +6222,7 @@ mod tests {
 
     #[rstest]
     #[case::rate_limit(30009)]
+    #[case::inflight_limit(30010)]
     #[case::unattributed_failure(30012)]
     #[tokio::test]
     async fn subscription_retry_exhaustion_fails_waiter_and_clears_intent(#[case] code: u64) {
@@ -6177,6 +6255,8 @@ mod tests {
 
     #[rstest]
     #[case::rate_limit(serde_json::json!({"code": 30009}))]
+    #[case::inflight_limit(serde_json::json!({"code": 30010}))]
+    #[case::wrapped_inflight_limit(serde_json::json!({"error": {"code": 30010}}))]
     #[case::unattributed_failure(serde_json::json!({"code": 30012}))]
     #[case::wrapped_failure(serde_json::json!({"error": {"code": 30012}}))]
     #[case::invalid_channel(serde_json::json!({"code": 30012, "channel": 7}))]

@@ -83,6 +83,9 @@ pub const LIGHTER_ERROR_CODE_ALREADY_SUBSCRIBED: u64 = 30_003;
 /// Venue error code for WebSocket request rate limiting.
 pub const LIGHTER_ERROR_CODE_WS_RATE_LIMITED: u64 = 30_009;
 
+/// Venue error code for too many in-flight WebSocket requests.
+pub const LIGHTER_ERROR_CODE_WS_TOO_MANY_INFLIGHT: u64 = 30_010;
+
 /// Venue error code for a failed WebSocket subscription open.
 pub const LIGHTER_ERROR_CODE_WS_SUBSCRIBE_FAILED: u64 = 30_012;
 
