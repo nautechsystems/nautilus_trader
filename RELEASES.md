@@ -187,6 +187,7 @@ Released on TBD (UTC).
 - Clarified Deribit recovery behavior for multiple non-grouped book channels on one instrument
 - Clarified Deribit order modification and cancellation behavior during speed bumps
 - Updated the Kalshi data tester examples to request definitions for the configured demo markets
+- Documented the Lighter Premium/Advanced tier alias and Core Plus fee schedule
 - Documented authenticated SSH forwarding for Databento Live connections
 
 ### Deprecations

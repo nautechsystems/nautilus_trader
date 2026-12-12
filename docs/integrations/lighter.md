@@ -1285,7 +1285,18 @@ Historical funding requests use public `/api/v1/fundings`, not account-specific 
 ## Account tiers
 
 Account tiers set latency, rate limits, and fees. Standard is the default tier on both deployments.
-The client logs `GET /api/v1/account`'s tier, including unknown `account_type` values.
+Lighter uses both Premium and Advanced for the same tier. At debug level, the execution client
+logs a tier label derived from the numeric `account_type` in `GET /api/v1/account`, including
+unrecognized codes.
+
+- Use authenticated [`accountLimits`](https://docs.lighter.xyz/api/account/accountlimits) for the
+  account's current tier and maker and taker fee ticks.
+- Use [`feeTiers`](https://docs.lighter.xyz/api/binary-options/feetiers) for Core's public spot and
+  perpetual schedules.
+
+One tick is 0.01 bps (a fractional rate of 0.000001). For simulations, set the fractional fee rates
+in `MakerTakerFeeModel` for the period being simulated. The model uses the same schedule throughout
+the run. Live commissions use the reported fill fee ticks.
 
 All tiers on both mainnets use [zero-fee integrator attribution](#integrator-attribution).
 Quotas never rise automatically, and local overrides do not grant higher venue limits.
@@ -1293,14 +1304,17 @@ Quotas never rise automatically, and local overrides do not grant higher venue l
 ### Lighter Mainnet
 
 [Lighter account types](https://apidocs.lighter.xyz/docs/account-types) and
-[rate limits](https://apidocs.lighter.xyz/docs/rate-limits) specify:
+[rate limits](https://apidocs.lighter.xyz/docs/rate-limits) describe the tier rules.
+Plus charges 0.5 bps on both sides before the
+[December 13, 2026 upgrade at 13:00 UTC](https://t.me/lighter_announcements/505).
+The table shows the [Plus fee schedule after the upgrade](https://t.me/lighter_api_updates/211).
 
-| Tier     | Maker / taker latency | Cancel latency | REST limit per minute | `sendTx` / `sendTxBatch` per minute | Maker / taker fees              |
-| -------- | --------------------- | -------------- | --------------------- | ----------------------------------- | ------------------------------- |
-| Standard | 0 ms / 300 ms         | 300 ms         | 60 requests           | Shared 60 requests with REST        | 0 / 0                           |
-| Premium  | 0 ms / 140 ms         | 0 ms           | 24,000 weighted       | [4,000, 72,000] requests            | [0.28, 0.40] / [1.96, 2.80] bps |
-| Plus     | 0 ms / 300 ms         | 300 ms         | 24,000 weighted       | 4,000 requests                      | 0.5 / 0.5 bps                   |
-| Builder  | -                     | -              | 240,000 weighted      | Standard limits                     | -                               |
+| Tier             | Maker / taker latency | Cancel latency | REST limit per minute | `sendTx` / `sendTxBatch` per minute | Maker / taker fees              |
+| ---------------- | --------------------- | -------------- | --------------------- | ----------------------------------- | ------------------------------- |
+| Standard         | 0 ms / 300 ms         | 300 ms         | 60 requests           | Shared 60 requests with REST        | 0 / 0                           |
+| Premium/Advanced | 0 ms / 140 ms         | 0 ms           | 24,000 weighted       | [4,000, 72,000] requests            | [0.28, 0.40] / [1.96, 2.80] bps |
+| Plus             | 0 ms / 300 ms         | 300 ms         | 24,000 weighted       | 4,000 requests                      | 0.4 / 1 bps after the upgrade   |
+| Builder          | -                     | -              | 240,000 weighted      | Standard limits                     | -                               |
 
 Premium limits and fee discounts scale with staked LIT, including fee credits. The maximum
 72,000-request transaction quota requires the 500,000-LIT tier. Standard and Plus modifications have
@@ -1311,12 +1325,12 @@ Premium limits and fee discounts scale with staked LIT, including fee credits. T
 Use Robinhood's [account types](https://apidocs.rh.lighter.xyz/docs/account-types) and
 [rate limits](https://apidocs.rh.lighter.xyz/docs/rate-limits), which differ from Lighter Mainnet:
 
-| Tier     | Maker / taker latency | Cancel latency | REST limit per minute | `sendTx` / `sendTxBatch` per minute | Maker / taker fees              |
-| -------- | --------------------- | -------------- | --------------------- | ----------------------------------- | ------------------------------- |
-| Standard | 200 ms / 300 ms       | 200 ms         | 60 requests           | Shared 60 requests with REST        | 0 / 0                           |
-| Premium  | 0 ms / [150, 200] ms  | 0 ms           | 24,000 weighted       | [4,000, 24,000] requests            | [0.84, 1.20] / [2.45, 3.50] bps |
-| Plus     | 200 ms / 300 ms       | 200 ms         | 120,000 weighted      | 8,000 requests                      | 1.5 / 1.5 bps                   |
-| Builder  | -                     | -              | 150,000 weighted      | 25,000 requests                     | -                               |
+| Tier             | Maker / taker latency | Cancel latency | REST limit per minute | `sendTx` / `sendTxBatch` per minute | Maker / taker fees              |
+| ---------------- | --------------------- | -------------- | --------------------- | ----------------------------------- | ------------------------------- |
+| Standard         | 200 ms / 300 ms       | 200 ms         | 60 requests           | Shared 60 requests with REST        | 0 / 0                           |
+| Premium/Advanced | 0 ms / [150, 200] ms  | 0 ms           | 24,000 weighted       | [4,000, 24,000] requests            | [0.84, 1.20] / [2.45, 3.50] bps |
+| Plus             | 200 ms / 300 ms       | 200 ms         | 120,000 weighted      | 8,000 requests                      | 1.5 / 1.5 bps                   |
+| Builder          | -                     | -              | 150,000 weighted      | 25,000 requests                     | -                               |
 
 Premium tiers depend on 14-day trading volume, with the best tier above $500 million. The Plus fee
 is 1.5 bps for all order types from
