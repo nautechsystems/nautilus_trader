@@ -105,8 +105,8 @@ pub enum HandlerCommand {
     /// Writes a book subscription on the current connection, opening `gate` once written.
     ///
     /// With `replace`, sends the unsubscribe first so the venue restarts the stream with a
-    /// snapshot. The write always runs, since the stream registry already counts it; `cancel`
-    /// only keeps the gate closed.
+    /// snapshot, unless the connection does not carry the stream. The write runs while the
+    /// subscription remains desired; `cancel` only keeps the gate closed.
     WriteBook {
         subscription: SubscriptionRequest,
         replace: bool,
@@ -246,7 +246,11 @@ pub(super) struct FeedHandler {
     clock: &'static AtomicTime,
     signal: Arc<AtomicBool>,
     client: Option<WebSocketClient>,
+    connection_epoch: u64,
+    connection_subscriptions: AHashSet<String>,
+    pending_unsubscribe_acks: AHashMap<String, usize>,
     cmd_rx: tokio::sync::mpsc::UnboundedReceiver<HandlerCommand>,
+    cmd_lock: Arc<tokio::sync::RwLock<tokio::sync::mpsc::UnboundedSender<HandlerCommand>>>,
     raw_rx: tokio::sync::mpsc::UnboundedReceiver<Message>,
     cmd_closed: bool,
     raw_closed: bool,
@@ -284,6 +288,7 @@ impl FeedHandler {
     pub(super) fn new(
         signal: Arc<AtomicBool>,
         cmd_rx: tokio::sync::mpsc::UnboundedReceiver<HandlerCommand>,
+        cmd_lock: Arc<tokio::sync::RwLock<tokio::sync::mpsc::UnboundedSender<HandlerCommand>>>,
         raw_rx: tokio::sync::mpsc::UnboundedReceiver<Message>,
         out_tx: tokio::sync::mpsc::UnboundedSender<NautilusWsMessage>,
         account_id: Option<AccountId>,
@@ -301,7 +306,11 @@ impl FeedHandler {
             clock: get_atomic_clock_realtime(),
             signal,
             client: None,
+            connection_epoch: 0,
+            connection_subscriptions: AHashSet::new(),
+            pending_unsubscribe_acks: AHashMap::new(),
             cmd_rx,
+            cmd_lock,
             raw_rx,
             cmd_closed: false,
             raw_closed: false,
@@ -345,6 +354,9 @@ impl FeedHandler {
 
     async fn send_with_retry(&self, payload: String) -> anyhow::Result<()> {
         if let Some(client) = &self.client {
+            if !client.is_active() || client.connection_epoch() != self.connection_epoch {
+                return Err(SendError::ConnectionChanged.into());
+            }
             let rate_key = self.rate_limits.message_key();
             self.retry_manager
                 .invocation(
@@ -353,11 +365,13 @@ impl FeedHandler {
                         let payload = payload.clone();
                         async move {
                             client
-                                .send_text(payload, Some(std::slice::from_ref(&rate_key)))
+                                .send_text_on_connection(
+                                    payload,
+                                    Some(std::slice::from_ref(&rate_key)),
+                                    self.connection_epoch,
+                                )
                                 .await
-                                .map_err(|e| {
-                                    HyperliquidWsError::ClientError(format!("Send failed: {e}"))
-                                })
+                                .map_err(HyperliquidWsError::from)
                         }
                     },
                     should_retry_hyperliquid_error,
@@ -401,6 +415,7 @@ impl FeedHandler {
                     match cmd {
                         HandlerCommand::SetClient { client, initialized } => {
                             log::debug!("Setting WebSocket client in handler");
+                            self.connection_epoch = client.connection_epoch();
                             self.client = Some(client);
                             let _ = initialized.send(());
                         }
@@ -421,6 +436,7 @@ impl FeedHandler {
                             self.unsubscribe(subscriptions).await;
                         }
                         HandlerCommand::Resubscribe { subscription } => {
+                            self.subscriptions.mark_failure(&subscription_to_key(&subscription));
                             self.unsubscribe(vec![subscription.clone()]).await;
                             self.subscribe(vec![subscription]).await;
                         }
@@ -431,9 +447,6 @@ impl FeedHandler {
                             gate,
                             completion,
                         } => {
-                            // The registry already counts the stream, so skipping or interrupting
-                            // the write could leave a stream that depth shares unsubscribed; a
-                            // later queued unsubscribe settles the final state instead.
                             let result = self.write_book(subscription, replace).await;
 
                             if result.is_ok() && !cancel.is_cancelled() {
@@ -570,6 +583,17 @@ impl FeedHandler {
                     match raw_msg {
                         Message::Text(text) => {
                             if text == RECONNECTED {
+                                let epoch = self.client.as_ref().map_or(0, WebSocketClient::connection_epoch);
+
+                                // An old marker can arrive after another writer swap, before activation
+                                if self.client.as_ref().is_some_and(|client| {
+                                    !client.is_active() || epoch == self.connection_epoch
+                                }) {
+                                    continue;
+                                }
+                                self.connection_subscriptions.clear();
+                                self.pending_unsubscribe_acks.clear();
+                                self.connection_epoch = epoch;
                                 self.compact_books.clear();
                                 log::info!("Received RECONNECTED sentinel");
                                 return Some(NautilusWsMessage::Reconnected);
@@ -593,6 +617,18 @@ impl FeedHandler {
                                         match data.method.as_str() {
                                             "subscribe" => self.subscriptions.confirm_subscribe(&key),
                                             "unsubscribe" => {
+                                                let Some(pending) = self.pending_unsubscribe_acks.get_mut(&key) else {
+                                                    continue;
+                                                };
+                                                *pending -= 1;
+                                                if *pending > 0 {
+                                                    continue;
+                                                }
+                                                self.pending_unsubscribe_acks.remove(&key);
+                                                if self.connection_subscriptions.contains(&key) {
+                                                    continue;
+                                                }
+                                                let _guard = self.cmd_lock.write().await;
                                                 let was_pending = self
                                                     .subscriptions
                                                     .pending_unsubscribe_topics()
@@ -867,15 +903,7 @@ impl FeedHandler {
     async fn subscribe(&mut self, subscriptions: Vec<SubscriptionRequest>) {
         for subscription in subscriptions {
             let key = subscription_to_key(&subscription);
-            self.subscriptions.mark_subscribe(&key);
-
-            if let Err(e) = self
-                .rate_limits
-                .reserve_subscription(self.client_id, &subscription)
-            {
-                log::error!("Cannot subscribe to {key}: {e}");
-                self.subscriptions.mark_unsubscribe(&key);
-                self.subscriptions.confirm_unsubscribe(&key);
+            if !self.subscriptions.all_topics().contains(&key) {
                 continue;
             }
 
@@ -884,6 +912,7 @@ impl FeedHandler {
             match serde_json::to_string(&request) {
                 Ok(payload) => {
                     log::debug!("Sending subscribe payload ({} bytes)", payload.len());
+                    self.connection_subscriptions.insert(key.clone());
                     let compact = self.prepare_compact_request(&request);
                     if let Err(e) = self.send_with_retry(payload).await {
                         self.compact_write_failed(compact);
@@ -908,6 +937,9 @@ impl FeedHandler {
         let payload = serialize_request(request)?;
         let compact = self.prepare_compact_request(request);
         let result = match &self.client {
+            Some(client) if !client.is_active() || client.connection_epoch() != epoch => {
+                Err(SendError::ConnectionChanged.into())
+            }
             Some(client) => client
                 .send_text_on_connection(payload, rate_keys, epoch)
                 .await
@@ -928,19 +960,17 @@ impl FeedHandler {
         subscription: SubscriptionRequest,
         replace: bool,
     ) -> Result<(), HyperliquidWsError> {
-        let epoch = self
-            .client
-            .as_ref()
-            .ok_or_else(|| {
-                HyperliquidWsError::ClientError("No WebSocket client available".to_string())
-            })?
-            .connection_epoch();
-
         let key = subscription_to_key(&subscription);
+        if !self.subscriptions.all_topics().contains(&key) {
+            return Err(HyperliquidWsError::ClientError(format!(
+                "Book subscription {key} is no longer desired"
+            )));
+        }
+        let epoch = self.connection_epoch;
         let rate_key = self.rate_limits.message_key();
         let rate_keys = Some(std::slice::from_ref(&rate_key));
 
-        if replace {
+        if replace && self.connection_subscriptions.contains(&key) {
             // Keeps the stream desired for reconnect replay; its unsubscribe ack is then stale
             self.subscriptions.mark_failure(&key);
 
@@ -948,19 +978,13 @@ impl FeedHandler {
                 subscription: subscription.clone(),
             };
             self.send_book_request(&request, rate_keys, epoch).await?;
-        } else {
-            self.subscriptions.mark_subscribe(&key);
-
-            if let Err(e) = self
-                .rate_limits
-                .reserve_subscription(self.client_id, &subscription)
-            {
-                self.subscriptions.mark_unsubscribe(&key);
-                self.subscriptions.confirm_unsubscribe(&key);
-                return Err(HyperliquidWsError::ClientError(e));
-            }
+            *self
+                .pending_unsubscribe_acks
+                .entry(key.clone())
+                .or_default() += 1;
         }
 
+        self.connection_subscriptions.insert(key.clone());
         let request = HyperliquidWsRequest::Subscribe { subscription };
         if let Err(e) = self.send_book_request(&request, rate_keys, epoch).await {
             self.subscriptions.mark_failure(&key);
@@ -973,8 +997,19 @@ impl FeedHandler {
     async fn unsubscribe(&mut self, subscriptions: Vec<SubscriptionRequest>) {
         for subscription in subscriptions {
             let key = subscription_to_key(&subscription);
-            self.subscriptions.mark_unsubscribe(&key);
             self.all_mids_data_types.apply(&subscription, false);
+
+            if !self.connection_subscriptions.contains(&key) {
+                let _guard = self.cmd_lock.write().await;
+
+                if !self.pending_unsubscribe_acks.contains_key(&key)
+                    && !self.subscriptions.all_topics().contains(&key)
+                {
+                    self.subscriptions.confirm_unsubscribe(&key);
+                    self.rate_limits.release_subscription(self.client_id, &key);
+                }
+                continue;
+            }
 
             let request = HyperliquidWsRequest::Unsubscribe { subscription };
             match serde_json::to_string(&request) {
@@ -984,6 +1019,12 @@ impl FeedHandler {
                     if let Err(e) = self.send_with_retry(payload).await {
                         self.compact_write_failed(compact);
                         log::error!("Error unsubscribing from {key}: {e}");
+                    } else {
+                        *self
+                            .pending_unsubscribe_acks
+                            .entry(key.clone())
+                            .or_default() += 1;
+                        self.connection_subscriptions.remove(&key);
                     }
                 }
                 Err(e) => {
@@ -2189,6 +2230,7 @@ pub(super) mod tests {
     };
 
     use ahash::{AHashMap, AHashSet};
+    use futures_util::{FutureExt, StreamExt};
     use log::{Level, LevelFilter, Log, Metadata, Record};
     use nautilus_common::cache::fifo::FifoCacheMap;
     use nautilus_core::{AtomicTime, nanos::UnixNanos};
@@ -2203,7 +2245,7 @@ pub(super) mod tests {
         RECONNECTED,
         error::SendError,
         retry::{RetryConfig, RetryError, RetryManager},
-        websocket::SubscriptionState,
+        websocket::{SubscriptionState, WebSocketClient, WebSocketConfig},
     };
     use parking_lot::Mutex;
     use rstest::rstest;
@@ -2367,12 +2409,13 @@ pub(super) mod tests {
     }
 
     fn compact_handler() -> FeedHandler {
-        let (_, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
         let (_, raw_rx) = tokio::sync::mpsc::unbounded_channel();
         let (out_tx, _) = tokio::sync::mpsc::unbounded_channel();
         let mut handler = FeedHandler::new(
             Arc::new(AtomicBool::new(false)),
             cmd_rx,
+            Arc::new(tokio::sync::RwLock::new(cmd_tx)),
             raw_rx,
             out_tx,
             None,
@@ -2384,6 +2427,44 @@ pub(super) mod tests {
         );
         handler.instruments.insert(Ustr::from("BTC"), btc_perp());
         handler
+    }
+
+    #[rstest]
+    #[case::adopted(false)]
+    #[case::reconnecting(true)]
+    #[tokio::test]
+    async fn reconnect_marker_requires_a_new_active_epoch(#[case] reconnecting: bool) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut socket = tokio_tungstenite::accept_async(socket).await.unwrap();
+            while socket.next().await.is_some() {}
+        });
+        let client = WebSocketClient::builder()
+            .config(WebSocketConfig::builder().url(url).build().unwrap())
+            .message_handler(Arc::new(|_| {}))
+            .connect()
+            .await
+            .unwrap();
+        let mut handler = compact_handler();
+        handler.connection_epoch = client.connection_epoch();
+
+        if reconnecting {
+            handler.connection_epoch = handler.connection_epoch.wrapping_sub(1);
+            assert!(client.request_reconnect());
+        }
+
+        let processed_epoch = handler.connection_epoch;
+        handler.client = Some(client);
+        let (raw_tx, raw_rx) = tokio::sync::mpsc::unbounded_channel();
+        handler.raw_rx = raw_rx;
+        raw_tx.send(Message::Text(RECONNECTED.into())).unwrap();
+
+        assert!(handler.next().now_or_never().is_none());
+        assert_eq!(handler.connection_epoch, processed_epoch);
+        handler.client.as_ref().unwrap().disconnect().await;
+        server.abort();
     }
 
     #[rstest]
@@ -3028,6 +3109,7 @@ pub(super) mod tests {
         let mut handler = FeedHandler::new(
             signal,
             cmd_rx,
+            Arc::new(tokio::sync::RwLock::new(cmd_tx.clone())),
             raw_rx,
             out_tx,
             None,
@@ -3087,6 +3169,7 @@ pub(super) mod tests {
         let mut handler = FeedHandler::new(
             Arc::new(AtomicBool::new(false)),
             cmd_rx,
+            Arc::new(tokio::sync::RwLock::new(cmd_tx.clone())),
             raw_rx,
             out_tx,
             None,
@@ -3102,6 +3185,7 @@ pub(super) mod tests {
             n_sig_figs: None,
             mantissa: None,
         };
+        handler.subscriptions.mark_subscribe("l2Book:BTC");
 
         let failed_gate = SnapshotGate::default();
         failed_gate.lock().close();
@@ -3336,6 +3420,7 @@ pub(super) mod tests {
         let mut handler = FeedHandler::new(
             signal,
             cmd_rx,
+            Arc::new(tokio::sync::RwLock::new(cmd_tx.clone())),
             raw_rx,
             out_tx,
             Some("HYPERLIQUID-PRIVATE_ACCOUNT_SENTINEL".into()),
@@ -3423,6 +3508,7 @@ pub(super) mod tests {
         let mut handler = FeedHandler::new(
             signal,
             cmd_rx,
+            Arc::new(tokio::sync::RwLock::new(cmd_tx.clone())),
             raw_rx,
             out_tx,
             None,
@@ -3448,6 +3534,8 @@ pub(super) mod tests {
 
         LOG_CAPTURE.clear();
 
+        let key = super::subscription_to_key(&subscription);
+        handler.subscriptions.mark_subscribe(&key);
         cmd_tx
             .send(HandlerCommand::Subscribe {
                 subscriptions: vec![subscription.clone()],
@@ -3553,6 +3641,7 @@ pub(super) mod tests {
         let mut handler = FeedHandler::new(
             signal,
             cmd_rx,
+            Arc::new(tokio::sync::RwLock::new(cmd_tx.clone())),
             raw_rx,
             out_tx,
             None,
@@ -3562,9 +3651,8 @@ pub(super) mod tests {
             Arc::clone(&limits),
             1,
         );
-        raw_tx
-            .send(Message::Text(
-                json!({
+        let ack = Message::Text(
+            json!({
                     "channel": "subscriptionResponse",
                     "data": {
                         "method": "unsubscribe",
@@ -3573,11 +3661,40 @@ pub(super) mod tests {
                             "coin": "RELEASED",
                         },
                     },
-                })
-                .to_string()
-                .into(),
-            ))
+            })
+            .to_string()
+            .into(),
+        );
+        let probe = SubscriptionRequest::Trades {
+            coin: Ustr::from("PENDING-ACK"),
+        };
+
+        // A temporary teardown's ACK must not settle a later final unsubscribe
+        handler
+            .connection_subscriptions
+            .insert(released_key.clone());
+        handler
+            .pending_unsubscribe_acks
+            .insert(released_key.clone(), 1);
+        raw_tx.send(ack.clone()).unwrap();
+        assert!(handler.next().now_or_never().is_none());
+        assert!(limits.reserve_subscription(2, &probe).is_err());
+
+        // A repeated unsubscribe must wait for all outstanding wire teardowns
+        handler.connection_subscriptions.remove(&released_key);
+        handler.pending_unsubscribe_acks.insert(released_key, 2);
+        cmd_tx
+            .send(HandlerCommand::Unsubscribe {
+                subscriptions: vec![released],
+            })
             .unwrap();
+        assert!(handler.next().now_or_never().is_none());
+        assert!(limits.reserve_subscription(2, &probe).is_err());
+        raw_tx.send(ack.clone()).unwrap();
+        assert!(handler.next().now_or_never().is_none());
+        assert!(limits.reserve_subscription(2, &probe).is_err());
+
+        raw_tx.send(ack).unwrap();
         drop(raw_tx);
         drop(cmd_tx);
 

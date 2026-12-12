@@ -440,6 +440,7 @@ impl HyperliquidWebSocketClient {
         let subscriptions = self.subscriptions.clone();
         let book_streams = self.book_streams.clone();
         let cmd_tx_for_reconnect = cmd_tx.clone();
+        let cmd_lock = Arc::clone(&self.cmd_tx);
         let cloid_cache = Arc::clone(&self.cloid_cache);
         let post_router = Arc::clone(&self.post_router);
         let rate_limits = Arc::clone(&self.rate_limits);
@@ -450,6 +451,7 @@ impl HyperliquidWebSocketClient {
             let mut handler = FeedHandler::new(
                 signal,
                 cmd_rx,
+                Arc::clone(&cmd_lock),
                 raw_rx,
                 out_tx,
                 account_id,
@@ -512,6 +514,7 @@ impl HyperliquidWebSocketClient {
                 match handler.next().await {
                     Some(NautilusWsMessage::Reconnected) => {
                         log::info!("WebSocket reconnected");
+                        let _guard = cmd_lock.write().await;
                         let pending_unsubscribe = subscriptions.pending_unsubscribe_topics();
                         rate_limits.release_subscriptions(
                             client_id,
@@ -1587,7 +1590,7 @@ impl HyperliquidWebSocketClient {
             .ok_or_else(|| InstrumentLookupError::not_found(instrument_id))?;
         let coin = instrument.raw_symbol().inner();
 
-        let cmd_tx = self.cmd_tx.read().await;
+        let cmd_tx = self.cmd_tx.write().await;
 
         // Update the handler's coin→instrument mapping for this subscription
         cmd_tx
@@ -1602,7 +1605,7 @@ impl HyperliquidWebSocketClient {
     ///
     /// A stream already open for depth snapshots is replaced so the book starts from a fresh
     /// snapshot. Returns without registering when `cancel` has already fired, and stops waiting
-    /// once it fires; a queued write still completes so the venue matches the registry.
+    /// once it fires; a queued write still runs while the subscription remains desired.
     pub(crate) async fn subscribe_book_gated(
         &self,
         instrument_id: InstrumentId,
@@ -1617,7 +1620,7 @@ impl HyperliquidWebSocketClient {
         };
 
         let coin = instrument.raw_symbol().inner();
-        let cmd_tx = self.cmd_tx.read().await;
+        let cmd_tx = self.cmd_tx.write().await;
 
         if cancel.is_cancelled() {
             return Ok(());
@@ -1779,7 +1782,7 @@ impl HyperliquidWebSocketClient {
             .ok_or_else(|| InstrumentLookupError::not_found(instrument_id))?;
         let coin = instrument.raw_symbol().inner();
 
-        let cmd_tx = self.cmd_tx.read().await;
+        let cmd_tx = self.cmd_tx.write().await;
 
         cmd_tx
             .send(HandlerCommand::UpdateInstrument(instrument.clone()))
@@ -1805,7 +1808,7 @@ impl HyperliquidWebSocketClient {
             .ok_or_else(|| InstrumentLookupError::not_found(instrument_id))?;
         let coin = instrument.raw_symbol().inner();
 
-        let cmd_tx = self.cmd_tx.read().await;
+        let cmd_tx = self.cmd_tx.write().await;
 
         cmd_tx
             .send(HandlerCommand::SetDepthSub {
@@ -1824,7 +1827,7 @@ impl HyperliquidWebSocketClient {
             .ok_or_else(|| InstrumentLookupError::not_found(instrument_id))?;
         let coin = instrument.raw_symbol().inner();
 
-        let cmd_tx = self.cmd_tx.read().await;
+        let cmd_tx = self.cmd_tx.write().await;
         self.quote_streams.insert(coin, ());
 
         // Update the handler's coin→instrument mapping for this subscription
@@ -1850,7 +1853,7 @@ impl HyperliquidWebSocketClient {
     /// Subscribe to aggregate asset contexts across all perp dexes.
     pub async fn subscribe_all_dexs_asset_ctxs(&self) -> anyhow::Result<()> {
         self.send_subscription(
-            &*self.cmd_tx.read().await,
+            &*self.cmd_tx.write().await,
             SubscriptionRequest::AllDexsAssetCtxs,
         )?;
         Ok(())
@@ -1858,7 +1861,7 @@ impl HyperliquidWebSocketClient {
 
     /// Subscribe to all mid prices across markets, optionally scoped to a specific dex.
     pub async fn subscribe_all_mids_with_dex(&self, dex: Option<&str>) -> anyhow::Result<()> {
-        let cmd_tx = self.cmd_tx.read().await;
+        let cmd_tx = self.cmd_tx.write().await;
 
         let subscription = SubscriptionRequest::AllMids {
             dex: dex.map(ToString::to_string),
@@ -1876,7 +1879,7 @@ impl HyperliquidWebSocketClient {
     /// Unsubscribe from aggregate asset contexts across all perp dexes.
     pub async fn unsubscribe_all_dexs_asset_ctxs(&self) -> anyhow::Result<()> {
         self.send_unsubscription(
-            &*self.cmd_tx.read().await,
+            &*self.cmd_tx.write().await,
             SubscriptionRequest::AllDexsAssetCtxs,
         )?;
         Ok(())
@@ -1884,7 +1887,7 @@ impl HyperliquidWebSocketClient {
 
     /// Unsubscribe from all mid prices across markets, optionally scoped to a specific dex.
     pub async fn unsubscribe_all_mids_with_dex(&self, dex: Option<&str>) -> anyhow::Result<()> {
-        let cmd_tx = self.cmd_tx.read().await;
+        let cmd_tx = self.cmd_tx.write().await;
 
         let subscription = SubscriptionRequest::AllMids {
             dex: dex.map(ToString::to_string),
@@ -1916,7 +1919,7 @@ impl HyperliquidWebSocketClient {
             .ok_or_else(|| InstrumentLookupError::not_found(instrument_id))?;
         let coin = instrument.raw_symbol().inner();
 
-        let cmd_tx = self.cmd_tx.read().await;
+        let cmd_tx = self.cmd_tx.write().await;
 
         // Update the handler's coin→instrument mapping for this subscription
         cmd_tx
@@ -1973,7 +1976,7 @@ impl HyperliquidWebSocketClient {
         let key = format!("candle:{coin}:{interval}");
         self.bar_types.insert(key.clone(), bar_type);
 
-        let cmd_tx = self.cmd_tx.read().await;
+        let cmd_tx = self.cmd_tx.write().await;
 
         cmd_tx
             .send(HandlerCommand::UpdateInstrument(instrument.clone()))
@@ -2011,7 +2014,7 @@ impl HyperliquidWebSocketClient {
         let subscription = SubscriptionRequest::OrderUpdates {
             user: user.to_string(),
         };
-        self.send_subscription(&*self.cmd_tx.read().await, subscription)?;
+        self.send_subscription(&*self.cmd_tx.write().await, subscription)?;
         Ok(())
     }
 
@@ -2020,7 +2023,7 @@ impl HyperliquidWebSocketClient {
         let subscription = SubscriptionRequest::UserEvents {
             user: user.to_string(),
         };
-        self.send_subscription(&*self.cmd_tx.read().await, subscription)?;
+        self.send_subscription(&*self.cmd_tx.write().await, subscription)?;
         Ok(())
     }
 
@@ -2030,7 +2033,7 @@ impl HyperliquidWebSocketClient {
         user: &str,
         is_portfolio_margin: bool,
     ) -> anyhow::Result<()> {
-        let cmd_tx = self.cmd_tx.read().await;
+        let cmd_tx = self.cmd_tx.write().await;
         self.send_subscription(
             &cmd_tx,
             SubscriptionRequest::ClearinghouseState {
@@ -2058,7 +2061,7 @@ impl HyperliquidWebSocketClient {
             user: user.to_string(),
             aggregate_by_time: None,
         };
-        self.send_subscription(&*self.cmd_tx.read().await, subscription)?;
+        self.send_subscription(&*self.cmd_tx.write().await, subscription)?;
         Ok(())
     }
 
@@ -2082,7 +2085,7 @@ impl HyperliquidWebSocketClient {
         let subscription = SubscriptionRequest::UserTwapHistory {
             user: user.to_string(),
         };
-        self.send_subscription(&*self.cmd_tx.read().await, subscription)?;
+        self.send_subscription(&*self.cmd_tx.write().await, subscription)?;
         Ok(())
     }
 
@@ -2091,7 +2094,7 @@ impl HyperliquidWebSocketClient {
         let subscription = SubscriptionRequest::UserTwapHistory {
             user: user.to_string(),
         };
-        self.send_unsubscription(&*self.cmd_tx.read().await, subscription)?;
+        self.send_unsubscription(&*self.cmd_tx.write().await, subscription)?;
         Ok(())
     }
 
@@ -2102,7 +2105,7 @@ impl HyperliquidWebSocketClient {
         let subscription = SubscriptionRequest::UserTwapSliceFills {
             user: user.to_string(),
         };
-        self.send_subscription(&*self.cmd_tx.read().await, subscription)?;
+        self.send_subscription(&*self.cmd_tx.write().await, subscription)?;
         Ok(())
     }
 
@@ -2111,7 +2114,7 @@ impl HyperliquidWebSocketClient {
         let subscription = SubscriptionRequest::UserTwapSliceFills {
             user: user.to_string(),
         };
-        self.send_unsubscription(&*self.cmd_tx.read().await, subscription)?;
+        self.send_unsubscription(&*self.cmd_tx.write().await, subscription)?;
         Ok(())
     }
 
@@ -2125,7 +2128,7 @@ impl HyperliquidWebSocketClient {
             .ok_or_else(|| InstrumentLookupError::not_found(instrument_id))?;
         let coin = instrument.raw_symbol().inner();
 
-        let cmd_tx = self.cmd_tx.read().await;
+        let cmd_tx = self.cmd_tx.write().await;
 
         self.send_book_stream_unsubscribe(&cmd_tx, coin, BookStreamUse::Deltas)
     }
@@ -2144,7 +2147,7 @@ impl HyperliquidWebSocketClient {
             .ok_or_else(|| InstrumentLookupError::not_found(instrument_id))?;
         let coin = instrument.raw_symbol().inner();
 
-        // Serialize the registry check with read-locked subscribe/unsubscribe senders
+        // Serialize the registry check with subscribe/unsubscribe senders
         let cmd_tx = self.cmd_tx.write().await;
 
         let Some(options) = self.book_streams.options(&coin) else {
@@ -2175,7 +2178,7 @@ impl HyperliquidWebSocketClient {
 
         let coin = instrument.raw_symbol().inner();
 
-        // Serialize the registry check with read-locked subscribe/unsubscribe senders
+        // Serialize the registry check with subscribe/unsubscribe senders
         let cmd_tx = self.cmd_tx.write().await;
 
         if cancel.is_cancelled() {
@@ -2335,7 +2338,7 @@ impl HyperliquidWebSocketClient {
         let coin = instrument.raw_symbol().inner();
 
         let subscription = SubscriptionRequest::Bbo { coin };
-        let cmd_tx = self.cmd_tx.read().await;
+        let cmd_tx = self.cmd_tx.write().await;
 
         self.quote_streams.remove(&coin);
 
@@ -2398,7 +2401,7 @@ impl HyperliquidWebSocketClient {
             .ok_or_else(|| InstrumentLookupError::not_found(instrument_id))?;
         let coin = instrument.raw_symbol().inner();
 
-        let cmd_tx = self.cmd_tx.read().await;
+        let cmd_tx = self.cmd_tx.write().await;
         // Keep registry mutations and their handler commands ordered across
         // concurrent generic/custom unsubscriptions for the same coin.
         let _trade_stream_guard = self.trade_stream_lock.lock();
@@ -2444,7 +2447,7 @@ impl HyperliquidWebSocketClient {
         let key = format!("candle:{coin}:{interval}");
         self.bar_types.remove(&key);
 
-        let cmd_tx = self.cmd_tx.read().await;
+        let cmd_tx = self.cmd_tx.write().await;
 
         cmd_tx
             .send(HandlerCommand::RemoveBarType { key })
@@ -2524,14 +2527,13 @@ impl HyperliquidWebSocketClient {
             .get_instrument(&instrument_id)
             .ok_or_else(|| InstrumentLookupError::not_found(instrument_id))?;
         let coin = instrument.raw_symbol().inner();
+        let cmd_tx = self.cmd_tx.write().await;
 
         let mut entry = self.asset_context_subs.entry(coin).or_default();
         let is_first_subscription = entry.is_empty();
         entry.insert(data_type);
         let data_types = entry.clone();
         drop(entry);
-
-        let cmd_tx = self.cmd_tx.read().await;
 
         cmd_tx
             .send(HandlerCommand::UpdateAssetContextSubs { coin, data_types })
@@ -2582,14 +2584,13 @@ impl HyperliquidWebSocketClient {
             .get_instrument(&instrument_id)
             .ok_or_else(|| InstrumentLookupError::not_found(instrument_id))?;
         let coin = instrument.raw_symbol().inner();
+        let cmd_tx = self.cmd_tx.write().await;
 
         if let Some(mut entry) = self.asset_context_subs.get_mut(&coin) {
             entry.remove(&data_type);
             let should_unsubscribe = entry.is_empty();
             let data_types = entry.clone();
             drop(entry);
-
-            let cmd_tx = self.cmd_tx.read().await;
 
             if should_unsubscribe {
                 self.asset_context_subs.remove(&coin);
@@ -2648,8 +2649,14 @@ impl HyperliquidWebSocketClient {
             .rate_limits
             .reserve_subscription(self.client_id, &subscription)
             .map_err(anyhow::Error::msg)?;
+        let newly_desired = self.subscriptions.try_mark_subscribe(&key);
 
         if let Err(e) = cmd_tx.send(command(subscription)) {
+            if newly_desired {
+                self.subscriptions.mark_unsubscribe(&key);
+                self.subscriptions.confirm_unsubscribe(&key);
+            }
+
             if reserved {
                 self.rate_limits.release_subscription(self.client_id, &key);
             }
@@ -2663,6 +2670,8 @@ impl HyperliquidWebSocketClient {
         cmd_tx: &tokio::sync::mpsc::UnboundedSender<HandlerCommand>,
         subscription: SubscriptionRequest,
     ) -> anyhow::Result<()> {
+        let key = crate::websocket::handler::subscription_to_key(&subscription);
+        self.subscriptions.mark_unsubscribe(&key);
         cmd_tx
             .send(HandlerCommand::Unsubscribe {
                 subscriptions: vec![subscription],
@@ -3362,6 +3371,7 @@ pub(crate) mod tests {
                 coin: Ustr::from("BTC"),
             }],
         };
+        observer.subscriptions.mark_subscribe("trades:BTC");
 
         if readiness {
             let mut connect = Box::pin(ws_client.connect());
@@ -4136,6 +4146,74 @@ pub(crate) mod tests {
 
         assert!(matches!(error, HyperliquidError::Timeout));
         assert_eq!(receivers.len(), HYPERLIQUID_WS_POST_INFLIGHT_MAX);
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn queued_commands_cannot_restore_cancelled_subscription() {
+        let mut client = HyperliquidWebSocketClient::new(
+            None,
+            HyperliquidEnvironment::Testnet,
+            None,
+            TransportBackend::default(),
+            None,
+        );
+        client.rate_limits = Arc::new(WebSocketRateLimits::new());
+        let (cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (raw_tx, raw_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (out_tx, _out_rx) = tokio::sync::mpsc::unbounded_channel();
+        let subscription = SubscriptionRequest::L2Book {
+            coin: Ustr::from("BTC"),
+            n_sig_figs: Some(5),
+            mantissa: Some(2),
+        };
+        let _write = client
+            .enqueue_book_write(
+                &cmd_tx,
+                subscription.clone(),
+                false,
+                CancellationToken::new(),
+                SnapshotGate::default(),
+            )
+            .unwrap();
+        client
+            .send_unsubscription(&cmd_tx, subscription.clone())
+            .unwrap();
+        cmd_tx
+            .send(HandlerCommand::Resubscribe {
+                subscription: subscription.clone(),
+            })
+            .unwrap();
+
+        // A replay snapshot taken before cancellation may already be queued
+        cmd_tx
+            .send(HandlerCommand::Subscribe {
+                subscriptions: vec![subscription.clone()],
+            })
+            .unwrap();
+        drop(cmd_tx);
+        drop(raw_tx);
+        let mut handler = FeedHandler::new(
+            Arc::clone(&client.signal),
+            cmd_rx,
+            Arc::clone(&client.cmd_tx),
+            raw_rx,
+            out_tx,
+            None,
+            client.subscriptions.clone(),
+            client.cloid_cache.clone(),
+            Arc::clone(&client.post_router),
+            Arc::clone(&client.rate_limits),
+            client.client_id,
+        );
+        assert!(handler.next().await.is_none());
+        assert!(client.subscriptions.all_topics().is_empty());
+        assert!(
+            client
+                .rate_limits
+                .reserve_subscription(client.client_id, &subscription)
+                .unwrap()
+        );
     }
 
     #[rstest]
