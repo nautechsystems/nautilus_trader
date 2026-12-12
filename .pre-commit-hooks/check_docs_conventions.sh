@@ -6,6 +6,7 @@
 # 2. `# Panics` sections that say "does not panic" (self-contradictory)
 # 3. `# Errors` on functions that don't return Result/Option
 # 4. Nonstandard Errors/Panics lead-ins and condition bullets without periods
+#    Rustdoc section order: Errors, Panics, Safety, Examples
 #
 # Cargo features (crates/**/Cargo.toml):
 # 5. Every non-default feature is listed once, in alphabetical order, under
@@ -416,10 +417,22 @@ if [[ -n "$doc_section_files" ]]; then
   ' <<< "$doc_section_files")
 fi
 
+rustdoc_order_output=""
+if [[ -d crates ]]; then
+  rustdoc_order_output=$(
+    (rg_workspace --files crates --type rust --glob '!**/generated/**' --null --sort path || test "$?" -eq 1) |
+      uv run --quiet --script "$(dirname "${BASH_SOURCE[0]}")/check_rustdoc_order.py"
+  )
+fi
+
 while IFS=$'\t' read -r kind line_num fn_name file; do
   [[ -z "$kind" ]] && continue
 
   case "$kind" in
+    section-order)
+      echo -e "${RED}Error:${NC} Rustdoc section \`# ${fn_name% *}\` must precede \`# ${fn_name#* }\` in $file:$line_num"
+      echo
+      ;;
     lead-in)
       echo -e "${RED}Error:${NC} Nonstandard \`# ${fn_name}\` lead-in in $file:$line_num"
       if [[ "$fn_name" == "Panics" ]]; then
@@ -469,7 +482,7 @@ while IFS=$'\t' read -r kind line_num fn_name file; do
       ;;
   esac
   VIOLATIONS=$((VIOLATIONS + 1))
-done <<< "$doc_section_output"
+done <<< "$doc_section_output"$'\n'"$rustdoc_order_output"
 
 while IFS= read -r manifest; do
   expected=$(manifest_feature_names "$manifest")

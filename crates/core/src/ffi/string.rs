@@ -41,13 +41,13 @@ use crate::ffi::abort_on_panic;
 #[cfg(feature = "python")]
 /// Returns an owned string from a valid Python object pointer.
 ///
-/// # Safety
-///
-/// Assumes `ptr` is borrowed from a valid Python UTF-8 `str`.
-///
 /// # Panics
 ///
 /// Panics if `ptr` is null.
+///
+/// # Safety
+///
+/// Assumes `ptr` is borrowed from a valid Python UTF-8 `str`.
 #[must_use]
 pub unsafe fn pystr_to_string(ptr: *mut ffi::PyObject) -> String {
     assert!(!ptr.is_null(), "`ptr` was NULL");
@@ -57,15 +57,15 @@ pub unsafe fn pystr_to_string(ptr: *mut ffi::PyObject) -> String {
 
 /// Convert a C string pointer into an owned `Ustr`.
 ///
-/// # Safety
-///
-/// Assumes `ptr` is a valid C string pointer.
-///
 /// # Panics
 ///
 /// Panics if:
 /// - The pointer `ptr` is null.
 /// - The C string contains invalid UTF-8.
+///
+/// # Safety
+///
+/// Assumes `ptr` is a valid C string pointer.
 #[must_use]
 pub unsafe fn cstr_to_ustr(ptr: *const c_char) -> Ustr {
     // SAFETY: Caller guarantees ptr is valid per function contract
@@ -75,15 +75,15 @@ pub unsafe fn cstr_to_ustr(ptr: *const c_char) -> Ustr {
 
 /// Convert a C string pointer into a borrowed byte slice.
 ///
+/// # Panics
+///
+/// Panics if `ptr` is null.
+///
 /// # Safety
 ///
 /// - Assumes `ptr` is a valid, null-terminated UTF-8 C string pointer.
 /// - The returned slice borrows the underlying allocation; callers must ensure the
 ///   C buffer outlives every use of the slice.
-///
-/// # Panics
-///
-/// Panics if `ptr` is null.
 #[must_use]
 pub unsafe fn cstr_to_bytes<'a>(ptr: *const c_char) -> &'a [u8] {
     assert!(!ptr.is_null(), "`ptr` was NULL");
@@ -94,13 +94,13 @@ pub unsafe fn cstr_to_bytes<'a>(ptr: *const c_char) -> &'a [u8] {
 
 /// Convert a C string pointer into an owned `Option<Ustr>`.
 ///
-/// # Safety
-///
-/// Assumes `ptr` is a valid C string pointer or NULL.
-///
 /// # Panics
 ///
 /// Panics if `ptr` is not null but not a valid UTF-8 C string.
+///
+/// # Safety
+///
+/// Assumes `ptr` is a valid C string pointer or NULL.
 #[must_use]
 pub unsafe fn optional_cstr_to_ustr(ptr: *const c_char) -> Option<Ustr> {
     if ptr.is_null() {
@@ -113,15 +113,15 @@ pub unsafe fn optional_cstr_to_ustr(ptr: *const c_char) -> Option<Ustr> {
 
 /// Convert a C string pointer into a borrowed string slice.
 ///
+/// # Panics
+///
+/// Panics if `ptr` is null or contains invalid UTF-8.
+///
 /// # Safety
 ///
 /// - Assumes `ptr` is a valid, null-terminated UTF-8 C string pointer.
 /// - The returned `&str` borrows the underlying allocation; callers must ensure the
 ///   C buffer outlives every use of the string slice.
-///
-/// # Panics
-///
-/// Panics if `ptr` is null or contains invalid UTF-8.
 #[must_use]
 pub unsafe fn cstr_as_str<'a>(ptr: *const c_char) -> &'a str {
     assert!(!ptr.is_null(), "`ptr` was NULL");
@@ -132,14 +132,14 @@ pub unsafe fn cstr_as_str<'a>(ptr: *const c_char) -> &'a str {
 
 /// Convert an optional C string pointer into `Option<&str>`.
 ///
+/// # Panics
+///
+/// Panics if `ptr` is not null but contains invalid UTF-8.
+///
 /// # Safety
 ///
 /// - Assumes `ptr` is a valid, null-terminated UTF-8 C string pointer or NULL.
 /// - Any borrowed string must not outlive the underlying allocation.
-///
-/// # Panics
-///
-/// Panics if `ptr` is not null but contains invalid UTF-8.
 #[must_use]
 pub unsafe fn optional_cstr_to_str<'a>(ptr: *const c_char) -> Option<&'a str> {
     if ptr.is_null() {
@@ -162,13 +162,13 @@ pub fn str_to_cstr(s: &str) -> *const c_char {
 
 /// Drops the C string memory at the pointer.
 ///
-/// # Safety
-///
-/// Assumes `ptr` is a valid C string pointer.
-///
 /// # Panics
 ///
 /// Panics if `ptr` is null.
+///
+/// # Safety
+///
+/// Assumes `ptr` is a valid C string pointer.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn cstr_drop(ptr: *const c_char) {
     abort_on_panic(|| {

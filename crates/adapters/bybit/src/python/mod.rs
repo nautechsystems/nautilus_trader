@@ -76,15 +76,15 @@ fn py_bybit_bar_spec_to_interval(aggregation: BarAggregation, step: u64) -> PyRe
 
 /// Extracts the product type from a Bybit symbol.
 ///
+/// # Errors
+///
+/// Returns an error if the symbol does not contain a valid Bybit product type suffix.
+///
 /// # Examples
 /// - `"ETHUSDT-LINEAR"` → `BybitProductType.LINEAR`
 /// - `"BTCUSDT-SPOT"` → `BybitProductType.SPOT`
 /// - `"BTCUSD-INVERSE"` → `BybitProductType.INVERSE`
 /// - `"ETH-26JUN26-16000-P-OPTION"` → `BybitProductType.OPTION`
-///
-/// # Errors
-///
-/// Returns an error if the symbol does not contain a valid Bybit product type suffix.
 #[pyo3_stub_gen::derive::gen_stub_pyfunction(module = "nautilus_trader.adapters.bybit")]
 #[pyfunction]
 #[pyo3(name = "bybit_product_type_from_symbol")]

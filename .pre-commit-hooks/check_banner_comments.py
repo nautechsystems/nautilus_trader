@@ -35,10 +35,13 @@ from pathlib import Path
 
 import tree_sitter_bash
 import tree_sitter_containerfile
-import tree_sitter_rust
 from pygments.lexers import get_lexer_for_filename
 from pygments.lexers.sql import PostgresLexer
 from pygments.token import Comment
+from rust_source import COMMENT_NODES
+from rust_source import RUST
+from rust_source import RUST_ATTRIBUTES
+from rust_source import rustfmt_skip
 from tree_sitter import Language
 from tree_sitter import Node
 from tree_sitter import Parser
@@ -53,10 +56,7 @@ _MAKE_DEFINE = re.compile(
 )
 _MAKE_ENDEF = re.compile(r"[ \t]*endef(?:[ \t#]|$)")
 _JUPYTEXT_DELIMITERS = {"#---", "# ---"}
-_COMMENT_NODES = {"block_comment", "line_comment"}
-_RUST = Language(tree_sitter_rust.language())
-_RUST_COMMENTS = Query(_RUST, "(line_comment) @comment")
-_RUST_ATTRIBUTES = Query(_RUST, "[(attribute_item) (inner_attribute_item)] @attribute")
+_RUST_COMMENTS = Query(RUST, "(line_comment) @comment")
 _BASH = Language(tree_sitter_bash.language())
 _BASH_COMMENTS = Query(_BASH, "(comment) @comment")
 _DOCKER = Language(tree_sitter_containerfile.language())
@@ -117,37 +117,20 @@ def _banner_lines(path: Path, source: str) -> list[int]:
 
 def _rust_comments(source: str) -> tuple[dict[int, str], int, set[int]]:
     encoded = source.encode()
-    tree = Parser(_RUST).parse(encoded)
+    tree = Parser(RUST).parse(encoded)
     root = tree.root_node
     comments = _comment_nodes(encoded, root, _RUST_COMMENTS)
-    preamble_nodes = _COMMENT_NODES | {"inner_attribute_item", "shebang"}
+    preamble_nodes = COMMENT_NODES | {"inner_attribute_item", "shebang"}
     preamble_end = _preamble_end(root, source, preamble_nodes)
 
     exempt: set[int] = set()
 
     if "rustfmt" in source:
-        for node in QueryCursor(_RUST_ATTRIBUTES).captures(root).get("attribute", ()):
+        for node in QueryCursor(RUST_ATTRIBUTES).captures(root).get("attribute", ()):
             attribute = node.named_child(0)
-            if attribute is not None and _rustfmt_skip(attribute.children):
+            if attribute is not None and rustfmt_skip(attribute.children):
                 exempt.update(_rustfmt_region(node))
     return comments, preamble_end, exempt
-
-
-def _rustfmt_skip(nodes: list[Node]) -> bool:
-    tokens = [node for node in nodes if node.type not in _COMMENT_NODES]
-    if b"".join(re.sub(rb"\s+", b"", node.text or b"") for node in tokens) == b"rustfmt::skip":
-        return True
-
-    match tokens:
-        case [name, arguments] if name.text == b"cfg_attr" and arguments.type == "token_tree":
-            args = [arg for arg in arguments.children[1:-1] if arg.type not in _COMMENT_NODES]
-        case _:
-            return False
-
-    if args and args[-1].type == ",":
-        args.pop()
-    commas = [index for index, arg in enumerate(args) if arg.type == ","]
-    return len(commas) == 1 and _rustfmt_skip(args[commas[0] + 1 :])
 
 
 def _rustfmt_region(attribute: Node) -> range:
@@ -160,7 +143,7 @@ def _rustfmt_region(attribute: Node) -> range:
         return range(parent.start_point.row + 1, parent.end_point.row + 2)
 
     sibling = attribute.next_named_sibling
-    while sibling is not None and sibling.type in _COMMENT_NODES | {
+    while sibling is not None and sibling.type in COMMENT_NODES | {
         "attribute_item",
         "visibility_modifier",
     }:

@@ -39,10 +39,6 @@ use crate::{
 
 /// Convert a C bytes pointer into an owned `Vec<String>`.
 ///
-/// # Safety
-///
-/// Assumes `ptr` is a valid C string pointer.
-///
 /// # Errors
 ///
 /// Returns an error if the string contains invalid UTF-8 or JSON, or is not an array of strings.
@@ -50,6 +46,10 @@ use crate::{
 /// # Panics
 ///
 /// Panics if `ptr` is null.
+///
+/// # Safety
+///
+/// Assumes `ptr` is a valid C string pointer.
 #[expect(
     clippy::panic_in_result_fn,
     reason = "a null pointer violates the unsafe caller contract"
@@ -77,13 +77,13 @@ pub fn string_vec_to_bytes(strings: &[String]) -> *const c_char {
 
 /// Convert a C bytes pointer into an owned `Option<HashMap<String, Value>>`.
 ///
-/// # Safety
-///
-/// A non-null `ptr` must reference a valid C string.
-///
 /// # Errors
 ///
 /// Returns an error if a non-null string contains invalid UTF-8 or JSON, or is not an object.
+///
+/// # Safety
+///
+/// A non-null `ptr` must reference a valid C string.
 pub unsafe fn optional_bytes_to_json(
     ptr: *const c_char,
 ) -> serde_json::Result<Option<HashMap<String, Value>>> {
@@ -93,14 +93,14 @@ pub unsafe fn optional_bytes_to_json(
 
 /// Convert a C bytes pointer into an owned `Option<HashMap<Ustr, Ustr>>`.
 ///
-/// # Safety
-///
-/// A non-null `ptr` must reference a valid C string.
-///
 /// # Errors
 ///
 /// Returns an error if a non-null string contains invalid UTF-8 or JSON, or is not a
 /// string-valued object.
+///
+/// # Safety
+///
+/// A non-null `ptr` must reference a valid C string.
 pub unsafe fn optional_bytes_to_str_map(
     ptr: *const c_char,
 ) -> serde_json::Result<Option<HashMap<Ustr, Ustr>>> {
@@ -110,14 +110,14 @@ pub unsafe fn optional_bytes_to_str_map(
 
 /// Convert a C bytes pointer into an owned `Option<Vec<String>>`.
 ///
-/// # Safety
-///
-/// A non-null `ptr` must reference a valid C string.
-///
 /// # Errors
 ///
 /// Returns an error if a non-null string contains invalid UTF-8 or JSON, or is not an array of
 /// strings.
+///
+/// # Safety
+///
+/// A non-null `ptr` must reference a valid C string.
 pub unsafe fn optional_bytes_to_str_vec(
     ptr: *const c_char,
 ) -> serde_json::Result<Option<Vec<String>>> {
@@ -144,13 +144,13 @@ where
 
 /// Return the decimal precision inferred from the given C string.
 ///
-/// # Safety
-///
-/// Assumes `ptr` is a valid C string pointer.
-///
 /// # Panics
 ///
 /// Panics if `ptr` is null, contains invalid UTF-8, or has a missing or non-numeric `e-` exponent.
+///
+/// # Safety
+///
+/// Assumes `ptr` is a valid C string pointer.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn precision_from_cstr(ptr: *const c_char) -> u8 {
     abort_on_panic(|| {
@@ -162,13 +162,13 @@ pub unsafe extern "C" fn precision_from_cstr(ptr: *const c_char) -> u8 {
 
 /// Return the minimum price increment decimal precision inferred from the given C string.
 ///
-/// # Safety
-///
-/// Assumes `ptr` is a valid C string pointer.
-///
 /// # Panics
 ///
 /// Panics if `ptr` is null or contains invalid UTF-8.
+///
+/// # Safety
+///
+/// Assumes `ptr` is a valid C string pointer.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn min_increment_precision_from_cstr(ptr: *const c_char) -> u8 {
     abort_on_panic(|| {

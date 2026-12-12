@@ -76,14 +76,14 @@ pub unsafe extern "C" fn synthetic_instrument_new(
     Box::into_raw(Box::new(synth))
 }
 
+/// # Panics
+///
+/// Panics if `synth` is null.
+///
 /// # Safety
 ///
 /// `synth` must be a live owning pointer returned by [`synthetic_instrument_new`],
 /// and must not be used after this call.
-///
-/// # Panics
-///
-/// Panics if `synth` is null.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn synthetic_instrument_drop(synth: *mut SyntheticInstrument) {
     abort_on_panic(|| {
@@ -183,13 +183,13 @@ pub unsafe extern "C" fn synthetic_instrument_is_valid_formula(
     ))
 }
 
-/// # Safety
-///
-/// Assumes `formula_ptr` is a valid C string pointer.
-///
 /// # Panics
 ///
 /// Panics if changing the formula fails (i.e., `unwrap()` in `change_formula`).
+///
+/// # Safety
+///
+/// Assumes `formula_ptr` is a valid C string pointer.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn synthetic_instrument_change_formula(
     synth: &mut SyntheticInstrument,

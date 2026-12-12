@@ -280,13 +280,13 @@ pub extern "C" fn account_type_to_cstr(value: AccountType) -> *const c_char {
 
 /// Returns an enum from a C string.
 ///
-/// # Safety
-///
-/// Assumes `ptr` is a valid C string pointer.
-///
 /// # Panics
 ///
 /// Panics if the C string does not correspond to a valid `AccountType` variant.
+///
+/// # Safety
+///
+/// Assumes `ptr` is a valid C string pointer.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn account_type_from_cstr(ptr: *const c_char) -> AccountType {
     abort_on_panic(|| {
@@ -303,13 +303,13 @@ pub extern "C" fn aggregation_source_to_cstr(value: AggregationSource) -> *const
 
 /// Returns an enum from a C string.
 ///
-/// # Safety
-///
-/// Assumes `ptr` is a valid C string pointer.
-///
 /// # Panics
 ///
 /// Panics if the C string does not correspond to a valid `AggregationSource` variant.
+///
+/// # Safety
+///
+/// Assumes `ptr` is a valid C string pointer.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn aggregation_source_from_cstr(ptr: *const c_char) -> AggregationSource {
     abort_on_panic(|| {
@@ -327,13 +327,13 @@ pub extern "C" fn aggressor_side_to_cstr(value: AggressorSide) -> *const c_char 
 
 /// Returns an enum from a C string.
 ///
-/// # Safety
-///
-/// Assumes `ptr` is a valid C string pointer.
-///
 /// # Panics
 ///
 /// Panics if the C string does not correspond to a valid `AggressorSide` variant.
+///
+/// # Safety
+///
+/// Assumes `ptr` is a valid C string pointer.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn aggressor_side_from_cstr(ptr: *const c_char) -> AggressorSide {
     abort_on_panic(|| {
@@ -350,13 +350,13 @@ pub extern "C" fn asset_class_to_cstr(value: AssetClass) -> *const c_char {
 
 /// Returns an enum from a C string.
 ///
-/// # Safety
-///
-/// Assumes `ptr` is a valid C string pointer.
-///
 /// # Panics
 ///
 /// Panics if the C string does not correspond to a valid `AssetClass` variant.
+///
+/// # Safety
+///
+/// Assumes `ptr` is a valid C string pointer.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn asset_class_from_cstr(ptr: *const c_char) -> AssetClass {
     abort_on_panic(|| {
@@ -373,13 +373,13 @@ pub extern "C" fn instrument_class_to_cstr(value: InstrumentClass) -> *const c_c
 
 /// Returns an enum from a C string.
 ///
-/// # Safety
-///
-/// Assumes `ptr` is a valid C string pointer.
-///
 /// # Panics
 ///
 /// Panics if the C string does not correspond to a valid `InstrumentClass` variant.
+///
+/// # Safety
+///
+/// Assumes `ptr` is a valid C string pointer.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn instrument_class_from_cstr(ptr: *const c_char) -> InstrumentClass {
     abort_on_panic(|| {
@@ -397,13 +397,13 @@ pub extern "C" fn bar_aggregation_to_cstr(value: BarAggregation) -> *const c_cha
 
 /// Returns an enum from a C string.
 ///
-/// # Safety
-///
-/// Assumes `ptr` is a valid C string pointer.
-///
 /// # Panics
 ///
 /// Panics if the C string does not correspond to a valid `BarAggregation` variant.
+///
+/// # Safety
+///
+/// Assumes `ptr` is a valid C string pointer.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn bar_aggregation_from_cstr(ptr: *const c_char) -> BarAggregation {
     abort_on_panic(|| {
@@ -420,13 +420,13 @@ pub extern "C" fn book_action_to_cstr(value: BookAction) -> *const c_char {
 
 /// Returns an enum from a C string.
 ///
-/// # Safety
-///
-/// Assumes `ptr` is a valid C string pointer.
-///
 /// # Panics
 ///
 /// Panics if the C string does not correspond to a valid `BookAction` variant.
+///
+/// # Safety
+///
+/// Assumes `ptr` is a valid C string pointer.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn book_action_from_cstr(ptr: *const c_char) -> BookAction {
     abort_on_panic(|| {
@@ -443,13 +443,13 @@ pub extern "C" fn book_type_to_cstr(value: BookType) -> *const c_char {
 
 /// Returns an enum from a C string.
 ///
-/// # Safety
-///
-/// Assumes `ptr` is a valid C string pointer.
-///
 /// # Panics
 ///
 /// Panics if the C string does not correspond to a valid `BookType` variant.
+///
+/// # Safety
+///
+/// Assumes `ptr` is a valid C string pointer.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn book_type_from_cstr(ptr: *const c_char) -> BookType {
     abort_on_panic(|| {
@@ -466,13 +466,13 @@ pub extern "C" fn contingency_type_to_cstr(value: ContingencyTypeOptional) -> *c
 
 /// Returns an enum from a C string.
 ///
-/// # Safety
-///
-/// Assumes `ptr` is a valid C string pointer.
-///
 /// # Panics
 ///
 /// Panics if the C string does not correspond to a valid `ContingencyTypeOptional` variant.
+///
+/// # Safety
+///
+/// Assumes `ptr` is a valid C string pointer.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn contingency_type_from_cstr(ptr: *const c_char) -> ContingencyTypeOptional {
     abort_on_panic(|| {
@@ -490,13 +490,13 @@ pub extern "C" fn currency_type_to_cstr(value: CurrencyType) -> *const c_char {
 
 /// Returns an enum from a C string.
 ///
-/// # Safety
-///
-/// Assumes `ptr` is a valid C string pointer.
-///
 /// # Panics
 ///
 /// Panics if the C string does not correspond to a valid `CurrencyType` variant.
+///
+/// # Safety
+///
+/// Assumes `ptr` is a valid C string pointer.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn currency_type_from_cstr(ptr: *const c_char) -> CurrencyType {
     abort_on_panic(|| {
@@ -508,13 +508,13 @@ pub unsafe extern "C" fn currency_type_from_cstr(ptr: *const c_char) -> Currency
 
 /// Returns an enum from a C string.
 ///
-/// # Safety
-///
-/// Assumes `ptr` is a valid C string pointer.
-///
 /// # Panics
 ///
 /// Panics if the C string does not correspond to a valid `InstrumentCloseType` variant.
+///
+/// # Safety
+///
+/// Assumes `ptr` is a valid C string pointer.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn instrument_close_type_from_cstr(
     ptr: *const c_char,
@@ -539,13 +539,13 @@ pub extern "C" fn liquidity_side_to_cstr(value: LiquiditySide) -> *const c_char 
 
 /// Returns an enum from a C string.
 ///
-/// # Safety
-///
-/// Assumes `ptr` is a valid C string pointer.
-///
 /// # Panics
 ///
 /// Panics if the C string does not correspond to a valid `LiquiditySide` variant.
+///
+/// # Safety
+///
+/// Assumes `ptr` is a valid C string pointer.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn liquidity_side_from_cstr(ptr: *const c_char) -> LiquiditySide {
     abort_on_panic(|| {
@@ -562,13 +562,13 @@ pub extern "C" fn market_status_to_cstr(value: MarketStatus) -> *const c_char {
 
 /// Returns an enum from a C string.
 ///
-/// # Safety
-///
-/// Assumes `ptr` is a valid C string pointer.
-///
 /// # Panics
 ///
 /// Panics if the C string does not correspond to a valid `MarketStatus` variant.
+///
+/// # Safety
+///
+/// Assumes `ptr` is a valid C string pointer.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn market_status_from_cstr(ptr: *const c_char) -> MarketStatus {
     abort_on_panic(|| {
@@ -585,13 +585,13 @@ pub extern "C" fn market_status_action_to_cstr(value: MarketStatusAction) -> *co
 
 /// Returns an enum from a C string.
 ///
-/// # Safety
-///
-/// Assumes `ptr` is a valid C string pointer.
-///
 /// # Panics
 ///
 /// Panics if the C string does not correspond to a valid `MarketStatusAction` variant.
+///
+/// # Safety
+///
+/// Assumes `ptr` is a valid C string pointer.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn market_status_action_from_cstr(ptr: *const c_char) -> MarketStatusAction {
     abort_on_panic(|| {
@@ -609,13 +609,13 @@ pub extern "C" fn oms_type_to_cstr(value: OmsType) -> *const c_char {
 
 /// Returns an enum from a C string.
 ///
-/// # Safety
-///
-/// Assumes `ptr` is a valid C string pointer.
-///
 /// # Panics
 ///
 /// Panics if the C string does not correspond to a valid `OmsType` variant.
+///
+/// # Safety
+///
+/// Assumes `ptr` is a valid C string pointer.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn oms_type_from_cstr(ptr: *const c_char) -> OmsType {
     abort_on_panic(|| {
@@ -632,13 +632,13 @@ pub extern "C" fn option_kind_to_cstr(value: OptionKind) -> *const c_char {
 
 /// Returns an enum from a C string.
 ///
-/// # Safety
-///
-/// Assumes `ptr` is a valid C string pointer.
-///
 /// # Panics
 ///
 /// Panics if the C string does not correspond to a valid `OptionKind` variant.
+///
+/// # Safety
+///
+/// Assumes `ptr` is a valid C string pointer.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn option_kind_from_cstr(ptr: *const c_char) -> OptionKind {
     abort_on_panic(|| {
@@ -655,13 +655,13 @@ pub extern "C" fn oto_trigger_mode_to_cstr(value: OtoTriggerMode) -> *const c_ch
 
 /// Returns an enum from a C string.
 ///
-/// # Safety
-///
-/// Assumes `ptr` is a valid C string pointer.
-///
 /// # Panics
 ///
 /// Panics if the C string does not correspond to a valid `OtoTriggerMode` variant.
+///
+/// # Safety
+///
+/// Assumes `ptr` is a valid C string pointer.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn oto_trigger_mode_from_cstr(ptr: *const c_char) -> OtoTriggerMode {
     abort_on_panic(|| {
@@ -678,13 +678,13 @@ pub extern "C" fn order_side_to_cstr(value: OrderSideOptional) -> *const c_char 
 
 /// Returns an enum from a C string.
 ///
-/// # Safety
-///
-/// Assumes `ptr` is a valid C string pointer.
-///
 /// # Panics
 ///
 /// Panics if the C string does not correspond to a valid `OrderSideOptional` variant.
+///
+/// # Safety
+///
+/// Assumes `ptr` is a valid C string pointer.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn order_side_from_cstr(ptr: *const c_char) -> OrderSideOptional {
     abort_on_panic(|| {
@@ -702,13 +702,13 @@ pub extern "C" fn order_status_to_cstr(value: OrderStatus) -> *const c_char {
 
 /// Returns an enum from a C string.
 ///
-/// # Safety
-///
-/// Assumes `ptr` is a valid C string pointer.
-///
 /// # Panics
 ///
 /// Panics if the C string does not correspond to a valid `OrderStatus` variant.
+///
+/// # Safety
+///
+/// Assumes `ptr` is a valid C string pointer.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn order_status_from_cstr(ptr: *const c_char) -> OrderStatus {
     abort_on_panic(|| {
@@ -725,13 +725,13 @@ pub extern "C" fn order_type_to_cstr(value: OrderType) -> *const c_char {
 
 /// Returns an enum from a C string.
 ///
-/// # Safety
-///
-/// Assumes `ptr` is a valid C string pointer.
-///
 /// # Panics
 ///
 /// Panics if the C string does not correspond to a valid `OrderType` variant.
+///
+/// # Safety
+///
+/// Assumes `ptr` is a valid C string pointer.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn order_type_from_cstr(ptr: *const c_char) -> OrderType {
     abort_on_panic(|| {
@@ -748,13 +748,13 @@ pub extern "C" fn position_side_to_cstr(value: PositionSideOptional) -> *const c
 
 /// Returns an enum from a C string.
 ///
-/// # Safety
-///
-/// Assumes `ptr` is a valid C string pointer.
-///
 /// # Panics
 ///
 /// Panics if the C string does not correspond to a valid `PositionSideOptional` variant.
+///
+/// # Safety
+///
+/// Assumes `ptr` is a valid C string pointer.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn position_side_from_cstr(ptr: *const c_char) -> PositionSideOptional {
     abort_on_panic(|| {
@@ -772,13 +772,13 @@ pub extern "C" fn position_adjustment_type_to_cstr(value: PositionAdjustmentType
 
 /// Returns an enum from a C string.
 ///
-/// # Safety
-///
-/// Assumes `ptr` is a valid C string pointer.
-///
 /// # Panics
 ///
 /// Panics if the C string does not correspond to a valid `PositionAdjustmentType` variant.
+///
+/// # Safety
+///
+/// Assumes `ptr` is a valid C string pointer.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn position_adjustment_type_from_cstr(
     ptr: *const c_char,
@@ -798,13 +798,13 @@ pub extern "C" fn price_type_to_cstr(value: PriceType) -> *const c_char {
 
 /// Returns an enum from a C string.
 ///
-/// # Safety
-///
-/// Assumes `ptr` is a valid C string pointer.
-///
 /// # Panics
 ///
 /// Panics if the C string does not correspond to a valid `PriceType` variant.
+///
+/// # Safety
+///
+/// Assumes `ptr` is a valid C string pointer.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn price_type_from_cstr(ptr: *const c_char) -> PriceType {
     abort_on_panic(|| {
@@ -821,13 +821,13 @@ pub extern "C" fn record_flag_to_cstr(value: RecordFlag) -> *const c_char {
 
 /// Returns an enum from a C string.
 ///
-/// # Safety
-///
-/// Assumes `ptr` is a valid C string pointer.
-///
 /// # Panics
 ///
 /// Panics if the C string does not correspond to a valid `RecordFlag` variant.
+///
+/// # Safety
+///
+/// Assumes `ptr` is a valid C string pointer.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn record_flag_from_cstr(ptr: *const c_char) -> RecordFlag {
     abort_on_panic(|| {
@@ -844,13 +844,13 @@ pub extern "C" fn time_in_force_to_cstr(value: TimeInForce) -> *const c_char {
 
 /// Returns an enum from a C string.
 ///
-/// # Safety
-///
-/// Assumes `ptr` is a valid C string pointer.
-///
 /// # Panics
 ///
 /// Panics if the C string does not correspond to a valid `TimeInForce` variant.
+///
+/// # Safety
+///
+/// Assumes `ptr` is a valid C string pointer.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn time_in_force_from_cstr(ptr: *const c_char) -> TimeInForce {
     abort_on_panic(|| {
@@ -867,13 +867,13 @@ pub extern "C" fn trading_state_to_cstr(value: TradingState) -> *const c_char {
 
 /// Returns an enum from a C string.
 ///
-/// # Safety
-///
-/// Assumes `ptr` is a valid C string pointer.
-///
 /// # Panics
 ///
 /// Panics if the C string does not correspond to a valid `TradingState` variant.
+///
+/// # Safety
+///
+/// Assumes `ptr` is a valid C string pointer.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn trading_state_from_cstr(ptr: *const c_char) -> TradingState {
     abort_on_panic(|| {
@@ -890,13 +890,13 @@ pub extern "C" fn trailing_offset_type_to_cstr(value: TrailingOffsetTypeOptional
 
 /// Returns an enum from a C string.
 ///
-/// # Safety
-///
-/// Assumes `ptr` is a valid C string pointer.
-///
 /// # Panics
 ///
 /// Panics if the C string does not correspond to a valid `TrailingOffsetTypeOptional` variant.
+///
+/// # Safety
+///
+/// Assumes `ptr` is a valid C string pointer.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn trailing_offset_type_from_cstr(
     ptr: *const c_char,
@@ -916,13 +916,13 @@ pub extern "C" fn trigger_type_to_cstr(value: TriggerTypeOptional) -> *const c_c
 
 /// Returns an enum from a C string.
 ///
-/// # Safety
-///
-/// Assumes `ptr` is a valid C string pointer.
-///
 /// # Panics
 ///
 /// Panics if the C string does not correspond to a valid `TriggerTypeOptional` variant.
+///
+/// # Safety
+///
+/// Assumes `ptr` is a valid C string pointer.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn trigger_type_from_cstr(ptr: *const c_char) -> TriggerTypeOptional {
     abort_on_panic(|| {

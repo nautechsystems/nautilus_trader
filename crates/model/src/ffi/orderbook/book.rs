@@ -39,14 +39,14 @@ pub extern "C" fn orderbook_new(
     Box::into_raw(Box::new(OrderBook::new(instrument_id, book_type)))
 }
 
+/// # Panics
+///
+/// Panics if `book` is null.
+///
 /// # Safety
 ///
 /// `book` must be a live owning pointer returned by [`orderbook_new`], and must not
 /// be used after this call.
-///
-/// # Panics
-///
-/// Panics if `book` is null.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn orderbook_drop(book: *mut OrderBook) {
     abort_on_panic(|| {

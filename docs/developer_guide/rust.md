@@ -685,15 +685,15 @@ fallible conditions, panic conditions, safety obligations, and non-obvious input
 
 ### Rustdoc sections
 
-Use Title Case for Rustdoc section headings:
+Use Title Case for Rustdoc section headings. Keep these sections in order when present.
 
-- `# Examples`
-- `# Errors`
-- `# Panics`
-- `# Safety`
-- `# Notes`
-- `# Thread Safety`
-- `# Feature Flags`
+1. `# Errors`
+1. `# Panics`
+1. `# Safety`
+1. `# Examples`
+
+The documentation hook checks the relative order of these sections.
+Other headings such as `# Notes`, `# Thread Safety`, and `# Feature Flags` can appear where they fit.
 
 Start `# Errors` descriptions with `Returns an error if`, or ``Returns `None` if`` for an `Option`
 return. Start `# Panics` descriptions with `Panics if`. Describe the failure conditions without

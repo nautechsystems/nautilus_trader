@@ -76,16 +76,16 @@ impl CVec {
 
     /// Reconstructs and consumes the Rust vector represented by this value.
     ///
+    /// # Panics
+    ///
+    /// Panics if `len > cap`, `len != 0` when `cap == 0`, or a non-empty allocation has a null
+    /// pointer.
+    ///
     /// # Safety
     ///
     /// For non-zero capacity, `ptr`, `len`, and `cap` must describe exactly one live allocation
     /// originally created by `Vec<T>` with `len` initialized elements. The allocation must not be
     /// accessed or reconstructed again after this call.
-    ///
-    /// # Panics
-    ///
-    /// Panics if `len > cap`, `len != 0` when `cap == 0`, or a non-empty allocation has a null
-    /// pointer.
     #[must_use]
     pub unsafe fn into_vec<T>(self) -> Vec<T> {
         assert!(
@@ -121,14 +121,14 @@ impl CVec {
 
     /// Borrows the initialized elements represented by this value.
     ///
+    /// # Panics
+    ///
+    /// Panics if `len > cap` or a non-empty slice has a null pointer.
+    ///
     /// # Safety
     ///
     /// For non-zero length, `ptr` must point to `len` initialized, properly aligned `T` values
     /// that remain valid and are not mutated for the returned slice's lifetime.
-    ///
-    /// # Panics
-    ///
-    /// Panics if `len > cap` or a non-empty slice has a null pointer.
     #[must_use]
     pub unsafe fn as_slice<T>(&self) -> &[T] {
         assert!(

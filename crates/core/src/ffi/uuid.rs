@@ -38,16 +38,16 @@ pub extern "C" fn uuid4_new() -> UUID4 {
 
 /// Returns a [`UUID4`] from C string pointer.
 ///
-/// # Safety
-///
-/// Assumes `ptr` is a valid C string pointer.
-///
 /// # Panics
 ///
 /// Panics if:
 /// - The pointer `ptr` is null.
 /// - The C string contains invalid UTF-8.
 /// - The string is not a valid RFC 4122 version 4 UUID.
+///
+/// # Safety
+///
+/// Assumes `ptr` is a valid C string pointer.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn uuid4_from_cstr(ptr: *const c_char) -> UUID4 {
     abort_on_panic(|| {
