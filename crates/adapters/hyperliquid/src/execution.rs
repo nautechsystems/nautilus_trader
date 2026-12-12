@@ -392,14 +392,7 @@ impl HyperliquidExecutionClient {
             .cache_client_order_id_cloid(client_order_id, cloid);
         self.ws_client
             .cache_cloid_mapping(Ustr::from(&cloid.to_hex()), client_order_id);
-        self.ws_dispatch_state
-            .register_context(OrderContext::from(order));
-
-        if let Some(venue_order_id) = order.venue_order_id() {
-            self.ws_dispatch_state
-                .record_venue_order_id(client_order_id, venue_order_id);
-            self.ws_dispatch_state.insert_accepted(client_order_id);
-        }
+        self.ws_dispatch_state.restore_order(order);
     }
 
     /// Creates a new [`HyperliquidExecutionClient`].
@@ -3085,6 +3078,8 @@ impl HyperliquidExecutionClient {
             // stalled stream cannot push the recovery window past events lost after it.
             let mut ts_last_report = ts_start;
             let mut recovery_window: Option<RecoveryWindow> = None;
+            // Pending cancels wait while the stream is down or its recovery has yet to finish
+            let mut recovering = false;
             let mut reconnect_generation = 0;
             let mut recovered_reports = None;
             let (follow_up_tx, mut follow_up_rx) =
@@ -3094,6 +3089,7 @@ impl HyperliquidExecutionClient {
                 let event = next_execution_event(
                     &mut recovered_reports,
                     &mut recovery_window,
+                    &mut recovering,
                     &mut follow_up_rx,
                     &mut ws_client,
                     &http_client,
@@ -3316,6 +3312,7 @@ impl HyperliquidExecutionClient {
                             };
 
                             recovery_window = Some(window);
+                            recovering = true;
 
                             recovered_reports = fetch_reconnect_reports(
                                 &ws_client,
@@ -3449,6 +3446,7 @@ async fn refresh_scheduled_cancel(
 async fn next_execution_event(
     recovered_reports: &mut Option<Vec<ExecutionReport>>,
     recovery_window: &mut Option<RecoveryWindow>,
+    recovering: &mut bool,
     follow_up_rx: &mut tokio::sync::mpsc::UnboundedReceiver<FollowUpHistory>,
     ws_client: &mut HyperliquidWebSocketClient,
     http_client: &HyperliquidHttpClient,
@@ -3460,7 +3458,7 @@ async fn next_execution_event(
         return Some(NautilusWsMessage::ExecutionReports(reports));
     }
 
-    // Released terminal reports take the same path, so bracket siblings react to them.
+    // Released and overdue terminal reports take the same path, so bracket siblings react to them.
     // Follow-up history is built here, against the dispatch state it replays into
     let mut event = tokio::select! {
         event = ws_client.next_event() => event,
@@ -3469,15 +3467,29 @@ async fn next_execution_event(
                 released.into_iter().map(ExecutionReport::Order).collect(),
             ))
         }
-        Some((orders, fills, window)) = follow_up_rx.recv() => {
-            let reports = reconnect_reports_from_history(
-                fills,
-                orders,
-                window.ts_start.saturating_sub(RECONNECT_RECOVERY_MARGIN),
-                ws_client,
-                http_client,
-                dispatch_state,
-            )
+        () = dispatch_state.wait_overdue_cancel(), if !*recovering => {
+            let mut overdue = Vec::new();
+            // Reconnect recovery replays the fills missed while the stream is down
+            if ws_client.is_active() {
+                overdue = dispatch_state.take_overdue_cancels();
+            } else {
+                *recovering = true;
+            }
+            Some(NautilusWsMessage::ExecutionReports(
+                overdue.into_iter().map(ExecutionReport::Order).collect(),
+            ))
+        }
+        Some((history, window)) = follow_up_rx.recv() => {
+            let reports = history.and_then(|(orders, fills)| {
+                reconnect_reports_from_history(
+                    fills,
+                    orders,
+                    window.ts_start.saturating_sub(RECONNECT_RECOVERY_MARGIN),
+                    ws_client,
+                    http_client,
+                    dispatch_state,
+                )
+            })
             .inspect(|reports| {
                 // An older read cannot settle a gap reopened by a newer reconnect
                 if *recovery_window == Some(window) {
@@ -3491,6 +3503,11 @@ async fn next_execution_event(
             })
             .inspect_err(|e| log::error!("Failed the follow-up history read: {e:#}"))
             .unwrap_or_default();
+
+            // Pending cancels resume once the latest recovery has replayed what it could
+            if recovery_window.is_none_or(|latest| latest == window) {
+                *recovering = false;
+            }
             Some(NautilusWsMessage::ExecutionReports(reports))
         }
     };
@@ -3547,10 +3564,9 @@ struct RecoveryWindow {
     generation: u64,
 }
 
-// Raw history a follow-up read fetched, with the recovery window it can settle
+// Raw history a follow-up read fetched, or its failure, with the recovery window it can settle
 type FollowUpHistory = (
-    Vec<HyperliquidOrderStatusEntry>,
-    HyperliquidFills,
+    anyhow::Result<(Vec<HyperliquidOrderStatusEntry>, HyperliquidFills)>,
     RecoveryWindow,
 );
 
@@ -3567,13 +3583,9 @@ fn spawn_follow_up_history_read(
 
     if let Err(e) = task_spawner.spawn(async move {
         tokio::time::sleep(RECONNECT_FOLLOW_UP_DELAY).await;
-
-        match read_history(&http_client, &account_address).await {
-            Ok((orders, fills)) => {
-                let _ = sender.send((orders, fills, window));
-            }
-            Err(e) => log::error!("Failed the follow-up history read: {e:#}"),
-        }
+        // A failure reports too, so pending cancels stop waiting for this read
+        let history = read_history(&http_client, &account_address).await;
+        let _ = sender.send((history, window));
     }) {
         log::warn!("Skipping Hyperliquid follow-up history read after shutdown began: {e}");
     }
@@ -5356,7 +5368,7 @@ mod tests {
         response::Response,
         routing::{get, post},
     };
-    use futures_util::StreamExt;
+    use futures_util::{FutureExt, StreamExt};
     use nautilus_common::{
         cache::Cache,
         clock::VirtualClock,
@@ -7253,16 +7265,107 @@ mod tests {
     }
 
     #[rstest]
-    #[case::fill_before_status(2, None, "0.00005")]
-    #[case::status_before_fill(0, None, "0.00005")]
-    #[case::status_between_fills(1, None, "0.00005")]
-    #[case::dispatch_fill_evidence(2, None, "0")]
-    #[case::post_before_fill(0, Some(true), "0.00005")]
-    #[case::post_after_fill(2, Some(true), "0")]
-    #[case::post_success_before_fill(0, Some(false), "0.00005")]
-    #[case::post_success_after_fill(2, Some(false), "0.00005")]
+    fn test_canceled_replacement_promotes_and_waits_for_fills() {
+        let (emitter, mut rx) = test_emitter();
+        let state = WsDispatchState::new();
+        let cid = ClientOrderId::new("O-REPLACE-PARTIAL");
+        state.register_context(test_context(cid));
+        state.insert_accepted(cid);
+        state.record_venue_order_id(cid, VenueOrderId::new("100"));
+        state.mark_pending_modify(cid, VenueOrderId::new("100"), Quantity::from("0.0001"));
+
+        let mut canceled = make_status_report(Some(cid.as_str()), "101", OrderStatus::Canceled);
+        canceled.price = Some(Price::from("56740.0"));
+        canceled.filled_qty = Quantity::from("0.00004");
+        assert_eq!(
+            super::dispatch_order_event(&canceled, &state, &emitter, UnixNanos::default()),
+            super::DispatchOutcome::Skip,
+        );
+
+        let fill = make_fill_report_with_qty(
+            Some(cid.as_str()),
+            "101",
+            "T-REPLACE-1",
+            Quantity::from("0.00004"),
+        );
+        super::dispatch_order_fill(&fill, &state, &emitter, UnixNanos::default());
+
+        for released in state
+            .recv_released_cancels()
+            .now_or_never()
+            .unwrap_or_default()
+        {
+            super::dispatch_order_event(&released, &state, &emitter, UnixNanos::default());
+        }
+
+        let events = drain_events(&mut rx);
+        let [
+            ExecutionEvent::Order(OrderEventAny::Updated(updated)),
+            ExecutionEvent::Order(OrderEventAny::Filled(_)),
+            ExecutionEvent::Order(OrderEventAny::Canceled(_)),
+        ] = events.as_slice()
+        else {
+            panic!("expected Updated, Filled, Canceled: {events:?}");
+        };
+        assert_eq!(updated.venue_order_id, Some(VenueOrderId::new("101")));
+        assert_eq!(updated.price, canceled.price);
+    }
+
+    #[rstest]
+    fn test_promotion_clears_parked_cancel_for_old_leg() {
+        let (emitter, mut rx) = test_emitter();
+        let state = WsDispatchState::new();
+        let cid = ClientOrderId::new("O-EXT-MOD-PARKED");
+        state.register_context(test_context(cid));
+        state.insert_accepted(cid);
+        state.record_venue_order_id(cid, VenueOrderId::new("100"));
+
+        let mut old_cancel = make_status_report(Some(cid.as_str()), "100", OrderStatus::Canceled);
+        old_cancel.filled_qty = Quantity::from("0.00004");
+        assert_eq!(
+            super::dispatch_order_event(&old_cancel, &state, &emitter, UnixNanos::default()),
+            super::DispatchOutcome::Skip,
+        );
+
+        let mut new_accept = make_status_report(Some(cid.as_str()), "101", OrderStatus::Accepted);
+        new_accept.price = Some(Price::from("56740.0"));
+        assert_eq!(
+            super::dispatch_order_event(&new_accept, &state, &emitter, UnixNanos::default()),
+            super::DispatchOutcome::Tracked,
+        );
+
+        let new_cancel = make_status_report(Some(cid.as_str()), "101", OrderStatus::Canceled);
+        assert_eq!(
+            super::dispatch_order_event(&new_cancel, &state, &emitter, UnixNanos::default()),
+            super::DispatchOutcome::Tracked,
+        );
+
+        let events = drain_events(&mut rx);
+        assert!(matches!(
+            events.as_slice(),
+            [
+                ExecutionEvent::Order(OrderEventAny::Updated(_)),
+                ExecutionEvent::Order(OrderEventAny::Canceled(_)),
+            ]
+        ));
+    }
+
+    #[rstest]
+    #[case::fill_before_status(OrderStatus::Rejected, 2, None, "0.00005")]
+    #[case::status_before_fill(OrderStatus::Rejected, 0, None, "0.00005")]
+    #[case::status_between_fills(OrderStatus::Rejected, 1, None, "0.00005")]
+    #[case::dispatch_fill_evidence(OrderStatus::Rejected, 2, None, "0")]
+    #[case::post_before_fill(OrderStatus::Rejected, 0, Some(true), "0.00005")]
+    #[case::post_after_fill(OrderStatus::Rejected, 2, Some(true), "0")]
+    #[case::post_success_before_fill(OrderStatus::Rejected, 0, Some(false), "0.00005")]
+    #[case::post_success_after_fill(OrderStatus::Rejected, 2, Some(false), "0.00005")]
+    #[case::cancel_fill_before_status(OrderStatus::Canceled, 2, None, "0.00005")]
+    #[case::cancel_status_before_fill(OrderStatus::Canceled, 0, None, "0.00005")]
+    #[case::cancel_status_between_fills(OrderStatus::Canceled, 1, None, "0.00005")]
+    #[case::cancel_post_success_before_fill(OrderStatus::Canceled, 0, Some(false), "0.00005")]
     #[tokio::test]
-    async fn test_partial_fill_rejection_preserves_order_and_position(
+    async fn test_partial_fill_terminal_preserves_order_and_position(
+        #[case] status: OrderStatus,
         #[case] fills_before_status: usize,
         #[case] post_rejection: Option<bool>,
         #[case] report_filled_qty: &str,
@@ -7343,16 +7446,19 @@ mod tests {
             fills.push(fill);
         }
 
-        let mut rejection = make_status_report(Some(cid.as_str()), "100", OrderStatus::Rejected);
-        rejection.filled_qty = Quantity::from(report_filled_qty);
+        let mut status_report = make_status_report(Some(cid.as_str()), "100", status);
+        status_report.filled_qty = Quantity::from(report_filled_qty);
+        if status == OrderStatus::Canceled {
+            status_report.cancel_reason = Some("Unfilled remainder canceled".to_string());
+        }
 
         let mut reports: Vec<_> = fills[..fills_before_status]
             .iter()
             .cloned()
             .map(ExecutionReport::Fill)
             .collect();
-        reports.push(ExecutionReport::Order(rejection.clone()));
-        reports.push(ExecutionReport::Order(rejection.clone()));
+        reports.push(ExecutionReport::Order(status_report.clone()));
+        reports.push(ExecutionReport::Order(status_report.clone()));
         for report in reports {
             handle_execution_report(
                 report,
@@ -7432,7 +7538,7 @@ mod tests {
             }
         }
 
-        let mut replay = rejection;
+        let mut replay = status_report;
         replay.client_order_id = Some(ClientOrderId::new(cloid_for(cid.as_str()).as_str()));
         let (skipped, _) = handle_execution_report(
             ExecutionReport::Order(replay),
@@ -7466,7 +7572,14 @@ mod tests {
             match event {
                 ExecutionEvent::Order(event) => {
                     assert!(!matches!(event, OrderEventAny::Rejected(_)));
-                    terminal_count += usize::from(matches!(event, OrderEventAny::Canceled(_)));
+                    if let OrderEventAny::Canceled(canceled) = &event {
+                        assert_eq!(
+                            canceled.reason,
+                            (status == OrderStatus::Canceled)
+                                .then(|| Ustr::from("Unfilled remainder canceled")),
+                        );
+                        terminal_count += 1;
+                    }
                     engine.process(&event);
                 }
                 ExecutionEvent::Report(report) => engine.reconcile_execution_report(&report),
@@ -7502,6 +7615,70 @@ mod tests {
         assert!(state.lookup_context(&cid).is_none());
         assert_eq!(state.previous_filled_qty(&cid), None);
         assert_eq!(ws_client.get_cloid_mapping(&cloid_for(cid.as_str())), None);
+    }
+
+    #[rstest]
+    #[case::open(false)]
+    #[case::closed(true)]
+    fn test_restored_partially_filled_order_cancels_without_parking(#[case] closed: bool) {
+        let (emitter, mut rx) = test_emitter();
+        let cid = ClientOrderId::new("O-RESTORED-PARTIAL");
+        let mut order = limit_order_with_flags(cid.as_str(), false, false);
+        let prior = WsDispatchState::new();
+        prior.register_context(OrderContext::from(&order));
+        let prior_fill = make_fill_report_with_qty(
+            Some(cid.as_str()),
+            "100",
+            "T-PRIOR",
+            Quantity::from("0.00004"),
+        );
+        super::dispatch_order_fill(&prior_fill, &prior, &emitter, UnixNanos::default());
+
+        let mut canceled = make_status_report(Some(cid.as_str()), "100", OrderStatus::Canceled);
+        canceled.filled_qty = Quantity::from("0.00004");
+        if closed {
+            super::dispatch_order_event(&canceled, &prior, &emitter, UnixNanos::default());
+        }
+
+        for event in drain_events(&mut rx) {
+            if let ExecutionEvent::Order(event) = event {
+                order.apply(event).unwrap();
+            }
+        }
+
+        let restored = WsDispatchState::new();
+        restored.restore_order(&order);
+
+        let outcome =
+            super::dispatch_order_event(&canceled, &restored, &emitter, UnixNanos::default());
+
+        if closed {
+            assert_eq!(outcome, super::DispatchOutcome::Skip);
+            assert!(drain_events(&mut rx).is_empty());
+            assert_eq!(
+                super::dispatch_order_fill(&prior_fill, &restored, &emitter, UnixNanos::default()),
+                super::DispatchOutcome::Skip,
+            );
+            let late = make_fill_report_with_qty(
+                Some(cid.as_str()),
+                "100",
+                "T-LATE",
+                Quantity::from("0.00001"),
+            );
+            assert_eq!(
+                super::dispatch_order_fill(&late, &restored, &emitter, UnixNanos::default()),
+                super::DispatchOutcome::External,
+            );
+        } else {
+            assert_eq!(outcome, super::DispatchOutcome::Tracked);
+            assert!(matches!(
+                drain_events(&mut rx).as_slice(),
+                [ExecutionEvent::Order(OrderEventAny::Canceled(_))]
+            ));
+        }
+
+        assert!(futures_util::FutureExt::now_or_never(restored.recv_released_cancels()).is_none());
+        assert!(restored.lookup_context(&cid).is_none());
     }
 
     fn assert_fills_preserved(

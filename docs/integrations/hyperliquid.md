@@ -1278,9 +1278,11 @@ The adapter preserves this venue rejection as `OrderRejected`. It does not synth
 cancels only the unfilled remainder.
 
 For tracked orders, a terminal rejection after a partial fill closes the unfilled remainder
-with `OrderCanceled`. If the status reports fills that have not arrived, the adapter waits
-for those fills before closing the order. Unique fills received after closure still reconcile
-with their venue quantities and commissions.
+with `OrderCanceled`. If a cancellation or rejection reports fills that have not arrived, the
+adapter waits up to five seconds for those fills before closing the order. The wait extends
+while the WebSocket is disconnected and until reconnect recovery finishes replaying missed
+fills. Unique fills received after closure still reconcile with their venue quantities and
+commissions.
 :::
 
 ### Execution instructions

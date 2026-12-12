@@ -3295,6 +3295,107 @@ async fn test_reconnect_follow_up_recovers_retained_window_after_lagging_initial
 
 #[rstest]
 #[tokio::test(flavor = "multi_thread")]
+async fn test_reconnect_follow_up_fill_precedes_resumed_partial_cancel() {
+    // A partial cancel streamed after a reconnect waits for the follow-up read, even when that
+    // read outlasts the pending-cancel timeout.
+    let state = TestServerState::default();
+    let addr = start_mock_server(state.clone()).await;
+    let registry = SocketReconnectRegistry::default();
+    let (mut client, mut rx, cache) = registry.scope(|| create_test_execution_client(addr));
+    add_test_account_to_cache(&cache, AccountId::from("HYPERLIQUID-001"));
+    client.start().unwrap();
+    client.connect().await.unwrap();
+    let order = submit_resting_limit_order(&client, &mut rx, &cache, "O-RECONNECT-PARTIAL").await;
+    let ts_ms = get_atomic_clock_realtime().get_time_ns().as_millis();
+    let (canceled, fill) = partial_cancel_and_fill(order.client_order_id(), ts_ms);
+
+    *state.frame_after_user_events_ack.lock().await = Some(order_updates_frame(&[canceled]));
+    state.pause_next_user_fills.store(true, Ordering::Release);
+    request_user_streams_reconnect(&registry);
+    tokio::time::timeout(Duration::from_secs(10), state.info_started.notified())
+        .await
+        .unwrap();
+
+    // Arm the follow-up pause before letting the empty initial read succeed
+    state.pause_next_user_fills.store(true, Ordering::Release);
+    state.info_release.notify_one();
+    tokio::time::timeout(Duration::from_secs(10), state.info_started.notified())
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    *state.user_fills_response.lock().await = Some(json!([fill]));
+    state.info_release.notify_one();
+    let events =
+        recv_order_events_until(&mut rx, |event| matches!(event, OrderEventAny::Canceled(_))).await;
+
+    let [
+        OrderEventAny::Accepted(_),
+        OrderEventAny::Filled(filled),
+        OrderEventAny::Canceled(canceled),
+    ] = events.as_slice()
+    else {
+        panic!("expected the fill before the cancel: {events:?}");
+    };
+    assert_eq!(
+        filled.last_qty.as_decimal(),
+        rust_decimal_macros::dec!(0.00004)
+    );
+    assert_eq!(canceled.client_order_id, order.client_order_id());
+
+    client.disconnect().await.unwrap();
+}
+
+#[rstest]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_partial_cancel_waits_out_stream_outage() {
+    // A partial cancel waits while the stream is down, so reconnect recovery replays its fill first
+    let state = TestServerState::default();
+    let addr = start_mock_server(state.clone()).await;
+    let registry = SocketReconnectRegistry::default();
+    let (mut client, mut rx, cache) = registry.scope(|| create_test_execution_client(addr));
+    add_test_account_to_cache(&cache, AccountId::from("HYPERLIQUID-001"));
+    client.start().unwrap();
+    client.connect().await.unwrap();
+    let order = submit_resting_limit_order(&client, &mut rx, &cache, "O-OUTAGE-PARTIAL").await;
+    let ts_ms = get_atomic_clock_realtime().get_time_ns().as_millis();
+    let (canceled, fill) = partial_cancel_and_fill(order.client_order_id(), ts_ms);
+
+    state
+        .stream_frames
+        .send(order_updates_frame(&[
+            canceled,
+            external_canceled_order(998, ts_ms),
+        ]))
+        .unwrap();
+    let parked = recv_order_report(&mut rx, "998").await;
+    state.reject_ws_connections.store(true, Ordering::Relaxed);
+    request_user_streams_reconnect(&registry);
+    // Keep the stream down past the pending-cancel timeout
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    *state.user_fills_response.lock().await = Some(json!([fill]));
+    state.reject_ws_connections.store(false, Ordering::Relaxed);
+    let events =
+        recv_order_events_until(&mut rx, |event| matches!(event, OrderEventAny::Canceled(_))).await;
+
+    let [
+        OrderEventAny::Accepted(_),
+        OrderEventAny::Filled(filled),
+        OrderEventAny::Canceled(_),
+    ] = events.as_slice()
+    else {
+        panic!("expected the fill before the cancel: {events:?}");
+    };
+    assert_eq!(parked, vec![]);
+    assert_eq!(
+        filled.last_qty.as_decimal(),
+        rust_decimal_macros::dec!(0.00004)
+    );
+
+    client.disconnect().await.unwrap();
+}
+
+#[rstest]
+#[tokio::test(flavor = "multi_thread")]
 async fn test_reconnect_older_follow_up_preserves_newer_failed_window() {
     let state = TestServerState::default();
     let addr = start_mock_server(state.clone()).await;
@@ -4553,6 +4654,24 @@ fn external_canceled_order(oid: u64, ts_ms: u64) -> Value {
     order["status"] = json!("canceled");
     order["statusTimestamp"] = json!(ts_ms);
     order
+}
+
+// The resting test order's cancel after a partial fill, and that fill
+fn partial_cancel_and_fill(client_order_id: ClientOrderId, ts_ms: u64) -> (Value, Value) {
+    let cloid = Cloid::from_client_order_id(client_order_id).to_hex();
+    let mut canceled = historical_order("BTC", 12345);
+    canceled["order"]["limitPx"] = json!("56730.0");
+    canceled["order"]["origSz"] = json!("0.0001");
+    canceled["order"]["sz"] = json!("0.00006");
+    canceled["order"]["cloid"] = json!(cloid);
+    canceled["status"] = json!("canceled");
+    canceled["statusTimestamp"] = json!(ts_ms);
+    let mut fill = user_fill("BTC", 12345);
+    fill["px"] = json!("56730.0");
+    fill["sz"] = json!("0.00004");
+    fill["time"] = json!(ts_ms);
+    fill["cloid"] = json!(cloid);
+    (canceled, fill)
 }
 
 // Returns the order events emitted before the report
