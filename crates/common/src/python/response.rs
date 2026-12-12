@@ -47,10 +47,11 @@ use ustr::Ustr;
 use crate::{
     actor::{
         DataActor, DataActorNative, ResponseScope, callbacks_queued,
+        data_actor::deliver_actor,
         indicators::Indicators,
         registry::{ActorEntry, DetachedCallback, try_get_actor_unchecked},
     },
-    component::ComponentAccessError,
+    component::{Component, ComponentAccessError},
     messages::data::{DataResponse, DataResponseEnvelope},
     msgbus::TypedHandler,
     python::{
@@ -197,6 +198,7 @@ where
             if current {
                 dispatch_completion(py, instance.as_ref(), wrapper, None);
                 dispatch_callback::<T>(actor_id, &scope, envelope, callback.as_ref());
+                release_held_bars::<T>(actor_id);
             }
 
             scope.leave();
@@ -548,6 +550,7 @@ enum ResponseStage {
     Payload,
     Completion,
     Callback,
+    Release,
     Groups,
     GroupCallback,
 }
@@ -613,13 +616,22 @@ where
                 }
                 ResponseStage::Callback => {
                     let scope = self.scope.as_ref()?;
-                    self.stage = ResponseStage::Groups;
+                    self.stage = ResponseStage::Release;
 
                     if self.callback.is_some()
                         && self.envelope.completed()
                         && core.is_response_current(scope)
                     {
                         return Some(ResponseInvocation::Callback);
+                    }
+                }
+                ResponseStage::Release => {
+                    self.stage = ResponseStage::Groups;
+
+                    // The hold took every bar of its types published since it opened, so none queued
+                    // ahead of the response can overtake these
+                    while let Some(bar) = core.next_released_bar() {
+                        T::queue(self.actor_id, &bar, T::handle_bar);
                     }
                 }
                 ResponseStage::Groups => {
@@ -725,6 +737,18 @@ where
                 }
             }
         });
+    }
+}
+
+// Delivers the live bars a completed request released, each through the live bar route
+fn release_held_bars<T>(actor_id: Ustr)
+where
+    T: DataActor + DataActorNative + Component + Debug + 'static,
+{
+    while let Some(bar) =
+        try_get_actor_unchecked::<T>(&actor_id).and_then(|actor| actor.core().next_released_bar())
+    {
+        deliver_actor(actor_id, &bar, "bar", T::handle_bar);
     }
 }
 
