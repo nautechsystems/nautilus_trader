@@ -798,6 +798,7 @@ pub(super) async fn handle_historical_bars_subscription(
     } else {
         TradingHours::Extended
     };
+    let bar_size = bar_type_to_historical_bar_size(bar_type)?;
 
     run_stream(
         &context,
@@ -814,7 +815,7 @@ pub(super) async fn handle_historical_bars_subscription(
                 );
                 context
                     .client
-                    .historical_data(&contract, bar_type_to_historical_bar_size(bar_type)?)
+                    .historical_data(&contract, bar_size)
                     .duration(duration)
                     .what_to_show(what_to_show)
                     .trading_hours(trading_hours)
@@ -2627,7 +2628,7 @@ mod tests {
     };
     use crate::{
         data::convert::IbPriceConverter,
-        stubs::{ChannelSubscription, currency_pair},
+        stubs::{ChannelSubscription, IbExchange, currency_pair, with_ib_replay},
     };
 
     impl<T: Send + 'static> CancellableStream for ChannelSubscription<T> {
@@ -2690,6 +2691,48 @@ mod tests {
         );
 
         assert_eq!(duration, 18_000.seconds());
+    }
+
+    #[tokio::test]
+    async fn test_historical_bars_subscription_fails_on_unsupported_bar_size() {
+        let mut exchanges: Vec<IbExchange> = serde_json::from_str(include_str!(
+            "../../test_data/historical_bar_responses.json"
+        ))
+        .unwrap();
+        exchanges.truncate(1); // Start API
+        let (data_sender, _receiver) = tokio::sync::mpsc::unbounded_channel::<DataEvent>();
+
+        let result = with_ib_replay(exchanges, async |ib| {
+            let subscription = super::handle_historical_bars_subscription(
+                ib,
+                ibapi::contracts::Contract::stock("AAPL").build(),
+                BarType::from("AAPL.NASDAQ-4-MINUTE-LAST-EXTERNAL"),
+                ibapi::market_data::historical::WhatToShow::Trades,
+                IbPriceConverter::new(2),
+                0,
+                false,
+                None,
+                data_sender.into(),
+                false,
+                get_atomic_clock_realtime(),
+                CancellationToken::new(),
+                Arc::new(DataFarmConnectionState::default()),
+                StreamConfig::new(
+                    ClientId::from("IB-DATA-17"),
+                    &crate::config::InteractiveBrokersDataClientConfig::default(),
+                ),
+            );
+
+            // A retried subscription would still be waiting out its first retry delay
+            tokio::time::timeout(Duration::from_millis(500), subscription).await
+        })
+        .await;
+
+        let e = result.unwrap().unwrap_err();
+        assert_eq!(
+            e.to_string(),
+            "Unsupported bar aggregation/step combination: Minute/4"
+        );
     }
 
     #[rstest]
