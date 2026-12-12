@@ -1721,6 +1721,12 @@ configured with `ResolveLocally` before creating clients.
 In the integration guide, explain why local closure is unsafe and how later venue evidence can resolve
 the order. See [Lighter outcome recovery](../integrations/lighter.md#outcome-recovery).
 
+During shutdown, the node records retained submissions that still lack a native outcome or venue
+confirmation before disconnecting clients. When investigating a close, use the original client order ID
+to distinguish rejection before transmission, missing or queued venue evidence, and failure to apply evidence
+that was eligible when the node recorded the result. See
+[Submission recovery at shutdown](../concepts/live.md#submission-recovery-at-shutdown) for the ordering rules.
+
 ### Naming the evidence classes
 
 Use consistent names so command failure classifications can be compared across adapters and the

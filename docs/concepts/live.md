@@ -96,24 +96,47 @@ reconciliation, or trader startup failures abort startup and follow the coordina
 
 ### Submission recovery at shutdown
 
-Rust `LiveNode::stop`, `run`, and `run_with_mode`, and Python `run_async()` use the same submission recovery
-boundary:
+During normal shutdown, Rust `LiveNode::stop`, `run`, and `run_with_mode`, and Python `run_async()`
+use the same submission recovery boundary:
 
-1. During `delay_post_stop`, the node continues processing venue evidence and native managed-exit timers
-   without starting new reconciliation queries.
-1. At the end of that window, any retained submission without a native outcome or venue confirmation makes
-   shutdown return an error. The error lists the unresolved client order IDs.
+1. During `delay_post_stop`, the node continues processing venue evidence and native managed-exit timers.
+   The run loop stops scheduling new reconciliation checks. Checks already in progress can still collect reports.
+1. Before disconnecting clients, the node records which retained submissions still lack a native outcome
+   or venue confirmation. If any remain unresolved, shutdown returns an error listing their client order IDs.
 1. Clients disconnect and the kernel stops even when recovery is incomplete.
 
-Evidence drained after this boundary cannot change the recorded shutdown result.
+`delay_post_stop` defaults to 10 seconds. In Python, set `delay_post_stop_secs` to configure it.
+A value of zero skips the grace period. A longer delay gives stream updates and reports from checks
+already in progress more time to reach the node. If the private stream misses a fill, the node can infer
+the filled quantity from an order status report when the adapter permits inference. Adapters that require
+authoritative fills need venue fill events or fill reports.
+
+The run loop can apply retained targeted order reports after the timer expires and before recording
+unresolved submissions. If the run loop already collected the completed result, it must have dispatched
+every execution event queued when it collected that result. If collection is still in progress, the
+execution queue must be empty when the node cancels the task. If the required events remain queued,
+the node discards the reports and logs `Skipping order reconciliation at shutdown`.
+Later drains can update the cache without changing the recorded shutdown result. See
+[Report application and shutdown](execution/reconciliation_runtime.md#report-application-and-shutdown).
+
+If the run loop exits on a [fatal callback failure](callback_queueing.md#limits-and-failures), it skips
+the remaining grace period, further managed-exit work, and the final drain. The node discards retained
+reports and disconnects clients. The shutdown error reports the callback failure and any unresolved
+client order IDs, even if venue evidence for those orders was still queued.
 
 This applies to the default `RetainUnresolved` policy and to clients which require submission retention when
 `ResolveLocally` is selected, including submissions whose recovery budget has not yet exhausted. Polymarket
 requires retention automatically, so its callers can receive this error even when local resolution is selected.
 
 Submission acknowledgement ends submission recovery. It does not prove that an accepted order's cancel or
-update completed, or that positions are flat. Managed exit keeps its existing attempt budget, and this result
-does not extend cleanup beyond `delay_post_stop` or implement recovery across restarts. See
+update completed, or that positions are flat. For example, a close rejected before transmission can leave a
+position open even when shutdown succeeds. If your workflow must finish flat, prevent new exposure,
+resolve outstanding orders, and verify positions at the venue after shutdown.
+
+The node waits for managed exit within the grace period and preserves its existing attempt budget.
+Client disconnection has its own timeout. On normal shutdown, the final drain follows disconnection.
+Submission recovery state belongs to the current session. Startup reconciliation on restart runs
+independently. See
 [submission recovery](execution/reconciliation.md#submission-recovery) for identity and query-budget rules.
 
 ## Hosted event loops
