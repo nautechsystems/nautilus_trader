@@ -36,6 +36,7 @@ pub(crate) mod access;
 mod dispatch;
 mod requests;
 mod storage;
+mod warmup_buffer;
 
 #[cfg(test)]
 pub(crate) mod tests;

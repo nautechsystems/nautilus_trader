@@ -3556,7 +3556,7 @@ mod tests {
         msgbus::{
             self, MessageBus, MessagingSwitchboard, get_message_bus,
             stubs::get_typed_into_message_saving_handler,
-            switchboard::{get_quotes_topic, get_trades_topic},
+            switchboard::{get_bars_topic, get_quotes_topic, get_trades_topic},
         },
         python::{entry::direct_call_error, wrappers::get_python_wrapper},
         runner::{SyncDataCommandSender, SystemChannel, set_data_cmd_sender},
@@ -9649,5 +9649,248 @@ class OwnerIndicator:
         );
 
         DataResponse::Quotes(response)
+    }
+
+    const BAR_WARMUP_CODE: &std::ffi::CStr = c_str!(
+        r#"
+MINUTE = 60_000_000_000
+AFTER_RESPONSE = []
+
+class BarWarmupActor:
+    def __init__(self):
+        self.events = []
+    def on_start(self):
+        pass
+    def on_bar(self, bar):
+        self.events.append(("live", bar.ts_event // MINUTE))
+    def on_historical_bars(self, bars):
+        self.events.append(("history", [bar.ts_event // MINUTE for bar in bars]))
+    def on_data_response(self, response):
+        self.events.append(("response", response.completed, response.failure_reason))
+        for hook in AFTER_RESPONSE:
+            hook()
+
+class BarWarmupIndicator:
+    initialized = True
+    def __init__(self, events):
+        self.events = events
+    def handle_bar(self, bar):
+        self.events.append(("indicator", bar.ts_event // MINUTE))
+
+def unsubscribe_on_response(actor, bar_type):
+    AFTER_RESPONSE.append(lambda: actor.unsubscribe_bars(bar_type))
+
+def released(first, last):
+    return [(kind, minute) for minute in range(first, last + 1) for kind in ("indicator", "live")]
+"#
+    );
+
+    // Registers and starts a Python actor whose indicator and hooks append to one list
+    fn start_python_bar_warmup(
+        py: Python<'_>,
+        clock: Rc<RefCell<VirtualClock>>,
+        cache: Rc<RefCell<Cache>>,
+        trader_id: TraderId,
+        bar_type: BarType,
+    ) -> (Py<PyDataActor>, Bound<'_, PyModule>, Bound<'_, PyAny>) {
+        clear_callbacks().unwrap();
+        *get_message_bus().borrow_mut() = MessageBus::default();
+        let actor = Py::new(py, create_registered_actor(clock, cache, trader_id)).unwrap();
+        let module = PyModule::from_code(
+            py,
+            BAR_WARMUP_CODE,
+            c_str!("bar_warmup.py"),
+            c_str!("bar_warmup"),
+        )
+        .unwrap();
+        let instance = module.getattr("BarWarmupActor").unwrap().call0().unwrap();
+        let events = instance.getattr("events").unwrap();
+        let indicator = module
+            .getattr("BarWarmupIndicator")
+            .unwrap()
+            .call1((&events,))
+            .unwrap();
+        actor.borrow_mut(py).set_python_instance(&instance).unwrap();
+        actor.borrow(py).register_in_global_registries().unwrap();
+        register_data_engine_endpoint();
+        actor.bind(py).call_method0("start").unwrap();
+        actor
+            .bind(py)
+            .call_method1("register_indicator_for_bars", (bar_type, &indicator))
+            .unwrap();
+        actor
+            .bind(py)
+            .call_method1("subscribe_bars", (bar_type,))
+            .unwrap();
+        (actor, module, events)
+    }
+
+    fn request_python_warmup_bars(
+        py: Python<'_>,
+        actor: &Py<PyDataActor>,
+        bar_type: BarType,
+    ) -> UUID4 {
+        let params = PyDict::new(py);
+        params.set_item("update_subscriptions", true).unwrap();
+        let kwargs = PyDict::new(py);
+        kwargs.set_item("params", params).unwrap();
+        actor
+            .bind(py)
+            .call_method("request_bars", (bar_type,), Some(&kwargs))
+            .unwrap()
+            .extract::<String>()
+            .unwrap()
+            .parse()
+            .unwrap()
+    }
+
+    fn python_warmup_bar(bar_type: BarType, minute: u64) -> Bar {
+        const MINUTE_NS: u64 = 60_000_000_000;
+        Bar {
+            bar_type,
+            ts_event: UnixNanos::from(minute * MINUTE_NS),
+            ts_init: UnixNanos::from(minute * MINUTE_NS + 1_000),
+            ..sample_bar()
+        }
+    }
+
+    #[rstest]
+    #[case::completes(
+        false,
+        None,
+        "[('indicator', 1), ('indicator', 2), ('history', [1, 2]), ('response', True, None), \
+         ('indicator', 4), ('live', 4), ('indicator', 5), ('live', 5)]"
+    )]
+    #[case::completes_queued(
+        true,
+        None,
+        "[('indicator', 1), ('indicator', 2), ('history', [1, 2]), ('response', True, None), \
+         ('indicator', 4), ('live', 4), ('indicator', 5), ('live', 5)]"
+    )]
+    #[case::fails(
+        false,
+        Some("venue unavailable"),
+        "[('indicator', 1), ('indicator', 2), ('history', [1, 2]), \
+         ('response', True, 'venue unavailable'), ('indicator', 4), ('live', 4), \
+         ('indicator', 5), ('live', 5)]"
+    )]
+    fn test_python_update_subscriptions_bar_request_orders_live_bars_after_history(
+        #[case] queued: bool,
+        #[case] failure: Option<&str>,
+        #[case] expected: &str,
+        clock: Rc<RefCell<VirtualClock>>,
+        cache: Rc<RefCell<Cache>>,
+        trader_id: TraderId,
+        bar_type: BarType,
+    ) {
+        Python::initialize();
+        Python::attach(|py| {
+            let (actor, _module, events) =
+                start_python_bar_warmup(py, clock, cache, trader_id, bar_type);
+            let root = request_python_warmup_bars(py, &actor, bar_type);
+            let response = DataResponse::Bars(BarsResponse::new(
+                root,
+                ClientId::new("HISTORY"),
+                bar_type,
+                vec![
+                    python_warmup_bar(bar_type, 1),
+                    python_warmup_bar(bar_type, 2),
+                ],
+                None,
+                None,
+                UnixNanos::from(47),
+                None,
+            ));
+            let envelope = match failure {
+                Some(reason) => {
+                    DataResponseEnvelope::new(response, true, None).with_failure(reason.to_string())
+                }
+                None => DataResponseEnvelope::new(response, true, None),
+            };
+            let topic = get_bars_topic(bar_type);
+
+            respond(queued, || {
+                msgbus::publish_bar(topic, &python_warmup_bar(bar_type, 4));
+                msgbus::send_response_envelope(&envelope);
+                msgbus::publish_bar(topic, &python_warmup_bar(bar_type, 5));
+            });
+
+            assert_eq!(events.repr().unwrap().to_string(), expected);
+        });
+    }
+
+    #[rstest]
+    fn test_python_update_subscriptions_bar_unsubscribe_in_response_hook_drops_held_bars(
+        #[values(false, true)] queued: bool,
+        clock: Rc<RefCell<VirtualClock>>,
+        cache: Rc<RefCell<Cache>>,
+        trader_id: TraderId,
+        bar_type: BarType,
+    ) {
+        Python::initialize();
+        Python::attach(|py| {
+            let (actor, module, events) =
+                start_python_bar_warmup(py, clock, cache, trader_id, bar_type);
+            module
+                .getattr("unsubscribe_on_response")
+                .unwrap()
+                .call1((actor.bind(py), bar_type))
+                .unwrap();
+            let root = request_python_warmup_bars(py, &actor, bar_type);
+            let envelope = DataResponseEnvelope::terminal(root, None);
+            let topic = get_bars_topic(bar_type);
+
+            respond(queued, || {
+                msgbus::publish_bar(topic, &python_warmup_bar(bar_type, 4));
+                msgbus::send_response_envelope(&envelope);
+            });
+
+            assert_eq!(
+                events.repr().unwrap().to_string(),
+                "[('response', True, None)]"
+            );
+        });
+    }
+
+    #[rstest]
+    fn test_python_update_subscriptions_bar_hold_limit_fails_request_before_releasing(
+        #[values(false, true)] queued: bool,
+        clock: Rc<RefCell<VirtualClock>>,
+        cache: Rc<RefCell<Cache>>,
+        trader_id: TraderId,
+        bar_type: BarType,
+    ) {
+        // The documented hold limit for one bar type
+        const HOLD_LIMIT: u64 = 10_000;
+
+        Python::initialize();
+        Python::attach(|py| {
+            let (actor, module, events) =
+                start_python_bar_warmup(py, clock, cache, trader_id, bar_type);
+            request_python_warmup_bars(py, &actor, bar_type);
+            let topic = get_bars_topic(bar_type);
+            let queued_delivery = queued.then(QueuedCallbackScope::enter);
+
+            for minute in 1..=HOLD_LIMIT + 1 {
+                msgbus::publish_bar(topic, &python_warmup_bar(bar_type, minute));
+            }
+            let pending = drain_callbacks(8 * HOLD_LIMIT as usize);
+            drop(queued_delivery);
+
+            let first = events.get_item(0).unwrap();
+            let released = module
+                .getattr("released")
+                .unwrap()
+                .call1((1, HOLD_LIMIT + 1))
+                .unwrap();
+            let rest = events
+                .get_item(pyo3::types::PySlice::new(py, 1, isize::MAX, 1))
+                .unwrap();
+            assert_eq!(pending, Ok(false));
+            assert_eq!(first.get_item(0).unwrap().to_string(), "response");
+            assert!(first.get_item(1).unwrap().extract::<bool>().unwrap());
+            assert!(!first.get_item(2).unwrap().is_none());
+            assert!(rest.eq(released).unwrap());
+        });
     }
 }

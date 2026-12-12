@@ -55,6 +55,7 @@ use super::{
         ActorEntry, actor_exists, advance_lifecycle, reserve_actor, try_get_actor_unchecked,
     },
     storage::Payload,
+    warmup_buffer::WarmupBuffer,
 };
 #[cfg(feature = "defi")]
 use crate::defi;
@@ -1316,9 +1317,12 @@ pub trait DataActor {
     }
 
     /// Handles a historical payload before its generic completion hook.
+    ///
+    /// After the completion hook, delivers the live bars a completed `update_subscriptions` request
+    /// held.
     fn handle_response(&mut self, envelope: &DataResponseEnvelope)
     where
-        Self: DataActorNative,
+        Self: DataActorNative + Component,
     {
         let Some(scope) = self.core().begin_response(envelope.correlation_id()) else {
             return;
@@ -1344,6 +1348,10 @@ pub trait DataActor {
             && let Err(e) = self.on_data_response(envelope)
         {
             log_error(&e);
+        }
+
+        while let Some(bar) = self.core().next_released_bar() {
+            self.handle_bar(&bar);
         }
 
         drop(scope);
@@ -1990,8 +1998,11 @@ pub trait DataActor {
         Self: 'static + Debug + Sized,
     {
         let actor_id = self.core().actor_id().inner();
+        let warmup = self.core().bar_warmup.clone();
         let handler = TypedHandler::from(move |bar: &Bar| {
-            deliver_actor(actor_id, bar, "bar", Self::handle_bar);
+            if !warmup.hold(bar) {
+                deliver_actor(actor_id, bar, "bar", Self::handle_bar);
+            }
         });
 
         DataActorCore::subscribe_bars(self.core_mut(), handler, bar_types, client_id, params)
@@ -3176,6 +3187,9 @@ pub trait DataActor {
 
     /// Request historical [`Bar`] data for the given `bar_types`.
     ///
+    /// With `update_subscriptions` set in `params`, live bars of the requested time bar types wait
+    /// until the request completes and then follow its completion hook.
+    ///
     /// # Errors
     ///
     /// Returns an error if input parameters are invalid.
@@ -3456,6 +3470,7 @@ pub struct DataActorCore {
     indicators: Indicators,
     warning_events: AHashSet<String>, // TODO: TBD
     requests: RefCell<RequestLifecycle>,
+    bar_warmup: WarmupBuffer<Bar>,
     signal_classes: AHashMap<String, String>,
     #[cfg(feature = "defi")]
     block_handlers: AHashMap<MStr<Topic>, Subscription<TypedHandler<Block>>>,
@@ -4408,6 +4423,7 @@ impl DataActorCore {
             indicators: Indicators::default(),
             warning_events: AHashSet::new(),
             requests: RefCell::new(RequestLifecycle::default()),
+            bar_warmup: WarmupBuffer::default(),
             signal_classes: AHashMap::new(),
             #[cfg(feature = "defi")]
             block_handlers: AHashMap::new(),
@@ -6255,6 +6271,9 @@ impl DataActorCore {
         self.check_registered();
         let bar_types = bar_types.into_bar_types()?;
         ensure_routable_bar_types(&bar_types, client_id.is_some())?;
+        for bar_type in &bar_types {
+            self.bar_warmup.drop_held(bar_type);
+        }
         let retained = bar_types
             .into_iter()
             .filter_map(|bar_type| self.remove_bar_subscription(bar_type))
@@ -6833,6 +6852,15 @@ impl DataActorCore {
         check_timestamps(now, start, end)?;
 
         let request_id = UUID4::new();
+        let update_subscriptions = params
+            .as_ref()
+            .and_then(|params| params.get_bool("update_subscriptions"))
+            .unwrap_or(false);
+        let held_bar_types: Vec<_> = bar_types
+            .iter()
+            .copied()
+            .filter(|bar_type| update_subscriptions && bar_type.spec().is_time_aggregated())
+            .collect();
 
         let command = RequestCommand::Bars(RequestBars {
             bar_types,
@@ -6846,6 +6874,7 @@ impl DataActorCore {
         });
 
         self.register_request_handler(command.request_id(), handler)?;
+        self.bar_warmup.open(request_id, held_bar_types);
 
         self.send_data_cmd(DataCommand::Request(command));
 
@@ -6945,7 +6974,16 @@ impl DataActorCore {
         response: &DataResponseEnvelope,
         scope: &ResponseScope,
     ) -> bool {
-        self.requests.borrow_mut().complete(response, scope)
+        if !self.requests.borrow_mut().complete(response, scope) {
+            return false;
+        }
+
+        self.bar_warmup.complete(response);
+        true
+    }
+
+    pub(crate) fn next_released_bar(&self) -> Option<Bar> {
+        self.bar_warmup.next_released()
     }
 
     pub(crate) fn next_group_response(
@@ -6959,6 +6997,7 @@ impl DataActorCore {
 
     // Returns the handlers of the cleared requests, whose destruction can run author code
     fn clear_pending_requests(&self) -> Vec<TypedHandler<DataResponseEnvelope>> {
+        self.bar_warmup.clear();
         let (ids, mut handlers) = self.requests.borrow_mut().clear();
         let bus = get_message_bus();
         let mut bus = bus.borrow_mut();
@@ -7060,7 +7099,7 @@ impl DataActorNative for DataActorCore {
     }
 }
 
-fn deliver_actor<T, E>(actor_id: Ustr, event: &E, route: &str, handler: fn(&mut T, &E))
+pub(crate) fn deliver_actor<T, E>(actor_id: Ustr, event: &E, route: &str, handler: fn(&mut T, &E))
 where
     T: DataActor + DataActorNative + Debug + 'static,
     E: Payload,
