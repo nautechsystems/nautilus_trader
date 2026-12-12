@@ -10458,6 +10458,13 @@ async fn test_account_all_positions_flat_snapshot_clears_cache_and_emits_flat_re
             "type": "subscribed/account_all_positions",
             "channel": format!("account_all_positions:{TEST_ACCOUNT_INDEX}"),
             "positions": {},
+            "bo_positions": {"4206": {
+                "market_id": 4206,
+                "sign": 1,
+                "size": "100.0000",
+                "entry_quote": "51.000000",
+                "avg_entry_price": "0.51",
+            }},
             "shares": [],
             "last_funding_round": null,
             "last_funding_discount": null,
@@ -12284,6 +12291,18 @@ async fn test_account_tx_confirms_modify_without_rest(
     transaction["channel"] = json!(format!("account_tx:{TEST_ACCOUNT_INDEX}"));
     transaction["txs"][0]["hash"] = json!(format!("0X{}", hash.to_uppercase()));
     transaction["txs"][0]["info"] = json!(info.to_string());
+    transaction["txs"][0]["transaction_time"] = json!(1_777_941_383_577_061_i64);
+    transaction["txs"].as_array_mut().unwrap().insert(
+        0,
+        json!({
+            "hash": "unrelated",
+            "status": 2,
+            "event_info": "",
+            "info": {"Nonce": 1},
+            "parent_hash": 42,
+            "expire_at": "not an integer",
+        }),
+    );
     let mut entry =
         account_all_orders_open_entry(index, venue.as_str(), &index.to_string(), TEST_ORDER_NONCE);
     state.push_frame(&json!({
@@ -12332,6 +12351,7 @@ async fn test_account_tx_confirms_modify_without_rest(
     assert_eq!(updated.quantity, Quantity::from("0.0100"));
     assert_eq!(updated.price, Some(Price::from("2400.00")));
     assert_eq!(updated.trigger_price, None);
+    assert_eq!(updated.ts_event, UnixNanos::from(1_777_941_383_576_000_000));
     assert!(!updated.reconciliation);
     assert_eq!(state.tx_calls.load(Ordering::Relaxed), calls_before);
     cache.borrow_mut().update_order(&event).unwrap();

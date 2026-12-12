@@ -323,6 +323,7 @@ async fn raw_client_sends_auth_only_in_header(
                     auth,
                     account_index: 712_440,
                     market_id: 3,
+                    market_type: None,
                 })
                 .await
                 .unwrap()
@@ -335,6 +336,7 @@ async fn raw_client_sends_auth_only_in_header(
                     auth,
                     account_index: 712_440,
                     market_id: None,
+                    market_type: None,
                     ask_filter: None,
                     between_timestamps: None,
                     cursor: None,
@@ -1851,6 +1853,58 @@ async fn domain_client_request_instrument_errors_when_not_found() {
 }
 
 #[tokio::test]
+async fn raw_client_get_account_preserves_pagination() {
+    let cursor = "page+/ token=&";
+
+    let base_url = spawn_server(Router::new().route(
+        "/api/v1/account",
+        get(
+            move |Query(params): Query<HashMap<String, String>>| async move {
+                let expected = HashMap::from([
+                    ("by".to_string(), "l1_address".to_string()),
+                    (
+                        "value".to_string(),
+                        "0x0000000000000000000000000000000000000000".to_string(),
+                    ),
+                    ("active_only".to_string(), "false".to_string()),
+                ]);
+
+                if params.contains_key("cursor") {
+                    let mut expected = expected;
+                    expected.insert("cursor".to_string(), cursor.to_string());
+                    assert_eq!(params, expected);
+                    serde_json::json!({"code": 200, "total": 0, "accounts": []}).to_string()
+                } else {
+                    assert_eq!(params, expected);
+                    let mut body: serde_json::Value = serde_json::from_str(HTTP_ACCOUNT).unwrap();
+                    body["next_cursor"] = cursor.into();
+                    body.to_string()
+                }
+            },
+        ),
+    ))
+    .await;
+
+    let client = raw_client(base_url);
+
+    let mut query = LighterAccountQuery {
+        by: LighterAccountLookup::L1Address,
+        value: "0x0000000000000000000000000000000000000000".to_string(),
+        cursor: None,
+        active_only: Some(false),
+    };
+
+    let first = client.get_account(&query).await.unwrap();
+    query.cursor = first.next_cursor.clone();
+    let last = client.get_account(&query).await.unwrap();
+
+    assert_eq!(first.accounts[0].account_index, 123_456);
+    assert_eq!(first.next_cursor.as_deref(), Some(cursor));
+    assert!(last.accounts.is_empty());
+    assert_eq!(last.next_cursor, None);
+}
+
+#[tokio::test]
 async fn domain_client_get_account_detail_queries_by_index_and_parses_first_account() {
     let base_url = spawn_server(Router::new().route("/api/v1/account", get(handle_account))).await;
     let client =
@@ -2488,6 +2542,8 @@ async fn handle_account_inactive_orders(
 async fn handle_account(Query(query): Query<LighterAccountQuery>) -> Response {
     assert_eq!(query.by, LighterAccountLookup::Index);
     assert_eq!(query.value, "123456");
+    assert_eq!(query.cursor, None);
+    assert_eq!(query.active_only, None);
     (StatusCode::OK, HTTP_ACCOUNT).into_response()
 }
 

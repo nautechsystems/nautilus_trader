@@ -8796,6 +8796,7 @@ impl LighterReportClient {
                 auth: Some(auth.clone()),
                 account_index: credential.account_index(),
                 market_id: market_index,
+                market_type: None,
             });
 
             let active = match self.http_client.get_account_active_orders(&query).await {
@@ -8878,6 +8879,7 @@ impl LighterReportClient {
                     auth: Some(auth.clone()),
                     account_index: credential.account_index(),
                     market_id: Some(market_id),
+                    market_type: None,
                     ask_filter: None,
                     between_timestamps: between_timestamps.clone(),
                     cursor: cursor.clone(),
@@ -9057,24 +9059,17 @@ async fn collect_fill_reports(
         );
 
         let query = Zeroizing::new(LighterTradesQuery {
-            authorization: None,
             auth: Some(auth.clone()),
             market_id,
             account_index: Some(credential.account_index()),
             order_index,
-            order_index_str: None,
-            integrator_account_index: None,
             sort_by: LighterTradeSortBy::Timestamp,
             sort_dir: Some(LighterSortDirection::Desc),
             cursor: cursor.clone(),
             // The venue's `from` parameter is not a timestamp lower bound
             // and can omit the newest trades when given an epoch value.
-            from_timestamp: None,
-            ask_filter: None,
-            role: None,
-            trade_type: None,
             limit: LIGHTER_REST_PAGE_SIZE,
-            aggregate: None,
+            ..Default::default()
         });
 
         let response = match http_client.get_trades(&query).await {
@@ -10481,6 +10476,7 @@ async fn collect_active_markets_from_inactive_orders(
             auth: Some(auth.clone()),
             account_index: credential.account_index(),
             market_id: None,
+            market_type: None,
             ask_filter: None,
             between_timestamps: between_timestamps.clone(),
             cursor: cursor.clone(),
@@ -12526,22 +12522,14 @@ async fn collect_terminal_trades(
     let auth = build_auth_token_for(&context.credential)?;
 
     let mut query = Zeroizing::new(LighterTradesQuery {
-        authorization: None,
         auth: Some(auth),
         market_id: Some(market_index),
         account_index: Some(context.credential.account_index()),
         order_index: Some(order_index),
-        order_index_str: None,
-        integrator_account_index: None,
         sort_by: LighterTradeSortBy::Timestamp,
         sort_dir: Some(LighterSortDirection::Desc),
-        cursor: None,
-        from_timestamp: None,
-        ask_filter: None,
-        role: None,
-        trade_type: None,
         limit: LIGHTER_REST_PAGE_SIZE,
-        aggregate: None,
+        ..Default::default()
     });
 
     let mut cursors = AHashSet::new();
@@ -20688,6 +20676,8 @@ mod tests {
             order_id: "281476929510110".to_string(),
             client_order_id: derived.to_string(),
             market_index: TEST_MARKET_INDEX,
+            market_kind: None,
+            market_symbol: None,
             owner_account_index: TEST_ACCOUNT_INDEX_I64,
             initial_base_amount: Decimal::from_str("0.0050").unwrap(),
             price: Decimal::from_str("2352.74").unwrap(),
@@ -20715,6 +20705,7 @@ mod tests {
             integrator_fee_collector_index: "0".to_string(),
             integrator_taker_fee: Decimal::ZERO,
             integrator_maker_fee: Decimal::ZERO,
+            order_flags: None,
             block_height: 227_535_532,
             timestamp: 1_777_941_383_576,
             created_at: 1_777_941_383_576,
@@ -20733,6 +20724,8 @@ mod tests {
             tx_hash: "000000128b1ee814".to_string(),
             trade_type: LighterTradeType::Trade,
             market_id: TEST_MARKET_INDEX,
+            market_kind: None,
+            market_symbol: None,
             size: Decimal::from_str("0.1336").unwrap(),
             price: Decimal::from_str("2352.73").unwrap(),
             usd_amount: Decimal::from_str("314.324728").unwrap(),
@@ -20766,15 +20759,23 @@ mod tests {
             block_height: 227_535_535,
             timestamp: 1_777_941_384_181,
             taker_fee: Some(196),
+            integrator_taker_fee: None,
+            integrator_taker_fee_collector_index: None,
             taker_position_size_before: None,
             taker_entry_quote_before: None,
             taker_initial_margin_fraction_before: None,
             taker_position_sign_changed: None,
+            taker_allocated_margin_usdc_before: None,
+            taker_allocated_margin_usdc_after: None,
             maker_fee: Some(28),
+            integrator_maker_fee: None,
+            integrator_maker_fee_collector_index: None,
             maker_position_size_before: None,
             maker_entry_quote_before: None,
             maker_initial_margin_fraction_before: None,
             maker_position_sign_changed: None,
+            maker_allocated_margin_usdc_before: None,
+            maker_allocated_margin_usdc_after: None,
             transaction_time: 1_777_941_384_181_586,
             ask_account_pnl: None,
             bid_account_pnl: None,
@@ -22271,6 +22272,16 @@ mod tests {
                         account_index: None,
                         api_key_index: None,
                         nonce: None,
+                        info: None,
+                        transaction_index: None,
+                        l1_address: None,
+                        expire_at: None,
+                        block_height: None,
+                        queued_at: None,
+                        executed_at: None,
+                        sequence_index: None,
+                        parent_hash: None,
+                        transaction_time: None,
                     }],
                     &context,
                 );
@@ -22872,6 +22883,8 @@ mod tests {
             order_id: "1".to_string(),
             client_order_id: "1".to_string(),
             market_index: 999, // not in registry
+            market_kind: None,
+            market_symbol: None,
             owner_account_index: TEST_ACCOUNT_INDEX_I64,
             initial_base_amount: Decimal::ZERO,
             price: Decimal::ZERO,
@@ -22899,6 +22912,7 @@ mod tests {
             integrator_fee_collector_index: "0".to_string(),
             integrator_taker_fee: Decimal::ZERO,
             integrator_maker_fee: Decimal::ZERO,
+            order_flags: None,
             block_height: 0,
             timestamp: 0,
             created_at: 0,
@@ -23879,6 +23893,16 @@ mod tests {
             account_index: Some(TEST_ACCOUNT_INDEX_I64),
             api_key_index: Some(TEST_API_KEY_INDEX),
             nonce: Some(nonce),
+            info: None,
+            transaction_index: None,
+            l1_address: None,
+            expire_at: None,
+            block_height: None,
+            queued_at: None,
+            executed_at: None,
+            sequence_index: None,
+            parent_hash: None,
+            transaction_time: None,
         };
 
         apply_create_supersession(&proof, &context);
@@ -23921,6 +23945,17 @@ mod tests {
             account_index: TEST_ACCOUNT_INDEX_I64,
             nonce: pending.nonce,
             api_key_index: pending.api_key_index,
+            transaction_index: None,
+            l1_address: None,
+            expire_at: None,
+            block_height: None,
+            queued_at: None,
+            executed_at: None,
+            sequence_index: None,
+            parent_hash: None,
+            transaction_time: None,
+            committed_at: None,
+            verified_at: None,
         }
     }
 
@@ -24224,6 +24259,16 @@ mod tests {
                 account_index: None,
                 api_key_index: None,
                 nonce: None,
+                info: None,
+                transaction_index: None,
+                l1_address: None,
+                expire_at: None,
+                block_height: None,
+                queued_at: None,
+                executed_at: None,
+                sequence_index: None,
+                parent_hash: None,
+                transaction_time: None,
             }],
             &acked_probe_context(&client),
         );
@@ -24278,6 +24323,16 @@ mod tests {
                 account_index: None,
                 api_key_index: None,
                 nonce: None,
+                info: None,
+                transaction_index: None,
+                l1_address: None,
+                expire_at: None,
+                block_height: None,
+                queued_at: None,
+                executed_at: None,
+                sequence_index: None,
+                parent_hash: None,
+                transaction_time: None,
             }],
             &acked_probe_context(&client),
         );
@@ -24551,6 +24606,17 @@ mod tests {
             account_index: TEST_ACCOUNT_INDEX_I64,
             nonce: TEST_SUBMISSION_NONCE,
             api_key_index: TEST_API_KEY_INDEX,
+            transaction_index: None,
+            l1_address: None,
+            expire_at: None,
+            block_height: None,
+            queued_at: None,
+            executed_at: None,
+            sequence_index: None,
+            parent_hash: None,
+            transaction_time: None,
+            committed_at: None,
+            verified_at: None,
         };
 
         let (http_client, server) = spawn_create_probe_server(&tx).await;
@@ -24623,6 +24689,17 @@ mod tests {
             account_index: TEST_ACCOUNT_INDEX_I64,
             nonce: TEST_SUBMISSION_NONCE,
             api_key_index: TEST_API_KEY_INDEX,
+            transaction_index: None,
+            l1_address: None,
+            expire_at: None,
+            block_height: None,
+            queued_at: None,
+            executed_at: None,
+            sequence_index: None,
+            parent_hash: None,
+            transaction_time: None,
+            committed_at: None,
+            verified_at: None,
         };
 
         match mismatch {
@@ -24718,6 +24795,17 @@ mod tests {
             account_index: TEST_ACCOUNT_INDEX_I64,
             nonce,
             api_key_index: TEST_API_KEY_INDEX,
+            transaction_index: None,
+            l1_address: None,
+            expire_at: None,
+            block_height: None,
+            queued_at: None,
+            executed_at: None,
+            sequence_index: None,
+            parent_hash: None,
+            transaction_time: None,
+            committed_at: None,
+            verified_at: None,
         };
 
         let (http_client, server) = spawn_create_probe_server(&receipt).await;
@@ -24819,6 +24907,17 @@ mod tests {
             account_index: TEST_ACCOUNT_INDEX_I64,
             nonce: TEST_SUBMISSION_NONCE,
             api_key_index: TEST_API_KEY_INDEX,
+            transaction_index: None,
+            l1_address: None,
+            expire_at: None,
+            block_height: None,
+            queued_at: None,
+            executed_at: None,
+            sequence_index: None,
+            parent_hash: None,
+            transaction_time: None,
+            committed_at: None,
+            verified_at: None,
         };
 
         let (http_client, server) = spawn_create_probe_server(&tx).await;
@@ -24877,6 +24976,17 @@ mod tests {
             account_index: TEST_ACCOUNT_INDEX_I64,
             nonce: 10,
             api_key_index: TEST_API_KEY_INDEX,
+            transaction_index: None,
+            l1_address: None,
+            expire_at: None,
+            block_height: None,
+            queued_at: None,
+            executed_at: None,
+            sequence_index: None,
+            parent_hash: None,
+            transaction_time: None,
+            committed_at: None,
+            verified_at: None,
         };
 
         assert!(
@@ -24978,6 +25088,17 @@ mod tests {
             account_index: TEST_ACCOUNT_INDEX_I64,
             nonce: 10,
             api_key_index: TEST_API_KEY_INDEX,
+            transaction_index: None,
+            l1_address: None,
+            expire_at: None,
+            block_height: None,
+            queued_at: None,
+            executed_at: None,
+            sequence_index: None,
+            parent_hash: None,
+            transaction_time: None,
+            committed_at: None,
+            verified_at: None,
         };
 
         let result = validate_acked_create_tx(
@@ -29052,6 +29173,16 @@ mod tests {
                     account_index: None,
                     api_key_index: None,
                     nonce: None,
+                    info: None,
+                    transaction_index: None,
+                    l1_address: None,
+                    expire_at: None,
+                    block_height: None,
+                    queued_at: None,
+                    executed_at: None,
+                    sequence_index: None,
+                    parent_hash: None,
+                    transaction_time: None,
                 }],
                 &acked_probe_context(&client),
             );
@@ -29359,6 +29490,16 @@ mod tests {
                     account_index: None,
                     api_key_index: None,
                     nonce: None,
+                    info: None,
+                    transaction_index: None,
+                    l1_address: None,
+                    expire_at: None,
+                    block_height: None,
+                    queued_at: None,
+                    executed_at: None,
+                    sequence_index: None,
+                    parent_hash: None,
+                    transaction_time: None,
                 }],
                 &context,
             );

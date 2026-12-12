@@ -3117,6 +3117,7 @@ pub(crate) async fn lookup_create_order_status_report(
         auth: Some(auth.clone()),
         account_index: credential.account_index(),
         market_id: market_index,
+        market_type: None,
     });
 
     let active = http_client
@@ -3377,6 +3378,7 @@ pub(crate) async fn collect_order_while_pending(
             auth: Some(auth.clone()),
             account_index: credential.account_index(),
             market_id: Some(market_index),
+            market_type: None,
             ask_filter: None,
             between_timestamps: None,
             cursor: cursor.clone(),
@@ -3426,6 +3428,7 @@ async fn collect_active_order(
         auth: Some(auth.clone()),
         account_index: credential.account_index(),
         market_id: market_index,
+        market_type: None,
     });
 
     let active = http_client

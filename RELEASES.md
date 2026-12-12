@@ -17,10 +17,12 @@ Released on TBD (UTC).
 - Added Derive `request_instruments` support for all listed instruments when `currencies` is empty
 - Added Hyperliquid `instrument_provider` filters by market type, base, quote, and symbol
 - Added Lighter Core ECDSA API key support for execution and private account streams
+- Added Lighter wire fields, account pagination, and trade, order, and candle query options
 
 ### Breaking Changes
 
 - Removed Architect AX `AxInstrument.state`; use `delisted_at` for delisting and `InstrumentStatus` for trading state
+- Removed Lighter `LighterSortDirection::Asc`. Use `Desc` or omit the sort direction
 - Changed backtest and live runs to deliver canonical actor, strategy, and execution algorithm event callbacks after the publishing operation completes
 - Changed fatal callback dispatch failures to stop strategies without a market exit. Check and manage venue exposure before restarting a live node
 - Changed handlers to read a cache that can hold later events; use the event payload for what the event did
@@ -41,6 +43,7 @@ Released on TBD (UTC).
 - Changed Kalshi to leave funding and trading status checks to the venue; expect `OrderRejected`, not `OrderDenied`
 - Changed Lighter `DAY` expiry to UTC midnight. Submit at least 301 s early and match nonzero expiries in native groups
 - Changed Lighter client order indexes from upgrading `ahash`. Reconcile submissions and save venue order IDs first
+- Changed Lighter wire models, including `LighterWsFrame` position variants. Initialize new optional fields
 - Changed price-derived order IDs from upgrading `ahash`. Replay old market-by-price data on its original build
 - Changed Kraken L3 order IDs from upgrading `ahash`. Use snapshots and deltas from one build
 - Changed `NO_PROXY` CIDRs from upgrading `ipnet`. Drop IPv4 leading zeros. IPv6 `::` must omit at least one group

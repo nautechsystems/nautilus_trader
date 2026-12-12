@@ -226,6 +226,7 @@ mod tests {
             locked_balance: Decimal::from_str(locked).unwrap(),
             margin_balance: Decimal::from_str(perp).unwrap(),
             margin_mode: Ustr::from("disabled"),
+            multiplier: None,
         }
     }
 
@@ -368,6 +369,7 @@ mod tests {
                 locked_balance: Decimal::from(2),
                 margin_balance: Decimal::ZERO,
                 margin_mode: Ustr::from("disabled"),
+                multiplier: None,
             },
         );
 
@@ -440,6 +442,7 @@ mod tests {
                 locked_balance: Decimal::ZERO,
                 margin_balance: Decimal::ZERO,
                 margin_mode: Ustr::default(),
+                multiplier: None,
             },
         );
 

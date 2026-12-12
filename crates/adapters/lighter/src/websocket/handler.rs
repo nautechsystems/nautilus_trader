@@ -3478,6 +3478,16 @@ mod tests {
                     account_index: None,
                     api_key_index: None,
                     nonce: None,
+                    info: None,
+                    transaction_index: None,
+                    l1_address: None,
+                    expire_at: None,
+                    block_height: None,
+                    queued_at: None,
+                    executed_at: None,
+                    sequence_index: None,
+                    parent_hash: None,
+                    transaction_time: None,
                 }]
             );
         } else {

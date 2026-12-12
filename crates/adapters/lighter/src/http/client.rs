@@ -987,6 +987,8 @@ impl LighterHttpClient {
         let query = LighterAccountQuery {
             by: LighterAccountLookup::Index,
             value: account_index.to_string(),
+            cursor: None,
+            active_only: None,
         };
 
         self.inner
@@ -1274,6 +1276,7 @@ impl LighterHttpClient {
                 end_timestamp: window_end_ms,
                 count_back: i64::from(LIGHTER_CANDLES_MAX_LIMIT),
                 set_timestamp_to_end: Some(false),
+                merge_mark_price: None,
             };
 
             let response = self.get_candles(&query).await?;
