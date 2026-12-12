@@ -3078,6 +3078,8 @@ impl HyperliquidExecutionClient {
             // stalled stream cannot push the recovery window past events lost after it.
             let mut ts_last_report = ts_start;
             let mut recovery_window: Option<RecoveryWindow> = None;
+            // Pending cancels wait while the stream is down or its recovery has yet to finish
+            let mut recovering = false;
             let mut reconnect_generation = 0;
             let mut recovered_reports = None;
             let (follow_up_tx, mut follow_up_rx) =
@@ -3087,6 +3089,7 @@ impl HyperliquidExecutionClient {
                 let event = next_execution_event(
                     &mut recovered_reports,
                     &mut recovery_window,
+                    &mut recovering,
                     &mut follow_up_rx,
                     &mut ws_client,
                     &http_client,
@@ -3309,6 +3312,7 @@ impl HyperliquidExecutionClient {
                             };
 
                             recovery_window = Some(window);
+                            recovering = true;
 
                             recovered_reports = fetch_reconnect_reports(
                                 &ws_client,
@@ -3442,6 +3446,7 @@ async fn refresh_scheduled_cancel(
 async fn next_execution_event(
     recovered_reports: &mut Option<Vec<ExecutionReport>>,
     recovery_window: &mut Option<RecoveryWindow>,
+    recovering: &mut bool,
     follow_up_rx: &mut tokio::sync::mpsc::UnboundedReceiver<FollowUpHistory>,
     ws_client: &mut HyperliquidWebSocketClient,
     http_client: &HyperliquidHttpClient,
@@ -3453,7 +3458,7 @@ async fn next_execution_event(
         return Some(NautilusWsMessage::ExecutionReports(reports));
     }
 
-    // Released terminal reports take the same path, so bracket siblings react to them.
+    // Released and overdue terminal reports take the same path, so bracket siblings react to them.
     // Follow-up history is built here, against the dispatch state it replays into
     let mut event = tokio::select! {
         event = ws_client.next_event() => event,
@@ -3462,15 +3467,29 @@ async fn next_execution_event(
                 released.into_iter().map(ExecutionReport::Order).collect(),
             ))
         }
-        Some((orders, fills, window)) = follow_up_rx.recv() => {
-            let reports = reconnect_reports_from_history(
-                fills,
-                orders,
-                window.ts_start.saturating_sub(RECONNECT_RECOVERY_MARGIN),
-                ws_client,
-                http_client,
-                dispatch_state,
-            )
+        () = dispatch_state.wait_overdue_cancel(), if !*recovering => {
+            let mut overdue = Vec::new();
+            // Reconnect recovery replays the fills missed while the stream is down
+            if ws_client.is_active() {
+                overdue = dispatch_state.take_overdue_cancels();
+            } else {
+                *recovering = true;
+            }
+            Some(NautilusWsMessage::ExecutionReports(
+                overdue.into_iter().map(ExecutionReport::Order).collect(),
+            ))
+        }
+        Some((history, window)) = follow_up_rx.recv() => {
+            let reports = history.and_then(|(orders, fills)| {
+                reconnect_reports_from_history(
+                    fills,
+                    orders,
+                    window.ts_start.saturating_sub(RECONNECT_RECOVERY_MARGIN),
+                    ws_client,
+                    http_client,
+                    dispatch_state,
+                )
+            })
             .inspect(|reports| {
                 // An older read cannot settle a gap reopened by a newer reconnect
                 if *recovery_window == Some(window) {
@@ -3484,6 +3503,11 @@ async fn next_execution_event(
             })
             .inspect_err(|e| log::error!("Failed the follow-up history read: {e:#}"))
             .unwrap_or_default();
+
+            // Pending cancels resume once the latest recovery has replayed what it could
+            if recovery_window.is_none_or(|latest| latest == window) {
+                *recovering = false;
+            }
             Some(NautilusWsMessage::ExecutionReports(reports))
         }
     };
@@ -3540,10 +3564,9 @@ struct RecoveryWindow {
     generation: u64,
 }
 
-// Raw history a follow-up read fetched, with the recovery window it can settle
+// Raw history a follow-up read fetched, or its failure, with the recovery window it can settle
 type FollowUpHistory = (
-    Vec<HyperliquidOrderStatusEntry>,
-    HyperliquidFills,
+    anyhow::Result<(Vec<HyperliquidOrderStatusEntry>, HyperliquidFills)>,
     RecoveryWindow,
 );
 
@@ -3560,13 +3583,9 @@ fn spawn_follow_up_history_read(
 
     if let Err(e) = task_spawner.spawn(async move {
         tokio::time::sleep(RECONNECT_FOLLOW_UP_DELAY).await;
-
-        match read_history(&http_client, &account_address).await {
-            Ok((orders, fills)) => {
-                let _ = sender.send((orders, fills, window));
-            }
-            Err(e) => log::error!("Failed the follow-up history read: {e:#}"),
-        }
+        // A failure reports too, so pending cancels stop waiting for this read
+        let history = read_history(&http_client, &account_address).await;
+        let _ = sender.send((history, window));
     }) {
         log::warn!("Skipping Hyperliquid follow-up history read after shutdown began: {e}");
     }
