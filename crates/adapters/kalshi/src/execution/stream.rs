@@ -42,7 +42,10 @@ use super::{
     InstrumentDefinitions, KalshiExecutionSnapshot,
     account::ReservationId,
     collect_recovery_snapshot,
-    context::{OrderPlan, PrivateState, RecoveryContextError, RecoveryNotices, Settlement},
+    context::{
+        IncompleteFillCoverage, OrderPlan, PrivateState, RecoveryContextError, RecoveryNotices,
+        Settlement,
+    },
     load_definition, reports, timestamp,
 };
 use crate::{
@@ -199,12 +202,19 @@ impl PrivateStream {
             self.load_definitions(&snapshot, &settlements).await?;
             // Plans hold cancellations against every notice received so far
             self.check_preparation(receiver, &mut notices)?;
-            let (plans, holds) = self.prepare_orders(&snapshot, started_at)?;
-            Ok::<_, anyhow::Error>((settlements, plans, holds))
+            let orders = self.prepare_orders(&snapshot, started_at)?;
+            Ok::<_, anyhow::Error>((settlements, orders))
         }
         .await;
 
-        let (settlements, mut plans, mut holds) = match prepared {
+        let (
+            settlements,
+            PreparedOrders {
+                mut plans,
+                mut holds,
+                incomplete_fills,
+            },
+        ) = match prepared {
             Ok(prepared) => prepared,
             Err(e) => {
                 self.confirm_orders_after_failed_preparation(
@@ -262,6 +272,10 @@ impl PrivateStream {
                 Some(e.context("REST lacks notices received after its reads began")),
             ),
         };
+        let coverage = coverage.and_then(|covered| {
+            anyhow::ensure!(!incomplete_fills, IncompleteFillCoverage);
+            Ok(covered)
+        });
 
         holds.extend(pending_holds(&state, &snapshot)?);
 
@@ -581,7 +595,13 @@ impl PrivateStream {
             };
 
             let mut snapshot =
-                collect_recovery_snapshot(&http, query, start, &tracked, &owned).await?;
+                collect_recovery_snapshot(&http, query, start, &tracked, &owned, |fill| {
+                    self.state
+                        .lock()
+                        .expect("private state lock is not poisoned")
+                        .fill_notice_order(fill)
+                })
+                .await?;
 
             for id in external {
                 if snapshot
@@ -908,9 +928,10 @@ impl PrivateStream {
         &self,
         snapshot: &KalshiExecutionSnapshot,
         started_at: UnixNanos,
-    ) -> anyhow::Result<(Vec<OrderPlan>, HashMap<ReservationId, Decimal>)> {
+    ) -> anyhow::Result<PreparedOrders> {
         let mut holds = HashMap::new();
         let mut plans = Vec::new();
+        let mut incomplete_fills = false;
 
         for source in &snapshot.orders {
             let id = crate::common::parse::parse_instrument_id(&source.ticker)?;
@@ -987,18 +1008,34 @@ impl PrivateStream {
                 fills.push(report);
             }
 
-            let plan = self
+            let state = self
                 .state
                 .lock()
-                .expect("private state lock is not poisoned")
-                .plan_recovered_order(
-                    source,
-                    &fills,
-                    &definition,
-                    &self.emitter,
-                    snapshot.ts_init,
-                    context.clone(),
-                )?;
+                .expect("private state lock is not poisoned");
+            let plan = match state.plan_recovered_order(
+                source,
+                &fills,
+                &definition,
+                &self.emitter,
+                snapshot.ts_init,
+                context.clone(),
+            ) {
+                // The stale count can include a fill noticed for another order on this market
+                Err(e)
+                    if e.is::<IncompleteFillCoverage>()
+                        && !context.strategy_id().is_external()
+                        && snapshot.fills.iter().any(|fill| {
+                            fill.ticker == source.ticker
+                                && state
+                                    .fill_notice_order(fill)
+                                    .is_some_and(|id| id.as_str() != source.order_id)
+                        }) =>
+                {
+                    incomplete_fills = true;
+                    None
+                }
+                result => result?,
+            };
 
             if plan
                 .as_ref()
@@ -1027,7 +1064,11 @@ impl PrivateStream {
             }
         }
 
-        Ok((plans, holds))
+        Ok(PreparedOrders {
+            plans,
+            holds,
+            incomplete_fills,
+        })
     }
 
     fn instrument_definition(&self, id: &InstrumentId) -> Option<BinaryOption> {
@@ -1052,6 +1093,13 @@ struct CollectedRecovery {
     snapshot: KalshiExecutionSnapshot,
     started_at: UnixNanos,
     notices_cutoff: u64,
+}
+
+#[derive(Debug)]
+struct PreparedOrders {
+    plans: Vec<OrderPlan>,
+    holds: HashMap<ReservationId, Decimal>,
+    incomplete_fills: bool,
 }
 
 // Concurrent execution can explain missing context, so startup retries instead of failing
@@ -1425,7 +1473,7 @@ mod tests {
                 "private order fill coverage is incomplete"
             );
         } else {
-            let (plans, holds) = result.unwrap();
+            let PreparedOrders { plans, holds, .. } = result.unwrap();
             assert_eq!(plans.len(), 2);
             assert!(holds.is_empty());
             assert!(
@@ -1546,7 +1594,8 @@ mod tests {
             ts_init: UnixNanos::from(3),
         };
 
-        let (plans, holds) = private.prepare_orders(&snapshot, snapshot.ts_init).unwrap();
+        let PreparedOrders { plans, holds, .. } =
+            private.prepare_orders(&snapshot, snapshot.ts_init).unwrap();
 
         assert_eq!(plans.len(), 1);
         assert!(plans[0].mapped);
@@ -1575,7 +1624,8 @@ mod tests {
         next.created_time = Field::Value("2026-10-16T02:02:02.200000002Z".parse().unwrap());
         snapshot.fills.push(next);
 
-        let (plans, holds) = private.prepare_orders(&snapshot, snapshot.ts_init).unwrap();
+        let PreparedOrders { plans, holds, .. } =
+            private.prepare_orders(&snapshot, snapshot.ts_init).unwrap();
 
         assert_eq!(plans.len(), 1);
         assert!(plans[0].mapped);
@@ -1813,6 +1863,7 @@ mod tests {
                 start,
                 &tracked,
                 &owned,
+                |_| None,
             )
             .await
             .unwrap();
@@ -1981,6 +2032,308 @@ mod tests {
             );
             socket.write_all(response.as_bytes()).await.unwrap();
         }
+    }
+
+    #[cfg(not(all(feature = "simulation", madsim)))]
+    #[rstest]
+    #[case::stale_order_count(false)]
+    #[case::conflicting_order_scoped_fill(true)]
+    #[tokio::test]
+    async fn private_recovery_delivers_corrected_fill(#[case] scoped_conflict: bool) {
+        use std::sync::atomic::AtomicUsize;
+
+        use futures_util::StreamExt;
+        use nautilus_common::messages::ExecutionEvent;
+        use nautilus_model::{
+            enums::{OrderSide, OrderType},
+            events::{OrderAccepted, OrderEventAny},
+            identifiers::TradeId,
+            orders::builder::OrderTestBuilder,
+            types::{Price, Quantity},
+        };
+        use serde_json::{Value, json};
+
+        use crate::http::parse::parse_instrument;
+
+        let fixtures: Value =
+            serde_json::from_str(include_str!("../../test_data/rest_responses.json")).unwrap();
+        let definitions: Value =
+            serde_json::from_str(include_str!("../../test_data/instruments.json")).unwrap();
+        let mut market = definitions["definitions"]["live"]["market"].clone();
+        let mut event = definitions["definitions"]["live"]["event"].clone();
+        market["exchange_index"] = 3.into();
+        event["exchange_index"] = 3.into();
+        let instrument = parse_instrument(
+            &serde_json::from_value(market).unwrap(),
+            &serde_json::from_value(event).unwrap(),
+            UnixNanos::from(1),
+        )
+        .unwrap();
+        let id = instrument.id;
+        let ticker = id.symbol.as_str();
+        let now = jiff::Timestamp::now().as_second();
+        let accepted = jiff::Timestamp::from_second(now - 4).unwrap();
+        let first_fill = jiff::Timestamp::from_second(now - 3).unwrap();
+        let corrected_fill = jiff::Timestamp::from_second(now - 2).unwrap();
+        let accepted_at = timestamp(&Field::Value(accepted)).unwrap();
+        let corrected_at = timestamp(&Field::Value(corrected_fill)).unwrap();
+
+        let order_row = |client: &str, order: &str, filled: &str, remaining: &str, time| {
+            let mut row = fixtures["order"]["order"].clone();
+            row["ticker"] = ticker.into();
+            row["client_order_id"] = client.into();
+            row["order_id"] = order.into();
+            row["book_side"] = "bid".into();
+            row["yes_price_dollars"] = "0.6000".into();
+            row["no_price_dollars"] = "0.4000".into();
+            row["initial_count_fp"] = "2.00".into();
+            row["fill_count_fp"] = filled.into();
+            row["remaining_count_fp"] = remaining.into();
+            row["created_time"] = json!(accepted);
+            row["last_update_time"] = json!(time);
+            row
+        };
+        let fill_row = |trade: &str, order: &str, qty: &str, time| {
+            let mut row = fixtures["fills"]["fills"][0].clone();
+            row["ticker"] = ticker.into();
+            row["market_ticker"] = ticker.into();
+            row["trade_id"] = trade.into();
+            row["fill_id"] = trade.into();
+            row["order_id"] = order.into();
+            row["outcome_side"] = "yes".into();
+            row["count_fp"] = qty.into();
+            row["yes_price_dollars"] = "0.6000".into();
+            row["no_price_dollars"] = "0.4000".into();
+            row["fee_cost"] = "0.0000".into();
+            row["created_time"] = json!(time);
+            row
+        };
+        let unrelated = fill_row("unrelated-fill", "order-a", "0.25", first_fill);
+        let corrected = fill_row("noticed-fill", "order-a", "0.75", corrected_fill);
+        let mismatched = fill_row("noticed-fill", "order-b", "0.75", corrected_fill);
+        let other = fill_row("other-fill", "order-b", "0.25", corrected_fill);
+        let a_empty = order_row("client-a", "order-a", "0.00", "2.00", accepted);
+        let a_first = order_row("client-a", "order-a", "0.25", "1.75", first_fill);
+        let a_corrected = order_row("client-a", "order-a", "1.00", "1.00", corrected_fill);
+        let a_only_corrected = order_row("client-a", "order-a", "0.75", "1.25", corrected_fill);
+        let b_empty = order_row("client-b", "order-b", "0.00", "2.00", corrected_fill);
+        let b_stale = order_row("client-b", "order-b", "0.75", "1.25", corrected_fill);
+        let b_filled = order_row("client-b", "order-b", "0.25", "1.75", corrected_fill);
+        let mut position = fixtures["positions"]["market_positions"][0].clone();
+        position["ticker"] = ticker.into();
+        position["realized_pnl_dollars"] = "0.0000".into();
+        position["fees_paid_dollars"] = "0.0000".into();
+        position["last_updated_ts"] = json!(corrected_fill);
+        let mut balance = fixtures["balance"].clone();
+        balance["balance_dollars"] = "100.0000".into();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let websocket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let transport = KalshiDataClientConfig {
+            api_key_id: Some("fill-recovery-test".into()),
+            private_key: Some(keys::rsa_pkcs8().into()),
+            base_url_http: Some(format!("http://{}", listener.local_addr().unwrap()).into()),
+            base_url_ws: Some(format!("ws://{}/ws", websocket.local_addr().unwrap()).into()),
+            ws_timeout_secs: 5,
+            ..Default::default()
+        };
+        let pass = Arc::new(AtomicUsize::new(0));
+        let current_pass = Arc::clone(&pass);
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let server = serve_recovery(listener, Arc::clone(&requests), move |target| {
+            let pass = current_pass.load(Ordering::SeqCst);
+            let body = match target.split('?').next().unwrap() {
+                "/account/limits" => fixtures["limits"].clone(),
+                "/account/endpoint_costs" => fixtures["costs"].clone(),
+                "/portfolio/balance" => balance.clone(),
+                "/historical/cutoff" => fixtures["cutoff"].clone(),
+                "/portfolio/orders" => {
+                    let a = match (pass, scoped_conflict) {
+                        (0, false) => &a_first,
+                        (0, true) => &a_empty,
+                        (_, false) => &a_corrected,
+                        (_, true) => &a_only_corrected,
+                    };
+                    let b = match (pass, scoped_conflict) {
+                        (0, _) | (1, false) => &b_stale,
+                        (1.., true) => &b_filled,
+                        _ => &b_empty,
+                    };
+                    json!({"orders": [a, b], "cursor": ""})
+                }
+                "/historical/orders" => fixtures["empty_orders"].clone(),
+                "/portfolio/fills" if target.contains("order_id=order-b") => {
+                    let fills = match (pass, scoped_conflict) {
+                        (0, true) => vec![&mismatched],
+                        (1, true) => vec![&mismatched, &other],
+                        _ => Vec::new(),
+                    };
+                    json!({"fills": fills, "cursor": ""})
+                }
+                "/portfolio/fills" if target.contains("order_id=order-a") => {
+                    let fills = match (pass, scoped_conflict) {
+                        (0, false) => vec![&unrelated],
+                        (_, true) => vec![&corrected],
+                        (_, false) => vec![&unrelated, &corrected],
+                    };
+                    json!({"fills": fills, "cursor": ""})
+                }
+                "/portfolio/fills" => {
+                    let fills = match (pass, scoped_conflict) {
+                        (0, false) => vec![&unrelated, &mismatched],
+                        (0, true) => vec![&mismatched],
+                        (_, true) => vec![&corrected, &other],
+                        (_, false) => vec![&unrelated, &corrected],
+                    };
+                    json!({"fills": fills, "cursor": ""})
+                }
+                "/historical/fills" => fixtures["empty_fills"].clone(),
+                "/portfolio/positions" if !target.contains("settlement_status=settled") => {
+                    let mut position = position.clone();
+                    position["position_fp"] = match (pass, scoped_conflict) {
+                        (0, false) => "0.25",
+                        (0, true) => "0.00",
+                        (_, _) => "1.00",
+                    }
+                    .into();
+                    json!({"market_positions": [position], "event_positions": [], "cursor": ""})
+                }
+                "/portfolio/positions" | "/historical/positions" => {
+                    fixtures["empty_positions"].clone()
+                }
+                _ => panic!("unexpected request {target}"),
+            };
+            (200, body)
+        });
+
+        let http = tokio::spawn(server); // tokio-import-ok
+
+        let socket = tokio::spawn(async move {
+            // tokio-import-ok
+            let (socket, _) = websocket.accept().await.unwrap();
+            let mut ws_client = tokio_tungstenite::accept_async(socket).await.unwrap();
+            while ws_client.next().await.is_some() {}
+        });
+
+        let mut private = stream(&transport);
+        private.http = KalshiHttpClient::new_authenticated(&transport).unwrap();
+        let (ws_client, _transport_events) = KalshiWebSocketClient::new(transport).unwrap();
+        ws_client.connect().await.unwrap();
+        private.ws_client = ws_client;
+        private.config.exchange_index = 3;
+        private.definitions.write().unwrap().insert(id, instrument);
+        {
+            let mut state = private.state.lock().unwrap();
+            state.start = accepted_at;
+
+            for (client, venue) in [("client-a", "order-a"), ("client-b", "order-b")] {
+                let mut order = OrderTestBuilder::new(OrderType::Limit)
+                    .instrument_id(id)
+                    .trader_id(private.emitter.trader_id())
+                    .client_order_id(client.into())
+                    .side(OrderSide::Buy)
+                    .quantity(Quantity::from("2.00"))
+                    .price(Price::from("0.6000"))
+                    .build();
+                order
+                    .apply(OrderEventAny::Accepted(OrderAccepted::new(
+                        order.trader_id(),
+                        order.strategy_id(),
+                        id,
+                        order.client_order_id(),
+                        venue.into(),
+                        private.emitter.account_id(),
+                        UUID4::new(),
+                        accepted_at,
+                        accepted_at,
+                        false,
+                    )))
+                    .unwrap();
+                state.restore(order);
+            }
+        }
+
+        let (output, mut events) = tokio::sync::mpsc::unbounded_channel();
+        private.emitter.set_sender(output);
+        let (pending, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        pending
+            .send(KalshiWsEvent::Message {
+                generation: 0,
+                message: serde_json::from_value(json!({
+                    "type": "fill",
+                    "sid": 0,
+                    "msg": {"trade_id": "noticed-fill", "fill_id": "noticed-fill",
+                        "order_id": "order-a", "market_ticker": ticker,
+                        "exchange_index": 3, "subaccount": 0,
+                        "ts_ms": corrected_fill.as_millisecond() + 1},
+                }))
+                .unwrap(),
+            })
+            .unwrap();
+
+        let mut drain_fills = || {
+            std::iter::from_fn(|| events.try_recv().ok())
+                .filter_map(|event| match event {
+                    ExecutionEvent::Order(OrderEventAny::Filled(fill)) => Some(fill),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let first = private.recover(&mut receiver).await;
+        let fills = drain_fills();
+        if scoped_conflict {
+            assert!(fills.is_empty());
+        } else {
+            assert_eq!(
+                fills.len(),
+                1,
+                "expected the unrelated fill on pass 1: {first:?}"
+            );
+            assert_eq!(fills[0].trade_id, TradeId::from("unrelated-fill"));
+            assert!(matches!(first, Ok(RecoveryOutcome::Incomplete(_))));
+        }
+
+        requests.lock().unwrap().clear();
+        pass.store(1, Ordering::SeqCst);
+        let retry = private.recover(&mut receiver).await;
+        let fills = drain_fills();
+        assert!(requests.lock().unwrap().iter().any(|target| {
+            target.starts_with("/portfolio/fills?") && target.contains("order_id=order-b")
+        }));
+        assert_eq!(
+            fills.len(),
+            1 + usize::from(scoped_conflict),
+            "retry: {retry:?}"
+        );
+        let fill = fills
+            .iter()
+            .find(|fill| fill.trade_id == TradeId::from("noticed-fill"))
+            .unwrap();
+        assert_eq!(fill.client_order_id, ClientOrderId::from("client-a"));
+        assert_eq!(fill.venue_order_id, VenueOrderId::from("order-a"));
+        assert_eq!(fill.last_qty, Quantity::from("0.75"));
+        assert_eq!(fill.ts_event, corrected_at);
+
+        if scoped_conflict {
+            assert!(matches!(retry, Ok(RecoveryOutcome::Complete)));
+            assert!(fills.iter().any(|fill| {
+                fill.trade_id == TradeId::from("other-fill")
+                    && fill.venue_order_id == VenueOrderId::from("order-b")
+            }));
+        } else {
+            assert!(matches!(retry, Ok(RecoveryOutcome::Incomplete(_))));
+        }
+
+        pass.store(2, Ordering::SeqCst);
+        assert!(matches!(
+            private.recover(&mut receiver).await.unwrap(),
+            RecoveryOutcome::Complete
+        ));
+        assert!(drain_fills().is_empty());
+
+        private.ws_client.stop().await.unwrap();
+        http.abort();
+        socket.abort();
     }
 
     #[cfg(not(all(feature = "simulation", madsim)))]
@@ -2524,6 +2877,7 @@ mod tests {
                 recovery_start,
                 &[],
                 &[],
+                |_| None,
             )
             .await
             .unwrap();

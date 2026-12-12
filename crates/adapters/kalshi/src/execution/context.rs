@@ -1088,6 +1088,20 @@ impl PrivateState {
                 .any(|notice| notice.instrument == Some(instrument_id))
     }
 
+    pub(super) fn fill_notice_order(&self, fill: &Fill) -> Option<VenueOrderId> {
+        let id = TradeId::new_checked(&fill.fill_id).ok()?;
+        let notice = self.notices_fills.get(&id)?;
+
+        if notice
+            .instrument
+            .is_some_and(|id| id.symbol.as_str() != fill.ticker)
+        {
+            return None;
+        }
+
+        notice.order
+    }
+
     pub(super) fn clear_notices(&mut self, cutoff: u64) {
         for notice in self
             .notices_fills
@@ -1419,8 +1433,10 @@ impl PrivateState {
             fresh.push((Some(event), fill.clone()));
         }
 
+        let filled = order.filled_qty().as_decimal();
+        anyhow::ensure!(filled >= source.fill_count_fp.0, IncompleteFillCoverage);
         anyhow::ensure!(
-            order.filled_qty().as_decimal() == source.fill_count_fp.0,
+            filled == source.fill_count_fp.0,
             "private order fill coverage is incomplete"
         );
 
@@ -2511,6 +2527,10 @@ pub(super) enum RecoveryContextError {
     )]
     Position,
 }
+
+#[derive(Debug, thiserror::Error)]
+#[error("private order fill coverage is incomplete")]
+pub(super) struct IncompleteFillCoverage;
 
 #[derive(Debug, Deserialize)]
 struct PositionEconomics {
