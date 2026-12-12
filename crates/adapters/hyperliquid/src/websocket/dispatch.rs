@@ -73,6 +73,7 @@
 use std::{
     collections::VecDeque,
     sync::atomic::{AtomicBool, Ordering},
+    time::Duration,
 };
 
 use ahash::AHashMap;
@@ -105,6 +106,10 @@ pub const DEDUP_CAPACITY: usize = 10_000;
 /// queues more than one or two unacknowledged modifies at once; the cap bounds
 /// memory if replacement acks stall. On overflow the oldest intent is evicted.
 pub const MAX_PENDING_MODIFY_INTENTS: usize = 32;
+
+// Stream fills normally trail their order update by milliseconds. Fills that reached the order
+// another way, such as through reconciliation, never arrive, so a pending cancel stops waiting.
+const PENDING_CANCEL_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// A single in-flight Hyperliquid modify awaiting its replacement leg.
 ///
@@ -172,6 +177,12 @@ impl ModifyChain {
     }
 }
 
+#[derive(Debug)]
+struct PendingCancel {
+    report: OrderStatusReport,
+    deadline: tokio::time::Instant,
+}
+
 /// Per-client dispatch state shared between order submission and the
 /// WebSocket consumer task.
 ///
@@ -183,8 +194,9 @@ impl ModifyChain {
 /// `pending_modify_keys`). Cancels released from a modify chain queue in
 /// `released_cancels` until the WebSocket consumer loop applies them. A cancel or rejection
 /// with undispatched fills waits for them, then releases the unfilled remainder
-/// through the same cancel queue. Fill totals are retained per venue order ID so
-/// fills on an earlier leg cannot satisfy a later leg's reported filled quantity.
+/// through the same cancel queue. After a timeout the consumer loop closes the order
+/// anyway. Fill totals are retained per venue order ID so fills on an earlier leg
+/// cannot satisfy a later leg's reported filled quantity.
 #[derive(Debug)]
 pub struct WsDispatchState {
     /// Tracked orders keyed by full Nautilus [`ClientOrderId`].
@@ -245,7 +257,8 @@ pub struct WsDispatchState {
     /// `OrderContext::quantity` to decide when to clean up tracked state.
     pub order_filled_qty: DashMap<ClientOrderId, Quantity>,
     order_filled_qty_by_venue: Mutex<AHashMap<ClientOrderId, AHashMap<VenueOrderId, Quantity>>>,
-    pending_cancels: Mutex<AHashMap<ClientOrderId, OrderStatusReport>>,
+    pending_cancels: Mutex<AHashMap<ClientOrderId, PendingCancel>>,
+    pending_cancel_notify: tokio::sync::Notify,
     /// Corrective reduce queued by the cancel-replace promotion, keyed by
     /// client order id. Drained by the WS loop.
     pub pending_corrective: DashMap<ClientOrderId, CorrectiveReduce>,
@@ -272,6 +285,7 @@ impl Default for WsDispatchState {
             order_filled_qty: DashMap::new(),
             order_filled_qty_by_venue: Mutex::new(AHashMap::new()),
             pending_cancels: Mutex::new(AHashMap::new()),
+            pending_cancel_notify: tokio::sync::Notify::new(),
             pending_corrective: DashMap::new(),
             released_cancels: Mutex::new(Vec::new()),
             released_cancel_notify: tokio::sync::Notify::new(),
@@ -688,6 +702,54 @@ impl WsDispatchState {
         }
     }
 
+    // Cancel safe: completes once a pending cancel is overdue, without taking it
+    pub(crate) async fn wait_overdue_cancel(&self) {
+        loop {
+            let deadline = self
+                .pending_cancels
+                .lock()
+                .values()
+                .map(|cancel| cancel.deadline)
+                .min();
+
+            match deadline {
+                Some(deadline) if deadline <= tokio::time::Instant::now() => return,
+                Some(deadline) => tokio::select! {
+                    () = tokio::time::sleep_until(deadline) => {}
+                    () = self.pending_cancel_notify.notified() => {}
+                },
+                None => self.pending_cancel_notify.notified().await,
+            }
+        }
+    }
+
+    pub(crate) fn take_overdue_cancels(&self) -> Vec<OrderStatusReport> {
+        let now = tokio::time::Instant::now();
+        let mut pending = self.pending_cancels.lock();
+        let mut fills = self.order_filled_qty_by_venue.lock();
+        pending
+            .extract_if(|_, cancel| cancel.deadline <= now)
+            .map(|(client_order_id, cancel)| {
+                let mut report = cancel.report;
+                log::warn!(
+                    "Stream fills for {client_order_id} on {} did not arrive, \
+                     closing the order: filled_qty={}",
+                    report.venue_order_id,
+                    report.filled_qty,
+                );
+                // Count the reported fills as applied so dispatch closes the order
+                let filled = fills
+                    .entry(client_order_id)
+                    .or_default()
+                    .entry(report.venue_order_id)
+                    .or_insert(report.filled_qty);
+                *filled = (*filled).max(report.filled_qty);
+                report.order_status = OrderStatus::Canceled;
+                report
+            })
+            .collect()
+    }
+
     /// Returns the front intent's recorded target absolute total qty, if any.
     #[must_use]
     pub fn pending_modify_target_qty(&self, client_order_id: &ClientOrderId) -> Option<Quantity> {
@@ -1024,7 +1086,7 @@ pub fn dispatch_order_fill(
 fn release_cancel_after_fill(client_order_id: ClientOrderId, state: &WsDispatchState) {
     let mut pending = state.pending_cancels.lock();
 
-    let Some(report) = pending.get(&client_order_id) else {
+    let Some(report) = pending.get(&client_order_id).map(|cancel| &cancel.report) else {
         return;
     };
 
@@ -1154,13 +1216,38 @@ fn promote_cancel_replace(
     trigger_price: Option<Price>,
     ts_event: UnixNanos,
     ts_init: UnixNanos,
-) {
-    state.record_venue_order_id(client_order_id, venue_order_id);
+) -> bool {
+    // A query can race the stream, so only a newer leg advances the binding. Terminal cleanup
+    // drops the binding, so a late promotion cannot revive the order.
+    let advanced = state
+        .cached_venue_order_ids
+        .get_mut(&client_order_id)
+        .is_some_and(|mut cached| {
+            let newer =
+                *cached != venue_order_id && venue_oid(venue_order_id) >= venue_oid(*cached);
+            if newer {
+                *cached = venue_order_id;
+            }
+            newer
+        });
+
+    if !advanced {
+        return false;
+    }
+
     state.update_context_quantity(&client_order_id, quantity);
     state.update_context_price(&client_order_id, Some(price));
     // Claim the front intent; the next queued modify advances to this replacement
     state.claim_front_modify(&client_order_id, venue_order_id);
-    state.pending_cancels.lock().remove(&client_order_id);
+    {
+        // The stream can park this leg's cancel once the binding advances, so keep it
+        let mut pending = state.pending_cancels.lock();
+        if pending.get(&client_order_id).is_some_and(|cancel| {
+            venue_oid(cancel.report.venue_order_id) < venue_oid(venue_order_id)
+        }) {
+            pending.remove(&client_order_id);
+        }
+    }
 
     let updated = OrderUpdated::new(
         emitter.trader_id(),
@@ -1189,6 +1276,8 @@ fn promote_cancel_replace(
     for fill in buffered {
         dispatch_order_fill(&fill, state, emitter, ts_init);
     }
+
+    true
 }
 
 /// Promotes a cancel-replace replacement surfaced by a query during an in-flight modify.
@@ -1240,7 +1329,7 @@ pub fn promote_replacement_from_query(
         .pending_modify_target_qty(&client_order_id)
         .unwrap_or(report.quantity);
 
-    promote_cancel_replace(
+    let promoted = promote_cancel_replace(
         client_order_id,
         &context,
         state,
@@ -1254,9 +1343,11 @@ pub fn promote_replacement_from_query(
         ts_init,
     );
 
-    log::debug!("Promoted cancel-replace replacement for {client_order_id} from query");
+    if promoted {
+        log::debug!("Promoted cancel-replace replacement for {client_order_id} from query");
+    }
 
-    true
+    promoted
 }
 
 // Queue a corrective reduce when a fill that raced the modify left the replacement
@@ -1400,7 +1491,7 @@ fn handle_canceled(
 
         // The replacement can close before its acceptance arrives, promote without queuing
         // a corrective reduce against the already closed leg.
-        promote_cancel_replace(
+        let promoted = promote_cancel_replace(
             client_order_id,
             context,
             state,
@@ -1413,6 +1504,14 @@ fn handle_canceled(
             report.ts_last,
             ts_init,
         );
+
+        // A racing query can bind a newer leg after the check above
+        if !promoted && state.cached_venue_order_id(&client_order_id) != Some(venue_order_id) {
+            log::debug!(
+                "Skipping CANCELED for superseded leg {venue_order_id} on {client_order_id}"
+            );
+            return DispatchOutcome::Skip;
+        }
     }
 
     // Cancel-before-accept race: an in-flight modify may deliver
@@ -1578,14 +1677,18 @@ fn park_pending_cancel(
     if filled_qty_for_venue(state, client_order_id, report.venue_order_id) < report.filled_qty {
         pending
             .entry(client_order_id)
-            .and_modify(|pending| retain_pending_report(pending, report))
-            .or_insert_with(|| report.clone());
+            .and_modify(|pending| retain_pending_report(&mut pending.report, report))
+            .or_insert_with(|| PendingCancel {
+                report: report.clone(),
+                deadline: tokio::time::Instant::now() + PENDING_CANCEL_TIMEOUT,
+            });
+        state.pending_cancel_notify.notify_one();
         return true;
     }
 
     pending
         .get(&client_order_id)
-        .is_some_and(|existing| existing.venue_order_id == report.venue_order_id)
+        .is_some_and(|existing| existing.report.venue_order_id == report.venue_order_id)
 }
 
 fn retain_pending_report(pending: &mut OrderStatusReport, report: &OrderStatusReport) {
@@ -2315,5 +2418,228 @@ mod tests {
         assert!(held);
         assert_eq!(released_cancels(&state), vec![]);
         assert!(!state.has_pending_modify(&cid));
+    }
+
+    fn fill_report(
+        client_order_id: ClientOrderId,
+        venue_order_id: &str,
+        trade_id: &str,
+        last_qty: &str,
+    ) -> FillReport {
+        FillReport::new(
+            AccountId::from("HYPERLIQUID-001"),
+            InstrumentId::from("BTC-USD-PERP.HYPERLIQUID"),
+            VenueOrderId::new(venue_order_id),
+            TradeId::new(trade_id),
+            OrderSide::Buy,
+            Quantity::from(last_qty),
+            Price::from("56730.0"),
+            Money::from("0.13 USD"),
+            LiquiditySide::Maker,
+            Some(client_order_id),
+            None,
+            UnixNanos::default(),
+            UnixNanos::default(),
+            None,
+        )
+    }
+
+    #[rstest]
+    fn test_repeated_promotion_keeps_pending_cancel_for_promoted_leg() {
+        let (emitter, _rx) = test_emitter();
+        let state = WsDispatchState::new();
+        let cid = ClientOrderId::new("O-REPROMOTE");
+        let mut context = make_context(cid);
+        context.price = Some(Price::from("56730.0"));
+        state.register_context(context);
+        state.insert_accepted(cid);
+        state.record_venue_order_id(cid, VenueOrderId::new("100"));
+        state.mark_pending_modify(cid, VenueOrderId::new("100"), context.quantity);
+
+        // The stream promotes the replacement from its cancel, which waits for the leg's fill
+        let mut canceled = canceled_report(cid, "101");
+        canceled.filled_qty = Quantity::from("0.00004");
+        assert_eq!(
+            dispatch_order_event(&canceled, &state, &emitter, UnixNanos::default()),
+            DispatchOutcome::Skip,
+        );
+
+        // A query that read the old binding before that promotion promotes the same leg
+        promote_cancel_replace(
+            cid,
+            &context,
+            &state,
+            &emitter,
+            canceled.venue_order_id,
+            canceled.account_id,
+            Price::from("56730.0"),
+            context.quantity,
+            None,
+            UnixNanos::default(),
+            UnixNanos::default(),
+        );
+        let fill = fill_report(cid, "101", "T-REPROMOTE", "0.00004");
+        dispatch_order_fill(&fill, &state, &emitter, UnixNanos::default());
+
+        assert_eq!(released_cancels(&state), vec![canceled]);
+    }
+
+    #[rstest]
+    fn test_repeated_promotion_keeps_next_modify() {
+        let (emitter, mut rx) = test_emitter();
+        let state = WsDispatchState::new();
+        let cid = ClientOrderId::new("O-REPROMOTE-CHAIN");
+        let context = make_context(cid);
+        state.register_context(context);
+        state.insert_accepted(cid);
+        state.record_venue_order_id(cid, VenueOrderId::new("100"));
+        state.mark_pending_modify(cid, VenueOrderId::new("100"), context.quantity);
+        state.mark_pending_modify(cid, VenueOrderId::new("100"), context.quantity);
+
+        // The stream and a query that read the old binding both promote the first replacement
+        let promoted: Vec<_> = (0..2)
+            .map(|_| {
+                promote_cancel_replace(
+                    cid,
+                    &context,
+                    &state,
+                    &emitter,
+                    VenueOrderId::new("101"),
+                    AccountId::from("HYPERLIQUID-001"),
+                    Price::from("56730.0"),
+                    context.quantity,
+                    None,
+                    UnixNanos::default(),
+                    UnixNanos::default(),
+                )
+            })
+            .collect();
+        // The second modify replaces leg 101, so its cancel stays held
+        let canceled = canceled_report(cid, "101");
+        let outcome = dispatch_order_event(&canceled, &state, &emitter, UnixNanos::default());
+        let events: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+
+        let [ExecutionEvent::Order(OrderEventAny::Updated(updated))] = events.as_slice() else {
+            panic!("expected a single OrderUpdated: {events:?}");
+        };
+        assert_eq!(promoted, vec![true, false]);
+        assert_eq!(updated.venue_order_id, Some(VenueOrderId::new("101")));
+        assert_eq!(outcome, DispatchOutcome::Skip);
+        assert!(state.has_pending_modify(&cid));
+    }
+
+    #[rstest]
+    fn test_promotion_keeps_pending_cancel_parked_for_new_leg() {
+        let (emitter, _rx) = test_emitter();
+        let state = WsDispatchState::new();
+        let cid = ClientOrderId::new("O-PROMOTE-PARKED");
+        let context = make_context(cid);
+        state.register_context(context);
+        state.insert_accepted(cid);
+        state.record_venue_order_id(cid, VenueOrderId::new("100"));
+        state.mark_pending_modify(cid, VenueOrderId::new("100"), context.quantity);
+
+        // The stream parks the new leg's partial cancel while a query is still promoting that leg
+        let mut canceled = canceled_report(cid, "101");
+        canceled.filled_qty = Quantity::from("0.00004");
+        let parked = park_pending_cancel(&canceled, cid, &state);
+        promote_cancel_replace(
+            cid,
+            &context,
+            &state,
+            &emitter,
+            canceled.venue_order_id,
+            canceled.account_id,
+            Price::from("56730.0"),
+            context.quantity,
+            None,
+            UnixNanos::default(),
+            UnixNanos::default(),
+        );
+        let fill = fill_report(cid, "101", "T-PROMOTE-PARKED", "0.00004");
+        dispatch_order_fill(&fill, &state, &emitter, UnixNanos::default());
+
+        assert!(parked);
+        assert_eq!(released_cancels(&state), vec![canceled]);
+    }
+
+    #[rstest]
+    #[case::closed_order(None)]
+    #[case::superseded_leg(Some("102"))]
+    fn test_promotion_requires_older_binding(#[case] bound_venue_order_id: Option<&str>) {
+        let (emitter, mut rx) = test_emitter();
+        let state = WsDispatchState::new();
+        let cid = ClientOrderId::new("O-PROMOTE-STALE");
+        let context = make_context(cid);
+        state.register_context(context);
+
+        // Terminal cleanup drops the binding, and a racing query can bind a newer leg
+        if let Some(voi) = bound_venue_order_id {
+            state.record_venue_order_id(cid, VenueOrderId::new(voi));
+        }
+        let promoted = promote_cancel_replace(
+            cid,
+            &context,
+            &state,
+            &emitter,
+            VenueOrderId::new("101"),
+            AccountId::from("HYPERLIQUID-001"),
+            Price::from("56730.0"),
+            context.quantity,
+            None,
+            UnixNanos::default(),
+            UnixNanos::default(),
+        );
+
+        assert!(!promoted);
+        assert!(rx.try_recv().is_err());
+        assert_eq!(
+            state.cached_venue_order_id(&cid),
+            bound_venue_order_id.map(VenueOrderId::new),
+        );
+    }
+
+    #[rstest]
+    #[tokio::test(start_paused = true)]
+    async fn test_cancel_closes_order_once_when_fills_bypass_stream() {
+        let (emitter, mut rx) = test_emitter();
+        let state = WsDispatchState::new();
+        let cid = ClientOrderId::new("O-RECONCILED-FILL");
+        state.register_context(make_context(cid));
+        state.insert_accepted(cid);
+        state.record_venue_order_id(cid, VenueOrderId::new("100"));
+
+        // Reconciliation applied the partial fill, so the stream never delivers it
+        let mut canceled = canceled_report(cid, "100");
+        canceled.filled_qty = Quantity::from("0.00004");
+        assert_eq!(
+            dispatch_order_event(&canceled, &state, &emitter, UnixNanos::default()),
+            DispatchOutcome::Skip,
+        );
+        tokio::time::advance(PENDING_CANCEL_TIMEOUT.saturating_sub(Duration::from_millis(1))).await;
+        assert_eq!(state.wait_overdue_cancel().now_or_never(), None);
+
+        state.wait_overdue_cancel().await;
+        let overdue = state.take_overdue_cancels();
+        let outcomes: Vec<_> = overdue
+            .iter()
+            .map(|report| dispatch_order_event(report, &state, &emitter, UnixNanos::default()))
+            .collect();
+        let replay = dispatch_order_event(&canceled, &state, &emitter, UnixNanos::default());
+        let late = fill_report(cid, "100", "T-LATE", "0.00001");
+        let late_outcome = dispatch_order_fill(&late, &state, &emitter, UnixNanos::default());
+        let event = rx.try_recv().unwrap();
+
+        let ExecutionEvent::Order(OrderEventAny::Canceled(event)) = event else {
+            panic!("expected OrderCanceled, received {event:?}");
+        };
+        assert_eq!(overdue, vec![canceled]);
+        assert_eq!(outcomes, vec![DispatchOutcome::Tracked]);
+        assert_eq!(event.client_order_id, cid);
+        assert_eq!(event.venue_order_id, Some(VenueOrderId::new("100")));
+        assert!(rx.try_recv().is_err());
+        assert_eq!(replay, DispatchOutcome::Skip);
+        assert_eq!(late_outcome, DispatchOutcome::External);
+        assert!(state.lookup_context(&cid).is_none());
     }
 }
