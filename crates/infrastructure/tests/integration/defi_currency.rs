@@ -924,6 +924,27 @@ mod redis_tests {
         assert_eq!(keys, [format!("{trader_key}:accounts:{}", account.id())]);
     }
 
+    /// A token's record is stored only with its contract, so an instrument write stores no currency
+    /// outside its marker whose code can name a token.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn instrument_write_stores_no_record_for_a_code_that_can_name_a_token() {
+        let mut database = adapter(
+            &format!("DEFI-{}", UUID4::new()),
+            SerializationEncoding::Json,
+        )
+        .await;
+        let pair = instrument(823_180, false);
+
+        database.add_instrument(&pair).unwrap();
+        let trader_key = database.database.trader_key.clone();
+        let mut con = database.database.con.clone();
+        database.close().unwrap();
+
+        let keys: Vec<String> = con.keys(format!("{trader_key}:*")).await.unwrap();
+        let _: () = con.del(&keys).await.unwrap();
+        assert_eq!(keys, [format!("{trader_key}:instruments:{}", pair.id())]);
+    }
+
     #[rstest]
     #[case(SerializationEncoding::Json)]
     #[case(SerializationEncoding::MsgPack)]

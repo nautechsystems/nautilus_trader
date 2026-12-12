@@ -268,8 +268,7 @@ impl DatabaseQueries {
 
         for currency in references {
             if !codes.iter().any(|code| currency.code == code.as_str()) {
-                let record = CurrencyRecord::from(currency);
-                reference_records.push(Bytes::from(Self::serialize_payload(encoding, &record)?));
+                reference_records.push(Self::reference_record(encoding, currency)?);
                 keys.push(format!("{trader_key}:currencies:{currency}"));
             }
         }
@@ -329,8 +328,8 @@ impl DatabaseQueries {
                     elseif value ~= ARGV[offset + 2] then
                         return 0
                     end
-                    -- Leave out a stored reference, since MSET would clear its expiration
-                    if i <= tonumber(ARGV[1]) or not value then
+                    -- Store a missing reference unless it is only checked; MSET clears expirations
+                    if i <= tonumber(ARGV[1]) or (not value and ARGV[offset + 3] ~= '') then
                         values[#values + 1] = KEYS[i]
                         values[#values + 1] = ARGV[offset + 3]
                     end
@@ -357,6 +356,25 @@ impl DatabaseQueries {
         }
 
         anyhow::bail!("Token dependencies changed concurrently; retry the write")
+    }
+
+    /// Returns the record a DeFi instrument write stores for a missing currency outside its marker,
+    /// or empty bytes when the code can name a token, which the write then only checks.
+    ///
+    /// A token's record is stored only by a write that checks its contract: the token's own write, or
+    /// an instrument write whose marker names it. A token registered while this write is queued is
+    /// therefore never stored without that check or against the marker.
+    #[cfg(feature = "defi")]
+    fn reference_record(
+        encoding: SerializationEncoding,
+        currency: &Currency,
+    ) -> anyhow::Result<Bytes> {
+        if currency.code.contains('@') {
+            return Ok(Bytes::new());
+        }
+
+        let record = CurrencyRecord::from(currency);
+        Ok(Bytes::from(Self::serialize_payload(encoding, &record)?))
     }
 
     #[cfg(feature = "defi")]
@@ -2656,6 +2674,30 @@ mod tests {
         assert_eq!(restored.iso4217, 0);
         assert_eq!(restored.name.as_str(), "Redis Fixture");
         assert_eq!(restored.currency_type, CurrencyType::Crypto);
+    }
+
+    /// A DeFi instrument write only checks a currency outside its marker whose code can name a
+    /// token, even once that currency is registered as a token.
+    #[cfg(feature = "defi")]
+    #[rstest]
+    fn test_reference_record_only_checks_a_code_that_can_name_a_token() {
+        let metadata = TokenCurrency {
+            chain_id: 823_942,
+            address: "0x0202020202020202020202020202020202020202".to_string(),
+            symbol: "CACHE_REFERENCE".to_string(),
+            chain_name: Blockchain::Ethereum,
+        };
+        let code = metadata.code();
+        let currency = Currency::new(code.as_str(), 8, 0, "Reference", CurrencyType::Crypto);
+        let encoding = SerializationEncoding::Json;
+        let unregistered = DatabaseQueries::reference_record(encoding, &currency).unwrap();
+        let token = currency::register(currency, metadata).unwrap();
+
+        let registered = DatabaseQueries::reference_record(encoding, &token).unwrap();
+
+        assert!(currency::lookup(token.code).is_some());
+        assert!(unregistered.is_empty());
+        assert!(registered.is_empty());
     }
 
     #[cfg(feature = "defi")]
