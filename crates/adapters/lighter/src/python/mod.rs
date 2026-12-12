@@ -53,10 +53,7 @@ use crate::{
         client::{LighterHttpClient, LighterRawHttpClient},
         models::LighterSendTxRequest,
     },
-    signing::{
-        auth_token::fresh_k,
-        tx::{ApproveIntegratorTxInfo, LighterTx, TxContext, TxInfoJson, sign_tx},
-    },
+    signing::tx::{ApproveIntegratorTxInfo, LighterTx, TxContext, TxInfoJson},
 };
 
 const TX_EXPIRY_MS: i64 = 5 * 60 * 1_000;
@@ -120,6 +117,7 @@ async fn submit_integrator_revocation(environment: LighterEnvironment) -> anyhow
 
     let raw = LighterRawHttpClient::new(environment, None, 30, None)?;
     let http = LighterHttpClient::from_raw(raw);
+    http.verify_ecdsa_api_key(Some(&credential)).await?;
     let next_nonce = http
         .get_next_nonce(credential.account_index(), credential.api_key_index())
         .await?
@@ -143,7 +141,8 @@ async fn submit_integrator_revocation(environment: LighterEnvironment) -> anyhow
         skip_nonce: 0,
     };
 
-    let l2_signed = sign_tx(&tx, chain_id, &credential.private_key()?, fresh_k()?)?;
+    let signer = credential.tx_signer()?;
+    let l2_signed = signer.sign(&tx, chain_id)?;
     let tx_info_str = TxInfoJson::approve_integrator(&tx, &l2_signed, "");
     let request = LighterSendTxRequest::new(tx.tx_type() as u8, tx_info_str);
     let response = http.send_tx(&request).await?;

@@ -34,19 +34,27 @@
 //! sort over attributes are both load-bearing for byte equality with the
 //! sequencer; both come straight from `txtypes.L2TxAttributes.AggregateTxHash`.
 
-use std::fmt::Write;
+use std::fmt::{Debug, Write};
 
 use base64::{Engine, engine::general_purpose::STANDARD as B64};
+use nautilus_core::{hex, string::secret::REDACTED};
+use secp256k1::constants::COMPACT_SIGNATURE_SIZE;
 
 use super::types::{
     ApproveIntegratorTxInfo, CancelAllOrdersTxInfo, CancelOrderTxInfo, CreateGroupedOrdersTxInfo,
     CreateOrderTxInfo, L2TxAttributes, LighterTx, ModifyOrderTxInfo, NB_ATTRIBUTES_PER_TX,
     OrderInfo, TxContext, UpdateLeverageTxInfo,
 };
-use crate::signing::{
-    field::{Fp, Fp5},
-    hash::{hash_to_quintic_extension, hash_two_to_quintic},
-    schnorr::{PrivateKey, SIG_BYTES, Signature},
+use crate::{
+    common::credential::ApiKey,
+    signing::{
+        auth_token::fresh_k,
+        curve::Scalar,
+        ecdsa::EcdsaPrivateKey,
+        field::{Fp, Fp5},
+        hash::{hash_to_quintic_extension, hash_two_to_quintic},
+        schnorr::{PrivateKey, SIG_BYTES, Signature},
+    },
 };
 
 /// Canonical wire length of a Lighter L2 message hash: 40-byte LE `Fp5`.
@@ -110,7 +118,7 @@ pub fn sign_tx<T: LighterTx>(
     tx: &T,
     chain_id: u32,
     sk: &PrivateKey,
-    k: crate::signing::curve::Scalar,
+    k: Scalar,
 ) -> anyhow::Result<SignedTx> {
     let hashed_msg = compute_tx_hash_fp5(tx, chain_id)?;
     let sig = sk.sign(hashed_msg, k)?;
@@ -138,14 +146,101 @@ impl SignedTx {
     /// echoes in sendTx responses.
     #[must_use]
     pub fn tx_hash_hex(&self) -> String {
-        let mut s = String::with_capacity(TX_HASH_BYTES * 2);
-
-        for b in &self.tx_hash {
-            write!(&mut s, "{b:02x}").expect("writing into String never fails");
-        }
-
-        s
+        hex::encode(self.tx_hash)
     }
+}
+
+impl AsRef<[u8]> for SignedTx {
+    fn as_ref(&self) -> &[u8] {
+        &self.sig_bytes
+    }
+}
+
+/// A credential prepared to sign one L2 transaction.
+#[derive(Debug)]
+pub struct TxSigner<'a>(TxSigningKey<'a>);
+
+impl<'a> TxSigner<'a> {
+    pub(crate) fn new(key: &'a ApiKey) -> anyhow::Result<Self> {
+        let key = match key {
+            ApiKey::Schnorr(key) => TxSigningKey::Schnorr(key, fresh_k()?),
+            ApiKey::Ecdsa(key) => TxSigningKey::Ecdsa(key),
+        };
+
+        Ok(Self(key))
+    }
+
+    /// Signs the transaction hash for `chain_id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the transaction attributes or signature are invalid.
+    pub fn sign<T: LighterTx>(self, tx: &T, chain_id: u32) -> anyhow::Result<SignedTxPayload> {
+        let (tx_hash, signature) = match self.0 {
+            TxSigningKey::Schnorr(key, nonce) => {
+                let signed = sign_tx(tx, chain_id, key, nonce)?;
+                (signed.tx_hash, TxSignature::Schnorr(signed.sig_bytes))
+            }
+            TxSigningKey::Ecdsa(key) => {
+                let tx_hash = compute_tx_hash(tx, chain_id)?;
+                let signature = key.sign(&tx_hash);
+                (tx_hash, TxSignature::Ecdsa(signature))
+            }
+        };
+
+        Ok(SignedTxPayload { tx_hash, signature })
+    }
+}
+
+enum TxSigningKey<'a> {
+    Schnorr(&'a PrivateKey, Scalar),
+    Ecdsa(&'a EcdsaPrivateKey),
+}
+
+impl Debug for TxSigningKey<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Schnorr(..) => "Schnorr",
+            Self::Ecdsa(_) => "Ecdsa",
+        })
+    }
+}
+
+/// Lighter transaction hash and wire signature.
+pub struct SignedTxPayload {
+    tx_hash: [u8; TX_HASH_BYTES],
+    signature: TxSignature,
+}
+
+impl Debug for SignedTxPayload {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct(stringify!(SignedTxPayload))
+            .field("tx_hash", &self.tx_hash_hex())
+            .field("signature", &REDACTED)
+            .finish()
+    }
+}
+
+impl SignedTxPayload {
+    /// Returns the lowercase hex transaction hash used by the venue.
+    #[must_use]
+    pub fn tx_hash_hex(&self) -> String {
+        hex::encode(self.tx_hash)
+    }
+}
+
+impl AsRef<[u8]> for SignedTxPayload {
+    fn as_ref(&self) -> &[u8] {
+        match &self.signature {
+            TxSignature::Schnorr(bytes) => bytes,
+            TxSignature::Ecdsa(bytes) => bytes,
+        }
+    }
+}
+
+enum TxSignature {
+    Schnorr([u8; SIG_BYTES]),
+    Ecdsa([u8; COMPACT_SIGNATURE_SIZE]),
 }
 
 /// JSON renderer for the L2 `tx_info` wire payload.
@@ -162,7 +257,7 @@ impl TxInfoJson {
     /// Go struct. The FFI wrapper for this kind passes only `SkipNonce`, so
     /// `L2TxAttributes` is `null` or a single `{"4":1}` entry.
     #[must_use]
-    pub fn update_leverage(tx: &UpdateLeverageTxInfo, signed: &SignedTx) -> String {
+    pub fn update_leverage(tx: &UpdateLeverageTxInfo, signed: &impl AsRef<[u8]>) -> String {
         let mut out = String::with_capacity(256);
         out.push('{');
         write_ctx_lead(&mut out, tx.context);
@@ -182,7 +277,7 @@ impl TxInfoJson {
 
     /// Render a signed `CreateOrder` to its JSON payload.
     #[must_use]
-    pub fn create_order(tx: &CreateOrderTxInfo, signed: &SignedTx) -> String {
+    pub fn create_order(tx: &CreateOrderTxInfo, signed: &impl AsRef<[u8]>) -> String {
         let mut out = String::with_capacity(384);
         out.push('{');
         write_ctx_lead(&mut out, tx.context);
@@ -196,7 +291,10 @@ impl TxInfoJson {
 
     /// Render a signed `CreateGroupedOrders` to its JSON payload.
     #[must_use]
-    pub fn create_grouped_orders(tx: &CreateGroupedOrdersTxInfo, signed: &SignedTx) -> String {
+    pub fn create_grouped_orders(
+        tx: &CreateGroupedOrdersTxInfo,
+        signed: &impl AsRef<[u8]>,
+    ) -> String {
         let mut out = String::with_capacity(256 + tx.orders.len() * 256);
         out.push('{');
         write_ctx_lead(&mut out, tx.context);
@@ -224,7 +322,7 @@ impl TxInfoJson {
 
     /// Render a signed `ModifyOrder` to its JSON payload.
     #[must_use]
-    pub fn modify_order(tx: &ModifyOrderTxInfo, signed: &SignedTx) -> String {
+    pub fn modify_order(tx: &ModifyOrderTxInfo, signed: &impl AsRef<[u8]>) -> String {
         let mut out = String::with_capacity(320);
         out.push('{');
         write_ctx_lead(&mut out, tx.context);
@@ -244,7 +342,7 @@ impl TxInfoJson {
     ///
     /// `CancelOrder` only accepts the `skip_nonce` L2 attribute.
     #[must_use]
-    pub fn cancel_order(tx: &CancelOrderTxInfo, signed: &SignedTx) -> String {
+    pub fn cancel_order(tx: &CancelOrderTxInfo, signed: &impl AsRef<[u8]>) -> String {
         let mut out = String::with_capacity(256);
         out.push('{');
         write_ctx_lead(&mut out, tx.context);
@@ -263,7 +361,7 @@ impl TxInfoJson {
     /// Go struct. The FFI wrapper for this kind passes only `SkipNonce`, so
     /// `L2TxAttributes` is `null` or a single `{"4":1}` entry.
     #[must_use]
-    pub fn cancel_all_orders(tx: &CancelAllOrdersTxInfo, signed: &SignedTx) -> String {
+    pub fn cancel_all_orders(tx: &CancelAllOrdersTxInfo, signed: &impl AsRef<[u8]>) -> String {
         let mut out = String::with_capacity(256);
         out.push('{');
         write_ctx_lead(&mut out, tx.context);
@@ -283,7 +381,7 @@ impl TxInfoJson {
     #[must_use]
     pub fn approve_integrator(
         tx: &ApproveIntegratorTxInfo,
-        signed: &SignedTx,
+        signed: &impl AsRef<[u8]>,
         l1_sig: &str,
     ) -> String {
         let mut out = String::with_capacity(384);
@@ -349,9 +447,9 @@ fn write_order_info(out: &mut String, order: &OrderInfo) {
     write_kv_i64(out, "OrderExpiry", order.order_expiry);
 }
 
-fn write_sig(out: &mut String, signed: &SignedTx) {
+fn write_sig(out: &mut String, signed: &impl AsRef<[u8]>) {
     out.push_str("\"Sig\":\"");
-    out.push_str(&B64.encode(signed.sig_bytes));
+    B64.encode_string(signed.as_ref(), out);
     out.push_str("\",");
 }
 
@@ -458,11 +556,17 @@ mod tests {
 
     use super::*;
     use crate::{
-        common::enums::{LighterSelfTradeBehaviorMode, LighterSelfTradeEqualityMode},
+        common::{
+            credential::Credential,
+            enums::{LighterSelfTradeBehaviorMode, LighterSelfTradeEqualityMode},
+        },
         signing::{
             curve::{ORDER, SCALAR_BYTES, Scalar},
             field::Fp,
-            fixtures::{arb_scalar_nonzero, bytes_to_hex, decode_scalar_bytes, hex_to_bytes},
+            fixtures::{
+                ECDSA_ORACLE_JSON, SYNTHETIC_ECDSA_SECRET, arb_scalar_nonzero, bytes_to_hex,
+                decode_scalar_bytes, hex_to_bytes,
+            },
             schnorr::InvalidSigningNonce,
             tx::types::{NB_ATTRIBUTES_PER_TX, OrderInfo, TxContext},
         },
@@ -523,6 +627,44 @@ mod tests {
                 .filter(|v| v.as_u64() != Some(0))
                 .map(|v| serde_json::from_value(v.clone()).unwrap()),
         }
+    }
+
+    #[rstest]
+    fn ecdsa_cancel_order_matches_sdk() {
+        let vector: serde_json::Value = serde_json::from_str(ECDSA_ORACLE_JSON).unwrap();
+        let tx_info = &vector["tx_info"];
+        let credential = Credential::new(5, SYNTHETIC_ECDSA_SECRET, 12_345).unwrap();
+
+        let tx = CancelOrderTxInfo {
+            context: TxContext {
+                account_index: credential.account_index(),
+                api_key_index: credential.api_key_index(),
+                nonce: tx_info["Nonce"].as_i64().unwrap(),
+                expired_at: tx_info["ExpiredAt"].as_i64().unwrap(),
+            },
+            market_index: tx_info["MarketIndex"].as_i64().unwrap(),
+            index: tx_info["Index"].as_i64().unwrap(),
+            skip_nonce: 0,
+        };
+
+        let signer = credential.tx_signer().unwrap();
+        let signed = signer.sign(&tx, 304).unwrap();
+        let encoded = TxInfoJson::cancel_order(&tx, &signed);
+        let encoded: serde_json::Value = serde_json::from_str(&encoded).unwrap();
+
+        assert_eq!(signed.tx_hash_hex(), vector["tx_hash"].as_str().unwrap());
+        assert_eq!(
+            format!("{signed:?}"),
+            format!(
+                "SignedTxPayload {{ tx_hash: {}, signature: \"<redacted>\" }}",
+                vector["tx_hash"]
+            )
+        );
+        assert_eq!(
+            u64::from(tx.tx_type() as u8),
+            vector["tx_type"].as_u64().unwrap()
+        );
+        assert_eq!(&encoded, tx_info);
     }
 
     #[rstest]

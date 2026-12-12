@@ -38,6 +38,21 @@ pub struct LighterResultCode {
     pub message: Option<String>,
 }
 
+#[derive(Debug, Deserialize)]
+pub(crate) struct LighterApiKeys {
+    pub code: i32,
+    pub message: Option<String>,
+    pub api_keys: Vec<LighterApiKey>,
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct LighterApiKey {
+    pub account_index: i64,
+    pub api_key_index: u8,
+    pub key_type: Option<u8>,
+    pub public_key: String,
+}
+
 /// Response payload of `GET /api/v1/nextNonce`.
 ///
 /// The venue reports the next sequence number it expects on `sendTx` for the

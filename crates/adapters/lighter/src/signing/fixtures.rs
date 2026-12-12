@@ -30,6 +30,11 @@ use super::{
     schnorr::SIG_BYTES,
 };
 
+pub(crate) const ECDSA_ORACLE_JSON: &str =
+    include_str!("../../test_data/signing_ecdsa_oracle.json");
+pub(crate) const SYNTHETIC_ECDSA_SECRET: &str =
+    "0000000000000000000000000000000000000000000000000000000000000001";
+
 /// Decode a lowercase hex string into a byte vector.
 ///
 /// Panics on odd length or non-hex characters; both are test-only contracts.

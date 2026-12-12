@@ -5,7 +5,8 @@ perpetual futures, with Ethereum zero-knowledge rollup settlement and off-chain 
 sequencing. The adapter supports both Lighter and its Robinhood Chain deployment.
 
 The `nautilus-lighter` crate provides Rust data and execution clients, typed REST and WebSocket
-models, and an in-tree L2 signer using Schnorr signatures over ECgFp5.
+models, and native L2 signing. Lighter Core (the `Lighter` deployment) accepts ECDSA and Schnorr API
+keys. Robinhood Chain accepts Schnorr keys.
 
 :::warning[Signing safety]
 Do not create NautilusTrader instances with Python `os.fork()` or the `multiprocessing` `fork` start
@@ -192,12 +193,12 @@ Do not mix accounts or keys across rows, even between testnets with signing chai
 1. Sign in to the target deployment. Select or create the trading account and intended sub-account
    before generating its API key.
 1. Follow Lighter's
-   [account-index lookup](https://apidocs.lighter.xyz/docs/get-started#find-your-account-index)
-   against the deployment's REST URL. Replace the Robinhood Mainnet URL below for
+   [account-index lookup](https://docs.lighter.xyz/api/account/accountsbyl1address)
+   against the deployment's REST URL. Replace the Lighter Mainnet URL below for
    [other deployments](#deployments-and-environments):
 
    ```bash
-   LIGHTER_SETUP_API_URL="https://api.rh.lighter.xyz"
+   LIGHTER_SETUP_API_URL="https://mainnet.zklighter.elliot.ai"
    LIGHTER_SETUP_L1_ADDRESS="0xYOUR_ETHEREUM_ADDRESS"
 
    curl -sS --get \
@@ -207,15 +208,53 @@ Do not mix accounts or keys across rows, even between testnets with signing chai
 
    Read the selected `sub_accounts` entry's `index`. A wallet can own a main account and sub-accounts,
    each with separate indexes and keys.
-1. On the selected account's API key page, choose **Generate API Key**. Use an unused index in `[4, 254]`.
-   Lighter's [API key documentation](https://apidocs.lighter.xyz/docs/api-keys) reserves `[0, 3]` for its
-   interfaces, and `255` is an API query sentinel. Robinhood also reserves `157`. See
-   [Robinhood API keys](https://apidocs.lighter.xyz/docs/lighter-rh#api-keys).
-1. Save the generated private key before closing the dialog. Lighter does not display it again.
+
+Use ECDSA or Schnorr on Lighter Core mainnet and testnet. Use Schnorr on Robinhood Chain.
+If you already have a supported key on your selected account, skip to
+[configuration](#configure-and-verify-the-key).
+
+Use an unused API key index in `[4, 254]` when registering a key. Lighter reserves `[0, 3]` for its
+apps, and Robinhood also reserves `157`. To list occupied slots, use `api_key_index=255` in the
+[key lookup below](#configure-and-verify-the-key). Registering a key at an occupied index replaces
+the previous key. See
+[Lighter API keys](https://docs.lighter.xyz/developers/integration-guides/api-keys).
+
+### Create an ECDSA key on Lighter Core
+
+On the selected account's API key page, choose **Generate API Key**. The Core app generates an ECDSA
+key by default. Approve registration with the account's L1 wallet. Save the generated L2 API private
+key and its slot index before closing the dialog. Lighter does not display the private key again.
+
+For programmatic registration, follow Lighter's
+[Python SDK example](https://docs.lighter.xyz/developers/integration-guides/ecdsa-api-keys#python-and-go).
+Use `lighter-sdk` 1.3.2 or later. Generate a fresh key with `lighter.create_api_key()`, initialize
+`SignerClient` with that private key at the chosen slot, and call `change_api_key()` with the new
+public key, the slot, and the account owner's L1 key. Use the REST URL and L2 signing chain ID
+for the selected [deployment and environment](#deployments-and-environments).
+For a smart-contract wallet or multisig, use Lighter's
+[on-chain registration procedure](https://docs.lighter.xyz/developers/integration-guides/ecdsa-api-keys#on-chain-smart-contract-wallets-multi-sig).
+
+### Create a Schnorr key
+
+On Robinhood Chain, choose **Generate API Key** on the selected account's API key page to generate
+a Schnorr key. Approve registration with the account's L1 wallet. Save the L2 API private key and its
+slot index before closing the dialog. See
+[Robinhood API keys](https://docs.lighter.xyz/developers/robinhood-chain/overview#api-keys).
+
+To generate a Schnorr key on Lighter Core, use the same SDK registration steps with
+`lighter.create_schnorr_api_key()` as the generator. The SDK selects the registration transaction
+type from the generated public key. See
+[Lighter's key-type guidance](https://docs.lighter.xyz/developers/integration-guides/ecdsa-api-keys#using-the-sdks).
+
+### Configure and verify the key
+
 1. Set `account_index`, `api_key_index`, and `private_key` directly or through
-   [environment variables](#api-credentials). The Nautilus `account_id` is separate from the venue index:
-   use the table's issuer, such as `LIGHTER-001` or `LIGHTER_ROBINHOOD-001`.
-1. Confirm that the target deployment recognizes the selected account and key indexes:
+   [environment variables](#api-credentials). Use the registered L2 API private key in hex.
+   Keep the L1 wallet private key out of Nautilus configuration and environment variables.
+   The wallet key has the same hex format as an ECDSA API key, so its format cannot distinguish them.
+   The Nautilus `account_id` is separate from the venue index. Use the table's issuer, such as
+   `LIGHTER-001` or `LIGHTER_ROBINHOOD-001`.
+1. Wait for the registered key to appear at the selected account and API key index.
 
    ```bash
    LIGHTER_SETUP_ACCOUNT_INDEX="123456"
@@ -227,8 +266,16 @@ Do not mix accounts or keys across rows, even between testnets with signing chai
      --data-urlencode "api_key_index=${LIGHTER_SETUP_API_KEY_INDEX}"
    ```
 
-Success returns `"code": 200` and the selected key, confirming the indexes without exposing or validating
-the private key.
+Success returns `"code": 200` and a row with the selected indexes. On Lighter Core, check that
+`key_type` is `1` for ECDSA or `0` for Schnorr. For ECDSA, `public_key` contains a
+[Lighter-derived address](https://docs.lighter.xyz/developers/integration-guides/ecdsa-api-keys#how-the-api-shows-ecdsa-keys).
+The lookup returns only public metadata. See [API credentials](#api-credentials) for the ECDSA
+startup check.
+
+For Schnorr on Core or Robinhood Chain, initialize Lighter's Python SDK `SignerClient` with the
+selected REST URL, L2 signing chain ID, account index, and `api_private_keys={api_key_index: private_key}`
+using the same L2 API private key configured in Nautilus. Call `check_client()` locally. A return
+value of `None` confirms that the derived Schnorr public key matches `public_key` at the selected slot.
 
 :::warning
 Lighter API keys authorize trading, private account access, and some withdrawal operations. Store
@@ -1528,7 +1575,15 @@ Signing requires three credentials:
 - Account index: numeric Lighter account identifier.
 - API key index: numeric API key slot. Use an unreserved index in `[4, 254]`. Robinhood also reserves `157`.
   Do not use `[0, 3]` or `255`. `255` is an `apikeys` query sentinel, not a signing key.
-- API private key: 40-byte hex private key, with or without a `0x` prefix.
+- API private key: registered L2 API private key in hex, with or without a `0x` prefix. Lighter Core
+  mainnet and testnet accept secp256k1 ECDSA keys with 64 hex digits (32 bytes) and ECgFp5 Schnorr keys
+  with 80 hex digits (40 bytes). Robinhood Chain accepts only Schnorr keys.
+
+For ECDSA credentials, the execution client checks that `/apikeys` identifies the configured slot
+as ECDSA and returns the address derived from the local key. The check runs at startup, before
+authenticated reports requested while disconnected, and before standalone tools use the key.
+A missing or mismatched slot stops the operation before authentication. See the
+[Lighter ECDSA key guide](https://docs.lighter.xyz/developers/integration-guides/ecdsa-api-keys).
 
 Config values take precedence. Missing fields or empty or whitespace-only private keys fall back to the
 environment variable for the selected `deployment` and `environment`.
@@ -1638,7 +1693,8 @@ Set `LiveExecutionEngineConfig.reconciliation_instrument_ids` to scope reconcili
 - [Core concepts and nonces](https://apidocs.lighter.xyz/docs/core-concepts)
 - [Environments and endpoints](https://docs.lighter.xyz/developers/getting-started/environments)
 - [Lighter on Robinhood Chain](https://apidocs.lighter.xyz/docs/lighter-rh)
-- [API keys](https://apidocs.lighter.xyz/docs/api-keys)
+- [API keys](https://docs.lighter.xyz/developers/integration-guides/api-keys)
+- [ECDSA API keys](https://docs.lighter.xyz/developers/integration-guides/ecdsa-api-keys)
 - [Account types](https://apidocs.lighter.xyz/docs/account-types)
 - [Rate limits](https://apidocs.lighter.xyz/docs/rate-limits)
 - [Volume quota](https://apidocs.lighter.xyz/docs/volume-quota-program)

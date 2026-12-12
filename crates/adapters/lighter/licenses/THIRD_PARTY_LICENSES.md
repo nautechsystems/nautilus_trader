@@ -49,8 +49,13 @@ and oracle fixtures Lighter requires for L2 transaction signing.
     to generate transaction, grouped-order, and account cancellation oracle fixtures under `test_data/`.
     The account cancellation outputs are in `test_data/signing_cancel_all_tx_oracle.json`.
     Auth-token and self-trade fixtures remain from the official Python SDK.
-    The compiled signer is not vendored in this repository and is not linked into the crate;
-    only the generated fixture outputs are committed for byte-equivalence tests.
+    `test_data/signing_ecdsa_oracle.json` records outputs from the signer distributed with
+    `lighter-sdk` 1.3.2 (sdist SHA-256
+    `a3bfe1435b4bd2f929f3f3e7551361bae8713b4ada03e64e8ee2ba6be6963b0a`).
+    The derived-address value is from a `lighter-go` test at revision
+    `b1223ce99731ece71137cfaa21c210a8f38e31f0`. The fixture files contain synthetic outputs for
+    byte-equivalence tests. The crate uses native signing and does not vendor or link either
+    compiled SDK signer.
   - Attribution: contributors to `elliottech/lighter-go` and `elliottech/lighter-python`.
   - License: Apache License 2.0 for the public Go and Python SDK repositories.
   - Sources: <https://github.com/elliottech/lighter-go>,

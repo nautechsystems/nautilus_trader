@@ -15,12 +15,12 @@
 
 //! Lighter REST/WebSocket auth-token builder.
 //!
-//! The Lighter venue authenticates long-running clients against a Schnorr
-//! signature over an ASCII message describing `(deadline, account_index,
-//! api_key_index)`. The signed string is sent verbatim in the `Authorization`
-//! header and on the WebSocket subscribe handshake.
+//! Lighter authenticates clients with a signature over an ASCII message containing
+//! the deadline, account index, and API key index. The client sends the token in the
+//! `Authorization` header and in WebSocket subscription requests.
 //!
-//! Pipeline (matching the Go reference `ConstructAuthToken`):
+//! ECDSA signs the raw ASCII token message with EIP-191 and appends a 64-byte compact
+//! signature in lowercase hex. Schnorr uses the following pipeline:
 //!
 //! 1. Render `message = "{deadline}:{account_index}:{api_key_index}"`.
 //! 2. Split the ASCII bytes into 8-byte little-endian chunks, zero-padding the
@@ -32,10 +32,8 @@
 //! 5. Concatenate `"{message}:{hex(sig)}"` where `sig` is the canonical
 //!    80-byte `s_le || e_le` Schnorr layout encoded as lowercase hex.
 //!
-//! The hash path here is not the body-element pipeline `tx::compute_tx_hash`
-//! uses; the auth token treats the message as opaque ASCII and packs it into
-//! limbs by raw little-endian bytes, while transactions encode each field as
-//! an `Fp`-domain integer.
+//! Schnorr packs the auth message into limbs as raw little-endian bytes.
+//! The transaction hash encodes each field as an `Fp`-domain integer.
 
 use std::{
     fmt::Write,
@@ -48,7 +46,7 @@ use rand::{TryRng, rngs::SysRng};
 use thiserror::Error;
 
 use crate::{
-    common::consts::LIGHTER_AUTH_TOKEN_MAX_TTL,
+    common::{consts::LIGHTER_AUTH_TOKEN_MAX_TTL, credential::Credential},
     signing::{
         curve::{SCALAR_BYTES, Scalar},
         field::Fp,
@@ -113,11 +111,9 @@ pub const DEFAULT_AUTH_TOKEN_TTL_SECS: i64 = 7 * 60 * 60;
 ///
 /// # Errors
 ///
-/// Returns an error if the private key cannot be decoded, the system clock predates the UNIX epoch,
-/// deadline computation or validation fails, or the operating system's random number source fails.
-pub fn build_auth_token_for(
-    credential: &crate::common::credential::Credential,
-) -> anyhow::Result<SecretString> {
+/// Returns an error if the system clock predates the Unix epoch, the deadline is invalid
+/// or overflows, or Schnorr nonce generation or signing fails.
+pub fn build_auth_token_for(credential: &Credential) -> anyhow::Result<SecretString> {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_err(|_| anyhow::anyhow!("system clock is before UNIX epoch"))?
@@ -127,15 +123,29 @@ pub fn build_auth_token_for(
     let deadline = now_i64
         .checked_add(DEFAULT_AUTH_TOKEN_TTL_SECS)
         .ok_or_else(|| anyhow::anyhow!("deadline computation overflowed"))?;
-    let sk = credential.private_key()?;
-    build_auth_token(
+    build_auth_token_for_at(credential, now_i64, deadline)
+        .context("failed to mint Lighter auth token")
+}
+
+fn build_auth_token_for_at(
+    credential: &Credential,
+    now: i64,
+    deadline: i64,
+) -> anyhow::Result<SecretString> {
+    validate_deadline(now, deadline)?;
+    let message = auth_token_message(
         deadline,
         credential.account_index(),
         credential.api_key_index(),
-        &sk,
-        fresh_k()?,
-    )
-    .map_err(|e| anyhow::anyhow!("failed to mint Lighter auth token: {e}"))
+    );
+
+    if let Some(key) = credential.ecdsa_key() {
+        let signature = key.sign(message.as_bytes());
+        Ok(format_token(&message, &signature))
+    } else {
+        let signature = sign_message(&message, &credential.private_key()?, fresh_k()?)?;
+        Ok(format_token(&message, &signature))
+    }
 }
 
 /// Draws a fresh nonzero canonical [`Scalar`] from the operating system's
@@ -213,6 +223,11 @@ pub fn build_auth_token_at(
     sk: &PrivateKey,
     k: Scalar,
 ) -> Result<SecretString, AuthTokenError> {
+    validate_deadline(now_unix_secs, deadline_unix_secs)?;
+    build_auth_token_unchecked(deadline_unix_secs, account_index, api_key_index, sk, k)
+}
+
+fn validate_deadline(now_unix_secs: i64, deadline_unix_secs: i64) -> Result<(), AuthTokenError> {
     if deadline_unix_secs <= now_unix_secs {
         return Err(AuthTokenError::DeadlineNotInFuture {
             deadline: deadline_unix_secs,
@@ -230,7 +245,7 @@ pub fn build_auth_token_at(
         });
     }
 
-    build_auth_token_unchecked(deadline_unix_secs, account_index, api_key_index, sk, k)
+    Ok(())
 }
 
 /// Sign the auth-token message without TTL validation.
@@ -316,10 +331,10 @@ fn ascii_to_fp_limbs(bytes: &[u8]) -> Result<Vec<Fp>, AuthTokenError> {
     Ok(out)
 }
 
-fn format_token(message: &str, sig: &[u8; SIG_BYTES]) -> SecretString {
+fn format_token(message: &str, sig: &[u8]) -> SecretString {
     // Lowercase, no `0x` prefix: matches `ethCommon.Bytes2Hex` in the Go
     // reference, which is what the venue's REST/WS handshake expects.
-    let mut out = String::with_capacity(message.len() + 1 + SIG_BYTES * 2);
+    let mut out = String::with_capacity(message.len() + 1 + sig.len() * 2);
     out.push_str(message);
     out.push(':');
 
@@ -339,7 +354,7 @@ mod tests {
     use crate::signing::{
         curve::{ORDER, SCALAR_BYTES},
         field::Fp5,
-        fixtures::hex_to_array,
+        fixtures::{ECDSA_ORACLE_JSON, SYNTHETIC_ECDSA_SECRET, hex_to_array},
         schnorr::Signature,
     };
 
@@ -360,6 +375,19 @@ mod tests {
         bytes[0] = 0x42;
         bytes[7] = 0x01;
         Scalar::from_le_bytes_reduce(bytes)
+    }
+
+    #[rstest]
+    fn ecdsa_auth_token_matches_sdk() {
+        let vector: serde_json::Value = serde_json::from_str(ECDSA_ORACLE_JSON).unwrap();
+        let credential = Credential::new(5, SYNTHETIC_ECDSA_SECRET, 12_345).unwrap();
+        let deadline = 1_800_000_000;
+        let token = build_auth_token_for_at(&credential, deadline - 60, deadline).unwrap();
+
+        assert_eq!(
+            token.expose_secret(),
+            vector["auth_token"].as_str().unwrap()
+        );
     }
 
     #[rstest]

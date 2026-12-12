@@ -216,6 +216,8 @@ struct TestServerState {
     send_txs: Arc<tokio::sync::Mutex<Vec<Value>>>,
     rest_send_txs: Arc<tokio::sync::Mutex<Vec<Value>>>,
     account_type: Arc<tokio::sync::Mutex<Option<u8>>>,
+    api_keys: Arc<tokio::sync::Mutex<Vec<Value>>>,
+    api_key_queries: Arc<tokio::sync::Mutex<Vec<std::collections::HashMap<String, String>>>>,
     account_detail_calls: Arc<AtomicUsize>,
     maker_only_calls: Arc<AtomicUsize>,
     maker_only_api_key_indexes: Arc<tokio::sync::Mutex<Vec<i64>>>,
@@ -283,6 +285,8 @@ impl Default for TestServerState {
             send_txs: Arc::new(tokio::sync::Mutex::new(Vec::new())),
             rest_send_txs: Arc::new(tokio::sync::Mutex::new(Vec::new())),
             account_type: Arc::new(tokio::sync::Mutex::new(Some(0))),
+            api_keys: Arc::new(tokio::sync::Mutex::new(Vec::new())),
+            api_key_queries: Arc::new(tokio::sync::Mutex::new(Vec::new())),
             account_detail_calls: Arc::new(AtomicUsize::new(0)),
             maker_only_calls: Arc::new(AtomicUsize::new(0)),
             maker_only_api_key_indexes: Arc::new(tokio::sync::Mutex::new(Vec::new())),
@@ -374,6 +378,17 @@ async fn account(State(state): State<Arc<TestServerState>>) -> Response {
     }
 
     (StatusCode::OK, response.to_string()).into_response()
+}
+
+async fn api_keys(
+    State(state): State<Arc<TestServerState>>,
+    headers: HeaderMap,
+    Query(query): Query<std::collections::HashMap<String, String>>,
+) -> Response {
+    assert!(!headers.contains_key("authorization"));
+    state.api_key_queries.lock().await.push(query);
+    let body = json!({"code": 200, "api_keys": &*state.api_keys.lock().await}).to_string();
+    (StatusCode::OK, body).into_response()
 }
 
 async fn next_nonce(State(state): State<Arc<TestServerState>>) -> Response {
@@ -916,6 +931,7 @@ fn build_router(state: Arc<TestServerState>) -> Router {
     Router::new()
         .route("/api/v1/orderBookDetails", get(order_book_details))
         .route("/api/v1/account", get(account))
+        .route("/api/v1/apikeys", get(api_keys))
         .route("/api/v1/nextNonce", get(next_nonce))
         .route("/api/v1/getMakerOnlyApiKeys", get(maker_only_api_keys))
         .route("/api/v1/referral/use", post(referral_use))
@@ -2108,6 +2124,7 @@ async fn connect_submits_l2_only_integrator_auto_approval_for_all_account_tiers(
     client.connect().await.expect("connect");
 
     let approvals = state.rest_send_txs().await;
+    assert!(state.api_key_queries.lock().await.is_empty());
     assert_eq!(state.account_detail_calls.load(Ordering::Relaxed), 1);
     assert_eq!(approvals.len(), 1);
     assert_eq!(approvals[0]["tx_type"], 45);
@@ -2211,6 +2228,174 @@ async fn connect_continues_when_referral_fails(
     assert!(client.is_connected());
 
     client.disconnect().await.expect("disconnect");
+}
+
+#[rstest]
+#[case::matching(Some(1), "0xC7CDDBF948D1F78144306AC73F197482FE035C2A", 1, None)]
+#[case::schnorr_slot(
+    Some(0),
+    "0xc7cddbf948d1f78144306ac73f197482fe035c2a",
+    1,
+    Some("does not identify")
+)]
+#[case::missing_type(
+    None,
+    "0xc7cddbf948d1f78144306ac73f197482fe035c2a",
+    1,
+    Some("does not identify")
+)]
+#[case::address_mismatch(
+    Some(1),
+    "0x0000000000000000000000000000000000000001",
+    1,
+    Some("does not match")
+)]
+#[case::malformed_address(Some(1), "0x02", 1, Some("does not match"))]
+#[case::missing_slot(
+    Some(1),
+    "0xc7cddbf948d1f78144306ac73f197482fe035c2a",
+    0,
+    Some("missing the configured")
+)]
+#[case::duplicate_slot(
+    Some(1),
+    "0xc7cddbf948d1f78144306ac73f197482fe035c2a",
+    2,
+    Some("duplicate records")
+)]
+#[tokio::test(flavor = "multi_thread")]
+async fn connect_verifies_ecdsa_key_before_signed_requests(
+    #[case] key_type: Option<u8>,
+    #[case] public_key: &str,
+    #[case] slot_count: usize,
+    #[case] expected_error: Option<&str>,
+) {
+    let (addr, state) = start_server().await;
+    let mut config = build_config(addr);
+    config.environment = LighterEnvironment::Mainnet;
+    config.private_key =
+        Some("0000000000000000000000000000000000000000000000000000000000000001".into());
+    let mut keys = vec![
+        json!({
+            "account_index": TEST_ACCOUNT_INDEX,
+            "api_key_index": TEST_API_KEY_INDEX + 1,
+            "key_type": 1,
+            "public_key": public_key,
+        }),
+        json!({
+            "account_index": TEST_ACCOUNT_INDEX + 1,
+            "api_key_index": TEST_API_KEY_INDEX,
+            "key_type": 1,
+            "public_key": public_key,
+        }),
+    ];
+    keys.extend((0..slot_count).map(|_| {
+        let mut slot = json!({
+            "account_index": TEST_ACCOUNT_INDEX,
+            "api_key_index": TEST_API_KEY_INDEX,
+            "public_key": public_key,
+        });
+
+        if let Some(key_type) = key_type {
+            slot["key_type"] = json!(key_type);
+        }
+
+        slot
+    }));
+
+    *state.api_keys.lock().await = keys;
+    let mut next_nonce_requests = state.next_nonce_requested.subscribe();
+    let (mut client, _rx, _cache) = build_client_with(config);
+
+    let result = client.connect().await;
+
+    assert_eq!(
+        *state.api_key_queries.lock().await,
+        [std::collections::HashMap::from([
+            ("account_index".to_owned(), TEST_ACCOUNT_INDEX.to_string()),
+            ("api_key_index".to_owned(), TEST_API_KEY_INDEX.to_string()),
+        ])]
+    );
+
+    if let Some(message) = expected_error {
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains(message), "{error}");
+        assert!(!error.contains(public_key));
+        assert_eq!(
+            next_nonce_requests.try_recv(),
+            Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+        );
+        assert_eq!(state.account_detail_calls.load(Ordering::Relaxed), 0);
+        assert_eq!(state.referral_use_calls.load(Ordering::Relaxed), 0);
+        assert_eq!(state.maker_only_calls.load(Ordering::Relaxed), 0);
+        assert!(state.rest_send_txs().await.is_empty());
+        assert_eq!(*state.connection_count.lock().await, 0);
+    } else {
+        result.unwrap();
+        assert_eq!(next_nonce_requests.try_recv().unwrap(), TEST_NEXT_NONCE);
+        let approvals = state.rest_send_txs().await;
+        assert_eq!(approvals.len(), 1);
+        assert_eq!(approvals[0]["tx_type"], 45);
+        let signature = approvals[0]["tx_info"]["Sig"].as_str().unwrap();
+        assert_eq!(STANDARD.decode(signature).unwrap().len(), 64);
+        let authorizations = state.maker_only_authorizations().await;
+        let (_message, signature) = authorizations[0].rsplit_once(':').unwrap();
+        assert_eq!(nautilus_core::hex::decode(signature).unwrap().len(), 64);
+        client.disconnect().await.unwrap();
+    }
+}
+
+#[rstest]
+#[case::inline(false)]
+#[case::worker(true)]
+#[tokio::test(flavor = "multi_thread")]
+async fn disconnected_fill_reports_verify_ecdsa_key(#[case] worker: bool) {
+    let (addr, state) = start_server().await;
+    let mut config = build_config(addr);
+    config.environment = LighterEnvironment::Mainnet;
+    config.private_key =
+        Some("0000000000000000000000000000000000000000000000000000000000000001".into());
+    let (client, _rx, _cache) = build_client_with(config);
+    let mut slot = json!({
+        "account_index": TEST_ACCOUNT_INDEX,
+        "api_key_index": TEST_API_KEY_INDEX,
+        "key_type": 1,
+        "public_key": "0x0000000000000000000000000000000000000001",
+    });
+    *state.api_keys.lock().await = vec![slot.clone()];
+
+    let command = GenerateFillReports::new(
+        UUID4::new(),
+        UnixNanos::default(),
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+    );
+
+    let error = generate_fill_reports(&client, command.clone(), worker)
+        .await
+        .unwrap_err();
+
+    assert_eq!(
+        error.to_string(),
+        "Lighter ECDSA API key address does not match the configured private key"
+    );
+    assert_eq!(state.trades_calls.load(Ordering::Relaxed), 0);
+    assert_eq!(state.api_key_queries.lock().await.len(), 1);
+
+    slot["public_key"] = json!("0xc7cddbf948d1f78144306ac73f197482fe035c2a");
+    *state.api_keys.lock().await = vec![slot];
+    let reports = generate_fill_reports(&client, command, worker)
+        .await
+        .unwrap();
+
+    assert_eq!(reports, Vec::<FillReport>::new());
+    assert_eq!(state.trades_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(*state.connection_count.lock().await, 0);
+    assert_eq!(state.api_key_queries.lock().await.len(), 2);
 }
 
 #[rstest]

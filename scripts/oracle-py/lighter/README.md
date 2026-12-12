@@ -102,3 +102,47 @@ The Rust tests assert:
   variant produces a sig that our `verify` accepts. The signer's `Sig` and
   ours will not be byte-equal because `k` is sampled fresh, but both are
   valid signatures of the same hash.
+
+## Regenerate the ECDSA fixture
+
+`crates/adapters/lighter/test_data/signing_ecdsa_oracle.json` records the cancel-order transaction
+and auth token from the compiled signer in the [`lighter-sdk` 1.3.2 source distribution](https://pypi.org/project/lighter-sdk/1.3.2/#files).
+Verify the archive SHA-256 against the [adapter's license notes](../../../crates/adapters/lighter/licenses/THIRD_PARTY_LICENSES.md).
+Extract the shared library for your platform from `lighter_sdk-1.3.2/lighter/signers/`.
+
+From the repository root, pass the extracted signer to this command. The synthetic key matches the
+[pinned upstream address test](https://github.com/elliottech/lighter-go/blob/b1223ce99731ece71137cfaa21c210a8f38e31f0/signer/ecdsa_key_manager_test.go).
+
+```bash
+python3 -B - /path/to/lighter-signer-linux-amd64.so > /tmp/signing_ecdsa_oracle.json <<'PY'
+import json
+from pathlib import Path
+import sys
+
+sys.path.insert(0, "scripts/oracle-py/lighter")
+from generate_oracle import gen_auth_token, gen_cancel_order, setup_lib, take_str
+
+signer = setup_lib(Path(sys.argv[1]))
+chain_id, account, slot = 304, 12345, 5
+synthetic_key = f"{1:064x}".encode("ascii")
+if error := take_str(signer, signer.CreateClient(b"", synthetic_key, chain_id, slot, account)):
+    raise SystemExit(error)
+
+cancel = gen_cancel_order(
+    signer,
+    {"nonce": 41, "api_key_index": slot, "account_index": account},
+    {"market_index": 3, "index": 129678, "skip_nonce": 0},
+)
+print(json.dumps({
+    "chain_id": chain_id,
+    "auth_token": gen_auth_token(signer, 1800000000, slot, account),
+    "tx_type": cancel["tx_type"],
+    "tx_hash": cancel["tx_hash"],
+    "tx_info": cancel["tx_info_decoded"],
+    "address": "0xc7cddbf948d1f78144306ac73f197482fe035c2a",
+}, indent=2))
+PY
+```
+
+The signer sets `ExpiredAt` from its clock, so a fresh cancel-order fixture has a new expiry, hash,
+and signature. The fixed-deadline auth token and address remain reproducible.

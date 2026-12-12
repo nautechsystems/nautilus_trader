@@ -15,9 +15,13 @@
 
 //! Lighter L2 transaction signing.
 //!
-//! Lighter signs transactions with **Schnorr signatures over the ecgfp5 curve**
-//! (Pornin, 2022), defined over the quintic extension field of the Goldilocks
-//! prime `p = 2^64 - 2^32 + 1`, with **Poseidon2** as the binding hash.
+//! Lighter hashes transactions using Poseidon2 over the Goldilocks field. Lighter Core
+//! accepts secp256k1 ECDSA and Schnorr signatures over the `ECgFp5` curve (Pornin, 2022).
+//! Robinhood Chain accepts Schnorr signatures.
+//!
+//! The ECDSA path uses libsecp256k1 and EIP-191 over the raw transaction hash or ASCII auth
+//! message. The ECDSA auth and transaction fixture uses the official Python SDK signer
+//! as a behavioral reference.
 //!
 //! This module is an original in-tree Rust implementation written from public
 //! specifications and permissively licensed references. For the field and
@@ -58,6 +62,8 @@ pub mod hash;
 pub mod nonce;
 pub mod schnorr;
 pub mod tx;
+
+pub(crate) mod ecdsa;
 
 #[cfg(test)]
 pub(crate) mod fixtures;

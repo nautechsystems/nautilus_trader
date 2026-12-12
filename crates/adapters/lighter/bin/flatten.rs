@@ -50,11 +50,11 @@ use nautilus_lighter::{
         query::LighterOrderBookDetailsQuery,
     },
     signing::{
-        auth_token::{build_auth_token_for, fresh_k},
+        auth_token::build_auth_token_for,
         nonce::NonceManager,
         tx::{
             CancelAllOrdersTxInfo, CreateOrderTxInfo, L2TxAttributes, OrderInfo, TxContext,
-            TxInfoJson, sign_tx,
+            TxInfoJson,
         },
     },
     websocket::{LighterWebSocketClient, LighterWsChannel, NautilusWsMessage},
@@ -116,6 +116,7 @@ async fn main() -> anyhow::Result<()> {
 
     let raw_http = LighterRawHttpClient::new(environment, Some(target.http_url()), 30, None)?;
     let http = LighterHttpClient::from_raw_with_registry(raw_http, Arc::clone(&registry));
+    http.verify_ecdsa_api_key(Some(&credential)).await?;
 
     let mut ws = LighterWebSocketClient::new(
         Some(target.ws_url()),
@@ -486,7 +487,7 @@ async fn cancel_all_orders(
     nonce_mgr: &NonceManager,
     chain_id: u32,
 ) -> anyhow::Result<()> {
-    let k = fresh_k()?;
+    let signer = credential.tx_signer()?;
     let context = build_context(credential, nonce_mgr)?;
 
     let tx = CancelAllOrdersTxInfo {
@@ -496,7 +497,7 @@ async fn cancel_all_orders(
         skip_nonce: 0,
     };
 
-    let signed = sign_tx(&tx, chain_id, &credential.private_key()?, k)?;
+    let signed = signer.sign(&tx, chain_id)?;
     let tx_info =
         serde_json::value::RawValue::from_string(TxInfoJson::cancel_all_orders(&tx, &signed))?;
     ws.send_tx(LighterTxType::CancelAllOrders as u8, tx_info)
@@ -515,7 +516,7 @@ async fn close_one_position(
     is_ask: bool,
     crossing_price: u32,
 ) -> anyhow::Result<()> {
-    let k = fresh_k()?;
+    let signer = credential.tx_signer()?;
     let context = build_context(credential, nonce_mgr)?;
 
     let order = OrderInfo {
@@ -537,7 +538,7 @@ async fn close_one_position(
         attributes: L2TxAttributes::default(),
     };
 
-    let signed = sign_tx(&tx, chain_id, &credential.private_key()?, k)?;
+    let signed = signer.sign(&tx, chain_id)?;
     let tx_info = serde_json::value::RawValue::from_string(TxInfoJson::create_order(&tx, &signed))?;
     ws.send_tx(LighterTxType::CreateOrder as u8, tx_info)
         .await?;

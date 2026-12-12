@@ -76,6 +76,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let raw = LighterRawHttpClient::new(environment, None, 30, None)?;
     let client = LighterHttpClient::from_raw_with_registry(raw, Arc::default());
+    client.verify_ecdsa_api_key(Some(&credential)).await?;
 
     let auth = build_auth_token_for(&credential)?;
     println!("Auth token minted ({} chars)", auth.expose_secret().len());

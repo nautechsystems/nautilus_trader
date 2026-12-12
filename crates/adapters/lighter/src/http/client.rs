@@ -17,9 +17,10 @@
 
 use std::{collections::HashMap, ops::RangeInclusive, sync::Arc, time::Duration};
 
+use anyhow::Context;
 use jiff::Timestamp;
 use nautilus_core::{
-    AtomicTime, UnixNanos, string::secret::SecretString, time::get_atomic_clock_realtime,
+    AtomicTime, UnixNanos, hex, string::secret::SecretString, time::get_atomic_clock_realtime,
 };
 use nautilus_model::{
     data::{Bar, BarType, FundingRateUpdate, OrderBookDeltas, TradeTick},
@@ -41,6 +42,7 @@ use zeroize::Zeroizing;
 
 use crate::{
     common::{
+        credential::Credential,
         enums::{
             LighterCandleResolution, LighterEnvironment, LighterFundingResolution,
             LighterMarketStatus,
@@ -57,10 +59,10 @@ use crate::{
             should_retry_lighter_http_error,
         },
         models::{
-            LighterAccountDetail, LighterAccountsResponse, LighterCandle, LighterCandles,
-            LighterFunding, LighterFundings, LighterMakerOnlyApiKeys, LighterNextNonce,
-            LighterOrderBook, LighterOrderBookDetails, LighterOrderBookOrders, LighterOrderBooks,
-            LighterOrders, LighterResultCode, LighterSendTxBatchRequest,
+            LighterAccountDetail, LighterAccountsResponse, LighterApiKeys, LighterCandle,
+            LighterCandles, LighterFunding, LighterFundings, LighterMakerOnlyApiKeys,
+            LighterNextNonce, LighterOrderBook, LighterOrderBookDetails, LighterOrderBookOrders,
+            LighterOrderBooks, LighterOrders, LighterResultCode, LighterSendTxBatchRequest,
             LighterSendTxBatchResponse, LighterSendTxRequest, LighterSendTxResponse, LighterTrade,
             LighterTrades, LighterTx,
         },
@@ -85,6 +87,7 @@ const ENDPOINT_ACCOUNT: &str = "/api/v1/account";
 const ENDPOINT_ACCOUNT_ACTIVE_ORDERS: &str = "/api/v1/accountActiveOrders";
 const ENDPOINT_ACCOUNT_INACTIVE_ORDERS: &str = "/api/v1/accountInactiveOrders";
 const ENDPOINT_ACCOUNT_ORDERS: &str = "/api/v1/accountOrders";
+const ENDPOINT_API_KEYS: &str = "/api/v1/apikeys";
 const ENDPOINT_CANDLES: &str = "/api/v1/candles";
 const ENDPOINT_FUNDINGS: &str = "/api/v1/fundings";
 const ENDPOINT_MAKER_ONLY_API_KEYS: &str = "/api/v1/getMakerOnlyApiKeys";
@@ -141,6 +144,7 @@ macro_rules! impl_lighter_response_check {
 
 impl_lighter_response_check!(
     LighterAccountsResponse,
+    LighterApiKeys,
     LighterCandles,
     LighterFundings,
     LighterMakerOnlyApiKeys,
@@ -403,6 +407,20 @@ impl LighterRawHttpClient {
             .map_err(LighterHttpError::Parse)?;
         let headers = authorization_headers(query.authorization.as_ref(), query.auth.as_ref());
         self.send_get_request_with_headers(ENDPOINT_ACCOUNT_ORDERS, Some(query), headers)
+            .await
+    }
+
+    async fn get_api_keys(
+        &self,
+        account_index: i64,
+        api_key_index: u8,
+    ) -> LighterHttpResult<LighterApiKeys> {
+        let params = LighterApiKeysParams {
+            account_index,
+            api_key_index,
+        };
+
+        self.send_get_request(ENDPOINT_API_KEYS, Some(&params))
             .await
     }
 
@@ -734,6 +752,12 @@ impl LighterRawHttpClient {
 }
 
 #[derive(Serialize)]
+struct LighterApiKeysParams {
+    account_index: i64,
+    api_key_index: u8,
+}
+
+#[derive(Serialize)]
 struct LighterMakerOnlyApiKeysParams {
     account_index: i64,
 }
@@ -1010,6 +1034,57 @@ impl LighterHttpClient {
         query: &LighterAccountOrdersQuery,
     ) -> LighterHttpResult<LighterOrders> {
         self.inner.get_account_orders(query).await
+    }
+
+    /// Verifies that the venue registered the configured ECDSA key at its account and slot.
+    ///
+    /// Absent and Schnorr credentials require no metadata request.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the metadata request fails or the slot does not match the key.
+    pub async fn verify_ecdsa_api_key(
+        &self,
+        credential: Option<&Credential>,
+    ) -> anyhow::Result<()> {
+        let Some(credential) = credential else {
+            return Ok(());
+        };
+
+        let Some(expected) = credential.ecdsa_address() else {
+            return Ok(());
+        };
+
+        let account_index = credential.account_index();
+        let api_key_index = credential.api_key_index();
+        let keys = self
+            .inner
+            .get_api_keys(account_index, api_key_index)
+            .await
+            .context("failed to fetch Lighter ECDSA API key metadata")?;
+        let mut matches = keys
+            .api_keys
+            .iter()
+            .filter(|key| key.account_index == account_index && key.api_key_index == api_key_index);
+        let key = matches
+            .next()
+            .context("Lighter API key metadata is missing the configured account and slot")?;
+        anyhow::ensure!(
+            matches.next().is_none(),
+            "Lighter API key metadata returned duplicate records for the configured account and slot"
+        );
+        anyhow::ensure!(
+            key.key_type == Some(1),
+            "Lighter API key metadata does not identify the configured slot as ECDSA"
+        );
+        anyhow::ensure!(
+            key.public_key
+                .strip_prefix("0x")
+                .and_then(|address| hex::decode_array(address).ok())
+                == Some(expected),
+            "Lighter ECDSA API key address does not match the configured private key"
+        );
+        Ok(())
     }
 
     /// Calls `GET /api/v1/nextNonce` for `(account_index, api_key_index)`.

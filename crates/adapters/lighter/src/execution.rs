@@ -138,13 +138,12 @@ use crate::{
         },
     },
     signing::{
-        auth_token::{build_auth_token_for, fresh_k},
-        curve::Scalar,
+        auth_token::build_auth_token_for,
         nonce::{NonceAllocation, NonceError, NonceManager},
         tx::{
             ApproveIntegratorTxInfo, CancelAllOrdersTxInfo, CancelOrderTxInfo,
             CreateGroupedOrdersTxInfo, CreateOrderTxInfo, L2TxAttributes, ModifyOrderTxInfo,
-            OrderInfo, TX_HASH_BYTES, TxContext, TxInfoJson, UpdateLeverageTxInfo, sign_tx,
+            OrderInfo, TX_HASH_BYTES, TxContext, TxInfoJson, TxSigner, UpdateLeverageTxInfo,
         },
     },
     websocket::{
@@ -1100,11 +1099,17 @@ impl LighterExecutionClient {
         credential: &Credential,
         integrator_account_index: u64,
     ) -> anyhow::Result<PreparedIntegratorApproval> {
-        let k = fresh_k()?;
+        let signer = credential.tx_signer()?;
         let ReservedTxContext {
             context,
             send_reservation,
         } = self.build_tx_context(credential)?;
+
+        let mut rollback_guard = TxDispatchGuard::new(
+            self.dispatch.clone(),
+            credential,
+            Some(send_reservation.allocation),
+        );
 
         let now_ms = (self.clock.get_time_ns().as_u64() as i64) / 1_000_000;
         let approval_expiry = now_ms.saturating_add(INTEGRATOR_AUTO_APPROVAL_MAX_TTL_MS);
@@ -1122,10 +1127,11 @@ impl LighterExecutionClient {
             skip_nonce: 0,
         };
 
-        let signed = sign_tx(&tx, self.config.chain_id(), &credential.private_key()?, k)?;
+        let signed = signer.sign(&tx, self.config.chain_id())?;
 
         let tx_info = TxInfoJson::approve_integrator(&tx, &signed, "");
 
+        rollback_guard.disarm();
         Ok(PreparedIntegratorApproval {
             tx_info,
             nonce,
@@ -2535,9 +2541,9 @@ impl LighterExecutionClient {
     ) -> anyhow::Result<PreparedModifyOrder> {
         let plan = self.prepare_modify_order_plan(cmd)?;
         let context = self.fanout_dispatch_context(credential)?;
-        let k = fresh_k()?;
+        let signer = credential.tx_signer()?;
         let reserved = self.build_tx_context(credential)?;
-        context.sign_modify_order(&plan, reserved, k)
+        context.sign_modify_order(&plan, reserved, signer)
     }
 
     fn prepare_modify_order_plan(&self, cmd: &ModifyOrder) -> anyhow::Result<ModifyOrderPlan> {
@@ -2750,7 +2756,7 @@ impl LighterExecutionClient {
             "initial_margin_fraction must be in 1..=10_000, was {initial_margin_fraction}",
         );
 
-        let k = fresh_k()?;
+        let signer = credential.tx_signer()?;
         let ReservedTxContext {
             context,
             mut send_reservation,
@@ -2775,7 +2781,7 @@ impl LighterExecutionClient {
             skip_nonce: 0,
         };
 
-        let signed = sign_tx(&tx, self.config.chain_id(), &credential.private_key()?, k)?;
+        let signed = signer.sign(&tx, self.config.chain_id())?;
 
         let tx_info_str = TxInfoJson::update_leverage(&tx, &signed);
         let tx_info = serde_json::value::RawValue::from_string(tx_info_str)
@@ -3394,7 +3400,7 @@ impl FanoutDispatchContext {
         cancellation: CancellationToken,
     ) -> anyhow::Result<String> {
         let credential = &self.credential;
-        let k = fresh_k()?;
+        let signer = credential.tx_signer()?;
         let ReservedTxContext {
             context,
             mut send_reservation,
@@ -3413,7 +3419,7 @@ impl FanoutDispatchContext {
             skip_nonce: 0,
         };
 
-        let signed = sign_tx(&tx, self.chain_id, &credential.private_key()?, k)?;
+        let signed = signer.sign(&tx, self.chain_id)?;
         let tx_info = TxInfoJson::cancel_all_orders(&tx, &signed);
         let tx_info = serde_json::value::RawValue::from_string(tx_info)
             .context("failed to wrap signed Lighter account cancellation JSON")?;
@@ -3648,9 +3654,9 @@ impl FanoutDispatchContext {
             BatchOrderPlan::Create(plan) => self.sign_create_order(plan).map(PreparedBatchTx::from),
             BatchOrderPlan::CreateGroup(plan) => self.sign_create_group(plan),
             BatchOrderPlan::Modify(plan) => {
-                let k = fresh_k()?;
+                let signer = self.credential.tx_signer()?;
                 let reserved = self.build_tx_context()?;
-                self.sign_modify_order(plan, reserved, k)
+                self.sign_modify_order(plan, reserved, signer)
                     .map(PreparedBatchTx::from)
             }
             BatchOrderPlan::Cancel(plan, emit) => self
@@ -3798,7 +3804,7 @@ impl FanoutDispatchContext {
 
     fn sign_create_order(&self, plan: &CreateOrderPlan) -> anyhow::Result<PreparedCreateOrder> {
         self.validate_day_expiry(plan)?;
-        let k = fresh_k()?;
+        let signer = self.credential.tx_signer()?;
         let cloid = plan.order.client_order_id();
         let client_order_index = self.dispatch.register_create_identity(&plan.order)?;
 
@@ -3829,7 +3835,7 @@ impl FanoutDispatchContext {
             attributes: plan.attributes,
         };
 
-        let signed = sign_tx(&tx, self.chain_id, &self.credential.private_key()?, k)?;
+        let signed = signer.sign(&tx, self.chain_id)?;
 
         let tx_info =
             serde_json::value::RawValue::from_string(TxInfoJson::create_order(&tx, &signed))
@@ -3853,7 +3859,7 @@ impl FanoutDispatchContext {
             self.validate_day_expiry(leg)?;
         }
 
-        let k = fresh_k()?;
+        let signer = self.credential.tx_signer()?;
         let reserved = self.build_tx_context()?;
         let mut guards = Vec::with_capacity(plan.orders.len());
         let mut orders = Vec::with_capacity(plan.orders.len());
@@ -3882,7 +3888,7 @@ impl FanoutDispatchContext {
             attributes: plan.orders[0].attributes,
         };
 
-        let signed = sign_tx(&tx, self.chain_id, &self.credential.private_key()?, k)?;
+        let signed = signer.sign(&tx, self.chain_id)?;
         let tx_info = serde_json::value::RawValue::from_string(TxInfoJson::create_grouped_orders(
             &tx, &signed,
         ))
@@ -3992,7 +3998,7 @@ impl FanoutDispatchContext {
         &self,
         plan: &ModifyOrderPlan,
         reserved: ReservedTxContext,
-        k: Scalar,
+        signer: TxSigner<'_>,
     ) -> anyhow::Result<PreparedModifyOrder> {
         let ReservedTxContext {
             context,
@@ -4020,7 +4026,7 @@ impl FanoutDispatchContext {
             attributes: integrator_attributes(self.integrator_account_index),
         };
 
-        let signed = sign_tx(&tx, self.chain_id, &self.credential.private_key()?, k)?;
+        let signed = signer.sign(&tx, self.chain_id)?;
 
         let tx_info_str = TxInfoJson::modify_order(&tx, &signed);
         let tx_info = serde_json::value::RawValue::from_string(tx_info_str)
@@ -4049,7 +4055,7 @@ impl FanoutDispatchContext {
     }
 
     fn sign_cancel_order(&self, plan: &CancelOrderPlan) -> anyhow::Result<PreparedCancelOrder> {
-        let k = fresh_k()?;
+        let signer = self.credential.tx_signer()?;
         let ReservedTxContext {
             context,
             send_reservation,
@@ -4071,7 +4077,7 @@ impl FanoutDispatchContext {
             skip_nonce: 0,
         };
 
-        let signed = sign_tx(&tx, self.chain_id, &self.credential.private_key()?, k)?;
+        let signed = signer.sign(&tx, self.chain_id)?;
 
         let tx_info =
             serde_json::value::RawValue::from_string(TxInfoJson::cancel_order(&tx, &signed))
@@ -7086,6 +7092,9 @@ impl ExecutionClient for LighterExecutionClient {
         self.dispatch.clear_position_cache();
         self.dispatch.clear_account_state_cache();
 
+        self.http_client
+            .verify_ecdsa_api_key(self.credential.as_ref())
+            .await?;
         self.ensure_instruments_initialized_async().await?;
         self.refresh_nonce().await?;
 
@@ -7501,6 +7510,7 @@ impl ExecutionClient for LighterExecutionClient {
         );
         let client = self.order_report_client();
         let emitter = self.emitter.clone();
+        let verify_key = self.verify_report_api_key();
 
         if let Some(order) = self.core.cache().order_owned(&cmd.client_order_id)
             && order.account_id() == Some(self.core.account_id)
@@ -7513,6 +7523,7 @@ impl ExecutionClient for LighterExecutionClient {
         let _ = order_shape_pending(&self.core, &self.dispatch, &cmd.client_order_id);
         let child_context = self.child_probe_context();
         self.spawn_task("query_order", async move {
+            verify_key.await?;
             client
                 .query_order(&cmd, &emitter, child_context.as_ref())
                 .await
@@ -7528,6 +7539,7 @@ impl ExecutionClient for LighterExecutionClient {
         self.bind_order_report_child(cmd);
         let credential = self.credential.clone();
         let http = self.http_client.clone();
+        let verify_key = self.verify_report_api_key();
         let registry = Arc::clone(&self.registry);
         let account_id = self.core.account_id;
         let clock = self.clock;
@@ -7564,6 +7576,7 @@ impl ExecutionClient for LighterExecutionClient {
                 }
 
                 let lookup = lookup?;
+                verify_key.await?;
                 let order = collect_order_for_report(
                     &http,
                     &lookup_registry,
@@ -7648,6 +7661,7 @@ impl ExecutionClient for LighterExecutionClient {
         cmd: &GenerateOrderStatusReports,
     ) -> Option<ExecutionReportTask<Vec<OrderStatusReport>>> {
         let client = self.report_client();
+        let verify_key = self.verify_report_api_key();
         let core = self.core.clone();
         let dispatch = self.dispatch.clone();
         let cancellation_token = self.cancellation_token.clone();
@@ -7657,6 +7671,7 @@ impl ExecutionClient for LighterExecutionClient {
         let collection_context = child_context.clone();
         Some(ExecutionReportTask::new(
             async move {
+                verify_key.await?;
                 let sweep = client
                     .collect_order_status_reports(&collection_command)
                     .await;
@@ -7687,6 +7702,7 @@ impl ExecutionClient for LighterExecutionClient {
         cmd: &GenerateFillReports,
     ) -> Option<ExecutionReportTask<Vec<FillReport>>> {
         let client = self.report_client();
+        let verify_key = self.verify_report_api_key();
         let instruments = self.report_instruments(cmd.instrument_id);
         let core = self.core.clone();
         let dispatch = self.dispatch.clone();
@@ -7696,6 +7712,7 @@ impl ExecutionClient for LighterExecutionClient {
         let cmd_log_level = cmd.log_receipt_level;
         Some(ExecutionReportTask::new(
             async move {
+                verify_key.await?;
                 let mut markets = BTreeSet::new();
                 let result = client
                     .collect_fill_reports(&command, &instruments, &mut markets)
@@ -7776,6 +7793,8 @@ impl ExecutionClient for LighterExecutionClient {
 
         let child_context = self.child_probe_context();
 
+        self.verify_report_api_key().await?;
+
         let report = if let Some(order) = collect_order_for_report(
             &self.http_client,
             &self.registry,
@@ -7849,6 +7868,7 @@ impl ExecutionClient for LighterExecutionClient {
         &self,
         cmd: &GenerateOrderStatusReports,
     ) -> anyhow::Result<Vec<OrderStatusReport>> {
+        self.verify_report_api_key().await?;
         self.collect_order_reports(cmd, None).await
     }
 
@@ -7856,6 +7876,7 @@ impl ExecutionClient for LighterExecutionClient {
         &self,
         cmd: GenerateFillReports,
     ) -> anyhow::Result<Vec<FillReport>> {
+        self.verify_report_api_key().await?;
         let reports = self.paginate_fill_reports(&cmd).await?.reports;
         Self::log_report_receipt(reports.len(), "FillReport", cmd.log_receipt_level);
         Ok(reports)
@@ -7878,6 +7899,7 @@ impl ExecutionClient for LighterExecutionClient {
         &self,
         lookback_mins: Option<u64>,
     ) -> anyhow::Result<Option<ExecutionMassStatus>> {
+        self.verify_report_api_key().await?;
         let ts_init = self.clock.get_time_ns();
 
         // Inactive order updates use whole seconds. Start both sweeps at that
@@ -8232,6 +8254,22 @@ fn fill_reports_for_mass_status(result: anyhow::Result<FillSweep>) -> anyhow::Re
 }
 
 impl LighterExecutionClient {
+    fn verify_report_api_key(&self) -> impl Future<Output = anyhow::Result<()>> + use<> {
+        let unverified = self
+            .credential
+            .as_ref()
+            .filter(|credential| self.core.is_disconnected() && credential.ecdsa_key().is_some())
+            .map(|credential| (self.http_client.clone(), credential.clone()));
+
+        async move {
+            if let Some((client, credential)) = unverified {
+                client.verify_ecdsa_api_key(Some(&credential)).await?;
+            }
+
+            Ok(())
+        }
+    }
+
     async fn collect_order_reports(
         &self,
         cmd: &GenerateOrderStatusReports,

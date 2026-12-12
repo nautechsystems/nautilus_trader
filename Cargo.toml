@@ -272,6 +272,7 @@ rustls = { version = "0.23.48", default-features = false, features = [
   "tls12",
 ] }
 rustls-platform-verifier = "0.7.1"
+secp256k1 = { version = "0.33.1", features = ["rand"] }
 serde = { version = "1.0.228", default-features = false, features = [
   "derive",
   "std",
@@ -282,6 +283,7 @@ serde_json = { version = "1.0.157", default-features = false, features = [
   "std",
 ] }
 serde_urlencoded = "0.7.1"
+sha3 = { version = "0.11.0", default-features = false }
 smallvec = { version = "1.16.6", features = ["serde"] }
 socket2 = { version = "0.6.5", features = ["all"] }
 sockudo-ws = { version = "3.2.0", default-features = false, features = [

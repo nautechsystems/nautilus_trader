@@ -16,6 +16,7 @@ Released on TBD (UTC).
 - Added Derive configurable cancel-on-disconnect confirmation deadline
 - Added Derive `request_instruments` support for all listed instruments when `currencies` is empty
 - Added Hyperliquid `instrument_provider` filters by market type, base, quote, and symbol
+- Added Lighter Core ECDSA API key support for execution and private account streams
 
 ### Breaking Changes
 

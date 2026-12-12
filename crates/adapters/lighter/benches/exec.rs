@@ -15,12 +15,9 @@
 
 //! Canonical exec pipeline benches.
 //!
-//! `exec_pipeline`: typed order intent -> signed wire bytes ready to POST.
-//! For Lighter that means assembling a `CreateOrderTxInfo` /
-//! `CancelOrderTxInfo` / `ModifyOrderTxInfo`, running [`sign_tx`] over it
-//! (Poseidon2 body hash + optional attribute aggregation + Schnorr sign),
-//! and rendering the wire JSON via [`TxInfoJson`]. This is the full critical
-//! path between strategy command and the L2 sequencer.
+//! `exec_pipeline` measures hashing, fixed-nonce Schnorr signing, and JSON rendering.
+//! `credential_pipeline` measures signer preparation and wire payload assembly for both
+//! key types. It also measures token creation, rendering, and hash formatting separately.
 //!
 //! Dispatch (cloid translation, terminal eviction, mass-status fan-out)
 //! lives behind `pub(crate)` surfaces on Lighter and is exercised indirectly
@@ -32,12 +29,23 @@ mod common;
 use std::hint::black_box;
 
 use common::{CHAIN_ID, cancel_order_tx, fixed_k, fixed_sk};
-use criterion::{Criterion, Throughput, criterion_group, criterion_main};
+use criterion::{
+    BenchmarkGroup, BenchmarkId, Criterion, Throughput, criterion_group, criterion_main,
+    measurement::WallTime,
+};
 use nautilus_lighter::{
-    common::consts::LIGHTER_NAUTILUS_INTEGRATOR_ACCOUNT_INDEX,
-    signing::tx::{
-        CancelOrderTxInfo, CreateOrderTxInfo, L2TxAttributes, ModifyOrderTxInfo, OrderInfo,
-        TxContext, TxInfoJson, sign_tx,
+    common::{
+        consts::LIGHTER_NAUTILUS_INTEGRATOR_ACCOUNT_INDEX,
+        credential::Credential,
+        enums::{LighterGroupingType, LighterOrderType},
+    },
+    signing::{
+        auth_token::build_auth_token_for,
+        tx::{
+            CancelOrderTxInfo, CreateGroupedOrdersTxInfo, CreateOrderTxInfo, L2TxAttributes,
+            LighterTx, ModifyOrderTxInfo, OrderInfo, SignedTxPayload, TxContext, TxInfoJson,
+            sign_tx,
+        },
     },
 };
 
@@ -214,6 +222,134 @@ fn integrator_attrs() -> L2TxAttributes {
     }
 }
 
+fn bench_credential_pipeline(c: &mut Criterion) {
+    let create = limit_create_order();
+    let mut stop = stop_market_create_order().order;
+    stop.order_type = LighterOrderType::StopLossLimit as u8;
+    stop.reduce_only = true;
+
+    let take_profit = OrderInfo {
+        client_order_index: stop.client_order_index + 1,
+        price: 9_600_000,
+        order_type: LighterOrderType::TakeProfitLimit as u8,
+        trigger_price: 9_600_000,
+        ..stop
+    };
+
+    let grouped = CreateGroupedOrdersTxInfo {
+        context: create.context,
+        grouping_type: LighterGroupingType::OneCancelsTheOther,
+        orders: vec![stop, take_profit],
+        attributes: create.attributes,
+    };
+
+    let modify = modify_order_tx();
+    let cancel = cancel_tx_for_bench();
+
+    let schnorr_key = nautilus_core::hex::encode(fixed_sk().to_le_bytes());
+    let ecdsa_key = format!("{:064x}", 1);
+    let mut group = c.benchmark_group("credential_pipeline");
+    group.throughput(Throughput::Elements(1));
+
+    for (scheme, key) in [("schnorr", schnorr_key), ("ecdsa", ecdsa_key)] {
+        let credential =
+            Credential::new(5, key, 12_345).expect("synthetic benchmark credential is valid");
+        bench_signed_payload(
+            &mut group,
+            scheme,
+            "create",
+            &credential,
+            &create,
+            TxInfoJson::create_order,
+        );
+        bench_signed_payload(
+            &mut group,
+            scheme,
+            "grouped",
+            &credential,
+            &grouped,
+            TxInfoJson::create_grouped_orders,
+        );
+        bench_signed_payload(
+            &mut group,
+            scheme,
+            "modify",
+            &credential,
+            &modify,
+            TxInfoJson::modify_order,
+        );
+        bench_signed_payload(
+            &mut group,
+            scheme,
+            "cancel",
+            &credential,
+            &cancel,
+            TxInfoJson::cancel_order,
+        );
+        group.bench_function(BenchmarkId::new("auth_token", scheme), |b| {
+            b.iter(|| {
+                black_box(
+                    build_auth_token_for(black_box(&credential))
+                        .expect("mint benchmark auth token"),
+                )
+            });
+        });
+
+        let signed = sign_for_benchmark(&credential, &create);
+        group.bench_function(BenchmarkId::new("render_create", scheme), |b| {
+            b.iter(|| {
+                black_box(TxInfoJson::create_order(
+                    black_box(&create),
+                    black_box(&signed),
+                ))
+            });
+        });
+
+        group.bench_function(BenchmarkId::new("hash_hex", scheme), |b| {
+            b.iter(|| black_box(black_box(&signed).tx_hash_hex()));
+        });
+    }
+
+    group.finish();
+}
+
+fn bench_signed_payload<T: LighterTx>(
+    group: &mut BenchmarkGroup<'_, WallTime>,
+    scheme: &str,
+    operation: &str,
+    credential: &Credential,
+    tx: &T,
+    render: impl Fn(&T, &SignedTxPayload) -> String,
+) {
+    let signed = sign_for_benchmark(credential, tx);
+    let sample = serde_json::from_str::<serde_json::Value>(&render(tx, &signed))
+        .expect("benchmark payload is valid JSON");
+    let signature = sample["Sig"].as_str().expect("signature is a string");
+
+    let signature_len = if scheme == "ecdsa" { 88 } else { 108 };
+    assert_eq!(signature.len(), signature_len);
+    assert_eq!(signed.tx_hash_hex().len(), 80);
+
+    group.bench_function(BenchmarkId::new(operation, scheme), |b| {
+        b.iter(|| {
+            let tx = black_box(tx);
+            let signed = sign_for_benchmark(black_box(credential), tx);
+            let payload = serde_json::value::RawValue::from_string(render(tx, &signed))
+                .expect("benchmark payload is valid JSON");
+            black_box((payload, signed.tx_hash_hex()));
+        });
+    });
+}
+
+#[inline]
+fn sign_for_benchmark<T: LighterTx>(credential: &Credential, tx: &T) -> SignedTxPayload {
+    credential
+        .tx_signer()
+        .expect("prepare benchmark signer")
+        .sign(tx, CHAIN_ID)
+        .expect("sign benchmark transaction")
+}
+
 criterion_group!(
     benches,
     bench_submit_market,
@@ -221,5 +357,6 @@ criterion_group!(
     bench_submit_stop_market,
     bench_cancel,
     bench_modify,
+    bench_credential_pipeline,
 );
 criterion_main!(benches);

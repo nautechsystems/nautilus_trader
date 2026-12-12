@@ -15,20 +15,23 @@
 
 //! Lighter credential storage and resolution.
 //!
-//! Lighter signs L2 transactions with Schnorr signatures over the ecgfp5 curve
-//! (Goldilocks quintic extension field) and Poseidon2 hashing. The cryptographic
-//! primitives live in [`crate::signing`]; this module only handles credential
-//! plumbing (private key bytes, account index, API key index, env-var resolution).
+//! Resolve the API key and account from config or the selected deployment environment.
 
-use std::{fmt::Debug, str};
+use std::fmt::Debug;
 
 use anyhow::Context;
 use nautilus_core::{env::get_or_env_var_opt, hex, string::secret::REDACTED};
+use secp256k1::constants::SECRET_KEY_SIZE;
 use zeroize::{ZeroizeOnDrop, Zeroizing};
 
 use crate::{
     common::enums::{LighterDeployment, LighterEnvironment},
-    signing::{curve::SCALAR_BYTES, schnorr::PrivateKey},
+    signing::{
+        curve::SCALAR_BYTES,
+        ecdsa::{ADDRESS_BYTES, EcdsaPrivateKey},
+        schnorr::PrivateKey,
+        tx::TxSigner,
+    },
 };
 
 const LIGHTER_API_KEY_INDEX_VAR: &str = "LIGHTER_API_KEY_INDEX";
@@ -99,7 +102,7 @@ pub const fn credential_env_vars_for_deployment(
 pub struct Credential {
     api_key_index: u8,
     account_index: i64,
-    api_secret: Box<[u8]>,
+    private_key: ApiKey,
 }
 
 impl Debug for Credential {
@@ -118,8 +121,8 @@ impl Credential {
     ///
     /// # Errors
     ///
-    /// Returns an error if `account_index` exceeds the signed range used by the
-    /// Lighter signer or if `api_secret` is not a 40-byte hex private key.
+    /// Returns an error if the indexes are invalid or the secret fails to parse as
+    /// a 32-byte ECDSA or 40-byte Schnorr hex private key.
     pub fn new(
         api_key_index: u8,
         api_secret: impl Into<String>,
@@ -129,14 +132,14 @@ impl Credential {
         let account_index = i64::try_from(account_index)
             .context("Lighter account index exceeds signed 64-bit range")?;
 
-        let credential = Self {
+        let secret = Zeroizing::new(api_secret.into());
+        let private_key = decode_private_key_hex(&secret)?;
+
+        Ok(Self {
             api_key_index,
             account_index,
-            api_secret: api_secret.into().into_bytes().into_boxed_slice(),
-        };
-
-        credential.private_key()?;
-        Ok(credential)
+            private_key,
+        })
     }
 
     /// Resolves credentials from provided config values or environment
@@ -152,7 +155,7 @@ impl Credential {
     ///
     /// Returns an error if any resolved numeric field cannot be parsed, if the
     /// account index exceeds the signed range, or if the API private key is not
-    /// valid 40-byte hex.
+    /// a valid ECDSA or Schnorr hex private key.
     pub fn resolve(
         private_key: Option<String>,
         account_index: Option<u64>,
@@ -177,7 +180,7 @@ impl Credential {
     /// # Errors
     ///
     /// Returns an error if any resolved numeric field cannot be parsed, if the account index
-    /// exceeds the signed range, or if the API private key is not valid 40-byte hex.
+    /// exceeds the signed range, or if the API private key is invalid for the deployment.
     pub fn resolve_for_deployment(
         private_key: Option<String>,
         account_index: Option<u64>,
@@ -194,14 +197,22 @@ impl Credential {
             get_or_env_var_opt(private_key.filter(|s| !s.trim().is_empty()), api_secret_var)
                 .filter(|s| !s.trim().is_empty());
 
-        credential_from_resolved_values(
+        let credential = credential_from_resolved_values(
             api_key_index,
             account_index,
             api_secret,
             api_key_var,
             api_secret_var,
             account_index_var,
-        )
+        )?;
+        anyhow::ensure!(
+            deployment != LighterDeployment::Robinhood
+                || !credential
+                    .as_ref()
+                    .is_some_and(|value| value.ecdsa_key().is_some()),
+            "Lighter ECDSA API keys are supported only on Core"
+        );
+        Ok(credential)
     }
 
     /// Returns the Lighter API key index.
@@ -216,17 +227,46 @@ impl Credential {
         self.account_index
     }
 
-    /// Decodes the API private key for Lighter signing.
+    /// Returns the Schnorr private key for Lighter signing.
     ///
     /// # Errors
     ///
-    /// Returns an error if the secret is not 40-byte hex, with or without a
-    /// `0x` prefix.
+    /// Returns an error if the credential uses ECDSA.
     pub fn private_key(&self) -> anyhow::Result<PrivateKey> {
-        let secret =
-            str::from_utf8(&self.api_secret).context("Lighter API secret must be UTF-8")?;
-        decode_private_key_hex(secret)
+        match &self.private_key {
+            ApiKey::Schnorr(key) => Ok(key.clone()),
+            ApiKey::Ecdsa(_) => anyhow::bail!("Lighter credential uses an ECDSA private key"),
+        }
     }
+
+    /// Prepares the credential to sign one L2 transaction.
+    ///
+    /// Call before reserving a transaction nonce so a Schnorr random source failure cannot
+    /// consume that nonce.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the Schnorr random source fails.
+    pub fn tx_signer(&self) -> anyhow::Result<TxSigner<'_>> {
+        TxSigner::new(&self.private_key)
+    }
+
+    pub(crate) const fn ecdsa_key(&self) -> Option<&EcdsaPrivateKey> {
+        match &self.private_key {
+            ApiKey::Ecdsa(key) => Some(key),
+            ApiKey::Schnorr(_) => None,
+        }
+    }
+
+    pub(crate) fn ecdsa_address(&self) -> Option<[u8; ADDRESS_BYTES]> {
+        self.ecdsa_key().map(EcdsaPrivateKey::address)
+    }
+}
+
+#[derive(Clone, ZeroizeOnDrop)]
+pub(crate) enum ApiKey {
+    Schnorr(PrivateKey),
+    Ecdsa(EcdsaPrivateKey),
 }
 
 /// Replaces any `auth=<token>` substring with the common redaction marker for logs.
@@ -318,31 +358,34 @@ fn ensure_api_key_index(value: u8) -> anyhow::Result<u8> {
     Ok(value)
 }
 
-fn decode_private_key_hex(value: &str) -> anyhow::Result<PrivateKey> {
+fn decode_private_key_hex(value: &str) -> anyhow::Result<ApiKey> {
     let value = value.trim();
     let hex = value
         .strip_prefix("0x")
         .or_else(|| value.strip_prefix("0X"))
         .unwrap_or(value);
     let (pairs, tail) = hex.as_bytes().as_chunks::<2>();
-    if !tail.is_empty() {
-        return Err(hex::DecodeError::OddLength).context("Lighter API secret must be valid hex");
-    }
+    anyhow::ensure!(
+        tail.is_empty() && matches!(pairs.len(), SECRET_KEY_SIZE | SCALAR_BYTES),
+        "Lighter API secret must be valid hex encoding a 32-byte ECDSA or 40-byte Schnorr private key"
+    );
 
     let mut bytes = Zeroizing::new([0_u8; SCALAR_BYTES]);
-
-    for (index, pair) in pairs.iter().enumerate() {
-        let [byte] = hex::decode_array(pair).context("Lighter API secret must be valid hex")?;
-        if let Some(slot) = bytes.get_mut(index) {
-            *slot = byte;
-        }
+    for (slot, pair) in bytes.iter_mut().zip(pairs) {
+        let [byte] = hex::decode_array(pair)
+            .map_err(|_| anyhow::anyhow!("Lighter API secret must be valid hex"))?;
+        *slot = byte;
     }
 
-    anyhow::ensure!(
-        pairs.len() == SCALAR_BYTES,
-        "Lighter API secret must be a 40-byte hex private key"
-    );
-    Ok(PrivateKey::from_le_bytes_reduce(*bytes))
+    if pairs.len() == SECRET_KEY_SIZE {
+        let (scalar, _) = bytes
+            .split_first_chunk::<SECRET_KEY_SIZE>()
+            .expect("40-byte key buffer");
+        let key = EcdsaPrivateKey::from_bytes(*scalar)?;
+        Ok(ApiKey::Ecdsa(key))
+    } else {
+        Ok(ApiKey::Schnorr(PrivateKey::from_le_bytes_reduce(*bytes)))
+    }
 }
 
 #[cfg(test)]
@@ -350,6 +393,7 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
+    use crate::signing::fixtures::{ECDSA_ORACLE_JSON, SYNTHETIC_ECDSA_SECRET};
 
     const PRIVATE_KEY_HEX: &str =
         "0b8e0f63c24d8baacd9d29ad4e9a4b73c4a8d2bb8b16dc4fa9d7c2e1d3a8b1f0e8d3a4c5b6e7f001";
@@ -468,6 +512,64 @@ mod tests {
         .unwrap_err();
 
         assert!(err.to_string().contains("valid hex"));
+    }
+
+    #[rstest]
+    #[case(LighterDeployment::Lighter, true)]
+    #[case(LighterDeployment::Robinhood, false)]
+    fn test_resolve_ecdsa_uses_deployment(
+        #[case] deployment: LighterDeployment,
+        #[case] supported: bool,
+        #[values(LighterEnvironment::Mainnet, LighterEnvironment::Testnet)]
+        environment: LighterEnvironment,
+    ) {
+        let secret = format!("0x{SYNTHETIC_ECDSA_SECRET}");
+        let result = Credential::resolve_for_deployment(
+            Some(secret.clone()),
+            Some(12_345),
+            Some(5),
+            deployment,
+            environment,
+        );
+
+        if supported {
+            let credential = result.unwrap().unwrap();
+            let vector: serde_json::Value = serde_json::from_str(ECDSA_ORACLE_JSON).unwrap();
+            let address = vector["address"]
+                .as_str()
+                .unwrap()
+                .strip_prefix("0x")
+                .unwrap();
+            let address = hex::decode_array(address).unwrap();
+            assert_eq!(credential.ecdsa_address(), Some(address));
+            assert_eq!(credential.account_index(), 12_345);
+            assert_eq!(credential.api_key_index(), 5);
+            assert_eq!(
+                credential.private_key().unwrap_err().to_string(),
+                "Lighter credential uses an ECDSA private key"
+            );
+            assert!(!format!("{credential:?}").contains(&secret));
+        } else {
+            assert_eq!(
+                result.unwrap_err().to_string(),
+                "Lighter ECDSA API keys are supported only on Core"
+            );
+        }
+    }
+
+    #[rstest]
+    #[case::zero("00".repeat(32), "a valid secp256k1 scalar")]
+    #[case::overflow("ff".repeat(32), "a valid secp256k1 scalar")]
+    #[case::non_hex("gg".repeat(32), "valid hex")]
+    #[case::wrong_length("ab".repeat(33), "32-byte ECDSA or 40-byte Schnorr")]
+    fn test_invalid_api_secret_is_rejected_without_echo(
+        #[case] secret: String,
+        #[case] message: &str,
+    ) {
+        let error = Credential::new(5, secret.clone(), 12_345).unwrap_err();
+        let error = format!("{error:#}");
+        assert!(error.contains(message), "{error}");
+        assert!(!error.contains(&secret));
     }
 
     #[rstest]

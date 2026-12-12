@@ -251,8 +251,9 @@ pub struct LighterExecutionClientConfig {
     /// for Lighter clients; 255 is the `apikeys` all-keys sentinel. Falls back
     /// to the environment variable selected by `deployment` and `environment`.
     pub api_key_index: Option<u8>,
-    /// Hex-encoded private key for the API key (Schnorr / ecgfp5). Falls back
-    /// to the environment variable selected by `deployment` and `environment`.
+    /// Hex-encoded API private key. Core accepts 32-byte ECDSA and 40-byte Schnorr keys.
+    /// Robinhood Chain accepts 40-byte Schnorr keys. Falls back to the environment variable
+    /// selected by `deployment` and `environment`.
     pub private_key: Option<SecretString>,
     /// Optional REST URL override.
     pub base_url_http: Option<String>,
