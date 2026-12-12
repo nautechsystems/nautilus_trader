@@ -276,13 +276,16 @@ def on_start(self) -> None:
     self.register_indicator_for_bars(self.bar_type, self.slow_ema)
 
     # Get historical data and subscribe to live data
-    self.request_bars(self.bar_type)
+    self.request_bars(self.bar_type, params={"update_subscriptions": True})
     self.subscribe_bars(self.bar_type)
     self.subscribe_quotes(self.instrument_id)
 ```
 
 Registered indicators receive the bars from a request response before `on_historical_bars()` runs,
-so a request hydrates them. Check `indicators_initialized()` before acting on indicator values.
+so a request hydrates them. With `update_subscriptions`, live bars that arrive before the response
+wait until it completes, so the indicators read the history first. See
+[Actors: live bars during bar requests](actors.md#live-bars-during-bar-requests).
+Check `indicators_initialized()` before acting on indicator values.
 
 ### Clock and timers
 

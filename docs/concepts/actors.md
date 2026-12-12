@@ -486,6 +486,32 @@ def on_data_response(self, response):
     self.request_trades(instrument_id=self.config.instrument_ids)
 ```
 
+#### Live bars during bar requests
+
+A `request_bars` call with `params={"update_subscriptions": True}` holds the actor's live bars of
+each time bar type it names until the request completes. When the request completes, the actor
+receives in this order:
+
+1. Registered indicators and `on_historical_bars` receive the response bars.
+1. `on_data_response` receives the envelope, with `failure_reason` set when the request failed. A
+   Python `callback` follows it.
+1. Registered indicators and `on_bar` receive the held bars in arrival order.
+
+Each response bar drops one held bar with the same bar type and `ts_event`, its live copy. Pending
+requests that name one bar type share its hold, which ends when the last of them completes.
+Unsubscribing from the bar type, including from `on_data_response`, drops the bars held so far.
+Reset, disposal, fault, and `release_subscriptions` drop the hold.
+
+Held bars released together keep their arrival order, including across bar types. Live data that
+isn't held arrives as it is published, so it can reach the actor before held bars published
+earlier. That covers other data types, bars of other or non-time bar types, and bars of requests
+without the parameter. Under queued delivery, native actors receive held bars directly after
+`on_data_response`, while Python actors receive them after callbacks already queued.
+
+If 10,000 live bars of one bar type arrive before its requests complete, about seven days of
+one-minute bars, every request holding it fails before the held bars arrive. History that arrives
+later for a failed request is ignored.
+
 #### Python callbacks and joins
 
 Python actors and strategies accept an optional `callback` on historical request methods.
