@@ -243,7 +243,7 @@ impl DatabaseQueries {
         key: &str,
         codes: &[String],
         payloads: &[Bytes],
-        references: &[String],
+        references: &[Currency],
         migration: Option<&InstrumentMigration>,
     ) -> anyhow::Result<()> {
         let instrument = key.starts_with("instruments:");
@@ -263,17 +263,16 @@ impl DatabaseQueries {
         let contracts = Self::contract_bindings(trader_key, encoding, &payloads[..codes.len()])?;
         let contract_offset = keys.len();
         keys.extend(contracts.iter().map(|(key, _)| key.clone()));
-        let write_count = keys.len();
-        let references = references
-            .iter()
-            .filter(|code| !codes.contains(code))
-            .collect::<Vec<_>>();
         let reference_offset = keys.len();
-        keys.extend(
-            references
-                .iter()
-                .map(|code| format!("{trader_key}:currencies:{code}")),
-        );
+        let mut reference_records = Vec::with_capacity(references.len());
+
+        for currency in references {
+            if !codes.iter().any(|code| currency.code == code.as_str()) {
+                let record = CurrencyRecord::from(currency);
+                reference_records.push(Bytes::from(Self::serialize_payload(encoding, &record)?));
+                keys.push(format!("{trader_key}:currencies:{currency}"));
+            }
+        }
 
         for _ in 0..4 {
             let previous = Self::read_bulk(con, &keys)
@@ -313,12 +312,14 @@ impl DatabaseQueries {
                     .map(|(_, code)| Bytes::copy_from_slice(code.as_bytes())),
             );
 
-            replacement.resize(keys.len(), Bytes::new());
+            replacement.extend_from_slice(&reference_records);
+
             // Compare every snapshot before the single MSET, so a conflict writes nothing
             let mut command = redis::cmd("EVAL");
             command
                 .arg(
-                    "for i = 1, #KEYS do
+                    "local values = {}
+                for i = 1, #KEYS do
                     -- Keep command error codes intact on Redis 6.x
                     local value = redis.pcall('GET', KEYS[i])
                     if type(value) == 'table' and value.err then return value end
@@ -328,11 +329,11 @@ impl DatabaseQueries {
                     elseif value ~= ARGV[offset + 2] then
                         return 0
                     end
-                end
-                local values = {}
-                for i = 1, tonumber(ARGV[1]) do
-                    values[#values + 1] = KEYS[i]
-                    values[#values + 1] = ARGV[(i - 1) * 3 + 4]
+                    -- Leave out a stored reference, since MSET would clear its expiration
+                    if i <= tonumber(ARGV[1]) or not value then
+                        values[#values + 1] = KEYS[i]
+                        values[#values + 1] = ARGV[offset + 3]
+                    end
                 end
                 redis.call('MSET', unpack(values))
                 return 1
@@ -340,7 +341,7 @@ impl DatabaseQueries {
                 )
                 .arg(keys.len())
                 .arg(&keys)
-                .arg(write_count);
+                .arg(reference_offset);
 
             for (old, new) in previous.iter().zip(&replacement) {
                 command

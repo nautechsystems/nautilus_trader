@@ -176,6 +176,9 @@ the best-effort persistence policy, so their persistence failures are logged wit
 - Startup does not restore bounded market-data histories or the running process.
 - A backing does not provide a complete event archive or synchronize nodes. Each node owns its
   in-memory cache, even when nodes share a database namespace.
+- Redis stores an instrument or account event together with the currencies it references, so losing a
+  currency's own write does not prevent the record from being restored. With the `defi` feature, a
+  token currency on an account relies on its own checked write.
 - With the `defi` feature, Redis and Postgres restore full token currency definitions before dependent
   instruments. Instrument writes wait for persistent conflict checks, including legacy updates. Integrity
   conflicts fail recovery. See [token currency recovery](../integrations/blockchain.md#token-currency-identity-and-recovery)
@@ -272,11 +275,12 @@ cascades to its betting metadata, orders, positions, order and position events, 
   bars, Greeks, and yield curves; neither built-in backing persists order books or funding rates.
 
 Use one writer per Redis cache namespace. A purge can discard an event appended by another writer.
-The writer skips events that match the last stored ID. Grant account writers `LRANGE` access for
-this check, even when `purge_from_database=False`. The cache ignores existing duplicate IDs on
-reload and removes them on the next persisted purge. A purge replaces the list in a single
-transaction. If an account uses a currency that the process has yet to register, a purge also
-needs `SCAN` and `MGET` access to the stored currency definitions.
+The writer skips events that match the last stored ID, and stores each event in one transaction with
+the currencies the event references. Even when `purge_from_database=False`, grant account writers
+`LRANGE` access for the ID check, and `MULTI`, `EXEC` and `SET` access for the transaction. The cache
+ignores existing duplicate IDs on reload and removes them on the next persisted purge. A purge
+replaces the list in a single transaction. If an account uses a currency that the process has yet to
+register, a purge also needs `SCAN` and `MGET` access to the stored currency definitions.
 
 Keep `purge_from_database=False` until all readers of the Redis cache run NautilusTrader 2.0.0
 or later. If the setting is already enabled, disable it before a rolling upgrade. This pauses
