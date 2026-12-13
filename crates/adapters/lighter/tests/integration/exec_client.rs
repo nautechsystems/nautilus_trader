@@ -1684,6 +1684,7 @@ fn order_tx_hash(kind: u8, info: &Value, chain_id: u32) -> String {
         self_trade_equality_mode: attrs
             .get("7")
             .map(|v| serde_json::from_value(v.clone()).unwrap()),
+        order_version: attrs["8"].as_u64(),
     };
 
     let hash = match kind {
@@ -1692,7 +1693,8 @@ fn order_tx_hash(kind: u8, info: &Value, chain_id: u32) -> String {
                 context,
                 time_in_force: info["TimeInForce"].as_u64().unwrap() as u8,
                 scheduled_time_ms: info["Time"].as_i64().unwrap(),
-                skip_nonce: 0,
+                skip_nonce: attributes.skip_nonce,
+                cancel_all_market_index: attributes.cancel_all_market_index,
             },
             chain_id,
         )
@@ -5469,7 +5471,8 @@ async fn test_modify_order_signs_modify_sendtx(
     #[case] deployment: LighterDeployment,
     #[case] environment: LighterEnvironment,
     #[case] account_type: Option<u8>,
-    #[case] expected_attributes: Value,
+    #[case] mut expected_attributes: Value,
+    #[values(None, Some(91_u64))] order_version: Option<u64>,
 ) {
     let (addr, state) = start_server().await;
     *state.account_type.lock().await = account_type;
@@ -5494,6 +5497,24 @@ async fn test_modify_order_signs_modify_sendtx(
 
     let voi = VenueOrderId::from("281476929510111");
 
+    if order_version.is_some() {
+        cache
+            .borrow_mut()
+            .update_order(&OrderEventAny::Accepted(OrderAccepted::new(
+                trader_id(),
+                strategy_id(),
+                eth_perp_id(),
+                order.client_order_id(),
+                voi,
+                account_id(),
+                UUID4::new(),
+                UnixNanos::from(1),
+                UnixNanos::from(1),
+                false,
+            )))
+            .unwrap();
+    }
+
     let cmd = ModifyOrder::new(
         trader_id(),
         Some(client_id()),
@@ -5506,7 +5527,8 @@ async fn test_modify_order_signs_modify_sendtx(
         None,
         UUID4::new(),
         UnixNanos::default(),
-        None,
+        order_version
+            .map(|version| serde_json::from_value(json!({"order_version": version})).unwrap()),
         None,
     );
 
@@ -5521,9 +5543,66 @@ async fn test_modify_order_signs_modify_sendtx(
     assert_eq!(info["Index"], 281_476_929_510_111_i64);
     assert_eq!(info["BaseAmount"], 100);
     assert_eq!(info["Price"], 240_000);
+
+    if let Some(version) = order_version {
+        if expected_attributes.is_null() {
+            expected_attributes = json!({});
+        }
+
+        expected_attributes["8"] = json!(version);
+    }
+
     assert_eq!(info["L2TxAttributes"], expected_attributes);
 
     client.disconnect().await.expect("disconnect");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_versioned_modify_denies_another_orders_venue_id() {
+    let (addr, state) = start_server().await;
+    let (mut client, mut rx, cache) = build_client(addr);
+    client.connect().await.unwrap();
+    let id = ClientOrderId::from("O-MODIFY-WRONG-TARGET");
+    seed_open_order(
+        &client,
+        &cache,
+        &state,
+        &mut rx,
+        id.as_str(),
+        "281476929510118",
+    )
+    .await;
+    let (_, other_venue) = seed_open_order(
+        &client,
+        &cache,
+        &state,
+        &mut rx,
+        "O-MODIFY-OTHER-TARGET",
+        "281476929510119",
+    )
+    .await;
+
+    let mut command = modify_command(id, other_venue, "2400.00");
+    command.params = Some(serde_json::from_value(json!({"order_version": 91})).unwrap());
+    let command_id = command.command_id;
+    client.modify_order(command).unwrap();
+    let event = next_order_event(&mut rx, Duration::from_secs(1))
+        .await
+        .unwrap();
+
+    let OrderEventAny::ModifyDenied(denied) = event else {
+        panic!("expected ModifyDenied, was {event:?}");
+    };
+
+    assert_eq!(denied.client_order_id, id);
+    assert_eq!(denied.venue_order_id, Some(other_venue));
+    assert_eq!(denied.causation_id, Some(command_id));
+    assert_eq!(
+        denied.reason.as_str(),
+        "Lighter modify_order failed: Lighter modify does not match the known order",
+    );
+    assert_eq!(state.send_txs().await.len(), 2);
+    client.disconnect().await.unwrap();
 }
 
 #[rstest]
@@ -5744,8 +5823,14 @@ async fn test_batch_modify_orders_shares_transport_and_child_outcomes(
 }
 
 #[rstest]
+#[case(21702, None, "modify rejected by venue")]
+#[case(21751, Some(91_u64), "invalid order version")]
 #[tokio::test(flavor = "multi_thread")]
-async fn test_modify_order_venue_rejection_emits_modify_rejected() {
+async fn test_modify_order_venue_rejection_emits_modify_rejected(
+    #[case] code: i32,
+    #[case] order_version: Option<u64>,
+    #[case] message: &str,
+) {
     let (addr, state) = start_server().await;
     let (mut client, mut rx, cache) = build_client(addr);
     client.connect().await.expect("connect");
@@ -5763,8 +5848,8 @@ async fn test_modify_order_venue_rejection_emits_modify_rejected() {
 
     *state.next_send_tx_ack.lock().await = Some(json!({
         "type": "jsonapi/sendtx",
-        "code": 21702,
-        "message": "modify rejected by venue",
+        "code": code,
+        "message": message,
     }));
 
     let baseline = state.send_txs().await.len();
@@ -5781,7 +5866,8 @@ async fn test_modify_order_venue_rejection_emits_modify_rejected() {
         None,
         UUID4::new(),
         UnixNanos::default(),
-        None,
+        order_version
+            .map(|version| serde_json::from_value(json!({"order_version": version})).unwrap()),
         None,
     );
 
@@ -5805,7 +5891,7 @@ async fn test_modify_order_venue_rejection_emits_modify_rejected() {
             assert_eq!(e.instrument_id, eth_perp_id());
             assert_eq!(e.venue_order_id, Some(venue_order_id));
             let reason = e.reason.as_str();
-            assert_eq!(reason, "LIGHTER_21702: modify rejected by venue");
+            assert_eq!(reason, format!("LIGHTER_{code}: {message}"));
         }
         other => panic!("expected OrderModifyRejected, was {other:?}"),
     }
@@ -6021,6 +6107,7 @@ async fn test_account_cancellation_signs_modes() {
             time_in_force: mode,
             scheduled_time_ms: time as i64,
             skip_nonce: 0,
+            cancel_all_market_index: None,
         };
 
         let hash = compute_tx_hash(&tx, LIGHTER_TESTNET_CHAIN_ID).unwrap();
@@ -12259,7 +12346,12 @@ async fn test_account_tx_confirms_modify_without_rest(
     #[case] order_first: bool,
     #[values(false, true)] missing_ack: bool,
     #[values("returned-signature", "")] signature: &str,
+    #[values((None, None), (Some(91), Some(91)), (Some(91), None))] versions: (
+        Option<u64>,
+        Option<u64>,
+    ),
 ) {
+    let (order_version, echo_version) = versions;
     let (addr, state) = start_server().await;
     let (mut client, mut rx, cache) = build_client(addr);
     client.connect().await.unwrap();
@@ -12279,9 +12371,10 @@ async fn test_account_tx_confirms_modify_without_rest(
     }
 
     let calls_before = state.tx_calls.load(Ordering::Relaxed);
-    client
-        .modify_order(modify_command(id, venue, "2400.00"))
-        .unwrap();
+    let mut command = modify_command(id, venue, "2400.00");
+    command.params = order_version
+        .map(|version| serde_json::from_value(json!({"order_version": version})).unwrap());
+    client.modify_order(command).unwrap();
     await_send_tx_count(&state, 2).await;
     let mut info = send_tx_info(&state.send_txs().await[1]);
     let hash = order_tx_hash(17, &info, state.chain_id.load(Ordering::Relaxed));
@@ -12320,6 +12413,10 @@ async fn test_account_tx_confirms_modify_without_rest(
     entry["initial_base_amount"] = json!("0.0100");
     entry["remaining_base_amount"] = json!("0.0100");
     entry["base_size"] = json!(100);
+    if let Some(version) = echo_version {
+        entry["order_version"] = json!(version);
+    }
+
     let order = json!({"type":"update/account_all_orders", "channel":format!("account_all_orders:{TEST_ACCOUNT_INDEX}"), "orders":{"0":[entry]}});
     let frames = if order_first {
         [&order, &transaction]
@@ -12333,6 +12430,17 @@ async fn test_account_tx_confirms_modify_without_rest(
             .await
             .is_none()
     );
+
+    if let Some(version) = order_version {
+        let mut stale = order.clone();
+        stale["orders"]["0"][0]["order_version"] = json!(version - 1);
+        if !order_first {
+            stale["orders"]["0"][0]["updated_at"] = json!(1_777_941_383_575_i64);
+        }
+
+        state.push_frame(&stale);
+    }
+
     state.push_frame(frames[1]);
     let event = next_order_event(&mut rx, Duration::from_secs(1))
         .await
@@ -12357,12 +12465,43 @@ async fn test_account_tx_confirms_modify_without_rest(
     cache.borrow_mut().update_order(&event).unwrap();
     state.push_frame(&transaction);
     state.push_frame(&order);
+    if let Some(version) = order_version {
+        let mut replay = order.clone();
+        let row = &mut replay["orders"]["0"][0];
+        row["order_version"] = json!(version - 1);
+        row["initial_base_amount"] = json!("0.0050");
+        row["remaining_base_amount"] = json!("0.0050");
+        row["base_size"] = json!(50);
+        state.push_frame(&replay);
+    }
+
     assert!(
         next_order_event(&mut rx, Duration::from_millis(100))
             .await
             .is_none()
     );
     assert_eq!(state.send_txs().await.len(), 2);
+
+    if let Some(version) = order_version {
+        let mut stale = modify_command(id, venue, "2401.00");
+        stale.params = Some(serde_json::from_value(json!({"order_version": version})).unwrap());
+        client.modify_order(stale).unwrap();
+        let event = next_order_event(&mut rx, Duration::from_secs(1))
+            .await
+            .unwrap();
+
+        let OrderEventAny::ModifyDenied(event) = event else {
+            panic!("expected ModifyDenied, was {event:?}");
+        };
+
+        assert_eq!(event.client_order_id, id);
+        assert_eq!(
+            event.reason.as_str(),
+            "Lighter modify_order failed: Lighter order_version 91 must exceed the observed version 91"
+        );
+        assert_eq!(state.send_txs().await.len(), 2);
+    }
+
     client.disconnect().await.unwrap();
 }
 
@@ -12539,6 +12678,296 @@ fn modify_command(id: ClientOrderId, venue: VenueOrderId, price: &str) -> Modify
         None,
         None,
     )
+}
+
+#[rstest]
+#[case::cached(false)]
+#[case::unbound(true)]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_modify_order_rest_confirms_cached_target_and_records_version(#[case] unbound: bool) {
+    let (addr, state) = start_server().await;
+    let (mut client, mut rx, cache) = build_client(addr);
+    client.connect().await.unwrap();
+
+    let order = make_limit_order(
+        "O-MODIFY-REST-CACHED",
+        OrderSide::Buy,
+        Quantity::from("0.0050"),
+        Price::from("2361.31"),
+        TimeInForce::Gtc,
+        false,
+        false,
+    );
+    let venue = VenueOrderId::new("281476929510590");
+    let id = order.client_order_id();
+    let index = if unbound {
+        let index = client.dispatch.register_create_identity(&order).unwrap();
+        client
+            .dispatch
+            .mark_order_submission(&id, TEST_NEXT_NONCE - 1);
+        client.dispatch.mark_accepted_emitted(id);
+        assert_eq!(
+            client
+                .dispatch
+                .order_identity(&id)
+                .unwrap()
+                .venue_order_id(),
+            None
+        );
+        index
+    } else {
+        42
+    };
+
+    cache_accepted_order(&cache, order, venue);
+
+    for (offset, (price, ticks, version, requested)) in [
+        ("2400.00", 240_000, 91, Some(91)),
+        ("2401.00", 240_100, 93, None),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let nonce = TEST_NEXT_NONCE + offset as i64;
+        state
+            .tx_responses_by_nonce
+            .lock()
+            .await
+            .insert(nonce, json!({"status": 2, "event_info": ""}));
+        let mut row = account_all_orders_open_entry(
+            index,
+            venue.as_str(),
+            &index.to_string(),
+            TEST_ORDER_NONCE,
+        );
+        row["order_index"] = json!(281_476_929_510_590_i64);
+        row["price"] = json!(price);
+        row["base_price"] = json!(ticks);
+        row["initial_base_amount"] = json!("0.0100");
+        row["remaining_base_amount"] = json!("0.0100");
+        row["base_size"] = json!(100);
+        row["order_version"] = json!(version);
+        *state.active_orders_response.lock().await = Some(http_orders_payload(&[row], None));
+
+        let mut command = modify_command(id, venue, price);
+        command.params = requested
+            .map(|version| serde_json::from_value(json!({"order_version": version})).unwrap());
+        let command_id = command.command_id;
+        client.modify_order(command).unwrap();
+        let event = next_order_event(&mut rx, Duration::from_secs(8))
+            .await
+            .expect("REST must confirm the executed modification");
+
+        let OrderEventAny::Updated(updated) = &event else {
+            panic!("expected Updated, was {event:?}");
+        };
+
+        assert_eq!(updated.client_order_id, id);
+        assert_eq!(updated.venue_order_id, Some(venue));
+        assert_eq!(updated.causation_id, Some(command_id));
+        assert_eq!(updated.price, Some(Price::from(price)));
+        assert_eq!(updated.quantity, Quantity::from("0.0100"));
+        cache.borrow_mut().update_order(&event).unwrap();
+    }
+
+    let mut stale = modify_command(id, venue, "2402.00");
+    stale.params = Some(serde_json::from_value(json!({"order_version": 92})).unwrap());
+    client.modify_order(stale).unwrap();
+    let event = next_order_event(&mut rx, Duration::from_secs(1))
+        .await
+        .unwrap();
+
+    let OrderEventAny::ModifyDenied(denied) = event else {
+        panic!("expected ModifyDenied, was {event:?}");
+    };
+
+    assert_eq!(denied.client_order_id, id);
+    assert_eq!(
+        denied.reason.as_str(),
+        "Lighter modify_order failed: Lighter order_version 92 must exceed the observed version 93"
+    );
+    assert_eq!(state.send_txs().await.len(), 2);
+
+    client
+        .cancel_all_orders(CancelAllOrders::new(
+            trader_id(),
+            Some(client_id()),
+            strategy_id(),
+            eth_perp_id(),
+            None,
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+            None,
+        ))
+        .unwrap();
+    await_send_tx_count(&state, 3).await;
+    let infos = batch_cancel_infos(&state.send_txs().await[2]);
+    assert_eq!(infos.len(), 1);
+    assert_eq!(infos[0]["Index"], 281_476_929_510_590_i64);
+    client.disconnect().await.unwrap();
+}
+
+#[rstest]
+#[case::bound(true)]
+#[case::restored(false)]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_modify_order_uses_owned_version_from_rest_fill(#[case] bound: bool) {
+    let (addr, state) = start_server().await;
+    let (mut client, mut rx, cache) = build_client(addr);
+    client.connect().await.unwrap();
+    let id = ClientOrderId::new("O-MODIFY-REST-FILL-VERSION");
+    let venue = VenueOrderId::new("562947905631053");
+
+    let index = if bound {
+        seed_open_order(
+            &client,
+            &cache,
+            &state,
+            &mut rx,
+            id.as_str(),
+            venue.as_str(),
+        )
+        .await
+        .0
+    } else {
+        let order = make_limit_order(
+            id.as_str(),
+            OrderSide::Buy,
+            Quantity::from("0.0050"),
+            Price::from("2361.31"),
+            TimeInForce::Gtc,
+            false,
+            false,
+        );
+        cache_accepted_order(&cache, order, venue);
+        42
+    };
+
+    let mut trade = http_trade_fixture(19_209_006_907, index);
+    trade["size"] = json!("0.0010");
+    trade["bid_order_version"] = json!(93);
+    trade["ask_order_version"] = json!(95);
+    *state.trades_response.lock().await = Some(json!({"code": 200, "trades": [trade]}));
+
+    let reports = client
+        .generate_fill_reports(GenerateFillReports::new(
+            UUID4::new(),
+            UnixNanos::default(),
+            Some(eth_perp_id()),
+            Some(venue),
+            None,
+            None,
+            None,
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(reports.len(), 1);
+    assert_eq!(reports[0].venue_order_id, venue);
+    assert_eq!(reports[0].last_qty, Quantity::from("0.0010"));
+    assert_eq!(reports[0].trade_id, TradeId::new("19209006907"));
+
+    let mut stale = modify_command(id, venue, "2400.00");
+    stale.params = Some(serde_json::from_value(json!({"order_version": 92})).unwrap());
+    client.modify_order(stale).unwrap();
+    let event = next_order_event(&mut rx, Duration::from_secs(1))
+        .await
+        .unwrap();
+
+    let OrderEventAny::ModifyDenied(denied) = event else {
+        panic!("expected ModifyDenied, was {event:?}");
+    };
+
+    assert_eq!(denied.client_order_id, id);
+    assert_eq!(
+        denied.reason.as_str(),
+        "Lighter modify_order failed: Lighter order_version 92 must exceed the observed version 93"
+    );
+    assert_eq!(state.send_txs().await.len(), usize::from(bound));
+    client.disconnect().await.unwrap();
+}
+
+#[rstest]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_modify_order_restores_version_after_reconnect() {
+    let (addr, state) = start_server().await;
+    let registry = SocketReconnectRegistry::default();
+    let (mut client, mut rx, cache) = registry.scope(|| build_client(addr));
+    client.connect().await.unwrap();
+    let id = ClientOrderId::from("O-VERSION-RECONNECT");
+    let (index, venue) = seed_open_order(
+        &client,
+        &cache,
+        &state,
+        &mut rx,
+        id.as_str(),
+        "281476929510119",
+    )
+    .await;
+
+    let mut nonce_responses = state.next_nonce_response_ready.subscribe();
+    let handle = registry
+        .handle(client_id(), Ustr::from("lighter-user-streams"))
+        .unwrap();
+    assert_eq!(
+        handle.request_reconnect(),
+        SocketReconnectRequestOutcome::Accepted
+    );
+    tokio::time::timeout(Duration::from_secs(5), nonce_responses.recv())
+        .await
+        .unwrap()
+        .unwrap();
+
+    let cmd = GenerateOrderStatusReports::new(
+        UUID4::new(),
+        UnixNanos::from(4),
+        true,
+        Some(eth_perp_id()),
+        None,
+        None,
+        None,
+        None,
+    );
+
+    let mut row = http_order_fixture(venue.as_str(), &index.to_string(), "open", "0.0000");
+    let baseline = state.send_txs().await.len();
+
+    for version in [93, 91] {
+        row["order_version"] = json!(version);
+        *state.active_orders_response.lock().await =
+            Some(http_orders_payload(&[row.clone()], None));
+        let reports = client.generate_order_status_reports(&cmd).await.unwrap();
+        assert_eq!(reports.len(), 1);
+        assert_eq!(reports[0].client_order_id, Some(id));
+    }
+
+    let mut stale = modify_command(id, venue, "2400.00");
+    stale.params = Some(serde_json::from_value(json!({"order_version": 93})).unwrap());
+    client.modify_order(stale).unwrap();
+    let event = next_order_event(&mut rx, Duration::from_secs(2))
+        .await
+        .unwrap();
+
+    let OrderEventAny::ModifyDenied(event) = event else {
+        panic!("expected ModifyDenied, was {event:?}");
+    };
+
+    assert_eq!(event.client_order_id, id);
+    assert_eq!(
+        event.reason.as_str(),
+        "Lighter modify_order failed: Lighter order_version 93 must exceed the observed version 93"
+    );
+    assert_eq!(state.send_txs().await.len(), baseline);
+
+    let mut next = modify_command(id, venue, "2400.00");
+    next.params = Some(serde_json::from_value(json!({"order_version": 94})).unwrap());
+    client.modify_order(next).unwrap();
+    await_send_tx_count(&state, baseline + 1).await;
+    let frames = state.send_txs().await;
+    assert_eq!(send_tx_type(&frames[baseline]), 17);
+    assert_eq!(send_tx_info(&frames[baseline])["L2TxAttributes"]["8"], 94);
+    client.disconnect().await.unwrap();
 }
 
 #[rstest]

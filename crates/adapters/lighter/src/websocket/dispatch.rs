@@ -24,6 +24,7 @@
 use std::{
     collections::VecDeque,
     hash::{BuildHasher, Hasher},
+    num::NonZeroU64,
     sync::{
         Arc, LazyLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -69,7 +70,7 @@ use crate::{
             LighterAccountOrdersQuery,
         },
     },
-    signing::{auth_token::build_auth_token_for, nonce::NonceManager},
+    signing::{auth_token::build_auth_token_for, nonce::NonceManager, tx::MAX_ORDER_VERSION},
     websocket::parse::{ParsedOrderEvent, parse_ws_order_status_report},
 };
 
@@ -117,6 +118,7 @@ pub(crate) struct OrderIdentity {
 #[derive(Debug, Default)]
 struct OrderIdentityBinding {
     venue_order_id: Option<VenueOrderId>,
+    order_version: Option<NonZeroU64>,
     submission_nonce: Option<i64>,
     require_venue_order_id: bool,
     external_venue_ids: AHashSet<VenueOrderId>,
@@ -475,6 +477,32 @@ impl OrderIdentity {
 
     pub(crate) fn venue_order_id(&self) -> Option<VenueOrderId> {
         self.binding.lock().venue_order_id
+    }
+
+    pub(crate) fn order_version(&self, venue_order_id: VenueOrderId) -> Option<u64> {
+        let binding = self.binding.lock();
+        binding
+            .order_version
+            .filter(|_| binding.venue_order_id == Some(venue_order_id))
+            .map(NonZeroU64::get)
+    }
+
+    pub(crate) fn record_order_version(
+        &self,
+        venue_order_id: VenueOrderId,
+        order_version: Option<u64>,
+    ) -> Option<u64> {
+        let version = order_version
+            .filter(|&version| version <= MAX_ORDER_VERSION)
+            .and_then(NonZeroU64::new)?;
+        let mut binding = self.binding.lock();
+        if binding.venue_order_id != Some(venue_order_id) {
+            return None;
+        }
+
+        let previous = binding.order_version;
+        binding.order_version = previous.max(Some(version));
+        previous.map(NonZeroU64::get)
     }
 
     pub(crate) fn shares_submission(&self, other: &Self) -> bool {
@@ -898,6 +926,7 @@ struct PendingCancel {
 struct PendingModify {
     command_id: UUID4,
     shape: Option<OrderShapeSnapshot>,
+    order_version: Option<u64>,
     submission: Option<(u64, i64)>,
     transaction: Option<PendingSendTx>,
     executed: bool,
@@ -1561,6 +1590,7 @@ impl WsDispatchState {
         state.modify = Some(PendingModify {
             command_id: cmd.command_id,
             shape: None,
+            order_version: None,
             submission: None,
             transaction: None,
             executed: false,
@@ -1621,12 +1651,27 @@ impl WsDispatchState {
         })
     }
 
-    pub(crate) fn set_pending_modify_shape(&self, cmd: &ModifyOrder, shape: OrderShapeSnapshot) {
+    pub(crate) fn pending_modify_order_version(&self, cloid: &ClientOrderId) -> Option<u64> {
+        self.pending_order_actions.get(cloid).and_then(|state| {
+            state
+                .modify
+                .as_ref()
+                .and_then(|modify| modify.order_version)
+        })
+    }
+
+    pub(crate) fn set_pending_modify_shape(
+        &self,
+        cmd: &ModifyOrder,
+        shape: OrderShapeSnapshot,
+        order_version: Option<u64>,
+    ) {
         if let Some(mut state) = self.pending_order_actions.get_mut(&cmd.client_order_id)
             && let Some(modify) = state.modify.as_mut()
             && modify.command_id == cmd.command_id
         {
             modify.shape = Some(shape);
+            modify.order_version = order_version;
         }
     }
 
@@ -1782,12 +1827,13 @@ impl WsDispatchState {
         trigger_price: Option<Price>,
     ) {
         self.clear_pending_modify_matching(cloid, |modify| {
-            modify.shape.as_ref()
-                == Some(&OrderShapeSnapshot {
-                    quantity,
-                    price,
-                    trigger_price,
-                })
+            modify.order_version.is_none()
+                && modify.shape.as_ref()
+                    == Some(&OrderShapeSnapshot {
+                        quantity,
+                        price,
+                        trigger_price,
+                    })
         });
     }
 
@@ -2744,6 +2790,73 @@ impl WsDispatchState {
         }
     }
 
+    pub(crate) fn record_order_version(
+        &self,
+        client_order_index: i64,
+        venue_order_id: VenueOrderId,
+        instrument_id: InstrumentId,
+        order_version: Option<u64>,
+    ) {
+        self.record_order_version_for(
+            client_order_index,
+            venue_order_id,
+            instrument_id,
+            order_version,
+            |cloid| self.order_identity(cloid),
+        );
+    }
+
+    pub(crate) fn record_fill_order_version(
+        &self,
+        client_order_index: i64,
+        venue_order_id: VenueOrderId,
+        instrument_id: InstrumentId,
+        order_version: Option<u64>,
+    ) {
+        self.record_order_version_for(
+            client_order_index,
+            venue_order_id,
+            instrument_id,
+            order_version,
+            |cloid| {
+                self.order_identities
+                    .get(cloid)
+                    .filter(|identity| !identity.strategy_id.is_external())
+                    .map(|identity| identity.value().clone())
+            },
+        );
+    }
+
+    fn record_order_version_for(
+        &self,
+        client_order_index: i64,
+        venue_order_id: VenueOrderId,
+        instrument_id: InstrumentId,
+        order_version: Option<u64>,
+        identity_for_cloid: impl Fn(&ClientOrderId) -> Option<OrderIdentity>,
+    ) {
+        if !order_version.is_some_and(|version| (1..=MAX_ORDER_VERSION).contains(&version)) {
+            return;
+        }
+
+        let identity = self
+            .cloid_map
+            .get(&client_order_index)
+            .map(|entry| *entry.value())
+            .and_then(|cloid| identity_for_cloid(&cloid))
+            .filter(|identity| identity.matches_venue_order_id(venue_order_id))
+            .or_else(|| {
+                self.resolve_client_order_index_for_venue(client_order_index, venue_order_id)
+                    .and_then(|cloid| identity_for_cloid(&cloid))
+            });
+
+        if let Some(identity) = identity
+            && identity.instrument_id == instrument_id
+        {
+            identity.record_order_version(venue_order_id, order_version);
+        }
+    }
+
     /// Substitute a numeric venue cloid only when its venue order is bound.
     pub(crate) fn translate_order_cloid(&self, mut report: OrderStatusReport) -> OrderStatusReport {
         if let Some(cloid) = report.client_order_id
@@ -2858,16 +2971,28 @@ impl WsDispatchState {
 
     /// Substitute a numeric venue cloid only when its venue order is bound.
     pub(crate) fn translate_fill_cloid(&self, mut report: FillReport) -> FillReport {
-        if let Some(cloid) = report.client_order_id
-            && let Ok(index) = cloid.as_str().parse::<i64>()
-        {
-            report.client_order_id = Some(
-                self.resolve_client_order_index_for_venue(index, report.venue_order_id)
-                    .unwrap_or_else(|| ClientOrderId::new(report.venue_order_id.as_str())),
-            );
+        if let Some(reported) = report.client_order_id {
+            report.client_order_id =
+                Some(self.resolve_fill_cloid(reported, report.venue_order_id).0);
         }
 
         report
+    }
+
+    pub(crate) fn resolve_fill_cloid(
+        &self,
+        reported: ClientOrderId,
+        venue_order_id: VenueOrderId,
+    ) -> (ClientOrderId, bool) {
+        let Ok(index) = reported.as_str().parse::<i64>() else {
+            return (reported, false);
+        };
+
+        self.resolve_client_order_index_for_venue(index, venue_order_id)
+            .map_or_else(
+                || (ClientOrderId::new(venue_order_id.as_str()), false),
+                |cloid| (cloid, true),
+            )
     }
 
     /// Return the actual collision-probed index used for `cloid`.

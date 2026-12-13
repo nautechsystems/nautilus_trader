@@ -643,8 +643,12 @@ pub struct LighterTrade {
     pub usd_amount: Decimal,
     pub ask_id: i64,
     pub ask_id_str: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ask_order_version: Option<u64>,
     pub bid_id: i64,
     pub bid_id_str: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bid_order_version: Option<u64>,
     pub ask_client_id: i64,
     pub ask_client_id_str: Option<String>,
     pub bid_client_id: i64,
@@ -705,6 +709,8 @@ pub struct LighterOrder {
     pub order_index: i64,
     pub client_order_index: i64,
     pub order_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub order_version: Option<u64>,
     pub client_order_id: String,
     pub market_index: i64,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1214,6 +1220,27 @@ mod tests {
     }
 
     #[rstest]
+    #[case(None, None)]
+    #[case(Some(31), Some(72))]
+    fn test_trade_preserves_order_versions(#[case] ask: Option<u64>, #[case] bid: Option<u64>) {
+        let mut wire: serde_json::Value = serde_json::from_str(HTTP_RECENT_TRADES).unwrap();
+        if let (Some(ask), Some(bid)) = (ask, bid) {
+            wire["trades"][0]["ask_order_version"] = serde_json::json!(ask);
+            wire["trades"][0]["bid_order_version"] = serde_json::json!(bid);
+        }
+
+        let trades: LighterTrades = serde_json::from_value(wire.clone()).unwrap();
+
+        assert_eq!(trades.trades[0].ask_order_version, ask);
+        assert_eq!(trades.trades[0].bid_order_version, bid);
+        let encoded = serde_json::to_value(&trades.trades[0]).unwrap();
+
+        for key in ["ask_order_version", "bid_order_version"] {
+            assert_eq!(encoded.get(key), wire["trades"][0].get(key));
+        }
+    }
+
+    #[rstest]
     fn test_recent_trades_deserializes_null_trades_as_empty() {
         let trades: LighterTrades = serde_json::from_str(HTTP_RECENT_TRADES_NULL).unwrap();
 
@@ -1402,6 +1429,26 @@ mod tests {
         assert_eq!(orders.orders[0].trigger_status, LighterTriggerStatus::Na);
         assert_eq!(orders.orders[0].side, Some(LighterOrderSide::Sell));
         assert!(orders.orders[0].is_ask);
+    }
+
+    #[rstest]
+    #[case(None)]
+    #[case(Some(173))]
+    fn test_order_preserves_order_version(#[case] version: Option<u64>) {
+        let mut wire: serde_json::Value = serde_json::from_str(HTTP_ORDERS).unwrap();
+        if let Some(version) = version {
+            wire["orders"][0]["order_version"] = serde_json::json!(version);
+        }
+
+        let orders: LighterOrders = serde_json::from_value(wire.clone()).unwrap();
+
+        assert_eq!(orders.orders[0].order_version, version);
+        assert_eq!(
+            serde_json::to_value(&orders.orders[0])
+                .unwrap()
+                .get("order_version"),
+            wire["orders"][0].get("order_version"),
+        );
     }
 
     #[rstest]

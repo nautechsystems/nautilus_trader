@@ -495,11 +495,12 @@ async fn cancel_all_orders(
         time_in_force: LighterCancelAllTimeInForce::Immediate as u8,
         scheduled_time_ms: 0,
         skip_nonce: 0,
+        cancel_all_market_index: None,
     };
 
     let signed = signer.sign(&tx, chain_id)?;
     let tx_info =
-        serde_json::value::RawValue::from_string(TxInfoJson::cancel_all_orders(&tx, &signed))?;
+        serde_json::value::RawValue::from_string(TxInfoJson::cancel_all_orders(&tx, &signed)?)?;
     ws.send_tx(LighterTxType::CancelAllOrders as u8, tx_info)
         .await?;
     Ok(())
@@ -539,7 +540,8 @@ async fn close_one_position(
     };
 
     let signed = signer.sign(&tx, chain_id)?;
-    let tx_info = serde_json::value::RawValue::from_string(TxInfoJson::create_order(&tx, &signed))?;
+    let tx_info =
+        serde_json::value::RawValue::from_string(TxInfoJson::create_order(&tx, &signed)?)?;
     ws.send_tx(LighterTxType::CreateOrder as u8, tx_info)
         .await?;
     Ok(())

@@ -49,9 +49,9 @@ The revision above identifies the release tag. The Linux AMD64 release asset use
 has SHA-256 `7f107a0e2240aa40c9f0ae8aba396380fe62892fe199dd3691e3103fc9a6fd8e`.
 
 `--grouped-out` optionally writes the grouped fixture to the supplied path, covering OTO, OCO, and
-OTOCO with empty and populated transaction attributes. For every fixture, use the signer at the
-pinned `UPSTREAM_REVISION` in `generate_oracle.py`. The auth-token, self-trade, and account cancellation
-fixtures remain unchanged until regenerated with their optional flags.
+OTOCO with empty and populated transaction attributes. For the script's output flags, use the signer
+at the pinned `UPSTREAM_REVISION` in `generate_oracle.py`. Regenerate the auth-token, self-trade, and
+account cancellation fixtures with their optional flags.
 
 `--self-trade-out` optionally writes every permitted self-trade behavior/equality pair, with and
 without zero-fee integrator attribution. Default-valued modes do not contribute to the attribute hash.
@@ -146,3 +146,49 @@ PY
 
 The signer sets `ExpiredAt` from its clock, so a fresh cancel-order fixture has a new expiry, hash,
 and signature. The fixed-deadline auth token and address remain reproducible.
+
+## Regenerate the order attributes fixture
+
+Use the same verified `lighter-sdk` 1.3.2 signer as the ECDSA fixture. From the repository root,
+replace the signer path and run the command below to generate the versioned modification and
+market-filtered cancellation vectors.
+
+```bash
+oracle_path=$(mktemp)
+if python3 -B - /path/to/lighter-signer-linux-amd64.so > "$oracle_path" <<'PY'
+import json
+from pathlib import Path
+import sys
+
+sys.path.insert(0, "scripts/oracle-py/lighter")
+from generate_oracle import build_order_attributes_vectors, fixed_private_key, setup_lib, take_str
+
+signer = setup_lib(Path(sys.argv[1]))
+ctx = {
+    "chain_id": 300,
+    "account_index": 12345,
+    "api_key_index": 5,
+    "private_key": fixed_private_key(),
+}
+if error := take_str(signer, signer.CreateClient(
+    b"", ctx["private_key"].encode("ascii"), ctx["chain_id"],
+    ctx["api_key_index"], ctx["account_index"],
+)):
+    raise SystemExit(error)
+
+print(json.dumps({
+    "metadata": {
+        "source": "lighter-sdk 1.3.2 source distribution",
+        "sha256": "a3bfe1435b4bd2f929f3f3e7551361bae8713b4ada03e64e8ee2ba6be6963b0a",
+        "license": "Apache-2.0 (lighter-go and lighter-python)",
+    },
+    "vectors": build_order_attributes_vectors(signer, ctx),
+}, indent=2))
+PY
+then
+    mv "$oracle_path" crates/adapters/lighter/test_data/signing_order_attributes_oracle.json
+else
+    rm "$oracle_path"
+    false
+fi
+```

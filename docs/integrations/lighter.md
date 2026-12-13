@@ -778,13 +778,17 @@ Python do not expose them.
 The generic `CancelAllOrders` command retains its instrument and side filters and uses per-order
 cancellations.
 
+For low-level signing, set `CancelAllOrdersTxInfo.cancel_all_market_index` to scope an immediate
+cancellation to one market. `None` and `255` select all markets. Both scheduled modes require
+an all-market selector.
+
 A direct execution-client `CancelOrder` for a cached terminal order still sends the venue-ID request.
 A venue rejection emits `OrderCancelRejected` with the command ID and preserves the cached terminal state.
 An acknowledgement keeps the command pending until transaction and order recovery resolve it.
 Strategy cancellation methods filter closed orders before adapter dispatch.
 
 :::warning
-Native cancellation affects **all open orders on the account**, across markets and strategies,
+Account-wide cancellation affects **all open orders on the account**, across markets and strategies,
 including orders absent from the local cache. It does not close positions. Use a dedicated account
 when other applications also trade on Lighter.
 :::
@@ -936,6 +940,17 @@ Matching `account_tx` failures emit `OrderModifyRejected`. Executed results emit
 current WebSocket order shape matches. A `sendTx` or `sendTxBatch` acknowledgement alone does not confirm
 execution. Unresolved modifications use bounded REST transaction and order lookups starting two seconds
 after submission; see [outcome recovery](#outcome-recovery).
+
+Set `order_version` in `ModifyOrder.params` to enable version checks. Omit it to submit a
+versionless modification.
+
+- Use an integer in `[1, 281474976710655]`.
+- The adapter emits `OrderModifyDenied` for invalid values and versions at or below the latest
+  observed version, including versions restored during reconciliation.
+- Lighter can reject a stale version if its order state has advanced.
+
+When a WebSocket or REST order update includes a version, it must report the requested version or
+higher to confirm a versioned modification.
 
 While an amend is pending, affected WebSocket order updates and fills wait for the amend outcome
 or terminal recovery. HTTP reports that could apply the amend or fills wait for those events to
@@ -1098,6 +1113,11 @@ and `1000` is 10% (10x).
 `UpdateLeverage`, `CancelAllOrders`, modify orders with integrator attributes, conditional create
 orders, and `CreateGroupedOrders` are byte-pinned against the compiled `lighter-go` v1.0.12 signer.
 Create, cancel, modify, grouped orders, and leverage updates include market IDs above 16 and 32 bits.
+Versioned modifications and market-filtered immediate cancellations have additional vectors from
+the signer distributed with `lighter-sdk` 1.3.2.
+
+`TxInfoJson` returns an error when transaction attributes violate the same restrictions checked
+before signing.
 
 ### Order querying and reconciliation
 
@@ -1128,6 +1148,8 @@ Create, cancel, modify, grouped orders, and leverage updates include market IDs 
 - **Report collection**: WebSocket and REST processing continue with other orders. Bulk REST order
   report generation fails as incomplete; mass status retains the collected reports.
 - **Fill reports**: order classification does not affect fill report mapping.
+- **Wire order versions**: `LighterOrder` retains `order_version` and `LighterTrade` retains
+  `ask_order_version` and `bid_order_version` when Lighter supplies them.
 
 **Raw REST queries**
 

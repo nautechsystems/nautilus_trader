@@ -123,7 +123,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let signer = credential.tx_signer()?;
     let l2_signed = signer.sign(&tx, chain_id)?;
-    let tx_info_str = TxInfoJson::approve_integrator(&tx, &l2_signed, "");
+    let tx_info_str = TxInfoJson::approve_integrator(&tx, &l2_signed, "")?;
     let request = LighterSendTxRequest::new(tx.tx_type() as u8, tx_info_str);
     log::info!(
         "Dispatching ApproveIntegrator revoke (tx_type={})",

@@ -281,7 +281,7 @@ fn bench_render_create_order_json(c: &mut Criterion) {
         sign_tx(&tx, CHAIN_ID, &sk, k).expect("benchmark transaction attributes are valid");
     let mut group = c.benchmark_group("signing");
     group.bench_function("render_create_order_json", |b| {
-        b.iter(|| TxInfoJson::create_order(black_box(&tx), black_box(&signed)));
+        b.iter(|| TxInfoJson::create_order(black_box(&tx), black_box(&signed)).unwrap());
     });
 
     group.finish();
@@ -297,7 +297,7 @@ fn bench_wire_wrap_create_order_value(c: &mut Criterion) {
     let tx = create_order_tx();
     let signed =
         sign_tx(&tx, CHAIN_ID, &sk, k).expect("benchmark transaction attributes are valid");
-    let json = TxInfoJson::create_order(&tx, &signed);
+    let json = TxInfoJson::create_order(&tx, &signed).unwrap();
     let mut group = c.benchmark_group("signing");
     group.bench_function("wire_wrap_value", |b| {
         b.iter(|| {
@@ -320,7 +320,7 @@ fn bench_wire_wrap_create_order_raw(c: &mut Criterion) {
         b.iter(|| {
             // RawValue takes the source by-value, so each iteration needs a
             // fresh String. `to_string()` matches what `TxInfoJson` returns.
-            let json = TxInfoJson::create_order(&tx, &signed);
+            let json = TxInfoJson::create_order(&tx, &signed).unwrap();
             let raw = serde_json::value::RawValue::from_string(json).unwrap();
             black_box(raw);
         });

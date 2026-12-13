@@ -544,6 +544,10 @@ impl LighterOrderStatus {
         }
     }
 
+    pub(crate) fn is_working(self) -> bool {
+        matches!(self, Self::Pending | Self::Open)
+    }
+
     // An unknown status is not known to be terminal, so order tracking stays in place
     pub(crate) fn is_terminal(self) -> bool {
         !matches!(
@@ -957,9 +961,14 @@ pub enum LighterTxType {
     L1SetSystemConfig = 38,
     ForceBurnShares = 40,
     UpdateAccountConfig = 41,
+    UpdateAccountAssetConfig = 42,
     StrategyTransfer = 43,
     UpdateMarketConfig = 44,
     ApproveIntegrator = 45,
+    BinaryOptionsOperatorCreateMarket = 49,
+    BinaryOptionsOperatorSettleMarket = 50,
+    BinaryOptionsOperatorUpdateMarket = 52,
+    ChangeEcdsaPubKey = 54,
 }
 
 #[cfg(test)]
@@ -1424,6 +1433,19 @@ mod tests {
             serde_json::to_string(&LighterTxType::UpdateMarketConfig).unwrap(),
             "44",
         );
+    }
+
+    #[rstest]
+    #[case(42, LighterTxType::UpdateAccountAssetConfig)]
+    #[case(49, LighterTxType::BinaryOptionsOperatorCreateMarket)]
+    #[case(50, LighterTxType::BinaryOptionsOperatorSettleMarket)]
+    #[case(52, LighterTxType::BinaryOptionsOperatorUpdateMarket)]
+    #[case(54, LighterTxType::ChangeEcdsaPubKey)]
+    fn test_tx_type_discriminant(#[case] discriminant: u8, #[case] kind: LighterTxType) {
+        let wire = discriminant.to_string();
+        assert_eq!(kind as u8, discriminant);
+        assert_eq!(serde_json::to_string(&kind).unwrap(), wire);
+        assert_eq!(serde_json::from_str::<LighterTxType>(&wire).unwrap(), kind);
     }
 
     fn lighter_bar_type(

@@ -27,8 +27,8 @@
 
 use crate::{
     common::enums::{
-        LighterGroupingType, LighterSelfTradeBehaviorMode, LighterSelfTradeEqualityMode,
-        LighterTxType,
+        LighterCancelAllTimeInForce, LighterGroupingType, LighterSelfTradeBehaviorMode,
+        LighterSelfTradeEqualityMode, LighterTxType,
     },
     signing::{
         field::Fp,
@@ -50,7 +50,12 @@ const ATTR_TYPE_SKIP_NONCE: u8 = 4;
 const ATTR_TYPE_CANCEL_ALL_MARKET_INDEX: u8 = 5;
 const ATTR_TYPE_SELF_TRADE_BEHAVIOR_MODE: u8 = 6;
 const ATTR_TYPE_SELF_TRADE_EQUALITY_MODE: u8 = 7;
+const ATTR_TYPE_ORDER_VERSION: u8 = 8;
 const NIL_MARKET_INDEX: i64 = 255;
+
+pub(crate) const MAX_INTEGRATOR_ACCOUNT_INDEX: u64 = (1 << 48) - 2;
+pub(crate) const MAX_INTEGRATOR_FEE: u32 = 1_000_000;
+pub(crate) const MAX_ORDER_VERSION: u64 = (1 << 48) - 1;
 
 /// Per-transaction L2 attributes.
 ///
@@ -66,13 +71,14 @@ pub struct L2TxAttributes {
     pub integrator_maker_fee: u32,
     /// `1` to instruct the sequencer to skip nonce bookkeeping for this tx.
     pub skip_nonce: u8,
-    /// Cancel-all market attribute; `None` or `255` does not contribute to the hash.
-    /// `CancelAllOrdersTxInfo` does not carry this attribute.
+    /// Cancel-all market attribute. `None` or `255` leaves the market unrestricted.
     pub cancel_all_market_index: Option<i64>,
     /// Self-trade action; `None` leaves the venue default in force.
     pub self_trade_behavior_mode: Option<LighterSelfTradeBehaviorMode>,
     /// Self-trade account scope; `None` leaves the venue default in force.
     pub self_trade_equality_mode: Option<LighterSelfTradeEqualityMode>,
+    /// Order version for a modification. `None` or `0` leaves the version unspecified.
+    pub order_version: Option<u64>,
 }
 
 impl L2TxAttributes {
@@ -95,15 +101,17 @@ impl L2TxAttributes {
             && self
                 .self_trade_equality_mode
                 .is_none_or(|v| v == LighterSelfTradeEqualityMode::default())
+            && self.order_version.unwrap_or_default() == 0
     }
 
-    /// Checks attribute capacity and the venue's self-trade restrictions.
+    /// Checks attribute count, ranges, and allowed combinations.
     ///
     /// # Errors
     ///
     /// Returns an error if:
     /// - The transaction exceeds the attribute limit.
-    /// - The cancel-all market index is invalid.
+    /// - An attribute is outside its allowed range.
+    /// - A nonzero integrator fee has no integrator account index.
     /// - Non-default self-trade modes combine with non-zero integrator fees.
     /// - Reduce behavior combines with master-account equality.
     pub fn validate(&self) -> anyhow::Result<()> {
@@ -113,10 +121,30 @@ impl L2TxAttributes {
             + usize::from(self.skip_nonce != 0)
             + usize::from(self.cancel_all_market_index.is_some())
             + usize::from(self.self_trade_behavior_mode.is_some())
-            + usize::from(self.self_trade_equality_mode.is_some());
+            + usize::from(self.self_trade_equality_mode.is_some())
+            + usize::from(self.order_version.is_some());
         anyhow::ensure!(
             count <= NB_ATTRIBUTES_PER_TX,
             "Lighter permits at most {NB_ATTRIBUTES_PER_TX} transaction attributes"
+        );
+
+        anyhow::ensure!(
+            self.integrator_account_index <= MAX_INTEGRATOR_ACCOUNT_INDEX,
+            "Lighter integrator account index exceeds {MAX_INTEGRATOR_ACCOUNT_INDEX}"
+        );
+        anyhow::ensure!(
+            self.integrator_taker_fee <= MAX_INTEGRATOR_FEE
+                && self.integrator_maker_fee <= MAX_INTEGRATOR_FEE,
+            "Lighter integrator fees cannot exceed {MAX_INTEGRATOR_FEE}"
+        );
+        let has_fees = self.integrator_taker_fee != 0 || self.integrator_maker_fee != 0;
+        anyhow::ensure!(
+            !has_fees || self.integrator_account_index != 0,
+            "Lighter nonzero integrator fees require an integrator account index"
+        );
+        anyhow::ensure!(
+            self.skip_nonce <= 1,
+            "Lighter skip_nonce must be 1 when set"
         );
 
         if let Some(index) = self.cancel_all_market_index {
@@ -126,6 +154,11 @@ impl L2TxAttributes {
             );
         }
 
+        anyhow::ensure!(
+            self.order_version.unwrap_or_default() <= MAX_ORDER_VERSION,
+            "Lighter order version exceeds {MAX_ORDER_VERSION}"
+        );
+
         let has_self_trade = self
             .self_trade_behavior_mode
             .is_some_and(|v| v != LighterSelfTradeBehaviorMode::default())
@@ -133,7 +166,7 @@ impl L2TxAttributes {
                 .self_trade_equality_mode
                 .is_some_and(|v| v != LighterSelfTradeEqualityMode::default());
         anyhow::ensure!(
-            !has_self_trade || (self.integrator_taker_fee == 0 && self.integrator_maker_fee == 0),
+            !has_self_trade || !has_fees,
             "Lighter self-trade modes cannot combine with non-zero integrator fees"
         );
         anyhow::ensure!(
@@ -148,56 +181,64 @@ impl L2TxAttributes {
     /// Returns the (type, value) pairs in the same ascending order
     /// `getNormalizedTypes` produces upstream, padded with zeros to
     /// [`NB_ATTRIBUTES_PER_TX`] entries.
-    pub(super) fn normalized_pairs(&self) -> anyhow::Result<[(u8, u64); NB_ATTRIBUTES_PER_TX]> {
-        self.validate()?;
+    pub(super) fn normalized_pairs(&self) -> [(u8, u64); NB_ATTRIBUTES_PER_TX] {
         let mut filled = [(0_u8, 0_u64); NB_ATTRIBUTES_PER_TX];
-        let mut i = 0;
 
-        let mut push = |ty: u8, val: u64| {
-            if val != 0 {
-                filled[i] = (ty, val);
-                i += 1;
-            }
-        };
+        let pairs = self.wire_pairs().filter(|&(kind, value)| {
+            let nil = if kind == ATTR_TYPE_CANCEL_ALL_MARKET_INDEX {
+                NIL_MARKET_INDEX as u64
+            } else {
+                0
+            };
 
-        push(
-            ATTR_TYPE_INTEGRATOR_ACCOUNT_INDEX,
-            self.integrator_account_index,
-        );
-        push(
-            ATTR_TYPE_INTEGRATOR_TAKER_FEE,
-            u64::from(self.integrator_taker_fee),
-        );
-        push(
-            ATTR_TYPE_INTEGRATOR_MAKER_FEE,
-            u64::from(self.integrator_maker_fee),
-        );
-        push(ATTR_TYPE_SKIP_NONCE, u64::from(self.skip_nonce));
+            value != nil
+        });
 
-        if let Some(index) = self
-            .cancel_all_market_index
-            .filter(|v| *v != NIL_MARKET_INDEX)
-        {
-            filled[i] = (ATTR_TYPE_CANCEL_ALL_MARKET_INDEX, index as u64);
-            i += 1;
+        for (slot, pair) in filled.iter_mut().zip(pairs) {
+            *slot = pair;
         }
 
-        if let Some(mode) = self
-            .self_trade_behavior_mode
-            .filter(|v| *v != LighterSelfTradeBehaviorMode::default())
-        {
-            filled[i] = (ATTR_TYPE_SELF_TRADE_BEHAVIOR_MODE, u64::from(mode as u8));
-            i += 1;
-        }
+        filled
+    }
 
-        if let Some(mode) = self
-            .self_trade_equality_mode
-            .filter(|v| *v != LighterSelfTradeEqualityMode::default())
-        {
-            filled[i] = (ATTR_TYPE_SELF_TRADE_EQUALITY_MODE, u64::from(mode as u8));
-        }
-
-        Ok(filled)
+    pub(super) fn wire_pairs(&self) -> impl Iterator<Item = (u8, u64)> {
+        let integrator = self.integrator_account_index;
+        let taker = u64::from(self.integrator_taker_fee);
+        let maker = u64::from(self.integrator_maker_fee);
+        let skip_nonce = u64::from(self.skip_nonce);
+        [
+            (
+                ATTR_TYPE_INTEGRATOR_ACCOUNT_INDEX,
+                (integrator != 0).then_some(integrator),
+            ),
+            (
+                ATTR_TYPE_INTEGRATOR_TAKER_FEE,
+                (taker != 0).then_some(taker),
+            ),
+            (
+                ATTR_TYPE_INTEGRATOR_MAKER_FEE,
+                (maker != 0).then_some(maker),
+            ),
+            (
+                ATTR_TYPE_SKIP_NONCE,
+                (skip_nonce != 0).then_some(skip_nonce),
+            ),
+            (
+                ATTR_TYPE_CANCEL_ALL_MARKET_INDEX,
+                self.cancel_all_market_index.map(|v| v as u64),
+            ),
+            (
+                ATTR_TYPE_SELF_TRADE_BEHAVIOR_MODE,
+                self.self_trade_behavior_mode.map(|v| u64::from(v as u8)),
+            ),
+            (
+                ATTR_TYPE_SELF_TRADE_EQUALITY_MODE,
+                self.self_trade_equality_mode.map(|v| u64::from(v as u8)),
+            ),
+            (ATTR_TYPE_ORDER_VERSION, self.order_version),
+        ]
+        .into_iter()
+        .filter_map(|(kind, value)| value.map(|value| (kind, value)))
     }
 }
 
@@ -276,6 +317,17 @@ pub trait LighterTx {
     /// Per-transaction attributes; defaults to an empty set.
     fn attributes(&self) -> L2TxAttributes {
         L2TxAttributes::default()
+    }
+
+    /// Returns the transaction attributes after checking the signing contract.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the attributes violate venue restrictions.
+    fn validated_attributes(&self) -> anyhow::Result<L2TxAttributes> {
+        let attributes = self.attributes();
+        attributes.validate()?;
+        Ok(attributes)
     }
 
     /// Append the body field elements after the preamble. Caller pushes the
@@ -511,9 +563,6 @@ impl LighterTx for ApproveIntegratorTxInfo {
 /// Scheduled, `AbortScheduled`); `scheduled_time_ms` is the wall-clock instant
 /// the sequencer should fire the cancel at, in milliseconds (ignored for
 /// `Immediate`).
-///
-/// Like [`CancelOrderTxInfo`], the FFI wrapper for this kind passes only
-/// `skip_nonce`, so only that attribute is carried.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct CancelAllOrdersTxInfo {
     /// Common preamble fields.
@@ -524,6 +573,8 @@ pub struct CancelAllOrdersTxInfo {
     pub scheduled_time_ms: i64,
     /// `1` to instruct the sequencer to skip nonce bookkeeping for this tx.
     pub skip_nonce: u8,
+    /// Market selector for immediate cancellation. `None` or `255` selects all markets.
+    pub cancel_all_market_index: Option<i64>,
 }
 
 impl LighterTx for CancelAllOrdersTxInfo {
@@ -538,8 +589,24 @@ impl LighterTx for CancelAllOrdersTxInfo {
     fn attributes(&self) -> L2TxAttributes {
         L2TxAttributes {
             skip_nonce: self.skip_nonce,
+            cancel_all_market_index: self
+                .cancel_all_market_index
+                .filter(|&index| index != NIL_MARKET_INDEX),
             ..Default::default()
         }
+    }
+
+    fn validated_attributes(&self) -> anyhow::Result<L2TxAttributes> {
+        let attributes = self.attributes();
+        attributes.validate()?;
+        anyhow::ensure!(
+            self.time_in_force == LighterCancelAllTimeInForce::Immediate as u8
+                || self
+                    .cancel_all_market_index
+                    .is_none_or(|index| index == NIL_MARKET_INDEX),
+            "Lighter market-filtered cancel-all requires immediate cancellation"
+        );
+        Ok(attributes)
     }
 
     fn push_body_elements(&self, elems: &mut Vec<Fp>) {
@@ -808,6 +875,7 @@ mod tests {
             time_in_force,
             scheduled_time_ms,
             skip_nonce: 0,
+            cancel_all_market_index: None,
         };
 
         let elems = tx.hash_elements(300);
@@ -915,7 +983,68 @@ mod tests {
         #[case] attrs: L2TxAttributes,
         #[case] expected: [(u8, u64); NB_ATTRIBUTES_PER_TX],
     ) {
-        assert_eq!(attrs.normalized_pairs().unwrap(), expected);
+        assert_eq!(attrs.normalized_pairs(), expected);
+    }
+
+    #[rstest]
+    #[case::empty(0, 0, 0, 0, None)]
+    #[case::minimum_index(1, 0, 0, 0, None)]
+    #[case::all_maxima(281_474_976_710_654, 1_000_000, 1_000_000, 1, None)]
+    #[case::excess_index(
+        281_474_976_710_655,
+        0,
+        0,
+        0,
+        Some("Lighter integrator account index exceeds 281474976710654")
+    )]
+    #[case::excess_taker_fee(
+        1,
+        1_000_001,
+        0,
+        0,
+        Some("Lighter integrator fees cannot exceed 1000000")
+    )]
+    #[case::excess_maker_fee(
+        1,
+        0,
+        1_000_001,
+        0,
+        Some("Lighter integrator fees cannot exceed 1000000")
+    )]
+    #[case::taker_without_index(
+        0,
+        1,
+        0,
+        0,
+        Some("Lighter nonzero integrator fees require an integrator account index")
+    )]
+    #[case::maker_without_index(
+        0,
+        0,
+        1,
+        0,
+        Some("Lighter nonzero integrator fees require an integrator account index")
+    )]
+    #[case::invalid_skip_nonce(0, 0, 0, 2, Some("Lighter skip_nonce must be 1 when set"))]
+    fn attribute_validation_boundaries(
+        #[case] integrator_account_index: u64,
+        #[case] integrator_taker_fee: u32,
+        #[case] integrator_maker_fee: u32,
+        #[case] skip_nonce: u8,
+        #[case] expected_error: Option<&str>,
+    ) {
+        let attrs = L2TxAttributes {
+            integrator_account_index,
+            integrator_taker_fee,
+            integrator_maker_fee,
+            skip_nonce,
+            ..Default::default()
+        };
+
+        assert_eq!(
+            attrs.validate().err().map(|e| e.to_string()).as_deref(),
+            expected_error
+        );
     }
 
     #[rstest]
@@ -933,7 +1062,7 @@ mod tests {
             ..Default::default()
         };
 
-        assert_eq!(attrs.normalized_pairs().unwrap(), expected);
+        assert_eq!(attrs.normalized_pairs(), expected);
         assert_eq!(attrs.is_empty(), empty);
     }
 
@@ -1045,7 +1174,7 @@ mod tests {
         };
 
         assert_eq!(
-            attrs.normalized_pairs().unwrap_err().to_string(),
+            attrs.validate().unwrap_err().to_string(),
             "Lighter permits at most 4 transaction attributes"
         );
     }
@@ -1061,7 +1190,7 @@ mod tests {
         };
 
         assert_eq!(
-            attrs.normalized_pairs().unwrap(),
+            attrs.normalized_pairs(),
             [(1, 723_813), (4, 1), (6, 2), (7, 1)]
         );
     }

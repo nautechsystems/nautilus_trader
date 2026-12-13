@@ -44,18 +44,18 @@ and oracle fixtures Lighter requires for L2 transaction signing.
   - Full text: `Apache-2.0-poseidon-crypto.txt`
 
 - **`elliottech/lighter-go` and `elliottech/lighter-python` contributors**
-  - Usage: The script under `scripts/oracle-py/lighter/` loads the compiled signer
-    released by `lighter-go` v1.0.12 at revision `324c93b067f24ede24918f3ac10663605d5f11c3`
-    to generate transaction, grouped-order, and account cancellation oracle fixtures under `test_data/`.
-    The account cancellation outputs are in `test_data/signing_cancel_all_tx_oracle.json`.
-    Auth-token and self-trade fixtures remain from the official Python SDK.
-    `test_data/signing_ecdsa_oracle.json` records outputs from the signer distributed with
-    `lighter-sdk` 1.3.2 (sdist SHA-256
-    `a3bfe1435b4bd2f929f3f3e7551361bae8713b4ada03e64e8ee2ba6be6963b0a`).
-    The derived-address value is from a `lighter-go` test at revision
-    `b1223ce99731ece71137cfaa21c210a8f38e31f0`. The fixture files contain synthetic outputs for
-    byte-equivalence tests. The crate uses native signing and does not vendor or link either
-    compiled SDK signer.
+  - Usage: The fixtures contain synthetic outputs for byte-equivalence tests. The crate signs
+    transactions natively and neither vendors nor links the compiled SDK signers.
+    - `scripts/oracle-py/lighter/` generates transaction, grouped-order, and account cancellation
+      fixtures under `test_data/` using the `lighter-go` v1.0.12 signer at revision
+      `324c93b067f24ede24918f3ac10663605d5f11c3`. The account cancellation fixture is
+      `test_data/signing_cancel_all_tx_oracle.json`.
+    - The auth-token and self-trade fixtures come from the official Python SDK.
+    - `test_data/signing_ecdsa_oracle.json` and `test_data/signing_order_attributes_oracle.json`
+      use the `lighter-sdk` 1.3.2 signer. The source distribution has SHA-256
+      `a3bfe1435b4bd2f929f3f3e7551361bae8713b4ada03e64e8ee2ba6be6963b0a`.
+    - The derived address comes from a `lighter-go` test at revision
+      `b1223ce99731ece71137cfaa21c210a8f38e31f0`.
   - Attribution: contributors to `elliottech/lighter-go` and `elliottech/lighter-python`.
   - License: Apache License 2.0 for the public Go and Python SDK repositories.
   - Sources: <https://github.com/elliottech/lighter-go>,

@@ -18,6 +18,8 @@ Released on TBD (UTC).
 - Added Hyperliquid `instrument_provider` filters by market type, base, quote, and symbol
 - Added Lighter Core ECDSA API key support for execution and private account streams
 - Added Lighter wire fields, account pagination, and trade, order, and candle query options
+- Added Lighter optional `order_version` checks on amendments
+- Added Lighter market selection for immediate cancel-all signing
 
 ### Breaking Changes
 
@@ -47,6 +49,9 @@ Released on TBD (UTC).
 - Changed Lighter `DAY` expiry to UTC midnight. Submit at least 301 s early and match nonzero expiries in native groups
 - Changed Lighter client order indexes from upgrading `ahash`. Reconcile submissions and save venue order IDs first
 - Changed Lighter wire models, including `LighterWsFrame` position variants. Initialize new optional fields
+- Changed Lighter `CancelAllOrdersTxInfo` and `L2TxAttributes`. Initialize new fields in struct literals
+- Changed Lighter `LighterTxType` to include more venue kinds. Update exhaustive matches
+- Changed Lighter `TxInfoJson` renderers to return `Result`. Handle invalid transaction attribute errors
 - Changed price-derived order IDs from upgrading `ahash`. Replay old market-by-price data on its original build
 - Changed Kraken L3 order IDs from upgrading `ahash`. Use snapshots and deltas from one build
 - Changed `NO_PROXY` CIDRs from upgrading `ipnet`. Drop IPv4 leading zeros. IPv6 `::` must omit at least one group
@@ -132,6 +137,7 @@ Released on TBD (UTC).
 - Fixed Lighter transaction nonce reuse during reconnect and invalid-nonce recovery
 - Fixed Lighter late IOC acknowledgements misidentifying orders after client order index reuse
 - Fixed Lighter subscriptions stalling after a WebSocket in-flight limit rejection
+- Fixed Lighter signing to reject out-of-range attributes and fees without an integrator index
 - Fixed OKX REST order amendments retrying after ambiguous HTTP failures
 - Fixed Polymarket stale tick sizes after Gamma refreshes, reconnects, and resets (#5776), thanks @SoYuCry
 - Fixed Polymarket market orders using stale ticks and market BUY sizing that understated taker fees

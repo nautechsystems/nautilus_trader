@@ -14,6 +14,9 @@
 - `signing_cancel_all_tx_oracle.json` records immediate, scheduled, and abort-scheduled cancellation
   outputs from the official `lighter-go` v1.0.12 compiled signer. Regenerate it with
   [`generate_oracle.py --cancel-all-out`](../../../../scripts/oracle-py/lighter/README.md).
+- `signing_order_attributes_oracle.json` records versioned modifications and market-filtered
+  cancellations from the `lighter-sdk` 1.3.2 signer. See the
+  [regeneration instructions](../../../../scripts/oracle-py/lighter/README.md#regenerate-the-order-attributes-fixture).
 - Unless noted below, `ws_*.json` fixtures follow the official Lighter WebSocket documentation
   examples and message field definitions.
 - `ws_account_all_positions_transaction_time.json` and `ws_account_all_assets_transaction_time.json`

@@ -128,7 +128,7 @@ fn bench_submit_market(c: &mut Criterion) {
         b.iter(|| {
             let signed = sign_tx(black_box(&tx), CHAIN_ID, &sk, k)
                 .expect("benchmark transaction attributes are valid");
-            let json = TxInfoJson::create_order(&tx, &signed);
+            let json = TxInfoJson::create_order(&tx, &signed).unwrap();
             black_box(json);
         });
     });
@@ -147,7 +147,7 @@ fn bench_submit_limit(c: &mut Criterion) {
         b.iter(|| {
             let signed = sign_tx(black_box(&tx), CHAIN_ID, &sk, k)
                 .expect("benchmark transaction attributes are valid");
-            let json = TxInfoJson::create_order(&tx, &signed);
+            let json = TxInfoJson::create_order(&tx, &signed).unwrap();
             black_box(json);
         });
     });
@@ -166,7 +166,7 @@ fn bench_submit_stop_market(c: &mut Criterion) {
         b.iter(|| {
             let signed = sign_tx(black_box(&tx), CHAIN_ID, &sk, k)
                 .expect("benchmark transaction attributes are valid");
-            let json = TxInfoJson::create_order(&tx, &signed);
+            let json = TxInfoJson::create_order(&tx, &signed).unwrap();
             black_box(json);
         });
     });
@@ -185,7 +185,7 @@ fn bench_cancel(c: &mut Criterion) {
         b.iter(|| {
             let signed = sign_tx(black_box(&tx), CHAIN_ID, &sk, k)
                 .expect("benchmark transaction attributes are valid");
-            let json = TxInfoJson::cancel_order(&tx, &signed);
+            let json = TxInfoJson::cancel_order(&tx, &signed).unwrap();
             black_box(json);
         });
     });
@@ -204,7 +204,7 @@ fn bench_modify(c: &mut Criterion) {
         b.iter(|| {
             let signed = sign_tx(black_box(&tx), CHAIN_ID, &sk, k)
                 .expect("benchmark transaction attributes are valid");
-            let json = TxInfoJson::modify_order(&tx, &signed);
+            let json = TxInfoJson::modify_order(&tx, &signed).unwrap();
             black_box(json);
         });
     });
@@ -298,10 +298,7 @@ fn bench_credential_pipeline(c: &mut Criterion) {
         let signed = sign_for_benchmark(&credential, &create);
         group.bench_function(BenchmarkId::new("render_create", scheme), |b| {
             b.iter(|| {
-                black_box(TxInfoJson::create_order(
-                    black_box(&create),
-                    black_box(&signed),
-                ))
+                black_box(TxInfoJson::create_order(black_box(&create), black_box(&signed)).unwrap())
             });
         });
 
@@ -319,11 +316,13 @@ fn bench_signed_payload<T: LighterTx>(
     operation: &str,
     credential: &Credential,
     tx: &T,
-    render: impl Fn(&T, &SignedTxPayload) -> String,
+    render: impl Fn(&T, &SignedTxPayload) -> anyhow::Result<String>,
 ) {
     let signed = sign_for_benchmark(credential, tx);
-    let sample = serde_json::from_str::<serde_json::Value>(&render(tx, &signed))
-        .expect("benchmark payload is valid JSON");
+    let sample = serde_json::from_str::<serde_json::Value>(
+        &render(tx, &signed).expect("benchmark attributes are valid"),
+    )
+    .expect("benchmark payload is valid JSON");
     let signature = sample["Sig"].as_str().expect("signature is a string");
 
     let signature_len = if scheme == "ecdsa" { 88 } else { 108 };
@@ -334,8 +333,10 @@ fn bench_signed_payload<T: LighterTx>(
         b.iter(|| {
             let tx = black_box(tx);
             let signed = sign_for_benchmark(black_box(credential), tx);
-            let payload = serde_json::value::RawValue::from_string(render(tx, &signed))
-                .expect("benchmark payload is valid JSON");
+            let payload = serde_json::value::RawValue::from_string(
+                render(tx, &signed).expect("benchmark attributes are valid"),
+            )
+            .expect("benchmark payload is valid JSON");
             black_box((payload, signed.tx_hash_hex()));
         });
     });

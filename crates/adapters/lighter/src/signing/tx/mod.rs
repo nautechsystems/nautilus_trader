@@ -38,6 +38,7 @@ mod types;
 pub use encode::{
     SignedTx, SignedTxPayload, TX_HASH_BYTES, TxInfoJson, TxSigner, compute_tx_hash, sign_tx,
 };
+pub(crate) use types::MAX_ORDER_VERSION;
 pub use types::{
     ApproveIntegratorTxInfo, CancelAllOrdersTxInfo, CancelOrderTxInfo, CreateGroupedOrdersTxInfo,
     CreateOrderTxInfo, L2TxAttributes, LighterTx, ModifyOrderTxInfo, OrderInfo, TxContext,

@@ -75,15 +75,14 @@ pub fn compute_tx_hash<T: LighterTx>(tx: &T, chain_id: u32) -> anyhow::Result<[u
 }
 
 fn compute_tx_hash_fp5<T: LighterTx>(tx: &T, chain_id: u32) -> anyhow::Result<Fp5> {
-    let attrs = tx.attributes();
-    let pairs = attrs.normalized_pairs()?;
+    let attrs = tx.validated_attributes()?;
     let body_elems = tx.hash_elements(chain_id);
     let body_digest = hash_to_quintic_extension(&body_elems);
     if attrs.is_empty() {
         return Ok(body_digest);
     }
 
-    let attr_digest = hash_attributes(&pairs);
+    let attr_digest = hash_attributes(&attrs.normalized_pairs());
     Ok(hash_two_to_quintic(body_digest, attr_digest))
 }
 
@@ -253,11 +252,14 @@ pub struct TxInfoJson;
 impl TxInfoJson {
     /// Render a signed `UpdateLeverage` to its JSON payload.
     ///
-    /// Wire field names mirror the upstream `txtypes.L2UpdateLeverageTxInfo`
-    /// Go struct. The FFI wrapper for this kind passes only `SkipNonce`, so
-    /// `L2TxAttributes` is `null` or a single `{"4":1}` entry.
-    #[must_use]
-    pub fn update_leverage(tx: &UpdateLeverageTxInfo, signed: &impl AsRef<[u8]>) -> String {
+    /// # Errors
+    ///
+    /// Returns an error if the transaction attributes violate venue restrictions.
+    pub fn update_leverage(
+        tx: &UpdateLeverageTxInfo,
+        signed: &impl AsRef<[u8]>,
+    ) -> anyhow::Result<String> {
+        let attrs = tx.validated_attributes()?;
         let mut out = String::with_capacity(256);
         out.push('{');
         write_ctx_lead(&mut out, tx.context);
@@ -270,31 +272,42 @@ impl TxInfoJson {
         write_kv_u64(&mut out, "MarginMode", u64::from(tx.margin_mode));
         write_ctx_tail(&mut out, tx.context);
         write_sig(&mut out, signed);
-        write_attributes_skip_nonce_only(&mut out, &tx.attributes());
+        write_attributes(&mut out, &attrs);
         out.push('}');
-        out
+        Ok(out)
     }
 
     /// Render a signed `CreateOrder` to its JSON payload.
-    #[must_use]
-    pub fn create_order(tx: &CreateOrderTxInfo, signed: &impl AsRef<[u8]>) -> String {
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the transaction attributes violate venue restrictions.
+    pub fn create_order(
+        tx: &CreateOrderTxInfo,
+        signed: &impl AsRef<[u8]>,
+    ) -> anyhow::Result<String> {
+        let attrs = tx.validated_attributes()?;
         let mut out = String::with_capacity(384);
         out.push('{');
         write_ctx_lead(&mut out, tx.context);
         write_order_info(&mut out, &tx.order);
         write_ctx_tail(&mut out, tx.context);
         write_sig(&mut out, signed);
-        write_attributes_with_integrator(&mut out, &tx.attributes);
+        write_attributes(&mut out, &attrs);
         out.push('}');
-        out
+        Ok(out)
     }
 
     /// Render a signed `CreateGroupedOrders` to its JSON payload.
-    #[must_use]
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the transaction attributes violate venue restrictions.
     pub fn create_grouped_orders(
         tx: &CreateGroupedOrdersTxInfo,
         signed: &impl AsRef<[u8]>,
-    ) -> String {
+    ) -> anyhow::Result<String> {
+        let attrs = tx.validated_attributes()?;
         let mut out = String::with_capacity(256 + tx.orders.len() * 256);
         out.push('{');
         write_ctx_lead(&mut out, tx.context);
@@ -315,14 +328,21 @@ impl TxInfoJson {
         out.push_str("],");
         write_ctx_tail(&mut out, tx.context);
         write_sig(&mut out, signed);
-        write_attributes_with_integrator(&mut out, &tx.attributes);
+        write_attributes(&mut out, &attrs);
         out.push('}');
-        out
+        Ok(out)
     }
 
     /// Render a signed `ModifyOrder` to its JSON payload.
-    #[must_use]
-    pub fn modify_order(tx: &ModifyOrderTxInfo, signed: &impl AsRef<[u8]>) -> String {
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the transaction attributes violate venue restrictions.
+    pub fn modify_order(
+        tx: &ModifyOrderTxInfo,
+        signed: &impl AsRef<[u8]>,
+    ) -> anyhow::Result<String> {
+        let attrs = tx.validated_attributes()?;
         let mut out = String::with_capacity(320);
         out.push('{');
         write_ctx_lead(&mut out, tx.context);
@@ -333,16 +353,21 @@ impl TxInfoJson {
         write_kv_u64(&mut out, "TriggerPrice", u64::from(tx.trigger_price));
         write_ctx_tail(&mut out, tx.context);
         write_sig(&mut out, signed);
-        write_attributes_with_integrator(&mut out, &tx.attributes);
+        write_attributes(&mut out, &attrs);
         out.push('}');
-        out
+        Ok(out)
     }
 
     /// Render a signed `CancelOrder` to its JSON payload.
     ///
-    /// `CancelOrder` only accepts the `skip_nonce` L2 attribute.
-    #[must_use]
-    pub fn cancel_order(tx: &CancelOrderTxInfo, signed: &impl AsRef<[u8]>) -> String {
+    /// # Errors
+    ///
+    /// Returns an error if the transaction attributes violate venue restrictions.
+    pub fn cancel_order(
+        tx: &CancelOrderTxInfo,
+        signed: &impl AsRef<[u8]>,
+    ) -> anyhow::Result<String> {
+        let attrs = tx.validated_attributes()?;
         let mut out = String::with_capacity(256);
         out.push('{');
         write_ctx_lead(&mut out, tx.context);
@@ -350,18 +375,21 @@ impl TxInfoJson {
         write_kv_i64(&mut out, "Index", tx.index);
         write_ctx_tail(&mut out, tx.context);
         write_sig(&mut out, signed);
-        write_attributes_skip_nonce_only(&mut out, &tx.attributes());
+        write_attributes(&mut out, &attrs);
         out.push('}');
-        out
+        Ok(out)
     }
 
     /// Render a signed `CancelAllOrders` to its JSON payload.
     ///
-    /// Wire field names mirror the upstream `txtypes.L2CancelAllOrdersTxInfo`
-    /// Go struct. The FFI wrapper for this kind passes only `SkipNonce`, so
-    /// `L2TxAttributes` is `null` or a single `{"4":1}` entry.
-    #[must_use]
-    pub fn cancel_all_orders(tx: &CancelAllOrdersTxInfo, signed: &impl AsRef<[u8]>) -> String {
+    /// # Errors
+    ///
+    /// Returns an error if the transaction attributes violate venue restrictions.
+    pub fn cancel_all_orders(
+        tx: &CancelAllOrdersTxInfo,
+        signed: &impl AsRef<[u8]>,
+    ) -> anyhow::Result<String> {
+        let attrs = tx.validated_attributes()?;
         let mut out = String::with_capacity(256);
         out.push('{');
         write_ctx_lead(&mut out, tx.context);
@@ -369,21 +397,24 @@ impl TxInfoJson {
         write_kv_i64(&mut out, "Time", tx.scheduled_time_ms);
         write_ctx_tail(&mut out, tx.context);
         write_sig(&mut out, signed);
-        write_attributes_skip_nonce_only(&mut out, &tx.attributes());
+        write_attributes(&mut out, &attrs);
         out.push('}');
-        out
+        Ok(out)
     }
 
     /// Render a signed `ApproveIntegrator` to its JSON payload.
     ///
     /// Pass an empty `l1_sig` when no L1 signature is present.
-    /// `L2TxAttributes` uses the same null-or-`skip_nonce` shape as `CancelOrder`.
-    #[must_use]
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the transaction attributes violate venue restrictions.
     pub fn approve_integrator(
         tx: &ApproveIntegratorTxInfo,
         signed: &impl AsRef<[u8]>,
         l1_sig: &str,
-    ) -> String {
+    ) -> anyhow::Result<String> {
+        let attrs = tx.validated_attributes()?;
         let mut out = String::with_capacity(384);
         out.push('{');
         write_ctx_lead(&mut out, tx.context);
@@ -418,9 +449,9 @@ impl TxInfoJson {
         out.push_str("\"L1Sig\":\"");
         out.push_str(l1_sig);
         out.push_str("\",");
-        write_attributes_skip_nonce_only(&mut out, &tx.attributes());
+        write_attributes(&mut out, &attrs);
         out.push('}');
-        out
+        Ok(out)
     }
 }
 
@@ -453,73 +484,28 @@ fn write_sig(out: &mut String, signed: &impl AsRef<[u8]>) {
     out.push_str("\",");
 }
 
-// Explicit optional attributes stay on the wire even when nil for hashing,
-// a map without any entries is encoded as null.
-fn write_attributes_with_integrator(out: &mut String, attrs: &L2TxAttributes) {
-    if attrs.is_empty()
-        && attrs.self_trade_behavior_mode.is_none()
-        && attrs.self_trade_equality_mode.is_none()
-        && attrs.cancel_all_market_index.is_none()
-    {
-        out.push_str("\"L2TxAttributes\":null");
+fn write_attributes(out: &mut String, attrs: &L2TxAttributes) {
+    let mut pairs = attrs.wire_pairs();
+    out.push_str("\"L2TxAttributes\":");
+
+    let Some((kind, value)) = pairs.next() else {
+        out.push_str("null");
         return;
-    }
+    };
 
-    out.push_str("\"L2TxAttributes\":{");
-    let mut first = true;
-    if attrs.integrator_account_index != 0 {
-        write_attr_pair(out, &mut first, "1", attrs.integrator_account_index);
-    }
-
-    if attrs.integrator_taker_fee != 0 {
-        write_attr_pair(out, &mut first, "2", u64::from(attrs.integrator_taker_fee));
-    }
-
-    if attrs.integrator_maker_fee != 0 {
-        write_attr_pair(out, &mut first, "3", u64::from(attrs.integrator_maker_fee));
-    }
-
-    if attrs.skip_nonce != 0 {
-        write_attr_pair(out, &mut first, "4", u64::from(attrs.skip_nonce));
-    }
-
-    if let Some(index) = attrs.cancel_all_market_index {
-        write_attr_pair(out, &mut first, "5", index as u64);
-    }
-
-    if let Some(mode) = attrs.self_trade_behavior_mode {
-        write_attr_pair(out, &mut first, "6", u64::from(mode as u8));
-    }
-
-    if let Some(mode) = attrs.self_trade_equality_mode {
-        write_attr_pair(out, &mut first, "7", u64::from(mode as u8));
-    }
-
-    out.push('}');
-}
-
-// Cancel/CancelAll/Withdraw/etc.: the FFI wrapper passes only `skip_nonce`,
-// so the marshaled value is `null` when nothing is set, otherwise a single
-// `{"4":1}` entry.
-fn write_attributes_skip_nonce_only(out: &mut String, attrs: &L2TxAttributes) {
-    if attrs.skip_nonce == 0 {
-        out.push_str("\"L2TxAttributes\":null");
-        return;
-    }
-
-    out.push_str("\"L2TxAttributes\":{\"4\":");
-    write_u64(out, u64::from(attrs.skip_nonce));
-    out.push('}');
-}
-
-fn write_attr_pair(out: &mut String, first: &mut bool, key: &str, value: u64) {
-    if !*first {
+    out.push('{');
+    write_attr_pair(out, kind, value);
+    for (kind, value) in pairs {
         out.push(',');
+        write_attr_pair(out, kind, value);
     }
 
-    *first = false;
+    out.push('}');
+}
+
+fn write_attr_pair(out: &mut String, kind: u8, value: u64) {
     out.push('"');
-    out.push_str(key);
+    write_u64(out, u64::from(kind));
     out.push_str("\":");
     write_u64(out, value);
 }
@@ -568,7 +554,10 @@ mod tests {
                 decode_scalar_bytes, hex_to_bytes,
             },
             schnorr::InvalidSigningNonce,
-            tx::types::{NB_ATTRIBUTES_PER_TX, OrderInfo, TxContext},
+            tx::types::{
+                MAX_INTEGRATOR_ACCOUNT_INDEX, MAX_INTEGRATOR_FEE, NB_ATTRIBUTES_PER_TX, OrderInfo,
+                TxContext,
+            },
         },
     };
 
@@ -579,6 +568,10 @@ mod tests {
     const CANCEL_ALL_ORACLE_JSON: &str = include_str!(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/test_data/signing_cancel_all_tx_oracle.json",
+    ));
+    const ORDER_ATTRIBUTES_ORACLE_JSON: &str = include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/test_data/signing_order_attributes_oracle.json",
     ));
 
     #[derive(Debug, Deserialize)]
@@ -626,6 +619,7 @@ mod tests {
                 .get("self_trade_equality_mode")
                 .filter(|v| v.as_u64() != Some(0))
                 .map(|v| serde_json::from_value(v.clone()).unwrap()),
+            order_version: fields["order_version"].as_u64(),
         }
     }
 
@@ -649,7 +643,7 @@ mod tests {
 
         let signer = credential.tx_signer().unwrap();
         let signed = signer.sign(&tx, 304).unwrap();
-        let encoded = TxInfoJson::cancel_order(&tx, &signed);
+        let encoded = TxInfoJson::cancel_order(&tx, &signed).unwrap();
         let encoded: serde_json::Value = serde_json::from_str(&encoded).unwrap();
 
         assert_eq!(signed.tx_hash_hex(), vector["tx_hash"].as_str().unwrap());
@@ -700,7 +694,7 @@ mod tests {
                 sign_tx(&tx, vector.chain_id, &sk, k).unwrap()
             });
 
-            let json = TxInfoJson::create_order(&tx, &signed);
+            let json = TxInfoJson::create_order(&tx, &signed).unwrap();
 
             assert_hash_matches(&tx, vector);
             assert_oracle_sig_verifies(&tx, vector);
@@ -738,7 +732,7 @@ mod tests {
         });
 
         let json: serde_json::Value =
-            serde_json::from_str(&TxInfoJson::create_order(&tx, &signed)).unwrap();
+            serde_json::from_str(&TxInfoJson::create_order(&tx, &signed).unwrap()).unwrap();
         let mut expected: serde_json::Value = serde_json::from_str(&vector.tx_info).unwrap();
         if expected["L2TxAttributes"].is_null() {
             expected["L2TxAttributes"] = serde_json::json!({});
@@ -753,20 +747,139 @@ mod tests {
     }
 
     #[rstest]
-    #[case(0)]
-    #[case(255)]
-    #[case(4098)]
-    fn cancel_all_market_attribute_json(#[case] index: i64) {
-        let attrs = L2TxAttributes {
+    #[case(0, false)]
+    #[case(255, true)]
+    #[case(4098, false)]
+    #[case(281_474_976_710_655, false)]
+    fn cancel_all_market_attribute_json_and_hash(#[case] index: i64, #[case] nil: bool) {
+        let suite: OracleFile = serde_json::from_str(CANCEL_ALL_ORACLE_JSON).unwrap();
+        let vector = &suite.vectors[0];
+
+        let tx = CancelAllOrdersTxInfo {
             cancel_all_market_index: Some(index),
+            ..expect_cancel_all_orders(vector)
+        };
+
+        let body_hash = hash_to_quintic_extension(&tx.hash_elements(vector.chain_id));
+        let (pairs, expected_hash) = if nil {
+            ([(0, 0); NB_ATTRIBUTES_PER_TX], body_hash)
+        } else {
+            let pairs = [(5, index as u64), (0, 0), (0, 0), (0, 0)];
+
+            (
+                pairs,
+                hash_two_to_quintic(body_hash, hash_attributes(&pairs)),
+            )
+        };
+
+        let json = TxInfoJson::cancel_all_orders(&tx, &stub_signed()).unwrap();
+        let json: serde_json::Value = serde_json::from_str(&json).unwrap();
+
+        let attributes = if nil {
+            serde_json::Value::Null
+        } else {
+            serde_json::json!({"5": index})
+        };
+
+        assert_eq!(json["L2TxAttributes"], attributes);
+        assert_eq!(tx.attributes().normalized_pairs(), pairs);
+        assert_eq!(
+            compute_tx_hash(&tx, vector.chain_id).unwrap(),
+            expected_hash.to_le_bytes()
+        );
+    }
+
+    #[rstest]
+    #[case::scheduled(1)]
+    #[case::abort_scheduled(2)]
+    fn market_filtered_cancel_all_cannot_be_scheduled(#[case] time_in_force: u8) {
+        let suite: OracleFile = serde_json::from_str(CANCEL_ALL_ORACLE_JSON).unwrap();
+        let vector = &suite.vectors[0];
+
+        let tx = CancelAllOrdersTxInfo {
+            time_in_force,
+            cancel_all_market_index: Some(4098),
+            ..expect_cancel_all_orders(vector)
+        };
+
+        let expected = "Lighter market-filtered cancel-all requires immediate cancellation";
+
+        assert_eq!(
+            compute_tx_hash(&tx, vector.chain_id)
+                .unwrap_err()
+                .to_string(),
+            expected
+        );
+        assert_eq!(
+            TxInfoJson::cancel_all_orders(&tx, &stub_signed())
+                .unwrap_err()
+                .to_string(),
+            expected
+        );
+    }
+
+    #[rstest]
+    #[case::nil(None, 0, &[(0, 0); NB_ATTRIBUTES_PER_TX])]
+    #[case::version(None, 42, &[(8, 42), (0, 0), (0, 0), (0, 0)])]
+    #[case::version_with_integrator(Some(723_813), 173, &[(1, 723_813), (8, 173), (0, 0), (0, 0)])]
+    #[case::max_version(None, 281_474_976_710_655, &[(8, 281_474_976_710_655), (0, 0), (0, 0), (0, 0)])]
+    fn modify_order_version_json_and_hash(
+        #[case] integrator: Option<u64>,
+        #[case] version: u64,
+        #[case] pairs: &[(u8, u64); NB_ATTRIBUTES_PER_TX],
+    ) {
+        let suite: OracleFile = serde_json::from_str(ORACLE_JSON).unwrap();
+        let vector = suite.vectors.iter().find(|v| v.tx_type == 17).unwrap();
+        let mut tx = expect_modify_order(vector);
+
+        tx.attributes = L2TxAttributes {
+            integrator_account_index: integrator.unwrap_or_default(),
+            order_version: Some(version),
             ..Default::default()
         };
 
-        let mut json = String::new();
+        let body_hash = hash_to_quintic_extension(&tx.hash_elements(vector.chain_id));
+        let expected_hash = if version == 0 {
+            body_hash
+        } else {
+            hash_two_to_quintic(body_hash, hash_attributes(pairs))
+        };
 
-        write_attributes_with_integrator(&mut json, &attrs);
+        let json = TxInfoJson::modify_order(&tx, &stub_signed()).unwrap();
+        let json: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let mut expected = serde_json::json!({"8": version});
+        if let Some(index) = integrator {
+            expected["1"] = serde_json::json!(index);
+        }
 
-        assert_eq!(json, format!("\"L2TxAttributes\":{{\"5\":{index}}}"));
+        assert_eq!(json["L2TxAttributes"], expected);
+        assert_eq!(tx.attributes.normalized_pairs(), *pairs);
+        assert_eq!(
+            compute_tx_hash(&tx, vector.chain_id).unwrap(),
+            expected_hash.to_le_bytes()
+        );
+    }
+
+    #[rstest]
+    fn excessive_order_version_is_rejected_by_hash_and_json() {
+        let suite: OracleFile = serde_json::from_str(ORACLE_JSON).unwrap();
+        let vector = suite.vectors.iter().find(|v| v.tx_type == 17).unwrap();
+        let mut tx = expect_modify_order(vector);
+        tx.attributes.order_version = Some(281_474_976_710_656);
+        let expected = "Lighter order version exceeds 281474976710655";
+
+        assert_eq!(
+            compute_tx_hash(&tx, vector.chain_id)
+                .unwrap_err()
+                .to_string(),
+            expected
+        );
+        assert_eq!(
+            TxInfoJson::modify_order(&tx, &stub_signed())
+                .unwrap_err()
+                .to_string(),
+            expected
+        );
     }
 
     #[rstest]
@@ -868,6 +981,40 @@ mod tests {
             time_in_force: f["time_in_force"].as_u64().unwrap() as u8,
             scheduled_time_ms: f["scheduled_time_ms"].as_i64().unwrap(),
             skip_nonce: f["skip_nonce"].as_u64().unwrap_or(0) as u8,
+            cancel_all_market_index: None,
+        }
+    }
+
+    #[rstest]
+    fn order_attributes_match_sdk_vectors() {
+        let suite: OracleFile = serde_json::from_str(ORDER_ATTRIBUTES_ORACLE_JSON).unwrap();
+        for vector in &suite.vectors {
+            let (json, expected_json) = match vector.kind.as_str() {
+                "modify_order" => {
+                    let tx = expect_modify_order(vector);
+                    assert_hash_matches(&tx, vector);
+                    assert_oracle_sig_verifies(&tx, vector);
+
+                    (
+                        TxInfoJson::modify_order(&tx, &stub_signed()).unwrap(),
+                        vector.tx_info.clone(),
+                    )
+                }
+                "cancel_all_orders" => {
+                    let mut tx = expect_cancel_all_orders(vector);
+                    tx.cancel_all_market_index = vector.fields["cancel_all_market_index"].as_i64();
+                    assert_hash_matches(&tx, vector);
+                    assert_oracle_sig_verifies(&tx, vector);
+
+                    (
+                        TxInfoJson::cancel_all_orders(&tx, &stub_signed()).unwrap(),
+                        vector.tx_info.clone(),
+                    )
+                }
+                kind => panic!("unexpected order attributes vector {kind}"),
+            };
+
+            assert_eq!(redact_sig(&json), redact_sig(&expected_json));
         }
     }
 
@@ -1044,7 +1191,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            redact_sig(&TxInfoJson::create_grouped_orders(&tx, &signed)),
+            redact_sig(&TxInfoJson::create_grouped_orders(&tx, &signed).unwrap()),
             redact_sig(&vector.tx_info)
         );
         tx.orders.swap(0, 1);
@@ -1165,7 +1312,7 @@ mod tests {
             let sk = PrivateKey::from_le_bytes_reduce(decode_scalar_bytes(&v.sk));
             let signed =
                 signed_with_fixture_k(v, &sk, |k| sign_tx(&tx, v.chain_id, &sk, k).unwrap());
-            let json = TxInfoJson::create_order(&tx, &signed);
+            let json = TxInfoJson::create_order(&tx, &signed).unwrap();
             assert_eq!(
                 redact_sig(&json),
                 redact_sig(&v.tx_info),
@@ -1229,7 +1376,7 @@ mod tests {
             let sk = PrivateKey::from_le_bytes_reduce(decode_scalar_bytes(&v.sk));
             let signed =
                 signed_with_fixture_k(v, &sk, |k| sign_tx(&tx, v.chain_id, &sk, k).unwrap());
-            let json = TxInfoJson::cancel_order(&tx, &signed);
+            let json = TxInfoJson::cancel_order(&tx, &signed).unwrap();
             assert_eq!(
                 redact_sig(&json),
                 redact_sig(&v.tx_info),
@@ -1246,7 +1393,7 @@ mod tests {
             let sk = PrivateKey::from_le_bytes_reduce(decode_scalar_bytes(&v.sk));
             let signed =
                 signed_with_fixture_k(v, &sk, |k| sign_tx(&tx, v.chain_id, &sk, k).unwrap());
-            let json = TxInfoJson::modify_order(&tx, &signed);
+            let json = TxInfoJson::modify_order(&tx, &signed).unwrap();
             assert_eq!(
                 redact_sig(&json),
                 redact_sig(&v.tx_info),
@@ -1287,7 +1434,7 @@ mod tests {
             let sk = PrivateKey::from_le_bytes_reduce(decode_scalar_bytes(&v.sk));
             let signed =
                 signed_with_fixture_k(v, &sk, |k| sign_tx(&tx, v.chain_id, &sk, k).unwrap());
-            let json = TxInfoJson::cancel_all_orders(&tx, &signed);
+            let json = TxInfoJson::cancel_all_orders(&tx, &signed).unwrap();
             assert_eq!(
                 redact_sig(&json),
                 redact_sig(&v.tx_info),
@@ -1335,9 +1482,9 @@ mod tests {
         };
 
         for json in [
-            TxInfoJson::create_order(&create, &stub_signed()),
-            TxInfoJson::cancel_order(&cancel, &stub_signed()),
-            TxInfoJson::modify_order(&modify, &stub_signed()),
+            TxInfoJson::create_order(&create, &stub_signed()).unwrap(),
+            TxInfoJson::cancel_order(&cancel, &stub_signed()).unwrap(),
+            TxInfoJson::modify_order(&modify, &stub_signed()).unwrap(),
         ] {
             assert!(
                 json.contains(r#""MarketIndex":40000"#),
@@ -1353,9 +1500,10 @@ mod tests {
             time_in_force: 1, // Scheduled
             scheduled_time_ms: 1_800_000_000_000,
             skip_nonce: 1,
+            cancel_all_market_index: None,
         };
 
-        let json = TxInfoJson::cancel_all_orders(&tx, &stub_signed());
+        let json = TxInfoJson::cancel_all_orders(&tx, &stub_signed()).unwrap();
         let expected = concat!(
             r#"{"AccountIndex":12345,"ApiKeyIndex":5,"#,
             r#""TimeInForce":1,"Time":1800000000000,"#,
@@ -1373,7 +1521,7 @@ mod tests {
             let sk = PrivateKey::from_le_bytes_reduce(decode_scalar_bytes(&v.sk));
             let signed =
                 signed_with_fixture_k(v, &sk, |k| sign_tx(&tx, v.chain_id, &sk, k).unwrap());
-            let json = TxInfoJson::update_leverage(&tx, &signed);
+            let json = TxInfoJson::update_leverage(&tx, &signed).unwrap();
             assert_eq!(
                 redact_sig(&json),
                 redact_sig(&v.tx_info),
@@ -1394,7 +1542,7 @@ mod tests {
             let sk = PrivateKey::from_le_bytes_reduce(decode_scalar_bytes(&v.sk));
             let signed =
                 signed_with_fixture_k(v, &sk, |k| sign_tx(&tx, v.chain_id, &sk, k).unwrap());
-            let json = TxInfoJson::approve_integrator(&tx, &signed, "");
+            let json = TxInfoJson::approve_integrator(&tx, &signed, "").unwrap();
             assert_eq!(
                 redact_sig(&json),
                 redact_sig(&v.tx_info),
@@ -1455,17 +1603,36 @@ mod tests {
     }
 
     fn arb_l2_attributes() -> impl Strategy<Value = L2TxAttributes> {
-        (any::<u64>(), any::<u32>(), any::<u32>(), any::<u8>()).prop_map(
-            |(integrator_account_index, integrator_taker_fee, integrator_maker_fee, skip_nonce)| {
-                L2TxAttributes {
+        let with_integrator = (
+            1..=MAX_INTEGRATOR_ACCOUNT_INDEX,
+            0..=MAX_INTEGRATOR_FEE,
+            0..=MAX_INTEGRATOR_FEE,
+            0..=1_u8,
+        )
+            .prop_map(
+                |(
                     integrator_account_index,
                     integrator_taker_fee,
                     integrator_maker_fee,
                     skip_nonce,
-                    ..Default::default()
-                }
-            },
-        )
+                )| {
+                    L2TxAttributes {
+                        integrator_account_index,
+                        integrator_taker_fee,
+                        integrator_maker_fee,
+                        skip_nonce,
+                        ..Default::default()
+                    }
+                },
+            );
+
+        prop_oneof![
+            with_integrator,
+            (0..=1_u8).prop_map(|skip_nonce| L2TxAttributes {
+                skip_nonce,
+                ..Default::default()
+            })
+        ]
     }
 
     fn arb_create_order() -> impl Strategy<Value = CreateOrderTxInfo> {
@@ -1537,7 +1704,7 @@ mod tests {
         let result = if attrs.is_empty() {
             body_digest
         } else {
-            let pairs = attrs.normalized_pairs().unwrap();
+            let pairs = attrs.normalized_pairs();
             let mut elems = [Fp::from_u64_reduce(0); NB_ATTRIBUTES_PER_TX * 2];
             for (i, (ty, val)) in pairs.iter().enumerate() {
                 elems[i * 2] = Fp::from_u64_reduce(u64::from(*ty));
@@ -1746,7 +1913,7 @@ mod tests {
 
         let sk = PrivateKey::from_le_bytes_reduce([0x42; SCALAR_BYTES]);
         let signed = sign_tx(&tx, 300, &sk, Scalar::ONE).unwrap();
-        let json = TxInfoJson::cancel_order(&tx, &signed);
+        let json = TxInfoJson::cancel_order(&tx, &signed).unwrap();
         assert!(
             json.ends_with(",\"L2TxAttributes\":{\"4\":1}}"),
             "was {json}"
