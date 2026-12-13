@@ -300,6 +300,7 @@ impl Drop for SocketReconnectOwnerInner {
             let mut inner = registry.lock();
             if let Some(owners) = inner.owners.get_mut(&self.client_id) {
                 owners.remove(&self.owner_id);
+
                 if owners.is_empty() {
                     inner.owners.remove(&self.client_id);
                 }

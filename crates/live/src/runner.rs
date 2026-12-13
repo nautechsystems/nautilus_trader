@@ -1049,6 +1049,7 @@ mod tests {
                         ),
                         TimeEventCallback::RustLocal(Rc::new(move |_| {
                             received.borrow_mut().push(timestamp);
+
                             if timestamp == 65 {
                                 stop.send(()).unwrap();
                             }

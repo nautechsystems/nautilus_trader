@@ -84,6 +84,7 @@ impl LiveNode {
 
             let result = self.exec_manager.check_inflight_orders();
             self.process_reconciliation_events(&result.events);
+
             for cmd in result.queries {
                 AsyncRunner::handle_exec_command(cmd);
             }
@@ -225,6 +226,7 @@ impl LiveNode {
                     &client_refs,
                 );
                 self.process_reconciliation_events(&reconciliation.events);
+
                 if reconciliation.targeted_queries.is_empty() {
                     return None;
                 }
@@ -381,6 +383,7 @@ impl LiveNode {
             let contained = self
                 .exec_manager
                 .position_fill_reports_contained_prefix(&reports);
+
             for mut report in reports.into_iter().skip(contained) {
                 if self.exec_manager.position_activity_revision(&key) != expected_revision {
                     blocked = true;
@@ -1396,6 +1399,7 @@ mod tests {
         ];
 
         states[failed].finish_error.set(true);
+
         for (state, client_id) in states.iter().zip(ids) {
             node.exec_clients.push(LiveExecutionClient::new(Box::new(
                 PositionCollectionClient {

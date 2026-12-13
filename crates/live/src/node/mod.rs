@@ -287,6 +287,7 @@ impl LiveNode {
         validate_live_environment(config.environment())?;
 
         config.validate_runtime_support()?;
+
         if config.event_store.is_some() {
             anyhow::bail!(
                 "LiveNodeConfig.event_store is set but LiveNode::build cannot install a factory; \
@@ -1997,6 +1998,7 @@ impl LiveNode {
         for event in events {
             self.exec_manager
                 .record_local_activity(event.client_order_id());
+
             if let OrderEventAny::Filled(fill) = event {
                 self.exec_manager
                     .record_position_activity(fill.instrument_id, fill.account_id);
@@ -2005,6 +2007,7 @@ impl LiveNode {
             self.kernel.exec_engine.borrow_mut().process(event);
             self.exec_manager
                 .confirm_submission_outcome(&event.client_order_id());
+
             if let OrderEventAny::Filled(fill) = event {
                 self.exec_manager.commit_recent_fill_if_applied(fill);
             }
@@ -2686,6 +2689,7 @@ impl LiveNode {
                 }
 
                 self.exec_manager.observe_execution_report(report);
+
                 if let Some(client_order_id) = self.order_report_client_order_id(report) {
                     order_ids.push(client_order_id);
                 }
@@ -3027,6 +3031,7 @@ impl LiveNode {
             .try_borrow_mut()
             .map_err(|e| anyhow::anyhow!("Cannot register external order claims: {e}"))?
             .register_external_order_claims(strategy_id, instrument_ids)?;
+
         if !instrument_ids.is_empty() {
             log::info!("Registered external order claims for {strategy_id}: {instrument_ids:?}");
         }
@@ -4097,6 +4102,7 @@ mod tests {
                 let received = self.received.clone();
                 let callback = TimeEventCallback::RustLocal(Rc::new(move |_| {
                     received.borrow_mut().push(timestamp);
+
                     if timestamp == 17 {
                         latch_publication_failure();
                     }
@@ -5143,6 +5149,7 @@ mod tests {
 
         fn on_signal(&mut self, signal: &Signal) -> anyhow::Result<()> {
             self.record(&signal.value);
+
             if signal.value == "1024" {
                 self.shutdown_system(None);
                 self.record("shutdown requested");
@@ -6403,6 +6410,7 @@ mod tests {
             };
 
             callback_received.borrow_mut().push(fill.trade_id);
+
             if fill.trade_id == second_trade_id {
                 let mut cache = cache.borrow_mut();
                 let position_id = *cache.position_id(&fill.client_order_id).unwrap();
@@ -14403,6 +14411,7 @@ mod tests {
                     let index = usize::try_from(event.ts_event.as_u64()).unwrap();
                     let order = cache.borrow().order_owned(&client_order_id).unwrap();
                     observed.borrow_mut().push((index, order, handle.state()));
+
                     if index == 0 {
                         let event = prefix_account_event(account_events);
                         get_exec_event_sender().send(event).unwrap();

@@ -483,6 +483,7 @@ async fn test_submission_registry_interleaved_missing_checks_preserve_budget(
         assert!(ctx.manager.check_open_orders(&[&client]).await.is_empty());
         let result = ctx.manager.check_inflight_orders();
         queries += result.queries.len();
+
         for event in &result.events {
             ctx.cache.borrow_mut().update_order(event).unwrap();
         }

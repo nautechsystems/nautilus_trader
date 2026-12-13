@@ -155,6 +155,7 @@ pub fn coerce_json_config<S: BuildHasher>(
 ) -> PyResult<HashMap<String, serde_json::Value>> {
     Python::attach(|py| -> PyResult<HashMap<String, serde_json::Value>> {
         let mut result = HashMap::with_capacity(raw.len());
+
         for (key, value) in raw {
             let json_value = py_to_json_value(value.bind(py))?;
             result.insert(key, json_value);
@@ -172,6 +173,7 @@ fn coerce_max_notional_per_order(
 ) -> PyResult<HashMap<String, String>> {
     Python::attach(|py| -> PyResult<HashMap<String, String>> {
         let mut result = HashMap::with_capacity(raw.len());
+
         for (instrument_id, value) in raw {
             let value_str: String = value.bind(py).str()?.extract()?;
             result.insert(instrument_id, value_str);

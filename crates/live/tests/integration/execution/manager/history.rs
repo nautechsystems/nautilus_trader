@@ -2570,6 +2570,7 @@ async fn test_unclaimed_external_closing_order_fills_leave_restored_position_ope
         assert_eq!(result.external_orders.len(), 1);
         assert_eq!(count_filled_events(&result.events), 2);
         assert_unclaimed_closing_scenario_state(&ctx.cache.borrow(), bounded);
+
         if bounded {
             assert!(position_events.is_empty(), "found {position_events:?}");
         } else {
@@ -2810,6 +2811,7 @@ async fn test_bounded_addition_before_close_warns_for_order_only_addition(
     };
 
     let add_report_order_id = cached_addition.then_some(add_order_id);
+
     if cached_addition {
         let mut add_order = OrderTestBuilder::new(OrderType::Limit)
             .client_order_id(add_order_id)
@@ -5719,6 +5721,7 @@ async fn test_fresh_cache_replacement_chain_preserves_native_fills(
     let current_id = VenueOrderId::from("V-FRESH-CURRENT");
 
     let filled = if child_fill { "0.5" } else { "0.3" };
+
     let average = if child_fill {
         dec!(3500)
     } else {

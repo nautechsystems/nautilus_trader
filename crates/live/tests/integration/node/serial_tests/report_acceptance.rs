@@ -132,6 +132,7 @@ async fn test_bulk_report_acceptance_discards_ready_client_with_pending_batch(
         };
 
         releases[first].notify_one();
+
         while !states[1 - first]
             .bulk_order_report_requested
             .load(Ordering::Relaxed)

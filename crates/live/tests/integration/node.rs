@@ -1821,6 +1821,7 @@ pub(crate) mod serial_tests {
         let exec_engine = node.kernel().exec_engine().clone();
         for event in events {
             exec_engine.borrow_mut().process(event);
+
             if let OrderEventAny::Filled(fill) = event {
                 node.exec_manager_mut().commit_recent_fill_if_applied(fill);
             }
@@ -7400,6 +7401,7 @@ pub(crate) mod serial_tests {
         let mut order_reports = Vec::with_capacity(ORDER_COUNT);
         let mut fill_reports = Vec::with_capacity(ORDER_COUNT);
         let mut order_ids = Vec::with_capacity(ORDER_COUNT);
+
         for index in 0..ORDER_COUNT {
             let client_order_id = ClientOrderId::from(format!("O-STRESS-{index:02}").as_str());
             let venue_order_id = VenueOrderId::from(format!("V-STRESS-{index:02}").as_str());

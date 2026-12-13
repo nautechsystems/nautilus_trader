@@ -1661,6 +1661,7 @@ fn reconciled_position(
     assert_eq!(positions.len(), 1);
     assert!(observation.orders_open.is_empty());
     let instrument_id = world.instrument().id();
+
     let position_id = if world.oms_type == OmsType::Netting {
         Cache::default()
             .external_netting_position_id(instrument_id, world.account_id())

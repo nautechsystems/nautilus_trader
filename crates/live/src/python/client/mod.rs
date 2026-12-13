@@ -1088,6 +1088,7 @@ impl PythonClients {
 
             let result = (|| {
                 owner.runtime.call_method0(py, "dispose")?;
+
                 if owner.runtime.getattr(py, "complete")?.extract::<bool>(py)? {
                     return Ok(true);
                 }
@@ -1279,6 +1280,7 @@ impl PythonClients {
 
                 let venue = client.getattr(py, "venue")?.extract::<Option<Venue>>(py)?;
                 let output = client.getattr(py, "_output")?.extract::<ClientOutput>(py)?;
+
                 if client
                     .getattr(py, "cache")?
                     .extract::<PyRef<'_, PyClientCache>>(py)?
@@ -3335,6 +3337,7 @@ class Runtime:
 
         Python::attach(|py| {
             let client_id = ClientId::from(if foreign_client { "OTHER" } else { "HISTORY" });
+
             let correlation_id = if foreign_client {
                 root
             } else {

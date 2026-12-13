@@ -1335,6 +1335,7 @@ impl PyLiveNode {
 
         let external_order_instrument_ids =
             external_order_instrument_ids.filter(|claims| !claims.is_empty());
+
         if let Some(claims) = &external_order_instrument_ids {
             self.node_mut()?
                 .register_external_order_claims(strategy_id, claims)
@@ -1637,6 +1638,7 @@ impl LiveNode {
 
         let external_order_instrument_ids =
             external_order_instrument_ids.filter(|claims| !claims.is_empty());
+
         if let Some(claims) = &external_order_instrument_ids {
             self.register_external_order_claims(strategy_id, claims)
                 .map_err(to_pyruntime_err)?;

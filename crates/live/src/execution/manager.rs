@@ -271,6 +271,7 @@ impl ExecutionManager {
     /// Submission identity and duplicate suppression require [`Self::register_submission`].
     pub fn register_inflight(&mut self, client_order_id: ClientOrderId, command_id: UUID4) {
         self.confirm_submission_outcome(&client_order_id);
+
         if self.submission_recovery_pending(client_order_id)
             && (self.order_inflight_checks.contains_key(&client_order_id)
                 || self.submission_is_retained(client_order_id))
@@ -308,6 +309,7 @@ impl ExecutionManager {
             || self.submission_retention_enabled(client_order_id, client_id)
         {
             self.confirm_submission_outcome(&client_order_id);
+
             if self.submissions.contains_key(&client_order_id)
                 || self.submission_is_acknowledged(client_order_id)
             {
@@ -1153,6 +1155,7 @@ impl ExecutionManager {
                 if let Some(instrument) = self.get_instrument(&instrument_id) {
                     let mut sorted_fills: Vec<&FillReport> = fills.iter().collect();
                     sorted_fills.sort_by_key(|f| f.ts_event);
+
                     for fill in sorted_fills {
                         if let Some((event, fill_key)) = self.create_order_fill(
                             &order,
@@ -1184,6 +1187,7 @@ impl ExecutionManager {
 
                 let mut sorted_fills: Vec<&FillReport> = fills.iter().collect();
                 sorted_fills.sort_by_key(|fill| fill.ts_event);
+
                 let report = match create_orphan_fill_order_report(&sorted_fills, &instrument) {
                     Ok(report) => report,
                     Err(e) => {
@@ -1614,6 +1618,7 @@ impl ExecutionManager {
             }
 
             let retained = adjusted.fills.entry(*id).or_default();
+
             for fill in fills.get(id).into_iter().flatten() {
                 if !fill.last_qty.is_zero()
                     && !retained
@@ -1898,6 +1903,7 @@ impl ExecutionManager {
         for position in positions {
             for fill in &position.events {
                 fill_keys.insert((position.account_id, position.instrument_id, fill.trade_id));
+
                 if cache.order(&fill.client_order_id).is_none() {
                     missing_order_ids.insert((
                         position.account_id,
@@ -2317,6 +2323,7 @@ impl ExecutionManager {
         );
 
         let mut events = result.events;
+
         if !result.targeted_queries.is_empty() {
             let query_delay =
                 Duration::from_millis(u64::from(self.config.single_order_query_delay_ms));
@@ -3039,6 +3046,7 @@ impl ExecutionManager {
             }
 
             discrepancy_keys.insert(key);
+
             if self.position_activity_revision(&key) > prepared_revision
                 || self.position_activity_is_recent(&key)
             {
@@ -3622,6 +3630,7 @@ impl ExecutionManager {
         };
 
         check.command_ids.remove(index);
+
         if check.command_ids.is_empty() {
             self.clear_recon_tracking(&client_order_id, true);
         }
@@ -3872,6 +3881,7 @@ impl ExecutionManager {
 
     fn prepare_missing_order_query(&mut self, client_order_id: ClientOrderId) -> Option<OrderAny> {
         let order = self.get_order(client_order_id)?;
+
         if self.submission_is_retained(client_order_id) {
             return None;
         }
@@ -3916,6 +3926,7 @@ impl ExecutionManager {
 
         let retries = self.order_recon_retries.entry(client_order_id).or_insert(0);
         *retries = retries.saturating_add(1);
+
         if *retries < self.config.open_check_missing_retries {
             log::debug!(
                 "Order {} not found at venue, retry {}/{}",
@@ -4020,6 +4031,7 @@ impl ExecutionManager {
                 // inflight orders every cycle - and keeps its
                 // local-activity mark.
                 self.order_recon_retries.shift_remove(&client_order_id);
+
                 if let Some(check) = self.order_inflight_checks.get_mut(&client_order_id) {
                     check.retry_count = 0;
                     check.last_query_at = Some(dst::time::Instant::now());
@@ -4176,6 +4188,7 @@ impl ExecutionManager {
         if result.as_ref().is_none_or(Vec::is_empty) {
             let new_retries = retries + 1;
             self.set_position_reconciliation_retries(key, report_shape, new_retries);
+
             if new_retries >= self.config.position_check_retries {
                 log::error!(
                     "Position discrepancy for {} unresolved after {} attempts \
@@ -4325,6 +4338,7 @@ impl ExecutionManager {
         );
 
         let close_qty = cached_signed_qty.abs();
+
         let close_side = if cached_signed_qty < Decimal::ZERO {
             OrderSide::Buy // Close short by buying
         } else {
@@ -4332,6 +4346,7 @@ impl ExecutionManager {
         };
 
         let open_qty = venue_signed_qty.abs();
+
         let open_side = if venue_signed_qty > Decimal::ZERO {
             OrderSide::Buy // Open long
         } else {
@@ -4994,6 +5009,7 @@ impl ExecutionManager {
     ) -> bool {
         let mut sorted_fills = fills.to_vec();
         sorted_fills.sort_by_key(|fill| fill.ts_event);
+
         for fill in sorted_fills {
             let Some((event, fill_key)) =
                 self.create_order_fill(order, fill, instrument, &fill_queue.pending_fill_keys)
@@ -5078,6 +5094,7 @@ impl ExecutionManager {
             .into_iter()
             .filter(|order| retryable(order));
         let candidate = candidates.next();
+
         if candidates.next().is_some() {
             log::warn!(
                 "Cannot choose a synthetic EXTERNAL NETTING correction to retry for {}/{account_id}",
@@ -5174,6 +5191,7 @@ impl ExecutionManager {
         let client_order_id = report
             .client_order_id
             .unwrap_or_else(|| ClientOrderId::from(report.venue_order_id.as_str()));
+
         if !report.quantity.is_positive() {
             log::error!(
                 "Skipping external order {} ({}) for {}: non-positive quantity in report {:?}",
@@ -6694,6 +6712,7 @@ mod tests {
         }
 
         fill.last_qty = Quantity::from_decimal_dp(Decimal::from(recovered_qty), 1).unwrap();
+
         let reports = if recovered_qty == 0 {
             vec![]
         } else {

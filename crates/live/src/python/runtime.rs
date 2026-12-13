@@ -894,6 +894,7 @@ impl RuntimeOperation {
             };
 
             self.command = Some(name.clone());
+
             match self.runtime.get().invoke(py, &name, args.bind(py)) {
                 Ok(coroutine) => return Ok(self.suspend(py, coroutine)),
                 Err(e) => {
