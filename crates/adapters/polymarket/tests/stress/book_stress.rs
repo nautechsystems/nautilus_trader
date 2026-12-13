@@ -578,7 +578,7 @@ impl StressVenue for Polymarket {
         default: "",
         help: "Comma-separated outcome token IDs from six distinct open markets to test instead",
     }];
-    // Polymarket books carry no sequence, so the wire oracle verifies content
+    // The adapter emits sequence zero, so the wire oracle verifies book content
     const SEQUENCED: bool = false;
     const COVERAGE: Coverage = Coverage::Episodes;
     const HEALTHY_LIMIT: Duration = Duration::from_secs(120);

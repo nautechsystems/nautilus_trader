@@ -80,6 +80,8 @@ fn price_change_batch() -> (PolymarketQuotes, AHashMap<Ustr, BookDeltaMeta>) {
         side,
         size: size.to_string(),
         hash: String::new(),
+        epoch: None,
+        seq: None,
         best_bid: None,
         best_ask: None,
     })

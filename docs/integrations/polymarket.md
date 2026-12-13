@@ -2442,23 +2442,24 @@ running recovery already covers the book. Recovery cycles the asset's subscripti
 snapshot arrives.
 
 A single `price_change` payload can contain interleaved updates for several assets. The adapter
-groups book updates by instrument, then splits consecutive updates by hash. Quote processing remains
-in venue payload order.
-Each hash group emits its own [normalized book delta batch](#price-change-bursts).
+groups book updates by asset. A [sequenced group](#market-feed-sequencing) emits at most one delta
+batch. On the legacy feed, the adapter emits one [normalized delta batch](#price-change-bursts) per
+consecutive hash group. Quote processing remains in venue payload order.
 
-Both book output modes reject input older than a retained timestamp mark, except during recovery
-when a snapshot matches the newest withheld update's non-empty hash. The snapshot cannot predate
-the published book. Incremental input advances the mark even while gated; snapshots advance it only
-after validation and acceptance.
+Both book output modes track the latest update's timestamp and the last published book's timestamp.
+Replacement snapshots must be at least as recent as the last publication and any CLOB tick
+confirmation. On the legacy feed, the newest withheld update advances the latest update mark. A
+replacement snapshot can precede that mark if it carries the withheld update's non-empty hash.
+The [sequenced feed](#market-feed-sequencing) has additional recovery rules.
 
-- Recovery subscription cycles retain it.
-- A WebSocket tick change resets it. A book-delta unsubscribe resets it unless the adapter has
-  recorded a WebSocket or CLOB tick change for the instrument.
-- A CLOB-confirmed tick sets it to the later of the CLOB book's venue timestamp and the last
-  publication.
-- Reconnects and disconnects clear the mark except for the publication and tick timestamps retained
-  for instruments with a recorded WebSocket or CLOB tick change. A WebSocket tick change's
-  timestamp applies to snapshots without a tick field until the book is first reseeded.
+- Recovery subscription cycles retain the timestamps and withheld updates' recovery evidence.
+- WebSocket and CLOB tick changes retain sequenced books' cursors, timestamps, and withheld update
+  evidence. A WebSocket tick change clears the timestamps for a legacy book. A CLOB-confirmed tick
+  retains the last publication and establishes a minimum snapshot timestamp from the CLOB book.
+- Book-delta unsubscribe, reconnect, and disconnect clear the timestamps except for the publication
+  and tick timestamps retained for instruments with a recorded WebSocket or CLOB tick change.
+  A WebSocket tick change sets a minimum timestamp for snapshots without a tick field until the
+  book is first reseeded.
 - After a disconnect, a retained book can still reject snapshots older than its last update.
 
 Equal millisecond timestamps do not establish source order.
@@ -2523,16 +2524,16 @@ the current tick-relative venue bound and its size is zero.
 
 #### Book snapshot validation
 
-When a `book` snapshot includes a hash and its full preimage, the adapter reproduces it from the
-exact wire values and level order. It logs and rejects a mismatch before the snapshot can:
+When a `book` snapshot includes a non-empty hash and its full preimage, the adapter reproduces it
+from the exact wire values and level order. It logs and rejects a mismatch before the snapshot can:
 
 - Install the snapshot levels as a new baseline.
 - Emit snapshot-derived deltas or quotes.
 - Resume gated book deltas.
 
 For book-delta subscribers, rejecting a decoded `book` message gates `price_change` deltas. Rejections
-include hash mismatches, invalid timestamps or levels, and snapshots the adapter cannot apply. A
-hash mismatch also drops the comparison book.
+include hash mismatches, invalid timestamps or levels, an `epoch` without `seq`, and snapshots
+the adapter cannot apply. A hash mismatch also drops the comparison book.
 
 - An armed initial or reconnect deadline starts recovery at expiry.
 - After a confirmed recovery resubscribe, rejection fails the attempt before its snapshot deadline.
@@ -2548,7 +2549,7 @@ complete recovery between attempts.
 
 [Polymarket book messages](https://docs.polymarket.com/market-data/realtime-data) can omit hash inputs
 such as `tick_size` and `last_trade_price`. Instrument metadata supplies missing `min_order_size` and
-`neg_risk`. If the hash or any required input remains unavailable, the adapter accepts the snapshot
+`neg_risk`. If the hash is absent or empty, or a required input is unavailable, the adapter accepts the snapshot
 without verification, including after a verified baseline. It does not fill missing mutable inputs
 from earlier snapshots: a mismatch against stale metadata does not prove corrupt depth.
 
@@ -2558,12 +2559,12 @@ remain available.
 
 #### Price change bursts
 
-A match can span `price_change` messages with one timestamp. When the taker leaves a resting remainder,
-it arrives first, followed by one removal per consumed opposite-side level. A `book` event closes the burst.
+On the legacy feed, a match can span `price_change` messages with one timestamp. A resting taker remainder
+arrives first, followed by one removal per consumed opposite-side level. A `book` event closes the burst.
 Each message's `best_bid` and `best_ask` describe the completed match, so intermediate updates can cross
 the book until the consumed levels are removed.
 
-A book delta subscription keeps a local book from its first accepted snapshot. When a
+A book delta subscription keeps a local book from its first accepted snapshot. When a legacy
 `price_change` batch leaves that book crossed, with a bid above an ask, the adapter appends deletes
 for the bids above that asset's `best_bid` and the asks below its `best_ask`. The emitted batch then
 leaves the book uncrossed, and the venue's later removals of those levels delete nothing. Batches
@@ -2572,13 +2573,41 @@ that leave the book uncrossed, including a book locked at one price, pass throug
 A missing `best_bid` or `best_ask` leaves its side unpruned, and an invalid one skips pruning. The
 adapter logs a warning whenever normalization leaves the local book crossed.
 
-Incremental messages omit mutable hash inputs, so both output modes process them without hash
-verification or buffering. Each consecutive hash group emits its normalized deltas with `F_LAST` on
-its final record. Hash changes and empty incremental hashes do not trigger recovery.
+On the legacy feed, each consecutive hash group emits its normalized deltas with `F_LAST` on its
+final record. A change or an empty value in the incremental hash does not trigger recovery.
+A lost update can leave depth missing until a fresh snapshot replaces the book.
 
-Polymarket supplies no sequence linking these updates. Missing depth can therefore remain undetected
-until a fresh snapshot replaces it; timestamp filtering and crossed-book normalization do not prove
-complete incremental integrity.
+#### Market feed sequencing
+
+On the [Polymarket NEX market feed](https://docs.polymarket.com/nex/market-feed-sequencing), `book`
+snapshots and `price_change` entries can carry a publisher UUID `epoch` and an integer `seq`.
+Mirrored outcomes share the market counter. The adapter tracks a separate cursor for each asset.
+
+- An accepted sequenced snapshot sets the cursor. After a cached, unsequenced subscription snapshot,
+  the adapter adopts the first sequenced update. If the adapter already knows the publisher, a
+  change of epoch still requires recovery.
+- The book path drops updates at or below the cursor and snapshots with a lower `seq` in the same epoch.
+- The adapter tracks superseded publisher epochs for each asset until reconnect or unsubscribe.
+  It drops individual updates and snapshots from those publishers. Cached snapshots and tick
+  reseeds retain the publisher history. A publisher change clears the superseded publisher's
+  recovery evidence and retains the publication, tick, and unknown-publisher timestamp bounds.
+- A gap, an `epoch` change on an incremental update, or a missing `seq` on a frame with an `epoch`
+  gates the affected book. A new sequenced update older than the timestamp mark also gates the
+  book, including when it is the first update after a cached snapshot. After cursor adoption,
+  an unsequenced update requires recovery. If a new level fails validation or application, the
+  adapter gates the book before publishing any part of that batch.
+- After a sequenced update is withheld, a snapshot can establish freshness with a newer timestamp,
+  a sequence that covers the withheld position in its epoch, or a verified hash that matches the
+  withheld update. The last published book and any CLOB tick confirmation still bound the timestamp.
+  A snapshot in the withheld epoch must also meet its sequence floor.
+- A withheld update without a complete position requires a snapshot timestamp strictly later than
+  the update mark at the time of the loss. A replay leaves the recovery bounds in place.
+- An accepted replacement snapshot resumes publication and clears the withheld evidence.
+  Disconnect, book-delta unsubscribe, and reconnect clear the affected cursors.
+
+The adapter validates the complete sequenced group for an asset before applying its levels in wire
+order. This path uses the venue's reported changes without synthesizing crossed-book deletions.
+Incremental messages omit mutable hash inputs, so their hashes remain unverified.
 
 #### Live recovery validation
 
@@ -2587,10 +2616,12 @@ recovery. It uses Polymarket public market data, submits no orders, and subscrib
 from each of the six open, order-accepting markets with the highest 24-hour volume. Each book has
 its own connection (`ws_max_subscriptions` is 1).
 
-The harness checks each batch against the book stream contract. Two oracles compare the best 20 levels:
+The harness checks legacy-feed batches against the book stream contract. Its oracles use timestamps and
+hashes for comparisons. The adapter's NEX tests separately exercise sequence gaps and replays.
+Two oracles compare the best 20 levels:
 
-- **Same connection**: reconstructs the raw feed. Polymarket has no sequence, so retained source events
-  align `book` snapshots and `price_change` updates by timestamp. Unaligned batches are skipped.
+- **Same connection**: reconstructs the raw feed and aligns `book` snapshots and `price_change`
+  updates by timestamp. The emitted deltas carry no venue sequence. Unaligned batches are skipped.
 - **Separate connections**: compare full venue snapshots with emitted states at matching hashes and timestamps.
   A later comparable incremental batch completes the preceding burst; snapshots and skipped batches discard
   unfinished incremental state. Intermediate batches can share the final hash and are not compared with that final state.
@@ -2656,10 +2687,13 @@ snapshot batches (see [Data client options](#data-client-options)):
   nothing; the final record carries `F_LAST`.
 - Without a usable comparison baseline, the adapter emits the full snapshot with `CLEAR` and `F_SNAPSHOT`.
   This includes initial subscription, a shard reconnect, a book-delta unsubscribe, and a
-  [tick size change](#tick-size-change-handling). A complete-input snapshot hash mismatch or an
-  incremental parsing error while the latest accepted snapshot is verified also removes the baseline.
-- Incremental `price_change` batches follow [price change bursts](#price-change-bursts) handling
-  and update the local comparison state.
+  [tick size change](#tick-size-change-handling). A complete-input snapshot hash mismatch also
+  removes the baseline. An incremental parse error removes it for sequenced books or when the last
+  snapshot passed hash verification. A sequenced batch that fails grid, application, or crossed-book
+  validation also removes it.
+- Incremental `price_change` batches update the local comparison state. See
+  [price change bursts](#price-change-bursts) for legacy normalization and
+  [market feed sequencing](#market-feed-sequencing) for NEX.
 - When book deltas are subscribed, the maintained comparison book can supply matching sizes to
   `best_bid_ask` quote ticks. This can change those quote sizes and their unchanged-quote
   suppression, and the carried sizes can affect later `price_change` quotes. Trades are unchanged.

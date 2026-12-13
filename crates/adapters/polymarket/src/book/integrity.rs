@@ -13,23 +13,44 @@
 //  limitations under the License.
 // -------------------------------------------------------------------------------------------------
 
-//! Retains book timestamp ordering and the accepted snapshot's verification status.
+//! Retains book timestamp ordering, the asset's sequence position, and snapshot verification.
 //!
-//! The status preserves strict malformed-update handling while the latest accepted snapshot is verified.
+//! Verified snapshots and sequenced books require strict incremental validation.
 //! Incremental messages omit mutable hash inputs, so their hashes cannot gate publication.
+//! Recovery retains positions of accepted and withheld updates to reject older snapshots in the same epoch.
 
+use ahash::AHashSet;
 use nautilus_core::UnixNanos;
 use rust_decimal::Decimal;
+use uuid::Uuid;
 
-use crate::common::parse::parse_decimal_exact;
+use crate::{
+    common::parse::parse_decimal_exact,
+    websocket::messages::{PolymarketBookSnapshot, PolymarketQuote},
+};
+
+pub(crate) type BookPosition = (Uuid, u64);
 
 #[derive(Debug, Default)]
 pub(crate) struct BookIntegrity {
     latest_timestamp: UnixNanos,
-    published_timestamp: UnixNanos,
-    withheld_hash: Option<String>,
+    published_timestamp: Option<UnixNanos>,
+    withheld: Withheld,
     snapshot_verified: bool,
     expected_tick: Option<ExpectedTick>,
+    pub(crate) position: Option<BookPosition>,
+    pub(crate) sequence_recovering: bool,
+    publisher_epoch: Option<Uuid>,
+    retired_epochs: AHashSet<Uuid>,
+    confirmed_tick_timestamp: Option<UnixNanos>,
+}
+
+#[derive(Debug, Default)]
+struct Withheld {
+    position: Option<BookPosition>,
+    unpositioned_timestamp: Option<UnixNanos>,
+    unknown_epoch_timestamp: Option<UnixNanos>,
+    hash: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -52,13 +73,110 @@ pub(crate) enum SnapshotRejection {
 }
 
 impl BookIntegrity {
+    pub(crate) fn uses_sequence(&self) -> bool {
+        self.position.is_some() || self.sequence_recovering
+    }
+
+    pub(crate) fn is_retired_epoch(&self, epoch: Option<Uuid>) -> bool {
+        epoch.is_some_and(|epoch| self.retired_epochs.contains(&epoch))
+    }
+
+    pub(crate) fn discard_retired_changes(&self, changes: &mut Vec<&PolymarketQuote>) {
+        if !self.retired_epochs.is_empty() {
+            changes.retain(|change| !self.is_retired_epoch(change.epoch));
+        }
+    }
+
+    pub(crate) fn observe_epoch(&mut self, epoch: Uuid) -> bool {
+        let Some(previous) = self
+            .publisher_epoch
+            .replace(epoch)
+            .filter(|old| *old != epoch)
+        else {
+            return false;
+        };
+
+        self.retired_epochs.insert(previous);
+
+        self.withheld = Withheld {
+            unknown_epoch_timestamp: self.withheld.unknown_epoch_timestamp,
+            ..Withheld::default()
+        };
+
+        self.latest_timestamp = self
+            .snapshot_timestamp_floor()
+            .max(self.withheld.unknown_epoch_timestamp)
+            .unwrap_or_default();
+        true
+    }
+
+    pub(crate) fn is_stale_position(&self, position: Option<BookPosition>) -> bool {
+        let Some((epoch, seq)) = position else {
+            return false;
+        };
+
+        [self.position, self.withheld.position]
+            .into_iter()
+            .flatten()
+            .any(|(floor_epoch, floor_seq)| floor_epoch == epoch && seq < floor_seq)
+    }
+
+    pub(crate) fn observe_sequence_loss(
+        &mut self,
+        timestamp: UnixNanos,
+        withheld: &[&PolymarketQuote],
+    ) {
+        self.sequence_recovering = true;
+
+        let Some(last) = withheld.last() else {
+            return;
+        };
+
+        let last_position = last.epoch.zip(last.seq);
+        let unpositioned = withheld
+            .iter()
+            .any(|change| change.epoch.is_none() || change.seq.is_none());
+
+        if !unpositioned
+            && (last_position == self.withheld.position || self.is_stale_position(last_position))
+        {
+            return;
+        }
+
+        if let Some(position) = withheld
+            .iter()
+            .rev()
+            .find_map(|change| change.epoch.zip(change.seq))
+            .filter(|position| !self.is_stale_position(Some(*position)))
+        {
+            self.withheld.position = Some(position);
+        }
+
+        if self.published_timestamp.is_none() {
+            return;
+        }
+
+        self.latest_timestamp = self.latest_timestamp.max(timestamp);
+
+        if unpositioned {
+            self.withheld.unpositioned_timestamp = Some(self.latest_timestamp);
+
+            if withheld.iter().any(|change| change.epoch.is_none()) {
+                self.withheld.unknown_epoch_timestamp =
+                    self.withheld.unknown_epoch_timestamp.max(Some(timestamp));
+            }
+        }
+
+        self.withhold(if unpositioned { "" } else { &last.hash });
+    }
+
     pub(crate) fn observe(&mut self, timestamp: UnixNanos) -> bool {
         if self.is_stale(timestamp) {
             return false;
         }
 
         self.latest_timestamp = timestamp;
-        self.withheld_hash = None;
+        self.withheld.hash = None;
         true
     }
 
@@ -66,18 +184,65 @@ impl BookIntegrity {
         timestamp < self.latest_timestamp
     }
 
-    pub(crate) fn is_stale_snapshot(&self, timestamp: UnixNanos, hash: Option<&str>) -> bool {
-        timestamp < self.published_timestamp
-            || self.is_stale(timestamp)
-                && hash.is_none_or(|hash| self.withheld_hash.as_deref() != Some(hash))
+    pub(crate) fn is_stale_snapshot(
+        &self,
+        timestamp: UnixNanos,
+        position: Option<BookPosition>,
+        matching_hash: impl FnOnce() -> bool,
+    ) -> bool {
+        let publisher_changed = self.is_publisher_change(position.map(|(epoch, _)| epoch));
+        let unpositioned = self
+            .withheld
+            .unpositioned_timestamp
+            .filter(|_| !publisher_changed)
+            .max(self.withheld.unknown_epoch_timestamp);
+
+        if self
+            .snapshot_timestamp_floor()
+            .is_some_and(|published| timestamp < published)
+            || unpositioned.is_some_and(|withheld| timestamp <= withheld)
+        {
+            return true;
+        }
+
+        if publisher_changed {
+            return false;
+        }
+
+        let needs_coverage = self.is_stale(timestamp)
+            || self.published_timestamp.is_some()
+                && self.withheld.position.is_some()
+                && timestamp == self.latest_timestamp;
+        let covering_position = matches!(
+            (self.withheld.position, position),
+            (Some((epoch, seq)), Some((snapshot_epoch, snapshot_seq)))
+                if epoch == snapshot_epoch && snapshot_seq >= seq
+        );
+        needs_coverage && !covering_position && !matching_hash()
+    }
+
+    fn is_publisher_change(&self, epoch: Option<Uuid>) -> bool {
+        self.publisher_epoch
+            .is_some_and(|publisher| epoch.is_some_and(|incoming| incoming != publisher))
+    }
+
+    fn snapshot_timestamp_floor(&self) -> Option<UnixNanos> {
+        self.published_timestamp.max(self.confirmed_tick_timestamp)
+    }
+
+    pub(crate) fn matches_withheld_hash(&self, hash: Option<&str>) -> bool {
+        hash.is_some() && hash == self.withheld.hash.as_deref()
     }
 
     pub(crate) fn withhold(&mut self, hash: &str) {
-        self.withheld_hash = (!hash.is_empty()).then(|| hash.to_string());
+        self.withheld.hash = (!hash.is_empty()).then(|| hash.to_string());
     }
 
     pub(crate) fn record_publication(&mut self, timestamp: UnixNanos) {
-        self.published_timestamp = self.published_timestamp.max(timestamp);
+        self.published_timestamp = Some(
+            self.published_timestamp
+                .map_or(timestamp, |published| published.max(timestamp)),
+        );
         self.latest_timestamp = self.latest_timestamp.max(timestamp);
     }
 
@@ -103,15 +268,25 @@ impl BookIntegrity {
         }
     }
 
-    pub(crate) fn snapshot_rejection<'a>(
+    pub(crate) fn expect_confirmed_tick(tick: Decimal, since: UnixNanos) -> Self {
+        let mut expected = Self::expect_tick(tick, since);
+        expected.confirmed_tick_timestamp = Some(since);
+        expected.latest_timestamp = since;
+        expected
+    }
+
+    pub(crate) fn snapshot_rejection(
         &self,
+        snapshot: &PolymarketBookSnapshot,
         timestamp: UnixNanos,
-        hash: Option<&str>,
-        tick: Option<&str>,
-        prices: impl IntoIterator<Item = &'a str>,
+        position: Option<BookPosition>,
+        verify_hash: impl FnOnce() -> bool,
         book_gated: impl FnOnce() -> bool,
     ) -> Option<SnapshotRejection> {
-        if self.is_stale_snapshot(timestamp, hash) {
+        if self.is_stale_snapshot(timestamp, position, || {
+            self.matches_withheld_hash(snapshot.hash.as_deref())
+                && (!self.uses_sequence() || verify_hash())
+        }) {
             return Some(if self.expected_tick.is_some() && book_gated() {
                 SnapshotRejection::Recover("Book snapshot predates an update")
             } else {
@@ -119,7 +294,13 @@ impl BookIntegrity {
             });
         }
 
-        if !self.snapshot_tick_mismatch(tick, timestamp, prices) {
+        let prices = snapshot
+            .bids
+            .iter()
+            .chain(&snapshot.asks)
+            .map(|level| level.price.as_str());
+
+        if !self.snapshot_tick_mismatch(snapshot.tick_size.as_deref(), timestamp, prices) {
             return None;
         }
 
@@ -182,7 +363,8 @@ impl BookIntegrity {
         let mut retained = Self {
             expected_tick: Some(self.expected_tick?),
             published_timestamp: self.published_timestamp,
-            latest_timestamp: self.published_timestamp,
+            confirmed_tick_timestamp: self.confirmed_tick_timestamp,
+            latest_timestamp: self.snapshot_timestamp_floor().unwrap_or_default(),
             ..Self::default()
         };
 
@@ -197,10 +379,34 @@ impl BookIntegrity {
     }
 
     pub(crate) fn preserve_publication(&mut self, previous: &Self) {
-        self.record_publication(previous.published_timestamp);
+        if let Some(timestamp) = previous.published_timestamp {
+            self.record_publication(timestamp);
+        }
     }
 
-    pub(crate) fn accept_snapshot(&mut self, timestamp: UnixNanos, verified: bool) {
+    pub(crate) fn preserve_sequence(&mut self, previous: Self) {
+        if previous.publisher_epoch.is_none() && !previous.uses_sequence() {
+            return;
+        }
+
+        self.preserve_publication(&previous);
+        self.confirmed_tick_timestamp = self
+            .confirmed_tick_timestamp
+            .max(previous.confirmed_tick_timestamp);
+        self.sequence_recovering = previous.uses_sequence();
+        self.publisher_epoch = previous.publisher_epoch;
+        self.retired_epochs = previous.retired_epochs;
+        self.position = previous.position;
+        self.withheld = previous.withheld;
+        self.latest_timestamp = self.latest_timestamp.max(previous.latest_timestamp);
+    }
+
+    pub(crate) fn accept_snapshot(
+        &mut self,
+        timestamp: UnixNanos,
+        verified: bool,
+        position: Option<BookPosition>,
+    ) {
         if let Some(expected) = &mut self.expected_tick
             && expected.phase == TickCheckPhase::AwaitingSnapshot
         {
@@ -208,7 +414,19 @@ impl BookIntegrity {
             expected.ts_event = timestamp;
         }
 
+        if self.uses_sequence() || position.is_some() || !self.is_stale(timestamp) {
+            self.withheld = Withheld::default();
+        }
+
+        self.record_publication(timestamp);
         self.snapshot_verified = verified;
+
+        if let Some((epoch, _)) = position {
+            self.observe_epoch(epoch);
+        }
+
+        self.position = position;
+        self.sequence_recovering = false;
     }
 
     pub(crate) fn snapshot_verified(&self) -> bool {
@@ -230,7 +448,10 @@ impl BookIntegrity {
     }
 }
 
-fn prices_off_grid<'a>(tick: Decimal, prices: impl IntoIterator<Item = &'a str>) -> bool {
+pub(crate) fn prices_off_grid<'a>(
+    tick: Decimal,
+    prices: impl IntoIterator<Item = &'a str>,
+) -> bool {
     prices
         .into_iter()
         .any(|price| parse_decimal_exact(price).map_or(true, |price| price_off_grid(price, tick)))

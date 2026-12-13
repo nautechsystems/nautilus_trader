@@ -20,6 +20,7 @@ Released on TBD (UTC).
 - Added Lighter wire fields, account pagination, and trade, order, and candle query options
 - Added Lighter optional `order_version` checks on amendments
 - Added Lighter market selection for immediate cancel-all signing
+- Added Polymarket NEX sequence-gap detection and per-asset book recovery
 
 ### Breaking Changes
 
@@ -58,6 +59,7 @@ Released on TBD (UTC).
 - Changed built-in Redis ingress to reject `AccountState`. Use custom ingress with account authorization
 - Changed catalog consolidation to bound each merge. Pass narrower `start` and `end` bounds for large directories
 - Changed new `EXTERNAL` NETTING IDs from `{instrument_id}-EXTERNAL` to account-scoped IDs. Read IDs from the cache
+- Changed `PolymarketBookSnapshot` and `PolymarketQuote` literals. Initialize optional `epoch` and `seq` fields
 
 ### Security
 
@@ -143,6 +145,7 @@ Released on TBD (UTC).
 - Fixed Polymarket market orders using stale ticks and market BUY sizing that understated taker fees
 - Fixed Polymarket bounded fill recovery and terminal quantity normalization without `associate_trades`
 - Fixed Polymarket `GET /data/orders` to reject `asset_id` without `market`. Supply the condition ID in `market`
+- Fixed Polymarket book snapshots with empty hashes being rejected (#5905), thanks for reporting @imbolc
 
 ### Internal Improvements
 

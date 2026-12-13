@@ -117,8 +117,9 @@ place orders during this validation. A **dark book** is a subscribed book that n
   is an empty snapshot.
 - An incremental group carries neither `F_SNAPSHOT` nor `Clear`, and follows a snapshot.
 - Each incremental group's sequence exceeds the previous one when the venue sequence is monotonic within a
-  snapshot episode. OKX `seqId` can reset. Polymarket, Hyperliquid, Betfair, AX Exchange, and Coinbase books
-  carry no venue sequence. Thus, the checkers for all these venues skip this rule and rely on the oracle.
+  snapshot episode. OKX `seqId` can reset. Polymarket checks NEX sequences internally and emits deltas with
+  `sequence` 0. Hyperliquid, Betfair, AX Exchange, and Coinbase books carry no venue sequence. The checkers
+  for these venues skip this rule and rely on the oracle.
 - A book emits nothing after its unsubscribe settles.
 
 ### Validation levels
@@ -286,11 +287,11 @@ mismatch as a gap. This catches corruption that sequence checks miss, without an
 
 - **Kraken**: Validates the CRC32 checksum on each Spot L2 `book` and L3 message when
   `validate_l2_checksum` and `validate_l3_checksum` are enabled, both the default.
-- **Polymarket**: Rejects snapshot hash mismatches when all hash inputs are available. Snapshots with
-  missing inputs and incremental updates remain unverified and do not trigger hash recovery.
-  Missing depth can remain undetected until a fresh snapshot. See
-  [book snapshot validation](../integrations/polymarket.md#book-snapshot-validation)
-  and [price change bursts](../integrations/polymarket.md#price-change-bursts).
+- **Polymarket**: Rejects non-empty snapshot hash mismatches when all inputs are available. Snapshots
+  with missing inputs and incremental updates remain unverified. On the legacy feed, missing depth
+  can remain undetected until a fresh snapshot. See
+  [book snapshot validation](../integrations/polymarket.md#book-snapshot-validation) and
+  [market feed sequencing](../integrations/polymarket.md#market-feed-sequencing).
 - **OKX**: `books` frames carry a zero `checksum`, so verification relies on the oracle instead.
 
 ---

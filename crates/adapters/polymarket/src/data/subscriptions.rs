@@ -107,12 +107,17 @@ impl DataSubscriptions {
         &self,
         id: InstrumentId,
         token: &str,
-        expected: BookIntegrity,
+        mut expected: BookIntegrity,
         timeout: Duration,
         tasks: &TaskSpawner,
         mut integrity: MutexGuard<'_, AHashMap<InstrumentId, BookIntegrity>>,
     ) {
         self.order_books.remove(&id);
+
+        if let Some(previous) = integrity.remove(&id) {
+            expected.preserve_sequence(previous);
+        }
+
         integrity.insert(id, expected);
 
         let outcome = self.book_sync.request_recovery_if_subscribed(

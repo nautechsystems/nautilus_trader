@@ -28,6 +28,7 @@ use serde::{
 };
 use serde_json::value::RawValue;
 use ustr::Ustr;
+use uuid::Uuid;
 use zeroize::Zeroize;
 
 use crate::common::{
@@ -170,6 +171,10 @@ pub struct PolymarketBookSnapshot {
     pub timestamp: String,
     #[serde(default)]
     pub hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub epoch: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seq: Option<u64>,
     #[serde(default)]
     pub min_order_size: Option<String>,
     #[serde(default)]
@@ -190,6 +195,10 @@ pub struct PolymarketQuote {
     pub side: PolymarketOrderSide,
     pub size: String,
     pub hash: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub epoch: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seq: Option<u64>,
     #[serde(default)]
     pub best_bid: Option<String>,
     #[serde(default)]

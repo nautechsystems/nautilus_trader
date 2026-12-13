@@ -15,13 +15,12 @@
 
 //! Order book synchronization and recovery for Polymarket.
 //!
-//! - [`integrity`] tracks book timestamps and the accepted snapshot's verification status.
+//! - [`integrity`] tracks book timestamps, sequence positions, and snapshot verification.
 //! - [`sync`] owns snapshot tracking and recovery state transitions.
 //! - [`recovery`] owns recovery tasks and replacement subscriptions, using the shared retry runner.
 //!
-//! Polymarket books carry no sequence numbers, so the tracker gates incremental
-//! `price_change` deltas on an accepted `book` snapshot. Snapshot hashes with complete inputs validate
-//! the full book.
+//! The tracker gates incremental `price_change` deltas on an accepted `book` snapshot.
+//! The data client checks sequence continuity per asset and verifies snapshot hashes with complete inputs.
 //! The data client routes book events through the tracker and starts recovery when needed.
 //! Recovery tasks use the tracker to claim ownership; incoming snapshots complete recovery
 //! through the same tracker. Outcome types come from [`nautilus_live::book`].

@@ -334,8 +334,7 @@ impl TickRecovery {
             log::warn!("Failed to publish recovered instrument {id}: {e}");
         }
 
-        let mut expected = BookIntegrity::expect_tick(proposed, ts_event);
-        expected.record_publication(ts_event);
+        let mut expected = BookIntegrity::expect_confirmed_tick(proposed, ts_event);
         if let Some(previous) = integrity.get(&id) {
             expected.preserve_publication(previous);
         }

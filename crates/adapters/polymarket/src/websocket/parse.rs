@@ -72,7 +72,7 @@ pub(crate) fn verify_book_snapshot_hash(
     min_order_size: Option<&str>,
     neg_risk: Option<bool>,
 ) -> anyhow::Result<bool> {
-    let Some(expected) = snap.hash.as_deref() else {
+    let Some(expected) = snap.hash.as_deref().filter(|hash| !hash.is_empty()) else {
         return Ok(false);
     };
 
@@ -717,6 +717,14 @@ mod tests {
     }
 
     #[rstest]
+    fn test_book_snapshot_hash_allows_empty_hash() {
+        let mut snap: PolymarketBookSnapshot = load("ws_book_snapshot_v2_captured.json");
+        snap.hash = Some(String::new());
+
+        assert!(!verify_book_snapshot_hash(&snap, None, None).unwrap());
+    }
+
+    #[rstest]
     fn test_book_snapshot_hash_allows_incomplete_preimage() {
         let mut snap: PolymarketBookSnapshot = load("ws_book_snapshot_captured.json");
         snap.tick_size = None;
@@ -1097,6 +1105,8 @@ mod tests {
             size: changed_size.to_string(),
             side,
             hash: String::new(),
+            epoch: None,
+            seq: None,
             best_bid: Some(best_bid.to_string()),
             best_ask: Some(best_ask.to_string()),
         };
