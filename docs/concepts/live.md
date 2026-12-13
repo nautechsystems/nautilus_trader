@@ -72,19 +72,27 @@ Alternatively, `register_default_client` registers a client and makes it the def
 
 ## Live node lifecycle
 
-Rust `LiveNode::run()` prepares cached and venue state before starting trader components, then owns
-the event loop and coordinated shutdown.
+In live trading mode, Rust `LiveNode::start()` and `LiveNode::run()` share the startup sequence.
+`start()` is a building block for tests and embedding. It returns control to the caller after
+startup and leaves subsequent runner traffic queued for `stop()` to process. `run()` enters the
+event loop to service live events and coordinate shutdown.
 
 ```mermaid
 flowchart TD
-    Build[Configure and build LiveNode] --> Cache[Restore cached state when configured]
+    Build[Configure and build LiveNode] --> StartCall["start()"]
+    Build --> RunCall["run()"]
+    StartCall --> Cache[Restore cached state when configured]
+    RunCall --> Cache
     Cache --> Data[Connect data clients and cache instruments]
-    Data --> Exec[Connect execution clients]
+    Data --> Exec[Connect execution clients and apply buffered order events and reports]
     Exec --> Recon{Startup reconciliation enabled?}
     Recon -->|Yes| Align[Fetch venue reports and align state]
-    Recon -->|No| Trader[Start trader components]
-    Align --> Trader
-    Trader --> Run[Run event loop and periodic checks]
+    Recon -->|No| Wallet[Rebuild Wallet order reservations]
+    Align --> Portfolio[Initialize portfolio orders and positions]
+    Portfolio --> Wallet
+    Wallet --> Trader[Start trader components]
+    Trader -->|"start()"| Return[Return to caller]
+    Trader -->|"run()"| Run[Run event loop and periodic checks]
     Run -->|Stop or shutdown request| Stop[Stop trader and process residual events]
     Stop --> Final[Disconnect clients and finalize]
 ```
