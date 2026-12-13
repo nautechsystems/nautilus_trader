@@ -3409,10 +3409,14 @@ async fn startup_mass_before_recovery_replay_fails_closed() {
 }
 
 #[rstest]
-#[case::one_strategy(false)]
-#[case::two_strategies(true)]
+#[case::one_strategy(false, false)]
+#[case::two_strategies(true, false)]
+#[case::conflicting_booked_economics(false, true)]
 #[tokio::test]
-async fn position_check_cannot_reconcile_a_fill_owned_by_a_pending_notice(#[case] distinct: bool) {
+async fn position_check_cannot_reconcile_a_fill_owned_by_a_pending_notice(
+    #[case] distinct: bool,
+    #[case] conflicting_fee: bool,
+) {
     tokio::time::timeout(Duration::from_secs(20), async {
         let peer = Peer::new(None).await;
         let instrument = bootstrap_instrument();
@@ -3572,7 +3576,13 @@ async fn position_check_cannot_reconcile_a_fill_owned_by_a_pending_notice(#[case
         );
         assert_eq!(plan.queries.len(), 1);
         let command = plan.queries.pop().unwrap().command;
-        assert!(client.generate_fill_reports(command).await.is_err());
+        let error = client.generate_fill_reports(command).await.unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("REST fill report conflicts with Kalshi execution ownership"),
+            "{error}"
+        );
 
         let query = || {
             GenerateFillReports::new(
@@ -3629,6 +3639,17 @@ async fn position_check_cannot_reconcile_a_fill_owned_by_a_pending_notice(#[case
         assert_eq!(reports[0].trade_id, trade);
         assert_eq!(reports[0].venue_order_id, VenueOrderId::from("order-a"));
 
+        if conflicting_fee {
+            fill["fee_cost"] = "0.0001".into();
+            *peer.fills.lock().unwrap() = json!({"fills": [fill], "cursor": ""});
+            let error = client.generate_fill_reports(query()).await.unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("conflicts with an accounted Kalshi execution")
+            );
+        }
+
         while let Ok(event) = output.try_recv() {
             assert!(!matches!(
                 event,
@@ -3659,12 +3680,13 @@ async fn position_check_cannot_reconcile_a_fill_owned_by_a_pending_notice(#[case
 }
 
 #[rstest]
-#[case::scoped_only(false, true, false, false, false)]
-#[case::lingering_wrong_row(true, true, false, false, false)]
-#[case::older_resting_counterpart(true, true, true, false, false)]
-#[case::incomplete(false, false, false, false, false)]
-#[case::conflicting_balanced_counts(true, false, false, true, false)]
-#[case::missing_counterpart(true, true, false, false, true)]
+#[case::scoped_only(false, true, false, false, false, false)]
+#[case::lingering_wrong_row(true, true, false, false, false, false)]
+#[case::lingering_wrong_scoped_row(true, true, false, false, false, true)]
+#[case::older_resting_counterpart(true, true, true, false, false, false)]
+#[case::incomplete(false, false, false, false, false, false)]
+#[case::conflicting_balanced_counts(true, false, false, true, false, false)]
+#[case::missing_counterpart(true, true, false, false, true, false)]
 #[tokio::test]
 async fn startup_mass_recovers_scoped_fills_after_private_replay(
     #[case] conflicting: bool,
@@ -3672,6 +3694,7 @@ async fn startup_mass_recovers_scoped_fills_after_private_replay(
     #[case] older_counterpart: bool,
     #[case] balanced_counts: bool,
     #[case] missing_counterpart: bool,
+    #[case] wrong_scoped_row: bool,
 ) {
     tokio::time::timeout(Duration::from_secs(15), async {
         let peer = Peer::new(None).await;
@@ -3763,10 +3786,15 @@ async fn startup_mass_recovers_scoped_fills_after_private_replay(
             } else {
                 orders["orders"].as_array_mut().unwrap().push(other);
             }
-            peer.scoped_fills
-                .lock()
-                .unwrap()
-                .insert("order-b".into(), json!({"fills": [], "cursor": ""}));
+            let counterpart_fills = if wrong_scoped_row {
+                vec![wrong]
+            } else {
+                vec![]
+            };
+            peer.scoped_fills.lock().unwrap().insert(
+                "order-b".into(),
+                json!({"fills": counterpart_fills, "cursor": ""}),
+            );
             let mut order = OrderTestBuilder::new(OrderType::Limit)
                 .instrument_id(instrument.id)
                 .trader_id(harness.trader_id())
@@ -3917,6 +3945,7 @@ async fn startup_mass_recovers_scoped_fills_after_private_replay(
         if older_counterpart {
             let mut wrong = scoped["fills"][1].clone();
             wrong["order_id"] = "order-b".into();
+            wrong["fee_cost"] = "0.0001".into();
             peer.scoped_fills
                 .lock()
                 .unwrap()

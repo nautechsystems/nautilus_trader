@@ -531,20 +531,7 @@ async fn recover_order_fills(
         )
         .await?
         {
-            let disputed = mismatched_fill(&fill)?;
-
-            if let Some(existing) = retained.get_mut(&fill.fill_id)
-                && (disputed || mismatched_fill(existing)?)
-                && same_execution(existing, &fill)
-            {
-                // Retain a disputed observation for recovery even when only the scoped read has it
-                if !disputed {
-                    *existing = fill;
-                }
-                continue;
-            }
-
-            merge(&mut retained, fill.fill_id.clone(), fill)?;
+            merge_fill_candidate(&mut retained, fill, mismatched_fill)?;
         }
     }
 
@@ -558,6 +545,7 @@ pub(super) async fn supplement_mass_fills(
     account: &AccountQuery,
     snapshot: &mut KalshiExecutionSnapshot,
     max_pages: u32,
+    mismatched_fill: &impl Fn(&Fill) -> Result<bool, KalshiHttpError>,
 ) -> Result<(), KalshiHttpError> {
     let mut counts = HashMap::<_, Decimal>::new();
     for fill in &snapshot.fills {
@@ -628,7 +616,7 @@ pub(super) async fn supplement_mass_fills(
             {
                 targets.push_back(order);
             }
-            merge(&mut scoped, fill.fill_id.clone(), fill)?;
+            merge_fill_candidate(&mut scoped, fill, mismatched_fill)?;
         }
     }
 
@@ -642,18 +630,8 @@ pub(super) async fn supplement_mass_fills(
         .map(|fill| (fill.fill_id.clone(), fill))
         .collect();
 
-    for (id, fill) in scoped {
-        if let Some(broad) = fills.get_mut(&id)
-            && broad.order_id != fill.order_id
-            && queried.contains(broad.order_id.as_str())
-            && same_execution(broad, &fill)
-        {
-            // The caller still validates cumulative coverage against the collected window
-            *broad = fill;
-            continue;
-        }
-
-        merge(&mut fills, id, fill)?;
+    for fill in scoped.into_values() {
+        merge_fill_candidate(&mut fills, fill, mismatched_fill)?;
     }
 
     let mut fills = fills
@@ -663,6 +641,29 @@ pub(super) async fn supplement_mass_fills(
     fills.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.fill_id.cmp(&b.1.fill_id)));
     snapshot.fills = fills.into_iter().map(|(_, fill)| fill).collect();
     Ok(())
+}
+
+fn merge_fill_candidate(
+    retained: &mut HashMap<String, Fill>,
+    fill: Fill,
+    mismatched_fill: &impl Fn(&Fill) -> Result<bool, KalshiHttpError>,
+) -> Result<(), KalshiHttpError> {
+    if let Some(existing) = retained.get_mut(&fill.fill_id)
+        && existing.order_id != fill.order_id
+        && same_execution(existing, &fill)
+    {
+        let existing_rejected = mismatched_fill(existing)?;
+        let incoming_rejected = mismatched_fill(&fill)?;
+        if existing_rejected || incoming_rejected {
+            // Keep a rejected observation when neither source establishes the owner.
+            if !incoming_rejected {
+                *existing = fill;
+            }
+            return Ok(());
+        }
+    }
+
+    merge(retained, fill.fill_id.clone(), fill)
 }
 
 fn same_execution(a: &Fill, b: &Fill) -> bool {

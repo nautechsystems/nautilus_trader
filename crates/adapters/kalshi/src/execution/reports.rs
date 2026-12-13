@@ -256,6 +256,22 @@ pub fn fill(
     order: &VenueOrder,
     ts_init: UnixNanos,
 ) -> anyhow::Result<FillReport> {
+    let report = fill_evidence(value, instrument, account_id, order, ts_init)?;
+    anyhow::ensure!(
+        value.count_fp.0 <= order.fill_count_fp.0,
+        "fill exceeds reported cumulative count"
+    );
+    Ok(report)
+}
+
+// Private recovery validates all executions before comparing their combined count.
+pub(super) fn fill_evidence(
+    value: &Fill,
+    instrument: &BinaryOption,
+    account_id: AccountId,
+    order: &VenueOrder,
+    ts_init: UnixNanos,
+) -> anyhow::Result<FillReport> {
     anyhow::ensure!(
         parse_instrument_id(&value.ticker)? == instrument.id
             && value.market_ticker == value.ticker
@@ -271,10 +287,6 @@ pub fn fill(
     complementary(value.yes_price_dollars, value.no_price_dollars)?;
     let qty = size(value.count_fp, instrument.size_precision)?;
     let px = price(value.yes_price_dollars, instrument.price_precision)?;
-    anyhow::ensure!(
-        value.count_fp.0 <= order.fill_count_fp.0,
-        "fill exceeds reported cumulative count"
-    );
     anyhow::ensure!(value.fee_cost.0 >= Decimal::ZERO, "negative fill fee");
     let commission = Money::from_decimal_exact(value.fee_cost.0, Currency::USD())?;
     let ts_event = timestamp(&value.created_time)?;

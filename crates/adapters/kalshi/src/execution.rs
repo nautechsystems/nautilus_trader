@@ -1557,7 +1557,14 @@ impl ExecutionClient for KalshiExecutionClient {
             mismatched_fill,
         )
         .await?;
-        supplement_mass_fills(&self.http, &account, &mut snapshot, max_pages).await?;
+        supplement_mass_fills(
+            &self.http,
+            &account,
+            &mut snapshot,
+            max_pages,
+            &mismatched_fill,
+        )
+        .await?;
         let mut orders = Vec::new();
         let mut omitted = 0;
         let mut omitted_history = HashSet::new();
