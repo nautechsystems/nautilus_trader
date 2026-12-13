@@ -86,7 +86,8 @@ use self::{
     settlement::Registration,
     snapshot::{
         collect_fills, collect_orders, collect_positions_current, collect_recovery_snapshot,
-        collect_snapshot_at, load_definition, timestamp, validate_definition, validate_order_scope,
+        collect_snapshot_at, load_definition, supplement_mass_fills, timestamp,
+        validate_definition, validate_order_scope,
     },
     stream::{PrivateStream, PrivateStreamCommand},
 };
@@ -1529,14 +1530,10 @@ impl ExecutionClient for KalshiExecutionClient {
             .transpose()?
             .map(|duration| requested_at.saturating_sub(duration));
         let max_pages = 100;
-        let snapshot = collect_snapshot_at(
-            &self.http,
-            &self.config.account_query(),
-            start,
-            max_pages,
-            requested_at,
-        )
-        .await?;
+        let account = self.config.account_query();
+        let mut snapshot =
+            collect_snapshot_at(&self.http, &account, start, max_pages, requested_at).await?;
+        supplement_mass_fills(&self.http, &account, &mut snapshot, max_pages).await?;
         let mut orders = Vec::new();
         let mut omitted = 0;
         let mut omitted_history = HashSet::new();

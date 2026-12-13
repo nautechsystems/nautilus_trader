@@ -715,6 +715,11 @@ impl PrivateState {
         };
 
         for fill in fills {
+            if FillNotice::for_fill(&self.notices_fills, fill)
+                .is_some_and(|notice| notice.order.is_some() && !notice.matches_fill(fill))
+            {
+                continue;
+            }
             let ts = timestamp(&fill.created_time)?;
             if ts >= cash.started_at {
                 cash.latest_fill_ts = cash.latest_fill_ts.max(ts);
@@ -930,6 +935,37 @@ impl PrivateState {
         self.check_position_notices(snapshot, plans, &concurrent.positions, cutoff)
     }
 
+    pub(super) fn check_recovery_notices(
+        &mut self,
+        snapshot: &KalshiExecutionSnapshot,
+        plans: &[OrderPlan],
+        concurrent: &RecoveryNotices,
+        cutoff: u64,
+    ) -> anyhow::Result<()> {
+        let covered = self.notices_fills.iter().all(|(id, notice)| {
+            let Some(venue_id) = notice.order.filter(|_| notice.sequence <= cutoff) else {
+                return true;
+            };
+            let accounted = self
+                .bindings
+                .get(&venue_id)
+                .and_then(|id| self.orders.get(id))
+                .is_some_and(|order| notice.is_accounted(id, order));
+            accounted
+                || plans.iter().any(|plan| {
+                    plan.venue_id == venue_id
+                        && plan.fresh.iter().any(|(_, fill)| fill.trade_id == *id)
+                })
+        });
+
+        if !covered {
+            let _ = self.check_order_notices(&snapshot.orders, cutoff);
+            anyhow::bail!("REST recovery does not yet cover received fill identities");
+        }
+
+        self.check_notices(snapshot, plans, concurrent, cutoff)
+    }
+
     pub(super) fn check_order_notices<'a>(
         &mut self,
         orders: impl IntoIterator<Item = &'a VenueOrder>,
@@ -1078,7 +1114,16 @@ impl PrivateState {
         for plan in plans {
             let instrument = plan.result.instrument_id();
             for notice in self.notices_fills.values_mut() {
-                if notice.instrument == Some(instrument) {
+                if notice.order.is_none() && notice.instrument == Some(instrument) {
+                    notice.ts_event = notice.ts_event.max(plan.source_ts);
+                }
+            }
+
+            for (_, fill) in &plan.fresh {
+                if let Some(notice) = self.notices_fills.get_mut(&fill.trade_id)
+                    && notice.instrument == Some(instrument)
+                    && notice.order == Some(plan.venue_id)
+                {
                     notice.ts_event = notice.ts_event.max(plan.source_ts);
                 }
             }
@@ -1098,17 +1143,78 @@ impl PrivateState {
     }
 
     pub(super) fn fill_notice_order(&self, fill: &Fill) -> Option<VenueOrderId> {
-        let id = TradeId::new_checked(&fill.fill_id).ok()?;
-        let notice = self.notices_fills.get(&id)?;
+        FillNotice::for_fill(&self.notices_fills, fill)
+            .filter(|notice| notice.matches_market(fill))
+            .and_then(|notice| notice.order)
+    }
 
-        if notice
-            .instrument
-            .is_some_and(|id| id.symbol.as_str() != fill.ticker)
+    pub(super) fn fill_notices(&self) -> (HashMap<TradeId, FillNotice>, HashSet<TradeId>) {
+        let accounted = self
+            .notices_fills
+            .iter()
+            .filter_map(|(id, notice)| {
+                let order = self.orders.get(self.bindings.get(&notice.order?)?)?;
+                notice.is_accounted(id, order).then_some(*id)
+            })
+            .collect();
+        (self.notices_fills.clone(), accounted)
+    }
+
+    pub(super) fn canceled_fill_targets(&self) -> impl Iterator<Item = &OrderAny> {
+        let mut selected = HashSet::new();
+        self.notices_fills.values().filter_map(move |notice| {
+            let order = self.orders.get(self.bindings.get(&notice.order?)?)?;
+            (order.order.status() == OrderStatus::Canceled
+                && notice
+                    .instrument
+                    .is_none_or(|id| id == order.order.instrument_id())
+                && selected.insert(order.order.client_order_id()))
+            .then_some(&order.order)
+        })
+    }
+
+    pub(super) fn mismatched_fill(&self, fill: &Fill) -> bool {
+        FillNotice::for_fill(&self.notices_fills, fill)
+            .is_some_and(|notice| notice.order.is_some() && !notice.matches_fill(fill))
+    }
+
+    pub(super) fn unaccounted_fill_side(
+        &self,
+        fill: &Fill,
+        sources: &[VenueOrder],
+    ) -> anyhow::Result<Option<OrderSide>> {
+        let Some(notice) = FillNotice::for_fill(&self.notices_fills, fill)
+            .filter(|notice| notice.matches_market(fill))
+        else {
+            return Ok(None);
+        };
+        let Some(venue_id) = notice.order else {
+            return Ok(None);
+        };
+        let trade_id = TradeId::new_checked(&fill.fill_id)?;
+        if let Some(order) = self
+            .bindings
+            .get(&venue_id)
+            .and_then(|id| self.orders.get(id))
         {
-            return None;
+            return Ok((order.order.instrument_id().symbol.as_str() == fill.ticker
+                && !notice.is_accounted(&trade_id, order))
+            .then_some(order.order.order_side()));
         }
 
-        notice.order
+        let Some(source) = sources
+            .iter()
+            .find(|source| source.order_id == venue_id.as_str() && source.ticker == fill.ticker)
+        else {
+            return Ok(None);
+        };
+        Ok(self
+            .source_order(source)?
+            .filter(|order| {
+                order.status() == OrderStatus::Submitted
+                    && order.instrument_id().symbol.as_str() == fill.ticker
+            })
+            .map(|order| order.order_side()))
     }
 
     pub(super) fn clear_notices(&mut self, cutoff: u64) {
@@ -1348,14 +1454,17 @@ impl PrivateState {
                 "private fill identity or fee mismatch"
             );
 
-            // A pending notice already binds this TradeId to another venue order.
+            // The direct order planner also uses the live notice binding.
             if self
                 .notices_fills
                 .get(&fill.trade_id)
                 .is_some_and(|notice| {
-                    notice
-                        .order
-                        .is_some_and(|expected| expected != fill.venue_order_id)
+                    notice.order.is_some_and(|expected| {
+                        expected != fill.venue_order_id
+                            || notice
+                                .instrument
+                                .is_some_and(|expected| expected != fill.instrument_id)
+                    })
                 })
             {
                 continue;
@@ -1372,10 +1481,7 @@ impl PrivateState {
 
         let incomplete_fills = filled < source.fill_count_fp.0;
         anyhow::ensure!(
-            !incomplete_fills
-                || !order.strategy_id().is_external()
-                    && !fresh_fills.is_empty()
-                    && filled <= order.quantity().as_decimal(),
+            !incomplete_fills || !order.strategy_id().is_external() && !fresh_fills.is_empty(),
             IncompleteFillCoverage
         );
         let original = order.clone();
@@ -1384,6 +1490,16 @@ impl PrivateState {
         let mut after = Vec::new();
 
         if !order.is_closed() && order.venue_order_id().is_none() {
+            if order.status() == OrderStatus::Submitted
+                && fresh_fills.is_empty()
+                && self.notices_fills.values().any(|notice| {
+                    notice.order == Some(venue_id)
+                        && notice.instrument.is_none_or(|id| id == instrument.id)
+                })
+            {
+                return Ok(None);
+            }
+
             let accepted = OrderAccepted::new(
                 order.trader_id(),
                 order.strategy_id(),
@@ -1402,10 +1518,22 @@ impl PrivateState {
             before.push(event);
         }
 
-        let terms = self.recovery_terms(&order, source, instrument, ts_last, mapped)?;
+        let terms = self.recovery_terms(
+            &order,
+            source,
+            instrument,
+            ts_last,
+            mapped,
+            incomplete_fills,
+        )?;
 
-        // A partially covered order can publish fills within its known terms.
-        if !incomplete_fills && let Some((quantity, price)) = terms {
+        // An incomplete count can still prove a larger size that keeps the order open.
+        if let Some((quantity, price)) = terms
+            && (!incomplete_fills
+                || mapped
+                    && filled >= order.quantity().as_decimal()
+                    && quantity.as_decimal() > filled)
+        {
             let update = OrderUpdated::new(
                 order.trader_id(),
                 order.strategy_id(),
@@ -1431,8 +1559,19 @@ impl PrivateState {
 
         let before_status = order.status();
         let before_filled = order.filled_qty();
+        let mut deferred_fills = Vec::new();
+        fresh_fills.sort_by_key(|fill| (fill.ts_event, fill.trade_id));
 
         for fill in fresh_fills {
+            if !deferred_fills.is_empty()
+                || incomplete_fills
+                    && !order.trade_ids().contains(&&fill.trade_id)
+                    && fill.last_qty >= order.leaves_qty()
+            {
+                deferred_fills.push(fill.clone());
+                continue;
+            }
+
             if order.trade_ids().contains(&&fill.trade_id) {
                 fresh.push((None, fill.clone()));
                 continue;
@@ -1555,6 +1694,7 @@ impl PrivateState {
             source_ts,
             mapped,
             incomplete_fills,
+            deferred_fills,
         }))
     }
 
@@ -1565,6 +1705,7 @@ impl PrivateState {
         instrument: &BinaryOption,
         ts_last: UnixNanos,
         mapped: bool,
+        incomplete_fills: bool,
     ) -> anyhow::Result<Option<(Quantity, Price)>> {
         reports::quantity(source.fill_count_fp, instrument.size_precision)?;
         reports::quantity(source.remaining_count_fp, instrument.size_precision)?;
@@ -1575,6 +1716,10 @@ impl PrivateState {
             .context("private order count overflow")?;
         let price =
             crate::data::parse::price(source.yes_price_dollars, instrument.price_precision)?;
+
+        if incomplete_fills && !mapped {
+            return Ok(None);
+        }
 
         let (qty, price) = if mapped {
             (qty, price)
@@ -1917,6 +2062,8 @@ impl PrivateState {
         plans: &[OrderPlan],
         positions: &[MarketPosition],
         settlements: &[Settlement],
+        missing: &HashMap<InstrumentId, MissingFillDelta>,
+        deferred_positions: &mut HashSet<InstrumentId>,
     ) -> anyhow::Result<HashMap<InstrumentId, Decimal>> {
         let mut openings = self.positions.clone();
         let mut deltas = HashMap::new();
@@ -1937,14 +2084,27 @@ impl PrivateState {
         for position in positions {
             let id = crate::common::parse::parse_instrument_id(&position.ticker)?;
             let delta = deltas.remove(&id).unwrap_or(Decimal::ZERO);
-            openings.insert(id, self.opening(id, position.position_fp.0, delta)?);
+            openings.insert(
+                id,
+                self.recovery_opening(
+                    id,
+                    position.position_fp.0,
+                    delta,
+                    missing,
+                    deferred_positions,
+                )?,
+            );
         }
 
         for settlement in settlements {
             let id = &settlement.instrument_id;
             let delta = deltas.remove(id).unwrap_or(Decimal::ZERO);
+
             if let Some(net) = settlement.net {
-                openings.insert(*id, self.opening(*id, net, delta)?);
+                openings.insert(
+                    *id,
+                    self.recovery_opening(*id, net, delta, missing, deferred_positions)?,
+                );
             } else {
                 anyhow::ensure!(
                     openings.contains_key(id),
@@ -1955,6 +2115,32 @@ impl PrivateState {
 
         anyhow::ensure!(deltas.is_empty(), "fills lack explicit position coverage");
         Ok(openings)
+    }
+
+    fn recovery_opening(
+        &self,
+        id: InstrumentId,
+        net: Decimal,
+        delta: Decimal,
+        missing: &HashMap<InstrumentId, MissingFillDelta>,
+        deferred_positions: &mut HashSet<InstrumentId>,
+    ) -> anyhow::Result<Decimal> {
+        if let Some(missing) = missing.get(&id)
+            && let Some(prior) = self.positions.get(&id)
+        {
+            let residual = net
+                .checked_sub(delta)
+                .and_then(|opening| opening.checked_sub(*prior))
+                .context("initial position overflow")?;
+
+            if !residual.is_zero() && missing.sells <= residual && residual <= missing.buys {
+                // The venue can include a deferred fill before private accounting applies it.
+                deferred_positions.insert(id);
+                return Ok(*prior);
+            }
+        }
+
+        self.opening(id, net, delta)
     }
 
     fn opening(&self, id: InstrumentId, net: Decimal, delta: Decimal) -> anyhow::Result<Decimal> {
@@ -1984,6 +2170,7 @@ impl PrivateState {
                 !pending.dispatched
                     || plans.iter().any(|plan| {
                         plan.result.client_order_id() == *id
+                            && !plan.incomplete_fills
                             && pending.covered(&plan.result, plan.source_ts)
                     })
             }),
@@ -2234,6 +2421,12 @@ impl PrivateState {
         let context = self.orders.get_mut(&id).expect("plan owns context");
         if authoritative {
             context.source_ts = context.source_ts.max(plan.source_ts);
+        } else if plan.mapped && plan.incomplete_fills {
+            for event in plan.before {
+                if let OrderEventAny::Updated(update) = event {
+                    context.source_ts = context.source_ts.max(update.ts_event);
+                }
+            }
         }
 
         if authoritative && plan.result.is_closed() {
@@ -2328,6 +2521,29 @@ pub(super) struct RecoveryNotices {
     positions: HashSet<InstrumentId>,
 }
 
+#[derive(Debug, Default)]
+pub(super) struct MissingFillDelta {
+    sells: Decimal,
+    buys: Decimal,
+}
+
+impl MissingFillDelta {
+    pub(super) fn add(&mut self, side: OrderSide, qty: Decimal) -> anyhow::Result<()> {
+        if side == OrderSide::Buy {
+            self.buys = self
+                .buys
+                .checked_add(qty)
+                .context("missing buy fill overflow")?;
+        } else {
+            self.sells = self
+                .sells
+                .checked_sub(qty)
+                .context("missing sell fill overflow")?;
+        }
+        Ok(())
+    }
+}
+
 impl RecoveryNotices {
     pub(super) fn record(&mut self, message: &KalshiWsMessage) -> anyhow::Result<()> {
         self.received = true;
@@ -2420,14 +2636,30 @@ impl RecoveryOrderTerms {
 }
 
 #[derive(Clone, Copy, Debug)]
-struct FillNotice {
-    instrument: Option<InstrumentId>,
-    order: Option<VenueOrderId>,
+pub(super) struct FillNotice {
+    pub(super) instrument: Option<InstrumentId>,
+    pub(super) order: Option<VenueOrderId>,
     ts_event: UnixNanos,
     sequence: u64,
 }
 
 impl FillNotice {
+    pub(super) fn for_fill<'a>(
+        notices: &'a HashMap<TradeId, Self>,
+        fill: &Fill,
+    ) -> Option<&'a Self> {
+        notices.get(&TradeId::new_checked(&fill.fill_id).ok()?)
+    }
+
+    pub(super) fn matches_market(&self, fill: &Fill) -> bool {
+        self.instrument
+            .is_none_or(|id| id.symbol.as_str() == fill.ticker && fill.ticker == fill.market_ticker)
+    }
+
+    pub(super) fn matches_fill(&self, fill: &Fill) -> bool {
+        self.matches_market(fill) && self.order.is_none_or(|id| id.as_str() == fill.order_id)
+    }
+
     fn is_accounted(&self, id: &TradeId, order: &PrivateOrder) -> bool {
         self.order == order.order.venue_order_id()
             && self
@@ -2634,6 +2866,7 @@ pub struct OrderPlan {
     source_ts: UnixNanos,
     pub(super) mapped: bool,
     pub(super) incomplete_fills: bool,
+    pub(super) deferred_fills: Vec<FillReport>,
 }
 
 impl OrderPlan {
@@ -4422,7 +4655,9 @@ mod tests {
 
         let settlements = [settlement(124)];
 
-        let openings = state.openings(&[], &[], &settlements).unwrap();
+        let openings = state
+            .openings(&[], &[], &settlements, &HashMap::new(), &mut HashSet::new())
+            .unwrap();
         assert_eq!(
             state
                 .preview(&[], &openings, &[settlement(122)])

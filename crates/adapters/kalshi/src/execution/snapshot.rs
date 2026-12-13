@@ -16,7 +16,7 @@
 //! Collects scoped REST execution snapshots and recovery evidence.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     future::Future,
 };
 
@@ -26,11 +26,14 @@ use nautilus_core::{
     time::get_atomic_clock_realtime,
 };
 use nautilus_model::{
-    identifiers::{InstrumentId, VenueOrderId},
+    enums::OrderStatus as LocalOrderStatus,
+    identifiers::{InstrumentId, TradeId},
     instruments::BinaryOption,
     orders::OrderAny,
 };
+use rust_decimal::Decimal;
 
+use super::context::FillNotice;
 use crate::{
     common::enums::{OrderStatusFilter, PositionSettlementStatus},
     http::{
@@ -143,9 +146,9 @@ pub(super) async fn collect_snapshot_at(
     })
 }
 
-fn retain_orders(
+fn retain_orders<'a>(
     orders: HashMap<String, Order>,
-    fills: &[Fill],
+    fills: impl IntoIterator<Item = &'a Fill>,
     lookback_start: Option<UnixNanos>,
     owned: &[OrderAny],
 ) -> Result<Vec<Order>, KalshiHttpError> {
@@ -199,7 +202,7 @@ pub(super) async fn collect_recovery_snapshot(
     start: UnixNanos,
     tracked: &[InstrumentId],
     owned: &[OrderAny],
-    fill_notice_order: impl Fn(&Fill) -> Option<VenueOrderId>,
+    fill_notices: impl Fn() -> (HashMap<TradeId, FillNotice>, HashSet<TradeId>),
 ) -> Result<KalshiExecutionSnapshot, KalshiHttpError> {
     use nautilus_model::orders::Order as _;
 
@@ -258,7 +261,13 @@ pub(super) async fn collect_recovery_snapshot(
         }
     }
 
-    for fill in &fills {
+    let (notices, accounted) = fill_notices();
+    let eligible = |fill: &&Fill| {
+        FillNotice::for_fill(&notices, fill)
+            .is_none_or(|notice| notice.order.is_none() || notice.matches_fill(fill))
+    };
+
+    for fill in fills.iter().filter(eligible) {
         recover_order(
             http,
             account,
@@ -271,16 +280,10 @@ pub(super) async fn collect_recovery_snapshot(
     }
 
     recover_order_fills(
-        http,
-        account,
-        &orders,
-        owned,
-        &cutoff,
-        &mut fills,
-        fill_notice_order,
+        http, account, &orders, owned, &cutoff, &mut fills, &notices, &accounted,
     )
     .await?;
-    let orders = retain_orders(orders, &fills, Some(start), owned)?;
+    let orders = retain_orders(orders, fills.iter().filter(eligible), Some(start), owned)?;
     let positions = collect_positions_current(http, account, None, max_pages).await?;
     let mut targets: HashSet<_> = tracked.iter().map(|id| id.symbol.to_string()).collect();
     targets.extend(fills.iter().map(|fill| fill.ticker.clone()));
@@ -321,6 +324,11 @@ async fn recover_order(
     match http.get_order(id).await {
         Ok(response) => {
             validate_order_scope(&response.order, account, false)?;
+            if response.order.order_id != id || response.order.ticker != ticker {
+                return Err(KalshiHttpError::Parse(
+                    "recovery order lookup identity mismatch".into(),
+                ));
+            }
             merge(orders, response.order.order_id.clone(), response.order)?;
         }
         Err(
@@ -348,7 +356,8 @@ async fn recover_order_fills(
     owned: &[OrderAny],
     cutoff: &HistoricalCutoff,
     fills: &mut Vec<Fill>,
-    fill_notice_order: impl Fn(&Fill) -> Option<VenueOrderId>,
+    notices: &HashMap<TradeId, FillNotice>,
+    accounted: &HashSet<TradeId>,
 ) -> Result<(), KalshiHttpError> {
     use nautilus_model::orders::Order as _;
     let mut retained: HashMap<_, _> = fills
@@ -357,15 +366,49 @@ async fn recover_order_fills(
         .collect();
 
     for context in owned {
-        let Some(id) = context.venue_order_id() else {
+        let order = if let Some(id) = context.venue_order_id() {
+            orders.get(id.as_str())
+        } else if context.status() == LocalOrderStatus::Submitted {
+            let mut candidates = orders
+                .values()
+                .filter(|order| order.client_order_id == context.client_order_id().as_str());
+            let candidate = candidates.next();
+
+            if candidates.next().is_some() {
+                return Err(KalshiHttpError::Parse(
+                    "ambiguous private submitted order identity".into(),
+                ));
+            }
+
+            candidate.filter(|order| {
+                order.ticker == context.instrument_id().symbol.as_str()
+                    && notices.values().any(|notice| {
+                        notice.order.is_some_and(|id| id.as_str() == order.order_id)
+                            && notice
+                                .instrument
+                                .is_none_or(|id| id == context.instrument_id())
+                    })
+            })
+        } else {
+            None
+        };
+
+        let Some(order) = order else {
             continue;
         };
 
-        let Some(order) = orders.get(id.as_str()) else {
-            continue;
-        };
+        let needs_correction = notices.iter().any(|(id, notice)| {
+            notice.order.is_some_and(|id| id.as_str() == order.order_id)
+                && notice
+                    .instrument
+                    .is_none_or(|id| id == context.instrument_id())
+                && !accounted.contains(id)
+                && retained
+                    .get(id.as_str())
+                    .is_none_or(|fill| !notice.matches_fill(fill))
+        });
 
-        if order.fill_count_fp.0 <= context.filled_qty().as_decimal() {
+        if !needs_correction && order.fill_count_fp.0 <= context.filled_qty().as_decimal() {
             continue;
         }
 
@@ -377,32 +420,29 @@ async fn recover_order_fills(
             ..Default::default()
         };
 
-        for fill in collect_fills(
+        for fill in collect_fills_window(
             http,
             &query,
             Some(context.ts_init()),
             get_atomic_clock_realtime().get_time_ns(),
             cutoff,
             RECOVERY_MAX_PAGES,
+            true,
         )
         .await?
         {
-            if fill.order_id != order.order_id {
-                continue;
-            }
-
             // An order-scoped read can lag the account-wide attribution for the same fill
-            if let Some(existing) = retained.get_mut(&fill.fill_id)
-                && existing.order_id != fill.order_id
-                && existing.ticker == fill.ticker
-                && let Some(expected) = fill_notice_order(&fill)
+            if let Some(notice) = FillNotice::for_fill(notices, &fill)
+                && notice.order.is_some()
             {
-                if fill.order_id == expected.as_str() {
-                    *existing = fill;
+                if !notice.matches_fill(&fill) {
                     continue;
                 }
 
-                if existing.order_id == expected.as_str() {
+                if let Some(existing) = retained.get_mut(&fill.fill_id)
+                    && !notice.matches_fill(existing)
+                {
+                    *existing = fill;
                     continue;
                 }
             }
@@ -413,6 +453,124 @@ async fn recover_order_fills(
 
     *fills = retained.into_values().collect();
     fills.sort_by(|a, b| a.fill_id.cmp(&b.fill_id));
+    Ok(())
+}
+
+pub(super) async fn supplement_mass_fills(
+    http: &KalshiHttpClient,
+    account: &AccountQuery,
+    snapshot: &mut KalshiExecutionSnapshot,
+    max_pages: u32,
+) -> Result<(), KalshiHttpError> {
+    let mut counts = HashMap::<_, Decimal>::new();
+    for fill in &snapshot.fills {
+        let count = counts.entry(fill.order_id.as_str()).or_default();
+        *count = count
+            .checked_add(fill.count_fp.0)
+            .ok_or_else(|| KalshiHttpError::Parse("fill count overflow".into()))?;
+    }
+
+    let mut recent = HashMap::new();
+    let mut targets = VecDeque::new();
+
+    for order in &snapshot.orders {
+        let created = timestamp(&order.created_time)?;
+        if snapshot.lookback_start.is_some_and(|start| created < start)
+            || timestamp(&order.last_update_time)? > snapshot.ts_init
+        {
+            continue;
+        }
+
+        recent.insert(order.order_id.as_str(), order);
+        if counts
+            .get(order.order_id.as_str())
+            .copied()
+            .unwrap_or_default()
+            != order.fill_count_fp.0
+        {
+            targets.push_back(order);
+        }
+    }
+
+    let broad: HashMap<_, _> = snapshot
+        .fills
+        .iter()
+        .map(|fill| (fill.fill_id.as_str(), fill))
+        .collect();
+    let mut queried = HashSet::new();
+    let mut scoped = HashMap::new();
+
+    while let Some(order) = targets.pop_front() {
+        if !queried.insert(order.order_id.as_str()) {
+            continue;
+        }
+
+        let query = FillsQuery {
+            order_id: Some(order.order_id.clone()),
+            ticker: Some(order.ticker.clone()),
+            exchange_index: account.exchange_index,
+            subaccount: account.subaccount,
+            ..Default::default()
+        };
+        let fills = collect_fills_window(
+            http,
+            &query,
+            snapshot.lookback_start,
+            snapshot.ts_init,
+            &snapshot.cutoff,
+            max_pages,
+            true,
+        )
+        .await?;
+
+        for fill in fills {
+            if let Some(other) = broad.get(fill.fill_id.as_str())
+                && other.order_id != fill.order_id
+                && let Some(order) = recent.get(other.order_id.as_str())
+            {
+                targets.push_back(order);
+            }
+            merge(&mut scoped, fill.fill_id.clone(), fill)?;
+        }
+    }
+
+    if scoped.is_empty() {
+        return Ok(());
+    }
+
+    let mut fills: HashMap<_, _> = snapshot
+        .fills
+        .drain(..)
+        .map(|fill| (fill.fill_id.clone(), fill))
+        .collect();
+
+    for (id, fill) in scoped {
+        if let Some(broad) = fills.get_mut(&id)
+            && broad.order_id != fill.order_id
+            && queried.contains(broad.order_id.as_str())
+            && broad.trade_id == fill.trade_id
+            && broad.ticker == fill.ticker
+            && broad.market_ticker == fill.market_ticker
+            && broad.created_time == fill.created_time
+            && broad.count_fp == fill.count_fp
+            && broad.yes_price_dollars == fill.yes_price_dollars
+            && broad.fee_cost == fill.fee_cost
+        {
+            // The scoped sources disagree with the broad attribution. Exact counts are
+            // still required for both orders before the caller can publish the snapshot.
+            *broad = fill;
+            continue;
+        }
+
+        merge(&mut fills, id, fill)?;
+    }
+
+    let mut fills = fills
+        .into_values()
+        .map(|fill| Ok((timestamp(&fill.created_time)?, fill)))
+        .collect::<Result<Vec<_>, KalshiHttpError>>()?;
+    fills.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.fill_id.cmp(&b.1.fill_id)));
+    snapshot.fills = fills.into_iter().map(|(_, fill)| fill).collect();
     Ok(())
 }
 
@@ -527,6 +685,27 @@ pub(super) async fn collect_fills(
     cutoff: &HistoricalCutoff,
     max_pages: u32,
 ) -> Result<Vec<Fill>, KalshiHttpError> {
+    collect_fills_window(
+        http,
+        query,
+        lookback_start,
+        ts_init,
+        cutoff,
+        max_pages,
+        false,
+    )
+    .await
+}
+
+async fn collect_fills_window(
+    http: &KalshiHttpClient,
+    query: &FillsQuery,
+    lookback_start: Option<UnixNanos>,
+    ts_init: UnixNanos,
+    cutoff: &HistoricalCutoff,
+    max_pages: u32,
+    scoped: bool,
+) -> Result<Vec<Fill>, KalshiHttpError> {
     let account = AccountQuery {
         subaccount: query.subaccount,
         exchange_index: query.exchange_index,
@@ -571,6 +750,14 @@ pub(super) async fn collect_fills(
         validate_fill_scope(fill, &account, false)?;
     }
 
+    // The historical endpoint accepts a ticker but has no order filter.
+    let matches_order = |fill: &Fill| {
+        !scoped
+            || (query.order_id.as_deref() == Some(fill.order_id.as_str())
+                && query.ticker.as_deref() == Some(fill.ticker.as_str()))
+    };
+    fills.retain(|_, fill| matches_order(fill));
+
     let mut archived_fills = HashMap::new();
     collect_pages(
         max_pages,
@@ -595,7 +782,7 @@ pub(super) async fn collect_fills(
     .await?;
 
     for fill in archived_fills.into_values() {
-        if validate_fill_scope(&fill, &account, true)? {
+        if validate_fill_scope(&fill, &account, true)? && matches_order(&fill) {
             let key = format!("{}:{}", fill.exchange_index, fill.fill_id);
             merge(&mut fills, key, fill)?;
         }

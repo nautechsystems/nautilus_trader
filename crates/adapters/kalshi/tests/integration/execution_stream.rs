@@ -110,6 +110,8 @@ struct Peer {
     order_lookup: Arc<Mutex<Option<Value>>>,
     orders_archive: Arc<Mutex<Option<Value>>>,
     fills: Arc<Mutex<Value>>,
+    scoped_fills: Arc<Mutex<HashMap<String, Value>>>,
+    scoped_fill_requests: Arc<Mutex<Vec<String>>>,
     positions: Arc<Mutex<Value>>,
     positions_settled: Arc<Mutex<Value>>,
     subscriptions: Arc<Mutex<Vec<String>>>,
@@ -209,6 +211,10 @@ impl Peer {
         let archive_http = Arc::clone(&orders_archive);
         let fills = Arc::new(Mutex::new(f["empty_fills"].clone()));
         let fills_http = Arc::clone(&fills);
+        let scoped_fills = Arc::new(Mutex::new(HashMap::<String, Value>::new()));
+        let scoped_fills_http = Arc::clone(&scoped_fills);
+        let scoped_fill_requests = Arc::new(Mutex::new(Vec::new()));
+        let scoped_requests_http = Arc::clone(&scoped_fill_requests);
         let positions = Arc::new(Mutex::new(f["empty_positions"].clone()));
         let positions_http = Arc::clone(&positions);
         let positions_settled = Arc::new(Mutex::new(f["empty_positions"].clone()));
@@ -356,6 +362,22 @@ impl Peer {
                         );
                         json!({"order": order})
                     }
+                    "/portfolio/fills" if target.contains("order_id=") => {
+                        scoped_requests_http.lock().unwrap().push(target.to_owned());
+                        let id = target
+                            .split(['?', '&'])
+                            .find_map(|part| part.strip_prefix("order_id="))
+                            .unwrap();
+                        scoped_fills_http
+                            .lock()
+                            .unwrap()
+                            .get(id)
+                            .cloned()
+                            .unwrap_or_else(|| fills_http.lock().unwrap().clone())
+                    }
+                    "/historical/fills" if !scoped_fills_http.lock().unwrap().is_empty() => {
+                        f["empty_fills"].clone()
+                    }
                     "/portfolio/fills" | "/historical/fills" => fills_http.lock().unwrap().clone(),
                     "/portfolio/positions" if target.contains("settlement_status=settled") => {
                         positions_settled_http.lock().unwrap().clone()
@@ -456,6 +478,8 @@ impl Peer {
             order_lookup,
             orders_archive,
             fills,
+            scoped_fills,
+            scoped_fill_requests,
             positions,
             positions_settled,
             subscriptions,
@@ -3378,6 +3402,193 @@ async fn startup_mass_before_recovery_replay_fails_closed() {
                 .positions(None, None, None, None, None)
                 .is_empty()
         );
+        client.disconnect().await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[rstest]
+#[case::scoped_only(false, true)]
+#[case::lingering_wrong_row(true, true)]
+#[case::incomplete(false, false)]
+#[tokio::test]
+async fn startup_mass_recovers_scoped_fills_after_private_replay(
+    #[case] conflicting: bool,
+    #[case] complete: bool,
+) {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let peer = Peer::new(None).await;
+        let instrument = bootstrap_instrument();
+        let (harness, mut client, mut output, _data) = bootstrap_consumer(&peer, &instrument, true);
+        let strategy = bootstrap_ownership(&harness, &instrument, true, false);
+        let fees = [Decimal::ZERO; 2];
+        filled_bootstrap(&peer, &instrument, false, fees);
+        let scoped = {
+            let mut broad = peer.fills.lock().unwrap();
+            for fill in broad["fills"].as_array_mut().unwrap() {
+                fill["trade_id"] = fill["fill_id"].clone();
+            }
+            std::mem::replace(&mut *broad, json!({"fills": [], "cursor": ""}))
+        };
+        peer.scoped_fills
+            .lock()
+            .unwrap()
+            .insert("order-a".into(), scoped.clone());
+
+        let queued = connect_consuming_accounts(&mut client, &mut output).await;
+        assert_eq!(
+            queued
+                .iter()
+                .filter(|event| matches!(event, ExecutionEvent::Order(OrderEventAny::Filled(_))))
+                .count(),
+            2
+        );
+        assert!(
+            peer.scoped_fill_requests
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|request| request.contains("order_id=order-a"))
+        );
+        replay_bootstrap(&queued);
+        assert_bootstrap_economics(&harness, strategy, false, true, false, fees);
+
+        if conflicting {
+            let mut wrong = scoped["fills"][1].clone();
+            wrong["order_id"] = "order-b".into();
+            *peer.fills.lock().unwrap() = json!({"fills": [wrong], "cursor": ""});
+            let mut orders = peer.orders.lock().unwrap();
+            let mut other = orders["orders"][0].clone();
+            other["order_id"] = "order-b".into();
+            other["client_order_id"] = "order-b".into();
+            other["status"] = "resting".into();
+            other["fill_count_fp"] = "0.00".into();
+            other["remaining_count_fp"] = "0.75".into();
+            let accepted_at = UnixNanos::from(
+                other["created_time"]
+                    .as_str()
+                    .unwrap()
+                    .parse::<jiff::Timestamp>()
+                    .unwrap()
+                    .as_nanosecond() as u64,
+            );
+            orders["orders"].as_array_mut().unwrap().push(other);
+            peer.scoped_fills
+                .lock()
+                .unwrap()
+                .insert("order-b".into(), json!({"fills": [], "cursor": ""}));
+            let mut order = OrderTestBuilder::new(OrderType::Limit)
+                .instrument_id(instrument.id)
+                .trader_id(harness.trader_id())
+                .strategy_id(strategy)
+                .client_order_id(ClientOrderId::from("order-b"))
+                .side(OrderSide::Buy)
+                .quantity(Quantity::from("0.75"))
+                .price(Price::from("0.6004"))
+                .build();
+            order
+                .apply(OrderEventAny::Accepted(OrderAccepted::new(
+                    harness.trader_id(),
+                    strategy,
+                    instrument.id,
+                    order.client_order_id(),
+                    VenueOrderId::from("order-b"),
+                    harness.account_id(),
+                    UUID4::new(),
+                    accepted_at,
+                    accepted_at,
+                    false,
+                )))
+                .unwrap();
+            harness
+                .cache()
+                .borrow_mut()
+                .add_order(order, None, Some(harness.client_id()), false)
+                .unwrap();
+        } else if !complete {
+            peer.scoped_fills.lock().unwrap().insert(
+                "order-a".into(),
+                json!({"fills": [scoped["fills"][0]], "cursor": ""}),
+            );
+        }
+        peer.scoped_fill_requests.lock().unwrap().clear();
+
+        let mass = client.generate_mass_status(Some(60)).await;
+        if complete {
+            let mass = mass.unwrap().unwrap();
+            assert!(mass.reports_complete());
+            assert_eq!(mass.fill_reports().len(), 1);
+            let fills = &mass.fill_reports()[&VenueOrderId::from("order-a")];
+            assert_eq!(fills.len(), 2);
+            assert!(
+                fills
+                    .iter()
+                    .any(|fill| fill.trade_id == TradeId::from("fill-a")
+                        && fill.last_qty == Quantity::from("0.25"))
+            );
+            assert!(
+                fills
+                    .iter()
+                    .any(|fill| fill.trade_id == TradeId::from("fill-b")
+                        && fill.last_qty == Quantity::from("0.50"))
+            );
+            let config = ExecutionManagerConfig {
+                trader_id: harness.trader_id(),
+                filter_unclaimed_external: true,
+                ..Default::default()
+            };
+            let mut manager =
+                ExecutionManager::new(harness.clock().clone(), harness.cache().clone(), config)
+                    .unwrap();
+
+            for _ in 0..2 {
+                let result = manager.reconcile_execution_mass_status(&mass, harness.exec_engine());
+                assert!(result.events.is_empty());
+                assert!(result.external_orders.is_empty());
+                assert!(result.unresolved_positions.is_empty());
+            }
+        } else {
+            assert!(
+                mass.unwrap_err()
+                    .to_string()
+                    .contains("order fills are not yet completely visible")
+            );
+        }
+        let requests = peer.scoped_fill_requests.lock().unwrap();
+        let request = requests
+            .iter()
+            .find(|request| request.contains("order_id=order-a"))
+            .unwrap();
+        assert!(
+            request.contains("min_ts=")
+                && request.contains("max_ts=")
+                && request.contains("ticker=")
+        );
+
+        if conflicting {
+            assert!(
+                requests
+                    .iter()
+                    .any(|request| request.contains("order_id=order-b"))
+            );
+        }
+        drop(requests);
+
+        if conflicting {
+            let cache = harness.cache().borrow();
+            let a = cache.order_ref(&ClientOrderId::from("order-a")).unwrap();
+            let b = cache.order_ref(&ClientOrderId::from("order-b")).unwrap();
+            assert_eq!(a.filled_qty(), Quantity::from("0.75"));
+            assert_eq!(a.trade_ids().len(), 2);
+            assert_eq!(b.filled_qty(), Quantity::zero(instrument.size_precision));
+            assert!(b.trade_ids().is_empty());
+            let positions = cache.positions_open(None, None, None, None, None);
+            assert_eq!(positions.len(), 1);
+            assert_eq!(positions[0].signed_decimal_qty(), Decimal::new(75, 2));
+        } else {
+            assert_bootstrap_economics(&harness, strategy, false, true, false, fees);
+        }
         client.disconnect().await.unwrap();
     })
     .await
