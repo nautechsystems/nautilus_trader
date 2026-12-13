@@ -447,16 +447,16 @@ async fn recover_order_fills(
         )
         .await?
         {
-            // An order-scoped read can lag the account-wide attribution for the same fill
-            if mismatched_fill(&fill)? {
-                continue;
-            }
+            let disputed = mismatched_fill(&fill)?;
 
             if let Some(existing) = retained.get_mut(&fill.fill_id)
-                && mismatched_fill(existing)?
+                && (disputed || mismatched_fill(existing)?)
                 && same_execution(existing, &fill)
             {
-                *existing = fill;
+                // Retain a disputed observation for recovery even when only the scoped read has it
+                if !disputed {
+                    *existing = fill;
+                }
                 continue;
             }
 

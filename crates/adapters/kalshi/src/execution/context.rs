@@ -1262,80 +1262,112 @@ impl PrivateState {
         Ok(wrong_order)
     }
 
-    pub(super) fn stale_fill_count(
-        &self,
-        source: &VenueOrder,
-        snapshot: &KalshiExecutionSnapshot,
-        account_id: AccountId,
-        gap: Decimal,
-    ) -> anyhow::Result<bool> {
-        let mut explained = Decimal::ZERO;
+    pub(super) fn has_named_fill_notice(&self, instrument_id: InstrumentId) -> bool {
+        self.notices_fills.values().any(|notice| {
+            notice.order.is_some_and(|venue_id| {
+                notice.instrument.map_or_else(
+                    || {
+                        self.bindings
+                            .get(&venue_id)
+                            .and_then(|id| self.orders.get(id))
+                            .is_some_and(|context| context.order.instrument_id() == instrument_id)
+                    },
+                    |id| id == instrument_id,
+                )
+            })
+        })
+    }
 
-        for (id, notice) in &self.notices_fills {
-            let Some(owner) = notice
-                .order
-                .filter(|owner| owner.as_str() != source.order_id)
-            else {
+    pub(super) fn missing_fill_bounds(
+        &self,
+        snapshot: &KalshiExecutionSnapshot,
+        plans: &[OrderPlan],
+        account_id: AccountId,
+    ) -> anyhow::Result<HashMap<InstrumentId, MissingFillDelta>> {
+        let mut quantities = HashMap::<_, Decimal>::new();
+
+        for fill in &snapshot.fills {
+            if self.mismatched_fill(fill, account_id)?
+                && fill.count_fp.0 > Decimal::ZERO
+                && let Some((venue_id, side)) =
+                    self.unaccounted_fill_order(fill, &snapshot.orders)?
+            {
+                let id = parse_instrument_id(&fill.ticker)?;
+                let quantity = quantities.entry((venue_id, id, side)).or_default();
+                *quantity = quantity
+                    .checked_add(fill.count_fp.0)
+                    .context("missing Kalshi fill quantity overflow")?;
+            }
+        }
+
+        for fill in plans.iter().flat_map(|plan| &plan.deferred_fills) {
+            let quantity = quantities
+                .entry((fill.venue_order_id, fill.instrument_id, fill.order_side))
+                .or_default();
+            *quantity = quantity
+                .checked_add(fill.last_qty.as_decimal())
+                .context("missing Kalshi fill quantity overflow")?;
+        }
+
+        let observed: HashSet<_> = snapshot
+            .fills
+            .iter()
+            .map(|fill| fill.fill_id.as_str())
+            .collect();
+
+        for (trade_id, notice) in &self.notices_fills {
+            let Some(venue_id) = notice.order else {
                 continue;
             };
 
-            let qty = if let Some(fill) = self.accounted_fill(*id, account_id)? {
-                if fill.instrument_id.symbol.as_str() != source.ticker
-                    || !notice.matches_accounted_fill(fill)
-                {
-                    continue;
-                }
-                fill.last_qty.as_decimal()
-            } else {
-                let Some(fill) = snapshot.fills.iter().find(|fill| {
-                    fill.fill_id == id.as_str()
-                        && notice.matches_market(fill)
-                        && fill.ticker == source.ticker
-                        && (fill.order_id == source.order_id || fill.order_id == owner.as_str())
-                }) else {
-                    continue;
-                };
+            if observed.contains(trade_id.as_str())
+                || self.accounted_fill(*trade_id, account_id)?.is_some()
+            {
+                continue;
+            }
 
-                if self
-                    .unaccounted_fill_side(fill, &snapshot.orders)?
-                    .is_none()
-                {
-                    continue;
-                }
-                fill.count_fp.0
+            let Some(context) = self
+                .bindings
+                .get(&venue_id)
+                .and_then(|id| self.orders.get(id))
+            else {
+                continue;
             };
-            anyhow::ensure!(qty > Decimal::ZERO, "invalid Kalshi correction quantity");
-            explained = explained
-                .checked_add(qty)
-                .context("Kalshi correction quantity overflow")?;
+            let id = context.order.instrument_id();
+
+            if notice.instrument.is_some_and(|instrument| instrument != id)
+                || (context.order.is_closed() && context.order.status() != OrderStatus::Canceled)
+            {
+                continue;
+            }
+
+            let order = plans
+                .iter()
+                .find(|plan| plan.venue_id == venue_id)
+                .map_or(&context.order, |plan| &plan.result);
+            let remaining = order.quantity().as_decimal() - order.filled_qty().as_decimal();
+            let quantity = quantities
+                .entry((venue_id, id, order.order_side()))
+                .or_default();
+            // The order's remaining size bounds all its missing executions together.
+            *quantity = (*quantity).max(remaining);
         }
 
-        for fill in snapshot
-            .fills
-            .iter()
-            .filter(|fill| fill.order_id == source.order_id && fill.ticker == source.ticker)
-        {
-            let id = TradeId::new_checked(&fill.fill_id)?;
+        let mut missing = HashMap::<_, MissingFillDelta>::new();
 
-            if self
-                .notices_fills
-                .get(&id)
-                .is_none_or(|notice| notice.order.is_none())
-                && self.mismatched_fill(fill, account_id)?
-            {
-                explained = explained
-                    .checked_add(fill.count_fp.0)
-                    .context("Kalshi correction quantity overflow")?;
+        for ((_, id, side), quantity) in quantities {
+            if quantity > Decimal::ZERO {
+                missing.entry(id).or_default().add(side, quantity)?;
             }
         }
-        Ok(explained == gap)
+        Ok(missing)
     }
 
-    pub(super) fn unaccounted_fill_side(
+    fn unaccounted_fill_order(
         &self,
         fill: &Fill,
         sources: &[VenueOrder],
-    ) -> anyhow::Result<Option<OrderSide>> {
+    ) -> anyhow::Result<Option<(VenueOrderId, OrderSide)>> {
         let Some(notice) = FillNotice::for_fill(&self.notices_fills, fill)
             .filter(|notice| notice.matches_market(fill))
         else {
@@ -1352,7 +1384,7 @@ impl PrivateState {
         {
             return Ok((order.order.instrument_id().symbol.as_str() == fill.ticker
                 && !notice.is_accounted(&trade_id, order))
-            .then_some(order.order.order_side()));
+            .then_some((venue_id, order.order.order_side())));
         }
 
         let Some(source) = sources
@@ -1367,7 +1399,7 @@ impl PrivateState {
                 order.status() == OrderStatus::Submitted
                     && order.instrument_id().symbol.as_str() == fill.ticker
             })
-            .map(|order| order.order_side()))
+            .map(|order| (venue_id, order.order_side())))
     }
 
     pub(super) fn clear_notices(&mut self, cutoff: u64) {
@@ -2217,34 +2249,30 @@ impl PrivateState {
         positions: &[MarketPosition],
         settlements: &[Settlement],
         missing: &HashMap<InstrumentId, MissingFillDelta>,
+        fill_gaps: &HashMap<InstrumentId, MissingFillDelta>,
         deferred_positions: &mut HashSet<InstrumentId>,
     ) -> anyhow::Result<HashMap<InstrumentId, Decimal>> {
         let mut openings = self.positions.clone();
-        let mut deltas = HashMap::new();
+        let mut deltas = HashMap::<_, MissingFillDelta>::new();
 
         for (_, fill) in plans.iter().flat_map(|plan| &plan.fresh) {
-            let signed = if fill.order_side == OrderSide::Buy {
-                fill.last_qty.as_decimal()
-            } else {
-                -fill.last_qty.as_decimal()
-            };
-
-            let delta: &mut Decimal = deltas.entry(fill.instrument_id).or_insert(Decimal::ZERO);
-            *delta = delta
-                .checked_add(signed)
-                .context("initial position delta overflow")?;
+            deltas
+                .entry(fill.instrument_id)
+                .or_default()
+                .add(fill.order_side, fill.last_qty.as_decimal())?;
         }
 
         for position in positions {
             let id = crate::common::parse::parse_instrument_id(&position.ticker)?;
-            let delta = deltas.remove(&id).unwrap_or(Decimal::ZERO);
+            let delta = deltas.remove(&id).unwrap_or_default();
             openings.insert(
                 id,
                 self.recovery_opening(
                     id,
                     position.position_fp.0,
                     delta,
-                    missing,
+                    missing.get(&id),
+                    fill_gaps.get(&id),
                     deferred_positions,
                 )?,
             );
@@ -2252,12 +2280,19 @@ impl PrivateState {
 
         for settlement in settlements {
             let id = &settlement.instrument_id;
-            let delta = deltas.remove(id).unwrap_or(Decimal::ZERO);
+            let delta = deltas.remove(id).unwrap_or_default();
 
             if let Some(net) = settlement.net {
                 openings.insert(
                     *id,
-                    self.recovery_opening(*id, net, delta, missing, deferred_positions)?,
+                    self.recovery_opening(
+                        *id,
+                        net,
+                        delta,
+                        missing.get(id),
+                        fill_gaps.get(id),
+                        deferred_positions,
+                    )?,
                 );
             } else {
                 anyhow::ensure!(
@@ -2275,22 +2310,33 @@ impl PrivateState {
         &self,
         id: InstrumentId,
         net: Decimal,
-        delta: Decimal,
-        missing: &HashMap<InstrumentId, MissingFillDelta>,
+        fills: MissingFillDelta,
+        missing: Option<&MissingFillDelta>,
+        gap: Option<&MissingFillDelta>,
         deferred_positions: &mut HashSet<InstrumentId>,
     ) -> anyhow::Result<Decimal> {
-        if let Some(missing) = missing.get(&id)
-            && let Some(prior) = self.positions.get(&id)
-        {
+        let delta = fills.buys + fills.sells;
+
+        if let Some(prior) = self.positions.get(&id) {
             let residual = net
                 .checked_sub(delta)
                 .and_then(|opening| opening.checked_sub(*prior))
                 .context("initial position overflow")?;
 
-            if !residual.is_zero() && missing.sells <= residual && residual <= missing.buys {
-                // The venue can include a deferred fill before private accounting applies it.
-                deferred_positions.insert(id);
-                return Ok(*prior);
+            if !residual.is_zero() {
+                // Position and execution reads can lead or lag one another during a correction.
+                if missing.is_some_and(|bounds| bounds.contains(residual))
+                    || gap.is_some() && fills.contains(-residual)
+                {
+                    deferred_positions.insert(id);
+                    return Ok(*prior);
+                }
+
+                // An unexplained count gap can require another read before any effects apply.
+                anyhow::ensure!(
+                    !gap.is_some_and(|gap| gap.contains(residual)),
+                    IncompleteFillCoverage
+                );
             }
         }
 
@@ -2683,6 +2729,10 @@ pub(super) struct MissingFillDelta {
 }
 
 impl MissingFillDelta {
+    fn contains(&self, delta: Decimal) -> bool {
+        self.sells <= delta && delta <= self.buys
+    }
+
     pub(super) fn add(&mut self, side: OrderSide, qty: Decimal) -> anyhow::Result<()> {
         if side == OrderSide::Buy {
             self.buys = self
@@ -4820,7 +4870,14 @@ mod tests {
         let settlements = [settlement(124)];
 
         let openings = state
-            .openings(&[], &[], &settlements, &HashMap::new(), &mut HashSet::new())
+            .openings(
+                &[],
+                &[],
+                &settlements,
+                &HashMap::new(),
+                &HashMap::new(),
+                &mut HashSet::new(),
+            )
             .unwrap();
         assert_eq!(
             state
