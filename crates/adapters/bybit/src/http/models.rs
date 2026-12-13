@@ -1605,6 +1605,7 @@ pub struct BybitTransactionLog {
 }
 
 #[cfg(feature = "python")]
+#[pyo3_stub_gen::derive::gen_stub_pymethods]
 #[pyo3::pymethods]
 impl BybitTransactionLog {
     #[getter]
