@@ -3409,15 +3409,269 @@ async fn startup_mass_before_recovery_replay_fails_closed() {
 }
 
 #[rstest]
-#[case::scoped_only(false, true, false)]
-#[case::lingering_wrong_row(true, true, false)]
-#[case::older_resting_counterpart(true, true, true)]
-#[case::incomplete(false, false, false)]
+#[case::one_strategy(false)]
+#[case::two_strategies(true)]
+#[tokio::test]
+async fn position_check_cannot_reconcile_a_fill_owned_by_a_pending_notice(#[case] distinct: bool) {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let peer = Peer::new(None).await;
+        let instrument = bootstrap_instrument();
+        let (harness, mut client, mut output, _data) =
+            bootstrap_consumer(&peer, &instrument, false);
+        let a = ClientOrderId::from("order-a");
+        let b = ClientOrderId::from("order-b");
+        let a_strategy = StrategyId::from("OWNER-001");
+        let accepted_at = jiff::Timestamp::now()
+            .checked_sub(jiff::SignedDuration::from_secs(2))
+            .unwrap();
+        let accepted_ns = UnixNanos::from(accepted_at.as_nanosecond() as u64);
+        let ticker = instrument.id.symbol.as_str();
+        let fixtures: Value =
+            serde_json::from_str(include_str!("../../test_data/rest_responses.json")).unwrap();
+
+        let mut sources = Vec::new();
+
+        for (id, strategy) in [
+            (a, a_strategy),
+            (
+                b,
+                if distinct {
+                    StrategyId::from("OTHER-002")
+                } else {
+                    a_strategy
+                },
+            ),
+        ] {
+            let mut source = fixtures["order"]["order"].clone();
+            source["order_id"] = id.as_str().into();
+            source["client_order_id"] = id.as_str().into();
+            source["ticker"] = ticker.into();
+            source["exchange_index"] = 3.into();
+            source["book_side"] = "bid".into();
+            source["outcome_side"] = "yes".into();
+            source["status"] = "resting".into();
+            source["fill_count_fp"] = "0.00".into();
+            source["remaining_count_fp"] = "2.00".into();
+            source["initial_count_fp"] = "2.00".into();
+            source["yes_price_dollars"] = "0.6004".into();
+            source["no_price_dollars"] = "0.3996".into();
+            source["created_time"] = accepted_at.to_string().into();
+            source["last_update_time"] = source["created_time"].clone();
+            sources.push(source);
+
+            let mut order = OrderTestBuilder::new(OrderType::Limit)
+                .instrument_id(instrument.id)
+                .trader_id(harness.trader_id())
+                .strategy_id(strategy)
+                .client_order_id(id)
+                .side(OrderSide::Buy)
+                .quantity(Quantity::from("2.00"))
+                .price(Price::from("0.6004"))
+                .ts_init(accepted_ns)
+                .build();
+            order
+                .apply(OrderEventAny::Accepted(OrderAccepted::new(
+                    harness.trader_id(),
+                    strategy,
+                    instrument.id,
+                    id,
+                    VenueOrderId::from(id.as_str()),
+                    harness.account_id(),
+                    UUID4::new(),
+                    accepted_ns,
+                    accepted_ns,
+                    false,
+                )))
+                .unwrap();
+            harness
+                .cache()
+                .borrow_mut()
+                .add_order(order, None, Some(harness.client_id()), false)
+                .unwrap();
+        }
+
+        peer.balance.lock().unwrap()["balance_dollars"] = "100.0000".into();
+        *peer.orders.lock().unwrap() = json!({"orders": sources, "cursor": ""});
+        let initial = connect_consuming_accounts(&mut client, &mut output).await;
+        replay_bootstrap(&initial);
+        assert!(client.is_connected());
+
+        let filled_at = jiff::Timestamp::now();
+        let filled_ns = UnixNanos::from(filled_at.as_nanosecond() as u64);
+        let trade = TradeId::from("noticed-fill");
+        let mut fill = fixtures["fills"]["fills"][0].clone();
+        fill["order_id"] = "order-b".into();
+        fill["trade_id"] = trade.as_str().into();
+        fill["fill_id"] = trade.as_str().into();
+        fill["ticker"] = ticker.into();
+        fill["market_ticker"] = ticker.into();
+        fill["book_side"] = "bid".into();
+        fill["outcome_side"] = "yes".into();
+        fill["count_fp"] = "0.50".into();
+        fill["yes_price_dollars"] = "0.6004".into();
+        fill["no_price_dollars"] = "0.3996".into();
+        fill["fee_cost"] = "0.0000".into();
+        fill["created_time"] = filled_at.to_string().into();
+        let mut disputed_b = sources[1].clone();
+        disputed_b["fill_count_fp"] = "0.50".into();
+        disputed_b["remaining_count_fp"] = "1.50".into();
+        disputed_b["last_update_time"] = fill["created_time"].clone();
+        let mut position = fixtures["positions"]["market_positions"][0].clone();
+        position["ticker"] = ticker.into();
+        position["position_fp"] = "0.50".into();
+        position["last_updated_ts"] = fill["created_time"].clone();
+        *peer.positions.lock().unwrap() =
+            json!({"market_positions": [position], "event_positions": [], "cursor": ""});
+        *peer.orders.lock().unwrap() = json!({"orders": [sources[0], disputed_b], "cursor": ""});
+        *peer.fills.lock().unwrap() = json!({"fills": [fill], "cursor": ""});
+        peer.scoped_fills
+            .lock()
+            .unwrap()
+            .insert("order-a".into(), json!({"fills": [], "cursor": ""}));
+        let notice = json!({"type": "fill", "sid": 1, "msg": {
+            "order_id": "order-a", "trade_id": trade.as_str(), "fill_id": trade.as_str(),
+            "exchange_index": 3, "subaccount": 0, "market_ticker": ticker,
+            "ts_ms": filled_at.as_millisecond(),
+        }});
+        *peer.notification.lock().unwrap() = Some(notice.clone());
+        peer.notification_ready.notify_one();
+
+        while client.is_connected() {
+            tokio::task::yield_now().await;
+        }
+
+        harness
+            .clock()
+            .borrow_mut()
+            .as_any_mut()
+            .downcast_mut::<VirtualClock>()
+            .unwrap()
+            .set_time(get_atomic_clock_realtime().get_time_ns());
+        let mut manager = ExecutionManager::new(
+            harness.clock().clone(),
+            harness.cache().clone(),
+            ExecutionManagerConfig {
+                trader_id: harness.trader_id(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let clients: [&dyn ExecutionClient; 1] = [&client];
+        let mut check = manager.prepare_position_report_check(UUID4::new(), &clients);
+        let position_reports = client
+            .generate_position_status_reports(&check.command)
+            .await
+            .unwrap();
+        assert_eq!(position_reports[0].signed_decimal_qty, Decimal::new(50, 2));
+        let mut plan = manager.plan_position_fill_reports(
+            &mut check,
+            &position_reports,
+            &[harness.client_id()].into_iter().collect(),
+            &Default::default(),
+            &clients,
+        );
+        assert_eq!(plan.queries.len(), 1);
+        let command = plan.queries.pop().unwrap().command;
+        assert!(client.generate_fill_reports(command).await.is_err());
+
+        let query = || {
+            GenerateFillReports::new(
+                UUID4::new(),
+                filled_ns,
+                Some(instrument.id),
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+        };
+
+        for id in [a, b] {
+            assert!(
+                harness
+                    .cache()
+                    .borrow()
+                    .order(&id)
+                    .unwrap()
+                    .trade_ids()
+                    .is_empty()
+            );
+        }
+
+        let mut corrected_a = sources[0].clone();
+        corrected_a["fill_count_fp"] = "0.50".into();
+        corrected_a["remaining_count_fp"] = "1.50".into();
+        corrected_a["last_update_time"] = fill["created_time"].clone();
+        fill["order_id"] = "order-a".into();
+        *peer.orders.lock().unwrap() = json!({"orders": [corrected_a, sources[1]], "cursor": ""});
+        *peer.fills.lock().unwrap() = json!({"fills": [fill], "cursor": ""});
+        peer.scoped_fills
+            .lock()
+            .unwrap()
+            .insert("order-a".into(), json!({"fills": [fill], "cursor": ""}));
+        *peer.notification.lock().unwrap() = Some(notice);
+        peer.notification_ready.notify_one();
+
+        let mut deliveries = 0;
+        while !client.is_connected() || deliveries == 0 {
+            let event = output.recv().await.unwrap();
+            if let ExecutionEvent::Order(OrderEventAny::Filled(event)) = &event {
+                assert_eq!(event.trade_id, trade);
+                assert_eq!(event.venue_order_id, VenueOrderId::from("order-a"));
+                assert_eq!(event.ts_event, filled_ns);
+                deliveries += 1;
+            }
+            AsyncRunner::handle_exec_event(event);
+        }
+        let reports = client.generate_fill_reports(query()).await.unwrap();
+        assert_eq!(reports.len(), 1);
+        assert_eq!(reports[0].trade_id, trade);
+        assert_eq!(reports[0].venue_order_id, VenueOrderId::from("order-a"));
+
+        while let Ok(event) = output.try_recv() {
+            assert!(!matches!(
+                event,
+                ExecutionEvent::Order(OrderEventAny::Filled(_))
+            ));
+            AsyncRunner::handle_exec_event(event);
+        }
+
+        assert_eq!(deliveries, 1);
+        {
+            let cache = harness.cache().borrow();
+            assert_eq!(cache.order(&a).unwrap().trade_ids(), vec![&trade]);
+            assert!(cache.order(&b).unwrap().trade_ids().is_empty());
+            let positions = cache.positions_open(
+                None,
+                Some(&instrument.id),
+                None,
+                Some(&harness.account_id()),
+                None,
+            );
+            assert_eq!(positions.len(), 1);
+            assert_eq!(positions[0].signed_decimal_qty(), Decimal::new(50, 2));
+        }
+        client.disconnect().await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[rstest]
+#[case::scoped_only(false, true, false, false, false)]
+#[case::lingering_wrong_row(true, true, false, false, false)]
+#[case::older_resting_counterpart(true, true, true, false, false)]
+#[case::incomplete(false, false, false, false, false)]
+#[case::conflicting_balanced_counts(true, false, false, true, false)]
+#[case::missing_counterpart(true, true, false, false, true)]
 #[tokio::test]
 async fn startup_mass_recovers_scoped_fills_after_private_replay(
     #[case] conflicting: bool,
     #[case] complete: bool,
     #[case] older_counterpart: bool,
+    #[case] balanced_counts: bool,
+    #[case] missing_counterpart: bool,
 ) {
     tokio::time::timeout(Duration::from_secs(15), async {
         let peer = Peer::new(None).await;
@@ -3471,7 +3725,11 @@ async fn startup_mass_recovers_scoped_fills_after_private_replay(
         if conflicting {
             let mut wrong = scoped["fills"][1].clone();
             wrong["order_id"] = "order-b".into();
-            *peer.fills.lock().unwrap() = json!({"fills": [wrong], "cursor": ""});
+            *peer.fills.lock().unwrap() = if balanced_counts {
+                json!({"fills": [scoped["fills"][0], wrong], "cursor": ""})
+            } else {
+                json!({"fills": [wrong], "cursor": ""})
+            };
             let mut orders = peer.orders.lock().unwrap();
             let mut other = orders["orders"][0].clone();
             other["order_id"] = "order-b".into();
@@ -3483,6 +3741,14 @@ async fn startup_mass_recovers_scoped_fills_after_private_replay(
                 other["created_time"] = older_creation.to_string().into();
                 other["last_update_time"] = other["created_time"].clone();
             }
+
+            if balanced_counts {
+                orders["orders"][0]["status"] = "resting".into();
+                orders["orders"][0]["fill_count_fp"] = "0.25".into();
+                orders["orders"][0]["remaining_count_fp"] = "0.50".into();
+                other["fill_count_fp"] = "0.50".into();
+                other["remaining_count_fp"] = "0.25".into();
+            }
             let accepted_at = UnixNanos::from(
                 other["created_time"]
                     .as_str()
@@ -3491,7 +3757,12 @@ async fn startup_mass_recovers_scoped_fills_after_private_replay(
                     .unwrap()
                     .as_nanosecond() as u64,
             );
-            orders["orders"].as_array_mut().unwrap().push(other);
+
+            if missing_counterpart {
+                *peer.order_lookup.lock().unwrap() = Some(other);
+            } else {
+                orders["orders"].as_array_mut().unwrap().push(other);
+            }
             peer.scoped_fills
                 .lock()
                 .unwrap()
@@ -3533,6 +3804,23 @@ async fn startup_mass_recovers_scoped_fills_after_private_replay(
         peer.scoped_fill_requests.lock().unwrap().clear();
 
         let mass = client.generate_mass_status(Some(60)).await;
+
+        if balanced_counts {
+            assert!(
+                mass.is_err(),
+                "mass status released a fill for the wrong order"
+            );
+            {
+                let cache = harness.cache().borrow();
+                let a = cache.order(&"order-a".into()).unwrap();
+                let b = cache.order(&"order-b".into()).unwrap();
+                assert_eq!(a.filled_qty(), Quantity::from("0.75"));
+                assert!(b.trade_ids().is_empty());
+            }
+            client.disconnect().await.unwrap();
+            return;
+        }
+
         if complete {
             let mass = mass.unwrap().unwrap();
             assert!(mass.reports_complete());

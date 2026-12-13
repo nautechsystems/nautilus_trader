@@ -99,6 +99,7 @@ use crate::{
     config::{KalshiDataClientConfig, KalshiExecutionClientConfig},
     http::{
         client::KalshiHttpClient,
+        error::KalshiHttpError,
         models::{
             Field, Fill, MarketPosition, Order as VenueOrder, OrderStatus as VenueOrderStatus,
         },
@@ -491,6 +492,15 @@ impl KalshiExecutionClient {
         source: &VenueOrder,
         ts_init: UnixNanos,
     ) -> anyhow::Result<FillReport> {
+        anyhow::ensure!(
+            !self
+                .private
+                .lock()
+                .expect("private state lock is not poisoned")
+                .mismatched_fill(value, self.core.account_id)?,
+            "REST fill report conflicts with Kalshi execution ownership"
+        );
+
         let definition = self.definition(&value.ticker, ts_init).await?;
         let mut report = reports::fill(value, &definition, self.core.account_id, source, ts_init)?;
         let cached = self.cached_order(source)?;
@@ -1531,8 +1541,22 @@ impl ExecutionClient for KalshiExecutionClient {
             .map(|duration| requested_at.saturating_sub(duration));
         let max_pages = 100;
         let account = self.config.account_query();
-        let mut snapshot =
-            collect_snapshot_at(&self.http, &account, start, max_pages, requested_at).await?;
+        let mismatched_fill = |fill: &Fill| {
+            self.private
+                .lock()
+                .expect("private state lock is not poisoned")
+                .mismatched_fill(fill, self.core.account_id)
+                .map_err(|e| KalshiHttpError::Parse(e.to_string()))
+        };
+        let mut snapshot = collect_snapshot_at(
+            &self.http,
+            &account,
+            start,
+            max_pages,
+            requested_at,
+            mismatched_fill,
+        )
+        .await?;
         supplement_mass_fills(&self.http, &account, &mut snapshot, max_pages).await?;
         let mut orders = Vec::new();
         let mut omitted = 0;

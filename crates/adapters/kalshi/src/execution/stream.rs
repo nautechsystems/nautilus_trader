@@ -1060,6 +1060,11 @@ impl PrivateStream {
                 .into_iter()
                 .flatten()
             {
+                // The scoped fill read can be newer than the order count.
+                if state.named_fill_ahead_of_order(fill, source) {
+                    continue;
+                }
+
                 let mut report = reports::fill(
                     fill,
                     &definition,
@@ -2112,15 +2117,20 @@ mod tests {
         AccountedCorrection,
         QuietRetry,
         QuietMissingRow,
+        QuietCombinedMissingRows,
         QuietLaggingPosition,
+        CoherentCountsLaggingPosition,
+        EarlyScopedCorrection,
         QuantityIncrease,
         UnprovedIncrease,
         UnmappedIncrease,
         LingeringWrongRow,
         LingeringWrongRowAfterClearance,
         Submitted,
+        SubmittedMissingFromLists,
         Canceled,
         MissingOpening,
+        OrdinaryEqualFills,
         AmbiguousClient,
     }
 
@@ -2135,7 +2145,10 @@ mod tests {
     #[case::stale_count_omits_accounted_correction(CorrectedFillRecovery::AccountedCorrection)]
     #[case::quiet_retry(CorrectedFillRecovery::QuietRetry)]
     #[case::quiet_missing_row(CorrectedFillRecovery::QuietMissingRow)]
+    #[case::quiet_combined_missing_rows(CorrectedFillRecovery::QuietCombinedMissingRows)]
     #[case::quiet_lagging_position(CorrectedFillRecovery::QuietLaggingPosition)]
+    #[case::coherent_counts_lagging_position(CorrectedFillRecovery::CoherentCountsLaggingPosition)]
+    #[case::early_scoped_correction(CorrectedFillRecovery::EarlyScopedCorrection)]
     #[case::quantity_increase(CorrectedFillRecovery::QuantityIncrease)]
     #[case::unproved_increase(CorrectedFillRecovery::UnprovedIncrease)]
     #[case::unmapped_increase(CorrectedFillRecovery::UnmappedIncrease)]
@@ -2144,8 +2157,10 @@ mod tests {
         CorrectedFillRecovery::LingeringWrongRowAfterClearance
     )]
     #[case::submitted(CorrectedFillRecovery::Submitted)]
+    #[case::submitted_missing_from_lists(CorrectedFillRecovery::SubmittedMissingFromLists)]
     #[case::canceled(CorrectedFillRecovery::Canceled)]
     #[case::missing_opening(CorrectedFillRecovery::MissingOpening)]
+    #[case::ordinary_equal_fills(CorrectedFillRecovery::OrdinaryEqualFills)]
     #[case::ambiguous_client(CorrectedFillRecovery::AmbiguousClient)]
     #[tokio::test]
     async fn private_recovery_delivers_corrected_fill(#[case] case: CorrectedFillRecovery) {
@@ -2173,7 +2188,12 @@ mod tests {
         let terms_unavailable = matches!(case, UnprovedIncrease | UnmappedIncrease);
         let increase = matches!(case, QuantityIncrease | UnprovedIncrease | UnmappedIncrease);
         let earlier_fill = matches!(case, StaleOrderCount | ScopedOnlyConflict);
-        let quiet_retry = matches!(case, QuietRetry | QuietMissingRow | QuietLaggingPosition);
+        let lagging_position = matches!(case, QuietLaggingPosition | CoherentCountsLaggingPosition);
+        let submitted = matches!(case, Submitted | SubmittedMissingFromLists);
+        let quiet_retry = matches!(
+            case,
+            QuietRetry | QuietMissingRow | QuietCombinedMissingRows
+        ) || lagging_position;
 
         let fixtures: Value =
             serde_json::from_str(include_str!("../../test_data/rest_responses.json")).unwrap();
@@ -2233,8 +2253,12 @@ mod tests {
         let corrected = fill_row("noticed-fill", "order-a", "0.75", corrected_fill);
         let mismatched = fill_row("noticed-fill", "order-b", "0.75", corrected_fill);
         let other = fill_row("other-fill", "order-b", "0.25", corrected_fill);
+        let earlier_other = fill_row("other-fill", "order-b", "0.25", first_fill);
+        let equal_noticed = fill_row("noticed-fill", "order-a", "0.50", first_fill);
+        let equal_other = fill_row("other-fill", "order-b", "0.50", corrected_fill);
         let a_empty = order_row("client-a", "order-a", "0.00", "2.00", accepted);
         let a_first = order_row("client-a", "order-a", "0.25", "1.75", first_fill);
+        let a_equal = order_row("client-a", "order-a", "0.50", "1.50", first_fill);
         let a_corrected = order_row("client-a", "order-a", "1.00", "1.00", corrected_fill);
         let a_only_corrected = order_row("client-a", "order-a", "0.75", "1.25", corrected_fill);
         let b_empty = order_row("client-b", "order-b", "0.00", "2.00", corrected_fill);
@@ -2299,15 +2323,20 @@ mod tests {
                 "/portfolio/orders" => {
                     let quiet = matches!((pass, case), (1, QuietRetry) | (1..=2, QuietMissingRow));
                     let a = match (if quiet { 0 } else { pass }, case) {
+                        (_, OrdinaryEqualFills) => &a_equal,
                         (0, StaleOrderCount | ScopedOnlyConflict) => &a_first,
                         (0, Canceled) => &a_canceled,
                         (_, Canceled) => &a_late,
-                        (0, _) | (_, MissingOpening) => &a_empty,
+                        (1, SubmittedMissingFromLists) => &a_empty,
+                        (0, _)
+                        | (1, EarlyScopedCorrection | QuietCombinedMissingRows)
+                        | (_, MissingOpening) => &a_empty,
                         (_, StaleOrderCount | ScopedOnlyConflict | ExtraFillNotice) => &a_corrected,
                         (_, _) => &a_only_corrected,
                     };
                     let b = match (pass, case) {
                         (_, MissingOpening) => &b_empty,
+                        (_, OrdinaryEqualFills) => &b_filled_again,
                         (0, QuantityIncrease | UnprovedIncrease | UnmappedIncrease) => &b_old,
                         (1, QuantityIncrease | UnprovedIncrease | UnmappedIncrease) => {
                             &b_increasing
@@ -2333,6 +2362,12 @@ mod tests {
                         (1, StaleCountWithValidFill | ExtraFillNotice | QuietLaggingPosition) => {
                             &b_stale_with_fill
                         }
+                        (
+                            1..,
+                            CoherentCountsLaggingPosition
+                            | EarlyScopedCorrection
+                            | QuietCombinedMissingRows,
+                        ) => &b_filled,
                         (1.., ScopedConflict)
                         | (2.., StaleCountWithValidFill | ExtraFillNotice | QuietLaggingPosition) => {
                             &b_filled
@@ -2340,11 +2375,19 @@ mod tests {
                         _ => &b_empty,
                     };
                     let orders = match (pass, case) {
-                        (0, Submitted | AmbiguousClient) => vec![b],
+                        (0, Submitted | AmbiguousClient) | (_, SubmittedMissingFromLists) => {
+                            vec![b]
+                        }
                         (_, AmbiguousClient) => vec![a, b, &ambiguous],
                         _ => vec![a, b],
                     };
                     json!({"orders": orders, "cursor": ""})
+                }
+                "/portfolio/orders/order-a" if case == SubmittedMissingFromLists => {
+                    json!({"order": if pass <= 1 { &a_empty } else { &a_only_corrected }})
+                }
+                "/portfolio/orders/order-a" if submitted || case == AmbiguousClient => {
+                    return (404, json!({}));
                 }
                 "/historical/orders" => fixtures["empty_orders"].clone(),
                 "/portfolio/fills" if target.contains("order_id=order-b") => {
@@ -2368,10 +2411,12 @@ mod tests {
                 }
                 "/portfolio/fills" if target.contains("order_id=order-a") => {
                     let fills = match (pass, case) {
+                        (_, OrdinaryEqualFills) => vec![&equal_noticed],
                         (0, StaleOrderCount | ScopedOnlyConflict) => vec![&unrelated],
                         (0, _)
-                        | (1, QuietRetry)
+                        | (1, QuietRetry | QuietCombinedMissingRows)
                         | (1..=2, QuietMissingRow)
+                        | (1, SubmittedMissingFromLists)
                         | (_, MissingOpening) => Vec::new(),
                         (_, StaleOrderCount | ScopedOnlyConflict | ExtraFillNotice) => {
                             vec![&unrelated, &corrected]
@@ -2382,10 +2427,15 @@ mod tests {
                 }
                 "/portfolio/fills" => {
                     let fills = match (pass, case) {
+                        (0..=1, OrdinaryEqualFills) => vec![&equal_noticed],
+                        (_, OrdinaryEqualFills) => vec![&equal_noticed, &equal_other],
                         (0, StaleOrderCount) => vec![&unrelated, &mismatched],
                         (0, ScopedOnlyConflict) => vec![&unrelated],
-                        (_, MissingOpening) | (1..=2, QuietMissingRow) => Vec::new(),
-                        (0, _) | (1, QuietRetry) => vec![&mismatched],
+                        (_, MissingOpening)
+                        | (1..=2, QuietMissingRow)
+                        | (1.., SubmittedMissingFromLists) => Vec::new(),
+                        (0, _) | (1, QuietRetry | QuietCombinedMissingRows) => vec![&mismatched],
+                        (_, QuietCombinedMissingRows) => vec![&corrected, &other],
                         (1..=2, QuantityIncrease | UnprovedIncrease | UnmappedIncrease) => {
                             vec![&corrected, &increased_fill]
                         }
@@ -2398,6 +2448,9 @@ mod tests {
                         }
                         (_, Submitted | Canceled | AmbiguousClient) => Vec::new(),
                         (_, QuietRetry | QuietMissingRow) => vec![&corrected],
+                        (1, EarlyScopedCorrection) => vec![&earlier_other],
+                        (_, EarlyScopedCorrection) => vec![&corrected, &earlier_other],
+                        (_, CoherentCountsLaggingPosition) => vec![&corrected, &other],
                         (_, ScopedConflict | StaleCountWithValidFill | QuietLaggingPosition) => {
                             vec![&corrected, &other]
                         }
@@ -2411,11 +2464,19 @@ mod tests {
                 "/historical/fills" => fixtures["empty_fills"].clone(),
                 "/portfolio/positions" if !target.contains("settlement_status=settled") => {
                     let mut position = position.clone();
+                    if pass == 1 && case == EarlyScopedCorrection {
+                        position["last_updated_ts"] = json!(first_fill);
+                    }
+
                     position["position_fp"] = match (pass, case) {
+                        (_, OrdinaryEqualFills) => "1.00",
                         (0, StaleOrderCount | ScopedOnlyConflict) => "0.25",
                         (2, QuietMissingRow) => "2.25",
+                        (0, QuietCombinedMissingRows) => "0.75",
                         (_, QuietRetry | QuietMissingRow | MissingOpening)
-                        | (0..=1, QuietLaggingPosition) => "0.75",
+                        | (0..=1, QuietLaggingPosition | CoherentCountsLaggingPosition)
+                        | (_, SubmittedMissingFromLists) => "0.75",
+                        (1, EarlyScopedCorrection) => "0.25",
                         (0, _) => "0.00",
                         (1..=2, QuantityIncrease | UnprovedIncrease | UnmappedIncrease) => "1.75",
                         (_, QuantityIncrease | UnprovedIncrease | UnmappedIncrease) => "2.00",
@@ -2476,7 +2537,7 @@ mod tests {
                     .ts_init(accepted_at)
                     .build();
 
-                if client == "client-a" && matches!(case, Submitted | AmbiguousClient) {
+                if client == "client-a" && (submitted || case == AmbiguousClient) {
                     order
                         .apply(OrderEventAny::Submitted(OrderSubmitted::new(
                             order.trader_id(),
@@ -2652,6 +2713,47 @@ mod tests {
             return;
         }
 
+        if case == OrdinaryEqualFills {
+            assert!(first.unwrap_err().is::<IncompleteFillCoverage>());
+            assert!(fills.is_empty());
+            pass.store(1, Ordering::SeqCst);
+            let quiet = private.recover(&mut receiver).await;
+            assert!(quiet.unwrap_err().is::<IncompleteFillCoverage>());
+            assert!(drain_fills().is_empty());
+            assert_eq!(position_reports.get(), 0);
+            assert!(!private.ready.load(Ordering::Acquire));
+            assert!(private.state.lock().unwrap().has_market_notice(id));
+
+            pass.store(2, Ordering::SeqCst);
+            let coherent = private.recover(&mut receiver).await;
+            assert!(
+                matches!(coherent, Ok(RecoveryOutcome::Complete)),
+                "{coherent:?}"
+            );
+            let fills = drain_fills();
+            assert_eq!(fills.len(), 2);
+
+            for (trade_id, venue_id) in [("noticed-fill", "order-a"), ("other-fill", "order-b")] {
+                assert!(
+                    fills
+                        .iter()
+                        .any(|fill| fill.trade_id == TradeId::from(trade_id)
+                            && fill.venue_order_id == VenueOrderId::from(venue_id)
+                            && fill.last_qty == Quantity::from("0.50"))
+                );
+            }
+
+            assert_eq!(private.state.lock().unwrap().positions[&id], Decimal::ONE);
+            assert!(!private.state.lock().unwrap().has_market_notice(id));
+            assert!(private.ready.load(Ordering::Acquire));
+            assert!(matches!(
+                private.recover(&mut receiver).await,
+                Ok(RecoveryOutcome::Complete)
+            ));
+            assert!(drain_fills().is_empty());
+            return;
+        }
+
         if quiet_retry {
             assert!(
                 !first
@@ -2686,12 +2788,12 @@ mod tests {
             assert!(fills.is_empty());
         }
 
-        if matches!(case, Submitted | Canceled) {
+        if submitted || case == Canceled {
             let state = private.state.lock().unwrap();
             let a = &state.orders[&ClientOrderId::from("client-a")].order;
             assert_eq!(
                 a.status(),
-                if case == Submitted {
+                if submitted {
                     OrderStatus::Submitted
                 } else {
                     OrderStatus::Canceled
@@ -2745,7 +2847,53 @@ mod tests {
             return;
         }
 
-        if matches!(case, QuietRetry | QuietMissingRow) {
+        if case == QuietCombinedMissingRows {
+            assert!(
+                matches!(retry, Ok(RecoveryOutcome::Incomplete(_))),
+                "{retry:?}"
+            );
+            assert!(fills.is_empty());
+            assert_eq!(position_reports.get(), 0);
+            assert!(!private.ready.load(Ordering::Acquire));
+            assert!(private.state.lock().unwrap().has_market_notice(id));
+
+            pass.store(2, Ordering::SeqCst);
+            let recovered = private.recover(&mut receiver).await;
+            assert!(
+                matches!(recovered, Ok(RecoveryOutcome::Complete)),
+                "{recovered:?}"
+            );
+            let fills = drain_fills();
+            assert_eq!(fills.len(), 2);
+
+            for (trade, venue, qty) in [
+                ("noticed-fill", "order-a", "0.75"),
+                ("other-fill", "order-b", "0.25"),
+            ] {
+                assert!(
+                    fills
+                        .iter()
+                        .any(|fill| fill.trade_id == TradeId::from(trade)
+                            && fill.venue_order_id == VenueOrderId::from(venue)
+                            && fill.last_qty == Quantity::from(qty)
+                            && fill.ts_event == corrected_at)
+                );
+            }
+
+            assert!(private.ready.load(Ordering::Acquire));
+            assert!(!private.state.lock().unwrap().has_market_notice(id));
+            assert!(matches!(
+                private.recover(&mut receiver).await,
+                Ok(RecoveryOutcome::Complete)
+            ));
+            assert!(drain_fills().is_empty());
+            return;
+        }
+
+        if matches!(
+            case,
+            QuietRetry | QuietMissingRow | SubmittedMissingFromLists
+        ) {
             assert!(
                 matches!(retry, Ok(RecoveryOutcome::Incomplete(_))),
                 "{retry:?}"
@@ -2762,6 +2910,23 @@ mod tests {
             assert!(requests.lock().unwrap().iter().any(|target| {
                 target.starts_with("/portfolio/fills?") && target.contains("order_id=order-a")
             }));
+
+            if case == SubmittedMissingFromLists {
+                let state = private.state.lock().unwrap();
+                assert!(
+                    state.orders[&ClientOrderId::from("client-a")]
+                        .order
+                        .venue_order_id()
+                        .is_none()
+                );
+                assert!(
+                    requests
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .any(|target| target.starts_with("/portfolio/orders/order-a"))
+                );
+            }
 
             if case == QuietMissingRow {
                 pass.store(2, Ordering::SeqCst);
@@ -2803,7 +2968,44 @@ mod tests {
             return;
         }
 
-        if !matches!(case, Submitted | Canceled) {
+        if case == EarlyScopedCorrection {
+            assert!(
+                matches!(retry, Ok(RecoveryOutcome::Incomplete(_))),
+                "{retry:?}"
+            );
+            assert!(!private.ready.load(Ordering::Acquire));
+            assert!(private.state.lock().unwrap().has_market_notice(id));
+            assert_eq!(fills.len(), 1);
+            assert_eq!(fills[0].trade_id, TradeId::from("other-fill"));
+            assert_eq!(fills[0].venue_order_id, VenueOrderId::from("order-b"));
+            assert_eq!(fills[0].last_qty, Quantity::from("0.25"));
+            assert_eq!(
+                fills[0].ts_event,
+                timestamp(&Field::Value(first_fill)).unwrap()
+            );
+
+            pass.store(2, Ordering::SeqCst);
+            let recovered = private.recover(&mut receiver).await;
+            assert!(
+                matches!(recovered, Ok(RecoveryOutcome::Complete)),
+                "{recovered:?}"
+            );
+            let fills = drain_fills();
+            assert_eq!(fills.len(), 1);
+            assert_eq!(fills[0].trade_id, TradeId::from("noticed-fill"));
+            assert_eq!(fills[0].venue_order_id, VenueOrderId::from("order-a"));
+            assert_eq!(fills[0].ts_event, corrected_at);
+            assert!(private.ready.load(Ordering::Acquire));
+            assert!(!private.state.lock().unwrap().has_market_notice(id));
+            assert!(matches!(
+                private.recover(&mut receiver).await,
+                Ok(RecoveryOutcome::Complete)
+            ));
+            assert!(drain_fills().is_empty());
+            return;
+        }
+
+        if !matches!(case, Submitted | Canceled | CoherentCountsLaggingPosition) {
             assert!(requests.lock().unwrap().iter().any(|target| {
                 target.starts_with("/portfolio/fills?") && target.contains("order_id=order-b")
             }));
@@ -2814,6 +3016,7 @@ mod tests {
                 | StaleCountWithValidFill
                 | ExtraFillNotice
                 | QuietLaggingPosition
+                | CoherentCountsLaggingPosition
                 | LingeringWrongRow
                 | LingeringWrongRowAfterClearance
                 | QuantityIncrease
@@ -2884,7 +3087,7 @@ mod tests {
             );
         }
 
-        if matches!(case, ExtraFillNotice | QuietLaggingPosition) {
+        if case == ExtraFillNotice || lagging_position {
             let state = private.state.lock().unwrap();
             assert!(state.has_market_notice(id));
             assert_eq!(state.start, accepted_at);
@@ -2897,9 +3100,21 @@ mod tests {
                 }
             );
 
-            if case == QuietLaggingPosition {
+            if lagging_position {
                 assert_eq!(position_reports.get(), 0);
             }
+        }
+
+        if case == CoherentCountsLaggingPosition {
+            let stalled_position = private.recover(&mut receiver).await;
+            assert!(
+                matches!(stalled_position, Ok(RecoveryOutcome::Incomplete(_))),
+                "{stalled_position:?}"
+            );
+            assert!(drain_fills().is_empty());
+            assert_eq!(position_reports.get(), 0);
+            assert!(!private.ready.load(Ordering::Acquire));
+            assert!(private.state.lock().unwrap().has_market_notice(id));
         }
 
         if matches!(
@@ -3011,10 +3226,7 @@ mod tests {
             assert!(corrected_fills.is_empty());
         }
 
-        if matches!(
-            case,
-            ScopedOnlyConflict | ExtraFillNotice | QuietLaggingPosition
-        ) {
+        if matches!(case, ScopedOnlyConflict | ExtraFillNotice) || lagging_position {
             assert!(matches!(
                 private.recover(&mut receiver).await,
                 Ok(RecoveryOutcome::Complete)

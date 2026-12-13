@@ -92,7 +92,10 @@ pub async fn collect_snapshot(
     max_pages: u32,
 ) -> Result<KalshiExecutionSnapshot, KalshiHttpError> {
     let ts_init = get_atomic_clock_realtime().get_time_ns();
-    collect_snapshot_at(http, account, lookback_start, max_pages, ts_init).await
+    collect_snapshot_at(http, account, lookback_start, max_pages, ts_init, |_| {
+        Ok(false)
+    })
+    .await
 }
 
 pub(super) async fn collect_snapshot_at(
@@ -101,6 +104,7 @@ pub(super) async fn collect_snapshot_at(
     lookback_start: Option<UnixNanos>,
     max_pages: u32,
     ts_init: UnixNanos,
+    mismatched_fill: impl Fn(&Fill) -> Result<bool, KalshiHttpError>,
 ) -> Result<KalshiExecutionSnapshot, KalshiHttpError> {
     if max_pages == 0 || lookback_start.is_some_and(|start| start > ts_init) {
         return Err(KalshiHttpError::Validation(
@@ -116,7 +120,7 @@ pub(super) async fn collect_snapshot_at(
         ));
     }
 
-    let orders = collect_orders(http, account, None, max_pages).await?;
+    let mut orders = collect_orders(http, account, None, max_pages).await?;
 
     let retained_fills = collect_fills(
         http,
@@ -132,6 +136,19 @@ pub(super) async fn collect_snapshot_at(
     )
     .await?;
 
+    for fill in &retained_fills {
+        if !orders.contains_key(&fill.order_id) && mismatched_fill(fill)? {
+            recover_order(
+                http,
+                account,
+                &fill.order_id,
+                &fill.ticker,
+                max_pages,
+                &mut orders,
+            )
+            .await?;
+        }
+    }
     let retained_orders = retain_orders(orders, &retained_fills, lookback_start, &[])?;
 
     let (positions, positions_settled) = collect_positions(http, account, None, max_pages).await?;
@@ -263,6 +280,7 @@ pub(super) async fn collect_recovery_snapshot(
     }
 
     let (notices, accounted) = fill_notices()?;
+    recover_submitted_orders(http, account, owned, &notices, &mut orders).await?;
 
     for fill in &fills {
         if mismatched_fill(fill)? {
@@ -322,6 +340,72 @@ pub(super) async fn collect_recovery_snapshot(
         lookback_start: Some(start),
         ts_init: get_atomic_clock_realtime().get_time_ns(),
     })
+}
+
+async fn recover_submitted_orders(
+    http: &KalshiHttpClient,
+    account: &AccountQuery,
+    owned: &[OrderAny],
+    notices: &HashMap<TradeId, FillNotice>,
+    orders: &mut HashMap<String, Order>,
+) -> Result<(), KalshiHttpError> {
+    use nautilus_model::orders::Order as _;
+
+    let submitted: Vec<_> = owned
+        .iter()
+        .filter(|context| {
+            context.status() == LocalOrderStatus::Submitted
+                && context.venue_order_id().is_none()
+                && !orders
+                    .values()
+                    .any(|order| order.client_order_id == context.client_order_id().as_str())
+        })
+        .collect();
+    let mut attempted = HashSet::new();
+
+    for notice in notices.values() {
+        let Some(id) = notice.order else {
+            continue;
+        };
+
+        if orders.contains_key(id.as_str())
+            || !submitted.iter().any(|context| {
+                notice
+                    .instrument
+                    .is_none_or(|market| market == context.instrument_id())
+            })
+            || !attempted.insert(id)
+        {
+            continue;
+        }
+
+        let order = match http.get_order(id.as_str()).await {
+            Ok(response) => response.order,
+            Err(
+                KalshiHttpError::Status(404)
+                | KalshiHttpError::Http { status: 404, .. }
+                | KalshiHttpError::Venue { status: 404, .. },
+            ) => continue,
+            Err(error) => return Err(error),
+        };
+        validate_order_scope(&order, account, false)?;
+        if order.order_id != id.as_str() {
+            return Err(KalshiHttpError::Parse(
+                "recovery order lookup identity mismatch".into(),
+            ));
+        }
+
+        if submitted.iter().any(|context| {
+            order.client_order_id == context.client_order_id().as_str()
+                && order.ticker == context.instrument_id().symbol.as_str()
+                && notice
+                    .instrument
+                    .is_none_or(|market| market == context.instrument_id())
+        }) {
+            orders.insert(order.order_id.clone(), order);
+        }
+    }
+    Ok(())
 }
 
 async fn recover_order(
