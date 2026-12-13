@@ -323,6 +323,7 @@ fn decimal_components(value: &str) -> Option<(&str, &str)> {
     let mut split = value.split('.');
     let integer = split.next()?;
     let fractional = split.next().unwrap_or("");
+
     if split.next().is_some()
         || (integer.is_empty() && fractional.is_empty())
         || !integer.chars().all(|c| c.is_ascii_digit())

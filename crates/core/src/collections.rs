@@ -883,6 +883,7 @@ mod tests {
         map.rcu(|m| {
             m.remove(&"a".to_string());
             m.insert("c".to_string(), 3);
+
             if let Some(v) = m.get_mut(&"b".to_string()) {
                 *v = 20;
             }

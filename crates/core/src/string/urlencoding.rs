@@ -449,6 +449,7 @@ mod tests {
     // strong evidence the tuned version is spec-correct.
     fn reference_encode(input: &[u8]) -> Vec<u8> {
         let mut out = Vec::with_capacity(input.len());
+
         for &b in input {
             let is_unreserved =
                 b.is_ascii_alphanumeric() || b == b'-' || b == b'.' || b == b'_' || b == b'~';

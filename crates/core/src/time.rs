@@ -669,6 +669,7 @@ mod tests {
         let num_threads = 4;
         let iterations = 100_000;
         let mut handles = Vec::with_capacity(num_threads);
+
         for thread_id in 0..num_threads {
             let time_clone = Arc::clone(&time);
             let handle = std::thread::spawn(move || {

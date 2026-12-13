@@ -473,6 +473,7 @@ mod tests {
 
     fn format_hex_reference(bytes: &[u8]) -> String {
         let mut text = String::with_capacity(bytes.len() * 2);
+
         for byte in bytes {
             write!(text, "{byte:02x}").unwrap();
         }

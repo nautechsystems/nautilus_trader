@@ -524,6 +524,7 @@ impl UnixNanos {
     pub fn to_rfc3339(&self) -> String {
         let datetime = self.to_datetime_utc();
         let display = datetime.display_with_offset(Offset::UTC);
+
         match datetime.subsec_nanosecond() {
             0 => format!("{display:.0}"),
             nanos if nanos % 1_000_000 == 0 => format!("{display:.3}"),
@@ -594,6 +595,7 @@ impl UnixNanos {
         // annotations. Preserve that input contract instead of adopting Jiff's broader grammar.
         let is_compatible_rfc3339 = matches!(s.as_bytes().get(10), Some(b'T' | b't' | b' '))
             && !s.as_bytes().contains(&b'[');
+
         if is_compatible_rfc3339 && let Ok(datetime) = s.parse::<Timestamp>() {
             return timestamp_to_nanos(datetime).map(Self);
         }

@@ -519,6 +519,7 @@ mod tests {
             let direct = serde_json::from_str::<Exact>(token);
             let buffered = serde_json::from_value::<Exact>(Value::Number(number.clone()));
             let from_number = decimal::deserialize(number.clone());
+
             if arbitrary_precision() || number.is_i64() || number.is_u64() {
                 assert_eq!(direct.unwrap(), Exact(expected));
                 assert_eq!(
