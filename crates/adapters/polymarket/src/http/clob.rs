@@ -474,7 +474,20 @@ impl PolymarketClobHttpClient {
     }
 
     /// Fetches all open orders matching the given parameters (auto-paginated).
+    ///
+    /// Asset-filtered queries require the condition ID in `market`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `asset_id` is set without `market` or if a page request or pagination fails.
+    /// The client validates the filter combination before sending a request.
     pub async fn get_orders(&self, params: GetOrdersParams) -> Result<Vec<PolymarketOpenOrder>> {
+        if params.asset_id.is_some() && params.market.is_none() {
+            return Err(Error::bad_request(
+                "supply the market condition ID in `market` when filtering orders by `asset_id`",
+            ));
+        }
+
         let initial_cursor = params
             .next_cursor
             .clone()

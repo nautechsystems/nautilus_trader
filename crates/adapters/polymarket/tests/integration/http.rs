@@ -1725,7 +1725,69 @@ async fn test_request_times_out_when_server_is_slow() {
 
 #[rstest]
 #[tokio::test]
-async fn test_get_orders_auto_paginates_multiple_pages() {
+async fn test_get_orders_rejects_asset_filter_without_market() {
+    let state = TestServerState::default();
+    let addr = start_mock_server(state.clone()).await;
+    let client = create_clob_client(&addr);
+    let asset_id = "71321045679252212594626385532706912750332728571942532289631379312455583992563";
+
+    let params = GetOrdersParams {
+        asset_id: Some(asset_id.to_string()),
+        ..Default::default()
+    };
+
+    let error = client.get_orders(params).await.unwrap_err();
+
+    assert!(matches!(
+        error,
+        Error::BadRequest(reason)
+            if reason == "supply the market condition ID in `market` when filtering orders by `asset_id`"
+    ));
+    assert_eq!(*state.request_count.lock().await, 0);
+}
+
+#[rstest]
+#[case::market("market")]
+#[case::id("id")]
+#[tokio::test]
+async fn test_get_orders_preserves_single_filter(#[case] filter: &str) {
+    let state = TestServerState::default();
+    let mut page = load_json("http_open_orders_page.json");
+    let rows = page["data"].as_array_mut().unwrap();
+    rows.truncate(1);
+    let id = rows[0]["id"].as_str().unwrap().to_string();
+    let value = rows[0][filter].as_str().unwrap().to_string();
+    state.orders_pages.lock().await.push_back(page);
+
+    let addr = start_mock_server(state.clone()).await;
+    let client = create_clob_client(&addr);
+
+    let params = GetOrdersParams {
+        id: (filter == "id").then(|| value.clone()),
+        market: (filter == "market").then(|| value.clone()),
+        ..Default::default()
+    };
+
+    let orders = client.get_orders(params).await.unwrap();
+    let ids: Vec<_> = orders.iter().map(|order| order.id.as_str()).collect();
+
+    assert_eq!(ids, [id.as_str()]);
+    assert_eq!(
+        *state.orders_query_log.lock().await,
+        [HashMap::from([
+            (filter.to_string(), value),
+            ("next_cursor".to_string(), "MA==".to_string()),
+        ])]
+    );
+}
+
+#[rstest]
+#[case::unfiltered(false)]
+#[case::market_and_asset(true)]
+#[tokio::test]
+async fn test_get_orders_auto_paginates_multiple_pages(#[case] filter_orders: bool) {
+    let market = "0xdd22472e552920b8438158ea7238bfadfa4f736aa4cee91a6b86c39ead110917";
+    let asset_id = "71321045679252212594626385532706912750332728571942532289631379312455583992563";
     let state = TestServerState::default();
 
     // Page 1: one order, cursor points to page 2
@@ -1734,7 +1796,7 @@ async fn test_get_orders_auto_paginates_multiple_pages() {
             "associate_trades": [],
             "id": "0xpage1order000000000000000000000000000000000000000000000000000001",
             "status": "LIVE",
-            "market": "0xdd22472e552920b8438158ea7238bfadfa4f736aa4cee91a6b86c39ead110917",
+            "market": market,
             "original_size": "100.0000",
             "outcome": "Yes",
             "maker_address": "0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266",
@@ -1742,7 +1804,7 @@ async fn test_get_orders_auto_paginates_multiple_pages() {
             "price": "0.5000",
             "side": "BUY",
             "size_matched": "0.0000",
-            "asset_id": "71321045679252212594626385532706912750332728571942532289631379312455583992563",
+            "asset_id": asset_id,
             "expiration": null,
             "order_type": "GTC",
             "created_at": 1_703_875_200_001_u64
@@ -1755,15 +1817,15 @@ async fn test_get_orders_auto_paginates_multiple_pages() {
             "associate_trades": [],
             "id": "0xpage2order000000000000000000000000000000000000000000000000000002",
             "status": "LIVE",
-            "market": "0xdd22472e552920b8438158ea7238bfadfa4f736aa4cee91a6b86c39ead110917",
+            "market": market,
             "original_size": "50.0000",
-            "outcome": "No",
+            "outcome": "Yes",
             "maker_address": "0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266",
             "owner": "00000000-0000-0000-0000-000000000001",
             "price": "0.4000",
             "side": "SELL",
             "size_matched": "0.0000",
-            "asset_id": "52114319501245915516055106046884209969926127482827954674443846427813813222426",
+            "asset_id": asset_id,
             "expiration": null,
             "order_type": "GTC",
             "created_at": 1_703_875_200_002_u64
@@ -1776,7 +1838,13 @@ async fn test_get_orders_auto_paginates_multiple_pages() {
     let addr = start_mock_server(state.clone()).await;
     let client = create_clob_client(&addr);
 
-    let orders = client.get_orders(GetOrdersParams::default()).await.unwrap();
+    let params = GetOrdersParams {
+        market: filter_orders.then(|| market.to_string()),
+        asset_id: filter_orders.then(|| asset_id.to_string()),
+        ..Default::default()
+    };
+
+    let orders = client.get_orders(params).await.unwrap();
 
     assert_eq!(orders.len(), 2, "Expected both pages to be combined");
     assert_eq!(
@@ -1798,6 +1866,17 @@ async fn test_get_orders_auto_paginates_multiple_pages() {
         queries[1].get("next_cursor").map(String::as_str),
         Some("cGFnZTI=")
     );
+
+    for query in queries.iter() {
+        assert_eq!(
+            query.get("market").map(String::as_str),
+            filter_orders.then_some(market)
+        );
+        assert_eq!(
+            query.get("asset_id").map(String::as_str),
+            filter_orders.then_some(asset_id)
+        );
+    }
 }
 
 #[rstest]

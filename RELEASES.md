@@ -132,6 +132,7 @@ Released on TBD (UTC).
 - Fixed Polymarket stale tick sizes after Gamma refreshes, reconnects, and resets (#5776), thanks @SoYuCry
 - Fixed Polymarket market orders using stale ticks and market BUY sizing that understated taker fees
 - Fixed Polymarket bounded fill recovery and terminal quantity normalization without `associate_trades`
+- Fixed Polymarket `GET /data/orders` to reject `asset_id` without `market`. Supply the condition ID in `market`
 
 ### Internal Improvements
 
