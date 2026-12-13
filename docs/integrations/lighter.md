@@ -1346,15 +1346,22 @@ Premium limits and fee discounts scale with staked LIT, including fee credits. T
 
 ### Robinhood Mainnet
 
-Use Robinhood's [account types](https://apidocs.rh.lighter.xyz/docs/account-types) and
-[rate limits](https://apidocs.rh.lighter.xyz/docs/rate-limits), which differ from Lighter Mainnet:
+See Lighter's [Robinhood Chain account tiers](https://docs.lighter.xyz/developers/robinhood-chain/overview#account-tiers)
+and [rate limits](https://docs.lighter.xyz/developers/reference/rate-limits).
 
-| Tier             | Maker / taker latency | Cancel latency | REST limit per minute | `sendTx` / `sendTxBatch` per minute | Maker / taker fees              |
-| ---------------- | --------------------- | -------------- | --------------------- | ----------------------------------- | ------------------------------- |
-| Standard         | 200 ms / 300 ms       | 200 ms         | 60 requests           | Shared 60 requests with REST        | 0 / 0                           |
-| Premium/Advanced | 0 ms / [150, 200] ms  | 0 ms           | 24,000 weighted       | [4,000, 24,000] requests            | [0.84, 1.20] / [2.45, 3.50] bps |
-| Plus             | 200 ms / 300 ms       | 200 ms         | 120,000 weighted      | 8,000 requests                      | 1.5 / 1.5 bps                   |
-| Builder          | -                     | -              | 150,000 weighted      | 25,000 requests                     | -                               |
+| Tier             | Maker / taker latency | Cancel latency | Subaccount cap | REST limit per minute | `sendTx` / `sendTxBatch` per minute | Maker / taker fees              |
+| ---------------- | --------------------- | -------------- | -------------- | --------------------- | ----------------------------------- | ------------------------------- |
+| Standard         | 0 ms / 300 ms         | 300 ms         | 4              | 60 requests           | Shared 60 requests with REST        | 0 / 0                           |
+| Premium/Advanced | 0 ms / 140 ms         | 0 ms           | 64             | 24,000 weighted       | [4,000, 24,000] requests            | [0.84, 1.20] / [2.45, 3.50] bps |
+| Plus             | 0 ms / 300 ms         | 300 ms         | 16             | 120,000 weighted      | 8,000 requests                      | 1.5 / 1.5 bps                   |
+| Builder          | -                     | -              | -              | 150,000 weighted      | 25,000 requests                     | -                               |
+
+Standard and Plus amendments have a 300 ms delay. The zero maker delay applies to post-only orders.
+Earlier transactions on the same API key can add
+[queue time](https://docs.lighter.xyz/developers/getting-started/core-concepts#use-separate-api-keys-for-independent-workloads).
+
+Existing subaccounts above the cap remain usable. Lighter blocks
+[new subaccount creation](https://t.me/lighter_api_updates/210) while the count is at or above the tier cap.
 
 Premium tiers depend on 14-day trading volume, with the best tier above $500 million. The Plus fee
 is 1.5 bps for all order types from
