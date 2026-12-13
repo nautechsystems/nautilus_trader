@@ -894,6 +894,15 @@ impl PrivateState {
             .iter_mut()
             .filter(|(_, notice)| notice.sequence <= cutoff)
         {
+            if notice
+                .order
+                .and_then(|order| self.bindings.get(&order))
+                .and_then(|id| self.orders.get(id))
+                .is_some_and(|order| notice.is_accounted(id, order))
+            {
+                continue;
+            }
+
             let fill = fills
                 .get(id.as_str())
                 .context("REST recovery does not yet cover received fill identities")?;
@@ -1246,7 +1255,12 @@ impl PrivateState {
         let order = self
             .recovery_order(source, instrument, emitter, ts_init)?
             .context("external Kalshi order lacks recoverable quantity")?;
-        self.plan_recovered_order(source, fills, instrument, emitter, ts_init, order)
+        let plan = self.plan_recovered_order(source, fills, instrument, emitter, ts_init, order)?;
+        anyhow::ensure!(
+            plan.as_ref().is_none_or(|plan| !plan.incomplete_fills),
+            IncompleteFillCoverage
+        );
+        Ok(plan)
     }
 
     pub(super) fn plan_recovered_order(
@@ -1314,7 +1328,56 @@ impl PrivateState {
         let held = source.status == VenueStatus::Canceled
             && self.order_awaits_fills(venue_id, source, fills);
         self.check_settled_order(source, fills, &order, instrument.id)?;
+        let mut fresh_fills = Vec::new();
+        let mut filled = order.filled_qty().as_decimal();
 
+        for fill in fills {
+            if self.fill_accounted(id, fill.trade_id) {
+                continue;
+            }
+
+            anyhow::ensure!(
+                fill.instrument_id == instrument.id
+                    && fill.account_id == emitter.account_id()
+                    && fill.venue_order_id == venue_id
+                    && fill.order_side == context.identity.order_side
+                    && fill.commission.currency == Currency::USD()
+                    && fill.commission.as_decimal() >= Decimal::ZERO
+                    && fill.ts_event >= ts_accepted
+                    && fill.ts_event <= ts_last,
+                "private fill identity or fee mismatch"
+            );
+
+            // A pending notice already binds this TradeId to another venue order.
+            if self
+                .notices_fills
+                .get(&fill.trade_id)
+                .is_some_and(|notice| {
+                    notice
+                        .order
+                        .is_some_and(|expected| expected != fill.venue_order_id)
+                })
+            {
+                continue;
+            }
+
+            if !order.trade_ids().contains(&&fill.trade_id) {
+                filled = filled
+                    .checked_add(fill.last_qty.as_decimal())
+                    .context("private order fill count overflow")?;
+            }
+
+            fresh_fills.push(fill);
+        }
+
+        let incomplete_fills = filled < source.fill_count_fp.0;
+        anyhow::ensure!(
+            !incomplete_fills
+                || !order.strategy_id().is_external()
+                    && !fresh_fills.is_empty()
+                    && filled <= order.quantity().as_decimal(),
+            IncompleteFillCoverage
+        );
         let original = order.clone();
         let mut before = Vec::new();
         let mut fresh = Vec::new();
@@ -1339,9 +1402,10 @@ impl PrivateState {
             before.push(event);
         }
 
-        if let Some((quantity, price)) =
-            self.recovery_terms(&order, source, instrument, ts_last, mapped)?
-        {
+        let terms = self.recovery_terms(&order, source, instrument, ts_last, mapped)?;
+
+        // A partially covered order can publish fills within its known terms.
+        if !incomplete_fills && let Some((quantity, price)) = terms {
             let update = OrderUpdated::new(
                 order.trader_id(),
                 order.strategy_id(),
@@ -1368,38 +1432,7 @@ impl PrivateState {
         let before_status = order.status();
         let before_filled = order.filled_qty();
 
-        for fill in fills {
-            if self.fill_accounted(id, fill.trade_id) {
-                continue;
-            }
-
-            anyhow::ensure!(
-                fill.instrument_id == instrument.id
-                    && fill.account_id == emitter.account_id()
-                    && fill.venue_order_id == venue_id
-                    && fill.order_side == context.identity.order_side
-                    && fill.commission.currency == Currency::USD()
-                    && fill.commission.as_decimal() >= Decimal::ZERO
-                    && fill.ts_event >= ts_accepted
-                    && fill.ts_event <= ts_last,
-                "private fill identity or fee mismatch"
-            );
-
-            // A pending fill notice already binds this TradeId to another VenueOrderId.
-            // Keep the row out of the plan so apply_plans cannot record it in the shared
-            // FifoCache and drop the corrected FillReport for the noticed order.
-            if self
-                .notices_fills
-                .get(&fill.trade_id)
-                .is_some_and(|notice| {
-                    notice
-                        .order
-                        .is_some_and(|expected| expected != fill.venue_order_id)
-                })
-            {
-                continue;
-            }
-
+        for fill in fresh_fills {
             if order.trade_ids().contains(&&fill.trade_id) {
                 fresh.push((None, fill.clone()));
                 continue;
@@ -1434,13 +1467,17 @@ impl PrivateState {
         }
 
         let filled = order.filled_qty().as_decimal();
-        anyhow::ensure!(filled >= source.fill_count_fp.0, IncompleteFillCoverage);
         anyhow::ensure!(
-            filled == source.fill_count_fp.0,
+            incomplete_fills || filled >= source.fill_count_fp.0,
+            IncompleteFillCoverage
+        );
+        anyhow::ensure!(
+            filled <= source.fill_count_fp.0,
             "private order fill coverage is incomplete"
         );
 
         if mapped
+            && !incomplete_fills
             && source.status == VenueStatus::Canceled
             && !held
             && self.order_is_current(&order, source, ts_last)
@@ -1496,6 +1533,16 @@ impl PrivateState {
                 report
             });
 
+        let source_ts = if incomplete_fills {
+            fresh
+                .iter()
+                .map(|(_, fill)| fill.ts_event)
+                .max()
+                .unwrap_or(ts_accepted)
+        } else {
+            ts_last
+        };
+
         Ok(Some(OrderPlan {
             original,
             result: order,
@@ -1505,8 +1552,9 @@ impl PrivateState {
             after,
             external,
             external_before,
-            source_ts: ts_last,
+            source_ts,
             mapped,
+            incomplete_fills,
         }))
     }
 
@@ -1831,11 +1879,17 @@ impl PrivateState {
         source: &VenueOrder,
         fills: &[FillReport],
     ) -> bool {
+        let order = self
+            .bindings
+            .get(&venue_id)
+            .and_then(|id| self.orders.get(id));
         self.notices_orders
             .get(&venue_id)
             .is_some_and(|notice| notice.filled > source.fill_count_fp.0)
             || self.notices_fills.iter().any(|(id, notice)| {
-                notice.order == Some(venue_id) && fills.iter().all(|fill| fill.trade_id != *id)
+                notice.order == Some(venue_id)
+                    && !order.is_some_and(|order| notice.is_accounted(id, order))
+                    && fills.iter().all(|fill| fill.trade_id != *id)
             })
     }
 
@@ -1968,6 +2022,7 @@ impl PrivateState {
                         || context.order.instrument_id() != id
                         || plans.iter().any(|plan| {
                             plan.original.client_order_id() == context.order.client_order_id()
+                                && !plan.incomplete_fills
                                 && plan.result.is_closed()
                         })
                 }),
@@ -2142,7 +2197,9 @@ impl PrivateState {
         emitter: &ExecutionEventEmitter,
     ) -> anyhow::Result<()> {
         let id = plan.original.client_order_id();
-        if plan.mapped
+        let authoritative = plan.mapped && !plan.incomplete_fills;
+
+        if authoritative
             && self.mutations.get(&id).is_some_and(|pending| {
                 pending.dispatched && pending.covered(&plan.result, plan.source_ts)
             })
@@ -2175,11 +2232,11 @@ impl PrivateState {
         }
 
         let context = self.orders.get_mut(&id).expect("plan owns context");
-        if plan.mapped {
+        if authoritative {
             context.source_ts = context.source_ts.max(plan.source_ts);
         }
 
-        if plan.mapped && plan.result.is_closed() {
+        if authoritative && plan.result.is_closed() {
             self.ledger.release(id);
         }
 
@@ -2368,6 +2425,16 @@ struct FillNotice {
     order: Option<VenueOrderId>,
     ts_event: UnixNanos,
     sequence: u64,
+}
+
+impl FillNotice {
+    fn is_accounted(&self, id: &TradeId, order: &PrivateOrder) -> bool {
+        self.order == order.order.venue_order_id()
+            && self
+                .instrument
+                .is_none_or(|id| id == order.order.instrument_id())
+            && order.accounted.contains(id)
+    }
 }
 
 #[derive(Debug)]
@@ -2566,6 +2633,7 @@ pub struct OrderPlan {
     external_before: Option<OrderStatusReport>,
     source_ts: UnixNanos,
     pub(super) mapped: bool,
+    pub(super) incomplete_fills: bool,
 }
 
 impl OrderPlan {

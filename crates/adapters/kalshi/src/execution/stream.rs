@@ -1012,7 +1012,7 @@ impl PrivateStream {
                 .state
                 .lock()
                 .expect("private state lock is not poisoned");
-            let plan = match state.plan_recovered_order(
+            let (plan, missing_fills) = match state.plan_recovered_order(
                 source,
                 &fills,
                 &definition,
@@ -1020,22 +1020,28 @@ impl PrivateStream {
                 snapshot.ts_init,
                 context.clone(),
             ) {
+                Ok(plan) => {
+                    let missing = plan.as_ref().is_some_and(|plan| plan.incomplete_fills);
+                    (plan, missing)
+                }
+                Err(e) if e.is::<IncompleteFillCoverage>() => (None, true),
+                Err(e) => return Err(e),
+            };
+
+            if missing_fills {
                 // The stale count can include a fill noticed for another order on this market
-                Err(e)
-                    if e.is::<IncompleteFillCoverage>()
-                        && !context.strategy_id().is_external()
+                anyhow::ensure!(
+                    !context.strategy_id().is_external()
                         && snapshot.fills.iter().any(|fill| {
                             fill.ticker == source.ticker
                                 && state
                                     .fill_notice_order(fill)
                                     .is_some_and(|id| id.as_str() != source.order_id)
-                        }) =>
-                {
-                    incomplete_fills = true;
-                    None
-                }
-                result => result?,
-            };
+                        }),
+                    IncompleteFillCoverage
+                );
+                incomplete_fills = true;
+            }
 
             if plan
                 .as_ref()
@@ -2035,11 +2041,22 @@ mod tests {
     }
 
     #[cfg(not(all(feature = "simulation", madsim)))]
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum CorrectedFillRecovery {
+        StaleOrderCount,
+        ScopedConflict,
+        StaleCountWithValidFill,
+        ScopedCorrection,
+    }
+
+    #[cfg(not(all(feature = "simulation", madsim)))]
     #[rstest]
-    #[case::stale_order_count(false)]
-    #[case::conflicting_order_scoped_fill(true)]
+    #[case::stale_order_count(CorrectedFillRecovery::StaleOrderCount)]
+    #[case::conflicting_order_scoped_fill(CorrectedFillRecovery::ScopedConflict)]
+    #[case::stale_count_with_valid_fill(CorrectedFillRecovery::StaleCountWithValidFill)]
+    #[case::order_scoped_correction(CorrectedFillRecovery::ScopedCorrection)]
     #[tokio::test]
-    async fn private_recovery_delivers_corrected_fill(#[case] scoped_conflict: bool) {
+    async fn private_recovery_delivers_corrected_fill(#[case] case: CorrectedFillRecovery) {
         use std::sync::atomic::AtomicUsize;
 
         use futures_util::StreamExt;
@@ -2053,6 +2070,7 @@ mod tests {
         };
         use serde_json::{Value, json};
 
+        use self::CorrectedFillRecovery::*;
         use crate::http::parse::parse_instrument;
 
         let fixtures: Value =
@@ -2118,6 +2136,7 @@ mod tests {
         let a_only_corrected = order_row("client-a", "order-a", "0.75", "1.25", corrected_fill);
         let b_empty = order_row("client-b", "order-b", "0.00", "2.00", corrected_fill);
         let b_stale = order_row("client-b", "order-b", "0.75", "1.25", corrected_fill);
+        let b_stale_with_fill = order_row("client-b", "order-b", "1.00", "1.00", corrected_fill);
         let b_filled = order_row("client-b", "order-b", "0.25", "1.75", corrected_fill);
         let mut position = fixtures["positions"]["market_positions"][0].clone();
         position["ticker"] = ticker.into();
@@ -2148,51 +2167,56 @@ mod tests {
                 "/portfolio/balance" => balance.clone(),
                 "/historical/cutoff" => fixtures["cutoff"].clone(),
                 "/portfolio/orders" => {
-                    let a = match (pass, scoped_conflict) {
-                        (0, false) => &a_first,
-                        (0, true) => &a_empty,
-                        (_, false) => &a_corrected,
-                        (_, true) => &a_only_corrected,
+                    let a = match (pass, case) {
+                        (0, StaleOrderCount) => &a_first,
+                        (0, _) => &a_empty,
+                        (_, StaleOrderCount) => &a_corrected,
+                        (_, _) => &a_only_corrected,
                     };
-                    let b = match (pass, scoped_conflict) {
-                        (0, _) | (1, false) => &b_stale,
-                        (1.., true) => &b_filled,
+                    let b = match (pass, case) {
+                        (0, _) | (1, StaleOrderCount | ScopedCorrection) => &b_stale,
+                        (1, StaleCountWithValidFill) => &b_stale_with_fill,
+                        (1.., ScopedConflict) | (2.., StaleCountWithValidFill) => &b_filled,
                         _ => &b_empty,
                     };
                     json!({"orders": [a, b], "cursor": ""})
                 }
                 "/historical/orders" => fixtures["empty_orders"].clone(),
                 "/portfolio/fills" if target.contains("order_id=order-b") => {
-                    let fills = match (pass, scoped_conflict) {
-                        (0, true) => vec![&mismatched],
-                        (1, true) => vec![&mismatched, &other],
+                    let fills = match (pass, case) {
+                        (0, ScopedConflict) => vec![&mismatched],
+                        (1, ScopedConflict) => vec![&mismatched, &other],
+                        (1, StaleCountWithValidFill) => vec![&other],
                         _ => Vec::new(),
                     };
                     json!({"fills": fills, "cursor": ""})
                 }
                 "/portfolio/fills" if target.contains("order_id=order-a") => {
-                    let fills = match (pass, scoped_conflict) {
-                        (0, false) => vec![&unrelated],
-                        (_, true) => vec![&corrected],
-                        (_, false) => vec![&unrelated, &corrected],
+                    let fills = match (pass, case) {
+                        (0, StaleOrderCount) => vec![&unrelated],
+                        (0, _) => Vec::new(),
+                        (_, StaleOrderCount) => vec![&unrelated, &corrected],
+                        (_, _) => vec![&corrected],
                     };
                     json!({"fills": fills, "cursor": ""})
                 }
                 "/portfolio/fills" => {
-                    let fills = match (pass, scoped_conflict) {
-                        (0, false) => vec![&unrelated, &mismatched],
-                        (0, true) => vec![&mismatched],
-                        (_, true) => vec![&corrected, &other],
-                        (_, false) => vec![&unrelated, &corrected],
+                    let fills = match (pass, case) {
+                        (0, StaleOrderCount) => vec![&unrelated, &mismatched],
+                        (0, _) => vec![&mismatched],
+                        (_, ScopedConflict | StaleCountWithValidFill) => vec![&corrected, &other],
+                        (_, StaleOrderCount) => vec![&unrelated, &corrected],
+                        (_, ScopedCorrection) => Vec::new(),
                     };
                     json!({"fills": fills, "cursor": ""})
                 }
                 "/historical/fills" => fixtures["empty_fills"].clone(),
                 "/portfolio/positions" if !target.contains("settlement_status=settled") => {
                     let mut position = position.clone();
-                    position["position_fp"] = match (pass, scoped_conflict) {
-                        (0, false) => "0.25",
-                        (0, true) => "0.00",
+                    position["position_fp"] = match (pass, case) {
+                        (0, StaleOrderCount) => "0.25",
+                        (0, _) => "0.00",
+                        (_, ScopedCorrection) => "0.75",
                         (_, _) => "1.00",
                     }
                     .into();
@@ -2281,9 +2305,8 @@ mod tests {
         };
         let first = private.recover(&mut receiver).await;
         let fills = drain_fills();
-        if scoped_conflict {
-            assert!(fills.is_empty());
-        } else {
+
+        if case == StaleOrderCount {
             assert_eq!(
                 fills.len(),
                 1,
@@ -2291,6 +2314,8 @@ mod tests {
             );
             assert_eq!(fills[0].trade_id, TradeId::from("unrelated-fill"));
             assert!(matches!(first, Ok(RecoveryOutcome::Incomplete(_))));
+        } else {
+            assert!(fills.is_empty());
         }
 
         requests.lock().unwrap().clear();
@@ -2300,9 +2325,10 @@ mod tests {
         assert!(requests.lock().unwrap().iter().any(|target| {
             target.starts_with("/portfolio/fills?") && target.contains("order_id=order-b")
         }));
+        let expect_b_fill = matches!(case, ScopedConflict | StaleCountWithValidFill);
         assert_eq!(
             fills.len(),
-            1 + usize::from(scoped_conflict),
+            1 + usize::from(expect_b_fill),
             "retry: {retry:?}"
         );
         let fill = fills
@@ -2314,22 +2340,47 @@ mod tests {
         assert_eq!(fill.last_qty, Quantity::from("0.75"));
         assert_eq!(fill.ts_event, corrected_at);
 
-        if scoped_conflict {
-            assert!(matches!(retry, Ok(RecoveryOutcome::Complete)));
+        if expect_b_fill {
             assert!(fills.iter().any(|fill| {
                 fill.trade_id == TradeId::from("other-fill")
+                    && fill.client_order_id == ClientOrderId::from("client-b")
                     && fill.venue_order_id == VenueOrderId::from("order-b")
+                    && fill.last_qty == Quantity::from("0.25")
             }));
-        } else {
-            assert!(matches!(retry, Ok(RecoveryOutcome::Incomplete(_))));
         }
 
+        if case == ScopedConflict {
+            assert!(matches!(retry, Ok(RecoveryOutcome::Complete)));
+        } else {
+            assert!(
+                matches!(retry, Ok(RecoveryOutcome::Incomplete(_))),
+                "{retry:?}"
+            );
+            assert!(!private.ready.load(Ordering::Acquire));
+        }
+
+        if case == ScopedCorrection {
+            assert!(requests.lock().unwrap().iter().any(|target| {
+                target.starts_with("/portfolio/fills?") && target.contains("order_id=order-a")
+            }));
+        }
+
+        requests.lock().unwrap().clear();
         pass.store(2, Ordering::SeqCst);
-        assert!(matches!(
-            private.recover(&mut receiver).await.unwrap(),
-            RecoveryOutcome::Complete
-        ));
+        let caught_up = private.recover(&mut receiver).await;
+        assert!(
+            matches!(caught_up, Ok(RecoveryOutcome::Complete)),
+            "{caught_up:?}"
+        );
+        assert!(private.ready.load(Ordering::Acquire));
+        assert!(!private.state.lock().unwrap().has_market_notice(id));
         assert!(drain_fills().is_empty());
+
+        if case == ScopedCorrection {
+            assert!(!requests.lock().unwrap().iter().any(|target| {
+                target.starts_with("/portfolio/fills?") && target.contains("order_id=order-a")
+            }));
+        }
 
         private.ws_client.stop().await.unwrap();
         http.abort();
