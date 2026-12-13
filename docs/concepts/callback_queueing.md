@@ -20,10 +20,10 @@ When an engine or component publishes an event, each subscribed component receiv
 The runtime delivers pending callbacks at the next **boundary point**, where the operation that
 published the event has completed.
 
-| Runtime  | Boundary points                                                         | Delivery at each point                                  |
-| -------- | ----------------------------------------------------------------------- | ------------------------------------------------------- |
-| Backtest | After each data point, each venue settling pass, and each timer handler | Every pending callback, before simulated time advances  |
-| Live     | Once on each turn of the event loop                                     | Up to 1,024 callbacks. The rest continue on later turns |
+| Runtime  | Boundary points                                                               | Delivery at each point                                 |
+| -------- | ----------------------------------------------------------------------------- | ------------------------------------------------------ |
+| Backtest | After each data point, each venue settling pass, and each timer handler       | Every pending callback, before simulated time advances |
+| Live     | At the start of each loop turn, with extra passes during order reconciliation | Up to 1,024 callback slots per drain pass              |
 
 Both runtimes follow these rules:
 
@@ -261,12 +261,16 @@ not sizing guidance, and have no configuration:
 | Measured storage of pending events     | 128 MiB   | Pending callbacks that hold large payloads                                                                      |
 | Callbacks caused by one original event | 1,048,576 | Components that publish in response to each other without end                                                   |
 
-Each publication counts once for each subscriber.
+Each publication counts once for each subscriber. While a callback from the queue runs, its slot
+still counts toward the pending limit. With all other slots free, it can queue at most 65,535 more.
 
-A live node delivers at most 1,024 callbacks between two messages. If each message queues more, such
-as a quote stream with more than 1,024 subscribed components, the surplus accumulates while messages
-wait. A sustained backlog then reaches the pending limit. At or below 1,024 callbacks for each
-message, the queue does not grow.
+A live node processes up to 1,024 callback slots at the start of each steady-state loop turn. It
+then handles at most one ready channel message. When no message is ready, it can continue draining
+on later turns.
+
+The drain keeps pace when each message and the callbacks it causes add at most 1,024 slots in total
+and other work adds none. A sustained stream that adds more slots per message can fill the queue.
+One example is a quote stream with more than 1,024 subscribed components.
 
 A limit failure is fatal for the run:
 
@@ -303,13 +307,12 @@ The delivery rules are the same in both runtimes. The boundary points differ:
 
 | Aspect                   | Backtest                                                                                                                          | Live                                                         |
 | ------------------------ | --------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------ |
-| Pending callbacks        | All delivered before simulated time advances                                                                                      | Up to 1,024 on each loop turn. A backlog delays delivery     |
+| Pending callbacks        | All delivered before simulated time advances                                                                                      | Up to 1,024 slots per drain pass. A backlog delays delivery  |
 | Cache ahead of the event | When the venue emits several events in one pass                                                                                   | When one operation applies several events, or callbacks wait |
 | Sequence                 | Publication order, driven by the replayed data. [Component order](#how-delivery-works) can change later publications between runs | Publication order. Independent inputs can interleave         |
 
 A live node applies several events in one operation when a venue report carries an order with its
-fills and when a batch cancel arrives. In other cases it handles one message on each loop turn and
-delivers up to 1,024 callbacks before the next message.
+fills and when a batch cancel arrives.
 
 A backtest therefore shows intermediate order states in the cache less often than a live venue. In
 the [first scenario](#order-accepted-and-filled-in-one-pass), the backtest handler finds the order
