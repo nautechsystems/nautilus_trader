@@ -32,7 +32,7 @@ use nautilus_core::{
     },
 };
 use nautilus_model::{
-    data::CustomData,
+    data::{Bar, CustomData},
     identifiers::ClientId,
     python::{data::PyNautilusDataType, instruments::instrument_any_to_pyobject},
 };
@@ -47,11 +47,11 @@ use ustr::Ustr;
 use crate::{
     actor::{
         DataActor, DataActorNative, ResponseScope, callbacks_queued,
-        data_actor::deliver_actor,
+        data_actor::handle_released_bars,
         indicators::Indicators,
         registry::{ActorEntry, DetachedCallback, try_get_actor_unchecked},
     },
-    component::{Component, ComponentAccessError},
+    component::ComponentAccessError,
     messages::data::{DataResponse, DataResponseEnvelope},
     msgbus::TypedHandler,
     python::{
@@ -198,7 +198,9 @@ where
             if current {
                 dispatch_completion(py, instance.as_ref(), wrapper, None);
                 dispatch_callback::<T>(actor_id, &scope, envelope, callback.as_ref());
-                release_held_bars::<T>(actor_id);
+                if let Some(mut actor) = try_get_actor_unchecked::<T>(&actor_id) {
+                    handle_released_bars(&mut *actor);
+                }
             }
 
             scope.leave();
@@ -557,6 +559,8 @@ enum ResponseStage {
 
 enum ResponseInvocation {
     Indicators(Box<Indicators>),
+    // Updates indicators with released bars that arrived before the last lifecycle transition
+    StaleBars(Box<Indicators>, Vec<Bar>),
     Payload,
     Completion,
     Callback,
@@ -627,11 +631,22 @@ where
                 }
                 ResponseStage::Release => {
                     self.stage = ResponseStage::Groups;
+                    let mut stale = Vec::new();
 
                     // The hold took every bar of its types published since it opened, so none queued
-                    // ahead of the response can overtake these
-                    while let Some(bar) = core.next_released_bar() {
-                        T::queue(self.actor_id, &bar, T::handle_bar);
+                    // ahead of the response can overtake these. Bars from before the last lifecycle
+                    // transition come first and update indicators only, like stale queued deliveries
+                    while let Some((bar, current)) = core.next_released_bar() {
+                        if current {
+                            T::queue(self.actor_id, &bar, T::handle_bar);
+                        } else {
+                            stale.push(bar);
+                        }
+                    }
+
+                    if !stale.is_empty() {
+                        let indicators = Box::new(core.indicators().clone());
+                        return Some(ResponseInvocation::StaleBars(indicators, stale));
                     }
                 }
                 ResponseStage::Groups => {
@@ -688,6 +703,13 @@ where
                     update_indicators(&indicators, &self.envelope);
                 }
             }
+            ResponseInvocation::StaleBars(indicators, bars) => {
+                for bar in &bars {
+                    if let Err(e) = indicators.handle_bar(bar) {
+                        log::error!("Held bar indicator update failed: {e}");
+                    }
+                }
+            }
             ResponseInvocation::Payload => {
                 let Some(instance) = upgrade_instance(self.instance.as_deref(), self.actor_id)
                 else {
@@ -737,18 +759,6 @@ where
                 }
             }
         });
-    }
-}
-
-// Delivers the live bars a completed request released, each through the live bar route
-fn release_held_bars<T>(actor_id: Ustr)
-where
-    T: DataActor + DataActorNative + Component + Debug + 'static,
-{
-    while let Some(bar) =
-        try_get_actor_unchecked::<T>(&actor_id).and_then(|actor| actor.core().next_released_bar())
-    {
-        deliver_actor(actor_id, &bar, "bar", T::handle_bar);
     }
 }
 

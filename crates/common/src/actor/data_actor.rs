@@ -55,7 +55,7 @@ use super::{
         ActorEntry, actor_exists, advance_lifecycle, reserve_actor, try_get_actor_unchecked,
     },
     storage::Payload,
-    warmup_buffer::WarmupBuffer,
+    warmup_buffer::BarWarmupBuffer,
 };
 #[cfg(feature = "defi")]
 use crate::defi;
@@ -1350,9 +1350,7 @@ pub trait DataActor {
             log_error(&e);
         }
 
-        while let Some(bar) = self.core().next_released_bar() {
-            self.handle_bar(&bar);
-        }
+        handle_released_bars(self);
 
         drop(scope);
         self.drain_request_groups();
@@ -3366,6 +3364,7 @@ where
         let core = self.core_mut();
         core.state = core.state.transition(&trigger)?;
         advance_lifecycle(address);
+        core.bar_warmup.advance_lifecycle();
 
         #[cfg(feature = "python")]
         if core.state == ComponentState::Disposed {
@@ -3470,7 +3469,7 @@ pub struct DataActorCore {
     indicators: Indicators,
     warning_events: AHashSet<String>, // TODO: TBD
     requests: RefCell<RequestLifecycle>,
-    bar_warmup: WarmupBuffer<Bar>,
+    bar_warmup: BarWarmupBuffer,
     signal_classes: AHashMap<String, String>,
     #[cfg(feature = "defi")]
     block_handlers: AHashMap<MStr<Topic>, Subscription<TypedHandler<Block>>>,
@@ -4423,7 +4422,7 @@ impl DataActorCore {
             indicators: Indicators::default(),
             warning_events: AHashSet::new(),
             requests: RefCell::new(RequestLifecycle::default()),
-            bar_warmup: WarmupBuffer::default(),
+            bar_warmup: BarWarmupBuffer::default(),
             signal_classes: AHashMap::new(),
             #[cfg(feature = "defi")]
             block_handlers: AHashMap::new(),
@@ -6271,8 +6270,9 @@ impl DataActorCore {
         self.check_registered();
         let bar_types = bar_types.into_bar_types()?;
         ensure_routable_bar_types(&bar_types, client_id.is_some())?;
+        // A composite bar type receives the bars of its standard bar type
         for bar_type in &bar_types {
-            self.bar_warmup.drop_held(bar_type);
+            self.bar_warmup.drop_held(bar_type.standard());
         }
         let retained = bar_types
             .into_iter()
@@ -6982,7 +6982,7 @@ impl DataActorCore {
         true
     }
 
-    pub(crate) fn next_released_bar(&self) -> Option<Bar> {
+    pub(crate) fn next_released_bar(&self) -> Option<(Bar, bool)> {
         self.bar_warmup.next_released()
     }
 
@@ -7099,7 +7099,7 @@ impl DataActorNative for DataActorCore {
     }
 }
 
-pub(crate) fn deliver_actor<T, E>(actor_id: Ustr, event: &E, route: &str, handler: fn(&mut T, &E))
+fn deliver_actor<T, E>(actor_id: Ustr, event: &E, route: &str, handler: fn(&mut T, &E))
 where
     T: DataActor + DataActorNative + Debug + 'static,
     E: Payload,
@@ -7147,10 +7147,26 @@ where
     T::queue(actor_id, event, handler)
 }
 
-// Clears the stale flag when the handler returns or unwinds
-struct StaleDelivery<'a, T: DataActorNative>(&'a mut T);
+/// Delivers to `actor` the live bars its completed `update_subscriptions` requests released.
+///
+/// A bar that arrived before the actor's last lifecycle transition skips author hooks, like a
+/// queued delivery admitted before it.
+pub(crate) fn handle_released_bars<T>(actor: &mut T)
+where
+    T: DataActor + DataActorNative + Component + ?Sized,
+{
+    while let Some((bar, current)) = actor.core().next_released_bar() {
+        let stale = actor.core().stale_delivery;
+        actor.core_mut().stale_delivery = !current;
+        StaleDelivery(&mut *actor).0.handle_bar(&bar);
+        actor.core_mut().stale_delivery = stale;
+    }
+}
 
-impl<T: DataActorNative> Drop for StaleDelivery<'_, T> {
+// Clears the stale flag when the handler returns or unwinds
+struct StaleDelivery<'a, T: DataActorNative + ?Sized>(&'a mut T);
+
+impl<T: DataActorNative + ?Sized> Drop for StaleDelivery<'_, T> {
     fn drop(&mut self) {
         self.0.core_mut().stale_delivery = false;
     }

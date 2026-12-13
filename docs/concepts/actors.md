@@ -499,18 +499,22 @@ receives in this order:
 
 Each response bar drops one held bar with the same bar type and `ts_event`, its live copy. Pending
 requests that name one bar type share its hold, which ends when the last of them completes.
-Unsubscribing from the bar type, including from `on_data_response`, drops the bars held so far.
-Reset, disposal, fault, and `release_subscriptions` drop the hold.
+Unsubscribing from the bar type or a composite bar type built on it, including from
+`on_data_response`, drops the bars held so far. Reset, disposal, fault, and `release_subscriptions`
+drop the hold. A held bar that arrived before the actor's last lifecycle transition, such as a stop
+and resume, reaches registered indicators but not `on_bar`.
 
-Held bars released together keep their arrival order, including across bar types. Live data that
-isn't held arrives as it is published, so it can reach the actor before held bars published
-earlier. That covers other data types, bars of other or non-time bar types, and bars of requests
-without the parameter. Under queued delivery, native actors receive held bars directly after
-`on_data_response`, while Python actors receive them after callbacks already queued.
+Each bar type's held bars keep their arrival order. Live data that isn't held arrives as it is
+published, so it can reach the actor before held bars published earlier. That covers other data
+types, bars of other or non-time bar types, and bars of requests without the parameter. Under queued
+delivery, native actors receive held bars directly after `on_data_response`. Python actors receive
+them after callbacks already queued, except that held bars from before a lifecycle transition
+update indicators directly.
 
 If 10,000 live bars of one bar type arrive before its requests complete, about seven days of
-one-minute bars, every request holding it fails before the held bars arrive. History that arrives
-later for a failed request is ignored.
+one-minute bars, every request holding it fails before the held bars arrive. Under queued delivery,
+live bars of that bar type that arrive while the failure waits to run are dropped. History that
+arrives later for a failed request is ignored.
 
 #### Python callbacks and joins
 

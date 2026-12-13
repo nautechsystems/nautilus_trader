@@ -9622,6 +9622,10 @@ fn warmup_other_bar_type() -> BarType {
     BarType::from_str("GBP/USD.SIM-1-MINUTE-LAST-INTERNAL").unwrap()
 }
 
+fn warmup_composite_bar_type() -> BarType {
+    BarType::from_str("AUD/USD.SIM-5-MINUTE-LAST-INTERNAL@1-MINUTE-EXTERNAL").unwrap()
+}
+
 fn warmup_tick_bar_type() -> BarType {
     BarType::from_str("AUD/USD.SIM-100-TICK-LAST-INTERNAL").unwrap()
 }
@@ -9678,7 +9682,7 @@ fn start_bar_warmup_actor(bar_types: &[BarType]) -> (Ustr, WarmupLog) {
     for bar_type in bar_types {
         actor
             .core_mut()
-            .register_indicator_for_bars(*bar_type, indicator.clone());
+            .register_indicator_for_bars(bar_type.standard(), indicator.clone());
         actor.subscribe_bars(*bar_type, None, None);
     }
 
@@ -9855,6 +9859,7 @@ fn test_update_subscriptions_bar_hold_limit_fails_request_before_releasing(
         Ok(false)
     );
     drop(queued_delivery);
+    publish_warmup_bar(bar_type, WARMUP_HOLD_LIMIT + 2);
 
     let log = log.borrow();
     assert_eq!(before_limit, 0);
@@ -9863,14 +9868,47 @@ fn test_update_subscriptions_bar_hold_limit_fails_request_before_releasing(
             .iter()
             .all(|entry| matches!(entry, Warmup::Response(true, Some(_))))
     );
-    let released: Vec<_> = (1..=WARMUP_HOLD_LIMIT + 1).flat_map(live).collect();
-    assert_eq!(log[requests..], released);
+    // Under queued delivery the bar after the limit arrives while the failure waits to run
+    let dropped = queued.then_some(WARMUP_HOLD_LIMIT + 1);
+    let delivered: Vec<_> = (1..=WARMUP_HOLD_LIMIT + 2)
+        .filter(|minute| Some(*minute) != dropped)
+        .flat_map(live)
+        .collect();
+    assert_eq!(log[requests..], delivered);
     let actor = get_actor_unchecked::<BarWarmupActor>(&actor_id);
     assert!(
         request_ids
             .iter()
             .all(|request_id| !actor.core.is_pending_request(request_id))
     );
+}
+
+#[rstest]
+fn test_update_subscriptions_bar_request_joining_full_hold_fails() {
+    let bar_type = warmup_time_bar_type();
+    let (actor_id, log) = start_bar_warmup_actor(&[bar_type]);
+    request_warmup_bars(&actor_id, bar_type, true);
+    let queued_delivery = super::QueuedCallbackScope::enter();
+
+    fill_warmup_hold(bar_type);
+    let late = request_warmup_bars(&actor_id, bar_type, true);
+    assert_eq!(
+        super::drain_callbacks(4 * WARMUP_HOLD_LIMIT as usize),
+        Ok(false)
+    );
+    drop(queued_delivery);
+    publish_warmup_bar(bar_type, WARMUP_HOLD_LIMIT + 1);
+
+    let log = log.borrow();
+    assert!(
+        log[..2]
+            .iter()
+            .all(|entry| matches!(entry, Warmup::Response(true, Some(_))))
+    );
+    let delivered: Vec<_> = (1..=WARMUP_HOLD_LIMIT + 1).flat_map(live).collect();
+    assert_eq!(log[2..], delivered);
+    let actor = get_actor_unchecked::<BarWarmupActor>(&actor_id);
+    assert!(!actor.core.is_pending_request(&late));
 }
 
 #[rstest]
@@ -9955,17 +9993,18 @@ fn test_update_subscriptions_bar_release_subscriptions_drops_held_bars(
 #[rstest]
 fn test_update_subscriptions_bar_unsubscribe_drops_held_bars(
     #[values(false, true)] from_response_hook: bool,
+    #[values(warmup_time_bar_type(), warmup_composite_bar_type())] subscribed: BarType,
 ) {
-    let bar_type = warmup_time_bar_type();
-    let (actor_id, log) = start_bar_warmup_actor(&[bar_type]);
+    let bar_type = subscribed.standard();
+    let (actor_id, log) = start_bar_warmup_actor(&[subscribed]);
     let request_id = request_warmup_bars(&actor_id, bar_type, true);
 
     publish_warmup_bar(bar_type, 4);
     let mut actor = get_actor_unchecked::<BarWarmupActor>(&actor_id);
     if from_response_hook {
-        actor.unsubscribe_on_response = Some(bar_type);
+        actor.unsubscribe_on_response = Some(subscribed);
     } else {
-        actor.unsubscribe_bars(bar_type, None, None);
+        actor.unsubscribe_bars(subscribed, None, None);
     }
     drop(actor);
     msgbus::send_response(
@@ -10003,24 +10042,49 @@ fn test_update_subscriptions_bar_requests_for_one_bar_type_share_a_hold() {
 }
 
 #[rstest]
-fn test_update_subscriptions_bar_request_releases_bar_types_in_arrival_order() {
-    let (aud, gbp) = (warmup_time_bar_type(), warmup_other_bar_type());
-    let (actor_id, log) = start_bar_warmup_actor(&[aud, gbp]);
-    let params = update_subscriptions_params(true);
-    let request_id = get_actor_unchecked::<BarWarmupActor>(&actor_id)
-        .request_bars(vec![aud, gbp], None, None, None, None, Some(params))
-        .unwrap();
+#[case::synchronous(false, false)]
+#[case::queued(true, false)]
+#[case::queued_response_before_transition(true, true)]
+fn test_update_subscriptions_bar_lifecycle_transition_skips_hook_for_held_bars(
+    #[case] queued: bool,
+    #[case] response_first: bool,
+) {
+    let bar_type = warmup_time_bar_type();
+    let (actor_id, log) = start_bar_warmup_actor(&[bar_type]);
+    let request_id = request_warmup_bars(&actor_id, bar_type, true);
+    let queued_delivery = queued.then(super::QueuedCallbackScope::enter);
+    let respond = || {
+        msgbus::send_response(
+            &request_id,
+            &warmup_bars_response(request_id, bar_type, &[1]),
+        );
+    };
 
-    publish_warmup_bar(aud, 4);
-    publish_warmup_bar(gbp, 5);
-    publish_warmup_bar(aud, 6);
-    publish_warmup_bar(gbp, 7);
-    msgbus::send_response_envelope(&DataResponseEnvelope::terminal(request_id, None));
+    publish_warmup_bar(bar_type, 4);
 
-    assert_eq!(
-        *log.borrow(),
-        [completed(None), live(4), live(5), live(6), live(7)].concat()
-    );
+    if response_first {
+        respond();
+    }
+    let mut actor = get_actor_unchecked::<BarWarmupActor>(&actor_id);
+    actor.stop().unwrap();
+    actor.resume().unwrap();
+    drop(actor);
+    publish_warmup_bar(bar_type, 5);
+
+    if !response_first {
+        respond();
+    }
+    assert_eq!(super::drain_callbacks(64), Ok(false));
+    drop(queued_delivery);
+
+    let expected = [
+        history(&[1]),
+        completed(None),
+        vec![Warmup::Indicator(4)],
+        live(5),
+    ]
+    .concat();
+    assert_eq!(*log.borrow(), expected);
 }
 
 #[rstest]

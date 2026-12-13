@@ -9661,6 +9661,10 @@ class BarWarmupActor:
         self.events = []
     def on_start(self):
         pass
+    def on_stop(self):
+        pass
+    def on_resume(self):
+        pass
     def on_bar(self, bar):
         self.events.append(("live", bar.ts_event // MINUTE))
     def on_historical_bars(self, bars):
@@ -9853,6 +9857,48 @@ def released(first, last):
     }
 
     #[rstest]
+    fn test_python_update_subscriptions_bar_lifecycle_transition_skips_hook_for_held_bars(
+        #[values(false, true)] queued: bool,
+        clock: Rc<RefCell<VirtualClock>>,
+        cache: Rc<RefCell<Cache>>,
+        trader_id: TraderId,
+        bar_type: BarType,
+    ) {
+        Python::initialize();
+        Python::attach(|py| {
+            let (actor, _module, events) =
+                start_python_bar_warmup(py, clock, cache, trader_id, bar_type);
+            let root = request_python_warmup_bars(py, &actor, bar_type);
+            let response = DataResponse::Bars(BarsResponse::new(
+                root,
+                ClientId::new("HISTORY"),
+                bar_type,
+                vec![python_warmup_bar(bar_type, 1)],
+                None,
+                None,
+                UnixNanos::from(47),
+                None,
+            ));
+            let envelope = DataResponseEnvelope::new(response, true, None);
+            let topic = get_bars_topic(bar_type);
+
+            respond(queued, || {
+                msgbus::publish_bar(topic, &python_warmup_bar(bar_type, 4));
+                actor.bind(py).call_method0("stop").unwrap();
+                actor.bind(py).call_method0("resume").unwrap();
+                msgbus::publish_bar(topic, &python_warmup_bar(bar_type, 5));
+                msgbus::send_response_envelope(&envelope);
+            });
+
+            assert_eq!(
+                events.repr().unwrap().to_string(),
+                "[('indicator', 1), ('history', [1]), ('response', True, None), \
+                 ('indicator', 4), ('indicator', 5), ('live', 5)]"
+            );
+        });
+    }
+
+    #[rstest]
     fn test_python_update_subscriptions_bar_hold_limit_fails_request_before_releasing(
         #[values(false, true)] queued: bool,
         clock: Rc<RefCell<VirtualClock>>,
@@ -9877,11 +9923,13 @@ def released(first, last):
             let pending = drain_callbacks(8 * HOLD_LIMIT as usize);
             drop(queued_delivery);
 
+            // Under queued delivery the bar after the limit arrives while the failure waits to run
+            let last = if queued { HOLD_LIMIT } else { HOLD_LIMIT + 1 };
             let first = events.get_item(0).unwrap();
             let released = module
                 .getattr("released")
                 .unwrap()
-                .call1((1, HOLD_LIMIT + 1))
+                .call1((1, last))
                 .unwrap();
             let rest = events
                 .get_item(pyo3::types::PySlice::new(py, 1, isize::MAX, 1))
