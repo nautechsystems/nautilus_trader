@@ -1061,7 +1061,7 @@ impl PrivateStream {
                 .flatten()
             {
                 // The scoped fill read can be newer than the order count.
-                if state.named_fill_ahead_of_order(fill, source) {
+                if state.named_fill_ahead_of_order(fill, source)? {
                     continue;
                 }
 
@@ -2118,9 +2118,13 @@ mod tests {
         QuietRetry,
         QuietMissingRow,
         QuietCombinedMissingRows,
+        StartupSmallDisputedFill,
+        StartupExtraFillNotice,
         QuietLaggingPosition,
         CoherentCountsLaggingPosition,
         EarlyScopedCorrection,
+        EarlyScopedAfterBookedFill,
+        EarlyScopedAfterBookedFillWithNewerCountTime,
         QuantityIncrease,
         UnprovedIncrease,
         UnmappedIncrease,
@@ -2146,9 +2150,15 @@ mod tests {
     #[case::quiet_retry(CorrectedFillRecovery::QuietRetry)]
     #[case::quiet_missing_row(CorrectedFillRecovery::QuietMissingRow)]
     #[case::quiet_combined_missing_rows(CorrectedFillRecovery::QuietCombinedMissingRows)]
+    #[case::startup_small_disputed_fill(CorrectedFillRecovery::StartupSmallDisputedFill)]
+    #[case::startup_extra_fill_notice(CorrectedFillRecovery::StartupExtraFillNotice)]
     #[case::quiet_lagging_position(CorrectedFillRecovery::QuietLaggingPosition)]
     #[case::coherent_counts_lagging_position(CorrectedFillRecovery::CoherentCountsLaggingPosition)]
     #[case::early_scoped_correction(CorrectedFillRecovery::EarlyScopedCorrection)]
+    #[case::early_scoped_after_booked_fill(CorrectedFillRecovery::EarlyScopedAfterBookedFill)]
+    #[case::early_scoped_after_booked_fill_with_newer_count_time(
+        CorrectedFillRecovery::EarlyScopedAfterBookedFillWithNewerCountTime
+    )]
     #[case::quantity_increase(CorrectedFillRecovery::QuantityIncrease)]
     #[case::unproved_increase(CorrectedFillRecovery::UnprovedIncrease)]
     #[case::unmapped_increase(CorrectedFillRecovery::UnmappedIncrease)]
@@ -2181,13 +2191,21 @@ mod tests {
 
         use self::CorrectedFillRecovery::*;
         use crate::{
-            execution::mutation::{Command, Mutation, PendingMutation},
+            execution::{
+                context::StartupCash,
+                mutation::{Command, Mutation, PendingMutation},
+            },
             http::{models::FixedPoint, parse::parse_instrument},
         };
 
         let terms_unavailable = matches!(case, UnprovedIncrease | UnmappedIncrease);
         let increase = matches!(case, QuantityIncrease | UnprovedIncrease | UnmappedIncrease);
         let earlier_fill = matches!(case, StaleOrderCount | ScopedOnlyConflict);
+        let startup_recovery = matches!(case, StartupSmallDisputedFill | StartupExtraFillNotice);
+        let scoped_after_booking = matches!(
+            case,
+            EarlyScopedAfterBookedFill | EarlyScopedAfterBookedFillWithNewerCountTime
+        );
         let lagging_position = matches!(case, QuietLaggingPosition | CoherentCountsLaggingPosition);
         let submitted = matches!(case, Submitted | SubmittedMissingFromLists);
         let quiet_retry = matches!(
@@ -2218,6 +2236,8 @@ mod tests {
         let accepted_at = timestamp(&Field::Value(accepted)).unwrap();
         let next_fill = jiff::Timestamp::from_second(now - 1).unwrap();
         let corrected_at = timestamp(&Field::Value(corrected_fill)).unwrap();
+        let distinct_fill =
+            jiff::Timestamp::from_millisecond(first_fill.as_millisecond() + 500).unwrap();
 
         let order_row = |client: &str, order: &str, filled: &str, remaining: &str, time| {
             let mut row = fixtures["order"]["order"].clone();
@@ -2266,6 +2286,42 @@ mod tests {
         let b_stale_with_fill = order_row("client-b", "order-b", "1.00", "1.00", corrected_fill);
         let b_filled = order_row("client-b", "order-b", "0.25", "1.75", corrected_fill);
         let b_filled_again = order_row("client-b", "order-b", "0.50", "1.50", next_fill);
+        let (startup_f, startup_g, startup_net) = if case == StartupSmallDisputedFill {
+            ("0.25", "0.75", "1.00")
+        } else {
+            ("0.75", "0.25", "1.25")
+        };
+        let startup_wrong = fill_row("noticed-fill", "order-b", startup_f, corrected_fill);
+        let startup_corrected = fill_row("noticed-fill", "order-a", startup_f, corrected_fill);
+        let startup_other = fill_row("other-fill", "order-b", startup_g, corrected_fill);
+        let startup_a = if case == StartupSmallDisputedFill {
+            order_row("client-a", "order-a", "0.25", "1.75", corrected_fill)
+        } else {
+            a_corrected.clone()
+        };
+        let startup_b = if case == StartupSmallDisputedFill {
+            &b_stale
+        } else {
+            &b_filled
+        }
+        .clone();
+        let booked = fill_row("unrelated-fill", "order-a", "0.50", first_fill);
+        let early_scoped = fill_row("noticed-fill", "order-a", "0.25", corrected_fill);
+        let early_wrong = fill_row("noticed-fill", "order-b", "0.25", corrected_fill);
+        let early_other = fill_row("other-fill", "order-b", "0.25", distinct_fill);
+        let a_stale_after_booking = order_row(
+            "client-a",
+            "order-a",
+            "0.50",
+            "1.50",
+            if case == EarlyScopedAfterBookedFillWithNewerCountTime {
+                corrected_fill
+            } else {
+                first_fill
+            },
+        );
+        let a_caught_up = order_row("client-a", "order-a", "0.75", "1.25", corrected_fill);
+        let b_early = order_row("client-b", "order-b", "0.25", "1.75", distinct_fill);
         let user_order = |mut row: Value, updated: jiff::Timestamp| {
             row["last_updated_ts_ms"] = updated.as_millisecond().into();
             KalshiWsEvent::Message {
@@ -2300,6 +2356,10 @@ mod tests {
         let mut balance = fixtures["balance"].clone();
         balance["balance_dollars"] = "100.0000".into();
 
+        if startup_recovery {
+            balance["updated_ts"] = now.into();
+        }
+
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let websocket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let transport = KalshiDataClientConfig {
@@ -2313,13 +2373,40 @@ mod tests {
         let pass = Arc::new(AtomicUsize::new(0));
         let current_pass = Arc::clone(&pass);
         let requests = Arc::new(Mutex::new(Vec::new()));
+        let balance_reads = Arc::new(AtomicUsize::new(0));
+        let balances = Arc::clone(&balance_reads);
         let server = serve_recovery(listener, Arc::clone(&requests), move |target| {
-            let pass = current_pass.load(Ordering::SeqCst);
-            let body = match target.split('?').next().unwrap() {
+            let path = target.split('?').next().unwrap();
+            let pass = if startup_recovery {
+                if path == "/portfolio/balance" {
+                    balances.fetch_add(1, Ordering::SeqCst) / 2
+                } else {
+                    balances.load(Ordering::SeqCst).saturating_sub(1) / 2
+                }
+            } else {
+                current_pass.load(Ordering::SeqCst)
+            };
+            let body = match path {
                 "/account/limits" => fixtures["limits"].clone(),
                 "/account/endpoint_costs" => fixtures["costs"].clone(),
                 "/portfolio/balance" => balance.clone(),
                 "/historical/cutoff" => fixtures["cutoff"].clone(),
+                "/portfolio/orders" if startup_recovery => {
+                    let a = match (pass, case) {
+                        (0..=1, StartupSmallDisputedFill) => &a_empty,
+                        (0..=1, _) => &a_first,
+                        _ => &startup_a,
+                    };
+                    json!({"orders": [a, &startup_b], "cursor": ""})
+                }
+                "/portfolio/orders" if scoped_after_booking => {
+                    let (a, b) = match pass {
+                        0..=1 => (&a_equal, &b_empty),
+                        2 => (&a_stale_after_booking, &b_early),
+                        _ => (&a_caught_up, &b_early),
+                    };
+                    json!({"orders": [a, b], "cursor": ""})
+                }
                 "/portfolio/orders" => {
                     let quiet = matches!((pass, case), (1, QuietRetry) | (1..=2, QuietMissingRow));
                     let a = match (if quiet { 0 } else { pass }, case) {
@@ -2390,6 +2477,44 @@ mod tests {
                     return (404, json!({}));
                 }
                 "/historical/orders" => fixtures["empty_orders"].clone(),
+                "/portfolio/fills" if startup_recovery => {
+                    let mut fills = Vec::new();
+
+                    if !target.contains("order_id=") {
+                        if pass < 2 {
+                            fills.push(&startup_wrong);
+                        } else {
+                            fills.extend([&startup_corrected, &startup_other]);
+                        }
+
+                        if case == StartupExtraFillNotice {
+                            fills.push(&unrelated);
+                        }
+                    }
+                    json!({"fills": fills, "cursor": ""})
+                }
+                "/portfolio/fills" if scoped_after_booking => {
+                    let fills = if target.contains("order_id=order-a") {
+                        match pass {
+                            2.. => vec![&booked, &early_scoped],
+                            _ => vec![&booked],
+                        }
+                    } else if target.contains("order_id=order-b") {
+                        if pass >= 2 {
+                            vec![&early_other]
+                        } else {
+                            Vec::new()
+                        }
+                    } else {
+                        match pass {
+                            0 => vec![&booked],
+                            1 => vec![&booked, &early_wrong],
+                            2 => vec![&booked, &early_other],
+                            _ => vec![&booked, &early_scoped, &early_other],
+                        }
+                    };
+                    json!({"fills": fills, "cursor": ""})
+                }
                 "/portfolio/fills" if target.contains("order_id=order-b") => {
                     let fills = match (pass, case) {
                         (0, ScopedConflict | ScopedOnlyConflict) => vec![&mismatched],
@@ -2458,6 +2583,7 @@ mod tests {
                         (_, StaleOrderCount | ScopedOnlyConflict) => vec![&unrelated, &corrected],
                         (_, ScopedCorrection) | (1, AccountedCorrection) => Vec::new(),
                         (_, AccountedCorrection) => vec![&other],
+                        _ => unreachable!("fill schedule handled by a separate response"),
                     };
                     json!({"fills": fills, "cursor": ""})
                 }
@@ -2469,6 +2595,7 @@ mod tests {
                     }
 
                     position["position_fp"] = match (pass, case) {
+                        (_, StartupSmallDisputedFill | StartupExtraFillNotice) => startup_net,
                         (_, OrdinaryEqualFills) => "1.00",
                         (0, StaleOrderCount | ScopedOnlyConflict) => "0.25",
                         (2, QuietMissingRow) => "2.25",
@@ -2487,6 +2614,16 @@ mod tests {
                         (_, _) => "1.00",
                     }
                     .into();
+
+                    if scoped_after_booking {
+                        let (net, updated) = match pass {
+                            0..=1 => ("0.50", first_fill),
+                            2 => ("0.75", distinct_fill),
+                            _ => ("1.00", corrected_fill),
+                        };
+                        position["position_fp"] = net.into();
+                        position["last_updated_ts"] = json!(updated);
+                    }
                     json!({"market_positions": [position], "event_positions": [], "cursor": ""})
                 }
                 "/portfolio/positions" | "/historical/positions" => {
@@ -2673,21 +2810,108 @@ mod tests {
         let (output, mut events) = tokio::sync::mpsc::unbounded_channel();
         private.emitter.set_sender(output);
         let (pending, mut receiver) = tokio::sync::mpsc::unbounded_channel();
-        let notice = KalshiWsEvent::Message {
+        let fill_notice = |trade, order, time: jiff::Timestamp| KalshiWsEvent::Message {
             generation: 0,
             message: serde_json::from_value(json!({
                 "type": "fill",
                 "sid": 0,
-                "msg": {"trade_id": "noticed-fill", "fill_id": "noticed-fill",
-                    "order_id": "order-a", "market_ticker": ticker,
+                "msg": {"trade_id": trade, "fill_id": trade,
+                    "order_id": order, "market_ticker": ticker,
                     "exchange_index": 3, "subaccount": 0,
-                    "ts_ms": corrected_fill.as_millisecond() + 1},
+                    "ts_ms": time.as_millisecond() + 1},
             }))
             .unwrap(),
         };
+        let notice = fill_notice("noticed-fill", "order-a", corrected_fill);
 
-        if case != MissingOpening {
+        if case == StartupExtraFillNotice {
+            pending
+                .send(fill_notice("unrelated-fill", "order-a", first_fill))
+                .unwrap();
+        }
+
+        if case != MissingOpening && !scoped_after_booking {
             pending.send(notice.clone()).unwrap();
+        }
+
+        if startup_recovery {
+            private.ready.store(false, Ordering::Release);
+            private.state.lock().unwrap().startup_cash = Some(StartupCash::new(accepted_at));
+            let state = Arc::clone(&private.state);
+            let ready = Arc::clone(&private.ready);
+            let (refresh, commands) = tokio::sync::mpsc::unbounded_channel();
+            let (startup, initialized) = tokio::sync::oneshot::channel();
+            let cancellation = CancellationToken::new();
+            let worker =
+                tokio::spawn(private.run(receiver, commands, cancellation.clone(), startup)); // tokio-import-ok
+            let started = tokio::time::timeout(Duration::from_secs(10), initialized)
+                .await
+                .unwrap_or_else(|_| {
+                    panic!(
+                        "startup timed out after requests: {:?}",
+                        requests.lock().unwrap()
+                    )
+                })
+                .unwrap();
+            let reads = balance_reads.load(Ordering::SeqCst) / 2;
+            assert!(
+                started.is_ok(),
+                "startup failed after {reads} reads: {started:?}"
+            );
+            assert_eq!(balance_reads.load(Ordering::SeqCst), 6);
+            let fills: Vec<_> = std::iter::from_fn(|| events.try_recv().ok())
+                .filter_map(|event| match event {
+                    ExecutionEvent::Order(OrderEventAny::Filled(fill)) => Some(fill),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(fills.len(), 2 + usize::from(case == StartupExtraFillNotice));
+            for (trade, venue, qty, time) in [
+                ("noticed-fill", "order-a", startup_f, corrected_fill),
+                ("other-fill", "order-b", startup_g, corrected_fill),
+                ("unrelated-fill", "order-a", "0.25", first_fill),
+            ]
+            .into_iter()
+            .take(fills.len())
+            {
+                assert!(fills.iter().any(|fill| {
+                    fill.trade_id == TradeId::from(trade)
+                        && fill.venue_order_id == VenueOrderId::from(venue)
+                        && fill.last_qty == Quantity::from(qty)
+                        && fill.ts_event == timestamp(&Field::Value(time)).unwrap()
+                }));
+            }
+            {
+                let state = state.lock().unwrap();
+                assert_eq!(
+                    state.positions[&id],
+                    startup_net.parse::<Decimal>().unwrap()
+                );
+                assert!(!state.has_market_notice(id));
+                assert!(ready.load(Ordering::Acquire));
+            }
+
+            refresh.send(PrivateStreamCommand::Refresh).unwrap();
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    match events.recv().await.unwrap() {
+                        ExecutionEvent::Account(_) => break,
+                        ExecutionEvent::Report(ExecutionReport::Position(_)) => {}
+                        event => panic!("unexpected replay event: {event:?}"),
+                    }
+                }
+            })
+            .await
+            .unwrap();
+            assert_eq!(balance_reads.load(Ordering::SeqCst), 8);
+            assert_eq!(
+                state.lock().unwrap().positions[&id],
+                startup_net.parse::<Decimal>().unwrap()
+            );
+            assert!(ready.load(Ordering::Acquire));
+            cancellation.cancel();
+            worker.await.unwrap();
+            return;
         }
 
         let position_reports = Cell::new(0);
@@ -2706,6 +2930,75 @@ mod tests {
         };
         let first = private.recover(&mut receiver).await;
         let fills = drain_fills();
+
+        if scoped_after_booking {
+            let check_fill =
+                |fills: Vec<nautilus_model::events::OrderFilled>, trade, venue, qty, time| {
+                    assert_eq!(fills.len(), 1);
+                    assert_eq!(fills[0].trade_id, TradeId::from(trade));
+                    assert_eq!(fills[0].venue_order_id, VenueOrderId::from(venue));
+                    assert_eq!(fills[0].last_qty, Quantity::from(qty));
+                    assert_eq!(fills[0].ts_event, timestamp(&Field::Value(time)).unwrap());
+                };
+            assert!(matches!(first, Ok(RecoveryOutcome::Complete)), "{first:?}");
+            check_fill(fills, "unrelated-fill", "order-a", "0.50", first_fill);
+
+            pending
+                .send(fill_notice("other-fill", "order-b", distinct_fill))
+                .unwrap();
+            pending.send(notice).unwrap();
+            pass.store(1, Ordering::SeqCst);
+            let wrong_owner = private.recover(&mut receiver).await;
+            assert!(
+                matches!(wrong_owner, Ok(RecoveryOutcome::Incomplete(_))),
+                "{wrong_owner:?}"
+            );
+            assert!(drain_fills().is_empty());
+
+            pass.store(2, Ordering::SeqCst);
+            let retry = private.recover(&mut receiver).await;
+            assert!(
+                matches!(retry, Ok(RecoveryOutcome::Incomplete(_))),
+                "{retry:?}"
+            );
+            check_fill(
+                drain_fills(),
+                "other-fill",
+                "order-b",
+                "0.25",
+                distinct_fill,
+            );
+            assert!(!private.ready.load(Ordering::Acquire));
+            {
+                let state = private.state.lock().unwrap();
+                assert_eq!(state.positions[&id], Decimal::new(75, 2));
+                let (notices, _) = state.fill_notices(private.emitter.account_id()).unwrap();
+                assert!(notices.contains_key(&TradeId::from("noticed-fill")));
+            }
+
+            pass.store(3, Ordering::SeqCst);
+            let caught_up = private.recover(&mut receiver).await;
+            assert!(
+                matches!(caught_up, Ok(RecoveryOutcome::Complete)),
+                "{caught_up:?}"
+            );
+            check_fill(
+                drain_fills(),
+                "noticed-fill",
+                "order-a",
+                "0.25",
+                corrected_fill,
+            );
+            assert!(private.ready.load(Ordering::Acquire));
+            assert_eq!(private.state.lock().unwrap().positions[&id], Decimal::ONE);
+            assert!(!private.state.lock().unwrap().has_market_notice(id));
+            assert!(matches!(
+                private.recover(&mut receiver).await,
+                Ok(RecoveryOutcome::Complete)
+            ));
+            assert!(drain_fills().is_empty());
+            return;
+        }
 
         if case == MissingOpening {
             assert!(first.unwrap_err().is::<RecoveryContextError>());

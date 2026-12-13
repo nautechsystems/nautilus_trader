@@ -1273,10 +1273,34 @@ impl PrivateState {
         Ok((notice, booked))
     }
 
-    pub(super) fn named_fill_ahead_of_order(&self, fill: &Fill, order: &VenueOrder) -> bool {
-        fill.count_fp.0 > order.fill_count_fp.0
-            && FillNotice::for_fill(&self.notices_fills, fill)
-                .is_some_and(|notice| notice.order.is_some() && notice.matches_fill(fill))
+    pub(super) fn named_fill_ahead_of_order(
+        &self,
+        fill: &Fill,
+        source: &VenueOrder,
+    ) -> anyhow::Result<bool> {
+        let id = TradeId::new_checked(&fill.fill_id)?;
+        let Some(venue_id) = self
+            .notices_fills
+            .get(&id)
+            .filter(|notice| notice.matches_fill(fill))
+            .and_then(|notice| notice.order)
+        else {
+            return Ok(false);
+        };
+
+        let booked = self
+            .bindings
+            .get(&venue_id)
+            .and_then(|client_id| self.orders.get(client_id))
+            .map(|context| &context.order)
+            .filter(|order| !order.trade_ids().contains(&&id))
+            .map_or(Decimal::ZERO, |order| order.filled_qty().as_decimal());
+        let remaining = source
+            .fill_count_fp
+            .0
+            .checked_sub(booked)
+            .context("remaining Kalshi fill count overflow")?;
+        Ok(fill.count_fp.0 > remaining)
     }
 
     pub(super) fn has_named_fill_notice(&self, instrument_id: InstrumentId) -> bool {
@@ -1304,11 +1328,15 @@ impl PrivateState {
         let mut quantities = HashMap::<_, Decimal>::new();
 
         for fill in &snapshot.fills {
-            let ahead_of_count = snapshot
+            let ahead_of_count = match snapshot
                 .orders
                 .iter()
                 .find(|source| source.order_id == fill.order_id)
-                .is_some_and(|source| self.named_fill_ahead_of_order(fill, source));
+            {
+                Some(source) => self.named_fill_ahead_of_order(fill, source)?,
+                None => false,
+            };
+
             if (ahead_of_count || self.mismatched_fill(fill, account_id)?)
                 && fill.count_fp.0 > Decimal::ZERO
                 && let Some((venue_id, side)) =
@@ -2458,11 +2486,19 @@ impl PrivateState {
                     return Ok(*prior);
                 }
 
-                // An unexplained count gap can require another read before any effects apply.
-                anyhow::ensure!(
-                    !gap.is_some_and(|gap| gap.contains(residual)),
-                    IncompleteFillCoverage
-                );
+                if let Some(gap) = gap {
+                    // The gaps can overlap. Their outer bound justifies a retry without applying effects.
+                    let buys = gap
+                        .buys
+                        .checked_add(missing.map_or(Decimal::ZERO, |missing| missing.buys))
+                        .context("missing buy fill overflow")?;
+                    let sells = gap
+                        .sells
+                        .checked_add(missing.map_or(Decimal::ZERO, |missing| missing.sells))
+                        .context("missing sell fill overflow")?;
+
+                    anyhow::ensure!(!(sells..=buys).contains(&residual), IncompleteFillCoverage);
+                }
             }
         }
 
