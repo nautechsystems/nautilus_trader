@@ -5436,6 +5436,95 @@ mod serial_tests {
         assert!(expires_in > 0, "{expires_in}");
     }
 
+    /// A currency write the writer cannot access discards only the instrument stored with it, and
+    /// leaves the buffered writes around it in place. With `defi`, an instrument write runs its own
+    /// checked transaction before the buffer.
+    #[cfg(not(feature = "defi"))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_refused_instrument_currency_write_keeps_other_buffered_writes() {
+        let _guard = redis_test_mutex().lock().await;
+        let mut con = create_redis_connection("currency-acl-test", &redis_cache_config())
+            .await
+            .unwrap();
+        let username = format!("currency-acl-test-{}", UUID4::new());
+        let password = UUID4::new().to_string();
+        let trader_id = TraderId::from(format!("CURRENCY-ACL-{}", UUID4::new()));
+        let trader_key = format!("trader-{trader_id}");
+        redis::cmd("ACL")
+            .arg("SETUSER")
+            .arg(&username)
+            .arg("on")
+            .arg(format!(">{password}"))
+            .arg(format!("~{trader_key}:general:*"))
+            .arg(format!("~{trader_key}:instruments:*"))
+            .arg(&["+info", "+set", "+multi", "+exec"])
+            .exec_async(&mut con)
+            .await
+            .unwrap();
+
+        let config = RedisCacheConfig {
+            username: Some(username.clone()),
+            password: Some(password),
+            ..redis_cache_config()
+        };
+        let cache_config = CacheConfig {
+            buffer_interval_ms: Some(60_000),
+            ..Default::default()
+        };
+        let database = RedisCacheDatabase::new(trader_id, UUID4::new(), cache_config, config)
+            .await
+            .unwrap();
+        let mut adapter = RedisCacheDatabaseAdapter { database };
+        let instrument = instrument_quoted_in(unregistered_currency("ZZLX1"));
+        adapter
+            .database
+            .insert(
+                "general:before".to_string(),
+                Some(vec![Bytes::from_static(b"before")]),
+            )
+            .unwrap();
+        adapter.add_instrument(&instrument).unwrap();
+        adapter
+            .database
+            .insert(
+                "general:after".to_string(),
+                Some(vec![Bytes::from_static(b"after")]),
+            )
+            .unwrap();
+
+        let closed = adapter.close();
+
+        let removed: usize = redis::cmd("ACL")
+            .arg("DELUSER")
+            .arg(&username)
+            .query_async(&mut con)
+            .await
+            .unwrap();
+        let mut keys: Vec<String> = con.keys(format!("{trader_key}:*")).await.unwrap();
+        keys.sort();
+
+        if !keys.is_empty() {
+            con.del::<_, ()>(&keys).await.unwrap();
+        }
+
+        assert_eq!(removed, 1);
+        assert_eq!(
+            keys,
+            vec![
+                format!("{trader_key}:general:after"),
+                format!("{trader_key}:general:before"),
+            ]
+        );
+        let error = format!(
+            "{:#}",
+            closed.expect_err("the refused instrument write must surface")
+        );
+        assert!(
+            error.contains(&format!("{trader_key}:instruments:{}", instrument.id())),
+            "{error}"
+        );
+    }
+
     /// A code containing the key delimiter round-trips through the bulk load.
     ///
     /// Hyperliquid HIP-3 base currencies look like `xyz:TSLA`, so the code is read from the whole

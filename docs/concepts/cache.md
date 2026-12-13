@@ -283,7 +283,9 @@ write access to the `<trader_key>:currencies:*` keys. `SET NX` needs that access
 currency is already stored. The cache ignores existing duplicate IDs on reload and removes them on
 the next persisted purge. A purge replaces the list in a single transaction. If an account uses a
 currency that the process has yet to register, a purge also needs `SCAN` and `MGET` access to the
-stored currency definitions.
+stored currency definitions. Instrument writers need the same write access to the currency keys.
+Each instrument is stored in its own transaction with the currencies it references, so a refused
+currency write fails only that instrument.
 
 Keep `purge_from_database=False` until all readers of the Redis cache run NautilusTrader 2.0.0
 or later. If the setting is already enabled, disable it before a rolling upgrade. This pauses

@@ -1172,28 +1172,34 @@ async fn drain_buffer(
             DatabaseOperation::Defi { .. } => unreachable!("DeFi writes execute before buffering"),
             DatabaseOperation::Close => panic!("Close command should not be drained"),
             DatabaseOperation::Flush(_) => panic!("Flush command should not be drained"),
-            operation => {
-                let result = insert_missing_currencies(
+            operation if msg.currencies.is_empty() => {
+                match append_pipeline_command(
                     &mut pipe,
                     trader_key,
-                    config.encoding,
-                    &msg.currencies,
-                )
-                .and_then(|()| {
-                    append_pipeline_command(
-                        &mut pipe,
-                        trader_key,
-                        collection,
-                        &key,
-                        &operation,
-                        msg.payload,
-                    )
-                });
-
-                match result {
+                    collection,
+                    &key,
+                    &operation,
+                    msg.payload,
+                ) {
                     Ok(()) => has_pending_ops = true,
                     Err(e) => writer.record_error(e),
                 }
+            }
+            operation => {
+                flush_pending_pipeline(writer, &mut pipe, &mut has_pending_ops).await;
+                let result = match record_pipeline(
+                    trader_key,
+                    config.encoding,
+                    collection,
+                    &key,
+                    &operation,
+                    msg.payload,
+                    &msg.currencies,
+                ) {
+                    Ok(record) => writer.write_pipeline(&record).await,
+                    Err(e) => Err(e),
+                };
+                writer.record_result(result.with_context(|| format!("Failed to persist {key}")));
             }
         }
     }
@@ -1533,6 +1539,26 @@ fn insert(pipe: &mut Pipeline, collection: &str, key: &str, value: &[Bytes]) -> 
         }
         _ => anyhow::bail!("Unsupported operation: `insert` for collection '{collection}'"),
     }
+}
+
+/// Returns the transaction that stores a record with the currencies it references.
+///
+/// Redis discards a whole transaction when it refuses a queued command, such as a currency write the
+/// writer has no access to, so this transaction holds no unrelated writes.
+fn record_pipeline(
+    trader_key: &str,
+    encoding: SerializationEncoding,
+    collection: &str,
+    key: &str,
+    operation: &DatabaseOperation,
+    payload: Option<Vec<Bytes>>,
+    currencies: &[Currency],
+) -> anyhow::Result<Pipeline> {
+    let mut pipe = redis::pipe();
+    pipe.atomic();
+    insert_missing_currencies(&mut pipe, trader_key, encoding, currencies)?;
+    append_pipeline_command(&mut pipe, trader_key, collection, key, operation, payload)?;
+    Ok(pipe)
 }
 
 /// Adds to a record's transaction the currencies it references that the database does not hold, so
