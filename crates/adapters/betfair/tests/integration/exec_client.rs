@@ -6658,15 +6658,15 @@ async fn test_ocm_multiple_incremental_fills_emits_one_report_per_step() {
 
     client.connect().await.unwrap();
 
-    while rx.try_recv().is_ok() {}
-
     let mut fill_reports = 0;
 
     for _ in 0..20 {
         match tokio::time::timeout(Duration::from_secs(3), rx.recv()).await {
-            Ok(Some(ExecutionEvent::Report(ExecutionReport::Fill(_)))) => {
-                fill_reports += 1;
-                if fill_reports >= 3 {
+            Ok(Some(ExecutionEvent::Report(ExecutionReport::OrderWithFills(_, fills)))) => {
+                assert_eq!(fills.len(), 1);
+                fill_reports += fills.len();
+
+                if fill_reports == 3 {
                     break;
                 }
             }
@@ -6716,13 +6716,11 @@ async fn test_ocm_duplicate_frame_dedupes_fill_report() {
 
     client.connect().await.unwrap();
 
-    while rx.try_recv().is_ok() {}
-
     let mut fill_reports = 0;
 
     while let Ok(Some(event)) = tokio::time::timeout(Duration::from_secs(2), rx.recv()).await {
-        if matches!(event, ExecutionEvent::Report(ExecutionReport::Fill(_))) {
-            fill_reports += 1;
+        if let ExecutionEvent::Report(ExecutionReport::OrderWithFills(_, fills)) = event {
+            fill_reports += fills.len();
         }
     }
 
@@ -11320,15 +11318,16 @@ async fn test_ocm_duplicate_terminal_event_is_deduped() {
 
     client.connect().await.unwrap();
 
-    while rx.try_recv().is_ok() {}
-
     let mut order_status_reports = 0;
     let mut fill_reports = 0;
 
     while let Ok(Some(event)) = tokio::time::timeout(Duration::from_secs(2), rx.recv()).await {
         match event {
             ExecutionEvent::Report(ExecutionReport::Order(_)) => order_status_reports += 1,
-            ExecutionEvent::Report(ExecutionReport::Fill(_)) => fill_reports += 1,
+            ExecutionEvent::Report(ExecutionReport::OrderWithFills(_, fills)) => {
+                order_status_reports += 1;
+                fill_reports += fills.len();
+            }
             _ => {}
         }
     }

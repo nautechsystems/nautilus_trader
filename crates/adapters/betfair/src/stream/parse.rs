@@ -273,6 +273,7 @@ struct FillLot {
     quantity: Decimal,
     price: Price,
     accounting_px: Price,
+    untracked_ts_event: Option<UnixNanos>,
 }
 
 /// One cumulative per-fill allocation derived from Betfair's cumulative `sv`.
@@ -465,6 +466,7 @@ impl FillTracker {
                 quantity: fill_qty,
                 price: last_px,
                 accounting_px: last_px,
+                untracked_ts_event: None,
             });
 
         Some((trade_id, last_qty, last_px))
@@ -537,6 +539,35 @@ impl FillTracker {
         self.fill_lots
             .get(bet_id)
             .is_some_and(|lots| !lots.is_empty())
+    }
+
+    pub(crate) fn record_untracked_fill(&mut self, bet_id: &str, fill: &FillReport) {
+        if let Some(lot) = self
+            .fill_lots
+            .get_mut(bet_id)
+            .and_then(|lots| lots.last_mut())
+            && lot.trade_id == fill.trade_id
+        {
+            lot.untracked_ts_event = Some(fill.ts_event);
+        }
+    }
+
+    pub(crate) fn untracked_fill_lots(
+        &self,
+        bet_id: &str,
+    ) -> impl Iterator<Item = (TradeId, Decimal, Price, UnixNanos)> + '_ {
+        self.fill_lots
+            .get(bet_id)
+            .into_iter()
+            .flatten()
+            .filter_map(|lot| {
+                lot.untracked_ts_event
+                    .map(|ts_event| (lot.trade_id, lot.quantity, lot.price, ts_event))
+            })
+    }
+
+    pub(crate) fn gross_matched(&self, bet_id: &str) -> Decimal {
+        self.filled_qty.get(bet_id).copied().unwrap_or_default()
     }
 
     /// Returns whether a cumulative Betfair void update has not yet been applied.
@@ -643,6 +674,7 @@ impl FillTracker {
                 quantity: normalize_betfair_quantity(quantity),
                 price,
                 accounting_px: price,
+                untracked_ts_event: None,
             });
         }
         let gross_filled = lots.iter().map(|lot| lot.quantity).sum();

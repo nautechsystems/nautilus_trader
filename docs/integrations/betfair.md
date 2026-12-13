@@ -310,8 +310,13 @@ Startup:
 1. Connect the HTTP client and fetch initial account funds.
 2. Seed OCM state from cached orders.
 3. Connect the Betfair execution stream and subscribe to order updates.
-4. Generate order and fill reports from the same `listCurrentOrders` observations.
-5. Reconcile order and fill reports into the execution engine.
+4. Handle the initial order stream image before marking the subscription ready.
+5. Generate order and fill reports from the same `listCurrentOrders` observations.
+6. Reconcile order and fill reports into the execution engine.
+
+When the REST snapshot includes a queued fill for an untracked bet, reconciliation uses the trade
+ID from the order stream. If the snapshot trails a queued fill for a cached order, startup
+reconciliation applies the queued fill and skips the stale status.
 
 Cached open orders with venue identity are restored as already accepted. The adapter also restores
 retained identity for up to 10,000 recent closed cached orders. Neither path emits another
@@ -655,6 +660,8 @@ markets excluded from the filter miss live fill and cancel updates from the stre
 
 The adapter handles several edge cases when processing fills from the stream:
 
+- **Untracked bets**: the adapter sends each fill with its order status. The status supplies the
+  order type, full size, and any limit price when the engine creates the order.
 - **Incremental fills**: Betfair reports cumulative matched sizes per Bet ID. The adapter tracks a
   separate fill cursor for every current or historical Bet ID and restores those cursors from
   cached events during reconciliation.

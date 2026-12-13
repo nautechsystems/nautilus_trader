@@ -35,6 +35,7 @@
 
 use std::{
     cell::RefCell,
+    fmt::Debug,
     net::SocketAddr,
     rc::Rc,
     sync::{
@@ -45,7 +46,10 @@ use std::{
 };
 
 use nautilus_betfair::{
-    common::consts::{BETFAIR, BETFAIR_VENUE, METHOD_CANCEL_ORDERS, METHOD_PLACE_ORDERS},
+    common::consts::{
+        BETFAIR, BETFAIR_VENUE, METHOD_CANCEL_ORDERS, METHOD_GET_ACCOUNT_FUNDS,
+        METHOD_LIST_CURRENT_ORDERS, METHOD_PLACE_ORDERS,
+    },
     config::BetfairExecutionClientConfig,
     execution::BetfairExecutionClient,
 };
@@ -62,12 +66,15 @@ use nautilus_live::{
     ExecutionClientCore,
     builder::LiveNodeBuilder,
     config::{LiveExecutionEngineConfig, LiveNodeConfig},
-    node::{LiveNode, NodeState},
+    node::{LiveNode, NodeRunMode, NodeState},
 };
 use nautilus_model::{
-    enums::{AccountType, OmsType, OrderSide, OrderStatus, OrderType, TimeInForce},
+    enums::{AccountType, OmsType, OrderSide, OrderStatus, OrderType, PositionSide, TimeInForce},
     events::{OrderAccepted, OrderCanceled, OrderFillVoided, OrderFilled, OrderRejected},
-    identifiers::{AccountId, ClientId, ClientOrderId, InstrumentId, StrategyId, TraderId},
+    identifiers::{
+        AccountId, ClientId, ClientOrderId, InstrumentId, StrategyId, TradeId, TraderId,
+        VenueOrderId,
+    },
     instruments::{Instrument, InstrumentAny, stubs::betting},
     orders::{Order, OrderTestBuilder},
     types::{Currency, Price, Quantity},
@@ -78,11 +85,13 @@ use nautilus_trading::{
 };
 use rstest::rstest;
 use rust_decimal::Decimal;
+use serde_json::Value;
 use tokio::{io::AsyncWriteExt, net::TcpListener};
 
 use crate::common::{
-    MockState, accept_and_activate, create_test_http_client, load_fixture, load_json_fixture,
-    plain_stream_config, start_mock_http, start_mock_stream, test_credential,
+    MockResponseGate, MockState, accept_and_activate_with_order_image, create_test_http_client,
+    load_fixture, load_json_fixture, plain_stream_config, start_mock_http, start_mock_stream,
+    test_credential, wait_for_mock_state,
 };
 
 const TRADER_ID: &str = "TESTER-001";
@@ -241,6 +250,26 @@ nautilus_strategy!(SubmitLimitOnStart, {
     }
 });
 
+struct CheckExposureOnStart {
+    core: StrategyCore,
+    check_exposure: Rc<dyn Fn()>,
+}
+
+impl Debug for CheckExposureOnStart {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(stringify!(CheckExposureOnStart))
+    }
+}
+
+impl DataActor for CheckExposureOnStart {
+    fn on_start(&mut self) -> anyhow::Result<()> {
+        (self.check_exposure)();
+        Ok(())
+    }
+}
+
+nautilus_strategy!(CheckExposureOnStart);
+
 // Accepts and authenticates the mock order stream, then writes OCM frames on demand. Mirrors the
 // seam harness `StreamFeeder`; kept local so the node target stays independent of the harness.
 struct StreamFeeder {
@@ -249,10 +278,15 @@ struct StreamFeeder {
 
 impl StreamFeeder {
     fn spawn(listener: TcpListener) -> Self {
+        Self::spawn_with_order_image(listener, None)
+    }
+
+    fn spawn_with_order_image(listener: TcpListener, order_image: Option<Value>) -> Self {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
 
         tokio::spawn(async move {
-            let (_reader, mut write_half) = accept_and_activate(&listener).await;
+            let (_reader, mut write_half) =
+                accept_and_activate_with_order_image(&listener, order_image).await;
 
             while let Some(frame) = rx.recv().await {
                 write_half
@@ -265,19 +299,29 @@ impl StreamFeeder {
     }
 
     fn feed(&self, fixture_rel_path: &str) {
-        let mut frame = load_json_fixture(fixture_rel_path);
+        self.feed_frame(load_json_fixture(fixture_rel_path));
+    }
+
+    fn feed_frame(&self, mut frame: Value) {
         frame["id"] = 2.into();
         self.tx.send(frame.to_string()).unwrap();
     }
 }
 
-fn build_node(name: &str, http_addr: SocketAddr, stream_port: u16) -> LiveNode {
+fn build_node(
+    name: &str,
+    http_addr: SocketAddr,
+    stream_port: u16,
+    reconciliation: bool,
+    reconciliation_lookback_mins: Option<u32>,
+) -> LiveNode {
     let trader_id = TraderId::from(TRADER_ID);
     let config = LiveNodeConfig {
         environment: Environment::Live,
         trader_id,
         exec_engine: LiveExecutionEngineConfig {
-            reconciliation: false,
+            reconciliation,
+            reconciliation_lookback_mins,
             ..Default::default()
         },
         delay_post_stop: Duration::from_millis(50),
@@ -338,7 +382,7 @@ async fn node_boots_connects_and_stops_clean() {
     let (stream_port, listener) = start_mock_stream().await;
     let _feeder = StreamFeeder::spawn(listener);
 
-    let mut node = build_node("BetfairNodeSmoke", addr, stream_port);
+    let mut node = build_node("BetfairNodeSmoke", addr, stream_port, false, None);
     let handle = node.handle();
 
     let stop_handle = handle.clone();
@@ -359,6 +403,193 @@ async fn node_boots_connects_and_stops_clean() {
 }
 
 #[rstest]
+#[case::matching((4, 4), "2021-04-01T00:21:33.000Z", &["228302937743-4.00"], false, None)]
+#[case::advanced((8, 8), "2021-04-01T00:21:34.000Z", &["228302937743-4.00", "228302937743-8.00"], false, None)]
+#[case::overlapping((6, 6), "2021-04-01T00:21:33.000Z", &["228302937743-4.00", "228302937743-6.00"], true, None)]
+#[case::overlapping_advanced((8, 8), "2021-04-01T00:21:34.000Z", &["228302937743-4.00", "228302937743-6.00", "228302937743-8.00"], true, None)]
+#[case::overlapping_stale((5, 6), "2021-04-01T00:21:33.000Z", &["228302937743-4.00", "228302937743-6.00"], true, None)]
+#[case::overlapping_bounded((6, 6), "2021-04-01T00:21:33.000Z", &["228302937743-4.00", "228302937743-6.00"], true, Some(1))]
+#[tokio::test]
+async fn startup_reconciles_partially_matched_external_bet(
+    #[case] matched_quantities: (u64, u64),
+    #[case] matched_date: &str,
+    #[case] trade_ids: &[&str],
+    #[case] stream_overlaps_rest: bool,
+    #[case] reconciliation_lookback_mins: Option<u32>,
+    #[values(NodeRunMode::Hosted, NodeRunMode::Owned)] mode: NodeRunMode,
+    #[values(true, false)] has_customer_order_ref: bool,
+) {
+    let (rest_matched, expected_matched) = matched_quantities;
+    let (addr, mock_state) = start_mock_http().await;
+    let (stream_port, listener) = start_mock_stream().await;
+    let mut image = load_json_fixture("stream/ocm_harness_partial_fill.json");
+    let mut snapshot =
+        load_json_fixture("rest/list_current_orders_harness_open.json")["result"].clone();
+    let bet = &mut snapshot["currentOrders"][0];
+    bet["sizeMatched"] = rest_matched.into();
+    bet["sizeRemaining"] = (10 - rest_matched).into();
+    bet["averagePriceMatched"] = 3.into();
+    bet["matchedDate"] = matched_date.into();
+
+    if !has_customer_order_ref {
+        image["oc"][0]["orc"][0]["uo"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("rfo");
+        bet.as_object_mut().unwrap().remove("customerOrderRef");
+    }
+
+    mock_state
+        .betting_overrides
+        .lock()
+        .insert(METHOD_LIST_CURRENT_ORDERS.to_string(), snapshot);
+    let feeder = StreamFeeder::spawn_with_order_image(listener, Some(image));
+    let mut node = build_node(
+        "BetfairNodeStartupReconciliation",
+        addr,
+        stream_port,
+        true,
+        reconciliation_lookback_mins,
+    );
+    let handle = node.handle();
+    let cache = node.kernel().cache.clone();
+    let trade_ids: Vec<_> = trade_ids.iter().copied().map(TradeId::from).collect();
+
+    let client_order_id = if has_customer_order_ref {
+        CLIENT_ORDER_ID
+    } else {
+        "228302937743"
+    };
+
+    let assert_exposure: Rc<dyn Fn()> = Rc::new(move || {
+        let cache = cache.borrow();
+        let orders = cache.orders(None, None, None, None, None);
+
+        let [order] = orders.as_slice() else {
+            panic!("expected one external order, found {}", orders.len());
+        };
+
+        assert_eq!(
+            order.client_order_id(),
+            ClientOrderId::from(client_order_id)
+        );
+        assert_eq!(
+            order.venue_order_id(),
+            Some(VenueOrderId::from("228302937743"))
+        );
+        assert_eq!(order.order_type(), OrderType::Limit);
+        assert_eq!(order.order_side(), OrderSide::Sell);
+        assert_eq!(order.price(), Some(Price::from("3.0")));
+        assert_eq!(order.quantity(), Quantity::from(10));
+        assert_eq!(order.status(), OrderStatus::PartiallyFilled);
+        assert_eq!(order.filled_qty(), Quantity::from(expected_matched));
+        assert_eq!(order.leaves_qty(), Quantity::from(10 - expected_matched));
+        assert_eq!(order.trade_ids(), trade_ids.iter().collect::<Vec<_>>());
+
+        let positions = cache.positions_open(None, None, None, None, None);
+
+        let [position] = positions.as_slice() else {
+            panic!("expected one open position, found {}", positions.len());
+        };
+
+        assert_eq!(order.position_id(), Some(position.id));
+        assert_eq!(position.side, PositionSide::Short);
+        assert_eq!(position.quantity, Quantity::from(expected_matched));
+        assert_eq!(position.trade_ids, trade_ids.iter().copied().collect());
+    });
+
+    node.add_strategy(CheckExposureOnStart {
+        core: StrategyCore::new(StrategyConfig {
+            strategy_id: Some(StrategyId::from(STRATEGY_ID)),
+            ..Default::default()
+        }),
+        check_exposure: Rc::clone(&assert_exposure),
+    })
+    .unwrap();
+
+    let orders_gate = stream_overlaps_rest.then(|| {
+        let gate = MockResponseGate {
+            method: METHOD_LIST_CURRENT_ORDERS.to_string(),
+            waiters: Arc::default(),
+            semaphore: Arc::new(tokio::sync::Semaphore::new(0)),
+        };
+
+        *mock_state.betting_response_gate.lock() = Some(gate.clone());
+        gate
+    });
+
+    let driver = async {
+        if let Some(gate) = orders_gate {
+            wait_for_mock_state(&mock_state, "startup order snapshot request", |_| {
+                gate.waiters.load(Ordering::Relaxed) == 1
+            })
+            .await;
+
+            let account_gate = MockResponseGate {
+                method: METHOD_GET_ACCOUNT_FUNDS.to_string(),
+                waiters: Arc::default(),
+                semaphore: Arc::new(tokio::sync::Semaphore::new(1)),
+            };
+
+            *mock_state.accounts_response_gate.lock() = Some(account_gate.clone());
+
+            let mut followup = load_json_fixture("stream/ocm_harness_fill_six.json");
+            if !has_customer_order_ref {
+                followup["oc"][0]["orc"][0]["uo"][0]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("rfo");
+            }
+
+            // The unrelated void triggers an account refresh after the fill is queued
+            let mut marker = load_json_fixture("stream/ocm_harness_void.json");
+            marker["oc"][0]["id"] = "1.99".into();
+            marker["oc"][0]["orc"][0]["uo"][0]["id"] = "229430281339".into();
+            marker["oc"][0]["orc"][0]["uo"][0]["rfo"] = "VOID-MARKER".into();
+            followup["oc"]
+                .as_array_mut()
+                .unwrap()
+                .push(marker["oc"][0].clone());
+            feeder.feed_frame(followup);
+
+            wait_for_mock_state(
+                &mock_state,
+                "account refresh after the overlapping fill",
+                |_| account_gate.waiters.load(Ordering::Relaxed) == 1,
+            )
+            .await;
+            mock_state.betting_response_gate.lock().take();
+            gate.semaphore.add_permits(1);
+        }
+
+        wait_until_async(|| async { handle.state() == NodeState::Running }, DEADLINE).await;
+        handle.stop();
+    };
+
+    let run = async {
+        match mode {
+            NodeRunMode::Hosted => node.run_with_mode(mode).await,
+            NodeRunMode::Owned => node.run().await,
+        }
+    };
+
+    let (result, ()) = tokio::time::timeout(RUN_TIMEOUT, async { tokio::join!(run, driver) })
+        .await
+        .expect("node did not complete within timeout");
+
+    result.unwrap();
+    assert_eq!(handle.state(), NodeState::Stopped);
+    assert_exposure();
+    assert!(
+        mock_state
+            .betting_methods
+            .lock()
+            .iter()
+            .any(|method| method == METHOD_LIST_CURRENT_ORDERS)
+    );
+}
+
+#[rstest]
 #[tokio::test]
 async fn submit_routes_through_node_to_accepted() {
     let (addr, _mock_state) = start_mock_http().await;
@@ -367,7 +598,7 @@ async fn submit_routes_through_node_to_accepted() {
 
     let probe = LifecycleProbe::default();
     let instrument_id = betting().id();
-    let mut node = build_node("BetfairNodeSubmit", addr, stream_port);
+    let mut node = build_node("BetfairNodeSubmit", addr, stream_port, false, None);
     node.add_strategy(SubmitLimitOnStart::new(
         instrument_id,
         ClientId::from(BETFAIR),
@@ -413,7 +644,7 @@ async fn submit_venue_error_routes_to_rejected() {
 
     let probe = LifecycleProbe::default();
     let instrument_id = betting().id();
-    let mut node = build_node("BetfairNodeReject", addr, stream_port);
+    let mut node = build_node("BetfairNodeReject", addr, stream_port, false, None);
     node.add_strategy(SubmitLimitOnStart::new(
         instrument_id,
         ClientId::from(BETFAIR),
@@ -458,7 +689,7 @@ async fn cancel_routes_through_node() {
 
     let probe = LifecycleProbe::default();
     let instrument_id = betting().id();
-    let mut node = build_node("BetfairNodeCancel", addr, stream_port);
+    let mut node = build_node("BetfairNodeCancel", addr, stream_port, false, None);
     node.add_strategy(SubmitLimitOnStart::new(
         instrument_id,
         ClientId::from(BETFAIR),
@@ -514,7 +745,7 @@ async fn fill_routes_through_node_execution_manager() {
 
     let probe = LifecycleProbe::default();
     let instrument_id = betting().id();
-    let mut node = build_node("BetfairNodeFill", addr, stream_port);
+    let mut node = build_node("BetfairNodeFill", addr, stream_port, false, None);
     node.add_strategy(SubmitLimitOnStart::new(
         instrument_id,
         ClientId::from(BETFAIR),
@@ -564,7 +795,7 @@ async fn fill_void_routes_through_node_execution_manager() {
 
     let probe = LifecycleProbe::default();
     let instrument_id = betting().id();
-    let mut node = build_node("BetfairNodeFillVoid", addr, stream_port);
+    let mut node = build_node("BetfairNodeFillVoid", addr, stream_port, false, None);
     node.add_strategy(SubmitLimitOnStart::new(
         instrument_id,
         ClientId::from(BETFAIR),

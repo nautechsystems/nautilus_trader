@@ -71,6 +71,7 @@ use std::{
 use ahash::{AHashMap, AHashSet};
 use async_trait::async_trait;
 use nautilus_common::{
+    cache::Cache,
     clients::{ExecutionClient, ExecutionReportTask},
     live::{
         runner::{get_data_event_sender, get_exec_event_sender},
@@ -131,8 +132,8 @@ use crate::{
         },
         parse::{
             extract_market_id, extract_selection_id, make_customer_order_ref, make_instrument_id,
-            parse_account_state, parse_betfair_price, parse_betfair_quantity,
-            parse_betfair_timestamp, parse_millis_timestamp,
+            normalize_betfair_quantity, parse_account_state, parse_betfair_price,
+            parse_betfair_quantity, parse_betfair_timestamp, parse_millis_timestamp,
         },
         types::{BetId, OrderSyncEntry, SelectionId},
     },
@@ -1049,7 +1050,13 @@ impl BetfairExecutionClient {
                 price_restatement,
             )
         } else {
-            Self::emit_untracked_order_reports(&context, report, fill);
+            Self::emit_untracked_order_reports(
+                &context,
+                &mut state.fill_tracker,
+                report,
+                fill,
+                price_restatement,
+            );
             true
         };
 
@@ -1401,12 +1408,16 @@ impl BetfairExecutionClient {
 
     fn emit_untracked_order_reports(
         context: &UnmatchedOrderContext<'_>,
+        fill_tracker: &mut FillTracker,
         report: OrderStatusReport,
         fill: Option<FillReport>,
+        price_restatement: bool,
     ) {
-        // The fill must precede the cumulative status report to avoid an inferred duplicate.
         if let Some(mut fill_report) = fill {
             fill_report.client_order_id = report.client_order_id;
+            if !price_restatement {
+                fill_tracker.record_untracked_fill(&context.order.id, &fill_report);
+            }
 
             log::debug!(
                 "Fill: bet_id={}, last_qty={}, last_px={}",
@@ -1414,10 +1425,12 @@ impl BetfairExecutionClient {
                 fill_report.last_qty,
                 fill_report.last_px,
             );
-            context.emitter.send_fill_report(fill_report);
+            context
+                .emitter
+                .send_order_with_fills(report, vec![fill_report]);
+        } else {
+            context.emitter.send_order_status_report(report);
         }
-
-        context.emitter.send_order_status_report(report);
     }
 }
 
@@ -2080,9 +2093,8 @@ impl ExecutionClient for BetfairExecutionClient {
 
         let mut fetched = fetched?;
         assign_report_owners(&mut fetched.reports, &self.ocm_state.lock());
-        retain_snapshot_fill_orders(&mut fetched.orders, start, None)?;
 
-        let snapshot = MassStatusSnapshot {
+        let mut snapshot = MassStatusSnapshot {
             client_id: self.core.client_id,
             account_id: self.core.account_id,
             currency: self.currency,
@@ -2096,7 +2108,11 @@ impl ExecutionClient for BetfairExecutionClient {
 
         let mut state = self.ocm_state.lock();
         let mut staged_state = state.clone();
-        let (mass_status, updates) = snapshot.build(&mut staged_state, &self.emitter)?;
+        let queued_fills =
+            snapshot.reconcile_queued_untracked_fills(&staged_state, &self.core.cache())?;
+        retain_snapshot_fill_orders(&mut snapshot.fill_orders, start, None)?;
+        let (mass_status, updates) =
+            snapshot.build_with_fills(&mut staged_state, &self.emitter, queued_fills)?;
 
         log::info!(
             "Received {} OrderStatusReports",
@@ -5225,10 +5241,95 @@ struct MassStatusSnapshot {
 }
 
 impl MassStatusSnapshot {
+    fn reconcile_queued_untracked_fills(
+        &mut self,
+        state: &OcmState,
+        cache: &Cache,
+    ) -> anyhow::Result<Vec<FillReport>> {
+        let mut fills = Vec::new();
+        let mut stale_orders = AHashSet::new();
+
+        for order in &self.fill_orders {
+            let mut lots = state
+                .fill_tracker
+                .untracked_fill_lots(&order.bet_id)
+                .peekable();
+
+            if lots.peek().is_none() {
+                continue;
+            }
+
+            let venue_order_id = VenueOrderId::from(order.bet_id.as_str());
+            let cached_order = cache
+                .client_order_id(&venue_order_id)
+                .and_then(|id| cache.order(id));
+            let applied: AHashSet<_> = cached_order
+                .as_ref()
+                .into_iter()
+                .flat_map(|order| order.trade_ids())
+                .copied()
+                .collect();
+            let mut pending = lots.filter(|(id, ..)| !applied.contains(id)).peekable();
+            if pending.peek().is_none() {
+                continue;
+            }
+
+            let gross_matched =
+                order.size_matched.unwrap_or_default() + order.size_voided.unwrap_or_default();
+
+            if normalize_betfair_quantity(gross_matched)
+                < state.fill_tracker.gross_matched(&order.bet_id)
+            {
+                stale_orders.insert(venue_order_id);
+
+                if cached_order.is_none() {
+                    continue;
+                }
+            }
+
+            let owner =
+                state.resolve_order_owner(order.customer_order_ref.as_deref(), &order.bet_id);
+
+            for (trade_id, quantity, price, ts_event) in pending {
+                let mut fill = parse_current_order_fill_report(
+                    order,
+                    self.account_id,
+                    self.currency,
+                    trade_id,
+                    parse_betfair_quantity(quantity)?,
+                    price,
+                    self.ts_init,
+                )?;
+
+                if let Some(owner) = owner {
+                    fill.client_order_id = owner.client_order_id();
+                }
+
+                fill.ts_event = ts_event;
+                fills.push(fill);
+            }
+        }
+
+        self.order_reports
+            .retain(|report| !stale_orders.contains(&report.venue_order_id));
+        self.fill_orders
+            .retain(|order| !stale_orders.contains(&VenueOrderId::from(order.bet_id.as_str())));
+        Ok(fills)
+    }
+
     fn build(
         self,
         state: &mut OcmState,
         emitter: &ExecutionEventEmitter,
+    ) -> anyhow::Result<(ExecutionMassStatus, Vec<OrderEventAny>)> {
+        self.build_with_fills(state, emitter, Vec::new())
+    }
+
+    fn build_with_fills(
+        self,
+        state: &mut OcmState,
+        emitter: &ExecutionEventEmitter,
+        mut fills: Vec<FillReport>,
     ) -> anyhow::Result<(ExecutionMassStatus, Vec<OrderEventAny>)> {
         let mut order_reports = self.order_reports;
 
@@ -5240,6 +5341,7 @@ impl MassStatusSnapshot {
             emitter,
             None,
         );
+
         let mut fill_reports = build_incremental_fill_reports(
             &self.fill_orders,
             &mut state.fill_tracker,
@@ -5248,6 +5350,7 @@ impl MassStatusSnapshot {
             self.ts_init,
         )?;
         assign_fill_report_owners(&mut fill_reports, state);
+        fills.extend(fill_reports);
 
         let mut mass_status = ExecutionMassStatus::new(
             self.client_id,
@@ -5257,7 +5360,7 @@ impl MassStatusSnapshot {
             None,
         );
         mass_status.add_order_reports(order_reports);
-        mass_status.add_fill_reports(fill_reports);
+        mass_status.add_fill_reports(fills);
         Ok((mass_status, updates))
     }
 }
@@ -7135,21 +7238,21 @@ mod tests {
 
         assert!(processed);
 
-        match rx.try_recv().expect("expected a fill report") {
-            ExecutionEvent::Report(ExecutionReport::Fill(fill)) => {
-                assert_eq!(fill.client_order_id, None);
-                assert_eq!(fill.venue_order_id, VenueOrderId::from("bet-ambiguous"));
-            }
-            other => panic!("ambiguous reference must emit an unowned fill report: {other:?}"),
-        }
+        let event = rx.try_recv().unwrap();
 
-        match rx.try_recv().expect("expected a status report") {
-            ExecutionEvent::Report(ExecutionReport::Order(report)) => {
-                assert_eq!(report.client_order_id, None);
-                assert_eq!(report.venue_order_id, VenueOrderId::from("bet-ambiguous"));
-            }
-            other => panic!("ambiguous reference must emit an unowned status report: {other:?}"),
-        }
+        let ExecutionEvent::Report(ExecutionReport::OrderWithFills(report, fills)) = event else {
+            panic!("expected order and fill reports together, was {event:?}");
+        };
+
+        let [fill] = fills.as_slice() else {
+            panic!("expected one fill, was {fills:?}");
+        };
+
+        let venue_order_id = VenueOrderId::from("bet-ambiguous");
+        assert_eq!(report.client_order_id, None);
+        assert_eq!(report.venue_order_id, venue_order_id);
+        assert_eq!(fill.client_order_id, None);
+        assert_eq!(fill.venue_order_id, venue_order_id);
         assert!(rx.try_recv().is_err());
     }
 
@@ -7314,18 +7417,23 @@ mod tests {
 
         assert!(processed);
 
-        match rx.try_recv().expect("expected a fill report") {
-            ExecutionEvent::Report(ExecutionReport::Fill(fill)) => {
-                assert_eq!(fill.client_order_id, Some(client_order_id));
-                assert_eq!(fill.last_qty.as_decimal(), Decimal::new(10, 0));
-            }
-            other => panic!("expected a FillReport for untracked fill, was {other:?}"),
-        }
+        let event = rx.try_recv().unwrap();
 
-        match rx.try_recv().expect("expected a status report") {
-            ExecutionEvent::Report(ExecutionReport::Order(_)) => {}
-            other => panic!("expected an OrderStatusReport, was {other:?}"),
-        }
+        let ExecutionEvent::Report(ExecutionReport::OrderWithFills(report, fills)) = event else {
+            panic!("expected order and fill reports together, was {event:?}");
+        };
+
+        let [fill] = fills.as_slice() else {
+            panic!("expected one fill, was {fills:?}");
+        };
+
+        let venue_order_id = VenueOrderId::from("bet_ext_fill");
+        assert_eq!(report.client_order_id, Some(client_order_id));
+        assert_eq!(report.venue_order_id, venue_order_id);
+        assert_eq!(fill.client_order_id, Some(client_order_id));
+        assert_eq!(fill.venue_order_id, venue_order_id);
+        assert_eq!(fill.last_qty.as_decimal(), Decimal::new(10, 0));
+        assert!(rx.try_recv().is_err());
     }
 
     #[rstest]

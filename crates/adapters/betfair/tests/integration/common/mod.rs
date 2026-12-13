@@ -839,6 +839,16 @@ pub(crate) async fn accept_and_activate(
     BufReader<tokio::net::tcp::OwnedReadHalf>,
     tokio::net::tcp::OwnedWriteHalf,
 ) {
+    accept_and_activate_with_order_image(listener, None).await
+}
+
+pub(crate) async fn accept_and_activate_with_order_image(
+    listener: &TcpListener,
+    order_image: Option<Value>,
+) -> (
+    BufReader<tokio::net::tcp::OwnedReadHalf>,
+    tokio::net::tcp::OwnedWriteHalf,
+) {
     let (mut reader, mut write_half) = accept_and_auth(listener).await;
     let mut line = String::new();
     reader.read_line(&mut line).await.unwrap();
@@ -853,7 +863,11 @@ pub(crate) async fn accept_and_activate(
             format!("{{\"op\":\"mcm\",\"id\":{id},\"pt\":1000,\"ct\":\"SUB_IMAGE\",\"mc\":[]}}\r\n",)
         }
         Some("orderSubscription") => {
-            format!("{{\"op\":\"ocm\",\"id\":{id},\"pt\":1000,\"ct\":\"SUB_IMAGE\",\"oc\":[]}}\r\n",)
+            let mut image = order_image
+                .unwrap_or_else(|| serde_json::json!({"op": "ocm", "pt": 1000, "oc": []}));
+            image["id"] = id.into();
+            image["ct"] = "SUB_IMAGE".into();
+            format!("{image}\r\n")
         }
         other => panic!("unexpected stream subscription: {other:?}"),
     };

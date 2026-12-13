@@ -27,7 +27,7 @@ use std::{fmt::Debug, sync::Arc, time::Duration};
 use nautilus_betfair::{
     common::{
         credential::BetfairCredential,
-        enums::{MarketDataFilterField, SegmentType},
+        enums::{ChangeType, MarketDataFilterField, SegmentType},
     },
     stream::{
         client::{BetfairStreamClient, StreamLifecycleState},
@@ -47,8 +47,10 @@ use tokio::{
         TcpListener,
         tcp::{OwnedReadHalf, OwnedWriteHalf},
     },
-    sync::watch,
+    sync::{Notify, watch},
 };
+
+use crate::common::accept_and_activate;
 
 /// Circuit breaker for a logical phase, not routine synchronization.
 ///
@@ -405,6 +407,56 @@ async fn test_degraded_initial_image_reissues_order_subscription() {
     assert_ne!(replacement["id"], original_id);
     assert!(replacement.get("clk").is_none());
     assert!(replacement.get("initialClk").is_none());
+}
+
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_order_subscription_readiness_waits_for_initial_image_handler() {
+    let (port, listener) = bind().await;
+    let server = tokio::spawn(async move {
+        let (mut reader, _writer) = accept_and_activate(&listener).await;
+        assert!(read_line(&mut reader).await.is_empty());
+    });
+
+    let image_received = Arc::new(Notify::new());
+    let (release_image, wait_for_release) = std::sync::mpsc::channel();
+    let wait_for_release = Mutex::new(wait_for_release);
+
+    let handler: TcpMessageHandler = Arc::new({
+        let image_received = Arc::clone(&image_received);
+        move |frame| {
+            if let Ok(StreamMessage::OrderChange(change)) = stream_decode(frame)
+                && change.ct == Some(ChangeType::SubImage)
+            {
+                image_received.notify_one();
+                wait_for_release
+                    .lock()
+                    .recv_timeout(PHASE_TIMEOUT)
+                    .expect("test did not release initial image");
+            }
+        }
+    });
+
+    let client = BetfairStreamClient::connect(
+        &test_credential(),
+        "tok".to_string(),
+        handler,
+        plain_config(port),
+    )
+    .await
+    .unwrap();
+    client.subscribe_orders(None, None).await.unwrap();
+
+    tokio::time::timeout(PHASE_TIMEOUT, image_received.notified())
+        .await
+        .expect("initial image handler was not called");
+    let during_image = client.order_subscription_state();
+    release_image.send(()).unwrap();
+    wait_for_order_state(&client, StreamLifecycleState::Active).await;
+    client.close().await.unwrap();
+    server.await.unwrap();
+
+    assert_eq!(during_image, StreamLifecycleState::Pending);
 }
 
 #[rstest]

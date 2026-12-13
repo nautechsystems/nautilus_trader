@@ -587,14 +587,6 @@ impl BetfairStreamClient {
                         return;
                     }
 
-                    ProtocolLifecycle::on_change(
-                        &lifecycle_h.order,
-                        &lifecycle_h.order_was_current,
-                        &lifecycle_h.order_requires_image,
-                        ocm.status,
-                        ocm.ct,
-                        ocm.segment_type,
-                    );
                     update_stream_state(
                         &ocm.clk,
                         &ocm.initial_clk,
@@ -604,7 +596,19 @@ impl BetfairStreamClient {
                         timeout_override,
                         &dead_peer_timeout_ms_h,
                     );
+                    let (status, change_type, segment_type) =
+                        (ocm.status, ocm.ct, ocm.segment_type);
                     handler.handle(data, msg);
+
+                    // Queue the initial execution reports before startup observes readiness
+                    ProtocolLifecycle::on_change(
+                        &lifecycle_h.order,
+                        &lifecycle_h.order_was_current,
+                        &lifecycle_h.order_requires_image,
+                        status,
+                        change_type,
+                        segment_type,
+                    );
                 }
                 StreamMessage::Status(status) => {
                     let _market_state = lock_stream_state(&market_state_lock_h);
