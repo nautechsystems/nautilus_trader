@@ -13,7 +13,6 @@ addition to the opening snapshot fields, `PositionChanged` exposes:
 | Field             | Python type       | Description                                                  |
 | ----------------- | ----------------- | ------------------------------------------------------------ |
 | `peak_quantity`   | `Quantity`        | The largest directional quantity reached by the position.    |
-| `peak_qty`        | `Quantity`        | Compatibility alias for `peak_quantity`.                     |
 | `avg_px_close`    | `float` or `None` | The average close price so far, if any quantity has closed.  |
 | `realized_return` | `float`           | The realized return for the position.                        |
 | `realized_pnl`    | `Money` or `None` | The realized PnL, if available.                              |

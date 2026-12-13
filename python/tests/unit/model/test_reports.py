@@ -402,8 +402,6 @@ def test_position_event_classes_expose_create_surface() -> None:
     assert hasattr(PositionOpened, "quantity")
     assert hasattr(PositionOpened, "realized_pnl")
     assert hasattr(PositionChanged, "peak_quantity")
-    assert hasattr(PositionChanged, "peak_qty")
     assert hasattr(PositionChanged, "realized_pnl")
     assert hasattr(PositionClosed, "closing_order_id")
-    assert hasattr(PositionClosed, "peak_qty")
     assert hasattr(PositionClosed, "ts_closed")

@@ -142,6 +142,13 @@ def _load_contract_details_cache(
     assert asyncio.run(load()) is True
 
 
+def test_provider_omits_legacy_contract_details_method() -> None:
+    """
+    Test provider omits the legacy contract details method.
+    """
+    assert not hasattr(InteractiveBrokersInstrumentProvider, "fetch_contract_details")
+
+
 def test_instrument_id_to_ib_contract_details_exposes_trading_hours(tmp_path: Path) -> None:
     """
     Test cached contract details convert without importing a missing Python module.

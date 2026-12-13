@@ -24,10 +24,14 @@ Released on TBD (UTC).
 
 ### Breaking Changes
 
+- Removed `PortfolioAnalyzer::add_return` and Python `PortfolioAnalyzer.add_return()`. Use `add_position_return()`
+- Removed Python `peak_qty` from `PositionChanged` and `PositionClosed`. Use `peak_quantity`
+- Removed Python `StreamingFeatherWriter`'s unused `cache` argument. `clock` is now the second positional argument
 - Removed Architect AX `AxInstrument.state`; use `delisted_at` for delisting and `InstrumentStatus` for trading state
 - Removed deprecated Betfair first-32 reference lookup. Drain legacy orders and pending replacements before upgrading
 - Removed deprecated Binance Futures `*_ED25519_*` env vars. Use your environment's standard API key and secret vars
 - Removed deprecated `HyperliquidRejectCode::from_error_string`. Use `from_api_error`
+- Removed no-op Python `InteractiveBrokersInstrumentProvider.fetch_contract_details()`. Omit the call
 - Removed Lighter `LighterSortDirection::Asc`. Use `Desc` or omit the sort direction
 - Changed backtest and live runs to deliver canonical actor, strategy, and execution algorithm event callbacks after the publishing operation completes
 - Changed fatal callback dispatch failures to stop strategies without a market exit. Check and manage venue exposure before restarting a live node

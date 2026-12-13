@@ -128,14 +128,6 @@ impl PortfolioAnalyzer {
         self.add_position_return(UnixNanos::from(timestamp), value);
     }
 
-    /// Records a return at a specific timestamp.
-    ///
-    /// This is a backward-compatible alias for `Self.add_position_return`.
-    #[pyo3(name = "add_return")]
-    fn py_add_return(&mut self, timestamp: u64, value: f64) {
-        self.add_return(UnixNanos::from(timestamp), value);
-    }
-
     /// Resets all analysis data to initial state.
     ///
     /// Registered statistics are retained; use `Self.deregister_statistics` to clear them.

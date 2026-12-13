@@ -119,12 +119,6 @@ impl PositionChanged {
     }
 
     #[getter]
-    #[pyo3(name = "peak_qty")]
-    fn py_peak_qty(&self) -> Quantity {
-        self.peak_quantity
-    }
-
-    #[getter]
     #[pyo3(name = "last_qty")]
     fn py_last_qty(&self) -> Quantity {
         self.last_qty

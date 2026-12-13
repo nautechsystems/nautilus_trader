@@ -227,7 +227,6 @@ class.
 | `signed_qty`       | ✓      | ✓       | ✓      | Signed quantity (negative=short).            |
 | `quantity`         | ✓      | ✓       | ✓      | Unsigned position quantity.                  |
 | `peak_quantity`    | -      | ✓       | ✓      | Largest quantity held.                       |
-| `peak_qty`         | -      | ✓       | ✓      | Compatibility alias for `peak_quantity`.     |
 | `last_qty`         | ✓      | ✓       | ✓      | Quantity of the fill or correction.          |
 | `last_px`          | ✓      | ✓       | ✓      | Price of the fill or correction.             |
 | `currency`         | ✓      | ✓       | ✓      | Position quote currency.                     |

@@ -80,13 +80,6 @@ impl InteractiveBrokersInstrumentProvider {
         self.get_price_magnifier(&instrument_id)
     }
 
-    /// Maintain compatibility with the legacy Python provider API.
-    ///
-    /// Contract details are fetched as part of the data/execution client load flow,
-    /// so the standalone provider has nothing to do here.
-    #[pyo3(name = "fetch_contract_details")]
-    fn py_fetch_contract_details(&self) {}
-
     /// Determine venue from contract using provider configuration.
     #[pyo3(name = "determine_venue")]
     fn py_determine_venue(&self, contract: &Bound<'_, PyAny>) -> PyResult<String> {

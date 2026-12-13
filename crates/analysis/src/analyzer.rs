@@ -533,13 +533,6 @@ impl PortfolioAnalyzer {
         }
     }
 
-    /// Records a return at a specific timestamp.
-    ///
-    /// This is a backward-compatible alias for [`Self::add_position_return`].
-    pub fn add_return(&mut self, timestamp: UnixNanos, value: f64) {
-        self.add_position_return(timestamp, value);
-    }
-
     /// Computes daily portfolio returns from account balance snapshots.
     ///
     /// Returns `None` (falling back to per-position returns) when:
@@ -3174,7 +3167,7 @@ mod tests {
         let one_day = 86_400_000_000_000_u64;
         let start = 1_600_000_000_000_000_000_u64;
         for (i, value) in [0.03, -0.01, 0.02, 0.04].iter().enumerate() {
-            analyzer.add_return(UnixNanos::from(start + i as u64 * one_day), *value);
+            analyzer.add_position_return(UnixNanos::from(start + i as u64 * one_day), *value);
         }
 
         let mut benchmark: Returns = BTreeMap::new();

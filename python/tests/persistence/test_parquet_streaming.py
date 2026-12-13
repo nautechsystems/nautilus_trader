@@ -23,7 +23,6 @@ from typing import Any
 
 import pytest
 
-from nautilus_trader.common import Cache
 from nautilus_trader.common import Clock
 from nautilus_trader.model import CustomData
 from nautilus_trader.model import DataType
@@ -43,7 +42,6 @@ def _writer(path: Path, **kwargs: Any) -> StreamingFeatherWriter:
 
     return StreamingFeatherWriter(
         path=str(path),
-        cache=Cache(),
         clock=Clock.new_test(),
         **kwargs,
     )
@@ -82,7 +80,7 @@ def test_streaming_manifest_with_url_syntax_in_root(
     path = root / "backtest" / "run%20id"
     path.mkdir(parents=True)
     writer_path = f"file:///{path.as_posix().lstrip('/')}" if file_uri else str(path)
-    writer = StreamingFeatherWriter(path=writer_path, cache=Cache(), clock=Clock.new_test())
+    writer = StreamingFeatherWriter(path=writer_path, clock=Clock.new_test())
     manifest_path = path / "_nautilus_run_manifest.json"
     running = json.loads(manifest_path.read_text(encoding="utf-8"))
     writer.close()

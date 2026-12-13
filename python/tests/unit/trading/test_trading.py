@@ -2932,14 +2932,17 @@ def _make_position_events(instrument: object) -> object:
     }
 
 
-def test_position_change_and_close_events_expose_peak_qty() -> None:
+@pytest.mark.parametrize("event_name", ["position_changed", "position_closed"])
+def test_position_events_expose_peak_quantity(event_name: str) -> None:
     """
-    Test position change and close events expose peak qty.
+    Test position change and close events expose peak quantity.
     """
     events = _make_position_events(TestInstrumentProvider.audusd_sim())
 
-    assert events["position_changed"].peak_qty == Quantity.from_int(150_000)
-    assert events["position_closed"].peak_qty == Quantity.from_int(150_000)
+    event = events[event_name]
+
+    assert event.peak_quantity == Quantity.from_int(150_000)
+    assert not hasattr(event, "peak_qty")
 
 
 def test_position_opened_exposes_realized_pnl() -> None:

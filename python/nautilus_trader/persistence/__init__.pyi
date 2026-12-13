@@ -822,7 +822,6 @@ class StreamingFeatherWriter:
     def __new__(
         cls,
         path: str,
-        cache: common.Cache,
         clock: common.Clock,
         include_types: typing.Sequence[typing.Any] | None = None,
         record_types: typing.Any | None = None,

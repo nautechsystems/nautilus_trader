@@ -156,7 +156,7 @@ def test_catalog_run_rejects_external_paths_before_recovery(
     Preserve external partial files when a run ID names their directory.
     """
     run = tmp_path / "outside"
-    writer = StreamingFeatherWriter(str(run), cache=Cache(), clock=Clock.new_test())
+    writer = StreamingFeatherWriter(str(run), clock=Clock.new_test())
     writer.write(TestDataProviderPyo3.quote_tick())
     writer.close()
     [sealed] = run.rglob("*.feather")
@@ -192,7 +192,7 @@ def test_catalog_run_preserves_recovery_and_writer_locks(
     Recover abandoned streams and leave an active writer's stream alone.
     """
     run = tmp_path / environment / "run-001"
-    writer = StreamingFeatherWriter(str(run), cache=Cache(), clock=Clock.new_test())
+    writer = StreamingFeatherWriter(str(run), clock=Clock.new_test())
     quote = TestDataProviderPyo3.quote_tick()
     writer.write(quote)
     writer.flush()
@@ -296,7 +296,6 @@ def test_migration_planner_resolves_funding_and_close_files(tmp_path: Path) -> N
 
         writer = StreamingFeatherWriter(
             path=str(staging),
-            cache=Cache(),
             clock=Clock.new_test(),
         )
 
@@ -1011,7 +1010,7 @@ def test_calculated_greeks_custom_stream_schema(tmp_path: Path, portfolio: bool)
         NautilusRecordType(name)
 
     staging = tmp_path / "staging"
-    writer = StreamingFeatherWriter(path=str(staging), cache=Cache(), clock=Clock.new_test())
+    writer = StreamingFeatherWriter(path=str(staging), clock=Clock.new_test())
     with pytest.raises(OSError, match="Unsupported data type for feather writer"):
         writer.write(value)
     writer.write(CustomData(DataType(name), value))
@@ -1108,7 +1107,7 @@ def test_greeks_custom_stream_preserves_catalog_identifier(
     expected = [json.loads(item.to_json_bytes()) for item in originals]
     staging = tmp_path / "backtest" / "greeks-run"
     staging.mkdir(parents=True)
-    writer = StreamingFeatherWriter(str(staging), cache=Cache(), clock=Clock.new_test())
+    writer = StreamingFeatherWriter(str(staging), clock=Clock.new_test())
     for item in originals:
         writer.write(item)
     writer.close()
