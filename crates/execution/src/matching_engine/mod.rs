@@ -695,8 +695,11 @@ impl OrderMatchingEngine {
 
         let client_order_id = order.client_order_id();
 
-        // Block fills for L1 orders pending a deferred snapshot
-        if self.queue_pending.contains_key(&client_order_id) {
+        // Block fills while an L1 order's deferred snapshot is pending at its current price
+        if let Some(&pending_price_raw) = self.queue_pending.get(&client_order_id)
+            && let Some(order_price) = order.price()
+            && order_price.raw() == pending_price_raw
+        {
             return None;
         }
 
