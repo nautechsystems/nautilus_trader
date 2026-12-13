@@ -55,7 +55,7 @@ use crate::{
     http::{
         client::KalshiHttpClient,
         error::KalshiHttpError,
-        models::{Field, OrderStatus as VenueStatus},
+        models::{Field, Fill, OrderStatus as VenueStatus},
         query::{AccountQuery, SettlementsQuery},
     },
     websocket::{
@@ -195,6 +195,7 @@ impl PrivateStream {
             ts_event,
             cash_changed,
             snapshot,
+            displaced_fills,
             started_at,
             notices_cutoff,
         } = self.collect(receiver, &query, &mut notices).await?;
@@ -245,7 +246,7 @@ impl PrivateStream {
             fill_gaps,
             unresolved_quantities,
             incomplete_markets,
-        } = match self.prepare_orders(&state, &snapshot, started_at) {
+        } = match self.prepare_orders(&state, &snapshot, &displaced_fills, started_at) {
             Ok(orders) => orders,
             Err(e) => {
                 drop(state);
@@ -644,7 +645,7 @@ impl PrivateStream {
                 )
             };
 
-            let mut snapshot = collect_recovery_snapshot(
+            let (mut snapshot, displaced_fills) = collect_recovery_snapshot(
                 &http,
                 query,
                 start,
@@ -702,6 +703,7 @@ impl PrivateStream {
                 balance: total,
                 ts_event: UnixNanos::from(nanos),
                 snapshot,
+                displaced_fills,
                 started_at,
                 notices_cutoff,
             })
@@ -985,6 +987,7 @@ impl PrivateStream {
         &self,
         state: &PrivateState,
         snapshot: &KalshiExecutionSnapshot,
+        displaced_fills: &[Fill],
         started_at: UnixNanos,
     ) -> anyhow::Result<PreparedOrders> {
         let mut holds = HashMap::new();
@@ -996,9 +999,16 @@ impl PrivateStream {
         let mut fills_by_order = HashMap::<_, Vec<_>>::new();
         let mut disputed_counts = HashMap::<_, Decimal>::new();
 
-        for fill in &snapshot.fills {
+        // Displaced rows can still contradict the reported count of their claimed order
+        let observations = snapshot
+            .fills
+            .iter()
+            .map(|fill| (fill, true))
+            .chain(displaced_fills.iter().map(|fill| (fill, false)));
+
+        for (fill, retained) in observations {
             match state.fill_ownership(fill, account_id)? {
-                FillOwnership::Eligible => fills_by_order
+                FillOwnership::Eligible if retained => fills_by_order
                     .entry(fill.order_id.as_str())
                     .or_default()
                     .push(fill),
@@ -1008,7 +1018,7 @@ impl PrivateStream {
                         .or_default();
                     *count = (*count).max(fill.count_fp.0);
                 }
-                FillOwnership::Rejected => {}
+                FillOwnership::Eligible | FillOwnership::Rejected => {}
             }
         }
 
@@ -1180,6 +1190,7 @@ struct CollectedRecovery {
     ts_event: UnixNanos,
     cash_changed: bool,
     snapshot: KalshiExecutionSnapshot,
+    displaced_fills: Vec<Fill>,
     started_at: UnixNanos,
     notices_cutoff: u64,
 }
@@ -1556,8 +1567,12 @@ mod tests {
 
         let (sender, mut output) = tokio::sync::mpsc::unbounded_channel();
         private.emitter.set_sender(sender);
-        let result =
-            private.prepare_orders(&private.state.lock().unwrap(), &snapshot, snapshot.ts_init);
+        let result = private.prepare_orders(
+            &private.state.lock().unwrap(),
+            &snapshot,
+            &[],
+            snapshot.ts_init,
+        );
 
         if delayed {
             assert_eq!(
@@ -1578,7 +1593,12 @@ mod tests {
         private.instruments.clear();
         assert_eq!(
             private
-                .prepare_orders(&private.state.lock().unwrap(), &snapshot, snapshot.ts_init)
+                .prepare_orders(
+                    &private.state.lock().unwrap(),
+                    &snapshot,
+                    &[],
+                    snapshot.ts_init
+                )
                 .err()
                 .unwrap()
                 .to_string(),
@@ -1687,7 +1707,12 @@ mod tests {
         };
 
         let PreparedOrders { plans, holds, .. } = private
-            .prepare_orders(&private.state.lock().unwrap(), &snapshot, snapshot.ts_init)
+            .prepare_orders(
+                &private.state.lock().unwrap(),
+                &snapshot,
+                &[],
+                snapshot.ts_init,
+            )
             .unwrap();
 
         assert_eq!(plans.len(), 1);
@@ -1718,7 +1743,12 @@ mod tests {
         snapshot.fills.push(next);
 
         let PreparedOrders { plans, holds, .. } = private
-            .prepare_orders(&private.state.lock().unwrap(), &snapshot, snapshot.ts_init)
+            .prepare_orders(
+                &private.state.lock().unwrap(),
+                &snapshot,
+                &[],
+                snapshot.ts_init,
+            )
             .unwrap();
 
         assert_eq!(plans.len(), 1);
@@ -1948,7 +1978,7 @@ mod tests {
 
             let tracked = if canceled_empty { Vec::new() } else { vec![id] };
 
-            let snapshot = collect_recovery_snapshot(
+            let (snapshot, _) = collect_recovery_snapshot(
                 &http,
                 &AccountQuery {
                     subaccount: 0,
@@ -2146,6 +2176,8 @@ mod tests {
         StartupZeroCountsReadyFirst,
         StartupZeroCountsFillFirst,
         StartupZeroCountsOppositeSides,
+        StartupEarlyScopedReadyFirst,
+        StartupEarlyScopedFillFirst,
         StartupExtraFillNotice,
         QuietLaggingPosition,
         CoherentCountsLaggingPosition,
@@ -2188,6 +2220,8 @@ mod tests {
     #[case::startup_zero_counts_opposite_sides(
         CorrectedFillRecovery::StartupZeroCountsOppositeSides
     )]
+    #[case::startup_early_scoped_ready_first(CorrectedFillRecovery::StartupEarlyScopedReadyFirst)]
+    #[case::startup_early_scoped_fill_first(CorrectedFillRecovery::StartupEarlyScopedFillFirst)]
     #[case::startup_extra_fill_notice(CorrectedFillRecovery::StartupExtraFillNotice)]
     #[case::quiet_lagging_position(CorrectedFillRecovery::QuietLaggingPosition)]
     #[case::coherent_counts_lagging_position(CorrectedFillRecovery::CoherentCountsLaggingPosition)]
@@ -2249,11 +2283,19 @@ mod tests {
         let increase = matches!(case, QuantityIncrease | UnprovedIncrease | UnmappedIncrease);
         let earlier_fill = matches!(case, StaleOrderCount | ScopedOnlyConflict);
         let opposite_sides = case == StartupZeroCountsOppositeSides;
-        let zero_startup_counts = opposite_sides
-            || matches!(
-                case,
-                StartupZeroCountsReadyFirst | StartupZeroCountsFillFirst
-            );
+        let ready_first = matches!(
+            case,
+            StartupZeroCountsReadyFirst | StartupEarlyScopedReadyFirst
+        );
+        let fill_first = matches!(
+            case,
+            StartupZeroCountsFillFirst | StartupEarlyScopedFillFirst
+        );
+        let startup_early_scoped = matches!(
+            case,
+            StartupEarlyScopedReadyFirst | StartupEarlyScopedFillFirst
+        );
+        let zero_startup_counts = opposite_sides || ready_first || fill_first;
         let small_startup_fill = case == StartupSmallDisputedFill || zero_startup_counts;
         let startup_recovery = small_startup_fill || case == StartupExtraFillNotice;
         let extra_scoped = matches!(
@@ -2369,6 +2411,8 @@ mod tests {
         let b_filled_again = order_row("client-b", "order-b", "0.50", "1.50", next_fill);
         let (startup_f, startup_g, startup_net) = if opposite_sides {
             ("0.25", "1.25", "-1.00")
+        } else if startup_early_scoped {
+            ("0.75", "0.25", "1.00")
         } else if small_startup_fill {
             ("0.25", "0.75", "1.00")
         } else {
@@ -2381,14 +2425,16 @@ mod tests {
             startup_other["book_side"] = "ask".into();
             startup_other["outcome_side"] = "no".into();
         }
-        let startup_a = if small_startup_fill {
+        let startup_a = if startup_early_scoped {
+            a_only_corrected.clone()
+        } else if small_startup_fill {
             order_row("client-a", "order-a", "0.25", "1.75", corrected_fill)
         } else {
             a_corrected.clone()
         };
         let startup_b = if opposite_sides {
             order_row("client-b", "order-b", "1.25", "0.75", corrected_fill)
-        } else if small_startup_fill {
+        } else if small_startup_fill && !startup_early_scoped {
             b_stale.clone()
         } else {
             b_filled.clone()
@@ -2463,6 +2509,8 @@ mod tests {
         let requests = Arc::new(Mutex::new(Vec::new()));
         let balance_reads = Arc::new(AtomicUsize::new(0));
         let balances = Arc::clone(&balance_reads);
+        let startup_passes = Arc::new(AtomicUsize::new(0));
+        let startup_cutoffs = Arc::clone(&startup_passes);
         let startup_state =
             Arc::new(OnceLock::<(Arc<Mutex<PrivateState>>, Arc<AtomicBool>)>::new());
         let observed_startup = Arc::clone(&startup_state);
@@ -2470,25 +2518,30 @@ mod tests {
             let path = target.split('?').next().unwrap();
             let pass = if startup_recovery {
                 if path == "/portfolio/balance" {
-                    let reads = balances.fetch_add(1, Ordering::SeqCst);
-                    if zero_startup_counts && matches!(reads, 2 | 4) {
+                    balances.fetch_add(1, Ordering::SeqCst);
+                }
+
+                if path == "/historical/cutoff" {
+                    let pass = startup_cutoffs.fetch_add(1, Ordering::SeqCst);
+                    if zero_startup_counts && matches!(pass, 1 | 2) {
                         let (state, ready) = observed_startup.get().unwrap();
                         let state = state.lock().unwrap();
+                        let delivered = if startup_early_scoped && pass == 2 {
+                            "0.75"
+                        } else {
+                            "0.00"
+                        };
                         assert!(!ready.load(Ordering::Acquire));
-                        assert_eq!(state.positions[&id], Decimal::ZERO);
-                        assert!(
-                            state
-                                .orders
-                                .values()
-                                .all(|order| order.order.trade_ids().is_empty())
-                        );
+                        assert_eq!(state.positions[&id], delivered.parse::<Decimal>().unwrap());
+                        for (client, expected) in [("client-a", delivered), ("client-b", "0.00")] {
+                            let order = &state.orders[&ClientOrderId::from(client)].order;
+                            assert_eq!(order.filled_qty(), Quantity::from(expected));
+                        }
                         assert!(state.has_market_notice(id));
                         assert_eq!(state.start, accepted_at);
                     }
-                    reads / 2
-                } else {
-                    balances.load(Ordering::SeqCst).saturating_sub(1) / 2
                 }
+                startup_cutoffs.load(Ordering::SeqCst).saturating_sub(1)
             } else {
                 current_pass.load(Ordering::SeqCst)
             };
@@ -2498,9 +2551,10 @@ mod tests {
                 "/portfolio/balance" => balance.clone(),
                 "/historical/cutoff" => fixtures["cutoff"].clone(),
                 "/portfolio/orders" if startup_recovery => {
-                    let a = match (pass, case) {
-                        (0..=1, _) if small_startup_fill => &a_empty,
-                        (0..=1, _) => &a_first,
+                    let a = match pass {
+                        1 if startup_early_scoped => &startup_a,
+                        0..=1 if small_startup_fill => &a_empty,
+                        0..=1 => &a_first,
                         _ => &startup_a,
                     };
                     let b = if pass < 2 && zero_startup_counts {
@@ -2591,7 +2645,17 @@ mod tests {
                 "/portfolio/fills" if startup_recovery => {
                     let mut fills = Vec::new();
 
-                    if !target.contains("order_id=") {
+                    if startup_early_scoped {
+                        if target.contains("order_id=order-a") && pass >= 1 {
+                            fills.push(&startup_corrected);
+                        } else if !target.contains("order_id=") {
+                            fills.push(if pass < 2 {
+                                &startup_wrong
+                            } else {
+                                &startup_other
+                            });
+                        }
+                    } else if !target.contains("order_id=") {
                         if pass < 2 {
                             fills.push(&startup_wrong);
                         } else {
@@ -2962,7 +3026,7 @@ mod tests {
                 .unwrap();
         }
 
-        if case == StartupZeroCountsReadyFirst {
+        if ready_first {
             pending
                 .send(KalshiWsEvent::Ready { generation: 0 })
                 .unwrap();
@@ -2972,7 +3036,7 @@ mod tests {
             pending.send(notice.clone()).unwrap();
         }
 
-        if case == StartupZeroCountsFillFirst {
+        if fill_first {
             pending
                 .send(KalshiWsEvent::Ready { generation: 0 })
                 .unwrap();
@@ -3002,15 +3066,21 @@ mod tests {
                     )
                 })
                 .unwrap();
-            let reads = balance_reads.load(Ordering::SeqCst) / 2;
+            let reads = startup_passes.load(Ordering::SeqCst);
             assert!(
                 started.is_ok(),
                 "startup failed after {reads} reads: {started:?}"
             );
+            assert_eq!(reads, 3);
             assert_eq!(balance_reads.load(Ordering::SeqCst), 6);
+            let mut attempt = 1;
             let fills: Vec<_> = std::iter::from_fn(|| events.try_recv().ok())
                 .filter_map(|event| match event {
-                    ExecutionEvent::Order(OrderEventAny::Filled(fill)) => Some(fill),
+                    ExecutionEvent::Order(OrderEventAny::Filled(fill)) => Some((attempt, fill)),
+                    ExecutionEvent::Account(_) => {
+                        attempt += 1;
+                        None
+                    }
                     _ => None,
                 })
                 .collect();
@@ -3019,12 +3089,17 @@ mod tests {
             if case == StartupExtraFillNotice {
                 expected.push(("unrelated-fill", "order-a", "0.25", first_fill));
             }
-            expected.extend([
-                ("other-fill", "order-b", startup_g, first_fill),
-                ("noticed-fill", "order-a", startup_f, corrected_fill),
-            ]);
+            let on_a = ("noticed-fill", "order-a", startup_f, corrected_fill);
+            let on_b = ("other-fill", "order-b", startup_g, first_fill);
 
-            for (fill, (trade, venue, qty, time)) in fills.iter().zip(expected) {
+            if startup_early_scoped {
+                assert_eq!([fills[0].0, fills[1].0], [2, 3]);
+                expected.extend([on_a, on_b]);
+            } else {
+                expected.extend([on_b, on_a]);
+            }
+
+            for ((_, fill), (trade, venue, qty, time)) in fills.iter().zip(expected) {
                 assert_eq!(fill.trade_id, TradeId::from(trade));
                 assert_eq!(fill.venue_order_id, VenueOrderId::from(venue));
                 assert_eq!(fill.last_qty, Quantity::from(qty));
@@ -3054,6 +3129,7 @@ mod tests {
             })
             .await
             .unwrap();
+            assert_eq!(startup_passes.load(Ordering::SeqCst), 4);
             assert_eq!(balance_reads.load(Ordering::SeqCst), 8);
             assert_eq!(
                 state.lock().unwrap().positions[&id],
@@ -4385,7 +4461,7 @@ mod tests {
 
             stream.http = KalshiHttpClient::new_authenticated(&private).unwrap();
             let recovery_start = stream.state.lock().unwrap().start;
-            let snapshot = collect_recovery_snapshot(
+            let (snapshot, _) = collect_recovery_snapshot(
                 &stream.http,
                 &stream.config.account_query(),
                 recovery_start,

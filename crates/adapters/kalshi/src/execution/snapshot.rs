@@ -221,7 +221,7 @@ pub(super) async fn collect_recovery_snapshot(
     owned: &[OrderAny],
     fill_notices: impl Fn() -> Result<(HashMap<TradeId, FillNotice>, HashSet<TradeId>), KalshiHttpError>,
     mismatched_fill: impl Fn(&Fill) -> Result<bool, KalshiHttpError>,
-) -> Result<KalshiExecutionSnapshot, KalshiHttpError> {
+) -> Result<(KalshiExecutionSnapshot, Vec<Fill>), KalshiHttpError> {
     use nautilus_model::orders::Order as _;
 
     let max_pages = RECOVERY_MAX_PAGES;
@@ -297,7 +297,7 @@ pub(super) async fn collect_recovery_snapshot(
         .await?;
     }
 
-    recover_order_fills(
+    let displaced_fills = recover_order_fills(
         http,
         account,
         &orders,
@@ -331,15 +331,18 @@ pub(super) async fn collect_recovery_snapshot(
     }
 
     positions_settled.sort_by(|a, b| a.ticker.cmp(&b.ticker));
-    Ok(KalshiExecutionSnapshot {
-        orders,
-        fills,
-        positions,
-        positions_settled,
-        cutoff,
-        lookback_start: Some(start),
-        ts_init: get_atomic_clock_realtime().get_time_ns(),
-    })
+    Ok((
+        KalshiExecutionSnapshot {
+            orders,
+            fills,
+            positions,
+            positions_settled,
+            cutoff,
+            lookback_start: Some(start),
+            ts_init: get_atomic_clock_realtime().get_time_ns(),
+        },
+        displaced_fills,
+    ))
 }
 
 async fn recover_submitted_orders(
@@ -458,12 +461,13 @@ async fn recover_order_fills(
     notices: &HashMap<TradeId, FillNotice>,
     accounted: &HashSet<TradeId>,
     mismatched_fill: &impl Fn(&Fill) -> Result<bool, KalshiHttpError>,
-) -> Result<(), KalshiHttpError> {
+) -> Result<Vec<Fill>, KalshiHttpError> {
     use nautilus_model::orders::Order as _;
     let mut retained: HashMap<_, _> = fills
         .drain(..)
         .map(|fill| (fill.fill_id.clone(), fill))
         .collect();
+    let mut displaced_fills = Vec::new();
 
     for context in owned {
         let order = if let Some(id) = context.venue_order_id() {
@@ -531,13 +535,15 @@ async fn recover_order_fills(
         )
         .await?
         {
-            merge_fill_candidate(&mut retained, fill, mismatched_fill)?;
+            if let Some(displaced) = merge_fill_candidate(&mut retained, fill, mismatched_fill)? {
+                displaced_fills.push(displaced);
+            }
         }
     }
 
     *fills = retained.into_values().collect();
     fills.sort_by(|a, b| a.fill_id.cmp(&b.fill_id));
-    Ok(())
+    Ok(displaced_fills)
 }
 
 pub(super) async fn supplement_mass_fills(
@@ -616,7 +622,7 @@ pub(super) async fn supplement_mass_fills(
             {
                 targets.push_back(order);
             }
-            merge_fill_candidate(&mut scoped, fill, mismatched_fill)?;
+            let _ = merge_fill_candidate(&mut scoped, fill, mismatched_fill)?;
         }
     }
 
@@ -631,7 +637,7 @@ pub(super) async fn supplement_mass_fills(
         .collect();
 
     for fill in scoped.into_values() {
-        merge_fill_candidate(&mut fills, fill, mismatched_fill)?;
+        let _ = merge_fill_candidate(&mut fills, fill, mismatched_fill)?;
     }
 
     let mut fills = fills
@@ -647,23 +653,24 @@ fn merge_fill_candidate(
     retained: &mut HashMap<String, Fill>,
     fill: Fill,
     mismatched_fill: &impl Fn(&Fill) -> Result<bool, KalshiHttpError>,
-) -> Result<(), KalshiHttpError> {
+) -> Result<Option<Fill>, KalshiHttpError> {
     if let Some(existing) = retained.get_mut(&fill.fill_id)
         && existing.order_id != fill.order_id
         && same_execution(existing, &fill)
     {
         let existing_rejected = mismatched_fill(existing)?;
         let incoming_rejected = mismatched_fill(&fill)?;
-        if existing_rejected || incoming_rejected {
-            // Keep a rejected observation when neither source establishes the owner.
-            if !incoming_rejected {
-                *existing = fill;
-            }
-            return Ok(());
+        if incoming_rejected {
+            return Ok(Some(fill));
+        }
+
+        if existing_rejected {
+            return Ok(Some(std::mem::replace(existing, fill)));
         }
     }
 
-    merge(retained, fill.fill_id.clone(), fill)
+    merge(retained, fill.fill_id.clone(), fill)?;
+    Ok(None)
 }
 
 fn same_execution(a: &Fill, b: &Fill) -> bool {
