@@ -356,6 +356,7 @@ mod tests {
         }
 
         let mut seen = AHashSet::with_capacity(prices.len());
+
         for price in prices {
             let id = price_to_order_id(price);
             assert!(seen.insert(id), "Collision detected for price {price}");

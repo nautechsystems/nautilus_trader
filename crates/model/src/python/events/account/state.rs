@@ -193,6 +193,7 @@ impl AccountState {
         let _event_id = get_required_string(values, "event_id")?;
         let ts_event = get_required::<u64>(values, "ts_event")?;
         let ts_init = get_required::<u64>(values, "ts_init")?;
+
         let info: Option<Params> = match values.get_item("info")? {
             Some(item) if !item.is_none() => {
                 let info_dict: Bound<'_, PyDict> = item.extract()?;

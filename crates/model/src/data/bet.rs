@@ -519,6 +519,7 @@ impl BetPosition {
         } else {
             let abs_self_exposure = self.exposure.abs();
             let abs_bet_exposure = bet.exposure().abs();
+
             // The mean is only meaningful for a same-side bet with well-formed odds:
             // `add_bet` routes the opposite side to `position_decrease`, but this
             // method is public, and `Bet` enforces neither a positive price nor a

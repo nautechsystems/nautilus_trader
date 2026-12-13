@@ -485,6 +485,7 @@ fn previous_weekdays(mut date: Date, mut count: u8) -> Result<Date, OptionInstru
         date = date
             .yesterday()
             .map_err(|e| invalid_expiry(date, &e.to_string()))?;
+
         if date.weekday().to_monday_one_offset() <= 5 && count > 0 {
             count -= 1;
         }

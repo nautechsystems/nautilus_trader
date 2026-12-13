@@ -538,6 +538,7 @@ impl Order for TrailingStopLimitOrder {
         };
 
         self.core.apply(event.clone())?;
+
         if let OrderEventAny::Updated(ref event) = event {
             self.update(event);
         }

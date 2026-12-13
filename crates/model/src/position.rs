@@ -561,6 +561,7 @@ impl Position {
     fn check_fill_accounting(&self, fill: &OrderFilled) -> CorrectnessResult<(Decimal, Decimal)> {
         let last_px = price(fill.last_px)?;
         let last_qty = qty(fill.last_qty)?;
+
         if let Some(commission) = fill.commission {
             amount(commission)?;
         }
@@ -620,6 +621,7 @@ impl Position {
         }
 
         let (last_px, last_qty) = self.check_fill_accounting(fill)?;
+
         if self.is_price_restatement(fill) {
             // A restatement may retain its original quantity after a partial void.
             if record_replay
@@ -921,6 +923,7 @@ impl Position {
             self.cycle_open_qty_for_trade(fill.trade_id)?
         }
         .min(open_qty);
+
         if open_qty.is_zero() || trade_qty.is_zero() {
             return Ok(());
         }
@@ -1178,6 +1181,7 @@ impl Position {
         prior_qty: Decimal,
     ) -> CorrectnessResult<()> {
         let open_qty = add(prior_qty, last_qty)?;
+
         if !prior_qty.is_zero()
             && self
                 .instrument_class
@@ -1253,6 +1257,7 @@ impl Position {
                 add_pnl(inverse_gross_pnl_closed, pnl, self.settlement_currency)?;
             inverse_entry_notional_closed =
                 add_rounded(inverse_entry_notional_closed, entry_notional)?;
+
             if inverse_entry_notional_closed.is_zero() {
                 0.0
             } else {
@@ -1442,6 +1447,7 @@ impl Position {
 
         let mut expected = prior.clone_without_events();
         expected.apply_adjustment_state(adjustment, false)?;
+
         if expected.signed_qty != self.signed_qty
             || expected.quantity != self.quantity
             || expected.peak_qty != self.peak_qty
@@ -1840,6 +1846,7 @@ impl Position {
                         .unwrap_or_else(|| Quantity::zero(fill.last_qty.precision));
                     let effective_qty =
                         quantity_sub(fill.last_qty, removed, fill.last_qty.precision)?;
+
                     let effective_commission =
                         match (fill.commission, commission_removed.get(&index).copied()) {
                             (Some(commission), Some(removed)) => Some(commission - removed),
@@ -2006,6 +2013,7 @@ impl Position {
             .checked_add(commission)
             .ok_or_else(|| invalid("position commission overflow"))?;
         self.commissions.insert(commission.currency, total);
+
         if commission.currency == self.settlement_currency {
             if self.events.is_empty() && self.realized_pnl.is_none() {
                 self.opening_order_id = fill.client_order_id;

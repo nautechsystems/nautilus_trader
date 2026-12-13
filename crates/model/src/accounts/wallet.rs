@@ -509,6 +509,7 @@ impl WalletAccount {
             "Wallet account had a base currency",
         )?;
         check_predicate_false(base.events.is_empty(), "Wallet account had no events")?;
+
         for event in base.events.iter() {
             Self::validate_event(event)?;
             Self::normalize_balances(&event.balances)?;
@@ -588,6 +589,7 @@ impl Account for WalletAccount {
         let base_currency = instrument
             .base_currency()
             .unwrap_or(instrument.quote_currency());
+
         let source_currency = if instrument.is_inverse() && !use_quote_for_inverse.unwrap_or(false)
         {
             base_currency

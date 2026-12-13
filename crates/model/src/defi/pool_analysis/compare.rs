@@ -150,6 +150,7 @@ fn compare_pool_state(profiler: &PoolProfiler, snapshot: &PoolSnapshot) -> PoolP
     let fee_protocol_matches = compare_fee_protocol(profiler, snapshot);
 
     let protocol_fees_match = compare_protocol_fees(profiler, snapshot);
+
     if snapshot.state.liquidity == profiler.tick_map.liquidity {
         log::info!("✓ liquidity matches: {}", snapshot.state.liquidity);
     } else {

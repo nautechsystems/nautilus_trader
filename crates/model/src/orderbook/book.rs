@@ -654,6 +654,7 @@ impl OrderBook {
         for level in self.bids(None).chain(self.asks(None)) {
             for order in level.iter() {
                 order_count += 1;
+
                 let flags = if order_count == total_orders {
                     RecordFlag::F_SNAPSHOT as u8 | RecordFlag::F_LAST as u8
                 } else {
@@ -1559,6 +1560,7 @@ fn filter_quantities(
     for (price, own_size) in own_map {
         if let Some(public_size) = public_map.get_mut(&price) {
             *public_size = (*public_size - own_size).max(Decimal::ZERO);
+
             if *public_size == Decimal::ZERO {
                 public_map.shift_remove(&price);
             }

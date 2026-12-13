@@ -149,6 +149,7 @@ impl CompiledExpression {
                         "jump target {target} out of bounds"
                     );
                     sp -= 1;
+
                     if stack[sp] == 0.0 {
                         pc = *target;
                         continue;
@@ -496,6 +497,7 @@ impl<'a> Compiler<'a> {
         };
 
         let builtin_name = builtin.name();
+
         if builtin == Builtin::If {
             return self.compile_if(args);
         }

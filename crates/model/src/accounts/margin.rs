@@ -502,6 +502,7 @@ impl MarginAccount {
         };
 
         let currency = margin_balance.currency;
+
         if component.sibling(&margin_balance).is_zero() {
             self.margins.shift_remove(&instrument_id);
         } else {
@@ -841,6 +842,7 @@ impl Account for MarginAccount {
     ) -> anyhow::Result<Vec<Money>> {
         fill.commission.map(amount).transpose()?;
         let net_pnl = fill_position_pnl(instrument, fill, position.as_ref())?;
+
         if instrument.premium_style() == Some(OptionPremiumStyle::FuturesStyle) {
             anyhow::ensure!(
                 self.option_variations.is_some(),

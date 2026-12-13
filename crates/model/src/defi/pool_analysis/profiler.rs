@@ -464,10 +464,12 @@ impl PoolProfiler {
         self.state.price_sqrt_ratio_x96 = swap_quote.sqrt_price_after_x96;
 
         self.apply_swap_quote_fee_state(swap_quote);
+
         for crossed in &swap_quote.crossed_ticks {
             let liquidity_net =
                 self.tick_map
                     .cross_tick(crossed.tick, crossed.fee_growth_0, crossed.fee_growth_1);
+
             self.tick_map.liquidity = if crossed.zero_for_one {
                 liquidity_math_add(self.tick_map.liquidity, -liquidity_net)
             } else {
@@ -1896,6 +1898,7 @@ impl PoolProfiler {
         let tick_mismatch = swap.tick != swap_quote.tick_after;
         let liquidity_mismatch = swap.liquidity != swap_quote.liquidity_after;
         let structural_mismatch = tick_mismatch || liquidity_mismatch;
+
         let anchoring_crossed_tick = if tick_mismatch {
             self.tick_map
                 .get_all_ticks()

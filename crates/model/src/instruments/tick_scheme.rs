@@ -472,6 +472,7 @@ impl TieredTickScheme {
         }
 
         let mut raw_ticks = Vec::with_capacity(ticks.len());
+
         for (index, tick) in ticks.into_iter().enumerate() {
             if !(PRICE_RAW_MIN..=PRICE_RAW_MAX).contains(&tick.raw())
                 || fixed_tick_raw(tick, tick.precision).is_none()
@@ -890,6 +891,7 @@ pub fn list_tick_schemes() -> Vec<String> {
 /// Returns an error if the name is not valid ASCII or does not identify a registered scheme.
 pub fn check_tick_scheme<T: AsRef<str> + Copy>(tick_scheme: Option<T>) -> CorrectnessResult<()> {
     check_valid_string_ascii_optional(tick_scheme, "tick_scheme")?;
+
     if let Some(name) = tick_scheme {
         check_predicate_true(
             tick_scheme_rule_from_name(name.as_ref()).is_some(),

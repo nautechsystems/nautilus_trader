@@ -394,6 +394,7 @@ impl BaseAccount {
         // No quantity capping (betting accounts cap to position qty, cash accounts don't)
         let fill_qty = fill.last_qty;
         let notional = calculate_notional(instrument, fill_qty, fill.last_px, None)?;
+
         if fill.order_side == OrderSide::Buy {
             if let (Some(base_currency_value), None) = (base_currency, self.base_currency) {
                 pnls.insert(
@@ -507,6 +508,7 @@ pub(crate) fn update_balance_locked(
     );
 
     let previous = balances_locked.insert(key, locked);
+
     match balance_from_locks(current_balance, balances_locked) {
         Ok(balance) => {
             balances.insert(currency, balance);

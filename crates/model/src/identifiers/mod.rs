@@ -106,6 +106,7 @@ pub fn new_generic_spread_id(
     );
 
     let first_venue = instrument_ratios[0].0.venue;
+
     for (instrument_id, ratio) in instrument_ratios {
         anyhow::ensure!(*ratio != 0, "ratio cannot be zero");
         anyhow::ensure!(*ratio != i64::MIN, "ratio cannot be i64::MIN");

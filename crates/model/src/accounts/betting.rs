@@ -185,6 +185,7 @@ impl Account for BettingAccount {
 
     fn apply(&mut self, event: AccountState) -> anyhow::Result<()> {
         self.check_event_account_id(&event)?;
+
         for balance in &event.balances {
             if balance.total.is_negative() {
                 anyhow::bail!(

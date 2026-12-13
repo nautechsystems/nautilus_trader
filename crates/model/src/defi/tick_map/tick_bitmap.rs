@@ -104,6 +104,7 @@ impl TickBitmap {
         less_than_or_equal: bool,
     ) -> (i32, bool) {
         let mut compressed_tick = self.compress_tick(tick);
+
         // Subtract 1 for negative non-multiples
         if tick < 0 && tick % self.tick_spacing != 0 {
             compressed_tick -= 1;

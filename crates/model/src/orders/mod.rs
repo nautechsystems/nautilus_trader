@@ -886,6 +886,7 @@ impl OrderCore {
     /// without changing the order.
     pub fn apply(&mut self, event: OrderEventAny) -> Result<(), OrderError> {
         self.validate_event_identity(&event)?;
+
         if let OrderEventAny::FillVoided(event) = &event {
             self.validate_fill_void(event)?;
         }
@@ -896,6 +897,7 @@ impl OrderCore {
         if let OrderEventAny::Filled(fill) = &event {
             let record = self.fill_record(fill.trade_id);
             has_prior_fill_void = record.is_voided;
+
             match record.last_px {
                 Some(price) if price == fill.last_px => {
                     return Err(OrderError::DuplicateFill(fill.trade_id));
@@ -938,6 +940,7 @@ impl OrderCore {
         }
 
         let new_status = self.transition_for_event(&event)?;
+
         if let OrderEventAny::Filled(fill) = &event {
             self.validate_fill_totals(fill)?;
         }
@@ -978,6 +981,7 @@ impl OrderCore {
 
         self.status = new_status;
         self.record_pending_command(&event, source_status);
+
         match &event {
             // Rejected by the pre-commit check above; kept for exhaustiveness
             OrderEventAny::Initialized(_) => return Err(OrderError::AlreadyInitialized),
@@ -1632,6 +1636,7 @@ impl OrderCore {
         self.filled_qty = new_filled_qty;
         self.leaves_qty = new_leaves_qty;
         self.ts_last = event.ts_event;
+
         if let Some(commission) = event.commission {
             let commission_currency = commission.currency;
             if let Some(existing_commission) = self.commissions.get_mut(&commission_currency) {

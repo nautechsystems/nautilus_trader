@@ -531,6 +531,7 @@ impl OwnOrderBook {
 
         for client_order_id in bids_to_remove {
             log_audit_removal(&client_order_id);
+
             if let Err(e) = self.bids.remove(&client_order_id) {
                 log::error!("{e}");
             }
@@ -538,6 +539,7 @@ impl OwnOrderBook {
 
         for client_order_id in asks_to_remove {
             log_audit_removal(&client_order_id);
+
             if let Err(e) = self.asks.remove(&client_order_id) {
                 log::error!("{e}");
             }
@@ -823,6 +825,7 @@ impl OwnBookLadder {
         };
 
         level.delete(client_order_id)?;
+
         if level.is_empty() {
             self.levels.remove(&price);
         }

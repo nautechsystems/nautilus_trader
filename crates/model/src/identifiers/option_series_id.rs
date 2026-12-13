@@ -386,6 +386,7 @@ fn parse_reference(rest: &str) -> (Option<&str>, Option<&str>, Option<&str>) {
         };
 
         extended = Some((Some(reference), Some(settlement), Some(expiration)));
+
         if UnixNanos::from_str(expiration).is_ok() {
             break;
         }

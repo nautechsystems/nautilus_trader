@@ -352,6 +352,7 @@ pub(crate) fn parse_decimal_mantissa(value: &str) -> Result<(i128, u8), String> 
     }
 
     let digits = whole.bytes().chain(fraction.bytes());
+
     if (whole.is_empty() && fraction.is_empty())
         || !digits.clone().all(|byte| byte.is_ascii_digit())
     {

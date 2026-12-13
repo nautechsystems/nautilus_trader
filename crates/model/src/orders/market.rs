@@ -420,6 +420,7 @@ impl Order for MarketOrder {
 
     fn apply(&mut self, event: OrderEventAny) -> Result<(), OrderError> {
         self.core.apply(event.clone())?;
+
         if let OrderEventAny::Updated(ref event) = event {
             self.update(event);
         }

@@ -151,6 +151,7 @@ impl Quantity {
                 .into_py_any(py)
         } else if let Ok(other_qty) = other.extract::<Self>() {
             check_raw_scales(self.precision, other_qty.precision)?;
+
             if other_qty > *self {
                 return Err(to_pyvalue_err(format!(
                     "Quantity subtraction would result in negative value: {self} - {other_qty}"
@@ -181,6 +182,7 @@ impl Quantity {
                 .into_py_any(py)
         } else if let Ok(other_qty) = other.extract::<Self>() {
             check_raw_scales(other_qty.precision, self.precision)?;
+
             if *self > other_qty {
                 return Err(to_pyvalue_err(format!(
                     "Quantity subtraction would result in negative value: {other_qty} - {self}"

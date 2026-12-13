@@ -237,6 +237,7 @@ impl WalletBalance {
             .collect::<Vec<_>>();
         missing.sort_unstable();
         unexpected.sort_unstable();
+
         match (missing.is_empty(), unexpected.is_empty()) {
             (false, false) => anyhow::bail!(
                 "Wallet balance snapshot is missing configured token addresses: {}; contains unexpected token addresses: {}",

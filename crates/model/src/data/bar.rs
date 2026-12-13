@@ -423,6 +423,7 @@ fn try_duration_days(days: i64) -> anyhow::Result<SignedDuration> {
 fn try_time_interval(step: usize, aggregation: BarAggregation) -> anyhow::Result<SignedDuration> {
     let step_i64 = i64::try_from(step)
         .map_err(|_| invalid_interval_step(step, aggregation, "step exceeds i64 range"))?;
+
     let duration = match aggregation {
         BarAggregation::Millisecond => SignedDuration::from_millis(step_i64),
         BarAggregation::Second => SignedDuration::from_secs(step_i64),
@@ -933,6 +934,7 @@ impl FromStr for BarType {
         let mut parts = s.split('@');
         let standard = parts.next().expect("split always yields a first field");
         let composite_str = parts.next();
+
         if let Some(extra) = parts.next() {
             return Err(BarTypeParseError {
                 input: s.to_string(),

@@ -789,6 +789,7 @@ pub trait Instrument: Any + Send {
     #[inline]
     fn next_bid_prices(&self, value: f64, n: usize) -> Vec<Price> {
         let mut prices = Vec::with_capacity(n);
+
         for i in 0..n {
             let Ok(i) = i32::try_from(i) else { break };
             if let Some(price) = self.next_bid_price(value, i) {
@@ -804,6 +805,7 @@ pub trait Instrument: Any + Send {
     #[inline]
     fn next_ask_prices(&self, value: f64, n: usize) -> Vec<Price> {
         let mut prices = Vec::with_capacity(n);
+
         for i in 0..n {
             let Ok(i) = i32::try_from(i) else { break };
             if let Some(price) = self.next_ask_price(value, i) {

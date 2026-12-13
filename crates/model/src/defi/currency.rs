@@ -209,6 +209,7 @@ pub(crate) fn check_registration(currency: Currency) -> CorrectnessResult<Option
     };
 
     check_definition(*registered, currency)?;
+
     if registered.name != currency.name {
         log::warn!(
             "Token {} name differs from the registered definition; keeping the registered name",
@@ -405,6 +406,7 @@ mod tests {
         let code = metadata.code();
 
         let first_precision = if reversed { 18 } else { 6 };
+
         let second_precision = if reversed { 6 } else { 18 };
         let first = Currency::new(&code, first_precision, 0, &token.name, CurrencyType::Crypto);
 

@@ -330,6 +330,7 @@ fn skip_whitespace_and_comments(source: &str, mut position: usize) -> Result<usi
                     .next()
                     .ok_or(ExpressionError::EmptyExpression)?;
                 position += ch.len_utf8();
+
                 if ch == '\n' {
                     break;
                 }

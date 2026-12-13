@@ -188,6 +188,7 @@ impl AccountBalance {
         }
 
         let currency = total.currency;
+
         let clamped_locked = if total.is_negative() {
             locked
         } else {

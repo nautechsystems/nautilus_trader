@@ -293,6 +293,7 @@ impl BookLadder {
             && let Some(existing_level) = self.levels.get_mut(&existing_price)
         {
             existing_level.delete(&order);
+
             if existing_level.is_empty() {
                 self.levels.remove(&existing_price);
             }
@@ -416,6 +417,7 @@ impl BookLadder {
             // Price update: delete and insert at new level
             self.cache.remove(&order.order_id);
             level.delete(&order);
+
             if level.is_empty() {
                 self.levels.remove(&price);
                 debug_assert!(
@@ -1571,6 +1573,7 @@ mod tests {
         let mut ladder = BookLadder::new(side_spec, BookType::L1_MBP);
 
         let batch_size = prices.len();
+
         for (i, price_str) in prices.iter().enumerate() {
             let order = BookOrder {
                 side,
@@ -1859,6 +1862,7 @@ mod tests {
         let mut ladder = BookLadder::new(OrderSide::Buy, BookType::L1_MBP);
         let prices = ["98.00", "99.00", "100.00", "101.00"];
         let batch_size = prices.len();
+
         for (i, price_str) in prices.iter().enumerate() {
             let order = BookOrder {
                 side: OrderSide::Buy.into(),
@@ -1894,6 +1898,7 @@ mod tests {
         let mut ladder = BookLadder::new(OrderSide::Sell, BookType::L1_MBP);
         let prices = ["104.00", "103.00", "102.00", "101.00"];
         let batch_size = prices.len();
+
         for (i, price_str) in prices.iter().enumerate() {
             let order = BookOrder {
                 side: OrderSide::Sell.into(),
@@ -1933,6 +1938,7 @@ mod tests {
     ) {
         let mut ladder = BookLadder::new(side, BookType::L1_MBP);
         let batch_size = prices.len();
+
         for (i, price_str) in prices.iter().enumerate() {
             let order = BookOrder {
                 side: side.into(),

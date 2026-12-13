@@ -8239,6 +8239,7 @@ fn apply_own_book_operation(
             let order = spec.to_order(sequence);
             if let Some(current) = side_orders.get(&client_order_id).copied() {
                 book.update(order).unwrap();
+
                 if order.size.is_zero() {
                     side_orders.shift_remove(&client_order_id);
                 } else if order.price == current.price {

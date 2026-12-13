@@ -402,6 +402,7 @@ pub fn imply_vol_and_greeks_checked(
     };
 
     let upper = if is_call { forward } else { k };
+
     if !forward.is_finite()
         || !forward_price.is_finite()
         || forward_price <= intrinsic
@@ -2421,6 +2422,7 @@ mod tests {
         let imply_vol_failed = implied_result.vol < 1e-6
             || (t < 0.1 && (implied_result.vol - target_vol).abs() / target_vol.max(1e-6) > 0.5)
             || is_deep_edge_case;
+
         let effective_greeks_tolerance = if imply_vol_failed || is_deep_edge_case {
             1.0 // Very lenient to effectively skip when imply_vol fails or for deep ITM/OTM edge cases
         } else {

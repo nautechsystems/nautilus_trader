@@ -77,6 +77,7 @@ impl StrikeSearchProfile {
             "strike search profile increments must be positive"
         );
         let mut seen = HashSet::with_capacity(increments.len());
+
         for increment in &increments {
             anyhow::ensure!(
                 seen.insert(increment.normalize()),

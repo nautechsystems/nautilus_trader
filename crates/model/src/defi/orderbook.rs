@@ -260,6 +260,7 @@ mod tests {
     ) {
         let mut book = OrderBook::new(InstrumentId::from("ETHUSDT-PERP.BINANCE"), BookType::L3_MBO);
         let order_side = side.opposite();
+
         let (first_price, second_price) = match side {
             OrderSide::Buy => (100, 200),
             OrderSide::Sell => (200, 100),

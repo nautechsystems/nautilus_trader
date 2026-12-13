@@ -349,6 +349,7 @@ mod tests {
         let commission = Money::from_decimal(Decimal::new(135, 2), currency).unwrap();
         let mut account = AccountAny::try_from_state(state.clone()).unwrap();
         account.apply(state).unwrap();
+
         let base = match &mut account {
             AccountAny::Margin(account) => &mut account.base,
             AccountAny::Cash(account) => &mut account.base,

@@ -172,6 +172,7 @@ fn fill_position_pnl(
 
     let mut fill = fill.clone();
     fill.position_id.get_or_insert(position.id);
+
     let opening_pnl = if !position.is_closed()
         && position.is_opposite_side(fill.order_side)
         && fill.last_qty > position.quantity
