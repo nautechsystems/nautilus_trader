@@ -579,6 +579,7 @@ fn account_limit(endpoint: &str, category: Option<BybitProductType>) -> (String,
         | "/v5/user/submembers"
         | "/v5/user/update-api"
         | "/v5/user/update-sub-api" => 5,
+        "/v5/account/transaction-log" => 25,
         "/v5/account/info"
         | "/v5/account/wallet-balance"
         | "/v5/execution/list"
@@ -815,6 +816,7 @@ mod tests {
     #[case("/v5/account/no-convert-repay", None, 1)]
     #[case("/v5/account/repay", None, 1)]
     #[case("/v5/account/fee-rate", None, 5)]
+    #[case("/v5/account/transaction-log", None, 25)]
     #[case("/v5/account/set-margin-mode", None, 5)]
     #[case("/v5/asset/withdraw/create", None, 5)]
     #[case("/v5/user/escrow_sub_members", None, 5)]

@@ -320,6 +320,17 @@ class BybitHttpClient:
         symbol: str | None = None,
         base_coin: str | None = None,
     ) -> typing.Any: ...
+    def request_transaction_log(
+        self,
+        account_type: BybitAccountType | None = None,
+        product_type: BybitProductType | None = None,
+        currency: str | None = None,
+        base_coin: str | None = None,
+        transaction_type: str | None = None,
+        start: int | None = None,
+        end: int | None = None,
+        limit: int | None = None,
+    ) -> typing.Any: ...
     def request_account_state(
         self, account_type: BybitAccountType, account_id: model.AccountId
     ) -> typing.Any: ...
@@ -541,6 +552,9 @@ class BybitTickersParams:
         base_coin: str | None = None,
         exp_date: str | None = None,
     ) -> BybitTickersParams: ...
+
+@typing.final
+class BybitTransactionLog: ...
 
 @typing.final
 class BybitAccountType(enum.Enum):
