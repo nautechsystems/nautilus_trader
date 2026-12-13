@@ -685,7 +685,9 @@ fn single_fill(
             let cumulative = previous + report.last_qty;
             state.record_filled_qty(client_order_id, cumulative);
 
-            if cumulative >= identity.quantity {
+            if cumulative >= identity.quantity
+                && !fill_leaves_order_open(fill, instrument.size_precision())
+            {
                 state.insert_filled(client_order_id);
                 state.cleanup_terminal(&client_order_id);
                 return;
@@ -725,6 +727,19 @@ fn single_fill(
         return;
     }
     emitter.send_fill_report(report);
+}
+
+/// Returns whether the fill reports quantity still open on its order.
+///
+/// An amendment that reaches dispatch only as a status report leaves the tracked quantity at its
+/// earlier size, so a fill reaching that size closes the order only if the venue reports nothing
+/// left. A zero, absent or invalid remaining defers to the tracked quantity: the venue figure only
+/// keeps an order open, since Kraken does not document what it reports for an order canceled
+/// while a fill is in flight.
+fn fill_leaves_order_open(fill: &KrakenFuturesFill, size_precision: u8) -> bool {
+    fill.remaining_order_qty
+        .and_then(|remaining| Quantity::from_decimal_dp(remaining, size_precision).ok())
+        .is_some_and(|remaining| remaining.is_positive())
 }
 
 #[inline]

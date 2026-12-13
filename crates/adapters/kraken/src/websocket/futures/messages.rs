@@ -481,6 +481,9 @@ pub struct KrakenFuturesFill {
     pub price: Decimal,
     #[serde(with = "decimal")]
     pub qty: Decimal,
+    /// Quantity still open on the order after this fill.
+    #[serde(default, with = "optional_decimal")]
+    pub remaining_order_qty: Option<Decimal>,
     pub order_id: String,
     #[serde(default)]
     pub cli_ord_id: Option<String>,

@@ -158,6 +158,7 @@ fn make_fills_delta_with_qty(
             time: 0,
             price: dec!(70000),
             qty,
+            remaining_order_qty: None,
             order_id: venue_order_id.to_string(),
             cli_ord_id: cli_ord_id.map(str::to_string),
             fill_id: trade_id.to_string(),
@@ -1290,6 +1291,136 @@ fn test_futures_fills_delta_terminal_cleanup_on_full_fill() {
 }
 
 #[rstest]
+#[case::absent("0.0001", None, true)]
+#[case::zero("0.0001", Some(Decimal::ZERO), true)]
+#[case::below_size_precision("0.0001", Some(dec!(0.00001)), true)]
+#[case::negative("0.0001", Some(dec!(-0.0001)), true)]
+#[case::open("0.0001", Some(dec!(0.0001)), false)]
+#[case::zero_below_tracked_size("0.0002", Some(Decimal::ZERO), false)]
+fn test_futures_fill_closes_at_the_tracked_size_unless_the_venue_reports_quantity_open(
+    #[case] tracked_quantity: &str,
+    #[case] remaining: Option<Decimal>,
+    #[case] closes: bool,
+) {
+    let (emitter, mut rx) = test_emitter();
+    let state = WsDispatchState::new();
+    let instruments = instruments_with(make_futures_perpetual());
+    let venue_client_map = empty_string_map();
+    let cid = register_tracked_identity(&state, "uuid-remaining", tracked_quantity);
+    let mut fills = make_fills_delta(Some("uuid-remaining"), "v-remaining", "trade-remaining");
+    fills.fills[0].remaining_order_qty = remaining;
+
+    dispatch_fills(&fills, &state, &emitter, &instruments, &venue_client_map);
+
+    let events = drain_events(&mut rx);
+
+    let [
+        ExecutionEvent::Order(OrderEventAny::Accepted(_)),
+        ExecutionEvent::Order(OrderEventAny::Filled(filled)),
+    ] = events.as_slice()
+    else {
+        panic!("expected Accepted then Filled, was {events:?}");
+    };
+
+    assert_eq!(filled.client_order_id, cid);
+    assert_eq!(filled.last_qty, Quantity::from("0.0001"));
+    assert_eq!(state.filled_orders.contains(&cid), closes);
+    assert_eq!(state.lookup_identity(&cid).is_none(), closes);
+}
+
+#[rstest]
+fn test_futures_fills_past_a_stale_tracked_size_close_the_order_when_none_remains() {
+    let (emitter, mut rx) = test_emitter();
+    let state = WsDispatchState::new();
+    let instruments = instruments_with(make_futures_perpetual());
+    let venue_client_map = empty_string_map();
+    let cid = register_tracked_identity(&state, "uuid-upsized", "0.0002");
+    let mut first = make_fills_delta_with_qty(
+        Some("uuid-upsized"),
+        "v-upsized",
+        "trade-upsized-1",
+        dec!(0.0002),
+    );
+    first.fills[0].remaining_order_qty = Some(dec!(0.0001));
+    let mut last = make_fills_delta_with_qty(
+        Some("uuid-upsized"),
+        "v-upsized",
+        "trade-upsized-2",
+        dec!(0.0001),
+    );
+    last.fills[0].remaining_order_qty = Some(Decimal::ZERO);
+
+    dispatch_fills(&first, &state, &emitter, &instruments, &venue_client_map);
+
+    assert!(state.lookup_identity(&cid).is_some());
+    assert!(!state.filled_orders.contains(&cid));
+
+    dispatch_fills(&last, &state, &emitter, &instruments, &venue_client_map);
+
+    let events = drain_events(&mut rx);
+
+    let [
+        ExecutionEvent::Order(OrderEventAny::Accepted(_)),
+        ExecutionEvent::Order(OrderEventAny::Filled(first_filled)),
+        ExecutionEvent::Order(OrderEventAny::Filled(last_filled)),
+    ] = events.as_slice()
+    else {
+        panic!("expected Accepted then two fills, was {events:?}");
+    };
+
+    assert_eq!(first_filled.last_qty, Quantity::from("0.0002"));
+    assert_eq!(last_filled.last_qty, Quantity::from("0.0001"));
+    assert!(state.filled_orders.contains(&cid));
+    assert!(state.lookup_identity(&cid).is_none());
+}
+
+#[rstest]
+fn test_futures_cancel_deferred_past_a_stale_tracked_size_waits_for_every_fill() {
+    let (emitter, mut rx) = test_emitter();
+    let state = WsDispatchState::new();
+    let instruments = instruments_with(make_futures_perpetual());
+    let venue_client_map = empty_string_map();
+    let cid = register_tracked_identity(&state, "uuid-upsized-cancel", "0.0001");
+    let removal = make_open_orders_delta(
+        true,
+        Some("cancelled_by_user"),
+        dec!(0.0001),
+        dec!(0.0002),
+        Some("uuid-upsized-cancel"),
+        "v-upsized-cancel",
+    );
+    dispatch_delta(&removal, &state, &emitter, &instruments, &venue_client_map);
+
+    assert!(drain_events(&mut rx).is_empty());
+
+    for (trade_id, remaining) in [
+        ("trade-upsized-cancel-1", dec!(0.0002)),
+        ("trade-upsized-cancel-2", dec!(0.0001)),
+    ] {
+        let mut fills = make_fills_delta(Some("uuid-upsized-cancel"), "v-upsized-cancel", trade_id);
+        fills.fills[0].remaining_order_qty = Some(remaining);
+        dispatch_fills(&fills, &state, &emitter, &instruments, &venue_client_map);
+    }
+
+    let events = drain_events(&mut rx);
+
+    let [
+        ExecutionEvent::Order(OrderEventAny::Accepted(_)),
+        ExecutionEvent::Order(OrderEventAny::Filled(_)),
+        ExecutionEvent::Order(OrderEventAny::Filled(_)),
+        ExecutionEvent::Order(OrderEventAny::Canceled(canceled)),
+    ] = events.as_slice()
+    else {
+        panic!("expected Accepted, two fills, then Canceled, was {events:?}");
+    };
+
+    assert_eq!(canceled.client_order_id, cid);
+    assert!(!state.filled_orders.contains(&cid));
+    assert!(state.lookup_identity(&cid).is_none());
+    assert!(state.pending_removal(&cid).is_none());
+}
+
+#[rstest]
 fn test_futures_delta_stale_after_terminal_is_skipped() {
     let (emitter, mut rx) = test_emitter();
     let state = Arc::new(WsDispatchState::new());
@@ -1393,6 +1524,7 @@ fn test_futures_partial_fill_does_not_double_count_via_delta_and_fill() {
             time: 0,
             price: dec!(70000),
             qty: dec!(0.0005),
+            remaining_order_qty: None,
             order_id: "v-no-double".to_string(),
             cli_ord_id: Some("uuid-no-double".to_string()),
             fill_id: "trade-half".to_string(),

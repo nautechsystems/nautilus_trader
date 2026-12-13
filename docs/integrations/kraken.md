@@ -668,6 +668,11 @@ The fills stream supplies terminal full fills, so the adapter skips `full_fill` 
 tracked cancellations, a full `is_cancel=true` delta closes the order only after that stream accounts
 for the delta's cumulative filled quantity. Cancellation cannot overtake those fills.
 
+A fill that brings a tracked order to its tracked size closes the order unless the fill's
+`remaining_order_qty` shows quantity still open. An amendment without a client order ID that goes
+through reconciliation leaves the tracked size unchanged, so a larger order stays open until a fill
+reports nothing remaining.
+
 Untracked cancellations produce status reports, except for skipped `partial_fill` removals:
 
 | Skipped `partial_fill` removal | Reason                             |

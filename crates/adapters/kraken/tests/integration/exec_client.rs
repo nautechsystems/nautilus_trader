@@ -17010,6 +17010,109 @@ async fn test_futures_partial_fill_update_without_echo_uses_the_ready_stream(
 }
 
 #[rstest]
+#[tokio::test]
+async fn test_futures_fills_after_a_reconnect_reach_an_upsize_without_echo() {
+    let fills_snapshot = r#"{"feed":"fills_snapshot","fills":[]}"#;
+    let (mut client, mut rx, cache, state) =
+        connected_client_with_command_responses(CommandResponses::default()).await;
+    let client_order_id = ClientOrderId::new("reconnect-upsize");
+    let venue_order_id = VenueOrderId::new("F-RECONNECT-UPSIZE");
+    let instrument_id = test_instrument_id();
+    let order = OrderTestBuilder::new(OrderType::Limit)
+        .trader_id(test_trader_id())
+        .strategy_id(test_strategy_id())
+        .instrument_id(instrument_id)
+        .client_order_id(client_order_id)
+        .side(OrderSide::Buy)
+        .quantity(Quantity::from("2"))
+        .price(Price::from("50000"))
+        .build();
+    cache
+        .borrow_mut()
+        .add_order(order.clone(), None, None, false)
+        .unwrap();
+    client.submit_order(submit_order_command(&order)).unwrap();
+    state
+        .ws_message_tx
+        .send(fills_snapshot.to_string())
+        .unwrap();
+
+    let mut delta: Value =
+        serde_json::from_str(&load_test_data("ws_futures_open_orders_delta.json")).unwrap();
+    delta["order"]["qty"] = json!(2);
+    delta["order"]["limit_price"] = json!(50000);
+    delta["order"]["direction"] = json!(0);
+    delta["order"]["order_id"] = json!(venue_order_id.as_str());
+    delta["order"]["cli_ord_id"] = json!(client_order_id.as_str());
+    state.ws_message_tx.send(delta.to_string()).unwrap();
+
+    recv_until(&mut rx, |event| {
+        matches!(event, ExecutionEvent::Order(OrderEventAny::Accepted(_)))
+    })
+    .await;
+
+    client.disconnect().await.unwrap();
+    client.connect().await.unwrap();
+    state
+        .ws_message_tx
+        .send(fills_snapshot.to_string())
+        .unwrap();
+
+    delta["order"]["qty"] = json!(3);
+    delta["order"].as_object_mut().unwrap().remove("cli_ord_id");
+    delta["reason"] = Value::Null;
+    state.ws_message_tx.send(delta.to_string()).unwrap();
+
+    for (fill_id, qty, remaining) in [("upsize-fill-1", 2, 1), ("upsize-fill-2", 1, 0)] {
+        let mut fills: Value =
+            serde_json::from_str(&load_test_data("ws_futures_fills_delta.json")).unwrap();
+        let fill = &mut fills["fills"][0];
+        fill["instrument"] = json!(instrument_id.symbol.as_str());
+        fill["qty"] = json!(qty);
+        fill["remaining_order_qty"] = json!(remaining);
+        fill["price"] = json!(50000);
+        fill["fill_id"] = json!(fill_id);
+        fill["order_id"] = json!(venue_order_id.as_str());
+        fill["cli_ord_id"] = json!(client_order_id.as_str());
+        state.ws_message_tx.send(fills.to_string()).unwrap();
+    }
+
+    let report = recv_until(&mut rx, |event| {
+        matches!(event, ExecutionEvent::Report(ExecutionReport::Order(_)))
+    })
+    .await;
+    let mut fills = Vec::new();
+
+    for _ in 0..2 {
+        let event = recv_until(&mut rx, |event| {
+            matches!(event, ExecutionEvent::Order(OrderEventAny::Filled(_)))
+        })
+        .await;
+
+        fills.push(event);
+    }
+
+    let ExecutionEvent::Report(ExecutionReport::Order(report)) = report else {
+        unreachable!();
+    };
+    let [
+        ExecutionEvent::Order(OrderEventAny::Filled(first)),
+        ExecutionEvent::Order(OrderEventAny::Filled(last)),
+    ] = fills.as_slice()
+    else {
+        unreachable!();
+    };
+
+    assert_eq!(report.client_order_id, None);
+    assert_eq!(report.venue_order_id, venue_order_id);
+    assert_eq!(report.quantity, Quantity::from("3"));
+    assert_eq!(first.client_order_id, client_order_id);
+    assert_eq!(first.last_qty, Quantity::from("2"));
+    assert_eq!(last.client_order_id, client_order_id);
+    assert_eq!(last.last_qty, Quantity::from("1"));
+}
+
+#[rstest]
 #[case(SingleCancelResponse::Success)]
 #[case(SingleCancelResponse::StructuredReject)]
 #[tokio::test]
