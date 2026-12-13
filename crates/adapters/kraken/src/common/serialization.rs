@@ -101,6 +101,20 @@ pub(crate) mod optional_decimal_or_empty {
     }
 }
 
+/// Deserializes a decimal that only refines other data, reading any value that is not a decimal as
+/// absent so that it cannot fail the message carrying it.
+pub(crate) mod lenient_optional_decimal {
+    use super::*;
+
+    pub(crate) fn deserialize<'de, D>(deserializer: D) -> Result<Option<Decimal>, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = Box::<RawValue>::deserialize(deserializer)?;
+        Ok(parse_raw_decimal(raw.get()).ok())
+    }
+}
+
 pub(crate) mod optional_decimal {
     use super::*;
 

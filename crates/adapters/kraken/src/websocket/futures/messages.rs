@@ -27,7 +27,7 @@ use zeroize::Zeroize;
 
 use crate::common::{
     enums::{KrakenFillType, KrakenFuturesOrderType, KrakenOrderSide},
-    serialization::{decimal, optional_decimal},
+    serialization::{decimal, lenient_optional_decimal, optional_decimal},
 };
 
 // Normalizes a price field so `0.0` is treated as "no price set"
@@ -482,7 +482,11 @@ pub struct KrakenFuturesFill {
     #[serde(with = "decimal")]
     pub qty: Decimal,
     /// Quantity still open on the order after this fill.
-    #[serde(default, with = "optional_decimal")]
+    #[serde(
+        default,
+        deserialize_with = "lenient_optional_decimal::deserialize",
+        serialize_with = "optional_decimal::serialize"
+    )]
     pub remaining_order_qty: Option<Decimal>,
     pub order_id: String,
     #[serde(default)]
@@ -831,6 +835,29 @@ mod tests {
         );
         assert!(snapshot.fills[0].buy);
         assert_eq!(snapshot.fills[0].fill_type, KrakenFillType::Maker);
+    }
+
+    #[rstest]
+    #[case::number("1.5", Some(dec!(1.5)))]
+    #[case::string("\"1.5\"", Some(dec!(1.5)))]
+    #[case::null("null", None)]
+    #[case::empty_string("\"\"", None)]
+    #[case::not_a_decimal("\"n/a\"", None)]
+    #[case::boolean("true", None)]
+    fn test_deserialize_fill_reads_an_invalid_remaining_quantity_as_absent(
+        #[case] remaining: &str,
+        #[case] expected: Option<Decimal>,
+    ) {
+        let mut fills: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../test_data/ws_futures_fills_delta.json"
+        ))
+        .unwrap();
+        fills["fills"][0]["remaining_order_qty"] = serde_json::from_str(remaining).unwrap();
+
+        let delta: KrakenFuturesFillsDelta = serde_json::from_str(&fills.to_string()).unwrap();
+
+        assert_eq!(delta.fills[0].remaining_order_qty, expected);
+        assert_eq!(delta.fills[0].qty, dec!(0.001));
     }
 
     #[rstest]

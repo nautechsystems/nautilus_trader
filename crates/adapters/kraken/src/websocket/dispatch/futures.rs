@@ -685,7 +685,14 @@ fn single_fill(
             let cumulative = previous + report.last_qty;
             state.record_filled_qty(client_order_id, cumulative);
 
+            // A cancellation that reports more filled than the tracked size proves that size stale
+            let pending = state.pending_removal(&client_order_id);
+            let stale_size = pending
+                .as_ref()
+                .is_some_and(|pending| pending.venue_filled > identity.quantity);
+
             if cumulative >= identity.quantity
+                && !stale_size
                 && !fill_leaves_order_open(fill, instrument.size_precision())
             {
                 state.insert_filled(client_order_id);
@@ -693,7 +700,7 @@ fn single_fill(
                 return;
             }
 
-            if let Some(pending) = state.pending_removal(&client_order_id)
+            if let Some(pending) = pending
                 && cumulative >= pending.venue_filled
             {
                 state.remove_pending_removal(&client_order_id);

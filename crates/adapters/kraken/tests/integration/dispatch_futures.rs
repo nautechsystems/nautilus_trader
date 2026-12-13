@@ -1375,7 +1375,13 @@ fn test_futures_fills_past_a_stale_tracked_size_close_the_order_when_none_remain
 }
 
 #[rstest]
-fn test_futures_cancel_deferred_past_a_stale_tracked_size_waits_for_every_fill() {
+#[case::venue_open(Some(dec!(0.0002)), Some(dec!(0.0001)))]
+#[case::venue_zero(Some(Decimal::ZERO), Some(Decimal::ZERO))]
+#[case::absent(None, None)]
+fn test_futures_cancel_deferred_past_a_stale_tracked_size_waits_for_every_fill(
+    #[case] first_remaining: Option<Decimal>,
+    #[case] last_remaining: Option<Decimal>,
+) {
     let (emitter, mut rx) = test_emitter();
     let state = WsDispatchState::new();
     let instruments = instruments_with(make_futures_perpetual());
@@ -1394,11 +1400,11 @@ fn test_futures_cancel_deferred_past_a_stale_tracked_size_waits_for_every_fill()
     assert!(drain_events(&mut rx).is_empty());
 
     for (trade_id, remaining) in [
-        ("trade-upsized-cancel-1", dec!(0.0002)),
-        ("trade-upsized-cancel-2", dec!(0.0001)),
+        ("trade-upsized-cancel-1", first_remaining),
+        ("trade-upsized-cancel-2", last_remaining),
     ] {
         let mut fills = make_fills_delta(Some("uuid-upsized-cancel"), "v-upsized-cancel", trade_id);
-        fills.fills[0].remaining_order_qty = Some(remaining);
+        fills.fills[0].remaining_order_qty = remaining;
         dispatch_fills(&fills, &state, &emitter, &instruments, &venue_client_map);
     }
 
