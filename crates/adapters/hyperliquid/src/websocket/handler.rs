@@ -247,10 +247,11 @@ pub(super) struct FeedHandler {
     signal: Arc<AtomicBool>,
     client: Option<WebSocketClient>,
     cmd_rx: tokio::sync::mpsc::UnboundedReceiver<HandlerCommand>,
-    raw_rx: tokio::sync::mpsc::UnboundedReceiver<Message>,
+    raw_rx: tokio::sync::mpsc::UnboundedReceiver<(u64, Message)>,
     cmd_closed: bool,
     raw_closed: bool,
-    out_tx: tokio::sync::mpsc::UnboundedSender<NautilusWsMessage>,
+    reconnect_epoch: Option<u64>,
+    out_tx: tokio::sync::mpsc::UnboundedSender<(NautilusWsMessage, Option<u64>)>,
     account_id: Option<AccountId>,
     subscriptions: SubscriptionState,
     all_mids_data_types: AllMidsDataTypeCache,
@@ -284,8 +285,8 @@ impl FeedHandler {
     pub(super) fn new(
         signal: Arc<AtomicBool>,
         cmd_rx: tokio::sync::mpsc::UnboundedReceiver<HandlerCommand>,
-        raw_rx: tokio::sync::mpsc::UnboundedReceiver<Message>,
-        out_tx: tokio::sync::mpsc::UnboundedSender<NautilusWsMessage>,
+        raw_rx: tokio::sync::mpsc::UnboundedReceiver<(u64, Message)>,
+        out_tx: tokio::sync::mpsc::UnboundedSender<(NautilusWsMessage, Option<u64>)>,
         account_id: Option<AccountId>,
         subscriptions: SubscriptionState,
         cloid_cache: CloidCache,
@@ -305,6 +306,7 @@ impl FeedHandler {
             raw_rx,
             cmd_closed: false,
             raw_closed: false,
+            reconnect_epoch: None,
             out_tx,
             account_id,
             subscriptions,
@@ -332,9 +334,9 @@ impl FeedHandler {
     }
 
     /// Send a message to the output channel.
-    pub(super) fn send(&self, msg: NautilusWsMessage) -> Result<(), String> {
+    pub(super) fn send(&mut self, msg: NautilusWsMessage) -> Result<(), String> {
         self.out_tx
-            .send(msg)
+            .send((msg, self.reconnect_epoch.take()))
             .map_err(|e| format!("Failed to send message: {e}"))
     }
 
@@ -559,7 +561,7 @@ impl FeedHandler {
                 }
 
                 raw_msg = self.raw_rx.recv(), if !self.raw_closed => {
-                    let Some(raw_msg) = raw_msg else {
+                    let Some((epoch, raw_msg)) = raw_msg else {
                         self.raw_closed = true;
                         continue;
                     };
@@ -571,6 +573,7 @@ impl FeedHandler {
                         Message::Text(text) => {
                             if text == RECONNECTED {
                                 self.compact_books.clear();
+                                self.reconnect_epoch = Some(epoch);
                                 log::info!("Received RECONNECTED sentinel");
                                 return Some(NautilusWsMessage::Reconnected);
                             }
@@ -2694,9 +2697,11 @@ pub(super) mod tests {
         let mut revision: serde_json::Value = serde_json::from_str(CANDLE_FRAME).unwrap();
         revision["data"]["c"] = json!("60704.0");
         revision["data"]["v"] = json!("11.456");
-        raw_tx.send(Message::Text(CANDLE_FRAME.into())).unwrap();
         raw_tx
-            .send(Message::Text(revision.to_string().into()))
+            .send((0, Message::Text(CANDLE_FRAME.into())))
+            .unwrap();
+        raw_tx
+            .send((0, Message::Text(revision.to_string().into())))
             .unwrap();
 
         let message = tokio::time::timeout(Duration::from_secs(1), handler.next())
@@ -2713,7 +2718,7 @@ pub(super) mod tests {
         );
 
         for frame in [RECONNECTED, CANDLE_FRAME, RECONNECTED] {
-            raw_tx.send(Message::Text(frame.into())).unwrap();
+            raw_tx.send((0, Message::Text(frame.into()))).unwrap();
         }
 
         for _ in 0..2 {
@@ -2746,7 +2751,7 @@ pub(super) mod tests {
         let mut revision: serde_json::Value = serde_json::from_str(CANDLE_FRAME).unwrap();
         revision["data"]["c"] = json!("60704.0");
         raw_tx
-            .send(Message::Text(revision.to_string().into()))
+            .send((0, Message::Text(revision.to_string().into())))
             .unwrap();
         handler.candle_expiry = Some(CandleExpiry {
             through: deadline,
@@ -2755,7 +2760,7 @@ pub(super) mod tests {
 
         revision["data"]["c"] = json!("60706.0");
         raw_tx
-            .send(Message::Text(revision.to_string().into()))
+            .send((0, Message::Text(revision.to_string().into())))
             .unwrap();
 
         let message = tokio::time::timeout(Duration::from_secs(1), handler.next())
@@ -2787,7 +2792,9 @@ pub(super) mod tests {
             .register(CANDLE_KEY.to_string(), candle_bar_type());
         let (raw_tx, raw_rx) = tokio::sync::mpsc::unbounded_channel();
         handler.raw_rx = raw_rx;
-        raw_tx.send(Message::Text(CANDLE_FRAME.into())).unwrap();
+        raw_tx
+            .send((0, Message::Text(CANDLE_FRAME.into())))
+            .unwrap();
 
         let wake_at = tokio::time::Instant::now() + Duration::from_secs(2);
 
@@ -2997,14 +3004,14 @@ pub(super) mod tests {
 
         handler.prepare_compact_request(&subscribe);
         gate.open();
-        let NautilusWsMessage::CompactBook { output_gate, .. } = rx.recv().await.unwrap() else {
+        let NautilusWsMessage::CompactBook { output_gate, .. } = rx.recv().await.unwrap().0 else {
             panic!("expected compact book");
         };
         assert!(output_gate.lock().is_closed());
         let NautilusWsMessage::BookInvalid {
             output_gate: Some(error_gate),
             ..
-        } = rx.recv().await.unwrap()
+        } = rx.recv().await.unwrap().0
         else {
             panic!("expected compact conversion error");
         };
@@ -3444,7 +3451,9 @@ pub(super) mod tests {
                 "Error parsing WebSocket message: channel={channel}, client_id=937, payload_bytes={}, category={:?}, line={}, column={}",
                 text.len(), e.classify(), e.line(), e.column(),
             ));
-            raw_tx.send(Message::Text(text.to_owned().into())).unwrap();
+            raw_tx
+                .send((0, Message::Text(text.to_owned().into())))
+                .unwrap();
         }
 
         for case in fixtures["conversion"].as_array().unwrap() {
@@ -3455,11 +3464,11 @@ pub(super) mod tests {
                 "Error parsing WebSocket message: class={class}, client_id=937, payload_bytes={}, category=conversion",
                 text.len(),
             ));
-            raw_tx.send(Message::Text(text.into())).unwrap();
+            raw_tx.send((0, Message::Text(text.into()))).unwrap();
         }
 
         raw_tx
-            .send(Message::Text(nautilus_network::RECONNECTED.into()))
+            .send((0, Message::Text(nautilus_network::RECONNECTED.into())))
             .unwrap();
         drop(raw_tx);
         drop(cmd_tx);
@@ -3650,19 +3659,22 @@ pub(super) mod tests {
             1,
         );
         raw_tx
-            .send(Message::Text(
-                json!({
-                    "channel": "subscriptionResponse",
-                    "data": {
-                        "method": "unsubscribe",
-                        "subscription": {
-                            "type": "trades",
-                            "coin": "RELEASED",
+            .send((
+                0,
+                Message::Text(
+                    json!({
+                        "channel": "subscriptionResponse",
+                        "data": {
+                            "method": "unsubscribe",
+                            "subscription": {
+                                "type": "trades",
+                                "coin": "RELEASED",
+                            },
                         },
-                    },
-                })
-                .to_string()
-                .into(),
+                    })
+                    .to_string()
+                    .into(),
+                ),
             ))
             .unwrap();
         drop(raw_tx);

@@ -211,11 +211,8 @@ pub struct WsDispatchState {
     /// Client order IDs for which an `OrderAccepted` event has been emitted.
     pub emitted_accepted: DashSet<ClientOrderId>,
     emitted_triggered: DashSet<ClientOrderId>,
-    /// Tracked submissions whose POST response has not resolved yet.
-    pending_submissions: DashSet<ClientOrderId>,
-    /// Submission-time rejections held until the POST path can preserve its
-    /// more detailed venue error string.
-    pending_submission_rejections: DashMap<ClientOrderId, OrderStatusReport>,
+    /// Tracked submissions awaiting their POST response, with any early venue rejection.
+    pending_submissions: DashMap<ClientOrderId, Option<OrderStatusReport>>,
     /// Client order IDs that have reached the filled terminal state.
     ///
     /// Retained past `cleanup_terminal` so that late replay of the same
@@ -273,8 +270,7 @@ impl Default for WsDispatchState {
             order_contexts: DashMap::new(),
             emitted_accepted: DashSet::default(),
             emitted_triggered: DashSet::default(),
-            pending_submissions: DashSet::default(),
-            pending_submission_rejections: DashMap::new(),
+            pending_submissions: DashMap::new(),
             filled_orders: DashSet::default(),
             emitted_trades: Mutex::new(FifoCache::new()),
             terminal_cloids: Mutex::new(FifoCache::new()),
@@ -333,16 +329,32 @@ impl WsDispatchState {
         }
 
         self.record_filled_qty(client_order_id, order.filled_qty());
-        let mut fills = AHashMap::new();
+        let mut trades = AHashMap::new();
+        let mut voids = AHashMap::new();
 
         for event in order.events_ref() {
-            if let OrderEventAny::Filled(fill) = event {
-                let quantity = fills
-                    .entry(fill.venue_order_id)
-                    .or_insert_with(|| Quantity::zero(fill.last_qty.precision));
-                *quantity = *quantity + fill.last_qty;
-                self.check_and_insert_trade(fill.trade_id);
+            match event {
+                OrderEventAny::Filled(fill) => {
+                    trades.entry(fill.trade_id).or_insert(fill);
+                    self.check_and_insert_trade(fill.trade_id);
+                }
+                OrderEventAny::FillVoided(voided) => {
+                    voids.insert(voided.trade_id, voided.voided_qty);
+                }
+                _ => {}
             }
+        }
+
+        let mut fills = AHashMap::new();
+
+        for (trade_id, fill) in trades {
+            let effective = voids.get(&trade_id).map_or(fill.last_qty, |voided| {
+                fill.last_qty.saturating_sub(*voided)
+            });
+            let quantity = fills
+                .entry(fill.venue_order_id)
+                .or_insert_with(|| Quantity::zero(fill.last_qty.precision));
+            *quantity = *quantity + effective;
         }
 
         self.order_filled_qty_by_venue
@@ -358,35 +370,40 @@ impl WsDispatchState {
 
     /// Marks a tracked order as awaiting its submission POST response.
     pub fn mark_submission_pending(&self, client_order_id: ClientOrderId) {
-        self.pending_submissions.insert(client_order_id);
+        self.pending_submissions.insert(client_order_id, None);
     }
 
     /// Returns whether the order still awaits its submission POST response.
     #[must_use]
     pub fn submission_pending(&self, client_order_id: &ClientOrderId) -> bool {
-        self.pending_submissions.contains(client_order_id)
+        self.pending_submissions.contains_key(client_order_id)
     }
 
-    /// Holds a submission-time rejection until the POST response resolves.
-    /// A replay for the same venue order ID cannot reduce its reported filled quantity.
-    pub fn buffer_submission_rejection(
+    fn defer_submission_rejection(
         &self,
         client_order_id: ClientOrderId,
-        report: OrderStatusReport,
-    ) {
-        self.pending_submission_rejections
-            .entry(client_order_id)
-            .and_modify(|pending| retain_pending_report(pending, &report))
-            .or_insert(report);
+        report: &OrderStatusReport,
+        accept: impl FnOnce(),
+    ) -> bool {
+        let Some(mut pending) = self.pending_submissions.get_mut(&client_order_id) else {
+            return false;
+        };
+        accept();
+
+        if let Some(previous) = pending.as_mut() {
+            retain_pending_report(previous, report);
+        } else {
+            *pending = Some(report.clone());
+        }
+        true
     }
 
     /// Resolves submission tracking and returns any early rejection report.
     #[must_use]
     pub fn resolve_submission(&self, client_order_id: &ClientOrderId) -> Option<OrderStatusReport> {
-        self.pending_submissions.remove(client_order_id);
-        self.pending_submission_rejections
+        self.pending_submissions
             .remove(client_order_id)
-            .map(|(_, report)| report)
+            .and_then(|(_, report)| report)
     }
 
     /// Refreshes the tracked price for a modify ack when the new report
@@ -702,6 +719,24 @@ impl WsDispatchState {
         }
     }
 
+    pub(crate) fn pending_cancel_client_order_id(
+        &self,
+        venue_order_id: VenueOrderId,
+    ) -> Option<ClientOrderId> {
+        self.pending_cancels
+            .lock()
+            .iter()
+            .find_map(|(client_order_id, cancel)| {
+                (cancel.report.venue_order_id == venue_order_id
+                    && self.cached_venue_order_id(client_order_id) == Some(venue_order_id))
+                .then_some(*client_order_id)
+            })
+    }
+
+    pub(crate) fn has_pending_cancels(&self) -> bool {
+        !self.pending_cancels.lock().is_empty()
+    }
+
     // Cancel safe: completes once a pending cancel is overdue, without taking it
     pub(crate) async fn wait_overdue_cancel(&self) {
         loop {
@@ -723,12 +758,14 @@ impl WsDispatchState {
         }
     }
 
-    pub(crate) fn take_overdue_cancels(&self) -> Vec<OrderStatusReport> {
-        let now = tokio::time::Instant::now();
+    pub(crate) fn take_overdue_cancels(
+        &self,
+        cutoff: tokio::time::Instant,
+    ) -> Vec<OrderStatusReport> {
         let mut pending = self.pending_cancels.lock();
         let mut fills = self.order_filled_qty_by_venue.lock();
         pending
-            .extract_if(|_, cancel| cancel.deadline <= now)
+            .extract_if(|_, cancel| cancel.deadline <= cutoff)
             .map(|(client_order_id, cancel)| {
                 let mut report = cancel.report;
                 log::warn!(
@@ -802,7 +839,6 @@ impl WsDispatchState {
         self.emitted_accepted.remove(client_order_id);
         self.emitted_triggered.remove(client_order_id);
         self.pending_submissions.remove(client_order_id);
-        self.pending_submission_rejections.remove(client_order_id);
         self.cached_venue_order_ids.remove(client_order_id);
         self.pending_modify_chains.remove(client_order_id);
         self.pending_corrective.remove(client_order_id);
@@ -1217,21 +1253,11 @@ fn promote_cancel_replace(
     ts_event: UnixNanos,
     ts_init: UnixNanos,
 ) -> bool {
-    // A query can race the stream, so only a newer leg advances the binding. Terminal cleanup
-    // drops the binding, so a late promotion cannot revive the order.
-    let advanced = state
-        .cached_venue_order_ids
-        .get_mut(&client_order_id)
-        .is_some_and(|mut cached| {
-            let newer =
-                *cached != venue_order_id && venue_oid(venue_order_id) >= venue_oid(*cached);
-            if newer {
-                *cached = venue_order_id;
-            }
-            newer
-        });
+    let Some(mut cached) = state.cached_venue_order_ids.get_mut(&client_order_id) else {
+        return false;
+    };
 
-    if !advanced {
+    if *cached == venue_order_id || venue_oid(venue_order_id) < venue_oid(*cached) {
         return false;
     }
 
@@ -1239,16 +1265,6 @@ fn promote_cancel_replace(
     state.update_context_price(&client_order_id, Some(price));
     // Claim the front intent; the next queued modify advances to this replacement
     state.claim_front_modify(&client_order_id, venue_order_id);
-    {
-        // The stream can park this leg's cancel once the binding advances, so keep it
-        let mut pending = state.pending_cancels.lock();
-        if pending.get(&client_order_id).is_some_and(|cancel| {
-            venue_oid(cancel.report.venue_order_id) < venue_oid(venue_order_id)
-        }) {
-            pending.remove(&client_order_id);
-        }
-    }
-
     let updated = OrderUpdated::new(
         emitter.trader_id(),
         context.identity.strategy_id,
@@ -1269,6 +1285,20 @@ fn promote_cancel_replace(
         false,
     );
     emitter.send_order_event(OrderEventAny::Updated(updated));
+
+    // Publish the replacement only after any fill can observe its quantity and OrderUpdated
+    *cached = venue_order_id;
+    drop(cached);
+
+    {
+        // The stream can park this leg's cancel once the binding advances, so keep it
+        let mut pending = state.pending_cancels.lock();
+        if pending.get(&client_order_id).is_some_and(|cancel| {
+            venue_oid(cancel.report.venue_order_id) < venue_oid(venue_order_id)
+        }) {
+            pending.remove(&client_order_id);
+        }
+    }
 
     // Drain fills buffered before the binding advanced. Bypasses
     // `handle_execution_report`; FIFO-bounded caches make any residue benign.
@@ -1526,11 +1556,8 @@ fn handle_canceled(
         return DispatchOutcome::Skip;
     }
 
-    if park_pending_cancel(report, client_order_id, state) {
-        return DispatchOutcome::Skip;
-    }
-
-    if !claim_terminal_order(client_order_id, state, report.order_status) {
+    let waiting_for_fills = park_pending_cancel(report, client_order_id, state);
+    if !waiting_for_fills && !claim_terminal_order(client_order_id, state, report.order_status) {
         return DispatchOutcome::Skip;
     }
 
@@ -1544,6 +1571,10 @@ fn handle_canceled(
         report.ts_last,
         ts_init,
     );
+
+    if waiting_for_fills {
+        return DispatchOutcome::Skip;
+    }
 
     let canceled = OrderCanceled::new(
         emitter.trader_id(),
@@ -1612,8 +1643,20 @@ fn handle_rejected(
     emitter: &ExecutionEventEmitter,
     ts_init: UnixNanos,
 ) -> DispatchOutcome {
-    if state.submission_pending(&client_order_id) {
-        state.buffer_submission_rejection(client_order_id, report.clone());
+    if state.defer_submission_rejection(client_order_id, report, || {
+        if report.filled_qty.non_zero() {
+            ensure_accepted_emitted(
+                client_order_id,
+                report.venue_order_id,
+                report.account_id,
+                context,
+                state,
+                emitter,
+                report.ts_last,
+                ts_init,
+            );
+        }
+    }) {
         return DispatchOutcome::Skip;
     }
 
@@ -1625,10 +1668,6 @@ fn handle_rejected(
         return DispatchOutcome::Skip;
     }
 
-    if park_pending_cancel(report, client_order_id, state) {
-        return DispatchOutcome::Skip;
-    }
-
     if !report.filled_qty.is_zero()
         || state
             .previous_filled_qty(&client_order_id)
@@ -1637,7 +1676,9 @@ fn handle_rejected(
         return handle_canceled(report, client_order_id, context, state, emitter, ts_init);
     }
 
-    if !claim_terminal_order(client_order_id, state, report.order_status) {
+    if park_pending_cancel(report, client_order_id, state)
+        || !claim_terminal_order(client_order_id, state, report.order_status)
+    {
         return DispatchOutcome::Skip;
     }
 
@@ -2601,26 +2642,72 @@ mod tests {
 
     #[rstest]
     #[tokio::test(start_paused = true)]
-    async fn test_cancel_closes_order_once_when_fills_bypass_stream() {
+    async fn test_overdue_cancel_respects_snapshot_cutoff() {
+        let (emitter, _) = test_emitter();
+        let state = WsDispatchState::new();
+        let first_id = ClientOrderId::new("O-FIRST-CANCEL");
+        let second_id = ClientOrderId::new("O-SECOND-CANCEL");
+        state.register_context(make_context(first_id));
+        state.register_context(make_context(second_id));
+        let mut first = canceled_report(first_id, "100");
+        first.filled_qty = Quantity::from("0.00004");
+        let mut second = canceled_report(second_id, "101");
+        second.filled_qty = Quantity::from("0.00003");
+        assert_eq!(
+            dispatch_order_event(&first, &state, &emitter, UnixNanos::default()),
+            DispatchOutcome::Skip,
+        );
+        tokio::time::advance(Duration::from_millis(1)).await;
+        assert_eq!(
+            dispatch_order_event(&second, &state, &emitter, UnixNanos::default()),
+            DispatchOutcome::Skip,
+        );
+
+        state.wait_overdue_cancel().await;
+        let cutoff = tokio::time::Instant::now();
+        tokio::time::advance(Duration::from_millis(1)).await;
+
+        assert_eq!(state.take_overdue_cancels(cutoff), vec![first]);
+        assert_eq!(
+            state.take_overdue_cancels(tokio::time::Instant::now()),
+            vec![second]
+        );
+    }
+
+    #[rstest]
+    #[case(OrderStatus::Canceled)]
+    #[case(OrderStatus::Rejected)]
+    #[tokio::test(start_paused = true)]
+    async fn test_cancel_closes_order_once_when_fills_bypass_stream(#[case] status: OrderStatus) {
         let (emitter, mut rx) = test_emitter();
         let state = WsDispatchState::new();
         let cid = ClientOrderId::new("O-RECONCILED-FILL");
         state.register_context(make_context(cid));
-        state.insert_accepted(cid);
-        state.record_venue_order_id(cid, VenueOrderId::new("100"));
 
         // Reconciliation applied the partial fill, so the stream never delivers it
         let mut canceled = canceled_report(cid, "100");
+        canceled.order_status = status;
         canceled.filled_qty = Quantity::from("0.00004");
         assert_eq!(
             dispatch_order_event(&canceled, &state, &emitter, UnixNanos::default()),
             DispatchOutcome::Skip,
         );
+        let ExecutionEvent::Order(OrderEventAny::Accepted(accepted)) = rx.try_recv().unwrap()
+        else {
+            panic!("expected initial acceptance before the fill")
+        };
+        assert_eq!(accepted.client_order_id, cid);
+        assert_eq!(accepted.venue_order_id, canceled.venue_order_id);
+        assert_eq!(
+            state.cached_venue_order_id(&cid),
+            Some(canceled.venue_order_id)
+        );
+
         tokio::time::advance(PENDING_CANCEL_TIMEOUT.saturating_sub(Duration::from_millis(1))).await;
         assert_eq!(state.wait_overdue_cancel().now_or_never(), None);
 
         state.wait_overdue_cancel().await;
-        let overdue = state.take_overdue_cancels();
+        let overdue = state.take_overdue_cancels(tokio::time::Instant::now());
         let outcomes: Vec<_> = overdue
             .iter()
             .map(|report| dispatch_order_event(report, &state, &emitter, UnixNanos::default()))
@@ -2633,6 +2720,7 @@ mod tests {
         let ExecutionEvent::Order(OrderEventAny::Canceled(event)) = event else {
             panic!("expected OrderCanceled, received {event:?}");
         };
+        canceled.order_status = OrderStatus::Canceled;
         assert_eq!(overdue, vec![canceled]);
         assert_eq!(outcomes, vec![DispatchOutcome::Tracked]);
         assert_eq!(event.client_order_id, cid);
