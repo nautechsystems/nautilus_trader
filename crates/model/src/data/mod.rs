@@ -31,9 +31,10 @@ pub mod deltas;
 pub mod depth;
 pub mod funding;
 pub mod greeks;
+pub mod index;
+pub mod mark;
 pub mod option_chain;
 pub mod order;
-pub mod prices;
 pub mod quote;
 pub mod registry;
 pub mod status;
@@ -83,11 +84,12 @@ pub use greeks::{
     BlackScholesGreeksResult, GreeksData, HasGreeks, OptionGreekValues, PortfolioGreeks,
     YieldCurve, black_scholes_greeks, imply_vol_and_greeks, refine_vol_and_greeks,
 };
+pub use index::IndexPriceUpdate;
+pub use mark::MarkPriceUpdate;
 pub use option_chain::{
     OptionChainSlice, OptionGreeks, OptionStrikeData, StrikeRange, StrikeSearchProfile,
 };
 pub use order::{BookOrder, NULL_ORDER};
-pub use prices::{IndexPriceUpdate, MarkPriceUpdate};
 pub use quote::QuoteTick;
 #[cfg(feature = "arrow")]
 pub use registry::{

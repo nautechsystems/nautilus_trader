@@ -21,7 +21,7 @@ use arrow::{
     error::ArrowError,
     record_batch::RecordBatch,
 };
-use nautilus_model::{data::prices::MarkPriceUpdate, identifiers::InstrumentId};
+use nautilus_model::{data::MarkPriceUpdate, identifiers::InstrumentId};
 
 use super::{
     DecodeDataFromRecordBatch, EncodingError, KEY_IDENTIFIER, KEY_INSTRUMENT_ID,

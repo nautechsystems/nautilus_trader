@@ -13,7 +13,7 @@
 //  limitations under the License.
 // -------------------------------------------------------------------------------------------------
 
-//! Domain types representing *price* data (index-price, mark-price, etc.).
+//! Market data for mark price updates.
 
 use std::{collections::HashMap, fmt::Display};
 
@@ -114,93 +114,6 @@ impl HasTsInit for MarkPriceUpdate {
     }
 }
 
-/// Represents an index price update.
-#[repr(C)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(tag = "type")]
-#[cfg_attr(
-    feature = "python",
-    pyo3::pyclass(module = "nautilus_trader.model", from_py_object)
-)]
-#[cfg_attr(
-    feature = "python",
-    pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.model")
-)]
-pub struct IndexPriceUpdate {
-    /// The instrument ID for the index price.
-    pub instrument_id: InstrumentId,
-    /// The index price.
-    pub value: Price,
-    /// UNIX timestamp (nanoseconds) when the price event occurred.
-    pub ts_event: UnixNanos,
-    /// UNIX timestamp (nanoseconds) when the instance was created.
-    pub ts_init: UnixNanos,
-}
-
-impl IndexPriceUpdate {
-    /// Creates a new [`IndexPriceUpdate`] instance.
-    #[must_use]
-    pub fn new(
-        instrument_id: InstrumentId,
-        value: Price,
-        ts_event: UnixNanos,
-        ts_init: UnixNanos,
-    ) -> Self {
-        Self {
-            instrument_id,
-            value,
-            ts_event,
-            ts_init,
-        }
-    }
-
-    /// Returns the metadata for the type, for use with serialization formats.
-    #[must_use]
-    pub fn get_metadata(
-        instrument_id: &InstrumentId,
-        price_precision: u8,
-    ) -> HashMap<String, String> {
-        let mut metadata = HashMap::new();
-        metadata.insert("instrument_id".to_string(), instrument_id.to_string());
-        metadata.insert("price_precision".to_string(), price_precision.to_string());
-        metadata
-    }
-
-    /// Returns the field map for the type, for use with Arrow schemas.
-    #[must_use]
-    pub fn get_fields() -> IndexMap<String, String> {
-        let mut metadata = IndexMap::new();
-        metadata.insert("value".to_string(), FIXED_DECIMAL.to_string());
-        metadata.insert(
-            "ts_event".to_string(),
-            ARROW_TIMESTAMP_NANOSECOND.to_string(),
-        );
-        metadata.insert(
-            "ts_init".to_string(),
-            ARROW_TIMESTAMP_NANOSECOND.to_string(),
-        );
-        metadata
-    }
-}
-
-impl Display for IndexPriceUpdate {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "{},{},{},{}",
-            self.instrument_id, self.value, self.ts_event, self.ts_init
-        )
-    }
-}
-
-impl Serializable for IndexPriceUpdate {}
-
-impl HasTsInit for IndexPriceUpdate {
-    fn ts_init(&self) -> UnixNanos {
-        self.ts_init
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::{
@@ -262,11 +175,6 @@ mod tests {
 
     #[rstest]
     fn test_mark_price_update_eq_hash(instrument_id: InstrumentId, price: Price) {
-        use std::{
-            collections::hash_map::DefaultHasher,
-            hash::{Hash, Hasher},
-        };
-
         let ts_event = UnixNanos::from(1);
         let ts_init = UnixNanos::from(2);
 
@@ -334,96 +242,5 @@ mod tests {
         let deserialized: MarkPriceUpdate = serde_json::from_str(&json_str).unwrap();
 
         assert_eq!(mark_price, deserialized);
-    }
-
-    #[rstest]
-    fn test_index_price_update_new(instrument_id: InstrumentId, price: Price) {
-        let ts_event = UnixNanos::from(1);
-        let ts_init = UnixNanos::from(2);
-
-        let index_price = IndexPriceUpdate::new(instrument_id, price, ts_event, ts_init);
-
-        assert_eq!(index_price.instrument_id, instrument_id);
-        assert_eq!(index_price.value, price);
-        assert_eq!(index_price.ts_event, ts_event);
-        assert_eq!(index_price.ts_init, ts_init);
-    }
-
-    #[rstest]
-    fn test_index_price_update_display(instrument_id: InstrumentId, price: Price) {
-        let ts_event = UnixNanos::from(1);
-        let ts_init = UnixNanos::from(2);
-
-        let index_price = IndexPriceUpdate::new(instrument_id, price, ts_event, ts_init);
-
-        assert_eq!(format!("{index_price}"), "BTC-USDT.OKX,150500.10,1,2");
-    }
-
-    #[rstest]
-    fn test_index_price_update_get_ts_init(instrument_id: InstrumentId, price: Price) {
-        let ts_event = UnixNanos::from(1);
-        let ts_init = UnixNanos::from(2);
-
-        let index_price = IndexPriceUpdate::new(instrument_id, price, ts_event, ts_init);
-
-        assert_eq!(index_price.ts_init(), ts_init);
-    }
-
-    #[rstest]
-    fn test_index_price_update_eq_hash(instrument_id: InstrumentId, price: Price) {
-        let ts_event = UnixNanos::from(1);
-        let ts_init = UnixNanos::from(2);
-
-        let index_price1 = IndexPriceUpdate::new(instrument_id, price, ts_event, ts_init);
-        let index_price2 = IndexPriceUpdate::new(instrument_id, price, ts_event, ts_init);
-        let index_price3 = IndexPriceUpdate::new(instrument_id, price, UnixNanos::from(3), ts_init);
-
-        assert_eq!(index_price1, index_price2);
-        assert_ne!(index_price1, index_price3);
-
-        let mut hasher1 = DefaultHasher::new();
-        let mut hasher2 = DefaultHasher::new();
-        index_price1.hash(&mut hasher1);
-        index_price2.hash(&mut hasher2);
-        assert_eq!(hasher1.finish(), hasher2.finish());
-    }
-
-    #[rstest]
-    fn test_index_price_update_json_serialization(instrument_id: InstrumentId, price: Price) {
-        let ts_event = UnixNanos::from(1);
-        let ts_init = UnixNanos::from(2);
-
-        let index_price = IndexPriceUpdate::new(instrument_id, price, ts_event, ts_init);
-
-        let serialized = index_price.to_json_bytes().unwrap();
-        let deserialized = IndexPriceUpdate::from_json_bytes(&serialized).unwrap();
-
-        assert_eq!(index_price, deserialized);
-    }
-
-    #[rstest]
-    fn test_index_price_update_msgpack_serialization(instrument_id: InstrumentId, price: Price) {
-        let ts_event = UnixNanos::from(1);
-        let ts_init = UnixNanos::from(2);
-
-        let index_price = IndexPriceUpdate::new(instrument_id, price, ts_event, ts_init);
-
-        let serialized = index_price.to_msgpack_bytes().unwrap();
-        let deserialized = IndexPriceUpdate::from_msgpack_bytes(&serialized).unwrap();
-
-        assert_eq!(index_price, deserialized);
-    }
-
-    #[rstest]
-    fn test_index_price_update_serde_json(instrument_id: InstrumentId, price: Price) {
-        let ts_event = UnixNanos::from(1);
-        let ts_init = UnixNanos::from(2);
-
-        let index_price = IndexPriceUpdate::new(instrument_id, price, ts_event, ts_init);
-
-        let json_str = serde_json::to_string(&index_price).unwrap();
-        let deserialized: IndexPriceUpdate = serde_json::from_str(&json_str).unwrap();
-
-        assert_eq!(index_price, deserialized);
     }
 }
