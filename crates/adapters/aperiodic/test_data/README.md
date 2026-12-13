@@ -10,10 +10,10 @@ checks covered Binance and OKX TSLA, inverse OKX BTC-USD, and Hyperliquid XYZ de
 
 - Both REST clocks returned rows for the tested 1m and 15m series. The key received HTTP 403 for
   15s and 30s OHLCV on each venue and clock. The matching live subscriptions returned
-  `not_entitled`. Those intervals require Institutional access. A live subscription check for
-  every published dataset and interval granted 143 channels per venue and rejected the 30
-  sub-minute combinations on each venue. The 36 additional OHLCV listings for 5m through 1d
-  returned microsecond rows across both clocks and all three venues.
+  `not_entitled`. A live subscription check for every published dataset and interval granted
+  143 channels per venue and rejected the 30 sub-minute combinations on each venue. The 36
+  additional OHLCV listings for 5m through 1d returned microsecond rows across both clocks and
+  all three venues.
 - On 2026-12-02, an entitled key returned Binance BTCUSDT OHLCV and flow on 15s and 30s
   intervals. The typed adapter loaded arrival-clock Parquet history and received live rows
   for all four combinations.

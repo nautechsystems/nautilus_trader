@@ -15,7 +15,7 @@
 
 //! Wire frames for the closed, arrival-clock market data stream.
 
-use std::{collections::BTreeMap, sync::Arc};
+use std::{borrow::Cow, collections::BTreeMap, sync::Arc};
 
 use jiff::civil::Date;
 use nautilus_core::{DurationNanos, UnixNanos};
@@ -140,7 +140,8 @@ pub(super) struct Rejected<'a> {
 #[derive(Deserialize)]
 pub(super) struct RowIdentity<'a> {
     exchange: u16,
-    symbol: &'a str,
+    #[serde(borrow)]
+    symbol: Cow<'a, str>,
     interval: &'a str,
     timestamp_type: &'a str,
     time: i64,
@@ -171,7 +172,7 @@ impl RowIdentity<'_> {
         let series = AperiodicSeries::new(
             dataset.parse()?,
             exchange,
-            self.symbol,
+            &self.symbol,
             interval.parse()?,
             AperiodicClock::Arrival,
         )?;
@@ -438,6 +439,32 @@ mod tests {
 
     #[derive(Deserialize)]
     struct ExactDecimal(#[serde(deserialize_with = "decimal")] Decimal);
+
+    #[rstest]
+    #[case::utf8("perpetual-\u{5e01}\u{5b89}\u{4eba}\u{751f}-USDT:USDT")]
+    #[case::escaped(r"perpetual-\u5e01\u5b89\u4eba\u751f-USDT:USDT")]
+    fn test_row_identity_decodes_atlas_symbol(#[case] wire_symbol: &str) {
+        let frames: Vec<Frame<'_>> =
+            serde_json::from_str(include_str!("../../test_data/stream.json")).unwrap();
+        let frame = &frames[4];
+        let row = frame
+            .data
+            .unwrap()
+            .get()
+            .replace("perpetual-BTC-USDT:USDT", wire_symbol);
+        let identity: RowIdentity<'_> = serde_json::from_str(&row).unwrap();
+        let series = identity.series(frame.channel.unwrap()).unwrap().unwrap();
+        let expected = AperiodicSeries::new(
+            AperiodicDataset::Ohlcv,
+            "binance-futures",
+            "perpetual-\u{5e01}\u{5b89}\u{4eba}\u{751f}-USDT:USDT",
+            "1m".parse().unwrap(),
+            AperiodicClock::Arrival,
+        )
+        .unwrap();
+
+        assert_eq!(series, expected);
+    }
 
     #[rstest]
     #[case::within_tolerance(5, true)]

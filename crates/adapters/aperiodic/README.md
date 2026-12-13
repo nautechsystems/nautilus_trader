@@ -28,8 +28,7 @@ The system spans research, simulation, and live execution, providing research-to
 | Backtest data   | Custom data with modeled interval-close availability.               |
 | Instrument      | Binance BTCUSDT definition, with verified IDs for selected markets. |
 
-See the [integration guide](../../../docs/integrations/aperiodic.md) for dataset coverage,
-intervals, clocks, and entitlement limits.
+See the [integration guide] for dataset coverage, intervals, clocks, and entitlement limits.
 
 ## Configuration
 
@@ -38,8 +37,8 @@ a client or loader. Register `AperiodicDataClientFactory` with the live node, th
 `APERIODIC` and the identity returned by `series.data_type()` in Rust or Python.
 
 If a Binance client owns the same instrument definition in the node, set `publish_instrument`
-to `false` on the Aperiodic client. See the [integration guide](../../../docs/integrations/aperiodic.md)
-for endpoint settings, request bounds, timestamp and precision rules, and gap recovery.
+to `false` on the Aperiodic client. See the [integration guide] for endpoint settings, request
+bounds, timestamp and precision rules, and gap recovery.
 
 ## Feature flags
 
@@ -58,19 +57,19 @@ Feature flags control code inclusion for Rust builds and Python bindings.
 
 ## Documentation
 
-- [Integration guide](../../../docs/integrations/aperiodic.md)
-- [Rust examples](examples)
-- [Python examples](../../../examples/live/aperiodic)
+- [Integration guide]
+- [Rust examples](https://github.com/nautechsystems/nautilus_trader/tree/develop/crates/adapters/aperiodic/examples)
+- [Python examples](https://github.com/nautechsystems/nautilus_trader/tree/develop/examples/live/aperiodic)
 - [Aperiodic API reference](https://aperiodic.io/api-docs?ref=nautilus)
-- [Aggregate wire evidence](test_data/README.md)
-- [NautilusTrader configuration](../../../docs/concepts/configuration.md)
+- [Aggregate wire evidence](https://github.com/nautechsystems/nautilus_trader/blob/develop/crates/adapters/aperiodic/test_data/README.md)
+- [NautilusTrader configuration](https://nautilustrader.io/docs/nightly/concepts/configuration/)
 
 Run `cargo doc --locked -p nautilus-aperiodic --features python --no-deps` in the workspace to build
 the Rust API reference.
 
 ## License
 
-Licensed under the [GNU Lesser General Public License v3.0](../../../LICENSE).
+Licensed under the [GNU Lesser General Public License v3.0](https://www.gnu.org/licenses/lgpl-3.0.en.html).
 
 ---
 
@@ -83,3 +82,5 @@ Use of this software is subject to the [Disclaimer](https://nautilustrader.io/le
 <img src="https://github.com/nautechsystems/nautilus_trader/raw/develop/assets/nautilus-logo-white.png" alt="NautilusTrader logo" width="300" height="auto"/>
 
 © 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+
+[integration guide]: https://nautilustrader.io/docs/nightly/integrations/aperiodic/

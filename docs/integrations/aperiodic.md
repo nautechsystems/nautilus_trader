@@ -41,8 +41,9 @@ Atlas symbol filter.
 | `l2_imbalance`, `l2_liquidity`                          | 15s, 30s, 1m, 5m, 15m, 30m, 1h, 4h, 1d | Prime        |
 | `flow_indices`, `positioning`                           | 15m, 30m, 1h, 4h, 1d                   | Prime        |
 
-Requests for 15s and 30s history or live data require Institutional access and an eligible
-dataset. A key without access can receive HTTP 403 over REST or `not_entitled` over WebSocket.
+For eligible datasets, 15s history and live data require Institutional access. The 30s interval
+requires Desk or Institutional for history and Institutional for live data. A key without access
+can receive HTTP 403 over REST or `not_entitled` over WebSocket.
 Published history varies by dataset, clock, symbol, date, and plan. Use
 [`loader.describe()`](#discover-datasets-and-inspect-listings) to check which files are available
 for a series. See the [wire evidence](../../crates/adapters/aperiodic/test_data/README.md).
@@ -213,7 +214,7 @@ node = (
 
 Call `loader.catalog()` to list dataset IDs, live intervals, and field descriptions. Call
 `loader.symbols(exchange)` for Atlas symbols and asset classes, including the dex for HIP-3 markets.
-Use the Atlas symbol exactly as returned.
+Use the Atlas symbol exactly as returned, including case and non-ASCII characters.
 
 Call `loader.describe(series, start_date, end_date)` with inclusive UTC interval-open dates. It returns
 partition dates and expiry, plus the provider's optional row count, ordered columns, and sample
@@ -247,9 +248,9 @@ and both time bounds. The client correlates `CustomDataResponse` or
   Narrow the close bounds to locate the affected interval, then request ranges that exclude its close.
   The result is empty when the bounds or available files contain no matching rows.
 
-In Python, `data_type` and `request_history` raise `ValueError` for an unsupported instrument.
-`request_history` also rejects a zero limit with `ValueError`. Invalid ranges and retrieval failures
-raise `RuntimeError` when you await the request.
+In Python, `dataset.data_type` and `request_history` raise `ValueError` for an unsupported
+instrument. Both `request_history` and `request_series` raise `ValueError` for a zero limit.
+Invalid ranges and retrieval failures raise `RuntimeError` when you await the request.
 
 The decoder applies file and row limits. Its uncompressed byte budget uses sizes declared in the
 Parquet footer. Malformed page data can exceed that budget during decoding. If the decoder panics,
@@ -317,8 +318,8 @@ or channel. To request a new replay, release the subscription and subscribe agai
 Each Aperiodic data client uses one WebSocket connection and tracks up to 5,000 distinct exact
 series. Aperiodic limits explicitly listed symbols to 1,000 per channel and 5,000 per connection.
 Pro allows 50 channels per connection and requires a list of up to 100 symbols per channel.
-Prime plans allow 200 channels per connection, and Institutional allows up to 1,000.
-Prime and Institutional plans support all-symbol subscriptions.
+Prime, Desk, and Prime + Raw allow 200 channels per connection. Institutional allows up to 1,000.
+These plans support all-symbol subscriptions.
 
 For workloads that need more series or channels, split subscriptions across clients with distinct
 client IDs and stay within your account's [connection limits]. Assign each live series to one
@@ -430,7 +431,8 @@ WebSocket connections require a literal loopback IP, such as `127.0.0.1` or `[::
   Both REST and download requests bypass system proxies.
 
 The data client and loader validate the REST base at construction. The WebSocket client validates
-its endpoint when it first connects. See [configuration](../concepts/configuration.md)
+its endpoint when it first connects. Set `base_url_http_binance` only when Aperiodic owns the
+instrument definition (`publish_instrument` is `true`). See [configuration](../concepts/configuration.md)
 for node options and the [crate README](../../crates/adapters/aperiodic/README.md) for build flags.
 
 ## Aperiodic documentation

@@ -5,7 +5,7 @@ Released on TBD (UTC).
 ### Enhancements
 
 - Added `Cache` accessors to discover market data IDs, custom data types, currencies, yield curves, and client routes
-- Added indexed `Cache` reads for instrument statuses and position snapshots
+- Added `Cache` indexed reads for instrument statuses and position snapshots
 - Added `events_ref` to `OrderAny` and `AccountAny` to read event histories without cloning
 - Added `OrderBook::update_trade` to update an L1 book from a price, size, and timestamp
 - Added live callback drain metrics and included drain time in runner utilization
@@ -104,6 +104,7 @@ Released on TBD (UTC).
 - Fixed book delta start snapshots omitting pre-start deltas from unsorted mixed-instrument responses
 - Fixed Aperiodic WebSocket Slippage row loss when `slippage_mean` cannot be represented exactly as a `Decimal`
 - Fixed Aperiodic WebSocket replay gaps caused by stopping after the first truncated page
+- Fixed Aperiodic history and live data for Atlas symbols with non-ASCII characters or punctuation
 - Fixed Architect AX loading delisted instruments into the instrument catalog
 - Fixed Architect AX startup reconciliation marking working replacement orders canceled
 - Fixed missing Betfair positions at startup for partially matched external bets
@@ -210,6 +211,7 @@ Released on TBD (UTC).
 - Added the Callback Queueing guide for handler order, observable state, limits, and failures
 - Clarified order recovery after restart and runtime position report coverage
 - Clarified pre-fill and activation checks for bracket orders in the execution test specification
+- Clarified Aperiodic plan requirements for 15s and 30s history and live data
 - Clarified Deribit recovery behavior for multiple non-grouped book channels on one instrument
 - Clarified Deribit order modification and cancellation behavior during speed bumps
 - Updated the Kalshi data tester examples to request definitions for the configured demo markets

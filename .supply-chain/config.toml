@@ -25,6 +25,9 @@ url = "https://raw.githubusercontent.com/zcash/rust-ecosystem/main/supply-chain/
 [policy.nautilus-analysis]
 audit-as-crates-io = false
 
+[policy.nautilus-aperiodic]
+audit-as-crates-io = false
+
 [policy.nautilus-architect-ax]
 audit-as-crates-io = false
 

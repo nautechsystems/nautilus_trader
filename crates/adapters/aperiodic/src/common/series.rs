@@ -330,10 +330,13 @@ fn provider_symbol(exchange: &str, symbol: &str) -> anyhow::Result<Cow<'static, 
     }
 
     anyhow::ensure!(
-        (3..=50).contains(&symbol.len())
-            && symbol
-                .bytes()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b':')),
+        !symbol.is_empty()
+            && symbol.chars().enumerate().all(|(index, ch)| {
+                index < 64
+                    && (ch.is_ascii_alphanumeric()
+                        || !ch.is_ascii()
+                        || (index > 0 && matches!(ch, ':' | '_' | '-' | '/' | '.')))
+            }),
         "Invalid Aperiodic Atlas symbol",
     );
     Ok(Cow::Owned(symbol.to_string()))
@@ -363,4 +366,35 @@ pub(crate) fn exchange_by_id(id: u16) -> Option<&'static str> {
     EXCHANGES
         .iter()
         .find_map(|&(wire, name)| (wire == id).then_some(name))
+}
+
+#[cfg(test)]
+mod tests {
+    use rstest::rstest;
+
+    use super::*;
+
+    #[rstest]
+    #[case::provider_symbol("perpetual-\u{5e01}\u{5b89}\u{4eba}\u{751f}-USDT:USDT")]
+    #[case::punctuation("A:_.-/B")]
+    #[case::minimum_length("A")]
+    #[case::maximum_length(&"\u{5e01}".repeat(64))]
+    fn test_preserves_valid_atlas_symbol(#[case] symbol: &str) {
+        assert_eq!(provider_symbol("binance-futures", symbol).unwrap(), symbol);
+    }
+
+    #[rstest]
+    #[case::empty("")]
+    #[case::leading_separator(".BTC")]
+    #[case::whitespace("BTC USDT")]
+    #[case::unsupported_ascii("BTC*USDT")]
+    #[case::over_limit(&"\u{5e01}".repeat(65))]
+    fn test_rejects_invalid_atlas_symbol(#[case] symbol: &str) {
+        assert_eq!(
+            provider_symbol("binance-futures", symbol)
+                .unwrap_err()
+                .to_string(),
+            "Invalid Aperiodic Atlas symbol",
+        );
+    }
 }

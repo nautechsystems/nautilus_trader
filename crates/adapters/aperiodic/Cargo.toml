@@ -11,7 +11,6 @@ keywords.workspace = true
 documentation.workspace = true
 repository.workspace = true
 homepage.workspace = true
-publish = false
 
 [lints]
 workspace = true
@@ -44,6 +43,10 @@ simulation = [
 
 [package.metadata]
 cargo-fuzz = true
+
+[package.metadata.docs.rs]
+features = ["examples", "high-precision"]
+rustdoc-args = ["--cfg", "docsrs"]
 
 [dependencies]
 nautilus-common = { workspace = true, features = ["live"] }
