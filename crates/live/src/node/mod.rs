@@ -43,11 +43,10 @@
 //!    until no items remain.
 //! 3. Connect execution clients using the cached instruments. `run()` and `start()`
 //!    apply account events while the clients connect.
-//! 4. Drain remaining events, then run reconciliation. `run()` drains every
-//!    channel; `start()` drains only data events and data commands.
+//! 4. Apply instruments received during execution connection, then dispatch buffered
+//!    order events and execution reports in arrival order before startup reconciliation.
 //!
-//! Both `run()` (integrated event loop) and `start()` (manual lifecycle)
-//! follow this sequence.
+//! Both the integrated event loop and standalone startup follow this sequence.
 //! Startup aborts on a client connection error or if the shared `timeout_connection` deadline
 //! expires. A connection timeout error lists the IDs of clients that already failed in that phase.
 //!
@@ -203,7 +202,7 @@ impl Debug for StreamProcessor {
 pub struct LiveNode {
     kernel: NautilusKernel,
     runner: Option<AsyncRunner>,
-    deferred_exec_events: VecDeque<DispatchMessage<ExecutionEvent>>,
+    pending: PendingEvents,
     config: LiveNodeConfig,
     handle: LiveNodeHandle,
     exec_manager: ExecutionManager,
@@ -244,7 +243,7 @@ impl LiveNode {
         Self {
             kernel,
             runner: Some(runner),
-            deferred_exec_events: VecDeque::new(),
+            pending: PendingEvents::default(),
             config,
             handle,
             exec_manager,
@@ -471,108 +470,9 @@ impl LiveNode {
         }
 
         self.prepare_cache().await?;
-
-        if let Some(runner) = self.runner.as_ref() {
-            runner.bind_senders_for_node(self.handle.clone());
-        }
-
-        self.handle.set_starting();
-
-        self.kernel.reset_shutdown_flag();
-        self.kernel.start_async().await;
-
-        if self.kernel.is_event_store_replay() {
-            log::info!(
-                "Event-store replay loaded; skipping live client connection and reconciliation",
-            );
-
-            return self.finish_startup_replay().await;
-        }
-
-        if self.kernel.is_event_store_replay_configured() {
-            self.abort_startup("Event-store replay did not start")
-                .await?;
-            return Ok(());
-        }
-
-        // Connect data clients first and flush instrument events into cache
-        let connection_deadline = match self.connect_data_phase().await {
-            Ok(deadline) => deadline,
-            Err(e) => {
-                return self
-                    .abort_startup_with_error("Data client connection failed", e)
-                    .await;
-            }
-        };
-
-        let mut startup_system_events = Vec::new();
-        let mut startup_system_commands = Vec::new();
-
-        if let Some(runner) = self.runner.as_mut() {
-            runner.flush_pending_data();
-            startup_system_events = runner.drain_pending_system_events();
-            startup_system_commands = runner.drain_pending_system_commands();
-        }
-
-        match self.connect_exec_phase(connection_deadline).await {
-            Err(e) => {
-                return self
-                    .abort_startup_with_error("Execution client connection failed", e)
-                    .await;
-            }
-            Ok(EngineConnectionStatus::Connected) => {}
-            Ok(EngineConnectionStatus::TimedOut) => {
-                return self
-                    .abort_startup_with_error(
-                        "Engine readiness timed out",
-                        anyhow::anyhow!("readiness timeout while waiting for engine connections"),
-                    )
-                    .await;
-            }
-            Ok(EngineConnectionStatus::StopRequested) => {
-                self.abort_startup("Stop signal received during startup")
-                    .await?;
-                return Ok(());
-            }
-            Ok(EngineConnectionStatus::ShutdownRequested) => {
-                self.abort_startup("Shutdown signal received during startup")
-                    .await?;
-                return Ok(());
-            }
-        }
-
-        // Reconciliation needs the instruments that execution clients send during connect
-        self.flush_runner_data();
-
-        if let Some(reason) = self.startup_abort_reason() {
-            self.abort_startup(reason).await?;
-            return Ok(());
-        }
-
-        if let Err(e) = self.perform_startup_reconciliation().await {
-            if let Err(finalize_err) = self.abort_startup("Startup reconciliation failed").await {
-                anyhow::bail!(
-                    "startup reconciliation failed: {e}; failed to finalize startup abort: {finalize_err}"
-                );
-            }
-
-            return Err(e);
-        }
-
-        if let Some(reason) = self.startup_abort_reason() {
-            self.abort_startup(reason).await?;
-            return Ok(());
-        }
-
-        if let Err(e) = self.start_trader_and_controllers() {
-            return self.abort_after_trader_start_failure(e).await;
-        }
-
-        self.process_system_events(startup_system_events);
-        self.process_system_commands(startup_system_commands);
-
-        self.finish_startup_trader(None).await?;
-        Ok(())
+        let signal = std::future::pending();
+        tokio::pin!(signal);
+        self.start_node(signal.as_mut(), None).await
     }
 
     /// Stop the live node.
@@ -626,7 +526,7 @@ impl LiveNode {
         self.handle.set_stopped();
         self.kernel.dispose();
         drop(self.runner.take());
-        self.deferred_exec_events = VecDeque::new();
+        self.pending = PendingEvents::default();
 
         if let Some(e) = actor::callback_failure() {
             log::error!("Callback dispatch failed before disposal cleanup: {e}");
@@ -644,7 +544,7 @@ impl LiveNode {
         };
 
         runner.bind_senders_for_node(self.handle.clone());
-        let mut deferred_exec_events = std::mem::take(&mut self.deferred_exec_events);
+        let mut deferred_exec_events = std::mem::take(&mut self.pending.exec_evts);
         let mut processed = 0;
 
         loop {
@@ -665,14 +565,8 @@ impl LiveNode {
         }
 
         self.runner = Some(runner);
-        self.deferred_exec_events = deferred_exec_events;
+        self.pending.exec_evts = deferred_exec_events;
         processed
-    }
-
-    fn flush_runner_data(&mut self) {
-        if let Some(runner) = self.runner.as_mut() {
-            runner.flush_pending_data_once();
-        }
     }
 
     fn drain_runner_pending(&mut self) -> usize {
@@ -680,7 +574,7 @@ impl LiveNode {
             return 0;
         };
 
-        let deferred_exec_events = std::mem::take(&mut self.deferred_exec_events);
+        let deferred_exec_events = std::mem::take(&mut self.pending.exec_evts);
         let metrics = self.handle.metrics.clone();
 
         let processed = runner.poll_pending(&metrics, deferred_exec_events.into_iter(), |event| {
@@ -813,8 +707,9 @@ impl LiveNode {
     ///
     /// Returns the final connection wait status.
     async fn await_engines_connected(
-        &self,
+        &mut self,
         deadline: dst::time::Instant,
+        integrated: bool,
     ) -> EngineConnectionStatus {
         log::info!(
             "Awaiting engine connections ({:?} timeout)...",
@@ -844,7 +739,14 @@ impl LiveNode {
                 break;
             }
 
-            dst::time::sleep(interval.min(deadline - now)).await;
+            let mut receivers = RunnerReceivers::for_startup(&mut self.runner, &self.handle);
+            drive_with_event_buffering(
+                dst::time::sleep(interval.min(deadline - now)),
+                &mut self.pending,
+                &mut receivers,
+                integrated,
+            )
+            .await;
         }
 
         self.log_connection_status();
@@ -1180,248 +1082,258 @@ impl LiveNode {
             None => return self.abort_before_run_startup().await,
         }
 
-        let Some(runner) = self.runner.take() else {
-            anyhow::bail!("Runner already consumed - run() called twice");
+        let mut ingress = StartupIngress::default();
+
+        let runner = {
+            let startup = RunStartupGuard { node: self };
+            startup
+                .node
+                .start_node(stop_signal.as_mut(), Some(&mut ingress))
+                .await?;
+            startup
+                .node
+                .runner
+                .take()
+                .context("Runner already consumed")?
         };
 
-        runner.bind_senders_for_node(self.handle.clone());
-        let deferred_exec_events = std::mem::take(&mut self.deferred_exec_events);
+        if !self.is_running() || self.kernel.is_event_store_replay() {
+            return Ok(());
+        }
 
-        let AsyncRunnerChannels {
-            mut time_evt_rx,
-            mut system_evt_rx,
-            mut system_cmd_rx,
-            mut exec_evt_rx,
-            mut exec_cmd_rx,
-            mut data_evt_rx,
-            mut data_cmd_rx,
-        } = runner.take_channels();
-
+        let mut channels = runner.take_channels();
         let metrics = self.handle.metrics.clone();
-
-        let mut receivers = RunnerReceivers {
-            time_evt: &mut time_evt_rx,
-            system_evt: &mut system_evt_rx,
-            system_cmd: &mut system_cmd_rx,
-            exec_evt: &mut exec_evt_rx,
-            exec_cmd: &mut exec_cmd_rx,
-            data_evt: &mut data_evt_rx,
-            data_cmd: &mut data_cmd_rx,
-            metrics: &metrics,
-        };
-
+        let mut receivers = RunnerReceivers::new(&mut channels, &metrics);
         log::info!("Event loop starting");
+        self.run_until_shutdown(
+            stop_signal.as_mut(),
+            &mut receivers,
+            ingress.receiver,
+            ingress.pending,
+        )
+        .await
+    }
 
+    async fn start_node(
+        &mut self,
+        mut stop_signal: Pin<&mut impl Future<Output = ()>>,
+        mut ingress: Option<&mut StartupIngress>,
+    ) -> anyhow::Result<()> {
+        let runner = self.runner.as_ref().context("Runner already consumed")?;
+        runner.bind_senders_for_node(self.handle.clone());
         self.handle.set_starting();
         self.kernel.reset_shutdown_flag();
         self.kernel.start_async().await;
 
         if self.kernel.is_event_store_replay() {
             log::info!(
-                "Event-store replay loaded; skipping live client connection and reconciliation",
+                "Event-store replay loaded; skipping live client connection and reconciliation"
             );
-
             return self.finish_startup_replay().await;
         }
 
         if self.kernel.is_event_store_replay_configured() {
-            self.abort_startup("Event-store replay did not start")
+            self.abort_startup("Event-store replay did not start", Ok(()))
                 .await?;
             return Ok(());
         }
 
-        let mut external_msgbus_rx = match self.take_external_ingress_receiver() {
-            Ok(rx) => rx,
-            Err(e) => {
-                let result = self
-                    .abort_startup("External message bus ingress failed to start")
-                    .await;
+        let integrated = ingress.is_some();
 
-                let Ok(()) =
-                    Self::drain_receivers(&mut receivers, deferred_exec_events.into_iter(), || {
-                        Ok::<_, std::convert::Infallible>(())
-                    });
-
-                log::info!("Event loop stopped");
-
-                if let Err(finalize_err) = result {
-                    anyhow::bail!(
-                        "failed to start external message bus ingress: {e}; failed to finalize startup abort: {finalize_err}"
-                    );
+        if let Some(ingress) = ingress.as_mut() {
+            match self.take_external_ingress_receiver() {
+                Ok(receiver) => ingress.receiver = receiver,
+                Err(e) => {
+                    return self
+                        .abort_live_startup(
+                            "External message bus ingress failed to start",
+                            Err(e),
+                            integrated,
+                        )
+                        .await;
                 }
-
-                return Err(e);
             }
-        };
 
-        let mut pending = PendingEvents::from_exec_events(deferred_exec_events);
-        let mut startup_system_events = Vec::new();
-        let mut startup_system_commands = Vec::new();
-
-        // Startup phase 1: Connect data clients and drain instrument events into cache.
-        // This ensures the cache is populated before execution clients connect.
-        let mut pending_external = VecDeque::new();
-
-        let Some(data_connect_result) = complete_before_signal(
-            stop_signal.as_mut(),
-            drive_with_event_buffering(
-                drive_with_external_ingress(
-                    self.connect_data_phase(),
-                    &mut external_msgbus_rx,
-                    &mut pending_external,
-                ),
-                &mut pending,
-                &mut receivers,
-            ),
-        )
-        .await
-        else {
-            return self
-                .abort_interrupted_startup(&mut pending, &mut receivers, external_msgbus_rx)
-                .await;
-        };
-
-        self.finish_external_ingress_connection(external_msgbus_rx.as_ref());
-
-        let connection_deadline = match data_connect_result {
-            Ok(deadline) => deadline,
-            Err(e) => {
-                flush_all_pending(&mut pending, &mut receivers);
-                let result = self
-                    .abort_startup_with_error("Data client connection failed", e)
-                    .await;
-                Self::drain_channels(&mut receivers);
-                log::info!("Event loop stopped");
-                return result;
+            // A cancelled standalone start may have deferred custom data
+            for event in std::mem::take(&mut self.pending.exec_evts) {
+                self.pending.push_exec_event(event, true);
             }
-        };
-
-        // Flush any data events still queued in the channel receivers that the
-        // select loop did not capture before the connect future resolved, then
-        // drain everything into cache.
-        flush_pending_data(&mut pending, receivers.data_evt, receivers.data_cmd);
-        startup_system_events.extend(pending.take_system_events());
-        startup_system_commands.extend(pending.take_system_commands());
-        debug_assert!(
-            pending.data_evts.is_empty() && pending.data_cmds.is_empty(),
-            "data must be drained into cache before exec clients connect",
-        );
-
-        // Startup phase 2: Connect execution clients (instruments now in cache)
-        let Some(engine_connection_result) = complete_before_signal(
-            stop_signal.as_mut(),
-            drive_with_event_buffering(
-                self.connect_exec_phase(connection_deadline),
-                &mut pending,
-                &mut receivers,
-            ),
-        )
-        .await
-        else {
-            return self
-                .abort_interrupted_startup(&mut pending, &mut receivers, external_msgbus_rx)
-                .await;
-        };
-
-        // Flush channel receivers and drain all remaining pending events
-        flush_all_pending(&mut pending, &mut receivers);
-        startup_system_events.extend(pending.take_system_events());
-        startup_system_commands.extend(pending.take_system_commands());
-        debug_assert!(
-            pending.is_empty(),
-            "all startup events must be processed before reconciliation",
-        );
-
-        let engine_connection_status = match engine_connection_result {
-            Ok(status) => status,
-            Err(e) => {
-                let result = self
-                    .abort_startup_with_error("Execution client connection failed", e)
-                    .await;
-                Self::drain_channels(&mut receivers);
-                log::info!("Event loop stopped");
-                return result;
-            }
-        };
-
-        if engine_connection_status == EngineConnectionStatus::TimedOut {
-            let result = self
-                .abort_startup_with_error(
-                    "Engine readiness timed out",
-                    anyhow::anyhow!("readiness timeout while waiting for engine connections"),
-                )
-                .await;
-            Self::drain_channels(&mut receivers);
-            log::info!("Event loop stopped");
-            return result;
         }
 
-        if let Some(reason) = engine_connection_status
+        let Some(data_result) = complete_before_signal(
+            stop_signal.as_mut(),
+            self.connect_data_phase(ingress.as_deref_mut()),
+        )
+        .await
+        else {
+            return self.abort_interrupted_startup(ingress).await;
+        };
+
+        if let Some(ingress) = ingress.as_ref() {
+            self.finish_external_ingress_connection(ingress.receiver.as_ref());
+        }
+
+        let deadline = match data_result {
+            Ok(deadline) => deadline,
+            Err(e) => {
+                if integrated {
+                    let mut receivers =
+                        RunnerReceivers::for_startup(&mut self.runner, &self.handle);
+                    flush_all_pending(&mut self.pending, &mut receivers);
+                }
+
+                return self
+                    .abort_live_startup("Data client connection failed", Err(e), integrated)
+                    .await;
+            }
+        };
+
+        let runner = self
+            .runner
+            .as_mut()
+            .expect("runner retained during startup");
+        let receivers = RunnerReceivers::new(runner.channels_mut(), &self.handle.metrics);
+        flush_pending_data(&mut self.pending, receivers.data_evt, receivers.data_cmd);
+
+        let standalone_system = (!integrated).then(|| {
+            (
+                runner.drain_pending_system_events(),
+                runner.drain_pending_system_commands(),
+            )
+        });
+
+        let Some(exec_result) = complete_before_signal(
+            stop_signal.as_mut(),
+            self.connect_exec_phase(deadline, integrated),
+        )
+        .await
+        else {
+            return self.abort_interrupted_startup(ingress).await;
+        };
+
+        self.flush_startup_events(
+            integrated,
+            matches!(exec_result, Ok(EngineConnectionStatus::Connected)),
+        );
+
+        let status = match exec_result {
+            Ok(EngineConnectionStatus::TimedOut) => {
+                return self
+                    .abort_live_startup(
+                        "Engine readiness timed out",
+                        Err(anyhow::anyhow!(
+                            "readiness timeout while waiting for engine connections"
+                        )),
+                        integrated,
+                    )
+                    .await;
+            }
+            Ok(status) => status,
+            Err(e) => {
+                return self
+                    .abort_live_startup("Execution client connection failed", Err(e), integrated)
+                    .await;
+            }
+        };
+
+        if let Some(reason) = status
             .abort_reason()
             .or_else(|| self.startup_abort_reason())
         {
-            self.abort_startup(reason).await?;
-            Self::drain_channels(&mut receivers);
-            log::info!("Event loop stopped");
-            return Ok(());
+            let result = self.abort_startup(reason, Ok(())).await;
+            if integrated && result.is_ok() {
+                self.drain_aborted_startup();
+            }
+
+            return result;
         }
 
-        debug_assert_eq!(engine_connection_status, EngineConnectionStatus::Connected);
-
-        // Run reconciliation now that instruments are in cache and start trader
-        let Some(reconciliation_result) =
+        let Some(result) =
             complete_before_signal(stop_signal.as_mut(), self.perform_startup_reconciliation())
                 .await
         else {
-            return self
-                .abort_interrupted_startup(&mut pending, &mut receivers, external_msgbus_rx)
-                .await;
+            return self.abort_interrupted_startup(ingress).await;
         };
 
-        if let Err(e) = reconciliation_result {
-            let result = self.abort_startup("Startup reconciliation failed").await;
-            Self::drain_channels(&mut receivers);
-            log::info!("Event loop stopped");
-
-            if let Err(finalize_err) = result {
-                anyhow::bail!(
-                    "startup reconciliation failed: {e}; failed to finalize startup abort: {finalize_err}"
-                );
-            }
-
-            return Err(e);
+        if let Err(e) = result {
+            return self
+                .abort_live_startup("Startup reconciliation failed", Err(e), integrated)
+                .await;
         }
 
         if let Some(reason) = self.startup_abort_reason() {
-            return self.abort_run_startup(reason, &mut receivers).await;
+            return self.abort_live_startup(reason, Ok(()), integrated).await;
         }
 
         if let Err(e) = self.start_trader_and_controllers() {
-            let stop_result = self.abort_after_trader_start_failure(e).await;
-            let dispatch = Self::drain_final_channels(&mut receivers);
-            log::info!("Event loop stopped");
-            return Self::shutdown_result(dispatch, stop_result);
+            self.pending.system_events.clear();
+            self.pending.system_commands.clear();
+            let result = self.abort_after_trader_start_failure(e).await;
+            return if integrated {
+                Self::shutdown_result(self.drain_startup_channels(), result)
+            } else {
+                result
+            };
         }
 
-        self.process_system_events(startup_system_events);
-        self.process_system_commands(startup_system_commands);
+        let (events, commands) = standalone_system.unwrap_or_else(|| {
+            (
+                self.pending.take_system_events(),
+                self.pending.take_system_commands(),
+            )
+        });
 
-        let finish_result = self.finish_startup_trader(Some(&mut receivers)).await;
-        match finish_result {
-            Ok(true) => {}
-            result => {
-                log::info!("Event loop stopped");
-                return result.map(|_| ());
+        debug_assert!(!integrated || self.pending.is_empty());
+        self.process_system_events(events);
+        self.process_system_commands(commands);
+        self.finish_startup_trader(integrated).await
+    }
+
+    fn flush_startup_events(&mut self, integrated: bool, connected: bool) {
+        let runner = self
+            .runner
+            .as_mut()
+            .expect("runner retained during startup");
+        let mut receivers = RunnerReceivers::new(runner.channels_mut(), &self.handle.metrics);
+        if integrated {
+            buffer_time_and_execution(&mut self.pending, &mut receivers);
+            buffer_system(&mut self.pending, &mut receivers);
+            runner.flush_pending_data_once();
+            self.pending.drain();
+        } else {
+            buffer_execution_events(&mut self.pending, &mut receivers, false);
+
+            if connected {
+                runner.flush_pending_data_once();
+            } else if !receivers.data_evt.is_empty() {
+                // Retain the snapshot for retry until queued instruments reach the cache
+                return;
             }
-        }
 
-        self.run_until_shutdown(
-            stop_signal.as_mut(),
-            &mut receivers,
-            external_msgbus_rx,
-            pending_external,
-        )
-        .await
+            self.drain_standalone_execution();
+        }
+    }
+
+    fn drain_standalone_execution(&mut self) {
+        for event in std::mem::take(&mut self.pending.exec_evts) {
+            let rooted = event.is_rooted();
+            event.dispatch(|event| match event {
+                ExecutionEvent::Data(_) => self.pending.defer_exec_event(event, rooted),
+                // The engine publishes raw startup reports before deduplicating fills
+                ExecutionEvent::Report(ExecutionReport::Fill(_)) => {
+                    AsyncRunner::handle_exec_event(event);
+                }
+                event => self.process_exec_event(event),
+            });
+        }
+    }
+
+    fn drain_startup_channels(&mut self) -> Result<(), actor::CallbackDispatchError> {
+        let mut receivers = RunnerReceivers::for_startup(&mut self.runner, &self.handle);
+        Self::drain_receivers(&mut receivers, self.pending.exec_evts.drain(..), || {
+            while drain_callback_batch()? {}
+            Ok(())
+        })
     }
 
     async fn run_until_shutdown(
@@ -2184,33 +2096,29 @@ impl LiveNode {
         }
     }
 
-    async fn connect_data_phase(&mut self) -> anyhow::Result<dst::time::Instant> {
+    async fn connect_data_phase(
+        &mut self,
+        ingress: Option<&mut StartupIngress>,
+    ) -> anyhow::Result<dst::time::Instant> {
         let deadline = live_deadline(
             dst::time::Instant::now(),
             self.config.timeout_connection,
             "timeout_connection",
         )?;
+        let connect = live_timeout_at(deadline, self.kernel.connect_data_clients());
 
-        // A zero budget still admits immediately-ready clients
-        live_timeout_at(deadline, self.kernel.connect_data_clients())
-            .await
-            .map_err(|_| {
-                let engine = self.kernel.data_engine();
-                client_connect_timeout("data-connect", engine.client_connection_failures())
-            })??;
-
-        Ok(deadline)
-    }
-
-    async fn connect_exec_clients(&mut self, deadline: dst::time::Instant) -> anyhow::Result<()> {
-        let connect = live_timeout_at(deadline, self.kernel.connect_exec_clients());
-
-        let result = match self.runner.as_mut() {
-            Some(runner) => {
-                drive_with_account_events(
-                    connect,
-                    runner.exec_events_mut(),
-                    &mut self.deferred_exec_events,
+        let result = match ingress {
+            Some(ingress) => {
+                let mut receivers = RunnerReceivers::for_startup(&mut self.runner, &self.handle);
+                drive_with_event_buffering(
+                    drive_with_external_ingress(
+                        connect,
+                        &mut ingress.receiver,
+                        &mut ingress.pending,
+                    ),
+                    &mut self.pending,
+                    &mut receivers,
+                    true,
                 )
                 .await
             }
@@ -2218,25 +2126,36 @@ impl LiveNode {
         };
 
         result.map_err(|_| {
-            let engine = self.kernel.exec_engine().borrow();
-            client_connect_timeout("exec-connect", engine.client_connection_failures())
-        })?
+            let engine = self.kernel.data_engine();
+            client_connect_timeout("data-connect", engine.client_connection_failures())
+        })??;
+
+        Ok(deadline)
     }
 
-    /// Connects execution clients and checks all engines are connected.
-    ///
-    /// Returns the final connection wait status.
-    /// Must be called after data clients are connected and instrument events drained.
     async fn connect_exec_phase(
         &mut self,
         deadline: dst::time::Instant,
+        integrated: bool,
     ) -> anyhow::Result<EngineConnectionStatus> {
         if let Some(status) = self.startup_abort_status() {
             return Ok(status);
         }
 
-        self.connect_exec_clients(deadline).await?;
-        Ok(self.await_engines_connected(deadline).await)
+        let mut receivers = RunnerReceivers::for_startup(&mut self.runner, &self.handle);
+        drive_with_event_buffering(
+            live_timeout_at(deadline, self.kernel.connect_exec_clients()),
+            &mut self.pending,
+            &mut receivers,
+            integrated,
+        )
+        .await
+        .map_err(|_| {
+            let engine = self.kernel.exec_engine().borrow();
+            client_connect_timeout("exec-connect", engine.client_connection_failures())
+        })??;
+
+        Ok(self.await_engines_connected(deadline, integrated).await)
     }
 
     fn startup_abort_reason(&self) -> Option<&'static str> {
@@ -2258,15 +2177,15 @@ impl LiveNode {
         match self.handle.try_set_running() {
             RunningTransition::Entered => Ok(()),
             RunningTransition::StopRequested => {
-                self.abort_startup("Stop signal received during startup")
+                self.abort_startup("Stop signal received during startup", Ok(()))
                     .await
             }
             RunningTransition::Invalid(control) => {
-                self.abort_startup_with_error(
+                self.abort_startup(
                     "Invalid lifecycle state during startup",
-                    anyhow::anyhow!(
+                    Err(anyhow::anyhow!(
                         "Invalid LiveNode control state {control:#04x} while entering Running"
-                    ),
+                    )),
                 )
                 .await
             }
@@ -2280,16 +2199,12 @@ impl LiveNode {
         Ok(())
     }
 
-    async fn finish_startup_trader(
-        &mut self,
-        receivers: Option<&mut RunnerReceivers<'_>>,
-    ) -> anyhow::Result<bool> {
+    async fn finish_startup_trader(&mut self, integrated: bool) -> anyhow::Result<()> {
         match self.handle.try_set_running() {
-            RunningTransition::Entered => Ok(true),
+            RunningTransition::Entered => Ok(()),
             RunningTransition::StopRequested => {
-                self.abort_started_trader("Stop signal received during startup", receivers)
-                    .await?;
-                Ok(false)
+                self.abort_started_trader("Stop signal received during startup", integrated)
+                    .await
             }
             RunningTransition::Invalid(control) => {
                 let state_err = anyhow::anyhow!(
@@ -2297,15 +2212,13 @@ impl LiveNode {
                 );
 
                 match self
-                    .abort_started_trader("Invalid lifecycle state during startup", receivers)
+                    .abort_started_trader("Invalid lifecycle state during startup", integrated)
                     .await
                 {
                     Ok(()) => Err(state_err),
-                    Err(finalize_err) => {
-                        anyhow::bail!(
-                            "{state_err}; failed to finalize startup abort: {finalize_err}"
-                        )
-                    }
+                    Err(finalize_err) => anyhow::bail!(
+                        "{state_err}; failed to finalize startup abort: {finalize_err}"
+                    ),
                 }
             }
         }
@@ -2320,7 +2233,7 @@ impl LiveNode {
 
         if matches!(self.state(), NodeState::Starting | NodeState::ShuttingDown) {
             let result = self
-                .abort_startup("Stop signal received during startup")
+                .abort_startup("Stop signal received during startup", Ok(()))
                 .await;
             self.drain_runner_pending();
             return result;
@@ -2332,63 +2245,68 @@ impl LiveNode {
 
     async fn abort_interrupted_startup(
         &mut self,
-        pending: &mut PendingEvents,
-        receivers: &mut RunnerReceivers<'_>,
-        external_msgbus_rx: Option<tokio::sync::mpsc::Receiver<BusMessage>>,
+        ingress: Option<&mut StartupIngress>,
     ) -> anyhow::Result<()> {
         self.handle.set_shutting_down();
-        drop(external_msgbus_rx);
 
-        // Keep shared egress available while buffered events are dispatched
-        buffer_pending(pending, receivers);
-        pending.data_cmds.clear();
-        pending.exec_cmds.clear();
-        pending.drain();
+        if let Some(ingress) = ingress {
+            drop(ingress.receiver.take());
+        }
 
-        // A closed publisher can leave the ingress worker running
+        let mut receivers = RunnerReceivers::for_startup(&mut self.runner, &self.handle);
+        buffer_pending(&mut self.pending, &mut receivers);
+        self.pending.data_cmds.clear();
+        self.pending.exec_cmds.clear();
+        self.pending.drain();
+
         if let Some(mut ingress) = self.external_msgbus.take() {
             ingress.close();
         }
 
-        self.abort_run_startup("Stop signal received during startup", receivers)
+        self.abort_live_startup("Stop signal received during startup", Ok(()), true)
             .await
     }
 
-    async fn abort_run_startup(
+    async fn abort_startup(
         &mut self,
         reason: &str,
-        receivers: &mut RunnerReceivers<'_>,
+        startup: anyhow::Result<()>,
     ) -> anyhow::Result<()> {
-        let result = self.abort_startup(reason).await;
-        Self::drain_channels(receivers);
-        log::info!("Event loop stopped");
-        result
-    }
-
-    async fn abort_startup(&mut self, reason: &str) -> anyhow::Result<()> {
         log::info!("{reason}, aborting startup");
         self.handle.set_shutting_down();
-        self.finalize_stop().await
-    }
 
-    async fn abort_startup_with_error(
-        &mut self,
-        reason: &str,
-        startup_err: anyhow::Error,
-    ) -> anyhow::Result<()> {
-        match self.abort_startup(reason).await {
-            Ok(()) => Err(startup_err),
-            Err(finalize_err) => {
-                anyhow::bail!("{startup_err}; failed to finalize startup abort: {finalize_err}")
+        match (startup, self.finalize_stop().await) {
+            (Ok(()), result) => result,
+            (Err(e), Ok(())) => Err(e),
+            (Err(e), Err(finalize_err)) => {
+                anyhow::bail!("{e}; failed to finalize startup abort: {finalize_err}")
             }
         }
     }
 
-    async fn abort_started_trader(
+    async fn abort_live_startup(
         &mut self,
         reason: &str,
-        mut receivers: Option<&mut RunnerReceivers<'_>>,
+        startup: anyhow::Result<()>,
+        integrated: bool,
     ) -> anyhow::Result<()> {
+        let result = self.abort_startup(reason, startup).await;
+
+        if integrated {
+            self.drain_aborted_startup();
+        }
+
+        result
+    }
+
+    fn drain_aborted_startup(&mut self) {
+        self.pending.system_events.clear();
+        self.pending.system_commands.clear();
+        let mut receivers = RunnerReceivers::for_startup(&mut self.runner, &self.handle);
+        Self::drain_channels(&mut receivers, self.pending.exec_evts.drain(..));
+    }
+
+    async fn abort_started_trader(&mut self, reason: &str, integrated: bool) -> anyhow::Result<()> {
         log::info!("{reason}, aborting startup");
         self.handle.set_shutting_down();
 
@@ -2399,9 +2317,16 @@ impl LiveNode {
 
         let trader_stop_result = self.kernel.stop_trader_after_start_failure();
         let deadline = self.post_stop_deadline();
-        let residual_result = match receivers.as_mut() {
-            Some(receivers) => self.process_receivers_until(deadline, receivers).await,
-            None => Ok(self.process_runner_until(deadline).await),
+
+        let residual_result = if integrated {
+            let mut runner = self.runner.take().expect("runner retained during startup");
+            let metrics = self.handle.metrics.clone();
+            let mut receivers = RunnerReceivers::new(runner.channels_mut(), &metrics);
+            let result = self.process_receivers_until(deadline, &mut receivers).await;
+            self.runner = Some(runner);
+            result
+        } else {
+            Ok(self.process_runner_until(deadline).await)
         };
 
         if let Ok(residual_events) = residual_result
@@ -2412,12 +2337,14 @@ impl LiveNode {
 
         let finalize_result = self.finalize_stop().await;
 
-        let final_dispatch = if let Some(receivers) = receivers {
-            residual_result.and_then(|_| Self::drain_final_channels(receivers))
-        } else {
-            self.drain_runner_pending();
-            Ok(())
-        };
+        let final_dispatch = residual_result.and_then(|_| {
+            if integrated {
+                self.drain_startup_channels()
+            } else {
+                self.drain_runner_pending();
+                Ok(())
+            }
+        });
 
         let mut errors = Vec::new();
         if let Err(e) = controller_stop_result {
@@ -2632,10 +2559,16 @@ impl LiveNode {
         })
     }
 
-    fn drain_channels(receivers: &mut RunnerReceivers<'_>) {
-        let Ok(()) = Self::drain_receivers(receivers, std::iter::empty(), || {
-            Ok::<_, std::convert::Infallible>(())
-        });
+    fn drain_channels(
+        receivers: &mut RunnerReceivers<'_>,
+        deferred: impl ExactSizeIterator<Item = DispatchMessage<ExecutionEvent>>,
+    ) {
+        let Ok(()) =
+            Self::drain_receivers(
+                receivers,
+                deferred,
+                || Ok::<_, std::convert::Infallible>(()),
+            );
     }
 
     fn drain_receivers<E>(
@@ -3358,6 +3291,24 @@ async fn recv_external_msgbus_message(
     }
 }
 
+// A cancelled run owns its receivers and buffered messages even before the loop starts
+struct RunStartupGuard<'a> {
+    node: &'a mut LiveNode,
+}
+
+impl Drop for RunStartupGuard<'_> {
+    fn drop(&mut self) {
+        drop(self.node.runner.take());
+        self.node.pending = PendingEvents::default();
+    }
+}
+
+#[derive(Default)]
+struct StartupIngress {
+    receiver: Option<tokio::sync::mpsc::Receiver<BusMessage>>,
+    pending: VecDeque<BusMessage>,
+}
+
 struct RunnerReceivers<'a> {
     time_evt: &'a mut tokio::sync::mpsc::UnboundedReceiver<DispatchMessage<TimeEventMessage>>,
     system_evt: &'a mut tokio::sync::mpsc::UnboundedReceiver<DispatchMessage<SystemEvent>>,
@@ -3369,12 +3320,30 @@ struct RunnerReceivers<'a> {
     metrics: &'a RunnerMetrics,
 }
 
+impl<'a> RunnerReceivers<'a> {
+    fn for_startup(runner: &'a mut Option<AsyncRunner>, handle: &'a LiveNodeHandle) -> Self {
+        let runner = runner.as_mut().expect("runner retained during startup");
+        Self::new(runner.channels_mut(), &handle.metrics)
+    }
+
+    fn new(channels: &'a mut AsyncRunnerChannels, metrics: &'a RunnerMetrics) -> Self {
+        Self {
+            time_evt: &mut channels.time_evt_rx,
+            system_evt: &mut channels.system_evt_rx,
+            system_cmd: &mut channels.system_cmd_rx,
+            exec_evt: &mut channels.exec_evt_rx,
+            exec_cmd: &mut channels.exec_cmd_rx,
+            data_evt: &mut channels.data_evt_rx,
+            data_cmd: &mut channels.data_cmd_rx,
+            metrics,
+        }
+    }
+}
+
 /// Flushes data events and commands from both `pending` and the channel receivers
 /// into the cache, looping until no progress is made.
 ///
-/// This closes the gap where `drive_with_event_buffering` exits as soon as its
-/// driven future resolves (biased select), leaving items in the channel receivers
-/// that were not captured into `pending`.
+/// Execution clients read these instruments as soon as they connect.
 fn flush_pending_data(
     pending: &mut PendingEvents,
     data_evt_rx: &mut tokio::sync::mpsc::UnboundedReceiver<DispatchMessage<DataEvent>>,
@@ -3401,27 +3370,15 @@ fn flush_pending_data(
 
 /// Flushes all channel receivers into `pending`, then drains everything.
 ///
-/// Unlike [`flush_pending_data`] this is a single pass, not a drain-until-quiet
-/// loop. Sufficient for phase 2 where the goal is to capture items the biased
-/// select did not poll before the connect future resolved.
+/// A failed connection can leave messages queued when its future resolves.
 fn flush_all_pending(pending: &mut PendingEvents, receivers: &mut RunnerReceivers<'_>) {
     buffer_pending(pending, receivers);
     pending.drain();
 }
 
 fn buffer_pending(pending: &mut PendingEvents, receivers: &mut RunnerReceivers<'_>) {
-    while let Ok(handler) = receivers.time_evt.try_recv() {
-        let _ = AsyncRunner::handle_time_event(handler);
-    }
-
-    while let Ok(event) = receivers.system_evt.try_recv() {
-        pending.system_events.push(event);
-    }
-
-    while let Ok(command) = receivers.system_cmd.try_recv() {
-        pending.system_commands.push(command);
-    }
-
+    buffer_time_and_execution(pending, receivers);
+    buffer_system(pending, receivers);
     while let Ok(evt) = receivers.data_evt.try_recv() {
         pending.data_evts.push(evt);
     }
@@ -3429,55 +3386,49 @@ fn buffer_pending(pending: &mut PendingEvents, receivers: &mut RunnerReceivers<'
     while let Ok(cmd) = receivers.data_cmd.try_recv() {
         pending.data_cmds.push(cmd);
     }
+}
 
-    while let Ok(evt) = receivers.exec_evt.try_recv() {
-        pending.push_exec_event(evt);
+fn buffer_system(pending: &mut PendingEvents, receivers: &mut RunnerReceivers<'_>) {
+    while let Ok(event) = receivers.system_evt.try_recv() {
+        pending.system_events.push(event);
     }
 
-    while let Ok(cmd) = receivers.exec_cmd.try_recv() {
+    while let Ok(command) = receivers.system_cmd.try_recv() {
+        pending.system_commands.push(command);
+    }
+}
+
+fn buffer_time_and_execution(pending: &mut PendingEvents, receivers: &mut RunnerReceivers<'_>) {
+    for handler in (0..receivers.time_evt.len()).filter_map(|_| receivers.time_evt.try_recv().ok())
+    {
+        let _ = AsyncRunner::handle_time_event(handler);
+    }
+
+    buffer_execution_events(pending, receivers, true);
+    for cmd in (0..receivers.exec_cmd.len()).filter_map(|_| receivers.exec_cmd.try_recv().ok()) {
         pending.exec_cmds.push(cmd);
     }
 }
 
-async fn drive_with_account_events<F: std::future::Future>(
-    future: F,
-    exec_evt_rx: &mut tokio::sync::mpsc::UnboundedReceiver<DispatchMessage<ExecutionEvent>>,
-    deferred_exec_events: &mut VecDeque<DispatchMessage<ExecutionEvent>>,
-) -> F::Output {
-    tokio::pin!(future);
-
-    loop {
-        tokio::select! {
-            biased;
-
-            result = &mut future => return result,
-            Some(event) = exec_evt_rx.recv() => {
-                let rooted = event.is_rooted();
-                event.dispatch(|event| {
-                    if matches!(&event, ExecutionEvent::Account(_)) {
-                        AsyncRunner::handle_exec_event(event);
-                    } else {
-                        let event = if rooted {
-                            DispatchMessage::new(event, std::thread::current().id())
-                        } else {
-                            event.into()
-                        };
-                        deferred_exec_events.push_back(event);
-                    }
-                });
-            }
-        }
+fn buffer_execution_events(
+    pending: &mut PendingEvents,
+    receivers: &mut RunnerReceivers<'_>,
+    integrated: bool,
+) {
+    for evt in (0..receivers.exec_evt.len()).filter_map(|_| receivers.exec_evt.try_recv().ok()) {
+        pending.push_exec_event(evt, integrated);
     }
 }
 
 /// Drives a future to completion while buffering channel events.
 ///
-/// Time events are handled immediately. Account events are forwarded directly.
-/// All other events are buffered in `pending` for later processing.
+/// Integrated runs service timers. Both modes forward account events directly.
+/// Order events and reports wait in arrival order. Other channels stay queued.
 async fn drive_with_event_buffering<F: std::future::Future>(
     future: F,
     pending: &mut PendingEvents,
     receivers: &mut RunnerReceivers<'_>,
+    integrated: bool,
 ) -> F::Output {
     tokio::pin!(future);
 
@@ -3488,59 +3439,33 @@ async fn drive_with_event_buffering<F: std::future::Future>(
             result = &mut future => {
                 break result;
             }
-            Some(handler) = receivers.time_evt.recv() => {
+            Some(handler) = receivers.time_evt.recv(), if integrated => {
                 let _ = AsyncRunner::handle_time_event(handler);
             }
-            Some(event) = receivers.system_evt.recv() => {
-                pending.system_events.push(event);
-            }
-            Some(command) = receivers.system_cmd.recv() => {
-                pending.system_commands.push(command);
-            }
             Some(evt) = receivers.exec_evt.recv() => {
-                pending.push_exec_event(evt);
-            }
-            Some(cmd) = receivers.exec_cmd.recv() => {
-                pending.exec_cmds.push(cmd);
-            }
-            Some(evt) = receivers.data_evt.recv() => {
-                pending.data_evts.push(evt);
-            }
-            Some(cmd) = receivers.data_cmd.recv() => {
-                pending.data_cmds.push(cmd);
+                pending.push_exec_event(evt, integrated);
             }
         }
     }
 }
 
-#[derive(Default)]
+#[derive(Debug, Default)]
 struct PendingEvents {
     system_events: Vec<DispatchMessage<SystemEvent>>,
     system_commands: Vec<DispatchMessage<SystemCommand>>,
     data_evts: Vec<DispatchMessage<DataEvent>>,
     data_cmds: Vec<DispatchMessage<DataCommand>>,
-    exec_reports: Vec<DispatchMessage<ExecutionReport>>,
-    order_evts: Vec<DispatchMessage<OrderEventAny>>,
+    exec_evts: VecDeque<DispatchMessage<ExecutionEvent>>,
     exec_cmds: Vec<DispatchMessage<TradingCommandMessage>>,
 }
 
 impl PendingEvents {
-    fn from_exec_events(events: VecDeque<DispatchMessage<ExecutionEvent>>) -> Self {
-        let mut pending = Self::default();
-        for event in events {
-            pending.push_exec_event(event);
-        }
-
-        pending
-    }
-
     fn is_empty(&self) -> bool {
         self.system_events.is_empty()
             && self.system_commands.is_empty()
             && self.data_evts.is_empty()
             && self.data_cmds.is_empty()
-            && self.exec_reports.is_empty()
-            && self.order_evts.is_empty()
+            && self.exec_evts.is_empty()
             && self.exec_cmds.is_empty()
     }
 
@@ -3573,18 +3498,16 @@ impl PendingEvents {
     fn drain(&mut self) {
         let total = self.data_evts.len()
             + self.data_cmds.len()
-            + self.exec_reports.len()
-            + self.order_evts.len()
+            + self.exec_evts.len()
             + self.exec_cmds.len();
 
         if total > 0 {
             log::debug!(
                 "Processing {total} events/commands queued during startup \
-                 (data_evts={}, data_cmds={}, exec_reports={}, order_evts={}, exec_cmds={})",
+                 (data_evts={}, data_cmds={}, exec_evts={}, exec_cmds={})",
                 self.data_evts.len(),
                 self.data_cmds.len(),
-                self.exec_reports.len(),
-                self.order_evts.len(),
+                self.exec_evts.len(),
                 self.exec_cmds.len()
             );
         }
@@ -3597,13 +3520,8 @@ impl PendingEvents {
             AsyncRunner::handle_data_command(cmd);
         }
 
-        for report in self.exec_reports.drain(..) {
-            report
-                .dispatch(|report| AsyncRunner::handle_exec_event(ExecutionEvent::Report(report)));
-        }
-
-        for evt in self.order_evts.drain(..) {
-            evt.dispatch(|evt| AsyncRunner::handle_exec_event(ExecutionEvent::Order(evt)));
+        for evt in self.exec_evts.drain(..) {
+            evt.dispatch(AsyncRunner::handle_exec_event);
         }
 
         for cmd in self.exec_cmds.drain(..) {
@@ -3611,44 +3529,24 @@ impl PendingEvents {
         }
     }
 
-    fn push_exec_event(&mut self, event: DispatchMessage<ExecutionEvent>) {
+    fn push_exec_event(&mut self, event: DispatchMessage<ExecutionEvent>, integrated: bool) {
         let rooted = event.is_rooted();
         event.dispatch(|event| {
-            let owner = std::thread::current().id();
-
-            let order = |event| {
-                if rooted {
-                    DispatchMessage::new(event, owner)
-                } else {
-                    DispatchMessage::from(event)
-                }
-            };
-
-            // Account events are safe to process immediately. Reports and orders need
-            // ExecEngine access, which may conflict with the driven startup future's borrow.
+            // Reports and order events share a queue so fills follow their order updates
             match event {
-                ExecutionEvent::Account(_) | ExecutionEvent::Data(_) => {
-                    AsyncRunner::handle_exec_event(event);
-                }
-                ExecutionEvent::Report(report) => self.exec_reports.push(if rooted {
-                    DispatchMessage::new(report, owner)
-                } else {
-                    report.into()
-                }),
-                ExecutionEvent::Order(event) => self.order_evts.push(order(event)),
-                ExecutionEvent::OrderSubmittedBatch(batch) => {
-                    self.order_evts
-                        .extend(batch.into_iter().map(OrderEventAny::Submitted).map(order));
-                }
-                ExecutionEvent::OrderAcceptedBatch(batch) => {
-                    self.order_evts
-                        .extend(batch.into_iter().map(OrderEventAny::Accepted).map(order));
-                }
-                ExecutionEvent::OrderCanceledBatch(batch) => {
-                    self.order_evts
-                        .extend(batch.into_iter().map(OrderEventAny::Canceled).map(order));
-                }
+                ExecutionEvent::Account(_) => AsyncRunner::handle_exec_event(event),
+                // Standalone subscribers run synchronously and may borrow the connecting engine
+                ExecutionEvent::Data(_) if integrated => AsyncRunner::handle_exec_event(event),
+                event => self.defer_exec_event(event, rooted),
             }
+        });
+    }
+
+    fn defer_exec_event(&mut self, event: ExecutionEvent, rooted: bool) {
+        self.exec_evts.push_back(if rooted {
+            DispatchMessage::new(event, std::thread::current().id())
+        } else {
+            event.into()
         });
     }
 
@@ -3843,9 +3741,28 @@ mod tests {
         }
 
         assert_eq!(node.kernel.ts_shutdown(), None);
+        let client_id = ClientId::from("TEST");
+        let (handler, states) =
+            nautilus_common::msgbus::stubs::get_any_saving_handler::<SocketStateChanged>(None);
+        msgbus::subscribe_any(
+            MessagingSwitchboard::socket_state_changed_pattern(Some(client_id), Some("execution")),
+            handler,
+            None,
+        );
+        get_system_event_sender()
+            .send(SystemEvent::SocketState(SocketStateChange::new(
+                client_id,
+                Some(Venue::from("VENUE")),
+                Ustr::from("execution"),
+                SocketState::Disconnected,
+            )))
+            .unwrap();
 
         node.run_loop(std::future::ready(()), false).await.unwrap();
 
+        let states = states.get_messages();
+        assert_eq!(states.len(), 1);
+        assert_eq!(states[0].state, SocketState::Disconnected);
         assert!(node.kernel.ts_shutdown().is_some());
         assert_eq!(node.state(), NodeState::Stopped);
     }
@@ -3896,6 +3813,11 @@ mod tests {
     #[derive(Debug)]
     enum FillReportClientOutcome {
         Reports(Vec<FillReport>),
+        Startup {
+            connected: bool,
+            trace: Rc<RefCell<Vec<String>>>,
+            gate: tokio::sync::oneshot::Receiver<()>,
+        },
         Failure,
     }
 
@@ -3911,7 +3833,45 @@ mod tests {
     #[async_trait::async_trait(?Send)]
     impl ExecutionClient for FillReportClient {
         fn is_connected(&self) -> bool {
-            true
+            match self.outcome {
+                FillReportClientOutcome::Startup { connected, .. } => connected,
+                _ => true,
+            }
+        }
+
+        async fn connect(&mut self) -> anyhow::Result<()> {
+            if let FillReportClientOutcome::Startup {
+                connected, gate, ..
+            } = &mut self.outcome
+            {
+                let sender = get_exec_event_sender();
+                let submitted = OrderSubmittedSpec::builder()
+                    .client_order_id(ClientOrderId::from("O-001"))
+                    .build();
+                sender.send(ExecutionEvent::Order(OrderEventAny::Submitted(submitted)))?;
+                gate.await?;
+                sender.send(stub_exec_event())?;
+                sender.send(stub_accepted_batch_event())?;
+                *connected = true;
+            }
+
+            Ok(())
+        }
+
+        async fn disconnect(&mut self) -> anyhow::Result<()> {
+            if let FillReportClientOutcome::Startup { connected, .. } = &mut self.outcome {
+                *connected = false;
+                get_system_event_sender().send(SystemEvent::SocketState(
+                    SocketStateChange::new(
+                        self.client_id,
+                        Some(self.venue),
+                        Ustr::from("execution"),
+                        SocketState::Disconnected,
+                    ),
+                ))?;
+            }
+
+            Ok(())
         }
 
         fn client_id(&self) -> ClientId {
@@ -3958,6 +3918,10 @@ mod tests {
             _cmd: &GenerateOrderStatusReports,
         ) -> anyhow::Result<Vec<OrderStatusReport>> {
             match self.outcome {
+                FillReportClientOutcome::Startup { ref trace, .. } => {
+                    trace.borrow_mut().push("query".to_string());
+                    Ok(Vec::new())
+                }
                 FillReportClientOutcome::Failure => anyhow::bail!("order reports unavailable"),
                 FillReportClientOutcome::Reports(_) => Ok(Vec::new()),
             }
@@ -3969,7 +3933,9 @@ mod tests {
         ) -> anyhow::Result<Vec<PositionStatusReport>> {
             match self.outcome {
                 FillReportClientOutcome::Failure => anyhow::bail!("position reports unavailable"),
-                FillReportClientOutcome::Reports(_) => Ok(Vec::new()),
+                FillReportClientOutcome::Reports(_) | FillReportClientOutcome::Startup { .. } => {
+                    Ok(Vec::new())
+                }
             }
         }
 
@@ -3981,6 +3947,7 @@ mod tests {
 
             match &self.outcome {
                 FillReportClientOutcome::Reports(reports) => Ok(reports.clone()),
+                FillReportClientOutcome::Startup { .. } => Ok(Vec::new()),
                 FillReportClientOutcome::Failure => anyhow::bail!("fill reports unavailable"),
             }
         }
@@ -9309,16 +9276,21 @@ mod tests {
     }
 
     fn insert_recent_fill_order(node: &LiveNode) -> (OrderEventAny, InstrumentAny) {
-        let account_id = AccountId::from("TEST-001");
-        let client_id = ClientId::from("TEST-RECENT-FILL");
-        let client_order_id = ClientOrderId::from("O-RECENT-FILL");
-        let venue_order_id = VenueOrderId::from("V-RECENT-FILL");
-        let instrument = InstrumentAny::CryptoPerpetual(crypto_perpetual_ethusdt());
+        let (fill, instrument) = insert_fill_order(node);
         node.kernel
             .cache
             .borrow_mut()
             .add_instrument(instrument.clone())
             .unwrap();
+        (fill, instrument)
+    }
+
+    fn insert_fill_order(node: &LiveNode) -> (OrderEventAny, InstrumentAny) {
+        let account_id = AccountId::from("TEST-001");
+        let client_id = ClientId::from("TEST-RECENT-FILL");
+        let client_order_id = ClientOrderId::from("O-RECENT-FILL");
+        let venue_order_id = VenueOrderId::from("V-RECENT-FILL");
+        let instrument = InstrumentAny::CryptoPerpetual(crypto_perpetual_ethusdt());
         insert_accepted_limit_order_in_node(
             node,
             account_id,
@@ -9687,6 +9659,7 @@ mod tests {
         position_check_threshold_ms: u32,
     ) -> (LiveNode, PositionStatusReport, FillReport) {
         let config = LiveNodeConfig {
+            delay_post_stop: Duration::ZERO,
             exec_engine: crate::config::LiveExecutionEngineConfig {
                 reconciliation: true,
                 position_check_threshold_ms,
@@ -9891,13 +9864,13 @@ mod tests {
     #[rstest]
     #[tokio::test]
     async fn test_await_engines_connected_returns_stop_requested() {
-        let node = LiveNode::build("TestNode".to_string(), None).unwrap();
+        let mut node = LiveNode::build("TestNode".to_string(), None).unwrap();
         let handle = node.handle();
 
         handle.stop();
 
         let deadline = dst::time::Instant::now() + Duration::from_secs(1);
-        let status = node.await_engines_connected(deadline).await;
+        let status = node.await_engines_connected(deadline, false).await;
 
         assert_eq!(status, EngineConnectionStatus::StopRequested);
         assert!(handle.should_stop());
@@ -9906,12 +9879,12 @@ mod tests {
     #[rstest]
     #[tokio::test]
     async fn test_await_engines_connected_returns_shutdown_requested() {
-        let node = LiveNode::build("TestNode".to_string(), None).unwrap();
+        let mut node = LiveNode::build("TestNode".to_string(), None).unwrap();
 
         node.kernel().shutdown_flag().set(true);
 
         let deadline = dst::time::Instant::now() + Duration::from_secs(1);
-        let status = node.await_engines_connected(deadline).await;
+        let status = node.await_engines_connected(deadline, false).await;
 
         assert_eq!(status, EngineConnectionStatus::ShutdownRequested);
     }
@@ -10123,7 +10096,7 @@ mod tests {
                 metrics: &handle.metrics,
             };
 
-            LiveNode::drain_channels(&mut receivers);
+            LiveNode::drain_channels(&mut receivers, std::iter::empty());
         } else {
             let drained = runner.poll_pending(&handle.metrics, std::iter::empty(), |event| {
                 let PendingRunnerEvent::TimeEvent(event) = event else {
@@ -10177,18 +10150,32 @@ mod tests {
     }
 
     #[rstest]
+    #[case::standalone(false)]
+    #[case::integrated(true)]
     #[tokio::test]
-    async fn test_start_event_store_replay_preserves_stop_request() {
+    async fn test_event_store_replay_preserves_stop_request(#[case] integrated: bool) {
         let mut node = live_node_with_replay_store(false);
+        msgbus::register_execution_report_endpoint(
+            MessagingSwitchboard::exec_engine_reconcile_execution_report(),
+            TypedIntoHandler::from(|_: ExecutionReport| {
+                panic!("Live report dispatched during replay")
+            }),
+        );
+
+        get_exec_event_sender().send(stub_exec_event()).unwrap();
         let handle = node.handle();
         handle.stop();
 
-        node.start().await.unwrap();
+        if integrated {
+            node.run().await.unwrap();
+        } else {
+            node.start().await.unwrap();
+        }
 
         assert_eq!(handle.state(), NodeState::Stopped);
         assert!(handle.should_stop());
         assert!(node.kernel.is_event_store_replay());
-        assert!(node.runner.is_some());
+        assert_eq!(node.runner.is_none(), integrated);
     }
 
     #[rstest]
@@ -10272,21 +10259,6 @@ mod tests {
                 .signal(),
             Some(15)
         );
-    }
-
-    #[rstest]
-    #[tokio::test]
-    async fn test_run_event_store_replay_preserves_stop_request() {
-        let mut node = live_node_with_replay_store(false);
-        let handle = node.handle();
-        handle.stop();
-
-        node.run().await.unwrap();
-
-        assert_eq!(handle.state(), NodeState::Stopped);
-        assert!(handle.should_stop());
-        assert!(node.kernel.is_event_store_replay());
-        assert!(node.runner.is_none());
     }
 
     #[rstest]
@@ -11133,9 +11105,8 @@ mod tests {
         assert_eq!(system_commands, vec![stub_system_command()]);
         assert!(pending.data_evts.is_empty());
         assert!(pending.data_cmds.is_empty());
-        assert!(pending.exec_reports.is_empty());
+        assert!(pending.exec_evts.is_empty());
         assert!(pending.exec_cmds.is_empty());
-        assert!(pending.order_evts.is_empty());
         assert!(time_rx.try_recv().is_err());
         assert!(system_evt_rx.try_recv().is_err());
         assert!(system_cmd_rx.try_recv().is_err());
@@ -11173,7 +11144,7 @@ mod tests {
     }
 
     #[rstest]
-    fn test_flush_all_pending_routes_order_event_to_order_evts() {
+    fn test_flush_all_pending_preserves_execution_event_order() {
         let (_time_tx, mut time_rx) =
             tokio::sync::mpsc::unbounded_channel::<DispatchMessage<TimeEventMessage>>();
         let (_system_evt_tx, mut system_evt_rx) =
@@ -11191,8 +11162,21 @@ mod tests {
 
         let mut pending = PendingEvents::default();
 
+        let received = Rc::new(RefCell::new(Vec::new()));
+        let orders = received.clone();
+        msgbus::register_order_event_endpoint(
+            MessagingSwitchboard::exec_engine_process(),
+            TypedIntoHandler::from(move |_: OrderEventAny| orders.borrow_mut().push("order")),
+        );
+        let reports = received.clone();
+        msgbus::register_execution_report_endpoint(
+            MessagingSwitchboard::exec_engine_reconcile_execution_report(),
+            TypedIntoHandler::from(move |_: ExecutionReport| reports.borrow_mut().push("report")),
+        );
+
         exec_evt_tx.send((stub_order_event()).into()).unwrap();
         exec_evt_tx.send((stub_exec_event()).into()).unwrap();
+        exec_evt_tx.send((stub_order_event()).into()).unwrap();
 
         let mut receivers = RunnerReceivers {
             time_evt: &mut time_rx,
@@ -11207,10 +11191,625 @@ mod tests {
 
         flush_all_pending(&mut pending, &mut receivers);
 
-        // Both order and report events are drained by pending.drain()
-        assert!(pending.order_evts.is_empty());
-        assert!(pending.exec_reports.is_empty());
+        assert_eq!(received.borrow().as_slice(), &["order", "report", "order"]);
+        assert!(pending.exec_evts.is_empty());
         assert!(exec_evt_rx.try_recv().is_err());
+    }
+
+    fn startup_node_with_gated_client(
+        gate: tokio::sync::oneshot::Receiver<()>,
+    ) -> (LiveNode, Rc<RefCell<Vec<String>>>) {
+        let config = LiveNodeConfig {
+            delay_post_stop: Duration::ZERO,
+            ..Default::default()
+        };
+
+        let mut node = LiveNode::build("StartupExecution".to_string(), Some(config)).unwrap();
+        let trace = Rc::new(RefCell::new(Vec::new()));
+
+        let client = LiveExecutionClient::new(Box::new(FillReportClient {
+            client_id: ClientId::from("TEST"),
+            account_id: AccountId::from("TEST-001"),
+            venue: Venue::from("VENUE"),
+            commands: Rc::default(),
+            outcome: FillReportClientOutcome::Startup {
+                gate,
+                connected: false,
+                trace: trace.clone(),
+            },
+        }));
+
+        node.kernel
+            .exec_engine
+            .borrow_mut()
+            .register_client(Box::new(client.clone()))
+            .unwrap();
+        node.exec_clients.push(client);
+
+        (node, trace)
+    }
+
+    fn startup_execution_node(
+        gate: tokio::sync::oneshot::Receiver<()>,
+    ) -> (LiveNode, Rc<RefCell<Vec<String>>>) {
+        let (node, trace) = startup_node_with_gated_client(gate);
+        let orders = trace.clone();
+        msgbus::register_order_event_endpoint(
+            MessagingSwitchboard::exec_engine_process(),
+            TypedIntoHandler::from(move |event: OrderEventAny| {
+                orders.borrow_mut().push(format!(
+                    "{:?} {}",
+                    event.event_type(),
+                    event.client_order_id()
+                ));
+            }),
+        );
+
+        let reports = trace.clone();
+        msgbus::register_execution_report_endpoint(
+            MessagingSwitchboard::exec_engine_reconcile_execution_report(),
+            TypedIntoHandler::from(move |_: ExecutionReport| {
+                reports.borrow_mut().push("report".to_string());
+            }),
+        );
+
+        (node, trace)
+    }
+
+    #[rstest]
+    #[case::standalone(None)]
+    #[case::hosted(Some(NodeRunMode::Hosted))]
+    #[case::owned(Some(NodeRunMode::Owned))]
+    #[tokio::test]
+    async fn test_startup_execution_order_before_mass_status(#[case] mode: Option<NodeRunMode>) {
+        let (release, gate) = tokio::sync::oneshot::channel();
+        let (mut node, trace) = startup_execution_node(gate);
+        let handle = node.handle();
+
+        let start = async {
+            match mode {
+                Some(mode) => node.run_with_mode(mode).await,
+                None => node.start().await,
+            }
+        };
+
+        let drive = async {
+            release.send(()).unwrap();
+
+            if mode.is_some() {
+                while !handle.is_running() {
+                    tokio::task::yield_now().await;
+                }
+
+                handle.stop();
+            }
+        };
+
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(biased; start, drive)
+        })
+        .await
+        .unwrap();
+
+        result.unwrap();
+        assert_eq!(
+            *trace.borrow(),
+            [
+                "Submitted O-001",
+                "report",
+                "Accepted O-017",
+                "Accepted O-023",
+                "query"
+            ]
+        );
+
+        if mode.is_none() {
+            node.stop().await.unwrap();
+        }
+
+        node.dispose();
+    }
+
+    #[tokio::test]
+    async fn test_integrated_startup_drop_closes_receivers() {
+        let (_release, gate) = tokio::sync::oneshot::channel();
+        let (mut node, trace) = startup_execution_node(gate);
+        let handle = node.handle();
+        let sender = get_exec_event_sender();
+        let mut run = Box::pin(node.run_with_mode(NodeRunMode::Hosted));
+        assert!(futures_util::poll!(&mut run).is_pending());
+        assert_eq!(handle.state(), NodeState::Starting);
+        assert!(!sender.is_closed());
+        drop(run);
+
+        assert!(sender.is_closed());
+        assert!(trace.borrow().is_empty());
+        let error = node.run_with_mode(NodeRunMode::Hosted).await.unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "Runner already consumed - run() called twice"
+        );
+        node.dispose();
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn test_standalone_startup_defers_timers_and_commands(
+        #[values(false, true)] fail_reconciliation: bool,
+    ) {
+        let (release, gate) = tokio::sync::oneshot::channel();
+        let (mut node, _) = startup_execution_node(gate);
+        if fail_reconciliation {
+            node.config.timeout_reconciliation = Duration::ZERO;
+        }
+
+        let observed = Rc::new(RefCell::new(Vec::new()));
+        let timers = observed.clone();
+        let engine = node.kernel.exec_engine.clone();
+        nautilus_common::runner::get_time_event_sender().send(TimeEventMessage::new(
+            TimeEvent::new("connect".into(), UUID4::new(), 17.into(), 23.into()),
+            TimeEventCallback::RustLocal(Rc::new(move |_| {
+                let _engine = engine.borrow();
+                timers.borrow_mut().push("timer");
+            })),
+        ));
+
+        let commands = observed.clone();
+        msgbus::register_trading_command_endpoint(
+            MessagingSwitchboard::exec_engine_execute(),
+            TypedIntoHandler::from(move |_: TradingCommand| commands.borrow_mut().push("command")),
+        );
+        nautilus_common::runner::get_trading_cmd_sender().execute(stub_trading_command_message());
+
+        let result = {
+            let mut start = Box::pin(node.start());
+            assert!(futures_util::poll!(&mut start).is_pending());
+            assert!(observed.borrow().is_empty());
+            release.send(()).unwrap();
+            start.await
+        };
+
+        assert!(observed.borrow().is_empty());
+
+        if fail_reconciliation {
+            assert_eq!(
+                result.unwrap_err().to_string(),
+                "Startup reconciliation timeout reached"
+            );
+        } else {
+            result.unwrap();
+            node.stop().await.unwrap();
+            assert_eq!(*observed.borrow(), ["timer", "command"]);
+        }
+
+        node.dispose();
+    }
+
+    #[tokio::test]
+    async fn test_standalone_startup_defers_custom_data_until_stop() {
+        use nautilus_model::data::{CustomData, stubs::stub_custom_data};
+
+        let (release, gate) = tokio::sync::oneshot::channel();
+        let (mut node, _) = startup_execution_node(gate);
+        let engine = node.kernel.exec_engine.clone();
+        let data = stub_custom_data(17, 42, None, None);
+        let received = Rc::new(Cell::new(0));
+        let observed = received.clone();
+        msgbus::subscribe_any(
+            msgbus::switchboard::get_custom_topic(&data.data_type).into(),
+            ShareableMessageHandler::from_typed(move |_: &CustomData| {
+                let _engine = engine.borrow();
+                observed.set(observed.get() + 1);
+            }),
+            None,
+        );
+
+        {
+            let mut start = Box::pin(node.start());
+            assert!(futures_util::poll!(&mut start).is_pending());
+            get_exec_event_sender()
+                .send(ExecutionEvent::Data(data))
+                .unwrap();
+            assert!(futures_util::poll!(&mut start).is_pending());
+            assert_eq!(received.get(), 0);
+            release.send(()).unwrap();
+            start.await.unwrap();
+        }
+
+        assert_eq!(received.get(), 0);
+        node.stop().await.unwrap();
+        assert_eq!(received.get(), 1);
+        node.dispose();
+    }
+
+    #[tokio::test]
+    async fn test_run_after_cancelled_start_preserves_custom_data_order() {
+        use nautilus_model::data::{CustomData, stubs::stub_custom_data};
+
+        let (release, gate) = tokio::sync::oneshot::channel();
+        let (mut node, _) = startup_execution_node(gate);
+        let first = stub_custom_data(17, 42, None, None);
+        let second = stub_custom_data(18, 43, None, None);
+        let (handler, received) =
+            nautilus_common::msgbus::stubs::get_any_saving_handler::<CustomData>(None);
+        msgbus::subscribe_any(
+            msgbus::switchboard::get_custom_topic(&first.data_type).into(),
+            handler,
+            None,
+        );
+
+        let mut start = Box::pin(node.start());
+        assert!(futures_util::poll!(&mut start).is_pending());
+        let sender = get_exec_event_sender();
+        sender.send(ExecutionEvent::Data(first.clone())).unwrap();
+        assert!(futures_util::poll!(&mut start).is_pending());
+        drop(start);
+        assert!(received.get_messages().is_empty());
+
+        sender.send(ExecutionEvent::Data(second.clone())).unwrap();
+        release.send(()).unwrap();
+        run_until_started(&mut node, NodeRunMode::Hosted).await;
+        assert_eq!(received.get_messages(), [first, second]);
+        node.dispose();
+    }
+
+    #[cfg(not(madsim))]
+    #[tokio::test(start_paused = true)]
+    async fn test_standalone_startup_retry_applies_fill_after_queued_instrument() {
+        let (release, gate) = tokio::sync::oneshot::channel();
+        let (mut node, _) = startup_node_with_gated_client(gate);
+        node.config.timeout_connection = Duration::from_secs(1);
+        node.config.exec_engine.reconciliation = false;
+
+        let (OrderEventAny::Filled(fill), instrument) = insert_fill_order(&node) else {
+            unreachable!()
+        };
+
+        let mut start = Box::pin(node.start());
+        assert!(futures_util::poll!(&mut start).is_pending());
+        get_data_event_sender()
+            .send(DataEvent::Data(instrument.into()))
+            .unwrap();
+        get_exec_event_sender()
+            .send(fill_report_event(&fill))
+            .unwrap();
+        let error = start.await.unwrap_err();
+        assert!(error.to_string().contains("exec-connect"), "{error}");
+        assert_eq!(node.state(), NodeState::Stopped);
+        assert!(
+            node.kernel
+                .cache
+                .borrow()
+                .instrument(&fill.instrument_id)
+                .is_none()
+        );
+
+        release.send(()).unwrap();
+        node.start().await.unwrap();
+
+        {
+            let cache = node.kernel.cache.borrow();
+            let order = cache.order(&fill.client_order_id).unwrap();
+            assert_eq!(order.filled_qty(), fill.last_qty);
+            assert_eq!(order.trade_ids(), vec![&fill.trade_id]);
+        }
+
+        node.stop().await.unwrap();
+        node.dispose();
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn test_standalone_startup_failed_connect_leaves_data_and_late_reports_queued(
+        #[values(false, true)] queued_instrument: bool,
+    ) {
+        let (release, gate) = tokio::sync::oneshot::channel();
+        let (mut node, trace) = startup_execution_node(gate);
+        msgbus::register_order_event_endpoint(
+            MessagingSwitchboard::exec_engine_process(),
+            TypedIntoHandler::from(|_: OrderEventAny| {
+                get_exec_event_sender().send(stub_exec_event()).unwrap();
+            }),
+        );
+
+        let mut start = Box::pin(node.start());
+        assert!(futures_util::poll!(&mut start).is_pending());
+
+        if queued_instrument {
+            get_data_event_sender().send(stub_data_event()).unwrap();
+        }
+
+        nautilus_common::runner::get_data_cmd_sender().execute(stub_data_command());
+        drop(release);
+        let error = start.await.unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            "Failed to connect execution clients: TEST"
+        );
+        assert_eq!(node.state(), NodeState::Stopped);
+        assert!(trace.borrow().is_empty());
+        assert_eq!(node.kernel.data_engine().data_count(), 0);
+        assert_eq!(node.kernel.data_engine().command_count(), 0);
+        node.drain_runner_pending();
+        assert_eq!(
+            node.kernel.data_engine().data_count(),
+            u64::from(queued_instrument)
+        );
+        assert_eq!(node.kernel.data_engine().command_count(), 1);
+
+        if queued_instrument {
+            assert!(trace.borrow().is_empty());
+            assert_eq!(node.drain_runner_pending(), 1);
+        }
+
+        assert_eq!(*trace.borrow(), ["report"]);
+        node.dispose();
+    }
+
+    #[tokio::test]
+    async fn test_standalone_startup_retry_discards_cancelled_socket_change() {
+        let (release, gate) = tokio::sync::oneshot::channel();
+        let (mut node, _) = startup_execution_node(gate);
+        let received = Rc::new(RefCell::new(Vec::new()));
+        node.add_actor(StartupSocketActor::new(received.clone()))
+            .unwrap();
+        get_system_event_sender()
+            .send(SystemEvent::SocketState(SocketStateChange::new(
+                ClientId::from("TEST"),
+                Some(Venue::from("VENUE")),
+                Ustr::from("execution"),
+                SocketState::Connected,
+            )))
+            .unwrap();
+        let mut start = Box::pin(node.start());
+        assert!(futures_util::poll!(&mut start).is_pending());
+        drop(start);
+        release.send(()).unwrap();
+        node.start().await.unwrap();
+        assert_eq!(node.state(), NodeState::Running);
+        assert!(received.borrow().is_empty());
+        node.stop().await.unwrap();
+        node.dispose();
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn test_standalone_startup_stop_publishes_disconnect(
+        #[values(false, true)] during_exec_connect: bool,
+    ) {
+        let (release, gate) = tokio::sync::oneshot::channel();
+        let (mut node, _) = startup_execution_node(gate);
+        let handle = node.handle();
+        let states = Rc::new(RefCell::new(Vec::new()));
+        let observed = states.clone();
+        let client_id = ClientId::from("TEST");
+        msgbus::subscribe_any(
+            MessagingSwitchboard::socket_state_changed_pattern(Some(client_id), Some("execution")),
+            ShareableMessageHandler::from_typed(move |change: &SocketStateChanged| {
+                observed.borrow_mut().push(change.state);
+
+                if change.state == SocketState::Connected {
+                    handle.stop();
+                }
+            }),
+            None,
+        );
+
+        let mut start = Box::pin(node.start());
+
+        if during_exec_connect {
+            assert!(futures_util::poll!(&mut start).is_pending());
+        }
+
+        get_system_event_sender()
+            .send(SystemEvent::SocketState(SocketStateChange::new(
+                client_id,
+                Some(Venue::from("VENUE")),
+                Ustr::from("execution"),
+                SocketState::Connected,
+            )))
+            .unwrap();
+        release.send(()).unwrap();
+        start.await.unwrap();
+
+        if during_exec_connect {
+            assert_eq!(node.state(), NodeState::Running);
+            assert!(states.borrow().is_empty());
+            node.stop().await.unwrap();
+        }
+
+        assert_eq!(node.state(), NodeState::Stopped);
+        assert_eq!(
+            *states.borrow(),
+            [SocketState::Connected, SocketState::Disconnected]
+        );
+        node.dispose();
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn test_integrated_startup_drains_request_failure_when_disconnect_fails(
+        #[values(false, true)] failed: bool,
+    ) {
+        use nautilus_common::{
+            messages::data::DataRequestFailed, msgbus::stubs::get_any_saving_handler,
+        };
+
+        let mut node = LiveNode::build("StartupData".to_string(), None).unwrap();
+        node.config.timeout_disconnection = Duration::MAX;
+        node.handle.set_starting();
+        node.kernel.start_async().await;
+        let (handler, received) = get_any_saving_handler::<DataRequestFailed>(None);
+        msgbus::register_any(MessagingSwitchboard::data_engine_process(), handler);
+        let request_id = UUID4::new();
+        get_data_event_sender()
+            .send(DataEvent::RequestFailed(DataRequestFailed {
+                request_id,
+                reason: "disconnected".to_string(),
+                response: None,
+            }))
+            .unwrap();
+
+        let startup = if failed {
+            Err(anyhow::anyhow!("connection failed"))
+        } else {
+            Ok(())
+        };
+
+        let error = node
+            .abort_live_startup("Startup abort", startup, true)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("timeout_disconnection"));
+        assert_eq!(error.to_string().contains("connection failed"), failed);
+        let messages = received.get_messages();
+
+        let [failure] = messages.as_slice() else {
+            panic!("Expected one request failure, received {messages:?}");
+        };
+
+        assert_eq!(failure.request_id, request_id);
+        assert_eq!(failure.reason, "disconnected");
+        assert!(failure.response.is_none());
+        node.dispose();
+    }
+
+    async fn run_until_started(node: &mut LiveNode, mode: NodeRunMode) {
+        let handle = node.handle();
+        let stop = async {
+            while !handle.is_running() {
+                tokio::task::yield_now().await;
+            }
+
+            handle.stop();
+            Ok(())
+        };
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::try_join!(node.run_with_mode(mode), stop)
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    }
+
+    #[rstest]
+    #[case::standalone(None)]
+    #[case::hosted(Some(NodeRunMode::Hosted))]
+    #[case::owned(Some(NodeRunMode::Owned))]
+    #[tokio::test]
+    async fn test_start_applies_queued_fill_before_returning(
+        #[case] mode: Option<NodeRunMode>,
+        #[values(false, true)] reconciliation: bool,
+        #[values(false, true)] direct_fill_first: bool,
+    ) {
+        use nautilus_common::msgbus::stubs::get_any_saving_handler;
+
+        let (mut node, _, fill) =
+            position_fill_test_fixture("StartupQueuedFill", Quantity::from("0.5"));
+        node.config.exec_engine.reconciliation = reconciliation;
+        let client_order_id = fill.client_order_id.unwrap();
+        let trade_id = fill.trade_id;
+        let (handler, reports) = get_any_saving_handler::<FillReport>(None);
+        msgbus::subscribe_any(
+            MessagingSwitchboard::reconciliation_raw_fill_report_topic().into(),
+            handler,
+            None,
+        );
+        let sender = get_exec_event_sender();
+
+        if direct_fill_first {
+            let cache = node.kernel.cache.borrow();
+            let order = cache.order(&client_order_id).unwrap();
+            let instrument = cache.instrument(&fill.instrument_id).unwrap();
+            let event = OrderFilledTestBuilder::new(&order, instrument)
+                .trade_id(trade_id)
+                .last_px(fill.last_px)
+                .last_qty(fill.last_qty)
+                .commission(fill.commission)
+                .liquidity_side(fill.liquidity_side)
+                .ts_event(fill.ts_event)
+                .without_position_id()
+                .build();
+            sender.send(ExecutionEvent::Order(event)).unwrap();
+        }
+
+        sender
+            .send(ExecutionEvent::Report(ExecutionReport::Fill(Box::new(
+                fill.clone(),
+            ))))
+            .unwrap();
+
+        match mode {
+            Some(mode) => run_until_started(&mut node, mode).await,
+            None => node.start().await.unwrap(),
+        }
+
+        assert_eq!(reports.get_messages(), [fill]);
+
+        {
+            let cache = node.kernel.cache.borrow();
+            let order = cache.order(&client_order_id).unwrap();
+            let position = cache.position(&order.position_id().unwrap()).unwrap();
+            assert_eq!(order.filled_qty(), Quantity::from("1.5"));
+            assert!(order.trade_ids().contains(&&trade_id));
+            assert_eq!(position.quantity, Quantity::from("1.5"));
+            assert!(position.trade_ids.contains(&trade_id));
+        }
+
+        if mode.is_none() {
+            node.stop().await.unwrap();
+        }
+
+        node.dispose();
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn test_startup_without_mass_status_leaves_callbacks_for_running_loop(
+        #[values(false, true)] reconciliation: bool,
+    ) {
+        let (mut node, _, _) = reconciliation_turn_fixture("StartupCallbacks");
+        node.config.exec_engine.reconciliation = reconciliation;
+        register_actor(TurnActor);
+        let trace = Rc::new(RefCell::new(Vec::new()));
+        queue_turn_callback(&trace, || "response".to_string());
+
+        node.perform_startup_reconciliation().await.unwrap();
+
+        assert!(trace.borrow().is_empty());
+
+        while drain_callback_batch().unwrap() {}
+        assert_eq!(*trace.borrow(), ["response"]);
+        node.dispose();
+    }
+
+    #[tokio::test]
+    async fn test_startup_abort_preserves_execution_when_finalize_fails() {
+        let (mut node, order, [submitted, accepted]) =
+            reconciliation_turn_fixture("StartupAbortExecution");
+        node.config.timeout_disconnection = Duration::MAX;
+        node.handle.stop();
+        node.pending
+            .push_exec_event(ExecutionEvent::Order(submitted.clone()).into(), false);
+        get_exec_event_sender()
+            .send(ExecutionEvent::Order(accepted.clone()))
+            .unwrap();
+
+        let error = node.start().await.unwrap_err();
+
+        assert!(error.to_string().contains("timeout_disconnection"));
+
+        {
+            let cache = node.kernel.cache.borrow();
+            let order = cache.order(&order.client_order_id()).unwrap();
+            let events = order.events();
+            assert_eq!(&events[1..], [&submitted, &accepted]);
+        }
+
+        assert!(node.pending.is_empty());
+        node.dispose();
     }
 
     #[rstest]
@@ -11248,8 +11847,7 @@ mod tests {
         flush_all_pending(&mut pending, &mut receivers);
 
         // Account events are forwarded immediately, never buffered in pending
-        assert!(pending.exec_reports.is_empty());
-        assert!(pending.order_evts.is_empty());
+        assert!(pending.exec_evts.is_empty());
         assert!(pending.exec_cmds.is_empty());
         assert!(exec_evt_rx.try_recv().is_err());
     }
@@ -11342,22 +11940,11 @@ mod tests {
     }
 
     #[rstest]
-    fn test_pending_is_empty_false_with_exec_report() {
+    #[case(stub_exec_event)]
+    #[case(stub_order_event)]
+    fn test_pending_is_empty_false_with_exec_event(#[case] make_event: fn() -> ExecutionEvent) {
         let mut pending = PendingEvents::default();
-        if let ExecutionEvent::Report(report) = stub_exec_event() {
-            pending.exec_reports.push((report).into());
-        }
-
-        assert!(!pending.is_empty());
-    }
-
-    #[rstest]
-    fn test_pending_is_empty_false_with_order_evt() {
-        let mut pending = PendingEvents::default();
-        if let ExecutionEvent::Order(order_evt) = stub_order_event() {
-            pending.order_evts.push((order_evt).into());
-        }
-
+        pending.push_exec_event(make_event().into(), true);
         assert!(!pending.is_empty());
     }
 
@@ -11463,7 +12050,8 @@ mod tests {
 
         {
             let (connected, connection) = tokio::sync::oneshot::channel();
-            let connecting = drive_with_event_buffering(connection, &mut pending, &mut receivers);
+            let connecting =
+                drive_with_event_buffering(connection, &mut pending, &mut receivers, true);
             tokio::pin!(connecting);
             assert!(futures_util::poll!(&mut connecting).is_pending());
             connected.send(()).unwrap();
@@ -13210,6 +13798,7 @@ mod tests {
     #[rstest]
     #[case::submitted_report("order")]
     #[case::submitted_report_with_fills("order_with_fills")]
+    #[case::startup_submitted_report("startup_order")]
     #[case::venue_update("updated")]
     #[cfg_attr(
         not(all(feature = "simulation", madsim)),
@@ -13267,6 +13856,8 @@ mod tests {
         assert!(first.events.is_empty());
         advance_clock(Duration::from_millis(94)).await;
 
+        let startup = evidence == "startup_order";
+
         let event = if evidence == "updated" {
             ExecutionEvent::Order(OrderEventAny::Updated(
                 OrderUpdatedSpec::builder()
@@ -13298,14 +13889,21 @@ mod tests {
                 None,
             )
             .with_price(Price::from("100.00"));
-            ExecutionEvent::Report(if evidence == "order" {
+            ExecutionEvent::Report(if evidence == "order" || startup {
                 ExecutionReport::Order(Box::new(report))
             } else {
                 ExecutionReport::OrderWithFills(Box::new(report), Vec::new())
             })
         };
 
-        node.process_exec_event(event);
+        if startup {
+            node.config.exec_engine.reconciliation = false;
+            get_exec_event_sender().send(event).unwrap();
+            node.start().await.unwrap();
+            assert!(node.exec_manager.unresolved_submission_ids().is_empty());
+        } else {
+            node.process_exec_event(event);
+        }
 
         let expected_status = if evidence == "updated" && status != OrderStatus::PendingCancel {
             OrderStatus::Submitted
@@ -13339,6 +13937,11 @@ mod tests {
         assert!(node.exec_manager.check_open_order_queries().is_empty());
         advance_clock(Duration::from_secs(5)).await;
         assert_eq!(node.exec_manager.check_open_order_queries().len(), 1);
+
+        if startup {
+            node.stop().await.unwrap();
+            node.dispose();
+        }
     }
 
     #[rstest]
@@ -13495,14 +14098,13 @@ mod tests {
     }
 
     #[rstest]
-    #[case(stub_order_event, 1)]
-    #[case(stub_submitted_batch_event, 2)]
-    #[case(stub_accepted_batch_event, 2)]
-    #[case(stub_canceled_batch_event, 2)]
-    fn test_pending_events_preserve_roots_when_splitting_batches(
+    #[case(stub_order_event)]
+    #[case(stub_submitted_batch_event)]
+    #[case(stub_accepted_batch_event)]
+    #[case(stub_canceled_batch_event)]
+    fn test_pending_events_preserve_exec_roots(
         #[values(false, true)] rooted: bool,
         #[case] make_event: fn() -> ExecutionEvent,
-        #[case] orders: usize,
     ) {
         let runner = AsyncRunner::new();
         runner.bind_senders();
@@ -13543,18 +14145,17 @@ mod tests {
         pending
             .data_evts
             .push(channels.data_evt_rx.try_recv().unwrap());
+
         while let Ok(event) = channels.exec_evt_rx.try_recv() {
-            pending.push_exec_event(event);
+            pending.push_exec_event(event, true);
         }
 
         assert_eq!(pending.data_evts.len(), 1);
-        assert_eq!(pending.exec_reports.len(), 1);
-        assert_eq!(pending.order_evts.len(), orders);
+        assert_eq!(pending.exec_evts.len(), 2);
         assert_eq!(pending.data_evts[0].is_rooted(), rooted);
-        assert_eq!(pending.exec_reports[0].is_rooted(), rooted);
         assert!(
             pending
-                .order_evts
+                .exec_evts
                 .iter()
                 .all(|event| event.is_rooted() == rooted)
         );
@@ -13567,13 +14168,7 @@ mod tests {
                 )));
             }
 
-            for event in pending.exec_reports {
-                results.push(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
-                    || event.dispatch(drop),
-                )));
-            }
-
-            for event in pending.order_evts {
+            for event in pending.exec_evts {
                 results.push(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
                     || event.dispatch(drop),
                 )));
@@ -13584,7 +14179,7 @@ mod tests {
         .join()
         .unwrap();
 
-        assert_eq!(results.len(), orders + 2);
+        assert_eq!(results.len(), 3);
 
         for result in results {
             if rooted {
@@ -14922,10 +15517,7 @@ mod tests {
                 None,
             );
 
-            let (failed, failed_started, failed_completed) =
-                shutdown_report_client(Duration::from_millis(30), true, Duration::ZERO, None);
-            let (pending, pending_started, _) =
-                shutdown_report_client(Duration::from_millis(200), false, Duration::ZERO, None);
+            let (failed, failed_started, fail) = shutdown_report_client(true, Duration::ZERO);
             let mut failed_collection = Box::pin(failed.generate_order_status_reports(&command));
             tokio::select! {
                 biased;
@@ -14933,7 +15525,10 @@ mod tests {
                 result = &mut failed_collection => panic!("worker completed before observation: {result:?}"),
             }
             drop(failed_collection);
-            failed_completed.await.unwrap();
+            fail.send(()).unwrap();
+            failed.wait_for_report_task_completion().await;
+
+            let (pending, pending_started, release) = shutdown_report_client(false, Duration::ZERO);
             let mut pending_collection = Box::pin(pending.generate_order_status_reports(&command));
             tokio::select! {
                 biased;
@@ -14946,6 +15541,7 @@ mod tests {
                 node.exec_clients.reverse();
             }
 
+            tokio::time::pause();
             let mut errors = Vec::new();
             let timed_out = tokio::time::timeout(
                 Duration::from_millis(50),
@@ -14953,6 +15549,8 @@ mod tests {
             )
             .await;
             let observed = errors.clone();
+            tokio::time::resume();
+            release.send(()).unwrap();
             tokio::time::timeout(
                 Duration::from_secs(5),
                 LiveNode::finish_report_tasks(&node.exec_clients, &mut errors),
@@ -15031,13 +15629,8 @@ mod tests {
             let mut node =
                 LiveNode::build("ReportShutdownDisconnectNode".to_string(), Some(config)).unwrap();
 
-            let (release, blocked) = std::sync::mpsc::channel();
-            let (client, started, _) = shutdown_report_client(
-                Duration::ZERO,
-                false,
-                Duration::from_millis(15),
-                Some(blocked),
-            );
+            let (client, started, release) =
+                shutdown_report_client(false, Duration::from_millis(15));
             node.kernel
                 .exec_engine
                 .borrow_mut()
@@ -15092,39 +15685,21 @@ mod tests {
 
         #[cfg(not(madsim))]
         fn shutdown_report_client(
-            duration: Duration,
             fail: bool,
             disconnect_delay: Duration,
-            release: Option<std::sync::mpsc::Receiver<()>>,
         ) -> (
             LiveExecutionClient,
             tokio::sync::oneshot::Receiver<()>,
-            tokio::sync::oneshot::Receiver<()>,
+            std::sync::mpsc::Sender<()>,
         ) {
             let (started_sender, started) = tokio::sync::oneshot::channel();
-            let (completed_sender, completed) = tokio::sync::oneshot::channel();
+            let (release, blocked) = std::sync::mpsc::channel();
 
             let task = ExecutionReportTask::new(
                 async move {
                     started_sender.send(()).unwrap();
-
-                    if let Some(release) = release {
-                        release.recv().unwrap();
-                    } else {
-                        let deadline = std::time::Instant::now() + duration;
-                        while std::time::Instant::now() < deadline {
-                            std::hint::spin_loop();
-                        }
-                    }
-
-                    let outcome =
-                        std::panic::catch_unwind(|| assert!(!fail, "report worker failed"));
-                    let _ = completed_sender.send(());
-
-                    if let Err(payload) = outcome {
-                        std::panic::resume_unwind(payload);
-                    }
-
+                    blocked.recv().unwrap();
+                    assert!(!fail, "report worker failed");
                     Ok(Vec::new())
                 },
                 Ok,
@@ -15140,7 +15715,7 @@ mod tests {
                 disconnect_delay,
             }));
 
-            (client, started, completed)
+            (client, started, release)
         }
 
         #[derive(Debug, Default)]

@@ -374,20 +374,14 @@ impl AsyncRunner {
     /// Flushes all pending data events and commands from the channels.
     ///
     /// Loops until both data channels are empty, processing each item
-    /// into the cache immediately. Used in `start()` where channels are
-    /// not extracted.
+    /// into the cache immediately.
     pub fn flush_pending_data(&mut self) {
         let mut total = 0;
 
         loop {
             let mut progressed = false;
 
-            // Events drain before commands here even though the runtime select
-            // prefers the opposite for everything-else: `LiveNode::start()`
-            // calls this after `connect_data_clients()` to push queued
-            // instrument definitions into the cache. A pending
-            // subscription command (e.g. `SubscribeBars`) processed before the
-            // matching instrument lands would be rejected by the data engine.
+            // Subscription commands require instrument definitions in the cache
             while let Ok(evt) = self.channels.data_evt_rx.try_recv() {
                 Self::dispatch_data_event(evt);
                 progressed = true;
@@ -670,10 +664,8 @@ impl AsyncRunner {
 
 #[cfg(feature = "node")]
 impl AsyncRunner {
-    pub(crate) fn exec_events_mut(
-        &mut self,
-    ) -> &mut tokio::sync::mpsc::UnboundedReceiver<DispatchMessage<ExecutionEvent>> {
-        &mut self.channels.exec_evt_rx
+    pub(crate) fn channels_mut(&mut self) -> &mut AsyncRunnerChannels {
+        &mut self.channels
     }
 
     pub(crate) fn poll_pending(

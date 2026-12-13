@@ -895,7 +895,7 @@ async fn submit_before_restart(
     dst::time::timeout(Duration::from_secs(5), async {
         let mut node = build_startup_node(world, None, false);
         let node = &mut node.0;
-        node.start().await.unwrap();
+        Box::pin(node.start()).await.unwrap();
 
         let client_order_id = ClientOrderId::from(UNACKNOWLEDGED_ORDER_ID);
         let order = OrderTestBuilder::new(OrderType::Limit)

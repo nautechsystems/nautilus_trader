@@ -602,6 +602,18 @@ mod tests {
 
     use super::*;
 
+    impl LiveExecutionClient {
+        pub(crate) async fn wait_for_report_task_completion(&self) {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while !self.report_task.borrow().as_ref().unwrap().is_finished() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+        }
+    }
+
     #[derive(Clone, Default)]
     struct ReportExecutionClient {
         worker: bool,
@@ -1399,13 +1411,7 @@ mod tests {
             started = started => { started.unwrap(); },
         }
         gate.release();
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while !client.report_task.borrow().as_ref().unwrap().is_finished() {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .unwrap();
+        client.wait_for_report_task_completion().await;
 
         let rejected = client
             .collect_report(ExecutionReportTask::new(async { Ok(61) }, Ok))
@@ -1444,13 +1450,7 @@ mod tests {
         }
         drop(collection);
         gate.release();
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while !client.report_task.borrow().as_ref().unwrap().is_finished() {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .unwrap();
+        client.wait_for_report_task_completion().await;
 
         let mut reservation = Box::pin(client.reserve_report_task());
         std::future::poll_fn(|context| {

@@ -340,6 +340,8 @@ enum ConnectOutcome {
 
 #[tokio::test]
 async fn test_run_drains_execution_events_from_cancelled_start_on_ingress_failure() {
+    use nautilus_model::data::{CustomData, stubs::stub_custom_data};
+
     let config = LiveNodeConfig {
         delay_post_stop: Duration::ZERO,
         ..Default::default()
@@ -383,6 +385,8 @@ async fn test_run_drains_execution_events_from_cancelled_start_on_ingress_failur
     };
 
     send_order(deferred_id);
+    let custom = stub_custom_data(17, 42, None, None);
+    sender.send(ExecutionEvent::Data(custom.clone())).unwrap();
 
     let account = AccountState::new(
         AccountId::from("TEST-001"),
@@ -409,6 +413,23 @@ async fn test_run_drains_execution_events_from_cancelled_start_on_ingress_failur
     .unwrap();
 
     let received = Rc::new(RefCell::new(Vec::new()));
+    let custom_deliveries = Rc::new(RefCell::new(Vec::new()));
+    msgbus::subscribe_any(
+        switchboard::get_custom_topic(&custom.data_type).into(),
+        ShareableMessageHandler::from_typed({
+            let deliveries = custom_deliveries.clone();
+            let received = received.clone();
+            let handle = node.handle();
+            move |data: &CustomData| {
+                deliveries.borrow_mut().push((
+                    data.clone(),
+                    handle.state(),
+                    received.borrow().len(),
+                ));
+            }
+        }),
+        None,
+    );
 
     let data_handler = TypedIntoHandler::from({
         let received = received.clone();
@@ -438,6 +459,10 @@ async fn test_run_drains_execution_events_from_cancelled_start_on_ingress_failur
     let error = node.run().await.unwrap_err();
     assert_eq!(error.to_string(), "external ingress receiver unavailable");
     assert_eq!(node.state(), NodeState::Stopped);
+    assert_eq!(
+        *custom_deliveries.borrow(),
+        [(custom, NodeState::Stopped, 2)]
+    );
     assert_eq!(
         *received.borrow(),
         [None, Some(deferred_id), Some(queued_id)]
