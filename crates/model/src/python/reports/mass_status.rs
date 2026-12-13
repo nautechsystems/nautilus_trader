@@ -115,7 +115,9 @@ impl ExecutionMassStatus {
         self.order_reports()
     }
 
-    /// Get a copy of the fill reports map.
+    /// Returns a copy of the order fills grouped by venue order ID.
+    ///
+    /// Use `Self.position_settlements` for account settlements.
     #[getter]
     #[pyo3(name = "fill_reports")]
     fn py_fill_reports(&self) -> IndexMap<VenueOrderId, Vec<FillReport>> {
@@ -135,7 +137,7 @@ impl ExecutionMassStatus {
         self.add_order_reports(reports);
     }
 
-    /// Add fill reports to the mass status.
+    /// Adds fill reports, keeping position settlements separate from order fills.
     #[pyo3(name = "add_fill_reports")]
     fn py_add_fill_reports(&mut self, reports: Vec<FillReport>) {
         self.add_fill_reports(reports);
@@ -199,6 +201,15 @@ impl ExecutionMassStatus {
         if !self.option_deliveries().is_empty() {
             let deliveries = to_pyobject_pyo3(py, &self.option_deliveries())?;
             dict.set_item("option_deliveries", deliveries)?;
+        }
+
+        if !self.position_settlements().is_empty() {
+            let settlements: PyResult<Vec<_>> = self
+                .position_settlements()
+                .iter()
+                .map(|report| report.py_to_dict(py))
+                .collect();
+            dict.set_item("position_settlements", settlements?)?;
         }
 
         Ok(dict.into())

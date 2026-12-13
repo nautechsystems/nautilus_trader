@@ -66,6 +66,7 @@ static SUBMISSION_RECOVERY_EXHAUSTED_TOPIC: OnceLock<MStr<Topic>> = OnceLock::ne
 static RECONCILIATION_RAW_ORDER_REPORT_TOPIC: OnceLock<MStr<Topic>> = OnceLock::new();
 static RECONCILIATION_RAW_FILL_REPORT_TOPIC: OnceLock<MStr<Topic>> = OnceLock::new();
 static RECONCILIATION_RAW_POSITION_REPORT_TOPIC: OnceLock<MStr<Topic>> = OnceLock::new();
+static POSITION_SETTLEMENT_APPLIED_TOPIC: OnceLock<MStr<Topic>> = OnceLock::new();
 
 #[cfg(feature = "defi")]
 static DATA_PROCESS_DEFI_DATA_ENDPOINT: OnceLock<MStr<Endpoint>> = OnceLock::new();
@@ -336,6 +337,14 @@ macro_rules! define_switchboard {
             pub fn reconciliation_raw_position_status_report_topic() -> MStr<Topic> {
                 *RECONCILIATION_RAW_POSITION_REPORT_TOPIC
                     .get_or_init(|| "reconciliation.raw.PositionStatusReport".into())
+            }
+
+            /// Pub/sub topic carrying applied account position settlements for cache replay.
+            #[inline]
+            #[must_use]
+            pub fn position_settlement_applied_topic() -> MStr<Topic> {
+                *POSITION_SETTLEMENT_APPLIED_TOPIC
+                    .get_or_init(|| "reconciliation.applied.PositionSettlement".into())
             }
 
             /// Returns a wildcard pattern for matching all instrument topics for a venue.

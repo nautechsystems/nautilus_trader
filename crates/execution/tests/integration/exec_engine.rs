@@ -616,6 +616,7 @@ fn netting_position(
 #[case::inverse_short(true, OrderSide::Sell, "0.30", dec!(-0.012))]
 #[case::linear_long_worthless(false, OrderSide::Buy, "0.00", dec!(-0.022))]
 #[case::linear_short_worthless(false, OrderSide::Sell, "0.00", dec!(0.018))]
+#[case::linear_long_above_one(false, OrderSide::Buy, "1.20", dec!(0.098))]
 fn test_option_delivery_settles_only_matching_account(
     mut crypto_option_btc_deribit: CryptoOption,
     #[case] inverse: bool,
@@ -732,9 +733,53 @@ fn test_option_delivery_settles_only_matching_account(
     assert_eq!(event.ts_event, expiration);
     assert_eq!(position.events, vec![fill]);
     assert_eq!(position.realized_pnl, Some(expected_pnl));
-    assert!(position.is_settled());
+    assert!(matches!(
+        position.replay_events.last(),
+        Some(PositionReplayEvent::InstrumentClosed(recorded)) if *recorded == close
+    ));
     assert!(cache.is_position_closed(&position_id));
     assert!(cache.is_position_open(&other_position_id));
+}
+
+#[rstest]
+fn test_native_settlement_rejects_unsupported_binary_option_venue() {
+    let (engine, instrument) = binary_settlement_engine(false);
+
+    let order = fill_binary_order(
+        &engine,
+        &instrument,
+        "S-001",
+        "O-OPEN",
+        OrderSide::Buy,
+        "5.00",
+        "0.40",
+        100,
+    );
+
+    let mut receipt = FillReport::new(
+        AccountId::test_default(),
+        instrument.id(),
+        VenueOrderId::from("NATIVE-SETTLEMENT"),
+        TradeId::from("T-SETTLEMENT"),
+        OrderSide::Sell,
+        order.quantity(),
+        Price::from("1.00"),
+        Money::zero(instrument.quote_currency()),
+        LiquiditySide::NoLiquiditySide,
+        None,
+        None,
+        UnixNanos::from(300),
+        UnixNanos::from(301),
+        None,
+    );
+
+    receipt.is_settlement = true;
+
+    assert!(!engine.borrow().reconcile_position_settlement(&receipt));
+    let position = netting_position(&engine, &instrument, "S-001").unwrap();
+    assert_eq!(position.side, PositionSide::Long);
+    assert_eq!(position.quantity, order.quantity());
+    assert_eq!(position.ts_closed, None);
 }
 
 #[rstest]

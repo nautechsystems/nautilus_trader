@@ -1444,8 +1444,7 @@ impl ExecutionEngine {
     /// quantity equal to the fill's `last_qty`, so the fill consumes the entire
     /// order on application.
     ///
-    /// This handles venue-initiated fills (most commonly Hyperliquid liquidations)
-    /// where the venue does not surface a user-level order on its order channel.
+    /// Venues can report liquidation fills without publishing a corresponding order.
     fn materialize_external_order_from_fill(&mut self, report: &FillReport) -> Option<OrderAny> {
         let strategy_id = self.resolve_external_strategy(&report.instrument_id);
         if self.should_filter_unclaimed_external_order(strategy_id) {
@@ -1630,7 +1629,7 @@ impl ExecutionEngine {
     /// Restores recently purged orders with their original state and trades. Defers the fill
     /// when only position fills identify the order or the report conflicts with a known order.
     /// Creates an external order from an unidentified fill so venue-initiated closures
-    /// such as Hyperliquid liquidations can update the local position without a status report.
+    /// such as liquidations can update the local position without a status report.
     /// The external order's quantity can grow with each distinct fill, even after it is filled.
     ///
     /// Replayed fills update their orders only when a cached synthetic correction already covers
@@ -1644,6 +1643,11 @@ impl ExecutionEngine {
             MessagingSwitchboard::reconciliation_raw_fill_report_topic(),
             report,
         );
+
+        if report.is_settlement {
+            self.reconcile_position_settlement(report);
+            return;
+        }
 
         if report.last_qty.is_zero() {
             log::warn!("Skipping zero-quantity fill report: {report}");
@@ -1717,6 +1721,26 @@ impl ExecutionEngine {
                 };
 
             self.handle_event_with_position_application(&event, application);
+        }
+    }
+
+    /// Applies an account position settlement after capture of its raw report.
+    ///
+    /// Returns whether the report could be reconciled against the cached account exposure.
+    pub fn reconcile_position_settlement(&self, report: &FillReport) -> bool {
+        let result = settlement::settle_position_report(&mut self.cache.borrow_mut(), report);
+        match result {
+            Ok((close, positions)) if !positions.is_empty() => {
+                let topic = MessagingSwitchboard::position_settlement_applied_topic();
+                msgbus::publish_any(topic, report);
+                self.publish_settled_positions(&close, positions);
+                true
+            }
+            Ok(_) => true,
+            Err(e) => {
+                log::warn!("Cannot reconcile position settlement: {e}");
+                false
+            }
         }
     }
 
@@ -2093,7 +2117,8 @@ impl ExecutionEngine {
             }
         }
 
-        self.reconcile_option_deliveries(mass_status);
+        self.reconcile_mass_status_settlements(mass_status);
+
         for position_reports in mass_status.position_reports().values() {
             for position_report in position_reports {
                 self.reconcile_position_report(position_report);
@@ -5341,7 +5366,7 @@ impl ExecutionEngine {
         self.publish_settled_positions(&close, settled);
     }
 
-    fn reconcile_option_deliveries(&self, status: &ExecutionMassStatus) {
+    fn reconcile_mass_status_settlements(&mut self, status: &ExecutionMassStatus) {
         for delivery in status
             .option_deliveries()
             .iter()
@@ -5353,6 +5378,12 @@ impl ExecutionEngine {
                 delivery,
             );
             self.publish_settled_positions(&delivery.close, settled);
+        }
+
+        for report in status.position_settlements().iter().filter(|report| {
+            report.account_id == status.account_id && report.instrument_id.venue == status.venue
+        }) {
+            self.reconcile_fill_report(report);
         }
     }
 

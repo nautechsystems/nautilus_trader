@@ -240,6 +240,10 @@ impl FillReport {
             None => dict.set_item("venue_position_id", py.None())?,
         }
 
+        if self.is_settlement {
+            dict.set_item("is_settlement", true)?;
+        }
+
         Ok(dict.into())
     }
 }

@@ -51,8 +51,9 @@ use crate::{
             HyperliquidSide, HyperliquidTimeInForce,
         },
         parse::{
-            format_outcome_nautilus_symbol, is_conditional_order_data, make_fill_trade_id,
+            format_outcome_nautilus_symbol, is_conditional_order_data, make_fill_report_trade_id,
             millis_to_nanos, parse_trigger_order_type, parse_trigger_order_type_label,
+            validate_settlement_terms,
         },
         types::HyperliquidAssetId,
     },
@@ -1229,13 +1230,15 @@ pub fn filter_recent_public_trades(
     filtered
 }
 
-/// Parse Hyperliquid fill to `FillReport`.
+/// Parses a Hyperliquid fill into a [`FillReport`].
 ///
-/// Preserves the raw venue CLOID as the client order ID when present.
+/// Order fills preserve the raw venue CLOID when present. Account settlements have no
+/// client order ID.
 ///
 /// # Errors
 ///
-/// Returns an error if required fields are missing or invalid.
+/// Returns an error if required fields are missing or invalid, or a settlement does not
+/// cover the full position at instrument precision.
 pub fn parse_fill_report(
     fill: &HyperliquidFill,
     instrument: &dyn Instrument,
@@ -1254,7 +1257,9 @@ pub fn parse_fill_report(
         );
     }
 
-    let trade_id = make_fill_trade_id(
+    let is_settlement = matches!(fill.dir, HyperliquidFillDirection::Settlement);
+    let trade_id = make_fill_report_trade_id(
+        is_settlement,
         &fill.hash,
         fill.oid,
         fill.px,
@@ -1262,6 +1267,7 @@ pub fn parse_fill_report(
         fill.time,
         fill.start_position,
     );
+
     let order_side = parse_fill_side(&fill.side);
 
     let price_precision = instrument.price_precision();
@@ -1271,6 +1277,10 @@ pub fn parse_fill_report(
         .map_err(|e| anyhow::anyhow!("Failed to create price from fill px: {e}"))?;
     let last_qty = Quantity::from_decimal_dp(fill.sz.abs(), size_precision)
         .map_err(|e| anyhow::anyhow!("Failed to create quantity from fill sz: {e}"))?;
+
+    if is_settlement {
+        validate_settlement_terms(fill.px, fill.sz, fill.start_position, last_px, last_qty)?;
+    }
 
     let commission = parse_fill_commission(fill.fee, fill.fee_token.as_str(), instrument)?;
 
@@ -1283,14 +1293,18 @@ pub fn parse_fill_report(
 
     let ts_event = UnixNanos::from(fill.time * 1_000_000);
     let report_id = UUID4::new();
-    let client_order_id = fill
-        .cloid
-        .as_deref()
-        .map(ClientOrderId::new_checked)
-        .transpose()
-        .context("invalid fill client order ID")?;
 
-    let report = FillReport::new(
+    let client_order_id = if is_settlement {
+        None
+    } else {
+        fill.cloid
+            .as_deref()
+            .map(ClientOrderId::new_checked)
+            .transpose()
+            .context("invalid fill client order ID")?
+    };
+
+    let mut report = FillReport::new(
         account_id,
         instrument_id,
         venue_order_id,
@@ -1306,6 +1320,8 @@ pub fn parse_fill_report(
         ts_init,
         Some(report_id),
     );
+
+    report.is_settlement = is_settlement;
 
     Ok(report)
 }
@@ -1422,6 +1438,7 @@ mod tests {
         },
         *,
     };
+    use crate::common::parse::make_fill_trade_id;
 
     #[rstest]
     fn test_parse_fill_side() {

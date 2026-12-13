@@ -67,6 +67,9 @@ pub struct FillReport {
     pub client_order_id: Option<ClientOrderId>,
     /// The position ID (assigned by the venue).
     pub venue_position_id: Option<PositionId>,
+    /// Whether the venue settled the account's entire position in the instrument.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_settlement: bool,
 }
 
 impl FillReport {
@@ -105,6 +108,7 @@ impl FillReport {
             ts_init,
             client_order_id,
             venue_position_id,
+            is_settlement: false,
         }
     }
 

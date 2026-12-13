@@ -77,7 +77,7 @@ use crate::{
             HYPERLIQUID_VENUE,
         },
         credential::Secrets,
-        enums::{HyperliquidAccountAbstraction, HyperliquidProductType},
+        enums::{HyperliquidAccountAbstraction, HyperliquidFillDirection, HyperliquidProductType},
         parse::{
             derive_market_order_price, derive_trigger_limit_price, extract_error_message,
             extract_inner_error, extract_inner_errors, normalize_or_validate_wire_price,
@@ -2574,6 +2574,7 @@ impl ExecutionClient for HyperliquidExecutionClient {
         if !fill_reports.is_empty() {
             let filled_order_ids: ahash::AHashSet<_> = fill_reports
                 .iter()
+                .filter(|report| !report.is_settlement)
                 .map(|report| report.venue_order_id)
                 .collect();
             let open_order_ids: ahash::AHashSet<_> = order_reports
@@ -2752,27 +2753,18 @@ impl HyperliquidReportClient {
     ) -> anyhow::Result<Vec<FillReport>> {
         let account_address = &self.account_address;
 
-        let reports = self
+        let mut reports = self
             .http_client
             .request_fill_reports(account_address, cmd.instrument_id)
             .await
             .context("failed to generate fill reports")?;
 
-        let reports = if let (Some(start), Some(end)) = (cmd.start, cmd.end) {
-            reports
-                .into_iter()
-                .filter(|r| r.ts_event >= start && r.ts_event <= end)
-                .collect()
-        } else if let Some(start) = cmd.start {
-            reports
-                .into_iter()
-                .filter(|r| r.ts_event >= start)
-                .collect()
-        } else if let Some(end) = cmd.end {
-            reports.into_iter().filter(|r| r.ts_event <= end).collect()
-        } else {
-            reports
-        };
+        reports.retain(|report| {
+            cmd.venue_order_id
+                .is_none_or(|id| !report.is_settlement && report.venue_order_id == id)
+                && cmd.start.is_none_or(|start| report.ts_event >= start)
+                && cmd.end.is_none_or(|end| report.ts_event <= end)
+        });
 
         log::debug!("Generated {} fill reports", reports.len());
         Ok(reports)
@@ -2803,6 +2795,10 @@ fn finish_fill_reports(
 
     // Unmapped fills must still match retained position fills after their order is purged
     for report in &mut reports {
+        if report.is_settlement {
+            continue;
+        }
+
         report.client_order_id = cache.client_order_id(&report.venue_order_id).copied();
     }
 
@@ -2967,7 +2963,12 @@ async fn clamp_reduce_only_report_to_fills(
 
 fn fill_totals_by_order(fills: &[FillReport]) -> AHashMap<(InstrumentId, VenueOrderId), Decimal> {
     let mut totals: AHashMap<(InstrumentId, VenueOrderId), Decimal> = AHashMap::new();
+
     for fill in fills {
+        if fill.is_settlement {
+            continue;
+        }
+
         *totals
             .entry((fill.instrument_id, fill.venue_order_id))
             .or_default() += fill.last_qty.as_decimal();
@@ -3624,9 +3625,12 @@ fn reconnect_reports_from_history(
             continue;
         }
 
-        report.client_order_id = fill_cloids
-            .get(&report.venue_order_id)
-            .and_then(|cloid| ws_client.get_cloid_mapping(cloid));
+        if !report.is_settlement {
+            report.client_order_id = fill_cloids
+                .get(&report.venue_order_id)
+                .and_then(|cloid| ws_client.get_cloid_mapping(cloid));
+        }
+
         reports.push(ExecutionReport::Fill(report));
     }
 
@@ -4046,7 +4050,11 @@ async fn collect_query_order_fills(
     let mut fills = http_client
         .info_query_order_fills(account_address, oid, report, cloid)
         .await?;
-    fills.retain(|fill| http_client.allows_venue_coin(&fill.coin));
+    fills.retain(|fill| {
+        !matches!(fill.dir, HyperliquidFillDirection::Settlement)
+            && http_client.allows_venue_coin(&fill.coin)
+    });
+
     if let Some(fill) = fills
         .iter()
         .find(|fill| fill.time.checked_mul(1_000_000).is_none())
@@ -5200,6 +5208,10 @@ fn handle_execution_report(
                 skip_terminal && outcome == DispatchOutcome::Skip,
                 corrective,
             )
+        }
+        ExecutionReport::Fill(fill_report) if fill_report.is_settlement => {
+            emitter.send_fill_report(fill_report);
+            (false, None)
         }
         ExecutionReport::Fill(fill_report) => {
             let client_order_id = fill_report.client_order_id;

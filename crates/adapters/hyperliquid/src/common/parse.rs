@@ -73,7 +73,7 @@ use nautilus_model::{
     identifiers::{ClientOrderId, TradeId},
     instruments::tick_scheme::SIGNIFICANT_FIGURES_TICK_SCHEME_DIGITS,
     orders::{Order, any::OrderAny},
-    types::{AccountBalance, Currency, MarginBalance, Money},
+    types::{AccountBalance, Currency, MarginBalance, Money, Price, Quantity},
 };
 use rust_decimal::Decimal;
 
@@ -145,6 +145,44 @@ pub fn make_fill_trade_id(
         h = h.wrapping_mul(0x0100_0000_01b3);
     }
     TradeId::new(format!("{h:016x}-{oid:016x}"))
+}
+
+pub(crate) fn make_fill_report_trade_id(
+    is_settlement: bool,
+    hash: &str,
+    oid: u64,
+    px: Decimal,
+    sz: Decimal,
+    time: u64,
+    start_position: Decimal,
+) -> TradeId {
+    if !is_settlement {
+        return make_fill_trade_id(hash, oid, px, sz, time, start_position);
+    }
+
+    let identity = make_fill_trade_id(
+        hash,
+        oid,
+        px.normalize(),
+        sz.normalize(),
+        time,
+        start_position.normalize(),
+    );
+    TradeId::new(format!("S-{identity}"))
+}
+
+pub(crate) fn validate_settlement_terms(
+    venue_px: Decimal,
+    venue_qty: Decimal,
+    prior_qty: Decimal,
+    price: Price,
+    qty: Quantity,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        price.as_decimal() == venue_px && qty.as_decimal() == venue_qty && prior_qty == venue_qty,
+        "native settlement must represent the full position at instrument precision",
+    );
+    Ok(())
 }
 
 /// Round price down to the nearest valid tick size.

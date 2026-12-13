@@ -32,10 +32,12 @@ use nautilus_common::{
         },
         execution::SubmitOrderList,
     },
+    msgbus::MessagingSwitchboard,
 };
 use nautilus_core::{DurationNanos, Params, UUID4, UnixNanos};
 use nautilus_execution::engine::settlement::{
-    option_expiration, option_is_settled, settle_instrument_close, settlement_close,
+    option_expiration, option_is_settled, settle_instrument_close, settle_position_report,
+    settlement_close,
 };
 use nautilus_model::{
     data::{Bar, BatchView, InstrumentClose, QuoteTick, TradeTick},
@@ -48,6 +50,7 @@ use nautilus_model::{
     instruments::InstrumentAny,
     orders::{Order, OrderAny},
     position::{Position, PositionFillOutcome, PositionReplayEvent},
+    reports::FillReport,
     types::{
         Money, Quantity,
         quantity::{QUANTITY_RAW_MAX, QuantityRaw},
@@ -61,11 +64,11 @@ use crate::capture::builtins::{
     PAYLOAD_TYPE_BOOK_DELTAS_RESPONSE, PAYLOAD_TYPE_BOOK_DEPTH_RESPONSE,
     PAYLOAD_TYPE_BOOK_RESPONSE, PAYLOAD_TYPE_CANCEL_ALL_ORDERS, PAYLOAD_TYPE_CANCEL_ORDER,
     PAYLOAD_TYPE_CUSTOM_DATA_RESPONSE, PAYLOAD_TYPE_EXECUTION_MASS_STATUS,
-    PAYLOAD_TYPE_FILL_REPORT, PAYLOAD_TYPE_MODIFY_ORDER,
-    PAYLOAD_TYPE_OPTION_CHAIN_REFERENCE_PRICE_RESPONSE, PAYLOAD_TYPE_ORDER_STATUS_REPORT,
-    PAYLOAD_TYPE_ORDER_WITH_FILLS, PAYLOAD_TYPE_POSITION_STATUS_REPORT, PAYLOAD_TYPE_QUERY_ACCOUNT,
-    PAYLOAD_TYPE_QUERY_ORDER, PAYLOAD_TYPE_REQUEST_COMMAND, PAYLOAD_TYPE_SUBMIT_ORDER,
-    PAYLOAD_TYPE_SUBSCRIBE_COMMAND, PAYLOAD_TYPE_TIME_EVENT, PAYLOAD_TYPE_UNSUBSCRIBE_COMMAND,
+    PAYLOAD_TYPE_MODIFY_ORDER, PAYLOAD_TYPE_OPTION_CHAIN_REFERENCE_PRICE_RESPONSE,
+    PAYLOAD_TYPE_ORDER_STATUS_REPORT, PAYLOAD_TYPE_ORDER_WITH_FILLS,
+    PAYLOAD_TYPE_POSITION_STATUS_REPORT, PAYLOAD_TYPE_QUERY_ACCOUNT, PAYLOAD_TYPE_QUERY_ORDER,
+    PAYLOAD_TYPE_REQUEST_COMMAND, PAYLOAD_TYPE_SUBMIT_ORDER, PAYLOAD_TYPE_SUBSCRIBE_COMMAND,
+    PAYLOAD_TYPE_TIME_EVENT, PAYLOAD_TYPE_UNSUBSCRIBE_COMMAND,
 };
 #[cfg(all(test, feature = "defi"))]
 use crate::capture::builtins::{
@@ -76,7 +79,7 @@ use crate::{
     RedbBackend,
     backend::{EventStore, ScanDirection},
     capture::builtins::{
-        PAYLOAD_TYPE_ACCOUNT_STATE, PAYLOAD_TYPE_BARS_RESPONSE,
+        PAYLOAD_TYPE_ACCOUNT_STATE, PAYLOAD_TYPE_BARS_RESPONSE, PAYLOAD_TYPE_FILL_REPORT,
         PAYLOAD_TYPE_FUNDING_RATES_RESPONSE, PAYLOAD_TYPE_INSTRUMENT_CLOSE,
         PAYLOAD_TYPE_INSTRUMENT_RESPONSE, PAYLOAD_TYPE_INSTRUMENTS_RESPONSE,
         PAYLOAD_TYPE_ORDER_ACCEPTED, PAYLOAD_TYPE_ORDER_CANCEL_DENIED,
@@ -171,7 +174,7 @@ pub(crate) const FORENSIC_ONLY_CAPTURE_PAYLOAD_TYPES: &[&str] = &[
     PAYLOAD_TYPE_QUERY_ORDER,
     PAYLOAD_TYPE_QUERY_ACCOUNT,
     PAYLOAD_TYPE_ORDER_STATUS_REPORT,
-    PAYLOAD_TYPE_FILL_REPORT,
+    PAYLOAD_TYPE_FILL_REPORT, // Only the applied settlement topic participates in cache replay
     PAYLOAD_TYPE_ORDER_WITH_FILLS,
     PAYLOAD_TYPE_POSITION_STATUS_REPORT,
     PAYLOAD_TYPE_EXECUTION_MASS_STATUS,
@@ -1488,6 +1491,12 @@ fn apply_cache_replay_entry_with_context(
             let close = decode_payload::<InstrumentClose>(entry)?;
             apply_result(entry, settle_instrument_close(cache, close))?;
         }
+        PAYLOAD_TYPE_FILL_REPORT
+            if entry.topic == MessagingSwitchboard::position_settlement_applied_topic() =>
+        {
+            let report = decode_payload::<FillReport>(entry)?;
+            apply_result(entry, settle_position_report(cache, &report))?;
+        }
         PAYLOAD_TYPE_ORDER_INITIALIZED => {
             let event = decode_order_event::<OrderInitialized>(entry, OrderEventAny::Initialized)?;
             let order = OrderAny::from_events(vec![event]).map_err(|e| apply_error(entry, e))?;
@@ -2667,8 +2676,8 @@ mod tests {
             TradeTick,
         },
         enums::{
-            AggregationSource, AggressorSide, BarAggregation, InstrumentCloseType, OrderSide,
-            OrderStatus, OrderType, PositionAdjustmentType, PositionSide, PriceType,
+            AggregationSource, AggressorSide, BarAggregation, InstrumentCloseType, LiquiditySide,
+            OrderSide, OrderStatus, OrderType, PositionAdjustmentType, PositionSide, PriceType,
         },
         events::{
             PositionEvent,
@@ -6222,6 +6231,358 @@ mod tests {
         assert_eq!(late_order.filled_qty(), Quantity::from("5.00"));
         assert_eq!(opening_order.voided_qty(), Quantity::from("4.00"));
         assert_eq!(cache.instrument_close(&close.instrument_id), Some(&close));
+    }
+
+    #[rstest]
+    #[case::all_long(None, false)]
+    #[case::long_already_settled(Some(("P-EXTERNAL", "0.05 USDC")), false)]
+    #[case::short_already_settled(Some(("P-STRATEGY", "0.02 USDC")), true)]
+    fn native_settlement_replay_closes_account_before_position_notifications(
+        #[case] persisted: Option<(&str, &str)>,
+        #[case] offsetting: bool,
+    ) {
+        let instrument = outcome_instrument();
+        let instrument_id = instrument.id();
+        let account_id = AccountId::from("HYPERLIQUID-001");
+        let other_account = AccountId::from("HYPERLIQUID-002");
+
+        let holdings = [
+            (
+                "P-EXTERNAL",
+                account_id,
+                "EXTERNAL",
+                OrderSide::Buy,
+                "5.00",
+                "0.400",
+            ),
+            (
+                "P-STRATEGY",
+                account_id,
+                "S-001",
+                if offsetting {
+                    OrderSide::Sell
+                } else {
+                    OrderSide::Buy
+                },
+                "2.00",
+                "0.600",
+            ),
+            (
+                "P-OTHER",
+                other_account,
+                "EXTERNAL",
+                OrderSide::Buy,
+                "11.00",
+                "0.250",
+            ),
+        ];
+
+        let mut cache = Cache::default();
+        cache.add_instrument(instrument.clone()).unwrap();
+
+        for (id, account, strategy, side, qty, px) in holdings {
+            let fill = OrderFilledSpec::builder()
+                .account_id(account)
+                .strategy_id(StrategyId::from(strategy))
+                .instrument_id(instrument_id)
+                .position_id(PositionId::from(id))
+                .order_side(side)
+                .last_qty(Quantity::from(qty))
+                .last_px(Price::from(px))
+                .currency(Currency::USDC())
+                .build();
+            let position = Position::new(&instrument, fill);
+            cache
+                .add_position_without_order(&position, OmsType::Netting)
+                .unwrap();
+        }
+
+        let qty = if offsetting { "3.00" } else { "7.00" };
+        let report = settlement_report(account_id, instrument_id, qty, "0.07 USDC");
+        let mut raw = append_serde_payload(1, PAYLOAD_TYPE_FILL_REPORT, &report).entry;
+        raw.topic = MessagingSwitchboard::reconciliation_raw_fill_report_topic();
+        assert!(!apply_cache_replay_entry(&mut cache, &raw).unwrap());
+        assert_eq!(
+            cache.positions_open_count(None, Some(&instrument_id), None, Some(&account_id), None),
+            2
+        );
+
+        if let Some((id, fee)) = persisted {
+            let mut position = cache.position_owned(&PositionId::from(id)).unwrap();
+
+            let close = InstrumentClose::new(
+                instrument_id,
+                report.last_px,
+                InstrumentCloseType::ContractExpired,
+                report.ts_event,
+                report.ts_init,
+            );
+
+            position
+                .apply_settlement(close, Money::from(fee), report.trade_id)
+                .unwrap();
+
+            let stored = rmp_serde::to_vec_named(&position).unwrap();
+            let position = rmp_serde::from_slice::<Position>(&stored).unwrap();
+            cache.update_position(&position).unwrap();
+        }
+
+        let applied = applied_settlement_entry(2, &report);
+        assert!(apply_cache_replay_entry(&mut cache, &applied).unwrap());
+        assert!(apply_cache_replay_entry(&mut cache, &applied).unwrap());
+
+        for (id, pnl, fee) in [
+            ("P-EXTERNAL", "2.95 USDC", "0.05 USDC"),
+            (
+                "P-STRATEGY",
+                if offsetting {
+                    "-0.82 USDC"
+                } else {
+                    "0.78 USDC"
+                },
+                "0.02 USDC",
+            ),
+        ] {
+            let position = cache.position_owned(&PositionId::from(id)).unwrap();
+            assert!(position.is_closed());
+            assert!(position.is_settled());
+            assert_eq!(position.ts_closed, Some(report.ts_event));
+            assert_eq!(position.avg_px_close, Some(report.last_px.as_decimal()));
+            assert_eq!(position.realized_pnl, Some(Money::from(pnl)));
+            assert_eq!(position.replay_events.len(), 2);
+            assert_eq!(position.commissions(), vec![Money::from(fee)]);
+
+            let Some(PositionReplayEvent::Settled { close, qty, .. }) =
+                position.replay_events.last()
+            else {
+                panic!("Expected settlement history for {id}");
+            };
+
+            let closed = PositionClosed::create_from_instrument_close(
+                &position,
+                close,
+                *qty,
+                UUID4::new(),
+                close.ts_init,
+            );
+            let notification =
+                append_position_event(3, &PositionEvent::PositionClosed(closed)).entry;
+            assert!(apply_cache_replay_entry(&mut cache, &notification).unwrap());
+        }
+
+        let other = cache.position_ref(&PositionId::from("P-OTHER")).unwrap();
+        assert_eq!(other.account_id, other_account);
+        assert_eq!(other.side, PositionSide::Long);
+        assert_eq!(other.quantity, Quantity::from("11.00"));
+        assert_eq!(other.replay_events.len(), 1);
+    }
+
+    #[rstest]
+    fn native_settlement_replay_preserves_fee_after_later_close_persisted() {
+        let instrument = outcome_instrument();
+        let instrument_id = instrument.id();
+        let account_id = AccountId::from("HYPERLIQUID-001");
+        let mut cache = Cache::default();
+        cache.add_instrument(instrument.clone()).unwrap();
+
+        let original = [
+            ("P-A", OrderSide::Buy, "2.00"),
+            ("P-B", OrderSide::Sell, "1.00"),
+            ("P-C", OrderSide::Buy, "3.00"),
+        ]
+        .map(|(id, side, qty)| {
+            let fill = OrderFilledSpec::builder()
+                .account_id(account_id)
+                .instrument_id(instrument_id)
+                .strategy_id(StrategyId::from(id))
+                .position_id(PositionId::from(id))
+                .order_side(side)
+                .last_qty(Quantity::from(qty))
+                .last_px(Price::from("0.400"))
+                .currency(Currency::USDC())
+                .build();
+            let position = Position::new(&instrument, fill);
+            cache
+                .add_position_without_order(&position, OmsType::Netting)
+                .unwrap();
+            position
+        });
+
+        let report = settlement_report(account_id, instrument_id, "4.00", "0.000001 USDC");
+        let entry = applied_settlement_entry(1, &report);
+        assert!(apply_cache_replay_entry(&mut cache, &entry).unwrap());
+
+        let notifications = original.each_ref().map(|open| {
+            let settled = cache.position_ref(&open.id).unwrap();
+
+            let Some(PositionReplayEvent::Settled { close, qty, .. }) =
+                settled.replay_events.last()
+            else {
+                panic!("Expected settlement history for {}", open.id);
+            };
+
+            PositionClosed::create_from_instrument_close(
+                &settled,
+                close,
+                *qty,
+                UUID4::new(),
+                close.ts_init,
+            )
+        });
+
+        for open in &original[..2] {
+            cache.update_position(open).unwrap();
+        }
+
+        assert!(apply_cache_replay_entry(&mut cache, &entry).unwrap());
+
+        for (index, notification) in notifications.into_iter().enumerate() {
+            let event = PositionEvent::PositionClosed(notification);
+            let entry = append_position_event(index as u64 + 2, &event).entry;
+            assert!(apply_cache_replay_entry(&mut cache, &entry).unwrap());
+        }
+    }
+
+    #[rstest]
+    #[case::completed(None)]
+    #[case::missing_exposure(Some(("126.00", "0.01 USDC", "cached exposure 101")))]
+    #[case::conflicting_fee(Some(("101.00", "1.01 USDC", "recorded fee disagrees with native settlement for P-SETTLED")))]
+    fn native_settlement_replay_keeps_late_fills_off_positions(
+        #[case] partial: Option<(&str, &str, &str)>,
+    ) {
+        let instrument = outcome_instrument();
+        let account_id = AccountId::from("HYPERLIQUID-001");
+        let mut cache = Cache::default();
+        cache.add_instrument(instrument.clone()).unwrap();
+
+        let opening = |id: &str, side: OrderSide, qty: &str| {
+            OrderFilledSpec::builder()
+                .account_id(account_id)
+                .instrument_id(instrument.id())
+                .strategy_id(StrategyId::from(id))
+                .position_id(PositionId::from(id))
+                .order_side(side)
+                .last_qty(Quantity::from(qty))
+                .last_px(Price::from("0.400"))
+                .currency(Currency::USDC())
+                .build()
+        };
+
+        let mut settled =
+            Position::new(&instrument, opening("P-SETTLED", OrderSide::Buy, "100.00"));
+
+        let close = InstrumentClose::new(
+            instrument.id(),
+            Price::from("1.000"),
+            InstrumentCloseType::ContractExpired,
+            UnixNanos::from(300),
+            UnixNanos::from(301),
+        );
+
+        settled
+            .apply_settlement(
+                close,
+                Money::from("0.01 USDC"),
+                TradeId::from("T-SETTLEMENT"),
+            )
+            .unwrap();
+        cache
+            .add_position_without_order(&settled, OmsType::Netting)
+            .unwrap();
+
+        for (id, side, close_side, seq) in [
+            ("P-LONG", OrderSide::Buy, OrderSide::Sell, 1),
+            ("P-SHORT", OrderSide::Sell, OrderSide::Buy, 5),
+        ] {
+            if partial.is_some() && id == "P-SHORT" {
+                continue;
+            }
+
+            let mut position = Position::new(&instrument, opening(id, side, "1.00"));
+            if partial.is_none() {
+                let mut closing = opening(id, close_side, "1.00");
+                closing.trade_id = TradeId::from("T-ORDINARY-CLOSE");
+                closing.ts_event = UnixNanos::from(298);
+                position.try_apply(&closing).unwrap();
+            }
+
+            cache
+                .add_position_without_order(&position, OmsType::Netting)
+                .unwrap();
+
+            let mut late_fill = opening(id, side, "25.00");
+            late_fill.client_order_id = ClientOrderId::new(format!("O-{id}"));
+            late_fill.venue_order_id = VenueOrderId::new(format!("V-{id}"));
+            late_fill.trade_id = TradeId::new(format!("T-{id}"));
+            late_fill.ts_event = UnixNanos::from(299);
+
+            for (index, event) in filled_order_events(&late_fill).iter().enumerate() {
+                let entry = append_order_event(seq + index as u64, event).entry;
+                assert!(apply_cache_replay_entry(&mut cache, &entry).unwrap());
+            }
+
+            let cached = cache.position_ref(&position.id).unwrap();
+            assert_eq!(cached.side, position.side);
+            assert_eq!(cached.quantity, position.quantity);
+            assert_eq!(cached.ts_closed, position.ts_closed);
+            assert_eq!(cached.replay_events.len(), position.replay_events.len());
+            let order = cache.order(&late_fill.client_order_id).unwrap();
+            assert_eq!(order.status(), OrderStatus::Filled);
+            assert_eq!(order.filled_qty(), Quantity::from("25.00"));
+        }
+
+        if let Some((qty, commission, expected_error)) = partial {
+            let report = settlement_report(account_id, instrument.id(), qty, commission);
+            let applied = applied_settlement_entry(9, &report);
+            let error = apply_cache_replay_entry(&mut cache, &applied).unwrap_err();
+            assert!(error.to_string().contains(expected_error), "{error}");
+            let pending = cache.position_ref(&PositionId::from("P-LONG")).unwrap();
+            assert_eq!(pending.side, PositionSide::Long);
+            assert_eq!(pending.quantity, Quantity::from("1.00"));
+        }
+
+        let cached = cache.position_ref(&settled.id).unwrap();
+        assert_eq!(cached.realized_pnl, Some(Money::from("59.99 USDC")));
+        assert_eq!(cached.commissions(), vec![Money::from("0.01 USDC")]);
+    }
+
+    fn outcome_instrument() -> InstrumentAny {
+        let mut option = binary_option();
+        option.id = InstrumentId::from("1-YES-OUTCOME.HYPERLIQUID");
+        InstrumentAny::BinaryOption(option)
+    }
+
+    fn settlement_report(
+        account_id: AccountId,
+        instrument_id: InstrumentId,
+        qty: &str,
+        commission: &str,
+    ) -> FillReport {
+        let mut report = FillReport::new(
+            account_id,
+            instrument_id,
+            VenueOrderId::from("NATIVE-SETTLEMENT"),
+            TradeId::from("T-SETTLEMENT"),
+            OrderSide::Sell,
+            Quantity::from(qty),
+            Price::from("1.000"),
+            Money::from(commission),
+            LiquiditySide::NoLiquiditySide,
+            None,
+            None,
+            UnixNanos::from(300),
+            UnixNanos::from(301),
+            None,
+        );
+
+        report.is_settlement = true;
+        report
+    }
+
+    fn applied_settlement_entry(seq: u64, report: &FillReport) -> EventStoreEntry {
+        let mut entry = append_serde_payload(seq, PAYLOAD_TYPE_FILL_REPORT, report).entry;
+        entry.topic = MessagingSwitchboard::position_settlement_applied_topic();
+        entry
     }
 
     #[rstest::rstest]

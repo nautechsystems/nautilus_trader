@@ -73,6 +73,8 @@ pub struct ExecutionMassStatus {
     /// Authoritative option deliveries for this account.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     option_deliveries: Vec<OptionDelivery>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    position_settlements: Vec<FillReport>,
 }
 
 impl ExecutionMassStatus {
@@ -97,6 +99,7 @@ impl ExecutionMassStatus {
             fill_reports: IndexMap::new(),
             position_reports: IndexMap::new(),
             option_deliveries: Vec::new(),
+            position_settlements: Vec::new(),
         }
     }
 
@@ -106,7 +109,9 @@ impl ExecutionMassStatus {
         self.order_reports.clone()
     }
 
-    /// Get a copy of the fill reports map.
+    /// Returns a copy of the order fills grouped by venue order ID.
+    ///
+    /// Use [`Self::position_settlements`] for account settlements.
     #[must_use]
     pub fn fill_reports(&self) -> IndexMap<VenueOrderId, Vec<FillReport>> {
         self.fill_reports.clone()
@@ -127,6 +132,12 @@ impl ExecutionMassStatus {
     /// Attaches confirmed option delivery evidence.
     pub fn set_option_deliveries(&mut self, deliveries: Vec<OptionDelivery>) {
         self.option_deliveries = deliveries;
+    }
+
+    /// Returns account position settlements reported alongside order fills.
+    #[must_use]
+    pub fn position_settlements(&self) -> &[FillReport] {
+        &self.position_settlements
     }
 
     /// Returns the lower timestamp bound applied to historical reports.
@@ -158,9 +169,14 @@ impl ExecutionMassStatus {
         }
     }
 
-    /// Add fill reports to the mass status.
+    /// Adds fill reports, keeping position settlements separate from order fills.
     pub fn add_fill_reports(&mut self, reports: Vec<FillReport>) {
         for report in reports {
+            if report.is_settlement {
+                self.position_settlements.push(report);
+                continue;
+            }
+
             self.fill_reports
                 .entry(report.venue_order_id)
                 .or_default()
@@ -424,7 +440,14 @@ mod tests {
             None,
         );
 
-        mass_status.add_fill_reports(vec![fill_report1.clone(), fill_report2.clone()]);
+        let mut settlement = fill_report1.clone();
+        settlement.trade_id = TradeId::from("T-SETTLEMENT");
+        settlement.is_settlement = true;
+        mass_status.add_fill_reports(vec![
+            fill_report1.clone(),
+            settlement.clone(),
+            fill_report2.clone(),
+        ]);
 
         let fill_reports = mass_status.fill_reports();
         assert_eq!(fill_reports.len(), 1); // One entry because same venue order ID
@@ -433,6 +456,7 @@ mod tests {
         assert_eq!(fills_for_order.len(), 2);
         assert_eq!(fills_for_order[0], fill_report1);
         assert_eq!(fills_for_order[1], fill_report2);
+        assert_eq!(mass_status.position_settlements(), &[settlement]);
     }
 
     #[rstest]

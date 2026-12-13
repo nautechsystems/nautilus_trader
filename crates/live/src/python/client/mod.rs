@@ -2441,6 +2441,10 @@ fn mass_status_matches(
             .flatten()
             .all(|report| report.account_id == account_id)
         && report
+            .position_settlements()
+            .iter()
+            .all(|report| report.account_id == account_id)
+        && report
             .position_reports()
             .values()
             .flatten()

@@ -380,8 +380,11 @@ tail in `seq` order, decodes supported cache-affecting payloads, and applies the
 - Synthesized account, order, and position events
 - Captured order lists
 - Complete data responses for instruments, quotes, trades, funding rates, and bars
-- Instrument closes, which settle binary-option positions as live execution does. A replayed fill
-  or fill void after that settlement updates its order but not the settled position
+- Instrument closes, which settle binary-option positions as live execution does
+- Position settlements captured after the engine applies them, which restore closes and commissions
+  for the reported account
+
+After either settlement, replaying a fill or fill void updates the order without changing the settled position.
 
 The loader **does not**:
 

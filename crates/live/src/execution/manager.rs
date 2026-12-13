@@ -59,7 +59,13 @@ use nautilus_core::{
     DurationNanos, UUID4, UnixNanos, correctness::CorrectnessResult, datetime::mins_to_secs,
 };
 use nautilus_execution::{
-    engine::{ExecutionEngine, settlement::option_expiration},
+    engine::{
+        ExecutionEngine,
+        settlement::{
+            option_expiration, option_is_settled, position_settlement_applied,
+            position_settlement_expiration,
+        },
+    },
     reconciliation::{
         RECONCILIATION_ORDER_TAG, ReconciliationResult as AdjustedReports,
         bound_inverse_reconciliation_price, calculate_reconciliation_price,
@@ -1331,6 +1337,8 @@ impl ExecutionManager {
             Self::drain_step_callbacks();
         }
 
+        let mut unresolved_positions =
+            self.reconcile_position_settlements(mass_status, exec_engine);
         let positions_created = self.apply_mass_status_positions(
             mass_status,
             exec_engine,
@@ -1388,11 +1396,39 @@ impl ExecutionManager {
             "Reconciliation complete for {venue}: reconciled={orders_reconciled}, external={external_orders_created}, external_open={open_orders_initialized}, fills={fills_applied}, positions={positions_created}, in_sync={orders_skipped_duplicate}, filtered={orders_skipped_filtered}",
         );
 
+        unresolved_positions.extend(self.unresolved_mass_status_positions(mass_status));
+
         ReconciliationResult {
             events,
             external_orders,
-            unresolved_positions: self.unresolved_mass_status_positions(mass_status),
+            unresolved_positions,
         }
+    }
+
+    fn reconcile_position_settlements(
+        &self,
+        status: &ExecutionMassStatus,
+        exec_engine: &RefCell<ExecutionEngine>,
+    ) -> Vec<String> {
+        let mut unresolved = Vec::new();
+
+        for report in status.position_settlements().iter().filter(|report| {
+            report.account_id == status.account_id
+                && report.instrument_id.venue == status.venue
+                && self.should_reconcile_instrument(&report.instrument_id)
+        }) {
+            let applied = exec_engine.borrow().reconcile_position_settlement(report);
+            Self::drain_step_callbacks();
+
+            if !applied {
+                unresolved.push(format!(
+                    "Cannot reconcile native settlement {} for {}/{}",
+                    report.trade_id, report.instrument_id, report.account_id,
+                ));
+            }
+        }
+
+        unresolved
     }
 
     fn publish_raw_mass_status_reports(mass_status: &ExecutionMassStatus) {
@@ -1408,11 +1444,13 @@ impl ExecutionManager {
         }
 
         let raw_fill_topic = MessagingSwitchboard::reconciliation_raw_fill_report_topic();
-
-        for fills in mass_status.fill_reports().values() {
-            for fill in fills {
-                msgbus::publish_any(raw_fill_topic, fill);
-            }
+        for fill in mass_status
+            .fill_reports()
+            .values()
+            .flatten()
+            .chain(mass_status.position_settlements())
+        {
+            msgbus::publish_any(raw_fill_topic, fill);
         }
 
         let raw_position_topic =
@@ -3040,7 +3078,10 @@ impl ExecutionManager {
             let venue_reports = venue_positions.get(&key).map_or_default(Vec::as_slice);
             let comparison = self.position_quantity_comparison(key, venue_reports);
             let tolerance = self.position_reconciliation_tolerance(key.1);
-            if comparison.quantities_match(tolerance) {
+            // A partial settlement can leave offsetting positions with no net discrepancy
+            let partial_settlement = !comparison.cached_positions.is_empty()
+                && option_is_settled(&self.cache.borrow(), key.1, key.0);
+            if comparison.quantities_match(tolerance) && !partial_settlement {
                 self.clear_position_reconciliation(&key);
                 continue;
             }
@@ -3143,6 +3184,7 @@ impl ExecutionManager {
     /// Validates fill attribution and supplies a cached position ID when unambiguous.
     ///
     /// Restores recently purged orders and resolves venue-ID placeholders to client order IDs.
+    /// Account settlements bypass order attribution.
     ///
     /// # Errors
     ///
@@ -3153,6 +3195,10 @@ impl ExecutionManager {
         report: &mut FillReport,
         venue_reports: &[PositionStatusReport],
     ) -> anyhow::Result<PositionFillReportPreparation> {
+        if report.is_settlement {
+            return Ok(PositionFillReportPreparation::Ready);
+        }
+
         let order = self.cache.borrow_mut().order_for_runtime_report(
             report.client_order_id,
             report.venue_order_id,
@@ -3283,9 +3329,13 @@ impl ExecutionManager {
 
     /// Checks whether a fill has stayed unapplied past the position check threshold.
     ///
-    /// Such a fill no longer holds back synthetic position reconciliation.
+    /// Only order fills become eligible for synthetic position reconciliation after the threshold.
     #[must_use]
     pub fn is_unapplied_fill_report_expired(&self, report: &FillReport) -> bool {
+        if report.is_settlement {
+            return false;
+        }
+
         let fill_key = (report.account_id, report.instrument_id, report.trade_id);
         let threshold = Duration::from(self.config.position_check_threshold_ns);
         self.fills_unapplied
@@ -3294,9 +3344,14 @@ impl ExecutionManager {
     }
 
     /// Checks whether cached position fills match the report, including quantity and commission.
+    /// For account settlements, all positions must be closed and the recorded terms must match.
     #[must_use]
     pub fn position_contains_fill_report(&self, report: &FillReport) -> bool {
         let cache = self.cache();
+        if report.is_settlement {
+            return position_settlement_applied(&cache, report);
+        }
+
         let positions = cache.positions_refs(
             None,
             Some(&report.instrument_id),
@@ -3879,6 +3934,19 @@ impl ExecutionManager {
             .is_some_and(|expiry| expiry <= self.timestamp_ns())
     }
 
+    fn should_defer_position_reconciliation(
+        &self,
+        instrument_id: InstrumentId,
+        venue_reports: &[PositionStatusReport],
+    ) -> bool {
+        self.is_expired_option(instrument_id)
+            || (venue_reports
+                .iter()
+                .all(|report| report.signed_decimal_qty.is_zero())
+                && position_settlement_expiration(&self.cache.borrow(), instrument_id)
+                    .is_some_and(|expiry| expiry <= self.timestamp_ns()))
+    }
+
     fn prepare_missing_order_query(&mut self, client_order_id: ClientOrderId) -> Option<OrderAny> {
         let order = self.get_order(client_order_id)?;
 
@@ -4106,7 +4174,7 @@ impl ExecutionManager {
     ) -> Option<Vec<OrderEventAny>> {
         let (instrument_id, account_id) = key;
         // Position reports can wait for trade collection across the expiry boundary
-        if self.is_expired_option(instrument_id) {
+        if self.should_defer_position_reconciliation(instrument_id, venue_reports) {
             return None;
         }
 
@@ -6187,7 +6255,11 @@ mod tests {
     };
     use nautilus_model::{
         accounts::AccountAny,
-        enums::{AccountType, LiquiditySide, OmsType, OrderType, PositionSide, TimeInForce},
+        data::InstrumentClose,
+        enums::{
+            AccountType, InstrumentCloseType, LiquiditySide, OmsType, OrderType, PositionSide,
+            TimeInForce,
+        },
         events::order::{
             OrderEventType,
             spec::{
@@ -6198,7 +6270,9 @@ mod tests {
         identifiers::{Symbol, TraderId, Venue},
         instruments::{
             CryptoOption, CurrencyPair, Instrument,
-            stubs::{btcusd_bybit, crypto_option_btc_deribit, crypto_perpetual_ethusdt},
+            stubs::{
+                binary_option, btcusd_bybit, crypto_option_btc_deribit, crypto_perpetual_ethusdt,
+            },
         },
         orders::{FILL_REPORT_ORDER_TAG, OrderTestBuilder, stubs::TestOrderEventStubs},
         types::{AccountBalance, Currency, MarginBalance, Money, Price, fixed::FIXED_PRECISION},
@@ -8578,12 +8652,17 @@ mod tests {
     }
 
     #[rstest]
+    #[case::ordinary(false, true)]
+    #[case::settlement(true, false)]
     #[cfg_attr(
         not(all(feature = "simulation", madsim)),
         tokio::test(start_paused = true)
     )]
     #[cfg_attr(all(feature = "simulation", madsim), madsim::test)]
-    async fn test_unapplied_fill_report_expires_after_position_check_threshold() {
+    async fn test_unapplied_fill_report_expires_after_position_check_threshold(
+        #[case] is_settlement: bool,
+        #[case] expires: bool,
+    ) {
         let clock = Rc::new(RefCell::new(VirtualClock::new()));
         let cache = Rc::new(RefCell::new(Cache::default()));
 
@@ -8597,7 +8676,8 @@ mod tests {
         )
         .expect("valid config");
 
-        let report = unapplied_fill_report("T-UNAPPLIED");
+        let mut report = unapplied_fill_report("T-UNAPPLIED");
+        report.is_settlement = is_settlement;
         let mut expired = vec![manager.is_unapplied_fill_report_expired(&report)];
 
         manager.record_unapplied_fill_report(&report);
@@ -8607,7 +8687,7 @@ mod tests {
         dst::time::sleep(Duration::from_millis(40)).await;
         expired.push(manager.is_unapplied_fill_report_expired(&report));
 
-        assert_eq!(expired, vec![false, false, true]);
+        assert_eq!(expired, vec![false, false, expires]);
     }
 
     #[rstest]
@@ -9271,6 +9351,135 @@ mod tests {
         assert_eq!(reconciled.quantity, position.quantity);
         assert_eq!(reconciled.events, position.events);
         assert!(result.unresolved_positions.is_empty());
+    }
+
+    #[rstest]
+    #[case::before_expiry("HYPERLIQUID", 101, true)]
+    #[case::at_expiry("HYPERLIQUID", 100, false)]
+    #[case::unknown_expiry("HYPERLIQUID", 0, false)]
+    #[case::other_venue_at_expiry("POLYMARKET", 100, true)]
+    fn test_flat_outcome_snapshot_requires_settlement_at_or_after_expiry(
+        #[case] venue: &str,
+        #[case] expiry: u64,
+        #[case] expects_synthetic_fill: bool,
+    ) {
+        let clock = Rc::new(RefCell::new(VirtualClock::new()));
+        clock.borrow_mut().advance_time(UnixNanos::from(100), true);
+        let cache = Rc::new(RefCell::new(Cache::default()));
+        let mut manager =
+            ExecutionManager::new(clock, cache.clone(), ExecutionManagerConfig::default()).unwrap();
+        let mut option = binary_option();
+        option.id = InstrumentId::new(Symbol::from("20-YES-OUTCOME"), Venue::from(venue));
+        option.expiration_ns = UnixNanos::from(expiry);
+        let instrument = InstrumentAny::BinaryOption(option);
+        cache
+            .borrow_mut()
+            .add_instrument(instrument.clone())
+            .unwrap();
+
+        let position = insert_open_position(
+            &cache,
+            &instrument,
+            PositionId::from("P-OUTCOME"),
+            OrderSide::Buy,
+            "5.00",
+            "0.400",
+        );
+        let key = (position.instrument_id, position.account_id);
+        let events = manager.check_position_discrepancy(key, &[], &|_| None);
+
+        let synthetic = events.iter().flatten().find_map(|event| match event {
+            OrderEventAny::Filled(fill) => Some((fill.order_side, fill.last_qty, fill.last_px)),
+            _ => None,
+        });
+
+        assert_eq!(
+            synthetic,
+            expects_synthetic_fill.then_some((
+                OrderSide::Sell,
+                Quantity::from("5.00"),
+                Price::from("0.400"),
+            )),
+        );
+    }
+
+    #[rstest]
+    fn test_partial_settlement_queries_fills_for_offsetting_positions(
+        #[values(false, true)] partial: bool,
+    ) {
+        let clock = Rc::new(RefCell::new(VirtualClock::new()));
+        let expiry = UnixNanos::from(100);
+        clock.borrow_mut().advance_time(expiry, true);
+        let cache = Rc::new(RefCell::new(Cache::default()));
+        let mut manager =
+            ExecutionManager::new(clock, cache.clone(), ExecutionManagerConfig::default()).unwrap();
+        let mut option = binary_option();
+        option.id = InstrumentId::from("20-YES-OUTCOME.HYPERLIQUID");
+        option.expiration_ns = expiry;
+        let instrument = InstrumentAny::BinaryOption(option);
+        let id = instrument.id();
+        cache
+            .borrow_mut()
+            .add_instrument(instrument.clone())
+            .unwrap();
+
+        for (name, side) in [("P-LONG", OrderSide::Buy), ("P-SHORT", OrderSide::Sell)] {
+            insert_open_position(
+                &cache,
+                &instrument,
+                PositionId::from(name),
+                side,
+                "2.00",
+                "0.400",
+            );
+        }
+
+        if partial {
+            let mut position = insert_open_position(
+                &cache,
+                &instrument,
+                PositionId::from("P-SETTLED"),
+                OrderSide::Buy,
+                "5.00",
+                "0.600",
+            );
+
+            let close = InstrumentClose::new(
+                id,
+                Price::from("1.000"),
+                InstrumentCloseType::ContractExpired,
+                expiry,
+                expiry,
+            );
+
+            position
+                .apply_settlement(
+                    close,
+                    Money::zero(instrument.quote_currency()),
+                    TradeId::from("T-SETTLED"),
+                )
+                .unwrap();
+            cache.borrow_mut().update_position(&position).unwrap();
+        }
+
+        let account_id = AccountId::from("TEST-001");
+        let client_id = ClientId::from("HYPERLIQUID");
+        let client =
+            StubExecutionClient::new(client_id, account_id, id.venue, OmsType::Netting, None);
+        let mut check = manager.prepare_position_report_check(UUID4::new(), &[&client]);
+        let plan = manager.plan_position_fill_reports(
+            &mut check,
+            &[],
+            &IndexSet::from([client_id]),
+            &IndexSet::new(),
+            &[&client],
+        );
+
+        assert_eq!(plan.queries.len(), usize::from(partial));
+        assert_eq!(
+            plan.queries.first().map(|query| query.key),
+            partial.then_some((id, account_id))
+        );
     }
 
     #[rstest]

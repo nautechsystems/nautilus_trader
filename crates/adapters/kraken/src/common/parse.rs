@@ -1024,6 +1024,7 @@ pub fn parse_fill_report(
         ts_init,
         client_order_id: None,
         venue_position_id: None,
+        is_settlement: false,
     })
 }
 
@@ -1423,6 +1424,7 @@ pub fn parse_futures_fill_report(
         ts_init,
         client_order_id: echoed_client_order_id(fill.client_order_id()),
         venue_position_id: None,
+        is_settlement: false,
     })
 }
 

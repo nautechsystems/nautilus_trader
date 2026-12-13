@@ -60,6 +60,8 @@ Released on TBD (UTC).
 - Changed catalog consolidation to bound each merge. Pass narrower `start` and `end` bounds for large directories
 - Changed new `EXTERNAL` NETTING IDs from `{instrument_id}-EXTERNAL` to account-scoped IDs. Read IDs from the cache
 - Changed `PolymarketBookSnapshot` and `PolymarketQuote` literals. Initialize optional `epoch` and `seq` fields
+- Changed Rust `FillReport` to add `is_settlement`. Update struct literals or call `FillReport::new`
+- Changed `PositionReplayEvent` to add `Settled`. Update exhaustive matches
 
 ### Security
 
@@ -133,6 +135,7 @@ Released on TBD (UTC).
 - Fixed Hyperliquid order queries inferring fills without fees when a matching fill's fee is outside the `Money` range
 - Fixed Hyperliquid open-order checks inferring fills without recovering available venue trades and fees
 - Fixed Hyperliquid orders outside the product scope delaying periodic reconciliation (#5850), thanks @graceyangfan
+- Fixed Hyperliquid HIP-4 settlement across strategy and `EXTERNAL` positions (#5875), thanks for reporting @imbolc
 - Fixed Kalshi market data stalls during periodic metadata refresh (#5726), thanks for reporting @wangschien
 - Fixed Kalshi order submissions denied during account recovery (#5811), thanks for reporting @wangschien
 - Fixed Kalshi cold startup accepting cash updated in an earlier second than a fill during startup

@@ -58,6 +58,18 @@ A position closes when the **net quantity becomes zero** (`FLAT`). At closure:
 
 ### Settlement at contract expiration
 
+Settlement can cover all accounts holding an instrument or a single account. Both paths use the same
+position accounting.
+
+```mermaid
+flowchart LR
+    Close["InstrumentClose<br/>CONTRACT_EXPIRED"] --> All["All accounts"]
+    Delivery["OptionDelivery"] --> Account["Reported account"]
+    Report["FillReport<br/>is_settlement = true"] --> Account
+    All --> Settle["Close positions<br/>and realize PnL"]
+    Account --> Settle
+```
+
 In a live node, an `InstrumentClose` of type `CONTRACT_EXPIRED` settles binary option positions only on venues
 served by the node's execution clients. Under that condition, it settles each open position in that instrument
 at the close price (such as `1` for a winning outcome and `0` for a losing one). For each position, the

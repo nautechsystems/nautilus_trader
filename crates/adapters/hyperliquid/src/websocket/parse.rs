@@ -42,8 +42,8 @@ use crate::{
         converters::hyperliquid_time_in_force_to_nautilus,
         enums::{HyperliquidFillDirection, HyperliquidTimeInForce},
         parse::{
-            is_conditional_order_data, make_fill_trade_id, millis_to_nanos,
-            parse_trigger_order_type,
+            is_conditional_order_data, make_fill_report_trade_id, millis_to_nanos,
+            parse_trigger_order_type, validate_settlement_terms,
         },
     },
     data_types::{
@@ -393,7 +393,10 @@ pub fn parse_ws_order_status_report(
 
 /// Parses a WebSocket fill message into a [`FillReport`].
 ///
-/// This converts Hyperliquid fill data from WebSocket user events into Nautilus fill reports.
+/// # Errors
+///
+/// Returns an error if the price, quantity, timestamp, or fee is invalid, or a settlement
+/// does not cover the full position at instrument precision.
 pub fn parse_ws_fill_report(
     fill: &WsFillData,
     instrument: &InstrumentAny,
@@ -403,7 +406,9 @@ pub fn parse_ws_fill_report(
     let instrument_id = instrument.id();
 
     let venue_order_id = VenueOrderId::new(fill.oid.to_string());
-    let trade_id = make_fill_trade_id(
+    let is_settlement = matches!(fill.dir, HyperliquidFillDirection::Settlement);
+    let trade_id = make_fill_report_trade_id(
+        is_settlement,
         &fill.hash,
         fill.oid,
         fill.px,
@@ -415,6 +420,10 @@ pub fn parse_ws_fill_report(
     let order_side = OrderSide::from(fill.side);
     let last_qty = parse_quantity(fill.sz, instrument, "fill.sz")?;
     let last_px = parse_price(fill.px, instrument, "fill.px")?;
+    if is_settlement {
+        validate_settlement_terms(fill.px, fill.sz, fill.start_position, last_px, last_qty)?;
+    }
+
     let liquidity_side = if fill.crossed {
         LiquiditySide::Taker
     } else {
@@ -451,10 +460,7 @@ pub fn parse_ws_fill_report(
         );
     }
 
-    // No client order ID available in fill data directly
-    let client_order_id = None;
-
-    Ok(FillReport::new(
+    let mut report = FillReport::new(
         account_id,
         instrument_id,
         venue_order_id,
@@ -464,12 +470,15 @@ pub fn parse_ws_fill_report(
         last_px,
         commission,
         liquidity_side,
-        client_order_id,
+        None, // client_order_id
         None, // venue_position_id
         ts_event,
         ts_init,
         None, // report_id
-    ))
+    );
+
+    report.is_settlement = is_settlement;
+    Ok(report)
 }
 
 /// Parses a WebSocket `ActiveAssetCtx` message into mark price, index price, and funding rate updates.

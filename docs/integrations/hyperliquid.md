@@ -188,7 +188,7 @@ Production readiness requires validation of the order types and account configur
 
 HIP-4 live validation covers read-only testnet HTTP and WebSocket fills, winning and losing settlement
 fills, and position reports. It does not cover a fresh order lifecycle or live synthetic settlement polling.
-HIP-4 remains experimental; keep [synthetic settlement polling disabled](#settlement-dispatch).
+HIP-4 remains experimental. Keep [synthetic settlement polling disabled](#synthetic-settlement-polling).
 
 All four product types load automatically at connect when their metadata is available.
 No per-product opt-in is required.
@@ -656,14 +656,59 @@ quote tokens of notional. Size `order_qty` in whole tokens so that `order_qty * 
 
 ### Settlement dispatch
 
-At expiry, the venue closes held side-token balances and emits a `Settlement` fill per side.
-The adapter consumes these through HTTP user-fills polling and WebSocket updates, preserving venue commission.
+At expiry, Hyperliquid closes each side-token balance and emits one `Settlement` fill per side held.
+This applies to both standalone `priceBinary` outcomes and multi-outcome `priceBucket` questions.
 
-Each settlement produces a `SELL` `FillReport` at `1` quote token for a winner or `0` for a loser.
-WebSocket dispatch also emits `OrderFilled` when it links the position to a tracked order.
+The adapter receives fills through HTTP user-fills polling and WebSocket updates. It preserves the
+venue commission and reports each settlement as a `SELL` `FillReport` at `1` quote token for a winner
+or `0` for a loser.
 
-Venue `Settlement` fills cover standalone `priceBinary` outcomes and multi-outcome `priceBucket`
-questions uniformly.
+- In **Rust**, `FillReport.is_settlement` is `true`. `ExecutionMassStatus.position_settlements()`
+  lists these reports separately from order fills.
+- In **Python**, use `to_dict()` on each object. The fill report includes `is_settlement` only when
+  true, and mass status includes `position_settlements` only when nonempty.
+
+#### How positions close
+
+The engine settles **YES and NO separately**. For each side token, it checks that the settlement
+quantity matches the account's net position, then closes each long and short position at the venue price.
+
+- Each position realizes PnL from its own cost basis.
+- The engine splits the commission in proportion to each position's absolute quantity.
+
+If the account has **no open positions and no recorded settlement** for the side token, the engine
+accepts the report without closing anything, even if the expired instrument is missing from the cache.
+
+#### When positions stay open
+
+- **Invalid fill.** The adapter rejects a fill if its size differs from the prior balance or if
+  the instrument's precision cannot represent the price or size exactly.
+- **Inconsistent cache.** For open or previously settled positions, startup reconciliation fails
+  if the instrument is missing, quantities disagree, a position has a later update, or a recorded
+  close conflicts with the settlement. At runtime, the engine logs a warning and leaves positions open.
+- **Fully offsetting positions** can leave the account with no venue balance at expiry. If Hyperliquid
+  sends no settlement fill, the engine has no payout price and leaves those positions open.
+- **Flat or missing balance.** At or after expiry, or when expiry is unknown, a complete snapshot
+  can show a zero balance or omit the token. The periodic position check
+  (`LiveExecutionEngineConfig.position_check_interval_secs`) leaves positions open for fill recovery.
+
+#### Redelivery and recovery
+
+The engine applies each close once, even if it receives the same settlement again. While the cache
+retains a settled position for the account and side token, late fills update orders only.
+
+Keep settled positions in the cache until recovery finishes and late fills can no longer arrive.
+Purging the last settled position removes this protection. A late fill can then reopen exposure.
+
+[Cache replay](../concepts/event_sourcing.md#cache-replay) restores closes and commissions from the
+event store. If the cache holds only some closes, replay or reconciliation closes the rest only
+when the net quantity, trade ID, settlement time, price, and allocated fees match the report.
+
+**Upgrading with existing positions.** Earlier versions could book a settlement as an ordinary
+order fill. If that left positions open, check each position and its realized PnL against the venue
+history. Startup reconciliation stops on a quantity mismatch and cannot repair the earlier booking.
+
+#### Synthetic settlement polling
 
 The Rust-only `outcome_settlement_poll_secs` option enables synthetic settlement polling for
 multi-outcome questions. It is disabled by default.
@@ -678,9 +723,9 @@ Under that shape, polling can emit closing fills for positions in markets that a
 
 :::
 
-Synthetic fills carry zero commission in the cached instrument's quote currency, or the metadata
-quote token when no cached instrument exists, with USDC as the fallback. They have no
-`client_order_id` and are dispatched as `FillReport`s.
+The engine processes synthetic fills as ordinary fills (`is_settlement` is `false`). They have no
+`client_order_id` and carry zero commission in the cached instrument's quote currency. If the
+instrument is missing, the adapter uses the metadata quote token, with USDC as the fallback.
 
 ### Position reconciliation
 
