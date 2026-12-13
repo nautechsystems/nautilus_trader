@@ -4709,7 +4709,7 @@ mod tests {
         #[case] schema: Schema,
         #[case] expected_error: &str,
     ) {
-        nautilus_model::data::registry::ensure_arrow_registered(
+        nautilus_model::data::ensure_arrow_registered(
             type_name,
             Arc::new(schema),
             Box::new(|_| unreachable!("writer creation does not encode data")),

@@ -36,7 +36,6 @@ pub mod mark;
 pub mod option_chain;
 pub mod order;
 pub mod quote;
-pub mod registry;
 pub mod status;
 pub mod trade;
 
@@ -69,7 +68,8 @@ pub use close::InstrumentClose;
 #[cfg(feature = "python")]
 pub use custom::PythonCustomDataWrapper;
 pub use custom::{
-    CustomData, CustomDataTrait, ensure_custom_data_json_registered, register_custom_data_json,
+    CustomData, CustomDataTrait, deserialize_custom_from_json, ensure_custom_data_json_registered,
+    ensure_json_deserializer_registered, register_custom_data_json, register_json_deserializer,
 };
 #[cfg(feature = "python")]
 pub use custom::{
@@ -91,22 +91,20 @@ pub use option_chain::{
 };
 pub use order::{BookOrder, NULL_ORDER};
 pub use quote::QuoteTick;
+pub use status::InstrumentStatus;
+pub use trade::TradeTick;
+
 #[cfg(feature = "arrow")]
-pub use registry::{
+pub use crate::arrow::{
     ArrowDecoder, ArrowEncoder, decode_custom_from_arrow, encode_custom_to_arrow,
     ensure_arrow_registered, get_arrow_schema, register_arrow, validate_custom_arrow_schema,
 };
 #[cfg(feature = "python")]
-pub use registry::{
+pub use crate::python::data::custom::{
     PyExtractor, ensure_py_extractor_registered, ensure_rust_extractor_factory_registered,
     ensure_rust_extractor_registered, get_rust_extractor, register_py_extractor,
     register_rust_extractor, register_rust_extractor_factory, try_extract_from_py,
 };
-pub use registry::{
-    deserialize_custom_from_json, ensure_json_deserializer_registered, register_json_deserializer,
-};
-pub use status::InstrumentStatus;
-pub use trade::TradeTick;
 
 /// Arrow schema-map name for compact string enum columns.
 pub const ARROW_ENUM_DICTIONARY: &str = "Dictionary(Int8, Utf8)";

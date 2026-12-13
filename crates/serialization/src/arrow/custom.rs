@@ -434,7 +434,7 @@ mod tests {
         record_batch::RecordBatch,
     };
     use nautilus_model::{
-        data::{CustomDataTrait, Data, registry::encode_custom_to_arrow, stubs::StubRemoteData},
+        data::{CustomDataTrait, Data, encode_custom_to_arrow, stubs::StubRemoteData},
         enums::AggressorSide as TestSide,
         identifiers::InstrumentId as TestInstrumentId,
         types::{Currency, Money as TestMoney, Price as TestPrice},

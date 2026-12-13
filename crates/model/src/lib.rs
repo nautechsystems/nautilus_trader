@@ -144,6 +144,9 @@ pub(crate) mod expressions;
 
 mod deserialization;
 
+#[cfg(feature = "arrow")]
+pub mod arrow;
+
 #[cfg(feature = "defi")]
 pub mod defi;
 

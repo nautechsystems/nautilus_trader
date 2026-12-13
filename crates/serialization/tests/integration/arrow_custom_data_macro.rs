@@ -29,7 +29,7 @@ use nautilus_model::data::NautilusDataType;
 use nautilus_model::{
     data::{
         BarType, CustomDataTrait, Data, DataType as CustomDataType, HasTsInit,
-        registry::encode_custom_to_arrow,
+        encode_custom_to_arrow,
     },
     enums::{AggressorSide, CurrencyType},
     identifiers::InstrumentId,

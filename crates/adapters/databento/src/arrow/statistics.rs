@@ -320,7 +320,7 @@ mod tests {
     use std::collections::HashMap;
 
     use nautilus_model::{
-        data::{custom::CustomDataTrait, registry::encode_custom_to_arrow},
+        data::{custom::CustomDataTrait, encode_custom_to_arrow},
         identifiers::InstrumentId,
         types::{Price, Quantity},
     };
