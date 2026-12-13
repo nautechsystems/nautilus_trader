@@ -3409,17 +3409,31 @@ async fn startup_mass_before_recovery_replay_fails_closed() {
 }
 
 #[rstest]
-#[case::scoped_only(false, true)]
-#[case::lingering_wrong_row(true, true)]
-#[case::incomplete(false, false)]
+#[case::scoped_only(false, true, false)]
+#[case::lingering_wrong_row(true, true, false)]
+#[case::older_resting_counterpart(true, true, true)]
+#[case::incomplete(false, false, false)]
 #[tokio::test]
 async fn startup_mass_recovers_scoped_fills_after_private_replay(
     #[case] conflicting: bool,
     #[case] complete: bool,
+    #[case] older_counterpart: bool,
 ) {
     tokio::time::timeout(Duration::from_secs(15), async {
         let peer = Peer::new(None).await;
-        let instrument = bootstrap_instrument();
+        let older_creation = jiff::Timestamp::now()
+            .checked_sub(jiff::SignedDuration::from_hours(2))
+            .unwrap();
+        let mut instrument = bootstrap_instrument();
+        if older_counterpart {
+            instrument.activation_ns = UnixNanos::from(older_creation.as_nanosecond() as u64);
+            instrument.expiration_ns = UnixNanos::from(
+                jiff::Timestamp::now()
+                    .checked_add(jiff::SignedDuration::from_hours(1))
+                    .unwrap()
+                    .as_nanosecond() as u64,
+            );
+        }
         let (harness, mut client, mut output, _data) = bootstrap_consumer(&peer, &instrument, true);
         let strategy = bootstrap_ownership(&harness, &instrument, true, false);
         let fees = [Decimal::ZERO; 2];
@@ -3465,6 +3479,10 @@ async fn startup_mass_recovers_scoped_fills_after_private_replay(
             other["status"] = "resting".into();
             other["fill_count_fp"] = "0.00".into();
             other["remaining_count_fp"] = "0.75".into();
+            if older_counterpart {
+                other["created_time"] = older_creation.to_string().into();
+                other["last_update_time"] = other["created_time"].clone();
+            }
             let accepted_at = UnixNanos::from(
                 other["created_time"]
                     .as_str()
@@ -3567,11 +3585,29 @@ async fn startup_mass_recovers_scoped_fills_after_private_replay(
         );
 
         if conflicting {
-            assert!(
-                requests
-                    .iter()
-                    .any(|request| request.contains("order_id=order-b"))
+            let counterpart = requests
+                .iter()
+                .find(|request| request.contains("order_id=order-b"))
+                .unwrap();
+            assert_eq!(
+                counterpart.replace("order_id=order-b", "order_id=order-a"),
+                *request
             );
+
+            if older_counterpart {
+                let min_ts = request
+                    .split(['?', '&'])
+                    .find_map(|part| part.strip_prefix("min_ts="))
+                    .unwrap()
+                    .parse::<i64>()
+                    .unwrap();
+                let first_fill: jiff::Timestamp = scoped["fills"][0]["created_time"]
+                    .as_str()
+                    .unwrap()
+                    .parse()
+                    .unwrap();
+                assert!(older_creation.as_second() < min_ts && min_ts <= first_fill.as_second());
+            }
         }
         drop(requests);
 
@@ -3588,6 +3624,16 @@ async fn startup_mass_recovers_scoped_fills_after_private_replay(
             assert_eq!(positions[0].signed_decimal_qty(), Decimal::new(75, 2));
         } else {
             assert_bootstrap_economics(&harness, strategy, false, true, false, fees);
+        }
+
+        if older_counterpart {
+            let mut wrong = scoped["fills"][1].clone();
+            wrong["order_id"] = "order-b".into();
+            peer.scoped_fills
+                .lock()
+                .unwrap()
+                .insert("order-b".into(), json!({"fills": [wrong], "cursor": ""}));
+            assert!(client.generate_mass_status(Some(60)).await.is_err());
         }
         client.disconnect().await.unwrap();
     })

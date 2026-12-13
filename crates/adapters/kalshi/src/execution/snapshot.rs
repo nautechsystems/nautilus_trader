@@ -202,7 +202,8 @@ pub(super) async fn collect_recovery_snapshot(
     start: UnixNanos,
     tracked: &[InstrumentId],
     owned: &[OrderAny],
-    fill_notices: impl Fn() -> (HashMap<TradeId, FillNotice>, HashSet<TradeId>),
+    fill_notices: impl Fn() -> Result<(HashMap<TradeId, FillNotice>, HashSet<TradeId>), KalshiHttpError>,
+    mismatched_fill: impl Fn(&Fill) -> Result<bool, KalshiHttpError>,
 ) -> Result<KalshiExecutionSnapshot, KalshiHttpError> {
     use nautilus_model::orders::Order as _;
 
@@ -261,13 +262,12 @@ pub(super) async fn collect_recovery_snapshot(
         }
     }
 
-    let (notices, accounted) = fill_notices();
-    let eligible = |fill: &&Fill| {
-        FillNotice::for_fill(&notices, fill)
-            .is_none_or(|notice| notice.order.is_none() || notice.matches_fill(fill))
-    };
+    let (notices, accounted) = fill_notices()?;
 
-    for fill in fills.iter().filter(eligible) {
+    for fill in &fills {
+        if mismatched_fill(fill)? {
+            continue;
+        }
         recover_order(
             http,
             account,
@@ -280,10 +280,25 @@ pub(super) async fn collect_recovery_snapshot(
     }
 
     recover_order_fills(
-        http, account, &orders, owned, &cutoff, &mut fills, &notices, &accounted,
+        http,
+        account,
+        &orders,
+        owned,
+        &cutoff,
+        &mut fills,
+        &notices,
+        &accounted,
+        &mismatched_fill,
     )
     .await?;
-    let orders = retain_orders(orders, fills.iter().filter(eligible), Some(start), owned)?;
+    let mut eligible = Vec::new();
+
+    for fill in &fills {
+        if !mismatched_fill(fill)? {
+            eligible.push(fill);
+        }
+    }
+    let orders = retain_orders(orders, eligible, Some(start), owned)?;
     let positions = collect_positions_current(http, account, None, max_pages).await?;
     let mut targets: HashSet<_> = tracked.iter().map(|id| id.symbol.to_string()).collect();
     targets.extend(fills.iter().map(|fill| fill.ticker.clone()));
@@ -358,6 +373,7 @@ async fn recover_order_fills(
     fills: &mut Vec<Fill>,
     notices: &HashMap<TradeId, FillNotice>,
     accounted: &HashSet<TradeId>,
+    mismatched_fill: &impl Fn(&Fill) -> Result<bool, KalshiHttpError>,
 ) -> Result<(), KalshiHttpError> {
     use nautilus_model::orders::Order as _;
     let mut retained: HashMap<_, _> = fills
@@ -432,19 +448,16 @@ async fn recover_order_fills(
         .await?
         {
             // An order-scoped read can lag the account-wide attribution for the same fill
-            if let Some(notice) = FillNotice::for_fill(notices, &fill)
-                && notice.order.is_some()
-            {
-                if !notice.matches_fill(&fill) {
-                    continue;
-                }
+            if mismatched_fill(&fill)? {
+                continue;
+            }
 
-                if let Some(existing) = retained.get_mut(&fill.fill_id)
-                    && !notice.matches_fill(existing)
-                {
-                    *existing = fill;
-                    continue;
-                }
+            if let Some(existing) = retained.get_mut(&fill.fill_id)
+                && mismatched_fill(existing)?
+                && same_execution(existing, &fill)
+            {
+                *existing = fill;
+                continue;
             }
 
             merge(&mut retained, fill.fill_id.clone(), fill)?;
@@ -470,23 +483,24 @@ pub(super) async fn supplement_mass_fills(
             .ok_or_else(|| KalshiHttpError::Parse("fill count overflow".into()))?;
     }
 
-    let mut recent = HashMap::new();
+    let mut retained = HashMap::new();
     let mut targets = VecDeque::new();
 
     for order in &snapshot.orders {
         let created = timestamp(&order.created_time)?;
-        if snapshot.lookback_start.is_some_and(|start| created < start)
-            || timestamp(&order.last_update_time)? > snapshot.ts_init
-        {
+        if timestamp(&order.last_update_time)? > snapshot.ts_init {
             continue;
         }
 
-        recent.insert(order.order_id.as_str(), order);
-        if counts
+        retained.insert(order.order_id.as_str(), order);
+        let count = counts
             .get(order.order_id.as_str())
             .copied()
-            .unwrap_or_default()
-            != order.fill_count_fp.0
+            .unwrap_or_default();
+
+        if count > order.fill_count_fp.0
+            || (snapshot.lookback_start.is_none_or(|start| created >= start)
+                && count < order.fill_count_fp.0)
         {
             targets.push_back(order);
         }
@@ -526,7 +540,7 @@ pub(super) async fn supplement_mass_fills(
         for fill in fills {
             if let Some(other) = broad.get(fill.fill_id.as_str())
                 && other.order_id != fill.order_id
-                && let Some(order) = recent.get(other.order_id.as_str())
+                && let Some(order) = retained.get(other.order_id.as_str())
             {
                 targets.push_back(order);
             }
@@ -548,16 +562,9 @@ pub(super) async fn supplement_mass_fills(
         if let Some(broad) = fills.get_mut(&id)
             && broad.order_id != fill.order_id
             && queried.contains(broad.order_id.as_str())
-            && broad.trade_id == fill.trade_id
-            && broad.ticker == fill.ticker
-            && broad.market_ticker == fill.market_ticker
-            && broad.created_time == fill.created_time
-            && broad.count_fp == fill.count_fp
-            && broad.yes_price_dollars == fill.yes_price_dollars
-            && broad.fee_cost == fill.fee_cost
+            && same_execution(broad, &fill)
         {
-            // The scoped sources disagree with the broad attribution. Exact counts are
-            // still required for both orders before the caller can publish the snapshot.
+            // The caller still validates cumulative coverage against the collected window
             *broad = fill;
             continue;
         }
@@ -572,6 +579,22 @@ pub(super) async fn supplement_mass_fills(
     fills.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.fill_id.cmp(&b.1.fill_id)));
     snapshot.fills = fills.into_iter().map(|(_, fill)| fill).collect();
     Ok(())
+}
+
+fn same_execution(a: &Fill, b: &Fill) -> bool {
+    a.fill_id == b.fill_id
+        && a.trade_id == b.trade_id
+        && a.exchange_index == b.exchange_index
+        && a.ticker == b.ticker
+        && a.market_ticker == b.market_ticker
+        && a.created_time == b.created_time
+        && a.count_fp == b.count_fp
+        && a.book_side == b.book_side
+        && a.outcome_side == b.outcome_side
+        && a.yes_price_dollars == b.yes_price_dollars
+        && a.no_price_dollars == b.no_price_dollars
+        && a.fee_cost == b.fee_cost
+        && a.is_taker == b.is_taker
 }
 
 pub(super) async fn collect_orders(
