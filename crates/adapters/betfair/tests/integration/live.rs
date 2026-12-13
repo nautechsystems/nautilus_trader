@@ -863,12 +863,10 @@ async fn modify_price_replace_stream_duplicates_do_not_change_order() {
 }
 
 #[rstest]
+#[case::known_owner(true)]
+#[case::venue_only(false)]
 #[tokio::test]
-#[allow(
-    clippy::await_holding_refcell_ref,
-    reason = "only mock venue tasks run while the test borrows the registered client"
-)]
-async fn late_fill_for_replaced_bet_restores_purged_order() {
+async fn late_fill_for_replaced_bet_restores_purged_order(#[case] include_client_order_id: bool) {
     let mut h = harness::Harness::build().await;
     let instrument_id = h.instrument_id();
     let order = harness::sell_limit_order(&instrument_id, "O-1");
@@ -952,23 +950,33 @@ async fn late_fill_for_replaced_bet_restores_purged_order() {
         .venue_order_id(Some(original_bet_id))
         .build()
         .unwrap();
-    let reports = h
+    let task = h
         .exec_engine()
         .borrow()
         .get_client(&h.client_id())
         .unwrap()
-        .generate_fill_reports(command)
+        .generate_fill_reports_task(&command)
+        .unwrap();
+
+    nautilus_common::live::get_runtime()
+        .spawn(task.collection)
         .await
         .unwrap();
+    let reports = (task.finish)().unwrap();
 
     let [report] = reports.as_slice() else {
         panic!("expected one incremental fill report, received {reports:?}");
     };
 
-    assert_eq!(report.client_order_id, None);
+    assert_eq!(report.client_order_id, Some(client_order_id));
     assert_eq!(report.venue_order_id, original_bet_id);
     assert_eq!(report.order_side, order.order_side());
     assert_eq!(report.last_qty, Quantity::from("1"));
+
+    let mut report = report.clone();
+    if !include_client_order_id {
+        report.client_order_id = None;
+    }
 
     for _ in 0..2 {
         AsyncRunner::handle_exec_event(ExecutionEvent::Report(ExecutionReport::Fill(Box::new(

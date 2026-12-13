@@ -22,6 +22,9 @@ Released on TBD (UTC).
 ### Breaking Changes
 
 - Removed Architect AX `AxInstrument.state`; use `delisted_at` for delisting and `InstrumentStatus` for trading state
+- Removed deprecated Betfair first-32 reference lookup. Drain legacy orders and pending replacements before upgrading
+- Removed deprecated Binance Futures `*_ED25519_*` env vars. Use your environment's standard API key and secret vars
+- Removed deprecated `HyperliquidRejectCode::from_error_string`. Use `from_api_error`
 - Removed Lighter `LighterSortDirection::Asc`. Use `Desc` or omit the sort direction
 - Changed backtest and live runs to deliver canonical actor, strategy, and execution algorithm event callbacks after the publishing operation completes
 - Changed fatal callback dispatch failures to stop strategies without a market exit. Check and manage venue exposure before restarting a live node

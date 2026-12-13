@@ -1605,10 +1605,8 @@ only supported key type in a future version. See [Key types](#key-types).
 :::
 
 :::warning
-The `BINANCE_ED25519_*` and `BINANCE_*_ED25519_*` environment variables have been removed for Spot. A client
-that finds one logs an error and treats the credential as missing. For Futures they are deprecated, still
-honored with a warning, and will be removed in a future version. Rename them to `BINANCE_API_KEY` /
-`BINANCE_API_SECRET` (Ed25519 keys are now auto-detected).
+If you use `BINANCE_ED25519_*` or `BINANCE_*_ED25519_*`, rename them to the variables listed for your
+environment. Binance clients detect Ed25519 keys from the secret value.
 :::
 
 When the trading node starts, you receive confirmation of whether your

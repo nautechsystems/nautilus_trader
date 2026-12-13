@@ -572,10 +572,19 @@ suffixes distinct across tracked orders. A new submission whose reference matche
 colliding leg is denied.
 :::
 
-When OCM state is synchronized from cached orders, the adapter also recognizes the legacy
-first-32-character format. If either truncation identifies more than one tracked order, OCM and
-reconciliation order status and fill reports omit `client_order_id` and retain the Bet ID so
-reconciliation can match by venue identity.
+If a reference identifies more than one tracked order, OCM and reconciliation order status and fill
+reports omit `client_order_id` and retain the Bet ID so reconciliation can match by venue identity.
+Recovery can match historical orders by a known Bet ID.
+
+:::warning[Upgrade from the former reference format]
+Before upgrading to `2.0.0rc11` or later, resolve pending replacements of legacy Betfair orders on the
+previous version. Confirm that no affected order remains in `PENDING_UPDATE` and no bet using a legacy
+reference remains `EXECUTABLE` on Betfair, including replacement bets.
+
+The adapter switched from the first 32 characters of long client order IDs to the last 32 characters in
+`1.223.0` on February 21, 2026. A replacement keeps its original reference, even if a newer version submitted
+the replacement. IDs of 32 characters or fewer use the full ID in both formats.
+:::
 
 ### Retry and ambiguity
 

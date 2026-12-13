@@ -18,10 +18,6 @@
 //! This module provides two types of credentials:
 //! - [`Credential`]: HMAC SHA256 signing for REST API and standard WebSocket
 //! - [`Ed25519Credential`]: Ed25519 signing for WebSocket API and SBE streams
-//!
-//! Credentials are resolved from standard environment variables
-//! (`BINANCE_API_KEY`/`BINANCE_API_SECRET`). The deprecated `*_ED25519_*`
-//! variables are no longer supported and will produce a clear error.
 
 #![allow(unused_assignments)] // Fields are used in methods; false positive on some toolchains
 
@@ -48,12 +44,9 @@ use super::enums::{BinanceEnvironment, BinanceProductType};
 ///
 /// Checks standard environment variables:
 /// - Live: `BINANCE_API_KEY` / `BINANCE_API_SECRET`
-/// - Testnet (Spot): `BINANCE_TESTNET_API_KEY` / `BINANCE_TESTNET_API_SECRET`
+/// - Testnet (Spot, Margin, and Options): `BINANCE_TESTNET_API_KEY` / `BINANCE_TESTNET_API_SECRET`
 /// - Testnet (Futures): `BINANCE_FUTURES_TESTNET_API_KEY` / `BINANCE_FUTURES_TESTNET_API_SECRET`
 /// - Demo: `BINANCE_DEMO_API_KEY` / `BINANCE_DEMO_API_SECRET`
-///
-/// The deprecated `*_ED25519_*` environment variables are no longer supported.
-/// If detected, a clear error is returned with migration instructions.
 ///
 /// # Errors
 ///
@@ -64,85 +57,29 @@ pub fn resolve_credentials(
     environment: BinanceEnvironment,
     product_type: BinanceProductType,
 ) -> anyhow::Result<(String, String)> {
-    if let (Some(key), Some(secret)) = (config_api_key.clone(), config_api_secret.clone()) {
-        return Ok((key, secret));
-    }
-
-    let (deprecated_key_var, deprecated_secret_var, standard_key_var, standard_secret_var) =
-        match environment {
-            BinanceEnvironment::Testnet => match product_type {
-                BinanceProductType::Spot
-                | BinanceProductType::Margin
-                | BinanceProductType::Options => (
-                    "BINANCE_TESTNET_ED25519_API_KEY",
-                    "BINANCE_TESTNET_ED25519_API_SECRET",
-                    "BINANCE_TESTNET_API_KEY",
-                    "BINANCE_TESTNET_API_SECRET",
-                ),
-                BinanceProductType::UsdM | BinanceProductType::CoinM => (
-                    "BINANCE_FUTURES_TESTNET_ED25519_API_KEY",
-                    "BINANCE_FUTURES_TESTNET_ED25519_API_SECRET",
-                    "BINANCE_FUTURES_TESTNET_API_KEY",
-                    "BINANCE_FUTURES_TESTNET_API_SECRET",
-                ),
-            },
-
-            // Demo shares API keys across all product types
-            BinanceEnvironment::Demo => ("", "", "BINANCE_DEMO_API_KEY", "BINANCE_DEMO_API_SECRET"),
-            BinanceEnvironment::Live => (
-                "BINANCE_ED25519_API_KEY",
-                "BINANCE_ED25519_API_SECRET",
-                "BINANCE_API_KEY",
-                "BINANCE_API_SECRET",
+    let (key_var, secret_var) = match environment {
+        BinanceEnvironment::Testnet => match product_type {
+            BinanceProductType::Spot | BinanceProductType::Margin | BinanceProductType::Options => {
+                ("BINANCE_TESTNET_API_KEY", "BINANCE_TESTNET_API_SECRET")
+            }
+            BinanceProductType::UsdM | BinanceProductType::CoinM => (
+                "BINANCE_FUTURES_TESTNET_API_KEY",
+                "BINANCE_FUTURES_TESTNET_API_SECRET",
             ),
-        };
-
-    // Futures: soft deprecation (warn + fallback),
-    // Spot/Margin: hard error on removed env vars.
-    let is_futures = matches!(
-        product_type,
-        BinanceProductType::UsdM | BinanceProductType::CoinM
-    );
+        },
+        BinanceEnvironment::Demo => ("BINANCE_DEMO_API_KEY", "BINANCE_DEMO_API_SECRET"),
+        BinanceEnvironment::Live => ("BINANCE_API_KEY", "BINANCE_API_SECRET"),
+    };
 
     let api_key = config_api_key
-        .or_else(|| std::env::var(standard_key_var).ok())
-        .or_else(|| resolve_deprecated_var(deprecated_key_var, standard_key_var, is_futures))
-        .ok_or_else(|| anyhow::anyhow!("{standard_key_var} not found in config or environment"))?;
+        .or_else(|| std::env::var(key_var).ok())
+        .ok_or_else(|| anyhow::anyhow!("{key_var} not found in config or environment"))?;
 
     let api_secret = config_api_secret
-        .or_else(|| std::env::var(standard_secret_var).ok())
-        .or_else(|| resolve_deprecated_var(deprecated_secret_var, standard_secret_var, is_futures))
-        .ok_or_else(|| {
-            anyhow::anyhow!("{standard_secret_var} not found in config or environment")
-        })?;
+        .or_else(|| std::env::var(secret_var).ok())
+        .ok_or_else(|| anyhow::anyhow!("{secret_var} not found in config or environment"))?;
 
     Ok((api_key, api_secret))
-}
-
-fn resolve_deprecated_var(
-    deprecated_var: &str,
-    standard_var: &str,
-    allow_fallback: bool,
-) -> Option<String> {
-    if deprecated_var.is_empty() {
-        return None;
-    }
-
-    let value = std::env::var(deprecated_var).ok()?;
-
-    if allow_fallback {
-        log::warn!(
-            "'{deprecated_var}' is deprecated and will be removed in a future version. \
-             Rename it to '{standard_var}' (Ed25519 keys are now auto-detected)"
-        );
-        Some(value)
-    } else {
-        log::error!(
-            "'{deprecated_var}' has been removed. \
-             Rename it to '{standard_var}' (Ed25519 keys are now auto-detected)"
-        );
-        None
-    }
 }
 
 /// Binance API credentials for signing requests (HMAC SHA256).
@@ -441,6 +378,8 @@ where
 
 #[cfg(test)]
 mod tests {
+    use std::{env, process::Command};
+
     use ed25519_dalek::VerifyingKey;
     use rstest::rstest;
 
@@ -451,6 +390,57 @@ mod tests {
     const BINANCE_TEST_SECRET: &str =
         "NhqPtmdSJYdKjVHjA7PZj4Mge3R5YNiP1e3UZjInClVN65XAbvqqM6A7H5fATj0j";
     const PKCS8_PEM_LABEL: &str = "PRIVATE KEY";
+
+    #[rstest]
+    fn test_futures_credentials_ignore_legacy_environment_variables() {
+        const CHILD_VAR: &str = "NAUTILUS_BINANCE_LEGACY_CREDENTIAL_TEST_CHILD";
+
+        if env::var_os(CHILD_VAR).is_some() {
+            let live = resolve_credentials(
+                None,
+                None,
+                BinanceEnvironment::Live,
+                BinanceProductType::UsdM,
+            );
+            let testnet = resolve_credentials(
+                Some("config-key".to_string()),
+                None,
+                BinanceEnvironment::Testnet,
+                BinanceProductType::CoinM,
+            );
+
+            assert_eq!(
+                live.unwrap_err().to_string(),
+                "BINANCE_API_KEY not found in config or environment"
+            );
+            assert_eq!(
+                testnet.unwrap_err().to_string(),
+                "BINANCE_FUTURES_TESTNET_API_SECRET not found in config or environment"
+            );
+            return;
+        }
+
+        let output = Command::new(env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "common::credential::tests::test_futures_credentials_ignore_legacy_environment_variables",
+            ])
+            .env(CHILD_VAR, "1")
+            .env_remove("BINANCE_API_KEY")
+            .env_remove("BINANCE_API_SECRET")
+            .env_remove("BINANCE_FUTURES_TESTNET_API_SECRET")
+            .env("BINANCE_ED25519_API_KEY", "legacy-key")
+            .env("BINANCE_ED25519_API_SECRET", "legacy-secret")
+            .env("BINANCE_FUTURES_TESTNET_ED25519_API_SECRET", "legacy-testnet-secret")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{stdout}"
+        );
+    }
 
     #[rstest]
     fn test_sign_matches_binance_test_vector_simple() {

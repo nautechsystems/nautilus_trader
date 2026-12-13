@@ -130,10 +130,9 @@ use crate::{
             SortDir, StreamingOrderStatus, StreamingSide,
         },
         parse::{
-            extract_market_id, extract_selection_id, make_customer_order_ref,
-            make_customer_order_ref_legacy, make_instrument_id, parse_account_state,
-            parse_betfair_price, parse_betfair_quantity, parse_betfair_timestamp,
-            parse_millis_timestamp,
+            extract_market_id, extract_selection_id, make_customer_order_ref, make_instrument_id,
+            parse_account_state, parse_betfair_price, parse_betfair_quantity,
+            parse_betfair_timestamp, parse_millis_timestamp,
         },
         types::{BetId, OrderSyncEntry, SelectionId},
     },
@@ -1931,7 +1930,7 @@ impl ExecutionClient for BetfairExecutionClient {
             // replace (old bet cancelled + new bet live), so this returns the
             // live replacement even when the cached bet_id is stale.
             let rfo = make_customer_order_ref(client_order_id.as_str());
-            let rfo_params = list_current_orders_filter_ref(rfo.clone());
+            let rfo_params = list_current_orders_filter_ref(rfo);
 
             match list_current_orders_with_retry(
                 &http_client,
@@ -1943,27 +1942,6 @@ impl ExecutionClient for BetfairExecutionClient {
             {
                 Ok(r) => extend_unique(&mut candidates, &mut seen_bet_ids, r.current_orders),
                 Err(e) => log::warn!("Betfair query_order ref lookup failed: {e}"),
-            }
-
-            if candidates.is_empty() {
-                let rfo_legacy = make_customer_order_ref_legacy(client_order_id.as_str());
-                if rfo_legacy != rfo {
-                    let legacy_params = list_current_orders_filter_ref(rfo_legacy);
-
-                    match list_current_orders_with_retry(
-                        &http_client,
-                        &legacy_params,
-                        stream_session,
-                        &mut session_refresh,
-                    )
-                    .await
-                    {
-                        Ok(r) => {
-                            extend_unique(&mut candidates, &mut seen_bet_ids, r.current_orders);
-                        }
-                        Err(e) => log::warn!("Betfair query_order legacy lookup failed: {e}"),
-                    }
-                }
             }
 
             // Always also query by bet_id when known. This rescues
@@ -1985,26 +1963,32 @@ impl ExecutionClient for BetfairExecutionClient {
                 }
             }
 
-            let order = if candidates.is_empty() {
-                log::warn!(
-                    "Betfair query_order found no order for client_order_id={client_order_id}, venue_order_id={venue_order_id:?}",
-                );
-                None
-            } else {
-                select_order_for_query(
-                    &candidates,
-                    instrument_id,
-                    client_order_id,
-                    venue_order_id,
-                )
-            };
+            {
+                let mut state = ocm_state.lock();
+                candidates.retain(|candidate| {
+                    state
+                        .client_order_id_by_venue_order_id(&candidate.bet_id)
+                        .is_none_or(|owner| owner == client_order_id)
+                });
 
-            if let Some(order) = order {
-                let ts_init = clock.get_time_ns();
-                match parse_current_order_report(order, account_id, ts_init) {
-                    Ok(mut report) => {
-                        let update = {
-                            let mut state = ocm_state.lock();
+                let order = if candidates.is_empty() {
+                    log::warn!(
+                        "Betfair query_order found no order for client_order_id={client_order_id}, venue_order_id={venue_order_id:?}",
+                    );
+                    None
+                } else {
+                    select_order_for_query(
+                        &candidates,
+                        instrument_id,
+                        client_order_id,
+                        venue_order_id,
+                    )
+                };
+
+                if let Some(order) = order {
+                    let ts_init = clock.get_time_ns();
+                    match parse_current_order_report(order, account_id, ts_init) {
+                        Ok(mut report) => {
                             let update = resolve_query_order_report(
                                 order,
                                 &mut report,
@@ -2027,16 +2011,17 @@ impl ExecutionClient for BetfairExecutionClient {
                                 reduced_quantity.is_some() || update.is_some(),
                             );
 
-                            update
-                        };
+                            drop(state);
 
-                        if let Some(update) = update {
-                            emitter.send_order_event(update);
+                            if let Some(update) = update {
+                                emitter.send_order_event(update);
+                            }
+
+                            emitter.send_order_status_report(report);
                         }
-                        emitter.send_order_status_report(report);
-                    }
-                    Err(e) => {
-                        log::warn!("Failed to parse order report for {}: {e}", order.bet_id);
+                        Err(e) => {
+                            log::warn!("Failed to parse order report for {}: {e}", order.bet_id);
+                        }
                     }
                 }
             }
@@ -4165,12 +4150,20 @@ fn finish_order_status_reports(
 
 fn assign_report_owners(reports: &mut [OrderStatusReport], state: &OcmState) {
     for report in reports {
-        if let Some(resolution) = state.resolve_order_owner(
-            report.client_order_id.as_ref().map(ClientOrderId::as_str),
-            report.venue_order_id.as_str(),
-        ) {
-            report.client_order_id = resolution.client_order_id();
-        }
+        assign_report_owner(&mut report.client_order_id, report.venue_order_id, state);
+    }
+}
+
+fn assign_report_owner(
+    client_order_id: &mut Option<ClientOrderId>,
+    venue_order_id: VenueOrderId,
+    state: &OcmState,
+) {
+    if let Some(resolution) = state.resolve_order_owner(
+        client_order_id.as_ref().map(ClientOrderId::as_str),
+        venue_order_id.as_str(),
+    ) {
+        *client_order_id = resolution.client_order_id();
     }
 }
 
@@ -5025,18 +5018,18 @@ fn finish_fill_reports(
     ts_init: UnixNanos,
 ) -> anyhow::Result<Vec<FillReport>> {
     let mut state = ocm_state.lock();
-    let customer_order_refs = state.customer_order_refs.clone();
     let mut fill_tracker = state.fill_tracker.clone();
-    let reports = build_incremental_fill_reports(
-        orders,
-        &mut fill_tracker,
-        &customer_order_refs,
-        account_id,
-        currency,
-        ts_init,
-    )?;
+    let mut reports =
+        build_incremental_fill_reports(orders, &mut fill_tracker, account_id, currency, ts_init)?;
+    assign_fill_report_owners(&mut reports, &state);
     state.fill_tracker = fill_tracker;
     Ok(reports)
+}
+
+fn assign_fill_report_owners(reports: &mut [FillReport], state: &OcmState) {
+    for report in reports {
+        assign_report_owner(&mut report.client_order_id, report.venue_order_id, state);
+    }
 }
 
 async fn fetch_fill_orders_http(
@@ -5143,7 +5136,6 @@ fn current_order_match_sort_key(
 fn build_incremental_fill_reports(
     orders: &[CurrentOrderSummary],
     fill_tracker: &mut FillTracker,
-    customer_order_refs: &AHashMap<String, CustomerOrderRefResolution>,
     account_id: AccountId,
     currency: Currency,
     ts_init: UnixNanos,
@@ -5210,15 +5202,10 @@ fn build_incremental_fill_reports(
             continue;
         };
 
-        let mut report = parse_current_order_fill_report(
+        let report = parse_current_order_fill_report(
             order, account_id, currency, trade_id, last_qty, last_px, ts_init,
         )
         .map_err(|e| anyhow::anyhow!("Failed to parse fill report for {}: {e}", order.bet_id))?;
-        if let Some(ref customer_order_ref) = order.customer_order_ref
-            && let Some(resolution) = customer_order_refs.get(customer_order_ref).copied()
-        {
-            report.client_order_id = resolution.client_order_id();
-        }
         reports.push(report);
     }
 
@@ -5253,14 +5240,14 @@ impl MassStatusSnapshot {
             emitter,
             None,
         );
-        let fill_reports = build_incremental_fill_reports(
+        let mut fill_reports = build_incremental_fill_reports(
             &self.fill_orders,
             &mut state.fill_tracker,
-            &state.customer_order_refs,
             self.account_id,
             self.currency,
             self.ts_init,
         )?;
+        assign_fill_report_owners(&mut fill_reports, state);
 
         let mut mass_status = ExecutionMassStatus::new(
             self.client_id,
@@ -6433,7 +6420,7 @@ mod tests {
     }
 
     #[rstest]
-    fn test_ocm_state_register_with_legacy() {
+    fn test_ocm_state_restore_registers_suffix_only() {
         let mut state = OcmState::default();
         let id = "O-20240101-550e8400-e29b-41d4-a716-446655440000";
         let client_oid = ClientOrderId::from(id);
@@ -6445,17 +6432,11 @@ mod tests {
         );
 
         let rfo_current = make_customer_order_ref(id);
-        let rfo_legacy = make_customer_order_ref_legacy(id);
-        assert_ne!(rfo_current, rfo_legacy);
-
         assert_eq!(
             state.resolve_client_order_id(Some(&rfo_current)),
             Some(client_oid)
         );
-        assert_eq!(
-            state.resolve_client_order_id(Some(&rfo_legacy)),
-            Some(client_oid)
-        );
+        assert_eq!(state.resolve_client_order_id(Some(&id[..32])), None);
     }
 
     #[rstest]
@@ -6472,9 +6453,7 @@ mod tests {
         state.remove_order_correlation(&client_oid);
 
         let rfo_current = make_customer_order_ref(id);
-        let rfo_legacy = make_customer_order_ref_legacy(id);
-        assert!(state.resolve_client_order_id(Some(&rfo_current)).is_none());
-        assert!(state.resolve_client_order_id(Some(&rfo_legacy)).is_none());
+        assert_eq!(state.resolve_client_order_id(Some(&rfo_current)), None);
     }
 
     #[rstest]
@@ -7119,24 +7098,11 @@ mod tests {
     }
 
     #[rstest]
-    #[case::current(
-        "FIRST-12345678901234567890123456789012",
-        "SECOND-12345678901234567890123456789012",
-        "12345678901234567890123456789012"
-    )]
-    #[case::legacy(
-        "12345678901234567890123456789012-FIRST",
-        "12345678901234567890123456789012-SECOND",
-        "12345678901234567890123456789012"
-    )]
-    fn test_ambiguous_customer_order_ref_does_not_route_status_or_fill(
-        #[case] first_id: &str,
-        #[case] second_id: &str,
-        #[case] customer_order_ref: &str,
-    ) {
+    fn test_ambiguous_customer_order_ref_does_not_route_status_or_fill() {
         let account_id = AccountId::from("BETFAIR-001");
-        let first = ClientOrderId::from(first_id);
-        let second = ClientOrderId::from(second_id);
+        let customer_order_ref = "12345678901234567890123456789012";
+        let first = ClientOrderId::from(format!("FIRST-{customer_order_ref}"));
+        let second = ClientOrderId::from(format!("SECOND-{customer_order_ref}"));
         let mut state = OcmState::default();
         state.restore_order(
             first,
@@ -8909,7 +8875,6 @@ mod tests {
         let fills = build_incremental_fill_reports(
             &orders,
             &mut state.fill_tracker,
-            &state.customer_order_refs,
             account_id,
             Currency::GBP(),
             UnixNanos::default(),
@@ -10965,11 +10930,9 @@ mod tests {
             state.mark_terminal_order(order.bet_id.clone());
         }
 
-        let customer_order_refs = state.customer_order_refs.clone();
         let replay = build_incremental_fill_reports(
             &response.current_orders,
             &mut state.fill_tracker,
-            &customer_order_refs,
             account_id,
             currency,
             UnixNanos::default(),
@@ -10989,11 +10952,9 @@ mod tests {
             state.mark_terminal_order(order.bet_id.clone());
         }
 
-        let customer_order_refs = state.customer_order_refs.clone();
         let reports = build_incremental_fill_reports(
             &response.current_orders,
             &mut state.fill_tracker,
-            &customer_order_refs,
             AccountId::from("BETFAIR-001"),
             Currency::GBP(),
             UnixNanos::default(),
@@ -11022,7 +10983,6 @@ mod tests {
         let reports = build_incremental_fill_reports(
             &[order],
             &mut fill_tracker,
-            &AHashMap::new(),
             AccountId::from("BETFAIR-001"),
             Currency::GBP(),
             UnixNanos::default(),
@@ -11059,12 +11019,11 @@ mod tests {
         order.size_matched = Some(Decimal::new(10, 0));
         order.size_remaining = Some(Decimal::ZERO);
         order.average_price_matched = Some(Decimal::new(25, 1));
-        let customer_order_refs = state.customer_order_refs.clone();
+        let ocm_state = Arc::new(Mutex::new(state));
 
-        let reports = build_incremental_fill_reports(
+        let reports = finish_fill_reports(
             &[order],
-            &mut state.fill_tracker,
-            &customer_order_refs,
+            &ocm_state,
             AccountId::from("BETFAIR-001"),
             Currency::GBP(),
             UnixNanos::default(),
@@ -11077,6 +11036,49 @@ mod tests {
             reports[0].venue_order_id,
             VenueOrderId::from("bet-ambiguous"),
         );
+    }
+
+    #[rstest]
+    #[case::unrecognized(false)]
+    #[case::conflicting(true)]
+    fn test_rest_fill_uses_known_bet_id_for_former_reference(#[case] conflicting: bool) {
+        let reference = "12345678901234567890123456789012";
+        let client_order_id = ClientOrderId::from(format!("{reference}-RESTORED"));
+        let venue_order_id = VenueOrderId::from("bet-restored");
+        let strategy_id = StrategyId::from("S-001");
+        let mut state = OcmState::default();
+        state.restore_order(client_order_id, strategy_id, venue_order_id);
+
+        if conflicting {
+            let fresh = ClientOrderId::from(format!("FRESH-{reference}"));
+            state.register_submission(fresh, strategy_id).unwrap();
+        }
+
+        let mut order = make_summary(
+            venue_order_id.as_str(),
+            "1.100",
+            12345,
+            Decimal::ZERO,
+            BetfairOrderStatus::ExecutionComplete,
+            "2026-08-25T00:00:00Z",
+        );
+        order.customer_order_ref = Some(reference.to_string());
+        order.size_matched = Some(Decimal::from(10));
+        order.average_price_matched = Some(Decimal::new(25, 1));
+        let ocm_state = Arc::new(Mutex::new(state));
+
+        let reports = finish_fill_reports(
+            &[order],
+            &ocm_state,
+            AccountId::from("BETFAIR-001"),
+            Currency::GBP(),
+            UnixNanos::default(),
+        )
+        .unwrap();
+
+        assert_eq!(reports.len(), 1);
+        assert_eq!(reports[0].client_order_id, Some(client_order_id));
+        assert_eq!(reports[0].venue_order_id, venue_order_id);
     }
 
     #[rstest]
@@ -11096,11 +11098,9 @@ mod tests {
         let mut state = OcmState::default();
         let account_id = AccountId::from("BETFAIR-001");
 
-        let customer_order_refs = state.customer_order_refs.clone();
         let first = build_incremental_fill_reports(
             &[order.clone()],
             &mut state.fill_tracker,
-            &customer_order_refs,
             account_id,
             Currency::GBP(),
             UnixNanos::default(),
@@ -11111,7 +11111,6 @@ mod tests {
         let later = build_incremental_fill_reports(
             &[order],
             &mut state.fill_tracker,
-            &customer_order_refs,
             account_id,
             Currency::GBP(),
             UnixNanos::default(),
@@ -11139,12 +11138,10 @@ mod tests {
         order.size_remaining = Some(Decimal::ZERO);
         order.average_price_matched = Some(Decimal::from(12));
         let mut state = OcmState::default();
-        let customer_order_refs = state.customer_order_refs.clone();
         let account_id = AccountId::from("BETFAIR-001");
         let first = build_incremental_fill_reports(
             &[order.clone()],
             &mut state.fill_tracker,
-            &customer_order_refs,
             account_id,
             Currency::GBP(),
             UnixNanos::default(),
@@ -11154,7 +11151,6 @@ mod tests {
         let restated = build_incremental_fill_reports(
             &[order],
             &mut state.fill_tracker,
-            &customer_order_refs,
             account_id,
             Currency::GBP(),
             UnixNanos::default(),
@@ -11196,11 +11192,9 @@ mod tests {
         order.size_voided = Some(Decimal::new(20, 0));
         order.average_price_matched = Some(Decimal::new(20, 1));
 
-        let customer_order_refs = state.customer_order_refs.clone();
         let reports = build_incremental_fill_reports(
             &[order],
             &mut state.fill_tracker,
-            &customer_order_refs,
             AccountId::from("BETFAIR-001"),
             Currency::GBP(),
             UnixNanos::default(),
@@ -11878,8 +11872,8 @@ mod tests {
 
     #[rstest]
     fn test_order_status_supplemental_ids_use_known_bet_when_reference_is_ambiguous() {
-        let first = ClientOrderId::from("12345678901234567890123456789012-first");
-        let second = ClientOrderId::from("12345678901234567890123456789012-second");
+        let first = ClientOrderId::from("first-12345678901234567890123456789012");
+        let second = ClientOrderId::from("second-12345678901234567890123456789012");
         let mut state = OcmState::default();
         state.restore_order(
             first,
@@ -11903,7 +11897,7 @@ mod tests {
             BetfairOrderStatus::Executable,
             "2026-10-01T00:00:00Z",
         );
-        order.customer_order_ref = Some(make_customer_order_ref_legacy(first.as_str()));
+        order.customer_order_ref = Some(make_customer_order_ref(first.as_str()));
         assert_eq!(
             state.customer_order_ref_resolution(order.customer_order_ref.as_ref().unwrap()),
             Some(CustomerOrderRefResolution::Ambiguous)
