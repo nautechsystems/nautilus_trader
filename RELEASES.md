@@ -85,6 +85,7 @@ Released on TBD (UTC).
 - Fixed `UnixNanos` parsing and date arithmetic reporting overflowing timestamps as negative
 - Fixed `UnixNanos` parsing of an empty string reporting out of range instead of an invalid format
 - Fixed `min_increment_precision_from_str` disagreeing with the plain decimal form for scientific notation
+- Fixed book delta start snapshots omitting pre-start deltas from unsorted mixed-instrument responses
 - Fixed Aperiodic WebSocket Slippage row loss when `slippage_mean` cannot be represented exactly as a `Decimal`
 - Fixed Aperiodic WebSocket replay gaps caused by stopping after the first truncated page
 - Fixed Architect AX loading delisted instruments into the instrument catalog

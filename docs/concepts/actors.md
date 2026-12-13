@@ -574,9 +574,10 @@ first window only.
 If the rebuild fails, the request completes with `failure_reason` set and withholds all deltas for
 that instrument. Other instruments can still deliver deltas.
 
-The cutoff uses `ts_init`. If `start` falls inside an event, the snapshot includes the earlier deltas
-and the engine treats the remainder as a separate event. Align `start` with an event boundary to
-keep events whole.
+The cutoff uses `ts_init`. For mixed-instrument responses, the engine sorts each payload by
+`ts_init` before replay and keeps input order for equal timestamps. If `start` falls inside an
+event, the snapshot includes the earlier deltas and the engine treats the remainder as a
+separate event. Align `start` with an event boundary to keep events whole.
 
 #### Event boundaries
 

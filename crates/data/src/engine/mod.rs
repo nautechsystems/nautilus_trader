@@ -141,7 +141,7 @@ use requests::{
 };
 use responses::{
     append_failure, log_if_empty_response, parent_request_window, rebind_response_correlation,
-    rebuild_pipeline_response, same_instrument,
+    rebuild_pipeline_response, same_instrument, sort_series,
 };
 use serde_json::Value;
 use spread_quote::SpreadQuoteState;
@@ -2383,6 +2383,7 @@ impl DataEngine {
             if let DataResponse::BookDeltas(r) = &mut response {
                 r.start = start.or(r.start);
                 r.end = end.or(r.end);
+                sort_series(&mut r.data, HasTsInit::ts_init);
                 if let Err(e) = self.book_deltas_snapshot_replay(r) {
                     replay_failures.push(e.to_string());
                     withheld.push(r.instrument_id);
