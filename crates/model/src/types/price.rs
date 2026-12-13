@@ -1142,11 +1142,25 @@ mod tests {
     }
 
     #[rstest]
-    fn test_from_raw() {
-        let raw = 100 * FIXED_SCALAR as PriceRaw;
-        let price = Price::from_raw(raw, 2);
-        assert_eq!(price.raw, raw);
-        assert_eq!(price.precision, 2);
+    #[case(100 * FIXED_SCALAR as PriceRaw, 2)]
+    #[case(PRICE_RAW_MAX, FIXED_PRECISION)]
+    #[case(PRICE_UNDEF, 0)]
+    #[case(PRICE_ERROR, FIXED_PRECISION)]
+    fn test_from_raw(#[case] raw: PriceRaw, #[case] precision: u8) {
+        let price = Price::from_raw(raw, precision);
+
+        assert_eq!((price.raw(), price.precision), (raw, precision));
+    }
+
+    #[rstest]
+    #[case(-1, true)]
+    #[case(0, false)]
+    #[case(1, false)]
+    fn test_is_negative_for_raw_units(#[case] raw: PriceRaw, #[case] negative: bool) {
+        let price = Price::from_raw(raw, FIXED_PRECISION);
+
+        assert_eq!((price.raw(), price.precision), (raw, FIXED_PRECISION));
+        assert_eq!(price.is_negative(), negative);
     }
 
     #[rstest]
@@ -1993,6 +2007,51 @@ mod tests {
         assert_eq!(price - dec!(30.50), dec!(69.50));
         assert_eq!(price * dec!(1.5), dec!(150.00));
         assert_eq!(price / dec!(4), dec!(25.00));
+    }
+
+    #[cfg(feature = "defi")]
+    #[rstest]
+    fn test_scale_price_error_preserves_identity(
+        #[values(0, 16, 17, 18)] lhs_precision: u8,
+        #[values(0, 16, 17, 18)] rhs_precision: u8,
+    ) {
+        use crate::types::fixed::scale_tests::assert_scale_ordering;
+
+        let lhs = Price::from_raw(PRICE_ERROR, lhs_precision);
+        let rhs = Price::from_raw(PRICE_ERROR, rhs_precision);
+
+        assert_scale_ordering(&lhs, &rhs, Ordering::Equal);
+        assert_scale_ordering(
+            &lhs,
+            &Price::from_raw(-PRICE_RAW_MAX, rhs_precision),
+            Ordering::Less,
+        );
+        assert_scale_ordering(
+            &Price::from_raw(-PRICE_RAW_MAX, lhs_precision),
+            &rhs,
+            Ordering::Greater,
+        );
+    }
+
+    #[cfg(feature = "defi")]
+    #[rstest]
+    #[case(16, 17)]
+    #[case(16, 18)]
+    #[case(17, 16)]
+    #[case(17, 18)]
+    #[case(18, 16)]
+    #[case(18, 17)]
+    #[should_panic(expected = "mismatched decimal scales")]
+    fn test_scale_price_arithmetic_rejects_mismatch(
+        #[case] lhs_precision: u8,
+        #[case] rhs_precision: u8,
+        #[values(false, true)] subtract: bool,
+    ) {
+        let lhs_raw = 10_i128.pow(u32::from(lhs_precision));
+        let rhs_raw = 10_i128.pow(u32::from(rhs_precision));
+        let lhs = Price::from_raw(lhs_raw, lhs_precision);
+        let rhs = Price::from_raw(rhs_raw, rhs_precision);
+        let _ = if subtract { lhs - rhs } else { lhs + rhs };
     }
 }
 

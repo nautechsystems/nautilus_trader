@@ -16,6 +16,23 @@
 //! Represents a medium of exchange in a specified denomination with a fixed decimal precision.
 //!
 //! Handles up to 16 decimals of precision.
+//!
+//! A struct literal can set a different precision for the same currency code.
+//!
+//! ```
+//! use nautilus_model::types::Currency;
+//!
+//! let usd = Currency::USD();
+//! let currency = Currency {
+//!     code: usd.code,
+//!     precision: 4,
+//!     iso4217: usd.iso4217,
+//!     name: usd.name,
+//!     currency_type: usd.currency_type,
+//! };
+//! assert_eq!(currency.precision, 4);
+//! assert_eq!(currency.code, usd.code);
+//! ```
 
 use std::{
     fmt::{Debug, Display},
@@ -332,7 +349,11 @@ impl<'de> Deserialize<'de> for Currency {
 
 #[cfg(test)]
 mod tests {
-    use std::str::FromStr;
+    use std::{
+        collections::hash_map::DefaultHasher,
+        hash::{Hash, Hasher},
+        str::FromStr,
+    };
 
     use rstest::rstest;
 
@@ -455,18 +476,19 @@ mod tests {
     }
 
     #[rstest]
-    fn test_equality() {
-        let currency1 = Currency::new("USD", 2, 840, "United States dollar", CurrencyType::Fiat);
-        let currency2 = Currency::new("USD", 2, 840, "United States dollar", CurrencyType::Fiat);
-        assert_eq!(currency1, currency2);
-    }
+    fn test_currency_identity_uses_only_code() {
+        let original = Currency::USD();
+        let other_metadata =
+            Currency::new("USD", 8, 100, "Completely Different", CurrencyType::Crypto);
 
-    #[rstest]
-    fn test_currency_partial_eq_only_checks_code() {
-        let c1 = Currency::new("ABC", 2, 999, "Currency ABC", CurrencyType::Fiat);
-        let c2 = Currency::new("ABC", 8, 100, "Completely Different", CurrencyType::Crypto);
+        let mut original_hash = DefaultHasher::new();
+        let mut other_hash = DefaultHasher::new();
+        original.hash(&mut original_hash);
+        other_metadata.hash(&mut other_hash);
 
-        assert_eq!(c1, c2, "Should be equal if 'code' is the same");
+        assert_eq!(original, other_metadata);
+        assert_eq!(original_hash.finish(), other_hash.finish());
+        assert_eq!(serde_json::to_string(&other_metadata).unwrap(), "\"USD\"");
     }
 
     #[rstest]

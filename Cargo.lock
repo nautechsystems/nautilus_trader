@@ -6716,7 +6716,6 @@ dependencies = [
  "smallvec",
  "strum",
  "tabled",
- "tempfile",
  "thiserror 2.0.21",
  "ustr",
 ]

@@ -33,7 +33,7 @@ The related codec regression runs with:
 
 ```bash
 CARGO_BUILD_JOBS=4 CARGO_INCREMENTAL=0 cargo test --locked --profile nextest \
-  -p nautilus-model --test position_replay_recovery --features high-precision,test-support
+  -p nautilus-model --lib --features high-precision test_carried_restatement_survives_recovery_and_further_fill
 ```
 
 ## Repeated engine flips

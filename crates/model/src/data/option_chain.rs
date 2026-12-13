@@ -149,6 +149,46 @@ impl<'de> Deserialize<'de> for StrikeSearchProfile {
 /// Use [`Self::resolve`] for model-level selection, or reject unsupported modes
 /// explicitly when implementing a custom selector.
 ///
+/// A downstream caller can construct ranges and use a wildcard for other modes.
+///
+/// ```
+/// use nautilus_model::{data::StrikeRange, types::Price};
+///
+/// let ranges = [
+///     StrikeRange::Fixed(vec![Price::from("95.00"), Price::from("100.00")]),
+///     StrikeRange::AtmRelative {
+///         strikes_above: 2,
+///         strikes_below: 1,
+///     },
+///     StrikeRange::AtmPercent { pct: 0.05 },
+///     StrikeRange::Delta {
+///         target: 0.25,
+///         tolerance: 0.05,
+///     },
+/// ];
+/// let descriptions = ranges.map(|range| match range {
+///     StrikeRange::Fixed(strikes) => format!("{} fixed strikes", strikes.len()),
+///     StrikeRange::AtmRelative {
+///         strikes_above,
+///         strikes_below,
+///     } => {
+///         format!("{strikes_above} above ATM, {strikes_below} below")
+///     }
+///     StrikeRange::AtmPercent { pct } => format!("{:.0}% around ATM", pct * 100.0),
+///     StrikeRange::Delta { target, tolerance } => format!("delta {target} +/- {tolerance}"),
+///     _ => "other strike range".to_owned(),
+/// });
+/// assert_eq!(
+///     descriptions,
+///     [
+///         "2 fixed strikes",
+///         "2 above ATM, 1 below",
+///         "5% around ATM",
+///         "delta 0.25 +/- 0.05",
+///     ],
+/// );
+/// ```
+///
 /// An exhaustive match outside this crate does not compile:
 ///
 /// ```compile_fail,E0004
@@ -573,41 +613,91 @@ mod tests {
     }
 
     #[rstest]
-    fn test_strike_range_fixed() {
-        let range = StrikeRange::Fixed(vec![Price::from("50000"), Price::from("55000")]);
+    #[case::fixed(
+        StrikeRange::Fixed(vec![Price::from("95.00"), Price::from("110.00")]),
+        serde_json::json!({"Fixed": ["95.00", "110.00"]}),
+    )]
+    #[case::atm_relative(
+        StrikeRange::AtmRelative { strikes_above: 2, strikes_below: 1 },
+        serde_json::json!({"AtmRelative": {"strikes_above": 2, "strikes_below": 1}}),
+    )]
+    #[case::atm_percent(
+        StrikeRange::atm_percent(0.05).unwrap(),
+        serde_json::json!({"AtmPercent": {"pct": 0.05}}),
+    )]
+    #[case::delta(
+        StrikeRange::delta(0.25, 0.05).unwrap(),
+        serde_json::json!({"Delta": {"target": 0.25, "tolerance": 0.05}}),
+    )]
+    fn test_strike_range_wire_format(
+        #[case] range: StrikeRange,
+        #[case] expected: serde_json::Value,
+    ) {
+        let expected_msgpack = rmp_serde::to_vec_named(&expected).unwrap();
+
+        assert_eq!(serde_json::to_value(&range).unwrap(), expected);
+        assert_eq!(rmp_serde::to_vec_named(&range).unwrap(), expected_msgpack);
         assert_eq!(
-            range,
-            StrikeRange::Fixed(vec![Price::from("50000"), Price::from("55000")])
+            serde_json::from_value::<StrikeRange>(expected).unwrap(),
+            range
+        );
+        assert_eq!(
+            rmp_serde::from_slice::<StrikeRange>(&expected_msgpack).unwrap(),
+            range
         );
     }
 
     #[rstest]
-    fn test_strike_range_atm_relative() {
-        let range = StrikeRange::AtmRelative {
-            strikes_above: 5,
-            strikes_below: 5,
-        };
+    #[case(f64::NAN, "invalid f64 for 'pct', was NaN")]
+    #[case(f64::INFINITY, "invalid f64 for 'pct', was inf")]
+    #[case(f64::NEG_INFINITY, "invalid f64 for 'pct', was -inf")]
+    #[case(-1e-16, "invalid f64 for 'pct' negative, was -0.0000000000000001")]
+    fn test_strike_range_rejects_invalid_atm_percent(#[case] pct: f64, #[case] expected: &str) {
+        let error = StrikeRange::atm_percent(pct).unwrap_err();
 
-        if let StrikeRange::AtmRelative {
-            strikes_above,
-            strikes_below,
-        } = range
-        {
-            assert_eq!(strikes_above, 5);
-            assert_eq!(strikes_below, 5);
-        } else {
-            panic!("Expected AtmRelative variant");
-        }
+        assert_eq!(error.to_string(), expected);
     }
 
     #[rstest]
-    fn test_strike_range_atm_percent() {
-        let range = StrikeRange::AtmPercent { pct: 0.1 };
-        if let StrikeRange::AtmPercent { pct } = range {
-            assert!((pct - 0.1).abs() < f64::EPSILON);
-        } else {
-            panic!("Expected AtmPercent variant");
-        }
+    #[case(f64::NAN)]
+    #[case(f64::INFINITY)]
+    #[case(f64::NEG_INFINITY)]
+    #[case(0.0_f64.next_down())]
+    #[case(1.0_f64.next_up())]
+    fn test_strike_range_rejects_invalid_delta(#[case] value: f64) {
+        let target = StrikeRange::delta(value, 0.05).unwrap_err();
+        let tolerance = StrikeRange::delta(0.25, value).unwrap_err();
+
+        assert_eq!(target.to_string(), "target must be finite and in [0, 1]");
+        assert_eq!(
+            tolerance.to_string(),
+            "tolerance must be finite and in [0, 1]"
+        );
+    }
+
+    #[rstest]
+    #[case(-0.0)]
+    #[case(f64::MIN_POSITIVE)]
+    #[case(1.0)]
+    fn test_strike_range_accepts_numeric_boundaries(#[case] value: f64) {
+        let percent = StrikeRange::atm_percent(value).unwrap();
+        let delta = StrikeRange::delta(value, value).unwrap();
+
+        assert_eq!(percent, StrikeRange::AtmPercent { pct: value });
+        assert_eq!(
+            delta,
+            StrikeRange::Delta {
+                target: value,
+                tolerance: value
+            }
+        );
+    }
+
+    #[rstest]
+    fn test_strike_range_accepts_large_finite_atm_percent() {
+        let range = StrikeRange::atm_percent(f64::MAX).unwrap();
+
+        assert_eq!(range, StrikeRange::AtmPercent { pct: f64::MAX });
     }
 
     #[rstest]
@@ -837,7 +927,7 @@ mod tests {
     fn test_strike_range_resolve_atm_relative() {
         let range = StrikeRange::AtmRelative {
             strikes_above: 2,
-            strikes_below: 2,
+            strikes_below: 1,
         };
 
         let strikes: Vec<Price> = [45000, 47000, 50000, 53000, 55000, 57000]
@@ -846,10 +936,8 @@ mod tests {
             .collect();
         let atm = Some(Price::from("50000"));
         let result = range.resolve(atm, &strikes);
-        // ATM at index 2, below=2 → start=0, above=2 → end=5
-        assert_eq!(result.len(), 5);
-        assert_eq!(result[0], Price::from("45000"));
-        assert_eq!(result[4], Price::from("55000"));
+
+        assert_eq!(result, strikes[1..5]);
     }
 
     #[rstest]
@@ -934,13 +1022,8 @@ mod tests {
             .collect();
         let atm = Some(Price::from("50000"));
         let result = range.resolve(atm, &strikes);
-        // 10% of 50000 = 5000, so [45000..55000] inclusive (<=)
-        assert_eq!(result.len(), 5); // 45000, 48000, 50000, 52000, 55000
-        assert!(result.contains(&Price::from("45000")));
-        assert!(result.contains(&Price::from("48000")));
-        assert!(result.contains(&Price::from("50000")));
-        assert!(result.contains(&Price::from("52000")));
-        assert!(result.contains(&Price::from("55000")));
+
+        assert_eq!(result, strikes[..5]);
     }
 
     #[rstest]
@@ -966,31 +1049,25 @@ mod tests {
     }
 
     #[rstest]
-    fn test_strike_range_resolve_delta_falls_back_to_atm_relative() {
-        // The model-level resolve has no Greeks, so Delta delegates to an
-        // AtmRelative window of DEFAULT_DELTA_FALLBACK_STRIKES either side of ATM.
-        let strikes: Vec<Price> = (0..=20)
+    #[case::centered(21, 10, 5..16)]
+    #[case::off_center_short_chain(6, 2, 0..6)]
+    fn test_strike_range_resolve_delta_falls_back_to_atm_relative(
+        #[case] strike_count: usize,
+        #[case] atm_index: usize,
+        #[case] expected: std::ops::Range<usize>,
+    ) {
+        let strikes: Vec<Price> = (0..strike_count)
             .map(|i| Price::from(&(40000 + i * 1000).to_string()))
             .collect();
-        let atm = Some(Price::from("50000")); // index 10
 
         let delta = StrikeRange::Delta {
             target: 0.25,
             tolerance: 0.05,
         };
 
-        let expected = StrikeRange::AtmRelative {
-            strikes_above: DEFAULT_DELTA_FALLBACK_STRIKES,
-            strikes_below: DEFAULT_DELTA_FALLBACK_STRIKES,
-        }
-        .resolve(atm, &strikes);
+        let result = delta.resolve(Some(strikes[atm_index]), &strikes);
 
-        let result = delta.resolve(atm, &strikes);
-        assert_eq!(result, expected);
-        assert_eq!(result.len(), 2 * DEFAULT_DELTA_FALLBACK_STRIKES + 1);
-        assert!(result.contains(&Price::from("50000")));
-        assert!(!result.contains(&Price::from("40000")));
-        assert!(!result.contains(&Price::from("60000")));
+        assert_eq!(result, strikes[expected]);
     }
 
     #[rstest]

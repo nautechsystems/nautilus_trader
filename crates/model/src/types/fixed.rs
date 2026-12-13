@@ -2600,3 +2600,134 @@ mod checked_mul_div_tests {
         })
     }
 }
+
+#[cfg(all(test, feature = "defi"))]
+pub(super) mod scale_tests {
+    use std::{
+        cmp::Ordering,
+        fmt::Debug,
+        hash::{DefaultHasher, Hash, Hasher},
+    };
+
+    use alloy_primitives::U256;
+    use proptest::{prelude::*, test_runner::Config as ProptestConfig};
+    use rstest::rstest;
+
+    use crate::{
+        enums::CurrencyType,
+        types::{Currency, Money, Price, Quantity, price::PRICE_RAW_MAX},
+    };
+
+    #[rstest]
+    #[case(1, 1, Ordering::Equal)]
+    #[case(100, 1, Ordering::Greater)]
+    #[case(1, 100, Ordering::Less)]
+    #[case(-1, -1, Ordering::Equal)]
+    #[case(-100, -1, Ordering::Less)]
+    #[case(-1, -100, Ordering::Greater)]
+    #[case(-1, 1, Ordering::Less)]
+    #[case(0, 0, Ordering::Equal)]
+    fn test_scale_ordering(
+        #[case] lhs: i128,
+        #[case] rhs: i128,
+        #[case] expected: Ordering,
+        #[values(16, 17, 18)] lhs_precision: u8,
+        #[values(16, 17, 18)] rhs_precision: u8,
+    ) {
+        let lhs_raw = lhs * 10_i128.pow(u32::from(lhs_precision));
+        let rhs_raw = rhs * 10_i128.pow(u32::from(rhs_precision));
+        assert_scale_ordering(
+            &Price::from_raw(lhs_raw, lhs_precision),
+            &Price::from_raw(rhs_raw, rhs_precision),
+            expected,
+        );
+        let lhs_currency = Currency::new("SCALE", lhs_precision, 0, "Scale", CurrencyType::Crypto);
+        let rhs_currency = Currency::new("SCALE", rhs_precision, 0, "Scale", CurrencyType::Crypto);
+        assert_scale_ordering(
+            &Money::from_raw(lhs_raw, lhs_currency),
+            &Money::from_raw(rhs_raw, rhs_currency),
+            expected,
+        );
+
+        if lhs >= 0 && rhs >= 0 {
+            assert_scale_ordering(
+                &Quantity::from_raw(lhs_raw as u128, lhs_precision),
+                &Quantity::from_raw(rhs_raw as u128, rhs_precision),
+                expected,
+            );
+        }
+    }
+
+    #[rstest]
+    fn test_scale_ordering_preserves_low_digits() {
+        let raw = 10_i128.pow(28);
+        assert_scale_ordering(
+            &Price::from_raw(raw, 17),
+            &Price::from_raw(raw * 10 + 1, 18),
+            Ordering::Less,
+        );
+        assert_scale_ordering(
+            &Price::from_raw(-raw, 17),
+            &Price::from_raw(-raw * 10 - 1, 18),
+            Ordering::Greater,
+        );
+        assert_scale_ordering(
+            &Quantity::from_raw(raw as u128, 17),
+            &Quantity::from_raw((raw * 10 + 1) as u128, 18),
+            Ordering::Less,
+        );
+        let currency17 = Currency::new("SCALE", 17, 0, "Scale", CurrencyType::Crypto);
+        let currency18 = Currency::new("SCALE", 18, 0, "Scale", CurrencyType::Crypto);
+        assert_scale_ordering(
+            &Money::from_raw(raw, currency17),
+            &Money::from_raw(raw * 10 + 1, currency18),
+            Ordering::Less,
+        );
+        assert_scale_ordering(
+            &Money::from_raw(-raw, currency17),
+            &Money::from_raw(-raw * 10 - 1, currency18),
+            Ordering::Greater,
+        );
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(4_096))]
+
+        #[rstest]
+        fn prop_scale_ordering_matches_wide_integer_products(
+            lhs_raw in 0_i128..=PRICE_RAW_MAX,
+            rhs_raw in 0_i128..=PRICE_RAW_MAX,
+            lhs_precision in 16_u8..=18,
+            rhs_precision in 16_u8..=18,
+        ) {
+            let lhs_scaled = U256::from(lhs_raw as u128) * U256::from(10_u128.pow(u32::from(rhs_precision)));
+            let rhs_scaled = U256::from(rhs_raw as u128) * U256::from(10_u128.pow(u32::from(lhs_precision)));
+            let expected = lhs_scaled.cmp(&rhs_scaled);
+            assert_scale_ordering(&Price::from_raw(lhs_raw, lhs_precision), &Price::from_raw(rhs_raw, rhs_precision), expected);
+            assert_scale_ordering(&Price::from_raw(-lhs_raw, lhs_precision), &Price::from_raw(-rhs_raw, rhs_precision), expected.reverse());
+            assert_scale_ordering(&Quantity::from_raw(lhs_raw as u128, lhs_precision), &Quantity::from_raw(rhs_raw as u128, rhs_precision), expected);
+        }
+    }
+
+    pub(in crate::types) fn assert_scale_ordering<T: Debug + Ord + Hash>(
+        lhs: &T,
+        rhs: &T,
+        expected: Ordering,
+    ) {
+        assert_eq!(lhs.cmp(rhs), expected);
+        assert_eq!(lhs.partial_cmp(rhs), Some(expected));
+        assert_eq!(*lhs == *rhs, expected == Ordering::Equal);
+        assert_eq!(*lhs < *rhs, expected == Ordering::Less);
+        assert_eq!(*lhs <= *rhs, expected != Ordering::Greater);
+        assert_eq!(*lhs > *rhs, expected == Ordering::Greater);
+        assert_eq!(*lhs >= *rhs, expected != Ordering::Less);
+
+        if expected == Ordering::Equal {
+            let mut lhs_hash = DefaultHasher::new();
+            let mut rhs_hash = DefaultHasher::new();
+            lhs.hash(&mut lhs_hash);
+            rhs.hash(&mut rhs_hash);
+            assert_eq!(lhs_hash.finish(), rhs_hash.finish());
+        }
+    }
+}

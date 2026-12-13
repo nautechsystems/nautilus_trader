@@ -1004,12 +1004,57 @@ pub fn check_positive_money(value: Money, param: &str) -> CorrectnessResult<()> 
 
 #[cfg(test)]
 mod tests {
+    use std::mem::{align_of, offset_of, size_of};
+
     use nautilus_core::{approx_eq, correctness::CorrectnessError};
     use rstest::rstest;
     use rust_decimal_macros::dec;
+    use ustr::Ustr;
 
     use super::*;
     use crate::enums::CurrencyType;
+
+    #[repr(C)]
+    struct LegacyCurrency {
+        code: Ustr,
+        precision: u8,
+        iso4217: u16,
+        name: Ustr,
+        currency_type: CurrencyType,
+    }
+
+    #[repr(C)]
+    struct LegacyMoney {
+        raw: MoneyRaw,
+        currency: LegacyCurrency,
+    }
+
+    #[rstest]
+    fn test_native_layout_matches_legacy() {
+        assert_eq!(size_of::<Currency>(), size_of::<LegacyCurrency>());
+        assert_eq!(align_of::<Currency>(), align_of::<LegacyCurrency>());
+        assert_eq!(offset_of!(Currency, code), offset_of!(LegacyCurrency, code));
+        assert_eq!(
+            offset_of!(Currency, precision),
+            offset_of!(LegacyCurrency, precision)
+        );
+        assert_eq!(
+            offset_of!(Currency, iso4217),
+            offset_of!(LegacyCurrency, iso4217)
+        );
+        assert_eq!(offset_of!(Currency, name), offset_of!(LegacyCurrency, name));
+        assert_eq!(
+            offset_of!(Currency, currency_type),
+            offset_of!(LegacyCurrency, currency_type)
+        );
+        assert_eq!(size_of::<Money>(), size_of::<LegacyMoney>());
+        assert_eq!(align_of::<Money>(), align_of::<LegacyMoney>());
+        assert_eq!(offset_of!(Money, raw), offset_of!(LegacyMoney, raw));
+        assert_eq!(
+            offset_of!(Money, currency),
+            offset_of!(LegacyMoney, currency)
+        );
+    }
 
     #[rstest]
     #[case(dec!(1.0001), "1.0001 USD")]
@@ -1031,6 +1076,7 @@ mod tests {
         assert_eq!(money.currency.precision, 2);
         assert_eq!(money.as_decimal(), amount);
         assert_eq!(text, expected);
+        assert_eq!(json, serde_json::to_vec(expected).unwrap());
         assert_eq!(
             format!("{money:?}"),
             format!(
@@ -1040,6 +1086,8 @@ mod tests {
         );
         assert_eq!(from_text, money);
         assert_eq!(from_json, money);
+        assert_eq!(from_json.currency.precision, 2);
+        assert_eq!(from_json.currency.name, money.currency.name);
         assert_eq!(from_msgpack, money);
     }
 
@@ -1047,8 +1095,13 @@ mod tests {
     fn test_exact_money_arithmetic() {
         let balance = Money::from_decimal_exact(dec!(1.0001), Currency::USD()).unwrap();
         let fee = Money::from_decimal_exact(dec!(0.000001), Currency::USD()).unwrap();
+        let sum = balance + fee;
+        let json = serde_json::to_string(&sum).unwrap();
+        let restored: Money = serde_json::from_str(&json).unwrap();
 
-        assert_eq!((balance + fee).as_decimal(), dec!(1.000101));
+        assert_eq!(sum.as_decimal(), dec!(1.000101));
+        assert_eq!(json, "\"1.000101 USD\"");
+        assert_eq!(restored, sum);
         assert_eq!((balance - fee).as_decimal(), dec!(1.000099));
         assert_eq!((-fee).as_decimal(), dec!(-0.000001));
         assert_eq!((fee * dec!(3)), dec!(0.000003));
@@ -2025,10 +2078,17 @@ mod tests {
     }
 
     #[rstest]
-    fn test_money_from_raw_checked_valid() {
+    #[case(0)]
+    #[case(1)]
+    #[case(-1)]
+    #[case(MONEY_RAW_MAX)]
+    #[case(MONEY_RAW_MIN)]
+    #[case(123_450_000_000)]
+    fn test_money_from_raw_checked(#[case] raw: MoneyRaw) {
         let usd = Currency::USD();
-        let money = Money::from_raw_checked(123_450_000_000, usd).unwrap();
-        assert_eq!(money.currency, usd);
+        let money = Money::from_raw_checked(raw, usd).unwrap();
+
+        assert_eq!((money.raw(), money.currency), (raw, usd));
     }
 
     #[rstest]
@@ -2179,6 +2239,89 @@ mod tests {
             error.to_string(),
             "invalid `Money` for 'money' not positive, was 0.00 USD"
         );
+    }
+
+    #[rstest]
+    #[case(-1, true)]
+    #[case(0, false)]
+    #[case(1, false)]
+    fn test_money_sign_and_abs_for_raw_units(#[case] raw: MoneyRaw, #[case] negative: bool) {
+        let usd = Currency::USD();
+        let money = Money::from_raw(raw, usd);
+        let absolute = money.abs();
+
+        assert_eq!(money.is_negative(), negative);
+        assert_eq!((absolute.raw(), absolute.currency), (raw.abs(), usd));
+    }
+
+    #[cfg(feature = "defi")]
+    #[rstest]
+    #[case(0, 16, 18, 0)]
+    #[case(11_000_000_000_000_000, 16, 18, 1_100_000_000_000_000_000)]
+    #[case(1_100_000_000_000_000_000, 18, 16, 11_000_000_000_000_000)]
+    #[case(1_100_000_000_000_000_001, 18, 18, 1_100_000_000_000_000_001)]
+    #[case(
+        100_000_000_000_000_000_000_000_000_001,
+        18,
+        18,
+        100_000_000_000_000_000_000_000_000_001
+    )]
+    fn test_scale_money_from_quantity_exact(
+        #[case] raw: u128,
+        #[case] source_precision: u8,
+        #[case] target_precision: u8,
+        #[case] expected: i128,
+    ) {
+        let currency = Currency::new("TOKEN", target_precision, 0, "Token", CurrencyType::Crypto);
+        let quantity = Quantity::from_raw(raw, source_precision);
+        let money = Money::from_quantity(quantity, currency).unwrap();
+
+        assert_eq!((money.raw(), money.currency), (expected, currency));
+        assert_eq!(money.currency.precision, target_precision);
+    }
+
+    #[cfg(feature = "defi")]
+    #[rstest]
+    #[case(1, 18, 16, "quantity for TOKEN loses precision when decreasing raw scale".to_string())]
+    #[case(crate::types::quantity::QUANTITY_UNDEF, 0, 18, "quantity was undefined".to_string())]
+    #[case((MONEY_RAW_MAX / 100 + 1) as u128, 16, 18, format!(
+        "`raw` value {} exceeded bounds [{}, {MONEY_RAW_MAX}] for Money",
+        (MONEY_RAW_MAX / 100 + 1) * 100, -MONEY_RAW_MAX
+    ))]
+    fn test_scale_money_from_quantity_rejects_invalid_conversion(
+        #[case] raw: u128,
+        #[case] source_precision: u8,
+        #[case] target_precision: u8,
+        #[case] expected: String,
+    ) {
+        let currency = Currency::new("TOKEN", target_precision, 0, "Token", CurrencyType::Crypto);
+        let quantity = Quantity::from_raw(raw, source_precision);
+        let error = Money::from_quantity(quantity, currency).unwrap_err();
+
+        assert_eq!(error.to_string(), expected);
+    }
+
+    #[cfg(feature = "defi")]
+    #[rstest]
+    #[case(16, 17)]
+    #[case(16, 18)]
+    #[case(17, 16)]
+    #[case(17, 18)]
+    #[case(18, 16)]
+    #[case(18, 17)]
+    #[should_panic(expected = "mismatched decimal scales")]
+    fn test_scale_money_arithmetic_rejects_mismatch(
+        #[case] lhs_precision: u8,
+        #[case] rhs_precision: u8,
+        #[values(false, true)] subtract: bool,
+    ) {
+        let lhs_raw = 10_i128.pow(u32::from(lhs_precision));
+        let rhs_raw = 10_i128.pow(u32::from(rhs_precision));
+        let lhs_currency = Currency::new("SCALE", lhs_precision, 0, "Scale", CurrencyType::Crypto);
+        let rhs_currency = Currency::new("SCALE", rhs_precision, 0, "Scale", CurrencyType::Crypto);
+        let lhs = Money::from_raw(lhs_raw, lhs_currency);
+        let rhs = Money::from_raw(rhs_raw, rhs_currency);
+        let _ = if subtract { lhs - rhs } else { lhs + rhs };
     }
 }
 
