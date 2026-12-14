@@ -10,6 +10,8 @@ Released on TBD (UTC).
 
 ### Fixes
 
+- Fixed R2 publishing to keep the newest complete `develop` build and exclude partial uploads from the wheel index
+
 ### Internal Improvements
 
 - Upgraded `cargo-deny` tool to v0.22.3
