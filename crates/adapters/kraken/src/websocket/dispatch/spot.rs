@@ -138,7 +138,6 @@ pub(crate) fn link_submitted_order(
     account_id: AccountId,
     ts_init: UnixNanos,
 ) {
-    // Held until the close is dispatched, since another reply can clear the links at capacity
     let mut unlinked_closes = state.unlinked_closes.lock();
     state.cache_submitted_order(venue_order_id, client_order_id);
 
@@ -2426,8 +2425,8 @@ mod tests {
         assert!(state.order_identities.is_empty());
     }
 
-    /// A reply clears every link when it finds them at capacity, so it may not link its order while
-    /// another reply has yet to dispatch the close it took.
+    /// Replies running in parallel settle every sparse close they take while the links of other
+    /// open orders fill the map to capacity.
     #[rstest]
     fn test_rest_replies_settle_their_sparse_closes_at_link_capacity() {
         const TASKS: usize = 4;
@@ -2436,7 +2435,7 @@ mod tests {
         let (emitter, mut rx) = emitter(true);
         let state = WsDispatchState::new();
 
-        // One link short of capacity, so a second order's link clears a first
+        // One link short of capacity, so the replies link past it
         for i in 1..DEDUP_CAPACITY {
             state.cache_order_client_id(&format!("OPEN-{i}"), ClientOrderId::new("O-OPEN"));
         }
@@ -2471,6 +2470,97 @@ mod tests {
             .count();
         assert_eq!(canceled, orders.len());
         assert!(state.unlinked_closes.lock().is_empty());
+    }
+
+    /// How a test links `VENUE_ORDER_ID` to its tracked order.
+    #[derive(Clone, Copy, Debug)]
+    enum LinkSource {
+        /// The REST reply of the order's submission.
+        Reply,
+        /// The order's `new` frame, which echoes its `cl_ord_id` and states its symbol.
+        EchoedFrame,
+        /// The restore of the order at connect.
+        Restore,
+    }
+
+    /// A tracked order's venue order ID stays linked however many other venue orders dispatch links,
+    /// so the order's frames that omit `cl_ord_id` dispatch as its events, also once the symbol map
+    /// has cleared.
+    #[rstest]
+    fn test_tracked_order_frames_resolve_past_link_capacity(
+        #[values(LinkSource::Reply, LinkSource::EchoedFrame, LinkSource::Restore)]
+        source: LinkSource,
+        #[values(false, true)] symbols_full: bool,
+        #[values(false, true)] close: bool,
+    ) {
+        let (emitter, mut rx) = emitter(true);
+        let (state, cid) = match source {
+            LinkSource::Reply => {
+                let cid = ClientOrderId::new("O-RESTORED");
+                let state = submitted_state(cid);
+                reply(VENUE_ORDER_ID, cid, &state, &emitter);
+                (state, cid)
+            }
+            LinkSource::EchoedFrame => {
+                let cid = ClientOrderId::new("O-RESTORED");
+                let state = submitted_state(cid);
+                let new = KrakenWsExecutionData {
+                    cl_ord_id: Some(cid.to_string()),
+                    symbol: Some("BTC/USDT".to_string()),
+                    ..sparse_frame(VENUE_ORDER_ID, "new", 0.0)
+                };
+                dispatch(&new, &state, &emitter);
+                (state, cid)
+            }
+            LinkSource::Restore => restored_state(),
+        };
+        drain(&mut rx);
+
+        for i in 0..DEDUP_CAPACITY {
+            let order_id = format!("V-{i}");
+            state.cache_order_client_id(&order_id, ClientOrderId::new(format!("O-{i}")));
+
+            if symbols_full {
+                state.cache_order_symbol(&order_id, "BTC/USDT");
+            }
+        }
+
+        let frame = if close {
+            sparse_frame(VENUE_ORDER_ID, "canceled", 0.0)
+        } else {
+            trade_execution()
+        };
+        dispatch(&frame, &state, &emitter);
+
+        let events = drain(&mut rx);
+        assert!(
+            events.iter().all(|event| matches!(
+                event,
+                ExecutionEvent::Order(event) if event.client_order_id() == cid
+            )),
+            "{events:?}"
+        );
+
+        if close {
+            assert!(
+                matches!(
+                    events.last(),
+                    Some(ExecutionEvent::Order(OrderEventAny::Canceled(_)))
+                ),
+                "{events:?}"
+            );
+            assert!(state.lookup_identity(&cid).is_none());
+            assert_eq!(state.lookup_order_client_id(VENUE_ORDER_ID), None);
+        } else {
+            assert!(
+                matches!(
+                    events.last(),
+                    Some(ExecutionEvent::Order(OrderEventAny::Filled(_)))
+                ),
+                "{events:?}"
+            );
+            assert_eq!(state.lookup_order_client_id(VENUE_ORDER_ID), Some(cid));
+        }
     }
 
     #[rstest]
