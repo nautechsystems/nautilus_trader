@@ -2199,6 +2199,7 @@ mod tests {
         Canceled,
         MissingOpening,
         OrdinaryEqualFills,
+        OrdinaryPartialCount,
         AmbiguousClient,
     }
 
@@ -2249,6 +2250,7 @@ mod tests {
     #[case::canceled(CorrectedFillRecovery::Canceled)]
     #[case::missing_opening(CorrectedFillRecovery::MissingOpening)]
     #[case::ordinary_equal_fills(CorrectedFillRecovery::OrdinaryEqualFills)]
+    #[case::ordinary_partial_count(CorrectedFillRecovery::OrdinaryPartialCount)]
     #[case::ambiguous_client(CorrectedFillRecovery::AmbiguousClient)]
     #[tokio::test]
     async fn private_recovery_delivers_corrected_fill(#[case] case: CorrectedFillRecovery) {
@@ -2262,12 +2264,14 @@ mod tests {
         use nautilus_model::{
             enums::{OrderSide, OrderStatus, OrderType},
             events::{
-                OrderAccepted, OrderCanceled, OrderEventAny, OrderPendingUpdate, OrderSubmitted,
+                OrderAccepted, OrderCanceled, OrderEventAny, OrderFilled, OrderPendingUpdate,
+                OrderSubmitted,
             },
             identifiers::TradeId,
             orders::builder::OrderTestBuilder,
             types::{Price, Quantity},
         };
+        use nautilus_network::dst::time::Instant;
         use serde_json::{Value, json};
 
         use self::CorrectedFillRecovery::*;
@@ -2576,6 +2580,7 @@ mod tests {
                     let quiet = matches!((pass, case), (1, QuietRetry) | (1..=2, QuietMissingRow));
                     let a = match (if quiet { 0 } else { pass }, case) {
                         (_, OrdinaryEqualFills) => &a_equal,
+                        (1.., OrdinaryPartialCount) => &a_corrected,
                         (0, StaleOrderCount | ScopedOnlyConflict) => &a_first,
                         (0, Canceled) => &a_canceled,
                         (_, Canceled) => &a_late,
@@ -2589,7 +2594,7 @@ mod tests {
                         (_, _) => &a_only_corrected,
                     };
                     let b = match (pass, case) {
-                        (_, MissingOpening) => &b_empty,
+                        (_, MissingOpening | OrdinaryPartialCount) => &b_empty,
                         (1.., _) if early_scoped_retry => &b_filled,
                         (_, OrdinaryEqualFills) => &b_filled_again,
                         (0, QuantityIncrease | UnprovedIncrease | UnmappedIncrease) => &b_old,
@@ -2642,6 +2647,14 @@ mod tests {
                     return (404, json!({}));
                 }
                 "/historical/orders" => fixtures["empty_orders"].clone(),
+                "/portfolio/fills" if case == OrdinaryPartialCount => {
+                    let fills = match pass {
+                        0 => Vec::new(),
+                        1 => vec![&unrelated],
+                        _ => vec![&unrelated, &corrected],
+                    };
+                    json!({"fills": fills, "cursor": ""})
+                }
                 "/portfolio/fills" if startup_recovery => {
                     let mut fills = Vec::new();
 
@@ -2779,6 +2792,8 @@ mod tests {
                     position["position_fp"] = match (pass, case) {
                         (_, _) if startup_recovery => startup_net,
                         (_, OrdinaryEqualFills) => "1.00",
+                        (1, OrdinaryPartialCount) => "0.25",
+                        (2.., OrdinaryPartialCount) => "1.00",
                         (0, StaleOrderCount | ScopedOnlyConflict) => "0.25",
                         (2, QuietMissingRow) => "2.25",
                         (0, QuietCombinedMissingRows) => "0.75",
@@ -2983,7 +2998,7 @@ mod tests {
                 ready: Arc::clone(&private.ready),
                 ws_client: private.ws_client.clone(),
                 epoch: private.ws_client.connection_epoch().unwrap(),
-                deadline: nautilus_network::dst::time::Instant::now(),
+                deadline: Instant::now(),
                 refresh,
                 cancellation: CancellationToken::new(),
             };
@@ -3032,7 +3047,7 @@ mod tests {
                 .unwrap();
         }
 
-        if case != MissingOpening && !scoped_after_booking {
+        if !matches!(case, MissingOpening | OrdinaryPartialCount) && !scoped_after_booking {
             pending.send(notice.clone()).unwrap();
         }
 
@@ -3158,15 +3173,51 @@ mod tests {
         let first = private.recover(&mut receiver).await;
         let fills = drain_fills();
 
+        if case == OrdinaryPartialCount {
+            assert!(matches!(first, Ok(RecoveryOutcome::Complete)), "{first:?}");
+            assert!(fills.is_empty());
+
+            pass.store(1, Ordering::SeqCst);
+            let partial = private.recover(&mut receiver).await;
+            let fills = drain_fills();
+            assert!(
+                fills.is_empty(),
+                "published fills before REST covered the order count: {fills:?}"
+            );
+            assert!(partial.unwrap_err().is::<IncompleteFillCoverage>());
+
+            pass.store(2, Ordering::SeqCst);
+            let complete = private.recover(&mut receiver).await;
+            assert!(
+                matches!(complete, Ok(RecoveryOutcome::Complete)),
+                "{complete:?}"
+            );
+            let fills = drain_fills();
+            assert_eq!(fills.len(), 2);
+            for (fill, (trade, qty)) in fills
+                .iter()
+                .zip([("unrelated-fill", "0.25"), ("noticed-fill", "0.75")])
+            {
+                assert_eq!(fill.trade_id, TradeId::from(trade));
+                assert_eq!(fill.venue_order_id, VenueOrderId::from("order-a"));
+                assert_eq!(fill.last_qty, Quantity::from(qty));
+            }
+            assert!(matches!(
+                private.recover(&mut receiver).await,
+                Ok(RecoveryOutcome::Complete)
+            ));
+            assert!(drain_fills().is_empty());
+            return;
+        }
+
         if scoped_after_booking {
-            let check_fill =
-                |fills: Vec<nautilus_model::events::OrderFilled>, trade, venue, qty, time| {
-                    assert_eq!(fills.len(), 1);
-                    assert_eq!(fills[0].trade_id, TradeId::from(trade));
-                    assert_eq!(fills[0].venue_order_id, VenueOrderId::from(venue));
-                    assert_eq!(fills[0].last_qty, Quantity::from(qty));
-                    assert_eq!(fills[0].ts_event, timestamp(&Field::Value(time)).unwrap());
-                };
+            let check_fill = |fills: Vec<OrderFilled>, trade, venue, qty, time| {
+                assert_eq!(fills.len(), 1);
+                assert_eq!(fills[0].trade_id, TradeId::from(trade));
+                assert_eq!(fills[0].venue_order_id, VenueOrderId::from(venue));
+                assert_eq!(fills[0].last_qty, Quantity::from(qty));
+                assert_eq!(fills[0].ts_event, timestamp(&Field::Value(time)).unwrap());
+            };
             assert!(matches!(first, Ok(RecoveryOutcome::Complete)), "{first:?}");
             check_fill(fills, "unrelated-fill", "order-a", "0.50", first_fill);
 

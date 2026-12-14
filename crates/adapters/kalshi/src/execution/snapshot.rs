@@ -50,6 +50,12 @@ use crate::{
 
 const RECOVERY_MAX_PAGES: u32 = 100;
 
+struct RecoveryFillSource<'a> {
+    http: &'a KalshiHttpClient,
+    account: &'a AccountQuery,
+    cutoff: &'a HistoricalCutoff,
+}
+
 /// Complete REST source collection for one subaccount and shard.
 ///
 /// Records retain the venue's values and omissions. Separate requests are not an atomic account
@@ -298,11 +304,13 @@ pub(super) async fn collect_recovery_snapshot(
     }
 
     let displaced_fills = recover_order_fills(
-        http,
-        account,
+        RecoveryFillSource {
+            http,
+            account,
+            cutoff: &cutoff,
+        },
         &orders,
         owned,
-        &cutoff,
         &mut fills,
         &notices,
         &accounted,
@@ -389,7 +397,7 @@ async fn recover_submitted_orders(
                 | KalshiHttpError::Http { status: 404, .. }
                 | KalshiHttpError::Venue { status: 404, .. },
             ) => continue,
-            Err(error) => return Err(error),
+            Err(e) => return Err(e),
         };
         validate_order_scope(&order, account, false)?;
         if order.order_id != id.as_str() {
@@ -452,11 +460,13 @@ async fn recover_order(
 }
 
 async fn recover_order_fills(
-    http: &KalshiHttpClient,
-    account: &AccountQuery,
+    RecoveryFillSource {
+        http,
+        account,
+        cutoff,
+    }: RecoveryFillSource<'_>,
     orders: &HashMap<String, Order>,
     owned: &[OrderAny],
-    cutoff: &HistoricalCutoff,
     fills: &mut Vec<Fill>,
     notices: &HashMap<TradeId, FillNotice>,
     accounted: &HashSet<TradeId>,

@@ -1772,7 +1772,10 @@ impl PrivateState {
         let fill_gap = (source.fill_count_fp.0 - filled).max(Decimal::ZERO);
         let incomplete_fills = !fill_gap.is_zero() || !deferred_fill_qty.is_zero();
         anyhow::ensure!(
-            fill_gap.is_zero() || !order.strategy_id().is_external() && !fresh_fills.is_empty(),
+            fill_gap.is_zero()
+                || !order.strategy_id().is_external()
+                    && !fresh_fills.is_empty()
+                    && self.has_named_fill_notice(instrument.id),
             IncompleteFillCoverage
         );
         let original = order.clone();
@@ -2429,7 +2432,7 @@ impl PrivateState {
                 self.recovery_opening(
                     id,
                     net,
-                    delta,
+                    &delta,
                     missing.get(&id),
                     fill_gaps.get(&id),
                     deferred_positions,
@@ -2447,7 +2450,7 @@ impl PrivateState {
                     self.recovery_opening(
                         *id,
                         net,
-                        delta,
+                        &delta,
                         missing.get(id),
                         fill_gaps.get(id),
                         deferred_positions,
@@ -2504,7 +2507,7 @@ impl PrivateState {
         &self,
         id: InstrumentId,
         net: Decimal,
-        fills: MissingFillDelta,
+        fills: &MissingFillDelta,
         missing: Option<&MissingFillDelta>,
         gap: Option<&MissingFillDelta>,
         deferred_positions: &mut HashSet<InstrumentId>,
