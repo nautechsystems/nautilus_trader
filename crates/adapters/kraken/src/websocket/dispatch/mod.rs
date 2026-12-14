@@ -92,7 +92,7 @@ pub struct PendingRemoval {
 #[derive(Clone, Copy, Debug)]
 struct ReportedFills {
     client_order_id: ClientOrderId,
-    /// Total order quantity on the venue order's latest delta.
+    /// Total order quantity the reports stated.
     quantity: Quantity,
     /// Highest cumulative filled quantity reported.
     filled: Quantity,
@@ -772,20 +772,20 @@ impl WsDispatchState {
             });
     }
 
-    /// Updates the total quantity of a venue order whose fills a status report has stated.
-    pub(crate) fn update_reported_quantity(&self, venue_order_id: &str, quantity: Quantity) {
-        if let Some(mut reported) = self.reported_fills.get_mut(venue_order_id) {
-            reported.quantity = quantity;
-        }
+    /// Forgets the fills status reports stated for a venue order whose total quantity changed,
+    /// since its later fills report their remaining quantity against another size.
+    pub(crate) fn forget_reported_fills_on_resize(&self, venue_order_id: &str, quantity: Quantity) {
+        self.reported_fills
+            .remove_if(venue_order_id, |_, reported| reported.quantity != quantity);
     }
 
     /// Returns whether a status report sent to reconciliation already stated a fill of the venue
     /// order that leaves `remaining` open.
     ///
-    /// The fill's cumulative position is the order's latest total quantity less `remaining`, so a
-    /// fill whose frame arrives after a later size change of its order is placed wrongly, and a
-    /// fill without `remaining` is not placed. Every fill after a reported cancellation is stated,
-    /// since the cancellation's filled quantity is final.
+    /// The fill's cumulative position is the reported total quantity less `remaining`. A fill
+    /// without `remaining`, or a stated fill whose frame arrives after a later size change of its
+    /// order, is not placed. Every fill after a reported cancellation is stated, since the
+    /// cancellation's filled quantity is final.
     pub(crate) fn report_states_fill(
         &self,
         venue_order_id: &str,

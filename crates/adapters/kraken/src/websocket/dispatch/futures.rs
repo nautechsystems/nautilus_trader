@@ -137,7 +137,7 @@ pub(crate) fn open_orders_delta_with_fills_ready(
     // Cancel-only messages need both cached fields for the external fallback
     order_instrument_map.insert(delta.order.order_id.clone(), instrument.id());
     venue_order_qty.insert(delta.order.order_id.clone(), qty);
-    state.update_reported_quantity(&delta.order.order_id, qty);
+    state.forget_reported_fills_on_resize(&delta.order.order_id, qty);
 
     let echoed_id = delta
         .order

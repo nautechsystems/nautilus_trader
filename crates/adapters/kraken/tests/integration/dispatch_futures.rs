@@ -3630,10 +3630,19 @@ fn test_futures_fill_a_status_report_stated_emits_nothing(
     );
 }
 
-/// A fill after a size change that echoes the client order ID is placed against the changed
-/// size, so a status report sent before the change does not state it.
+/// A size change that echoes the client order ID reaches the engine without a status report, so
+/// a fill whose frame follows it is emitted, whether its remaining quantity places it among the
+/// fills an earlier report stated against the earlier size or not.
 #[rstest]
-fn test_futures_fill_after_an_echoed_upsize_is_not_stated_by_an_earlier_report() {
+#[case::upsize(dec!(0.0004), dec!(0.0001), dec!(0.0003), dec!(0.0003), dec!(0.0003))]
+#[case::downsize(dec!(0.0006), dec!(0.0003), dec!(0.0003), dec!(0.0001), dec!(0.0004))]
+fn test_futures_fill_after_an_echoed_resize_is_not_stated_by_an_earlier_report(
+    #[case] placed: Decimal,
+    #[case] reported_open: Decimal,
+    #[case] reported_filled: Decimal,
+    #[case] resized_open: Decimal,
+    #[case] resized_filled: Decimal,
+) {
     let (emitter, mut rx) = test_emitter();
     let state = WsDispatchState::new();
     let instruments = instruments_with(make_futures_perpetual());
@@ -3644,29 +3653,29 @@ fn test_futures_fill_after_an_echoed_upsize_is_not_stated_by_an_earlier_report()
         &mut rx,
         &instruments,
         &venue_client_map,
-        "uuid-echoed-upsize",
-        "v-echoed-upsize",
-        dec!(0.0004),
+        "uuid-echoed-resize",
+        "v-echoed-resize",
+        placed,
     );
     state.delta_snapshots.get_mut(&cid).unwrap().venue_order_id = None;
     let report = make_open_orders_delta(
         false,
         None,
-        dec!(0.0001),
-        dec!(0.0003),
+        reported_open,
+        reported_filled,
         None,
-        "v-echoed-upsize",
+        "v-echoed-resize",
     );
-    let upsize = make_open_orders_delta(
+    let resize = make_open_orders_delta(
         false,
         Some("edited_by_user"),
-        dec!(0.0003),
-        dec!(0.0003),
-        Some("uuid-echoed-upsize"),
-        "v-echoed-upsize",
+        resized_open,
+        resized_filled,
+        Some("uuid-echoed-resize"),
+        "v-echoed-resize",
     );
     dispatch_delta(&report, &state, &emitter, &instruments, &venue_client_map);
-    dispatch_delta(&upsize, &state, &emitter, &instruments, &venue_client_map);
+    dispatch_delta(&resize, &state, &emitter, &instruments, &venue_client_map);
 
     assert!(matches!(
         drain_events(&mut rx).as_slice(),
@@ -3677,8 +3686,8 @@ fn test_futures_fill_after_an_echoed_upsize_is_not_stated_by_an_earlier_report()
     ));
 
     let mut fills = make_fills_delta(
-        Some("uuid-echoed-upsize"),
-        "v-echoed-upsize",
+        Some("uuid-echoed-resize"),
+        "v-echoed-resize",
         "trade-echoed",
     );
     fills.fills[0].remaining_order_qty = Some(dec!(0.0002));

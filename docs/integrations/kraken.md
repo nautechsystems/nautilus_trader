@@ -667,9 +667,11 @@ a client order ID that reduces the order size or leaves no open quantity.
 Reconciliation infers the fills such an update reports for a tracked order. When a fill frame
 arrives after an update that already reported its fill, the adapter counts the fill without an
 `OrderFilled`, so the engine keeps the inferred fill without the venue trade ID and commission. The
-adapter places the fill at the order's latest total size less its `remaining_order_qty`, and treats
-every fill after a reported cancellation as reported. A frame without `remaining_order_qty`, or one
-that arrives before the update, is applied, and the update then infers nothing for it.
+adapter places the fill at the reported total size less its `remaining_order_qty`, and treats every
+fill after a reported cancellation as reported. A frame that arrives before the update is applied,
+and the update then infers nothing for it. A frame without `remaining_order_qty`, or one that
+arrives after a later size change of the order, is applied, so a fill the update reported can count
+twice.
 
 The fills stream supplies terminal full fills, so the adapter skips `full_fill` removals. For other
 tracked cancellations, a full `is_cancel=true` delta closes the order only after that stream accounts
