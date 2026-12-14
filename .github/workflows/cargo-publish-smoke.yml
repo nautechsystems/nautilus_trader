@@ -1,0 +1,58 @@
+name: Cargo publication smoke
+
+on:
+  push:
+    branches: [ci/cargo-publish-smoke-0d5be28a0b]
+
+permissions:
+  contents: read
+
+jobs:
+  cargo-publication-smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      CARGO_BUILD_JOBS: "2"
+    steps:
+      # https://github.com/step-security/harden-runner
+      - uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+        with:
+          egress-policy: ${{ vars.STEP_SECURITY_EGRESS_POLICY || 'block' }}
+          allowed-endpoints: >-
+            ${{ vars.COMMON_ALLOWED_ENDPOINTS }}
+            ${{ vars.CI_ALLOWED_ENDPOINTS }}
+            crates.io:443
+            index.crates.io:443
+            static.crates.io:443
+
+      - name: Checkout repository
+        # https://github.com/actions/checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+
+      - name: Verify candidate source
+        shell: bash
+        run: |
+          test "$(git rev-parse HEAD^)" = 0d5be28a0b03b3fe50161dddd22fa66879d863f1
+          git diff --exit-code HEAD^ HEAD -- . ":(exclude).github/workflows/cargo-publish-smoke.yml"
+
+      - name: Install pinned Rust toolchain
+        run: |
+          toolchain="$(bash scripts/rust-toolchain.sh)"
+          rustup toolchain install "$toolchain" --profile minimal --no-self-update
+
+      - name: Dry-run Cargo publication
+        shell: bash
+        run: |-
+          rustc --version
+          test "$(rustc --version | cut -d " " -f 2)" = "$(bash scripts/rust-toolchain.sh)"
+          plan="$(bash scripts/ci/publish-cargo-crates.sh --check)"
+          printf "%s\n" "$plan"
+          package_args=()
+          while read -r crate; do
+            package_args+=(--package "$crate")
+          done < <(awk '$1 ~ /^[0-9]+[.]$/ && $2 ~ /^nautilus-/ {print $2}' <<< "$plan")
+          test "${#package_args[@]}" -eq 92
+          cargo publish --dry-run --locked --no-verify "${package_args[@]}"
