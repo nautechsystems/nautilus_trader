@@ -392,7 +392,7 @@ fn admit_taker_leg(
     validate_instrument_binding(instrument, trade.market, trade.outcome)?;
 
     let venue_order_id = checked_venue_order_id(trade.taker_order_id, "taker trade")?;
-    let trade_id = checked_trade_id(trade.id, "taker trade")?;
+    let trade_id = taker_trade_id(trade)?;
     let order_side = OrderSide::from(trade.side);
 
     let (last_qty, last_px, commission, taker_fee_basis) = if failed {
@@ -749,6 +749,24 @@ fn admit_maker_leg(
     })
 }
 
+const TRADE_ID_MAX_LEN: usize = 36;
+
+// NEX taker trade IDs are 32-byte transaction hashes (66 chars), longer than a `TradeId` holds.
+// Those take the maker path's composite with the taker order ID; shorter IDs keep the raw value,
+// so the IDs of fills already admitted under the raw trade ID do not change
+fn taker_trade_id(trade: &NormalizedTrade<'_>) -> anyhow::Result<TradeId> {
+    if trade.id.len() <= TRADE_ID_MAX_LEN {
+        return checked_trade_id(trade.id, "taker trade");
+    }
+    // The composite ID slices bytes, so the trade ID source must be ASCII first
+    check_valid_string_ascii(trade.id, "trade.id")
+        .with_context(|| format!("taker trade {} has invalid trade ID source", trade.id))?;
+    checked_trade_id(
+        &composite_trade_id_value(trade.id, trade.taker_order_id),
+        &format!("taker trade {} composite", trade.id),
+    )
+}
+
 fn checked_trade_id(value: &str, evidence: &str) -> anyhow::Result<TradeId> {
     TradeId::new_checked(value)
         .with_context(|| format!("{evidence} has invalid trade ID {value:?}"))
@@ -970,6 +988,29 @@ mod tests {
                 OrderSide::Buy
             }
         );
+    }
+
+    #[rstest]
+    fn taker_nex_hash_trade_id_uses_composite(#[values(false, true)] rest: bool) {
+        let instruments = instruments_with_protocol("v2");
+        let ctx = context(&instruments);
+        let mut trade = multilevel_trade(false, false);
+        trade.id = "0x18f111d20c52b5175062b50475d9668371bbc5f6572e656d2be3ccb8d09ecd10".to_string();
+        let report: PolymarketTradeReport =
+            serde_json::from_value(serde_json::to_value(&trade).unwrap()).unwrap();
+
+        let evidence = if rest {
+            TradeEvidence::Rest(&report)
+        } else {
+            TradeEvidence::Stream(&trade)
+        };
+
+        let admitted = admit_trade_evidence(evidence, &ctx).unwrap();
+
+        let taker = trade.taker_order_id.as_str();
+        let expected = format!("0x18f111d20c52b5175062b5047-{}", &taker[taker.len() - 8..]);
+        assert_eq!(admitted.legs.len(), 1);
+        assert_eq!(admitted.legs[0].trade_id, TradeId::from(expected.as_str()));
     }
 
     #[rstest]
