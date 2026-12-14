@@ -1649,13 +1649,10 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Common setup
-        uses: $/.github/actions/common-setup
-        with:
-          python-version: "3.13"
-          build-type: "release"
-          uv-cache-enabled: "false"
-          rust-cache-enabled: "false"
+      - name: Install pinned Rust toolchain
+        run: |
+          toolchain="$(bash scripts/rust-toolchain.sh)"
+          rustup toolchain install "$toolchain" --profile minimal --no-self-update
 
       - name: Check Cargo crate publish plan
         run: bash scripts/ci/publish-cargo-crates.sh --check
