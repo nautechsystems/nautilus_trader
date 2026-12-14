@@ -292,7 +292,7 @@ jobs:
 
       - name: Install lychee
         # https://github.com/taiki-e/install-action
-        uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
+        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         with:
           tool: lychee@${{ env.LYCHEE_VERSION }}
         env:
@@ -306,7 +306,7 @@ jobs:
 
       - name: Install cargo-machete
         # https://github.com/taiki-e/install-action
-        uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
+        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         with:
           tool: cargo-machete@${{ env.CARGO_MACHETE_VERSION }}
 
@@ -852,8 +852,7 @@ jobs:
       RUST_BACKTRACE: 1
       CARGO_TARGET_DIR: ${{ github.workspace }}/target/build-windows
     steps:
-      # Harden-Runner skips its agent on Depot Windows, and its post step assumes
-      # C:\agent exists. Keep this job out until upstream fixes cleanup.
+      # Harden Runner skips agent installation on Depot Windows
 
       - name: Checkout repository
         # https://github.com/actions/checkout
@@ -1246,7 +1245,7 @@ jobs:
 
       - name: Install cargo-hack
         # https://github.com/taiki-e/install-action
-        uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
+        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         with:
           tool: cargo-hack
 
