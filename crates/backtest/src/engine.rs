@@ -766,7 +766,8 @@ impl BacktestEngine {
     ///
     /// # Errors
     ///
-    /// Returns an error if the backtest encounters an unrecoverable state.
+    /// Returns an error if the backtest encounters an unrecoverable state or the trader
+    /// fails to stop during finalization.
     /// Callback dispatch failures abort the run and stop the trader and engines, including when
     /// a failure is already latched before entry. An account rejecting a fill's balance update,
     /// such as a cash balance going negative without borrowing, also aborts the run.
@@ -1341,12 +1342,12 @@ impl BacktestEngine {
     ///
     /// # Errors
     ///
-    /// Returns an error if callback dispatch or ownership cleanup fails, an account rejects a
-    /// fill's balance update, collecting component state fails, the cache backing reports a DeFi
-    /// currency integrity error, a simulation module cannot produce its diagnostics, or a value
-    /// used in liquidation or portfolio analysis exceeds the supported float precision. Callback
-    /// errors and balance rejections trigger abort cleanup. Unsupported liquidation precision
-    /// and a catalog read timeout also require a reset.
+    /// Returns an error if the trader fails to stop, callback dispatch or ownership cleanup
+    /// fails, an account rejects a fill's balance update, component state collection fails,
+    /// the cache backing reports a DeFi currency integrity error, a simulation module cannot
+    /// produce diagnostics, or liquidation or portfolio analysis exceeds the supported float
+    /// precision. Callback errors and balance rejections trigger abort cleanup. Unsupported
+    /// liquidation precision and a catalog read timeout also require a reset.
     pub fn end(&mut self) -> anyhow::Result<()> {
         self.with_queued_callbacks(Self::finish_run)
     }
@@ -1427,7 +1428,8 @@ impl BacktestEngine {
         let mut ts_now = self.kernel.clock.borrow().timestamp_ns();
         self.settle_venues(ts_now, SettlementScope::All)?;
 
-        self.kernel.stop_trader();
+        // Defer stop errors until residual commands and engine cleanup have finished
+        let stop_result = self.kernel.try_stop_trader();
 
         // Settle residual on_stop commands before stopping engines. Venue modules are
         // not re-run; process_modules is once per timestamp.
@@ -1490,7 +1492,7 @@ impl BacktestEngine {
         save_result?;
         diagnostics_result?;
         streaming_result?;
-        analysis_result
+        analysis_result.and(stop_result)
     }
 
     /// Returns registered strategies whose state resolves to `Running` after the end sequence.

@@ -433,6 +433,49 @@ def test_failed_replay_row_delivers_admitted_signal_before_return(
     assert trace == ["publish returned", "before error", "after error"]
 
 
+@pytest.mark.parametrize("streaming", [False, True], ids=["run", "end"])
+def test_strategy_on_stop_error_propagates_after_finalization(
+    queued_signal_backtest: tuple[BacktestEngine, InstrumentId],
+    streaming: bool,
+) -> None:
+    """
+    Settle the closing order before reporting the strategy's stop error.
+    """
+    engine, instrument_id = queued_signal_backtest
+
+    class FailingStrategy(Strategy):
+        def on_start(self) -> None:
+            self.subscribe_quotes(instrument_id)
+
+        def on_quote(self, _quote: QuoteTick) -> None:
+            order = self.order_factory.market(
+                instrument_id=instrument_id,
+                order_side=OrderSide.BUY,
+                quantity=Quantity.from_int(2_000),
+            )
+            self.submit_order(order)
+
+        def on_stop(self) -> None:
+            self.close_all_positions(instrument_id)
+            raise ValueError("journal write failed")
+
+    engine.add_strategy(FailingStrategy())
+    if streaming:
+        engine.run(streaming=True)
+        assert engine.run_finished is None
+
+    finalize = engine.end if streaming else engine.run
+    with pytest.raises(RuntimeError, match="Python on_stop failed") as exc_info:
+        finalize()
+
+    assert "ValueError: journal write failed" in str(exc_info.value)
+    assert engine.cache.positions_open() == []
+    assert len(engine.cache.positions_closed()) == 1
+    assert engine.iteration == 1
+    assert engine.run_finished is not None
+    assert engine.backtest_end == 1
+
+
 def test_end_delivers_signal_from_diagnostics_to_managed_strategy(
     queued_signal_backtest: tuple[BacktestEngine, InstrumentId],
 ) -> None:

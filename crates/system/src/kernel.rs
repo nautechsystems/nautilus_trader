@@ -897,23 +897,34 @@ impl NautilusKernel {
         Ok(())
     }
 
-    /// Stops the trader and its registered components.
+    /// Stops the trader and its registered components, logging any failure.
     ///
     /// This method initiates a graceful shutdown of trading components (strategies, actors)
     /// which may trigger residual events such as order cancellations. The caller should
     /// continue processing events after calling this method to handle these residual events.
     pub fn stop_trader(&mut self) {
+        let _ = self.try_stop_trader();
+    }
+
+    /// Initiates the same graceful shutdown as [`Self::stop_trader`] and returns the outcome.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the trader or a registered component fails to stop.
+    /// The caller should still process residual events before stopping the engines.
+    pub fn try_stop_trader(&mut self) -> anyhow::Result<()> {
         disarm_shutdown_on_error();
 
         if !self.trader.borrow().is_running() {
-            return;
+            return Ok(());
         }
 
         log::info!("Stopping trader...");
 
-        if let Err(e) = self.trader.borrow_mut().stop() {
-            log::error!("Error stopping trader: {e}");
-        }
+        self.trader
+            .borrow_mut()
+            .stop()
+            .inspect_err(|e| log::error!("Error stopping trader: {e}"))
     }
 
     /// Stops a partially started trader without deferring managed strategy shutdown.
