@@ -9076,19 +9076,7 @@ async fn test_periodic_order_reconciliation_handles_deferred_fill_evidence(
             ],
         );
     } else {
-        let [OrderEventAny::Filled(fill)] = initial.as_slice() else {
-            panic!("Expected one inferred fill, received {initial:?}");
-        };
-
-        assert_eq!(fill.last_qty, Quantity::from("0.00100"));
-        assert_eq!(fill.last_px, Price::from("92000.00"));
-        assert_eq!(fill.commission, None);
-        assert!(rx.try_recv().is_err());
-        engine.process(&initial[0]);
-        assert_eq!(
-            cache.borrow().order(&coid).unwrap().status(),
-            OrderStatus::Filled
-        );
+        assert!(initial.is_empty());
     }
 
     client.disconnect().await.unwrap();
@@ -9352,6 +9340,41 @@ fn test_query_order_rest_and_ws_fill_identity_agree() {
         stream.report_id = rest.report_id;
         assert_eq!(stream, rest);
     }
+}
+
+#[rstest]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_external_filled_status_waits_for_ws_fills() {
+    let state = query_recovery_state().await;
+    let status = state.order_status_response.lock().await.clone().unwrap();
+    let (client, _rx, cache) = create_test_execution_client(start_mock_server(state).await);
+    let account_id = AccountId::from("HYPERLIQUID-001");
+    add_test_account_to_cache(&cache, account_id);
+    add_test_perp_instrument_to_cache(&cache);
+    let instrument_id = InstrumentId::from(HYPERLIQUID_TEST_INSTRUMENT);
+    let instrument = cache.borrow().instrument(&instrument_id).unwrap().clone();
+    let clock = Rc::new(RefCell::new(VirtualClock::new()));
+    let mut engine = ExecutionEngine::new(clock, cache.clone(), None);
+    engine.register_client(Box::new(client)).unwrap();
+
+    let report = nautilus_hyperliquid::websocket::parse::parse_ws_order_status_report(
+        &serde_json::from_value(status["order"].clone()).unwrap(),
+        &instrument,
+        account_id,
+        UnixNanos::default(),
+    )
+    .unwrap();
+    engine.reconcile_order_status_report(&report);
+
+    for raw in query_recovery_fills().as_array().unwrap() {
+        let fill = serde_json::from_value(raw.clone()).unwrap();
+        let fill = parse_ws_fill_report(&fill, &instrument, account_id, UnixNanos::default());
+        engine.reconcile_fill_report(&fill.unwrap());
+    }
+
+    let cache = cache.borrow();
+    let order = cache.order(&ClientOrderId::from("900029")).unwrap();
+    assert_eq!(order.avg_px(), Some(dec!(90600)));
 }
 
 #[rstest]
