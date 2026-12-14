@@ -495,26 +495,32 @@ receives in this order:
 1. Registered indicators and `on_historical_bars` receive the response bars.
 1. `on_data_response` receives the envelope, with `failure_reason` set when the request failed. A
    Python `callback` follows it.
-1. Registered indicators and `on_bar` receive the held bars in arrival order.
+1. Registered indicators and `on_bar` receive the held bars in publication order.
 
-Each response bar drops one held bar with the same bar type and `ts_event`, its live copy. Pending
-requests that name one bar type share its hold, which ends when the last of them completes.
-Unsubscribing from the bar type or a composite bar type built on it, including from
-`on_data_response`, drops the bars held so far. Reset, disposal, fault, and `release_subscriptions`
-drop the hold. A held bar that arrived before the actor's last lifecycle transition, such as a stop
-and resume, reaches registered indicators but not `on_bar`.
+Each response bar that reached every registered indicator drops one held bar with the same bar type
+and `ts_event`, its live copy. If an indicator fails partway through the response bars, the live
+copies of the bar it failed on and of the bars after it are delivered. Pending requests that name
+one bar type share its hold, which ends when the last of them completes. Unsubscribing from the bar
+type or a composite bar type built on it drops the held bars not yet delivered, including from
+`on_data_response` or a callback that runs before them. Reset, disposal, fault, and
+`release_subscriptions` drop the hold. A held bar that arrived before the actor's last lifecycle
+transition, such as a stop and resume, reaches registered indicators but not `on_bar`. A request
+opened from `on_data_response` holds only the live bars that arrive after it; the bars the
+completing request released are still delivered.
 
-Each bar type's held bars keep their arrival order. Live data that isn't held arrives as it is
-published, so it can reach the actor before held bars published earlier. That covers other data
-types, bars of other or non-time bar types, and bars of requests without the parameter. Under queued
-delivery, native actors receive held bars directly after `on_data_response`. Python actors receive
-them after callbacks already queued, except that held bars from before a lifecycle transition
-update indicators directly.
+Held bars keep their publication order: a bar that another subscriber publishes while an earlier bar
+is still being delivered stays behind it, and a bar of the same bar type published while the held
+bars are being delivered follows them. Live data that isn't held arrives as it is published, so it
+can reach the actor before held bars published earlier. That covers other data types, bars of other
+or non-time bar types, and bars of requests without the parameter. Under queued delivery, each held
+bar is a callback of its own, queued when the request completes, so callbacks already queued run
+first.
 
 If 10,000 live bars of one bar type arrive before its requests complete, about seven days of
-one-minute bars, every request holding it fails before the held bars arrive. Under queued delivery,
-live bars of that bar type that arrive while the failure waits to run are dropped. History that
-arrives later for a failed request is ignored.
+one-minute bars, every request holding it fails before the held bars arrive, even when its
+successful response is already queued. Under queued delivery, live bars of that bar type that arrive
+while the failure waits to run are dropped. History that arrives later for a failed request is
+ignored.
 
 #### Python callbacks and joins
 

@@ -55,7 +55,7 @@ use super::{
         ActorEntry, actor_exists, advance_lifecycle, reserve_actor, try_get_actor_unchecked,
     },
     storage::Payload,
-    warmup_buffer::BarWarmupBuffer,
+    warmup_buffer::{BarWarmupBuffer, ReleasedBar},
 };
 #[cfg(feature = "defi")]
 use crate::defi;
@@ -1319,16 +1319,20 @@ pub trait DataActor {
     /// Handles a historical payload before its generic completion hook.
     ///
     /// After the completion hook, delivers the live bars a completed `update_subscriptions` request
-    /// held.
+    /// held. A successful final response of a request whose hold filled arrives as that failure.
     fn handle_response(&mut self, envelope: &DataResponseEnvelope)
     where
-        Self: DataActorNative + Component,
+        Self: DataActorNative + Component + Debug + Sized + 'static,
     {
+        let failure = self.core().bar_warmup.failure(envelope);
+        let envelope = failure.as_ref().unwrap_or(envelope);
         let Some(scope) = self.core().begin_response(envelope.correlation_id()) else {
             return;
         };
 
         if let Some(response) = envelope.response() {
+            let _history = self.core().bar_warmup.history(*envelope.correlation_id());
+
             match response {
                 DataResponse::Data(r) => self.handle_data_response(r),
                 DataResponse::Instrument(r) => self.handle_instrument_response(r),
@@ -1344,10 +1348,13 @@ pub trait DataActor {
             }
         }
 
-        if self.core().complete_request(envelope, &scope)
-            && let Err(e) = self.on_data_response(envelope)
-        {
-            log_error(&e);
+        // Replays queue ahead of anything the completion hook publishes
+        if self.core().complete_request(envelope, &scope) {
+            queue_released_bars(self);
+
+            if let Err(e) = self.on_data_response(envelope) {
+                log_error(&e);
+            }
         }
 
         handle_released_bars(self);
@@ -4533,7 +4540,7 @@ impl DataActorCore {
     }
 
     pub(crate) fn handle_indicators_for_bars(&self, bars: &[Bar]) -> anyhow::Result<()> {
-        self.indicators.handle_bars(bars)
+        self.bar_warmup.handle_history(&self.indicators, bars)
     }
 
     /// Returns the memory address of this instance as a hexadecimal string.
@@ -6982,8 +6989,9 @@ impl DataActorCore {
         true
     }
 
-    pub(crate) fn next_released_bar(&self) -> Option<(Bar, bool)> {
-        self.bar_warmup.next_released()
+    #[cfg(feature = "python")]
+    pub(crate) fn bar_warmup(&self) -> &BarWarmupBuffer {
+        &self.bar_warmup
     }
 
     pub(crate) fn next_group_response(
@@ -7147,7 +7155,42 @@ where
     T::queue(actor_id, event, handler)
 }
 
-/// Delivers to `actor` the live bars its completed `update_subscriptions` requests released.
+/// Queues a replay of each bar the completed `update_subscriptions` requests of `actor`
+/// released, under queued delivery, so each bar is a callback of its own.
+///
+/// Synchronous delivery replays them in [`handle_released_bars`].
+pub(crate) fn queue_released_bars<T>(actor: &T)
+where
+    T: DataActor + DataActorNative + Component + Debug + 'static,
+{
+    if !queued() {
+        return;
+    }
+    let actor_id = actor.core().actor_id().inner();
+
+    for replay in actor.core().bar_warmup.queue_replays() {
+        T::queue(actor_id, &replay, handle_released_bar::<T>);
+    }
+}
+
+// Delivers a replayed bar while it is still the next bar to replay
+fn handle_released_bar<T>(actor: &mut T, replay: &ReleasedBar)
+where
+    T: DataActor + DataActorNative + Component + ?Sized,
+{
+    let Some(current) = actor.core().bar_warmup.take_replay(replay) else {
+        return;
+    };
+
+    // The queued delivery clears the flag when the handler returns
+    if !current {
+        actor.core_mut().stale_delivery = true;
+    }
+    actor.handle_bar(&replay.bar);
+}
+
+/// Delivers to `actor` the live bars its completed `update_subscriptions` requests released
+/// that have no replay queued.
 ///
 /// A bar that arrived before the actor's last lifecycle transition skips author hooks, like a
 /// queued delivery admitted before it.
@@ -7155,11 +7198,9 @@ pub(crate) fn handle_released_bars<T>(actor: &mut T)
 where
     T: DataActor + DataActorNative + Component + ?Sized,
 {
-    while let Some((bar, current)) = actor.core().next_released_bar() {
-        let stale = actor.core().stale_delivery;
+    while let Some((bar, current)) = actor.core().bar_warmup.next_released() {
         actor.core_mut().stale_delivery = !current;
         StaleDelivery(&mut *actor).0.handle_bar(&bar);
-        actor.core_mut().stale_delivery = stale;
     }
 }
 

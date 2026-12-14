@@ -371,6 +371,14 @@ pub(super) fn failure() -> Option<DispatchError> {
         .flatten()
 }
 
+/// Returns the ordinal of the publication being delivered, the order of the callbacks it queues.
+pub(super) fn publication() -> Option<u64> {
+    DISPATCH
+        .try_with(|state| state.try_borrow().ok().and_then(|state| state.publication))
+        .ok()
+        .flatten()
+}
+
 pub(super) fn queued() -> bool {
     QUEUED.try_with(Cell::get).unwrap_or(false)
 }

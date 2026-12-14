@@ -9549,6 +9549,8 @@ struct BarWarmupActor {
     core: DataActorCore,
     log: WarmupLog,
     unsubscribe_on_response: Option<BarType>,
+    // Publishes the second minute's bar of the same bar type from `on_bar` for the first minute
+    republish: Option<(u64, u64)>,
 }
 
 nautilus_actor!(BarWarmupActor);
@@ -9558,6 +9560,12 @@ impl DataActor for BarWarmupActor {
         self.log
             .borrow_mut()
             .push(Warmup::Live(warmup_minute(bar.ts_event)));
+
+        if let Some((after, minute)) = self.republish
+            && warmup_minute(bar.ts_event) == after
+        {
+            publish_warmup_bar(bar.bar_type, minute);
+        }
         Ok(())
     }
 
@@ -9610,6 +9618,42 @@ impl ActorIndicator for BarWarmupIndicator {
         self.log
             .borrow_mut()
             .push(Warmup::Indicator(warmup_minute(bar.ts_event)));
+        Ok(())
+    }
+}
+
+// Fails the first update with the bar of `minute`, and logs nothing
+#[derive(Debug)]
+struct FailOnceIndicator {
+    minute: u64,
+    failed: Cell<bool>,
+}
+
+impl ActorIndicator for FailOnceIndicator {
+    fn key(&self) -> usize {
+        std::ptr::from_ref(self).addr()
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn initialized(&self) -> anyhow::Result<bool> {
+        Ok(true)
+    }
+
+    fn handle_quote(&self, _quote: &QuoteTick) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    fn handle_trade(&self, _trade: &TradeTick) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    fn handle_bar(&self, bar: &Bar) -> anyhow::Result<()> {
+        if warmup_minute(bar.ts_event) == self.minute && !self.failed.replace(true) {
+            anyhow::bail!("indicator failed");
+        }
         Ok(())
     }
 }
@@ -9675,6 +9719,7 @@ fn start_bar_warmup_actor(bar_types: &[BarType]) -> (Ustr, WarmupLog) {
         core: DataActorCore::new(DataActorConfig::default()),
         log: log.clone(),
         unsubscribe_on_response: None,
+        republish: None,
     };
     actor.register(trader_id(), clock(), cache()).unwrap();
     let indicator = Rc::new(BarWarmupIndicator { log: log.clone() });
@@ -10107,4 +10152,189 @@ fn test_update_subscriptions_bar_request_orders_queued_delivery() {
         *log.borrow(),
         [history(&[1, 2, 3]), completed(None), live(4), live(5)].concat()
     );
+}
+
+#[rstest]
+fn test_update_subscriptions_bar_queued_replay_takes_one_callback_per_bar() {
+    let bar_type = warmup_time_bar_type();
+    let other_bar_type = warmup_other_bar_type();
+    let (actor_id, log) = start_bar_warmup_actor(&[bar_type, other_bar_type]);
+    let request_id = request_warmup_bars(&actor_id, bar_type, true);
+    let other = request_warmup_bars(&actor_id, other_bar_type, true);
+    let queued_delivery = super::QueuedCallbackScope::enter();
+
+    publish_warmup_bar(bar_type, 4);
+    publish_warmup_bar(other_bar_type, 5);
+    msgbus::send_response(
+        &request_id,
+        &warmup_bars_response(request_id, bar_type, &[1]),
+    );
+    msgbus::send_response(&other, &warmup_bars_response(other, other_bar_type, &[2]));
+    let responses = super::drain_callbacks(2);
+    let after_responses = log.borrow().clone();
+    let replays = super::drain_callbacks(2);
+    drop(queued_delivery);
+
+    let responded = [
+        history(&[1]),
+        completed(None),
+        history(&[2]),
+        completed(None),
+    ]
+    .concat();
+    assert_eq!(responses, Ok(true));
+    assert_eq!(after_responses, responded);
+    assert_eq!(replays, Ok(false));
+    assert_eq!(*log.borrow(), [responded, live(4), live(5)].concat());
+}
+
+#[rstest]
+#[case::success(None)]
+#[case::failure(Some("venue unavailable"))]
+fn test_update_subscriptions_bar_hold_filling_behind_queued_final_response_reports_failure(
+    #[case] failure: Option<&str>,
+) {
+    let bar_type = warmup_time_bar_type();
+    let (actor_id, log) = start_bar_warmup_actor(&[bar_type]);
+    let request_id = request_warmup_bars(&actor_id, bar_type, true);
+    let queued_delivery = super::QueuedCallbackScope::enter();
+
+    match failure {
+        Some(reason) => msgbus::send_response_envelope(&DataResponseEnvelope::terminal(
+            request_id,
+            Some(reason.to_string()),
+        )),
+        None => msgbus::send_response(
+            &request_id,
+            &warmup_bars_response(request_id, bar_type, &[0]),
+        ),
+    }
+    fill_warmup_hold(bar_type);
+    let drained = super::drain_callbacks(4 * WARMUP_HOLD_LIMIT as usize);
+    drop(queued_delivery);
+
+    let log = log.borrow();
+    assert_eq!(drained, Ok(false));
+    let Warmup::Response(true, Some(reason)) = &log[0] else {
+        panic!("expected a failed final response first, was {:?}", log[0]);
+    };
+
+    // A queued failure keeps its own reason
+    if let Some(failure) = failure {
+        assert_eq!(reason, failure);
+    }
+    let delivered: Vec<_> = (1..=WARMUP_HOLD_LIMIT).flat_map(live).collect();
+    assert_eq!(log[1..], delivered);
+    let actor = get_actor_unchecked::<BarWarmupActor>(&actor_id);
+    assert!(!actor.core.is_pending_request(&request_id));
+}
+
+#[rstest]
+#[case::subscriber_publishes_during_fan_out(false, &[4, 6, 5])]
+#[case::actor_publishes_during_replay(true, &[4, 5, 6])]
+fn test_update_subscriptions_bar_replay_keeps_publication_order(
+    #[case] during_replay: bool,
+    #[case] expected_live: &[u64],
+    #[values(false, true)] queued: bool,
+) {
+    let bar_type = warmup_time_bar_type();
+    let (actor_id, log) = start_bar_warmup_actor(&[bar_type]);
+    let request_id = request_warmup_bars(&actor_id, bar_type, true);
+    let queued_delivery = queued.then(super::QueuedCallbackScope::enter);
+
+    if during_replay {
+        get_actor_unchecked::<BarWarmupActor>(&actor_id).republish = Some((4, 6));
+        publish_warmup_bar(bar_type, 4);
+    } else {
+        // A higher priority subscriber publishes bar 6 before the actor receives bar 4
+        let republish = TypedHandler::from(move |bar: &Bar| {
+            if warmup_minute(bar.ts_event) == 4 {
+                publish_warmup_bar(bar_type, 6);
+            }
+        });
+        msgbus::subscribe_bars(get_bars_topic(bar_type).into(), republish, Some(1));
+        publish_warmup_bar(bar_type, 4);
+    }
+    publish_warmup_bar(bar_type, 5);
+    msgbus::send_response(
+        &request_id,
+        &warmup_bars_response(request_id, bar_type, &[1]),
+    );
+    assert_eq!(super::drain_callbacks(64), Ok(false));
+    drop(queued_delivery);
+
+    let replayed = expected_live.iter().flat_map(|minute| live(*minute));
+    let expected: Vec<_> = [history(&[1]), completed(None)]
+        .concat()
+        .into_iter()
+        .chain(replayed)
+        .collect();
+    assert_eq!(*log.borrow(), expected);
+}
+
+#[rstest]
+#[case::response_hook(false)]
+#[case::callback_queued_before_replay(true)]
+fn test_update_subscriptions_bar_unsubscribe_cancels_queued_replay(#[case] later_callback: bool) {
+    let bar_type = warmup_time_bar_type();
+    let (actor_id, log) = start_bar_warmup_actor(&[bar_type]);
+    let request_id = request_warmup_bars(&actor_id, bar_type, true);
+    let other = request_warmup_bars(&actor_id, warmup_other_bar_type(), false);
+    let queued_delivery = super::QueuedCallbackScope::enter();
+
+    publish_warmup_bar(bar_type, 4);
+    msgbus::send_response(
+        &request_id,
+        &warmup_bars_response(request_id, bar_type, &[1]),
+    );
+    msgbus::send_response_envelope(&DataResponseEnvelope::terminal(other, None));
+
+    if later_callback {
+        assert_eq!(super::drain_callbacks(1), Ok(true));
+    }
+    get_actor_unchecked::<BarWarmupActor>(&actor_id).unsubscribe_on_response = Some(bar_type);
+    assert_eq!(super::drain_callbacks(64), Ok(false));
+    drop(queued_delivery);
+
+    assert_eq!(
+        *log.borrow(),
+        [history(&[1]), completed(None), completed(None)].concat()
+    );
+}
+
+#[rstest]
+fn test_update_subscriptions_bar_indicator_failure_keeps_later_live_copies(
+    #[values(false, true)] queued: bool,
+) {
+    let bar_type = warmup_time_bar_type();
+    let (actor_id, log) = start_bar_warmup_actor(&[bar_type]);
+    let failing = Rc::new(FailOnceIndicator {
+        minute: 2,
+        failed: Cell::new(false),
+    });
+    get_actor_unchecked::<BarWarmupActor>(&actor_id)
+        .core_mut()
+        .register_indicator_for_bars(bar_type, failing);
+    let request_id = request_warmup_bars(&actor_id, bar_type, true);
+    let queued_delivery = queued.then(super::QueuedCallbackScope::enter);
+
+    for minute in [1, 2, 3] {
+        publish_warmup_bar(bar_type, minute);
+    }
+    msgbus::send_response(
+        &request_id,
+        &warmup_bars_response(request_id, bar_type, &[1, 2, 3]),
+    );
+    assert_eq!(super::drain_callbacks(64), Ok(false));
+    drop(queued_delivery);
+
+    // The batch stops at bar 2, which the failing indicator never received
+    let expected = [
+        vec![Warmup::Indicator(1), Warmup::Indicator(2)],
+        completed(None),
+        live(2),
+        live(3),
+    ]
+    .concat();
+    assert_eq!(*log.borrow(), expected);
 }

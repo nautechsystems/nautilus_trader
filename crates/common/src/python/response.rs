@@ -32,7 +32,7 @@ use nautilus_core::{
     },
 };
 use nautilus_model::{
-    data::{Bar, CustomData},
+    data::CustomData,
     identifiers::ClientId,
     python::{data::PyNautilusDataType, instruments::instrument_any_to_pyobject},
 };
@@ -46,8 +46,8 @@ use ustr::Ustr;
 
 use crate::{
     actor::{
-        DataActor, DataActorNative, ResponseScope, callbacks_queued,
-        data_actor::handle_released_bars,
+        BarWarmupBuffer, DataActor, DataActorNative, ResponseScope, callbacks_queued,
+        data_actor::{handle_released_bars, queue_released_bars},
         indicators::Indicators,
         registry::{ActorEntry, DetachedCallback, try_get_actor_unchecked},
     },
@@ -176,9 +176,10 @@ where
             return;
         }
 
-        let Some((mut scope, instance)) = prepare_response::<T>(actor_id, envelope) else {
+        let Some((mut scope, instance, failure)) = prepare_response::<T>(actor_id, envelope) else {
             return;
         };
+        let envelope = failure.as_ref().unwrap_or(envelope);
 
         Python::attach(|py| {
             let wrapper = PyDataResponse::new(envelope.clone());
@@ -457,10 +458,15 @@ fn dispatch_completion(
     }
 }
 
+// Also returns the hold failure that replaces a successful final `envelope`
 fn prepare_response<T>(
     actor_id: Ustr,
     envelope: &DataResponseEnvelope,
-) -> Option<(ResponseScope, Option<Py<PyAny>>)>
+) -> Option<(
+    ResponseScope,
+    Option<Py<PyAny>>,
+    Option<DataResponseEnvelope>,
+)>
 where
     T: DataActor + HookOwner + Debug + 'static,
 {
@@ -469,17 +475,27 @@ where
         return None;
     };
 
-    let scope = actor.core().begin_response(envelope.correlation_id())?;
-    update_indicators(actor.core().indicators(), envelope);
+    let core = actor.core();
+    let failure = core.bar_warmup().failure(envelope);
+    let envelope = failure.as_ref().unwrap_or(envelope);
+    let scope = core.begin_response(envelope.correlation_id())?;
+    update_indicators(core.indicators(), core.bar_warmup(), envelope);
     let instance = upgrade_instance(actor.instance().as_deref(), actor_id);
-    Some((scope, instance))
+    Some((scope, instance, failure))
 }
 
-fn update_indicators(indicators: &Indicators, envelope: &DataResponseEnvelope) {
+fn update_indicators(
+    indicators: &Indicators,
+    warmup: &BarWarmupBuffer,
+    envelope: &DataResponseEnvelope,
+) {
     let result = match envelope.response() {
         Some(DataResponse::Quotes(r)) => indicators.handle_quotes(&r.data),
         Some(DataResponse::Trades(r)) => indicators.handle_trades(&r.data),
-        Some(DataResponse::Bars(r)) => indicators.handle_bars(&r.data),
+        Some(DataResponse::Bars(r)) => {
+            let _history = warmup.history(*envelope.correlation_id());
+            warmup.handle_history(indicators, &r.data)
+        }
         _ => Ok(()),
     };
 
@@ -552,15 +568,12 @@ enum ResponseStage {
     Payload,
     Completion,
     Callback,
-    Release,
     Groups,
     GroupCallback,
 }
 
 enum ResponseInvocation {
-    Indicators(Box<Indicators>),
-    // Updates indicators with released bars that arrived before the last lifecycle transition
-    StaleBars(Box<Indicators>, Vec<Bar>),
+    Indicators(Box<Indicators>, BarWarmupBuffer),
     Payload,
     Completion,
     Callback,
@@ -584,6 +597,10 @@ where
         loop {
             match self.stage {
                 ResponseStage::Begin => {
+                    // A request whose hold filled completes with that failure
+                    if let Some(failure) = core.bar_warmup().failure(&self.envelope) {
+                        self.envelope = failure;
+                    }
                     self.scope = Some(core.begin_response(self.envelope.correlation_id())?);
                     self.instance = actor.instance();
                     self.stage = ResponseStage::Payload;
@@ -597,7 +614,8 @@ where
                         )
                     ) {
                         let indicators = Box::new(core.indicators().clone());
-                        return Some(ResponseInvocation::Indicators(indicators));
+                        let warmup = core.bar_warmup().clone();
+                        return Some(ResponseInvocation::Indicators(indicators, warmup));
                     }
                 }
                 ResponseStage::Payload => {
@@ -612,6 +630,7 @@ where
                 ResponseStage::Completion => {
                     let scope = self.scope.as_ref()?;
                     if core.complete_request(&self.envelope, scope) {
+                        queue_released_bars(&*actor);
                         self.stage = ResponseStage::Callback;
                         return Some(ResponseInvocation::Completion);
                     }
@@ -620,33 +639,13 @@ where
                 }
                 ResponseStage::Callback => {
                     let scope = self.scope.as_ref()?;
-                    self.stage = ResponseStage::Release;
+                    self.stage = ResponseStage::Groups;
 
                     if self.callback.is_some()
                         && self.envelope.completed()
                         && core.is_response_current(scope)
                     {
                         return Some(ResponseInvocation::Callback);
-                    }
-                }
-                ResponseStage::Release => {
-                    self.stage = ResponseStage::Groups;
-                    let mut stale = Vec::new();
-
-                    // The hold took every bar of its types published since it opened, so none queued
-                    // ahead of the response can overtake these. Bars from before the last lifecycle
-                    // transition come first and update indicators only, like stale queued deliveries
-                    while let Some((bar, current)) = core.next_released_bar() {
-                        if current {
-                            T::queue(self.actor_id, &bar, T::handle_bar);
-                        } else {
-                            stale.push(bar);
-                        }
-                    }
-
-                    if !stale.is_empty() {
-                        let indicators = Box::new(core.indicators().clone());
-                        return Some(ResponseInvocation::StaleBars(indicators, stale));
                     }
                 }
                 ResponseStage::Groups => {
@@ -698,16 +697,9 @@ where
         };
 
         Python::attach(|py| match invocation {
-            ResponseInvocation::Indicators(indicators) => {
+            ResponseInvocation::Indicators(indicators, warmup) => {
                 if request_current() {
-                    update_indicators(&indicators, &self.envelope);
-                }
-            }
-            ResponseInvocation::StaleBars(indicators, bars) => {
-                for bar in &bars {
-                    if let Err(e) = indicators.handle_bar(bar) {
-                        log::error!("Held bar indicator update failed: {e}");
-                    }
+                    update_indicators(&indicators, &warmup, &self.envelope);
                 }
             }
             ResponseInvocation::Payload => {

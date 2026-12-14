@@ -43,7 +43,7 @@ use ustr::Ustr;
 
 use crate::{
     actor::{
-        Actor, CallbackPayload, DataActorNative,
+        Actor, CallbackPayload, DataActorNative, ReleasedBar,
         data_actor::{DataActorCore, log_error, log_not_running, log_received},
         indicators::SharedActorIndicator,
         registry::{DetachedCallback, actor_exists, reserve_actor_detached},
@@ -95,6 +95,7 @@ where
 pub struct DataDelivery {
     event: DataEvent,
     stage: DataStage,
+    replay: Option<ReleasedBar>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -109,10 +110,16 @@ impl DataDelivery {
     /// Copies `payload` for delivery, or returns `None` when its type has no data hook.
     #[must_use]
     pub fn new<E: CallbackPayload>(payload: &E) -> Option<Self> {
-        let event = DataEvent::new(payload)?;
+        let replay = (payload as &dyn Any).downcast_ref::<ReleasedBar>().copied();
+        let event = match replay {
+            Some(replay) => DataEvent::Bar(replay.bar),
+            None => DataEvent::new(payload)?,
+        };
+
         Some(Self {
             event,
             stage: DataStage::Indicators,
+            replay,
         })
     }
 
@@ -134,8 +141,18 @@ impl DataDelivery {
         maintain: impl FnOnce(&mut T, &DataEvent) -> bool,
     ) -> Option<DataInvocation> {
         if self.stage == DataStage::Indicators {
-            log_received(&self.event.payload());
             self.stage = DataStage::Hook;
+
+            // A held bar replays only while it is the next to replay, and reaches the hook only if
+            // it arrived after the component's last lifecycle transition
+            if let Some(replay) = self.replay.take() {
+                match component.core().bar_warmup().take_replay(&replay) {
+                    Some(true) => {}
+                    Some(false) => self.stage = DataStage::Complete,
+                    None => return None,
+                }
+            }
+            log_received(&self.event.payload());
             let indicators = self.event.indicators(component.core());
             if !indicators.is_empty() {
                 return Some(DataInvocation::Indicators(indicators));

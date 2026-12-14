@@ -9681,6 +9681,16 @@ class BarWarmupIndicator:
     def handle_bar(self, bar):
         self.events.append(("indicator", bar.ts_event // MINUTE))
 
+class FailOnceIndicator:
+    initialized = True
+    def __init__(self, minute):
+        self.minute = minute
+        self.failed = False
+    def handle_bar(self, bar):
+        if bar.ts_event // MINUTE == self.minute and not self.failed:
+            self.failed = True
+            raise ValueError("indicator failed")
+
 def unsubscribe_on_response(actor, bar_type):
     AFTER_RESPONSE.append(lambda: actor.unsubscribe_bars(bar_type))
 
@@ -9939,6 +9949,168 @@ def released(first, last):
             assert!(first.get_item(1).unwrap().extract::<bool>().unwrap());
             assert!(!first.get_item(2).unwrap().is_none());
             assert!(rest.eq(released).unwrap());
+        });
+    }
+
+    #[rstest]
+    fn test_python_update_subscriptions_bar_hold_filling_behind_queued_success_reports_failure(
+        clock: Rc<RefCell<VirtualClock>>,
+        cache: Rc<RefCell<Cache>>,
+        trader_id: TraderId,
+        bar_type: BarType,
+    ) {
+        // The documented hold limit for one bar type
+        const HOLD_LIMIT: u64 = 10_000;
+
+        Python::initialize();
+        Python::attach(|py| {
+            let (actor, module, events) =
+                start_python_bar_warmup(py, clock, cache, trader_id, bar_type);
+            let root = request_python_warmup_bars(py, &actor, bar_type);
+            let response = DataResponse::Bars(BarsResponse::new(
+                root,
+                ClientId::new("HISTORY"),
+                bar_type,
+                vec![python_warmup_bar(bar_type, 0)],
+                None,
+                None,
+                UnixNanos::from(47),
+                None,
+            ));
+            let topic = get_bars_topic(bar_type);
+            let queued_delivery = QueuedCallbackScope::enter();
+
+            msgbus::send_response_envelope(&DataResponseEnvelope::new(response, true, None));
+            for minute in 1..=HOLD_LIMIT {
+                msgbus::publish_bar(topic, &python_warmup_bar(bar_type, minute));
+            }
+            let pending = drain_callbacks(8 * HOLD_LIMIT as usize);
+            drop(queued_delivery);
+
+            let first = events.get_item(0).unwrap();
+            let released = module
+                .getattr("released")
+                .unwrap()
+                .call1((1, HOLD_LIMIT))
+                .unwrap();
+            let rest = events
+                .get_item(pyo3::types::PySlice::new(py, 1, isize::MAX, 1))
+                .unwrap();
+            assert_eq!(pending, Ok(false));
+            assert_eq!(first.get_item(0).unwrap().to_string(), "response");
+            assert!(first.get_item(1).unwrap().extract::<bool>().unwrap());
+            assert!(!first.get_item(2).unwrap().is_none());
+            assert!(rest.eq(released).unwrap());
+        });
+    }
+
+    #[rstest]
+    fn test_python_update_subscriptions_bar_unsubscribe_cancels_queued_replay(
+        clock: Rc<RefCell<VirtualClock>>,
+        cache: Rc<RefCell<Cache>>,
+        trader_id: TraderId,
+        bar_type: BarType,
+    ) {
+        Python::initialize();
+        Python::attach(|py| {
+            let (actor, module, events) =
+                start_python_bar_warmup(py, clock, cache, trader_id, bar_type);
+            let root = request_python_warmup_bars(py, &actor, bar_type);
+            let other_bar_type = BarType::from_str("GBP/USD.SIM-1-MINUTE-LAST-INTERNAL").unwrap();
+            let other: UUID4 = actor
+                .bind(py)
+                .call_method1("request_bars", (other_bar_type,))
+                .unwrap()
+                .extract::<String>()
+                .unwrap()
+                .parse()
+                .unwrap();
+            let response = DataResponse::Bars(BarsResponse::new(
+                root,
+                ClientId::new("HISTORY"),
+                bar_type,
+                vec![python_warmup_bar(bar_type, 1)],
+                None,
+                None,
+                UnixNanos::from(47),
+                None,
+            ));
+            let queued_delivery = QueuedCallbackScope::enter();
+
+            msgbus::publish_bar(get_bars_topic(bar_type), &python_warmup_bar(bar_type, 4));
+            msgbus::send_response_envelope(&DataResponseEnvelope::new(response, true, None));
+            msgbus::send_response_envelope(&DataResponseEnvelope::terminal(other, None));
+            let first = drain_callbacks(1);
+            // The response to the other request, queued ahead of the replay, unsubscribes
+            module
+                .getattr("unsubscribe_on_response")
+                .unwrap()
+                .call1((actor.bind(py), bar_type))
+                .unwrap();
+            let rest = drain_callbacks(64);
+            drop(queued_delivery);
+
+            assert_eq!(first, Ok(true));
+            assert_eq!(rest, Ok(false));
+            assert_eq!(
+                events.repr().unwrap().to_string(),
+                "[('indicator', 1), ('history', [1]), ('response', True, None), \
+                 ('response', True, None)]"
+            );
+        });
+    }
+
+    #[rstest]
+    fn test_python_update_subscriptions_bar_indicator_failure_keeps_later_live_copies(
+        #[values(false, true)] queued: bool,
+        clock: Rc<RefCell<VirtualClock>>,
+        cache: Rc<RefCell<Cache>>,
+        trader_id: TraderId,
+        bar_type: BarType,
+    ) {
+        Python::initialize();
+        Python::attach(|py| {
+            let (actor, module, events) =
+                start_python_bar_warmup(py, clock, cache, trader_id, bar_type);
+            let failing = module
+                .getattr("FailOnceIndicator")
+                .unwrap()
+                .call1((2,))
+                .unwrap();
+            actor
+                .bind(py)
+                .call_method1("register_indicator_for_bars", (bar_type, &failing))
+                .unwrap();
+            let root = request_python_warmup_bars(py, &actor, bar_type);
+            let response = DataResponse::Bars(BarsResponse::new(
+                root,
+                ClientId::new("HISTORY"),
+                bar_type,
+                [1, 2, 3]
+                    .map(|minute| python_warmup_bar(bar_type, minute))
+                    .to_vec(),
+                None,
+                None,
+                UnixNanos::from(47),
+                None,
+            ));
+            let envelope = DataResponseEnvelope::new(response, true, None);
+            let topic = get_bars_topic(bar_type);
+
+            respond(queued, || {
+                for minute in [1, 2, 3] {
+                    msgbus::publish_bar(topic, &python_warmup_bar(bar_type, minute));
+                }
+                msgbus::send_response_envelope(&envelope);
+            });
+
+            // The history update stops at bar 2, which the failing indicator never received
+            assert_eq!(
+                events.repr().unwrap().to_string(),
+                "[('indicator', 1), ('indicator', 2), ('history', [1, 2, 3]), \
+                 ('response', True, None), ('indicator', 2), ('live', 2), ('indicator', 3), \
+                 ('live', 3)]"
+            );
         });
     }
 }

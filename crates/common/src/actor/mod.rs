@@ -52,6 +52,8 @@ pub(crate) use dispatch::{SendChainContext, collect_command_contexts};
 pub(crate) use requests::ResponseScope;
 #[doc(hidden)]
 pub use storage::Payload as CallbackPayload;
+#[cfg(feature = "python")]
+pub(crate) use warmup_buffer::{BarWarmupBuffer, ReleasedBar};
 
 pub use crate::component::Component;
 
