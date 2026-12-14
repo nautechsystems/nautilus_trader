@@ -1092,10 +1092,11 @@ proxy.
 | Option subscriptions          | 2,000 arguments per connection        | Rejected before subscription state changes    |
 
 The UID limiter includes the documented lower-rate account and user routes, 50-request read
-routes, product-specific order routes, cancel-all limits, and weighted batch operations. Withdrawal
-history allows 300 requests per rolling minute. Each withdrawal-history attempt budgets one extra
-minute for a quota wait. HTTP and trade WebSocket responses update the configured UID limit from
-`X-Bapi-Limit`, track
+routes, product-specific order routes, cancel-all limits, and weighted batch operations. Within one
+process, transaction-log requests that use the same API key and environment share one
+25-request-per-second quota whatever their category filter. Withdrawal history allows 300 requests
+per rolling minute. Each withdrawal-history attempt budgets one extra minute for a quota wait. HTTP
+and trade WebSocket responses update the configured UID limit from `X-Bapi-Limit`, track
 `X-Bapi-Limit-Status`, and honor a future `X-Bapi-Limit-Reset-Timestamp` when the remaining count
 reaches zero.
 

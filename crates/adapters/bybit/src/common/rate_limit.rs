@@ -196,6 +196,7 @@ impl SlidingWindows {
         }
     }
 
+    #[expect(clippy::too_many_arguments)]
     fn observe(
         &self,
         key: &LimitKey,
@@ -204,6 +205,7 @@ impl SlidingWindows {
         limit: u32,
         remaining: u32,
         reset_timestamp_ms: Option<i64>,
+        wall_clock_ms: impl FnOnce() -> i64,
     ) {
         if limit == 0 {
             return;
@@ -231,7 +233,7 @@ impl SlidingWindows {
         if remaining == 0
             && let Some(reset_timestamp_ms) = reset_timestamp_ms
         {
-            let now_ms = jiff::Timestamp::now().as_millisecond();
+            let now_ms = wall_clock_ms();
             if reset_timestamp_ms > now_ms {
                 window.blocked_until =
                     Some(now + Duration::from_millis((reset_timestamp_ms - now_ms) as u64));
@@ -345,6 +347,25 @@ impl BybitRateLimiter {
         remaining: u32,
         reset_timestamp_ms: Option<i64>,
     ) {
+        self.observe_account_with_clock(
+            endpoint,
+            category,
+            limit,
+            remaining,
+            reset_timestamp_ms,
+            || jiff::Timestamp::now().as_millisecond(),
+        );
+    }
+
+    fn observe_account_with_clock(
+        &self,
+        endpoint: &str,
+        category: Option<BybitProductType>,
+        limit: u32,
+        remaining: u32,
+        reset_timestamp_ms: Option<i64>,
+        wall_clock_ms: impl FnOnce() -> i64,
+    ) {
         if let Some(scope) = &self.account_scope {
             let (route, configured_limit, period) = account_limit(endpoint, category);
             self.limits.observe(
@@ -357,6 +378,7 @@ impl BybitRateLimiter {
                 limit,
                 remaining,
                 reset_timestamp_ms,
+                wall_clock_ms,
             );
         }
     }
@@ -579,7 +601,10 @@ fn account_limit(endpoint: &str, category: Option<BybitProductType>) -> (String,
         | "/v5/user/submembers"
         | "/v5/user/update-api"
         | "/v5/user/update-sub-api" => 5,
-        "/v5/account/transaction-log" => 25,
+        // One UID quota covers the transaction log, so every category filter shares one route
+        "/v5/account/transaction-log" => {
+            return (endpoint.to_string(), 25, Duration::from_secs(1));
+        }
         "/v5/account/info"
         | "/v5/account/wallet-balance"
         | "/v5/execution/list"
@@ -783,7 +808,7 @@ mod tests {
     async fn observed_limit_changes_subsequent_waits() {
         let windows = SlidingWindows::default();
         let key = test_key("observed-orders");
-        windows.observe(&key, 10, Duration::from_secs(1), 2, 0, None);
+        windows.observe(&key, 10, Duration::from_secs(1), 2, 0, None, || 0);
 
         let reservation = [Reservation {
             key: &key,
@@ -802,7 +827,7 @@ mod tests {
     fn authoritative_limit_is_retained() {
         let windows = SlidingWindows::default();
         let key = test_key("authoritative-orders");
-        windows.observe(&key, 10, Duration::from_secs(1), 20, 19, None);
+        windows.observe(&key, 10, Duration::from_secs(1), 20, 19, None, || 0);
         let observed_limit = windows
             .windows
             .lock()
@@ -817,6 +842,8 @@ mod tests {
     #[case("/v5/account/repay", None, 1)]
     #[case("/v5/account/fee-rate", None, 5)]
     #[case("/v5/account/transaction-log", None, 25)]
+    #[case("/v5/account/transaction-log", Some(BybitProductType::Linear), 25)]
+    #[case("/v5/account/transaction-log", Some(BybitProductType::Spot), 25)]
     #[case("/v5/account/set-margin-mode", None, 5)]
     #[case("/v5/asset/withdraw/create", None, 5)]
     #[case("/v5/user/escrow_sub_members", None, 5)]
@@ -880,6 +907,108 @@ mod tests {
 
         limiter.acquire_http(endpoint, None, 1, true).await.unwrap();
         assert_eq!(start.elapsed(), Duration::from_mins(1));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn transaction_log_filters_share_one_quota() {
+        let endpoint = "/v5/account/transaction-log";
+        let base_url = "https://transaction-log-quota.invalid";
+        let limiter = BybitRateLimiter::for_http(base_url, Some("test-key"), None);
+        let filters = [
+            None,
+            Some(BybitProductType::Linear),
+            Some(BybitProductType::Spot),
+            Some(BybitProductType::Option),
+            Some(BybitProductType::Inverse),
+        ];
+        let start = tokio::time::Instant::now();
+
+        let requests =
+            (0..25).map(|i| limiter.acquire_http(endpoint, filters[i % filters.len()], 1, true));
+
+        for result in futures_util::future::join_all(requests).await {
+            result.unwrap();
+        }
+        assert_eq!(start.elapsed(), Duration::ZERO);
+
+        let other_key = BybitRateLimiter::for_http(base_url, Some("other-key"), None);
+        other_key
+            .acquire_http(endpoint, None, 1, true)
+            .await
+            .unwrap();
+        assert_eq!(start.elapsed(), Duration::ZERO);
+
+        let waiting = limiter.acquire_http(endpoint, Some(BybitProductType::Linear), 1, true);
+        tokio::pin!(waiting);
+        assert!(futures_util::poll!(&mut waiting).is_pending());
+        tokio::time::advance(Duration::from_millis(999)).await;
+        assert!(futures_util::poll!(&mut waiting).is_pending());
+        tokio::time::advance(Duration::from_millis(1)).await;
+        waiting.await.unwrap();
+        assert_eq!(start.elapsed(), Duration::from_secs(1));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn transaction_log_headers_apply_to_every_filter() {
+        let endpoint = "/v5/account/transaction-log";
+        let limiter = BybitRateLimiter::for_http(
+            "https://transaction-log-headers.invalid",
+            Some("test-key"),
+            None,
+        );
+        let start = tokio::time::Instant::now();
+
+        limiter.observe_account(endpoint, Some(BybitProductType::Linear), 25, 0, None);
+        let unfiltered = limiter.acquire_http(endpoint, None, 1, true);
+        tokio::pin!(unfiltered);
+        assert!(futures_util::poll!(&mut unfiltered).is_pending());
+        tokio::time::advance(Duration::from_secs(1)).await;
+        unfiltered.await.unwrap();
+        assert_eq!(start.elapsed(), Duration::from_secs(1));
+
+        let now_ms = 1_765_000_000_000;
+        limiter.observe_account_with_clock(endpoint, None, 25, 0, Some(now_ms + 2_000), || now_ms);
+        let observed = tokio::time::Instant::now();
+        let filtered = limiter.acquire_http(endpoint, Some(BybitProductType::Spot), 1, true);
+        tokio::pin!(filtered);
+        assert!(futures_util::poll!(&mut filtered).is_pending());
+        tokio::time::advance(Duration::from_millis(1_999)).await;
+        assert!(futures_util::poll!(&mut filtered).is_pending());
+        tokio::time::advance(Duration::from_millis(1)).await;
+        filtered.await.unwrap();
+        assert_eq!(observed.elapsed(), Duration::from_secs(2));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn order_routes_keep_category_quotas() {
+        let endpoint = "/v5/order/create";
+        let limiter = BybitRateLimiter::for_http(
+            "https://order-category-quota.invalid",
+            Some("test-key"),
+            None,
+        );
+        let start = tokio::time::Instant::now();
+
+        for _ in 0..10 {
+            limiter
+                .acquire_http(endpoint, Some(BybitProductType::Linear), 1, true)
+                .await
+                .unwrap();
+        }
+
+        for _ in 0..20 {
+            limiter
+                .acquire_http(endpoint, Some(BybitProductType::Spot), 1, true)
+                .await
+                .unwrap();
+        }
+        assert_eq!(start.elapsed(), Duration::ZERO);
+
+        let waiting = limiter.acquire_http(endpoint, Some(BybitProductType::Linear), 1, true);
+        tokio::pin!(waiting);
+        assert!(futures_util::poll!(&mut waiting).is_pending());
+        tokio::time::advance(Duration::from_secs(1)).await;
+        waiting.await.unwrap();
     }
 
     #[rstest::rstest]
