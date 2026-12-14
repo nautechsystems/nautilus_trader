@@ -12,6 +12,25 @@ Released on TBD (UTC).
 
 ### Internal Improvements
 
+- Upgraded `cargo-deny` tool to v0.22.3
+- Upgraded `cargo-hack` tool to v0.6.48
+- Upgraded `cargo-llvm-cov` tool to v0.9.4
+- Upgraded `cargo-vet` tool to v0.10.4
+- Upgraded `prek` tool to v0.6.1
+- Upgraded `socket-cli` tool to v1.23.0
+- Upgraded `uv` tool to v0.13.13
+- Upgraded `hadolint` pre-commit hook to v2.16.1
+- Upgraded `mermaid-lint` pre-commit hook to v0.68.0
+- Upgraded `ruff` pre-commit hook to v0.17.7
+- Upgraded `uv` pre-commit hook to v0.13.13
+- Upgraded `ahash` crate to v0.8.17
+- Upgraded `alloy` crate to v2.8.0
+- Upgraded `hyper` crate to v1.13.1
+- Upgraded `hyper-util` crate to v0.1.22
+- Upgraded `rand` crate to v0.10.5
+- Upgraded `rcgen` crate to v0.14.12
+- Upgraded `serde` crate to v1.0.230
+
 ### Documentation Updates
 
 ### Deprecations

@@ -1,6 +1,6 @@
 version = 1
 repository = "https://github.com/nautechsystems/nautilus_engineering"
-revision = "30ebab9baa63e0d6e084995d93da530ba66b45bd"
+revision = "b8ef69781a04308fe3cb471ea50d903fa82cb720"
 manifest_sha256 = "8689b59a2c9458bdf1a6141a7d95d30934fbd5892c78d6430c055f464b62e471"
 marker_file = ".nautilus-engineering.syncing"
 profiles = ["sync"]
@@ -44,7 +44,7 @@ executable = false
 [[file]]
 artifact = "shared-tool-catalog"
 path = ".nautilus-engineering/tools.toml"
-sha256 = "af5879ffc13630d779736d6f5358429371c0333f1fdb5e911be79fde0c6ee554"
+sha256 = "05253f62b861bfa7d541899c8e14411b5cf51d2ce7de41854a150a1f9827d6f3"
 executable = false
 
 [[file]]

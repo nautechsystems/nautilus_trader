@@ -1244,10 +1244,9 @@ jobs:
         run: rustup toolchain install "$(bash scripts/tool-version.sh nightly)" --profile minimal
 
       - name: Install cargo-hack
-        # https://github.com/taiki-e/install-action
-        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
-        with:
-          tool: cargo-hack
+        run: |
+          version="$(bash scripts/cargo-tool-version.sh cargo-hack)"
+          cargo install --locked --force --version "$version" cargo-hack
 
       - name: Run check-docsrs
         run: make check-docsrs

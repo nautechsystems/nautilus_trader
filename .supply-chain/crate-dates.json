@@ -4,9 +4,9 @@
       "published": "2025-06-09T22:31:53.608434Z",
       "verified_at": "2026-09-13T06:09:27Z"
     },
-    "ahash@0.8.16": {
-      "published": "2026-12-05T06:27:52.137927Z",
-      "verified_at": "2026-12-08T22:50:51Z"
+    "ahash@0.8.17": {
+      "published": "2026-12-10T07:50:45.111494Z",
+      "verified_at": "2026-12-14T04:56:05Z"
     },
     "aho-corasick@1.1.5": {
       "published": "2026-08-03T11:44:11.111398Z",
@@ -28,17 +28,17 @@
       "published": "2026-11-24T13:38:12.811656Z",
       "verified_at": "2026-11-27T22:56:34Z"
     },
-    "alloy-consensus-any@2.7.0": {
-      "published": "2026-12-01T11:24:35.881622Z",
-      "verified_at": "2026-12-05T10:04:16Z"
+    "alloy-consensus-any@2.8.0": {
+      "published": "2026-12-08T09:09:04.541146Z",
+      "verified_at": "2026-12-14T04:56:05Z"
     },
-    "alloy-consensus@2.7.0": {
-      "published": "2026-12-01T11:24:28.294950Z",
-      "verified_at": "2026-12-05T10:04:16Z"
+    "alloy-consensus@2.8.0": {
+      "published": "2026-12-08T09:08:56.065152Z",
+      "verified_at": "2026-12-14T04:56:05Z"
     },
-    "alloy-contract@2.7.0": {
-      "published": "2026-12-01T11:25:42.098855Z",
-      "verified_at": "2026-12-05T10:04:16Z"
+    "alloy-contract@2.8.0": {
+      "published": "2026-12-08T09:10:23.509072Z",
+      "verified_at": "2026-12-14T04:56:05Z"
     },
     "alloy-core@1.7.3": {
       "published": "2026-09-10T17:48:16.136424Z",
@@ -68,37 +68,37 @@
       "published": "2026-11-09T12:06:44.038707Z",
       "verified_at": "2026-11-21T23:02:06Z"
     },
-    "alloy-eips@2.7.0": {
-      "published": "2026-12-01T11:24:22.645938Z",
-      "verified_at": "2026-12-05T10:04:16Z"
+    "alloy-eips@2.8.0": {
+      "published": "2026-12-08T09:08:50.259781Z",
+      "verified_at": "2026-12-14T04:56:05Z"
     },
-    "alloy-ens@2.7.0": {
-      "published": "2026-12-01T11:25:44.288283Z",
-      "verified_at": "2026-12-05T10:04:16Z"
+    "alloy-ens@2.8.0": {
+      "published": "2026-12-08T09:10:26.17753Z",
+      "verified_at": "2026-12-14T04:56:05Z"
     },
     "alloy-json-abi@1.7.3": {
       "published": "2026-09-10T17:47:56.329745Z",
       "verified_at": "2026-09-13T23:01:44Z"
     },
-    "alloy-json-rpc@2.7.0": {
-      "published": "2026-12-01T11:24:11.004732Z",
-      "verified_at": "2026-12-05T10:04:16Z"
+    "alloy-json-rpc@2.8.0": {
+      "published": "2026-12-08T09:08:35.518821Z",
+      "verified_at": "2026-12-14T04:56:05Z"
     },
-    "alloy-network-primitives@2.7.0": {
-      "published": "2026-12-01T11:24:37.895699Z",
-      "verified_at": "2026-12-05T10:04:16Z"
+    "alloy-network-primitives@2.8.0": {
+      "published": "2026-12-08T09:09:07.156223Z",
+      "verified_at": "2026-12-14T04:56:05Z"
     },
-    "alloy-network@2.7.0": {
-      "published": "2026-12-01T11:25:11.838332Z",
-      "verified_at": "2026-12-05T10:04:16Z"
+    "alloy-network@2.8.0": {
+      "published": "2026-12-08T09:09:47.699782Z",
+      "verified_at": "2026-12-14T04:56:05Z"
     },
     "alloy-primitives@1.7.3": {
       "published": "2026-09-10T17:47:49.926942Z",
       "verified_at": "2026-09-13T23:01:44Z"
     },
-    "alloy-provider@2.7.0": {
-      "published": "2026-12-01T11:25:39.441466Z",
-      "verified_at": "2026-12-05T10:04:16Z"
+    "alloy-provider@2.8.0": {
+      "published": "2026-12-08T09:10:20.583362Z",
+      "verified_at": "2026-12-14T04:56:05Z"
     },
     "alloy-rlp-derive@0.3.17": {
       "published": "2026-10-27T21:49:41.330867Z",
@@ -108,29 +108,29 @@
       "published": "2026-10-27T21:49:43.933295Z",
       "verified_at": "2026-10-30T21:56:58Z"
     },
-    "alloy-rpc-client@2.7.0": {
-      "published": "2026-12-01T11:25:37.211120Z",
-      "verified_at": "2026-12-05T10:04:16Z"
+    "alloy-rpc-client@2.8.0": {
+      "published": "2026-12-08T09:10:17.672501Z",
+      "verified_at": "2026-12-14T04:56:05Z"
     },
-    "alloy-rpc-types-any@2.7.0": {
-      "published": "2026-12-01T11:25:03.336924Z",
-      "verified_at": "2026-12-05T10:04:16Z"
+    "alloy-rpc-types-any@2.8.0": {
+      "published": "2026-12-08T09:09:37.232727Z",
+      "verified_at": "2026-12-14T04:56:05Z"
     },
-    "alloy-rpc-types-eth@2.7.0": {
-      "published": "2026-12-01T11:24:56.338140Z",
-      "verified_at": "2026-12-05T10:04:16Z"
+    "alloy-rpc-types-eth@2.8.0": {
+      "published": "2026-12-08T09:09:28.854433Z",
+      "verified_at": "2026-12-14T04:56:05Z"
     },
-    "alloy-serde@2.7.0": {
-      "published": "2026-12-01T11:24:14.847322Z",
-      "verified_at": "2026-12-05T10:04:16Z"
+    "alloy-serde@2.8.0": {
+      "published": "2026-12-08T09:08:40.61081Z",
+      "verified_at": "2026-12-14T04:56:05Z"
     },
-    "alloy-signer-local@2.7.0": {
-      "published": "2026-12-01T11:25:25.464405Z",
-      "verified_at": "2026-12-05T10:04:16Z"
+    "alloy-signer-local@2.8.0": {
+      "published": "2026-12-08T09:10:04.306421Z",
+      "verified_at": "2026-12-14T04:56:05Z"
     },
-    "alloy-signer@2.7.0": {
-      "published": "2026-12-01T11:24:16.918898Z",
-      "verified_at": "2026-12-05T10:04:16Z"
+    "alloy-signer@2.8.0": {
+      "published": "2026-12-08T09:08:42.739557Z",
+      "verified_at": "2026-12-14T04:56:05Z"
     },
     "alloy-sol-macro-expander@1.7.3": {
       "published": "2026-09-10T17:48:02.432358Z",
@@ -152,25 +152,25 @@
       "published": "2026-09-10T17:48:08.462057Z",
       "verified_at": "2026-09-13T23:01:44Z"
     },
-    "alloy-transport-http@2.7.0": {
-      "published": "2026-12-01T11:24:59.058911Z",
-      "verified_at": "2026-12-05T10:04:16Z"
+    "alloy-transport-http@2.8.0": {
+      "published": "2026-12-08T09:09:31.985672Z",
+      "verified_at": "2026-12-14T04:56:05Z"
     },
-    "alloy-transport@2.7.0": {
-      "published": "2026-12-01T11:24:25.349045Z",
-      "verified_at": "2026-12-05T10:04:16Z"
+    "alloy-transport@2.8.0": {
+      "published": "2026-12-08T09:08:53.233142Z",
+      "verified_at": "2026-12-14T04:56:05Z"
     },
     "alloy-trie@0.9.9": {
       "published": "2026-10-27T20:36:59.048227Z",
       "verified_at": "2026-10-30T21:56:58Z"
     },
-    "alloy-tx-macros@2.7.0": {
-      "published": "2026-12-01T11:24:18.743316Z",
-      "verified_at": "2026-12-05T10:04:16Z"
+    "alloy-tx-macros@2.8.0": {
+      "published": "2026-12-08T09:08:44.776008Z",
+      "verified_at": "2026-12-14T04:56:05Z"
     },
-    "alloy@2.7.0": {
-      "published": "2026-12-01T11:25:46.954774Z",
-      "verified_at": "2026-12-05T10:04:16Z"
+    "alloy@2.8.0": {
+      "published": "2026-12-08T09:10:29.07321Z",
+      "verified_at": "2026-12-14T04:56:05Z"
     },
     "android_system_properties@0.1.7": {
       "published": "2026-12-02T21:52:13.782814Z",
@@ -1460,13 +1460,13 @@
       "published": "2024-11-03T19:44:30.127358Z",
       "verified_at": "2026-09-13T06:09:27Z"
     },
-    "hyper-util@0.1.21": {
-      "published": "2026-09-24T17:47:59.783880Z",
-      "verified_at": "2026-09-29T01:12:23Z"
+    "hyper-util@0.1.22": {
+      "published": "2026-12-09T20:54:46.064719Z",
+      "verified_at": "2026-12-14T04:56:05Z"
     },
-    "hyper@1.13.0": {
-      "published": "2026-11-23T21:22:31.995335Z",
-      "verified_at": "2026-11-27T22:56:34Z"
+    "hyper@1.13.1": {
+      "published": "2026-12-07T15:45:20.565523Z",
+      "verified_at": "2026-12-14T04:56:05Z"
     },
     "hyperlocal@0.9.1": {
       "published": "2024-07-22T14:45:39.742466Z",
@@ -2244,9 +2244,9 @@
       "published": "2021-11-10T20:29:10.529846Z",
       "verified_at": "2026-09-13T06:09:27Z"
     },
-    "rand@0.10.4": {
-      "published": "2026-11-15T13:54:26.803018Z",
-      "verified_at": "2026-11-21T23:02:06Z"
+    "rand@0.10.5": {
+      "published": "2026-12-09T10:06:04.284641Z",
+      "verified_at": "2026-12-14T04:56:05Z"
     },
     "rand@0.8.8": {
       "published": "2026-08-25T07:45:50.786344Z",
@@ -2300,9 +2300,9 @@
       "published": "2025-09-05T02:59:39.561516Z",
       "verified_at": "2026-10-09T04:01:43Z"
     },
-    "rcgen@0.14.11": {
-      "published": "2026-12-04T18:04:08.776785Z",
-      "verified_at": "2026-12-08T22:37:44Z"
+    "rcgen@0.14.12": {
+      "published": "2026-12-07T15:25:40.399247Z",
+      "verified_at": "2026-12-14T04:56:05Z"
     },
     "redb@5.0.1": {
       "published": "2026-12-02T21:25:19.894473Z",
@@ -2536,21 +2536,21 @@
       "published": "2021-09-21T07:58:12.296862Z",
       "verified_at": "2026-09-13T06:09:27Z"
     },
-    "serde@1.0.228": {
-      "published": "2025-09-27T16:51:35.265429Z",
-      "verified_at": "2026-12-09T20:47:38Z"
+    "serde@1.0.230": {
+      "published": "2026-12-08T22:29:31.624491Z",
+      "verified_at": "2026-12-14T04:56:05Z"
     },
     "serde_bytes@0.11.19": {
       "published": "2025-09-15T12:15:42.737874Z",
       "verified_at": "2026-09-13T06:09:27Z"
     },
-    "serde_core@1.0.228": {
-      "published": "2025-09-27T16:51:25.163769Z",
-      "verified_at": "2026-12-09T20:47:38Z"
+    "serde_core@1.0.230": {
+      "published": "2026-12-08T22:29:27.932164Z",
+      "verified_at": "2026-12-14T04:56:05Z"
     },
-    "serde_derive@1.0.228": {
-      "published": "2025-09-27T16:51:16.528484Z",
-      "verified_at": "2026-12-09T20:47:38Z"
+    "serde_derive@1.0.230": {
+      "published": "2026-12-08T22:29:05.724977Z",
+      "verified_at": "2026-12-14T04:56:05Z"
     },
     "serde_json@1.0.157": {
       "published": "2026-12-07T03:08:15.108030Z",
