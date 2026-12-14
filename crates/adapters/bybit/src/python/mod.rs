@@ -202,6 +202,7 @@ pub fn bybit(_: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<crate::http::models::BybitOrder>()?;
     m.add_class::<crate::http::models::BybitOrderCursorList>()?;
     m.add_class::<crate::http::models::BybitTickerData>()?;
+    m.add_class::<crate::http::models::BybitTransactionLog>()?;
     m.add_class::<crate::data_types::BybitMarginBorrowResult>()?;
     m.add_class::<crate::data_types::BybitMarginRepayResult>()?;
     m.add_class::<crate::data_types::BybitMarginStatusResult>()?;
