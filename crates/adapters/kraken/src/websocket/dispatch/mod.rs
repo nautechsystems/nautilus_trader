@@ -268,8 +268,10 @@ pub struct WsDispatchState {
     /// venue order keeps the client order ID it is bound to. Mirrors the
     /// `venue_client_map` used by the futures dispatch path.
     ///
-    /// Eviction policy matches `order_symbol_cache`: cleared on terminal
-    /// exec types and bounded by `DEDUP_CAPACITY` as a safety net.
+    /// Removed on terminal exec types, and for a restored order the startup
+    /// read reports closed. Not bounded, since a tracked order's frames that
+    /// omit `cl_ord_id` resolve only through it, so a venue order whose
+    /// terminal frame the stream never delivers keeps its entry.
     pub order_client_id_cache: DashMap<String, ClientOrderId>,
     /// Venue order ID of each active order the Spot client restored with one, keyed by client
     /// order ID, so a frame of another venue order that echoes the order's `cl_ord_id` is told
@@ -565,7 +567,6 @@ impl WsDispatchState {
         if self.order_client_id_cache.contains_key(order_id) {
             return;
         }
-        self.evict_map_if_full(&self.order_client_id_cache);
         self.order_client_id_cache
             .entry(order_id.to_string())
             .or_insert(client_order_id);

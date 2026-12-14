@@ -741,6 +741,11 @@ ID for it, or includes an error for it. The executions stream or reconciliation
 resolves those orders. When the response reports a batch failure without a result
 array or any per-order results, each order is rejected with Kraken's error.
 
+Kraken's later executions frames for an order can omit its symbol and `cl_ord_id`. The adapter
+resolves them through the order's venue order ID, which the order's REST reply or a frame echoing
+its `cl_ord_id` links to the order. The link lasts until the order's `filled`, `canceled`, or
+`expired` frame, however many orders the account places meanwhile.
+
 The per-call `params={"use_ws_trade": False}` override forces a single
 command through REST regardless of the configured default. Set it on
 `SubmitOrder`, `ModifyOrder`, `CancelOrder`, `SubmitOrderList`, or
