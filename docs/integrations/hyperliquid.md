@@ -240,6 +240,23 @@ Use a single execution client configured with all required products for an accou
 Spot-only and Perp-only clients for the same account do not establish independent reconciliation
 ownership; the manager can conservatively skip position reconciliation when their coverage differs.
 
+### Builder dex scope (`perp_dexes`)
+
+`HyperliquidExecutionClientConfig.perp_dexes` restricts perp execution coverage and unfiltered
+reconciliation sweeps to the default perp dex plus the listed HIP-3 builder dexes:
+
+- `None` (default): keeps all builder dexes in scope. Periodic checks query the builder dexes of
+  cached instruments, and startup reconciliation falls back to querying every listed builder dex
+  (`perpDexs`) once `historicalOrders` or `userFills` reaches the 2,000-record venue cap.
+- `[]`: restricts perp coverage and unfiltered reconciliation sweeps to the default dex only.
+- `["xyz", ...]`: covers the default dex plus the named builder dexes.
+
+Excluded builder dexes are treated as outside the client's order-query and bulk position coverage
+(`supports_order_status_query` and `provides_bulk_position_coverage` return `False`), so cached
+orders and positions on excluded dexes are preserved across periodic checks and their absence from a
+scoped sweep does not mark them closed. Before narrowing `perp_dexes`, resolve all outstanding
+orders on builder dexes that will fall outside the new allowlist.
+
 :::note
 Perpetuals are quoted and settled in their dex's collateral token: USDC for standard
 perps, and for HIP-3 dexes possibly another token such as USDH, USDE, or USDT0.
