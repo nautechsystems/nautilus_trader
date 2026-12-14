@@ -54,6 +54,7 @@ use nautilus_common::{
 };
 use nautilus_core::{UUID4, UnixNanos};
 use nautilus_model::{
+    enums::OmsType,
     events::{OrderEventAny, PositionEvent},
     identifiers::{
         ActorId, ComponentId, ExecAlgorithmId, StrategyId, TraderId, check_order_id_tag,
@@ -590,6 +591,55 @@ impl Trader {
         Ok(())
     }
 
+    pub(crate) fn prepare_strategy_oms_type(
+        &self,
+        strategy_id: StrategyId,
+        oms_type: Option<OmsType>,
+    ) -> anyhow::Result<Option<OmsType>> {
+        let current = self
+            .cache
+            .try_borrow()
+            .map_err(|e| anyhow::anyhow!("Cannot register OMS type: {e}"))?
+            .strategy_oms_type(strategy_id)
+            .unwrap_or(OmsType::Unspecified);
+        let oms_type = oms_type.unwrap_or(OmsType::Unspecified);
+        if current == oms_type {
+            return Ok(None);
+        }
+
+        let _cache = self
+            .cache
+            .try_borrow_mut()
+            .map_err(|e| anyhow::anyhow!("Cannot register OMS type: {e}"))?;
+        Ok(Some(oms_type))
+    }
+
+    pub(crate) fn track_strategy<T>(
+        &mut self,
+        strategy_id: StrategyId,
+        oms_type: Option<OmsType>,
+    ) -> anyhow::Result<()>
+    where
+        T: Strategy + StrategyNative + DataActorNative + Component + Debug + 'static,
+    {
+        let cache = self.cache.clone();
+        let oms_cache = oms_type
+            .map(|_| {
+                cache
+                    .try_borrow_mut()
+                    .map_err(|e| anyhow::anyhow!("Cannot register OMS type: {e}"))
+            })
+            .transpose()?;
+
+        self.add_strategy_id_with_subscriptions::<T>(strategy_id)?;
+        if let (Some(mut cache), Some(oms_type)) = (oms_cache, oms_type) {
+            cache.set_strategy_oms_type(strategy_id, oms_type);
+            log::info!("Registered OMS::{oms_type:?} for {strategy_id}");
+        }
+
+        Ok(())
+    }
+
     fn prepare_strategy_stop<T>(actor_id: Ustr, abort: bool) -> anyhow::Result<bool>
     where
         T: Strategy + StrategyNative + DataActorNative + Component + Debug + 'static,
@@ -694,6 +744,7 @@ impl Trader {
     /// Returns an error if:
     /// - The trader is not in a valid state for adding components.
     /// - The trader already tracks a component under the strategy's ID.
+    /// - The cache is already borrowed when updating the OMS override.
     pub fn add_strategy<T>(&mut self, mut strategy: T) -> anyhow::Result<()>
     where
         T: Strategy + StrategyNative + DataActorNative + Component + Debug + 'static,
@@ -701,6 +752,8 @@ impl Trader {
         self.validate_actor_or_strategy_registration()?;
 
         let strategy_id = self.prepare_strategy_for_registration(&mut strategy)?;
+        let oms_type = StrategyNative::strategy_core(&strategy).config.oms_type;
+        let oms_type = self.prepare_strategy_oms_type(strategy_id, oms_type)?;
 
         let component_id = strategy.component_id();
         self.ensure_component_id_available(component_id)?;
@@ -735,7 +788,10 @@ impl Trader {
         // Register in both component and actor registries
         register_component_actor(strategy);
 
-        self.add_strategy_id_with_subscriptions::<T>(strategy_id)?;
+        if let Err(e) = self.track_strategy::<T>(strategy_id, oms_type) {
+            self.release_component(component_id);
+            return Err(e);
+        }
 
         log::info!(
             "Registered strategy {strategy_id} with trader {}",

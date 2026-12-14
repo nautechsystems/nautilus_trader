@@ -677,27 +677,11 @@ impl BacktestEngine {
     ///
     /// Returns an error if the strategy is already registered or the trader is in an invalid
     /// state for strategy registration.
-    pub fn add_strategy<T>(&mut self, mut strategy: T) -> anyhow::Result<()>
+    pub fn add_strategy<T>(&mut self, strategy: T) -> anyhow::Result<()>
     where
         T: Strategy + StrategyNative + DataActorNative + Component + Debug + 'static,
     {
-        let strategy_id = self
-            .kernel
-            .trader
-            .borrow()
-            .prepare_strategy_for_registration(&mut strategy)?;
-        let oms_type = StrategyNative::strategy_core(&strategy).config.oms_type;
-
-        self.kernel.trader.borrow_mut().add_strategy(strategy)?;
-
-        if let Some(oms_type) = oms_type {
-            self.kernel
-                .exec_engine
-                .borrow_mut()
-                .register_oms_type(strategy_id, oms_type);
-        }
-
-        Ok(())
+        self.kernel.trader.borrow_mut().add_strategy(strategy)
     }
 
     /// Adds the given strategies to the backtest engine. Stops at the first error.

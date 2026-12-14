@@ -429,6 +429,12 @@ impl Cache {
             .map(|(&client_id, &(venue, oms_type))| (client_id, venue, oms_type))
     }
 
+    /// Returns the explicit OMS override registered for the strategy.
+    #[must_use]
+    pub fn strategy_oms_type(&self, strategy_id: StrategyId) -> Option<OmsType> {
+        self.strategy_oms_types.get(&strategy_id).copied()
+    }
+
     /// Iterates over strategy OMS overrides in arbitrary order.
     pub fn strategy_oms_types(&self) -> impl ExactSizeIterator<Item = (&StrategyId, &OmsType)> {
         self.strategy_oms_types.iter()
@@ -514,12 +520,7 @@ impl Cache {
         strategy_id: StrategyId,
         fallback: impl FnOnce() -> OmsType,
     ) -> OmsType {
-        let oms_type = self
-            .strategy_oms_types
-            .get(&strategy_id)
-            .copied()
-            .unwrap_or_else(fallback);
-
+        let oms_type = self.strategy_oms_type(strategy_id).unwrap_or_else(fallback);
         if oms_type == OmsType::Unspecified && strategy_id.is_external() {
             OmsType::Netting
         } else {
