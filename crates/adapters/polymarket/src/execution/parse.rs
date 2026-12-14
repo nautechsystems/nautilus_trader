@@ -18,7 +18,8 @@
 use anyhow::Context;
 use jiff::Timestamp;
 use nautilus_core::{
-    UUID4, UnixNanos,
+    STACKSTR_CAPACITY, UUID4, UnixNanos,
+    correctness::check_valid_string_ascii,
     datetime::{NANOSECONDS_IN_MILLISECOND, NANOSECONDS_IN_SECOND},
 };
 use nautilus_model::{
@@ -117,6 +118,19 @@ pub(super) fn composite_trade_id_value(trade_id: &str, venue_order_id: &str) -> 
         &trade_id[..prefix_len],
         &venue_order_id[suffix_start..]
     )
+}
+
+/// Normalizes a Polymarket taker trade identifier to fit within [`TradeId`].
+///
+/// Trade IDs within [`STACKSTR_CAPACITY`] (36 characters) are preserved verbatim for compatibility
+/// with legacy UUID identifiers, while longer IDs (such as post-NEX 66-character `0x`-prefixed
+/// hashes) are shortened via [`composite_trade_id_value`].
+pub(super) fn taker_trade_id_value(trade_id: &str, venue_order_id: &str) -> String {
+    if trade_id.len() <= STACKSTR_CAPACITY {
+        trade_id.to_string()
+    } else {
+        composite_trade_id_value(trade_id, venue_order_id)
+    }
 }
 
 /// Parses a [`PolymarketOpenOrder`] into an [`OrderStatusReport`].
@@ -232,13 +246,13 @@ pub(crate) fn parse_expiration_nanos(value: &str) -> Option<u64> {
 ///
 /// # Errors
 ///
-/// Returns an error if the price or quantity cannot be represented by its domain type,
-/// fee inputs are invalid, fee arithmetic overflows, or commission cannot be represented
-/// as [`Money`].
+/// Returns an error if the trade identifiers are invalid, the price or quantity cannot be
+/// represented by its domain type, fee inputs are invalid, fee arithmetic overflows, or
+/// commission cannot be represented as [`Money`].
 ///
 /// # Panics
 ///
-/// Panics if the trade identifiers are invalid.
+/// Panics if the taker order identifier is empty.
 #[expect(clippy::too_many_arguments)]
 pub fn parse_fill_report(
     trade: &PolymarketTradeReport,
@@ -252,6 +266,12 @@ pub fn parse_fill_report(
     fee_exponent: Decimal,
     ts_init: UnixNanos,
 ) -> anyhow::Result<FillReport> {
+    check_valid_string_ascii(trade.id.as_str(), "trade.id")?;
+    check_valid_string_ascii(trade.taker_order_id.as_str(), "trade.taker_order_id")?;
+    let trade_id = TradeId::new_checked(taker_trade_id_value(
+        trade.id.as_str(),
+        trade.taker_order_id.as_str(),
+    ))?;
     parse_validated_fill_report(
         trade,
         TakerFillParseContext {
@@ -259,7 +279,7 @@ pub fn parse_fill_report(
             account_id,
             client_order_id,
             venue_order_id: VenueOrderId::from(trade.taker_order_id.as_str()),
-            trade_id: TradeId::from(trade.id.as_str()),
+            trade_id,
             price_precision,
             size_precision,
             currency,
@@ -2465,6 +2485,60 @@ mod tests {
         let id_a = make_composite_trade_id("same-trade", "order-aaa");
         let id_b = make_composite_trade_id("same-trade", "order-bbb");
         assert_ne!(id_a, id_b);
+    }
+
+    #[rstest]
+    fn test_parse_fill_report_normalizes_long_nex_taker_trade_id() {
+        let path = "test_data/http_trade_report.json";
+        let content = std::fs::read_to_string(path).expect("Failed to read test data");
+        let mut trade: PolymarketTradeReport =
+            serde_json::from_str(&content).expect("Failed to parse test data");
+        trade.id = format!("0x{}", "a1b2c3d4".repeat(8));
+        trade.taker_order_id = format!("0x{}", "0123456789abcdef".repeat(4));
+
+        let report = parse_fill_report(
+            &trade,
+            InstrumentId::from("TEST-TOKEN.POLYMARKET"),
+            AccountId::from("POLYMARKET-001"),
+            None,
+            4,
+            6,
+            Currency::pUSD(),
+            Decimal::ZERO,
+            dec!(1),
+            UnixNanos::from(1_000_000_000_u64),
+        )
+        .expect("66-char NEX taker trade ID should normalize to composite TradeId");
+
+        assert_eq!(
+            report.trade_id.as_str(),
+            "0xa1b2c3d4a1b2c3d4a1b2c3d4a-89abcdef"
+        );
+        assert_eq!(report.trade_id.as_str().len(), 36);
+    }
+
+    #[rstest]
+    fn test_parse_fill_report_rejects_non_ascii_trade_id_without_panicking() {
+        let path = "test_data/http_trade_report.json";
+        let content = std::fs::read_to_string(path).expect("Failed to read test data");
+        let mut trade: PolymarketTradeReport =
+            serde_json::from_str(&content).expect("Failed to parse test data");
+        trade.id = format!("0x{}\u{e9}ffffffffffffffff", "a".repeat(25));
+
+        let result = parse_fill_report(
+            &trade,
+            InstrumentId::from("TEST-TOKEN.POLYMARKET"),
+            AccountId::from("POLYMARKET-001"),
+            None,
+            4,
+            6,
+            Currency::pUSD(),
+            Decimal::ZERO,
+            dec!(1),
+            UnixNanos::from(1_000_000_000_u64),
+        );
+
+        assert!(result.is_err());
     }
 
     // Tests use various input orderings to prove the function sorts deterministically.

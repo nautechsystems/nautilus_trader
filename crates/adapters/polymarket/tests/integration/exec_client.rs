@@ -6518,7 +6518,7 @@ async fn test_generate_fill_reports_keeps_distinct_maker_legs_with_long_provider
 }
 
 #[rstest]
-#[case::taker_trade_id(false, "ttttttttttttttttttttttttttttttttttttt", None, "trade ID")]
+#[case::taker_trade_id(false, "invalid-🦀-trade", None, "trade ID")]
 #[case::maker_order_id(true, "maker-trade", Some("invalid-🦀-order"), "venue order ID")]
 #[case::maker_order_id_nul(true, "maker-trade", Some("maker\0id"), "trade ID")]
 #[case::maker_trade_id(true, "invalid-🦀-trade", None, "trade ID source")]
@@ -6544,12 +6544,12 @@ async fn test_generate_fill_reports_rejects_invalid_selected_identifiers(
         trade["taker_order_id"] = json!(target_order_id);
     }
 
-    let data = if !maker && trade_id.len() == 37 {
+    let data = if maker {
+        vec![trade]
+    } else {
         let mut valid_prefix = trade.clone();
         valid_prefix["id"] = json!("valid-prefix-trade");
         vec![valid_prefix, trade]
-    } else {
-        vec![trade]
     };
 
     *state.trades_response_override.lock().await = Some(json!({
@@ -6605,7 +6605,7 @@ async fn test_generate_fill_reports_rejects_invalid_unscoped_taker_identifiers(
     if invalid_order_id {
         trade["taker_order_id"] = json!("invalid-🦀-order");
     } else {
-        trade["id"] = json!("ttttttttttttttttttttttttttttttttttttt");
+        trade["id"] = json!("invalid-🦀-trade");
     }
 
     *state.trades_response_override.lock().await = Some(json!({
@@ -6640,6 +6640,56 @@ async fn test_generate_fill_reports_rejects_invalid_unscoped_taker_identifiers(
         error.to_string().contains(expected_error),
         "unexpected error: {error:#}"
     );
+}
+
+#[tokio::test]
+async fn test_generate_fill_reports_normalizes_nex_taker_trade_id() {
+    let trade_id = format!("0x{}", "a1b2c3d4".repeat(8));
+    let target_order_id = format!("0x{}", "0123456789abcdef".repeat(4));
+    assert_eq!(trade_id.len(), 66);
+    assert_eq!(target_order_id.len(), 66);
+
+    let state = TestServerState::default();
+    let mut trade = load_json("http_trade_report.json");
+    trade["id"] = json!(trade_id);
+    trade["market"] = json!(TEST_CONDITION_ID);
+    trade["trader_side"] = json!("TAKER");
+    trade["taker_order_id"] = json!(target_order_id);
+
+    *state.trades_response_override.lock().await = Some(json!({
+        "data": [trade],
+        "next_cursor": "LTE=",
+    }));
+    let addr = start_mock_server(state).await;
+    let (mut client, _rx, cache) = create_test_execution_client(addr);
+
+    let instrument_id = InstrumentId::from("TEST-TOKEN.POLYMARKET");
+    add_instrument_to_cache_with_size_precision(&cache, instrument_id, 4);
+    let instrument = cache.borrow().instrument(&instrument_id).unwrap().clone();
+    client.on_instrument(instrument);
+
+    let reports = client
+        .generate_fill_reports(GenerateFillReports {
+            command_id: UUID4::new(),
+            ts_init: UnixNanos::default(),
+            instrument_id: Some(instrument_id),
+            venue_order_id: Some(VenueOrderId::from(target_order_id)),
+            start: None,
+            end: None,
+            params: None,
+            log_receipt_level: LogLevel::Info,
+            correlation_id: None,
+            causation_id: None,
+        })
+        .await
+        .expect("66-char NEX taker trade ID should normalize to a 36-char composite TradeId");
+
+    assert_eq!(reports.len(), 1);
+    assert_eq!(
+        reports[0].trade_id,
+        TradeId::from("0xa1b2c3d4a1b2c3d4a1b2c3d4a-89abcdef")
+    );
+    assert_eq!(reports[0].trade_id.as_str().len(), 36);
 }
 
 #[rstest]

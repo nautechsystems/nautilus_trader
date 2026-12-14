@@ -50,6 +50,7 @@ use crate::{
         parse::{
             composite_trade_id_value, compute_commission, compute_commission_unrounded,
             determine_order_side, instrument_fee_exponent, instrument_taker_fee, parse_timestamp,
+            taker_trade_id_value,
         },
         reconciliation::{
             checked_venue_order_id, validate_instrument_binding, validate_price_evidence,
@@ -392,7 +393,11 @@ fn admit_taker_leg(
     validate_instrument_binding(instrument, trade.market, trade.outcome)?;
 
     let venue_order_id = checked_venue_order_id(trade.taker_order_id, "taker trade")?;
-    let trade_id = checked_trade_id(trade.id, "taker trade")?;
+    // The composite ID slices bytes, so the trade ID source must be ASCII first
+    check_valid_string_ascii(trade.id, "trade.id")
+        .with_context(|| format!("taker trade {} has invalid trade ID source", trade.id))?;
+    let normalized_trade_id = taker_trade_id_value(trade.id, trade.taker_order_id);
+    let trade_id = checked_trade_id(&normalized_trade_id, "taker trade")?;
     let order_side = OrderSide::from(trade.side);
 
     let (last_qty, last_px, commission, taker_fee_basis) = if failed {
@@ -1691,6 +1696,57 @@ mod tests {
         };
 
         serde_json::from_str(source).unwrap()
+    }
+
+    #[rstest]
+    fn taker_admits_long_nex_trade_id_as_composite(#[values(false, true)] rest: bool) {
+        let instruments = instruments();
+        let mut trade = multilevel_trade(false, false);
+        trade.id = format!("0x{}", "a1b2c3d4".repeat(8));
+        trade.taker_order_id = format!("0x{}", "0123456789abcdef".repeat(4));
+
+        let report: PolymarketTradeReport =
+            serde_json::from_value(serde_json::to_value(&trade).unwrap()).unwrap();
+        let evidence = if rest {
+            TradeEvidence::Rest(&report)
+        } else {
+            TradeEvidence::Stream(&trade)
+        };
+
+        let admitted = admit_trade_evidence(evidence, &context(&instruments)).unwrap();
+
+        assert_eq!(admitted.venue_trade_id, trade.id);
+        assert_eq!(admitted.legs.len(), 1);
+        assert_eq!(
+            admitted.legs[0].trade_id.as_str(),
+            "0xa1b2c3d4a1b2c3d4a1b2c3d4a-89abcdef"
+        );
+        assert_eq!(admitted.legs[0].trade_id.as_str().len(), 36);
+    }
+
+    #[rstest]
+    fn taker_rejects_non_ascii_long_trade_id_without_panicking(#[values(false, true)] rest: bool) {
+        let instruments = instruments();
+        let mut trade = multilevel_trade(false, false);
+        trade.id = format!("0x{}\u{e9}ffffffffffffffff", "a".repeat(25));
+
+        let report: PolymarketTradeReport =
+            serde_json::from_value(serde_json::to_value(&trade).unwrap()).unwrap();
+        let evidence = if rest {
+            TradeEvidence::Rest(&report)
+        } else {
+            TradeEvidence::Stream(&trade)
+        };
+
+        let err = admit_trade_evidence(evidence, &context(&instruments)).unwrap_err();
+        assert!(
+            matches!(err, AdmissionError::Invalid(_)),
+            "expected invalid evidence, was {err:?}"
+        );
+        assert!(
+            format!("{err:#}").contains("invalid trade ID source"),
+            "unexpected error: {err:#}"
+        );
     }
 
     fn admit_maker_capture(
