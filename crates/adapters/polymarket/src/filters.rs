@@ -238,6 +238,7 @@ impl PredicateFilter {
     pub fn outcome(value: impl Into<String>) -> Self {
         let value: String = value.into();
         let label = format!("outcome={value}");
+
         Self::new(label, move |instrument| {
             if let InstrumentAny::BinaryOption(opt) = instrument {
                 opt.outcome.as_deref() == Some(value.as_str())
@@ -416,6 +417,7 @@ impl NewMarketPredicateFilter {
     pub fn keyword(keyword: impl Into<String>) -> Self {
         let kw = keyword.into().to_lowercase();
         let label = format!("keyword={kw}");
+
         Self::new(label, move |nm| {
             nm.question.to_lowercase().contains(&kw) || nm.description.to_lowercase().contains(&kw)
         })
@@ -539,6 +541,7 @@ mod tests {
     ) {
         let mut instrument =
             stub_binary_option_with_expiration(Some("Yes"), UnixNanos::from(1_000_000));
+
         if let (Some(closed), InstrumentAny::BinaryOption(binary)) = (closed, &mut instrument) {
             set_market_closed(binary, closed);
         }

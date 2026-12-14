@@ -222,13 +222,13 @@ impl LoggerConfig {
                     "buffered_stdout" => config.buffered_stdout = true,
                     _ => anyhow::bail!("Invalid spec pair: {kv}"),
                 }
+
                 continue;
             };
 
             let k = k.trim();
             let v = v.trim();
             let k_lower = k.to_lowercase();
-
             match k_lower.as_str() {
                 "is_colored" => {
                     config.is_colored = parse_bool_value(v);
@@ -259,7 +259,6 @@ impl LoggerConfig {
                 }
                 _ => {
                     let lvl = parse_level(v)?;
-
                     if k.contains("::") {
                         config.module_level.insert(Ustr::from(k), lvl);
                     } else {

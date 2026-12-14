@@ -28,7 +28,7 @@ use nautilus_common::config::ConfigError;
 use nautilus_core::{string::secret::SecretString, time::get_atomic_clock_realtime};
 use nautilus_network::{
     http::{
-        HttpClient, HttpClientError, HttpRedirectPolicy, HttpResponse, Method,
+        HttpClient, HttpClientError, HttpRedirectPolicy, HttpResponse, Method, StatusCode,
         create_standard_nautilus_headers,
     },
     retry::{RetryConfig, RetryError, RetryManager},
@@ -42,12 +42,13 @@ use super::{
     models::*,
     parse::{Pages, Pagination, decode_body, decode_response, unexpected_response},
     query::*,
-    quota::{Bucket, Charge, KalshiQuota},
+    quota::{BATCH_ORDERS_PATH, Bucket, Charge, KalshiQuota},
 };
 use crate::{
     common::{
         consts::MAX_SUBACCOUNT,
         credential::{KalshiCredential, credential_env_vars},
+        enums::ApiUsageTier,
     },
     config::KalshiDataClientConfig,
 };
@@ -91,7 +92,7 @@ impl KalshiHttpClient {
     ///
     /// Returns an error if config, credentials, key encoding, or transport construction is invalid.
     pub fn new_authenticated(config: &KalshiDataClientConfig) -> anyhow::Result<Self> {
-        Self::authenticated(config, None)
+        Self::authenticated(config, None, None)
     }
 
     /// Creates an authenticated transport using the supplied account quota owner.
@@ -106,7 +107,14 @@ impl KalshiHttpClient {
         config: &KalshiDataClientConfig,
         quota: Arc<KalshiQuota>,
     ) -> anyhow::Result<Self> {
-        Self::authenticated(config, Some(quota))
+        Self::authenticated(config, Some(quota), None)
+    }
+
+    pub(crate) fn new_authenticated_with_tier(
+        config: &KalshiDataClientConfig,
+        tier: Option<&ApiUsageTier>,
+    ) -> anyhow::Result<Self> {
+        Self::authenticated(config, None, tier)
     }
 
     /// Creates a public data transport sharing an authenticated account's quota.
@@ -148,25 +156,28 @@ impl KalshiHttpClient {
             return Ok(());
         }
 
+        // Discovery always runs first. The configured tier is a fallback only:
+        // it applies when `/account/limits` fails with a subaccount-restriction
+        // 403. When discovery succeeds, the limits Kalshi reports are used.
         let limits = match self.get_account_limits().await {
             Ok(_) => Ok(()),
             Err(e) if e.is_subaccount_restricted() => {
-                log::debug!("Kalshi restricted API key uses conservative Basic quota limits");
-                self.quota.set_basic_limits()
+                if self.quota.has_fallback_tier() {
+                    log::debug!(
+                        "Kalshi restricted API key: selected configured quota tier fallback"
+                    );
+                    self.quota.stage_fallback()
+                } else {
+                    log::debug!("Kalshi restricted API key uses conservative Basic quota limits");
+                    self.quota.set_basic_limits()
+                }
             }
             Err(e) => Err(e),
         };
 
-        let costs = self.get_endpoint_costs().await;
-        if let Err(e) = limits.and(costs.map(|_| ())) {
-            if !self.cancellation.is_cancelled() {
-                self.quota.discovery_failed();
-            }
-
-            return Err(e);
-        }
-
-        Ok(())
+        let costs = self.get_endpoint_costs().await.map(|_| ());
+        self.quota
+            .finish_refresh(limits, costs, self.cancellation.is_cancelled())
     }
 
     pub(crate) async fn batch_size(&self, method: Method) -> Result<usize, KalshiHttpError> {
@@ -595,15 +606,35 @@ impl KalshiHttpClient {
         &self,
         request: &CreateOrderRequest,
     ) -> Result<CreateOrderResponse, KalshiHttpError> {
+        self.create_order_with_operation(request, Operation::Write)
+            .await
+    }
+
+    pub(crate) async fn submit_order(
+        &self,
+        request: &CreateOrderRequest,
+    ) -> Result<CreateOrderResponse, KalshiHttpError> {
+        self.create_order_with_operation(request, Operation::SubmitOrder)
+            .await
+    }
+
+    async fn create_order_with_operation(
+        &self,
+        request: &CreateOrderRequest,
+        operation: Operation,
+    ) -> Result<CreateOrderResponse, KalshiHttpError> {
         validate_create(request)?;
-        self.send(
-            Method::POST,
-            &["portfolio", "events", "orders"],
-            &(),
-            Some(request),
-            true,
-        )
-        .await
+        let response = self
+            .send_raw(
+                Method::POST,
+                &["portfolio", "events", "orders"],
+                &(),
+                Some(request),
+                true,
+                operation,
+            )
+            .await?;
+        decode_response(response)
     }
 
     /// Sends independent V2 order requests once in one batch.
@@ -648,6 +679,16 @@ impl KalshiHttpClient {
             }
         }
 
+        // The execution path dispatches through `SubmitBatch` so a definitive
+        // 429 rejects every child as soon as the headers arrive, while the
+        // per-order quota charge is preserved. The public API keeps `Write`
+        // and reads the full response.
+        let operation = if complete {
+            Operation::Write
+        } else {
+            Operation::SubmitBatch
+        };
+
         let raw = self
             .send_raw(
                 Method::POST,
@@ -655,7 +696,7 @@ impl KalshiHttpClient {
                 &(),
                 Some(request),
                 true,
-                Operation::Write,
+                operation,
             )
             .await?;
         let response: BatchCreateResponse = decode_response(raw.clone())?;
@@ -1382,7 +1423,7 @@ impl KalshiHttpClient {
         }
 
         if self.cancellation.is_cancelled()
-            || request.operation == Operation::Write
+            || request.operation != Operation::Read
                 && self.dispatch_check.as_ref().is_some_and(|check| !check())
         {
             return Err(KalshiHttpError::Canceled {
@@ -1391,6 +1432,24 @@ impl KalshiHttpClient {
         }
 
         dispatched.store(true, Ordering::Release);
+
+        if matches!(
+            request.operation,
+            Operation::SubmitOrder | Operation::SubmitBatch
+        ) {
+            // The order outcome is known as soon as the final 429 headers arrive
+            return self
+                .client
+                .post_skipping_body_on_status(
+                    request.url.as_str(),
+                    headers,
+                    request.body.clone(),
+                    StatusCode::TOO_MANY_REQUESTS,
+                )
+                .await
+                .map_err(KalshiHttpError::Transport);
+        }
+
         self.client
             .request(
                 request.method.clone(),
@@ -1408,6 +1467,7 @@ impl KalshiHttpClient {
     fn authenticated(
         config: &KalshiDataClientConfig,
         quota: Option<Arc<KalshiQuota>>,
+        tier: Option<&ApiUsageTier>,
     ) -> anyhow::Result<Self> {
         config.validate()?;
         let credential = KalshiCredential::resolve(
@@ -1432,6 +1492,7 @@ impl KalshiHttpClient {
         )
         .as_ref()
         .to_vec();
+        let mut client = Self::build(config)?;
         let origin = Url::parse(config.http_url())?
             .origin()
             .ascii_serialization();
@@ -1448,8 +1509,12 @@ impl KalshiHttpClient {
             .entry(key)
             .or_insert_with(|| quota.unwrap_or_else(|| Arc::new(KalshiQuota::new())))
             .clone();
+
+        if let Some(tier) = tier {
+            quota.set_fallback_tier(tier)?;
+        }
+
         drop(owners);
-        let mut client = Self::build(config)?;
         client.credential = Some(Arc::new(credential));
         client.quota = quota;
         Ok(client)
@@ -1491,6 +1556,11 @@ type QuotaOwners = HashMap<(String, Vec<u8>), Arc<KalshiQuota>>;
 enum Operation {
     Read,
     Write,
+    SubmitOrder,
+    /// A batch order submission dispatched by the execution client. It keeps
+    /// the per-order write quota charge of `Write` while skipping the response
+    /// body on a definitive 429, like `SubmitOrder`.
+    SubmitBatch,
 }
 
 struct PreparedRequest {
@@ -1510,8 +1580,9 @@ fn request_charge(
     body: Option<&serde_json::Value>,
     operation: Operation,
 ) -> Result<Charge, KalshiHttpError> {
-    let batch =
-        operation == Operation::Write && path == ["portfolio", "events", "orders", "batched"];
+    let charge_path = format!("/trade-api/v2/{}", path.join("/"));
+    let batch = matches!(operation, Operation::Write | Operation::SubmitBatch)
+        && charge_path == BATCH_ORDERS_PATH;
 
     let items = if batch {
         u32::try_from(
@@ -1536,8 +1607,8 @@ fn request_charge(
     let bucket = match operation {
         Operation::Read if path == ["portfolio", "balance"] => Bucket::Balance,
         Operation::Read => Bucket::Read,
-        Operation::Write if batch => Bucket::Write(0),
-        Operation::Write => match shard {
+        Operation::Write | Operation::SubmitBatch if batch => Bucket::Write(0),
+        Operation::Write | Operation::SubmitOrder | Operation::SubmitBatch => match shard {
             Some(shard) => Bucket::Write(
                 u32::try_from(shard)
                     .map_err(|_| KalshiHttpError::Quota("invalid exchange shard"))?,
@@ -1548,7 +1619,7 @@ fn request_charge(
 
     Ok(Charge {
         method: method.as_str().into(),
-        path: format!("/trade-api/v2/{}", path.join("/")),
+        path: charge_path,
         bucket,
         items,
     })
@@ -1717,6 +1788,16 @@ mod tests {
         .unwrap();
         assert_eq!(batch.bucket, Bucket::Write(0));
         assert_eq!(batch.items, 2);
+        let submit_batch = request_charge(
+            &Method::POST,
+            &["portfolio", "events", "orders", "batched"],
+            "",
+            Some(&requests["batch_create"]),
+            Operation::SubmitBatch,
+        )
+        .unwrap();
+        assert_eq!(submit_batch.bucket, Bucket::Write(0));
+        assert_eq!(submit_batch.items, 2);
         let cancel = request_charge(
             &Method::DELETE,
             &["portfolio", "events", "orders", "id"],

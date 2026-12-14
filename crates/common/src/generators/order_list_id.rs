@@ -178,6 +178,7 @@ mod tests {
 
     fn get_order_list_id_generator(initial_count: Option<usize>) -> OrderListIdGenerator {
         let clock = Rc::new(RefCell::new(VirtualClock::new()));
+
         OrderListIdGenerator::new(
             TraderId::test_default(),
             StrategyId::test_default(),
@@ -245,6 +246,7 @@ mod tests {
     #[rstest]
     fn test_generate_refreshes_persistent_fixed_prefix_when_second_changes() {
         let clock = Rc::new(RefCell::new(VirtualClock::new()));
+
         let mut generator = OrderListIdGenerator::new(
             TraderId::test_default(),
             StrategyId::test_default(),

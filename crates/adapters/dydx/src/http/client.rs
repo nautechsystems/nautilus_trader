@@ -709,7 +709,7 @@ pub struct DydxHttpClient {
     /// Shared instrument cache with multiple lookup indices.
     ///
     /// This cache is shared across HTTP client, WebSocket client, and execution client.
-    /// It provides O(1) lookups by symbol, market ticker, or clob_pair_id.
+    /// It provides O(1) lookups by symbol, market ticker, or `clob_pair_id`.
     pub(crate) instrument_cache: Arc<InstrumentCache>,
     clock: &'static AtomicTime,
 }
@@ -780,7 +780,7 @@ impl DydxHttpClient {
     ///
     /// # Arguments
     ///
-    /// * `instrument_cache` - Shared instrument cache for lookups by symbol, ticker, or clob_pair_id
+    /// * `instrument_cache` - Shared instrument cache for lookups by symbol, ticker, or `clob_pair_id`
     ///
     /// # Errors
     ///
@@ -974,7 +974,7 @@ impl DydxHttpClient {
         self.instrument_cache.insert_instrument_only(instrument);
     }
 
-    /// Gets an instrument from the cache by InstrumentId.
+    /// Gets an instrument from the cache by `InstrumentId`.
     #[must_use]
     pub fn get_instrument(&self, instrument_id: &InstrumentId) -> Option<InstrumentAny> {
         self.instrument_cache.get(instrument_id)
@@ -998,7 +998,7 @@ impl DydxHttpClient {
 
     /// Gets market parameters for order submission from the cached market data.
     ///
-    /// Returns the quantization parameters needed by OrderBuilder to construct
+    /// Returns the quantization parameters needed by `OrderBuilder` to construct
     /// properly formatted orders for the dYdX v4 protocol.
     ///
     /// # Errors
@@ -1514,7 +1514,7 @@ impl DydxHttpClient {
 
     /// Returns a reference to the shared instrument cache.
     ///
-    /// The cache provides lookups by symbol, market ticker, and clob_pair_id.
+    /// The cache provides lookups by symbol, market ticker, and `clob_pair_id`.
     #[must_use]
     pub fn instrument_cache(&self) -> &Arc<InstrumentCache> {
         &self.instrument_cache

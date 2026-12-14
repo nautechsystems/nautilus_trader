@@ -115,7 +115,7 @@ impl OrderMessageBuilder {
             * self.block_time_monitor.seconds_per_block_or_default()
     }
 
-    /// Converts expire_time from nanoseconds to seconds if present.
+    /// Converts `expire_time` from nanoseconds to seconds if present.
     #[must_use]
     fn expire_time_to_secs(
         &self,
@@ -127,7 +127,7 @@ impl OrderMessageBuilder {
     /// Determines the order lifetime for given parameters.
     ///
     /// Uses dynamic block time from `BlockTimeMonitor` to determine if an order
-    /// fits within the short-term window (20 blocks × seconds_per_block).
+    /// fits within the short-term window (20 blocks × `seconds_per_block`).
     ///
     /// # Important for Batching
     ///
@@ -148,7 +148,7 @@ impl OrderMessageBuilder {
     /// Checks if an order will be submitted as short-term.
     ///
     /// Short-term orders have protocol restrictions:
-    /// - Cannot be batched (one MsgPlaceOrder per transaction)
+    /// - Cannot be batched (one `MsgPlaceOrder` per transaction)
     /// - Lower latency and fees
     /// - Expire by block height (max 20 blocks)
     #[must_use]
@@ -159,7 +159,7 @@ impl OrderMessageBuilder {
     /// Checks if a cancellation will be short-term based on the order's properties.
     ///
     /// Short-term cancellations have the same protocol restrictions as short-term placements:
-    /// - Cannot be batched (one MsgCancelOrder per transaction)
+    /// - Cannot be batched (one `MsgCancelOrder` per transaction)
     ///
     /// The cancel must use the same lifetime as the original order placement.
     #[must_use]
@@ -403,9 +403,9 @@ impl OrderMessageBuilder {
         Ok(msg.to_any())
     }
 
-    /// Builds a `MsgCancelOrder` message with explicit order_flags.
+    /// Builds a `MsgCancelOrder` message with explicit `order_flags`.
     ///
-    /// Use this method when you have the original order_flags stored (e.g., from OrderContext).
+    /// Use this method when you have the original `order_flags` stored (e.g., from `OrderContext`).
     /// This avoids re-deriving the order type which can be incorrect for expired orders.
     ///
     /// # Errors
@@ -447,7 +447,7 @@ impl OrderMessageBuilder {
 
     /// Builds a batch of `MsgCancelOrder` messages.
     ///
-    /// Each tuple contains: (instrument_id, client_order_id, time_in_force, expire_time_ns)
+    /// Each tuple contains: (`instrument_id`, `client_order_id`, `time_in_force`, `expire_time_ns`)
     ///
     /// # Errors
     ///
@@ -476,10 +476,10 @@ impl OrderMessageBuilder {
             .collect()
     }
 
-    /// Builds a batch of `MsgCancelOrder` messages with explicit order_flags.
+    /// Builds a batch of `MsgCancelOrder` messages with explicit `order_flags`.
     ///
-    /// Each tuple contains: (instrument_id, client_order_id, order_flags)
-    /// Use this method when you have stored order_flags from OrderContext.
+    /// Each tuple contains: (`instrument_id`, `client_order_id`, `order_flags`)
+    /// Use this method when you have stored `order_flags` from `OrderContext`.
     ///
     /// # Errors
     ///
@@ -560,7 +560,7 @@ impl OrderMessageBuilder {
     /// * `instrument_id` - The instrument for both cancel and new order
     /// * `old_client_order_id` - Client ID of the order to cancel
     /// * `new_client_order_id` - Client ID for the replacement order
-    /// * `old_time_in_force` - TimeInForce of the original order (for cancel routing)
+    /// * `old_time_in_force` - `TimeInForce` of the original order (for cancel routing)
     /// * `old_expire_time_ns` - Expire time of the original order in nanoseconds (for cancel routing)
     /// * `new_params` - Parameters for the replacement limit order
     /// * `block_height` - Current block height for short-term orders
@@ -595,9 +595,9 @@ impl OrderMessageBuilder {
         Ok(vec![cancel_msg, place_msg])
     }
 
-    /// Builds a cancel-and-replace batch with explicit order_flags for cancellation.
+    /// Builds a cancel-and-replace batch with explicit `order_flags` for cancellation.
     ///
-    /// Use this method when you have stored order_flags from OrderContext.
+    /// Use this method when you have stored `order_flags` from `OrderContext`.
     ///
     /// # Errors
     ///
@@ -908,7 +908,7 @@ impl OrderMessageBuilder {
         }
     }
 
-    /// Calculates block offset from expire_time for short-term orders.
+    /// Calculates block offset from `expire_time` for short-term orders.
     ///
     /// Uses dynamic block time estimation from `BlockTimeMonitor` when available,
     /// falling back to the default block time (500ms) when insufficient samples.

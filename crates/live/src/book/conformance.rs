@@ -250,6 +250,7 @@ impl CheckedBook {
     ) -> Result<(), BookContractViolation> {
         let snapshot = group[0].action == BookAction::Clear;
         let sequence = group[group.len() - 1].sequence;
+
         if group
             .iter()
             .any(|delta| RecordFlag::F_SNAPSHOT.matches(delta.flags) != snapshot)

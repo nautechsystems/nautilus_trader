@@ -479,7 +479,7 @@ proptest! {
         prop_assert_eq!(quota.replenish_interval(), period);
     }
 
-    /// Property: per_second succeeds for all max_burst <= 1_000_000_000
+    /// Property: `per_second` succeeds when `max_burst <= 1_000_000_000`
     /// and always produces a positive replenish interval.
     #[rstest]
     fn per_second_valid_range_invariants(
@@ -493,7 +493,7 @@ proptest! {
         );
     }
 
-    /// Property: per_minute never panics for any NonZeroU32 value.
+    /// Property: `per_minute` never panics for any `NonZeroU32` value
     #[rstest]
     fn per_minute_full_range_never_panics(
         max_burst in 1_u32..=u32::MAX,
@@ -505,7 +505,7 @@ proptest! {
         );
     }
 
-    /// Property: per_hour never panics for any NonZeroU32 value.
+    /// Property: `per_hour` never panics for any `NonZeroU32` value
     #[rstest]
     fn per_hour_full_range_never_panics(
         max_burst in 1_u32..=u32::MAX,
@@ -517,7 +517,7 @@ proptest! {
         );
     }
 
-    /// Property: GCRA boundary edge case where t0 equals earliest_time exactly.
+    /// Property: GCRA boundary case where `t0` equals `earliest_time`
     #[rstest]
     fn gcra_boundary_exact_replenishment(
         rate in 1_u32..=20_u32

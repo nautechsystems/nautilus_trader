@@ -52,13 +52,16 @@ fn bench_deser_type(c: &mut Criterion) {
     group.bench_function("f64_from_number", |b| {
         b.iter(|| serde_json::from_str::<F64Tick>(json_num).unwrap());
     });
+
     group.bench_function("decimal_from_string", |b| {
         b.iter(|| serde_json::from_str::<DecimalTick>(json_str).unwrap());
     });
+
     // Also test Decimal from numbers for fair comparison
     group.bench_function("decimal_from_number", |b| {
         b.iter(|| serde_json::from_str::<DecimalTick>(json_num).unwrap());
     });
+
     group.finish();
 }
 
@@ -79,12 +82,14 @@ fn bench_json_to_price(c: &mut Criterion) {
     group.bench_function("via_decimal", |b| {
         b.iter(|| {
             let t: DecimalTick = serde_json::from_str(json_str).unwrap();
+
             (
                 Price::from_decimal_dp(t.p, precision).unwrap(),
                 Quantity::from_decimal_dp(t.q, precision).unwrap(),
             )
         });
     });
+
     group.finish();
 }
 
@@ -151,6 +156,7 @@ fn bench_batch_to_price(c: &mut Criterion) {
                 .collect::<Vec<_>>()
         });
     });
+
     group.finish();
 }
 

@@ -1498,15 +1498,10 @@ def _make_token1(chain: object) -> object:
     )
 
 
-@pytest.mark.xfail(
-    run=False,
-    strict=True,
-    reason="Canonical signal callbacks reenter before the current publication completes",
-)
 @pytest.mark.parametrize("fanout", [False, True], ids=["self_publication", "nested_fanout"])
 def test_reentrant_signal_publication_preserves_callback_order(fanout: bool) -> None:
     """
-    Reproduce callback ordering failures by running with --runxfail.
+    Deliver the outer publication to its recipients before the nested signal.
     """
     trace: list[str] = []
 
@@ -1555,31 +1550,24 @@ def test_reentrant_signal_publication_preserves_callback_order(fanout: bool) -> 
 
 
 @pytest.mark.parametrize("operation", ["subscribe_signal", "unsubscribe_signal"])
-def test_signal_subscription_borrow_conflict_names_operation(operation: str) -> None:
+def test_signal_subscription_from_python_start_hook(operation: str) -> None:
     """
-    Retain the operation name when startup reenters a borrowed Python actor.
+    Accept a signal subscription change from the start hook of a direct Python start.
     """
+    results = []
 
-    class BorrowingActor(DataActor):
+    class SubscribingActor(DataActor):
         def on_start(self) -> None:
-            getattr(self, operation)("reentry")
+            results.append(getattr(self, operation)("reentry"))
 
     engine = BacktestEngine(BacktestEngineConfig(bypass_logging=True, run_analysis=False))
-    actor = BorrowingActor()
+    actor = SubscribingActor()
     engine.add_actor(actor)
     try:
-        with pytest.raises(RuntimeError) as exc:
-            actor.start()
+        actor.start()
 
-        message = str(exc.value)
-        assert message.startswith("Python on_start failed:\nTraceback (most recent call last):\n")
-        assert "in on_start\n" in message
-        assert message.endswith(
-            f"RuntimeError: Cannot modify Python actor during {operation}: "
-            "it is already borrowed. Release existing borrows before accessing it mutably; "
-            "callback reentry can cause this conflict\n",
-        )
-        assert getattr(actor, operation)("reentry") is None
+        assert results == [None]
+        assert actor.is_running()
     finally:
         engine.dispose()
 
@@ -1606,16 +1594,12 @@ def test_signal_subscription_shared_borrow_conflict_names_operation(operation: s
                     trace.append(str(e))
             trace.append(f"{signal.value}:exit")
 
-    class InitialPublisher(DataActor):
-        def on_start(self) -> None:
-            self.publish_signal("reentry", "outer", ts_event=1)
-
     engine = BacktestEngine(BacktestEngineConfig(bypass_logging=True, run_analysis=False))
     actor = BorrowingActor()
     engine.add_actor(actor)
-    engine.add_actor(InitialPublisher())
     try:
-        engine.run()
+        engine.run(streaming=True)
+        actor.publish_signal("reentry", "outer", ts_event=1)
 
         assert trace == [
             "outer:enter",

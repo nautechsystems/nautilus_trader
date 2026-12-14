@@ -57,9 +57,9 @@ pub struct FinFeedInstrumentSelection {
 
 /// Loads and retains provider-owned definitions for caller publication.
 ///
-/// Startup loads replace the catalog only after every selection succeeds. Individual requests
+/// Startup loads replace the instrument cache only after every selection succeeds. Individual requests
 /// always fetch full metadata and replace only their requested definition after validation.
-/// Errors preserve the prior catalog. Returned definitions are the publication boundary;
+/// Errors preserve the prior cache. Returned definitions are the publication boundary;
 /// this provider does not own a message bus or a native adapter's instrument definitions.
 #[derive(Clone, Debug)]
 pub struct FinFeedInstrumentProvider {
@@ -80,8 +80,8 @@ impl FinFeedInstrumentProvider {
     /// Loads exactly the selected outcomes, in selection order, from fresh full metadata.
     ///
     /// Callers can build selections using the REST client's bounded listings or active IDs.
-    /// A successful load replaces the retained catalog, including removing prior selections.
-    /// Failures retain the prior catalog and return no definitions.
+    /// A successful load replaces the instrument cache, removing prior selections.
+    /// Failures retain the prior cache and return no definitions.
     ///
     /// # Errors
     ///

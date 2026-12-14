@@ -92,62 +92,38 @@ class GeneralDataActor(DataActor):
             cls.loaded = self.cache.get(cls.key)
 
 
-class StateRoundTripActor(DataActor):
-    """
-    Collect state round trip actor tests.
-    """
-
-    saved_state: ClassVar[dict[str, bytes]] = {}
-    loaded_state: dict[str, bytes] | None = None
-
-    @classmethod
-    def set_saved_state(cls, saved_state: dict[str, bytes]) -> None:
-        """
-        Set saved state.
-        """
-        cls.saved_state = saved_state
-        cls.loaded_state = None
+class _StateRoundTrip:
+    state_key: str
+    token: ClassVar[bytes]
+    events: ClassVar[list[tuple]]
 
     def on_save(self) -> dict[str, bytes]:
-        """
-        On save.
-        """
-        return type(self).saved_state
+        state = {"trader-id": str(self.trader_id).encode(), self.state_key: self.token}
+        self.events.append(("save", self.state_key))
+        return state
 
     def on_load(self, state: dict[str, bytes]) -> None:
-        """
-        On load.
-        """
-        type(self).loaded_state = state
+        self.cache.add(self.state_key, state[self.state_key])
+        self.events.append(("load", self.state_key, state))
+
+    def on_start(self) -> None:
+        self.events.append(("start", self.state_key, self.cache.get(self.state_key)))
 
 
-class StateRoundTripStrategy(Strategy):
+class StateRoundTripActor(_StateRoundTrip, DataActor):
     """
-    Collect state round trip strategy tests.
+    Persist the actor token across node runs.
     """
 
-    saved_state: ClassVar[dict[str, bytes]] = {}
-    loaded_state: dict[str, bytes] | None = None
+    state_key = "actor-token"
 
-    @classmethod
-    def set_saved_state(cls, saved_state: dict[str, bytes]) -> None:
-        """
-        Set saved state.
-        """
-        cls.saved_state = saved_state
-        cls.loaded_state = None
 
-    def on_save(self) -> dict[str, bytes]:
-        """
-        On save.
-        """
-        return type(self).saved_state
+class StateRoundTripStrategy(_StateRoundTrip, Strategy):
+    """
+    Persist the strategy token across node runs.
+    """
 
-    def on_load(self, state: dict[str, bytes]) -> None:
-        """
-        On load.
-        """
-        type(self).loaded_state = state
+    state_key = "strategy-token"
 
 
 def _build_cache_node(
@@ -252,10 +228,11 @@ def test_redis_cache_backing_round_trips_actor_and_strategy_state() -> None:
     trader_id = TraderId(f"TESTER-STATE-{UUID4()}")
     actor_id = f"STATE-ROUND-TRIP-ACTOR-{UUID4()}"
     strategy_id = f"STATE-ROUND-TRIP-STRATEGY-{UUID4()}"
-    actor_saved = {"actor-token": token}
-    strategy_saved = {"strategy-token": token}
-    StateRoundTripActor.set_saved_state(actor_saved)
-    StateRoundTripStrategy.set_saved_state(strategy_saved)
+    actor_token = b"actor-" + token
+    strategy_token = b"strategy-" + token
+    StateRoundTripActor.token = actor_token
+    StateRoundTripStrategy.token = strategy_token
+    _StateRoundTrip.events = []
 
     actor_config = ImportableActorConfig(
         actor_path="tests.integration.test_live_node_cache:StateRoundTripActor",
@@ -271,8 +248,13 @@ def test_redis_cache_backing_round_trips_actor_and_strategy_state() -> None:
     _run_node_lifecycle(saving_node)
     del saving_node
 
-    assert StateRoundTripActor.loaded_state is None
-    assert StateRoundTripStrategy.loaded_state is None
+    assert _StateRoundTrip.events == [
+        ("start", "actor-token", None),
+        ("start", "strategy-token", None),
+        ("save", "actor-token"),
+        ("save", "strategy-token"),
+    ]
+    _StateRoundTrip.events.clear()
 
     loading_node = _build_cache_node(RedisCacheConfig(), trader_id, load_state=True)
     loading_node.add_actor_from_config(actor_config)
@@ -281,5 +263,10 @@ def test_redis_cache_backing_round_trips_actor_and_strategy_state() -> None:
     )
     _run_node_lifecycle(loading_node)
 
-    assert StateRoundTripActor.loaded_state == actor_saved
-    assert StateRoundTripStrategy.loaded_state == strategy_saved
+    saved_id = str(trader_id).encode()
+    assert _StateRoundTrip.events == [
+        ("load", "actor-token", {"trader-id": saved_id, "actor-token": actor_token}),
+        ("load", "strategy-token", {"trader-id": saved_id, "strategy-token": strategy_token}),
+        ("start", "actor-token", actor_token),
+        ("start", "strategy-token", strategy_token),
+    ]

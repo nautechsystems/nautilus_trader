@@ -306,6 +306,7 @@ mod tests {
 
         checked_rx.recv_timeout(Duration::from_secs(1)).unwrap();
         let can_retire = tracker.books.try_lock().is_some();
+
         let replacement = can_retire.then(|| {
             tracker
                 .begin_recovery_write(CHANNEL, &recovery, recovery.gate.clone())

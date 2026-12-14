@@ -99,7 +99,7 @@ pub fn parse_trade_tick(
 /// Parses a dYdX [`Candle`] into a Nautilus [`Bar`].
 ///
 /// When `timestamp_on_close` is true, `ts_event` is set to bar close time
-/// (started_at + interval). When false, uses the venue-native open time.
+/// (`started_at` + interval). When false, uses the venue-native open time.
 ///
 /// # Errors
 ///
@@ -1114,7 +1114,7 @@ use crate::common::enums::{DydxConditionType, DydxLiquidity, DydxOrderStatus};
 #[cfg(test)]
 use crate::common::enums::{DydxFillType, DydxPositionSide, DydxPositionStatus, DydxTickerType};
 
-/// Map dYdX order status to Nautilus OrderStatus.
+/// Map dYdX order status to Nautilus `OrderStatus`.
 fn parse_order_status(status: &DydxOrderStatus) -> OrderStatus {
     match status {
         DydxOrderStatus::Open => OrderStatus::Accepted,
@@ -1127,7 +1127,7 @@ fn parse_order_status(status: &DydxOrderStatus) -> OrderStatus {
     }
 }
 
-/// Parse a dYdX Order into a Nautilus OrderStatusReport.
+/// Parse a dYdX Order into a Nautilus `OrderStatusReport`.
 ///
 /// # Errors
 ///
@@ -1254,7 +1254,7 @@ pub fn parse_order_status_report(
     Ok(report)
 }
 
-/// Parse a dYdX Fill into a Nautilus FillReport.
+/// Parse a dYdX Fill into a Nautilus `FillReport`.
 ///
 /// # Errors
 ///
@@ -1354,7 +1354,7 @@ pub fn parse_fill_report(
     Ok(report)
 }
 
-/// Parse a dYdX PerpetualPosition into a Nautilus PositionStatusReport.
+/// Parse a dYdX `PerpetualPosition` into a Nautilus `PositionStatusReport`.
 ///
 /// # Errors
 ///
@@ -1397,7 +1397,7 @@ pub fn parse_position_status_report(
     ))
 }
 
-/// Parse a dYdX subaccount info into a Nautilus AccountState.
+/// Parse a dYdX subaccount info into a Nautilus `AccountState`.
 ///
 /// dYdX provides account-level balances with:
 /// - `equity`: Total account value (total balance)

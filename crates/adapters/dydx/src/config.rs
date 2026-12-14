@@ -91,7 +91,7 @@ pub struct DydxAdapterConfig {
     pub private_key: Option<SecretString>,
     /// Authenticator IDs for permissioned key trading.
     ///
-    /// When provided, transactions will include a TxExtension to enable trading
+    /// When provided, transactions will include a `TxExtension` to enable trading
     /// via sub-accounts using delegated signing keys. This is an advanced feature
     /// for institutional setups with separated hot/cold wallet architectures.
     ///
@@ -114,11 +114,8 @@ pub struct DydxAdapterConfig {
     pub retry_delay_max_ms: u64,
     /// gRPC rate limit: maximum broadcast requests per second.
     ///
-    /// Controls the rate of gRPC `broadcast_tx` calls to prevent 429 (ResourceExhausted)
-    /// errors from validator nodes. Known provider limits:
-    /// - Polkachu: 300 req/min (~5 req/s)
-    /// - KingNodes: 250 req/min (~4.2 req/s)
-    /// - AutoStake: 4 req/s
+    /// Controls the rate of gRPC `broadcast_tx` calls to prevent 429 (`ResourceExhausted`)
+    /// errors from validator nodes. Public providers allow 4 to 5 requests per second.
     ///
     /// Default: 4 requests per second (conservative, works across all public providers).
     /// When `None`, rate limiting is disabled.

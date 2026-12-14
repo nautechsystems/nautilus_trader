@@ -23,7 +23,7 @@ use super::{
     EncodingError, KEY_INSTRUMENT_ID,
     json::{
         JsonFieldSpec, decode_batch_with_metadata_fields, encode_batch_with_identifier,
-        metadata_for_type, schema_for_type_with_identifier,
+        instrument_metadata, schema_for_type_with_identifier,
     },
 };
 
@@ -64,12 +64,7 @@ impl EncodeToRecordBatch for InstrumentStatus {
     }
 
     fn metadata(&self) -> HashMap<String, String> {
-        let mut metadata = metadata_for_type("InstrumentStatus");
-        metadata.insert(
-            KEY_INSTRUMENT_ID.to_string(),
-            self.instrument_id.to_string(),
-        );
-        metadata
+        instrument_metadata("InstrumentStatus", self.instrument_id)
     }
 }
 

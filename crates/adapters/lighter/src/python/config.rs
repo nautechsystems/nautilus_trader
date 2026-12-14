@@ -29,8 +29,8 @@ use crate::{
     },
 };
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl LighterDataClientConfig {
     /// Configuration for the Lighter live data client.
     #[new]
@@ -103,8 +103,8 @@ impl LighterDataClientConfig {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl LighterExecutionClientConfig {
     /// Configuration for the Lighter live execution client.
     #[new]

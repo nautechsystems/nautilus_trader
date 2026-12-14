@@ -317,7 +317,7 @@ async fn test_bars_limit_returns_most_recent() {
     );
 }
 
-/// Test that BybitOpenOrdersResponse properly deserializes with cursor
+/// Test that `BybitOpenOrdersResponse` properly deserializes with cursor
 #[rstest]
 fn test_open_orders_response_with_cursor() {
     let json = r#"{
@@ -607,9 +607,7 @@ fn test_execution_limit_calculation() {
     );
 }
 
-// ---------------------------------------------------------------------------------------------
 // Execution endpoints: a `nextPageCursor` the venue stops advancing
-// ---------------------------------------------------------------------------------------------
 
 /// The cursor served with a repeating order page. Bybit composes it from the first and last row
 /// of the page, so a page that keeps being re-served keeps producing the same value.
@@ -1058,9 +1056,7 @@ async fn test_fill_reports_terminate_on_repeated_cursor() {
     .await;
 }
 
-// ---------------------------------------------------------------------------------------------
 // Instrument pagination: a cursor cycle rather than a stall
-// ---------------------------------------------------------------------------------------------
 
 /// Records the `cursor` query parameter of every instruments-info request, in order.
 #[derive(Clone, Default)]

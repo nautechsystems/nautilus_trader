@@ -24,16 +24,16 @@ use crate::{
 
 #[unsafe(no_mangle)]
 #[cfg_attr(feature = "high-precision", allow(improper_ctypes_definitions))]
-/// # Safety
-///
-/// `orders` must uniquely own a valid `Vec<BookOrderFfi>` allocation transferred from Rust.
-///
 /// # Panics
 ///
 /// Panics if `order_side` is `NoOrderSide`.
 ///
 /// Returns an owning pointer to the heap-allocated `BookLevel` which the caller must
 /// eventually pass to [`level_drop`].
+///
+/// # Safety
+///
+/// `orders` must uniquely own a valid `Vec<BookOrderFfi>` allocation transferred from Rust.
 pub unsafe extern "C" fn level_new(
     order_side: OrderSideOptional,
     price: Price,
@@ -43,25 +43,27 @@ pub unsafe extern "C" fn level_new(
         .into_iter()
         .map(Into::into)
         .collect::<Vec<BookOrder>>();
+
     let price = BookPrice {
         value: price,
         side: order_side
             .as_option()
             .expect("Order side must be Buy or Sell"),
     };
+
     let mut level = BookLevel::new(price);
     level.add_bulk(&orders);
     Box::into_raw(Box::new(level))
 }
 
+/// # Panics
+///
+/// Panics if `level` is null.
+///
 /// # Safety
 ///
 /// `level` must be a live owning pointer returned by [`level_new`] or [`level_clone`],
 /// and must not be used after this call.
-///
-/// # Panics
-///
-/// Panics if `level` is null.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn level_drop(level: *mut BookLevel) {
     abort_on_panic(|| {

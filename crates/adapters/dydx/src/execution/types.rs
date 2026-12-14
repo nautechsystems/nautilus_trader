@@ -44,11 +44,11 @@ pub const ORDER_FLAG_CONDITIONAL: u32 = 32;
 /// Order flag for long-term/stateful orders (expire by timestamp).
 pub const ORDER_FLAG_LONG_TERM: u32 = 64;
 
-/// Order lifetime type determined by time_in_force and expire_time.
+/// Order lifetime type determined by `time_in_force` and `expire_time`.
 ///
 /// dYdX v4 has different execution paths for orders based on their expected lifetime:
-/// - **ShortTerm**: Lower latency/fees, expire by block height (max 20 blocks ~30s)
-/// - **LongTerm**: Stored on-chain, expire by timestamp, explicit cancel events
+/// - **`ShortTerm`**: Lower latency/fees, expire by block height (max 20 blocks ~30s)
+/// - **`LongTerm`**: Stored on-chain, expire by timestamp, explicit cancel events
 /// - **Conditional**: Triggered by price conditions, always stored on-chain
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OrderLifetime {
@@ -66,14 +66,14 @@ pub enum OrderLifetime {
 }
 
 impl OrderLifetime {
-    /// Determines order lifetime based on time_in_force, expire_time, and max short-term duration.
+    /// Determines order lifetime based on `time_in_force`, `expire_time`, and max short-term duration.
     ///
     /// The `max_short_term_secs` is computed dynamically from `BlockTimeMonitor`:
     /// `max_short_term_secs = SHORT_TERM_ORDER_MAXIMUM_LIFETIME (40 blocks) × seconds_per_block`
     ///
     /// Returns `ShortTerm` when:
-    /// - TimeInForce is IOC or FOK (immediate execution orders)
-    /// - expire_time is set and within `max_short_term_secs` from now
+    /// - `TimeInForce` is IOC or FOK (immediate execution orders)
+    /// - `expire_time` is set and within `max_short_term_secs` from now
     ///
     /// Returns `LongTerm` for GTC/GTD orders with expiry beyond short-term window.
     /// Returns `Conditional` for stop/take-profit orders (when `is_conditional` is true).
@@ -105,7 +105,7 @@ impl OrderLifetime {
         Self::LongTerm
     }
 
-    /// Returns the dYdX order_flags value for this lifetime.
+    /// Returns the dYdX `order_flags` value for this lifetime.
     ///
     /// These flags are used in both `MsgPlaceOrder` and `MsgCancelOrder` to identify
     /// the order type on-chain.
@@ -151,7 +151,7 @@ pub struct LimitOrderParams {
     pub instrument_id: InstrumentId,
     /// Client-assigned order ID (u32 for dYdX protocol).
     pub client_order_id: u32,
-    /// Client metadata for bidirectional ClientOrderId encoding.
+    /// Client metadata for bidirectional `ClientOrderId` encoding.
     /// Used to store identity bits (trader/strategy/count) for deterministic decoding.
     pub client_metadata: u32,
     /// Order side (Buy or Sell).
@@ -167,7 +167,7 @@ pub struct LimitOrderParams {
     /// Whether this is a reduce-only order.
     pub reduce_only: bool,
     /// Optional expiration timestamp (nanoseconds since epoch).
-    /// The builder will convert this to seconds and apply default_short_term_expiry if configured.
+    /// The builder will convert this to seconds and apply `default_short_term_expiry` if configured.
     pub expire_time_ns: Option<UnixNanos>,
 }
 
@@ -204,7 +204,7 @@ pub struct OrderContext {
     pub order_flags: u32,
 }
 
-/// Calculates the expiration time for conditional orders based on TimeInForce.
+/// Calculates the expiration time for conditional orders based on `TimeInForce`.
 ///
 /// - `GTD` with explicit `expire_time`: uses the provided timestamp.
 /// - `GTC` or no `expire_time`: defaults to 90 days from now.

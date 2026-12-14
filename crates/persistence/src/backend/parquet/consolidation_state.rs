@@ -22,33 +22,17 @@
 use std::sync::Arc;
 
 use ahash::AHashSet;
+use anyhow::Context;
 use futures::TryStreamExt;
 use nautilus_core::UUID4;
-use object_store::{ObjectMeta, ObjectStore, ObjectStoreExt, buffered::BufReader, path::Path};
-use parquet::arrow::ParquetRecordBatchStreamBuilder;
+use object_store::{ObjectMeta, ObjectStore, ObjectStoreExt, path::Path};
 use serde::{Deserialize, Serialize};
 
+use super::io::read_parquet_arrow_metadata;
+use crate::common::storage::{check_object_size, get_bounded_object, strong_etag};
+
 const MARKER_FILENAME: &str = ".consolidation.json";
-
-pub(super) async fn begin(
-    store: &Arc<dyn ObjectStore>,
-    target: &Path,
-    sources: &[ObjectMeta],
-) -> anyhow::Result<String> {
-    let pending = PendingConsolidation {
-        sources: sources.iter().map(ConsolidationSource::from).collect(),
-        target: target.to_string(),
-        id: UUID4::new().to_string(),
-    };
-
-    let directory = target.parent().unwrap_or_default();
-    pending.validate(&directory)?;
-    let path = directory.clone().join(MARKER_FILENAME);
-    let bytes = serde_json::to_vec(&pending)?;
-    store.put(&path, bytes.into()).await?;
-
-    Ok(pending.created_by())
-}
+const MAX_CONSOLIDATION_MARKER_BYTES: u64 = 8 * 1024 * 1024;
 
 pub(super) async fn recover(store: &Arc<dyn ObjectStore>, directory: &Path) -> anyhow::Result<()> {
     let objects = store.list(Some(directory)).try_collect::<Vec<_>>().await?;
@@ -122,8 +106,16 @@ async fn read_pending(
             continue;
         }
 
-        let bytes = store.get(&meta.location).await?.bytes().await?;
-        let state: PendingConsolidation = serde_json::from_slice(&bytes)?;
+        let object = get_bounded_object(
+            store.as_ref(),
+            &meta.location,
+            MAX_CONSOLIDATION_MARKER_BYTES,
+            "consolidation marker",
+        )
+        .await?;
+        let bytes = object.bytes().await?;
+        let state: PendingConsolidation =
+            serde_json::from_slice(&bytes).context("failed to parse consolidation marker")?;
         state.validate(&meta.location.parent().unwrap_or_default())?;
         pending.push((meta.location.clone(), state));
     }
@@ -132,13 +124,53 @@ async fn read_pending(
 }
 
 #[derive(Serialize, Deserialize)]
-struct PendingConsolidation {
+pub(super) struct PendingConsolidation {
     sources: Vec<ConsolidationSource>,
     target: String,
     id: String,
 }
 
 impl PendingConsolidation {
+    pub(super) fn new(target: &Path, sources: &[ObjectMeta]) -> Self {
+        Self {
+            sources: sources.iter().map(ConsolidationSource::from).collect(),
+            target: target.to_string(),
+            id: UUID4::new().to_string(),
+        }
+    }
+
+    pub(super) fn created_by(&self) -> String {
+        format!("nautilus-consolidation/{}", self.id)
+    }
+
+    pub(super) async fn write(&self, store: &Arc<dyn ObjectStore>) -> anyhow::Result<()> {
+        let target = Path::parse(&self.target)?;
+        let directory = target.parent().unwrap_or_default();
+        self.validate(&directory)?;
+
+        for source in &self.sources {
+            let source_path = Path::parse(&source.path)?;
+            let meta = store
+                .head(&source_path)
+                .await
+                .context("failed to verify consolidation source identity before publication")?;
+            anyhow::ensure!(
+                source.matches(&meta)?,
+                "Cannot verify consolidation source identity before publication"
+            );
+        }
+
+        let path = directory.join(MARKER_FILENAME);
+        let bytes = serde_json::to_vec(self)?;
+        check_object_size(
+            bytes.len() as u64,
+            MAX_CONSOLIDATION_MARKER_BYTES,
+            "consolidation marker",
+        )?;
+        store.put(&path, bytes.into()).await?;
+        Ok(())
+    }
+
     fn validate(&self, directory: &Path) -> anyhow::Result<()> {
         let target = Path::parse(&self.target)?;
         anyhow::ensure!(
@@ -171,13 +203,10 @@ impl PendingConsolidation {
             return Ok(false);
         };
 
-        let reader = BufReader::new(store.clone(), meta);
-        let builder = ParquetRecordBatchStreamBuilder::new(reader).await?;
-        Ok(builder.metadata().file_metadata().created_by() == Some(self.created_by().as_str()))
-    }
-
-    fn created_by(&self) -> String {
-        format!("nautilus-consolidation/{}", self.id)
+        let metadata = read_parquet_arrow_metadata(store.as_ref(), &meta.location)
+            .await?
+            .context("consolidation target has no Parquet footer")?;
+        Ok(metadata.metadata().file_metadata().created_by() == Some(self.created_by().as_str()))
     }
 }
 
@@ -216,15 +245,25 @@ impl ConsolidationSource {
         }
 
         let meta = store.head(&Path::parse(&self.path)?).await?;
-        Ok(self.matches(&meta))
+        self.matches(&meta)
     }
 
-    fn matches(&self, meta: &ObjectMeta) -> bool {
-        self.path == meta.location.as_ref()
+    fn matches(&self, meta: &ObjectMeta) -> anyhow::Result<bool> {
+        anyhow::ensure!(
+            strong_etag(self.e_tag.as_deref()).is_some()
+                || self
+                    .version
+                    .as_deref()
+                    .is_some_and(|version| !version.is_empty() && version != "null"),
+            "Consolidation source {} has no strong ETag or object version",
+            self.path,
+        );
+
+        Ok(self.path == meta.location.as_ref()
             && self.e_tag == meta.e_tag
             && self.version == meta.version
             && self.size == meta.size
-            && self.last_modified == meta.last_modified.to_string()
+            && self.last_modified == meta.last_modified.to_string())
     }
 }
 
@@ -237,7 +276,42 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
-    use crate::backend::parquet::io::write_batches_to_object_store;
+    use crate::{
+        backend::parquet::io::write_batches_to_object_store,
+        common::storage::{CatalogReadError, tests::RecordingStore},
+    };
+
+    #[tokio::test]
+    async fn catalog_bounds_reject_consolidation_marker_before_body_request() {
+        let directory = Path::from("data/quotes");
+        let marker = directory.clone().join(MARKER_FILENAME);
+        let target = directory.clone().join("target.parquet");
+        let size = MAX_CONSOLIDATION_MARKER_BYTES + 1;
+        let recording = Arc::new(RecordingStore::with_reported_size(marker.clone(), size));
+        let store: Arc<dyn ObjectStore> = recording.clone();
+        let pending = PendingConsolidation::new(&target, &[]);
+        pending.write(&store).await.unwrap();
+
+        let error = recover(&store, &directory).await.unwrap_err();
+
+        assert!(
+            matches!(error.downcast_ref(), Some(CatalogReadError::Size { kind: "consolidation marker", size: actual, limit: MAX_CONSOLIDATION_MARKER_BYTES }) if *actual == size)
+        );
+        assert_eq!(recording.reads(), [(marker, true, None)]);
+    }
+
+    #[tokio::test]
+    async fn catalog_bounds_malformed_consolidation_marker_reports_parse_context() {
+        let directory = Path::from("data/quotes");
+        let marker = directory.clone().join(MARKER_FILENAME);
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        store.put(&marker, b"{".to_vec().into()).await.unwrap();
+
+        let error = recover(&store, &directory).await.unwrap_err();
+
+        assert_eq!(error.to_string(), "failed to parse consolidation marker");
+        assert!(error.downcast_ref::<serde_json::Error>().is_some());
+    }
 
     #[rstest]
     #[case::target(
@@ -290,9 +364,9 @@ mod tests {
         .await
         .unwrap();
         let original = store.head(&source).await.unwrap();
-        let created_by = begin(&store, &target, std::slice::from_ref(&original))
-            .await
-            .unwrap();
+        let pending = PendingConsolidation::new(&target, std::slice::from_ref(&original));
+        let created_by = pending.created_by();
+        pending.write(&store).await.unwrap();
         let objects = store.list(None).try_collect::<Vec<_>>().await.unwrap();
         let unpublished = visible_objects(&store, objects).await.unwrap();
         let properties = WriterProperties::builder()

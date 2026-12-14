@@ -17,6 +17,7 @@
 
 use std::{
     collections::HashMap,
+    future::ready,
     str::FromStr,
     sync::{
         Arc,
@@ -26,6 +27,7 @@ use std::{
 
 use ahash::{AHashMap, AHashSet};
 use anyhow::Context;
+use futures_util::{Stream, StreamExt, stream};
 use indexmap::IndexMap;
 use jiff::Timestamp;
 use nautilus_common::cache::InstrumentLookupError;
@@ -44,9 +46,11 @@ use nautilus_model::{
     types::Price,
 };
 use nautilus_network::{
-    http::{HttpClient, HttpRedirectPolicy, Method, create_standard_nautilus_headers},
+    http::{
+        HttpClient, HttpRedirectPolicy, Method, create_standard_nautilus_headers, parse_retry_after,
+    },
     ratelimiter::quota::Quota,
-    retry::{RetryConfig, RetryError, RetryManager},
+    retry::{RetryConfig, RetryManager},
 };
 use rust_decimal::Decimal;
 use serde::{Serialize, de::DeserializeOwned};
@@ -115,7 +119,9 @@ pub const DERIBIT_HISTORICAL_TRADES_MAX_COUNT: u32 = 1000;
 
 const ORDER_HISTORY_PAGE_SIZE: u32 = 100;
 const INSTRUMENT_METHOD: &str = "public/get_instrument";
+const INSTRUMENT_REQUEST_CONCURRENCY: usize = 4;
 const TRANSACTION_LOG_METHOD: &str = "private/get_transaction_log";
+const RETRY_AFTER_HEADER: &str = "Retry-After";
 
 /// Low-level Deribit HTTP client for raw API operations.
 ///
@@ -159,23 +165,7 @@ impl DeribitRawHttpClient {
             max_elapsed_ms: Some(180_000),
         };
 
-        let retry_manager = RetryManager::new(retry_config);
-
-        Ok(Self {
-            base_url,
-            client: HttpClient::builder()
-                .headers(create_standard_nautilus_headers().into_iter().collect())
-                .keyed_quotas(Self::rate_limiter_quotas())
-                .default_quota(*DERIBIT_HTTP_REST_QUOTA)
-                .timeout_secs(timeout_secs)
-                .maybe_proxy_url(proxy_url)
-                .build()
-                .map_err(|e| anyhow::anyhow!("Failed to create HTTP client: {e}"))?,
-            credential: None,
-            retry_manager,
-            cancellation_token: CancellationToken::new(),
-            request_id: AtomicU64::new(1),
-        })
+        Self::assemble(base_url, None, timeout_secs, retry_config, proxy_url, false)
     }
 
     /// Get the cancellation token for this client.
@@ -297,25 +287,67 @@ impl DeribitRawHttpClient {
             max_elapsed_ms: Some(180_000),
         };
 
-        let retry_manager = RetryManager::new(retry_config);
         let credential = Credential::new(api_key, api_secret);
+        Self::assemble(
+            base_url,
+            Some(credential),
+            timeout_secs,
+            retry_config,
+            proxy_url,
+            true,
+        )
+    }
 
+    fn assemble(
+        base_url: String,
+        credential: Option<Credential>,
+        timeout_secs: u64,
+        retry_config: RetryConfig,
+        proxy_url: Option<String>,
+        reject_redirects: bool,
+    ) -> Result<Self, DeribitHttpError> {
         Ok(Self {
             base_url,
-            client: HttpClient::builder()
+            client: Self::build_http_client(timeout_secs, proxy_url, reject_redirects)?,
+            credential,
+            retry_manager: RetryManager::new(retry_config),
+            cancellation_token: CancellationToken::new(),
+            request_id: AtomicU64::new(1),
+        })
+    }
+
+    fn build_http_client(
+        timeout_secs: u64,
+        proxy_url: Option<String>,
+        reject_redirects: bool,
+    ) -> Result<HttpClient, DeribitHttpError> {
+        let headers = create_standard_nautilus_headers().into_iter().collect();
+        let header_keys = vec![RETRY_AFTER_HEADER.to_string()];
+        let quotas = Self::rate_limiter_quotas();
+        let build_error = |e| anyhow::anyhow!("Failed to create HTTP client: {e}").into();
+
+        if reject_redirects {
+            HttpClient::builder()
                 .redirect_policy(HttpRedirectPolicy::Reject)
-                .headers(create_standard_nautilus_headers().into_iter().collect())
-                .keyed_quotas(Self::rate_limiter_quotas())
+                .headers(headers)
+                .header_keys(header_keys)
+                .keyed_quotas(quotas)
                 .default_quota(*DERIBIT_HTTP_REST_QUOTA)
                 .timeout_secs(timeout_secs)
                 .maybe_proxy_url(proxy_url)
                 .build()
-                .map_err(|e| anyhow::anyhow!("Failed to create HTTP client: {e}"))?,
-            credential: Some(credential),
-            retry_manager,
-            cancellation_token: CancellationToken::new(),
-            request_id: AtomicU64::new(1),
-        })
+                .map_err(build_error)
+        } else {
+            HttpClient::builder()
+                .headers(headers)
+                .header_keys(header_keys)
+                .keyed_quotas(quotas)
+                .default_quota(*DERIBIT_HTTP_REST_QUOTA)
+                .timeout_secs(timeout_secs)
+                .maybe_proxy_url(proxy_url)
+                .build()
+                .map_err(build_error)
+        }
     }
 
     /// Creates a new [`DeribitRawHttpClient`] with credentials from environment variables.
@@ -434,10 +466,12 @@ impl DeribitRawHttpClient {
                     )
                     .await
                     .map_err(|e| DeribitHttpError::NetworkError(e.to_string()))?;
+                let header_delay = Self::header_retry_after(&resp.headers);
 
-                // Parse JSON-RPC response
-                // Note: Deribit may return JSON-RPC errors with non-2xx HTTP status (e.g., 400)
-                // Always try to parse as JSON-RPC first, then fall back to HTTP error handling
+                // Parse as JSON-RPC first, because Deribit can return an RPC error on a
+                // non-2xx status. A retryable status whose body is not an RPC envelope
+                // keeps that status and Retry-After, and other decode failures stay JSON
+                // errors.
 
                 // Decode the body directly so exact decimal fields read the raw numeric tokens
                 let json_rpc_response: DeribitJsonRpcResponse<T> = match serde_json::from_slice(
@@ -445,9 +479,16 @@ impl DeribitRawHttpClient {
                 ) {
                     Ok(response) => response,
                     Err(e) if e.is_data() => {
+                        let status = resp.status.as_u16();
+                        if DeribitHttpError::retryable_status(status) {
+                            log::warn!(
+                                "Non-RPC response on retryable status: method={method}, status={status}, error={e}"
+                            );
+                            return Err(Self::unexpected_status(status, &resp.body, header_delay));
+                        }
+
                         log::warn!(
-                            "Failed to deserialize Deribit JSON-RPC response: method={method}, status={}, error={e}",
-                            resp.status.as_u16()
+                            "Failed to deserialize Deribit JSON-RPC response: method={method}, status={status}, error={e}"
                         );
                         log::debug!(
                             "Response JSON (first 2000 chars): {}",
@@ -460,15 +501,12 @@ impl DeribitRawHttpClient {
                     }
                     Err(_) => {
                         // Not valid JSON - treat as HTTP error
-                        let error_body = String::from_utf8_lossy(&resp.body);
+                        let status = resp.status.as_u16();
                         log::warn!(
-                            "Non-JSON response: method={method}, status={}, body={error_body}",
-                            resp.status.as_u16()
+                            "Non-JSON response: method={method}, status={status}, body={}",
+                            String::from_utf8_lossy(&resp.body)
                         );
-                        return Err(DeribitHttpError::UnexpectedStatus {
-                            status: resp.status.as_u16(),
-                            body: error_body.to_string(),
-                        });
+                        return Err(Self::unexpected_status(status, &resp.body, header_delay));
                     }
                 };
 
@@ -490,42 +528,39 @@ impl DeribitRawHttpClient {
                         error.code,
                         error.message.clone(),
                         error.data.as_ref(),
-                    ))
+                    )
+                    .apply_retry_after(header_delay))
                 } else {
+                    let status = resp.status.as_u16();
                     log::warn!(
-                        "Response contains neither result nor error field: method={method}, status={}, request_id={:?}",
-                        resp.status.as_u16(),
+                        "Response contains neither result nor error field: method={method}, status={status}, request_id={:?}",
                         json_rpc_response.id
                     );
-                    Err(DeribitHttpError::JsonError(
-                        "Response contains neither result nor error".to_string(),
-                    ))
+
+                    if DeribitHttpError::retryable_status(status) {
+                        Err(Self::unexpected_status(status, &resp.body, header_delay))
+                    } else {
+                        Err(DeribitHttpError::JsonError(
+                            "Response contains neither result nor error".to_string(),
+                        ))
+                    }
                 }
             }
         };
 
-        // Retry strategy based on Deribit error responses and HTTP status codes:
-        //
-        // 1. Network errors: always retry (transient connection issues)
-        // 2. HTTP 5xx/429: server errors and rate limiting should be retried
-        // 3. Deribit-specific retryable error codes (defined in common::consts)
-        //
-        // Note: Deribit returns many permanent errors which should NOT be retried
-        // (e.g., "invalid_credentials", "not_enough_funds", "order_not_found")
-        let should_retry = |error: &DeribitHttpError| -> bool { error.is_retryable() };
-
-        let create_error = |error: RetryError| -> DeribitHttpError {
-            match error {
-                RetryError::Canceled => {
-                    DeribitHttpError::Canceled("Adapter disconnecting or shutting down".to_string())
-                }
-                error => DeribitHttpError::NetworkError(error.to_string()),
-            }
+        // Reads retry transient transport and venue failures. Order methods are not
+        // retried. Retry control errors keep their own variants so a timeout or
+        // exhausted budget is not relabeled as a network error.
+        let should_retry = |error: &DeribitHttpError| -> bool {
+            !Self::is_order_method(method) && error.is_retryable()
         };
+
+        let create_error = DeribitHttpError::from_retry_error;
 
         let result = self
             .retry_manager
             .invocation(&operation_id, operation, should_retry, create_error)
+            .retry_delay(&DeribitHttpError::retry_after)
             .cancellation_token(&self.cancellation_token)
             .execute()
             .await;
@@ -537,6 +572,28 @@ impl DeribitRawHttpClient {
         }
 
         result
+    }
+
+    fn header_retry_after(headers: &HashMap<String, String>) -> Option<std::time::Duration> {
+        let value = headers.get(RETRY_AFTER_HEADER)?;
+        let delay = parse_retry_after(value, Timestamp::now());
+        if delay.is_none() {
+            log::warn!("Invalid Deribit response header {RETRY_AFTER_HEADER}={value:?}");
+        }
+
+        delay
+    }
+
+    fn unexpected_status(
+        status: u16,
+        body: &[u8],
+        retry_after: Option<std::time::Duration>,
+    ) -> DeribitHttpError {
+        DeribitHttpError::UnexpectedStatus {
+            status,
+            body: String::from_utf8_lossy(body).to_string(),
+            retry_after,
+        }
     }
 
     /// Gets available trading instruments.
@@ -623,7 +680,7 @@ impl DeribitRawHttpClient {
             .await
     }
 
-    /// Gets TradingView chart data (OHLCV) for an instrument.
+    /// Gets OHLCV chart data for an instrument.
     ///
     /// # Errors
     ///
@@ -1673,6 +1730,11 @@ impl DeribitHttpClient {
         self.cache_initialized.store(true, Ordering::Release);
     }
 
+    pub(crate) fn clear_cached_instruments(&self) {
+        self.instruments_cache.store(AHashMap::new());
+        self.cache_initialized.store(false, Ordering::Release);
+    }
+
     /// Retrieves a cached instrument by symbol.
     #[must_use]
     pub fn get_instrument(&self, symbol: &Ustr) -> Option<InstrumentAny> {
@@ -2312,16 +2374,17 @@ impl DeribitHttpClient {
     /// Requests position status reports for reconciliation.
     ///
     /// Fetches positions from Deribit and converts them to Nautilus [`PositionStatusReport`].
-    /// Every instrument is in scope. A non-flat position whose instrument is not cached fails the
-    /// request, and no reports are returned.
+    /// Every instrument is in scope. A non-flat position whose instrument is not cached, or whose
+    /// size or direction cannot be parsed, fails the request, and no reports are returned.
     ///
     /// # Strategy
     /// - Uses `currency=any` to fetch all positions in one call
-    /// - Filters by instrument_id if provided
+    /// - Filters by `instrument_id` if provided
     ///
     /// # Errors
     ///
-    /// Returns an error if the request fails or an in-scope non-flat position cannot be resolved.
+    /// Returns an error if the request fails, a non-flat position cannot be parsed, or an in-scope
+    /// non-flat position cannot be resolved.
     pub async fn request_position_status_reports(
         &self,
         account_id: AccountId,
@@ -2346,8 +2409,8 @@ impl DeribitHttpClient {
     ///
     /// # Errors
     ///
-    /// Returns an error if the request fails or an in-scope non-flat position cannot be resolved.
-    /// No reports are returned in that case.
+    /// Returns an error if the request fails, a non-flat position cannot be parsed, or an in-scope
+    /// non-flat position cannot be resolved. No reports are returned in that case.
     pub(crate) async fn request_position_status_reports_in_scope(
         &self,
         account_id: AccountId,
@@ -2358,11 +2421,7 @@ impl DeribitHttpClient {
         let mut reports = Vec::new();
 
         // Use ANY to get all positions across all currencies in one call
-        let params = GetPositionsParams {
-            currency: DeribitCurrency::ANY,
-            kind: None,
-        };
-
+        let params = GetPositionsParams::new(DeribitCurrency::ANY);
         if let Some(positions) = self.inner.get_positions(params).await?.result {
             for position in &positions {
                 // Skip flat positions (size == 0)
@@ -2388,7 +2447,8 @@ impl DeribitHttpClient {
                 };
 
                 let report =
-                    parse_position_status_report(position, &instrument, account_id, ts_init);
+                    parse_position_status_report(position, &instrument, account_id, ts_init)
+                        .with_context(|| format!("failed to parse position {record_id}"))?;
                 reports.push(report);
             }
         }
@@ -2419,22 +2479,87 @@ impl DeribitHttpClient {
                 continue;
             }
 
-            let instrument = self
-                .request_instrument(*instrument_id)
-                .await
-                .with_context(|| {
-                    format!("failed to load reconciliation instrument {instrument_id}")
-                })?;
-
-            anyhow::ensure!(
-                instrument.id() == *instrument_id,
-                "loaded instrument {} does not match required {instrument_id}",
-                instrument.id(),
-            );
-            loaded.push(instrument);
+            loaded.push(self.request_instrument_by_id(*instrument_id).await?);
         }
 
         Ok(loaded)
+    }
+
+    pub(crate) fn stream_account_instrument_ids(
+        &self,
+        scope: ReconciliationScope,
+    ) -> impl Stream<Item = InstrumentId> {
+        stream::select(
+            stream::once(self.request_open_order_instrument_ids()),
+            stream::once(self.request_position_instrument_ids()),
+        )
+        .flat_map(stream::iter)
+        .filter(move |id| ready(scope.includes(*id)))
+    }
+
+    async fn request_open_order_instrument_ids(&self) -> Vec<InstrumentId> {
+        match self
+            .inner
+            .get_open_orders(GetOpenOrdersParams::default())
+            .await
+        {
+            Ok(response) => response
+                .result
+                .into_iter()
+                .flatten()
+                .filter(|order| !is_historical_order_state(order.order_state.as_str()))
+                .map(|order| instrument_id_from_name(order.instrument_name))
+                .collect(),
+            Err(e) => {
+                log::warn!("Failed to read Deribit open orders during connect: {e}");
+                Vec::new()
+            }
+        }
+    }
+
+    async fn request_position_instrument_ids(&self) -> Vec<InstrumentId> {
+        match self
+            .inner
+            .get_positions(GetPositionsParams::new(DeribitCurrency::ANY))
+            .await
+        {
+            Ok(response) => response
+                .result
+                .into_iter()
+                .flatten()
+                .filter(|position| !position.size.is_zero())
+                .map(|position| instrument_id_from_name(position.instrument_name))
+                .collect(),
+            Err(e) => {
+                log::warn!("Failed to read Deribit positions during connect: {e}");
+                Vec::new()
+            }
+        }
+    }
+
+    pub(crate) fn request_instruments_by_id(
+        &self,
+        instrument_ids: impl Stream<Item = InstrumentId>,
+    ) -> impl Stream<Item = anyhow::Result<InstrumentAny>> {
+        instrument_ids
+            .map(|instrument_id| self.request_instrument_by_id(instrument_id))
+            .buffer_unordered(INSTRUMENT_REQUEST_CONCURRENCY)
+    }
+
+    async fn request_instrument_by_id(
+        &self,
+        instrument_id: InstrumentId,
+    ) -> anyhow::Result<InstrumentAny> {
+        let instrument = self
+            .request_instrument(instrument_id)
+            .await
+            .with_context(|| format!("failed to load reconciliation instrument {instrument_id}"))?;
+        anyhow::ensure!(
+            instrument.id() == instrument_id,
+            "loaded instrument {} does not match required {instrument_id}",
+            instrument.id(),
+        );
+        Ok(instrument)
     }
 }
 
@@ -2854,5 +2979,334 @@ mod tests {
         // Same ID is now treated as new
         let r = p.advance(&ids, &ts, false);
         assert_eq!(r, Some(vec![0]));
+    }
+
+    fn probe_retry_config(
+        max_retries: u32,
+        max_elapsed_ms: u64,
+        operation_timeout_ms: u64,
+    ) -> RetryConfig {
+        RetryConfig {
+            max_retries,
+            initial_delay_ms: 1,
+            max_delay_ms: 5,
+            backoff_factor: 2.0,
+            jitter_ms: 0,
+            operation_timeout_ms: Some(operation_timeout_ms),
+            immediate_first: false,
+            max_elapsed_ms: Some(max_elapsed_ms),
+        }
+    }
+
+    #[derive(Clone)]
+    enum ProbeStep {
+        Hang,
+        Status {
+            code: u16,
+            retry_after: Option<&'static str>,
+            body: &'static str,
+        },
+        Json(serde_json::Value),
+    }
+
+    struct RetryProbe {
+        url: String,
+        attempts: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        requests: std::sync::Arc<tokio::sync::Mutex<Vec<serde_json::Value>>>,
+        started: std::sync::Arc<tokio::sync::Notify>,
+        server: tokio::task::JoinHandle<()>,
+    }
+
+    async fn spawn_retry_probe(steps: Vec<ProbeStep>) -> RetryProbe {
+        use axum::response::IntoResponse;
+
+        let attempts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let requests = std::sync::Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        let started = std::sync::Arc::new(tokio::sync::Notify::new());
+        let attempt_count = std::sync::Arc::clone(&attempts);
+        let captured = std::sync::Arc::clone(&requests);
+        let arrived = std::sync::Arc::clone(&started);
+        let steps = std::sync::Arc::new(steps);
+
+        let route = axum::routing::post(move |axum::Json(body): axum::Json<serde_json::Value>| {
+            let attempt_count = std::sync::Arc::clone(&attempt_count);
+            let captured = std::sync::Arc::clone(&captured);
+            let arrived = std::sync::Arc::clone(&arrived);
+            let steps = std::sync::Arc::clone(&steps);
+
+            async move {
+                let attempt = attempt_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                captured.lock().await.push(body);
+                arrived.notify_one();
+                let step = steps
+                    .get(attempt)
+                    .unwrap_or_else(|| steps.last().expect("probe script"));
+
+                match step {
+                    ProbeStep::Hang => {
+                        std::future::pending::<()>().await;
+                        axum::http::StatusCode::OK.into_response()
+                    }
+                    ProbeStep::Status {
+                        code,
+                        retry_after,
+                        body,
+                    } => {
+                        let mut response =
+                            (axum::http::StatusCode::from_u16(*code).unwrap(), *body)
+                                .into_response();
+
+                        if let Some(retry_after) = retry_after {
+                            response
+                                .headers_mut()
+                                .insert("Retry-After", retry_after.parse().expect("retry-after"));
+                        }
+
+                        response
+                    }
+                    ProbeStep::Json(value) => axum::Json(value.clone()).into_response(),
+                }
+            }
+        });
+
+        let app = axum::Router::new().route("/api/v2", route);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        RetryProbe {
+            url: format!("http://{addr}/api/v2"),
+            attempts,
+            requests,
+            started,
+            server,
+        }
+    }
+
+    fn probe_client(url: &str, config: RetryConfig) -> DeribitRawHttpClient {
+        DeribitRawHttpClient::assemble(url.to_string(), None, 5, config, None, false).unwrap()
+    }
+
+    fn empty_result() -> ProbeStep {
+        ProbeStep::Json(json!({"jsonrpc": "2.0", "id": 1, "result": []}))
+    }
+
+    fn too_many_requests(retry_after: Option<&'static str>) -> ProbeStep {
+        ProbeStep::Status {
+            code: 429,
+            retry_after,
+            body: "busy",
+        }
+    }
+
+    async fn read_instruments(
+        client: &DeribitRawHttpClient,
+    ) -> Result<DeribitJsonRpcResponse<Vec<crate::http::models::DeribitInstrument>>, DeribitHttpError>
+    {
+        client
+            .get_instruments(GetInstrumentsParams::new(
+                crate::common::enums::DeribitCurrency::BTC,
+            ))
+            .await
+    }
+
+    #[rstest]
+    #[tokio::test(start_paused = true)]
+    async fn read_retries_without_a_backoff_hint_and_keeps_request_params() {
+        let probe = spawn_retry_probe(vec![too_many_requests(None), empty_result()]).await;
+        let client = probe_client(&probe.url, probe_retry_config(1, 5_000, 5_000));
+        let started = tokio::time::Instant::now();
+
+        let response = read_instruments(&client).await.unwrap();
+        let requests = probe.requests.lock().await.clone();
+        probe.server.abort();
+
+        assert!(response.result.is_some());
+        assert_eq!(probe.attempts.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert!(started.elapsed() < tokio::time::Duration::from_millis(400));
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0]["method"], "public/get_instruments");
+        assert_eq!(requests[0]["params"]["currency"], "BTC");
+        assert_eq!(requests[1]["method"], requests[0]["method"]);
+        assert_eq!(requests[1]["params"], requests[0]["params"]);
+    }
+
+    #[rstest]
+    #[tokio::test(start_paused = true)]
+    async fn read_honors_retry_after_on_http_429() {
+        let probe = spawn_retry_probe(vec![too_many_requests(Some("1")), empty_result()]).await;
+        let client = probe_client(&probe.url, probe_retry_config(1, 5_000, 5_000));
+        let started = tokio::time::Instant::now();
+
+        read_instruments(&client).await.unwrap();
+        probe.server.abort();
+
+        assert_eq!(probe.attempts.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert!(started.elapsed() >= tokio::time::Duration::from_secs(1));
+    }
+
+    #[rstest]
+    #[tokio::test(start_paused = true)]
+    async fn read_honors_retry_after_on_non_rpc_json_429() {
+        let probe = spawn_retry_probe(vec![
+            ProbeStep::Status {
+                code: 429,
+                retry_after: Some("1"),
+                body: r#"{"error":"rate limited"}"#,
+            },
+            empty_result(),
+        ])
+        .await;
+        let client = probe_client(&probe.url, probe_retry_config(1, 5_000, 5_000));
+        let started = tokio::time::Instant::now();
+
+        read_instruments(&client).await.unwrap();
+        probe.server.abort();
+
+        assert_eq!(probe.attempts.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert!(started.elapsed() >= tokio::time::Duration::from_secs(1));
+    }
+
+    #[rstest]
+    #[tokio::test(start_paused = true)]
+    async fn read_honors_retry_after_on_an_empty_rpc_429() {
+        let probe = spawn_retry_probe(vec![
+            ProbeStep::Status {
+                code: 429,
+                retry_after: Some("1"),
+                body: r#"{"jsonrpc":"2.0","id":1}"#,
+            },
+            empty_result(),
+        ])
+        .await;
+        let client = probe_client(&probe.url, probe_retry_config(1, 5_000, 5_000));
+        let started = tokio::time::Instant::now();
+
+        read_instruments(&client).await.unwrap();
+        probe.server.abort();
+
+        assert_eq!(probe.attempts.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert!(started.elapsed() >= tokio::time::Duration::from_secs(1));
+    }
+
+    #[rstest]
+    #[tokio::test(start_paused = true)]
+    async fn read_uses_the_longer_header_on_a_jsonrpc_429() {
+        let probe = spawn_retry_probe(vec![
+            ProbeStep::Status {
+                code: 429,
+                retry_after: Some("2"),
+                body: r#"{"jsonrpc":"2.0","id":1,"error":{"code":10028,"message":"too_many_requests","data":{"wait":1}}}"#,
+            },
+            empty_result(),
+        ])
+        .await;
+        let client = probe_client(&probe.url, probe_retry_config(1, 5_000, 5_000));
+        let started = tokio::time::Instant::now();
+
+        read_instruments(&client).await.unwrap();
+        probe.server.abort();
+
+        assert_eq!(probe.attempts.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert!(started.elapsed() >= tokio::time::Duration::from_secs(2));
+    }
+
+    #[rstest]
+    #[tokio::test(start_paused = true)]
+    async fn read_stops_when_documented_wait_exceeds_the_budget() {
+        let probe = spawn_retry_probe(vec![ProbeStep::Json(json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "error": {"code": 10028, "message": "too_many_requests", "data": {"wait": 2}}
+        }))])
+        .await;
+        let client = probe_client(&probe.url, probe_retry_config(3, 40, 5_000));
+        let started = tokio::time::Instant::now();
+
+        let error = read_instruments(&client).await.unwrap_err();
+        probe.server.abort();
+
+        assert!(matches!(
+            error,
+            DeribitHttpError::DeribitError {
+                error_code: 10028,
+                ..
+            }
+        ));
+        assert_eq!(error.retry_after(), Some(std::time::Duration::from_secs(2)));
+        assert_eq!(probe.attempts.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(started.elapsed() < tokio::time::Duration::from_millis(500));
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn cancellation_stops_a_read_before_another_attempt() {
+        let probe = spawn_retry_probe(vec![ProbeStep::Hang]).await;
+        let client = probe_client(&probe.url, probe_retry_config(3, 5_000, 5_000));
+        let token = client.cancellation_token().clone();
+        let mut call = tokio::spawn(async move { read_instruments(&client).await });
+
+        let arrived = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            tokio::select! {
+                () = probe.started.notified() => Ok(()),
+                result = &mut call => Err(result),
+            }
+        })
+        .await
+        .expect("request arrival or failure");
+
+        arrived.expect("read finished before the probe saw it");
+        token.cancel();
+
+        let error = call.await.unwrap().unwrap_err();
+        probe.server.abort();
+
+        assert!(matches!(error, DeribitHttpError::Canceled(_)));
+        assert_eq!(probe.attempts.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn per_attempt_timeout_retries_a_read() {
+        let probe = spawn_retry_probe(vec![ProbeStep::Hang, empty_result()]).await;
+        let client = probe_client(&probe.url, probe_retry_config(1, 5_000, 80));
+
+        let response = read_instruments(&client).await.unwrap();
+        probe.server.abort();
+
+        assert!(response.result.is_some());
+        assert_eq!(probe.attempts.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn elapsed_budget_is_not_a_network_error() {
+        let probe = spawn_retry_probe(vec![too_many_requests(None)]).await;
+        let mut config = probe_retry_config(4, 30, 5_000);
+        config.initial_delay_ms = 100;
+        config.max_delay_ms = 100;
+        let client = probe_client(&probe.url, config);
+
+        let error = read_instruments(&client).await.unwrap_err();
+        probe.server.abort();
+
+        assert!(matches!(error, DeribitHttpError::RetryBudgetExceeded(_)));
+        assert_eq!(probe.attempts.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn order_method_is_not_retried_after_a_retryable_status() {
+        let probe = spawn_retry_probe(vec![too_many_requests(None)]).await;
+        let client = probe_client(&probe.url, probe_retry_config(3, 5_000, 5_000));
+
+        let error = client
+            .send_request::<serde_json::Value, _>("private/buy", json!({}), false)
+            .await
+            .unwrap_err();
+        probe.server.abort();
+
+        assert!(error.is_retryable());
+        assert_eq!(probe.attempts.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 }

@@ -605,6 +605,7 @@ impl TryFrom<OrderInitialized> for LimitOrder {
             .ok_or_else(|| CorrectnessError::PredicateViolation {
                 message: "`price` is required for `LimitOrder` initialization".to_string(),
             })?;
+
         let mut order = Self::new_checked(
             event.trader_id,
             event.strategy_id,
@@ -894,12 +895,14 @@ mod tests {
             .price(Price::new(100.0, 2))
             .build();
         let mut accepted_order = TestOrderStubs::make_accepted_order(&order);
+
         let state = (
             accepted_order.status(),
             accepted_order.previous_status(),
             accepted_order.ts_last(),
             accepted_order.events().len(),
         );
+
         let event = OrderUpdated {
             client_order_id: accepted_order.client_order_id(),
             strategy_id: accepted_order.strategy_id(),

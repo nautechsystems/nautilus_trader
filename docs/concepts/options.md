@@ -168,8 +168,9 @@ Delivery also fails if the underlying expired before the settlement attempt.
 An out-of-the-money option closes at the supplied `CONTRACT_EXPIRED` price or at zero if no price was supplied.
 
 For cross-venue netting delivery, an open position owned by another account blocks delivery into that slot.
-Netting positions are keyed by instrument and strategy. Use distinct strategy IDs to keep separate
-positions when trading the same underlying on different accounts.
+Strategy positions are keyed by instrument and strategy. Use distinct strategy IDs to keep separate
+strategy positions when trading the same underlying on different accounts. Unclaimed `EXTERNAL`
+positions use the delivery account and instrument.
 
 ## Simulated spread execution
 
@@ -182,6 +183,10 @@ without creating a position; the portfolio does not book it again.
 
 If leg preparation fails, the simulator skips that execution. Resting limit orders, including priced
 market-to-limit remainders, keep working; orders that cannot rest are canceled.
+
+When spread allocation searches a `SIGNIFICANT_FIGURES_5` price grid, the fallback examines up to
+128 ticks in each direction from the leg's quote-based reference price. The simulator skips the
+execution if it finds no exact allocation.
 
 Cost currency means quote currency for linear legs, base currency for inverse legs, and settlement
 currency for quanto legs.
@@ -200,7 +205,7 @@ currency for quanto legs.
   outside a leg's cost currency. Margin accounts also need an entry for each leg's cost currency.
 - **Conversion rates**: Calculated accounts with a base currency need rates for each leg's cost and fee currencies.
 
-:::warning Cash-account limitations
+:::warning[Cash-account limitations]
 Spread legs bypass equity and binary-option short-sale inventory checks and can open short positions.
 Avoid cash spreads containing these legs.
 

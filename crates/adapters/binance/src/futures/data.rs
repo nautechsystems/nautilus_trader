@@ -172,7 +172,7 @@ impl BinanceFuturesDataClient {
     /// # Errors
     ///
     /// Returns an error if the client fails to initialize or if the product type
-    /// is not a futures type (UsdM or CoinM).
+    /// is not a futures type (`UsdM` or `CoinM`).
     pub fn new(
         client_id: ClientId,
         config: BinanceDataClientConfig,
@@ -530,7 +530,7 @@ impl BinanceFuturesDataClient {
             loop {
                 tokio::select! {
                     _ = interval.tick() => {
-                        if let Err(e) = Self::refresh_instrument_catalog(
+                        if let Err(e) = Self::refresh_instrument_cache(
                             &http,
                             &provider,
                             &instruments,
@@ -556,7 +556,7 @@ impl BinanceFuturesDataClient {
     }
 
     #[expect(clippy::too_many_arguments)]
-    async fn refresh_instrument_catalog(
+    async fn refresh_instrument_cache(
         http: &BinanceFuturesHttpClient,
         provider: &crate::config::BinanceInstrumentProviderConfig,
         instruments_cache: &Arc<AtomicMap<InstrumentId, InstrumentAny>>,
@@ -1412,7 +1412,7 @@ impl DataClient for BinanceFuturesDataClient {
             });
 
         let mut previous_non_trading = None;
-        Self::refresh_instrument_catalog(
+        Self::refresh_instrument_cache(
             &self.http_client,
             &self.config.instrument_provider,
             &self.instruments,

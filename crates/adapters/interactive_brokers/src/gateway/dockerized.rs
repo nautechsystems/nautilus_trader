@@ -55,16 +55,16 @@ use crate::config::{DockerizedIBGatewayConfig, TradingMode};
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(
     feature = "python",
-    pyo3::pyclass(
-        module = "nautilus_trader.adapters.interactive_brokers",
-        from_py_object,
-        rename_all = "SCREAMING_SNAKE_CASE"
+    pyo3_stub_gen::derive::gen_stub_pyclass_enum(
+        module = "nautilus_trader.adapters.interactive_brokers"
     )
 )]
 #[cfg_attr(
     feature = "python",
-    pyo3_stub_gen::derive::gen_stub_pyclass_enum(
-        module = "nautilus_trader.adapters.interactive_brokers"
+    pyo3::pyclass(
+        module = "nautilus_trader.adapters.interactive_brokers",
+        from_py_object,
+        rename_all = "SCREAMING_SNAKE_CASE"
     )
 )]
 pub enum ContainerStatus {
@@ -179,7 +179,7 @@ impl DockerizedIBGateway {
         })
     }
 
-    /// Create a new DockerizedIBGateway from configuration.
+    /// Creates a `DockerizedIBGateway` from configuration.
     ///
     /// # Errors
     ///
@@ -202,8 +202,16 @@ impl DockerizedIBGateway {
             .or_else(|| std::env::var("TWS_PASSWORD").ok().map(SecretString::from))
             .ok_or_else(|| anyhow::anyhow!("password not set nor available in env TWS_PASSWORD"))?;
 
-        // Connect to Docker
-        let docker = Docker::connect_with_local_defaults().context(
+        // The gateway publishes ports on localhost, independently of the active Docker context
+        #[cfg(unix)]
+        let docker = match std::env::var("DOCKER_HOST") {
+            Ok(host) if host.starts_with("unix://") => Docker::connect_with_host(&host),
+            _ => Docker::connect_with_socket_defaults(),
+        };
+
+        #[cfg(windows)]
+        let docker = Docker::connect_with_context("default");
+        let docker = docker.context(
             "Failed to connect to the local Docker daemon. Ensure Docker is running and the local Docker socket is available",
         )?;
 

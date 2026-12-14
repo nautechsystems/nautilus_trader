@@ -48,6 +48,7 @@
     clippy::manual_let_else,
     clippy::option_if_let_else,
     clippy::or_fun_call,
+    clippy::redundant_closure_for_method_calls,
     clippy::redundant_else,
     clippy::similar_names,
     clippy::single_match_else,
@@ -94,7 +95,6 @@
 #![cfg_attr(
     test,
     allow(
-        clippy::default_trait_access,
         clippy::float_cmp,
         reason = "trading tests assert exact float state transitions and build typed fixtures"
     )

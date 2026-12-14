@@ -212,6 +212,7 @@ impl VirtualClock {
             timer.next_time_ns(),
         ))
     }
+
     fn register_timer(
         &mut self,
         name: Ustr,
@@ -238,6 +239,7 @@ impl VirtualClock {
             stop_time_ns,
             fire_immediately,
         );
+
         self.insert_timer(timer);
 
         Ok(())
@@ -326,7 +328,6 @@ impl Clock for VirtualClock {
         )?;
 
         self.replace_existing_timer_if_needed(&name);
-
         if let Some(callback) = callback {
             self.callbacks.register_callback(name, callback);
         }
@@ -342,6 +343,7 @@ impl Clock for VirtualClock {
             Some(alert_time_ns),
             fire_immediately,
         );
+
         self.insert_timer(timer);
 
         Ok(())

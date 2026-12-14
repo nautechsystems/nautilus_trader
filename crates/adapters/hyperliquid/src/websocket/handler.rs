@@ -67,7 +67,7 @@ use super::{
     trades::TradeStreamUses,
 };
 use crate::{
-    common::{consts::HEARTBEAT_INTERVAL, parse::millis_to_nanos},
+    common::{consts::HEARTBEAT_INTERVAL, enums::HyperliquidFillDirection, parse::millis_to_nanos},
     data_types::{
         HyperliquidAllDexsAssetCtxs, HyperliquidAllMids, HyperliquidDexAssetCtx,
         HyperliquidImpactPrices,
@@ -1251,44 +1251,43 @@ impl FeedHandler {
         let mut exec_reports = Vec::new();
 
         for fill in fills {
-            if processed_trade_ids.contains(&fill.tid) {
+            let is_settlement = matches!(fill.dir, HyperliquidFillDirection::Settlement);
+            if !is_settlement && processed_trade_ids.contains(&fill.tid) {
                 log::debug!("Skipping duplicate fill: tid={}", fill.tid);
                 continue;
             }
 
-            let instrument = instruments.get(&fill.coin);
-            if let Some(instrument) = instrument {
-                match parse_ws_fill_report(fill, instrument, account_id, ts_init) {
-                    Ok(mut report) => {
-                        // Mark processed only after successful parse
-                        processed_trade_ids.add(fill.tid);
-
-                        if let Some(cloid) = &fill.cloid {
-                            let cloid_ustr = Ustr::from(cloid.as_str());
-                            let resolved = cloid_cache.lock().get(&cloid_ustr).copied();
-
-                            if let Some(real_client_order_id) = resolved {
-                                log::debug!(
-                                    "Resolved fill cloid {cloid} -> {real_client_order_id}"
-                                );
-                                report.client_order_id = Some(real_client_order_id);
-                            }
-                        }
-                        log::debug!(
-                            "Parsed fill report: venue_order_id={:?}, trade_id={:?}",
-                            report.venue_order_id,
-                            report.trade_id
-                        );
-                        exec_reports.push(ExecutionReport::Fill(report));
-                    }
-                    Err(_) => {
-                        context.log_conversion_error("fill", log::Level::Error);
-                    }
-                }
-            } else {
-                // Not marked as processed so fill is retried if instrument loads later
+            let Some(instrument) = instruments.get(&fill.coin) else {
                 context.log_conversion_error("fill_instrument", log::Level::Warn);
+                continue;
+            };
+
+            let Ok(mut report) = parse_ws_fill_report(fill, instrument, account_id, ts_init) else {
+                context.log_conversion_error("fill", log::Level::Error);
+                continue;
+            };
+
+            // The engine deduplicates settlements after applying them
+            if !is_settlement {
+                processed_trade_ids.add(fill.tid);
+
+                if let Some(cloid) = &fill.cloid
+                    && let Some(client_order_id) = {
+                        let cloid_ustr = Ustr::from(cloid.as_str());
+                        cloid_cache.lock().get(&cloid_ustr).copied()
+                    }
+                {
+                    log::debug!("Resolved fill cloid {cloid} -> {client_order_id}");
+                    report.client_order_id = Some(client_order_id);
+                }
             }
+
+            log::debug!(
+                "Parsed fill report: venue_order_id={:?}, trade_id={:?}",
+                report.venue_order_id,
+                report.trade_id,
+            );
+            exec_reports.push(ExecutionReport::Fill(report));
         }
 
         if exec_reports.is_empty() {
@@ -1544,11 +1543,15 @@ impl FeedHandler {
             }
 
             for (index, ctx) in ctxs.into_iter().enumerate() {
-                let Some(Some(instrument_id)) = instrument_ids.get(index).copied() else {
-                    log::warn!(
-                        "Missing Hyperliquid allDexsAssetCtxs instrument mapping for dex='{dex}' index={index}"
-                    );
-                    continue;
+                let instrument_id = match instrument_ids.get(index).copied() {
+                    Some(Some(instrument_id)) => instrument_id,
+                    Some(None) => continue,
+                    None => {
+                        log::warn!(
+                            "Missing Hyperliquid allDexsAssetCtxs instrument mapping for dex='{dex}' index={index}"
+                        );
+                        continue;
+                    }
                 };
 
                 match Self::normalize_all_dex_asset_ctx_entry(&dex, instrument_id, ctx) {
@@ -2186,12 +2189,12 @@ pub(super) mod tests {
 
     use ahash::{AHashMap, AHashSet};
     use log::{Level, LevelFilter, Log, Metadata, Record};
-    use nautilus_common::cache::fifo::FifoCacheMap;
+    use nautilus_common::cache::fifo::{FifoCache, FifoCacheMap};
     use nautilus_core::{AtomicTime, nanos::UnixNanos};
     use nautilus_live::book::snapshot::SnapshotGate;
     use nautilus_model::{
         data::{Bar, BarType, Data},
-        identifiers::{ClientOrderId, InstrumentId, Symbol},
+        identifiers::{AccountId, ClientOrderId, InstrumentId, Symbol},
         instruments::{CryptoPerpetual, Instrument, InstrumentAny},
         types::{Currency, Price, Quantity},
     };
@@ -2215,22 +2218,29 @@ pub(super) mod tests {
             client::{AssetContextDataType, CLOID_CACHE_CAPACITY, CloidCache},
             error::HyperliquidWsError,
             messages::{
-                CandleData, HyperliquidWsMessage, HyperliquidWsRequest, NautilusWsMessage,
-                PerpsAssetCtx, PostRequest, SharedAssetCtx, SpotAssetCtx, SubscriptionRequest,
-                WsActiveAssetCtxData, WsAllDexsAssetCtxsData, WsBookData, WsLevelData,
+                CandleData, ExecutionReport, HyperliquidWsMessage, HyperliquidWsRequest,
+                NautilusWsMessage, PerpsAssetCtx, PostRequest, SharedAssetCtx, SpotAssetCtx,
+                SubscriptionRequest, WsActiveAssetCtxData, WsAllDexsAssetCtxsData, WsBookData,
+                WsFillData, WsLevelData,
             },
             post::PostRouter,
             rate_limits::WebSocketRateLimits,
         },
         AllMidsDataTypeCache, AssetContextCaches, CandleExpiry, CandleStreams, FeedHandler,
-        HandlerCommand, PostSendError, send_post_before_deadline, send_post_with_retry,
-        should_retry_post_send,
+        FrameContext, HandlerCommand, PostSendError, send_post_before_deadline,
+        send_post_with_retry, should_retry_post_send,
     };
     use crate::{
-        common::consts::{
-            HYPERLIQUID_VENUE, HYPERLIQUID_WS_MESSAGES_PER_MINUTE, HYPERLIQUID_WS_SUBSCRIPTIONS_MAX,
+        common::{
+            consts::{
+                HYPERLIQUID_VENUE, HYPERLIQUID_WS_MESSAGES_PER_MINUTE,
+                HYPERLIQUID_WS_SUBSCRIPTIONS_MAX,
+            },
+            enums::{HyperliquidFillDirection, HyperliquidSide},
         },
         data_types::{HyperliquidAllDexsAssetCtxs, HyperliquidOpenInterest},
+        http::parse::{create_instrument_from_def, parse_outcome_instruments},
+        websocket::book::BookStreamOptions,
     };
 
     const SECRET_MARKER: &str = "OUTBOUND_SECRET_MARKER";
@@ -2277,6 +2287,88 @@ pub(super) mod tests {
         }
 
         fn flush(&self) {}
+    }
+
+    #[rstest]
+    #[case::order("Close Long", false)]
+    #[case::settlement("Settlement", true)]
+    fn test_user_fill_redelivery(
+        #[case] direction: HyperliquidFillDirection,
+        #[case] settlement: bool,
+    ) {
+        let meta =
+            serde_json::from_str(include_str!("../../test_data/http_outcome_meta.json")).unwrap();
+        let definitions = parse_outcome_instruments(&meta).unwrap();
+        let instrument = create_instrument_from_def(&definitions[0], UnixNanos::default()).unwrap();
+        let account_id = AccountId::from("HYPERLIQUID-001");
+
+        let fill = WsFillData {
+            coin: Ustr::from("#10"),
+            px: dec!(1),
+            sz: dec!(7),
+            side: HyperliquidSide::Sell,
+            time: 1_700_000_000_000,
+            start_position: dec!(7),
+            dir: direction,
+            closed_pnl: Decimal::ZERO,
+            hash: "0x0".to_string(),
+            oid: 123,
+            crossed: false,
+            fee: Decimal::ZERO,
+            tid: 456,
+            liquidation: None,
+            fee_token: Ustr::from("USDC"),
+            builder_fee: None,
+            cloid: None,
+            twap_id: None,
+        };
+
+        let instruments = AHashMap::from([(fill.coin, instrument)]);
+        let cloid_cache = Arc::new(Mutex::new(FifoCacheMap::new()));
+        let mut processed = FifoCache::new();
+
+        let context = FrameContext {
+            client_id: 0,
+            payload_bytes: 0,
+        };
+
+        let mut dispatch = || {
+            FeedHandler::handle_user_fills(
+                std::slice::from_ref(&fill),
+                context,
+                &instruments,
+                &cloid_cache,
+                account_id,
+                UnixNanos::default(),
+                &mut processed,
+            )
+        };
+
+        let Some(NautilusWsMessage::ExecutionReports(first)) = dispatch() else {
+            panic!("Expected a fill report");
+        };
+
+        let [ExecutionReport::Fill(first)] = first.as_slice() else {
+            panic!("Expected one fill report");
+        };
+
+        assert_eq!(first.is_settlement, settlement);
+
+        let duplicate = dispatch();
+        if settlement {
+            let Some(NautilusWsMessage::ExecutionReports(repeated)) = duplicate else {
+                panic!("Expected the settlement to be redelivered");
+            };
+
+            let [ExecutionReport::Fill(report)] = repeated.as_slice() else {
+                panic!("Expected one settlement report");
+            };
+
+            assert!(report.is_settlement);
+            assert_eq!(report.trade_id, first.trade_id);
+        } else {
+            assert!(duplicate.is_none());
+        }
     }
 
     #[rstest]
@@ -2881,7 +2973,7 @@ pub(super) mod tests {
         let registration = crate::websocket::book::BookStreamRegistry::default().register(
             "BTC".into(),
             stream_use,
-            Default::default(),
+            BookStreamOptions::default(),
         );
         let (cancel, gate) = tracker
             .register_compact(

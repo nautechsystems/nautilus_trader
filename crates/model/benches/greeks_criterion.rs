@@ -52,6 +52,7 @@ fn bench_black_scholes_greeks_moneyness(c: &mut Criterion) {
             );
         }
     }
+
     group.finish();
 }
 
@@ -88,6 +89,7 @@ fn bench_imply_vol_and_greeks_moneyness(c: &mut Criterion) {
             );
         }
     }
+
     group.finish();
 }
 
@@ -105,12 +107,14 @@ fn bench_refine_vol_and_greeks_moneyness(c: &mut Criterion) {
             // Calculate target price for this scenario
             let target_price =
                 black_scholes_greeks(spot, r, cost_of_carry, initial_vol, is_call, k, t).price;
+
             // Use a slightly different initial guess (10% off)
             let initial_guess = if is_call {
                 initial_vol * 1.1
             } else {
                 initial_vol * 0.9
             };
+
             group.bench_with_input(
                 BenchmarkId::from_parameter(format!("{moneyness_label}_{option_type}")),
                 &(spot, is_call, target_price, initial_guess),
@@ -131,6 +135,7 @@ fn bench_refine_vol_and_greeks_moneyness(c: &mut Criterion) {
             );
         }
     }
+
     group.finish();
 }
 

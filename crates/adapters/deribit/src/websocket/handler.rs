@@ -71,7 +71,7 @@ use ustr::Ustr;
 
 use super::{
     enums::{DeribitBookMsgType, DeribitHeartbeatType, DeribitWsChannel, DeribitWsMethod},
-    error::DeribitWsError,
+    error::{DeribitWsError, map_ws_retry_error, should_retry_deribit_ws_error},
     failure::{
         REASON_CANCELED, classify_deribit_command_failure, classify_deribit_venue_error,
         sanitize_strategy_reason, terminal_reason,
@@ -240,8 +240,7 @@ pub enum HandlerCommand {
     },
     /// Replace a book subscription for one recovery attempt.
     RecoverBook {
-        instrument: Ustr,
-        channel: Option<String>,
+        channel: Ustr,
         cancel: CancellationToken,
         gate: SnapshotGate,
         completion: tokio::sync::oneshot::Sender<Result<(), DeribitWsError>>,
@@ -273,6 +272,23 @@ struct TerminalOrderContext {
 /// Order fields used to identify a venue amendment.
 pub type OrderSignature = (Decimal, Option<Decimal>, Option<Decimal>);
 
+pub(super) enum SocketMessages {
+    Unscoped(tokio::sync::mpsc::UnboundedReceiver<Message>),
+    Scoped(tokio::sync::mpsc::UnboundedReceiver<(u64, Message)>),
+}
+
+impl SocketMessages {
+    async fn recv(&mut self) -> Option<(Option<u64>, Message)> {
+        match self {
+            Self::Unscoped(rx) => rx.recv().await.map(|message| (None, message)),
+            Self::Scoped(rx) => rx
+                .recv()
+                .await
+                .map(|(epoch, message)| (Some(epoch), message)),
+        }
+    }
+}
+
 /// Deribit WebSocket feed handler.
 ///
 /// Runs in a dedicated Tokio task, processing commands and raw WebSocket messages.
@@ -280,14 +296,17 @@ pub type OrderSignature = (Decimal, Option<Decimal>, Option<Decimal>);
 pub struct DeribitWsFeedHandler {
     clock: &'static AtomicTime,
     signal: Arc<AtomicBool>,
+    cancellation_token: CancellationToken,
     inner: Option<Arc<WebSocketClient>>,
     cmd_rx: tokio::sync::mpsc::UnboundedReceiver<HandlerCommand>,
     pending_command: Option<HandlerCommand>,
     subscription_requests: VecDeque<(u64, String)>,
     subscription_send: Option<SubscriptionSend>,
-    raw_rx: tokio::sync::mpsc::UnboundedReceiver<Message>,
+    raw_rx: SocketMessages,
     out_tx: tokio::sync::mpsc::UnboundedSender<NautilusWsMessage>,
     auth_tracker: AuthTracker,
+    session_epoch: u64,
+    authenticated_epoch: Option<Arc<AtomicU64>>,
     subscriptions_state: SubscriptionState,
     retry_manager: RetryManager<DeribitWsError>,
     instruments_cache: Arc<AtomicMap<Ustr, InstrumentAny>>,
@@ -338,9 +357,41 @@ impl DeribitWsFeedHandler {
         bars_timestamp_on_close: bool,
         subscribe_errors: Arc<Mutex<Vec<String>>>,
     ) -> Self {
+        Self::new_with_messages(
+            signal,
+            cmd_rx,
+            SocketMessages::Unscoped(raw_rx),
+            out_tx,
+            auth_tracker,
+            subscriptions_state,
+            option_greeks_subs,
+            mark_price_subs,
+            index_price_subs,
+            account_id,
+            bars_timestamp_on_close,
+            subscribe_errors,
+        )
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    pub(super) fn new_with_messages(
+        signal: Arc<AtomicBool>,
+        cmd_rx: tokio::sync::mpsc::UnboundedReceiver<HandlerCommand>,
+        raw_rx: SocketMessages,
+        out_tx: tokio::sync::mpsc::UnboundedSender<NautilusWsMessage>,
+        auth_tracker: AuthTracker,
+        subscriptions_state: SubscriptionState,
+        option_greeks_subs: Arc<AtomicSet<InstrumentId>>,
+        mark_price_subs: Arc<AtomicSet<InstrumentId>>,
+        index_price_subs: Arc<AtomicSet<InstrumentId>>,
+        account_id: Option<AccountId>,
+        bars_timestamp_on_close: bool,
+        subscribe_errors: Arc<Mutex<Vec<String>>>,
+    ) -> Self {
         Self {
             clock: get_atomic_clock_realtime(),
             signal,
+            cancellation_token: CancellationToken::new(),
             inner: None,
             cmd_rx,
             pending_command: None,
@@ -349,6 +400,8 @@ impl DeribitWsFeedHandler {
             raw_rx,
             out_tx,
             auth_tracker,
+            session_epoch: 0,
+            authenticated_epoch: None,
             subscriptions_state,
             retry_manager: create_websocket_retry_manager(),
             instruments_cache: Arc::new(AtomicMap::new()),
@@ -375,6 +428,16 @@ impl DeribitWsFeedHandler {
             pending_outgoing: VecDeque::new(),
             subscribe_errors,
         }
+    }
+
+    pub(super) fn with_cancellation_token(mut self, cancellation_token: CancellationToken) -> Self {
+        self.cancellation_token = cancellation_token;
+        self
+    }
+
+    pub(super) fn with_authenticated_epoch(mut self, epoch: Option<Arc<AtomicU64>>) -> Self {
+        self.authenticated_epoch = epoch;
+        self
     }
 
     pub(super) fn with_instruments_cache(
@@ -478,6 +541,7 @@ impl DeribitWsFeedHandler {
     ) -> BoxFuture<'static, Result<(), DeribitWsError>> {
         let client = self.inner.clone();
         let retry_manager = self.retry_manager.clone();
+        let cancellation_token = self.cancellation_token.clone();
         let keys_owned: Option<Vec<Ustr>> = rate_limit_keys.map(<[Ustr]>::to_vec);
         Box::pin(async move {
             let Some(client) = client else {
@@ -498,9 +562,10 @@ impl DeribitWsFeedHandler {
                                 .map_err(|e| DeribitWsError::Send(e.to_string()))
                         }
                     },
-                    |e| matches!(e, DeribitWsError::Send(_)),
-                    |e| DeribitWsError::Timeout(e.to_string()),
+                    should_retry_deribit_ws_error,
+                    map_ws_retry_error,
                 )
+                .cancellation_token(&cancellation_token)
                 .execute()
                 .await
         })
@@ -873,7 +938,15 @@ impl DeribitWsFeedHandler {
     ///
     /// Note: The client has already called `mark_subscribe` before sending this command.
     fn handle_subscribe(&mut self, channels: &[String]) -> Result<Vec<u64>, DeribitWsError> {
-        let result = self.queue_subscription_requests(channels.to_vec(), true);
+        let channels: Vec<_> = channels
+            .iter()
+            .filter(|channel| {
+                !channel.starts_with("book.") || self.book_channel_has_intent(channel)
+            })
+            .collect();
+
+        let result = self
+            .queue_subscription_requests(channels.iter().map(|ch| (*ch).clone()).collect(), true);
         if result.is_ok() {
             for channel in channels {
                 if let Some(key) = BookKey::for_channel(channel)
@@ -992,7 +1065,7 @@ impl DeribitWsFeedHandler {
         self.send_tracked_request(request_id, payload, None).await
     }
 
-    /// Responds to a heartbeat test_request.
+    /// Responds to a heartbeat `test_request`.
     async fn handle_heartbeat_test_request(&mut self) -> Result<(), DeribitWsError> {
         let request_id = self.next_request_id();
 
@@ -1255,16 +1328,13 @@ impl DeribitWsFeedHandler {
                 }
             }
             HandlerCommand::RecoverBook {
-                instrument,
                 channel,
                 cancel,
                 gate,
                 completion,
                 recovery,
             } => {
-                self.replace_book_subscription(
-                    instrument, channel, &cancel, gate, completion, &recovery,
-                );
+                self.replace_book_subscription(channel, &cancel, gate, completion, &recovery);
             }
             HandlerCommand::Buy {
                 params,
@@ -2852,8 +2922,7 @@ impl DeribitWsFeedHandler {
             return self.handle_grouped_book(channel, &book_msg, ts_init).await;
         }
 
-        let key = BookKey::for_channel(channel)?;
-
+        let key = BookKey::existing(channel)?;
         if !self.book_sync.is_tracked(&key) {
             return None;
         }
@@ -2941,8 +3010,7 @@ impl DeribitWsFeedHandler {
             return None;
         }
 
-        let key = BookKey::for_channel(channel)?;
-
+        let key = BookKey::existing(channel)?;
         if !self.book_sync.is_tracked(&key) {
             return None;
         }
@@ -3034,7 +3102,7 @@ impl DeribitWsFeedHandler {
     fn start_book_recovery(&mut self, key: &BookKey) {
         // Check what the replacement needs before claiming, so an early return leaves the
         // book unowned and its next frame requests recovery again
-        if self.book_replacement_channels(key).is_empty() {
+        if !self.book_channel_is_desired(key.channel().as_str()) {
             return;
         }
 
@@ -3050,7 +3118,7 @@ impl DeribitWsFeedHandler {
         let timeout = self.book_snapshot_timeout;
         self.book_sync
             .work
-            .push(recover(key.clone(), recovery, cmd_tx, timeout));
+            .push(recover(*key, recovery, cmd_tx, timeout));
     }
 
     fn poll_book_recoveries(&mut self) {
@@ -3078,48 +3146,9 @@ impl DeribitWsFeedHandler {
         }
     }
 
-    // Channels a replacement resubscribes for a book: every desired raw channel of a raw
-    // book, or the grouped channel itself while desired
-    fn book_replacement_channels(&self, key: &BookKey) -> Vec<String> {
-        match key {
-            BookKey::Raw(instrument) => self
-                .subscriptions_state
-                .all_topics()
-                .into_iter()
-                .filter(|t| {
-                    is_instrument_book_channel(t, instrument) && !is_grouped_book_channel(t)
-                })
-                .collect(),
-            BookKey::Grouped(channel) => {
-                if self.subscriptions_state.get_reference_count(channel) > 0 {
-                    vec![channel.clone()]
-                } else {
-                    Vec::new()
-                }
-            }
-        }
-    }
-
-    // Whether another desired channel still feeds a book after `removed` goes away
-    fn book_key_still_desired(&self, key: &BookKey, removed: &str) -> bool {
-        match key {
-            BookKey::Raw(instrument) => self.subscriptions_state.all_topics().iter().any(|t| {
-                t != removed
-                    && is_instrument_book_channel(t, instrument)
-                    && !is_grouped_book_channel(t)
-            }),
-            BookKey::Grouped(_) => false,
-        }
-    }
-
-    // Recovery replacements unsubscribe without touching refcounts, so an unsubscribe
-    // command means the last consumer released the channel; drop tracking unless another
-    // desired channel still feeds the same book
-    fn drop_released_book_tracking(&mut self, channels: &[String]) {
+    pub(super) fn drop_released_book_tracking(&mut self, channels: &[String]) {
         for channel in channels {
-            if let Some(key) = BookKey::for_channel(channel)
-                && !self.book_key_still_desired(&key, channel)
-            {
+            if let Some(key) = BookKey::existing(channel) {
                 self.book_sync.remove(&key);
                 self.book_recovery_requests.remove(&key);
             }
@@ -3128,27 +3157,23 @@ impl DeribitWsFeedHandler {
 
     fn replace_book_subscription(
         &mut self,
-        instrument: Ustr,
-        channel: Option<String>,
+        channel: Ustr,
         cancel: &CancellationToken,
         gate: SnapshotGate,
         completion: tokio::sync::oneshot::Sender<Result<(), DeribitWsError>>,
         recovery: &Arc<BookRecovery>,
     ) {
-        let key = match channel {
-            Some(channel) => BookKey::Grouped(channel),
-            None => BookKey::Raw(instrument),
+        let Some(key) = BookKey::existing(channel.as_str()) else {
+            return;
         };
 
-        let channels = self.book_replacement_channels(&key);
-
-        if channels.is_empty() || cancel.is_cancelled() {
+        if cancel.is_cancelled() || !self.book_channel_is_desired(channel.as_str()) {
             return;
         }
 
         if !self
             .book_sync
-            .begin_recovery_write(&key, recovery, gate, completion, channels.clone())
+            .begin_recovery_write(&key, recovery, gate, completion)
         {
             return;
         }
@@ -3157,7 +3182,7 @@ impl DeribitWsFeedHandler {
         // requests so late acks cannot drive this transition
         self.retire_superseded_recovery_requests(&key);
 
-        match self.handle_unsubscribe(channels) {
+        match self.handle_unsubscribe(vec![channel.to_string()]) {
             Ok(ids) => self
                 .book_recovery_requests
                 .entry(key)
@@ -3215,29 +3240,25 @@ impl DeribitWsFeedHandler {
         };
 
         let lost = DeribitWsError::Transport("book replacement lost before resubscribe".to_owned());
-
-        match self.book_sync.unsubscribed(&key, channel, lost) {
-            UnsubscribedOutcome::Resubscribe(pending) => {
-                let desired: Vec<String> = pending
-                    .into_iter()
-                    .filter(|channel| self.subscriptions_state.get_reference_count(channel) > 0)
-                    .collect();
-
-                if desired.is_empty() {
+        match self.book_sync.unsubscribed(&key, lost) {
+            UnsubscribedOutcome::Resubscribe => {
+                if !self.book_channel_is_desired(channel) {
                     self.book_sync.abort_recovery_write(
                         &key,
                         DeribitWsError::ClientError("book replacement cancelled".to_owned()),
                     );
                     self.book_sync.remove(&key);
-                } else {
-                    match self.handle_subscribe(&desired) {
-                        Ok(ids) => self
-                            .book_recovery_requests
-                            .entry(key.clone())
-                            .or_default()
-                            .extend(ids),
-                        Err(e) => self.book_sync.abort_recovery_write(&key, e),
-                    }
+                    return;
+                }
+
+                let channels = [channel.to_owned()];
+                match self.handle_subscribe(&channels) {
+                    Ok(ids) => self
+                        .book_recovery_requests
+                        .entry(key)
+                        .or_default()
+                        .extend(ids),
+                    Err(e) => self.book_sync.abort_recovery_write(&key, e),
                 }
             }
             UnsubscribedOutcome::RejectRecovery => {
@@ -3245,6 +3266,21 @@ impl DeribitWsFeedHandler {
             }
             UnsubscribedOutcome::Ignored => {}
         }
+    }
+
+    fn book_channel_is_desired(&self, channel: &str) -> bool {
+        // Failed reauthentication can remove intent while references remain
+        self.subscriptions_state.get_reference_count(channel) > 0
+            && self.book_channel_has_intent(channel)
+    }
+
+    fn book_channel_has_intent(&self, channel: &str) -> bool {
+        let Some(topic) = channel.strip_prefix("book.").and_then(Ustr::from_existing) else {
+            return false;
+        };
+
+        self.subscriptions_state
+            .is_subscribed(&Ustr::from("book"), &topic)
     }
 
     // Validate an incremental frame; a gap starts recovery and fails validation
@@ -3745,10 +3781,10 @@ impl DeribitWsFeedHandler {
                     self.process_command(cmd).await;
                 }
                 // Process raw WebSocket messages
-                Some(msg) = self.raw_rx.recv() => {
+                Some((epoch, msg)) = self.raw_rx.recv() => {
                     match msg {
                         Message::Text(text) => {
-                            if let Some(nautilus_msg) = self.process_raw_message(&text).await {
+                            if let Some(nautilus_msg) = self.process_socket_text(&text, epoch).await {
                                 // Send data messages to user stream
                                 match &nautilus_msg {
                                     NautilusWsMessage::Data(_)
@@ -3811,6 +3847,26 @@ impl DeribitWsFeedHandler {
             }
         }
     }
+
+    async fn process_socket_text(
+        &mut self,
+        text: &str,
+        epoch: Option<u64>,
+    ) -> Option<NautilusWsMessage> {
+        let message = self.process_raw_message(text).await?;
+        if let (Some(epoch), Some(authenticated_epoch)) = (epoch, &self.authenticated_epoch) {
+            match &message {
+                NautilusWsMessage::Reconnected => self.session_epoch = epoch,
+                // The client resets subscriptions after the reconnect marker and before reauthenticating
+                NautilusWsMessage::Authenticated(_) if epoch == self.session_epoch => {
+                    authenticated_epoch.store(epoch, Ordering::Release);
+                }
+                _ => {}
+            }
+        }
+
+        Some(message)
+    }
 }
 
 type SubscriptionSend = BoxFuture<'static, (u64, Result<(), DeribitWsError>)>;
@@ -3861,14 +3917,6 @@ fn subscription_batches(
     Ok(batches)
 }
 
-fn is_instrument_book_channel(channel: &str, instrument_name: &str) -> bool {
-    channel.starts_with("book.")
-        && channel
-            .split('.')
-            .nth(1)
-            .is_some_and(|s| s == instrument_name)
-}
-
 // Grouped channels have the form `book.{instrument}.{group}.{depth}.{interval}`
 fn is_grouped_book_channel(channel: &str) -> bool {
     channel.starts_with("book.") && channel.split('.').count() == 5
@@ -3889,7 +3937,7 @@ mod tests {
     use futures_util::{SinkExt, StreamExt};
     use nautilus_live::book::BookSyncSignalKind;
     use nautilus_model::{
-        enums::{BookType, LiquiditySide},
+        enums::{BookAction, BookType, LiquiditySide},
         events::OrderEventAny,
         instruments::Instrument,
         orderbook::OrderBook,
@@ -3944,6 +3992,53 @@ mod tests {
             .instruments_cache
             .insert(instrument.raw_symbol().inner(), instrument);
         handler
+    }
+
+    #[tokio::test]
+    async fn test_private_auth_acknowledgment_uses_socket_epoch() {
+        let authenticated_epoch = Arc::new(AtomicU64::new(u64::MAX));
+        let mut handler =
+            routing_test_handler().with_authenticated_epoch(Some(Arc::clone(&authenticated_epoch)));
+
+        let auth_ack = |request_id| {
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": request_id,
+                "result": {
+                    "access_token": "fake_access_token",
+                    "refresh_token": "fake_refresh_token",
+                    "expires_in": 900,
+                    "scope": "session:test",
+                    "token_type": "bearer",
+                    "enabled_features": [],
+                },
+            })
+            .to_string()
+        };
+
+        for (request_id, epoch) in [(1, 0), (2, 1)] {
+            handler
+                .pending_requests
+                .insert(request_id, PendingRequestType::Authenticate);
+            let _ = handler
+                .process_socket_text(&auth_ack(request_id), Some(epoch))
+                .await;
+            assert_eq!(authenticated_epoch.load(Ordering::Acquire), 0);
+        }
+
+        assert!(matches!(
+            handler.process_socket_text(RECONNECTED, Some(1)).await,
+            Some(NautilusWsMessage::Reconnected)
+        ));
+
+        handler
+            .pending_requests
+            .insert(3, PendingRequestType::Authenticate);
+        assert!(matches!(
+            handler.process_socket_text(&auth_ack(3), Some(1)).await,
+            Some(NautilusWsMessage::Authenticated(_))
+        ));
+        assert_eq!(authenticated_epoch.load(Ordering::Acquire), 1);
     }
 
     fn order_data(order_state: &str, replaced: bool) -> serde_json::Value {
@@ -4243,7 +4338,7 @@ mod tests {
 
         let (raw_tx, raw_rx) = tokio::sync::mpsc::unbounded_channel();
         let (out_tx, mut out_rx) = tokio::sync::mpsc::unbounded_channel();
-        handler.raw_rx = raw_rx;
+        handler.raw_rx = SocketMessages::Unscoped(raw_rx);
         handler.out_tx = out_tx;
         let response = response.to_string();
         let messages = if subscription_first {
@@ -6300,6 +6395,99 @@ mod tests {
         ));
     }
 
+    #[tokio::test]
+    async fn book_interval_switch_ignores_released_channel() {
+        let (mut handler, _cmd_rx) = book_test_handler().await;
+        let replacement = "book.BTC-PERPETUAL.agg2";
+        let snapshot = handler
+            .process_raw_message(&book_message("snapshot", 100, None, 42500.0))
+            .await;
+        assert!(matches!(
+            snapshot,
+            Some(NautilusWsMessage::Deltas(deltas)) if deltas.sequence == 100
+        ));
+
+        handler
+            .handle_subscribe(&[BOOK_CHANNEL.to_owned()])
+            .unwrap();
+        handler.subscriptions_state.remove_reference(BOOK_CHANNEL);
+        handler.subscriptions_state.mark_unsubscribe(BOOK_CHANNEL);
+        handler.subscriptions_state.add_reference(replacement);
+        handler.subscriptions_state.mark_subscribe(replacement);
+        handler
+            .process_command(HandlerCommand::Unsubscribe {
+                channels: vec![BOOK_CHANNEL.to_owned()],
+            })
+            .await;
+
+        handler
+            .process_command(HandlerCommand::Subscribe {
+                channels: vec![replacement.to_owned()],
+            })
+            .await;
+
+        let replacement_snapshot = book_message("snapshot", 90, None, 42501.0)
+            .replacen(BOOK_CHANNEL, replacement, 1)
+            .replacen("1700000000000", "1699999999000", 1);
+        assert!(
+            handler
+                .process_raw_message(&replacement_snapshot)
+                .await
+                .is_none()
+        );
+
+        let mut requests: Vec<_> = handler
+            .pending_requests
+            .iter()
+            .map(|(&id, request)| match request {
+                PendingRequestType::Subscribe { channels } => (true, id, channels.clone()),
+                PendingRequestType::Unsubscribe { channels } => (false, id, channels.clone()),
+                _ => panic!("unexpected switch request: {request:?}"),
+            })
+            .collect();
+
+        assert_eq!(requests.len(), 3);
+        requests.sort_unstable_by_key(|(subscribe, _, channels)| {
+            if channels == &[replacement] {
+                0
+            } else if *subscribe {
+                1
+            } else {
+                2
+            }
+        });
+
+        for (_, id, channels) in requests {
+            let ack = serde_json::json!({"jsonrpc": "2.0", "id": id, "result": channels});
+            handler.process_raw_message(&ack.to_string()).await;
+        }
+
+        let snapshot = handler.process_raw_message(&replacement_snapshot).await;
+        let old_snapshot = handler
+            .process_raw_message(&book_message("snapshot", 300, None, 42502.0))
+            .await;
+        let old_change = handler
+            .process_raw_message(&book_message("change", 301, Some(300), 42503.0))
+            .await;
+        let replacement_change =
+            book_message("change", 91, Some(90), 42504.0).replacen(BOOK_CHANNEL, replacement, 1);
+        let change = handler.process_raw_message(&replacement_change).await;
+
+        assert!(matches!(
+            snapshot,
+            Some(NautilusWsMessage::Deltas(deltas)) if deltas.sequence == 90
+                && deltas.ts_event == UnixNanos::from(1_699_999_999_000_000_000)
+                && deltas.deltas[0].action == BookAction::Clear
+        ));
+        assert!(old_snapshot.is_none());
+        assert!(old_change.is_none());
+        assert!(matches!(
+            change,
+            Some(NautilusWsMessage::Deltas(deltas)) if deltas.sequence == 91
+        ));
+        assert!(handler.book_sync.work.is_empty());
+    }
+
     #[rstest]
     #[tokio::test]
     async fn first_delta_without_snapshot_is_suppressed() {
@@ -7055,6 +7243,109 @@ mod tests {
     }
 
     #[rstest]
+    #[case::before_claim("claim")]
+    #[case::before_write("write")]
+    #[case::before_ack("ack")]
+    #[tokio::test]
+    async fn recovery_cannot_reopen_book_with_released_intent(#[case] release_at: &str) {
+        let (mut handler, mut cmd_rx) = book_test_handler().await;
+        handler.subscriptions_state.add_reference(BOOK_CHANNEL);
+
+        let release = |state: &SubscriptionState| {
+            state.mark_unsubscribe(BOOK_CHANNEL);
+            state.confirm_unsubscribe(BOOK_CHANNEL);
+            assert!(!state.remove_reference(BOOK_CHANNEL));
+        };
+
+        handler
+            .process_raw_message(&book_message("snapshot", 100, None, 42500.0))
+            .await;
+
+        if release_at == "claim" {
+            release(&handler.subscriptions_state);
+        }
+
+        handler
+            .process_raw_message(&book_message("change", 105, Some(104), 42499.0))
+            .await;
+
+        match release_at {
+            "claim" => assert!(handler.book_sync.work.is_empty()),
+            "write" => {
+                let command = next_recover_command(&mut handler, &mut cmd_rx).await;
+                release(&handler.subscriptions_state);
+                handler.process_command(command).await;
+                assert!(pending_unsubscribe_channels(&handler).is_empty());
+            }
+            "ack" => {
+                let command = next_recover_command(&mut handler, &mut cmd_rx).await;
+                handler.process_command(command).await;
+                let (&id, _) = handler.pending_requests.iter().next().unwrap();
+                assert_eq!(pending_unsubscribe_channels(&handler), [[BOOK_CHANNEL]]);
+
+                release(&handler.subscriptions_state);
+                let ack = serde_json::json!({"jsonrpc": "2.0", "id": id, "result": [BOOK_CHANNEL]});
+                handler.process_raw_message(&ack.to_string()).await;
+                assert!(pending_subscribe_channels(&handler).is_empty());
+            }
+            _ => unreachable!(),
+        }
+
+        assert_eq!(
+            handler
+                .subscriptions_state
+                .get_reference_count(BOOK_CHANNEL),
+            1
+        );
+        assert!(
+            !handler
+                .subscriptions_state
+                .all_topics()
+                .iter()
+                .any(|ch| ch == BOOK_CHANNEL)
+        );
+    }
+
+    #[rstest]
+    #[case::active_without_references(true)]
+    #[case::released_with_reference(false)]
+    #[tokio::test]
+    async fn queued_book_subscription_requires_current_intent(#[case] active: bool) {
+        let (mut handler, _) = book_test_handler().await;
+        let channel = "book.BTC-PERPETUAL.raw".to_owned();
+        handler.subscriptions_state.mark_subscribe(&channel);
+
+        let command = HandlerCommand::Subscribe {
+            channels: vec![channel.clone()],
+        };
+
+        if !active {
+            handler.subscriptions_state.add_reference(&channel);
+            handler.subscriptions_state.add_reference(&channel);
+            handler.subscriptions_state.mark_unsubscribe(&channel);
+            handler.subscriptions_state.confirm_unsubscribe(&channel);
+            assert!(!handler.subscriptions_state.remove_reference(&channel));
+            handler.drop_released_book_tracking(std::slice::from_ref(&channel));
+        }
+
+        handler.process_command(command).await;
+
+        let expected = if active {
+            vec![vec![channel.clone()]]
+        } else {
+            Vec::new()
+        };
+
+        assert_eq!(pending_subscribe_channels(&handler), expected);
+        let key = BookKey::for_channel(&channel).unwrap();
+        assert_eq!(handler.book_sync.is_tracked(&key), active);
+        assert_eq!(
+            handler.subscriptions_state.get_reference_count(&channel),
+            usize::from(!active)
+        );
+    }
+
+    #[rstest]
     fn retire_superseded_recovery_requests_keeps_user_requests() {
         let mut handler = routing_test_handler();
 
@@ -7214,7 +7505,7 @@ mod tests {
         // The episode survives the reconnect instead of restarting
         assert_eq!(handler.book_sync.len(), 2);
         assert_eq!(handler.book_sync.work.len(), 1);
-        let key = BookKey::Raw(Ustr::from("BTC-PERPETUAL"));
+        let key = BookKey::for_channel(BOOK_CHANNEL).unwrap();
         assert!(handler.book_sync.claim(&key).is_none());
 
         // A snapshot deadline is armed for the replayed subscription
@@ -7296,7 +7587,7 @@ mod tests {
 
         // The rejected wait retires into a running recovery that resubscribes
         assert_eq!(handler.book_sync.work.len(), 1);
-        let key = BookKey::Grouped(GROUPED_CHANNEL.to_owned());
+        let key = BookKey::for_channel(GROUPED_CHANNEL).unwrap();
         assert!(!handler.book_sync.has_unacked_subscription(&key));
 
         let HandlerCommand::RecoverBook { .. } =
@@ -7317,7 +7608,7 @@ mod tests {
         handler.book_stale_threshold = Duration::from_secs(1);
 
         let (raw_tx, raw_rx) = tokio::sync::mpsc::unbounded_channel();
-        handler.raw_rx = raw_rx;
+        handler.raw_rx = SocketMessages::Unscoped(raw_rx);
         let signal = handler.signal.clone();
 
         // Keep the socket busy with pings the handler answers without book work
@@ -8097,27 +8388,26 @@ mod tests {
         assert_eq!(handler.subscriptions_state.get_reference_count(&first), 2);
         assert_eq!(handler.subscriptions_state.get_reference_count(&last), 2);
 
-        let book_first = "book.BTC-PERPETUAL.100ms".to_string();
-        let book_last = "book.BTC-PERPETUAL.raw".to_string();
+        let book_first = BOOK_CHANNEL.to_owned();
+        let book_last = "book.ETH-PERPETUAL.100ms".to_owned();
         for channel in [&book_first, &book_last] {
             handler.subscriptions_state.add_reference(channel);
             handler.subscriptions_state.mark_subscribe(channel);
             handler.subscriptions_state.confirm_subscribe(channel);
+            let key = BookKey::for_channel(channel).unwrap();
+            handler
+                .book_sync
+                .record_subscription(key, book_instrument_id(channel).unwrap());
+            let recovery = handler.book_sync.claim(&key).unwrap();
+            let (completion, _rx) = tokio::sync::oneshot::channel();
+            assert!(handler.book_sync.begin_recovery_write(
+                &key,
+                &recovery,
+                recovery.gate.clone(),
+                completion,
+            ));
         }
 
-        let key = BookKey::Raw(Ustr::from("BTC-PERPETUAL"));
-        handler
-            .book_sync
-            .record_subscription(key.clone(), InstrumentId::from("BTC-PERPETUAL.DERIBIT"));
-        let recovery = handler.book_sync.claim(&key).unwrap();
-        let (completion, _rx) = tokio::sync::oneshot::channel();
-        assert!(handler.book_sync.begin_recovery_write(
-            &key,
-            &recovery,
-            recovery.gate.clone(),
-            completion,
-            vec![book_first.clone(), book_last.clone()],
-        ));
         handler
             .handle_unsubscribe(vec![
                 book_first.clone(),
@@ -8128,14 +8418,20 @@ mod tests {
         let (request_id, _) = handler.subscription_requests.pop_front().unwrap();
         let ack = serde_json::json!({"jsonrpc": "2.0", "id": request_id, "result": [book_last, book_first]});
         handler.process_raw_message(&ack.to_string()).await;
-        let (_, payload) = handler.subscription_requests.pop_front().unwrap();
-        let replay: serde_json::Value = serde_json::from_str(&payload).unwrap();
 
+        let mut replayed = Vec::new();
+
+        for (_, payload) in handler.subscription_requests.drain(..) {
+            let replay: serde_json::Value = serde_json::from_str(&payload).unwrap();
+            let channels = replay["params"]["channels"].as_array().unwrap().clone();
+            replayed.extend(channels);
+        }
+
+        replayed.sort_unstable_by(|a, b| a.as_str().cmp(&b.as_str()));
         assert_eq!(
-            replay["params"]["channels"],
-            serde_json::json!([book_first, book_last])
+            replayed,
+            [serde_json::json!(book_first), serde_json::json!(book_last)]
         );
-        assert_eq!(handler.subscription_requests.len(), 0);
         assert_eq!(handler.subscriptions_state.get_reference_count(&first), 2);
         assert_eq!(handler.subscriptions_state.get_reference_count(&last), 2);
     }
@@ -8210,8 +8506,8 @@ mod tests {
     ) {
         let mut handler = routing_test_handler();
         let channels = [
-            BOOK_CHANNEL.to_string(),
-            "book.BTC-PERPETUAL.raw".to_string(),
+            BOOK_CHANNEL.to_owned(),
+            "book.ETH-PERPETUAL.100ms".to_owned(),
         ];
 
         for channel in &channels {
@@ -8219,21 +8515,20 @@ mod tests {
             handler.subscriptions_state.add_reference(channel);
             handler.subscriptions_state.mark_subscribe(channel);
             handler.subscriptions_state.confirm_subscribe(channel);
+            let key = BookKey::for_channel(channel).unwrap();
+            handler
+                .book_sync
+                .record_subscription(key, book_instrument_id(channel).unwrap());
+            let recovery = handler.book_sync.claim(&key).unwrap();
+            let (completion, _rx) = tokio::sync::oneshot::channel();
+            assert!(handler.book_sync.begin_recovery_write(
+                &key,
+                &recovery,
+                recovery.gate.clone(),
+                completion,
+            ));
         }
 
-        let key = BookKey::Raw(Ustr::from("BTC-PERPETUAL"));
-        handler
-            .book_sync
-            .record_subscription(key.clone(), InstrumentId::from("BTC-PERPETUAL.DERIBIT"));
-        let recovery = handler.book_sync.claim(&key).unwrap();
-        let (completion, _rx) = tokio::sync::oneshot::channel();
-        assert!(handler.book_sync.begin_recovery_write(
-            &key,
-            &recovery,
-            recovery.gate.clone(),
-            completion,
-            channels.to_vec(),
-        ));
         handler.handle_unsubscribe(channels.to_vec()).unwrap();
         let (request_id, _) = handler.subscription_requests.pop_front().unwrap();
         if cancel {
@@ -8271,6 +8566,7 @@ mod tests {
         let mut expected = match (response_kind, cancel) {
             ("full", false) => channels.to_vec(),
             ("full", true) => vec![channels[1].clone()],
+            ("partial", false) => vec![channels[0].clone()],
             _ => Vec::new(),
         };
 
@@ -8393,7 +8689,7 @@ mod tests {
 
         let mut handler = routing_test_handler();
         handler.inner = Some(Arc::new(ws_client));
-        handler.raw_rx = raw_rx;
+        handler.raw_rx = SocketMessages::Unscoped(raw_rx);
         let (out_tx, mut out_rx) = tokio::sync::mpsc::unbounded_channel();
         handler.out_tx = out_tx;
         handler
@@ -8571,7 +8867,7 @@ mod tests {
     async fn subscription_send_wait_processes_heartbeat_and_authentication() {
         let mut handler = routing_test_handler();
         let (raw_tx, raw_rx) = tokio::sync::mpsc::unbounded_channel();
-        handler.raw_rx = raw_rx;
+        handler.raw_rx = SocketMessages::Unscoped(raw_rx);
         handler.subscription_send = Some(Box::pin(std::future::pending()));
         handler
             .pending_requests

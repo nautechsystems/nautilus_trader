@@ -43,7 +43,7 @@ use serde::{
 };
 use serde_json::{Map, Value};
 use tokio_util::sync::CancellationToken;
-use url::Url;
+use url::{Host, Url};
 use ustr::Ustr;
 
 use super::{
@@ -54,8 +54,8 @@ use super::{
         OhlcvPeriod, Quote, Trade,
     },
     query::{
-        ActiveQuery, ActivityQuery, FlatFileOhlcvQuery, HistoryQuery, ListingsQuery, OhlcvQuery,
-        Pagination,
+        ActiveQuery, ActivityQuery, FlatFileOhlcvQuery, HOUR_SECONDS, HistoryQuery, ListingsQuery,
+        OhlcvQuery, Pagination,
     },
 };
 use crate::common::credential::resolve_api_key;
@@ -83,7 +83,7 @@ pub const REST_URL: &str = "https://api.prediction-markets.finfeedapi.com/v1/";
 #[builder(on(SecretString, into))]
 #[serde(default, deny_unknown_fields)]
 pub struct FinFeedHttpConfig {
-    /// HTTPS endpoint, or a plaintext loopback test peer, including the version prefix.
+    /// HTTPS endpoint including the version prefix, or HTTP for a direct canonical loopback IP.
     /// Debug output redacts the complete endpoint.
     #[builder(default = FinFeedHttpConfig::default().base_url)]
     pub base_url: SecretString,
@@ -163,6 +163,16 @@ impl FinFeedHttpClient {
     pub fn new(api_key: Option<SecretString>, config: FinFeedHttpConfig) -> Result<Self, Error> {
         let api_key = resolve_api_key(api_key)?;
         let base_url = endpoint_url(&config.base_url, &api_key)?;
+        if base_url.scheme() == "http"
+            && (config.proxy_url.is_some()
+                || !is_canonical_loopback(config.base_url.expose_secret(), &base_url))
+        {
+            return Err(Error::Validation(
+                "base URL must use HTTPS unless connecting directly to a canonical loopback IP"
+                    .into(),
+            ));
+        }
+
         if let Some(proxy) = &config.proxy_url {
             let proxy = Url::parse(proxy.expose_secret())
                 .map_err(|_| Error::Validation("invalid proxy URL".into()))?;
@@ -350,54 +360,74 @@ impl FinFeedHttpClient {
         Ok(batch)
     }
 
-    /// Retrieves one raw trade-history response without completeness or short-window guarantees.
+    /// Retrieves one page of raw trade history in storage order.
+    ///
+    /// The final UTC hour in the page can take the row count above the query threshold.
+    /// The data loader follows continuation headers. The raw result contains only rows.
     ///
     /// # Errors
     ///
     /// Returns an error if:
-    /// - Request validation, transport, HTTP status, or decoding fails.
+    /// - Validation, transport, HTTP status, or decoding fails.
     /// - The local allowance is exhausted, a deadline expires, or the request is canceled.
-    /// - A response exceeds the requested record limit.
+    /// - The response has an invalid continuation header.
     pub async fn get_trades_history(
         &self,
         exchange_id: &str,
         market_id: &str,
         query: &HistoryQuery,
     ) -> Result<Vec<Trade>, Error> {
-        query.validate_hourly()?;
-        let records: Vec<Trade> = self
-            .get(
-                &["activity", exchange_id, market_id, "history", "trades"],
-                query,
-            )
-            .await?;
-        check_page(records.len(), query.limit)?;
-        Ok(records)
+        self.get_trades_history_page(exchange_id, market_id, query)
+            .await
+            .map(|page| page.records)
     }
 
-    /// Retrieves one raw quote-history response without completeness or short-window guarantees.
+    pub(crate) async fn get_trades_history_page(
+        &self,
+        exchange_id: &str,
+        market_id: &str,
+        query: &HistoryQuery,
+    ) -> Result<HistoryPage<Trade>, Error> {
+        self.get_history_page(
+            &["activity", exchange_id, market_id, "history", "trades"],
+            query,
+        )
+        .await
+    }
+
+    /// Retrieves one page of raw quote history in storage order.
+    ///
+    /// The final UTC hour in the page can take the row count above the query threshold.
+    /// The data loader follows continuation headers. The raw result contains only rows.
     ///
     /// # Errors
     ///
     /// Returns an error if:
-    /// - Request validation, transport, HTTP status, or decoding fails.
+    /// - Validation, transport, HTTP status, or decoding fails.
     /// - The local allowance is exhausted, a deadline expires, or the request is canceled.
-    /// - A response exceeds the requested record limit.
+    /// - The response has an invalid continuation header.
     pub async fn get_quotes_history(
         &self,
         exchange_id: &str,
         market_id: &str,
         query: &HistoryQuery,
     ) -> Result<Vec<Quote>, Error> {
-        query.validate_hourly()?;
-        let records: Vec<Quote> = self
-            .get(
-                &["activity", exchange_id, market_id, "history", "quotes"],
-                query,
-            )
-            .await?;
-        check_page(records.len(), query.limit)?;
-        Ok(records)
+        self.get_quotes_history_page(exchange_id, market_id, query)
+            .await
+            .map(|page| page.records)
+    }
+
+    pub(crate) async fn get_quotes_history_page(
+        &self,
+        exchange_id: &str,
+        market_id: &str,
+        query: &HistoryQuery,
+    ) -> Result<HistoryPage<Quote>, Error> {
+        self.get_history_page(
+            &["activity", exchange_id, market_id, "history", "quotes"],
+            query,
+        )
+        .await
     }
 
     /// Retrieves a current book snapshot.
@@ -412,30 +442,37 @@ impl FinFeedHttpClient {
             .await
     }
 
-    /// Retrieves one bounded array of raw historical book events in response order.
+    /// Retrieves one page of raw book history in storage order.
     ///
-    /// Date/time selectors use provider processing time, which may be absent from the events.
-    /// Numeric actions remain uninterpreted. A saturated response may be truncated; a short or
-    /// empty response does not establish coverage. No snapshot or continuation is inferred.
+    /// The final UTC hour in the page can take the row count above the query threshold.
+    /// The raw result preserves numeric actions and contains only rows. The data loader follows
+    /// continuation headers and replays events.
     ///
     /// # Errors
     ///
     /// Returns an error if:
-    /// - Request validation, transport, HTTP status, or decoding fails.
+    /// - Validation, transport, HTTP status, or decoding fails.
     /// - The local allowance is exhausted, a deadline expires, or the request is canceled.
-    /// - A response exceeds the requested record limit.
+    /// - The response has an invalid continuation header.
     pub async fn get_book_history(
         &self,
         exchange_id: &str,
         market_id: &str,
         query: &HistoryQuery,
     ) -> Result<Vec<BookEvent>, Error> {
-        query.validate_hourly()?;
-        let records: Vec<BookEvent> = self
-            .get(&["orderbook", exchange_id, market_id, "history"], query)
-            .await?;
-        check_page(records.len(), query.limit)?;
-        Ok(records)
+        self.get_book_history_page(exchange_id, market_id, query)
+            .await
+            .map(|page| page.records)
+    }
+
+    pub(crate) async fn get_book_history_page(
+        &self,
+        exchange_id: &str,
+        market_id: &str,
+        query: &HistoryQuery,
+    ) -> Result<HistoryPage<BookEvent>, Error> {
+        self.get_history_page(&["orderbook", exchange_id, market_id, "history"], query)
+            .await
     }
 
     /// Retrieves supported OHLCV periods.
@@ -664,6 +701,19 @@ impl FinFeedHttpClient {
         Ok((market.market, event.event))
     }
 
+    async fn get_history_page<T: DeserializeOwned>(
+        &self,
+        path: &[&str],
+        query: &HistoryQuery,
+    ) -> Result<HistoryPage<T>, Error> {
+        query.validate()?;
+        let (records, next) = self.get_with_cursor(path, query, true).await?;
+        Ok(HistoryPage {
+            records,
+            next: next?,
+        })
+    }
+
     async fn get<T: DeserializeOwned, Q: Serialize>(
         &self,
         path: &[&str],
@@ -678,6 +728,17 @@ impl FinFeedHttpClient {
         query: &Q,
         finfeed: bool,
     ) -> Result<T, Error> {
+        self.get_with_cursor(path, query, finfeed)
+            .await
+            .map(|(records, _)| records)
+    }
+
+    async fn get_with_cursor<T: DeserializeOwned, Q: Serialize>(
+        &self,
+        path: &[&str],
+        query: &Q,
+        finfeed: bool,
+    ) -> Result<(T, Result<Option<Timestamp>, Error>), Error> {
         if path
             .iter()
             .any(|part| part.trim().is_empty() || matches!(*part, "." | ".."))
@@ -723,9 +784,13 @@ impl FinFeedHttpClient {
                     let started = queued.map(|_| time::Instant::now());
                     let mut status = None;
                     let mut retry_after = None;
+                    let mut cursor = Ok(None);
 
                     let request = self.client.get_with_params_on_headers(url.as_str(), query, Some(headers), |code, headers| {
                         status = Some(code.as_u16());
+                        cursor = parse_history_cursor(
+                            headers.get_all("x-next-time-start").iter().map(|value| value.to_str().ok()),
+                        );
                         retry_after = headers
                             .get(RETRY_AFTER)
                             .and_then(|value| value.to_str().ok())
@@ -754,7 +819,8 @@ impl FinFeedHttpClient {
                         });
                     }
 
-                    serde_json::from_slice(&response.body).map_err(Error::from)
+                    let records = serde_json::from_slice(&response.body)?;
+                    Ok((records, cursor))
                 },
                 Error::is_retryable,
                 Error::Retry,
@@ -846,6 +912,31 @@ impl FinFeedHttpClient {
     }
 }
 
+#[derive(Debug)]
+pub(crate) struct HistoryPage<T> {
+    pub(crate) records: Vec<T>,
+    pub(crate) next: Option<Timestamp>,
+}
+
+fn parse_history_cursor<'a>(
+    mut values: impl Iterator<Item = Option<&'a str>>,
+) -> Result<Option<Timestamp>, Error> {
+    let Some(value) = values.next() else {
+        return Ok(None);
+    };
+
+    let next = value
+        .and_then(|value| value.parse().ok())
+        .filter(|next: &Timestamp| {
+            values.next().is_none()
+                && next.as_second() % HOUR_SECONDS == 0
+                && next.subsec_nanosecond() == 0
+        })
+        .ok_or(Error::Response("invalid X-Next-Time-Start header"))?;
+
+    Ok(Some(next))
+}
+
 #[derive(Debug, Default)]
 struct RequestSchedule {
     next_request: Option<time::Instant>,
@@ -927,6 +1018,28 @@ fn endpoint_url(endpoint: &SecretString, api_key: &SecretString) -> Result<Url, 
     }
 
     Ok(base_url)
+}
+
+fn is_canonical_loopback(endpoint: &str, url: &Url) -> bool {
+    let loopback = match url.host() {
+        Some(Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(Host::Ipv6(ip)) => ip.is_loopback(),
+        _ => false,
+    };
+
+    let Some((scheme, rest)) = endpoint.split_once("://") else {
+        return false;
+    };
+
+    let authority = rest.split('/').next().unwrap_or_default();
+    loopback
+        && scheme.eq_ignore_ascii_case(url.scheme())
+        && url.host_str().is_some_and(|host| {
+            authority == host
+                || authority
+                    .rsplit_once(':')
+                    .is_some_and(|(raw_host, port)| raw_host == host && port.parse::<u16>().is_ok())
+        })
 }
 
 fn deserialize_retry<'de, D>(deserializer: D) -> Result<RetryConfig, D::Error>

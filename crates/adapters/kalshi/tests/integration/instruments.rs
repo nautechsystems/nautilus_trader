@@ -640,10 +640,10 @@ async fn failed_requests_never_emit_partial_or_mismatched_definitions() {
                 sender.into(),
             );
 
-            let mut params = vec![
-                ("max_pages".into(), 1.into()),
-                ("series_ticker".into(), "WRONG-SERIES".into()),
-            ];
+            let mut params = vec![("max_pages".into(), 1.into())];
+            if scenario != "budget" {
+                params.push(("series_ticker".into(), "WRONG-SERIES".into()));
+            }
 
             if scenario.ends_with("_filter") {
                 params.push(("series_ticker".into(), "KXBTC15M".into()));
@@ -695,7 +695,14 @@ async fn failed_requests_never_emit_partial_or_mismatched_definitions() {
                 receiver.try_recv().is_err(),
                 "unexpected emitted response for {scenario}"
             );
-            server.await.unwrap();
+            let requests = server.await.unwrap();
+
+            if scenario == "budget" {
+                assert_eq!(
+                    requests,
+                    ["GET /trade-api/v2/markets?mve_filter=exclude HTTP/1.1"]
+                );
+            }
         }
     }))
     .await

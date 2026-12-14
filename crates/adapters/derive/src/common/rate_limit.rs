@@ -47,7 +47,7 @@ pub const DERIVE_MATCHING_RATE_KEY: &str = "derive:matching";
 pub const DERIVE_NON_MATCHING_RATE_KEY: &str = "derive:non-matching";
 /// Identifier for the `private/cancel_all` request budget.
 pub const DERIVE_CANCEL_ALL_RATE_KEY: &str = "derive:cancel-all";
-/// Identifier for the `private/cancel_by_label` request budget.
+/// Identifier for the unscoped `private/cancel_by_label` request budget.
 pub const DERIVE_CANCEL_BY_LABEL_RATE_KEY: &str = "derive:cancel-by-label";
 /// Reference wallet matching requests per second.
 pub const DERIVE_DEFAULT_MATCHING_TPS: u32 = 1;
@@ -375,7 +375,7 @@ impl<C: Clock> RateState<C> {
         let now = self.elapsed_nanos();
         let window = now / RATE_WINDOW_NANOS;
         ledger.check_requests(class, window, now)?;
-        if matches!(class, RateClass::Matching | RateClass::CancelByLabel)
+        if class == RateClass::Matching
             && let Some(instrument) = instrument
         {
             let tps = ledger.limits.instrument_tps(instrument);
@@ -482,7 +482,7 @@ impl InstrumentBucket {
     }
 }
 
-pub(crate) fn rate_class_for_method(method: &str) -> RateClass {
+pub(crate) fn rate_class_for_method(method: &str, has_instrument: bool) -> RateClass {
     // The legacy trigger caller remains outside the order-lifecycle migration
     match method.trim_start_matches('/') {
         "private/order"
@@ -491,6 +491,7 @@ pub(crate) fn rate_class_for_method(method: &str) -> RateClass {
         | "private/cancel_by_instrument"
         | "private/cancel_by_nonce" => RateClass::Matching,
         "private/cancel_all" => RateClass::CancelAll,
+        "private/cancel_by_label" if has_instrument => RateClass::Matching,
         "private/cancel_by_label" => RateClass::CancelByLabel,
         _ => RateClass::NonMatching,
     }
@@ -509,7 +510,7 @@ fn request_buckets(class: RateClass) -> &'static [RequestBucket] {
         RateClass::NonMatching => &[RequestBucket::NonMatching],
         RateClass::Matching => &[RequestBucket::Matching],
         RateClass::CancelAll => &[RequestBucket::CancelAll],
-        RateClass::CancelByLabel => &[RequestBucket::Matching, RequestBucket::CancelByLabel],
+        RateClass::CancelByLabel => &[RequestBucket::CancelByLabel],
     }
 }
 
@@ -555,7 +556,7 @@ mod tests {
     #[case("public/login", RateClass::NonMatching)]
     #[case("subscribe", RateClass::NonMatching)]
     fn method_classification(#[case] method: &str, #[case] expected: RateClass) {
-        assert_eq!(rate_class_for_method(method), expected);
+        assert_eq!(rate_class_for_method(method, false), expected);
     }
 
     #[rstest]
@@ -758,12 +759,13 @@ mod tests {
     fn cancellation_classes_charge_only_required_budgets() {
         let limiter = limiter(Some(100), None);
         let name = Ustr::from("ETH-PERP");
+        let method = "private/cancel_by_label";
         assert_eq!(
-            limiter.try_class_ready(RateClass::CancelByLabel, None),
+            limiter.try_class_ready(rate_class_for_method(method, false), None),
             Ok(0)
         );
         assert_eq!(
-            limiter.try_class_ready(RateClass::CancelByLabel, Some(&name)),
+            limiter.try_class_ready(rate_class_for_method(method, true), Some(&name)),
             Ok(0)
         );
         assert_eq!(
@@ -777,11 +779,11 @@ mod tests {
         let ledger = limiter.state.ledger.lock();
         assert_eq!(
             ledger.requests[RequestBucket::Matching as usize].consumed,
-            2
+            1
         );
         assert_eq!(
             ledger.requests[RequestBucket::CancelByLabel as usize].consumed,
-            2
+            1
         );
         assert_eq!(
             ledger.requests[RequestBucket::CancelAll as usize].consumed,
@@ -795,25 +797,40 @@ mod tests {
     }
 
     #[rstest]
-    fn label_endpoint_denial_does_not_consume_matching_points() {
+    fn depleted_label_endpoint_budget_leaves_scoped_cancels_available() {
         let limiter = limiter(Some(100), None);
+        let method = "private/cancel_by_label";
+        let unscoped = rate_class_for_method(method, false);
+        let scoped = rate_class_for_method(method, true);
+        let name = Ustr::from("ETH-PERP");
 
         for _ in 0..50 {
-            assert_eq!(
-                limiter.try_class_ready(RateClass::CancelByLabel, None),
-                Ok(0)
-            );
+            assert_eq!(limiter.try_class_ready(unscoped, None), Ok(0));
         }
 
         assert_eq!(
-            limiter.try_class_ready(RateClass::CancelByLabel, None),
+            limiter.try_class_ready(unscoped, None),
             Err(Duration::from_secs(5))
         );
         assert_eq!(
             limiter.state.ledger.lock().requests[RequestBucket::Matching as usize].consumed,
-            50
+            0
         );
-        assert_eq!(limiter.try_class_ready(RateClass::Matching, None), Ok(0));
+
+        for _ in 0..5 {
+            assert_eq!(limiter.try_class_ready(scoped, Some(&name)), Ok(0));
+        }
+
+        assert_eq!(
+            limiter.try_class_ready(scoped, Some(&name)),
+            Err(Duration::from_secs(1))
+        );
+        limiter.state.clock.advance(Duration::from_secs(1));
+        assert_eq!(limiter.try_class_ready(scoped, Some(&name)), Ok(0));
+        assert_eq!(
+            limiter.try_class_ready(unscoped, None),
+            Err(Duration::from_secs(4))
+        );
     }
 
     #[tokio::test]
@@ -1041,19 +1058,25 @@ mod tests {
     }
 
     #[rstest]
-    fn depleted_matching_budget_keeps_reads_and_cancel_all_independent() {
+    fn depleted_matching_budget_keeps_reads_and_cancel_endpoints_independent() {
         let limiter = limiter(None, None);
 
         for _ in 0..5 {
             assert_eq!(limiter.try_class_ready(RateClass::Matching, None), Ok(0));
         }
 
+        let method = "private/cancel_by_label";
+        let name = Ustr::from("ETH-PERP");
         assert_eq!(
-            limiter.try_class_ready(RateClass::CancelByLabel, None),
+            limiter.try_class_ready(rate_class_for_method(method, true), Some(&name)),
             Err(Duration::from_secs(5))
         );
 
-        for (class, allowance) in [(RateClass::NonMatching, 25), (RateClass::CancelAll, 5)] {
+        for (class, allowance) in [
+            (RateClass::NonMatching, 25),
+            (RateClass::CancelAll, 5),
+            (rate_class_for_method(method, false), 50),
+        ] {
             for _ in 0..allowance {
                 assert_eq!(limiter.try_class_ready(class, None), Ok(0));
             }
@@ -1069,9 +1092,6 @@ mod tests {
             ledger.requests[RequestBucket::Matching as usize].consumed,
             5
         );
-        assert_eq!(
-            ledger.requests[RequestBucket::CancelByLabel as usize].consumed,
-            0
-        );
+        assert!(ledger.instruments.is_empty());
     }
 }

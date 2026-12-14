@@ -60,6 +60,7 @@ ANNOTATED_CRATES = [
 ]
 
 ANNOTATED_ADAPTER_CRATES = [
+    "aperiodic",
     "architect_ax",
     "betfair",
     "binance",
@@ -82,6 +83,9 @@ ANNOTATED_ADAPTER_CRATES = [
 DROPPED_SECTIONS = {"Panics"}
 
 TYPE_DOC_SOURCES = {
+    "AperiodicDataClientConfig": "AperiodicDataClientConfig",
+    "AperiodicFlow": "AperiodicFlow",
+    "AperiodicOhlcv": "AperiodicOhlcv",
     "FinFeedDataClientConfig": "FinFeedDataClientConfig",
     "FinFeedDataClientFactory": "FinFeedDataClientFactory",
     "FinFeedInstrumentSelection": "FinFeedInstrumentSelection",
@@ -92,6 +96,7 @@ TYPE_DOC_SOURCES = {
     "FlatFileOhlcvQuery": "FlatFileOhlcvQuery",
     "OhlcvQuery": "OhlcvQuery",
     "Pagination": "Pagination",
+    "PyAperiodicDataLoader": "AperiodicDataLoader",
     "PyFinFeedHttpClient": "FinFeedHttpClient",
     "PyFinFeedExchange": "Exchange",
     "PyFinFeedMarket": "Market",

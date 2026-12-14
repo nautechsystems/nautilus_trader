@@ -55,6 +55,7 @@ pub(crate) fn parse_price(s: &str, precision: u8) -> CorrectnessResult<Price> {
     let value = parse_decimal_exact(s).map_err(|e| CorrectnessError::PredicateViolation {
         message: format!("Invalid price '{s}': {e}"),
     })?;
+
     Price::from_decimal_dp(value, precision)
 }
 
@@ -62,6 +63,7 @@ pub(crate) fn parse_quantity(s: &str, precision: u8) -> CorrectnessResult<Quanti
     let value = parse_decimal_exact(s).map_err(|e| CorrectnessError::PredicateViolation {
         message: format!("Invalid quantity '{s}': {e}"),
     })?;
+
     Quantity::from_decimal_dp(value, precision)
 }
 
@@ -70,7 +72,7 @@ pub(crate) fn verify_book_snapshot_hash(
     min_order_size: Option<&str>,
     neg_risk: Option<bool>,
 ) -> anyhow::Result<bool> {
-    let Some(expected) = snap.hash.as_deref() else {
+    let Some(expected) = snap.hash.as_deref().filter(|hash| !hash.is_empty()) else {
         return Ok(false);
     };
 
@@ -171,7 +173,6 @@ pub fn parse_book_snapshot(
     // on the final delta. `OrderBookDelta::clear` already sets F_SNAPSHOT.
     let snapshot_flag = RecordFlag::F_SNAPSHOT as u8;
     let mut clear = OrderBookDelta::clear(instrument_id, 0, ts_event, ts_init);
-
     if total == 0 {
         clear.flags |= RecordFlag::F_LAST as u8;
     }
@@ -258,11 +259,13 @@ fn parse_book_delta(
         PolymarketOrderSide::Buy => OrderSide::Buy,
         PolymarketOrderSide::Sell => OrderSide::Sell,
     };
+
     let (action, order_size) = if size.is_zero() {
         (BookAction::Delete, Quantity::zero(size_precision))
     } else {
         (BookAction::Update, size)
     };
+
     let order = BookOrder::new(side, price, order_size, 0);
 
     OrderBookDelta::new_checked(instrument_id, action, order, 0, 0, ts_event, ts_init)
@@ -282,6 +285,7 @@ pub fn parse_trade_tick(
         PolymarketOrderSide::Buy => AggressorSide::Buy,
         PolymarketOrderSide::Sell => AggressorSide::Sell,
     };
+
     let ts_event = parse_timestamp_ms(&trade.timestamp)?;
 
     let trade_id = determine_trade_id(
@@ -330,6 +334,7 @@ pub fn parse_quote_from_snapshot(
         ),
         None => (min_price, Quantity::zero(size_precision)),
     };
+
     let (ask_price, ask_size) = match snap.asks.last() {
         Some(best_ask) => (
             parse_price(&best_ask.price, price_precision)?,
@@ -349,7 +354,7 @@ pub fn parse_quote_from_snapshot(
     )?))
 }
 
-/// Parses a quote tick from a price change message using its best_bid/best_ask fields.
+/// Parses a quote tick from a price change message using its `best_bid/best_ask` fields.
 ///
 /// Returns `None` when either top-of-book side is absent or at the resolution
 /// boundary and `drop_quotes_missing_side` is enabled.
@@ -378,10 +383,12 @@ pub fn parse_quote_from_price_change(
     let (min_price, max_price) = quote_price_bounds(price_increment, price_increment.as_decimal())?;
     let bid_missing = bid_top.is_none();
     let ask_missing = ask_top.is_none();
+
     let bid_price = match bid_top {
         Some(price) => price,
         None => min_price,
     };
+
     let ask_price = match ask_top {
         Some(price) => price,
         None => max_price,
@@ -467,6 +474,7 @@ pub fn parse_quote_from_best_bid_ask(
         tick_size,
         |value| value >= Decimal::ONE,
     )?;
+
     let (bid, ask) = match (bid, ask) {
         (BestBidAskTop::Invalid, _) | (_, BestBidAskTop::Invalid) => return Ok(None),
         (BestBidAskTop::Missing, BestBidAskTop::Missing) => (None, None),
@@ -519,6 +527,7 @@ fn parse_best_bid_ask_top(
     let Some(value) = value else {
         return Ok(BestBidAskTop::Missing);
     };
+
     let decimal = parse_decimal_exact(value).map_err(|e| CorrectnessError::PredicateViolation {
         message: format!("Invalid price '{value}': {e}"),
     })?;
@@ -556,6 +565,7 @@ fn parse_top_price(
     let Some(value) = value else {
         return Ok(None);
     };
+
     let decimal = parse_decimal_exact(value).map_err(|e| CorrectnessError::PredicateViolation {
         message: format!("Invalid price '{value}': {e}"),
     })?;
@@ -702,6 +712,14 @@ mod tests {
     #[rstest]
     fn test_book_snapshot_hash_allows_missing_hash() {
         let snap: PolymarketBookSnapshot = load("ws_book_snapshot_missing_hash.json");
+
+        assert!(!verify_book_snapshot_hash(&snap, None, None).unwrap());
+    }
+
+    #[rstest]
+    fn test_book_snapshot_hash_allows_empty_hash() {
+        let mut snap: PolymarketBookSnapshot = load("ws_book_snapshot_v2_captured.json");
+        snap.hash = Some(String::new());
 
         assert!(!verify_book_snapshot_hash(&snap, None, None).unwrap());
     }
@@ -1087,6 +1105,8 @@ mod tests {
             size: changed_size.to_string(),
             side,
             hash: String::new(),
+            epoch: None,
+            seq: None,
             best_bid: Some(best_bid.to_string()),
             best_ask: Some(best_ask.to_string()),
         };

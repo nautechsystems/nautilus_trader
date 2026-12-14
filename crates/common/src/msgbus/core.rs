@@ -620,6 +620,7 @@ impl MessageBus {
         if let Some(external_egress) = self.external_egress.take() {
             external_egress.borrow_mut().close();
         }
+
         self.has_external_streams = false;
         self.has_backing = false;
         HAS_EXTERNAL_EGRESS.with(|flag| flag.set(false));
@@ -708,10 +709,10 @@ impl MessageBus {
     /// Returns an error if the `topic` is not a valid topic string.
     pub fn subscriptions_count<T: AsRef<str>>(&self, topic: T) -> anyhow::Result<usize> {
         let topic = MStr::<Topic>::topic(topic)?;
-        Ok(self
-            .topics
-            .get(&topic)
-            .map_or_else(|| self.find_topic_matches(topic).len(), Vec::len))
+        Ok(self.topics.get(&topic).map_or_else(
+            || Self::find_topic_matches(&self.subscriptions, topic).count(),
+            Vec::len,
+        ))
     }
 
     /// Returns active subscriptions.
@@ -763,6 +764,7 @@ impl MessageBus {
         if let Some(external_egress) = self.external_egress.take() {
             external_egress.borrow_mut().close();
         }
+
         self.has_external_streams = false;
         self.has_backing = false;
         HAS_EXTERNAL_EGRESS.with(|flag| flag.set(false));
@@ -792,34 +794,10 @@ impl MessageBus {
         self.correlation_index.remove(correlation_id)
     }
 
-    /// Finds the subscriptions with pattern matching the `topic`.
-    fn find_topic_matches(&self, topic: MStr<Topic>) -> Vec<Subscription> {
-        self.subscriptions
-            .iter()
-            .filter_map(|sub| {
-                if is_matching_backtracking(topic, sub.pattern) {
-                    Some(sub.clone())
-                } else {
-                    None
-                }
-            })
-            .collect()
-    }
-
-    /// Finds the subscriptions which match the `topic` and caches the
-    /// results in the `patterns` map.
+    /// Returns subscriptions matching the `topic` in delivery order, caching the result.
     #[must_use]
     pub fn matching_subscriptions<T: Into<MStr<Topic>>>(&mut self, topic: T) -> Vec<Subscription> {
-        self.inner_matching_subscriptions(topic.into())
-    }
-
-    fn inner_matching_subscriptions(&mut self, topic: MStr<Topic>) -> Vec<Subscription> {
-        self.topics.get(&topic).cloned().unwrap_or_else(|| {
-            let mut matches = self.find_topic_matches(topic);
-            matches.sort_by(Subscription::delivery_order);
-            self.topics.insert(topic, matches.clone());
-            matches
-        })
+        self.get_or_cache_topic_matches(topic.into()).to_vec()
     }
 
     /// Fills a buffer with handlers matching a topic.
@@ -828,20 +806,29 @@ impl MessageBus {
         topic: MStr<Topic>,
         buf: &mut SmallVec<[ShareableMessageHandler; 64]>,
     ) {
-        if let Some(subs) = self.topics.get(&topic) {
-            for sub in subs {
-                buf.push(sub.handler.clone());
-            }
-        } else {
-            let mut matches = self.find_topic_matches(topic);
-            matches.sort_by(Subscription::delivery_order);
-
-            for sub in &matches {
-                buf.push(sub.handler.clone());
-            }
-
-            self.topics.insert(topic, matches);
+        for sub in self.get_or_cache_topic_matches(topic) {
+            buf.push(sub.handler.clone());
         }
+    }
+
+    fn get_or_cache_topic_matches(&mut self, topic: MStr<Topic>) -> &[Subscription] {
+        let subscriptions = &self.subscriptions;
+        self.topics.entry(topic).or_insert_with(|| {
+            let mut matches: Vec<_> = Self::find_topic_matches(subscriptions, topic)
+                .cloned()
+                .collect();
+            matches.sort_by(Subscription::delivery_order);
+            matches
+        })
+    }
+
+    fn find_topic_matches(
+        subscriptions: &AHashSet<Subscription>,
+        topic: MStr<Topic>,
+    ) -> impl Iterator<Item = &Subscription> {
+        subscriptions
+            .iter()
+            .filter(move |sub| is_matching_backtracking(topic, sub.pattern))
     }
 
     /// Registers a response handler for a specific correlation ID.
@@ -882,7 +869,6 @@ impl MessageBus {
             .retain(|s| !(s.pattern == pattern && s.handler_id == handler_id));
 
         let removed = self.subscriptions.len() < count_before;
-
         if removed {
             log::debug!("Handler for pattern '{pattern}' was removed");
         } else {
@@ -949,11 +935,13 @@ mod tests {
         let handler = get_stub_shareable_handler(Some(Ustr::from("handler-b")));
         let base = Subscription::new("pattern-b".into(), handler.clone(), Some(1));
         let different_priority = Subscription::new("pattern-b".into(), handler, Some(2));
+
         let different_pattern = Subscription::new(
             "pattern-a".into(),
             get_stub_shareable_handler(Some(Ustr::from("handler-b"))),
             Some(1),
         );
+
         let different_handler = Subscription::new(
             "pattern-b".into(),
             get_stub_shareable_handler(Some(Ustr::from("handler-a"))),
@@ -1517,7 +1505,7 @@ mod tests {
         assert_eq!(msgbus.borrow().subscriptions().len(), 3);
 
         let topic = "data.quotes.BINANCE.ETHUSDT";
-        assert_eq!(msgbus.borrow().find_topic_matches(topic.into()).len(), 2);
+        assert_eq!(msgbus.borrow().subscriptions_count(topic).unwrap(), 2);
 
         let matches = msgbus.borrow_mut().matching_subscriptions(topic);
         assert_eq!(matches.len(), 2);
@@ -1612,6 +1600,7 @@ mod tests {
 
         fn unsubscribe(&mut self, pattern: &str, handler_id: &str) -> bool {
             let subscription = (pattern.to_string(), handler_id.to_string());
+
             if let Some(idx) = self.subscriptions.iter().position(|s| s == &subscription) {
                 self.subscriptions.remove(idx);
                 true
@@ -1627,7 +1616,6 @@ mod tests {
 
         fn matching_subscriptions(&self, topic: &str) -> Vec<(String, String)> {
             let topic = topic.into();
-
             self.subscriptions
                 .iter()
                 .filter(|(pat, _)| is_matching_backtracking(topic, pat.into()))
@@ -1665,7 +1653,6 @@ mod tests {
         let num_operations = 50_000;
         for op_num in 0..num_operations {
             let operation = rng.random_range(0..4);
-
             match operation {
                 // Subscribe
                 0 => {

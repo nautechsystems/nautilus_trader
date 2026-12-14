@@ -29,6 +29,10 @@ pub mod cache;
 pub mod clock;
 pub mod commands;
 pub mod custom;
+#[doc(hidden)]
+pub mod delivery;
+#[doc(hidden)]
+pub mod entry;
 pub mod enums;
 pub mod factory;
 pub mod fifo;
@@ -145,7 +149,6 @@ mod tests {
         ensure_python_initialized();
 
         let error = ConfigError::invalid_format("rate_limit", "expected 'limit/HH:MM:SS'");
-
         Python::attach(|py| {
             let py_err = config_error_to_pyvalue_err(error);
 

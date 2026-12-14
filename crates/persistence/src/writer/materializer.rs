@@ -18,11 +18,14 @@
 use std::{
     collections::{BTreeMap, HashMap},
     io::Cursor,
+    num::NonZeroUsize,
     sync::Arc,
 };
 
+use ahash::AHashSet;
+use anyhow::Context;
 use arrow::{
-    array::{Array, ArrayRef, StringArray, UInt64Array},
+    array::{Array, ArrayData, ArrayRef, StringArray, UInt64Array},
     compute::{
         SortColumn, SortOptions, cast, concat_batches, lexsort_to_indices, take_record_batch,
     },
@@ -32,11 +35,17 @@ use arrow::{
 };
 use nautilus_model::{data::BarType, enums::AggregationSource};
 use nautilus_serialization::arrow::U64ColumnRef;
-use object_store::{ObjectStore, ObjectStoreExt, path::Path as ObjectPath};
+use object_store::{ObjectStore, path::Path as ObjectPath};
 
-use crate::writer::feather::{
-    NAUTILUS_ARROW_METADATA_ID_COLUMN, NAUTILUS_ARROW_METADATA_JSON_COLUMN,
-    canonical_metadata_json, staged_metadata_array, staged_metadata_data_type, staged_metadata_id,
+use crate::{
+    common::storage::{
+        CatalogReadError, MAX_CATALOG_ARRAY_BYTES, MAX_CATALOG_DATA_BYTES, get_bounded_object,
+    },
+    writer::feather::{
+        NAUTILUS_ARROW_METADATA_ID_COLUMN, NAUTILUS_ARROW_METADATA_JSON_COLUMN,
+        canonical_metadata_json, staged_metadata_array, staged_metadata_data_type,
+        staged_metadata_id,
+    },
 };
 
 /// Decoded Feather contents and the storage identity observed by the same read.
@@ -90,7 +99,13 @@ pub(crate) async fn read_feather_record_batches_with_identity(
     object_store: Arc<dyn ObjectStore>,
     path: &ObjectPath,
 ) -> anyhow::Result<FeatherReadResult> {
-    let result = object_store.get(path).await?;
+    let result = get_bounded_object(
+        object_store.as_ref(),
+        path,
+        MAX_CATALOG_DATA_BYTES,
+        "Feather object",
+    )
+    .await?;
     let bytes = result.bytes().await?;
     let content_hash = blake3::hash(&bytes).to_hex().to_string();
 
@@ -101,14 +116,51 @@ pub(crate) async fn read_feather_record_batches_with_identity(
         });
     }
 
-    let reader = StreamReader::try_new(Cursor::new(bytes.as_ref()), None)?;
-    let batches = reader
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|e| anyhow::anyhow!("Failed to read Feather IPC batch: {e}"))?;
+    let reader = StreamReader::try_new(Cursor::new(bytes.as_ref()), None)
+        .context("failed to parse Feather IPC schema")?;
+    let mut batches = Vec::new();
+    let mut remaining = MAX_CATALOG_ARRAY_BYTES;
+
+    // IPC columns can share the same batch body allocation
+    let mut allocations = AHashSet::new();
+
+    for batch in reader {
+        let batch = batch.context("failed to decode Feather IPC batch")?;
+        for column in batch.columns() {
+            count_feather_buffer_bytes(&column.to_data(), &mut allocations, &mut remaining)?;
+        }
+
+        batches.push(batch);
+    }
+
     Ok(FeatherReadResult {
         batches,
         content_hash,
     })
+}
+
+fn count_feather_buffer_bytes(
+    data: &ArrayData,
+    allocations: &mut AHashSet<NonZeroUsize>,
+    remaining: &mut usize,
+) -> anyhow::Result<()> {
+    let null_buffer = data.nulls().map(|nulls| nulls.buffer());
+    for buffer in data.buffers().iter().chain(null_buffer) {
+        let capacity = buffer.capacity();
+        if capacity != 0 && allocations.insert(buffer.data_ptr().addr()) {
+            *remaining = remaining
+                .checked_sub(capacity)
+                .ok_or(CatalogReadError::DecodedSize {
+                    kind: "Feather object",
+                })?;
+        }
+    }
+
+    for child in data.child_data() {
+        count_feather_buffer_bytes(child, allocations, remaining)?;
+    }
+
+    Ok(())
 }
 
 /// Restores the original Arrow schema metadata embedded in a staged Feather batch.
@@ -532,10 +584,82 @@ mod tests {
     use arrow::{
         array::{ArrayRef, Int32Array},
         datatypes::{DataType, Field},
+        ipc::writer::StreamWriter,
     };
+    use object_store::ObjectStoreExt;
     use rstest::rstest;
 
     use super::*;
+    use crate::common::storage::tests::RecordingStore;
+
+    #[rstest]
+    fn catalog_bounds_count_shared_feather_buffers_once() {
+        let left: ArrayRef = Arc::new(Int32Array::from(vec![13, 29]));
+        let right: ArrayRef = Arc::new(Int32Array::from(vec![31, 47]));
+        let batch = RecordBatch::try_from_iter([("left", left), ("right", right)]).unwrap();
+        let mut bytes = Vec::new();
+
+        {
+            let mut writer = StreamWriter::try_new(&mut bytes, &batch.schema()).unwrap();
+            writer.write(&batch).unwrap();
+            writer.finish().unwrap();
+        }
+
+        let mut reader = StreamReader::try_new(Cursor::new(bytes), None).unwrap();
+        let decoded = reader.next().unwrap().unwrap();
+        let first = decoded.column(0).to_data();
+        let second = decoded.column(1).to_data();
+        let capacity = first.buffers()[0].capacity();
+        let mut remaining = capacity;
+        let mut allocations = AHashSet::new();
+
+        count_feather_buffer_bytes(&first, &mut allocations, &mut remaining).unwrap();
+        count_feather_buffer_bytes(&second, &mut allocations, &mut remaining).unwrap();
+
+        assert_eq!(decoded, batch);
+        assert_eq!(
+            first.buffers()[0].data_ptr(),
+            second.buffers()[0].data_ptr()
+        );
+        assert_eq!(allocations.len(), 1);
+        assert_eq!(remaining, 0);
+    }
+
+    #[tokio::test]
+    async fn catalog_bounds_reject_feather_before_body_request() {
+        let path = ObjectPath::from("data.feather");
+        let size = MAX_CATALOG_DATA_BYTES + 1;
+        let store = Arc::new(RecordingStore::with_reported_size(path.clone(), size));
+        let values: ArrayRef = Arc::new(Int32Array::from(vec![13, 29]));
+        let batch = RecordBatch::try_from_iter([("value", values)]).unwrap();
+        let mut bytes = Vec::new();
+        let mut writer = StreamWriter::try_new(&mut bytes, &batch.schema()).unwrap();
+        writer.write(&batch).unwrap();
+        writer.finish().unwrap();
+        drop(writer);
+        store.put(&path, bytes.into()).await.unwrap();
+
+        let error = read_feather_record_batches(store.clone(), &path)
+            .await
+            .unwrap_err();
+
+        assert!(
+            matches!(error.downcast_ref(), Some(CatalogReadError::Size { kind: "Feather object", size: actual, limit: MAX_CATALOG_DATA_BYTES }) if *actual == size)
+        );
+        assert_eq!(store.reads(), [(path, true, None)]);
+    }
+
+    #[tokio::test]
+    async fn catalog_bounds_malformed_feather_reports_parse_context() {
+        let path = ObjectPath::from("data.feather");
+        let store = Arc::new(RecordingStore::default());
+        store.put(&path, b"{".to_vec().into()).await.unwrap();
+
+        let error = read_feather_record_batches(store, &path).await.unwrap_err();
+
+        assert_eq!(error.to_string(), "failed to parse Feather IPC schema");
+        assert!(error.downcast_ref::<arrow::error::ArrowError>().is_some());
+    }
 
     #[rstest]
     fn staged_arrow_metadata_reads_versioned_format_and_rejects_unversioned() {

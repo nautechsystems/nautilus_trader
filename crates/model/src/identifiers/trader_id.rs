@@ -189,8 +189,8 @@ mod tests {
     }
 
     #[rstest]
-    fn test_new_checked_without_separator_returns_typed_error() {
-        let error = TraderId::new_checked("TRADER001").unwrap_err();
+    fn test_from_str_without_separator_returns_typed_error() {
+        let error = "TRADER001".parse::<TraderId>().unwrap_err();
 
         assert_eq!(
             error,
@@ -209,11 +209,11 @@ mod tests {
     #[rstest]
     #[case("-001", "`value` name part (before '-') cannot be empty")]
     #[case("TRADER-", "`value` tag part (after '-') cannot be empty")]
-    fn test_new_checked_with_empty_component_returns_typed_error(
+    fn test_from_str_with_empty_component_returns_typed_error(
         #[case] value: &str,
         #[case] expected: &str,
     ) {
-        let error = TraderId::new_checked(value).unwrap_err();
+        let error = value.parse::<TraderId>().unwrap_err();
 
         assert_eq!(
             error,

@@ -120,6 +120,7 @@ impl LighterAccountStateReconciler {
         for (key, asset) in assets {
             inner.assets.insert(*key, asset.clone());
         }
+
         inner.assets_seen = true;
     }
 
@@ -225,6 +226,7 @@ mod tests {
             locked_balance: Decimal::from_str(locked).unwrap(),
             margin_balance: Decimal::from_str(perp).unwrap(),
             margin_mode: Ustr::from("disabled"),
+            multiplier: None,
         }
     }
 
@@ -367,6 +369,7 @@ mod tests {
                 locked_balance: Decimal::from(2),
                 margin_balance: Decimal::ZERO,
                 margin_mode: Ustr::from("disabled"),
+                multiplier: None,
             },
         );
 
@@ -439,8 +442,10 @@ mod tests {
                 locked_balance: Decimal::ZERO,
                 margin_balance: Decimal::ZERO,
                 margin_mode: Ustr::default(),
+                multiplier: None,
             },
         );
+
         let r = LighterAccountStateReconciler::new();
         r.update_assets(&first_frame);
         r.update_user_stats(&user_stats("40.0", "40.0", "0.0"));

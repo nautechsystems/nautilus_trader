@@ -45,6 +45,10 @@ use crate::{
 )]
 #[cfg_attr(
     feature = "python",
+    pyo3_stub_gen::derive::gen_stub_pyclass_enum(module = "nautilus_trader.model")
+)]
+#[cfg_attr(
+    feature = "python",
     pyo3::pyclass(
         frozen,
         eq,
@@ -54,7 +58,6 @@ use crate::{
         rename_all = "SCREAMING_SNAKE_CASE",
     )
 )]
-#[cfg_attr(feature = "python", pyo3_stub_gen::derive::gen_stub_pyclass_enum)]
 #[non_exhaustive]
 pub enum AmmType {
     /// Constant Product Automated Market Maker.
@@ -89,6 +92,10 @@ pub enum AmmType {
 )]
 #[cfg_attr(
     feature = "python",
+    pyo3_stub_gen::derive::gen_stub_pyclass_enum(module = "nautilus_trader.model")
+)]
+#[cfg_attr(
+    feature = "python",
     pyo3::pyclass(
         frozen,
         eq,
@@ -98,7 +105,6 @@ pub enum AmmType {
         rename_all = "SCREAMING_SNAKE_CASE",
     )
 )]
-#[cfg_attr(feature = "python", pyo3_stub_gen::derive::gen_stub_pyclass_enum)]
 pub enum DexType {
     AerodromeSlipstream,
     AerodromeV1,
@@ -133,7 +139,10 @@ impl DexType {
     feature = "python",
     pyo3::pyclass(module = "nautilus_trader.model", from_py_object)
 )]
-#[cfg_attr(feature = "python", pyo3_stub_gen::derive::gen_stub_pyclass)]
+#[cfg_attr(
+    feature = "python",
+    pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.model")
+)]
 pub struct Dex {
     /// The blockchain network where this DEX operates.
     pub chain: Chain,
@@ -197,12 +206,14 @@ impl Dex {
         let encoded_mint_event = hex::encode_prefixed(keccak256(mint_event.as_bytes()));
         let encoded_burn_event = hex::encode_prefixed(keccak256(burn_event.as_bytes()));
         let encoded_collect_event = hex::encode_prefixed(keccak256(collect_event.as_bytes()));
+
         let factory_address = match validate_address(factory) {
             Ok(address) => address,
             Err(e) => panic!(
                 "Invalid factory address for DEX {name} on chain {chain} for factory address {factory}: {e}"
             ),
         };
+
         Self {
             chain,
             name,
@@ -481,6 +492,7 @@ mod tests {
             crate::defi::Blockchain::GaladrielDevnet,
             812_330,
         ));
+
         pool.token0.chain = std::sync::Arc::clone(&chain);
         pool.token1.chain = chain;
         pool.token0.symbol = "USDC".to_string();

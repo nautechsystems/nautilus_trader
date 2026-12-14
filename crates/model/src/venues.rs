@@ -39,36 +39,43 @@ impl Venue {
     pub fn CBCM() -> Self {
         *CBCM_LOCK.get_or_init(|| Self::from("CBCM"))
     }
+
     /// Returns the GLBX (Globex) venue.
     #[allow(non_snake_case)]
     pub fn GLBX() -> Self {
         *GLBX_LOCK.get_or_init(|| Self::from("GLBX"))
     }
+
     /// Returns the NYUM (New York Mercantile Exchange) venue.
     #[allow(non_snake_case)]
     pub fn NYUM() -> Self {
         *NYUM_LOCK.get_or_init(|| Self::from("NYUM"))
     }
+
     /// Returns the XCBT (Chicago Board of Trade) venue.
     #[allow(non_snake_case)]
     pub fn XCBT() -> Self {
         *XCBT_LOCK.get_or_init(|| Self::from("XCBT"))
     }
+
     /// Returns the XCEC (Chicago Mercantile Exchange Center) venue.
     #[allow(non_snake_case)]
     pub fn XCEC() -> Self {
         *XCEC_LOCK.get_or_init(|| Self::from("XCEC"))
     }
+
     /// Returns the XCME (Chicago Mercantile Exchange) venue.
     #[allow(non_snake_case)]
     pub fn XCME() -> Self {
         *XCME_LOCK.get_or_init(|| Self::from("XCME"))
     }
+
     /// Returns the XFXS (CME FX) venue.
     #[allow(non_snake_case)]
     pub fn XFXS() -> Self {
         *XFXS_LOCK.get_or_init(|| Self::from("XFXS"))
     }
+
     /// Returns the XNYM (New York Mercantile Exchange) venue.
     #[allow(non_snake_case)]
     pub fn XNYM() -> Self {
@@ -119,7 +126,6 @@ mod tests {
     #[rstest]
     fn test_venue_constants_are_unique() {
         let venues = all_venues();
-
         for (i, venue) in venues.iter().enumerate() {
             assert!(!venues[i + 1..].contains(venue), "duplicate venue {venue}");
         }
@@ -150,7 +156,6 @@ mod tests {
         let handles: Vec<_> = (0..4).map(|_| thread::spawn(all_venues)).collect();
 
         let results: Vec<[Venue; 8]> = handles.into_iter().map(|h| h.join().unwrap()).collect();
-
         for venues in &results {
             assert_eq!(*venues, all_venues());
         }

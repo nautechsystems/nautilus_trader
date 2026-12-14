@@ -96,17 +96,11 @@ use crate::deserialization::StringInput;
 #[cfg(feature = "defi")]
 use crate::types::fixed::MAX_FLOAT_PRECISION;
 
-// -----------------------------------------------------------------------------
-// QuantityRaw
-// -----------------------------------------------------------------------------
-
 #[cfg(feature = "high-precision")]
 pub type QuantityRaw = u128;
 
 #[cfg(not(feature = "high-precision"))]
 pub type QuantityRaw = u64;
-
-// -----------------------------------------------------------------------------
 
 /// The maximum raw quantity integer value.
 ///
@@ -122,10 +116,6 @@ pub static QUANTITY_RAW_MAX: QuantityRaw =
 /// The sentinel value for an unset or null quantity.
 pub const QUANTITY_UNDEF: QuantityRaw = QuantityRaw::MAX;
 
-// -----------------------------------------------------------------------------
-// QUANTITY_MAX
-// -----------------------------------------------------------------------------
-
 #[cfg(feature = "high-precision")]
 /// The maximum valid quantity value that can be represented.
 pub const QUANTITY_MAX: f64 = 34_028_236_692_093.0;
@@ -133,8 +123,6 @@ pub const QUANTITY_MAX: f64 = 34_028_236_692_093.0;
 #[cfg(not(feature = "high-precision"))]
 /// The maximum valid quantity value that can be represented.
 pub const QUANTITY_MAX: f64 = 18_446_744_073.0;
-
-// -----------------------------------------------------------------------------
 
 /// The minimum valid quantity value that can be represented.
 pub const QUANTITY_MIN: f64 = 0.0;
@@ -602,7 +590,6 @@ impl Quantity {
     #[must_use]
     pub fn from_mantissa_exponent(mantissa: u64, exponent: i8, precision: u8) -> Self {
         check_fixed_precision(precision).expect_display(FAILED);
-
         if mantissa == 0 {
             return Self { raw: 0, precision };
         }
@@ -779,6 +766,7 @@ impl Deref for Quantity {
 
 impl Add for Quantity {
     type Output = Self;
+
     #[inline]
     fn add(self, rhs: Self) -> Self::Output {
         #[cfg(feature = "defi")]
@@ -786,6 +774,7 @@ impl Add for Quantity {
             raw_scales_match(self.precision, rhs.precision),
             "Cannot add `Quantity` values with mismatched decimal scales"
         );
+
         Self {
             raw: self
                 .raw
@@ -811,6 +800,7 @@ impl<'a> Sum<&'a Self> for Quantity {
 
 impl Sub for Quantity {
     type Output = Self;
+
     #[inline]
     fn sub(self, rhs: Self) -> Self::Output {
         #[cfg(feature = "defi")]
@@ -818,6 +808,7 @@ impl Sub for Quantity {
             raw_scales_match(self.precision, rhs.precision),
             "Cannot subtract `Quantity` values with mismatched decimal scales"
         );
+
         Self {
             raw: self
                 .raw
@@ -830,6 +821,7 @@ impl Sub for Quantity {
 
 impl Mul for Quantity {
     type Output = Self;
+
     fn mul(self, rhs: Self) -> Self::Output {
         let result_raw = if self.raw != QUANTITY_UNDEF
             && rhs.raw != QUANTITY_UNDEF
@@ -854,6 +846,7 @@ impl Mul for Quantity {
 
 impl Add<Decimal> for Quantity {
     type Output = Decimal;
+
     fn add(self, rhs: Decimal) -> Self::Output {
         self.as_decimal() + rhs
     }
@@ -861,6 +854,7 @@ impl Add<Decimal> for Quantity {
 
 impl Sub<Decimal> for Quantity {
     type Output = Decimal;
+
     fn sub(self, rhs: Decimal) -> Self::Output {
         self.as_decimal() - rhs
     }
@@ -868,6 +862,7 @@ impl Sub<Decimal> for Quantity {
 
 impl Mul<Decimal> for Quantity {
     type Output = Decimal;
+
     fn mul(self, rhs: Decimal) -> Self::Output {
         self.as_decimal() * rhs
     }
@@ -875,6 +870,7 @@ impl Mul<Decimal> for Quantity {
 
 impl Div<Decimal> for Quantity {
     type Output = Decimal;
+
     fn div(self, rhs: Decimal) -> Self::Output {
         self.as_decimal() / rhs
     }
@@ -882,6 +878,7 @@ impl Div<Decimal> for Quantity {
 
 impl Add<f64> for Quantity {
     type Output = f64;
+
     fn add(self, rhs: f64) -> Self::Output {
         self.as_f64() + rhs
     }
@@ -889,6 +886,7 @@ impl Add<f64> for Quantity {
 
 impl Sub<f64> for Quantity {
     type Output = f64;
+
     fn sub(self, rhs: f64) -> Self::Output {
         self.as_f64() - rhs
     }
@@ -896,6 +894,7 @@ impl Sub<f64> for Quantity {
 
 impl Mul<f64> for Quantity {
     type Output = f64;
+
     fn mul(self, rhs: f64) -> Self::Output {
         self.as_f64() * rhs
     }
@@ -903,6 +902,7 @@ impl Mul<f64> for Quantity {
 
 impl Div<f64> for Quantity {
     type Output = f64;
+
     fn div(self, rhs: f64) -> Self::Output {
         self.as_f64() / rhs
     }
@@ -946,11 +946,13 @@ impl FromStr for Quantity {
 
         let (mantissa, precision) = parse_decimal_mantissa(&clean_value)
             .map_err(|e| format!("Error parsing `input` string '{value}' as Decimal: {e}"))?;
+
         if mantissa < 0 {
             return Err(format!(
                 "Decimal value '{clean_value}' is negative, Quantity must be non-negative"
             ));
         }
+
         let exponent = -i8::try_from(precision).map_err(|e| e.to_string())?;
         let raw = mantissa_exponent_to_raw_checked::<QuantityRaw>(
             mantissa,
@@ -1036,6 +1038,7 @@ pub fn check_positive_quantity(value: Quantity, param: &str) -> CorrectnessResul
             type_name: "`Quantity`",
         });
     }
+
     Ok(())
 }
 
@@ -1160,6 +1163,7 @@ mod tests {
             Quantity::new(3.45, 2),
             Quantity::new(0.006, 3),
         ];
+
         let result: Quantity = quantities.into_iter().sum();
 
         assert_eq!(result.as_decimal(), dec!(4.656));
@@ -1965,8 +1969,16 @@ mod tests {
     }
 
     #[rstest]
-    fn test_quantity_deref_yields_raw() {
-        assert_eq!(*Quantity::from_raw(2_500, FIXED_PRECISION), 2_500);
+    #[case(0, FIXED_PRECISION)]
+    #[case(1, FIXED_PRECISION)]
+    #[case(2_500, FIXED_PRECISION)]
+    #[case(QUANTITY_RAW_MAX, FIXED_PRECISION)]
+    #[case(QUANTITY_UNDEF, 0)]
+    fn test_quantity_raw_access(#[case] raw: QuantityRaw, #[case] precision: u8) {
+        let quantity = Quantity::from_raw(raw, precision);
+
+        assert_eq!((quantity.raw(), quantity.precision), (raw, precision));
+        assert_eq!(*quantity, raw);
     }
 
     #[rstest]
@@ -2017,12 +2029,14 @@ mod tests {
         #[cfg(feature = "high-precision")]
         let (lhs_raw, rhs_raw, expected_raw) =
             (100_000 * scalar, 100 * scalar, 10_000_000 * scalar);
+
         #[cfg(not(feature = "high-precision"))]
         let (lhs_raw, rhs_raw, expected_raw) = (
             9_000_000_000 * scalar,
             2 * scalar + 1,
             18_000_000_009 * scalar,
         );
+
         let lhs = Quantity::from_raw(lhs_raw, FIXED_PRECISION);
         let rhs = Quantity::from_raw(rhs_raw, FIXED_PRECISION);
         let result = lhs * rhs;
@@ -2427,6 +2441,163 @@ mod tests {
             _ => panic!("expected PredicateViolation, was {error:?}"),
         }
     }
+
+    #[rstest]
+    #[case(1, 2, 3, FIXED_PRECISION, FIXED_PRECISION)]
+    #[case(1_000, 200, 1_200, FIXED_PRECISION - 3, FIXED_PRECISION - 2)]
+    #[case(QUANTITY_RAW_MAX - 1, 1, QUANTITY_RAW_MAX, FIXED_PRECISION, FIXED_PRECISION)]
+    #[case(
+        QUANTITY_RAW_MAX,
+        1,
+        QUANTITY_RAW_MAX,
+        FIXED_PRECISION,
+        FIXED_PRECISION
+    )]
+    #[case(
+        QUANTITY_RAW_MAX,
+        QUANTITY_RAW_MAX,
+        QUANTITY_RAW_MAX,
+        FIXED_PRECISION,
+        FIXED_PRECISION
+    )]
+    fn test_quantity_saturating_add(
+        #[case] lhs: QuantityRaw,
+        #[case] rhs: QuantityRaw,
+        #[case] expected: QuantityRaw,
+        #[case] lhs_precision: u8,
+        #[case] rhs_precision: u8,
+    ) {
+        let result = Quantity::from_raw(lhs, lhs_precision)
+            .saturating_add(Quantity::from_raw(rhs, rhs_precision));
+        assert_eq!(result.raw(), expected);
+        assert_eq!(result.precision, lhs_precision.max(rhs_precision));
+    }
+
+    #[cfg(feature = "defi")]
+    #[rstest]
+    #[case(16, 17)]
+    #[case(16, 18)]
+    #[case(17, 16)]
+    #[case(17, 18)]
+    #[case(18, 16)]
+    #[case(18, 17)]
+    #[should_panic(expected = "mismatched decimal scales")]
+    fn test_scale_quantity_arithmetic_rejects_mismatch(
+        #[case] lhs_precision: u8,
+        #[case] rhs_precision: u8,
+        #[values(false, true)] subtract: bool,
+    ) {
+        let lhs_raw = 10_u128.pow(u32::from(lhs_precision));
+        let rhs_raw = 10_u128.pow(u32::from(rhs_precision));
+        let lhs = Quantity::from_raw(lhs_raw, lhs_precision);
+        let rhs = Quantity::from_raw(rhs_raw, rhs_precision);
+        let _ = if subtract { lhs - rhs } else { lhs + rhs };
+    }
+
+    #[cfg(feature = "defi")]
+    #[rstest]
+    #[should_panic(expected = "mismatched decimal scales")]
+    fn test_scale_quantity_saturating_sub_rejects_mismatch() {
+        let _ = Quantity::from_raw(10_u128.pow(18), 18)
+            .saturating_sub(Quantity::from_raw(10_u128.pow(16), 16));
+    }
+
+    #[cfg(feature = "defi")]
+    #[rstest]
+    #[should_panic(expected = "mismatched decimal scales")]
+    fn test_scale_quantity_sum_rejects_mismatch() {
+        let _: Quantity = [
+            Quantity::from_raw(10_u128.pow(18), 18),
+            Quantity::from_raw(10_u128.pow(16), 16),
+        ]
+        .into_iter()
+        .sum();
+    }
+
+    #[cfg(feature = "defi")]
+    #[rstest]
+    #[should_panic(expected = "Overflow occurred when multiplying `Quantity`")]
+    fn test_scale_quantity_mul_rejects_domain_overflow(#[values(17, 18)] precision: u8) {
+        let _ = Quantity::from_raw(QUANTITY_RAW_MAX, precision)
+            * Quantity::from_raw(2 * 10_u128.pow(u32::from(precision)), precision);
+    }
+
+    #[cfg(feature = "defi")]
+    #[rstest]
+    fn test_scale_quantity_sum(#[values(16, 17, 18)] precision: u8) {
+        let scale = 10_u128.pow(u32::from(precision));
+
+        let quantities = [
+            Quantity::from_raw(2 * scale, precision),
+            Quantity::from_raw(3 * scale, precision),
+        ];
+
+        let owned: Quantity = quantities.into_iter().sum();
+        let borrowed: Quantity = quantities.iter().sum();
+        assert_eq!((owned.raw(), owned.precision), (5 * scale, precision));
+        assert_eq!((borrowed.raw(), borrowed.precision), (5 * scale, precision));
+    }
+
+    #[cfg(feature = "defi")]
+    #[rstest]
+    fn test_scale_quantity_mul(
+        #[values(16, 17, 18)] lhs_precision: u8,
+        #[values(16, 17, 18)] rhs_precision: u8,
+    ) {
+        let lhs_scale = 10_u128.pow(u32::from(lhs_precision));
+        let rhs_scale = 10_u128.pow(u32::from(rhs_precision));
+        let product = Quantity::from_raw(100 * lhs_scale, lhs_precision)
+            * Quantity::from_raw(200 * rhs_scale, rhs_precision);
+
+        assert_eq!(
+            (product.raw(), product.precision),
+            (
+                20_000 * lhs_scale.max(rhs_scale),
+                lhs_precision.max(rhs_precision)
+            )
+        );
+    }
+
+    #[cfg(feature = "defi")]
+    #[rstest]
+    fn test_scale_quantity_mul_preserves_fractional_remainders(
+        #[values(16, 17, 18)] lhs_precision: u8,
+        #[values(16, 17, 18)] rhs_precision: u8,
+    ) {
+        let lhs_scale = 10_u128.pow(u32::from(lhs_precision));
+        let rhs_scale = 10_u128.pow(u32::from(rhs_precision));
+        let lhs = Quantity::from_raw(2 * lhs_scale - 1, lhs_precision);
+        let rhs = Quantity::from_raw(3 * rhs_scale + 1, rhs_precision);
+        let expected =
+            U256::from(lhs.raw()) * U256::from(rhs.raw()) / U256::from(lhs_scale.min(rhs_scale));
+        let expected = u128::try_from(expected).unwrap();
+        let product = lhs * rhs;
+        let reverse = rhs * lhs;
+
+        assert_eq!(
+            (product.raw(), product.precision),
+            (expected, lhs_precision.max(rhs_precision))
+        );
+        assert_eq!(
+            (reverse.raw(), reverse.precision),
+            (product.raw(), product.precision)
+        );
+    }
+
+    #[cfg(feature = "defi")]
+    #[rstest]
+    fn test_scale_quantity_mul_preserves_remainders_after_overflow(
+        #[values(17, 18)] precision: u8,
+    ) {
+        let scale = 10_u128.pow(u32::from(precision));
+        let lhs = Quantity::from_raw(2 * scale - 1, precision);
+        let rhs = Quantity::from_raw(QUANTITY_RAW_MAX / 3, precision);
+        let product = lhs * rhs;
+        let expected = 2 * rhs.raw() - rhs.raw().div_ceil(scale);
+
+        assert_eq!(lhs.raw().checked_mul(rhs.raw()), None);
+        assert_eq!((product.raw(), product.precision), (expected, precision));
+    }
 }
 
 #[cfg(test)]
@@ -2494,6 +2665,7 @@ mod property_tests {
         if precision > MAX_FLOAT_PRECISION {
             return false;
         }
+
         let precision_diff = u32::from(FIXED_PRECISION.saturating_sub(precision));
         let divisor = 10_u128.pow(precision_diff);
         #[cfg(feature = "high-precision")]
@@ -2572,8 +2744,8 @@ mod property_tests {
             }
         }
 
-        /// Property: checked_add agrees with raw checked_add when result is in bounds and
-        /// no operand is QUANTITY_UNDEF; returns None otherwise.
+        /// Property: `checked_add` agrees with raw `checked_add` when the result is in bounds
+        /// and neither operand is `QUANTITY_UNDEF`. It returns `None` otherwise.
         #[rstest]
         fn prop_quantity_checked_add_matches_spec(
             a in quantity_value_strategy(),
@@ -2590,8 +2762,8 @@ mod property_tests {
             prop_assert_eq!(q_a.checked_add(q_b), expected);
         }
 
-        /// Property: checked_sub agrees with raw checked_sub when no operand is
-        /// QUANTITY_UNDEF; returns None otherwise.
+        /// Property: `checked_sub` agrees with raw `checked_sub` when neither operand is
+        /// `QUANTITY_UNDEF`. It returns `None` otherwise.
         #[rstest]
         fn prop_quantity_checked_sub_matches_spec(
             a in quantity_value_strategy(),
@@ -2715,7 +2887,7 @@ mod property_tests {
     }
 
     proptest! {
-        /// Property: as_decimal scale always matches precision
+        /// Property: `as_decimal` scale always matches precision
         #[rstest]
         fn prop_quantity_as_decimal_preserves_precision(
             (raw, precision) in raw_for_precision_strategy()
@@ -2726,7 +2898,7 @@ mod property_tests {
             prop_assert_eq!(decimal.scale(), u32::from(precision));
         }
 
-        /// Property: as_decimal and Display produce the same string
+        /// Property: `as_decimal` and `Display` produce the same string
         #[rstest]
         fn prop_quantity_as_decimal_matches_display(
             (raw, precision) in raw_for_precision_strategy()
@@ -2738,7 +2910,7 @@ mod property_tests {
             prop_assert_eq!(display_str, decimal_str);
         }
 
-        /// Property: from_decimal roundtrip preserves exact value
+        /// Property: `from_decimal` roundtrip preserves exact value
         #[rstest]
         fn prop_quantity_from_decimal_roundtrip(
             (raw, precision) in raw_for_precision_strategy()

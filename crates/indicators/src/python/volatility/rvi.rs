@@ -22,8 +22,8 @@ use crate::{
     volatility::rvi::RelativeVolatilityIndex,
 };
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl RelativeVolatilityIndex {
     /// An indicator which calculates a Relative Volatility Index (RVI) across a rolling window.
     #[new]

@@ -13,6 +13,7 @@
 //  limitations under the License.
 // -------------------------------------------------------------------------------------------------
 
+use nautilus_common::cache::external_netting_position_id;
 use nautilus_model::events::order::spec::OrderEmulatedSpec;
 
 use super::*;
@@ -949,7 +950,7 @@ async fn test_bounded_complete_lifecycle_applies_beside_split_close() {
     assert_eq!(result.external_orders.len(), 3);
     assert!(result.unresolved_positions.is_empty());
 
-    let position_id = PositionId::new(format!("{instrument_id}-{strategy_id}"));
+    let position_id = external_netting_position_id(instrument_id, test_account_id());
     let cache = ctx.cache.borrow();
     let position = cache
         .position(&position_id)
@@ -1658,7 +1659,7 @@ async fn test_bounded_nonflat_position_requires_coherent_historical_fill(
     assert_eq!(order.status(), OrderStatus::Filled);
     assert_eq!(order.filled_qty(), Quantity::from("1.000"));
     assert_eq!(order.is_reduce_only(), reduce_only);
-    let position_id = PositionId::new(format!("{instrument_id}-{strategy_id}"));
+    let position_id = external_netting_position_id(instrument_id, test_account_id());
     let position = cache
         .position(&position_id)
         .expect("authoritative open position");
@@ -1920,7 +1921,7 @@ async fn test_bounded_interleaved_multi_fill_orders_reconcile_explicit_flat() {
     drop(cache);
 
     let portfolio_events = portfolio_events.get_messages();
-    let position_id = PositionId::new(format!("{instrument_id}-{strategy_id}"));
+    let position_id = external_netting_position_id(instrument_id, test_account_id());
 
     let expected_portfolio_events: Vec<_> = result
         .events
@@ -2049,7 +2050,7 @@ async fn test_bounded_same_timestamp_orders_reconcile_explicit_flat() {
     drop(cache);
 
     let portfolio_events = portfolio_events.get_messages();
-    let position_id = PositionId::new(format!("{instrument_id}-{strategy_id}"));
+    let position_id = external_netting_position_id(instrument_id, test_account_id());
 
     let expected_portfolio_events: Vec<_> = result
         .events
@@ -2065,6 +2066,103 @@ async fn test_bounded_same_timestamp_orders_reconcile_explicit_flat() {
         .collect();
 
     assert_eq!(portfolio_events, expected_portfolio_events);
+}
+
+#[rstest]
+fn test_external_pending_cancel_defers_fills_from_a_previous_position_lifecycle() {
+    let mut ctx = TestContext::new();
+    let instrument_id = test_instrument_id();
+    let strategy_id = StrategyId::external();
+    ctx.add_instrument(test_instrument());
+    ctx.exec_engine
+        .borrow_mut()
+        .register_oms_type(strategy_id, OmsType::Netting);
+
+    let pending_id = VenueOrderId::from("V-PENDING");
+    let old_trade_id = TradeId::from("T-OLD");
+    let current_trade_id = TradeId::from("T-CURRENT");
+    let (mut pending, old_fill) = create_bounded_fill_lifecycle(
+        instrument_id,
+        pending_id,
+        old_trade_id,
+        OrderSide::Buy,
+        "1.000",
+        "3000.00",
+        false,
+        UnixNanos::from(1_000_000),
+    );
+    pending.order_status = OrderStatus::PendingCancel;
+    pending.quantity = Quantity::from("3.000");
+
+    let (close, closing_fill) = create_bounded_fill_lifecycle(
+        instrument_id,
+        VenueOrderId::from("V-CLOSE"),
+        TradeId::from("T-CLOSE"),
+        OrderSide::Sell,
+        "1.000",
+        "3100.00",
+        true,
+        UnixNanos::from(2_000_000),
+    );
+    let ts = UnixNanos::from(3_000_000);
+    let (current, current_fill) = create_bounded_fill_lifecycle(
+        instrument_id,
+        VenueOrderId::from("V-CURRENT"),
+        current_trade_id,
+        OrderSide::Sell,
+        "2.000",
+        "3200.00",
+        false,
+        ts,
+    );
+    let mut snapshot = create_mass_status(
+        vec![pending, close, current],
+        vec![old_fill, closing_fill, current_fill],
+    );
+    snapshot.add_position_reports(vec![PositionStatusReport::new(
+        test_account_id(),
+        instrument_id,
+        PositionSide::Short,
+        Quantity::from("2.000"),
+        ts,
+        ts,
+        None,
+        None,
+        Some(dec!(3200)),
+    )]);
+
+    ctx.manager
+        .reconcile_execution_mass_status(&snapshot, &ctx.exec_engine);
+
+    let order_id = ClientOrderId::from(pending_id.as_str());
+    let order = ctx.get_order(&order_id).unwrap();
+    assert_eq!(order.status(), OrderStatus::Accepted);
+    assert_eq!(order.filled_qty(), Quantity::zero(3));
+    assert!(order.trade_ids().is_empty());
+
+    let mut canceled = snapshot.order_reports()[&pending_id].clone();
+    canceled.order_status = OrderStatus::Canceled;
+    canceled.filled_qty = Quantity::zero(3);
+    canceled.ts_last = UnixNanos::from(5_000_000);
+    let confirmed = create_mass_status(vec![canceled], vec![]);
+    let result = ctx
+        .manager
+        .reconcile_execution_mass_status(&confirmed, &ctx.exec_engine);
+    let order = ctx.get_order(&order_id).unwrap();
+    assert!(matches!(
+        result.events.as_slice(),
+        [OrderEventAny::Canceled(_)]
+    ));
+    assert_eq!(order.status(), OrderStatus::Canceled);
+    assert_eq!(order.filled_qty(), Quantity::zero(3));
+    assert!(order.trade_ids().is_empty());
+
+    let cache = ctx.cache.borrow();
+    let position_id = external_netting_position_id(instrument_id, test_account_id());
+    let position = cache.position(&position_id).unwrap();
+    assert_eq!(position.side, PositionSide::Short);
+    assert_eq!(position.quantity, Quantity::from("2.000"));
+    assert_eq!(position.trade_ids(), vec![current_trade_id]);
 }
 
 /// An order whose fills span a position lifecycle keeps its pre-boundary fill as order-only.
@@ -2424,14 +2522,18 @@ fn assert_unclaimed_closing_scenario_state(cache: &Cache, bounded: bool) {
     assert_closing_scenario_order_filled(cache, closing_order_id);
     assert_closing_scenario_position_unchanged(cache);
 
-    let external_position_id = PositionId::new(format!("{}-EXTERNAL", test_instrument_id()));
+    let external_position_id = *cache.position_id(&closing_order_id).unwrap();
+    let mut expected_position_ids = vec![external_position_id, closing_scenario_position_id()];
+    expected_position_ids.sort();
     assert_eq!(
         closing_scenario_instrument_position_ids(cache),
-        vec![external_position_id, closing_scenario_position_id()]
+        expected_position_ids
     );
     let external_position = cache
         .position(&external_position_id)
         .expect("external position cached");
+    assert_eq!(external_position.account_id, test_account_id());
+    assert_eq!(external_position.strategy_id, StrategyId::external());
     assert!(external_position.is_open());
     assert_eq!(external_position.side, PositionSide::Short);
     assert_eq!(external_position.quantity, Quantity::from("1.000"));
@@ -2468,6 +2570,7 @@ async fn test_unclaimed_external_closing_order_fills_leave_restored_position_ope
         assert_eq!(result.external_orders.len(), 1);
         assert_eq!(count_filled_events(&result.events), 2);
         assert_unclaimed_closing_scenario_state(&ctx.cache.borrow(), bounded);
+
         if bounded {
             assert!(position_events.is_empty(), "found {position_events:?}");
         } else {
@@ -2708,6 +2811,7 @@ async fn test_bounded_addition_before_close_warns_for_order_only_addition(
     };
 
     let add_report_order_id = cached_addition.then_some(add_order_id);
+
     if cached_addition {
         let mut add_order = OrderTestBuilder::new(OrderType::Limit)
             .client_order_id(add_order_id)
@@ -4369,8 +4473,18 @@ fn cache_oto_recovery_snapshot(
         .unwrap();
 }
 
-#[tokio::test]
-async fn test_fill_before_retained_netting_lifecycle_projects_order_only() {
+#[rstest]
+#[case::filled(OrderStatus::Filled, OrderSide::Buy, false, false)]
+#[case::claimed_pending_cancel(OrderStatus::PendingCancel, OrderSide::Buy, false, false)]
+#[case::late_pending_cancel_fill(OrderStatus::PendingCancel, OrderSide::Buy, true, false)]
+#[case::reduce_only_pending_cancel(OrderStatus::PendingCancel, OrderSide::Sell, false, false)]
+#[case::foreign_pending_cancel_fill(OrderStatus::PendingCancel, OrderSide::Buy, true, true)]
+fn test_reconcile_fill_before_retained_netting_lifecycle(
+    #[case] report_status: OrderStatus,
+    #[case] old_side: OrderSide,
+    #[case] bind_before_fill: bool,
+    #[case] include_foreign_fill: bool,
+) {
     let config = ExecutionManagerConfig {
         generate_missing_orders: false,
         ..Default::default()
@@ -4380,13 +4494,19 @@ async fn test_fill_before_retained_netting_lifecycle_projects_order_only() {
     let instrument = test_instrument();
     let instrument_id = instrument.id();
     let strategy_id = StrategyId::from("STRATEGY-001");
+    let (position_strategy, order_qty, expected_status) = if report_status == OrderStatus::Filled {
+        (strategy_id, "1.000", OrderStatus::Filled)
+    } else {
+        (StrategyId::external(), "3.000", OrderStatus::Accepted)
+    };
+
     let old_order_id = ClientOrderId::from("O-PRIOR-LIFECYCLE");
     let old_venue_order_id = VenueOrderId::from("V-PRIOR-LIFECYCLE");
     let old_trade_id = TradeId::from("T-PRIOR-LIFECYCLE");
     let current_order_id = ClientOrderId::from("O-CURRENT-LIFECYCLE");
     let current_venue_order_id = VenueOrderId::from("V-CURRENT-LIFECYCLE");
     let current_trade_id = TradeId::from("T-CURRENT-LIFECYCLE");
-    let position_id = PositionId::new(format!("{instrument_id}-{strategy_id}"));
+    let position_id = PositionId::new(format!("{instrument_id}-{position_strategy}"));
 
     ctx.add_instrument(instrument.clone());
     ctx.manager
@@ -4398,7 +4518,7 @@ async fn test_fill_before_retained_netting_lifecycle_projects_order_only() {
 
     let mut current_order = OrderTestBuilder::new(OrderType::Limit)
         .client_order_id(current_order_id)
-        .strategy_id(strategy_id)
+        .strategy_id(position_strategy)
         .instrument_id(instrument_id)
         .side(OrderSide::Buy)
         .quantity(Quantity::from("1.000"))
@@ -4431,15 +4551,30 @@ async fn test_fill_before_retained_netting_lifecycle_projects_order_only() {
         Some(UUID4::new()),
     );
 
-    let old_order_report = create_order_report(
+    let old_order_report = create_order_report_for_side(
         Some(old_order_id),
         old_venue_order_id,
         instrument_id,
-        OrderStatus::Filled,
-        Quantity::from("1.000"),
+        old_side,
+        report_status,
+        Quantity::from(order_qty),
         Quantity::from("1.000"),
     )
-    .with_avg_px(dec!(3000.0));
+    .with_avg_px(dec!(3000.0))
+    .with_reduce_only(old_side == OrderSide::Sell);
+
+    if bind_before_fill {
+        let mut initial_report = old_order_report.clone();
+        initial_report.filled_qty = Quantity::zero(3);
+        let initial = create_mass_status(vec![initial_report], vec![]);
+        ctx.manager
+            .reconcile_execution_mass_status(&initial, &ctx.exec_engine);
+        assert_eq!(
+            ctx.get_order(&old_order_id).unwrap().status(),
+            OrderStatus::Accepted
+        );
+    }
+
     let current_order_report = create_order_report(
         Some(current_order_id),
         current_venue_order_id,
@@ -4455,7 +4590,7 @@ async fn test_fill_before_retained_netting_lifecycle_projects_order_only() {
         instrument_id,
         old_venue_order_id,
         old_trade_id,
-        OrderSide::Buy,
+        old_side,
         Quantity::from("1.000"),
         Price::from("3000.00"),
         Money::from("0.50 USDT"),
@@ -4496,19 +4631,65 @@ async fn test_fill_before_retained_netting_lifecycle_projects_order_only() {
         Some(dec!(3200.00)),
     );
 
+    if include_foreign_fill {
+        let mut foreign_fill = old_fill_report.clone();
+        foreign_fill.account_id = AccountId::from("TEST-002");
+        foreign_fill.trade_id = TradeId::from("T-FOREIGN");
+        mass_status.add_fill_reports(vec![foreign_fill]);
+    }
+
     mass_status.add_order_reports(vec![old_order_report, current_order_report]);
     mass_status.add_fill_reports(vec![old_fill_report, current_fill_report]);
-    mass_status.add_position_reports(vec![position_report]);
+    if !bind_before_fill {
+        mass_status.add_position_reports(vec![position_report]);
+    }
 
     ctx.manager
         .reconcile_execution_mass_status(&mass_status, &ctx.exec_engine);
 
+    let old_order = ctx.get_order(&old_order_id).unwrap();
+    assert_eq!(old_order.strategy_id(), strategy_id);
+    assert_eq!(old_order.status(), expected_status);
+
+    if report_status == OrderStatus::PendingCancel {
+        assert_eq!(old_order.filled_qty(), Quantity::zero(3));
+        assert!(old_order.trade_ids().is_empty());
+
+        let mut canceled = mass_status.order_reports()[&old_venue_order_id].clone();
+        canceled.order_status = OrderStatus::Canceled;
+        canceled.filled_qty = Quantity::zero(3);
+        canceled.ts_last = UnixNanos::from(5_000_000);
+        let confirmed = create_mass_status(vec![canceled], vec![]);
+        let result = ctx
+            .manager
+            .reconcile_execution_mass_status(&confirmed, &ctx.exec_engine);
+        let order = ctx.get_order(&old_order_id).unwrap();
+        assert!(matches!(
+            result.events.as_slice(),
+            [OrderEventAny::Canceled(_)]
+        ));
+        assert_eq!(order.status(), OrderStatus::Canceled);
+        assert_eq!(order.filled_qty(), Quantity::zero(3));
+        assert!(order.trade_ids().is_empty());
+    } else {
+        assert_eq!(old_order.filled_qty(), Quantity::from("1.000"));
+        assert_eq!(old_order.trade_ids(), vec![&old_trade_id]);
+    }
+
     let cache = ctx.cache.borrow();
-    let old_order = cache.order(&old_order_id).unwrap();
     let current_order = cache.order(&current_order_id).unwrap();
     let position = cache.position(&position_id).unwrap();
 
-    assert_eq!(old_order.status(), OrderStatus::Filled);
+    assert_eq!(
+        cache.positions_open_count(
+            None,
+            Some(&instrument_id),
+            None,
+            Some(&test_account_id()),
+            None
+        ),
+        1
+    );
     assert_eq!(current_order.status(), OrderStatus::Filled);
     assert_eq!(position.quantity, Quantity::from("1.000"));
     assert_eq!(position.realized_pnl, Some(Money::from("-0.50 USDT")));
@@ -5540,6 +5721,7 @@ async fn test_fresh_cache_replacement_chain_preserves_native_fills(
     let current_id = VenueOrderId::from("V-FRESH-CURRENT");
 
     let filled = if child_fill { "0.5" } else { "0.3" };
+
     let average = if child_fill {
         dec!(3500)
     } else {

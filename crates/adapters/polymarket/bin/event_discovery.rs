@@ -47,7 +47,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let http_client = PolymarketGammaHttpClient::new(None, 60, RetryConfig::default())?;
     let provider = PolymarketInstrumentProvider::new(http_client.clone(), None)?;
 
-    // ---- Step 1: List available tags ----
     println!("=== Available Tags ===\n");
 
     let tags = provider.list_tags().await?;
@@ -60,9 +59,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             tag.id,
         );
     }
+
     println!("\nTotal: {} tags\n", tags.len());
 
-    // ---- Step 2: Query events with full params via raw HTTP client ----
     println!("=== Featured High-Volume Events ===\n");
 
     let event_params = GetGammaEventsParams {
@@ -156,7 +155,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         println!();
     }
 
-    // ---- Step 3: Load instruments via EventParamsFilter ----
     println!("=== Instruments via EventParamsFilter ===\n");
 
     let filter = EventParamsFilter::new(GetGammaEventsParams {
@@ -180,6 +178,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     for (i, instrument) in instruments.into_iter().enumerate().take(30) {
         let id = Instrument::id(instrument);
+
         let expiration = Instrument::expiration_ns(instrument).map_or("N/A".to_string(), |ns| {
             ns.to_datetime_utc()
                 .strftime("%Y-%m-%d %H:%M UTC")

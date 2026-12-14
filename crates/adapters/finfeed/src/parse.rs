@@ -65,18 +65,25 @@ pub(crate) fn trade(source: &Trade, instrument: &BinaryOption) -> anyhow::Result
         );
     }
 
-    let id = source
-        .id
-        .as_deref()
-        .context("FinFeed trade identifier is missing")?;
-    let trade_id = TradeId::new_checked(id)?;
+    let trade_id = match (&source.trade_id_exch_guid, source.trade_id_exch_int_inc) {
+        (Some(guid), _) => TradeId::new_checked(guid)?,
+        (None, Some(id)) => TradeId::new_checked(id.to_string())?,
+        (None, None) => {
+            let id = source
+                .id
+                .as_deref()
+                .context("FinFeed trade identifier is missing")?;
+            TradeId::new_checked(id)?
+        }
+    };
+
     let value = price(source.price, instrument)?;
     let size = qty(source.quantity, instrument)?;
     let ts_event = timestamp(source.timestamp)?;
-
+    let ts_init = timestamp(trade_processing_time(source))?;
     if source.side == TradeSide::Other {
         log::warn!(
-            "Unknown FinFeed trade side for {}, trade_id={id}, no aggressor-side inference",
+            "Unknown FinFeed trade side for {}, trade_id={trade_id}, no aggressor-side inference",
             instrument.id
         );
     }
@@ -88,8 +95,12 @@ pub(crate) fn trade(source: &Trade, instrument: &BinaryOption) -> anyhow::Result
         AggressorSide::NoAggressor,
         trade_id,
         ts_event,
-        ts_event,
+        ts_init,
     )
+}
+
+pub(crate) fn trade_processing_time(source: &Trade) -> Timestamp {
+    source.time_coinapi.unwrap_or(source.timestamp)
 }
 
 pub(crate) fn bar(

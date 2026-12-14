@@ -1,0 +1,38 @@
+[package]
+name = "nautilus-pyo3-stubgen"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Generate Python type stubs for NautilusTrader"
+categories.workspace = true
+keywords.workspace = true
+documentation.workspace = true
+repository.workspace = true
+homepage.workspace = true
+publish = false # Never publish to crates.io
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow = { workspace = true }
+indexmap = { workspace = true }
+itertools = { workspace = true }
+log = { workspace = true }
+nautilus-pyo3 = { workspace = true }
+pyo3-stub-gen = { workspace = true }
+serde = { workspace = true }
+toml = { workspace = true, features = ["display", "std"] }
+
+[dev-dependencies]
+pyo3 = { workspace = true }
+rstest = { workspace = true }
+tempfile = { workspace = true }
+
+[[bin]]
+name = "nautilus-pyo3-stubgen"
+path = "src/main.rs"
+doc = false
+test = false

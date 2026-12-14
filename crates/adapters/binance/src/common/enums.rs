@@ -28,16 +28,16 @@ use serde::{Deserialize, Serialize};
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 #[cfg_attr(
     feature = "python",
+    pyo3_stub_gen::derive::gen_stub_pyclass_enum(module = "nautilus_trader.adapters.binance")
+)]
+#[cfg_attr(
+    feature = "python",
     pyo3::pyclass(
         module = "nautilus_trader.adapters.binance",
         eq,
         from_py_object,
         rename_all = "SCREAMING_SNAKE_CASE"
     )
-)]
-#[cfg_attr(
-    feature = "python",
-    pyo3_stub_gen::derive::gen_stub_pyclass_enum(module = "nautilus_trader.adapters.binance")
 )]
 pub enum BinanceProductType {
     /// Spot trading (api.binance.com).
@@ -119,16 +119,16 @@ impl Display for BinanceProductType {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(
     feature = "python",
+    pyo3_stub_gen::derive::gen_stub_pyclass_enum(module = "nautilus_trader.adapters.binance")
+)]
+#[cfg_attr(
+    feature = "python",
     pyo3::pyclass(
         module = "nautilus_trader.adapters.binance",
         eq,
         from_py_object,
         rename_all = "SCREAMING_SNAKE_CASE"
     )
-)]
-#[cfg_attr(
-    feature = "python",
-    pyo3_stub_gen::derive::gen_stub_pyclass_enum(module = "nautilus_trader.adapters.binance")
 )]
 pub enum BinanceEnvironment {
     /// Live exchange environment.
@@ -215,16 +215,16 @@ pub enum BinancePositionSide {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(
     feature = "python",
+    pyo3_stub_gen::derive::gen_stub_pyclass_enum(module = "nautilus_trader.adapters.binance")
+)]
+#[cfg_attr(
+    feature = "python",
     pyo3::pyclass(
         module = "nautilus_trader.adapters.binance",
         eq,
         from_py_object,
         rename_all = "SCREAMING_SNAKE_CASE"
     )
-)]
-#[cfg_attr(
-    feature = "python",
-    pyo3_stub_gen::derive::gen_stub_pyclass_enum(module = "nautilus_trader.adapters.binance")
 )]
 pub enum BinanceMarginType {
     /// Cross margin.
@@ -286,8 +286,8 @@ pub enum BinanceOrderStatus {
 /// Algo order status lifecycle values (Binance Futures Algo Service).
 ///
 /// These statuses are specific to conditional orders submitted via the
-/// `/fapi/v1/algoOrder` endpoint (STOP_MARKET, STOP_LIMIT, TAKE_PROFIT,
-/// TAKE_PROFIT_MARKET, TRAILING_STOP_MARKET).
+/// `/fapi/v1/algoOrder` endpoint (`STOP_MARKET`, `STOP_LIMIT`, `TAKE_PROFIT`,
+/// `TAKE_PROFIT_MARKET`, `TRAILING_STOP_MARKET`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum BinanceAlgoStatus {

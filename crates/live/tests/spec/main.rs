@@ -31,11 +31,17 @@ use std::{
 use cucumber::{World, cli::Parser as _, given, then, when, writer::Stats as _};
 use nautilus_common::{
     actor::{Component, DataActor, DataActorCore, data_actor::DataActorConfig},
-    live::dst,
+    cache::Cache,
+    live::{dst, runner::get_exec_event_sender},
     logging::logger::LoggerConfig,
-    messages::ExecutionReport,
+    messages::{
+        ExecutionEvent, ExecutionReport,
+        execution::{SubmitOrder, TradingCommand},
+    },
+    msgbus::{self, MessagingSwitchboard},
+    testing::wait_until_async,
 };
-use nautilus_core::UnixNanos;
+use nautilus_core::{UUID4, UnixNanos};
 use nautilus_live::{
     builder::LiveNodeBuilder,
     config::LiveNodeConfig,
@@ -65,9 +71,12 @@ use nautilus_trading::{
 };
 use rust_decimal::Decimal;
 
+mod external_netting;
+mod runtime;
 #[path = "../common/startup.rs"]
 mod startup;
 
+use external_netting::ExternalNetting;
 use startup::{
     StartupActor, StartupMassStatusBehavior, StartupMassStatusClientState,
     StartupMassStatusExecutionClient, StartupMassStatusExecutionClientConfig,
@@ -77,6 +86,9 @@ use startup::{
 
 const AAPL_ACCOUNT_ID: &str = "XNAS-001";
 const AAPL_STRATEGY_ID: &str = "AAPL-001";
+const UNACKNOWLEDGED_ORDER_ID: &str = "O-BEFORE-RESTART";
+const UNACKNOWLEDGED_VENUE_ORDER_ID: &str = "V-UNACKNOWLEDGED";
+const UNACKNOWLEDGED_FILL_ID: &str = "T-UNACKNOWLEDGED";
 
 // Cucumber moves the world by value through nested futures
 #[derive(Debug, World)]
@@ -99,9 +111,11 @@ struct StartupState {
     position_reports: Vec<PositionStatusReport>,
     delayed_report: Option<OrderStatusReport>,
     delayed_observation: Option<DelayedReportObservation>,
+    restarted_order: Option<OrderAny>,
     retained_position: Option<RetainedPosition>,
     claim_external_orders: bool,
     closing: Option<ClosingRecovery>,
+    external_netting: Option<ExternalNetting>,
     client_state: StartupMassStatusClientState,
     node_state: Option<NodeState>,
     actor_starts: Rc<Cell<usize>>,
@@ -130,9 +144,11 @@ impl StartupWorld {
             position_reports: Vec::new(),
             delayed_report: None,
             delayed_observation: None,
+            restarted_order: None,
             retained_position: None,
             claim_external_orders: false,
             closing: None,
+            external_netting: None,
             client_state: StartupMassStatusClientState::default(),
             node_state: None,
             actor_starts: Rc::new(Cell::new(0)),
@@ -149,6 +165,10 @@ impl StartupWorld {
     }
 
     fn account_id(&self) -> AccountId {
+        if let Some(netting) = &self.external_netting {
+            return netting.primary_account();
+        }
+
         AccountId::from(match self.instrument() {
             InstrumentAny::Equity(_) => AAPL_ACCOUNT_ID,
             InstrumentAny::FuturesContract(_) => "GLBX-001",
@@ -159,6 +179,7 @@ impl StartupWorld {
     fn assert_qty_unit(&self, unit: &str) {
         let instrument = self.instrument();
         let expected = match instrument {
+            InstrumentAny::Equity(equity) => format!("{} shares", equity.raw_symbol),
             InstrumentAny::FuturesContract(contract) => {
                 format!("{} contracts", contract.raw_symbol)
             }
@@ -184,7 +205,7 @@ impl DerefMut for StartupWorld {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn startup_reconciliation() {
+async fn reconciliation_startup() {
     // Parse Cucumber's tag filter without consuming libtest or nextest arguments
     let cli = cucumber::cli::Opts::parse_from(["spec"]);
     let writer = StartupWorld::cucumber()
@@ -193,7 +214,7 @@ async fn startup_reconciliation() {
         .fail_on_skipped()
         .run(concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/tests/spec/features/startup_reconciliation.feature"
+            "/tests/spec/features/reconciliation_startup.feature"
         ))
         .await;
     assert!(!writer.execution_has_failed(), "startup scenarios failed");
@@ -474,10 +495,12 @@ fn mass_status_pending(world: &mut StartupWorld) {
 async fn start_node(world: &mut StartupWorld, entrypoint: String) {
     let stop_on_start = world.delayed_report.is_none();
     let mut node = build_startup_node(world, None, stop_on_start);
-    let node = &mut node.0;
+    start_configured_node(world, &mut node.0, &entrypoint).await;
+}
 
+async fn start_configured_node(world: &mut StartupWorld, node: &mut LiveNode, entrypoint: &str) {
     let result = dst::time::timeout(Duration::from_secs(5), async {
-        match entrypoint.as_str() {
+        match entrypoint {
             "start" => node.start().await,
             "run" => node.run().await,
             _ => unreachable!(),
@@ -537,44 +560,22 @@ fn build_startup_node(
     let equity = matches!(instrument, InstrumentAny::Equity(_));
 
     let account_id = world.account_id();
-
-    let client_id = ClientId::from(StartupMassStatusExecutionClient::CLIENT_ID);
-
-    let mut mass_status = ExecutionMassStatus::new(
-        client_id,
-        account_id,
-        instrument_id.venue,
-        UnixNanos::default(),
-        None,
-    );
-
-    mass_status.add_order_reports(world.order_report.iter().cloned().collect());
-    mass_status.add_position_reports(world.position_reports.clone());
-    if let Some(closing) = &world.closing {
-        let qty = world.retained_position.as_ref().unwrap().qty;
-        closing.add_reports(&mut mass_status, instrument_id, qty);
-    }
-
-    *world.client_state.mass_status.lock() = Some(mass_status);
-    let factory =
-        StartupMassStatusExecutionClientFactory::new(world.client_state.clone(), world.behavior)
-            .with_identity(client_id, account_id, instrument_id.venue)
-            .with_oms_type(world.oms_type)
-            .with_handles_all_order_venues();
-    let node = LiveNodeBuilder::from_config(world.config.clone())
+    let builder = LiveNodeBuilder::from_config(world.config.clone())
         .unwrap()
-        .with_name("StartupSpecification")
-        .add_exec_client(
-            Some("startup-mass-status".to_string()),
-            Box::new(factory),
-            Box::new(StartupMassStatusExecutionClientConfig),
-        )
-        .unwrap()
-        .build()
-        .unwrap();
-    let mut guard = StartupNodeGuard(node);
+        .with_name("StartupSpecification");
+
+    let builder = if let Some(netting) = &world.external_netting {
+        netting.add_clients(builder)
+    } else {
+        add_startup_client(world, builder)
+    };
+
+    let mut guard = StartupNodeGuard(builder.build().unwrap());
     let node = &mut guard.0;
     populate_startup_cache(world, node, account_id, restored);
+    if let Some(netting) = &world.external_netting {
+        netting.populate_cache(node, instrument);
+    }
 
     node.add_actor(StartupActor {
         core: DataActorCore::new(DataActorConfig::default()),
@@ -624,6 +625,41 @@ fn build_startup_node(
     );
 
     guard
+}
+
+fn add_startup_client(world: &StartupWorld, builder: LiveNodeBuilder) -> LiveNodeBuilder {
+    let instrument_id = world.instrument().id();
+    let account_id = world.account_id();
+    let client_id = ClientId::from(StartupMassStatusExecutionClient::CLIENT_ID);
+
+    let mut mass_status = ExecutionMassStatus::new(
+        client_id,
+        account_id,
+        instrument_id.venue,
+        UnixNanos::default(),
+        None,
+    );
+
+    mass_status.add_order_reports(world.order_report.iter().cloned().collect());
+    mass_status.add_position_reports(world.position_reports.clone());
+    if let Some(closing) = &world.closing {
+        let qty = world.retained_position.as_ref().unwrap().qty;
+        closing.add_reports(&mut mass_status, instrument_id, qty);
+    }
+
+    *world.client_state.mass_status.lock() = Some(mass_status);
+    let factory =
+        StartupMassStatusExecutionClientFactory::new(world.client_state.clone(), world.behavior)
+            .with_identity(client_id, account_id, instrument_id.venue)
+            .with_oms_type(world.oms_type)
+            .with_handles_all_order_venues();
+    builder
+        .add_exec_client(
+            Some("startup-mass-status".to_string()),
+            Box::new(factory),
+            Box::new(StartupMassStatusExecutionClientConfig),
+        )
+        .unwrap()
 }
 
 fn populate_startup_cache(
@@ -705,6 +741,10 @@ fn record_startup(world: &mut StartupWorld, node: &LiveNode, result: anyhow::Res
         closing.order_status = cache.order(&closing.order_id()).map(|order| order.status());
     }
 
+    if let Some(netting) = &mut world.external_netting {
+        netting.record(&cache);
+    }
+
     world.position_count = Some(cache.positions_total_count(None, None, None, None, None));
 }
 
@@ -714,6 +754,242 @@ fn record_startup(world: &mut StartupWorld, node: &LiveNode, result: anyhow::Res
 async fn restart_before_delayed_report(world: &mut StartupWorld) {
     assert!(world.delayed_report.is_some());
     Box::pin(start_node(world, "start".to_string())).await;
+}
+
+#[when(
+    regex = "^an order loses its acknowledgement and the node restarts with (complete order and fill history|empty mass status|no mass status|a mass-status error)$"
+)]
+async fn restart_after_lost_acknowledgement(world: &mut StartupWorld, evidence: String) {
+    let (snapshot, order_report, fill_report) =
+        submit_before_restart(world, OrderStatus::Submitted).await;
+
+    let behavior = match evidence.as_str() {
+        "no mass status" => StartupMassStatusBehavior::Unavailable,
+        "a mass-status error" => StartupMassStatusBehavior::Error,
+        _ => StartupMassStatusBehavior::Available,
+    };
+
+    prepare_submission_restart(world, behavior);
+
+    let client_id = ClientId::from(StartupMassStatusExecutionClient::CLIENT_ID);
+    let mut node = build_startup_node(world, None, false);
+    let node = &mut node.0;
+    let order_id = snapshot.client_order_id();
+
+    if evidence == "complete order and fill history" {
+        let mut mass_status = world.client_state.mass_status.lock();
+        let mass_status = mass_status.as_mut().unwrap();
+        mass_status.add_order_reports(vec![order_report]);
+        mass_status.add_fill_reports(vec![fill_report]);
+    }
+
+    let cache = node.kernel().cache();
+    cache
+        .borrow_mut()
+        .add_order(snapshot, None, Some(client_id), false)
+        .unwrap();
+
+    let result = start_and_stop_replay_node(node).await;
+    record_startup(world, node, result);
+    let cache = cache.borrow();
+    let order = cache.order_owned(&order_id).unwrap();
+    assert_eq!(cache.orders_total_count(None, None, None, None, None), 1);
+    assert_eq!(cache.client_id(&order_id), Some(&client_id));
+
+    if let Some(venue_order_id) = order.venue_order_id() {
+        assert_eq!(cache.client_order_id(&venue_order_id), Some(&order_id));
+    }
+
+    world.restarted_order = Some(order);
+}
+
+#[when(
+    "the node restarts with only the initialized order and no mass status, then receives a same-ID submit"
+)]
+async fn resubmit_after_initialized_restart(world: &mut StartupWorld) {
+    let (snapshot, _, _) = submit_before_restart(world, OrderStatus::Initialized).await;
+    prepare_submission_restart(world, StartupMassStatusBehavior::Unavailable);
+
+    let mut node = build_startup_node(world, None, false);
+    let node = &mut node.0;
+    let order_id = snapshot.client_order_id();
+    let cache = node.kernel().cache();
+    cache
+        .borrow_mut()
+        .add_order(snapshot.clone(), None, None, false)
+        .unwrap();
+
+    let handle = node.handle();
+    let deadline = Duration::from_secs(5);
+    let driver = async {
+        wait_until_async(|| async { handle.is_running() }, deadline).await;
+        assert_submissions_received(world, 1);
+
+        {
+            let cache = cache.borrow();
+            assert_eq!(
+                cache.order(&order_id).unwrap().status(),
+                OrderStatus::Initialized
+            );
+            assert_eq!(cache.client_id(&order_id), None);
+        }
+
+        // Queue the retry behind startup commands and verify which command reaches the client
+        let submit = submit_command(&snapshot);
+        let command_id = submit.command_id;
+        let endpoint = MessagingSwitchboard::exec_engine_queue_execute();
+        msgbus::send_trading_command(endpoint, TradingCommand::SubmitOrder(submit));
+        wait_until_async(
+            || async { world.client_state.submitted_orders.lock().len() >= 2 },
+            deadline,
+        )
+        .await;
+        assert_eq!(
+            world.client_state.submitted_orders.lock().last(),
+            Some(&(order_id, command_id))
+        );
+
+        // Resolve the retry so the node can shut down without a tracked submission
+        let account_id = world.account_id();
+        let submitted = TestOrderEventStubs::submitted(&snapshot, account_id);
+        let venue_order_id = VenueOrderId::from(UNACKNOWLEDGED_VENUE_ORDER_ID);
+        let accepted = TestOrderEventStubs::accepted(&snapshot, account_id, venue_order_id);
+        let sender = get_exec_event_sender();
+        sender.send(ExecutionEvent::Order(submitted)).unwrap();
+        sender.send(ExecutionEvent::Order(accepted)).unwrap();
+        wait_until_async(
+            || async { cache.borrow().order(&order_id).unwrap().status() == OrderStatus::Accepted },
+            deadline,
+        )
+        .await;
+        handle.stop();
+    };
+
+    let (result, ()) = dst::time::timeout(deadline, async { tokio::join!(node.run(), driver) })
+        .await
+        .expect("node restart and resubmission must finish before the test deadline");
+
+    record_startup(world, node, result);
+    let cache = cache.borrow();
+    assert_eq!(cache.orders_total_count(None, None, None, None, None), 1);
+    let client_id = ClientId::from(StartupMassStatusExecutionClient::CLIENT_ID);
+    assert_eq!(cache.client_id(&order_id), Some(&client_id));
+}
+
+fn prepare_submission_restart(world: &mut StartupWorld, behavior: StartupMassStatusBehavior) {
+    world.actor_starts.set(0);
+    world.observation.borrow_mut().take();
+
+    world.client_state = StartupMassStatusClientState {
+        submitted_orders: world.client_state.submitted_orders.clone(),
+        ..Default::default()
+    };
+
+    world.behavior = behavior;
+}
+
+async fn submit_before_restart(
+    world: &StartupWorld,
+    snapshot_status: OrderStatus,
+) -> (OrderAny, OrderStatusReport, FillReport) {
+    dst::time::timeout(Duration::from_secs(5), async {
+        let mut node = build_startup_node(world, None, false);
+        let node = &mut node.0;
+        Box::pin(node.start()).await.unwrap();
+
+        let client_order_id = ClientOrderId::from(UNACKNOWLEDGED_ORDER_ID);
+        let order = OrderTestBuilder::new(OrderType::Limit)
+            .trader_id(node.trader_id())
+            .strategy_id(StrategyId::from(AAPL_STRATEGY_ID))
+            .instrument_id(world.instrument().id())
+            .client_order_id(client_order_id)
+            .side(OrderSide::Buy)
+            .quantity(Quantity::from(5))
+            .price(Price::from("182.50"))
+            .time_in_force(TimeInForce::Gtc)
+            .build();
+        let submit = submit_command(&order);
+        AsyncRunner::handle_exec_command(TradingCommand::SubmitOrder(submit));
+        assert_submissions_received(world, 1);
+
+        let (order_report, fill_report) = accepted_order_reports(&order, world.account_id());
+        if snapshot_status == OrderStatus::Submitted {
+            let submitted = TestOrderEventStubs::submitted(&order, world.account_id());
+            AsyncRunner::handle_exec_event(ExecutionEvent::Order(submitted));
+        }
+
+        let cache = node.kernel().cache();
+        let snapshot = cache.borrow().order_owned(&client_order_id).unwrap();
+        assert_eq!(snapshot.status(), snapshot_status);
+        assert_eq!(snapshot.venue_order_id(), None);
+        node.stop().await.unwrap();
+        (snapshot, order_report, fill_report)
+    })
+    .await
+    .expect("original submission must finish before the test deadline")
+}
+
+fn submit_command(order: &OrderAny) -> SubmitOrder {
+    let client_id = ClientId::from(StartupMassStatusExecutionClient::CLIENT_ID);
+
+    SubmitOrder::from_order(
+        order,
+        order.trader_id(),
+        Some(client_id),
+        None,
+        UUID4::new(),
+        UnixNanos::default(),
+    )
+}
+
+fn accepted_order_reports(
+    order: &OrderAny,
+    account_id: AccountId,
+) -> (OrderStatusReport, FillReport) {
+    let instrument_id = order.instrument_id();
+    let client_order_id = Some(order.client_order_id());
+    let venue_order_id = VenueOrderId::from(UNACKNOWLEDGED_VENUE_ORDER_ID);
+    let avg_px = Price::from("182.25");
+    let filled_qty = Quantity::from(2);
+    let ts_accepted = UnixNanos::from(1_000_000);
+    let ts_filled = UnixNanos::from(2_000_000);
+    let order_report = OrderStatusReport::new(
+        account_id,
+        instrument_id,
+        client_order_id,
+        venue_order_id,
+        Some(order.order_side()),
+        order.order_type(),
+        order.time_in_force(),
+        OrderStatus::PartiallyFilled,
+        order.quantity(),
+        filled_qty,
+        ts_accepted,
+        ts_filled,
+        ts_filled,
+        None,
+    )
+    .with_price(order.price().unwrap())
+    .with_avg_px(avg_px.as_decimal());
+
+    let fill_report = FillReport::new(
+        account_id,
+        instrument_id,
+        venue_order_id,
+        TradeId::from(UNACKNOWLEDGED_FILL_ID),
+        order.order_side(),
+        filled_qty,
+        avg_px,
+        Money::from("0.10 USD"),
+        LiquiditySide::Maker,
+        client_order_id,
+        None,
+        ts_filled,
+        ts_filled,
+        None,
+    );
+
+    (order_report, fill_report)
 }
 
 #[when(
@@ -865,6 +1141,56 @@ fn delayed_exposure_unchanged(world: &mut StartupWorld) {
     assert_eq!(before.positions.len(), 1);
     assert_eq!(after.position, before.positions[0]);
     assert_eq!(after.net_qty, before.net_qty);
+}
+
+#[then(
+    regex = "^the original order is partially filled for ([0-9]+) AAPL shares with ([0-9]+) shares remaining$"
+)]
+fn original_order_partially_filled(
+    world: &mut StartupWorld,
+    filled: Quantity,
+    remaining: Quantity,
+) {
+    let order = world.restarted_order.as_ref().unwrap();
+    assert_eq!(order.status(), OrderStatus::PartiallyFilled);
+    assert_eq!(order.account_id(), Some(world.account_id()));
+    assert_eq!(order.instrument_id(), world.instrument().id());
+    assert_eq!(order.strategy_id(), StrategyId::from(AAPL_STRATEGY_ID));
+    assert_eq!(
+        order.venue_order_id(),
+        Some(VenueOrderId::from(UNACKNOWLEDGED_VENUE_ORDER_ID))
+    );
+    assert_eq!(order.filled_qty(), filled);
+    assert_eq!(order.leaves_qty(), remaining);
+    assert_eq!(order.avg_px(), Some(Decimal::new(18225, 2)));
+    assert_eq!(order.trade_ids(), [&TradeId::from(UNACKNOWLEDGED_FILL_ID)]);
+}
+
+#[then("the original order remains submitted without venue evidence")]
+fn original_order_unresolved(world: &mut StartupWorld) {
+    let order = world.restarted_order.as_ref().unwrap();
+    assert_eq!(order.status(), OrderStatus::Submitted);
+    assert_eq!(order.venue_order_id(), None);
+    assert_eq!(order.filled_qty(), Quantity::zero(0));
+}
+
+#[then(
+    regex = "^the execution client receives ([0-9]+) submissions? with the original client order ID$"
+)]
+fn submissions_received(world: &mut StartupWorld, count: usize) {
+    assert_submissions_received(world, count);
+}
+
+fn assert_submissions_received(world: &StartupWorld, count: usize) {
+    let client_order_id = ClientOrderId::from(UNACKNOWLEDGED_ORDER_ID);
+    let client_order_ids: Vec<_> = world
+        .client_state
+        .submitted_orders
+        .lock()
+        .iter()
+        .map(|(id, _)| *id)
+        .collect();
+    assert_eq!(client_order_ids, vec![client_order_id; count]);
 }
 
 #[derive(Debug)]
@@ -1335,8 +1661,11 @@ fn reconciled_position(
     assert_eq!(positions.len(), 1);
     assert!(observation.orders_open.is_empty());
     let instrument_id = world.instrument().id();
+
     let position_id = if world.oms_type == OmsType::Netting {
-        PositionId::new(format!("{instrument_id}-EXTERNAL"))
+        Cache::default()
+            .external_netting_position_id(instrument_id, world.account_id())
+            .unwrap()
     } else {
         PositionId::from("VENUE-POSITION-042")
     };
@@ -1390,7 +1719,7 @@ fn reconciled_hedge_legs(world: &mut StartupWorld) {
 }
 
 #[then(
-    regex = "^the portfolio exposes (-?[0-9.]+) (ETH|ESZ21 contracts) when the strategy starts$"
+    regex = "^the portfolio exposes (-?[0-9.]+) (ETH|AAPL shares|ESZ21 contracts) when the strategy starts$"
 )]
 fn portfolio_exposure(world: &mut StartupWorld, qty: Decimal, unit: String) {
     world.assert_qty_unit(&unit);

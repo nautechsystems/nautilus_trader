@@ -42,7 +42,7 @@ use pyo3::{
 };
 
 use crate::arrow::{
-    ArrowSchemaProvider, DecodeFromRecordBatch, DecodeTypedFromRecordBatch, EncodeToRecordBatch,
+    ArrowSchemaProvider, DecodeTypedFromRecordBatch, EncodeToRecordBatch,
     bars_to_arrow_record_batch_bytes, book_deltas_to_arrow_record_batch_bytes,
     book_depths_to_arrow_record_batch_bytes, encode_batch_with_metadata,
     index_prices_to_arrow_record_batch_bytes, instrument_closes_to_arrow_record_batch_bytes,
@@ -110,8 +110,8 @@ pub fn arrow_record_batches_to_pyarrow_stream(
 /// # Errors
 ///
 /// Returns an error if the class name is not recognized or schema extraction fails.
-#[pyfunction]
 #[pyo3_stub_gen::derive::gen_stub_pyfunction(module = "nautilus_trader.serialization")]
+#[pyfunction]
 pub fn get_arrow_schema_map(py: Python<'_>, cls: &Bound<'_, PyType>) -> PyResult<Py<PyAny>> {
     let cls_str: String = cls.getattr("__name__")?.extract()?;
     let result_map = match cls_str.as_str() {
@@ -143,8 +143,8 @@ pub fn get_arrow_schema_map(py: Python<'_>, cls: &Bound<'_, PyType>) -> PyResult
 /// # Errors
 ///
 /// Returns an error if the class name is not recognized or schema serialization fails.
-#[pyfunction]
 #[pyo3_stub_gen::derive::gen_stub_pyfunction(module = "nautilus_trader.serialization")]
+#[pyfunction]
 pub fn get_arrow_schema_bytes(py: Python<'_>, cls: &Bound<'_, PyType>) -> PyResult<Py<PyBytes>> {
     let cls_str: String = cls.getattr("__name__")?.extract()?;
     let schema = match cls_str.as_str() {
@@ -179,24 +179,17 @@ pub fn get_arrow_schema_bytes(py: Python<'_>, cls: &Bound<'_, PyType>) -> PyResu
 /// - `data` is empty.
 /// - `data` contains unsupported or incompatible objects.
 /// - Arrow encoding or IPC serialization fails.
-#[pyfunction]
 #[pyo3_stub_gen::derive::gen_stub_pyfunction(module = "nautilus_trader.serialization")]
-#[expect(clippy::missing_panics_doc)] // Guarded by empty check
+#[pyfunction]
 pub fn pyobjects_to_arrow_record_batch_bytes(
     py: Python,
     data: Vec<Bound<'_, PyAny>>,
 ) -> PyResult<Py<PyBytes>> {
-    if data.is_empty() {
+    let Some(first) = data.first() else {
         return Err(to_pyvalue_err("Empty data"));
-    }
+    };
 
-    let data_type: String = data
-        .first()
-        .unwrap() // SAFETY: Unwrap safe as already checked that `data` not empty
-        .getattr("__class__")?
-        .getattr("__name__")?
-        .extract()?;
-
+    let data_type: String = first.getattr("__class__")?.getattr("__name__")?.extract()?;
     match data_type.as_str() {
         stringify!(OrderBookDelta) => {
             let deltas = pyobjects_to_book_deltas(data)?;
@@ -274,8 +267,8 @@ where
 /// - `data` is empty.
 /// - Instrument IDs differ, or non-clear precision metadata differs.
 /// - Encoding fails.
-#[pyfunction(name = "book_deltas_to_arrow_record_batch_bytes")]
 #[pyo3_stub_gen::derive::gen_stub_pyfunction(module = "nautilus_trader.serialization")]
+#[pyfunction(name = "book_deltas_to_arrow_record_batch_bytes")]
 #[expect(clippy::needless_pass_by_value)]
 pub fn py_book_deltas_to_arrow_record_batch_bytes(
     py: Python,
@@ -295,8 +288,8 @@ pub fn py_book_deltas_to_arrow_record_batch_bytes(
 /// - `data` is empty.
 /// - Metadata differs between rows.
 /// - Encoding fails.
-#[pyfunction(name = "book_depths_to_arrow_record_batch_bytes")]
 #[pyo3_stub_gen::derive::gen_stub_pyfunction(module = "nautilus_trader.serialization")]
+#[pyfunction(name = "book_depths_to_arrow_record_batch_bytes")]
 #[expect(clippy::needless_pass_by_value)]
 pub fn py_book_depths_to_arrow_record_batch_bytes(
     py: Python,
@@ -316,8 +309,8 @@ pub fn py_book_depths_to_arrow_record_batch_bytes(
 /// - `data` is empty.
 /// - Metadata differs between rows.
 /// - Encoding fails.
-#[pyfunction(name = "quotes_to_arrow_record_batch_bytes")]
 #[pyo3_stub_gen::derive::gen_stub_pyfunction(module = "nautilus_trader.serialization")]
+#[pyfunction(name = "quotes_to_arrow_record_batch_bytes")]
 #[expect(clippy::needless_pass_by_value)]
 pub fn py_quotes_to_arrow_record_batch_bytes(
     py: Python,
@@ -337,8 +330,8 @@ pub fn py_quotes_to_arrow_record_batch_bytes(
 /// - `data` is empty.
 /// - Metadata differs between rows.
 /// - Encoding fails.
-#[pyfunction(name = "trades_to_arrow_record_batch_bytes")]
 #[pyo3_stub_gen::derive::gen_stub_pyfunction(module = "nautilus_trader.serialization")]
+#[pyfunction(name = "trades_to_arrow_record_batch_bytes")]
 #[expect(clippy::needless_pass_by_value)]
 pub fn py_trades_to_arrow_record_batch_bytes(
     py: Python,
@@ -358,8 +351,8 @@ pub fn py_trades_to_arrow_record_batch_bytes(
 /// - `data` is empty.
 /// - Metadata differs between rows.
 /// - Encoding fails.
-#[pyfunction(name = "bars_to_arrow_record_batch_bytes")]
 #[pyo3_stub_gen::derive::gen_stub_pyfunction(module = "nautilus_trader.serialization")]
+#[pyfunction(name = "bars_to_arrow_record_batch_bytes")]
 #[expect(clippy::needless_pass_by_value)]
 pub fn py_bars_to_arrow_record_batch_bytes(py: Python, data: Vec<Bar>) -> PyResult<Py<PyBytes>> {
     match bars_to_arrow_record_batch_bytes(&data) {
@@ -376,8 +369,8 @@ pub fn py_bars_to_arrow_record_batch_bytes(py: Python, data: Vec<Bar>) -> PyResu
 /// - `data` is empty.
 /// - Metadata differs between rows.
 /// - Encoding fails.
-#[pyfunction(name = "mark_prices_to_arrow_record_batch_bytes")]
 #[pyo3_stub_gen::derive::gen_stub_pyfunction(module = "nautilus_trader.serialization")]
+#[pyfunction(name = "mark_prices_to_arrow_record_batch_bytes")]
 #[expect(clippy::needless_pass_by_value)]
 pub fn py_mark_prices_to_arrow_record_batch_bytes(
     py: Python,
@@ -397,8 +390,8 @@ pub fn py_mark_prices_to_arrow_record_batch_bytes(
 /// - `data` is empty.
 /// - Metadata differs between rows.
 /// - Encoding fails.
-#[pyfunction(name = "index_prices_to_arrow_record_batch_bytes")]
 #[pyo3_stub_gen::derive::gen_stub_pyfunction(module = "nautilus_trader.serialization")]
+#[pyfunction(name = "index_prices_to_arrow_record_batch_bytes")]
 #[expect(clippy::needless_pass_by_value)]
 pub fn py_index_prices_to_arrow_record_batch_bytes(
     py: Python,
@@ -418,8 +411,8 @@ pub fn py_index_prices_to_arrow_record_batch_bytes(
 /// - `data` is empty.
 /// - Metadata differs between rows.
 /// - Encoding fails.
-#[pyfunction(name = "instrument_status_to_arrow_record_batch_bytes")]
 #[pyo3_stub_gen::derive::gen_stub_pyfunction(module = "nautilus_trader.serialization")]
+#[pyfunction(name = "instrument_status_to_arrow_record_batch_bytes")]
 #[expect(clippy::needless_pass_by_value)]
 pub fn py_instrument_status_to_arrow_record_batch_bytes(
     py: Python,
@@ -439,8 +432,8 @@ pub fn py_instrument_status_to_arrow_record_batch_bytes(
 /// - `data` is empty.
 /// - Metadata differs between rows.
 /// - Encoding fails.
-#[pyfunction(name = "option_greeks_to_arrow_record_batch_bytes")]
 #[pyo3_stub_gen::derive::gen_stub_pyfunction(module = "nautilus_trader.serialization")]
+#[pyfunction(name = "option_greeks_to_arrow_record_batch_bytes")]
 #[expect(clippy::needless_pass_by_value)]
 pub fn py_option_greeks_to_arrow_record_batch_bytes(
     py: Python,
@@ -457,25 +450,13 @@ pub fn py_option_greeks_to_arrow_record_batch_bytes(
 /// # Errors
 ///
 /// Returns an error if decoding fails.
-#[pyfunction(name = "option_greeks_from_arrow_record_batch_bytes")]
 #[pyo3_stub_gen::derive::gen_stub_pyfunction(module = "nautilus_trader.serialization")]
+#[pyfunction(name = "option_greeks_from_arrow_record_batch_bytes")]
 pub fn py_option_greeks_from_arrow_record_batch_bytes(
     _py: Python,
     data: Vec<u8>,
 ) -> PyResult<Vec<OptionGreeks>> {
-    let cursor = Cursor::new(data);
-    let reader = StreamReader::try_new(cursor, None).map_err(to_pyruntime_err)?;
-
-    let mut results = Vec::new();
-
-    for batch_result in reader {
-        let batch = batch_result.map_err(to_pyruntime_err)?;
-        let metadata = batch.schema().metadata().into();
-        let decoded = OptionGreeks::decode_batch(&metadata, batch).map_err(to_pyvalue_err)?;
-        results.extend(decoded);
-    }
-
-    Ok(results)
+    decode_ipc_records(data)
 }
 
 /// Decodes Arrow IPC bytes into a list of `InstrumentStatus`.
@@ -483,22 +464,23 @@ pub fn py_option_greeks_from_arrow_record_batch_bytes(
 /// # Errors
 ///
 /// Returns an error if decoding fails.
-#[pyfunction(name = "instrument_status_from_arrow_record_batch_bytes")]
 #[pyo3_stub_gen::derive::gen_stub_pyfunction(module = "nautilus_trader.serialization")]
+#[pyfunction(name = "instrument_status_from_arrow_record_batch_bytes")]
 pub fn py_instrument_status_from_arrow_record_batch_bytes(
     _py: Python,
     data: Vec<u8>,
 ) -> PyResult<Vec<InstrumentStatus>> {
-    let cursor = Cursor::new(data);
-    let reader = StreamReader::try_new(cursor, None).map_err(to_pyruntime_err)?;
+    decode_ipc_records(data)
+}
 
+fn decode_ipc_records<T: DecodeTypedFromRecordBatch>(data: Vec<u8>) -> PyResult<Vec<T>> {
+    let reader = StreamReader::try_new(Cursor::new(data), None).map_err(to_pyruntime_err)?;
     let mut results = Vec::new();
 
     for batch_result in reader {
         let batch = batch_result.map_err(to_pyruntime_err)?;
         let metadata = batch.schema().metadata().into();
-        let decoded =
-            InstrumentStatus::decode_typed_batch(&metadata, batch).map_err(to_pyvalue_err)?;
+        let decoded = T::decode_typed_batch(&metadata, batch).map_err(to_pyvalue_err)?;
         results.extend(decoded);
     }
 
@@ -513,8 +495,8 @@ pub fn py_instrument_status_from_arrow_record_batch_bytes(
 /// - `data` is empty.
 /// - Metadata differs between rows.
 /// - Encoding fails.
-#[pyfunction(name = "instrument_closes_to_arrow_record_batch_bytes")]
 #[pyo3_stub_gen::derive::gen_stub_pyfunction(module = "nautilus_trader.serialization")]
+#[pyfunction(name = "instrument_closes_to_arrow_record_batch_bytes")]
 #[expect(clippy::needless_pass_by_value)]
 pub fn py_instrument_closes_to_arrow_record_batch_bytes(
     py: Python,
@@ -647,6 +629,7 @@ mod tests {
                 py_instrument_status_to_arrow_record_batch_bytes(py, vec![]).unwrap_err(),
                 py_option_greeks_to_arrow_record_batch_bytes(py, vec![]).unwrap_err(),
                 py_instrument_closes_to_arrow_record_batch_bytes(py, vec![]).unwrap_err(),
+                pyobjects_to_arrow_record_batch_bytes(py, vec![]).unwrap_err(),
             ];
 
             for error in errors {

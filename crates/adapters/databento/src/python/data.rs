@@ -28,8 +28,8 @@ use pyo3::prelude::*;
 use crate::data::{DatabentoDataClient, DatabentoDataClientConfig};
 
 #[cfg(feature = "python")]
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl DatabentoDataClient {
     /// A Databento data client that combines live streaming and historical data functionality.
     ///

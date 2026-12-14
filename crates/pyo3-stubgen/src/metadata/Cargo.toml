@@ -1,0 +1,40 @@
+# Adapted by Nautech Systems for the unpublished Nautilus stub generator.
+[package]
+name = "pyo3-stub-gen"
+# Match the registry pin so Cargo selects this patch in workspace builds
+version = "0.23.3"
+edition.workspace = true
+rust-version.workspace = true
+description = "Python stub metadata for PyO3"
+readme = "../../README.md"
+repository = "https://github.com/Jij-Inc/pyo3-stub-gen"
+license = "MIT OR Apache-2.0"
+keywords = ["pyo3"]
+publish = false
+
+[lints.clippy]
+nonminimal_bool = "allow"
+
+[lib]
+path = "lib.rs"
+
+[dependencies]
+anyhow = { workspace = true }
+indexmap = { workspace = true }
+inventory = "0.3.25"
+num-complex = "0.4.6"
+pyo3 = { workspace = true }
+pyo3-stub-gen-derive = { path = "../derive", version = "=0.23.3" }
+time = { workspace = true }
+
+jiff = { workspace = true, optional = true }
+rust_decimal = { workspace = true, optional = true }
+
+[dev-dependencies]
+rstest = { workspace = true }
+
+[features]
+default = []
+infer_signature = []
+jiff-02 = ["dep:jiff"]
+rust_decimal = ["dep:rust_decimal"]

@@ -157,7 +157,13 @@ node:
 - a fed OCM fill -> `Filled`
 - a fed OCM fill followed by a cumulative void -> `Voided`
 
-Reconciliation is disabled so startup is deterministic and focused on the order lifecycle.
+These scenarios run with reconciliation disabled so startup stays deterministic.
+
+`startup_reconciles_partially_matched_external_bet` enables reconciliation. It gives the node an
+initial order stream image with a partially matched bet and a `listCurrentOrders` snapshot with
+the same or a higher matched quantity. It also delivers a stream fill while the REST request is in
+flight. The test checks the partially filled limit order, trade IDs, and open position when the
+strategy starts and after shutdown.
 
 The `node` feature on `nautilus-live` (which pulls the builder/config/node modules) is enabled for
 the betfair test build via a `[dev-dependencies]` feature bump, so the target runs under the default

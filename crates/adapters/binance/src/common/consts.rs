@@ -356,7 +356,7 @@ pub const BINANCE_GTX_ORDER_REJECT_CODE: i64 = -5022;
 
 /// Binance error code for new order rejected.
 ///
-/// For spot LIMIT_MAKER orders, this code is returned with the message
+/// For spot `LIMIT_MAKER` orders, this code is returned with the message
 /// "Order would immediately match and take." to indicate a post-only rejection.
 pub const BINANCE_NEW_ORDER_REJECTED_CODE: i64 = -2010;
 
@@ -379,9 +379,9 @@ pub const BINANCE_STATUS_UNKNOWN_CODE: i64 = -1007;
 /// account-level hedge mode that PM keeps in sync across UM/CM.
 pub const BINANCE_FUTURES_DUAL_SIDE_SYNC_REJECT_CODE: i64 = -4531;
 
-/// Binance Spot LIMIT_MAKER rejection message.
+/// Binance Spot `LIMIT_MAKER` rejection message.
 ///
-/// This message is specific to post-only (LIMIT_MAKER) orders that would match immediately.
+/// This message is specific to post-only (`LIMIT_MAKER`) orders that would match immediately.
 pub const BINANCE_SPOT_POST_ONLY_REJECT_MSG: &str = "Order would immediately match and take.";
 
 /// Maximum depth of a Binance partial order book snapshot.

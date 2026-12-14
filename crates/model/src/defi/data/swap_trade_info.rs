@@ -186,6 +186,7 @@ impl<'a> SwapTradeInfoCalculator<'a> {
     #[must_use]
     pub fn new(token0: &'a Token, token1: &'a Token, raw_swap_data: RawSwapData) -> Self {
         let is_inverted = token0.get_token_priority() < token1.get_token_priority();
+
         Self {
             token0,
             token1,
@@ -393,7 +394,6 @@ impl<'a> SwapTradeInfoCalculator<'a> {
     fn execution_price(&self) -> anyhow::Result<Price> {
         let amount0 = self.raw_swap_data.amount0.unsigned_abs();
         let amount1 = self.raw_swap_data.amount1.unsigned_abs();
-
         if amount0.is_zero() || amount1.is_zero() {
             anyhow::bail!("Cannot calculate execution price with zero amounts");
         }
@@ -412,6 +412,7 @@ impl<'a> SwapTradeInfoCalculator<'a> {
 
         let exponent =
             i16::from(base_decimals) + i16::from(FIXED_PRECISION) - i16::from(quote_decimals);
+
         let price_raw_u256 = if exponent >= 0 {
             let exponent = u8::try_from(exponent)
                 .map_err(|_| anyhow::anyhow!("Decimal exponent {exponent} exceeds u8 range"))?;
@@ -592,6 +593,7 @@ mod tests {
             I256::from_str("5000000").unwrap(),
             Q96_U160,
         );
+
         let inverted_data = RawSwapData::new(
             I256::from_str("5000000").unwrap(),
             I256::from_str("-2000000000000000000").unwrap(),
@@ -614,6 +616,7 @@ mod tests {
     fn test_execution_price_scales_negative_net_exponent(mut weth: Token, mut usdc: Token) {
         weth.decimals = 0;
         usdc.decimals = 18;
+
         let raw_data = RawSwapData::new(
             I256::from_str("4").unwrap(),
             I256::from_str("-400").unwrap(),
@@ -631,6 +634,7 @@ mod tests {
     fn test_execution_price_accepts_largest_decimal_exponent(mut weth: Token, mut usdc: Token) {
         weth.decimals = DECIMAL_EXPONENT_MAX;
         usdc.decimals = 0;
+
         let raw_data = RawSwapData::new(
             I256::from_raw(FullMath::pow10(76).unwrap()),
             I256::from_str("-1").unwrap(),
@@ -654,6 +658,7 @@ mod tests {
     ) {
         weth.decimals = DECIMAL_EXPONENT_MAX + 1;
         usdc.decimals = 0;
+
         let raw_data = RawSwapData::new(
             I256::from_str("1").unwrap(),
             I256::from_str("-1").unwrap(),

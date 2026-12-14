@@ -126,6 +126,7 @@ impl PoolTick {
         } else {
             self.liquidity_net += liquidity_delta;
         }
+
         self.updates_count += 1;
 
         liquidity_gross_before
@@ -279,7 +280,6 @@ mod tests {
     fn test_tick_spacing_symmetry() {
         // Test that max and min ticks are symmetric for all common spacings
         let spacings = [1, 10, 60, 200];
-
         for spacing in spacings {
             let max_tick = PoolTick::get_max_tick(spacing);
             let min_tick = PoolTick::get_min_tick(spacing);

@@ -36,8 +36,8 @@ use rust_decimal::Decimal;
 
 use crate::config::SandboxExecutionClientConfig;
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl SandboxExecutionClientConfig {
     /// Configuration for `SandboxExecutionClient` instances.
     #[new]

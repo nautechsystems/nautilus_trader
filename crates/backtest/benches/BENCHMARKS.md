@@ -198,6 +198,7 @@ artifact identity. A profile share selects a target; it never establishes an ela
 | 2026-11-02 | Empty command-queue fast path           |            13.510776671% | 0.932517798% estimated removable share | Not implemented        |
 | 2026-11-28 | L1, depth, and queue-position updates   |   Disjoint session bands | 18.08% less preloaded replay time      | Retained               |
 | 2026-11-29 | Idle matching, L1 cache, and data setup |   Disjoint session bands | 28.13% less preloaded replay time      | Retained               |
+| 2026-12-02 | Synthetic bar trade IDs                 |   Disjoint session bands | 9.63% less preloaded replay time       | Retained               |
 
 ### 2026-08-29: L1 replacement
 
@@ -1095,6 +1096,65 @@ on CPU 16's SMT sibling. No sample recorded a Cargo, rustc, rust-lld, or Clang p
 
 To repeat the comparison, use the [November 28 procedure](#2026-11-28-l1-replacement-depth-snapshots-and-queue-position-updates)
 with `taskset -c 16` and the `performance` governor on that CPU.
+
+### 2026-12-02: Synthetic bar trade identifiers
+
+One-millisecond `gprofng` profiles of `c44835296360074146b048771897d9de09563926` attributed
+[3.8%, 11.1%] of preloaded run CPU to trade ID generation for synthetic `LAST` and `MID` bar trades.
+L1 book updates from these trades use price, size, and timestamp. Passing those fields directly to
+the book removes the temporary trade tick and keeps the counter advance that preserves later fill IDs.
+
+Comparisons ran on an AMD Ryzen 9 7950X with Linux 6.8.0-151-generic, Rust 1.100.1, standard precision,
+and `bench-lto`. Benchmarks used CPU 12, the `powersave` governor, ASLR disabled per process, and
+`RAYON_NUM_THREADS=1`. During the six sessions, the host averaged 91.85% idle and the CPU's SMT
+sibling averaged 99.36% idle. Before and after snapshots found no compiler processes.
+
+| Executable identity | Baseline                                                           | Candidate                                                          |
+| ------------------- | ------------------------------------------------------------------ | ------------------------------------------------------------------ |
+| SHA-256             | `aff007668e9fba1b231de6984607fc12dc653a06fdd524484128400892044237` | `4c30027c68ef325d576648d68265a560d2fc1b3fe7feeb337a96a3942f275bc1` |
+| ELF build ID        | `0eb0f848474aaa644e0d54bd08067ba216f65513`                         | `1abc5e0cdb3373da5fb74ed6a5bf261ef539c209`                         |
+
+Three alternating pairs used a 1-second warm-up, a 2-second measurement target, and 15 samples per
+case. Each time in the table is the median of three Criterion session medians, in milliseconds.
+
+| Scenario                | Input  | Preloaded baseline | Candidate | Reduction | Full baseline | Candidate | Reduction |
+| ----------------------- | ------ | -----------------: | --------: | --------: | ------------: | --------: | --------: |
+| Replay only             | Legacy |              8.591 |     7.763 |     9.63% |        14.397 |    12.980 |     9.84% |
+| Replay only             | Typed  |              9.029 |     8.422 |     6.73% |        13.916 |    12.678 |     8.90% |
+| Scheduled market orders | Legacy |             10.607 |     9.331 |    12.03% |        16.263 |    14.710 |     9.55% |
+| Scheduled market orders | Typed  |             10.752 |    10.041 |     6.61% |        15.597 |    14.783 |     5.22% |
+| Passive limit orders    | Legacy |             21.237 |    18.818 |    11.39% |        26.849 |    24.043 |    10.45% |
+| Passive limit orders    | Typed  |             21.419 |    19.521 |     8.86% |        26.567 |    24.023 |     9.58% |
+| Bar EMA cross           | Legacy |             18.111 |    17.529 |     3.21% |        23.893 |    22.853 |     4.35% |
+| Bar EMA cross           | Typed  |             18.530 |    18.302 |     1.23% |        23.887 |    23.124 |     3.19% |
+
+For all 16 canonical cases, the slowest candidate session finished ahead of the fastest baseline
+session. All 13 exported workloads produced byte-identical
+[result and reference exports](../../../docs/developer_guide/benchmarking.md#canonical-backtest-workloads).
+
+The 1,000-event `LAST` bar route took 13.58% less time. Median changes for the other routes were
+-0.54% for bid/ask bars, -2.60% for L2 depth snapshots, and -1.97% for L2 deltas. In the 20,000-event
+controls, median changes were +1.29% for single-stream replay, +0.51% for four-stream replay, and
++1.06% for passive limit orders. The single-stream session ranges were disjoint. The four-stream
+and passive order session ranges overlapped.
+
+The largest remaining costs in the post-change legacy profiles included:
+
+- Data-engine dispatch in preloaded replay (19.57% of run CPU).
+- L1 book replacement in preloaded replay (14.97% of run CPU, 14.54% at baseline).
+- Order-side lookup during queue updates in preloaded passive limit orders (15.30%).
+- Venue settlement in preloaded bar EMA cross (45.93%).
+- CSV fixture loading in full replay (37.35%).
+
+Use the [November 28 comparison procedure](#2026-11-28-l1-replacement-depth-snapshots-and-queue-position-updates)
+with CPU 12 and the filter below. Use distinct Cargo target directories for the two source trees and
+set `TEST_DATA_ROOT_PATH` to the absolute repository root containing the fixtures.
+
+```bash
+cases='canonical/(run_preloaded|load_build_run)/'
+cases+='|data_routes/(bar_bid_ask/2000|(bar_last|depth|l2_deltas)/1000)$'
+cases+='|run/(market_data_replay(_4_streams_2_instruments)?|passive_limit_orders)/20000$'
+```
 
 ## v1.231.0 and v2 comparison
 

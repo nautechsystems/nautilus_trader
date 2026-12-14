@@ -64,7 +64,7 @@ use crate::{
 /// - **Future combo**: `{CURRENCY}-FS-{LEG_A}_{LEG_B}` (e.g., "BTC-FS-19MAY26_PERP")
 /// - **Option combo**: `{CURRENCY}-{STRATEGY}-{DMMMYY}-{STRIKES}` (e.g., "BTC-CS-19MAY26-70000_75000",
 ///   "BTC-STRG-29MAY26-72000_80000", "BTC-STRD-29MAY26-77000", "BTC-BOX-25DEC26-58000_60000")
-/// - **Spot**: `{BASE}_{QUOTE}` (e.g., "BTC_USDC")
+/// - **Spot**: `{BASE}_{QUOTE}` (e.g., `"BTC_USDC"`)
 ///
 /// Returns `(kind, currency)` tuple for `instrument.state.{kind}.{currency}` channel.
 ///
@@ -147,11 +147,11 @@ fn is_combo_symbol(symbol: &str) -> bool {
         && seg.chars().all(|c| c.is_ascii_alphabetic())
 }
 
-/// Extracts server timestamp from response and converts to UnixNanos.
+/// Extracts server timestamp from response and converts to `UnixNanos`.
 ///
 /// # Errors
 ///
-/// Returns an error if the server timestamp (us_out) is missing from the response.
+/// Returns an error if the server timestamp (`us_out`) is missing from the response.
 pub fn extract_server_timestamp(us_out: Option<u64>) -> anyhow::Result<UnixNanos> {
     let us_out =
         us_out.ok_or_else(|| anyhow::anyhow!("Missing server timestamp (us_out) in response"))?;
@@ -817,7 +817,7 @@ pub fn use_cost_for_bar_volume(instrument: &InstrumentAny) -> bool {
     )
 }
 
-/// Parses Deribit TradingView chart data into Nautilus [`Bar`]s.
+/// Parses Deribit chart data into Nautilus [`Bar`]s.
 ///
 /// Converts OHLCV arrays from the `public/get_tradingview_chart_data` endpoint
 /// into a vector of [`Bar`] objects.
@@ -898,7 +898,7 @@ pub fn parse_bars(
 /// Parses Deribit order book data into a Nautilus [`OrderBook`].
 ///
 /// Converts bids and asks from the `public/get_order_book` endpoint
-/// into an L2_MBP order book.
+/// into an `L2_MBP` order book.
 ///
 /// # Errors
 ///
@@ -933,7 +933,7 @@ pub fn parse_order_book(
     Ok(book)
 }
 
-/// Converts a Nautilus BarType to a Deribit chart resolution.
+/// Converts a Nautilus `BarType` to a Deribit chart resolution.
 ///
 /// Deribit resolutions: "1", "3", "5", "10", "15", "30", "60", "120", "180", "360", "720", "1D"
 pub fn bar_spec_to_resolution(bar_type: &BarType) -> String {

@@ -518,7 +518,7 @@ async fn test_non_json_response_returns_unexpected_status() {
         get_instrument_from_raw_response(StatusCode::BAD_REQUEST, "<html>Bad Request</html>").await;
 
     match error {
-        DeribitHttpError::UnexpectedStatus { status, body } => {
+        DeribitHttpError::UnexpectedStatus { status, body, .. } => {
             assert_eq!(status, 400);
             assert_eq!(body, "<html>Bad Request</html>");
         }
@@ -744,6 +744,7 @@ async fn test_get_instrument_not_found() {
         DeribitHttpError::DeribitError {
             error_code,
             message,
+            ..
         } => {
             assert_eq!(error_code, 13020);
             assert!(message.contains("instrument_not_found"));
@@ -1149,6 +1150,7 @@ async fn test_get_last_trades_instrument_not_found() {
         DeribitHttpError::DeribitError {
             error_code,
             message,
+            ..
         } => {
             assert_eq!(error_code, 13020);
             assert!(message.contains("instrument_not_found"));
@@ -1276,6 +1278,7 @@ async fn test_get_tradingview_chart_data_instrument_not_found() {
         DeribitHttpError::DeribitError {
             error_code,
             message,
+            ..
         } => {
             assert_eq!(error_code, 13020);
             assert!(message.contains("instrument_not_found"));
@@ -1382,6 +1385,7 @@ async fn test_get_order_book_instrument_not_found() {
         DeribitHttpError::DeribitError {
             error_code,
             message,
+            ..
         } => {
             assert_eq!(error_code, 13020);
             assert!(message.contains("instrument_not_found"));

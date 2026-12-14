@@ -610,6 +610,7 @@ impl TryFrom<OrderInitialized> for LimitIfTouchedOrder {
             .ok_or_else(|| CorrectnessError::PredicateViolation {
                 message: "`price` is required for `LimitIfTouchedOrder` initialization".to_string(),
             })?;
+
         let trigger_price =
             event
                 .trigger_price
@@ -617,6 +618,7 @@ impl TryFrom<OrderInitialized> for LimitIfTouchedOrder {
                     message: "`trigger_price` is required for `LimitIfTouchedOrder` initialization"
                         .to_string(),
                 })?;
+
         let trigger_type =
             event
                 .trigger_type
@@ -624,6 +626,7 @@ impl TryFrom<OrderInitialized> for LimitIfTouchedOrder {
                     message: "`trigger_type` is required for `LimitIfTouchedOrder` initialization"
                         .to_string(),
                 })?;
+
         let mut order = Self::new_checked(
             event.trader_id,
             event.strategy_id,

@@ -318,6 +318,7 @@ impl OrderEvent for OrderPendingUpdate {
     fn ts_init(&self) -> UnixNanos {
         self.ts_init
     }
+
     fn causation_id(&self) -> Option<UUID4> {
         self.causation_id
     }
@@ -352,6 +353,7 @@ mod test {
             account_id: None,
             ..OrderPendingUpdate::default()
         };
+
         let json = serde_json::to_string(&original).unwrap();
         let deserialized: OrderPendingUpdate = serde_json::from_str(&json).unwrap();
         assert_eq!(deserialized.account_id, None);

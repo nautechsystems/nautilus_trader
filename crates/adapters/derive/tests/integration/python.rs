@@ -76,12 +76,25 @@ fn test_book_timeout_python_configuration(
             .unwrap();
         kwargs.set_item("book_stale_threshold_secs", stale).unwrap();
         kwargs.set_item("http_timeout_secs", 7).unwrap();
+        kwargs.set_item("max_retries", 0).unwrap();
+        kwargs.set_item("retry_delay_initial_ms", 31).unwrap();
+        kwargs.set_item("retry_delay_max_ms", 47).unwrap();
+        kwargs.set_item("ws_connect_timeout_secs", 13).unwrap();
         let object = py
             .get_type::<DeriveDataClientConfig>()
             .call((), Some(&kwargs))
             .unwrap();
         let config = object.extract::<DeriveDataClientConfig>().unwrap();
         assert_eq!(config.http_timeout_secs, 7);
+        assert_eq!(
+            (
+                config.max_retries,
+                config.retry_delay_initial_ms,
+                config.retry_delay_max_ms
+            ),
+            (0, 31, 47),
+        );
+        assert_eq!(config.ws_connect_timeout_secs, 13);
         assert_eq!(config.book_snapshot_timeout_secs, expected_snapshot);
         assert_eq!(config.book_stale_threshold_secs, expected_stale);
         assert_eq!(

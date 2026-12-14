@@ -2731,7 +2731,7 @@ fn spot_sbe_stp(mode: Option<BinanceSelfTradePreventionMode>) -> SbeSelfTradePre
 /// High-level HTTP client for Binance Spot API.
 ///
 /// Wraps [`BinanceRawSpotHttpClient`] and provides domain-level methods:
-/// - Simple types (ping, server_time): Pass through from raw client.
+/// - Simple types (ping, `server_time`): Pass through from raw client.
 /// - Complex types (instruments, orders): Transform to Nautilus domain types.
 pub struct BinanceSpotHttpClient {
     inner: Arc<BinanceRawSpotHttpClient>,
@@ -2972,7 +2972,7 @@ impl BinanceSpotHttpClient {
 
     /// Requests Nautilus instruments for all trading symbols.
     ///
-    /// Fetches exchange info via SBE and parses each symbol into a CurrencyPair.
+    /// Fetches exchange info via SBE and parses each symbol into a `CurrencyPair`.
     /// Non-trading symbols are skipped with a debug log.
     ///
     /// # Errors
@@ -3511,8 +3511,8 @@ impl BinanceSpotHttpClient {
 
     /// Requests order status reports.
     ///
-    /// When `open_only` is true, returns only open orders (instrument_id optional).
-    /// When `open_only` is false, returns order history (instrument_id required).
+    /// When `open_only` is true, returns only open orders (`instrument_id` optional).
+    /// When `open_only` is false, returns order history (`instrument_id` required).
     ///
     /// # Errors
     ///

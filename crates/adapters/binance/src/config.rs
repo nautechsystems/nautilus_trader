@@ -140,7 +140,7 @@ impl BinanceInstrumentProviderConfig {
         }
 
         for (name, value) in &self.filters {
-            if value.is_array() {
+            if value.is_array() || value.is_null() {
                 filter_values(self, name)?;
             }
         }

@@ -3,7 +3,7 @@ description: Common environment setup
 
 inputs:
   python-version:
-    description: The Python version to setup
+    description: The Python version to set up
     required: true
   free-disk-space:
     description: Free disk space
@@ -178,7 +178,7 @@ runs:
     - name: Install cargo-nextest
       if: inputs.build-type != 'pre-commit' && runner.os != 'macOS'
       # https://github.com/taiki-e/install-action
-      uses: taiki-e/install-action@b80e2bb2635f28eb98b9fce1e2f0887e1535c6b2 # v2.90.0
+      uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
       with:
         tool: cargo-nextest@${{ steps.nextest-version.outputs.version }}
 
@@ -258,7 +258,7 @@ runs:
 
     - name: Install uv
       # https://github.com/astral-sh/setup-uv
-      uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+      uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
       with:
         version: ${{ steps.uv-version.outputs.version }}
         enable-cache: >-

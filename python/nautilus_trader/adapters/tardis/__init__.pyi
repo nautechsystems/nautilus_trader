@@ -60,8 +60,10 @@ class TardisDataClientConfig:
     def options(self) -> list[ReplayNormalizedRequestOptions]: ...
     @property
     def stream_options(self) -> list[StreamNormalizedRequestOptions]: ...
-    def __init__(
-        self,
+    @property
+    def has_proxy_url(self) -> bool: ...
+    def __new__(
+        cls,
         api_key: str | None = None,
         tardis_ws_url: str | None = None,
         proxy_url: str | None = None,
@@ -70,13 +72,11 @@ class TardisDataClientConfig:
         stream_options: typing.Sequence[StreamNormalizedRequestOptions] | None = None,
         extract_bbo_as_quotes: bool | None = None,
         tardis_http_url: str | None = None,
-    ) -> None: ...
-    @property
-    def has_proxy_url(self) -> bool: ...
+    ) -> TardisDataClientConfig: ...
 
 @typing.final
 class TardisDataClientFactory:
-    def __init__(self) -> None: ...
+    def __new__(cls) -> TardisDataClientFactory: ...
     def name(self) -> str: ...
 
 @typing.final
@@ -96,18 +96,18 @@ class TardisFundingRateStreamIterator:
 
 @typing.final
 class TardisHttpClient:
-    def __init__(
-        self,
+    @property
+    def api_key(self) -> str | None: ...
+    @property
+    def api_key_masked(self) -> str | None: ...
+    def __new__(
+        cls,
         api_key: str | None = None,
         base_url: str | None = None,
         timeout_secs: int | None = None,
         normalize_symbols: bool = True,
         proxy_url: str | None = None,
-    ) -> None: ...
-    @property
-    def api_key(self) -> str | None: ...
-    @property
-    def api_key_masked(self) -> str | None: ...
+    ) -> TardisHttpClient: ...
     def instruments(
         self,
         exchange: str,
@@ -126,14 +126,6 @@ class TardisHttpClient:
 
 @typing.final
 class TardisInstrumentMiniInfo:
-    def __init__(
-        self,
-        instrument_id: model.InstrumentId,
-        raw_symbol: str,
-        exchange: str,
-        price_precision: int,
-        size_precision: int,
-    ) -> None: ...
     @property
     def instrument_id(self) -> model.InstrumentId: ...
     @property
@@ -144,16 +136,24 @@ class TardisInstrumentMiniInfo:
     def price_precision(self) -> int: ...
     @property
     def size_precision(self) -> int: ...
+    def __new__(
+        cls,
+        instrument_id: model.InstrumentId,
+        raw_symbol: str,
+        exchange: str,
+        price_precision: int,
+        size_precision: int,
+    ) -> TardisInstrumentMiniInfo: ...
 
 @typing.final
 class TardisMachineClient:
-    def __init__(
-        self,
+    def __new__(
+        cls,
         base_url: str | None = None,
         normalize_symbols: bool = True,
         book_snapshot_output: str = "deltas",
         extract_bbo_as_quotes: bool = False,
-    ) -> None: ...
+    ) -> TardisMachineClient: ...
     def is_closed(self) -> bool: ...
     def close(self) -> None: ...
     def replay(

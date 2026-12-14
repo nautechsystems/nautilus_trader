@@ -18,8 +18,8 @@ use pyo3::prelude::*;
 
 use crate::{indicator::Indicator, momentum::obv::OnBalanceVolume, python::float_precision};
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl OnBalanceVolume {
     /// On-Balance Volume: Granville's cumulative signed-volume series.
     ///

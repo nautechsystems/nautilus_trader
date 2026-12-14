@@ -483,6 +483,7 @@ async fn test_submission_registry_interleaved_missing_checks_preserve_budget(
         assert!(ctx.manager.check_open_orders(&[&client]).await.is_empty());
         let result = ctx.manager.check_inflight_orders();
         queries += result.queries.len();
+
         for event in &result.events {
             ctx.cache.borrow_mut().update_order(event).unwrap();
         }
@@ -1104,9 +1105,10 @@ async fn test_report_only_submission_confirmation_schedules() {
     let matching = ExecutionReport::Order(Box::new(matching));
     let other = ExecutionReport::Order(Box::new(other));
 
+    // Six steps allow registration, exhaustion, confirmation, a mismatched report, and re-registration
     for schedule in recovery_schedules(
         [Register, MatchingReport, OtherAccountReport, CheckInflight],
-        8,
+        6,
     ) {
         let mut ctx = TestContext::with_config(ExecutionManagerConfig {
             inflight_threshold_ms: 100,

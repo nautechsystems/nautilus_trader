@@ -40,6 +40,7 @@ mod serial_tests {
         data::InstrumentClose,
         enums::{
             CurrencyType, InstrumentCloseType, LiquiditySide, OrderSide, OrderType, TimeInForce,
+            TrailingOffsetType, TriggerType,
         },
         events::{
             OrderEventAny,
@@ -63,6 +64,7 @@ mod serial_tests {
         position::Position,
         types::{Currency, Money, Price, Quantity},
     };
+    use rust_decimal::Decimal;
     use sqlx::PgPool;
     use ustr::Ustr;
 
@@ -671,6 +673,51 @@ mod serial_tests {
         assert_eq!(loaded, vec![event]);
         reset_test_database(&db).await;
         db.close().unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_trailing_stop_order_event_upsert_round_trips_offset() {
+        let mut database = get_test_pg_cache_database().await.unwrap();
+        let instrument_id = seed_order_event_dependencies(&database).await;
+        let pool = &database.pool;
+        let client_order_id = ClientOrderId::from("O-TRAILING-STOP");
+        let trader_id = TraderId::default();
+
+        let inserted_event = OrderInitializedSpec::builder()
+            .trader_id(trader_id)
+            .instrument_id(instrument_id)
+            .client_order_id(client_order_id)
+            .order_type(OrderType::TrailingStopMarket)
+            .order_side(OrderSide::Sell)
+            .trigger_price(Price::from("4700.00"))
+            .trigger_type(TriggerType::LastPrice)
+            .trailing_offset(Decimal::new(155, 1))
+            .trailing_offset_type(TrailingOffsetType::Price)
+            .event_id(UUID4::new())
+            .build();
+
+        DatabaseQueries::add_order_event(pool, Box::new(inserted_event.clone()), None)
+            .await
+            .unwrap();
+        let inserted = DatabaseQueries::load_order_events(pool, &client_order_id, &trader_id)
+            .await
+            .unwrap();
+
+        let mut updated_event = inserted_event.clone();
+        updated_event.trailing_offset = Some(Decimal::new(1225, 2));
+        updated_event.trailing_offset_type = Some(TrailingOffsetType::BasisPoints);
+        DatabaseQueries::add_order_event(pool, Box::new(updated_event.clone()), None)
+            .await
+            .unwrap();
+        let updated = DatabaseQueries::load_order_events(pool, &client_order_id, &trader_id)
+            .await
+            .unwrap();
+
+        reset_test_database(&database).await;
+        database.close().unwrap();
+
+        assert_eq!(inserted, vec![OrderEventAny::Initialized(inserted_event)]);
+        assert_eq!(updated, vec![OrderEventAny::Initialized(updated_event)]);
     }
 
     /// Seeds the foreign-key dependencies that `order_event` rows require.

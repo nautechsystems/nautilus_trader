@@ -127,6 +127,7 @@ async fn handle(
         parsed_body["expired"].as_bool().unwrap(),
         parsed_body["page"].as_i64().unwrap(),
     );
+
     let by_listing = state
         .responses_by_listing
         .lock()

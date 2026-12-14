@@ -22,10 +22,7 @@ fn separate_with(s: &str, sep: char) -> String {
         (false, s)
     };
 
-    let (int_part, dec_part) = match digits.find('.') {
-        Some(pos) => (&digits[..pos], Some(&digits[pos..])),
-        None => (digits, None),
-    };
+    let (int_part, dec_part) = digits.split_at(digits.find('.').unwrap_or(digits.len()));
 
     let mut result = String::with_capacity(s.len() + int_part.len() / 3);
     if neg {
@@ -41,10 +38,7 @@ fn separate_with(s: &str, sep: char) -> String {
         result.push(c);
     }
 
-    if let Some(dec) = dec_part {
-        result.push_str(dec);
-    }
-
+    result.push_str(dec_part);
     result
 }
 

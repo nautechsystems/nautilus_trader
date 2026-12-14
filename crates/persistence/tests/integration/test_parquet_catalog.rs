@@ -7640,7 +7640,7 @@ fn test_list_live_runs() {
 
     // Now should list the run
     let runs = catalog.list_live_runs().unwrap();
-    assert!(runs.contains(&"test_live_456".to_string()));
+    assert!(runs.iter().any(|i: &String| i == "test_live_456"));
 }
 
 #[rstest]

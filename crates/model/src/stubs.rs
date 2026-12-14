@@ -115,7 +115,6 @@ pub fn calculate_commission(
         .calculate_notional_value(last_qty, last_px, use_quote_for_inverse)
         .as_f64();
     let commission = notional * fee_rate.to_f64().unwrap();
-
     if instrument.is_inverse() && !use_quote_for_inverse.unwrap_or(false) {
         Money::new(commission, instrument.base_currency().unwrap())
     } else {
@@ -189,16 +188,19 @@ pub fn stub_order_book_mbp(
             price_increment.mul_add(-(i as f64), top_bid_price),
             price_precision,
         );
+
         let size = Quantity::new(
             size_increment.mul_add(i as f64, top_bid_size),
             size_precision,
         );
+
         let order = BookOrder::new(
             OrderSide::Buy,
             price,
             size,
             0, // order_id not applicable for MBP (market by price) books
         );
+
         book.add(order, 0, 1, 2.into());
     }
 
@@ -208,16 +210,19 @@ pub fn stub_order_book_mbp(
             price_increment.mul_add(i as f64, top_ask_price),
             price_precision,
         );
+
         let size = Quantity::new(
             size_increment.mul_add(i as f64, top_ask_size),
             size_precision,
         );
+
         let order = BookOrder::new(
             OrderSide::Sell,
             price,
             size,
             0, // order_id not applicable for MBP (market by price) books
         );
+
         book.add(order, 0, 1, 2.into());
     }
 

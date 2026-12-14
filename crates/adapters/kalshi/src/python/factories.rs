@@ -22,8 +22,8 @@ use crate::{
     factories::{KalshiDataClientFactory, KalshiExecutionClientFactory},
 };
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl KalshiDataClientFactory {
     /// Factory for creating Kalshi data clients.
     ///
@@ -40,8 +40,8 @@ impl KalshiDataClientFactory {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl KalshiExecutionClientFactory {
     /// Factory for creating Kalshi execution clients.
     ///

@@ -53,9 +53,7 @@ def generate_artificial_bars(instrument: CurrencyPair, bar_type: BarType) -> lis
     PRICE_CHANGE = instrument.price_increment.as_double() * 10  # 10 ticks
     TIME_CHANGE_NANOS = 60 * NANOSECONDS_IN_SECOND  # 1 minute
 
-    # --------------------------------------------
     # CREATE 1ST BAR
-    # --------------------------------------------
 
     first_bar_time_as_unix_nanos = dt_to_unix_nanos(
         datetime(2024, 2, 1, hour=0, minute=1, second=0, tzinfo=UTC),
@@ -76,9 +74,7 @@ def generate_artificial_bars(instrument: CurrencyPair, bar_type: BarType) -> lis
     generated_bars = [first_bar]
     last_bar = generated_bars[-1]
 
-    # --------------------------------------------
     # CREATE ADDITIONAL BARS
-    # --------------------------------------------
 
     # Add some INCREASING bars
     for _ in range(10):
@@ -154,9 +150,7 @@ def run_backtest() -> None:
     )
     engine.add_instrument(EURUSD)
 
-    # -------------------------------------------------------
     # PREPARE DATA
-    # -------------------------------------------------------
 
     # Step 4a: Prepare BarType
     EURUSD_1MIN_BARTYPE = BarType.from_str(f"{EURUSD.id}-1-MINUTE-LAST-EXTERNAL")
@@ -169,8 +163,6 @@ def run_backtest() -> None:
 
     # Step 4c: Add loaded data to the engine
     engine.add_data(bars)
-
-    # ------------------------------------------------------------------------------------------
 
     # Step 5: Create strategy and add it to the engine
     strategy = DemoStrategy(input_bartype=EURUSD_1MIN_BARTYPE)

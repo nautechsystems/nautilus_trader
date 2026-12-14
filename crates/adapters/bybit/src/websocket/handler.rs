@@ -1191,7 +1191,10 @@ mod tests {
 
     use super::*;
     use crate::common::{
-        consts::BYBIT_WS_TOPIC_DELIMITER, rate_limit::BybitRateLimiter, testing::load_test_json,
+        consts::BYBIT_WS_TOPIC_DELIMITER,
+        enums::{BybitCancelType, BybitOrderStatus},
+        rate_limit::BybitRateLimiter,
+        testing::load_test_json,
     };
 
     fn create_test_handler() -> BybitWsFeedHandler {
@@ -2108,6 +2111,28 @@ mod tests {
     }
 
     #[rstest]
+    fn test_parse_frame_account_order_option_without_tp_sl_limit_prices() {
+        let frame = parse_bybit_ws_frame(load_value("ws_account_order_option.json"));
+
+        let BybitWsFrame::AccountOrder(message) = frame else {
+            panic!("Expected AccountOrder, was {frame:?}");
+        };
+
+        let [order] = message.data.as_slice() else {
+            panic!("Expected one order, found {}", message.data.len());
+        };
+
+        assert_eq!(order.category, BybitProductType::Option);
+        assert_eq!(order.order_id, Ustr::from("option-order-1"));
+        assert_eq!(order.order_link_id, Ustr::from("client-1"));
+        assert_eq!(order.order_status, BybitOrderStatus::Canceled);
+        assert_eq!(order.cancel_type, BybitCancelType::CancelByUser);
+        assert_eq!(order.cum_exec_qty, "0");
+        assert_eq!(order.tp_limit_price, "");
+        assert_eq!(order.sl_limit_price, "");
+    }
+
+    #[rstest]
     fn test_parse_frame_account_execution() {
         let value = load_value("ws_account_execution.json");
         let frame = parse_bybit_ws_frame(value);
@@ -2226,13 +2251,15 @@ mod tests {
             handler
                 .subscriptions
                 .pending_subscribe_topics()
-                .contains(&"publicTrade.BTCUSDT".to_string())
+                .iter()
+                .any(|i| i == "publicTrade.BTCUSDT")
         );
         assert!(
             !handler
                 .subscriptions
                 .pending_subscribe_topics()
-                .contains(&"orderbook.50.BTCUSDT".to_string())
+                .iter()
+                .any(|i| i == "orderbook.50.BTCUSDT")
         );
     }
 
@@ -2255,8 +2282,8 @@ mod tests {
         // Orderbook should be marked as failed (back to pending for retry)
         // Trade should remain pending (unaffected)
         let pending = handler.subscriptions.pending_subscribe_topics();
-        assert!(pending.contains(&"orderbook.50.BTCUSDT".to_string()));
-        assert!(pending.contains(&"publicTrade.BTCUSDT".to_string()));
+        assert!(pending.iter().any(|i| i == "orderbook.50.BTCUSDT"));
+        assert!(pending.iter().any(|i| i == "publicTrade.BTCUSDT"));
     }
 
     #[rstest]
@@ -2280,7 +2307,7 @@ mod tests {
 
         // Topic should still be in pending (mark_failure moves confirmed -> pending)
         let pending = handler.subscriptions.pending_subscribe_topics();
-        assert!(pending.contains(&"invalid.topic.BTCUSDT".to_string()));
+        assert!(pending.iter().any(|i| i == "invalid.topic.BTCUSDT"));
     }
 
     #[rstest]
@@ -2301,7 +2328,7 @@ mod tests {
         handler.handle_subscription_error(&resp);
 
         let pending = handler.subscriptions.pending_subscribe_topics();
-        assert!(!pending.contains(&"tickers.ETHUSDT".to_string()));
+        assert!(!pending.iter().any(|i| i == "tickers.ETHUSDT"));
         let symbols = handler.subscriptions.confirmed();
         let entry = symbols
             .get(&Ustr::from("tickers"))

@@ -70,6 +70,7 @@ impl LiveClock {
     fn replace_existing_timer_if_needed(&mut self, name: &Ustr) {
         replace_existing_timer(&mut self.timers, name);
     }
+
     fn register_timer(
         &mut self,
         name: Ustr,
@@ -105,6 +106,7 @@ impl LiveClock {
             fire_immediately,
             sender,
         );
+
         timer.start();
 
         self.clear_expired_timers();
@@ -456,12 +458,14 @@ mod tests {
         ) -> (Arc<Self>, mpsc::Receiver<()>, mpsc::Sender<()>) {
             let (paused_tx, paused_rx) = mpsc::channel();
             let (release_tx, release_rx) = mpsc::channel();
+
             let sender = Arc::new(Self {
                 collector: CollectingSender::new(events),
                 paused_tx,
                 release_rx: Mutex::new(release_rx),
                 pause_once: AtomicBool::new(true),
             });
+
             (sender, paused_rx, release_tx)
         }
     }
@@ -521,6 +525,7 @@ mod tests {
             .collect();
 
         assert!(!diffs.is_empty());
+
         for diff in diffs {
             assert_eq!(diff, slow_interval);
         }
@@ -705,6 +710,7 @@ mod tests {
 
         clock.cancel_timers();
     }
+
     #[rstest]
     fn test_live_clock_registers_deadline_schedule_with_default_callback_and_inclusive_stop() {
         let events = Arc::new(Mutex::new(Vec::new()));
@@ -721,6 +727,7 @@ mod tests {
             )
             .unwrap(),
         );
+
         clock
             .set_timer_schedule("deadline", schedule, Some(first), None, None, None)
             .unwrap();

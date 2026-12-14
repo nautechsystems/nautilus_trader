@@ -393,6 +393,7 @@ fn client_id(value: &str) -> anyhow::Result<Option<ClientOrderId>> {
 mod tests {
     use nautilus_core::UUID4;
     use nautilus_model::{
+        enums::AvgPxReconciliation,
         events::{OrderAccepted, OrderCanceled, OrderEventAny, OrderRejected, OrderSubmitted},
         orders::builder::OrderTestBuilder,
         types::Price,
@@ -444,7 +445,10 @@ mod tests {
         assert_eq!(report.ts_init, UnixNanos::from(543));
         assert_eq!(report.venue_position_id, None);
         assert_eq!(report.avg_px_open, None);
-        assert_eq!(report.avg_px_open_reconciliation, Default::default());
+        assert_eq!(
+            report.avg_px_open_reconciliation,
+            AvgPxReconciliation::default()
+        );
         assert_eq!(report.avg_px_open_precision, None);
     }
 

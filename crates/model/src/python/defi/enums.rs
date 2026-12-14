@@ -29,8 +29,8 @@ use crate::{
     python::common::EnumIterator,
 };
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl Blockchain {
     /// Represents different blockchain networks.
     #[new]
@@ -73,8 +73,8 @@ impl Blockchain {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl AmmType {
     /// Represents different types of Automated Market Makers (AMMs) in DeFi protocols.
     #[new]
@@ -116,16 +116,16 @@ impl AmmType {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl DexType {
     const fn __hash__(&self) -> isize {
         *self as isize
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl PoolLiquidityUpdateType {
     /// Represents the type of liquidity update operation in a DEX pool.
     #[new]

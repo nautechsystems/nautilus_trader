@@ -152,8 +152,25 @@ The contract holds **only when each row below is satisfied**:
 | Wall-clock time          | Use `nautilus_core::time::duration_since_unix_epoch`.                    | Direct clock reads bypass virtual time.                                                                                                                |
 | Randomness               | Use `madsim::rand`.                                                      | `rand::thread_rng`, `rand::rng()`, `fastrand`, `getrandom`, and `OsRng` are not intercepted.                                                           |
 | Iteration order          | Use `IndexMap`, `IndexSet`, or sort at the point of use.                 | Randomized hash iteration changes observable ordering.                                                                                                 |
+| Subscriber order         | Define an explicit order when subscriber effects depend on each other.   | Generated handler IDs can order tied subscribers differently across processes.                                                                         |
 | Local tasks              | Gate out `tokio::task::LocalSet` under simulation.                       | `madsim` has no `LocalSet`. Use `spawn_local` without it.                                                                                              |
 | Blocking tasks           | Gate out or remove `tokio::task::spawn_blocking`.                        | The blocking call escapes the deterministic scheduler.                                                                                                 |
+
+### Subscriber order
+
+For each publication, the message bus orders matching subscribers by priority, pattern, and
+handler ID. Generated handler IDs include the callback address as well as a UUID.
+
+:::warning
+Subscribers with the same priority and pattern can run in a different order across processes.
+A fixed simulation seed does not control callback addresses.
+:::
+
+Use distinct priorities to order hooks on the same delivery path for one publication where the API
+supports them. A synchronous handler can run before a queued hook with higher priority. To order work
+across delivery paths, publish a follow-up event after the first handler produces its result, and run
+the dependent work in that event's subscriber. See
+[callback queueing](callback_queueing.md#how-delivery-works).
 
 ### Adapter DST contract
 
@@ -819,14 +836,14 @@ The focused `nautilus-core` selection pins `wall_clock_now` against virtual time
 Each audited adapter runs its compatible integration `dst` tests under `simulation` without the crate's
 default features. These cases exercise transport wire fields and lifecycle behavior.
 See the tested scope for [OKX](../integrations/okx.md#deterministic-simulation-testing),
-[CoinAPI](../../crates/adapters/coinapi/tests/integration/dst.rs), and
+[CoinAPI](https://github.com/nautechsystems/nautilus_trader/blob/develop/crates/adapters/coinapi/tests/integration/dst.rs), and
 [Derive](../integrations/derive.md#deterministic-simulation-testing).
 WebSocket paths include subscribe bytes and authentication frames.
 
 FinFeed also runs its simulation-compatible library tests and other integration modules, including
 request, polling, and lifecycle tests. Bar tests reset the process-wide atomic clock before each
 simulated runtime starts its tasks, so sequential in-process seed repetitions remain isolated.
-Its [conformance reference](../../crates/adapters/finfeed/tests/README.md) maps exact HTTP request
+Its [conformance reference](https://github.com/nautechsystems/nautilus_trader/blob/develop/crates/adapters/finfeed/tests/README.md) maps exact HTTP request
 bytes, authentication and attribution headers, and domain output to the tested capabilities.
 
 #### Overall gate coverage

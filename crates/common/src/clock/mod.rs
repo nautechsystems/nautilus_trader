@@ -293,6 +293,7 @@ pub trait Clock: Debug + Any {
             allow_past,
             fire_immediately,
         );
+
         anyhow::bail!("Timer '{name}' needs a clock that supports deadline schedules")
     }
 
@@ -432,7 +433,6 @@ pub fn validate_and_prepare_time_alert(
 
     let name = Ustr::from(name);
     let allow_past = allow_past.unwrap_or(true);
-
     if alert_time_ns < ts_now {
         if allow_past {
             log::warn!(

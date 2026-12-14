@@ -114,7 +114,7 @@ fn write_var_bytes(buf: &mut Vec<u8>, data: &[u8]) {
     buf.extend_from_slice(data);
 }
 
-/// Builds SBE binary data for a PRICE_FILTER.
+/// Builds SBE binary data for a `PRICE_FILTER`.
 fn build_sbe_price_filter(exponent: i8, min_price: i64, max_price: i64, tick_size: i64) -> Vec<u8> {
     let mut buf = Vec::new();
 
@@ -133,7 +133,7 @@ fn build_sbe_price_filter(exponent: i8, min_price: i64, max_price: i64, tick_siz
     buf
 }
 
-/// Builds SBE binary data for a LOT_SIZE filter.
+/// Builds SBE binary data for a `LOT_SIZE` filter.
 fn build_sbe_lot_size_filter(exponent: i8, min_qty: i64, max_qty: i64, step_size: i64) -> Vec<u8> {
     let mut buf = Vec::new();
 

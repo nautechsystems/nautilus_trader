@@ -22,8 +22,8 @@ use crate::{
     factories::{LighterDataClientFactory, LighterExecutionClientFactory},
 };
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl LighterDataClientFactory {
     /// Factory for creating Lighter data clients.
     #[new]
@@ -37,8 +37,8 @@ impl LighterDataClientFactory {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl LighterExecutionClientFactory {
     /// Factory for creating Lighter execution clients.
     #[new]

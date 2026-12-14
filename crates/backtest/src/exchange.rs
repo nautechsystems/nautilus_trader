@@ -46,7 +46,7 @@ use nautilus_execution::{
     },
     models::{
         fee::FeeModelHandle,
-        fill::FillModelHandle,
+        fill::{FillModel, FillModelHandle},
         latency::{LatencyModel, LatencyModelHandle},
     },
 };
@@ -694,6 +694,13 @@ impl SimulatedExchange {
     #[must_use]
     pub const fn get_matching_engines(&self) -> &IndexMap<InstrumentId, OrderMatchingEngine> {
         &self.matching_engines
+    }
+
+    pub(crate) fn skipped_precision_mismatch(&self) -> u64 {
+        self.matching_engines
+            .values()
+            .map(OrderMatchingEngine::skipped_precision_mismatch)
+            .sum()
     }
 
     /// Returns all order books keyed by instrument ID.
@@ -1847,7 +1854,8 @@ impl SimulatedExchange {
     ///
     /// # Errors
     ///
-    /// Returns an error if a simulation module cannot reset.
+    /// Returns an error if a module or fill model cannot reset, or if an instrument cannot be
+    /// restored.
     pub fn reset(&mut self) -> anyhow::Result<()> {
         if !self.account_at_starting_balances() {
             self.generate_fresh_account_state();
@@ -1911,7 +1919,19 @@ impl SimulatedExchange {
 
         log::info!("Resetting exchange state");
         self.callback_error = callback_error;
-        self.check_callback_error()
+        let fill_reset = self.fill_model.reset();
+        self.check_callback_error().and(fill_reset)
+    }
+
+    pub(crate) fn retain_instruments(&mut self, keep: impl Fn(&InstrumentId) -> bool) {
+        self.instruments.retain(|id, _| keep(id));
+        self.initial_instruments.retain(|id, _| keep(id));
+        self.matching_engines.retain(|id, _| keep(id));
+        self.option_variation_expirations.retain(|(_, id)| keep(id));
+        self.last_raw_id = self
+            .matching_engines
+            .last()
+            .map_or(0, |(_, engine)| engine.raw_id);
     }
 
     /// Logs diagnostic information from all simulation modules.

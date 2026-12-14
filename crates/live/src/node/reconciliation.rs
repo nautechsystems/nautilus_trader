@@ -24,13 +24,16 @@
 //!
 //! Bulk order, position, and authoritative fill stages retain client admission until their receipts
 //! are finalized or discarded. Each stage collects all queries, then accepts only if `now < deadline`.
-//! Accepted continuations and reconciliation run synchronously, even if finalization crosses
-//! the deadline. Shutdown discards unused position snapshots without running their continuations.
-//! Discarding a batch skips retained continuations, not earlier inline effects.
+//! Accepted continuations run synchronously, even if finalization crosses the collection deadline.
+//! Order reconciliation waits for the execution events queued at the end of finalization.
+//! Later arrivals stay on the normal dispatch path. Shutdown discards unused position snapshots
+//! without running their continuations. Discarding a batch skips only retained continuations.
 //!
 //! Targeted queries accept each status and companion fill before its continuation, sharing the
-//! original task deadline. The node retains accepted results across later expiry or cancellation.
-//! Normal shutdown reconciles them; fatal callback failure discards them without further dispatch.
+//! original task deadline. Accepted positive results remain eligible after a collection timeout
+//! or normal cancellation. Shutdown discards report results if the deadline expires before
+//! their preceding execution events are dispatched. Fatal callback failure discards results
+//! without further dispatch.
 
 use std::{cell::RefCell, future::Future, pin::Pin, rc::Rc, time::Duration};
 
@@ -70,13 +73,18 @@ impl LiveNode {
         intervals: ReconciliationCheckIntervals,
         state: &mut ReconciliationCheckState<'_>,
     ) {
-        if reconciliation_check_due(now, *state.last_inflight_check, intervals.inflight) {
+        if !matches!(
+            state.order_report_task,
+            Some(OrderReportTask::Pending { .. })
+        ) && reconciliation_check_due(now, *state.last_inflight_check, intervals.inflight)
+        {
             if self.state() == NodeState::ShuttingDown {
                 return;
             }
 
             let result = self.exec_manager.check_inflight_orders();
             self.process_reconciliation_events(&result.events);
+
             for cmd in result.queries {
                 AsyncRunner::handle_exec_command(cmd);
             }
@@ -92,7 +100,7 @@ impl LiveNode {
             return;
         }
 
-        if state.open_order_report_task.is_some() || state.targeted_order_report_task.is_some() {
+        if state.order_report_task.is_some() {
             if open_due {
                 log::debug!("Open-order reconciliation already in progress");
                 *state.last_open_check = now;
@@ -126,12 +134,12 @@ impl LiveNode {
             *state.position_report_task = self.start_position_report_check();
             *state.last_position_check = now;
         } else if open_due {
-            *state.open_order_report_task = self.start_open_order_report_check();
+            *state.order_report_task = self.start_open_order_report_check();
             *state.last_open_check = now;
         }
     }
 
-    fn start_open_order_report_check(&mut self) -> Option<OpenOrderReportTask> {
+    fn start_open_order_report_check(&mut self) -> Option<OrderReportTask> {
         if self.exec_clients.is_empty() {
             log::debug!("No execution clients to check orders consistency");
             return None;
@@ -148,12 +156,11 @@ impl LiveNode {
         let clients = self.exec_clients.clone();
         let deadline = dst::time::Instant::now() + self.config.timeout_reconciliation;
 
-        Some(OpenOrderReportTask {
-            future: Box::pin(collect_report_before_deadline(
-                deadline,
-                request_open_order_reports(clients, check),
-            )),
-        })
+        let future = Box::pin(collect_report_before_deadline(
+            deadline,
+            request_open_order_reports(clients, check),
+        ));
+        Some(OrderReportTask::Open(future))
     }
 
     /// Starts targeted queries and retains their order IDs for cancellation.
@@ -199,22 +206,54 @@ impl LiveNode {
         }
     }
 
-    /// Applies accepted results and clears every planned targeted marker.
-    pub(super) fn complete_targeted_order_report_check(
+    pub(super) fn apply_order_report_result(
         &mut self,
-        task: TargetedOrderReportTask,
-        outcome: &ReportTaskOutcome<()>,
-    ) {
-        let (planned_client_order_ids, results) =
-            task.into_results(matches!(outcome, ReportTaskOutcome::Completed(())));
-        self.cleanup_cancelled_report_tasks(&planned_client_order_ids);
-        self.handle_targeted_order_report_result(results);
+        result: OrderReportResult,
+        is_shutting_down: bool,
+    ) -> Option<OrderReportTask> {
+        match result {
+            OrderReportResult::Open(result) => {
+                let client_refs = self
+                    .exec_clients
+                    .iter()
+                    .map(|client| client as &dyn ExecutionClient)
+                    .collect::<Vec<_>>();
+                let reconciliation = self.exec_manager.reconcile_open_order_reports(
+                    &result.check,
+                    result.reports,
+                    &result.queried_clients,
+                    &result.failed_clients,
+                    &client_refs,
+                );
+                self.process_reconciliation_events(&reconciliation.events);
 
-        if matches!(outcome, ReportTaskOutcome::TimedOut) {
-            log::warn!(
-                "Targeted order report collection expired after {:?}",
-                self.config.timeout_reconciliation
-            );
+                if reconciliation.targeted_queries.is_empty() {
+                    return None;
+                }
+
+                if is_shutting_down {
+                    let planned_client_order_ids = reconciliation
+                        .targeted_queries
+                        .iter()
+                        .map(TargetedOrderQuery::client_order_id)
+                        .collect::<Vec<_>>();
+                    self.exec_manager
+                        .remove_targeted_order_queries(&planned_client_order_ids);
+                    return None;
+                }
+
+                let task = self.start_targeted_order_report_check(reconciliation.targeted_queries);
+                Some(OrderReportTask::Targeted(task))
+            }
+            OrderReportResult::Targeted {
+                planned_client_order_ids,
+                results,
+            } => {
+                self.exec_manager
+                    .remove_targeted_order_queries(&planned_client_order_ids);
+                self.handle_targeted_order_report_result(results);
+                None
+            }
         }
     }
 
@@ -344,6 +383,7 @@ impl LiveNode {
             let contained = self
                 .exec_manager
                 .position_fill_reports_contained_prefix(&reports);
+
             for mut report in reports.into_iter().skip(contained) {
                 if self.exec_manager.position_activity_revision(&key) != expected_revision {
                     blocked = true;
@@ -372,10 +412,21 @@ impl LiveNode {
                     break;
                 }
 
+                let reported_client_order_id = report.client_order_id;
+
                 match self
                     .exec_manager
                     .prepare_position_fill_report(&mut report, key_venue_reports)
                 {
+                    _ if self
+                        .exec_manager
+                        .position_contains_reattributed_fill_report(
+                            &report,
+                            reported_client_order_id,
+                        ) =>
+                    {
+                        continue;
+                    }
                     Ok(PositionFillReportPreparation::Ready) => {}
                     Ok(PositionFillReportPreparation::InferredOverlap) => {
                         log::debug!(
@@ -465,47 +516,74 @@ impl LiveNode {
         }
 
         position_result.retain_keys(&fallback_keys);
-        let events = self.exec_manager.reconcile_position_reports(
+
+        let events = self.exec_manager.reconcile_position_reports_with_source(
             &position_result.check,
             position_result.reports,
             &position_result.queried_clients,
             &position_result.failed_clients,
+            |(instrument_id, account_id)| {
+                self.kernel
+                    .exec_engine
+                    .borrow()
+                    .source_client_id_for_account(account_id, &instrument_id)
+            },
         );
-        self.process_reconciliation_events(&events);
-    }
 
-    /// Clears cancelled targeted queries.
-    pub(super) fn cleanup_cancelled_report_tasks(
-        &mut self,
-        planned_client_order_ids: &[ClientOrderId],
-    ) {
-        self.exec_manager
-            .remove_targeted_order_queries(planned_client_order_ids);
+        self.process_reconciliation_events(&events);
     }
 
     /// Drops pending collections and reconciles accepted targeted results when dispatch is safe.
     pub(super) fn cancel_report_tasks(
         &mut self,
-        open_order_report_task: &mut Option<OpenOrderReportTask>,
-        targeted_order_report_task: &mut Option<TargetedOrderReportTask>,
+        order_report_task: Option<OrderReportTask>,
         position_report_task: &mut Option<PositionReportTask>,
+        exec_events_queued: usize,
         reconcile_reports: bool,
     ) {
-        drop(open_order_report_task.take());
-        let (planned_client_order_ids, carried_results) = targeted_order_report_task
-            .take()
-            .map_or_default(|task| task.into_results(false));
+        let (planned_client_order_ids, mut carried_results, exec_events_remaining) =
+            match order_report_task {
+                Some(OrderReportTask::Targeted(mut task)) => {
+                    let (ids, results) = task.take_results();
+                    (ids, results, exec_events_queued)
+                }
+                Some(OrderReportTask::Pending {
+                    result:
+                        OrderReportResult::Targeted {
+                            planned_client_order_ids,
+                            results,
+                        },
+                    exec_events_remaining,
+                }) => (planned_client_order_ids, results, exec_events_remaining),
+                Some(OrderReportTask::Pending {
+                    exec_events_remaining,
+                    ..
+                }) => (Vec::new(), Vec::new(), exec_events_remaining),
+                _ => (Vec::new(), Vec::new(), 0),
+            };
+
         drop(position_report_task.take());
 
         for client in &self.exec_clients {
             client.cancel_report_task();
         }
 
-        self.cleanup_cancelled_report_tasks(&planned_client_order_ids);
+        self.exec_manager
+            .remove_targeted_order_queries(&planned_client_order_ids);
 
-        if reconcile_reports {
-            self.handle_targeted_order_report_result(carried_results);
+        if !reconcile_reports {
+            return;
         }
+
+        if exec_events_remaining > 0 {
+            log::warn!(
+                "Skipping order reconciliation at shutdown with {exec_events_remaining} preceding execution events pending"
+            );
+            return;
+        }
+
+        carried_results.retain(TargetedOrderReportResult::has_report);
+        self.handle_targeted_order_report_result(carried_results);
     }
 
     pub(super) async fn finish_report_tasks(
@@ -668,8 +746,7 @@ pub(super) struct ReconciliationCheckState<'a> {
     pub(super) last_inflight_check: &'a mut dst::time::Instant,
     pub(super) last_open_check: &'a mut dst::time::Instant,
     pub(super) last_position_check: &'a mut dst::time::Instant,
-    pub(super) open_order_report_task: &'a mut Option<OpenOrderReportTask>,
-    pub(super) targeted_order_report_task: &'a mut Option<TargetedOrderReportTask>,
+    pub(super) order_report_task: &'a mut Option<OrderReportTask>,
     pub(super) position_report_task: &'a mut Option<PositionReportTask>,
 }
 
@@ -679,12 +756,58 @@ pub(super) enum ReportTaskOutcome<T> {
     TimedOut,
 }
 
-type OpenOrderReportFuture =
+pub(super) type OpenOrderReportFuture =
     Pin<Box<dyn Future<Output = ReportTaskOutcome<OpenOrderReportCollection>>>>;
 
-/// Pending bulk order reports and their preparation snapshot.
-pub(super) struct OpenOrderReportTask {
-    pub(super) future: OpenOrderReportFuture,
+pub(super) enum OrderReportTask {
+    Open(OpenOrderReportFuture),
+    Targeted(TargetedOrderReportTask),
+    Pending {
+        result: OrderReportResult,
+        exec_events_remaining: usize,
+    },
+}
+
+impl OrderReportTask {
+    pub(super) async fn collect(
+        task: &mut Option<Self>,
+        timeout: Duration,
+    ) -> (Option<OrderReportResult>, dst::time::Instant) {
+        match task {
+            Some(Self::Open(future)) => {
+                let outcome = future.as_mut().await;
+                let maintenance_start = dst::time::Instant::now();
+
+                let result = match outcome {
+                    ReportTaskOutcome::Completed(collection) => {
+                        let result = Box::new(collection.finish());
+                        Some(OrderReportResult::Open(result))
+                    }
+                    ReportTaskOutcome::TimedOut => {
+                        log::warn!("Open-order report collection expired after {timeout:?}");
+                        None
+                    }
+                };
+
+                (result, maintenance_start)
+            }
+            Some(Self::Targeted(task)) => {
+                let outcome = task.future.as_mut().await;
+                let maintenance_start = dst::time::Instant::now();
+                let result = task.complete(&outcome, timeout);
+                (Some(result), maintenance_start)
+            }
+            _ => std::future::pending().await,
+        }
+    }
+}
+
+pub(super) enum OrderReportResult {
+    Open(Box<OpenOrderReportResult>),
+    Targeted {
+        planned_client_order_ids: Vec<ClientOrderId>,
+        results: Vec<TargetedOrderReportResult>,
+    },
 }
 
 /// Bulk order reports, client outcomes, and their preparation snapshot.
@@ -700,22 +823,32 @@ type TargetedOrderReportFuture = Pin<Box<dyn Future<Output = ReportTaskOutcome<(
 /// Pending targeted collection, accepted results, and order IDs to clear when the task ends.
 pub(super) struct TargetedOrderReportTask {
     pub(super) future: TargetedOrderReportFuture,
-    pub(super) planned_client_order_ids: Vec<ClientOrderId>,
+    planned_client_order_ids: Vec<ClientOrderId>,
     carried_results: Rc<RefCell<Vec<TargetedOrderReportResult>>>,
 }
 
 impl TargetedOrderReportTask {
-    fn into_results(
-        self,
-        collection_complete: bool,
-    ) -> (Vec<ClientOrderId>, Vec<TargetedOrderReportResult>) {
-        drop(self.future);
-        let mut results = std::mem::take(&mut *self.carried_results.borrow_mut());
-        if !collection_complete {
+    pub(super) fn complete(
+        &mut self,
+        outcome: &ReportTaskOutcome<()>,
+        timeout: Duration,
+    ) -> OrderReportResult {
+        let (planned_client_order_ids, mut results) = self.take_results();
+        if matches!(outcome, ReportTaskOutcome::TimedOut) {
             results.retain(TargetedOrderReportResult::has_report);
+            log::warn!("Targeted order report collection expired after {timeout:?}");
         }
 
-        (self.planned_client_order_ids, results)
+        OrderReportResult::Targeted {
+            planned_client_order_ids,
+            results,
+        }
+    }
+
+    fn take_results(&mut self) -> (Vec<ClientOrderId>, Vec<TargetedOrderReportResult>) {
+        let planned_client_order_ids = std::mem::take(&mut self.planned_client_order_ids);
+        let results = std::mem::take(&mut *self.carried_results.borrow_mut());
+        (planned_client_order_ids, results)
     }
 }
 
@@ -1266,6 +1399,7 @@ mod tests {
         ];
 
         states[failed].finish_error.set(true);
+
         for (state, client_id) in states.iter().zip(ids) {
             node.exec_clients.push(LiveExecutionClient::new(Box::new(
                 PositionCollectionClient {

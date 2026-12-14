@@ -48,8 +48,8 @@ use crate::{
     python::params::BybitNativeTpSlParams,
 };
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl BybitRawHttpClient {
     /// Raw HTTP client for low-level Bybit API operations.
     ///
@@ -193,8 +193,8 @@ impl BybitRawHttpClient {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl BybitHttpClient {
     /// Provides a HTTP client for connecting to the [Bybit](https://bybit.com) REST API.
     /// High-level HTTP client that wraps the raw client and provides Nautilus domain types.

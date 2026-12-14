@@ -49,6 +49,17 @@ fn unlimited_liquidity(precision: u8) -> Quantity {
 }
 
 pub trait FillModel {
+    /// Restarts explicitly seeded simulation state.
+    ///
+    /// Custom models retain their state unless they implement this method.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the model cannot be reset.
+    fn reset(&mut self) -> anyhow::Result<()> {
+        Ok(())
+    }
+
     /// Returns `true` if a limit order should be filled based on the model.
     ///
     /// # Errors
@@ -128,6 +139,13 @@ impl Debug for FillModelHandle {
 }
 
 impl FillModel for FillModelHandle {
+    fn reset(&mut self) -> anyhow::Result<()> {
+        self.0
+            .try_borrow_mut()
+            .map_err(|e| anyhow::anyhow!("Cannot reset fill model: {e}"))?
+            .reset()
+    }
+
     fn is_limit_filled(&mut self) -> anyhow::Result<bool> {
         self.0.borrow_mut().is_limit_filled()
     }
@@ -196,6 +214,12 @@ impl ProbabilisticFillState {
             random_seed,
             rng,
         })
+    }
+
+    fn reset(&mut self) {
+        if let Some(seed) = self.random_seed {
+            self.rng = StdRng::seed_from_u64(seed);
+        }
     }
 
     pub fn is_limit_filled(&mut self) -> bool {
@@ -325,6 +349,11 @@ impl Display for DefaultFillModel {
 }
 
 impl FillModel for DefaultFillModel {
+    fn reset(&mut self) -> anyhow::Result<()> {
+        self.state.reset();
+        Ok(())
+    }
+
     fn is_limit_filled(&mut self) -> anyhow::Result<bool> {
         Ok(self.state.is_limit_filled())
     }
@@ -382,6 +411,11 @@ impl Default for BestPriceFillModel {
 }
 
 impl FillModel for BestPriceFillModel {
+    fn reset(&mut self) -> anyhow::Result<()> {
+        self.state.reset();
+        Ok(())
+    }
+
     fn is_limit_filled(&mut self) -> anyhow::Result<bool> {
         Ok(self.state.is_limit_filled())
     }
@@ -487,6 +521,11 @@ impl Default for OneTickSlippageFillModel {
 }
 
 impl FillModel for OneTickSlippageFillModel {
+    fn reset(&mut self) -> anyhow::Result<()> {
+        self.state.reset();
+        Ok(())
+    }
+
     fn is_limit_filled(&mut self) -> anyhow::Result<bool> {
         Ok(self.state.is_limit_filled())
     }
@@ -568,6 +607,11 @@ impl Default for ProbabilisticFillModel {
 }
 
 impl FillModel for ProbabilisticFillModel {
+    fn reset(&mut self) -> anyhow::Result<()> {
+        self.state.reset();
+        Ok(())
+    }
+
     fn is_limit_filled(&mut self) -> anyhow::Result<bool> {
         Ok(self.state.is_limit_filled())
     }
@@ -655,6 +699,11 @@ impl Default for TwoTierFillModel {
 }
 
 impl FillModel for TwoTierFillModel {
+    fn reset(&mut self) -> anyhow::Result<()> {
+        self.state.reset();
+        Ok(())
+    }
+
     fn is_limit_filled(&mut self) -> anyhow::Result<bool> {
         Ok(self.state.is_limit_filled())
     }
@@ -752,6 +801,11 @@ impl Default for ThreeTierFillModel {
 }
 
 impl FillModel for ThreeTierFillModel {
+    fn reset(&mut self) -> anyhow::Result<()> {
+        self.state.reset();
+        Ok(())
+    }
+
     fn is_limit_filled(&mut self) -> anyhow::Result<bool> {
         Ok(self.state.is_limit_filled())
     }
@@ -866,6 +920,11 @@ impl Default for LimitOrderPartialFillModel {
 }
 
 impl FillModel for LimitOrderPartialFillModel {
+    fn reset(&mut self) -> anyhow::Result<()> {
+        self.state.reset();
+        Ok(())
+    }
+
     fn is_limit_filled(&mut self) -> anyhow::Result<bool> {
         Ok(self.state.is_limit_filled())
     }
@@ -964,6 +1023,11 @@ impl Default for SizeAwareFillModel {
 }
 
 impl FillModel for SizeAwareFillModel {
+    fn reset(&mut self) -> anyhow::Result<()> {
+        self.state.reset();
+        Ok(())
+    }
+
     fn is_limit_filled(&mut self) -> anyhow::Result<bool> {
         Ok(self.state.is_limit_filled())
     }
@@ -1091,6 +1155,11 @@ impl Default for CompetitionAwareFillModel {
 }
 
 impl FillModel for CompetitionAwareFillModel {
+    fn reset(&mut self) -> anyhow::Result<()> {
+        self.state.reset();
+        Ok(())
+    }
+
     fn is_limit_filled(&mut self) -> anyhow::Result<bool> {
         Ok(self.state.is_limit_filled())
     }
@@ -1184,6 +1253,11 @@ impl Default for VolumeSensitiveFillModel {
 }
 
 impl FillModel for VolumeSensitiveFillModel {
+    fn reset(&mut self) -> anyhow::Result<()> {
+        self.state.reset();
+        Ok(())
+    }
+
     fn is_limit_filled(&mut self) -> anyhow::Result<bool> {
         Ok(self.state.is_limit_filled())
     }
@@ -1299,6 +1373,11 @@ impl Default for MarketHoursFillModel {
 }
 
 impl FillModel for MarketHoursFillModel {
+    fn reset(&mut self) -> anyhow::Result<()> {
+        self.state.reset();
+        Ok(())
+    }
+
     fn is_limit_filled(&mut self) -> anyhow::Result<bool> {
         Ok(self.state.is_limit_filled())
     }
@@ -1367,6 +1446,24 @@ pub enum FillModelAny {
 }
 
 impl FillModel for FillModelAny {
+    fn reset(&mut self) -> anyhow::Result<()> {
+        match self {
+            Self::Default(m) => m.reset(),
+            Self::BestPrice(m) => m.reset(),
+            Self::OneTickSlippage(m) => m.reset(),
+            Self::Probabilistic(m) => m.reset(),
+            Self::TwoTier(m) => m.reset(),
+            Self::ThreeTier(m) => m.reset(),
+            Self::LimitOrderPartialFill(m) => m.reset(),
+            Self::SizeAware(m) => m.reset(),
+            Self::CompetitionAware(m) => m.reset(),
+            Self::VolumeSensitive(m) => m.reset(),
+            Self::MarketHours(m) => m.reset(),
+            #[cfg(feature = "python")]
+            Self::Python(m) => m.reset(),
+        }
+    }
+
     fn is_limit_filled(&mut self) -> anyhow::Result<bool> {
         match self {
             Self::Default(m) => m.is_limit_filled(),

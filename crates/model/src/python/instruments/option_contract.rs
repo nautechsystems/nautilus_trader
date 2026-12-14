@@ -33,8 +33,8 @@ use crate::{
     types::{Currency, Price, Quantity},
 };
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl OptionContract {
     /// Represents a generic option contract instrument.
     #[expect(clippy::too_many_arguments)]
@@ -309,6 +309,7 @@ impl OptionContract {
                     PyModule::import(py, "json")?.call_method("loads", (json_str,), None)?;
                 py_dict.set_item(key, py_value)?;
             }
+
             Ok(py_dict.unbind())
         } else {
             Ok(PyDict::new(py).unbind())

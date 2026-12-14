@@ -26,9 +26,9 @@ echo "Checking copyright years (expected: 2015-${CURRENT_YEAR} or later)..."
 # Format: filename:line_number:Copyright (C) 2015-YYYY
 git grep -n -I -E "Copyright [(]C[)] 2015-[0-9]{4}" -- '*.rs' '*.py' \
   > "$COPYRIGHT_TMP_DIR/year_headers" || {
-  status=$?
-  [[ $status -eq 1 ]] || exit "$status"
-}
+    status=$?
+    [[ $status -eq 1 ]] || exit "$status"
+  }
 while IFS=: read -r file _ line_content; do
   # Extract year from pattern "2015-YYYY"
   if [[ "$line_content" =~ 2015-([0-9]{4}) ]]; then

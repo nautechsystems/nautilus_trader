@@ -180,10 +180,17 @@ The [common core](../concepts/architecture.md#common-core) supplies the engines 
 
 ## Queued callback dispatch requirements
 
-Canonical actor and strategy delivery must preserve publication order, exclusive component access,
-and lifecycle eligibility, with bounded progress. Reentrancy must not change the ordering rule.
-Each callback reads the cache as it stands when it runs. Ordered delivery does not imply an event-time
-cache snapshot.
+Queued canonical delivery to actors, strategies, and execution algorithms must meet these requirements:
+
+- **Publication order**: Callbacks run in publication order. Reentrancy must not change this rule.
+- **Exclusive access**: Each callback runs with exclusive access to its component.
+- **Lifecycle eligibility**: An author callback runs only when its component is eligible at both event
+  arrival and delivery.
+- **Bounded progress**: Drains run in bounded passes. A runaway callback chain or a queue overflow must
+  produce an explicit fault and must not silently discard callbacks.
+- **Cache state**: Each callback reads the cache as it stands when it runs. The cache is never behind
+  the callback's event: it holds every update that the event made. The cache can be ahead: it can
+  already hold later events. **Delivery does not provide an event-time cache snapshot**.
 
 The runtime owns drain scheduling at a small set of explicit ownership boundaries, invoking queued
 callbacks only after the enclosing synchronous operation has completed and released its mutable
@@ -191,13 +198,13 @@ borrows. Individual dispatch, flush, and lifecycle methods must not each acquire
 Keep failure handling and cleanup under existing lifecycle owners. Share scheduling code only where it
 reduces complexity while preserving backtest settlement and live yielding rules.
 
-Deterministic callback order in the synchronous core and backtesting is a required activation criterion.
+Deterministic callback order in the synchronous core and backtesting is a requirement.
 Verify exact sequences through real native and Python components. Include nested publication, fan-out,
 callback-generated commands, same-timestamp work, and continuation across bounded drain passes. Final counts
 and balances alone do not establish ordering.
 
-These are requirements for queued dispatch, not guarantees of existing synchronous paths.
+These requirements apply to queued dispatch. Synchronous paths do not provide these guarantees.
 The [callback dispatch contract](callback_dispatch.md) specifies maintenance timing, ownership
 boundaries, lifecycle invalidation, and draining behavior. The
 [runtime conformance contract](runtime_conformance.md#callback-ordering-and-ownership) records
-implementation coverage and outstanding activation requirements.
+implementation coverage and its limits.

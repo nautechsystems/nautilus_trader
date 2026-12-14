@@ -30,16 +30,11 @@ use crate::common::{
         AxOrderSide, AxOrderStatus, AxTimeInForce,
     },
     parse::{
-        deserialize_decimal_or_zero, deserialize_optional_decimal,
+        deserialize_decimal_from_str, deserialize_decimal_or_zero, deserialize_optional_decimal,
         deserialize_optional_decimal_from_str, serialize_decimal_as_str,
         serialize_optional_decimal_as_str,
     },
 };
-
-/// Default instrument state when not provided by API.
-fn default_instrument_state() -> AxInstrumentState {
-    AxInstrumentState::Open
-}
 
 /// An account entry within a [`AxWhoAmI`] response.
 ///
@@ -120,9 +115,6 @@ pub struct AxInstrument {
     /// Umbrella product shared by sibling contracts.
     #[serde(default)]
     pub product: Option<Ustr>,
-    /// Current trading state of the instrument (defaults to Open if not provided).
-    #[serde(default = "default_instrument_state")]
-    pub state: AxInstrumentState,
     /// Contract multiplier.
     #[serde(deserialize_with = "deserialize_decimal_or_zero")]
     pub multiplier: Decimal,
@@ -189,7 +181,7 @@ pub struct AxInstrument {
     /// Additional product specs.
     #[serde(default)]
     pub additional_product_specs: Option<serde_json::Map<String, serde_json::Value>>,
-    /// Time the instrument was delisted.
+    /// Time the instrument was delisted; absent while listed.
     #[serde(default)]
     pub delisted_at: Option<Timestamp>,
     /// Whether new orders and modifications are blocked ahead of delisting.
@@ -344,17 +336,17 @@ pub struct AxPosition {
     pub symbol: Ustr,
     /// Signed quantity (positive for long, negative for short).
     pub signed_quantity: i64,
-    /// Signed notional value.
-    #[serde(deserialize_with = "deserialize_decimal_or_zero")]
-    pub signed_notional: Decimal,
+    /// Deprecated alias of `signed_cost_basis` that AX plans to remove.
+    #[serde(default, deserialize_with = "deserialize_optional_decimal_from_str")]
+    pub signed_notional: Option<Decimal>,
     /// Position timestamp.
     pub timestamp: Timestamp,
     /// Realized profit and loss.
     #[serde(deserialize_with = "deserialize_decimal_or_zero")]
     pub realized_pnl: Decimal,
-    /// Signed cost basis.
-    #[serde(default, deserialize_with = "deserialize_optional_decimal_from_str")]
-    pub signed_cost_basis: Option<Decimal>,
+    /// Signed cost basis: the sum of fill price times quantity, before the contract multiplier.
+    #[serde(deserialize_with = "deserialize_decimal_from_str")]
+    pub signed_cost_basis: Decimal,
 }
 
 /// Response payload returned by `GET /positions`.
@@ -993,6 +985,42 @@ pub struct AxCandleResponse {
     pub candle: AxCandle,
 }
 
+/// Underlying (index) price of a contract, as returned by `GET /underlying-prices`.
+///
+/// # References
+/// - <https://docs.architect.exchange/api-reference>
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub struct AxUnderlyingPrice {
+    /// Contract symbol the price belongs to.
+    pub symbol: Ustr,
+    /// Price timestamp.
+    pub timestamp: Timestamp,
+    /// Underlying price.
+    #[serde(deserialize_with = "deserialize_decimal_from_str")]
+    pub price: Decimal,
+}
+
+/// Response payload returned by `GET /underlying-prices`.
+///
+/// # References
+/// - <https://docs.architect.exchange/api-reference>
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub struct AxUnderlyingPricesResponse {
+    /// Underlying prices, newest first by default.
+    pub underlying_prices: Vec<AxUnderlyingPrice>,
+    /// Total matching records, when supplied by AX.
+    #[serde(default)]
+    pub total_count: Option<i64>,
+    /// Applied limit, when supplied by AX.
+    #[serde(default)]
+    pub limit: Option<i32>,
+    /// Cursor for the next page, when one exists.
+    #[serde(default)]
+    pub next_cursor: Option<String>,
+}
+
 /// Individual funding rate entry.
 ///
 /// # References
@@ -1115,9 +1143,9 @@ pub struct AxFundingSlotsResponse {
 pub struct AxPerSymbolRisk {
     /// Signed quantity (positive for long, negative for short).
     pub signed_quantity: i64,
-    /// Signed notional value.
-    #[serde(deserialize_with = "deserialize_decimal_or_zero")]
-    pub signed_notional: Decimal,
+    /// Deprecated alias of `signed_cost_basis` that AX plans to remove.
+    #[serde(default, deserialize_with = "deserialize_optional_decimal_from_str")]
+    pub signed_notional: Option<Decimal>,
     /// Average entry price.
     #[serde(default, deserialize_with = "deserialize_optional_decimal_from_str")]
     pub average_price: Option<Decimal>,
@@ -1139,9 +1167,9 @@ pub struct AxPerSymbolRisk {
     /// Unrealized P&L.
     #[serde(deserialize_with = "deserialize_decimal_or_zero")]
     pub unrealized_pnl: Decimal,
-    /// Signed cost basis.
-    #[serde(default, deserialize_with = "deserialize_optional_decimal_from_str")]
-    pub signed_cost_basis: Option<Decimal>,
+    /// Signed cost basis: the sum of fill price times quantity, before the contract multiplier.
+    #[serde(deserialize_with = "deserialize_decimal_from_str")]
+    pub signed_cost_basis: Decimal,
     /// Signed USD notional.
     #[serde(default, deserialize_with = "deserialize_optional_decimal_from_str")]
     pub signed_usd_notional: Option<Decimal>,
@@ -1812,11 +1840,120 @@ mod tests {
     }
 
     #[rstest]
+    fn test_deserialize_underlying_prices_response() {
+        let json = include_str!("../../test_data/http_get_underlying_prices.json");
+        let response: AxUnderlyingPricesResponse = serde_json::from_str(json).unwrap();
+
+        assert_eq!(response.underlying_prices.len(), 3);
+        let latest = &response.underlying_prices[0];
+        assert_eq!(latest.symbol, "SPY-PERP");
+        assert_eq!(
+            latest.timestamp,
+            "2026-12-01T21:34:00Z".parse::<Timestamp>().unwrap()
+        );
+        assert_eq!(latest.price, dec!(739.16));
+        assert_eq!(response.limit, Some(3));
+        assert_eq!(response.total_count, None);
+        assert_eq!(response.next_cursor, None);
+    }
+
+    #[rstest]
+    fn test_deserialize_underlying_price_rejects_empty_price() {
+        let mut value: serde_json::Value = serde_json::from_str(include_str!(
+            "../../test_data/http_get_underlying_prices.json"
+        ))
+        .unwrap();
+        value["underlying_prices"][0]["price"] = json!("");
+
+        let result = serde_json::from_value::<AxUnderlyingPricesResponse>(value);
+
+        assert!(result.is_err());
+    }
+
+    #[rstest]
     fn test_deserialize_funding_rates_response() {
         let json = include_str!("../../test_data/http_get_funding_rates.json");
         let response: AxFundingRatesResponse = serde_json::from_str(json).unwrap();
         assert_eq!(response.funding_rates.len(), 2);
         assert_eq!(response.funding_rates[0].symbol, "JPYUSD-PERP");
+    }
+
+    #[rstest]
+    #[case::position_missing(
+        include_str!("../../test_data/http_get_positions.json"),
+        "/positions/0",
+        |value| serde_json::from_value::<AxPositionsResponse>(value).map(|_| ()),
+        None,
+        "missing field `signed_cost_basis`",
+    )]
+    #[case::position_empty(
+        include_str!("../../test_data/http_get_positions.json"),
+        "/positions/0",
+        |value| serde_json::from_value::<AxPositionsResponse>(value).map(|_| ()),
+        Some(""),
+        "Invalid decimal",
+    )]
+    #[case::risk_missing(
+        include_str!("../../test_data/http_get_risk_snapshot.json"),
+        "/risk_snapshot/per_symbol/EURUSD-PERP",
+        |value| serde_json::from_value::<AxRiskSnapshotResponse>(value).map(|_| ()),
+        None,
+        "missing field `signed_cost_basis`",
+    )]
+    #[case::risk_empty(
+        include_str!("../../test_data/http_get_risk_snapshot.json"),
+        "/risk_snapshot/per_symbol/EURUSD-PERP",
+        |value| serde_json::from_value::<AxRiskSnapshotResponse>(value).map(|_| ()),
+        Some(""),
+        "Invalid decimal",
+    )]
+    fn test_deserialize_requires_signed_cost_basis(
+        #[case] raw: &str,
+        #[case] row: &str,
+        #[case] decode: fn(serde_json::Value) -> Result<(), serde_json::Error>,
+        #[case] basis: Option<&str>,
+        #[case] expected: &str,
+    ) {
+        let mut value: serde_json::Value = serde_json::from_str(raw).unwrap();
+        let fields = value
+            .pointer_mut(row)
+            .and_then(serde_json::Value::as_object_mut)
+            .unwrap();
+
+        match basis {
+            Some(basis) => fields.insert("signed_cost_basis".to_string(), json!(basis)),
+            None => fields.remove("signed_cost_basis"),
+        };
+
+        let error = decode(value).unwrap_err();
+
+        assert!(
+            error.to_string().contains(expected),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[rstest]
+    fn test_deserialize_risk_snapshot_without_signed_notional() {
+        let mut value: serde_json::Value =
+            serde_json::from_str(include_str!("../../test_data/http_get_risk_snapshot.json"))
+                .unwrap();
+
+        for row in value["risk_snapshot"]["per_symbol"]
+            .as_object_mut()
+            .unwrap()
+            .values_mut()
+        {
+            row.as_object_mut().unwrap().remove("signed_notional");
+        }
+
+        let response: AxRiskSnapshotResponse = serde_json::from_value(value).unwrap();
+
+        let eurusd = &response.risk_snapshot.per_symbol[&Ustr::from("EURUSD-PERP")];
+        assert_eq!(
+            (eurusd.signed_cost_basis, eurusd.signed_notional),
+            (dec!(1084.50), None)
+        );
     }
 
     #[rstest]
@@ -1988,6 +2125,14 @@ mod tests {
         assert_eq!(
             response.risk_snapshot.per_symbol[&Ustr::from("GBPUSD-PERP")].average_price,
             None
+        );
+        assert_eq!(
+            response.risk_snapshot.per_symbol[&Ustr::from("EURUSD-PERP")].signed_cost_basis,
+            dec!(1084.50)
+        );
+        assert_eq!(
+            response.risk_snapshot.per_symbol[&Ustr::from("GBPUSD-PERP")].signed_cost_basis,
+            dec!(-635.75)
         );
     }
 

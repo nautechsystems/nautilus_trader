@@ -34,8 +34,8 @@ use crate::{
     types::{Price, Quantity},
 };
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl OrderBook {
     /// Provides a high-performance, versatile order book.
     ///
@@ -113,6 +113,7 @@ impl OrderBook {
         for order in orders {
             restored.add(order, 0, 0, 0.into());
         }
+
         restored
             .bids
             .set_batch_state_code(bid_batch_state)

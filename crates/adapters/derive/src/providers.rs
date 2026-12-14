@@ -118,7 +118,7 @@ impl DeriveInstrumentProvider {
 
         for currency in currencies {
             let definitions =
-                fetch_instrument_definitions(&self.http_client, currency, expired).await?;
+                fetch_instrument_definitions(&self.http_client, Some(currency), expired).await?;
             instruments.extend(parse_instrument_definitions(definitions));
         }
 
@@ -219,7 +219,6 @@ pub(crate) fn parse_instrument_definitions(
 ) -> Vec<InstrumentAny> {
     let ts_init = get_atomic_clock_realtime().get_time_ns();
     let mut instruments = Vec::with_capacity(definitions.len());
-
     for definition in definitions {
         match parse_derive_instrument_any(&definition, ts_init) {
             Ok(Some(instrument)) => instruments.push(instrument),
@@ -236,9 +235,9 @@ pub(crate) fn parse_instrument_definitions(
 
 pub(crate) async fn fetch_instrument_definitions(
     http_client: &DeriveHttpClient,
-    currency: &str,
+    currency: Option<&str>,
     expired: bool,
-) -> anyhow::Result<Vec<DeriveInstrument>> {
+) -> Result<Vec<DeriveInstrument>, DeriveHttpError> {
     let (mut definitions, options, erc20s) =
         Box::pin(async {
             tokio::try_join!(
@@ -288,12 +287,12 @@ pub(crate) async fn fetch_instrument_definitions(
 // the other product types still load.
 async fn fetch_instruments_if_listed(
     http_client: &DeriveHttpClient,
-    currency: &str,
+    currency: Option<&str>,
     instrument_type: DeriveInstrumentType,
     expired: bool,
 ) -> Result<Vec<DeriveInstrument>, DeriveHttpError> {
     match http_client
-        .get_instruments(currency, instrument_type, expired)
+        .get_instruments_filtered(currency, instrument_type, expired)
         .await
     {
         Ok(rows) => Ok(rows),
@@ -313,7 +312,10 @@ fn resolve_load_filters(
         .and_then(|map| {
             map.get("currency")
                 .map(|currency| vec![currency.clone()])
-                .or_else(|| map.get("currencies").map(|value| split_currencies(value)))
+                .or_else(|| {
+                    map.get("currencies")
+                        .map(|value| value.split(',').map(ToOwned::to_owned).collect())
+                })
         })
         .unwrap_or_else(|| default_currencies.to_vec());
 
@@ -339,10 +341,6 @@ fn resolve_expired_filter(
         .transpose()
         .map_err(|e| anyhow::anyhow!("invalid Derive `expired` filter: {e}"))
         .map(|value| value.unwrap_or(default_expired))
-}
-
-fn split_currencies(value: &str) -> Vec<String> {
-    normalize_currencies(value.split(',').map(ToOwned::to_owned).collect())
 }
 
 fn normalize_currencies(currencies: Vec<String>) -> Vec<String> {

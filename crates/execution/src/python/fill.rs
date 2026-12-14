@@ -254,8 +254,8 @@ pub fn fill_model_any_to_pyobject(py: Python<'_>, model: &FillModelAny) -> PyRes
 
 macro_rules! impl_fill_model_pymethods {
     ($type:ty) => {
-        #[pymethods]
         #[pyo3_stub_gen::derive::gen_stub_pymethods]
+        #[pymethods]
         impl $type {
             #[new]
             #[pyo3(signature = (prob_fill_on_limit=1.0, prob_slippage=0.0, random_seed=None))]
@@ -285,8 +285,8 @@ impl_fill_model_pymethods!(SizeAwareFillModel);
 impl_fill_model_pymethods!(VolumeSensitiveFillModel);
 impl_fill_model_pymethods!(MarketHoursFillModel);
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl CompetitionAwareFillModel {
     /// Fill model that reduces available liquidity by a factor to simulate market competition.
     #[new]

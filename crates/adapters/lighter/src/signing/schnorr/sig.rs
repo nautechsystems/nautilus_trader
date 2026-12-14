@@ -269,6 +269,7 @@ mod tests {
             s: Scalar::ONE,
             e: Scalar::ONE,
         };
+
         assert!(
             !pk.verify(Fp5::ZERO, &sig),
             "verify must fail when pk does not decode",
@@ -295,10 +296,12 @@ mod tests {
     ) {
         let canon = Scalar::ONE;
         let non_canon = non_canonical_scalar();
+
         let sig = Signature {
             s: if s_canonical { canon } else { non_canon },
             e: if e_canonical { canon } else { non_canon },
         };
+
         assert_eq!(sig.is_canonical(), expected);
     }
 
@@ -443,10 +446,12 @@ mod tests {
     #[rstest]
     fn verify_under_neutral_pubkey_returns_false() {
         let pk = PublicKey::from_fp5(Fp5::ZERO);
+
         let sig = Signature {
             s: Scalar::ONE,
             e: Scalar::ONE,
         };
+
         assert!(
             !pk.verify(Fp5::from_u64s_reduce([1, 2, 3, 4, 5]), &sig),
             "verify under neutral pk must return false for an unrelated sig",

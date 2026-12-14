@@ -43,6 +43,8 @@ use crate::models::{
     fill::{FillModel, is_price_tradable},
 };
 
+const MAX_SIGNIFICANT_FIGURES_SPREAD_OFFSET: i32 = 128;
+
 impl OrderMatchingEngine {
     pub(super) fn reject_spread_order(&mut self, order: &OrderAny) -> bool {
         if !self.instrument.is_spread() || !self.config.liquidity_consumption {
@@ -138,12 +140,6 @@ impl OrderMatchingEngine {
             self.cancel_order(order, None);
             return Ok(());
         }
-
-        let venue_position_id = if self.oms_type == OmsType::Netting {
-            None
-        } else {
-            venue_position_id
-        };
 
         let total_filled = self.engine_filled_qty(order);
 
@@ -652,6 +648,9 @@ impl OrderMatchingEngine {
 
         self.cache.borrow().try_account(&account_id)?;
         let mut fills = Vec::with_capacity(leg_tuples.len());
+        let strategy_id = order.strategy_id();
+        let external_netting =
+            strategy_id.is_external() && self.fill_oms_type(strategy_id) == OmsType::Netting;
 
         for (leg_position, (leg_instrument_id, ratio)) in leg_tuples.iter().enumerate() {
             let leg_price = leg_prices[leg_instrument_id];
@@ -727,10 +726,22 @@ impl OrderMatchingEngine {
                 order.client_order_id(),
                 leg_instrument_id.symbol
             ))?;
-            anyhow::ensure!(
-                !self.cache.borrow().order_exists(&client_order_id),
-                "Spread leg client order ID {client_order_id} already belongs to an order",
-            );
+
+            {
+                let cache = self.cache.borrow();
+                anyhow::ensure!(
+                    !cache.order_exists(&client_order_id),
+                    "Spread leg client order ID {client_order_id} already belongs to an order",
+                );
+                anyhow::ensure!(
+                    !external_netting
+                        || cache.position_id(&client_order_id).is_some()
+                        || cache
+                            .external_netting_position_id(*leg_instrument_id, account_id)
+                            .is_some(),
+                    "No EXTERNAL NETTING position route for spread leg {leg_instrument_id}/{account_id}",
+                );
+            }
 
             let underlying_px = self.fee_underlying_price(&leg_instrument)?;
 
@@ -1470,30 +1481,30 @@ impl OrderMatchingEngine {
             return Ok(());
         }
 
-        let [left_increment, right_increment] =
-            pair.map(|(id, _)| Self::spread_leg_fixed_increment(&legs[&id].instrument));
-        let [left_increment, right_increment] = [left_increment?, right_increment?];
-
-        let (search_id, solve_id) = if left_increment.is_none() {
-            (pair[0].0, pair[1].0)
-        } else if right_increment.is_none() {
-            (pair[1].0, pair[0].0)
-        } else {
-            return Ok(());
+        let [left, right] = pair.map(|(id, _)| Self::spread_leg_grid(&legs[&id].instrument));
+        let (index, max_offset) = match (left?, right?) {
+            (SpreadLegGrid::Finite, _) => (0, i32::MAX),
+            (_, SpreadLegGrid::Finite) => (1, i32::MAX),
+            (SpreadLegGrid::SignificantFigures, _) => (0, MAX_SIGNIFICANT_FIGURES_SPREAD_OFFSET),
+            (_, SpreadLegGrid::SignificantFigures) => (1, MAX_SIGNIFICANT_FIGURES_SPREAD_OFFSET),
+            _ => return Ok(()),
         };
 
-        let Some(search) =
+        let search_id = pair[index].0;
+        let solve_id = pair[1 - index].0;
+
+        if let Some(search) =
             SpreadPriceSearch::new(prices, legs, leg_tuples, search_id, solve_id, target)
-        else {
-            return Ok(());
-        };
+        {
+            Self::search_spread_price_ladder(&search, max_offset, best);
+        }
 
-        Self::search_spread_price_ladder(&search, best);
         Ok(())
     }
 
     fn search_spread_price_ladder(
         search: &SpreadPriceSearch<'_>,
+        max_offset: i32,
         best: &mut Option<(Decimal, IndexMap<InstrumentId, Price>)>,
     ) {
         let SpreadLegReference {
@@ -1506,8 +1517,7 @@ impl OrderMatchingEngine {
             return;
         };
 
-        let mut offset = 0_i32;
-        loop {
+        for offset in 0..=max_offset {
             let bid = instrument.next_bid_price(value, offset);
             let ask = instrument.next_ask_price(value, offset);
             if (bid.is_none() && ask.is_none())
@@ -1517,12 +1527,6 @@ impl OrderMatchingEngine {
             }
 
             Self::search_spread_price_offset(search, [bid, ask], best);
-
-            let Some(next) = offset.checked_add(1) else {
-                break;
-            };
-
-            offset = next;
         }
     }
 
@@ -1690,8 +1694,17 @@ impl OrderMatchingEngine {
     }
 
     fn spread_leg_fixed_increment(instrument: &InstrumentAny) -> anyhow::Result<Option<Decimal>> {
+        Ok(match Self::spread_leg_grid(instrument)? {
+            SpreadLegGrid::Fixed(increment) => Some(increment),
+            SpreadLegGrid::Finite | SpreadLegGrid::SignificantFigures => None,
+        })
+    }
+
+    fn spread_leg_grid(instrument: &InstrumentAny) -> anyhow::Result<SpreadLegGrid> {
         let Some(name) = instrument.tick_scheme() else {
-            return Ok(Some(instrument.price_increment().as_decimal()));
+            return Ok(SpreadLegGrid::Fixed(
+                instrument.price_increment().as_decimal(),
+            ));
         };
 
         let scheme = get_tick_scheme(name.as_str()).ok_or_else(|| {
@@ -1702,9 +1715,10 @@ impl OrderMatchingEngine {
         })?;
 
         Ok(match scheme {
-            TickScheme::Fixed(scheme) => Some(scheme.tick().as_decimal()),
-            TickScheme::Crypto => Some(Decimal::new(1, 2)),
-            TickScheme::Tiered(_) | TickScheme::Betfair => None,
+            TickScheme::Fixed(scheme) => SpreadLegGrid::Fixed(scheme.tick().as_decimal()),
+            TickScheme::Crypto => SpreadLegGrid::Fixed(Decimal::new(1, 2)),
+            TickScheme::Tiered(_) | TickScheme::Betfair => SpreadLegGrid::Finite,
+            TickScheme::SignificantFigures => SpreadLegGrid::SignificantFigures,
         })
     }
 
@@ -1818,6 +1832,12 @@ impl OrderMatchingEngine {
         );
         instrument.try_normalize_price(price).map_err(Into::into)
     }
+}
+
+enum SpreadLegGrid {
+    Fixed(Decimal),
+    Finite,
+    SignificantFigures,
 }
 
 struct SpreadLegReference {

@@ -145,6 +145,7 @@ impl RequestInstruments {
         params: Option<Params>,
     ) -> Self {
         check_client_id_or_venue(&client_id, &venue);
+
         Self {
             start,
             end,
@@ -620,6 +621,7 @@ impl RequestJoin {
         correlation_id: Option<UUID4>,
     ) -> Self {
         assert!(!request_ids.is_empty(), "request_ids must not be empty");
+
         Self {
             request_ids,
             start,
@@ -785,6 +787,7 @@ mod tests {
             ts_init,
             params.clone(),
         );
+
         let mut serialized = serde_json::to_value(&request).unwrap();
         serialized["bar_types"] = serde_json::to_value([first, second, first]).unwrap();
         let decoded: RequestBars = serde_json::from_value(serialized.clone()).unwrap();

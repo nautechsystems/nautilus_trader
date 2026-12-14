@@ -29,8 +29,8 @@ use crate::{
     python::statistic::statistic_from_pyobject,
 };
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl PortfolioAnalyzer {
     /// Analyzes portfolio performance and calculates various statistics.
     ///
@@ -126,14 +126,6 @@ impl PortfolioAnalyzer {
     #[pyo3(name = "add_position_return")]
     fn py_add_position_return(&mut self, timestamp: u64, value: f64) {
         self.add_position_return(UnixNanos::from(timestamp), value);
-    }
-
-    /// Records a return at a specific timestamp.
-    ///
-    /// This is a backward-compatible alias for `Self.add_position_return`.
-    #[pyo3(name = "add_return")]
-    fn py_add_return(&mut self, timestamp: u64, value: f64) {
-        self.add_return(UnixNanos::from(timestamp), value);
     }
 
     /// Resets all analysis data to initial state.

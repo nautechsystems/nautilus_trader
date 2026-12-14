@@ -35,6 +35,7 @@ fn make_state() -> [Fp; WIDTH] {
     for (i, slot) in state.iter_mut().enumerate() {
         *slot = Fp::from_u64_reduce(0x9e37_79b9_7f4a_7c15_u64.wrapping_mul(i as u64 + 1));
     }
+
     state
 }
 
@@ -68,6 +69,7 @@ fn bench_hash_no_pad(c: &mut Criterion) {
             b.iter(|| black_box(hash_no_pad(black_box(&input))));
         });
     }
+
     group.finish();
 }
 
@@ -80,6 +82,7 @@ fn bench_hash_to_quintic_extension(c: &mut Criterion) {
             b.iter(|| hash_to_quintic_extension(black_box(&input)));
         });
     }
+
     group.finish();
 }
 

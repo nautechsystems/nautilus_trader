@@ -183,6 +183,7 @@ impl CacheDatabaseAdapter for TestCacheDatabase {
     }
 
     fn flush(&mut self) -> anyhow::Result<()> {
+        self.control.record("database.flush");
         Ok(())
     }
 

@@ -377,7 +377,7 @@ def gen_modify_order(lib: ctypes.CDLL, ctx: dict, fields: dict) -> dict:
         fields.get("self_trade_equality_mode", SELF_TRADE_EQUALITY_ACCOUNT_INDEX),
         fields["skip_nonce"],
         ctx["nonce"],
-        0,  # NIL_ORDER_VERSION: not a hash element, selects unversioned modify
+        fields.get("order_version", 0),
         ctx["api_key_index"],
         ctx["account_index"],
     )
@@ -727,6 +727,46 @@ def build_cancel_all_vectors(lib: ctypes.CDLL, base_ctx: dict) -> list[dict]:
             "time_in_force": time_in_force,
             "scheduled_time_ms": scheduled_time_ms,
             "cancel_all_market_index": 255,
+            "skip_nonce": 0,
+        }
+
+        decoded = gen_cancel_all_orders(lib, ctx, fields)
+        vectors.append(build_vector("cancel_all_orders", ctx, fields, decoded))
+    return vectors
+
+
+def build_order_attributes_vectors(lib: ctypes.CDLL, base_ctx: dict) -> list[dict]:
+    """
+    Generate versioned modifications and immediate market-filtered cancellations.
+    """
+    vectors = []
+    for version, integrator in ((42, 0), (173, 723_813), ((1 << 48) - 1, 0)):
+        ctx = {**base_ctx, "nonce": 80 + len(vectors)}
+
+        fields = {
+            "market_index": 4098,
+            "index": 129678,
+            "base_amount": 100,
+            "price": 238_116,
+            "trigger_price": 0,
+            "integrator_account_index": integrator,
+            "integrator_taker_fee": 0,
+            "integrator_maker_fee": 0,
+            "skip_nonce": 0,
+            "order_version": version,
+        }
+
+        vectors.append(
+            build_vector("modify_order", ctx, fields, gen_modify_order(lib, ctx, fields)),
+        )
+
+    for market in (0, 4098, 255, (1 << 48) - 1):
+        ctx = {**base_ctx, "nonce": 80 + len(vectors)}
+
+        fields = {
+            "time_in_force": 0,
+            "scheduled_time_ms": 0,
+            "cancel_all_market_index": market,
             "skip_nonce": 0,
         }
 

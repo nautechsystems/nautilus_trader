@@ -58,7 +58,7 @@ pub fn decode_instrument_def_msg(
         return Ok(None);
     }
 
-    match msg.instrument_class as u8 as char {
+    match char::from(msg.instrument_class.to_ne_bytes()[0]) {
         'K' => Ok(Some(InstrumentAny::Equity(decode_equity(
             msg,
             instrument_id,
@@ -515,7 +515,9 @@ pub fn decode_option_spread(
 }
 
 pub(crate) fn skip_glbx_outright_without_multiplier(msg: &dbn::InstrumentDefMsg) -> bool {
-    if matches!(msg.instrument_class as u8, b'F' | b'C' | b'P') && glbx_multiplier_is_missing(msg) {
+    if matches!(msg.instrument_class.to_ne_bytes()[0], b'F' | b'C' | b'P')
+        && glbx_multiplier_is_missing(msg)
+    {
         let raw_symbol = msg.raw_symbol().unwrap_or_default();
         let instrument_id = msg.hd.instrument_id;
         log::warn!(

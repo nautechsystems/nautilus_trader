@@ -5786,7 +5786,7 @@ async fn test_instrument_status_updates_do_not_overlap(#[case] poll_first: bool)
     };
 
     let mut previous_non_trading = None;
-    let refresh = BinanceFuturesDataClient::refresh_instrument_catalog(
+    let refresh = BinanceFuturesDataClient::refresh_instrument_cache(
         &client.http_client,
         &client.config.instrument_provider,
         &client.instruments,
@@ -5894,7 +5894,7 @@ async fn test_instrument_status_updates_do_not_overlap(#[case] poll_first: bool)
 
     assert_eq!(statuses.len(), 3);
 
-    // The poll may remove BTC before the explicit request adds ETH to the catalog
+    // The poll may remove BTC before the explicit request adds ETH to the instrument cache
     if !poll_first && statuses[1].instrument_id == btc {
         changes.swap(1, 2);
     }

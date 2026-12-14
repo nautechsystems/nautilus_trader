@@ -64,6 +64,7 @@ impl SubscribeCustomData {
         params: Option<Params>,
     ) -> Self {
         check_client_id_or_venue(&client_id, &venue);
+
         Self {
             client_id,
             venue,
@@ -119,6 +120,7 @@ impl SubscribeInstrument {
             .into_instrument_ids()
             .expect("invalid instrument identifier list");
         check_client_id_or_venue(&client_id, &venue);
+
         Self {
             instrument_ids,
             client_id,
@@ -251,6 +253,7 @@ impl SubscribeBookDeltas {
             .into_instrument_ids()
             .expect("invalid instrument identifier list");
         check_client_id_or_venue(&client_id, &venue);
+
         Self {
             instrument_ids,
             book_type,
@@ -350,6 +353,7 @@ impl SubscribeBookDepth {
             .into_instrument_ids()
             .expect("invalid instrument identifier list");
         check_client_id_or_venue(&client_id, &venue);
+
         Self {
             instrument_ids,
             book_type,
@@ -441,6 +445,7 @@ impl SubscribeBookSnapshots {
             .into_instrument_ids()
             .expect("invalid instrument identifier list");
         check_client_id_or_venue(&client_id, &venue);
+
         Self {
             instrument_ids,
             book_type,
@@ -533,6 +538,7 @@ impl SubscribeQuotes {
             .into_instrument_ids()
             .expect("invalid instrument identifier list");
         check_client_id_or_venue(&client_id, &venue);
+
         Self {
             instrument_ids,
             client_id,
@@ -656,6 +662,7 @@ impl SubscribeTrades {
             .into_instrument_ids()
             .expect("invalid instrument identifier list");
         check_client_id_or_venue(&client_id, &venue);
+
         Self {
             instrument_ids,
             client_id,
@@ -740,6 +747,7 @@ impl SubscribeBars {
     ) -> Self {
         let bar_types = bar_types.into_bar_types().expect("invalid bar type list");
         check_client_id_or_venue(&client_id, &venue);
+
         Self {
             bar_types,
             client_id,
@@ -824,6 +832,7 @@ impl SubscribeMarkPrices {
             .into_instrument_ids()
             .expect("invalid instrument identifier list");
         check_client_id_or_venue(&client_id, &venue);
+
         Self {
             instrument_ids,
             client_id,
@@ -910,6 +919,7 @@ impl SubscribeIndexPrices {
             .into_instrument_ids()
             .expect("invalid instrument identifier list");
         check_client_id_or_venue(&client_id, &venue);
+
         Self {
             instrument_ids,
             client_id,
@@ -996,6 +1006,7 @@ impl SubscribeFundingRates {
             .into_instrument_ids()
             .expect("invalid instrument identifier list");
         check_client_id_or_venue(&client_id, &venue);
+
         Self {
             instrument_ids,
             client_id,
@@ -1082,6 +1093,7 @@ impl SubscribeInstrumentStatus {
             .into_instrument_ids()
             .expect("invalid instrument identifier list");
         check_client_id_or_venue(&client_id, &venue);
+
         Self {
             instrument_ids,
             client_id,
@@ -1168,6 +1180,7 @@ impl SubscribeOptionGreeks {
             .into_instrument_ids()
             .expect("invalid instrument identifier list");
         check_client_id_or_venue(&client_id, &venue);
+
         Self {
             instrument_ids,
             client_id,
@@ -1254,6 +1267,7 @@ impl SubscribeInstrumentClose {
             .into_instrument_ids()
             .expect("invalid instrument identifier list");
         check_client_id_or_venue(&client_id, &venue);
+
         Self {
             instrument_ids,
             client_id,

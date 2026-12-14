@@ -961,6 +961,81 @@ async fn failed_websocket_connect_leaves_instrument_request_admission_open() {
 }
 
 #[tokio::test]
+async fn in_flight_instrument_request_survives_fatal_lifecycle_recovery() {
+    tokio::time::timeout(Duration::from_secs(8), async {
+        let peer = Peer::new().await;
+        let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
+        let id = ids()[0];
+        let mut client = KalshiDataClient::new(
+            *KALSHI_CLIENT_ID,
+            peer.config.clone(),
+            vec![id],
+            sender.into(),
+        )
+        .unwrap();
+        client.connect().await.unwrap();
+        assert_eq!(definition(&mut events).await.id, id);
+        let baseline = peer.requests.load(Ordering::SeqCst);
+
+        peer.revision.store(100, Ordering::SeqCst);
+        let correlation_id = UUID4::new();
+        client
+            .request_instrument(RequestInstrument::new(
+                id,
+                None,
+                None,
+                None,
+                correlation_id,
+                UnixNanos::from(1),
+                None,
+            ))
+            .unwrap();
+        peer.wait_requests(baseline + 1).await;
+
+        peer.revision.store(99, Ordering::SeqCst);
+        peer.actions
+            .send((
+                "raw".into(),
+                serde_json::json!({
+                    "type": "market_lifecycle_v2",
+                    "sid": 1,
+                    "seq": 1,
+                    "msg": {
+                        "market_ticker": id.symbol.as_str(),
+                        "event_type": "activated",
+                    },
+                }),
+            ))
+            .unwrap();
+        nautilus_common::testing::wait_until_async(
+            || async { client.is_disconnected() },
+            Duration::from_secs(3),
+        )
+        .await;
+        assert_eq!(peer.requests.load(Ordering::SeqCst), baseline + 4);
+        assert!(events.try_recv().is_err());
+
+        peer.revision.store(1, Ordering::SeqCst);
+        peer.release.notify_waiters();
+        let instrument = definition(&mut events).await;
+        assert_eq!(instrument.id, id);
+        assert_eq!(instrument.description.unwrap().as_str(), "revision-1");
+
+        let DataEvent::Response(DataResponse::Instrument(response)) = events.recv().await.unwrap()
+        else {
+            panic!("expected correlated REST instrument response");
+        };
+
+        assert_eq!(response.correlation_id, correlation_id);
+        assert_eq!(response.client_id, *KALSHI_CLIENT_ID);
+        assert_eq!(response.data.id(), id);
+        client.disconnect().await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn book_stream_recovers_gaps_without_false_multi_market_or_control_gaps() {
     tokio::time::timeout(Duration::from_secs(12), async {
         let mut peer = Peer::new().await;

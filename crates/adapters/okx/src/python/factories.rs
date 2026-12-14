@@ -22,8 +22,8 @@ use crate::{
     factories::{OKXDataClientFactory, OKXExecutionClientFactory},
 };
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl OKXDataClientFactory {
     /// Factory for creating OKX data clients.
     #[new]
@@ -37,8 +37,8 @@ impl OKXDataClientFactory {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl OKXExecutionClientFactory {
     /// Factory for creating OKX execution clients.
     #[new]

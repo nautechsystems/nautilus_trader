@@ -167,14 +167,17 @@ impl<'a> Parser<'a> {
             }
 
             self.advance();
+
             let next_min_precedence = if right_associative {
                 precedence
             } else {
                 precedence + 1
             };
+
             let child_syntax_depth = Self::next_syntax_depth(syntax_depth)?;
             let right = self.parse_expression(next_min_precedence, child_syntax_depth)?;
             let depth = Self::parent_depth(parsed.depth.max(right.depth))?;
+
             parsed = ParsedExpr {
                 expr: Expr::Binary {
                     left: Box::new(parsed.expr),

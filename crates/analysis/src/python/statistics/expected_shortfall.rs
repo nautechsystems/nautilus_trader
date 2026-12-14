@@ -22,8 +22,8 @@ use pyo3::prelude::*;
 use super::transform_returns;
 use crate::{statistic::PortfolioStatistic, statistics::expected_shortfall::ExpectedShortfall};
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl ExpectedShortfall {
     /// Calculates the historical Expected Shortfall (Conditional Value at Risk) of
     /// portfolio returns.

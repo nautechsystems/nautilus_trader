@@ -2975,8 +2975,8 @@ async fn test_request_order_status_reports_calls_both_endpoints() {
         "Should have 3 orders total (respecting limit)"
     );
     // At minimum we should see the first 2 realtime orders from USDT
-    assert!(order_ids.contains(&"open-order-1-USDT".to_string()));
-    assert!(order_ids.contains(&"open-order-2-USDT".to_string()));
+    assert!(order_ids.iter().any(|i| i == "open-order-1-USDT"));
+    assert!(order_ids.iter().any(|i| i == "open-order-2-USDT"));
 }
 
 #[rstest]
@@ -3359,20 +3359,20 @@ async fn test_request_order_status_reports_combines_orders_from_each_settle_coin
     );
 
     assert!(
-        order_ids.contains(&"open-order-1-USDT".to_string()),
+        order_ids.iter().any(|i| i == "open-order-1-USDT"),
         "Should contain open-order-1-USDT from USDT settle coin"
     );
     assert!(
-        order_ids.contains(&"open-order-2-USDT".to_string()),
+        order_ids.iter().any(|i| i == "open-order-2-USDT"),
         "Should contain open-order-2-USDT from USDT settle coin"
     );
 
     assert!(
-        order_ids.contains(&"open-order-1-USDC".to_string()),
+        order_ids.iter().any(|i| i == "open-order-1-USDC"),
         "Should contain open-order-1-USDC from USDC settle coin"
     );
     assert!(
-        order_ids.contains(&"open-order-2-USDC".to_string()),
+        order_ids.iter().any(|i| i == "open-order-2-USDC"),
         "Should contain open-order-2-USDC from USDC settle coin"
     );
 }
@@ -5351,7 +5351,6 @@ async fn test_request_order_status_reports_tp_sl_orders() {
     assert!(sl_report.reduce_only);
 }
 
-// -------------------------------------------------------------------------------------------------
 // User API endpoints (/v5/user/*) wire-up tests
 //
 // These tests verify the client-layer wiring of the user-management endpoints:
@@ -5362,7 +5361,6 @@ async fn test_request_order_status_reports_tp_sl_orders() {
 //   - responses decode into the typed DTOs.
 // Deserialization details are covered by the unit tests in
 // `src/http/models.rs` and are not duplicated here.
-// -------------------------------------------------------------------------------------------------
 
 #[derive(Clone, Default)]
 struct UserApiCapture {
@@ -6039,10 +6037,6 @@ async fn test_fetch_all_sub_api_keys_walks_cursor() {
     );
 }
 
-// -------------------------------------------------------------------------------------------------
-// Withdrawal endpoints (/v5/asset/withdraw/*) tests
-// -------------------------------------------------------------------------------------------------
-
 #[derive(Clone, Default)]
 struct WithdrawServerState {
     bodies: Arc<tokio::sync::Mutex<Vec<Value>>>,
@@ -6105,9 +6099,20 @@ async fn handle_withdraw_query_record(
     }
     let query = uri.query().unwrap_or_default().to_string();
     state.record_queries.lock().await.push(query.clone());
-
     if !query.contains("cursor=") || *state.repeat_cursor.lock().await {
-        return Json(load_test_data("http_get_withdraw_query_record.json")).into_response();
+        let mut response =
+            Json(load_test_data("http_get_withdraw_query_record.json")).into_response();
+
+        if *state.exhaust_quota.lock().await {
+            response
+                .headers_mut()
+                .insert("X-Bapi-Limit", "300".parse().unwrap());
+            response
+                .headers_mut()
+                .insert("X-Bapi-Limit-Status", "0".parse().unwrap());
+        }
+
+        return response;
     }
 
     Json(json!({
@@ -6326,6 +6331,40 @@ async fn test_withdraw_without_request_id_cancels_while_waiting_for_quota() {
 
     assert!(matches!(result, Err(BybitHttpError::Canceled(_))));
     assert_eq!(state.bodies.lock().await.len(), 1);
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_get_withdrawal_records_completes_after_waiting_for_quota() {
+    let (addr, state) = start_withdraw_server(0).await;
+    *state.exhaust_quota.lock().await = true;
+    let client = BybitRawHttpClient::with_credentials(
+        "test_api_key".to_string(),
+        "test_api_secret".to_string(),
+        Some(format!("http://{addr}")),
+        60,
+        0,
+        1000,
+        10_000,
+        5_000,
+        None,
+    )
+    .unwrap();
+    let params = BybitWithdrawalRecordsParamsBuilder::default()
+        .limit(2)
+        .build()
+        .unwrap();
+    client.get_withdrawal_records(&params).await.unwrap();
+
+    tokio::time::pause();
+    let mut request = std::pin::pin!(client.get_withdrawal_records(&params));
+    assert!(futures_util::poll!(&mut request).is_pending());
+    tokio::time::advance(Duration::from_mins(1)).await;
+    tokio::time::resume();
+
+    let response = request.await.unwrap();
+    assert_eq!(response.result.rows.len(), 2);
+    assert_eq!(*state.record_queries.lock().await, ["limit=2", "limit=2"]);
 }
 
 #[rstest]

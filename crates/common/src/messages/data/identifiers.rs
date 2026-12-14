@@ -344,18 +344,31 @@ mod sealed {
     pub trait Sealed {}
 
     impl Sealed for InstrumentId {}
+
     impl Sealed for &InstrumentId {}
+
     impl Sealed for Vec<InstrumentId> {}
+
     impl Sealed for &Vec<InstrumentId> {}
+
     impl Sealed for &[InstrumentId] {}
+
     impl<const N: usize> Sealed for [InstrumentId; N] {}
+
     impl<const N: usize> Sealed for &[InstrumentId; N] {}
+
     impl Sealed for BarType {}
+
     impl Sealed for &BarType {}
+
     impl Sealed for Vec<BarType> {}
+
     impl Sealed for &Vec<BarType> {}
+
     impl Sealed for &[BarType] {}
+
     impl<const N: usize> Sealed for [BarType; N] {}
+
     impl<const N: usize> Sealed for &[BarType; N] {}
 }
 

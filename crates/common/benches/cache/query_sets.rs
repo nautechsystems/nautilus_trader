@@ -34,6 +34,7 @@ fn build_populated_cache() -> Cache {
     for order in orders {
         cache.add_order(order, None, None, false).unwrap();
     }
+
     cache
 }
 
@@ -91,11 +92,13 @@ fn bench_count_methods(c: &mut Criterion) {
             black_box(cache.orders_total_count(None, None, None, None, None));
         });
     });
+
     group.bench_function("orders_total_count venue", |b| {
         b.iter(|| {
             black_box(cache.orders_total_count(Some(&venue), None, None, None, None));
         });
     });
+
     group.bench_function("orders_total_count venue + instrument", |b| {
         b.iter(|| {
             black_box(cache.orders_total_count(Some(&venue), Some(&instrument), None, None, None));
@@ -108,11 +111,13 @@ fn bench_count_methods(c: &mut Criterion) {
             black_box(cache.orders_active_local_count(None, None, None, None, None));
         });
     });
+
     group.bench_function("orders_active_local_count venue", |b| {
         b.iter(|| {
             black_box(cache.orders_active_local_count(Some(&venue), None, None, None, None));
         });
     });
+
     group.bench_function("orders_active_local_count venue + instrument", |b| {
         b.iter(|| {
             black_box(cache.orders_active_local_count(
@@ -131,6 +136,7 @@ fn bench_count_methods(c: &mut Criterion) {
             black_box(cache.orders_open_count(None, None, None, None, None));
         });
     });
+
     group.bench_function("orders_open_count empty bucket venue + instrument", |b| {
         b.iter(|| {
             black_box(cache.orders_open_count(Some(&venue), Some(&instrument), None, None, None));
@@ -154,11 +160,13 @@ fn bench_state_bucket_queries(c: &mut Criterion) {
             black_box(cache.client_order_ids_active_local(None, None, None, None));
         });
     });
+
     group.bench_function("client_order_ids_active_local venue", |b| {
         b.iter(|| {
             black_box(cache.client_order_ids_active_local(Some(&venue), None, None, None));
         });
     });
+
     group.bench_function("client_order_ids_active_local venue + instrument", |b| {
         b.iter(|| {
             black_box(cache.client_order_ids_active_local(
@@ -198,11 +206,13 @@ fn bench_has_methods(c: &mut Criterion) {
             black_box(cache.has_orders_active_local(None, None, None, None, None));
         });
     });
+
     group.bench_function("has_orders_active_local venue", |b| {
         b.iter(|| {
             black_box(cache.has_orders_active_local(Some(&venue), None, None, None, None));
         });
     });
+
     group.bench_function("has_orders_active_local venue + instrument", |b| {
         b.iter(|| {
             black_box(cache.has_orders_active_local(
@@ -221,6 +231,7 @@ fn bench_has_methods(c: &mut Criterion) {
             black_box(cache.has_orders_open(None, None, None, None, None));
         });
     });
+
     group.bench_function("has_orders_open empty bucket venue + instrument", |b| {
         b.iter(|| {
             black_box(cache.has_orders_open(Some(&venue), Some(&instrument), None, None, None));
@@ -244,11 +255,13 @@ fn bench_view_methods(c: &mut Criterion) {
             black_box(cache.client_order_ids_active_local_view(None, None, None, None));
         });
     });
+
     group.bench_function("client_order_ids_active_local_view venue", |b| {
         b.iter(|| {
             black_box(cache.client_order_ids_active_local_view(Some(&venue), None, None, None));
         });
     });
+
     group.bench_function(
         "client_order_ids_active_local_view venue + instrument",
         |b| {
@@ -284,6 +297,7 @@ fn bench_iter_methods(c: &mut Criterion) {
             );
         });
     });
+
     group.bench_function("iter_client_order_ids_active_local venue", |b| {
         b.iter(|| {
             black_box(
@@ -293,6 +307,7 @@ fn bench_iter_methods(c: &mut Criterion) {
             );
         });
     });
+
     group.bench_function(
         "iter_client_order_ids_active_local venue + instrument",
         |b| {

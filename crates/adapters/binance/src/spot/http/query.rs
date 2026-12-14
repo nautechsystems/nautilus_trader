@@ -958,7 +958,7 @@ pub struct BatchOrderItem {
 }
 
 impl BatchOrderItem {
-    /// Creates a batch order item from NewOrderParams.
+    /// Creates a batch order item from `NewOrderParams`.
     #[must_use]
     pub fn from_params(params: &NewOrderParams) -> Self {
         Self {

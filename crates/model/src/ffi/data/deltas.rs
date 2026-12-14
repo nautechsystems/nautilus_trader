@@ -46,16 +46,16 @@ pub unsafe extern "C" fn orderbook_deltas_new(
     Box::into_raw(Box::new(OrderBookDeltas::new(instrument_id, cloned_deltas)))
 }
 
+/// # Panics
+///
+/// Panics if `deltas` is null.
+///
 /// # Safety
 ///
 /// `deltas` must be a live owning pointer returned by [`orderbook_deltas_new`],
 /// [`orderbook_deltas_clone`], or
 /// [`orderbook_to_snapshot_deltas`](crate::ffi::orderbook::book::orderbook_to_snapshot_deltas), and
 /// must not be used after this call.
-///
-/// # Panics
-///
-/// Panics if `deltas` is null.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn orderbook_deltas_drop(deltas: *mut OrderBookDeltas) {
     abort_on_panic(|| {
@@ -144,6 +144,7 @@ mod tests {
     fn test_orderbook_deltas_new_clones_borrowed_buffer() {
         let delta = stub_delta();
         let mut caller_owned = vec![OrderBookDeltaFfi::from(delta)];
+
         let cvec = CVec {
             ptr: caller_owned.as_mut_ptr().cast(),
             len: caller_owned.len(),

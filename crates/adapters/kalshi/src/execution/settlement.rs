@@ -160,10 +160,6 @@ impl SettlementBarrier {
         self.observed = false;
     }
 
-    pub(super) fn is_observed(&self) -> bool {
-        self.observed
-    }
-
     pub(super) fn is_blocked(&self) -> bool {
         self.blocked
     }

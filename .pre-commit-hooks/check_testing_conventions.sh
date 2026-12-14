@@ -23,6 +23,9 @@ if ! command -v rg &> /dev/null; then
   exit 0
 fi
 
+# shellcheck source=.pre-commit-hooks/workspace_search.bash
+source "$(dirname "${BASH_SOURCE[0]}")/workspace_search.bash" || exit 1
+
 ################################################################################
 # Check Rust files for #[test] instead of #[rstest]
 ################################################################################
@@ -38,7 +41,7 @@ trap 'rm -f "$rust_results" "$aaa_results" "$python_results"' EXIT
 # Search for #[test] attribute in Rust files
 # We want to find standalone #[test], not #[tokio::test] or #[rstest]
 # Pattern: lines with #[test] but not #[test(...)] or #[tokio::test] or followed by #[rstest]
-rg -n '^\s*#\[test\]' crates --type rust 2> /dev/null > "$rust_results" || true
+rg_workspace -n '^\s*#\[test\]' crates --type rust 2> /dev/null > "$rust_results" || true
 
 while IFS=: read -r file line_num line_content; do
   # Skip empty lines
@@ -65,7 +68,7 @@ echo "Checking for AAA-style comments in Rust tests..."
 # Search for // Arrange, // Act, // Assert comments (standalone or with trailing content)
 # Pattern: lines starting with whitespace, then // followed by Arrange, Act, or Assert
 # We look for the standalone markers, not comments that happen to contain these words in context
-rg -n '^\s*//\s*(Arrange|Act|Assert)\s*($|:|\s*-)' crates --type rust 2> /dev/null > "$aaa_results" || true
+rg_workspace -n '^\s*//\s*(Arrange|Act|Assert)\s*($|:|\s*-)' crates --type rust 2> /dev/null > "$aaa_results" || true
 
 while IFS=: read -r file line_num line_content; do
   # Skip empty lines

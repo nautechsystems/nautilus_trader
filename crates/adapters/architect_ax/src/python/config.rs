@@ -23,8 +23,8 @@ use crate::{
     config::{AxDataClientConfig, AxExecutionClientConfig},
 };
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl AxDataClientConfig {
     /// Configuration for the AX Exchange live data client.
     #[new]
@@ -90,8 +90,8 @@ impl AxDataClientConfig {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl AxExecutionClientConfig {
     /// Configuration for the AX Exchange live execution client.
     #[new]

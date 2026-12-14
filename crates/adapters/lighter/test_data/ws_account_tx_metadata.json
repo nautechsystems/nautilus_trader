@@ -1,0 +1,30 @@
+{
+  "type": "update/account_tx",
+  "channel": "account_tx:7",
+  "txs": [
+    {
+      "hash": "abc123",
+      "status": 2,
+      "event_info": "{\"ae\":\"\"}",
+      "type": 17,
+      "account_index": 7,
+      "api_key_index": 4,
+      "nonce": 9,
+      "info": "{\"Nonce\":9}",
+      "transaction_index": 11,
+      "l1_address": "0x000000000000000000000000000000000000abcd",
+      "expire_at": 1700000995001,
+      "block_height": 1500002,
+      "queued_at": 1699999990003,
+      "executed_at": 0,
+      "sequence_index": 9007199254740993,
+      "parent_hash": "",
+      "transaction_time": 1700000000005019
+    },
+    {
+      "hash": "def456",
+      "status": 1,
+      "event_info": ""
+    }
+  ]
+}

@@ -26,7 +26,7 @@
 //! [`crate::websocket::client::LighterWebSocketClient`].
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, hash_map::Entry},
     future::Future,
     ops::ControlFlow,
     sync::{
@@ -138,13 +138,13 @@ use crate::{
         },
     },
     signing::{
-        auth_token::{build_auth_token_for, fresh_k},
-        curve::Scalar,
-        nonce::{NonceAllocation, NonceError},
+        auth_token::build_auth_token_for,
+        nonce::{NonceAllocation, NonceError, NonceManager},
         tx::{
             ApproveIntegratorTxInfo, CancelAllOrdersTxInfo, CancelOrderTxInfo,
-            CreateGroupedOrdersTxInfo, CreateOrderTxInfo, L2TxAttributes, ModifyOrderTxInfo,
-            OrderInfo, TxContext, TxInfoJson, UpdateLeverageTxInfo, sign_tx,
+            CreateGroupedOrdersTxInfo, CreateOrderTxInfo, L2TxAttributes, MAX_ORDER_VERSION,
+            ModifyOrderTxInfo, OrderInfo, TX_HASH_BYTES, TxContext, TxInfoJson, TxSigner,
+            UpdateLeverageTxInfo,
         },
     },
     websocket::{
@@ -158,7 +158,7 @@ use crate::{
             collect_order_while_pending, derive_market_order_price_ticks, evict_terminal_mappings,
             fills_for_order, lookup_create_order_status_report, nautilus_to_lighter_order_type,
             nautilus_to_lighter_tif, order_expiry_for, parse_http_order_to_report, price_to_ticks,
-            quantity_to_ticks, tx_hash_matches,
+            quantity_to_ticks, tx_hash_matches, validate_day_order_expiry,
         },
         messages::{
             AccountStream, ExecutionReport as LighterExecutionReport, LighterWsChannel,
@@ -177,6 +177,7 @@ use crate::{
 /// Default `expired_at` window applied to a signed tx if the order does not
 /// supply its own GTD expiry: 5 minutes from wall-clock at submission time.
 const DEFAULT_TX_EXPIRY_MS: i64 = 5 * 60 * 1_000;
+const TX_EXPIRY_CLOCK_MARGIN_MS: i64 = 5_000;
 
 /// Delay between venue lookups for an acknowledged order.
 const ACKED_ORDER_LOOKUP_DELAY: Duration = Duration::from_secs(2);
@@ -328,6 +329,7 @@ impl LighterExecutionClient {
             core.venue,
             config.settlement_currency(),
         ));
+
         let socket_factory = SocketControlFactory::new(core.client_id, Some(core.venue));
 
         // One transaction limiter shared across the HTTP and WebSocket sendTx
@@ -678,6 +680,7 @@ impl LighterExecutionClient {
         if let Err(e) = self.ws_handler_retained.finish().await {
             self.shutdown_errors.push(e.to_string());
         }
+
         Self::finish_owned_task(
             &mut self.ws_stream_handle,
             "execution consumer",
@@ -734,12 +737,14 @@ impl LighterExecutionClient {
 
         let stale = self.dispatch.take_pending_sendtx();
         warn_pending_sendtx_unknown(&stale, "session shutdown");
+        self.dispatch.clear_unanswered_creates();
         self.nonce_recovery_inflight.store(false, Ordering::Release);
 
         if !self.shutdown_errors.is_empty() {
             let errors = std::mem::take(&mut self.shutdown_errors);
             anyhow::bail!("Failed to terminate Lighter tasks: {}", errors.join("; "));
         }
+
         Ok(())
     }
 
@@ -834,6 +839,7 @@ impl LighterExecutionClient {
         let Some(credential) = &self.credential else {
             return Ok(());
         };
+
         self.nonce_ready_connection_epoch
             .store(NONCE_CONNECTION_EPOCH_UNAVAILABLE, Ordering::Release);
         let _refresh_guard = self.nonce_submission_gate.write().await;
@@ -885,6 +891,7 @@ impl LighterExecutionClient {
         let Some(credential) = &self.credential else {
             return None;
         };
+
         let account_index = credential.account_index();
 
         match tokio::time::timeout(
@@ -1046,19 +1053,22 @@ impl LighterExecutionClient {
             Ok(response) => response,
             Err(e) => {
                 if lighter_http_error_is_definite_api_rejection(&e) {
-                    let _ = self.dispatch.nonce_manager.ack_failure_if_latest(
-                        credential.account_index(),
-                        approval.api_key_index,
-                        approval.nonce,
+                    rollback_tx_dispatch(
+                        &self.dispatch,
+                        credential,
+                        approval.send_reservation.allocation,
                     );
                 }
+
                 approval.send_reservation.release();
+
                 let hint = if maker_only_check_failed {
                     " (maker-only pre-flight check failed earlier; venue may reject with 62007 \
                      if this key is maker-only)"
                 } else {
                     ""
                 };
+
                 return Err(anyhow::Error::new(e).context(format!(
                     "failed to submit Lighter integrator approval nonce={} api_key_index={}{hint}",
                     approval.nonce, approval.api_key_index,
@@ -1090,11 +1100,17 @@ impl LighterExecutionClient {
         credential: &Credential,
         integrator_account_index: u64,
     ) -> anyhow::Result<PreparedIntegratorApproval> {
-        let k = fresh_k()?;
+        let signer = credential.tx_signer()?;
         let ReservedTxContext {
             context,
             send_reservation,
         } = self.build_tx_context(credential)?;
+
+        let mut rollback_guard = TxDispatchGuard::new(
+            self.dispatch.clone(),
+            credential,
+            Some(send_reservation.allocation),
+        );
 
         let now_ms = (self.clock.get_time_ns().as_u64() as i64) / 1_000_000;
         let approval_expiry = now_ms.saturating_add(INTEGRATOR_AUTO_APPROVAL_MAX_TTL_MS);
@@ -1112,10 +1128,11 @@ impl LighterExecutionClient {
             skip_nonce: 0,
         };
 
-        let signed = sign_tx(&tx, self.config.chain_id(), &credential.private_key()?, k)?;
+        let signed = signer.sign(&tx, self.config.chain_id())?;
 
-        let tx_info = TxInfoJson::approve_integrator(&tx, &signed, "");
+        let tx_info = TxInfoJson::approve_integrator(&tx, &signed, "")?;
 
+        rollback_guard.disarm();
         Ok(PreparedIntegratorApproval {
             tx_info,
             nonce,
@@ -1133,6 +1150,7 @@ impl LighterExecutionClient {
             self.ws_client.clone(),
             Arc::clone(&self.ws_handler_retained),
         );
+
         ws_guard
             .client_mut()
             .connect_with_cancellation(self.cancellation_token.clone())
@@ -1161,7 +1179,6 @@ impl LighterExecutionClient {
                     .map_err(|e| anyhow::anyhow!("failed to set Lighter execution context: {e}"))?;
 
                 let channels = auth_token_rotation_channels(account_index);
-
                 for channel in channels {
                     ws_guard
                         .client_mut()
@@ -1189,7 +1206,6 @@ impl LighterExecutionClient {
             log::warn!("Lighter post-connect setup failed, tearing down WS: {e}");
             let ws_client = ws_guard.disarm();
             let mut rollback_errors = Vec::new();
-
             if let Err(e) = ws_client
                 .disconnect_with_task_retention(Arc::clone(&self.ws_handler_retained))
                 .await
@@ -1204,6 +1220,7 @@ impl LighterExecutionClient {
             if rollback_errors.is_empty() {
                 return Err(e);
             }
+
             return Err(e.context(format!(
                 "Lighter post-connect rollback failed: {}",
                 rollback_errors.join("; ")
@@ -1253,6 +1270,7 @@ impl LighterExecutionClient {
             credential: self.credential.clone(),
             submission_gate: Arc::clone(&self.nonce_submission_gate),
             ready_connection_epoch: Arc::clone(&self.nonce_ready_connection_epoch),
+            scheduled_cancel_notify: Arc::clone(&self.scheduled_cancel_notify),
             ws_client: ws_client.clone(),
             cancellation_token: self.cancellation_token.clone(),
             pending_tasks: pending_tasks_for_loop.clone(),
@@ -1312,7 +1330,7 @@ impl LighterExecutionClient {
                                                 &emitter,
                                                 &registry_for_loop,
                                                 account_id_for_loop,
-                                                trader_id,
+                                                account_index,
                                                 clock_for_loop.get_time_ns(),
                                             );
 
@@ -1478,7 +1496,10 @@ impl LighterExecutionClient {
 
                                 let refresh_guard = nonce_submission_gate.write().await;
                                 let disconnected_epoch = connection_epoch.saturating_sub(1);
-                                let stale = dispatch.drain_pending_sendtx(disconnected_epoch);
+                                let stale: Vec<_> = dispatch.pending_sendtx.lock().iter()
+                                    .filter(|pending| pending.connection_epoch == disconnected_epoch)
+                                    .cloned()
+                                    .collect();
                                 warn_pending_sendtx_unknown(&stale, "reconnect");
 
                                 if let Some(context) = &child_context {
@@ -1487,22 +1508,15 @@ impl LighterExecutionClient {
                                             spawn_order_probe(pending, context.clone(), true);
                                         }
                                     }
+                                    dispatch.retain_unanswered_creates(stale);
                                 }
 
                                 if let Some(credential) = &credential_for_loop {
-                                    match http_client_for_loop
-                                        .get_next_nonce(
-                                            credential.account_index(),
-                                            credential.api_key_index(),
-                                        )
-                                        .await
-                                    {
-                                        Ok(response) => {
-                                            dispatch.nonce_manager.refresh(
-                                                credential.account_index(),
-                                                credential.api_key_index(),
-                                                response.nonce,
-                                            );
+                                    match refresh_nonce_baseline(
+                                        &dispatch, &http_client_for_loop, credential, connection_epoch,
+                                        clock_for_loop.get_time_ns(),
+                                    ).await {
+                                        Ok(next_nonce) => {
                                             nonce_ready_connection_epoch
                                                 .store(connection_epoch, Ordering::Release);
                                             drop(refresh_guard);
@@ -1511,7 +1525,7 @@ impl LighterExecutionClient {
                                                 "Refreshed Lighter nonce after reconnect: \
                                                  account_index={}, next_nonce={}",
                                                 credential.account_index(),
-                                                response.nonce,
+                                                next_nonce,
                                             );
                                         }
                                         Err(e) => {
@@ -1528,18 +1542,22 @@ impl LighterExecutionClient {
                             Some(message @ (NautilusWsMessage::SendTxAck { .. } | NautilusWsMessage::SendTxBatchResult { .. })) => {
                                 let account_index = credential_for_loop.as_ref().map(|c| c.account_index());
                                 let acked = match message {
-                                    NautilusWsMessage::SendTxAck { connection_epoch, tx_hash, code } => {
+                                    NautilusWsMessage::SendTxAck { connection_epoch, tx_hash, code, .. } => {
                                         handle_send_tx_ack_for_connection(&dispatch, account_index, connection_epoch, code, tx_hash.as_deref()).into_iter().collect()
                                     }
-                                    NautilusWsMessage::SendTxBatchResult { connection_epoch, id, code, message, tx_hashes } => {
+                                    NautilusWsMessage::SendTxBatchResult { connection_epoch, id, code, message, tx_hashes, .. } => {
                                         let (acked, resync) = handle_send_tx_batch_result(
                                             &dispatch, &emitter, account_index, connection_epoch,
                                             clock_for_loop.get_time_ns(), &id, code, &message, &tx_hashes,
                                         );
 
-                                        if resync && ws_client.connection_epoch() == connection_epoch {
-                                            nonce_ready_connection_epoch.store(NONCE_CONNECTION_EPOCH_UNAVAILABLE, Ordering::Release);
-
+                                        if resync
+                                            && ws_client.connection_epoch() == connection_epoch
+                                            && nonce_ready_connection_epoch.swap(
+                                                NONCE_CONNECTION_EPOCH_UNAVAILABLE,
+                                                Ordering::AcqRel,
+                                            ) == connection_epoch
+                                        {
                                             nonce_refresh_retry.clone().spawn(connection_epoch);
                                         }
                                         acked
@@ -1565,7 +1583,8 @@ impl LighterExecutionClient {
                                             cancellation_token: cancellation_token.clone(),
                                             pending_tasks: pending_tasks_for_loop.clone(),
                                         },
-                                        false,
+                                        pending.nonce_hold_until.is_none()
+                                            && matches!(pending.kind, PendingSendTxKind::Create { .. }),
                                     );
                                 }
                             }
@@ -1604,32 +1623,26 @@ impl LighterExecutionClient {
                                         );
                                         continue;
                                     }
-                                    nonce_ready_connection_epoch.store(
+                                    if nonce_ready_connection_epoch.swap(
                                         NONCE_CONNECTION_EPOCH_UNAVAILABLE,
-                                        Ordering::Release,
-                                    );
+                                        Ordering::AcqRel,
+                                    ) != connection_epoch {
+                                        continue;
+                                    }
                                     let _refresh_guard = nonce_submission_gate.write().await;
 
-                                    match http_client_for_loop
-                                        .get_next_nonce(
-                                            credential.account_index(),
-                                            credential.api_key_index(),
-                                        )
-                                        .await
-                                    {
-                                        Ok(response) => {
-                                            dispatch.nonce_manager.refresh(
-                                                credential.account_index(),
-                                                credential.api_key_index(),
-                                                response.nonce,
-                                            );
+                                    match refresh_nonce_baseline(
+                                        &dispatch, &http_client_for_loop, credential, connection_epoch,
+                                        clock_for_loop.get_time_ns(),
+                                    ).await {
+                                        Ok(next_nonce) => {
                                             nonce_ready_connection_epoch
                                                 .store(connection_epoch, Ordering::Release);
                                             log::debug!(
                                                 "Hard-refreshed Lighter nonce after invalid-nonce \
                                                  rejection: account_index={}, next_nonce={}",
                                                 credential.account_index(),
-                                                response.nonce,
+                                                next_nonce,
                                             );
                                         }
                                         Err(e) => {
@@ -1761,6 +1774,7 @@ impl LighterExecutionClient {
                             delay.as_secs(),
                         );
                     }
+
                     next_refresh_delay = delay;
                 } else {
                     log::debug!("Lighter auth-token refresh task cancelled");
@@ -1768,6 +1782,7 @@ impl LighterExecutionClient {
                 }
             }
         })?;
+
         Ok(())
     }
 
@@ -1822,7 +1837,8 @@ impl LighterExecutionClient {
 
         let now_ns = self.clock.get_time_ns().as_u64() as i64;
         let expired_at = (now_ns / 1_000_000).saturating_add(DEFAULT_TX_EXPIRY_MS);
-        let send_reservation = send_reservation.with_nonce_ownership(nonce_guard, connection_epoch);
+        let send_reservation =
+            send_reservation.with_nonce_ownership(nonce_guard, connection_epoch, expired_at);
 
         let context = TxContext {
             account_index: credential.account_index(),
@@ -1842,42 +1858,17 @@ impl LighterExecutionClient {
             return;
         }
 
-        let inflight = Arc::clone(&self.nonce_recovery_inflight);
-        let http_client = self.http_client.clone();
-        let dispatch = self.dispatch.clone();
-        let nonce_submission_gate = Arc::clone(&self.nonce_submission_gate);
-        let account_index = credential.account_index();
-        let api_key_index = credential.api_key_index();
+        let recovery = recover_nonce_window(
+            self.http_client.clone(),
+            Arc::clone(&self.dispatch.nonce_manager),
+            Arc::clone(&self.nonce_submission_gate),
+            Arc::clone(&self.nonce_recovery_inflight),
+            credential.account_index(),
+            credential.api_key_index(),
+        );
 
         self.spawn_task("nonce_window_recovery", async move {
-            let _refresh_guard = nonce_submission_gate.write().await;
-            let result = http_client
-                .get_next_nonce(account_index, api_key_index)
-                .await;
-            inflight.store(false, Ordering::Release);
-
-            match result {
-                Ok(response) => {
-                    // Monotonic sync, not `refresh`: a hard reset could
-                    // reissue nonces already signed into in-flight txs.
-                    let _ = dispatch.nonce_manager.sync_from_venue(
-                        account_index,
-                        api_key_index,
-                        response.nonce,
-                    );
-                    log::debug!(
-                        "Resynced Lighter nonce baseline after skip-window exhaustion: \
-                         account_index={account_index}, api_key_index={api_key_index}, \
-                         next_nonce={}",
-                        response.nonce,
-                    );
-                }
-                Err(e) => {
-                    log::error!(
-                        "Failed to resync Lighter nonce after skip-window exhaustion: {e}",
-                    );
-                }
-            }
+            recovery.await;
             Ok(())
         });
     }
@@ -1905,6 +1896,7 @@ impl LighterExecutionClient {
         let slippage_bps = self.resolve_slippage_bps(params)?;
         let attributes = self.resolve_create_attributes(params)?;
         let instrument_id = order.instrument_id();
+
         let market_index = self.registry.market_index(&instrument_id).ok_or_else(|| {
             anyhow::anyhow!("no Lighter market_index registered for instrument {instrument_id}")
         })?;
@@ -1918,12 +1910,11 @@ impl LighterExecutionClient {
             order.time_in_force(),
             order.is_post_only(),
         )?;
-        let now_ms = (self.clock.get_time_ns().as_u64() / 1_000_000) as i64;
         let order_expiry = order_expiry_for(
             order.order_type(),
             &order.time_in_force(),
             order.expire_time(),
-            now_ms,
+            self.clock.get_time_ns(),
             self.config.use_gtd,
         )?;
 
@@ -1953,17 +1944,20 @@ impl LighterExecutionClient {
                             "no cached quote for {instrument_id}: subscribe to quotes before submitting MARKET orders",
                         )
                     })?;
+
                 let base = if is_buy {
                     quote.ask_price.as_decimal()
                 } else {
                     quote.bid_price.as_decimal()
                 };
+
                 derive_market_order_price_ticks(base, is_buy, price_precision, slippage_bps)?
             }
             OrderType::StopMarket | OrderType::MarketIfTouched => {
                 let trigger = order.trigger_price().ok_or_else(|| {
                     anyhow::anyhow!("{:?} orders require a trigger_price", order.order_type(),)
                 })?;
+
                 derive_market_order_price_ticks(
                     trigger.as_decimal(),
                     is_buy,
@@ -1999,6 +1993,7 @@ impl LighterExecutionClient {
                 order.trigger_price(),
             );
         }
+
         validate_order_amount(&instrument, order.quantity(), price_ticks, price_precision)?;
 
         Ok(CreateOrderPlan {
@@ -2158,7 +2153,6 @@ impl LighterExecutionClient {
                 anyhow::anyhow!("Lighter execution client cannot cancel without credentials")
             })
             .inspect_err(|e| self.deny_cancel_commands(cancels, e))?;
-
         if cancels.is_empty() {
             log::debug!("batch_cancel_orders called with empty cancel list");
             return Ok(());
@@ -2416,6 +2410,7 @@ impl LighterExecutionClient {
                 return;
             }
         };
+
         let PreparedModifyOrder {
             command_id,
             client_order_id,
@@ -2454,6 +2449,7 @@ impl LighterExecutionClient {
                 },
                 submitted_at: clock.get_time_ns(),
                 nonce,
+                nonce_hold_until: Some(send_reservation.expired_at),
                 nonce_allocation_id: send_reservation.allocation.id,
                 api_key_index,
                 tx_hash,
@@ -2463,11 +2459,17 @@ impl LighterExecutionClient {
             spawn_order_probe(&pending, probe_context, false);
 
             if let Err(e) = ws_client
-                .send_tx_on_connection(LighterTxType::ModifyOrder as u8, tx_info, connection_epoch)
+                .send_tx_on_connection(
+                    LighterTxType::ModifyOrder as u8,
+                    tx_info,
+                    Some(&pending.tx_hash),
+                    connection_epoch,
+                )
                 .await
             {
                 let failure = classify_lighter_ws_command_failure("modify_order", &e);
                 let reason = command_failure_reason(&failure);
+
                 if matches!(&failure, CommandFailure::Ambiguous(_)) {
                     log::warn!(
                         "Lighter modify_order dispatch outcome unknown for {client_order_id}: {reason}; \
@@ -2475,8 +2477,8 @@ impl LighterExecutionClient {
                     );
                 } else {
                     log::warn!("{reason} for {client_order_id}; diagnostic={e:?}");
-                    dispatch.remove_pending_sendtx_by_nonce(connection_epoch, nonce);
-                    rollback_tx_dispatch(&dispatch, &credential, None, nonce);
+                    dispatch.remove_pending_sendtx_by_hash(connection_epoch, &pending.tx_hash);
+                    rollback_tx_dispatch(&dispatch, &credential, send_reservation.allocation);
                     reject_modify_order(
                         &dispatch,
                         &emitter,
@@ -2487,6 +2489,7 @@ impl LighterExecutionClient {
                     );
                 }
             }
+
             send_reservation.release();
             Ok(())
         });
@@ -2539,12 +2542,14 @@ impl LighterExecutionClient {
     ) -> anyhow::Result<PreparedModifyOrder> {
         let plan = self.prepare_modify_order_plan(cmd)?;
         let context = self.fanout_dispatch_context(credential)?;
-        let k = fresh_k()?;
+        let signer = credential.tx_signer()?;
         let reserved = self.build_tx_context(credential)?;
-        context.sign_modify_order(&plan, reserved, k)
+        context.sign_modify_order(&plan, reserved, signer)
     }
 
     fn prepare_modify_order_plan(&self, cmd: &ModifyOrder) -> anyhow::Result<ModifyOrderPlan> {
+        let order_version = resolve_order_version(cmd.params.as_ref())?;
+
         let market_index = self
             .registry
             .market_index(&cmd.instrument_id)
@@ -2588,21 +2593,28 @@ impl LighterExecutionClient {
             "Lighter cannot modify an OTO child while it waits for parent execution"
         );
 
-        if order.parent_order_id().is_some() {
+        if order.parent_order_id().is_some() || order_version.is_some() {
             let bound = self
                 .dispatch
                 .order_identity(&cmd.client_order_id)
                 .and_then(|identity| identity.venue_order_id());
 
             let expected = bound.or_else(|| {
-                order
-                    .venue_order_id()
-                    .filter(|_| order.account_id() == Some(self.core.account_id))
+                order.venue_order_id().filter(|_| {
+                    order.account_id() == Some(self.core.account_id)
+                        && (order_version.is_none()
+                            || (!order.strategy_id().is_external() && !order.is_closed()))
+                })
             });
 
             anyhow::ensure!(
                 expected == Some(voi) && order.instrument_id() == cmd.instrument_id,
-                "Lighter modify does not match the known child order",
+                "Lighter modify does not match the known {}order",
+                if order.parent_order_id().is_some() {
+                    "child "
+                } else {
+                    ""
+                },
             );
         }
 
@@ -2622,6 +2634,7 @@ impl LighterExecutionClient {
                 let trigger = new_trigger.ok_or_else(|| {
                     anyhow::anyhow!("{:?} orders require a trigger_price", order.order_type())
                 })?;
+
                 let is_buy = matches!(order.order_side(), OrderSide::Buy);
                 let slippage_bps = self.resolve_slippage_bps(cmd.params.as_ref())?;
 
@@ -2678,6 +2691,7 @@ impl LighterExecutionClient {
                 "trigger_price `{new_trigger:?}` rounds to 0 ticks at precision {price_precision}",
             );
         }
+
         validate_order_amount(&instrument, new_qty, price_ticks, price_precision)?;
         self.dispatch.set_pending_modify_shape(
             cmd,
@@ -2699,7 +2713,12 @@ impl LighterExecutionClient {
                     .transpose()?
                     .flatten(),
             },
+            order_version,
         );
+
+        if order_version.is_some() {
+            self.dispatch.seed_order_restoration(order);
+        }
 
         Ok(ModifyOrderPlan {
             command_id: cmd.command_id,
@@ -2712,6 +2731,7 @@ impl LighterExecutionClient {
             base_amount,
             price: price_ticks,
             trigger_price: trigger_price_ticks,
+            order_version,
         })
     }
 
@@ -2752,7 +2772,7 @@ impl LighterExecutionClient {
             "initial_margin_fraction must be in 1..=10_000, was {initial_margin_fraction}",
         );
 
-        let k = fresh_k()?;
+        let signer = credential.tx_signer()?;
         let ReservedTxContext {
             context,
             mut send_reservation,
@@ -2762,8 +2782,12 @@ impl LighterExecutionClient {
 
         let captured_nonce = context.nonce;
         let captured_api_key_index = context.api_key_index;
-        let mut rollback_guard =
-            TxDispatchGuard::new(self.dispatch.clone(), credential, None, captured_nonce);
+
+        let mut rollback_guard = TxDispatchGuard::new(
+            self.dispatch.clone(),
+            credential,
+            Some(send_reservation.allocation),
+        );
 
         let tx = UpdateLeverageTxInfo {
             context,
@@ -2773,9 +2797,9 @@ impl LighterExecutionClient {
             skip_nonce: 0,
         };
 
-        let signed = sign_tx(&tx, self.config.chain_id(), &credential.private_key()?, k)?;
+        let signed = signer.sign(&tx, self.config.chain_id())?;
 
-        let tx_info_str = TxInfoJson::update_leverage(&tx, &signed);
+        let tx_info_str = TxInfoJson::update_leverage(&tx, &signed)?;
         let tx_info = serde_json::value::RawValue::from_string(tx_info_str)
             .context("failed to wrap signed Lighter update_leverage tx_info JSON")?;
 
@@ -2798,21 +2822,24 @@ impl LighterExecutionClient {
                 kind: PendingSendTxKind::Other,
                 submitted_at: clock.get_time_ns(),
                 nonce: captured_nonce,
+                nonce_hold_until: Some(send_reservation.expired_at),
                 nonce_allocation_id: send_reservation.allocation.id,
                 api_key_index: captured_api_key_index,
-                tx_hash: captured_tx_hash,
+                tx_hash: captured_tx_hash.clone(),
             });
 
             if let Err(e) = ws_client
                 .send_tx_on_connection(
                     LighterTxType::UpdateLeverage as u8,
                     tx_info,
+                    Some(&captured_tx_hash),
                     connection_epoch,
                 )
                 .await
             {
                 let failure = classify_lighter_ws_command_failure("update_leverage", &e);
                 let reason = command_failure_reason(&failure);
+
                 if matches!(&failure, CommandFailure::Ambiguous(_)) {
                     log::warn!(
                         "Lighter update_leverage dispatch outcome unknown for {instrument_id}: \
@@ -2820,10 +2847,11 @@ impl LighterExecutionClient {
                     );
                 } else {
                     log::error!("{reason} for {instrument_id}; diagnostic={e:?}");
-                    dispatch.remove_pending_sendtx_by_nonce(connection_epoch, captured_nonce);
-                    rollback_tx_dispatch(&dispatch, &credential, None, captured_nonce);
+                    dispatch.remove_pending_sendtx_by_hash(connection_epoch, &captured_tx_hash);
+                    rollback_tx_dispatch(&dispatch, &credential, send_reservation.allocation);
                 }
             }
+
             send_reservation.release();
             Ok(())
         });
@@ -2862,6 +2890,7 @@ fn emit_lighter_position_reports(
             None,
             None,
         );
+
         emitter.send_position_report(flat);
     }
 }
@@ -2887,6 +2916,7 @@ struct NonceRefreshRetry {
     credential: Option<Credential>,
     submission_gate: Arc<tokio::sync::RwLock<()>>,
     ready_connection_epoch: Arc<AtomicU64>,
+    scheduled_cancel_notify: Arc<tokio::sync::Notify>,
     ws_client: LighterWebSocketClient,
     cancellation_token: CancellationToken,
     pending_tasks: TaskSpawner,
@@ -2900,6 +2930,7 @@ impl NonceRefreshRetry {
             let Some(credential) = self.credential else {
                 return;
             };
+
             let mut retry_delay = NONCE_REFRESH_RETRY_INITIAL_DELAY;
 
             loop {
@@ -2927,29 +2958,25 @@ impl NonceRefreshRetry {
 
                 let result = tokio::select! {
                     () = self.cancellation_token.cancelled() => return,
-                    result = self.http_client.get_next_nonce(
-                        credential.account_index(),
-                        credential.api_key_index(),
+                    result = refresh_nonce_baseline(
+                        &self.dispatch, &self.http_client, &credential, connection_epoch,
+                        get_atomic_clock_realtime().get_time_ns(),
                     ) => result,
                 };
 
                 match result {
-                    Ok(response) => {
+                    Ok(next_nonce) => {
                         if self.ws_client.connection_epoch() != connection_epoch {
                             return;
                         }
-                        self.dispatch.nonce_manager.refresh(
-                            credential.account_index(),
-                            credential.api_key_index(),
-                            response.nonce,
-                        );
+
                         self.ready_connection_epoch
                             .store(connection_epoch, Ordering::Release);
+                        self.scheduled_cancel_notify.notify_one();
                         log::info!(
                             "Recovered Lighter nonce refresh: account_index={}, \
-                             connection_epoch={connection_epoch}, next_nonce={}",
+                             connection_epoch={connection_epoch}, next_nonce={next_nonce}",
                             credential.account_index(),
-                            response.nonce,
                         );
                         return;
                     }
@@ -3114,6 +3141,7 @@ struct TxSendSequencer {
 impl TxSendSequencer {
     fn new() -> Self {
         let (changed, _) = tokio::sync::watch::channel(0);
+
         Self {
             state: Arc::new(Mutex::new(TxSendSequencerState::default())),
             version: Arc::new(AtomicU64::new(0)),
@@ -3149,6 +3177,7 @@ impl TxSendSequencer {
             released: false,
             nonce_guard: None,
             connection_epoch: 0,
+            expired_at: 0,
         })
     }
 
@@ -3168,7 +3197,6 @@ impl TxSendSequencer {
 
     fn release(&self, key: TxSendKey, nonce: i64) {
         let mut state = self.state.lock();
-
         let should_notify = if let Some(pending) = state.pending.get_mut(&key) {
             let removed = if let Some(count) = pending.get_mut(&nonce) {
                 *count -= 1;
@@ -3184,10 +3212,12 @@ impl TxSendSequencer {
             if pending.is_empty() {
                 state.pending.remove(&key);
             }
+
             removed
         } else {
             false
         };
+
         drop(state);
 
         if should_notify {
@@ -3229,6 +3259,7 @@ struct TxSendReservation {
     released: bool,
     nonce_guard: Option<tokio::sync::OwnedRwLockReadGuard<()>>,
     connection_epoch: u64,
+    expired_at: i64,
 }
 
 impl TxSendReservation {
@@ -3236,9 +3267,11 @@ impl TxSendReservation {
         mut self,
         nonce_guard: tokio::sync::OwnedRwLockReadGuard<()>,
         connection_epoch: u64,
+        expired_at: i64,
     ) -> Self {
         self.nonce_guard = Some(nonce_guard);
         self.connection_epoch = connection_epoch;
+        self.expired_at = expired_at;
         self
     }
 
@@ -3383,23 +3416,28 @@ impl FanoutDispatchContext {
         cancellation: CancellationToken,
     ) -> anyhow::Result<String> {
         let credential = &self.credential;
-        let k = fresh_k()?;
+        let signer = credential.tx_signer()?;
         let ReservedTxContext {
             context,
             mut send_reservation,
         } = self.build_tx_context()?;
-        let mut rollback_guard =
-            TxDispatchGuard::new(self.dispatch.clone(), credential, None, context.nonce);
+
+        let mut rollback_guard = TxDispatchGuard::new(
+            self.dispatch.clone(),
+            credential,
+            Some(send_reservation.allocation),
+        );
 
         let tx = CancelAllOrdersTxInfo {
             context,
             time_in_force: time_in_force as u8,
             scheduled_time_ms,
             skip_nonce: 0,
+            cancel_all_market_index: None,
         };
 
-        let signed = sign_tx(&tx, self.chain_id, &credential.private_key()?, k)?;
-        let tx_info = TxInfoJson::cancel_all_orders(&tx, &signed);
+        let signed = signer.sign(&tx, self.chain_id)?;
+        let tx_info = TxInfoJson::cancel_all_orders(&tx, &signed)?;
         let tx_info = serde_json::value::RawValue::from_string(tx_info)
             .context("failed to wrap signed Lighter account cancellation JSON")?;
         let tx_hash = signed.tx_hash_hex();
@@ -3425,8 +3463,11 @@ impl FanoutDispatchContext {
                         biased;
                         () = cancellation.cancelled() => {
                             // Later signed commands depend on a non-tail nonce reaching the venue
-                            if matches!(dispatch.nonce_manager.ack_failure_if_latest(
-                                context.account_index, context.api_key_index, context.nonce,
+                            if matches!(dispatch.nonce_manager.ack_failure_if_owned(
+                                context.account_index,
+                                context.api_key_index,
+                                context.nonce,
+                                send_reservation.allocation.id,
                             ), Ok(true)) {
                                 rollback_guard.disarm();
                                 return;
@@ -3443,6 +3484,7 @@ impl FanoutDispatchContext {
                     kind: PendingSendTxKind::Other,
                     submitted_at: clock.get_time_ns(),
                     nonce: context.nonce,
+                    nonce_hold_until: Some(send_reservation.expired_at),
                     nonce_allocation_id: send_reservation.allocation.id,
                     api_key_index: context.api_key_index,
                     tx_hash: dispatched_hash.clone(),
@@ -3450,7 +3492,10 @@ impl FanoutDispatchContext {
 
                 rollback_guard.disarm();
                 let response = ws_client.send_tx_on_connection(
-                    LighterTxType::CancelAllOrders as u8, tx_info, connection_epoch,
+                    LighterTxType::CancelAllOrders as u8,
+                    tx_info,
+                    Some(&dispatched_hash),
+                    connection_epoch,
                 ).await;
 
                 if let Err(e) = &response {
@@ -3463,7 +3508,7 @@ impl FanoutDispatchContext {
 
                     if !matches!(failure, CommandFailure::Ambiguous(_)) {
                         dispatch.remove_pending_sendtx_by_hash(connection_epoch, &dispatched_hash);
-                        rollback_tx_dispatch(&dispatch, &credential, None, context.nonce);
+                        rollback_tx_dispatch(&dispatch, &credential, send_reservation.allocation);
                     }
                 }
 
@@ -3484,37 +3529,14 @@ impl FanoutDispatchContext {
             loop {
                 match self.http_client.get_tx(tx_hash.clone()).await {
                     Ok(tx) => {
-                        anyhow::ensure!(
-                            tx.status != LighterTxStatus::Failed,
-                            "Lighter account cancellation transaction {tx_hash} failed: {}",
-                            tx.event_info,
-                        );
-
-                        if require_execution && tx.status != LighterTxStatus::Executed {
-                            tokio::time::sleep(ACKED_ORDER_LOOKUP_DELAY).await;
-                            continue;
+                        if self.apply_cancel_all_receipt(
+                            &tx,
+                            &tx_hash,
+                            context,
+                            require_execution,
+                        )? {
+                            return Ok(tx_hash.clone());
                         }
-
-                        let event = parse_acked_tx_event(&tx.event_info).with_context(|| {
-                            format!("failed to parse Lighter account cancellation transaction {tx_hash} event")
-                        })?;
-
-                        anyhow::ensure!(
-                            event.app_error.is_empty(),
-                            "Lighter account cancellation transaction {tx_hash} failed: {}",
-                            event.app_error,
-                        );
-
-                        anyhow::ensure!(
-                            !require_execution
-                                || (tx_hash_matches(&tx.hash, &tx_hash)
-                                    && tx.tx_type == LighterTxType::CancelAllOrders as u8
-                                    && tx.account_index == self.credential.account_index()
-                                    && tx.api_key_index == self.credential.api_key_index()
-                                    && tx.nonce == context.nonce),
-                            "Lighter scheduled cancellation transaction identity mismatch",
-                        );
-                        return Ok(tx_hash.clone());
                     }
                     Err(LighterHttpError::Venue { code: 21500, .. }) => {}
                     Err(e) => {
@@ -3540,6 +3562,65 @@ impl FanoutDispatchContext {
         .with_context(|| {
             format!("Lighter account cancellation transaction {tx_hash} confirmation timed out")
         })?
+    }
+
+    fn apply_cancel_all_receipt(
+        &self,
+        tx: &LighterTx,
+        tx_hash: &str,
+        context: TxContext,
+        require_execution: bool,
+    ) -> anyhow::Result<bool> {
+        let matches = tx_hash_matches(&tx.hash, tx_hash)
+            && tx.tx_type == LighterTxType::CancelAllOrders as u8
+            && tx.account_index == self.credential.account_index()
+            && tx.api_key_index == context.api_key_index
+            && tx.nonce == context.nonce;
+        if tx.status == LighterTxStatus::Failed {
+            if matches {
+                self.dispatch
+                    .release_pending_nonce(context.api_key_index, context.nonce, tx_hash);
+            }
+
+            anyhow::bail!(
+                "Lighter account cancellation transaction {tx_hash} failed: {}",
+                tx.event_info,
+            );
+        }
+
+        if require_execution && tx.status != LighterTxStatus::Executed {
+            return Ok(false);
+        }
+
+        if tx.status == LighterTxStatus::Executed {
+            anyhow::ensure!(
+                !require_execution || matches,
+                "Lighter scheduled cancellation transaction identity mismatch",
+            );
+
+            if matches {
+                reject_superseded_creates(
+                    &self.dispatch,
+                    &self.emitter,
+                    context.api_key_index,
+                    context.nonce,
+                    tx_hash,
+                    self.clock.get_time_ns(),
+                );
+            }
+        }
+
+        let event = parse_acked_tx_event(&tx.event_info).with_context(|| {
+            format!("failed to parse Lighter account cancellation transaction {tx_hash} event")
+        })?;
+
+        anyhow::ensure!(
+            event.app_error.is_empty(),
+            "Lighter account cancellation transaction {tx_hash} failed: {}",
+            event.app_error,
+        );
+
+        Ok(true)
     }
 
     async fn dispatch_batch_plans(&self, plans: Vec<BatchOrderPlan>) {
@@ -3590,9 +3671,9 @@ impl FanoutDispatchContext {
             BatchOrderPlan::Create(plan) => self.sign_create_order(plan).map(PreparedBatchTx::from),
             BatchOrderPlan::CreateGroup(plan) => self.sign_create_group(plan),
             BatchOrderPlan::Modify(plan) => {
-                let k = fresh_k()?;
+                let signer = self.credential.tx_signer()?;
                 let reserved = self.build_tx_context()?;
-                self.sign_modify_order(plan, reserved, k)
+                self.sign_modify_order(plan, reserved, signer)
                     .map(PreparedBatchTx::from)
             }
             BatchOrderPlan::Cancel(plan, emit) => self
@@ -3704,7 +3785,8 @@ impl FanoutDispatchContext {
 
         let now_ns = self.clock.get_time_ns().as_u64() as i64;
         let expired_at = (now_ns / 1_000_000).saturating_add(DEFAULT_TX_EXPIRY_MS);
-        let send_reservation = send_reservation.with_nonce_ownership(nonce_guard, connection_epoch);
+        let send_reservation =
+            send_reservation.with_nonce_ownership(nonce_guard, connection_epoch, expired_at);
 
         Ok(ReservedTxContext {
             context: TxContext {
@@ -3722,48 +3804,24 @@ impl FanoutDispatchContext {
             return;
         }
 
-        let inflight = Arc::clone(&self.nonce_recovery_inflight);
-        let http_client = self.http_client.clone();
-        let dispatch = self.dispatch.clone();
-        let nonce_submission_gate = Arc::clone(&self.nonce_submission_gate);
-        let account_index = self.credential.account_index();
-        let api_key_index = self.credential.api_key_index();
+        let recovery = recover_nonce_window(
+            self.http_client.clone(),
+            Arc::clone(&self.dispatch.nonce_manager),
+            Arc::clone(&self.nonce_submission_gate),
+            Arc::clone(&self.nonce_recovery_inflight),
+            self.credential.account_index(),
+            self.credential.api_key_index(),
+        );
 
-        let future = async move {
-            let _refresh_guard = nonce_submission_gate.write().await;
-            let result = http_client
-                .get_next_nonce(account_index, api_key_index)
-                .await;
-            inflight.store(false, Ordering::Release);
-
-            match result {
-                Ok(response) => {
-                    let _ = dispatch.nonce_manager.sync_from_venue(
-                        account_index,
-                        api_key_index,
-                        response.nonce,
-                    );
-                    log::debug!(
-                        "Resynced Lighter nonce baseline after skip-window exhaustion: \
-                         account_index={account_index}, api_key_index={api_key_index}, \
-                         next_nonce={}",
-                        response.nonce,
-                    );
-                }
-                Err(e) => {
-                    log::error!("Failed to resync Lighter nonce after skip-window exhaustion: {e}");
-                }
-            }
-        };
-
-        if let Err(e) = self.pending_tasks.spawn(future) {
+        if let Err(e) = self.pending_tasks.spawn(recovery) {
             self.nonce_recovery_inflight.store(false, Ordering::Release);
             log::warn!("Skipping Lighter nonce recovery after shutdown began: {e}");
         }
     }
 
     fn sign_create_order(&self, plan: &CreateOrderPlan) -> anyhow::Result<PreparedCreateOrder> {
-        let k = fresh_k()?;
+        self.validate_day_expiry(plan)?;
+        let signer = self.credential.tx_signer()?;
         let cloid = plan.order.client_order_id();
         let client_order_index = self.dispatch.register_create_identity(&plan.order)?;
 
@@ -3784,10 +3842,9 @@ impl FanoutDispatchContext {
         let mut rollback_guard = TxDispatchGuard::new(
             self.dispatch.clone(),
             &self.credential,
-            Some(client_order_index),
-            nonce,
+            Some(send_reservation.allocation),
         )
-        .with_order_identity(cloid);
+        .with_order_identity(cloid, client_order_index);
 
         let tx = CreateOrderTxInfo {
             context,
@@ -3795,10 +3852,10 @@ impl FanoutDispatchContext {
             attributes: plan.attributes,
         };
 
-        let signed = sign_tx(&tx, self.chain_id, &self.credential.private_key()?, k)?;
+        let signed = signer.sign(&tx, self.chain_id)?;
 
         let tx_info =
-            serde_json::value::RawValue::from_string(TxInfoJson::create_order(&tx, &signed))
+            serde_json::value::RawValue::from_string(TxInfoJson::create_order(&tx, &signed)?)
                 .context("failed to wrap signed Lighter tx_info JSON")?;
 
         rollback_guard.disarm();
@@ -3815,7 +3872,11 @@ impl FanoutDispatchContext {
     }
 
     fn sign_create_group(&self, plan: &CreateGroupPlan) -> anyhow::Result<PreparedBatchTx> {
-        let k = fresh_k()?;
+        for leg in &plan.orders {
+            self.validate_day_expiry(leg)?;
+        }
+
+        let signer = self.credential.tx_signer()?;
         let reserved = self.build_tx_context()?;
         let mut guards = Vec::with_capacity(plan.orders.len());
         let mut orders = Vec::with_capacity(plan.orders.len());
@@ -3824,20 +3885,14 @@ impl FanoutDispatchContext {
         let mut nonce_guard = TxDispatchGuard::new(
             self.dispatch.clone(),
             &self.credential,
-            None,
-            reserved.context.nonce,
+            Some(reserved.send_reservation.allocation),
         );
 
         for leg in &plan.orders {
             let index = self.dispatch.register_create_identity(&leg.order)?;
             guards.push(
-                TxDispatchGuard::new(
-                    self.dispatch.clone(),
-                    &self.credential,
-                    Some(index),
-                    reserved.context.nonce,
-                )
-                .with_order_identity(leg.order.client_order_id()),
+                TxDispatchGuard::new(self.dispatch.clone(), &self.credential, None)
+                    .with_order_identity(leg.order.client_order_id(), index),
             );
             bodies.push(leg.order_info(index));
             orders.push((leg.order.clone(), index));
@@ -3850,10 +3905,10 @@ impl FanoutDispatchContext {
             attributes: plan.orders[0].attributes,
         };
 
-        let signed = sign_tx(&tx, self.chain_id, &self.credential.private_key()?, k)?;
+        let signed = signer.sign(&tx, self.chain_id)?;
         let tx_info = serde_json::value::RawValue::from_string(TxInfoJson::create_grouped_orders(
             &tx, &signed,
-        ))
+        )?)
         .context("failed to wrap signed Lighter grouped tx_info JSON")?;
 
         for guard in &mut guards {
@@ -3870,12 +3925,21 @@ impl FanoutDispatchContext {
                 kind: PendingSendTxKind::CreateGroup { orders },
                 submitted_at: UnixNanos::default(),
                 nonce: reserved.context.nonce,
+                nonce_hold_until: Some(reserved.send_reservation.expired_at),
                 nonce_allocation_id: reserved.send_reservation.allocation.id,
                 api_key_index: reserved.context.api_key_index,
                 tx_hash: signed.tx_hash_hex(),
             },
             send_reservation: reserved.send_reservation,
         })
+    }
+
+    fn validate_day_expiry(&self, plan: &CreateOrderPlan) -> anyhow::Result<()> {
+        if plan.order.time_in_force() == TimeInForce::Day {
+            validate_day_order_expiry(self.clock.get_time_ns(), plan.order_expiry)?;
+        }
+
+        Ok(())
     }
 
     async fn send_create_order(&self, prepared: PreparedCreateOrder) {
@@ -3904,18 +3968,25 @@ impl FanoutDispatchContext {
             },
             submitted_at: self.clock.get_time_ns(),
             nonce,
+            nonce_hold_until: Some(send_reservation.expired_at),
             nonce_allocation_id: send_reservation.allocation.id,
             api_key_index,
-            tx_hash,
+            tx_hash: tx_hash.clone(),
         });
 
         if let Err(e) = self
             .ws_client
-            .send_tx_on_connection(LighterTxType::CreateOrder as u8, tx_info, connection_epoch)
+            .send_tx_on_connection(
+                LighterTxType::CreateOrder as u8,
+                tx_info,
+                Some(&tx_hash),
+                connection_epoch,
+            )
             .await
         {
             let failure = classify_lighter_ws_command_failure("submit_order", &e);
             let reason = command_failure_reason(&failure);
+
             if matches!(&failure, CommandFailure::Ambiguous(_)) {
                 log::warn!(
                     "Lighter submit_order dispatch outcome unknown for {client_order_id}: {reason}; \
@@ -3924,18 +3995,19 @@ impl FanoutDispatchContext {
             } else {
                 log::warn!("{reason} for {client_order_id}; diagnostic={e:?}");
                 self.dispatch
-                    .remove_pending_sendtx_by_nonce(connection_epoch, nonce);
+                    .remove_pending_sendtx_by_hash(connection_epoch, &tx_hash);
                 rollback_tx_dispatch_create(
                     &self.dispatch,
                     &self.credential,
-                    Some(client_order_index),
+                    client_order_index,
                     &client_order_id,
-                    nonce,
+                    send_reservation.allocation,
                 );
                 self.emitter
                     .emit_order_rejected(&order, reason, self.clock.get_time_ns(), false);
             }
         }
+
         send_reservation.release();
     }
 
@@ -3943,7 +4015,7 @@ impl FanoutDispatchContext {
         &self,
         plan: &ModifyOrderPlan,
         reserved: ReservedTxContext,
-        k: Scalar,
+        signer: TxSigner<'_>,
     ) -> anyhow::Result<PreparedModifyOrder> {
         let ReservedTxContext {
             context,
@@ -3956,11 +4028,29 @@ impl FanoutDispatchContext {
         let mut rollback_guard = TxDispatchGuard::new(
             self.dispatch.clone(),
             &self.credential,
-            None,
-            captured_nonce,
+            Some(send_reservation.allocation),
         );
 
         bind_modify_target(&self.dispatch, plan)?;
+
+        if let Some(requested) = plan.order_version
+            && let Some(venue_order_id) = plan.venue_order_id
+            && let Some(identity) = self.dispatch.order_identity(&plan.client_order_id)
+        {
+            anyhow::ensure!(
+                identity
+                    .venue_order_id()
+                    .is_none_or(|bound| bound == venue_order_id),
+                "Lighter modify does not match the known order"
+            );
+
+            if let Some(current) = identity.order_version(venue_order_id) {
+                anyhow::ensure!(
+                    requested > current,
+                    "Lighter order_version {requested} must exceed the observed version {current}"
+                );
+            }
+        }
 
         let tx = ModifyOrderTxInfo {
             context,
@@ -3969,12 +4059,15 @@ impl FanoutDispatchContext {
             base_amount: plan.base_amount,
             price: plan.price,
             trigger_price: plan.trigger_price,
-            attributes: integrator_attributes(self.integrator_account_index),
+            attributes: L2TxAttributes {
+                order_version: plan.order_version,
+                ..integrator_attributes(self.integrator_account_index)
+            },
         };
 
-        let signed = sign_tx(&tx, self.chain_id, &self.credential.private_key()?, k)?;
+        let signed = signer.sign(&tx, self.chain_id)?;
 
-        let tx_info_str = TxInfoJson::modify_order(&tx, &signed);
+        let tx_info_str = TxInfoJson::modify_order(&tx, &signed)?;
         let tx_info = serde_json::value::RawValue::from_string(tx_info_str)
             .context("failed to wrap signed Lighter modify tx_info JSON")?;
 
@@ -4001,7 +4094,7 @@ impl FanoutDispatchContext {
     }
 
     fn sign_cancel_order(&self, plan: &CancelOrderPlan) -> anyhow::Result<PreparedCancelOrder> {
-        let k = fresh_k()?;
+        let signer = self.credential.tx_signer()?;
         let ReservedTxContext {
             context,
             send_reservation,
@@ -4009,8 +4102,12 @@ impl FanoutDispatchContext {
 
         let nonce = context.nonce;
         let api_key_index = context.api_key_index;
-        let mut rollback_guard =
-            TxDispatchGuard::new(self.dispatch.clone(), &self.credential, None, nonce);
+
+        let mut rollback_guard = TxDispatchGuard::new(
+            self.dispatch.clone(),
+            &self.credential,
+            Some(send_reservation.allocation),
+        );
 
         let tx = CancelOrderTxInfo {
             context,
@@ -4019,10 +4116,10 @@ impl FanoutDispatchContext {
             skip_nonce: 0,
         };
 
-        let signed = sign_tx(&tx, self.chain_id, &self.credential.private_key()?, k)?;
+        let signed = signer.sign(&tx, self.chain_id)?;
 
         let tx_info =
-            serde_json::value::RawValue::from_string(TxInfoJson::cancel_order(&tx, &signed))
+            serde_json::value::RawValue::from_string(TxInfoJson::cancel_order(&tx, &signed)?)
                 .context("failed to wrap signed Lighter cancel tx_info JSON")?;
 
         rollback_guard.disarm();
@@ -4055,6 +4152,7 @@ impl FanoutDispatchContext {
             .send_tx_on_connection(
                 LighterTxType::CancelOrder as u8,
                 prepared.tx_info.clone(),
+                Some(&prepared.tx_hash),
                 connection_epoch,
             )
             .await;
@@ -4235,6 +4333,7 @@ impl FanoutDispatchContext {
             },
             submitted_at: self.clock.get_time_ns(),
             nonce: prepared.nonce,
+            nonce_hold_until: Some(prepared.send_reservation.expired_at),
             nonce_allocation_id: prepared.send_reservation.allocation.id,
             api_key_index: prepared.api_key_index,
             tx_hash: prepared.tx_hash.clone(),
@@ -4275,11 +4374,15 @@ impl FanoutDispatchContext {
             prepared.client_order_id
         );
 
-        self.dispatch.remove_pending_sendtx_by_nonce(
+        self.dispatch.remove_pending_sendtx_by_hash(
             prepared.send_reservation.connection_epoch,
-            prepared.nonce,
+            &prepared.tx_hash,
         );
-        rollback_tx_dispatch(&self.dispatch, &self.credential, None, prepared.nonce);
+        rollback_tx_dispatch(
+            &self.dispatch,
+            &self.credential,
+            prepared.send_reservation.allocation,
+        );
 
         let Some(command_id) = prepared.command_id else {
             return;
@@ -4308,6 +4411,83 @@ impl FanoutDispatchContext {
                 Some(command_id),
             ),
             _ => {}
+        }
+    }
+}
+
+async fn refresh_nonce_baseline(
+    dispatch: &WsDispatchState,
+    http_client: &LighterHttpClient,
+    credential: &Credential,
+    connection_epoch: u64,
+    now: UnixNanos,
+) -> anyhow::Result<i64> {
+    let account_index = credential.account_index();
+    let api_key_index = credential.api_key_index();
+    let now_ms = (now.as_u64() / 1_000_000) as i64;
+    let expiry_cutoff = now_ms.saturating_sub(TX_EXPIRY_CLOCK_MARGIN_MS);
+    let next_nonce = http_client
+        .get_next_nonce(account_index, api_key_index)
+        .await?
+        .nonce;
+
+    // Sample time before the venue read so an expired frame cannot race the new baseline
+    let mut pending = dispatch.pending_sendtx.lock();
+    anyhow::ensure!(
+        !pending.iter().any(|pending| {
+            pending.api_key_index == api_key_index
+                && pending.nonce >= next_nonce
+                && pending
+                    .nonce_hold_until
+                    .is_some_and(|expiry| expiry >= expiry_cutoff)
+        }),
+        "Lighter nonce recovery is waiting for unresolved transactions at or above {next_nonce}",
+    );
+    pending.retain(|pending| pending.connection_epoch >= connection_epoch);
+
+    // Keep current-connection entries for late replies and order receipt lookup
+    for entry in &mut *pending {
+        if entry
+            .nonce_hold_until
+            .is_some_and(|expiry| expiry < expiry_cutoff)
+        {
+            dispatch.release_nonce_hold(entry);
+        }
+    }
+
+    dispatch
+        .nonce_manager
+        .refresh(account_index, api_key_index, next_nonce);
+    Ok(next_nonce)
+}
+
+async fn recover_nonce_window(
+    http_client: LighterHttpClient,
+    nonce_manager: Arc<NonceManager>,
+    submission_gate: Arc<tokio::sync::RwLock<()>>,
+    inflight: Arc<AtomicBool>,
+    account_index: i64,
+    api_key_index: u8,
+) {
+    let _refresh_guard = submission_gate.write().await;
+    let result = http_client
+        .get_next_nonce(account_index, api_key_index)
+        .await;
+    inflight.store(false, Ordering::Release);
+
+    match result {
+        Ok(response) => {
+            // Monotonic sync, not `refresh`: a hard reset could
+            // reissue nonces already signed into in-flight txs.
+            let _ = nonce_manager.sync_from_venue(account_index, api_key_index, response.nonce);
+            log::debug!(
+                "Resynced Lighter nonce baseline after skip-window exhaustion: \
+                 account_index={account_index}, api_key_index={api_key_index}, next_nonce={}",
+                response.nonce,
+            );
+        }
+        Err(e) => {
+            log::error!("Failed to resync Lighter nonce after skip-window exhaustion: {e}");
         }
     }
 }
@@ -4353,6 +4533,7 @@ struct ModifyOrderPlan {
     base_amount: i64,
     price: u32,
     trigger_price: u32,
+    order_version: Option<u64>,
 }
 
 enum BatchOrderPlan {
@@ -4383,6 +4564,7 @@ impl From<PreparedCreateOrder> for PreparedBatchTx {
                 },
                 submitted_at: UnixNanos::default(),
                 nonce: prepared.nonce,
+                nonce_hold_until: Some(prepared.send_reservation.expired_at),
                 nonce_allocation_id: prepared.send_reservation.allocation.id,
                 api_key_index: prepared.api_key_index,
                 tx_hash: prepared.tx_hash,
@@ -4409,6 +4591,7 @@ impl From<PreparedModifyOrder> for PreparedBatchTx {
                 },
                 submitted_at: UnixNanos::default(),
                 nonce: prepared.nonce,
+                nonce_hold_until: Some(prepared.send_reservation.expired_at),
                 nonce_allocation_id: prepared.send_reservation.allocation.id,
                 api_key_index: prepared.api_key_index,
                 tx_hash: prepared.tx_hash,
@@ -4436,6 +4619,7 @@ impl From<(PreparedCancelOrder, bool)> for PreparedBatchTx {
                 },
                 submitted_at: UnixNanos::default(),
                 nonce: prepared.nonce,
+                nonce_hold_until: Some(prepared.send_reservation.expired_at),
                 nonce_allocation_id: prepared.send_reservation.allocation.id,
                 api_key_index: prepared.api_key_index,
                 tx_hash: prepared.tx_hash,
@@ -4482,6 +4666,7 @@ fn tier_quota_report(
         }
         _ => None,
     };
+
     (active_rest, cross_check)
 }
 
@@ -4489,50 +4674,53 @@ struct TxDispatchGuard {
     dispatch: WsDispatchState,
     account_index: i64,
     api_key_index: u8,
-    client_order_index: Option<i64>,
-    client_order_id: Option<ClientOrderId>,
-    nonce: i64,
-    armed: bool,
+    allocation: Option<NonceAllocation>,
+    order_identity: Option<(ClientOrderId, i64)>,
 }
 
 impl TxDispatchGuard {
     fn new(
         dispatch: WsDispatchState,
         credential: &Credential,
-        client_order_index: Option<i64>,
-        nonce: i64,
+        allocation: Option<NonceAllocation>,
     ) -> Self {
         Self {
             dispatch,
             account_index: credential.account_index(),
             api_key_index: credential.api_key_index(),
-            client_order_index,
-            client_order_id: None,
-            nonce,
-            armed: true,
+            allocation,
+            order_identity: None,
         }
     }
 
-    fn with_order_identity(mut self, client_order_id: ClientOrderId) -> Self {
-        self.client_order_id = Some(client_order_id);
+    fn with_order_identity(
+        mut self,
+        client_order_id: ClientOrderId,
+        client_order_index: i64,
+    ) -> Self {
+        self.order_identity = Some((client_order_id, client_order_index));
         self
     }
 
     fn disarm(&mut self) {
-        self.armed = false;
+        self.allocation = None;
+        self.order_identity = None;
     }
 }
 
 impl Drop for TxDispatchGuard {
     fn drop(&mut self) {
-        if self.armed {
-            rollback_tx_dispatch_indices(
-                &self.dispatch,
+        if let Some((client_order_id, client_order_index)) = self.order_identity {
+            self.dispatch.forget_cloid(client_order_index);
+            self.dispatch.forget_order_identity(&client_order_id);
+        }
+
+        if let Some(allocation) = self.allocation {
+            let _ = self.dispatch.nonce_manager.ack_failure_if_owned(
                 self.account_index,
                 self.api_key_index,
-                self.client_order_index,
-                self.client_order_id.as_ref(),
-                self.nonce,
+                allocation.nonce,
+                allocation.id,
             );
         }
     }
@@ -4555,12 +4743,15 @@ fn handle_send_tx_ack_for_connection(
             if matched.is_none() {
                 log::warn!("Lighter sendTx ack unmatched: tx_hash={hash} code={code}");
             }
+
             matched
         }
         None => dispatch.pop_pending_sendtx_if_only(connection_epoch),
     };
 
-    if let (Some(pending), Some(account_index)) = (&popped, account_index) {
+    if let (Some(pending), Some(account_index)) = (&popped, account_index)
+        && pending.nonce_hold_until.is_some()
+    {
         let _ =
             dispatch
                 .nonce_manager
@@ -4674,7 +4865,7 @@ fn handle_send_tx_batch_result(
     (Vec::new(), resync)
 }
 
-fn spawn_order_probe(pending: &PendingSendTx, context: AckedOrderProbeContext, reconnected: bool) {
+fn spawn_order_probe(pending: &PendingSendTx, context: AckedOrderProbeContext, receipt_only: bool) {
     if let PendingSendTxKind::CreateGroup { orders } = &pending.kind {
         for (order, index) in orders {
             let mut leg = pending.clone();
@@ -4684,7 +4875,7 @@ fn spawn_order_probe(pending: &PendingSendTx, context: AckedOrderProbeContext, r
                 client_order_index: *index,
             };
 
-            spawn_order_probe(&leg, context.clone(), reconnected);
+            spawn_order_probe(&leg, context.clone(), receipt_only);
         }
 
         return;
@@ -4697,7 +4888,7 @@ fn spawn_order_probe(pending: &PendingSendTx, context: AckedOrderProbeContext, r
     .then(|| pending.clone());
 
     let probe = AckedOrderProbe::from_pending(pending).map(|mut probe| {
-        probe.connection_epoch = (!reconnected).then_some(pending.connection_epoch);
+        probe.connection_epoch = (!receipt_only).then_some(pending.connection_epoch);
         probe
     });
 
@@ -4738,6 +4929,7 @@ async fn run_acked_action_probe(pending: &PendingSendTx, context: &AckedOrderPro
     let result = if let PendingSendTxKind::Cancel {
         client_order_id, ..
     } = pending.kind
+        && !action_can_settle_create(pending, context)
     {
         let Some(token) = context.dispatch.pending_cancel_token(
             &client_order_id,
@@ -4754,7 +4946,11 @@ async fn run_acked_action_probe(pending: &PendingSendTx, context: &AckedOrderPro
             result = probe_acked_action(pending, context) => result,
         }
     } else {
-        probe_acked_action(pending, context).await
+        tokio::select! {
+            biased;
+            () = context.cancellation_token.cancelled() => return,
+            result = probe_acked_action(pending, context) => result,
+        }
     };
 
     if let Err(e) = result {
@@ -4777,11 +4973,12 @@ struct AckedOrderProbeContext {
 }
 
 fn handle_account_tx(connection_epoch: u64, txs: &[LighterWsTx], context: &AckedOrderProbeContext) {
-    if connection_epoch != context.connection_epoch.load(Ordering::Acquire) {
-        return;
-    }
-
     for tx in txs {
+        apply_create_supersession(tx, context);
+        if connection_epoch != context.connection_epoch.load(Ordering::Acquire) {
+            continue;
+        }
+
         let Some(pending) = context.dispatch.pending_modify_by_hash(&tx.hash) else {
             continue;
         };
@@ -4840,6 +5037,82 @@ fn handle_account_tx(connection_epoch: u64, txs: &[LighterWsTx], context: &Acked
     }
 }
 
+fn apply_create_supersession(tx: &LighterWsTx, context: &AckedOrderProbeContext) {
+    let Some((api_key_index, nonce)) = tx.api_key_index.zip(tx.nonce) else {
+        return;
+    };
+
+    if tx.status != LighterTxStatus::Executed
+        || tx.account_index != Some(context.credential.account_index())
+        || !matches!(tx.tx_type, Some(kind) if [
+            LighterTxType::CreateOrder as u8,
+            LighterTxType::CreateGroupedOrders as u8,
+            LighterTxType::CancelOrder as u8,
+            LighterTxType::CancelAllOrders as u8,
+            LighterTxType::ModifyOrder as u8,
+        ].contains(&kind))
+    {
+        return;
+    }
+
+    let hash = tx
+        .hash
+        .strip_prefix("0x")
+        .or_else(|| tx.hash.strip_prefix("0X"))
+        .unwrap_or(&tx.hash);
+
+    if hash.len() == TX_HASH_BYTES * 2 && hash.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        reject_superseded_creates(
+            &context.dispatch,
+            &context.emitter,
+            api_key_index,
+            nonce,
+            hash,
+            context.clock.get_time_ns(),
+        );
+    }
+}
+
+fn reject_superseded_creates(
+    dispatch: &WsDispatchState,
+    emitter: &ExecutionEventEmitter,
+    api_key_index: u8,
+    nonce: i64,
+    executed_hash: &str,
+    ts_event: UnixNanos,
+) {
+    let unanswered = dispatch.take_unanswered_creates(api_key_index, nonce);
+    if unanswered.is_empty() {
+        return;
+    }
+
+    let _events = dispatch.order_events.lock();
+
+    for tx in unanswered {
+        if tx_hash_matches(&tx.tx_hash, executed_hash)
+            || tx.kind.creates().any(|(order, index)| {
+                !dispatch.create_submission_is_pending(&order.client_order_id(), index, nonce)
+            })
+        {
+            continue;
+        }
+
+        for (order, index) in tx.kind.creates() {
+            reject_create_order(
+                dispatch,
+                emitter,
+                order,
+                index,
+                nonce,
+                "Lighter create not applied: another transaction executed at its nonce",
+                ts_event,
+                false,
+                None,
+            );
+        }
+    }
+}
+
 fn confirm_executed_modify(order: &LighterOrder, context: &AckedOrderProbeContext) -> bool {
     let venue_order_id = VenueOrderId::new(&order.order_id);
 
@@ -4868,7 +5141,8 @@ async fn probe_acked_action(
 ) -> anyhow::Result<()> {
     let (client_order_id, _) = acked_action_identity(pending)?;
     for attempt in 1..=ACKED_ORDER_PROBE_ATTEMPTS {
-        if !acked_action_is_pending(pending, context) {
+        if !acked_action_is_pending(pending, context) && !action_can_settle_create(pending, context)
+        {
             return Ok(());
         }
 
@@ -5141,6 +5415,14 @@ fn acked_action_is_pending(pending: &PendingSendTx, context: &AckedOrderProbeCon
     }
 }
 
+fn action_can_settle_create(pending: &PendingSendTx, context: &AckedOrderProbeContext) -> bool {
+    context.dispatch.has_other_unanswered_create(
+        pending.api_key_index,
+        pending.nonce,
+        &pending.tx_hash,
+    )
+}
+
 async fn resolve_acked_action(
     pending: &PendingSendTx,
     context: &AckedOrderProbeContext,
@@ -5156,10 +5438,21 @@ async fn resolve_acked_action(
         "Lighter transaction lookup did not match acknowledged action identity"
     );
 
+    if tx.status == LighterTxStatus::Executed {
+        reject_superseded_creates(
+            &context.dispatch,
+            &context.emitter,
+            pending.api_key_index,
+            pending.nonce,
+            &pending.tx_hash,
+            context.clock.get_time_ns(),
+        );
+    }
+
     let is_modify = tx_type == LighterTxType::ModifyOrder;
 
     if !acked_action_is_pending(pending, context) {
-        return Ok(true);
+        return Ok(!action_can_settle_create(pending, context));
     }
 
     if let Some(detail) = tx_application_error(tx.status, &tx.event_info)? {
@@ -5316,7 +5609,6 @@ async fn recover_acked_action_report(
     }
 
     let resolved = report.order_status.is_closed();
-
     let current = if resolved {
         context.dispatch.clear_pending_cancel_if_nonce(
             &client_order_id,
@@ -5355,6 +5647,7 @@ fn confirm_modify_order(
 ) -> anyhow::Result<()> {
     let PendingSendTxKind::Modify {
         command_id,
+        instrument_id,
         client_order_id: cloid,
         venue_order_id,
         ..
@@ -5368,11 +5661,24 @@ fn confirm_modify_order(
         return Ok(());
     }
 
+    let requested_version = context.dispatch.pending_modify_order_version(&cloid);
     let identity = context
         .dispatch
         .order_identity(&cloid)
+        .or_else(|| {
+            requested_version?;
+            restore_modify_confirmation_identity(
+                order,
+                context,
+                cloid,
+                instrument_id,
+                venue_order_id?,
+            )
+        })
         .context("missing modified order identity")?;
 
+    let owned_version =
+        confirm_modify_version(order, context, &identity, venue_order_id, requested_version)?;
     if identity.child_fill_baseline().is_some() {
         let expected_venue_order_id = venue_order_id.filter(|_| {
             identity.venue_order_id().is_some()
@@ -5449,27 +5755,23 @@ fn confirm_modify_order(
     identity.record_reduction(order.initial_base_amount - shape.quantity.as_decimal());
     let mut deferred = events.remove(&cloid).unwrap_or_default();
     if deferred.order.as_ref().is_some_and(|buffered| {
-        if !buffered.status.is_terminal() {
-            return false;
-        }
-
-        if order.filled_base_amount > buffered.filled_base_amount {
-            return true;
-        }
-
-        if order.status.is_terminal() {
-            return false;
-        }
-
-        let same_fills = order.filled_base_amount == buffered.filled_base_amount;
-        let newer = order_update_is_newer(updated.ts_event, buffered.updated_at);
-        (same_fills && newer)
-            || (buffered.filled_base_amount.is_zero()
-                && lighter_order_shape(buffered, &instrument, identity.order_type).is_ok_and(
-                    |prior| !terminal_modify_shape_matches(buffered, &prior, &shape, &identity),
-                ))
+        supersedes_modify_terminal(
+            order,
+            buffered,
+            updated.ts_event,
+            &instrument,
+            &shape,
+            &identity,
+        )
     }) {
         deferred.order = None;
+    }
+
+    if let (Some(version), Some(venue_order_id)) = (owned_version, venue_order_id) {
+        identity.record_order_version(venue_order_id, Some(version));
+        if requested_version.is_some() {
+            context.dispatch.venue_id_map.insert(cloid, venue_order_id);
+        }
     }
 
     context.dispatch.store_snapshot(cloid, shape);
@@ -5497,6 +5799,94 @@ fn confirm_modify_order(
     drop(events);
     spawn_child_recoveries(context);
     Ok(())
+}
+
+fn restore_modify_confirmation_identity(
+    order: &LighterOrder,
+    context: &AckedOrderProbeContext,
+    cloid: ClientOrderId,
+    instrument_id: InstrumentId,
+    venue_order_id: VenueOrderId,
+) -> Option<OrderIdentity> {
+    if !order_matches_identity(
+        order,
+        instrument_id,
+        Some(venue_order_id),
+        &context.registry,
+        &context.credential,
+    ) || !context.dispatch.restore_cached_order(
+        venue_order_id,
+        order.client_order_index,
+        instrument_id,
+    ) {
+        return None;
+    }
+
+    context.dispatch.order_identity(&cloid)
+}
+
+fn confirm_modify_version(
+    order: &LighterOrder,
+    context: &AckedOrderProbeContext,
+    identity: &OrderIdentity,
+    venue_order_id: Option<VenueOrderId>,
+    requested_version: Option<u64>,
+) -> anyhow::Result<Option<u64>> {
+    let owned_version = order.order_version.or(requested_version).filter(|_| {
+        order_matches_identity(
+            order,
+            identity.instrument_id,
+            venue_order_id,
+            &context.registry,
+            &context.credential,
+        ) && (identity.client_order_index == order.client_order_index
+            || (identity.child_fill_baseline().is_some()
+                && identity.venue_order_id() == venue_order_id))
+    });
+
+    if let Some(requested) = requested_version {
+        let observed = owned_version
+            .context("Lighter versioned modification confirmation ownership mismatch")?;
+        anyhow::ensure!(
+            (requested..=MAX_ORDER_VERSION).contains(&observed),
+            "Lighter executed modification version {requested} is not available yet"
+        );
+        anyhow::ensure!(
+            venue_order_id.is_some_and(|venue| identity.bind_confirmed_venue_order_id(venue)),
+            "Lighter versioned modification confirmation ownership mismatch"
+        );
+    }
+
+    Ok(owned_version)
+}
+
+fn supersedes_modify_terminal(
+    order: &LighterOrder,
+    buffered: &LighterOrder,
+    ts_event: UnixNanos,
+    instrument: &InstrumentAny,
+    shape: &OrderShapeSnapshot,
+    identity: &OrderIdentity,
+) -> bool {
+    if !buffered.status.is_terminal() {
+        return false;
+    }
+
+    if order.filled_base_amount > buffered.filled_base_amount {
+        return true;
+    }
+
+    if order.status.is_terminal() {
+        return false;
+    }
+
+    let same_fills = order.filled_base_amount == buffered.filled_base_amount;
+    let newer = order_update_is_newer(ts_event, buffered.updated_at);
+    (same_fills && newer)
+        || (buffered.filled_base_amount.is_zero()
+            && lighter_order_shape(buffered, instrument, identity.order_type).is_ok_and(|prior| {
+                !terminal_modify_shape_matches(buffered, &prior, shape, identity)
+            }))
 }
 
 fn order_update_is_newer(ts_event: UnixNanos, prior_timestamp: i64) -> bool {
@@ -5651,6 +6041,7 @@ async fn probe_acked_create(
         client_order_index,
         connection_epoch,
         nonce,
+        api_key_index,
         ..
     } = probe;
 
@@ -5668,15 +6059,19 @@ async fn probe_acked_create(
             return Ok(());
         }
 
-        if !context.dispatch.create_submission_is_pending(
+        let pending = context.dispatch.create_submission_is_pending(
             &client_order_id,
             *client_order_index,
             *nonce,
-        ) {
-            return Ok(());
-        }
+        );
+        let resolved =
+            !pending || (!unanswered && probe_acked_create_report(probe, context, attempt).await);
 
-        if !unanswered && probe_acked_create_report(probe, context, attempt).await {
+        if resolved
+            && !context
+                .dispatch
+                .has_other_unanswered_create(*api_key_index, *nonce, &probe.tx_hash)
+        {
             return Ok(());
         }
 
@@ -5711,6 +6106,7 @@ async fn probe_acked_create(
             "Lighter create outcome unresolved after {ACKED_ORDER_PROBE_ATTEMPTS} transaction lookups for {client_order_id}; retaining identity for reconciliation",
         );
     }
+
     Ok(())
 }
 
@@ -5829,15 +6225,10 @@ async fn probe_acked_create_tx(
         tx_hash,
     )?;
 
+    apply_create_receipt_status(probe, context, tx.status);
+
     let executed = tx.status == LighterTxStatus::Executed;
     let unanswered_execution = unanswered && executed;
-    if unanswered_execution {
-        let _ = context.dispatch.nonce_manager.sync_from_venue(
-            context.credential.account_index(),
-            *api_key_index,
-            nonce.saturating_add(1),
-        );
-    }
 
     // Serde also accepts positional arrays for derived structs
     let event = parse_acked_tx_event(&tx.event_info)
@@ -5894,6 +6285,39 @@ async fn probe_acked_create_tx(
     }
 
     Ok(ControlFlow::Continue(executed))
+}
+
+fn apply_create_receipt_status(
+    probe: &AckedOrderProbe,
+    context: &AckedOrderProbeContext,
+    status: LighterTxStatus,
+) {
+    let dispatch = &context.dispatch;
+
+    match status {
+        LighterTxStatus::Failed if probe.connection_epoch.is_none() => {
+            dispatch.release_pending_nonce(probe.api_key_index, probe.nonce, &probe.tx_hash);
+        }
+        LighterTxStatus::Executed => {
+            if probe.connection_epoch.is_none() {
+                let _ = dispatch.nonce_manager.sync_from_venue(
+                    context.credential.account_index(),
+                    probe.api_key_index,
+                    probe.nonce.saturating_add(1),
+                );
+            }
+
+            reject_superseded_creates(
+                dispatch,
+                &context.emitter,
+                probe.api_key_index,
+                probe.nonce,
+                &probe.tx_hash,
+                context.clock.get_time_ns(),
+            );
+        }
+        _ => {}
+    }
 }
 
 fn parse_create_receipt(
@@ -6080,7 +6504,7 @@ fn acked_tx_error_detail(app_error: &str) -> &str {
 struct AckedOrderProbe {
     order: Box<OrderAny>,
     client_order_index: i64,
-    // Only probes responding to a socket acknowledgment belong to a socket epoch
+    // Receipt-only probes stay valid across connection epochs
     connection_epoch: Option<u64>,
     nonce: i64,
     api_key_index: u8,
@@ -6159,6 +6583,7 @@ fn reject_create_order(
         );
         return false;
     }
+
     emitter.emit_order_rejected(order, reason, now, due_post_only);
     true
 }
@@ -6192,6 +6617,7 @@ fn handle_send_tx_rejection_for_connection(
             ),
         },
     };
+
     let Some(pending) = pending else {
         log::warn!(
             "Lighter sendTx rejection unattributed (source={source:?} code={code:?}): {message:?}",
@@ -6208,6 +6634,7 @@ fn handle_send_tx_rejection_for_connection(
         now,
         lighter_reason_indicates_post_only_rejection(message),
     );
+
     needs_nonce_resync
 }
 
@@ -6326,12 +6753,7 @@ fn reject_modify_order(
     };
 
     let mut events = dispatch.order_events.lock();
-    let current = dispatch.clear_pending_modify_if_nonce(
-        &client_order_id,
-        pending.connection_epoch,
-        pending.nonce,
-    );
-
+    let current = dispatch.clear_pending_modify_if_command(&client_order_id, command_id);
     if require_pending && !current {
         return;
     }
@@ -6404,58 +6826,26 @@ fn lighter_http_error_is_definite_api_rejection(error: &LighterHttpError) -> boo
 fn rollback_tx_dispatch(
     dispatch: &WsDispatchState,
     credential: &Credential,
-    client_order_index: Option<i64>,
-    nonce: i64,
+    allocation: NonceAllocation,
 ) {
-    rollback_tx_dispatch_indices(
-        dispatch,
+    let _ = dispatch.nonce_manager.ack_failure_if_owned(
         credential.account_index(),
         credential.api_key_index(),
-        client_order_index,
-        None,
-        nonce,
+        allocation.nonce,
+        allocation.id,
     );
 }
 
 fn rollback_tx_dispatch_create(
     dispatch: &WsDispatchState,
     credential: &Credential,
-    client_order_index: Option<i64>,
+    client_order_index: i64,
     client_order_id: &ClientOrderId,
-    nonce: i64,
+    allocation: NonceAllocation,
 ) {
-    rollback_tx_dispatch_indices(
-        dispatch,
-        credential.account_index(),
-        credential.api_key_index(),
-        client_order_index,
-        Some(client_order_id),
-        nonce,
-    );
-}
-
-// Roll back only while still the latest issuance: decrementing past a newer
-// signed tx would duplicate its nonce on the wire. Skipped rollbacks heal
-// via the baseline advance or venue resync.
-fn rollback_tx_dispatch_indices(
-    dispatch: &WsDispatchState,
-    account_index: i64,
-    api_key_index: u8,
-    client_order_index: Option<i64>,
-    client_order_id: Option<&ClientOrderId>,
-    nonce: i64,
-) {
-    let _ = dispatch
-        .nonce_manager
-        .ack_failure_if_latest(account_index, api_key_index, nonce);
-
-    if let Some(client_order_index) = client_order_index {
-        dispatch.forget_cloid(client_order_index);
-    }
-
-    if let Some(cloid) = client_order_id {
-        dispatch.forget_order_identity(cloid);
-    }
+    dispatch.forget_cloid(client_order_index);
+    dispatch.forget_order_identity(client_order_id);
+    rollback_tx_dispatch(dispatch, credential, allocation);
 }
 
 fn integrator_attributes(integrator_account_index: Option<u64>) -> L2TxAttributes {
@@ -6465,6 +6855,21 @@ fn integrator_attributes(integrator_account_index: Option<u64>) -> L2TxAttribute
             ..Default::default()
         }
     })
+}
+
+fn resolve_order_version(params: Option<&Params>) -> anyhow::Result<Option<u64>> {
+    let Some(value) = params.and_then(|params| params.get("order_version")) else {
+        return Ok(None);
+    };
+
+    let version = value
+        .as_u64()
+        .filter(|version| (1..=MAX_ORDER_VERSION).contains(version))
+        .with_context(|| {
+            format!("Lighter order_version must be an integer in [1, {MAX_ORDER_VERSION}]")
+        })?;
+
+    Ok(Some(version))
 }
 
 fn command_failure_reason(failure: &CommandFailure) -> &str {
@@ -6528,6 +6933,7 @@ fn venue_rejection_failure(code: Option<i64>, message: &str) -> CommandFailure {
         (None, Some(message)) => message,
         (None, None) => "Lighter venue rejected sendTx".to_string(),
     };
+
     let reason = sanitize_strategy_reason(&reason)
         .unwrap_or_else(|| "Lighter venue rejected sendTx".to_string());
     CommandFailure::venue_rejected(reason)
@@ -6539,12 +6945,12 @@ fn sanitize_strategy_reason(input: &str) -> Option<String> {
     let mut pending_space = false;
     let mut char_count = 0;
     let mut chars = input.chars().peekable();
-
     while let Some(ch) = chars.next() {
         if inside_markup {
             if ch == '>' {
                 inside_markup = false;
             }
+
             continue;
         }
 
@@ -6564,11 +6970,13 @@ fn sanitize_strategy_reason(input: &str) -> Option<String> {
                     output.push(' ');
                     char_count += 1;
                 }
+
                 pending_space = false;
 
                 if char_count == STRATEGY_REASON_MAX_CHARS {
                     break;
                 }
+
                 output.push(ch);
                 char_count += 1;
             }
@@ -6824,6 +7232,7 @@ impl ExecutionClient for LighterExecutionClient {
         let setup_guard = TaskGroupGuard::new(&[&self.pending_tasks], move || {
             ws_client.begin_shutdown();
         });
+
         self.auth_refresh_notify = Arc::new(tokio::sync::Notify::new());
         self.scheduled_cancel_notify = Arc::new(tokio::sync::Notify::new());
 
@@ -6836,6 +7245,9 @@ impl ExecutionClient for LighterExecutionClient {
         self.dispatch.clear_position_cache();
         self.dispatch.clear_account_state_cache();
 
+        self.http_client
+            .verify_ecdsa_api_key(self.credential.as_ref())
+            .await?;
         self.ensure_instruments_initialized_async().await?;
         self.refresh_nonce().await?;
 
@@ -6843,7 +7255,6 @@ impl ExecutionClient for LighterExecutionClient {
         self.nonce_ready_connection_epoch
             .store(self.ws_client.connection_epoch(), Ordering::Release);
         let account_detail = self.fetch_account_detail().await;
-
         if let Some(detail) = &account_detail {
             self.log_account_tier(detail);
 
@@ -6891,6 +7302,7 @@ impl ExecutionClient for LighterExecutionClient {
 
         if let Err(e) = self.spawn_ws_consumer().await {
             self.begin_session_shutdown();
+
             return match self.finish_session_shutdown().await {
                 Ok(()) => Err(e),
                 Err(shutdown_error) => Err(anyhow::anyhow!(
@@ -6898,6 +7310,7 @@ impl ExecutionClient for LighterExecutionClient {
                 )),
             };
         }
+
         self.nonce_ready_connection_epoch
             .store(self.ws_client.connection_epoch(), Ordering::Release);
 
@@ -6950,7 +7363,6 @@ impl ExecutionClient for LighterExecutionClient {
         })?;
 
         let order = self.core.cache().try_order_owned(&cmd.client_order_id)?;
-
         if order.is_closed() {
             log::warn!("Cannot submit closed order {}", order.client_order_id());
             return Ok(());
@@ -6973,6 +7385,7 @@ impl ExecutionClient for LighterExecutionClient {
                 let reason = OrderDeniedReason::ValidationFailed {
                     detail: format!("Lighter submit_order failed: {e}"),
                 };
+
                 self.emitter.emit_order_denied(&order, &reason.to_string());
                 return Ok(());
             }
@@ -6982,6 +7395,7 @@ impl ExecutionClient for LighterExecutionClient {
             let reason = OrderDeniedReason::SubmitFailed {
                 detail: format!("Lighter submit_order failed: {e:#}"),
             };
+
             self.emitter.emit_order_denied(&order, &reason.to_string());
         }
 
@@ -6999,7 +7413,6 @@ impl ExecutionClient for LighterExecutionClient {
         }
 
         let orders = self.core.get_orders_for_list(&cmd.order_list)?;
-
         if orders.iter().any(is_grouped_order) {
             let result = self
                 .prepare_create_group_plan(&orders, cmd.params.as_ref())
@@ -7021,11 +7434,11 @@ impl ExecutionClient for LighterExecutionClient {
                     self.emitter.emit_order_denied(order, &reason);
                 }
             }
+
             return Ok(());
         }
 
         let mut plans = Vec::with_capacity(orders.len());
-
         for order in orders {
             if order.is_closed() {
                 log::warn!("Cannot submit closed order {}", order.client_order_id());
@@ -7101,6 +7514,7 @@ impl ExecutionClient for LighterExecutionClient {
                 anyhow::anyhow!("Lighter execution client cannot modify without credentials")
             })
             .inspect_err(|e| self.deny_modify_commands(&cmd.modifies, e))?;
+
         let context = self
             .fanout_dispatch_context(credential)
             .inspect_err(|e| self.deny_modify_commands(&cmd.modifies, e))?;
@@ -7156,7 +7570,6 @@ impl ExecutionClient for LighterExecutionClient {
                 anyhow::anyhow!("Lighter execution client cannot cancel without credentials")
             })
             .inspect_err(|e| self.deny_cancel_commands(std::slice::from_ref(&cmd), e))?;
-
         if let Some(plans) = self.prepare_oco_cancel_plans(&cmd) {
             let context = self.fanout_dispatch_context(credential).inspect_err(|e| {
                 self.deny_cancel_commands(std::slice::from_ref(&cmd), e);
@@ -7191,8 +7604,7 @@ impl ExecutionClient for LighterExecutionClient {
     }
 
     fn cancel_all_orders(&self, cmd: CancelAllOrders) -> anyhow::Result<()> {
-        // Native cancel-all has no side filter, and the local signing schema
-        // carries no market restriction, so batch explicit per-order cancellations.
+        // Keep cancel-all scoped to the orders selected from the strategy cache
         let cancels: Vec<_> = self
             .core
             .cache()
@@ -7239,6 +7651,7 @@ impl ExecutionClient for LighterExecutionClient {
                 );
             }
         }
+
         Ok(())
     }
 
@@ -7249,6 +7662,7 @@ impl ExecutionClient for LighterExecutionClient {
         );
         let client = self.order_report_client();
         let emitter = self.emitter.clone();
+        let verify_key = self.verify_report_api_key();
 
         if let Some(order) = self.core.cache().order_owned(&cmd.client_order_id)
             && order.account_id() == Some(self.core.account_id)
@@ -7261,6 +7675,7 @@ impl ExecutionClient for LighterExecutionClient {
         let _ = order_shape_pending(&self.core, &self.dispatch, &cmd.client_order_id);
         let child_context = self.child_probe_context();
         self.spawn_task("query_order", async move {
+            verify_key.await?;
             client
                 .query_order(&cmd, &emitter, child_context.as_ref())
                 .await
@@ -7276,6 +7691,7 @@ impl ExecutionClient for LighterExecutionClient {
         self.bind_order_report_child(cmd);
         let credential = self.credential.clone();
         let http = self.http_client.clone();
+        let verify_key = self.verify_report_api_key();
         let registry = Arc::clone(&self.registry);
         let account_id = self.core.account_id;
         let clock = self.clock;
@@ -7296,6 +7712,7 @@ impl ExecutionClient for LighterExecutionClient {
             cmd.client_order_id.as_ref(),
             cmd.venue_order_id.as_ref(),
         );
+
         Some(ExecutionReportTask::new(
             async move {
                 let Some(credential) = credential else {
@@ -7311,6 +7728,7 @@ impl ExecutionClient for LighterExecutionClient {
                 }
 
                 let lookup = lookup?;
+                verify_key.await?;
                 let order = collect_order_for_report(
                     &http,
                     &lookup_registry,
@@ -7365,6 +7783,13 @@ impl ExecutionClient for LighterExecutionClient {
                                 );
                             }
 
+                            dispatch.record_order_version(
+                                order.client_order_index,
+                                report.venue_order_id,
+                                report.instrument_id,
+                                order.order_version,
+                            );
+
                             let report = lookup.translate(&dispatch, parsed);
                             if is_unowned_child_cancel(&dispatch, order.client_order_index, &report)
                             {
@@ -7395,6 +7820,7 @@ impl ExecutionClient for LighterExecutionClient {
         cmd: &GenerateOrderStatusReports,
     ) -> Option<ExecutionReportTask<Vec<OrderStatusReport>>> {
         let client = self.report_client();
+        let verify_key = self.verify_report_api_key();
         let core = self.core.clone();
         let dispatch = self.dispatch.clone();
         let cancellation_token = self.cancellation_token.clone();
@@ -7404,6 +7830,7 @@ impl ExecutionClient for LighterExecutionClient {
         let collection_context = child_context.clone();
         Some(ExecutionReportTask::new(
             async move {
+                verify_key.await?;
                 let sweep = client
                     .collect_order_status_reports(&collection_command)
                     .await;
@@ -7434,6 +7861,7 @@ impl ExecutionClient for LighterExecutionClient {
         cmd: &GenerateFillReports,
     ) -> Option<ExecutionReportTask<Vec<FillReport>>> {
         let client = self.report_client();
+        let verify_key = self.verify_report_api_key();
         let instruments = self.report_instruments(cmd.instrument_id);
         let core = self.core.clone();
         let dispatch = self.dispatch.clone();
@@ -7443,6 +7871,7 @@ impl ExecutionClient for LighterExecutionClient {
         let cmd_log_level = cmd.log_receipt_level;
         Some(ExecutionReportTask::new(
             async move {
+                verify_key.await?;
                 let mut markets = BTreeSet::new();
                 let result = client
                     .collect_fill_reports(&command, &instruments, &mut markets)
@@ -7523,6 +7952,8 @@ impl ExecutionClient for LighterExecutionClient {
 
         let child_context = self.child_probe_context();
 
+        self.verify_report_api_key().await?;
+
         let report = if let Some(order) = collect_order_for_report(
             &self.http_client,
             &self.registry,
@@ -7561,6 +7992,13 @@ impl ExecutionClient for LighterExecutionClient {
                 );
             }
 
+            self.dispatch.record_order_version(
+                order.client_order_index,
+                parsed.0.venue_order_id,
+                parsed.0.instrument_id,
+                order.order_version,
+            );
+
             let report = lookup.translate(&self.dispatch, parsed);
             if is_unowned_child_cancel(&self.dispatch, order.client_order_index, &report) {
                 return Ok(None);
@@ -7596,6 +8034,7 @@ impl ExecutionClient for LighterExecutionClient {
         &self,
         cmd: &GenerateOrderStatusReports,
     ) -> anyhow::Result<Vec<OrderStatusReport>> {
+        self.verify_report_api_key().await?;
         self.collect_order_reports(cmd, None).await
     }
 
@@ -7603,6 +8042,7 @@ impl ExecutionClient for LighterExecutionClient {
         &self,
         cmd: GenerateFillReports,
     ) -> anyhow::Result<Vec<FillReport>> {
+        self.verify_report_api_key().await?;
         let reports = self.paginate_fill_reports(&cmd).await?.reports;
         Self::log_report_receipt(reports.len(), "FillReport", cmd.log_receipt_level);
         Ok(reports)
@@ -7625,6 +8065,7 @@ impl ExecutionClient for LighterExecutionClient {
         &self,
         lookback_mins: Option<u64>,
     ) -> anyhow::Result<Option<ExecutionMassStatus>> {
+        self.verify_report_api_key().await?;
         let ts_init = self.clock.get_time_ns();
 
         // Inactive order updates use whole seconds. Start both sweeps at that
@@ -7648,7 +8089,9 @@ impl ExecutionClient for LighterExecutionClient {
             None,
             None,
         );
+
         order_cmd.log_receipt_level = LogLevel::Debug;
+
         let fill_cmd = GenerateFillReports::new(
             UUID4::new(),
             ts_init,
@@ -7659,6 +8102,7 @@ impl ExecutionClient for LighterExecutionClient {
             None,
             None,
         );
+
         let position_cmd =
             GeneratePositionStatusReports::new(UUID4::new(), ts_init, None, None, None, None, None);
 
@@ -7694,6 +8138,7 @@ impl ExecutionClient for LighterExecutionClient {
                         None,
                         None,
                     );
+
                     active_cmd.log_receipt_level = LogLevel::Debug;
                     let active_result = self
                         .collect_order_reports(&active_cmd, Some(fill_reports))
@@ -7713,6 +8158,7 @@ impl ExecutionClient for LighterExecutionClient {
                 } else {
                     partial
                 };
+
                 (reports, false)
             }
         };
@@ -7729,12 +8175,12 @@ impl ExecutionClient for LighterExecutionClient {
             .into_iter()
             .collect();
         fill_markets.sort_unstable();
-
         for market_index in fill_markets {
             let Some(instrument_id) = self.registry.instrument_id(market_index) else {
                 reports_complete = false;
                 continue;
             };
+
             let mut order_cmd = GenerateOrderStatusReports::new(
                 UUID4::new(),
                 ts_init,
@@ -7745,6 +8191,7 @@ impl ExecutionClient for LighterExecutionClient {
                 None,
                 None,
             );
+
             order_cmd.log_receipt_level = LogLevel::Debug;
             let order_result = self
                 .collect_order_reports(&order_cmd, Some(fill_reports))
@@ -7761,6 +8208,7 @@ impl ExecutionClient for LighterExecutionClient {
                     partial_order_reports(&e)
                 }
             };
+
             reported_orders.extend(reports.iter().map(|report| report.venue_order_id));
             order_reports.extend(reports);
         }
@@ -7790,7 +8238,6 @@ impl ExecutionClient for LighterExecutionClient {
         self.publish_terminal_fill_bundles(&mut order_reports, &fill_reports)?;
 
         let position_result = self.cached_position_reports(&position_cmd);
-
         let (mut position_reports, mut position_coverage) = match position_result {
             Ok((reports, complete, coverage)) => {
                 reports_complete &= complete;
@@ -7833,7 +8280,6 @@ impl ExecutionClient for LighterExecutionClient {
             let mut touched_instruments: Vec<InstrumentId> =
                 touched_instruments.into_iter().collect();
             touched_instruments.sort_unstable();
-
             for instrument_id in touched_instruments {
                 let Some(instrument) = cache.instrument(&instrument_id) else {
                     reports_complete = false;
@@ -7843,6 +8289,7 @@ impl ExecutionClient for LighterExecutionClient {
                 if !matches!(instrument, InstrumentAny::CryptoPerpetual(_)) {
                     continue;
                 }
+
                 let Some(market_id) = self.registry.market_index(&instrument_id) else {
                     reports_complete = false;
                     continue;
@@ -7881,6 +8328,7 @@ impl ExecutionClient for LighterExecutionClient {
             ts_init,
             None,
         );
+
         mass_status.set_report_window(lookback_start, reports_complete);
         mass_status.add_order_reports(order_reports);
         mass_status.add_fill_reports(fill_reports);
@@ -7911,6 +8359,7 @@ impl Drop for AppliedFillSubscription {
 // market have already been evicted by newer trades in other markets.
 struct FillSweep {
     reports: Vec<FillReport>,
+    order_versions: AHashMap<TradeId, Option<u64>>,
     covers_window: bool,
     withheld_instruments: AHashSet<InstrumentId>,
 }
@@ -7963,6 +8412,7 @@ fn fill_reports_for_mass_status(result: anyhow::Result<FillSweep>) -> anyhow::Re
             );
             Ok(FillSweep {
                 reports: Vec::new(),
+                order_versions: AHashMap::new(),
                 covers_window: false,
                 withheld_instruments: AHashSet::new(),
             })
@@ -7972,6 +8422,22 @@ fn fill_reports_for_mass_status(result: anyhow::Result<FillSweep>) -> anyhow::Re
 }
 
 impl LighterExecutionClient {
+    fn verify_report_api_key(&self) -> impl Future<Output = anyhow::Result<()>> + use<> {
+        let unverified = self
+            .credential
+            .as_ref()
+            .filter(|credential| self.core.is_disconnected() && credential.ecdsa_key().is_some())
+            .map(|credential| (self.http_client.clone(), credential.clone()));
+
+        async move {
+            if let Some((client, credential)) = unverified {
+                client.verify_ecdsa_api_key(Some(&credential)).await?;
+            }
+
+            Ok(())
+        }
+    }
+
     async fn collect_order_reports(
         &self,
         cmd: &GenerateOrderStatusReports,
@@ -8244,7 +8710,7 @@ struct LighterReportClient {
 
 #[derive(Default)]
 struct OrderReportSweep {
-    orders: Vec<(i64, OrderStatusReport)>,
+    orders: Vec<(i64, OrderStatusReport, Option<u64>)>,
     reductions: AHashMap<VenueOrderId, Decimal>,
     markets: BTreeSet<i64>,
     error: Option<anyhow::Error>,
@@ -8331,6 +8797,7 @@ impl LighterReportClient {
         }
 
         record_child_order_fills(&self.dispatch, &self.registry, credential, order);
+        record_observed_order_version(order, &self.dispatch, &self.registry, credential);
         if let Some(context) = child_context {
             self.buffer_terminal_modify_query(cmd, order, venue_order_id);
             if recover_modify_from_order(order, context) {
@@ -8384,7 +8851,7 @@ impl LighterReportClient {
 
         let mut events = self.dispatch.order_events.lock();
         if self.dispatch.has_pending_modify(&cmd.client_order_id) {
-            store_pending_modify_order(events.entry(cmd.client_order_id).or_default(), order);
+            store_pending_modify_order(events.entry(cmd.client_order_id).or_default(), order, None);
         }
     }
 
@@ -8498,6 +8965,7 @@ impl LighterReportClient {
                 auth: Some(auth.clone()),
                 account_index: credential.account_index(),
                 market_id: market_index,
+                market_type: None,
             });
 
             let active = match self.http_client.get_account_active_orders(&query).await {
@@ -8532,7 +9000,9 @@ impl LighterReportClient {
                     sweep.reductions.insert(report.venue_order_id, reduced_qty);
                 }
 
-                sweep.orders.push((order.client_order_index, report));
+                sweep
+                    .orders
+                    .push((order.client_order_index, report, order.order_version));
             }
         }
 
@@ -8580,6 +9050,7 @@ impl LighterReportClient {
                     auth: Some(auth.clone()),
                     account_index: credential.account_index(),
                     market_id: Some(market_id),
+                    market_type: None,
                     ask_filter: None,
                     between_timestamps: between_timestamps.clone(),
                     cursor: cursor.clone(),
@@ -8657,7 +9128,9 @@ impl LighterReportClient {
 
             refresh_swept_terminal(&self.dispatch, order);
             sweep.markets.insert(order.market_index);
-            sweep.orders.push((order.client_order_index, report));
+            sweep
+                .orders
+                .push((order.client_order_index, report, order.order_version));
         }
 
         inactive_errors
@@ -8695,6 +9168,7 @@ impl LighterReportClient {
             log::warn!("Lighter generate_fill_reports: no credentials");
             return Ok(FillSweep {
                 reports: Vec::new(),
+                order_versions: AHashMap::new(),
                 covers_window: true,
                 withheld_instruments: AHashSet::new(),
             });
@@ -8744,9 +9218,9 @@ async fn collect_fill_reports(
 
     let ts_init = clock.get_time_ns();
     let mut reports = Vec::new();
+    let mut order_versions = AHashMap::new();
     let mut cursor: Option<String> = None;
     let mut seen_cursors = AHashSet::new();
-    let mut seen_in_call = AHashSet::new();
     let mut pages = 0_usize;
     let mut oldest_served: Option<UnixNanos> = None;
     let mut covers_window = true;
@@ -8759,24 +9233,17 @@ async fn collect_fill_reports(
         );
 
         let query = Zeroizing::new(LighterTradesQuery {
-            authorization: None,
             auth: Some(auth.clone()),
             market_id,
             account_index: Some(credential.account_index()),
             order_index,
-            order_index_str: None,
-            integrator_account_index: None,
             sort_by: LighterTradeSortBy::Timestamp,
             sort_dir: Some(LighterSortDirection::Desc),
             cursor: cursor.clone(),
             // The venue's `from` parameter is not a timestamp lower bound
             // and can omit the newest trades when given an epoch value.
-            from_timestamp: None,
-            ask_filter: None,
-            role: None,
-            trade_type: None,
             limit: LIGHTER_REST_PAGE_SIZE,
-            aggregate: None,
+            ..Default::default()
         });
 
         let response = match http_client.get_trades(&query).await {
@@ -8816,14 +9283,18 @@ async fn collect_fill_reports(
                 continue;
             };
 
-            if !seen_in_call.insert(report.trade_id) {
+            let Entry::Vacant(version) = order_versions.entry(report.trade_id) else {
                 log::debug!(
                     "Lighter duplicate trade {} ignored within HTTP fill pagination",
                     report.trade_id,
                 );
                 continue;
-            }
+            };
 
+            version.insert(trade_order_version(
+                trade,
+                trade.bid_account_id == credential.account_index(),
+            ));
             markets.insert(trade.market_id);
             reports.push(report);
         }
@@ -8878,6 +9349,7 @@ async fn collect_fill_reports(
 
     Ok(FillSweep {
         reports,
+        order_versions,
         covers_window,
         withheld_instruments: AHashSet::new(),
     })
@@ -8911,9 +9383,16 @@ fn collect_scoped_fill_report(
             trade.ask_client_id
         };
 
+        let venue_order_id = trade_venue_order_id(trade, user_is_bidder);
+        dispatch.record_fill_order_version(
+            client_order_index,
+            venue_order_id,
+            instrument_id,
+            trade_order_version(trade, user_is_bidder),
+        );
         dispatch.record_child_fill_evidence(
             client_order_index,
-            trade_venue_order_id(trade, user_is_bidder),
+            venue_order_id,
             instrument_id,
             ObservedChildFill::Trade(trade_id),
         );
@@ -8935,6 +9414,14 @@ fn collect_scoped_fill_report(
         .with_context(|| format!("Lighter fill instrument {instrument_id} missing from cache"))?;
     parse_ws_fill_report(trade, account_index, instrument, account_id, ts_init)
         .context("failed to parse Lighter fill report")
+}
+
+fn trade_order_version(trade: &LighterTrade, user_is_bidder: bool) -> Option<u64> {
+    if user_is_bidder {
+        trade.bid_order_version
+    } else {
+        trade.ask_order_version
+    }
 }
 
 fn cached_position_reports(
@@ -9191,7 +9678,7 @@ async fn query_unanswered_create(
         &context.emitter,
         &context.registry,
         context.account_id,
-        context.emitter.trader_id(),
+        Some(context.credential.account_index()),
         context.clock.get_time_ns(),
     );
 
@@ -9280,7 +9767,8 @@ fn finish_order_reports(
 
     let mut withheld = AHashSet::new();
     let mut reports = Vec::with_capacity(sweep.orders.len());
-    for (client_order_index, report) in sweep.orders {
+
+    for (client_order_index, report, order_version) in sweep.orders {
         let pending_cloid = core
             .cache()
             .client_order_id(&report.venue_order_id)
@@ -9290,21 +9778,31 @@ fn finish_order_reports(
                     .resolve_client_order_index_for_venue(client_order_index, report.venue_order_id)
             });
 
-        if pending_cloid
+        let pending_shape = pending_cloid
             .as_ref()
-            .is_some_and(|cloid| order_shape_pending(core, dispatch, cloid))
-        {
+            .is_some_and(|cloid| order_shape_pending(core, dispatch, cloid));
+
+        if !pending_shape {
+            restore_reconciled_order(
+                core,
+                dispatch,
+                report.venue_order_id,
+                client_order_index,
+                report.order_status.is_closed(),
+            );
+        }
+
+        dispatch.record_order_version(
+            client_order_index,
+            report.venue_order_id,
+            report.instrument_id,
+            order_version,
+        );
+
+        if pending_shape {
             withheld.insert(report.instrument_id);
             continue;
         }
-
-        restore_reconciled_order(
-            core,
-            dispatch,
-            report.venue_order_id,
-            client_order_index,
-            report.order_status.is_closed(),
-        );
 
         if let Some(reduced_qty) = sweep.reductions.get(&report.venue_order_id) {
             dispatch.record_order_reduction(
@@ -9398,11 +9896,8 @@ fn filter_fill_reports(
 ) -> FillSweep {
     let mut reports = Vec::with_capacity(sweep.reports.len());
     for mut report in sweep.reports {
-        if let Some(cloid) = defer_reconciled_fill(core, dispatch, &report) {
-            report.client_order_id = Some(cloid);
-        } else {
-            report = dispatch.translate_fill_cloid(report);
-        }
+        let order_version = sweep.order_versions.remove(&report.trade_id).flatten();
+        report.client_order_id = defer_reconciled_fill(core, dispatch, &report, order_version);
 
         if report.client_order_id.as_ref().is_some_and(|cloid| {
             order_shape_pending_for_report(core, dispatch, cloid, true)
@@ -9441,9 +9936,19 @@ fn defer_reconciled_fill(
     core: &ExecutionClientCore,
     dispatch: &WsDispatchState,
     report: &FillReport,
+    order_version: Option<u64>,
 ) -> Option<ClientOrderId> {
-    let (cloid, identity) = restore_fill_identity(core, dispatch, report)?;
-    defer_owned_reconciled_fill(core, dispatch, report, &identity, cloid);
+    let (cloid, identity) = resolve_fill_identity(core, dispatch, report)?;
+    if let Some(identity) = identity {
+        if order_version.is_some()
+            && let Some(active) = dispatch.order_identities.get(&cloid)
+        {
+            active.record_order_version(report.venue_order_id, order_version);
+        }
+
+        defer_owned_reconciled_fill(core, dispatch, report, &identity, cloid);
+    }
+
     Some(cloid)
 }
 
@@ -9501,7 +10006,7 @@ fn defer_owned_reconciled_fill(
     }
 }
 
-fn restore_fill_identity(
+fn restore_cached_fill_identity(
     core: &ExecutionClientCore,
     dispatch: &WsDispatchState,
     report: &FillReport,
@@ -9533,38 +10038,49 @@ fn restore_fill_identity(
             dispatch.restore_cached_order(report.venue_order_id, index, report.instrument_id);
         }
 
-        if let Some(identity) = dispatch.order_identity(&cloid)
-            && identity.instrument_id == report.instrument_id
-        {
-            return Some((cloid, identity));
-        }
+        return dispatch
+            .order_identity(&cloid)
+            .filter(|identity| identity.instrument_id == report.instrument_id)
+            .map(|identity| (cloid, identity));
     }
 
-    bound_fill_identity(dispatch, report)
+    None
 }
 
-fn bound_fill_identity(
+fn resolve_fill_identity(
+    core: &ExecutionClientCore,
     dispatch: &WsDispatchState,
     report: &FillReport,
-) -> Option<(ClientOrderId, OrderIdentity)> {
-    let reported = report.client_order_id?;
-
-    let matches = |identity: &OrderIdentity| {
-        !identity.strategy_id.is_external()
-            && identity.instrument_id == report.instrument_id
-            && identity.matches_venue_order_id(report.venue_order_id)
-    };
-
-    if let Some(identity) = dispatch.order_identities.get(&reported)
-        && matches(identity.value())
-    {
-        return Some((reported, identity.value().clone()));
+) -> Option<(ClientOrderId, Option<OrderIdentity>)> {
+    if let Some((cloid, identity)) = restore_cached_fill_identity(core, dispatch, report) {
+        return Some((cloid, Some(identity)));
     }
 
-    let index = reported.as_str().parse::<i64>().ok()?;
-    let cloid = dispatch.resolve_client_order_index_for_venue(index, report.venue_order_id)?;
-    let identity = dispatch.order_identities.get(&cloid)?;
-    matches(identity.value()).then(|| (cloid, identity.value().clone()))
+    let reported = report.client_order_id?;
+    let owned_account = report.account_id == core.account_id;
+    let active_identity = |cloid| {
+        if !owned_account {
+            return None;
+        }
+
+        dispatch
+            .order_identities
+            .get(&cloid)
+            .filter(|identity| {
+                !identity.strategy_id.is_external()
+                    && identity.instrument_id == report.instrument_id
+                    && identity.matches_venue_order_id(report.venue_order_id)
+            })
+            .map(|identity| identity.value().clone())
+    };
+
+    if let Some(identity) = active_identity(reported) {
+        return Some((reported, Some(identity)));
+    }
+
+    let (cloid, venue_bound) = dispatch.resolve_fill_cloid(reported, report.venue_order_id);
+    let identity = venue_bound.then_some(cloid).and_then(active_identity);
+    Some((cloid, identity))
 }
 
 fn ensure_order_report_ready(
@@ -10056,16 +10572,18 @@ fn prepare_group_bodies(
     let parent_quantity = plans[0].order.quantity();
     let child_start = usize::from(has_parent);
 
-    let default_expiry = plans
-        .iter()
-        .find(|plan| {
-            plan.order_expiry != 0 && !(plan.order.time_in_force() == TimeInForce::Gtd && use_gtd)
-        })
-        .map_or(plans[child_start].order_expiry, |plan| plan.order_expiry);
+    let mut fallback_legs = plans.iter_mut().filter(|plan| {
+        plan.order_expiry != 0
+            && match plan.order.time_in_force() {
+                TimeInForce::Day => false,
+                TimeInForce::Gtd => !use_gtd,
+                _ => true,
+            }
+    });
 
-    for plan in plans.iter_mut() {
-        if plan.order_expiry != 0 && !(plan.order.time_in_force() == TimeInForce::Gtd && use_gtd) {
-            plan.order_expiry = default_expiry;
+    if let Some(first) = fallback_legs.next() {
+        for leg in fallback_legs {
+            leg.order_expiry = first.order_expiry;
         }
     }
 
@@ -10181,6 +10699,7 @@ async fn collect_active_markets_from_inactive_orders(
             auth: Some(auth.clone()),
             account_index: credential.account_index(),
             market_id: None,
+            market_type: None,
             ask_filter: None,
             between_timestamps: between_timestamps.clone(),
             cursor: cursor.clone(),
@@ -10286,7 +10805,7 @@ fn dispatch_lighter_order(
     emitter: &ExecutionEventEmitter,
     registry: &Arc<MarketRegistry>,
     account_id: AccountId,
-    trader_id: TraderId,
+    account_index: Option<i64>,
     ts_init: UnixNanos,
 ) {
     if order.status == LighterOrderStatus::Unknown {
@@ -10345,7 +10864,24 @@ fn dispatch_lighter_order(
         return;
     }
 
+    let stale = order.order_version.is_some_and(|version| {
+        Some(order.owner_account_index) == account_index
+            && (identity.client_order_index == order.client_order_index
+                || identity.child_fill_baseline().is_some())
+            && identity
+                .record_order_version(venue_order_id, Some(version))
+                .is_some_and(|previous| version < previous)
+    });
+
     if defer_owned_order(order, &identity, cloid, &mut events, dispatch, emitter) {
+        return;
+    }
+
+    if stale && order.status.is_working() {
+        if dispatch.pending_order_action(&cloid) != Some(PendingOrderAction::Cancel) {
+            dispatch_deferred_order(cloid, order, dispatch, emitter);
+        }
+
         return;
     }
 
@@ -10358,7 +10894,7 @@ fn dispatch_lighter_order(
         dispatch,
         emitter,
         account_id,
-        trader_id,
+        emitter.trader_id(),
         ts_init,
     );
 }
@@ -10397,7 +10933,8 @@ fn defer_owned_order(
                 .record_child_recovery_fills(ObservedChildFill::Order(order.filled_base_amount));
         }
 
-        store_pending_modify_order(deferred, order);
+        let requested_version = dispatch.pending_modify_order_version(&cloid);
+        store_pending_modify_order(deferred, order, requested_version);
         return true;
     }
 
@@ -10416,7 +10953,6 @@ fn defer_owned_order(
         deferred.record_child_recovery_fills(ObservedChildFill::Order(order.filled_base_amount));
         deferred.store_order(order);
         let terminal = order.status.is_terminal();
-
         if terminal || had_terminal {
             publish_child_recovery(cloid, events, dispatch, emitter);
             return true;
@@ -10431,13 +10967,19 @@ fn defer_owned_order(
     false
 }
 
-fn store_pending_modify_order(deferred: &mut DeferredOrderEvents, order: &LighterOrder) {
+fn store_pending_modify_order(
+    deferred: &mut DeferredOrderEvents,
+    order: &LighterOrder,
+    requested_version: Option<u64>,
+) {
     if let Some(prior) = deferred.order.as_ref() {
-        if working_supersedes_order(prior, order) {
+        if working_supersedes_order(prior, order, requested_version) {
             return;
         }
 
-        if working_supersedes_order(order, prior) || terminal_fill_total_increases(order, prior) {
+        if working_supersedes_order(order, prior, requested_version)
+            || terminal_fill_total_increases(order, prior)
+        {
             deferred.order = None;
         }
     }
@@ -10445,10 +10987,35 @@ fn store_pending_modify_order(deferred: &mut DeferredOrderEvents, order: &Lighte
     deferred.store_order(order);
 }
 
-fn working_supersedes_order(working: &LighterOrder, prior: &LighterOrder) -> bool {
+fn working_supersedes_order(
+    working: &LighterOrder,
+    prior: &LighterOrder,
+    requested_version: Option<u64>,
+) -> bool {
+    if working.filled_base_amount < prior.filled_base_amount || !same_order_identity(working, prior)
+    {
+        return false;
+    }
+
+    if let Some(requested) = requested_version
+        && working.status.is_working()
+        && prior.status.is_working()
+    {
+        let rank = |version| match version {
+            Some(version) if (requested..=MAX_ORDER_VERSION).contains(&version) => {
+                (true, Some(version))
+            }
+            None => (true, None),
+            Some(_) => (false, None),
+        };
+
+        let order = rank(working.order_version).cmp(&rank(prior.order_version));
+        if !order.is_eq() {
+            return order.is_gt();
+        }
+    }
+
     working.status == LighterOrderStatus::Open
-        && working.filled_base_amount >= prior.filled_base_amount
-        && same_order_identity(working, prior)
         && parse_optional_order_timestamp(working.updated_at)
             .is_ok_and(|ts_event| order_update_is_newer(ts_event, prior.updated_at))
 }
@@ -10570,11 +11137,7 @@ fn dispatch_owned_order(
     // triggered gate, and shape diff against the stored snapshot.
     // The dispatcher owns the dispatch-state mutation and the parser
     // stays pure.
-    let is_live_status = matches!(
-        order.status,
-        crate::common::enums::LighterOrderStatus::Pending
-            | crate::common::enums::LighterOrderStatus::Open,
-    );
+    let is_live_status = order.status.is_working();
     let pending_action = dispatch.pending_order_action(&cloid);
     if is_live_status && pending_action == Some(PendingOrderAction::Cancel) {
         log::debug!(
@@ -10596,6 +11159,7 @@ fn dispatch_owned_order(
 
     let prior_shape = dispatch.snapshot_for(&cloid);
     identity.record_reduction(order.initial_base_amount - current_shape.quantity.as_decimal());
+
     let shape_changed = prior_shape.map_or_else(
         || current_shape.quantity.as_decimal() < order.initial_base_amount,
         |previous| {
@@ -10754,6 +11318,7 @@ fn dispatch_lighter_trade(
     }
 
     let resolved_cloid = dispatch.resolve_live_trade_cloid(raw_client_id.as_str(), venue_order_id);
+
     let identity = resolved_cloid.and_then(|cid| {
         dispatch
             .order_identity(&cid)
@@ -10860,6 +11425,9 @@ fn dispatch_owned_trade(
         ts_init,
     ) {
         Ok(Some(mut filled)) => {
+            let order_version = trade_order_version(trade, trade.bid_account_id == account_index);
+
+            identity.record_order_version(filled.venue_order_id, order_version);
             filled.reconciliation = reconciliation;
             ensure_accepted_emitted(
                 cloid,
@@ -10930,7 +11498,7 @@ fn request_child_report_recoveries(
     sweep: &OrderReportSweep,
     fills: Option<&[FillReport]>,
 ) {
-    for (index, report) in &sweep.orders {
+    for (index, report, _) in &sweep.orders {
         if !core
             .cache()
             .client_order_id(&report.venue_order_id)
@@ -10957,11 +11525,11 @@ fn request_child_report_recoveries(
 
     if let Some(fills) = fills {
         for fill in fills {
-            defer_reconciled_fill(core, &context.dispatch, fill);
+            defer_reconciled_fill(core, &context.dispatch, fill, None);
         }
     }
 
-    for (_, report) in &sweep.orders {
+    for (_, report, _) in &sweep.orders {
         request_child_recovery(core, context, report);
     }
 }
@@ -10995,6 +11563,7 @@ fn spawn_child_recovery(
     context: &AckedOrderProbeContext,
 ) {
     let epoch = context.connection_epoch.load(Ordering::Acquire);
+
     {
         let mut events = context.dispatch.order_events.lock();
 
@@ -11176,6 +11745,7 @@ async fn recover_child_order(
         None,
         None,
     );
+
     let sweep = collect_fill_reports(
         &context.http_client,
         &context.registry,
@@ -11336,7 +11906,6 @@ fn publish_child_recovery(
     for child in children {
         let id = child.cloid;
         let bundle = ExecutionReport::OrderWithFills(Box::new(child.report.clone()), Vec::new());
-
         if let Err(e) = emitter.try_send_execution_report(bundle) {
             log::warn!("Lighter child report publication failed for {id}: {e}");
 
@@ -11953,69 +12522,10 @@ fn warn_held_terminal(cloid: ClientOrderId, dispatch: &WsDispatchState, stage: &
 }
 
 async fn recover_terminal_reports(sweep: &OrderReportSweep, context: &AckedOrderProbeContext) {
-    for (index, report) in &sweep.orders {
-        let filled = report.order_status == OrderStatus::Filled;
-        if !filled
-            && !matches!(
-                report.order_status,
-                OrderStatus::Canceled | OrderStatus::Expired
-            )
-        {
-            continue;
-        }
-
-        if filled
-            && !context.dispatch.restore_cached_order(
-                report.venue_order_id,
-                *index,
-                report.instrument_id,
-            )
-        {
-            continue;
-        }
-
-        let Some(cloid) = context
-            .dispatch
-            .resolve_client_order_index_for_venue(*index, report.venue_order_id)
-        else {
+    for (index, report, _) in &sweep.orders {
+        let Some(cloid) = terminal_report_recovery_cloid(*index, report, context) else {
             continue;
         };
-
-        let Some(identity) = context.dispatch.order_identity(&cloid) else {
-            continue;
-        };
-
-        if identity.child_fill_baseline().is_some() || identity.has_inferred_fills() {
-            continue;
-        }
-
-        let held = identity.venue_order_id() == Some(report.venue_order_id)
-            && context
-                .dispatch
-                .terminals_pending
-                .lock()
-                .contains_key(&cloid);
-
-        if held {
-            let events = context.dispatch.order_events.lock();
-            release_terminal(cloid, false, &context.dispatch, &context.emitter, &events);
-        }
-
-        let accounted = identity.filled_qty();
-        let needs_trades = if filled {
-            report.filled_qty.as_decimal() > accounted
-        } else {
-            held && terminal_report_recovery_due(
-                &context.dispatch,
-                &cloid,
-                report.venue_order_id,
-                accounted,
-            )
-        };
-
-        if !needs_trades {
-            continue;
-        }
 
         let Some(market_index) = context.registry.market_index(&report.instrument_id) else {
             continue;
@@ -12038,6 +12548,66 @@ async fn recover_terminal_reports(sweep: &OrderReportSweep, context: &AckedOrder
             );
         }
     }
+}
+
+fn terminal_report_recovery_cloid(
+    index: i64,
+    report: &OrderStatusReport,
+    context: &AckedOrderProbeContext,
+) -> Option<ClientOrderId> {
+    let filled = report.order_status == OrderStatus::Filled;
+    if !filled
+        && !matches!(
+            report.order_status,
+            OrderStatus::Canceled | OrderStatus::Expired
+        )
+    {
+        return None;
+    }
+
+    if filled
+        && !context.dispatch.restore_cached_order(
+            report.venue_order_id,
+            index,
+            report.instrument_id,
+        )
+    {
+        return None;
+    }
+
+    let cloid = context
+        .dispatch
+        .resolve_client_order_index_for_venue(index, report.venue_order_id)?;
+    let identity = context.dispatch.order_identity(&cloid)?;
+    if identity.child_fill_baseline().is_some() || identity.has_inferred_fills() {
+        return None;
+    }
+
+    let held = identity.venue_order_id() == Some(report.venue_order_id)
+        && context
+            .dispatch
+            .terminals_pending
+            .lock()
+            .contains_key(&cloid);
+
+    if held {
+        let events = context.dispatch.order_events.lock();
+        release_terminal(cloid, false, &context.dispatch, &context.emitter, &events);
+    }
+
+    let accounted = identity.filled_qty();
+    let needs_trades = if filled {
+        report.filled_qty.as_decimal() > accounted
+    } else {
+        held && terminal_report_recovery_due(
+            &context.dispatch,
+            &cloid,
+            report.venue_order_id,
+            accounted,
+        )
+    };
+
+    needs_trades.then_some(cloid)
 }
 
 async fn recover_report_fills(
@@ -12121,7 +12691,7 @@ async fn recover_report_fills(
             &context.emitter,
             &context.registry,
             context.account_id,
-            context.emitter.trader_id(),
+            Some(context.credential.account_index()),
             context.clock.get_time_ns(),
         );
     }
@@ -12198,6 +12768,26 @@ fn order_matches_identity(
         && venue_order_id == Some(VenueOrderId::new(&order.order_id))
 }
 
+fn record_observed_order_version(
+    order: &LighterOrder,
+    dispatch: &WsDispatchState,
+    registry: &MarketRegistry,
+    credential: &Credential,
+) {
+    if order.order_version.is_some_and(|version| version != 0)
+        && order.owner_account_index == credential.account_index()
+        && order.status != LighterOrderStatus::Unknown
+        && let Some(instrument_id) = registry.instrument_id(order.market_index)
+    {
+        dispatch.record_order_version(
+            order.client_order_index,
+            VenueOrderId::new(&order.order_id),
+            instrument_id,
+            order.order_version,
+        );
+    }
+}
+
 async fn recover_terminal_trades(
     market_index: i64,
     order_index: i64,
@@ -12223,22 +12813,14 @@ async fn collect_terminal_trades(
     let auth = build_auth_token_for(&context.credential)?;
 
     let mut query = Zeroizing::new(LighterTradesQuery {
-        authorization: None,
         auth: Some(auth),
         market_id: Some(market_index),
         account_index: Some(context.credential.account_index()),
         order_index: Some(order_index),
-        order_index_str: None,
-        integrator_account_index: None,
         sort_by: LighterTradeSortBy::Timestamp,
         sort_dir: Some(LighterSortDirection::Desc),
-        cursor: None,
-        from_timestamp: None,
-        ask_filter: None,
-        role: None,
-        trade_type: None,
         limit: LIGHTER_REST_PAGE_SIZE,
-        aggregate: None,
+        ..Default::default()
     });
 
     let mut cursors = AHashSet::new();
@@ -12382,6 +12964,7 @@ fn ensure_fill_triggered(
             Some(filled.venue_order_id),
             Some(filled.account_id),
         );
+
         emitter.send_order_event(OrderEventAny::Triggered(triggered));
     }
 }
@@ -12542,6 +13125,7 @@ fn ensure_accepted_emitted(
         ts_init,
         false,
     );
+
     emitter.send_order_event(OrderEventAny::Accepted(accepted));
 }
 
@@ -12592,6 +13176,7 @@ mod tests {
         position::Position,
         types::{Currency, Money, Price},
     };
+    use nautilus_network::websocket::TransportBackend;
     use rstest::rstest;
 
     use super::*;
@@ -12601,10 +13186,11 @@ mod tests {
                 LIGHTER_NAUTILUS_INTEGRATOR_ACCOUNT_INDEX,
                 LIGHTER_ROBINHOOD_NAUTILUS_INTEGRATOR_ACCOUNT_INDEX, LIGHTER_VENUE,
             },
-            enums::{LighterDeployment, LighterEnvironment, LighterProductType},
+            enums::{
+                LighterDeployment, LighterEnvironment, LighterProductType, LighterTimeInForce,
+            },
         },
         http::models::{LighterNextNonce, LighterOrders, LighterTx},
-        signing::tx::TX_HASH_BYTES,
     };
 
     const TEST_PRIVATE_KEY: &str =
@@ -12613,6 +13199,9 @@ mod tests {
     const TEST_ACCOUNT_INDEX_I64: i64 = 12345;
     const TEST_API_KEY_INDEX: u8 = 5;
     const TEST_NEXT_NONCE: i64 = 42;
+    const TEST_DAY_SUBMISSION_MS: u64 = 1_700_000_000_000;
+    const TEST_DAY_CUTOFF_MS: u64 = 1_700_006_099_000;
+    const TEST_DAY_EXPIRY_MS: u64 = 1_700_006_400_000;
     const TEST_MARKET_INDEX: i64 = 0;
     const TEST_ORDER_NONCE: i64 = 281_474_720_725_346;
     const TEST_SUBMISSION_NONCE: i64 = 2_042;
@@ -12694,7 +13283,7 @@ mod tests {
             market_order_slippage_bps: 50,
             rest_quota_per_min: None,
             sendtx_quota_per_min: None,
-            transport_backend: Default::default(),
+            transport_backend: TransportBackend::default(),
             use_gtd,
             scheduled_cancel_timeout_secs: None,
         }
@@ -12754,7 +13343,6 @@ mod tests {
         #[case] expected: &str,
     ) {
         let failure = classify_lighter_ws_command_failure("submit_order", &error);
-
         let actual = match &failure {
             CommandFailure::NotSent(_) => "NotSent",
             CommandFailure::Ambiguous(_) => "Ambiguous",
@@ -12911,6 +13499,7 @@ mod tests {
 
         let complete = fill_reports_for_mass_status(Ok(FillSweep {
             reports: Vec::new(),
+            order_versions: AHashMap::new(),
             covers_window: true,
             withheld_instruments: AHashSet::new(),
         }))
@@ -12918,6 +13507,7 @@ mod tests {
 
         let partial = fill_reports_for_mass_status(Ok(FillSweep {
             reports: Vec::new(),
+            order_versions: AHashMap::new(),
             covers_window: false,
             withheld_instruments: withheld.clone(),
         }))
@@ -13113,6 +13703,7 @@ mod tests {
         client.tx_rate_limiter = build_tx_rate_limiter(Some(1));
         let key = ustr::Ustr::from(crate::common::rate_limit::LIGHTER_TX_BUCKET);
         assert!(client.tx_rate_limiter.check_key(&key).is_ok());
+
         {
             let pending = client.cancel_all_orders_account();
             tokio::pin!(pending);
@@ -13214,6 +13805,7 @@ mod tests {
         }
 
         let mut blocker = client.build_tx_context(&test_credential()).unwrap();
+
         {
             let pending = client.cancel_all_orders_account();
             tokio::pin!(pending);
@@ -13266,6 +13858,7 @@ mod tests {
             UnixNanos::from(17),
             UnixNanos::from(23),
         );
+
         emitter
             .try_send_order_event(OrderEventAny::Submitted(submitted.clone()))
             .unwrap();
@@ -13288,6 +13881,7 @@ mod tests {
             UnixNanos::from(29),
             UnixNanos::from(31),
         );
+
         emitter
             .try_send_order_event(OrderEventAny::Submitted(after_start.clone()))
             .unwrap();
@@ -13402,6 +13996,7 @@ mod tests {
                     move || {
                         calls.fetch_add(1, Ordering::SeqCst);
                         let body = body.clone();
+
                         async move {
                             if account_orders_fails {
                                 (axum::http::StatusCode::SERVICE_UNAVAILABLE, body).into_response()
@@ -13430,6 +14025,7 @@ mod tests {
                     let calls = Arc::clone(&inactive_calls);
                     move || {
                         calls.fetch_add(1, Ordering::SeqCst);
+
                         async move {
                             axum::Json(LighterOrders {
                                 code: 200,
@@ -13587,6 +14183,7 @@ mod tests {
                         calls.fetch_add(1, Ordering::SeqCst);
                         let body = body.clone();
                         let pending = Arc::clone(&pending);
+
                         async move {
                             if stop_pending_after_response {
                                 pending.store(false, Ordering::Release);
@@ -13837,6 +14434,7 @@ mod tests {
             false,
             Some(venue_order_id),
         );
+
         pending_cancel.causation_id = causation_id;
         cache
             .borrow_mut()
@@ -13852,6 +14450,7 @@ mod tests {
             orders.iter().map(|order| order.client_order_id()).collect(),
             UnixNanos::default(),
         );
+
         let order_inits = orders
             .iter()
             .map(|order| order.init_event().clone())
@@ -14096,6 +14695,7 @@ mod tests {
             },
             |_channel, _token| async { Ok::<(), crate::websocket::error::LighterWsError>(()) },
         );
+
         let observe_retry = wait_until_async(
             || async { mint_attempts.load(Ordering::Acquire) > 1 },
             Duration::from_secs(2),
@@ -14258,6 +14858,7 @@ mod tests {
                 let result = self.pending_tasks.spawn(async move {
                     polled.store(true, Ordering::Release);
                 });
+
                 self.rejected.store(result.is_err(), Ordering::Release);
             }
         }
@@ -14266,6 +14867,7 @@ mod tests {
         let rejected = Arc::new(AtomicBool::new(false));
         let polled = Arc::new(AtomicBool::new(false));
         let pending_spawner = client.pending_tasks.spawner().expect("task spawner");
+
         let guard = SpawnOnDrop {
             pending_tasks: pending_spawner.clone(),
             rejected: Arc::clone(&rejected),
@@ -14312,10 +14914,12 @@ mod tests {
             kind: PendingSendTxKind::Other,
             submitted_at: UnixNanos::default(),
             nonce: TEST_NEXT_NONCE,
+            nonce_hold_until: Some(i64::MAX),
             nonce_allocation_id: 0,
             api_key_index: TEST_API_KEY_INDEX,
             tx_hash: "shutdown-pending".to_string(),
         });
+
         let guard = EnqueueOnDrop {
             dispatch: client.dispatch.clone(),
             pending: Some(PendingSendTx {
@@ -14324,6 +14928,7 @@ mod tests {
                 kind: PendingSendTxKind::Other,
                 submitted_at: UnixNanos::default(),
                 nonce: TEST_NEXT_NONCE + 1,
+                nonce_hold_until: Some(i64::MAX),
                 nonce_allocation_id: 0,
                 api_key_index: TEST_API_KEY_INDEX,
                 tx_hash: "shutdown-late".to_string(),
@@ -14337,6 +14942,7 @@ mod tests {
                 std::future::pending::<()>().await;
             })
             .expect("pending sendTx producer spawn");
+
         client
             .ws_stream_handle
             .insert(get_runtime().spawn(std::future::pending()));
@@ -14434,8 +15040,7 @@ mod tests {
         rollback_tx_dispatch(
             &client.dispatch,
             client.credential.as_ref().unwrap(),
-            None,
-            nonce,
+            original.send_reservation.allocation,
         );
         let mut replacement = context.build_tx_context().unwrap();
         let higher = context.build_tx_context().unwrap();
@@ -14597,18 +15202,14 @@ mod tests {
         let cloid = ClientOrderId::from("O-GUARD-ARMED");
         let client_order_index = dispatch.derive_client_order_index(&cloid);
         dispatch.register_cloid(client_order_index, cloid).unwrap();
-        let nonce = dispatch
+        let allocation = dispatch
             .nonce_manager
-            .next_nonce(TEST_ACCOUNT_INDEX_I64, TEST_API_KEY_INDEX)
+            .allocate(TEST_ACCOUNT_INDEX_I64, TEST_API_KEY_INDEX)
             .unwrap();
 
         {
-            let _guard = TxDispatchGuard::new(
-                dispatch.clone(),
-                &credential,
-                Some(client_order_index),
-                nonce,
-            );
+            let _guard = TxDispatchGuard::new(dispatch.clone(), &credential, Some(allocation))
+                .with_order_identity(cloid, client_order_index);
         }
 
         assert_nonce_reusable(&dispatch);
@@ -14622,16 +15223,52 @@ mod tests {
         dispatch
             .nonce_manager
             .refresh(TEST_ACCOUNT_INDEX_I64, TEST_API_KEY_INDEX, TEST_NEXT_NONCE);
-        let nonce = dispatch
+        let allocation = dispatch
             .nonce_manager
-            .next_nonce(TEST_ACCOUNT_INDEX_I64, TEST_API_KEY_INDEX)
+            .allocate(TEST_ACCOUNT_INDEX_I64, TEST_API_KEY_INDEX)
             .unwrap();
 
         {
-            let _guard = TxDispatchGuard::new(dispatch.clone(), &credential, None, nonce);
+            let _guard = TxDispatchGuard::new(dispatch.clone(), &credential, Some(allocation));
         }
 
         assert_nonce_reusable(&dispatch);
+        assert!(dispatch.cloid_map.is_empty());
+    }
+
+    #[rstest]
+    fn tx_dispatch_guard_group_cleanup_preserves_reallocated_nonce() {
+        let dispatch = WsDispatchState::new();
+        let credential = test_credential();
+        dispatch
+            .nonce_manager
+            .refresh(TEST_ACCOUNT_INDEX_I64, TEST_API_KEY_INDEX, TEST_NEXT_NONCE);
+        let cloid = ClientOrderId::from("O-GUARD-GROUP");
+        let index = dispatch.derive_client_order_index(&cloid);
+        dispatch.register_cloid(index, cloid).unwrap();
+        let allocation = dispatch
+            .nonce_manager
+            .allocate(TEST_ACCOUNT_INDEX_I64, TEST_API_KEY_INDEX)
+            .unwrap();
+
+        let leg = TxDispatchGuard::new(dispatch.clone(), &credential, None)
+            .with_order_identity(cloid, index);
+        let group = TxDispatchGuard::new(dispatch.clone(), &credential, Some(allocation));
+        drop(group);
+        let replacement = dispatch
+            .nonce_manager
+            .allocate(TEST_ACCOUNT_INDEX_I64, TEST_API_KEY_INDEX)
+            .unwrap();
+        drop(leg);
+
+        assert_eq!(replacement.nonce, allocation.nonce);
+        assert_eq!(
+            dispatch
+                .nonce_manager
+                .next_nonce(TEST_ACCOUNT_INDEX_I64, TEST_API_KEY_INDEX)
+                .unwrap(),
+            allocation.nonce + 1,
+        );
         assert!(dispatch.cloid_map.is_empty());
     }
 
@@ -14646,18 +15283,15 @@ mod tests {
         let cloid = ClientOrderId::from("O-GUARD-DISARMED");
         let client_order_index = dispatch.derive_client_order_index(&cloid);
         dispatch.register_cloid(client_order_index, cloid).unwrap();
-        let nonce = dispatch
+        let allocation = dispatch
             .nonce_manager
-            .next_nonce(TEST_ACCOUNT_INDEX_I64, TEST_API_KEY_INDEX)
+            .allocate(TEST_ACCOUNT_INDEX_I64, TEST_API_KEY_INDEX)
             .unwrap();
 
         {
-            let mut guard = TxDispatchGuard::new(
-                dispatch.clone(),
-                &credential,
-                Some(client_order_index),
-                nonce,
-            );
+            let mut guard = TxDispatchGuard::new(dispatch.clone(), &credential, Some(allocation))
+                .with_order_identity(cloid, client_order_index);
+
             guard.disarm();
         }
 
@@ -14879,7 +15513,6 @@ mod tests {
 
         let _submitted = recv_order_event(&mut rx).await;
         let rejected = recv_order_event(&mut rx).await;
-
         match rejected {
             OrderEventAny::Rejected(event) => {
                 assert_eq!(event.client_order_id, order.client_order_id());
@@ -14932,7 +15565,6 @@ mod tests {
 
         let _submitted = recv_order_event(&mut rx).await;
         let rejected = recv_order_event(&mut rx).await;
-
         match rejected {
             OrderEventAny::Rejected(event) => {
                 assert!(
@@ -14992,6 +15624,59 @@ mod tests {
         assert_nonce_reusable(&client.dispatch);
     }
 
+    #[rstest]
+    #[case::at_cutoff(TEST_DAY_CUTOFF_MS, 0, true)]
+    #[case::past_cutoff(TEST_DAY_CUTOFF_MS, 1, false)]
+    #[case::at_expiry(TEST_DAY_EXPIRY_MS, 0, false)]
+    fn sign_day_order_preserves_the_prepared_expiry(
+        #[case] signing_ms: u64,
+        #[case] offset_ns: u64,
+        #[case] can_sign: bool,
+    ) {
+        let (mut client, cache, _rx) = create_execution_client();
+        client.clock = Box::leak(Box::new(AtomicTime::new(
+            false,
+            UnixNanos::from_millis(TEST_DAY_SUBMISSION_MS),
+        )));
+        let instrument_id = register_test_instrument(&client, &cache);
+        let mut factory = test_order_factory();
+        let order = test_limit_order_with(
+            &mut factory,
+            instrument_id,
+            "O-DAY",
+            OrderSide::Buy,
+            TimeInForce::Day,
+            None,
+            false,
+        );
+        let plan = client.prepare_create_order_plan(&order, None).unwrap();
+        let context = client
+            .fanout_dispatch_context(client.credential.as_ref().unwrap())
+            .unwrap();
+
+        client
+            .clock
+            .set_time(UnixNanos::from_millis(signing_ms) + DurationNanos::new(offset_ns));
+
+        if can_sign {
+            let signed = context.sign_create_order(&plan).unwrap();
+            let body: serde_json::Value = serde_json::from_str(signed.tx_info.get()).unwrap();
+            assert_eq!(body["TimeInForce"], LighterTimeInForce::GoodTillTime as u8);
+            assert_eq!(body["OrderExpiry"], TEST_DAY_EXPIRY_MS);
+        } else {
+            let result = context.sign_create_order(&plan);
+            assert!(
+                result
+                    .err()
+                    .unwrap()
+                    .to_string()
+                    .contains("DAY order expiry")
+            );
+            assert_eq!(client.dispatch.cloid_map.len(), 0);
+            assert_nonce_reusable(&client.dispatch);
+        }
+    }
+
     #[tokio::test]
     async fn submit_gtd_order_with_short_expiry_dispatches_when_use_gtd_false() {
         // With use_gtd=false the short strategy expire_time must not hit the venue
@@ -15035,7 +15720,6 @@ mod tests {
 
         let _submitted = recv_order_event(&mut rx).await;
         let rejected = recv_order_event(&mut rx).await;
-
         match rejected {
             OrderEventAny::Rejected(event) => {
                 assert!(
@@ -15124,7 +15808,6 @@ mod tests {
 
         let _submitted = recv_order_event(&mut rx).await;
         let rejected = recv_order_event(&mut rx).await;
-
         match rejected {
             OrderEventAny::Rejected(event) => {
                 assert!(
@@ -15676,7 +16359,6 @@ mod tests {
             .reduce_only(order.is_reduce_only())
             .quote_quantity(true)
             .order_list_id(order.order_list_id().unwrap());
-
         if let Some(price) = order.trigger_price() {
             builder.trigger_price(price);
         }
@@ -15694,7 +16376,6 @@ mod tests {
         }
 
         orders[index] = builder.build();
-
         for order in &orders {
             cache_order(&cache, order.clone());
         }
@@ -15723,16 +16404,26 @@ mod tests {
     }
 
     #[rstest]
-    #[case(true)]
-    #[case(false)]
-    fn native_group_preserves_explicit_gtd_expiries(#[case] matching: bool) {
-        let (client, cache, _rx) = create_execution_client();
+    #[case::gtd_match([TimeInForce::Gtd, TimeInForce::Gtd], 0, Some(1_700_000_600_000))]
+    #[case::gtd_mismatch([TimeInForce::Gtd, TimeInForce::Gtd], 1_000, None)]
+    #[case::day_match([TimeInForce::Day, TimeInForce::Day], 0, Some(TEST_DAY_EXPIRY_MS))]
+    #[case::day_first([TimeInForce::Day, TimeInForce::Gtc], 0, None)]
+    #[case::day_second([TimeInForce::Gtc, TimeInForce::Day], 0, None)]
+    fn native_group_preserves_fixed_expiries(
+        #[case] tifs: [TimeInForce; 2],
+        #[case] gtd_offset_ms: u64,
+        #[case] expected_expiry_ms: Option<u64>,
+    ) {
+        let (mut client, cache, _rx) = create_execution_client();
+        client.clock = Box::leak(Box::new(AtomicTime::new(
+            false,
+            UnixNanos::from_millis(TEST_DAY_SUBMISSION_MS),
+        )));
         let instrument = register_test_instrument(&client, &cache);
         let mut orders = test_native_group(instrument, LighterGroupingType::OneCancelsTheOther);
-        let expiry = client.clock.get_time_ns() + DurationNanos::from_mins(10);
-
         for (index, order) in orders.iter_mut().enumerate() {
-            *order = OrderTestBuilder::new(order.order_type())
+            let mut builder = OrderTestBuilder::new(order.order_type());
+            builder
                 .trader_id(order.trader_id())
                 .strategy_id(order.strategy_id())
                 .instrument_id(instrument)
@@ -15745,23 +16436,36 @@ mod tests {
                 .order_list_id(order.order_list_id().unwrap())
                 .contingency_type(ContingencyType::Oco)
                 .linked_order_ids(order.linked_order_ids().unwrap().to_vec())
-                .time_in_force(TimeInForce::Gtd)
-                .expire_time(UnixNanos::from(
-                    expiry.as_u64() + u64::from(!matching) * index as u64 * 1_000_000_000,
-                ))
-                .build();
+                .time_in_force(tifs[index]);
+            if tifs[index] == TimeInForce::Gtd {
+                builder.expire_time(UnixNanos::from_millis(
+                    1_700_000_600_000 + gtd_offset_ms * index as u64,
+                ));
+            }
+
+            *order = builder.build();
         }
 
         let result = client.prepare_create_group_plan(&orders, None);
-        if matching {
+        if let Some(expiry_ms) = expected_expiry_ms {
             let plan = result.unwrap();
             assert_eq!(
                 plan.orders
                     .iter()
                     .map(|leg| leg.order_expiry)
                     .collect::<Vec<_>>(),
-                vec![expiry.as_u64() as i64 / 1_000_000; 2]
+                vec![expiry_ms as i64; 2]
             );
+
+            if tifs == [TimeInForce::Day; 2] {
+                client.clock.set_time(UnixNanos::from_millis(expiry_ms));
+                let context = client
+                    .fanout_dispatch_context(client.credential.as_ref().unwrap())
+                    .unwrap();
+                let error = context.sign_create_group(&plan).err().unwrap();
+                assert!(error.to_string().contains("DAY order expiry"));
+                assert_nonce_reusable(&client.dispatch);
+            }
         } else {
             assert_eq!(
                 result.err().unwrap().to_string(),
@@ -15826,11 +16530,13 @@ mod tests {
             .unwrap();
         let signed = context.sign_create_group(&plan).unwrap();
         context.enqueue_batch_tx(&signed);
+
         let venues = [
             VenueOrderId::from("281477001"),
             VenueOrderId::from("281477002"),
             VenueOrderId::from("281477003"),
         ];
+
         let indices: Vec<_> = signed
             .pending
             .kind
@@ -15979,7 +16685,7 @@ mod tests {
             &client.core,
             &client.dispatch,
             OrderReportSweep {
-                orders: vec![(raw.client_order_index, report)],
+                orders: vec![(raw.client_order_index, report, raw.order_version)],
                 ..Default::default()
             },
             &cmd,
@@ -15993,7 +16699,7 @@ mod tests {
             &client.emitter,
             &client.registry,
             account_id(),
-            trader_id(),
+            Some(TEST_ACCOUNT_INDEX_I64),
             UnixNanos::from(4),
         );
         let events = drain_events(&mut rx);
@@ -16066,7 +16772,7 @@ mod tests {
             &client.core,
             &client.dispatch,
             OrderReportSweep {
-                orders: vec![(index, report)],
+                orders: vec![(index, report, None)],
                 ..Default::default()
             },
             &cmd,
@@ -16106,11 +16812,13 @@ mod tests {
             instrument_id,
             LighterGroupingType::OneTriggersOneCancelsTheOther,
         );
+
         let venues = [
             VenueOrderId::from("281477001"),
             VenueOrderId::from("281477002"),
             VenueOrderId::from("281477003"),
         ];
+
         let history = native_group_canceled_orders(&orders, &venues);
         for (i, (order, raw)) in orders.iter().zip(&history).enumerate() {
             cache_accepted_order(&cache, order.clone(), venues[i], Some(client_id()));
@@ -16130,7 +16838,7 @@ mod tests {
                     &client.emitter,
                     &client.registry,
                     account_id(),
-                    trader_id(),
+                    Some(TEST_ACCOUNT_INDEX_I64),
                     UnixNanos::from(2),
                 );
             }
@@ -16186,7 +16894,7 @@ mod tests {
                 &fresh.emitter,
                 &fresh.registry,
                 account_id(),
-                trader_id(),
+                Some(TEST_ACCOUNT_INDEX_I64),
                 UnixNanos::from(3),
             );
         }
@@ -16233,6 +16941,7 @@ mod tests {
             None,
             None,
         );
+
         let parent_report = fresh
             .generate_order_status_report(&parent_cmd)
             .await
@@ -16249,6 +16958,7 @@ mod tests {
                 None,
                 None,
             );
+
             assert_eq!(
                 fresh.generate_order_status_report(&cmd).await.unwrap(),
                 None
@@ -16429,7 +17139,7 @@ mod tests {
             &client.emitter,
             &client.registry,
             account_id(),
-            trader_id(),
+            Some(TEST_ACCOUNT_INDEX_I64),
             UnixNanos::from(1),
         );
         let events = drain_events(&mut rx);
@@ -16544,6 +17254,7 @@ mod tests {
             None,
             None,
         );
+
         let plans = client.prepare_oco_cancel_plans(&command).unwrap();
         assert_eq!(plans.len(), 2);
 
@@ -16624,6 +17335,7 @@ mod tests {
             None,
             None,
         );
+
         client.dispatch.remove_pending_sendtx_by_hash(
             signed.pending.connection_epoch,
             &signed.pending.tx_hash,
@@ -16701,6 +17413,7 @@ mod tests {
             None,
             None,
         );
+
         let error = client.prepare_modify_order_plan(&command).err().unwrap();
         assert_eq!(
             error.to_string(),
@@ -16738,6 +17451,7 @@ mod tests {
             None,
             None,
         );
+
         let plan = client.prepare_modify_order_plan(&command).unwrap();
         let mut rearm = command;
         rearm.trigger_price = Some(Price::from("2450.00"));
@@ -16756,11 +17470,13 @@ mod tests {
         grouping: LighterGroupingType,
     ) -> Vec<OrderAny> {
         let has_parent = grouping != LighterGroupingType::OneCancelsTheOther;
+
         let ids = [
             ClientOrderId::from("O-GROUP-ENTRY"),
             ClientOrderId::from("O-GROUP-SL"),
             ClientOrderId::from("O-GROUP-TP"),
         ];
+
         let mut orders = Vec::new();
         if has_parent {
             orders.push(
@@ -16932,10 +17648,10 @@ mod tests {
             None,
             None,
         );
+
         client.cancel_order(command).unwrap();
 
         let rejected = recv_order_event(&mut rx).await;
-
         match rejected {
             OrderEventAny::CancelDenied(event) => {
                 assert_eq!(event.client_order_id, client_order_id);
@@ -17027,6 +17743,7 @@ mod tests {
             None,
             None,
         );
+
         client.cancel_order(command).unwrap();
 
         let rejected = recv_order_event(&mut rx).await;
@@ -17071,6 +17788,7 @@ mod tests {
             None,
             None,
         );
+
         client.cancel_order(command).unwrap();
 
         let rejected = recv_order_event(&mut rx).await;
@@ -17270,6 +17988,7 @@ mod tests {
             .iter()
             .map(|&index| {
                 let (order, venue_order_id) = &orders[index];
+
                 (
                     order.client_order_id(),
                     order.strategy_id(),
@@ -17324,6 +18043,7 @@ mod tests {
             None,
             None,
         );
+
         client.cancel_all_orders(command).unwrap();
 
         let OrderEventAny::CancelDenied(denied) = recv_order_event(&mut rx).await else {
@@ -17380,6 +18100,7 @@ mod tests {
             None,
             None,
         );
+
         client.cancel_order(command).unwrap();
 
         let rejected = recv_order_event(&mut rx).await;
@@ -17861,6 +18582,7 @@ mod tests {
             false,
             Some(venue_order_id),
         );
+
         pending.causation_id = Some(second_id);
         cache
             .borrow_mut()
@@ -18005,6 +18727,7 @@ mod tests {
             None,
             None,
         );
+
         client.batch_cancel_orders(command).unwrap();
 
         let mut rejected = Vec::new();
@@ -18098,6 +18821,7 @@ mod tests {
                 },
                 submitted_at: UnixNanos::default(),
                 nonce,
+                nonce_hold_until: Some(i64::MAX),
                 nonce_allocation_id: id,
                 api_key_index: TEST_API_KEY_INDEX,
                 tx_hash: format!("hash-{i}"),
@@ -18196,6 +18920,7 @@ mod tests {
         let correlation_id = UUID4::new();
         let causation_id = UUID4::new();
         let ts_init = UnixNanos::default();
+
         let mut cmd = CancelAllOrders::new(
             trader_id(),
             Some(client_id()),
@@ -18207,6 +18932,7 @@ mod tests {
             None,
             Some(correlation_id),
         );
+
         cmd.causation_id = Some(causation_id);
 
         let owner = StrategyId::from("S-002");
@@ -18702,10 +19428,10 @@ mod tests {
             None,
             None,
         );
+
         client.modify_order(command).unwrap();
 
         let rejected = recv_order_event(&mut rx).await;
-
         match rejected {
             OrderEventAny::ModifyDenied(event) => {
                 assert_eq!(event.client_order_id, client_order_id);
@@ -18801,6 +19527,7 @@ mod tests {
             None,
             None,
         );
+
         client.modify_order(command).unwrap();
 
         let rejected = recv_order_event(&mut rx).await;
@@ -18854,6 +19581,7 @@ mod tests {
             None,
             None,
         );
+
         client.modify_order(command).unwrap();
 
         let rejected = recv_order_event(&mut rx).await;
@@ -18931,6 +19659,7 @@ mod tests {
             params,
             None,
         );
+
         client.modify_order(command).unwrap();
 
         let rejected = recv_order_event(&mut rx).await;
@@ -19099,6 +19828,7 @@ mod tests {
             None,
             None,
         );
+
         client.modify_order(command).unwrap();
 
         let rejected = recv_order_event(&mut rx).await;
@@ -19404,6 +20134,7 @@ mod tests {
             UnixNanos::default(),
             UnixNanos::default(),
         );
+
         cache.borrow_mut().add_quote(quote).unwrap();
     }
 
@@ -20136,6 +20867,7 @@ mod tests {
             AccountType::Margin,
             None,
         );
+
         let (sender, receiver) = tokio::sync::mpsc::unbounded_channel::<ExecutionEvent>();
         emitter.set_sender(sender);
         (emitter, receiver)
@@ -20235,8 +20967,11 @@ mod tests {
             order_index: 281_476_929_510_110,
             client_order_index: derived,
             order_id: "281476929510110".to_string(),
+            order_version: None,
             client_order_id: derived.to_string(),
             market_index: TEST_MARKET_INDEX,
+            market_kind: None,
+            market_symbol: None,
             owner_account_index: TEST_ACCOUNT_INDEX_I64,
             initial_base_amount: Decimal::from_str("0.0050").unwrap(),
             price: Decimal::from_str("2352.74").unwrap(),
@@ -20264,6 +20999,7 @@ mod tests {
             integrator_fee_collector_index: "0".to_string(),
             integrator_taker_fee: Decimal::ZERO,
             integrator_maker_fee: Decimal::ZERO,
+            order_flags: None,
             block_height: 227_535_532,
             timestamp: 1_777_941_383_576,
             created_at: 1_777_941_383_576,
@@ -20282,13 +21018,17 @@ mod tests {
             tx_hash: "000000128b1ee814".to_string(),
             trade_type: LighterTradeType::Trade,
             market_id: TEST_MARKET_INDEX,
+            market_kind: None,
+            market_symbol: None,
             size: Decimal::from_str("0.1336").unwrap(),
             price: Decimal::from_str("2352.73").unwrap(),
             usd_amount: Decimal::from_str("314.324728").unwrap(),
             ask_id: 281_476_929_510_102,
             ask_id_str: Some("281476929510102".to_string()),
+            ask_order_version: None,
             bid_id: 562_947_905_631_053,
             bid_id_str: Some("562947905631053".to_string()),
+            bid_order_version: None,
             ask_client_id: if user_is_bidder { 0 } else { derived },
             ask_client_id_str: Some(if user_is_bidder {
                 "0".to_string()
@@ -20315,15 +21055,23 @@ mod tests {
             block_height: 227_535_535,
             timestamp: 1_777_941_384_181,
             taker_fee: Some(196),
+            integrator_taker_fee: None,
+            integrator_taker_fee_collector_index: None,
             taker_position_size_before: None,
             taker_entry_quote_before: None,
             taker_initial_margin_fraction_before: None,
             taker_position_sign_changed: None,
+            taker_allocated_margin_usdc_before: None,
+            taker_allocated_margin_usdc_after: None,
             maker_fee: Some(28),
+            integrator_maker_fee: None,
+            integrator_maker_fee_collector_index: None,
             maker_position_size_before: None,
             maker_entry_quote_before: None,
             maker_initial_margin_fraction_before: None,
             maker_position_sign_changed: None,
+            maker_allocated_margin_usdc_before: None,
+            maker_allocated_margin_usdc_after: None,
             transaction_time: 1_777_941_384_181_586,
             ask_account_pnl: None,
             bid_account_pnl: None,
@@ -20345,10 +21093,30 @@ mod tests {
     }
 
     #[rstest]
+    #[case::open(LighterOrderStatus::Open)]
+    #[case::pending(LighterOrderStatus::Pending)]
+    fn pending_modify_preserves_confirmation_version(#[case] status: LighterOrderStatus) {
+        let rig = dispatcher_rig("PENDING-MODIFY-VERSION");
+        let mut current = dispatcher_test_order(&rig, status);
+        current.order_version = Some(91);
+        let mut stale = current.clone();
+        stale.order_version = Some(90);
+
+        for (first, second) in [(&current, &stale), (&stale, &current)] {
+            let mut deferred = DeferredOrderEvents::default();
+            store_pending_modify_order(&mut deferred, first, Some(91));
+            store_pending_modify_order(&mut deferred, second, Some(91));
+
+            assert_eq!(deferred.order.as_ref(), Some(&current));
+        }
+    }
+
+    #[rstest]
     fn dispatch_lighter_order_tracked_emits_accepted_then_silent_repeat() {
         let mut rig = dispatcher_rig("1");
         register_identity(&rig);
-        let order = dispatcher_test_order(&rig, LighterOrderStatus::Open);
+        let mut order = dispatcher_test_order(&rig, LighterOrderStatus::Open);
+        order.order_version = Some(91);
 
         dispatch_lighter_order(
             &order,
@@ -20356,16 +21124,18 @@ mod tests {
             &rig.emitter,
             &rig.registry,
             account_id(),
-            trader_id(),
+            Some(TEST_ACCOUNT_INDEX_I64),
             UnixNanos::from(1),
         );
+        order.order_version = Some(93);
+        order.owner_account_index += 1;
         dispatch_lighter_order(
             &order,
             &rig.dispatch,
             &rig.emitter,
             &rig.registry,
             account_id(),
-            trader_id(),
+            Some(TEST_ACCOUNT_INDEX_I64),
             UnixNanos::from(2),
         );
 
@@ -20386,6 +21156,11 @@ mod tests {
 
         assert!(rig.dispatch.accepted_was_emitted(&rig.cloid));
         assert!(rig.dispatch.snapshot_for(&rig.cloid).is_some());
+        let identity = rig.dispatch.order_identity(&rig.cloid).unwrap();
+        assert_eq!(
+            identity.order_version(VenueOrderId::new(&order.order_id)),
+            Some(91)
+        );
     }
 
     #[rstest]
@@ -20405,7 +21180,7 @@ mod tests {
             &rig.emitter,
             &rig.registry,
             account_id(),
-            trader_id(),
+            Some(TEST_ACCOUNT_INDEX_I64),
             UnixNanos::from(1),
         );
 
@@ -20467,7 +21242,7 @@ mod tests {
             &rig.emitter,
             &rig.registry,
             account_id(),
-            trader_id(),
+            Some(TEST_ACCOUNT_INDEX_I64),
             UnixNanos::from(1),
         );
         assert_eq!(drain_events(&mut rig.rx).len(), 1);
@@ -20481,7 +21256,7 @@ mod tests {
             &rig.emitter,
             &rig.registry,
             account_id(),
-            trader_id(),
+            Some(TEST_ACCOUNT_INDEX_I64),
             UnixNanos::from(2),
         );
 
@@ -20525,7 +21300,7 @@ mod tests {
             &rig.emitter,
             &rig.registry,
             account_id(),
-            trader_id(),
+            Some(TEST_ACCOUNT_INDEX_I64),
             UnixNanos::from(1),
         );
         assert_eq!(drain_events(&mut rig.rx).len(), 1);
@@ -20543,7 +21318,7 @@ mod tests {
             &rig.emitter,
             &rig.registry,
             account_id(),
-            trader_id(),
+            Some(TEST_ACCOUNT_INDEX_I64),
             UnixNanos::from(2),
         );
 
@@ -20566,6 +21341,55 @@ mod tests {
                 quantity: Quantity::from("0.0050"),
                 price: Some(Price::from("2352.74")),
                 trigger_price: None,
+            }),
+        );
+    }
+
+    #[rstest]
+    fn dispatch_lighter_order_preserves_trigger_in_older_version() {
+        let mut rig = dispatcher_rig("STALE-TRIGGER");
+        register_identity_for(&rig, OrderType::StopLimit);
+        let mut current = dispatcher_test_order(&rig, LighterOrderStatus::Pending);
+        current.order_type = LighterOrderKind::StopLossLimit;
+        current.trigger_price = Decimal::from_str("2300.00").unwrap();
+        current.order_version = Some(93);
+        let mut replay = current.clone();
+        replay.status = LighterOrderStatus::Open;
+        replay.trigger_status = LighterTriggerStatus::Ready;
+        replay.order_version = Some(91);
+        replay.initial_base_amount = Decimal::from_str("0.0075").unwrap();
+        replay.remaining_base_amount = replay.initial_base_amount;
+        replay.price = Decimal::from_str("2400.00").unwrap();
+
+        for order in [&current, &replay] {
+            dispatch_lighter_order(
+                order,
+                &rig.dispatch,
+                &rig.emitter,
+                &rig.registry,
+                account_id(),
+                Some(TEST_ACCOUNT_INDEX_I64),
+                UnixNanos::from(1),
+            );
+        }
+
+        let events = drain_events(&mut rig.rx);
+        assert!(
+            matches!(
+                events.as_slice(),
+                [
+                    ExecutionEvent::Order(OrderEventAny::Accepted(_)),
+                    ExecutionEvent::Order(OrderEventAny::Triggered(_))
+                ]
+            ),
+            "{events:?}"
+        );
+        assert_eq!(
+            rig.dispatch.snapshot_for(&rig.cloid),
+            Some(OrderShapeSnapshot {
+                quantity: Quantity::from("0.0050"),
+                price: Some(Price::from("2352.74")),
+                trigger_price: Some(Price::from("2300.00")),
             }),
         );
     }
@@ -20607,7 +21431,7 @@ mod tests {
             &rig.emitter,
             &rig.registry,
             account_id(),
-            trader_id(),
+            Some(TEST_ACCOUNT_INDEX_I64),
             UnixNanos::from(1),
         );
         let accepted = drain_events(&mut rig.rx);
@@ -20632,6 +21456,7 @@ mod tests {
             None,
             None,
         );
+
         rig.dispatch.set_pending_modify_action(&command);
         rig.dispatch.set_pending_modify_shape(
             &command,
@@ -20640,6 +21465,7 @@ mod tests {
                 price: command.price,
                 trigger_price: command.trigger_price,
             },
+            None,
         );
 
         rig.dispatch
@@ -20658,7 +21484,7 @@ mod tests {
             &rig.emitter,
             &rig.registry,
             account_id(),
-            trader_id(),
+            Some(TEST_ACCOUNT_INDEX_I64),
             UnixNanos::from(2),
         );
 
@@ -20681,6 +21507,7 @@ mod tests {
             },
             submitted_at: UnixNanos::from(2),
             nonce: 29,
+            nonce_hold_until: Some(i64::MAX),
             nonce_allocation_id: 0,
             api_key_index: TEST_API_KEY_INDEX,
             tx_hash: "confirmed-trigger".to_string(),
@@ -20754,7 +21581,7 @@ mod tests {
             &rig.emitter,
             &rig.registry,
             account_id(),
-            trader_id(),
+            Some(TEST_ACCOUNT_INDEX_I64),
             UnixNanos::from(3),
         );
         assert!(
@@ -20781,7 +21608,7 @@ mod tests {
             &rig.emitter,
             &rig.registry,
             account_id(),
-            trader_id(),
+            Some(TEST_ACCOUNT_INDEX_I64),
             UnixNanos::from(1),
         );
         assert_eq!(drain_events(&mut rig.rx).len(), 1);
@@ -20801,6 +21628,7 @@ mod tests {
             None,
             None,
         );
+
         rig.dispatch.set_pending_modify_action(&command);
         rig.dispatch.set_pending_modify_shape(
             &command,
@@ -20809,6 +21637,7 @@ mod tests {
                 price: command.price,
                 trigger_price: command.trigger_price,
             },
+            None,
         );
 
         order.status = LighterOrderStatus::Open;
@@ -20819,7 +21648,7 @@ mod tests {
             &rig.emitter,
             &rig.registry,
             account_id(),
-            trader_id(),
+            Some(TEST_ACCOUNT_INDEX_I64),
             UnixNanos::from(2),
         );
 
@@ -20840,7 +21669,7 @@ mod tests {
             &rig.emitter,
             &rig.registry,
             account_id(),
-            trader_id(),
+            Some(TEST_ACCOUNT_INDEX_I64),
             UnixNanos::from(3),
         );
 
@@ -20874,7 +21703,7 @@ mod tests {
             &rig.emitter,
             &rig.registry,
             account_id(),
-            trader_id(),
+            Some(TEST_ACCOUNT_INDEX_I64),
             UnixNanos::from(1),
         );
         let accepted = drain_events(&mut rig.rx);
@@ -20887,7 +21716,7 @@ mod tests {
             &rig.emitter,
             &rig.registry,
             account_id(),
-            trader_id(),
+            Some(TEST_ACCOUNT_INDEX_I64),
             UnixNanos::from(2),
         );
         let updated = drain_events(&mut rig.rx);
@@ -20929,7 +21758,7 @@ mod tests {
             &rig.emitter,
             &rig.registry,
             account_id(),
-            trader_id(),
+            Some(TEST_ACCOUNT_INDEX_I64),
             UnixNanos::from(1),
         );
 
@@ -20965,7 +21794,7 @@ mod tests {
             &rig.emitter,
             &rig.registry,
             account_id(),
-            trader_id(),
+            Some(TEST_ACCOUNT_INDEX_I64),
             UnixNanos::from(1),
         );
 
@@ -20994,7 +21823,7 @@ mod tests {
             &rig.emitter,
             &rig.registry,
             account_id(),
-            trader_id(),
+            Some(TEST_ACCOUNT_INDEX_I64),
             UnixNanos::from(2),
         );
 
@@ -21024,7 +21853,7 @@ mod tests {
             &rig.emitter,
             &rig.registry,
             account_id(),
-            trader_id(),
+            Some(TEST_ACCOUNT_INDEX_I64),
             UnixNanos::from(3),
         );
 
@@ -21082,7 +21911,7 @@ mod tests {
             &rig.emitter,
             &rig.registry,
             account_id(),
-            trader_id(),
+            Some(TEST_ACCOUNT_INDEX_I64),
             UnixNanos::from(1),
         );
 
@@ -21109,6 +21938,7 @@ mod tests {
             None,
             None,
         );
+
         rig.dispatch.set_pending_modify_action(&command);
         rig.dispatch.set_pending_modify_shape(
             &command,
@@ -21117,6 +21947,7 @@ mod tests {
                 price: Some(Price::from("2400.00")),
                 trigger_price: None,
             },
+            None,
         );
 
         rig.dispatch
@@ -21134,6 +21965,7 @@ mod tests {
             },
             submitted_at: UnixNanos::from(2),
             nonce: 19,
+            nonce_hold_until: Some(i64::MAX),
             nonce_allocation_id: 0,
             api_key_index: TEST_API_KEY_INDEX,
             tx_hash: "confirmed-amend".to_string(),
@@ -21161,10 +21993,10 @@ mod tests {
                 drain_events(&mut rig.rx).is_empty(),
                 "unconfirmed amend fill must wait"
             );
-            assert!(
-                !rig.dispatch
-                    .seen_trade_ids
-                    .contains(&parse_lighter_trade_id(&trade).unwrap())
+            assert_eq!(
+                rig.dispatch
+                    .trade_source(parse_lighter_trade_id(&trade).unwrap()),
+                None,
             );
         }
 
@@ -21179,7 +22011,7 @@ mod tests {
             &rig.emitter,
             &rig.registry,
             account_id(),
-            trader_id(),
+            Some(TEST_ACCOUNT_INDEX_I64),
             UnixNanos::from(4),
         );
 
@@ -21244,7 +22076,7 @@ mod tests {
             &rig.emitter,
             &rig.registry,
             account_id(),
-            trader_id(),
+            Some(TEST_ACCOUNT_INDEX_I64),
             UnixNanos::from(6),
         );
         dispatch_lighter_trade(
@@ -21439,14 +22271,21 @@ mod tests {
     }
 
     #[rstest]
-    fn dispatch_lighter_trade_tracked_synthesizes_accepted_before_filled() {
+    #[case::bidder(true, 93)]
+    #[case::asker(false, 91)]
+    fn dispatch_lighter_trade_tracked_synthesizes_accepted_before_filled(
+        #[case] user_is_bidder: bool,
+        #[case] expected_version: u64,
+    ) {
         // Fill-before-open: the trade arrives before the matching Open
         // frame. The dispatcher must synthesize `OrderAccepted` first so
         // the engine sees the lifecycle in order.
         let mut rig = dispatcher_rig("4");
         register_identity(&rig);
 
-        let trade = dispatcher_test_trade(&rig, true);
+        let mut trade = dispatcher_test_trade(&rig, user_is_bidder);
+        trade.ask_order_version = Some(91);
+        trade.bid_order_version = Some(93);
 
         dispatch_lighter_trade(
             &trade,
@@ -21481,6 +22320,12 @@ mod tests {
         }
 
         assert!(rig.dispatch.accepted_was_emitted(&rig.cloid));
+        let identity = rig.dispatch.order_identity(&rig.cloid).unwrap();
+        let venue_order_id = trade_venue_order_id(&trade, user_is_bidder);
+        assert_eq!(
+            identity.order_version(venue_order_id),
+            Some(expected_version)
+        );
     }
 
     #[rstest]
@@ -21556,7 +22401,7 @@ mod tests {
 
         assert!(drain_events(&mut rig.rx).is_empty());
         assert!(!rig.dispatch.accepted_was_emitted(&rig.cloid));
-        assert!(!rig.dispatch.seen_trade_ids.contains(&trade_id));
+        assert_eq!(rig.dispatch.trade_source(trade_id), None);
         assert!(
             !rig.dispatch
                 .order_identity(&rig.cloid)
@@ -21606,7 +22451,10 @@ mod tests {
         assert_eq!(actual.commission, Some(Money::from("0.00880109 USDC")));
         assert_eq!(actual.info, None);
         assert_eq!(actual.causation_id, None);
-        assert!(rig.dispatch.seen_trade_ids.contains(&trade_id));
+        assert_eq!(
+            rig.dispatch.trade_source(trade_id),
+            Some(TradeDedupSource::Live)
+        );
     }
 
     #[rstest]
@@ -21648,10 +22496,10 @@ mod tests {
             .count();
 
         assert_eq!(fills, 1);
-        assert!(
+        assert_eq!(
             rig.dispatch
-                .seen_trade_ids
-                .contains(&parse_lighter_trade_id(&original).unwrap())
+                .trade_source(parse_lighter_trade_id(&original).unwrap()),
+            Some(TradeDedupSource::Live),
         );
     }
 
@@ -21686,7 +22534,7 @@ mod tests {
             &rig.emitter,
             &rig.registry,
             account_id(),
-            trader_id(),
+            Some(TEST_ACCOUNT_INDEX_I64),
             UnixNanos::from(1),
         );
 
@@ -21713,6 +22561,7 @@ mod tests {
             None,
             None,
         );
+
         assert!(rig.dispatch.set_pending_modify_action(&command));
         rig.dispatch.set_pending_modify_shape(
             &command,
@@ -21721,6 +22570,7 @@ mod tests {
                 price: command.price,
                 trigger_price: None,
             },
+            None,
         );
 
         rig.dispatch
@@ -21760,14 +22610,14 @@ mod tests {
             &rig.emitter,
             &rig.registry,
             account_id(),
-            trader_id(),
+            Some(TEST_ACCOUNT_INDEX_I64),
             UnixNanos::from(4),
         );
         assert!(drain_events(&mut rig.rx).is_empty());
-        assert!(
-            !rig.dispatch
-                .seen_trade_ids
-                .contains(&parse_lighter_trade_id(&trade).unwrap())
+        assert_eq!(
+            rig.dispatch
+                .trade_source(parse_lighter_trade_id(&trade).unwrap()),
+            None,
         );
 
         let pending = PendingSendTx {
@@ -21782,6 +22632,7 @@ mod tests {
             },
             submitted_at: UnixNanos::from(2),
             nonce: 19,
+            nonce_hold_until: Some(i64::MAX),
             nonce_allocation_id: 0,
             api_key_index: TEST_API_KEY_INDEX,
             tx_hash: "amend-cancel".to_string(),
@@ -21806,6 +22657,20 @@ mod tests {
                             LighterTxStatus::Failed
                         },
                         event_info: String::new(),
+                        tx_type: None,
+                        account_index: None,
+                        api_key_index: None,
+                        nonce: None,
+                        info: None,
+                        transaction_index: None,
+                        l1_address: None,
+                        expire_at: None,
+                        block_height: None,
+                        queued_at: None,
+                        executed_at: None,
+                        sequence_index: None,
+                        parent_hash: None,
+                        transaction_time: None,
                     }],
                     &context,
                 );
@@ -21889,10 +22754,10 @@ mod tests {
         );
         assert_eq!(rig.dispatch.pending_modify_nonce(&rig.cloid), None);
         assert_eq!(rig.dispatch.pending_cancel_nonce(&rig.cloid), None);
-        assert!(
+        assert_eq!(
             rig.dispatch
-                .seen_trade_ids
-                .contains(&parse_lighter_trade_id(&trade).unwrap())
+                .trade_source(parse_lighter_trade_id(&trade).unwrap()),
+            Some(TradeDedupSource::Live),
         );
     }
 
@@ -21919,6 +22784,7 @@ mod tests {
             None,
             None,
         );
+
         assert!(!client.admit_modify_order(&command));
         let events = drain_events(&mut rx);
         assert_eq!(events.len(), 1);
@@ -22001,7 +22867,7 @@ mod tests {
             &client.core,
             &client.dispatch,
             OrderReportSweep {
-                orders: vec![(raw.client_order_index, report)],
+                orders: vec![(raw.client_order_index, report, raw.order_version)],
                 ..Default::default()
             },
             &command,
@@ -22028,6 +22894,7 @@ mod tests {
             BTreeSet::new(),
             Ok(FillSweep {
                 reports: vec![fill.clone()],
+                order_versions: AHashMap::new(),
                 covers_window: true,
                 withheld_instruments: AHashSet::new(),
             }),
@@ -22036,7 +22903,7 @@ mod tests {
 
         assert!(withheld.reports.is_empty());
         assert!(!withheld.covers_window);
-        assert!(!client.dispatch.seen_trade_ids.contains(&fill.trade_id));
+        assert_eq!(client.dispatch.trade_source(fill.trade_id), None);
         confirm_modify_order(&pending, &acked_probe_context(&client), &raw).unwrap();
         let events = drain_events(&mut rx);
         assert_eq!(events.len(), 2);
@@ -22073,6 +22940,7 @@ mod tests {
             BTreeSet::new(),
             Ok(FillSweep {
                 reports: vec![fill.clone()],
+                order_versions: AHashMap::new(),
                 covers_window: true,
                 withheld_instruments: AHashSet::new(),
             }),
@@ -22081,7 +22949,10 @@ mod tests {
 
         assert!(still_withheld.reports.is_empty());
         assert!(!still_withheld.covers_window);
-        assert!(client.dispatch.seen_trade_ids.contains(&fill.trade_id));
+        assert_eq!(
+            client.dispatch.trade_source(fill.trade_id),
+            Some(TradeDedupSource::Live)
+        );
         cache.borrow_mut().update_order(&update).unwrap();
         assert!(order_shape_pending(&client.core, &client.dispatch, &cloid));
         cache.borrow_mut().update_order(&delivered_fill).unwrap();
@@ -22092,6 +22963,7 @@ mod tests {
             BTreeSet::new(),
             Ok(FillSweep {
                 reports: vec![fill.clone()],
+                order_versions: AHashMap::new(),
                 covers_window: true,
                 withheld_instruments: AHashSet::new(),
             }),
@@ -22182,6 +23054,7 @@ mod tests {
                 trigger_price: None,
             },
         );
+
         let mut order = dispatcher_test_order(&rig, LighterOrderStatus::Canceled);
         order.filled_base_amount = Decimal::ZERO;
         let mut trade = dispatcher_test_trade(&rig, true);
@@ -22193,7 +23066,7 @@ mod tests {
             &rig.emitter,
             &rig.registry,
             account_id(),
-            trader_id(),
+            Some(TEST_ACCOUNT_INDEX_I64),
             UnixNanos::from(1),
         );
 
@@ -22206,6 +23079,7 @@ mod tests {
         if let ExecutionEvent::Order(OrderEventAny::Canceled(e)) = canceled {
             assert_eq!(e.client_order_id, rig.cloid);
         }
+
         assert!(!rig.dispatch.order_identities.contains_key(&rig.cloid));
         assert!(rig.dispatch.order_identity(&rig.cloid).is_some());
         assert!(rig.dispatch.snapshot_for(&rig.cloid).is_none());
@@ -22265,7 +23139,7 @@ mod tests {
             &rig.emitter,
             &rig.registry,
             account_id(),
-            trader_id(),
+            Some(TEST_ACCOUNT_INDEX_I64),
             UnixNanos::from(2),
         );
 
@@ -22322,7 +23196,7 @@ mod tests {
             &rig.emitter,
             &rig.registry,
             account_id(),
-            trader_id(),
+            Some(TEST_ACCOUNT_INDEX_I64),
             UnixNanos::from(2),
         );
 
@@ -22356,7 +23230,7 @@ mod tests {
             &rig.emitter,
             &rig.registry,
             account_id(),
-            trader_id(),
+            Some(TEST_ACCOUNT_INDEX_I64),
             UnixNanos::from(1),
         );
         dispatch_lighter_order(
@@ -22365,7 +23239,7 @@ mod tests {
             &rig.emitter,
             &rig.registry,
             account_id(),
-            trader_id(),
+            Some(TEST_ACCOUNT_INDEX_I64),
             UnixNanos::from(2),
         );
 
@@ -22394,12 +23268,16 @@ mod tests {
                 1,
             ),
         );
+
         let mut order = LighterOrder {
             order_index: 1,
             client_order_index: 1,
             order_id: "1".to_string(),
+            order_version: None,
             client_order_id: "1".to_string(),
             market_index: 999, // not in registry
+            market_kind: None,
+            market_symbol: None,
             owner_account_index: TEST_ACCOUNT_INDEX_I64,
             initial_base_amount: Decimal::ZERO,
             price: Decimal::ZERO,
@@ -22427,12 +23305,14 @@ mod tests {
             integrator_fee_collector_index: "0".to_string(),
             integrator_taker_fee: Decimal::ZERO,
             integrator_maker_fee: Decimal::ZERO,
+            order_flags: None,
             block_height: 0,
             timestamp: 0,
             created_at: 0,
             updated_at: 0,
             transaction_time: 0,
         };
+
         order.client_order_id = "1".to_string();
 
         dispatch_lighter_order(
@@ -22441,7 +23321,7 @@ mod tests {
             &emitter,
             &registry,
             account_id(),
-            trader_id(),
+            Some(TEST_ACCOUNT_INDEX_I64),
             UnixNanos::from(1),
         );
 
@@ -22480,11 +23360,7 @@ mod tests {
             events.is_empty(),
             "foreign trade must produce no event, was {events:?}"
         );
-        assert!(
-            !rig.dispatch
-                .seen_trade_ids
-                .contains(&TradeId::new("19209006902"),)
-        );
+        assert_eq!(rig.dispatch.trade_source(TradeId::new("19209006902")), None);
     }
 
     #[rstest]
@@ -22730,6 +23606,123 @@ mod tests {
     }
 
     #[rstest]
+    #[case::cacheless(false)]
+    #[case::cached(true)]
+    #[tokio::test]
+    async fn reconciliation_fill_retains_retired_id_and_version(#[case] cached: bool) {
+        let (mut client, cache, _rx) = create_execution_client();
+        let instrument_id = register_test_instrument(&client, &cache);
+        let mut factory = test_order_factory();
+        let order = test_limit_order(&mut factory, instrument_id, "O-RECON-RETIRED");
+        let cloid = order.client_order_id();
+        let index = 42;
+        let mut trade = dispatcher_test_trade(&dispatcher_rig("RETIRED-FILL"), true);
+        let venue_order_id = trade_venue_order_id(&trade, true);
+        trade.bid_client_id = index;
+        trade.bid_client_id_str = Some(index.to_string());
+        trade.bid_order_version = Some(92);
+        let trade_id = parse_lighter_trade_id(&trade).unwrap();
+
+        let identity = OrderIdentity::new(
+            instrument_id,
+            strategy_id(),
+            OrderSide::Buy,
+            OrderType::Limit,
+            index,
+        );
+
+        assert!(identity.bind_confirmed_venue_order_id(venue_order_id));
+        identity.record_order_version(venue_order_id, Some(91));
+        client.dispatch.register_cloid(index, cloid).unwrap();
+        client
+            .dispatch
+            .register_order_identity(cloid, identity.clone());
+        client.dispatch.retire_order_identity(&cloid);
+
+        if cached {
+            cache_canceled_order(&cache, order, venue_order_id);
+        }
+
+        let app =
+            Router::new().route(
+                "/api/v1/trades",
+                get(move || async move {
+                    axum::Json(serde_json::json!({"code": 200, "trades": [trade]}))
+                }),
+            );
+
+        let server = serve_child_reports(&mut client, app).await;
+        let reports = client
+            .generate_fill_reports(GenerateFillReports::new(
+                UUID4::new(),
+                UnixNanos::default(),
+                Some(instrument_id),
+                Some(venue_order_id),
+                None,
+                None,
+                None,
+                None,
+            ))
+            .await
+            .unwrap();
+
+        assert_eq!(reports.len(), 1);
+        assert_eq!(reports[0].client_order_id, Some(cloid));
+        assert_eq!(reports[0].venue_order_id, venue_order_id);
+        assert_eq!(reports[0].trade_id, trade_id);
+        assert_eq!(identity.order_version(venue_order_id), Some(91));
+        server.abort();
+    }
+
+    #[rstest]
+    fn reconciliation_fill_version_requires_bound_client_index() {
+        let (client, cache, _rx) = create_execution_client();
+        let instrument_id = register_test_instrument(&client, &cache);
+        let venue_order_id = VenueOrderId::from("281476929510120");
+        let cloid = ClientOrderId::new(venue_order_id.as_str());
+
+        let identity = OrderIdentity::new(
+            instrument_id,
+            strategy_id(),
+            OrderSide::Buy,
+            OrderType::Limit,
+            42,
+        );
+
+        assert!(identity.bind_confirmed_venue_order_id(venue_order_id));
+        client.dispatch.register_cloid(42, cloid).unwrap();
+        client
+            .dispatch
+            .register_order_identity(cloid, identity.clone());
+
+        let unbound = reconciliation_fill_report(instrument_id, 43, venue_order_id, "19209006920");
+        let bound = reconciliation_fill_report(instrument_id, 42, venue_order_id, "19209006921");
+        let order_versions =
+            AHashMap::from([(unbound.trade_id, Some(92)), (bound.trade_id, Some(91))]);
+
+        let sweep = filter_fill_reports(
+            &client.core,
+            &client.dispatch,
+            FillSweep {
+                reports: vec![unbound, bound],
+                order_versions,
+                covers_window: true,
+                withheld_instruments: AHashSet::new(),
+            },
+        );
+
+        assert_eq!(
+            sweep
+                .reports
+                .iter()
+                .map(|report| report.client_order_id)
+                .collect::<Vec<_>>(),
+            [Some(cloid), Some(cloid)],
+        );
+        assert_eq!(identity.order_version(venue_order_id), Some(91));
+    }
+
+    #[rstest]
     fn reconciliation_restores_triggered_marker() {
         let (client, cache, _rx) = create_execution_client();
         let instrument_id = register_test_instrument(&client, &cache);
@@ -22932,6 +23925,7 @@ mod tests {
             UnixNanos::from(1),
             UnixNanos::from(2),
         );
+
         cache
             .borrow_mut()
             .update_order(&OrderEventAny::Submitted(submitted))
@@ -23097,7 +24091,7 @@ mod tests {
             &rig.emitter,
             &rig.registry,
             account_id(),
-            trader_id(),
+            Some(TEST_ACCOUNT_INDEX_I64),
             UnixNanos::from(2),
         );
         assert!(
@@ -23114,7 +24108,7 @@ mod tests {
             &rig.emitter,
             &rig.registry,
             account_id(),
-            trader_id(),
+            Some(TEST_ACCOUNT_INDEX_I64),
             UnixNanos::from(3),
         );
         let events = drain_events(&mut rig.rx);
@@ -23155,10 +24149,12 @@ mod tests {
             },
             submitted_at: now,
             nonce,
+            nonce_hold_until: Some(i64::MAX),
             nonce_allocation_id: 0,
             api_key_index: TEST_API_KEY_INDEX,
             tx_hash: format!("hash{nonce:02x}"),
         });
+
         client.dispatch.nonce_manager.refresh(
             TEST_ACCOUNT_INDEX_I64,
             TEST_API_KEY_INDEX,
@@ -23185,6 +24181,7 @@ mod tests {
             kind: PendingSendTxKind::Other,
             submitted_at: UnixNanos::from(1_000_000_000),
             nonce,
+            nonce_hold_until: Some(i64::MAX),
             nonce_allocation_id: id,
             api_key_index: TEST_API_KEY_INDEX,
             tx_hash: format!("hash{nonce:02x}"),
@@ -23261,6 +24258,7 @@ mod tests {
             },
             submitted_at: UnixNanos::from(1_000_000_000),
             nonce,
+            nonce_hold_until: Some(i64::MAX),
             nonce_allocation_id: id,
             api_key_index: TEST_API_KEY_INDEX,
             tx_hash: format!("hash{nonce:02x}"),
@@ -23295,6 +24293,7 @@ mod tests {
             None,
             None,
         );
+
         client.dispatch.set_pending_modify_action(&command);
         client.dispatch.set_pending_modify_shape(
             &command,
@@ -23303,6 +24302,7 @@ mod tests {
                 price: command.price,
                 trigger_price: command.trigger_price,
             },
+            None,
         );
 
         client
@@ -23320,6 +24320,7 @@ mod tests {
             },
             submitted_at: UnixNanos::from(1_000_000_000),
             nonce,
+            nonce_hold_until: Some(i64::MAX),
             nonce_allocation_id: id,
             api_key_index: TEST_API_KEY_INDEX,
             tx_hash: format!("hash{nonce:02x}"),
@@ -23343,6 +24344,106 @@ mod tests {
         }
     }
 
+    #[rstest]
+    #[case::matching_hash(false, 'A', [true, true])]
+    #[case::already_confirmed(true, 'b', [false, true])]
+    #[case::different_transaction(false, 'b', [false, false])]
+    fn grouped_create_supersession_uses_the_transaction_identity(
+        #[case] one_leg_confirmed: bool,
+        #[case] executed_hash_digit: char,
+        #[case] expected_pending: [bool; 2],
+    ) {
+        let (client, cache, mut rx) = create_execution_client();
+        let instrument_id = register_test_instrument(&client, &cache);
+        let mut factory = test_order_factory();
+        let nonce = TEST_SUBMISSION_NONCE;
+
+        let orders = ["O-GROUP-FIRST", "O-GROUP-SECOND"].map(|id| {
+            let order = test_limit_order(&mut factory, instrument_id, id);
+            let index = client.dispatch.register_create_identity(&order).unwrap();
+            (order, index)
+        });
+
+        client.dispatch.enqueue_pending_sendtx(PendingSendTx {
+            batch_id: None,
+            connection_epoch: 0,
+            kind: PendingSendTxKind::CreateGroup {
+                orders: orders.to_vec(),
+            },
+            submitted_at: UnixNanos::default(),
+            nonce,
+            nonce_hold_until: Some(i64::MAX),
+            nonce_allocation_id: 0,
+            api_key_index: TEST_API_KEY_INDEX,
+            tx_hash: "a".repeat(TX_HASH_BYTES * 2),
+        });
+
+        let drained = client.dispatch.drain_pending_sendtx(0);
+        client.dispatch.retain_unanswered_creates(drained);
+
+        if one_leg_confirmed {
+            let (order, index) = &orders[0];
+            assert!(client.dispatch.observe_create_submission(
+                &order.client_order_id(),
+                *index,
+                nonce,
+                VenueOrderId::new("281476929510557"),
+            ));
+        }
+
+        let context = acked_probe_context(&client);
+
+        let proof = LighterWsTx {
+            hash: format!(
+                "0X{}",
+                executed_hash_digit.to_string().repeat(TX_HASH_BYTES * 2)
+            ),
+            status: LighterTxStatus::Executed,
+            event_info: String::new(),
+            tx_type: Some(LighterTxType::CancelAllOrders as u8),
+            account_index: Some(TEST_ACCOUNT_INDEX_I64),
+            api_key_index: Some(TEST_API_KEY_INDEX),
+            nonce: Some(nonce),
+            info: None,
+            transaction_index: None,
+            l1_address: None,
+            expire_at: None,
+            block_height: None,
+            queued_at: None,
+            executed_at: None,
+            sequence_index: None,
+            parent_hash: None,
+            transaction_time: None,
+        };
+
+        apply_create_supersession(&proof, &context);
+        apply_create_supersession(&proof, &context);
+
+        let rejected: Vec<_> = drain_events(&mut rx)
+            .into_iter()
+            .map(|event| match event {
+                ExecutionEvent::Order(OrderEventAny::Rejected(event)) => event.client_order_id,
+                other => panic!("unexpected execution event: {other:?}"),
+            })
+            .collect();
+
+        let expected_rejected = if expected_pending == [false, false] {
+            vec![orders[0].0.client_order_id(), orders[1].0.client_order_id()]
+        } else {
+            Vec::new()
+        };
+
+        assert_eq!(rejected, expected_rejected);
+        assert_eq!(
+            orders.map(|(order, index)| {
+                client
+                    .dispatch
+                    .create_submission_is_pending(&order.client_order_id(), index, nonce)
+            }),
+            expected_pending,
+        );
+    }
+
     fn failed_modify_tx(pending: &PendingSendTx) -> LighterTx {
         LighterTx {
             code: 200,
@@ -23355,7 +24456,96 @@ mod tests {
             account_index: TEST_ACCOUNT_INDEX_I64,
             nonce: pending.nonce,
             api_key_index: pending.api_key_index,
+            transaction_index: None,
+            l1_address: None,
+            expire_at: None,
+            block_height: None,
+            queued_at: None,
+            executed_at: None,
+            sequence_index: None,
+            parent_hash: None,
+            transaction_time: None,
+            committed_at: None,
+            verified_at: None,
         }
+    }
+
+    #[rstest]
+    #[case::cancel(LighterTxType::CancelOrder)]
+    #[case::modify(LighterTxType::ModifyOrder)]
+    #[tokio::test]
+    async fn acknowledged_action_receipt_settles_unanswered_create(#[case] tx_type: LighterTxType) {
+        let (client, cache, mut rx) = create_execution_client();
+        let instrument = register_test_instrument(&client, &cache);
+        let original = test_limit_order(&mut test_order_factory(), instrument, "O-UNANSWERED");
+        let cloid = original.client_order_id();
+        let nonce = TEST_SUBMISSION_NONCE;
+        let index = enqueue_create(&client, &original, nonce);
+        client
+            .dispatch
+            .retain_unanswered_creates(client.dispatch.drain_pending_sendtx(0));
+
+        let action_id = ClientOrderId::from("O-ACTION");
+        let venue_id = VenueOrderId::from("789");
+
+        if tx_type == LighterTxType::CancelOrder {
+            enqueue_cancel_pending(
+                &client,
+                instrument,
+                action_id,
+                venue_id,
+                nonce,
+                UUID4::new(),
+            );
+        } else {
+            enqueue_modify(&client, instrument, action_id, venue_id, nonce);
+        }
+
+        let mut action = client.dispatch.pop_pending_sendtx_head().unwrap();
+        action.tx_hash = "b".repeat(TX_HASH_BYTES * 2);
+        client.dispatch.clear_pending_order_action(&action_id);
+
+        let tx = LighterTx {
+            tx_type: tx_type as u8,
+            status: LighterTxStatus::Pending,
+            event_info: r#"{"ae":""}"#.to_owned(),
+            ..failed_modify_tx(&action)
+        };
+
+        let mut context = acked_probe_context(&client);
+
+        assert!(
+            !resolve_acked_action(&action, &context, tx.clone())
+                .await
+                .unwrap()
+        );
+        assert!(drain_events(&mut rx).is_empty());
+        assert!(
+            client
+                .dispatch
+                .create_submission_is_pending(&cloid, index, nonce)
+        );
+
+        let (http_client, server) = spawn_create_probe_server(&LighterTx {
+            status: LighterTxStatus::Executed,
+            ..tx
+        })
+        .await;
+
+        context.http_client = http_client;
+        run_acked_action_probe(&action, &context).await;
+        server.abort();
+
+        let events = drain_events(&mut rx);
+        assert!(
+            matches!(events.as_slice(), [ExecutionEvent::Order(OrderEventAny::Rejected(event))] if event.client_order_id == cloid),
+            "expected only a rejection of {cloid}, received {events:?}"
+        );
+        assert!(
+            !client
+                .dispatch
+                .create_submission_is_pending(&cloid, index, nonce)
+        );
     }
 
     #[rstest]
@@ -23576,6 +24766,20 @@ mod tests {
                 hash: hash.to_owned(),
                 status,
                 event_info: event_info.to_owned(),
+                tx_type: None,
+                account_index: None,
+                api_key_index: None,
+                nonce: None,
+                info: None,
+                transaction_index: None,
+                l1_address: None,
+                expire_at: None,
+                block_height: None,
+                queued_at: None,
+                executed_at: None,
+                sequence_index: None,
+                parent_hash: None,
+                transaction_time: None,
             }],
             &acked_probe_context(&client),
         );
@@ -23626,6 +24830,20 @@ mod tests {
                 hash: format!("hash{nonce_a:02x}"),
                 status,
                 event_info: String::new(),
+                tx_type: None,
+                account_index: None,
+                api_key_index: None,
+                nonce: None,
+                info: None,
+                transaction_index: None,
+                l1_address: None,
+                expire_at: None,
+                block_height: None,
+                queued_at: None,
+                executed_at: None,
+                sequence_index: None,
+                parent_hash: None,
+                transaction_time: None,
             }],
             &acked_probe_context(&client),
         );
@@ -23758,6 +24976,7 @@ mod tests {
             None,
             None,
         );
+
         let old_command = cmd.command_id;
         let old_cmd = cmd.clone();
         client.dispatch.set_pending_modify_action(&cmd);
@@ -23776,6 +24995,7 @@ mod tests {
                 price: cmd.price,
                 trigger_price: cmd.trigger_price,
             },
+            None,
         );
 
         client.dispatch.set_pending_modify_shape(
@@ -23785,6 +25005,7 @@ mod tests {
                 price: old_cmd.price,
                 trigger_price: old_cmd.trigger_price,
             },
+            None,
         );
 
         client
@@ -23819,8 +25040,14 @@ mod tests {
         assert_eq!(client.dispatch.pending_order_action(&id), None);
     }
 
+    #[rstest]
+    #[case::pending(false, Some(i64::MAX))]
+    #[case::nonce_released(true, None)]
     #[tokio::test]
-    async fn handle_send_tx_ack_removes_hash_matched_entry() {
+    async fn handle_send_tx_ack_removes_hash_matched_entry(
+        #[case] nonce_released: bool,
+        #[case] nonce_hold_until: Option<i64>,
+    ) {
         let (client, cache, mut rx) = create_execution_client();
         let instrument_id = register_test_instrument(&client, &cache);
         let mut factory = test_order_factory();
@@ -23828,6 +25055,11 @@ mod tests {
         let order_b = test_limit_order(&mut factory, instrument_id, "ACK-B");
         enqueue_create(&client, &order_a, 10);
         enqueue_create(&client, &order_b, 11);
+        if nonce_released {
+            client
+                .dispatch
+                .release_pending_nonce(TEST_API_KEY_INDEX, 11, "hash0b");
+        }
 
         // Out-of-order ack: B's hash must remove B even though A is at head.
         let acked = handle_send_tx_ack(
@@ -23839,14 +25071,11 @@ mod tests {
 
         let acked = acked.expect("create ack");
         assert!(matches!(acked.kind, PendingSendTxKind::Create { .. }));
-        assert!(matches!(
-            AckedOrderProbe::from_pending(&acked),
-            Some(AckedOrderProbe {
-                nonce: 11,
-                connection_epoch: Some(0),
-                ..
-            }),
-        ));
+        let probe = AckedOrderProbe::from_pending(&acked).expect("create receipt probe");
+        assert_eq!(probe.nonce, 11);
+        assert_eq!(probe.connection_epoch, Some(0));
+        assert_eq!(probe.tx_hash, "hash0b");
+        assert_eq!(acked.nonce_hold_until, nonce_hold_until);
         assert_eq!(client.dispatch.pending_sendtx_len(), 1, "only B pops");
         let head = client.dispatch.pop_pending_sendtx_head().unwrap();
         match head.kind {
@@ -23890,6 +25119,17 @@ mod tests {
             account_index: TEST_ACCOUNT_INDEX_I64,
             nonce: TEST_SUBMISSION_NONCE,
             api_key_index: TEST_API_KEY_INDEX,
+            transaction_index: None,
+            l1_address: None,
+            expire_at: None,
+            block_height: None,
+            queued_at: None,
+            executed_at: None,
+            sequence_index: None,
+            parent_hash: None,
+            transaction_time: None,
+            committed_at: None,
+            verified_at: None,
         };
 
         let (http_client, server) = spawn_create_probe_server(&tx).await;
@@ -23962,6 +25202,17 @@ mod tests {
             account_index: TEST_ACCOUNT_INDEX_I64,
             nonce: TEST_SUBMISSION_NONCE,
             api_key_index: TEST_API_KEY_INDEX,
+            transaction_index: None,
+            l1_address: None,
+            expire_at: None,
+            block_height: None,
+            queued_at: None,
+            executed_at: None,
+            sequence_index: None,
+            parent_hash: None,
+            transaction_time: None,
+            committed_at: None,
+            verified_at: None,
         };
 
         match mismatch {
@@ -24017,6 +25268,90 @@ mod tests {
         assert!(!client.dispatch.accepted_was_emitted(&cloid));
         assert!(!client.dispatch.venue_id_map.contains_key(&cloid));
         assert!(drain_events(&mut rx).is_empty());
+    }
+
+    #[tokio::test]
+    async fn acknowledged_replacement_receipt_settles_unanswered_create_after_acceptance() {
+        let (client, cache, mut rx) = create_execution_client();
+        let instrument_id = register_test_instrument(&client, &cache);
+        let mut factory = test_order_factory();
+        let nonce = TEST_SUBMISSION_NONCE;
+        let original = test_limit_order(&mut factory, instrument_id, "O-ORIGINAL");
+        let original_index = enqueue_create(&client, &original, nonce);
+        let drained = client.dispatch.drain_pending_sendtx(0);
+        client.dispatch.retain_unanswered_creates(drained);
+
+        let replacement = test_limit_order(&mut factory, instrument_id, "O-REPLACEMENT");
+        let replacement_index = enqueue_create(&client, &replacement, nonce);
+        let mut submitted = client
+            .dispatch
+            .remove_pending_sendtx_by_nonce(0, nonce)
+            .unwrap();
+        submitted.tx_hash = "b".repeat(TX_HASH_BYTES * 2);
+        let probe = AckedOrderProbe::from_pending(&submitted).unwrap();
+        let venue_id = VenueOrderId::new("281476929510558");
+        assert!(client.dispatch.observe_create_submission(
+            &replacement.client_order_id(),
+            replacement_index,
+            nonce,
+            venue_id,
+        ));
+
+        let receipt = LighterTx {
+            code: 200,
+            message: None,
+            hash: submitted.tx_hash,
+            tx_type: LighterTxType::CreateOrder as u8,
+            info: serde_json::json!({"ClientOrderIndex": replacement_index}).to_string(),
+            event_info: r#"{"ae":""}"#.to_owned(),
+            status: LighterTxStatus::Executed,
+            account_index: TEST_ACCOUNT_INDEX_I64,
+            nonce,
+            api_key_index: TEST_API_KEY_INDEX,
+            transaction_index: None,
+            l1_address: None,
+            expire_at: None,
+            block_height: None,
+            queued_at: None,
+            executed_at: None,
+            sequence_index: None,
+            parent_hash: None,
+            transaction_time: None,
+            committed_at: None,
+            verified_at: None,
+        };
+
+        let (http_client, server) = spawn_create_probe_server(&receipt).await;
+        let mut context = acked_probe_context(&client);
+        context.http_client = http_client;
+        let result = probe_acked_create(&probe, &context).await;
+        server.abort();
+        let _ = server.await;
+        result.unwrap();
+
+        let events = drain_events(&mut rx);
+
+        let [ExecutionEvent::Order(OrderEventAny::Rejected(event))] = events.as_slice() else {
+            panic!("expected exactly one superseded create rejection");
+        };
+
+        assert_eq!(event.client_order_id, original.client_order_id());
+        assert_eq!(
+            event.reason.as_str(),
+            "Lighter create not applied: another transaction executed at its nonce",
+        );
+        assert!(!event.due_post_only);
+        assert!(!client.dispatch.create_submission_is_pending(
+            &original.client_order_id(),
+            original_index,
+            nonce
+        ));
+        assert_eq!(
+            client
+                .dispatch
+                .lookup_venue_order_id(&replacement.client_order_id()),
+            Some(venue_id)
+        );
     }
 
     async fn spawn_create_probe_server(
@@ -24085,6 +25420,17 @@ mod tests {
             account_index: TEST_ACCOUNT_INDEX_I64,
             nonce: TEST_SUBMISSION_NONCE,
             api_key_index: TEST_API_KEY_INDEX,
+            transaction_index: None,
+            l1_address: None,
+            expire_at: None,
+            block_height: None,
+            queued_at: None,
+            executed_at: None,
+            sequence_index: None,
+            parent_hash: None,
+            transaction_time: None,
+            committed_at: None,
+            verified_at: None,
         };
 
         let (http_client, server) = spawn_create_probe_server(&tx).await;
@@ -24143,7 +25489,19 @@ mod tests {
             account_index: TEST_ACCOUNT_INDEX_I64,
             nonce: 10,
             api_key_index: TEST_API_KEY_INDEX,
+            transaction_index: None,
+            l1_address: None,
+            expire_at: None,
+            block_height: None,
+            queued_at: None,
+            executed_at: None,
+            sequence_index: None,
+            parent_hash: None,
+            transaction_time: None,
+            committed_at: None,
+            verified_at: None,
         };
+
         assert!(
             validate_acked_create_tx(
                 &tx,
@@ -24243,6 +25601,17 @@ mod tests {
             account_index: TEST_ACCOUNT_INDEX_I64,
             nonce: 10,
             api_key_index: TEST_API_KEY_INDEX,
+            transaction_index: None,
+            l1_address: None,
+            expire_at: None,
+            block_height: None,
+            queued_at: None,
+            executed_at: None,
+            sequence_index: None,
+            parent_hash: None,
+            transaction_time: None,
+            committed_at: None,
+            verified_at: None,
         };
 
         let result = validate_acked_create_tx(
@@ -24273,6 +25642,7 @@ mod tests {
                 kind: PendingSendTxKind::Other,
                 submitted_at: UnixNanos::from(1_000_000_000 + nonce as u64),
                 nonce,
+                nonce_hold_until: Some(i64::MAX),
                 nonce_allocation_id: 0,
                 api_key_index: TEST_API_KEY_INDEX,
                 tx_hash: "same-hash".to_string(),
@@ -24284,6 +25654,7 @@ mod tests {
                 .expect("replacement epoch response should match");
         assert_eq!(acked.connection_epoch, 5);
         assert_eq!(acked.nonce, 21);
+
         {
             let queue = client.dispatch.pending_sendtx.lock();
             assert_eq!(queue.len(), 1);
@@ -24394,6 +25765,7 @@ mod tests {
             },
             submitted_at: UnixNanos::from(1_000_000_000),
             nonce: prepared.nonce,
+            nonce_hold_until: Some(i64::MAX),
             nonce_allocation_id: 0,
             api_key_index: prepared.api_key_index,
             tx_hash: prepared.tx_hash.clone(),
@@ -24472,6 +25844,7 @@ mod tests {
     async fn acknowledged_order_probe_is_retained_until_session_shutdown() {
         let (mut client, cache, _rx) = create_execution_client();
         let instrument_id = register_test_instrument(&client, &cache);
+
         let pending = PendingSendTx {
             batch_id: None,
             connection_epoch: 0,
@@ -24485,10 +25858,12 @@ mod tests {
             },
             submitted_at: UnixNanos::from(1_000_000_000),
             nonce: 12,
+            nonce_hold_until: Some(i64::MAX),
             nonce_allocation_id: 0,
             api_key_index: TEST_API_KEY_INDEX,
             tx_hash: "hash0c".to_string(),
         };
+
         let context = AckedOrderProbeContext {
             http_client: client.http_client.clone(),
             registry: Arc::clone(&client.registry),
@@ -24699,6 +26074,7 @@ mod tests {
             },
             submitted_at: UnixNanos::from(1_000_000_000),
             nonce,
+            nonce_hold_until: Some(i64::MAX),
             nonce_allocation_id: id,
             api_key_index: TEST_API_KEY_INDEX,
             tx_hash: format!("hash{nonce:02x}"),
@@ -24780,6 +26156,7 @@ mod tests {
             },
             submitted_at: UnixNanos::from(1_000_000_000),
             nonce: rejected_nonce,
+            nonce_hold_until: Some(i64::MAX),
             nonce_allocation_id: id,
             api_key_index: TEST_API_KEY_INDEX,
             tx_hash: format!("hash{rejected_nonce:02x}"),
@@ -24949,6 +26326,7 @@ mod tests {
             credential: Some(credential.clone()),
             submission_gate: Arc::clone(&client.nonce_submission_gate),
             ready_connection_epoch: Arc::clone(&client.nonce_ready_connection_epoch),
+            scheduled_cancel_notify: Arc::clone(&client.scheduled_cancel_notify),
             ws_client: client.ws_client.clone(),
             cancellation_token: client.cancellation_token.clone(),
             pending_tasks: client.pending_tasks.spawner().expect("task spawner"),
@@ -25134,6 +26512,7 @@ mod tests {
                 async move { body }
             }),
         );
+
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {
@@ -25171,6 +26550,201 @@ mod tests {
             "burst exhaustion must trigger a single venue fetch",
         );
         assert!(!client.nonce_recovery_inflight.load(Ordering::Acquire));
+    }
+
+    #[rstest]
+    fn pending_nonce_release_preserves_reply_correlation() {
+        let (client, _cache, _rx) = create_execution_client_with_config(test_config());
+        let nonce_manager = &client.dispatch.nonce_manager;
+        let nonce = nonce_manager
+            .next_nonce(TEST_ACCOUNT_INDEX_I64, TEST_API_KEY_INDEX)
+            .unwrap();
+        let later = nonce_manager
+            .next_nonce(TEST_ACCOUNT_INDEX_I64, TEST_API_KEY_INDEX)
+            .unwrap();
+        enqueue_other(&client, nonce);
+        enqueue_other(&client, later);
+
+        let hash = format!("hash{nonce:02x}");
+        client
+            .dispatch
+            .release_pending_nonce(TEST_API_KEY_INDEX, nonce, &hash);
+
+        let ack = |hash: Option<&str>| {
+            handle_send_tx_ack_for_connection(
+                &client.dispatch,
+                Some(TEST_ACCOUNT_INDEX_I64),
+                0,
+                200,
+                hash,
+            )
+        };
+
+        assert!(ack(None).is_none());
+        assert_eq!(client.dispatch.pending_sendtx_len(), 2);
+        let settled = ack(Some(&hash)).expect("late acknowledgement must reach reconciliation");
+        assert_eq!(settled.nonce, nonce);
+        assert_eq!(settled.nonce_hold_until, None);
+        assert_eq!(
+            nonce_manager.baseline(TEST_ACCOUNT_INDEX_I64, TEST_API_KEY_INDEX),
+            Some(nonce - 1)
+        );
+        assert_eq!(ack(Some(&format!("hash{later:02x}"))).unwrap().nonce, later);
+        assert_eq!(
+            nonce_manager.baseline(TEST_ACCOUNT_INDEX_I64, TEST_API_KEY_INDEX),
+            Some(later)
+        );
+        assert_eq!(client.dispatch.pending_sendtx_len(), 0);
+    }
+
+    #[tokio::test]
+    async fn released_ioc_ack_defers_lookup_until_venue_order_id_is_known() {
+        let nonce = TEST_NEXT_NONCE;
+        let (base_url_http, requests) = spawn_counting_next_nonce_server(nonce).await;
+        let mut config = test_config();
+        config.base_url_http = Some(base_url_http);
+        let (client, cache, _rx) = create_execution_client_with_config(config);
+        let instrument_id = register_test_instrument(&client, &cache);
+        let mut factory = test_order_factory();
+        let order = test_limit_order_with(
+            &mut factory,
+            instrument_id,
+            "O-LATE-IOC-ACK",
+            OrderSide::Buy,
+            TimeInForce::Ioc,
+            None,
+            false,
+        );
+        let cloid = order.client_order_id();
+        let index = enqueue_create(&client, &order, nonce);
+        let hash = format!("hash{nonce:02x}");
+
+        let lookup = || {
+            OrderReportLookup::new(
+                &client.registry,
+                &client.dispatch,
+                Some(instrument_id),
+                Some(&cloid),
+                None,
+            )
+        };
+
+        client
+            .dispatch
+            .pending_sendtx
+            .lock()
+            .front_mut()
+            .unwrap()
+            .nonce_hold_until = Some(1_000);
+
+        let recovered = refresh_nonce_baseline(
+            &client.dispatch,
+            &client.http_client,
+            &test_credential(),
+            0,
+            UnixNanos::from(7_000_000_000),
+        )
+        .await
+        .expect("refresh with expired IOC transaction");
+        let acked = handle_send_tx_ack(
+            &client.dispatch,
+            Some(TEST_ACCOUNT_INDEX_I64),
+            200,
+            Some(&hash),
+        )
+        .expect("late IOC acknowledgement");
+
+        assert_eq!(requests.load(Ordering::SeqCst), 1);
+        assert_eq!(recovered, nonce);
+        assert_eq!(acked.nonce, nonce);
+        assert_eq!(acked.nonce_hold_until, None);
+        assert_eq!(client.dispatch.pending_sendtx_len(), 0);
+        assert_eq!(
+            lookup()
+                .err()
+                .expect("report must defer without a venue order ID")
+                .to_string(),
+            "Lighter order report deferred pending the unanswered IOC receipt",
+        );
+
+        let venue_order_id = VenueOrderId::new("562947905631053");
+        assert!(
+            client
+                .dispatch
+                .observe_create_submission(&cloid, index, nonce, venue_order_id)
+        );
+        assert_eq!(
+            client.dispatch.lookup_venue_order_id(&cloid),
+            Some(venue_order_id)
+        );
+        assert!(lookup().is_ok());
+    }
+
+    #[tokio::test]
+    async fn nonce_refresh_waits_for_unanswered_transaction_expiry() {
+        let (base_url_http, requests) = spawn_counting_next_nonce_server(TEST_NEXT_NONCE).await;
+        let mut config = test_config();
+        config.base_url_http = Some(base_url_http);
+        let (client, _cache, _rx) = create_execution_client_with_config(config);
+        let credential = test_credential();
+        let original = client
+            .dispatch
+            .nonce_manager
+            .allocate(TEST_ACCOUNT_INDEX_I64, TEST_API_KEY_INDEX)
+            .unwrap();
+        enqueue_other(&client, original);
+
+        let epoch = 0;
+        let expiry_ms = 42_000;
+        client
+            .dispatch
+            .pending_sendtx
+            .lock()
+            .front_mut()
+            .unwrap()
+            .nonce_hold_until = Some(expiry_ms);
+        let at_margin = (expiry_ms + 5_000) as u64 * 1_000_000;
+
+        let error = refresh_nonce_baseline(
+            &client.dispatch,
+            &client.http_client,
+            &credential,
+            epoch,
+            UnixNanos::from(at_margin),
+        )
+        .await
+        .expect_err("unanswered transaction must protect its nonce through the clock margin");
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "Lighter nonce recovery is waiting for unresolved transactions at or above {TEST_NEXT_NONCE}"
+            ),
+        );
+
+        let recovered = refresh_nonce_baseline(
+            &client.dispatch,
+            &client.http_client,
+            &credential,
+            epoch,
+            UnixNanos::from(at_margin + 1_000_000),
+        )
+        .await
+        .unwrap();
+        let replacement = client
+            .dispatch
+            .nonce_manager
+            .allocate(TEST_ACCOUNT_INDEX_I64, TEST_API_KEY_INDEX)
+            .unwrap();
+
+        assert_eq!(requests.load(Ordering::SeqCst), 2);
+        assert_eq!(recovered, TEST_NEXT_NONCE);
+        assert_eq!(replacement.nonce, original.nonce);
+        assert_ne!(replacement.id, original.id);
+
+        let pending = client.dispatch.pending_sendtx.lock();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].nonce_hold_until, None);
+        assert_eq!(pending[0].nonce_allocation_id, original.id);
     }
 
     #[tokio::test]
@@ -25488,6 +27062,7 @@ mod tests {
             },
             submitted_at: UnixNanos::default(),
             nonce: 41,
+            nonce_hold_until: Some(i64::MAX),
             nonce_allocation_id: 0,
             api_key_index: TEST_API_KEY_INDEX,
             tx_hash: "old-hash".to_string(),
@@ -25924,6 +27499,7 @@ mod tests {
                 kind: PendingSendTxKind::Other,
                 submitted_at: UnixNanos::from(1_000_000_001),
                 nonce,
+                nonce_hold_until: Some(i64::MAX),
                 nonce_allocation_id: replacement.send_reservation.allocation.id,
                 api_key_index: TEST_API_KEY_INDEX,
                 tx_hash: "replacement-hash".to_string(),
@@ -25985,6 +27561,7 @@ mod tests {
             kind: PendingSendTxKind::Other,
             submitted_at: UnixNanos::from(1_000_000_001),
             nonce,
+            nonce_hold_until: Some(i64::MAX),
             nonce_allocation_id: current.send_reservation.allocation.id,
             api_key_index: TEST_API_KEY_INDEX,
             tx_hash: "current-hash".to_string(),
@@ -26199,7 +27776,7 @@ mod tests {
             &rig.emitter,
             &rig.registry,
             account_id(),
-            trader_id(),
+            Some(TEST_ACCOUNT_INDEX_I64),
             UnixNanos::from(2),
         );
         let events = drain_events(&mut rig.rx);
@@ -26267,7 +27844,7 @@ mod tests {
             &rig.emitter,
             &rig.registry,
             account_id(),
-            trader_id(),
+            Some(TEST_ACCOUNT_INDEX_I64),
             UnixNanos::from(1),
         );
 
@@ -26310,7 +27887,7 @@ mod tests {
             &rig.emitter,
             &rig.registry,
             account_id(),
-            trader_id(),
+            Some(TEST_ACCOUNT_INDEX_I64),
             UnixNanos::from(3),
         );
 
@@ -26392,7 +27969,7 @@ mod tests {
             &rig.emitter,
             &rig.registry,
             account_id(),
-            trader_id(),
+            Some(TEST_ACCOUNT_INDEX_I64),
             UnixNanos::from(1),
         );
         let mut opening = dispatcher_test_trade(&rig, true);
@@ -26443,7 +28020,7 @@ mod tests {
             &rig.emitter,
             &rig.registry,
             account_id(),
-            trader_id(),
+            Some(TEST_ACCOUNT_INDEX_I64),
             UnixNanos::from(3),
         );
         let mut first = dispatcher_test_trade(&rig, false);
@@ -26492,7 +28069,7 @@ mod tests {
             &rig.emitter,
             &rig.registry,
             account_id(),
-            trader_id(),
+            Some(TEST_ACCOUNT_INDEX_I64),
             UnixNanos::from(5),
         );
         let mut addition = dispatcher_test_trade(&rig, true);
@@ -26529,7 +28106,7 @@ mod tests {
             &rig.emitter,
             &rig.registry,
             account_id(),
-            trader_id(),
+            Some(TEST_ACCOUNT_INDEX_I64),
             UnixNanos::from(7),
         );
         dispatch_lighter_trade(
@@ -26617,7 +28194,7 @@ mod tests {
             &rig.emitter,
             &rig.registry,
             account_id(),
-            trader_id(),
+            Some(TEST_ACCOUNT_INDEX_I64),
             UnixNanos::from(1),
         );
         let mut trade = dispatcher_test_trade(&rig, true);
@@ -26649,7 +28226,7 @@ mod tests {
             &rig.emitter,
             &rig.registry,
             account_id(),
-            trader_id(),
+            Some(TEST_ACCOUNT_INDEX_I64),
             UnixNanos::from(3),
         );
         let identity = rig.dispatch.order_identity(&rig.cloid).unwrap();
@@ -26661,7 +28238,7 @@ mod tests {
                 .cloid_map
                 .contains_key(&frame.client_order_index)
         );
-        assert!(!rig.dispatch.order_snapshots.contains_key(&rig.cloid));
+        assert_eq!(rig.dispatch.snapshot_for(&rig.cloid), None);
         assert!(identity.has_publication());
         assert!(
             rig.dispatch
@@ -26747,6 +28324,7 @@ mod tests {
             None,
             Some(Decimal::from_str("2360.00").unwrap()),
         );
+
         client
             .dispatch
             .replace_position_snapshot(std::slice::from_ref(&report), &[], &[]);
@@ -26760,6 +28338,7 @@ mod tests {
             None,
             None,
         );
+
         let (reports, complete, coverage) = client.cached_position_reports(&cmd).unwrap();
         assert!(reports.is_empty());
         assert!(!complete);
@@ -26802,6 +28381,7 @@ mod tests {
             ),
             true,
         );
+
         cache
             .borrow_mut()
             .add_account(AccountAny::Margin(account))
@@ -26983,6 +28563,7 @@ mod tests {
             None,
             None,
         );
+
         let direct = client.generate_position_status_reports(&command).await;
         let worker = client
             .generate_position_status_reports_task(&command)
@@ -27001,6 +28582,7 @@ mod tests {
             cache.clone(),
             None,
         )));
+
         let mut manager =
             ExecutionManager::new(clock, cache.clone(), ExecutionManagerConfig::default()).unwrap();
         let result = manager.reconcile_execution_mass_status(&mass, &engine);
@@ -27025,7 +28607,7 @@ mod tests {
             &client.emitter,
             &client.registry,
             account_id(),
-            trader_id(),
+            Some(TEST_ACCOUNT_INDEX_I64),
             UnixNanos::from(6),
         );
         engine
@@ -27072,6 +28654,7 @@ mod tests {
             None,
             None,
         );
+
         let (reports, complete, coverage) =
             cached_position_reports(&core, &rig.dispatch, &rig.registry, &command).unwrap();
         assert!(complete);
@@ -27116,6 +28699,7 @@ mod tests {
             None,
             Some(Decimal::from_str("2360.00").unwrap()),
         );
+
         client
             .dispatch
             .replace_position_snapshot(std::slice::from_ref(&report), &[], &[]);
@@ -27129,6 +28713,7 @@ mod tests {
             None,
             None,
         );
+
         let (reports, complete, coverage) = client.cached_position_reports(&cmd).unwrap();
         assert_eq!(reports, vec![report]);
         assert!(complete);
@@ -27219,6 +28804,7 @@ mod tests {
             BTreeSet::new(),
             Ok(FillSweep {
                 reports: vec![report.clone()],
+                order_versions: AHashMap::new(),
                 covers_window: true,
                 withheld_instruments: AHashSet::new(),
             }),
@@ -27508,7 +29094,7 @@ mod tests {
                 &rig.emitter,
                 &rig.registry,
                 account_id(),
-                trader_id(),
+                Some(TEST_ACCOUNT_INDEX_I64),
                 UnixNanos::from(3),
             );
         }
@@ -27581,7 +29167,7 @@ mod tests {
             &rig.emitter,
             &rig.registry,
             account_id(),
-            trader_id(),
+            Some(TEST_ACCOUNT_INDEX_I64),
             UnixNanos::from(1),
         );
         let deadline = rig.dispatch.terminals_pending.lock()[&rig.cloid].retry_at;
@@ -27591,7 +29177,7 @@ mod tests {
             &rig.emitter,
             &rig.registry,
             account_id(),
-            trader_id(),
+            Some(TEST_ACCOUNT_INDEX_I64),
             UnixNanos::from(3),
         );
         assert_eq!(
@@ -27669,7 +29255,7 @@ mod tests {
             &rig.emitter,
             &rig.registry,
             account_id(),
-            trader_id(),
+            Some(TEST_ACCOUNT_INDEX_I64),
             UnixNanos::from(2),
         );
         let events = drain_events(&mut rig.rx);
@@ -27884,7 +29470,7 @@ mod tests {
             &rig.emitter,
             &rig.registry,
             account_id(),
-            trader_id(),
+            Some(TEST_ACCOUNT_INDEX_I64),
             UnixNanos::from(1),
         );
         assert!(matches!(
@@ -28097,6 +29683,20 @@ mod tests {
                     hash: pending.tx_hash.clone(),
                     status: LighterTxStatus::Executed,
                     event_info: String::new(),
+                    tx_type: None,
+                    account_index: None,
+                    api_key_index: None,
+                    nonce: None,
+                    info: None,
+                    transaction_index: None,
+                    l1_address: None,
+                    expire_at: None,
+                    block_height: None,
+                    queued_at: None,
+                    executed_at: None,
+                    sequence_index: None,
+                    parent_hash: None,
+                    transaction_time: None,
                 }],
                 &acked_probe_context(&client),
             );
@@ -28306,7 +29906,7 @@ mod tests {
             &rig.emitter,
             &rig.registry,
             account_id(),
-            trader_id(),
+            Some(TEST_ACCOUNT_INDEX_I64),
             UnixNanos::from(2),
         );
         let mut trade = dispatcher_test_trade(&rig, true);
@@ -28343,7 +29943,7 @@ mod tests {
                 &rig.emitter,
                 &rig.registry,
                 account_id(),
-                trader_id(),
+                Some(TEST_ACCOUNT_INDEX_I64),
                 UnixNanos::from(3),
             );
         }
@@ -28400,6 +30000,20 @@ mod tests {
                     hash: tx.hash,
                     status: tx.status,
                     event_info: tx.event_info,
+                    tx_type: None,
+                    account_index: None,
+                    api_key_index: None,
+                    nonce: None,
+                    info: None,
+                    transaction_index: None,
+                    l1_address: None,
+                    expire_at: None,
+                    block_height: None,
+                    queued_at: None,
+                    executed_at: None,
+                    sequence_index: None,
+                    parent_hash: None,
+                    transaction_time: None,
                 }],
                 &context,
             );
@@ -28990,7 +30604,7 @@ mod tests {
             &rig.emitter,
             &rig.registry,
             account_id(),
-            trader_id(),
+            Some(TEST_ACCOUNT_INDEX_I64),
             UnixNanos::from(2),
         );
 
@@ -29086,6 +30700,7 @@ mod tests {
                 &rig.dispatch,
                 FillSweep {
                     reports: vec![report],
+                    order_versions: AHashMap::new(),
                     covers_window: true,
                     withheld_instruments: AHashSet::new(),
                 },
@@ -29159,7 +30774,7 @@ mod tests {
             &rig.emitter,
             &rig.registry,
             account_id(),
-            trader_id(),
+            Some(TEST_ACCOUNT_INDEX_I64),
             UnixNanos::from(1),
         );
 
@@ -29194,7 +30809,7 @@ mod tests {
             &rig.emitter,
             &rig.registry,
             account_id(),
-            trader_id(),
+            Some(TEST_ACCOUNT_INDEX_I64),
             UnixNanos::from(3),
         );
         dispatch_lighter_trade(
@@ -29340,6 +30955,7 @@ mod tests {
                         let count = count.clone();
                         let order_index = order_index.clone();
                         let market_index = market_index.clone();
+
                         async move {
                             count.fetch_add(1, Ordering::Relaxed);
                             assert_eq!(query.get("order_index"), Some(&order_index));
@@ -29405,7 +31021,7 @@ mod tests {
             &rig.emitter,
             &rig.registry,
             account_id(),
-            trader_id(),
+            Some(TEST_ACCOUNT_INDEX_I64),
             UnixNanos::from(1),
         );
 
@@ -29519,7 +31135,7 @@ mod tests {
             &rig.emitter,
             &rig.registry,
             account_id(),
-            trader_id(),
+            Some(TEST_ACCOUNT_INDEX_I64),
             UnixNanos::from(1),
         );
         let (http_client, hits, server) = terminal_trades_server(&order, vec![trade]).await;
@@ -29618,7 +31234,7 @@ mod tests {
             &rig.emitter,
             &rig.registry,
             account_id(),
-            trader_id(),
+            Some(TEST_ACCOUNT_INDEX_I64),
             UnixNanos::from(1),
         );
         frame.price = Decimal::from_str("2353.00").unwrap();
@@ -29628,7 +31244,7 @@ mod tests {
             &rig.emitter,
             &rig.registry,
             account_id(),
-            trader_id(),
+            Some(TEST_ACCOUNT_INDEX_I64),
             UnixNanos::from(2),
         );
 
@@ -29683,6 +31299,7 @@ mod tests {
                 BTreeSet::new(),
                 Ok(FillSweep {
                     reports: vec![report.clone()],
+                    order_versions: AHashMap::new(),
                     covers_window: true,
                     withheld_instruments: AHashSet::new(),
                 }),
@@ -29712,6 +31329,7 @@ mod tests {
                 BTreeSet::new(),
                 Ok(FillSweep {
                     reports: vec![report.clone()],
+                    order_versions: AHashMap::new(),
                     covers_window: true,
                     withheld_instruments: AHashSet::new(),
                 }),
@@ -29768,7 +31386,7 @@ mod tests {
             &rig.emitter,
             &rig.registry,
             account_id(),
-            trader_id(),
+            Some(TEST_ACCOUNT_INDEX_I64),
             UnixNanos::from(4),
         );
         let report =
@@ -29931,7 +31549,7 @@ mod tests {
             &rig.emitter,
             &rig.registry,
             account_id(),
-            trader_id(),
+            Some(TEST_ACCOUNT_INDEX_I64),
             UnixNanos::from(1),
         );
         let result =
@@ -29993,7 +31611,7 @@ mod tests {
             &rig.emitter,
             &rig.registry,
             account_id(),
-            trader_id(),
+            Some(TEST_ACCOUNT_INDEX_I64),
             UnixNanos::from(1),
         );
         let hits = Arc::new(AtomicUsize::new(0));
@@ -30147,7 +31765,7 @@ mod tests {
                 &client.emitter,
                 &client.registry,
                 account_id(),
-                trader_id(),
+                Some(TEST_ACCOUNT_INDEX_I64),
                 UnixNanos::from(1),
             );
             assert!(client.dispatch.terminals_pending.lock().contains_key(&id));
@@ -30300,7 +31918,7 @@ mod tests {
                         &context.emitter,
                         &context.registry,
                         account_id(),
-                        trader_id(),
+                        Some(TEST_ACCOUNT_INDEX_I64),
                         UnixNanos::from(2),
                     );
                 });
@@ -30440,6 +32058,7 @@ mod tests {
             None,
             None,
         );
+
         client
             .dispatch
             .replace_position_snapshot(&[position], &[], &[]);
@@ -30716,6 +32335,7 @@ mod tests {
                 None,
                 None,
             );
+
             assert!(client.generate_order_status_report(&command).await.is_err());
             wait_until_async(
                 || async {
@@ -30751,6 +32371,7 @@ mod tests {
             BTreeSet::new(),
             Ok(FillSweep {
                 reports: vec![fill],
+                order_versions: AHashMap::new(),
                 covers_window: true,
                 withheld_instruments: AHashSet::new(),
             }),
@@ -30801,6 +32422,7 @@ mod tests {
             None,
             None,
         );
+
         assert!(
             client
                 .generate_position_status_reports(&command)
@@ -30897,6 +32519,7 @@ mod tests {
                 BTreeSet::new(),
                 Ok(FillSweep {
                     reports: vec![report.clone()],
+                    order_versions: AHashMap::new(),
                     covers_window: true,
                     withheld_instruments: AHashSet::new(),
                 }),
@@ -31194,6 +32817,7 @@ mod tests {
                 None,
                 None,
             );
+
             let fills = client.generate_fill_reports(command).await.unwrap();
             let bundle = EngineExecutionReport::OrderWithFills(Box::new(report), fills);
             engine.reconcile_execution_report(&bundle);
@@ -31318,6 +32942,7 @@ mod tests {
         sell_trade.usd_amount = sell_trade.size * sell_trade.price;
         buy.updated_at = buy_trade.timestamp + 1;
         sell.updated_at = sell_trade.timestamp + 1;
+
         let expected = [
             (
                 rig.cloid,
@@ -31330,6 +32955,7 @@ mod tests {
                 OrderStatus::Expired,
             ),
         ];
+
         let orders = vec![buy, sell];
 
         let trades = if coverage == 0 {
@@ -31354,7 +32980,6 @@ mod tests {
                     let history_hits = history_hits.clone();
                     async move {
                         let first = history_hits.fetch_add(1, Ordering::Relaxed) == 0;
-
                         let orders = if !bulk_report && first {
                             Vec::new()
                         } else {
@@ -31535,6 +33160,7 @@ mod tests {
                 get(move || {
                     let active = active.clone();
                     let hits = active_hits.clone();
+
                     async move {
                         let orders =
                             if !filled && (bulk || hits.fetch_add(1, Ordering::Relaxed) > 0) {
@@ -31611,6 +33237,7 @@ mod tests {
             None,
             None,
         );
+
         assert!(client.generate_order_status_report(&command).await.is_err());
         let task = client.generate_order_status_report_task(&command).unwrap();
         task.collection.await;
@@ -31969,7 +33596,7 @@ mod tests {
             client.dispatch.order_events.lock()[&rig.cloid].recovery_epoch,
             None
         );
-        defer_reconciled_fill(&client.core, &client.dispatch, &second);
+        defer_reconciled_fill(&client.core, &client.dispatch, &second, None);
 
         {
             let mut events = client.dispatch.order_events.lock();
@@ -31983,7 +33610,7 @@ mod tests {
             AHashSet::from_iter([rig.instrument_id])
         );
 
-        defer_reconciled_fill(&client.core, &client.dispatch, &first);
+        defer_reconciled_fill(&client.core, &client.dispatch, &first, None);
         frame.status = LighterOrderStatus::Canceled;
         frame.filled_base_amount = first.last_qty.as_decimal();
         frame.filled_quote_amount = frame.filled_base_amount * frame.price;
@@ -31994,7 +33621,7 @@ mod tests {
             &client.emitter,
             &client.registry,
             account_id(),
-            trader_id(),
+            Some(TEST_ACCOUNT_INDEX_I64),
             UnixNanos::from(25),
         );
         let events = drain_events(&mut rig.rx);
@@ -32594,7 +34221,7 @@ mod tests {
             &client.emitter,
             &client.registry,
             account_id(),
-            trader_id(),
+            Some(TEST_ACCOUNT_INDEX_I64),
             UnixNanos::from(5),
         );
         assert!(drain_events(&mut rig.rx).is_empty());
@@ -32919,6 +34546,7 @@ mod tests {
             &client.dispatch,
             FillSweep {
                 reports: vec![fill],
+                order_versions: AHashMap::new(),
                 covers_window: true,
                 withheld_instruments: AHashSet::new(),
             },
@@ -33652,7 +35280,7 @@ mod tests {
                     &client.emitter,
                     &client.registry,
                     account_id(),
-                    trader_id(),
+                    Some(TEST_ACCOUNT_INDEX_I64),
                     UnixNanos::from(4),
                 );
             }
@@ -33852,6 +35480,7 @@ mod tests {
                     let trade = trade.clone();
                     let signal = signal.clone();
                     let gate = gate.clone();
+
                     async move {
                         signal.notify_one();
                         gate.notified().await;
@@ -33914,6 +35543,7 @@ mod tests {
             None,
             cache,
         );
+
         LighterExecutionClient::new(core, test_config()).unwrap()
     }
 }

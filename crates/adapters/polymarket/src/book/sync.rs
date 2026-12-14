@@ -17,8 +17,8 @@
 //!
 //! [`BookSyncTracker`] maps Polymarket book events onto the shared per-book [`BookSync`] lifecycle
 //! and decides whether to accept a snapshot or incremental, suppress it, or request recovery.
-//! Polymarket books carry no sequence numbers, so incremental `price_change` deltas are gated on
-//! an accepted `book` snapshot. The data client separately validates available book hashes.
+//! The tracker waits for an accepted `book` snapshot before allowing `price_change` deltas.
+//! The data client validates the sequence position and any verifiable book hash.
 //!
 //! Claiming, accepting, and resetting recovery stay under the tracker's state lock so competing
 //! events cannot independently change ownership. Snapshot gates coordinate acceptance with
@@ -448,7 +448,6 @@ mod tests {
         let now = Instant::now();
         assert!(tracker.record_snapshot_if_subscribed(&subs, instrument_id, now));
         tracker.reset_for_instruments(&subs, &[instrument_id], now);
-
         if !timeout.is_zero() {
             tracker.seed_pending_snapshots(&subs, &[instrument_id], timeout, now);
         }
@@ -1137,7 +1136,6 @@ mod tests {
             let mut pending = false;
             let mut accepted = false;
             let mut steps = trace;
-
             for step in 0..5 {
                 let event = steps % 6;
                 steps /= 6;

@@ -26,6 +26,16 @@
 //! - Configuration and state management.
 //! - Integration with live trading systems for direct deployment.
 //!
+//! # Synchronous Replay
+//!
+//! Backtest replay and data engine calls are synchronous. The `check-tokio-usage` pre-commit
+//! hook rejects a direct Tokio dependency in this crate's regular dependencies.
+//!
+//! The default build has no Tokio runtime dependency. The `streaming` feature enables
+//! catalog storage, which uses Tokio for async I/O behind a synchronous API. The `python`
+//! and `extension-module` features enable `streaming`. Enabling the optional
+//! `nautilus-persistence` dependency directly also adds Tokio to the dependency graph.
+//!
 //! # NautilusTrader
 //!
 //! [NautilusTrader](https://nautilustrader.io) is an open-source, production-grade, Rust-native
@@ -59,6 +69,7 @@
     clippy::manual_let_else,
     clippy::option_if_let_else,
     clippy::or_fun_call,
+    clippy::redundant_closure_for_method_calls,
     clippy::redundant_else,
     clippy::similar_names,
     clippy::single_match_else,

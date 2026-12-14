@@ -1729,6 +1729,7 @@ mod tests {
         let polled_task = Arc::clone(&polled);
 
         group.begin_shutdown();
+
         let result = group.spawn(async move {
             polled_task.store(true, Ordering::Release);
         });
@@ -1750,6 +1751,7 @@ mod tests {
         let dropped = Arc::new(AtomicBool::new(false));
         let polled = Arc::new(AtomicBool::new(false));
         group.begin_shutdown();
+
         let result = group.spawn(ReentrantDropFuture {
             group: Arc::clone(&group),
             dropped: Arc::clone(&dropped),

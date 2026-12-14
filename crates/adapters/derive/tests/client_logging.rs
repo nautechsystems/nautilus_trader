@@ -41,6 +41,7 @@ async fn test_derive_connection_logging(#[case] backend: TransportBackend) {
         backend,
         None,
     );
+
     let debug = format!("{client:?}");
     tokio::time::timeout(Duration::from_secs(5), async {
         client.connect().await.unwrap();

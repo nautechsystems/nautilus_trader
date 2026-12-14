@@ -824,6 +824,7 @@ fn make_client(
         TransportBackend::default(),
         WS_DEFAULT_SUBSCRIPTIONS,
     );
+
     let client = PolymarketDataClient::new(
         *POLYMARKET_CLIENT_ID,
         config,

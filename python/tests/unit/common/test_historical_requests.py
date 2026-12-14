@@ -29,9 +29,6 @@ from nautilus_trader.config import DataCatalogConfig
 from nautilus_trader.core import UUID4
 from nautilus_trader.execution import MakerTakerFeeModel
 from nautilus_trader.model import AccountType
-from nautilus_trader.model import BarType
-from nautilus_trader.model import ClientId
-from nautilus_trader.model import DataType
 from nautilus_trader.model import Money
 from nautilus_trader.model import OmsType
 from nautilus_trader.model import Price
@@ -66,6 +63,21 @@ def test_catalog_request_callbacks_join_and_follow_up(tmp_path: Path, component_
     responses = []
     request_time = dt.datetime(1970, 1, 1, 0, 0, 0, 1, tzinfo=dt.UTC)
 
+    class Joined:
+        def __init__(self, consumer) -> None:
+            self.consumer = consumer
+
+        def __call__(self, request_id) -> None:
+            self.consumer.joined(request_id)
+
+        def __del__(self) -> None:
+            events.append(("finalizer entered",))
+            self.consumer.finalized = self.consumer.request_join(
+                [self.consumer.root],
+                callback=self.consumer.complete,
+            )
+            events.append(("finalizer returned",))
+
     class Consumer(component_type):
         def on_start(self):
             self.root = self.request_quotes(
@@ -74,7 +86,7 @@ def test_catalog_request_callbacks_join_and_follow_up(tmp_path: Path, component_
                 end=request_time,
                 callback=self.complete,
             )
-            self.group = self.request_join([UUID4.from_str(self.root)], callback=self.joined)
+            self.group = self.request_join([UUID4.from_str(self.root)], callback=Joined(self))
             events.append(("pending", self.pending_requests()))
 
         def on_historical_quotes(self, quotes):
@@ -142,13 +154,17 @@ def test_catalog_request_callbacks_join_and_follow_up(tmp_path: Path, component_
             ("callback", consumer.root, False),
             ("response", consumer.group, True),
             ("joined", consumer.group, set()),
+            ("finalizer entered",),
+            ("finalizer returned",),
             ("response", consumer.late, True),
             ("callback", consumer.late, False),
+            ("response", consumer.finalized, True),
+            ("callback", consumer.finalized, False),
             ("payload", [quote]),
             ("response", consumer.follow_up, True),
             ("callback", consumer.follow_up, False),
         ]
-        assert [response.failure_reason for response in responses] == [None] * 4
+        assert [response.failure_reason for response in responses] == [None] * 5
         assert consumer.pending_requests() == set()
         assert consumer.has_pending_requests() is False
     finally:
@@ -156,46 +172,20 @@ def test_catalog_request_callbacks_join_and_follow_up(tmp_path: Path, component_
 
 
 @pytest.mark.parametrize("component_type", [DataActor, Strategy])
-@pytest.mark.parametrize(
-    "method",
-    [
-        "request_data",
-        "request_instrument",
-        "request_instruments",
-        "request_book_snapshot",
-        "request_book_deltas",
-        "request_book_depth",
-        "request_quotes",
-        "request_trades",
-        "request_funding_rates",
-        "request_bars",
-        "request_join",
-    ],
-)
-def test_historical_requests_report_borrow_errors_from_python_start(component_type, method) -> None:
+def test_python_start_hook_can_use_the_request_api(component_type) -> None:
     """
-    Report a normal Python borrow error when a lifecycle call owns the wrapper.
+    Let the start hook of a direct Python start call the component.
     """
-    instrument_id = TestInstrumentProvider.audusd_sim().id
-
-    if method == "request_data":
-        args = (DataType("TestData"), ClientId("SIM"))
-    elif method == "request_instruments":
-        args = ()
-    elif method == "request_bars":
-        args = (BarType.from_str(f"{instrument_id}-1-MINUTE-LAST-EXTERNAL"),)
-    elif method == "request_join":
-        args = ([UUID4()],)
-    else:
-        args = (instrument_id,)
-    errors = []
+    unknown = UUID4()
+    observed = []
 
     class Consumer(component_type):
         def on_start(self):
+            observed.append((self.pending_requests(), self.has_pending_requests()))
             try:
-                getattr(self, method)(*args)
-            except BaseException as e:  # Include panic exceptions in this boundary check
-                errors.append((type(e), str(e)))
+                self.request_join([unknown])
+            except ValueError as e:
+                observed.append(str(e))
 
     consumer = Consumer()
     engine = BacktestEngine(BacktestEngineConfig(bypass_logging=True, run_analysis=False))
@@ -205,7 +195,7 @@ def test_historical_requests_report_borrow_errors_from_python_start(component_ty
         engine.add_strategy(consumer)
     try:
         consumer.start()
-        assert errors == [(RuntimeError, "Already mutably borrowed")]
+        assert observed == [(set(), False), f"Unknown request ID: {unknown}"]
     finally:
         if consumer.is_running():
             consumer.stop()

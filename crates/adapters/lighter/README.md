@@ -63,14 +63,16 @@ for approval, maker-only keys, and revocation.
 
 ## L2 transaction signer
 
-The crate ships an in-tree implementation of the Lighter L2 signer (Schnorr
-over the ECgFp5 curve, Goldilocks field, Poseidon2 binding). Correctness is
-gated by independent layers:
+The crate hashes L2 transactions with Poseidon2 over the Goldilocks field. It signs with Schnorr
+over ECgFp5 or, on Lighter Core, secp256k1 ECDSA through libsecp256k1.
+The test suite checks both signing schemes:
 
 - **Vector parity** with the upstream Go reference (`elliottech/poseidon_crypto`)
   for every algebra layer.
 - **Compiled-signer oracle parity** with `lighter-go` v1.0.12, covering end-to-end outputs for
   create, cancel, modify, cancel-all, leverage, integrator approval, and grouped orders.
+- **ECDSA oracle parity** with `lighter-sdk` 1.3.2 for the signed cancel-order `tx_info` payload and
+  auth token.
 - **Differential parity** with Thomas Pornin's MIT-licensed Rust reference
   (`pornin/ecgfp5`), kept in the publish=false fuzz crate so the crates.io
   package graph has no git dependencies. The fuzz targets assert every public

@@ -219,7 +219,6 @@ fn add_pair_rates(
     let base = Ustr::from(base);
     let quote = Ustr::from(quote);
     let (forward_rate, reverse_rate) = directional_rates(bid, ask, price_type);
-
     if let Some(rate) = forward_rate {
         graph.entry(base).or_default().push((quote, rate));
     } else {

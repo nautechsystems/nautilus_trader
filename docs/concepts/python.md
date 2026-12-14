@@ -149,4 +149,4 @@ are exposed through each path.
 - [Live trading](live.md) - LiveNode lifecycle and hosted event loops.
 - [Backtesting](backtesting/) - Backtest engines, nodes, data, and venues.
 - [Adapters](adapters.md) - Official adapter configuration and routing.
-- [Migration from v1](../../MIGRATION_V2.md) - Python API changes and migration boundaries.
+- [Migration from v1](https://github.com/nautechsystems/nautilus_trader/blob/develop/MIGRATION_V2.md) - Python API changes and migration boundaries.

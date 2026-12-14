@@ -18,6 +18,7 @@
 use std::{
     collections::hash_map::DefaultHasher,
     hash::{Hash, Hasher},
+    sync::Arc,
 };
 
 pub mod bar;
@@ -43,11 +44,15 @@ pub mod custom;
 use nautilus_core::python::{to_pyruntime_err, to_pytype_err, to_pyvalue_err};
 use pyo3::prelude::*;
 
+use self::custom::conflicts_with_rust_class;
+#[cfg(feature = "arrow")]
+use crate::arrow::{ensure_arrow_registered, get_arrow_schema, validate_custom_arrow_schema};
 use crate::{
     data::{
-        Bar, CustomData, Data, FundingRateUpdate, IndexPriceUpdate, InstrumentStatus,
+        self, Bar, CustomData, Data, FundingRateUpdate, IndexPriceUpdate, InstrumentStatus,
         MarkPriceUpdate, NautilusDataType, NautilusRecordType, OptionGreeks, OrderBookDelta,
-        QuoteTick, TradeTick, close::InstrumentClose, is_monotonically_increasing_by_init,
+        QuoteTick, TradeTick, close::InstrumentClose, ensure_json_deserializer_registered,
+        ensure_py_extractor_registered, get_rust_extractor, is_monotonically_increasing_by_init,
         register_python_data_class,
     },
     python::instruments::instrument_any_to_pyobject,
@@ -56,8 +61,8 @@ use crate::{
 const ERROR_MONOTONICITY: &str = "`data` was not monotonically increasing by the `ts_init` field";
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-#[pyclass(frozen, name = "NautilusDataType", module = "nautilus_trader.model")]
 #[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.model")]
+#[pyclass(frozen, name = "NautilusDataType", module = "nautilus_trader.model")]
 pub struct PyNautilusDataType {
     inner: NautilusDataType,
 }
@@ -172,8 +177,8 @@ impl PyNautilusDataType {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-#[pyclass(frozen, name = "NautilusRecordType", module = "nautilus_trader.model")]
 #[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.model")]
+#[pyclass(frozen, name = "NautilusRecordType", module = "nautilus_trader.model")]
 pub struct PyNautilusRecordType {
     inner: NautilusRecordType,
 }
@@ -195,8 +200,8 @@ impl PyNautilusRecordType {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl PyNautilusRecordType {
     #[new]
     fn py_new(value: &str) -> PyResult<Self> {
@@ -438,16 +443,17 @@ pub fn pyobjects_to_instrument_closes(
 #[cfg(feature = "python")]
 #[pyfunction]
 pub fn deserialize_custom_from_json(type_name: &str, payload: &[u8]) -> PyResult<CustomData> {
-    use crate::data::registry;
     let value: serde_json::Value = serde_json::from_slice(payload)
         .map_err(|e| to_pyvalue_err(format!("Invalid JSON: {e}")))?;
-    let Some(Data::Custom(custom)) = registry::deserialize_custom_from_json(type_name, &value)
+
+    let Some(Data::Custom(custom)) = data::deserialize_custom_from_json(type_name, &value)
         .map_err(|e| to_pyvalue_err(format!("Deserialization failed: {e}")))?
     else {
         return Err(to_pyvalue_err(format!(
             "Custom data type \"{type_name}\" is not registered"
         )));
     };
+
     Ok(custom)
 }
 
@@ -498,7 +504,6 @@ fn py_encode_custom_data_to_record_batch(
             .first()
             .ok_or_else(|| anyhow::anyhow!("No items to encode"))?;
         let first_py = first.to_pyobject(py)?;
-
         if first_py
             .bind(py)
             .hasattr("encode_record_batch_py")
@@ -521,12 +526,14 @@ fn py_encode_custom_data_to_record_batch(
             )?;
 
             let schema = std::sync::Arc::new(arrow::datatypes::Schema::try_from(&ffi_schema)?);
+
             let struct_array_data = unsafe {
                 arrow::ffi::from_ffi_and_data_type(
                     ffi_array,
                     arrow::datatypes::DataType::Struct(schema.fields().clone()),
                 )?
             };
+
             let struct_array = arrow::array::StructArray::from(struct_array_data);
             Ok(arrow::record_batch::RecordBatch::from(&struct_array))
         } else {
@@ -561,10 +568,12 @@ fn py_decode_record_batch_to_custom_data(
         let struct_array: arrow::array::StructArray = batch.into();
         let array_data = arrow::array::Array::to_data(&struct_array);
         let mut ffi_array = arrow::ffi::FFI_ArrowArray::new(&array_data);
+
         let fields = match arrow::array::Array::data_type(&struct_array) {
             arrow::datatypes::DataType::Struct(f) => f.clone(),
             _ => unreachable!(),
         };
+
         let mut ffi_schema =
             arrow::ffi::FFI_ArrowSchema::try_from(arrow::datatypes::DataType::Struct(fields))?;
 
@@ -593,6 +602,7 @@ fn py_decode_record_batch_to_custom_data(
             .map_err(|_| anyhow::anyhow!("Expected list from decode_record_batch_py"))?;
 
         let mut result = Vec::new();
+
         for item in list.iter() {
             let wrapper = PythonCustomDataWrapper::new(py, &item)
                 .map_err(|e| anyhow::anyhow!("Failed to create wrapper: {e}"))?;
@@ -600,6 +610,7 @@ fn py_decode_record_batch_to_custom_data(
                 crate::data::CustomData::from_arc(Arc::new(wrapper)),
             ));
         }
+
         Ok(result)
     })
 }
@@ -643,22 +654,17 @@ fn py_decode_record_batch_to_custom_data(
 /// register_custom_data_class(MarketTickPython)
 /// ```
 #[cfg(feature = "python")]
-#[pyfunction]
 #[pyo3_stub_gen::derive::gen_stub_pyfunction(module = "nautilus_trader.model")]
+#[pyfunction]
 pub fn register_custom_data_class(data_class: &Bound<'_, PyAny>) -> PyResult<()> {
-    use std::sync::Arc;
-
-    use crate::data::registry;
-
     let _py = data_class.py();
-
     let type_name: String = if data_class.hasattr("type_name_static")? {
         data_class.call_method0("type_name_static")?.extract()?
     } else {
         data_class.getattr("__name__")?.extract()?
     };
 
-    if registry::conflicts_with_rust_class(&type_name, data_class) {
+    if conflicts_with_rust_class(&type_name, data_class) {
         return Err(to_pyvalue_err(format!(
             "Custom data type \"{type_name}\" is already registered for a different Rust class"
         )));
@@ -678,9 +684,8 @@ pub fn register_custom_data_class(data_class: &Bound<'_, PyAny>) -> PyResult<()>
     }
 
     register_python_data_class(&type_name, data_class);
-
-    if let Some(extractor) = registry::get_rust_extractor(&type_name) {
-        let _ = registry::ensure_py_extractor_registered(&type_name, extractor);
+    if let Some(extractor) = get_rust_extractor(&type_name) {
+        let _ = ensure_py_extractor_registered(&type_name, extractor);
     }
 
     let data_class_for_json = data_class.clone().unbind();
@@ -693,7 +698,7 @@ pub fn register_custom_data_class(data_class: &Bound<'_, PyAny>) -> PyResult<()>
         },
     );
 
-    registry::ensure_json_deserializer_registered(&type_name, json_deserializer).map_err(|e| {
+    ensure_json_deserializer_registered(&type_name, json_deserializer).map_err(|e| {
         to_pyruntime_err(format!(
             "Failed to register JSON deserializer for {type_name}: {e}"
         ))
@@ -702,6 +707,7 @@ pub fn register_custom_data_class(data_class: &Bound<'_, PyAny>) -> PyResult<()>
     #[cfg(feature = "arrow")]
     {
         let data_class_for_decode = data_class.clone().unbind();
+
         let pyarrow_schema = if let Ok(schema) = data_class.getattr("_schema") {
             Some(schema)
         } else if data_class.hasattr("arrow_schema_py")? {
@@ -710,14 +716,16 @@ pub fn register_custom_data_class(data_class: &Bound<'_, PyAny>) -> PyResult<()>
             None
         }
         .filter(|schema| schema.hasattr("_export_to_c").unwrap_or(false));
+
         let schema = if let Some(py_schema) = pyarrow_schema {
             Arc::new(pyarrow_schema_to_arrow_schema(&py_schema)?)
-        } else if let Some(schema) = registry::get_arrow_schema(&type_name) {
+        } else if let Some(schema) = get_arrow_schema(&type_name) {
             schema
         } else {
             Arc::new(arrow::datatypes::Schema::empty())
         };
-        registry::validate_custom_arrow_schema(&type_name, &schema, false)
+
+        validate_custom_arrow_schema(&type_name, &schema, false)
             .map_err(|e| to_pyvalue_err(e.to_string()))?;
 
         let encoder = Box::new(
@@ -741,7 +749,7 @@ pub fn register_custom_data_class(data_class: &Bound<'_, PyAny>) -> PyResult<()>
             },
         );
 
-        registry::ensure_arrow_registered(&type_name, schema, encoder, decoder).map_err(|e| {
+        ensure_arrow_registered(&type_name, schema, encoder, decoder).map_err(|e| {
             to_pyruntime_err(format!(
                 "Failed to register Arrow encoder/decoder for {type_name}: {e}"
             ))

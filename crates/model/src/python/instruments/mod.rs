@@ -47,12 +47,12 @@ use crate::{
 };
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.model")]
 #[pyo3::pyclass(
     frozen,
     name = "NautilusInstrumentType",
     module = "nautilus_trader.model"
 )]
-#[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.model")]
 pub struct PyNautilusInstrumentType {
     inner: NautilusInstrumentType,
 }
@@ -69,8 +69,8 @@ impl PyNautilusInstrumentType {
     }
 }
 
-#[pyo3::pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pyo3::pymethods]
 impl PyNautilusInstrumentType {
     #[new]
     fn py_new(value: &str) -> PyResult<Self> {
@@ -163,6 +163,7 @@ fn instrument_dict_with_tick_scheme_alias(
     if let Some(value) = dict.get_item("tick_scheme_name")? {
         dict.set_item("tick_scheme", value)?;
     }
+
     Ok(dict.unbind())
 }
 

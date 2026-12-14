@@ -59,7 +59,8 @@ pub const LIGHTER_MAINNET_CHAIN_ID: u32 = 304;
 pub const LIGHTER_TESTNET_CHAIN_ID: u32 = 300;
 
 /// L2 chain id for Robinhood Mainnet.
-pub const LIGHTER_ROBINHOOD_CHAIN_ID: u32 = 466_324;
+#[allow(clippy::unreadable_literal, reason = "chain IDs")]
+pub const LIGHTER_ROBINHOOD_CHAIN_ID: u32 = 466324;
 
 /// Nautilus integrator account index on Lighter.
 pub const LIGHTER_NAUTILUS_INTEGRATOR_ACCOUNT_INDEX: u64 = 723_813;
@@ -81,6 +82,9 @@ pub const LIGHTER_ERROR_CODE_ALREADY_SUBSCRIBED: u64 = 30_003;
 
 /// Venue error code for WebSocket request rate limiting.
 pub const LIGHTER_ERROR_CODE_WS_RATE_LIMITED: u64 = 30_009;
+
+/// Venue error code for too many in-flight WebSocket requests.
+pub const LIGHTER_ERROR_CODE_WS_TOO_MANY_INFLIGHT: u64 = 30_010;
 
 /// Venue error code for a failed WebSocket subscription open.
 pub const LIGHTER_ERROR_CODE_WS_SUBSCRIBE_FAILED: u64 = 30_012;

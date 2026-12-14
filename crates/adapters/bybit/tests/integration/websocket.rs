@@ -277,7 +277,8 @@ async fn handle_socket(mut socket: WebSocket, state: TestServerState) {
 
                             for topic in topics {
                                 if let Some(topic_str) = topic.as_str() {
-                                    let should_fail = fail_list.contains(&topic_str.to_string());
+                                    let should_fail =
+                                        fail_list.iter().any(|i: &String| i == topic_str);
 
                                     state
                                         .subscription_events

@@ -347,7 +347,7 @@ async fn test_subscribe_single_stream() {
     .await;
 
     let streams = state.subscribed_streams().await;
-    assert!(streams.contains(&"btcusdt@trade".to_string()));
+    assert!(streams.iter().any(|i: &String| i == "btcusdt@trade"));
 
     client.close().await.unwrap();
 }
@@ -386,9 +386,9 @@ async fn test_subscribe_multiple_streams() {
     .await;
 
     let streams = state.subscribed_streams().await;
-    assert!(streams.contains(&"btcusdt@trade".to_string()));
-    assert!(streams.contains(&"ethusdt@trade".to_string()));
-    assert!(streams.contains(&"btcusdt@depth@100ms".to_string()));
+    assert!(streams.iter().any(|i: &String| i == "btcusdt@trade"));
+    assert!(streams.iter().any(|i: &String| i == "ethusdt@trade"));
+    assert!(streams.iter().any(|i: &String| i == "btcusdt@depth@100ms"));
 
     client.close().await.unwrap();
 }
@@ -432,15 +432,15 @@ async fn test_unsubscribe_stream() {
     wait_until_async(
         || async {
             let streams = state.subscribed_streams().await;
-            !streams.contains(&"btcusdt@trade".to_string())
+            !streams.iter().any(|i: &String| i == "btcusdt@trade")
         },
         Duration::from_secs(5),
     )
     .await;
 
     let streams = state.subscribed_streams().await;
-    assert!(!streams.contains(&"btcusdt@trade".to_string()));
-    assert!(streams.contains(&"ethusdt@trade".to_string()));
+    assert!(!streams.iter().any(|i: &String| i == "btcusdt@trade"));
+    assert!(streams.iter().any(|i: &String| i == "ethusdt@trade"));
 
     client.close().await.unwrap();
 }

@@ -102,77 +102,39 @@ impl LiveExecutionClient {
         }
     }
 
-    #[expect(
-        clippy::await_holding_refcell_ref,
-        reason = "live report polling runs on the single-threaded node runtime"
-    )]
     pub(crate) async fn collect_order_status_report(
         &self,
         cmd: &GenerateOrderStatusReport,
     ) -> anyhow::Result<CollectedReport<Option<OrderStatusReport>>> {
         let task = self.client.borrow().generate_order_status_report_task(cmd);
-        if let Some(task) = task {
-            return self.collect_report(task).await;
-        }
-
-        log::debug!("{} collects single-order reports inline", self.client_id);
-        let guard = self.reserve_report_task().await?;
-        let result = { self.client.borrow().generate_order_status_report(cmd).await };
-        let guard = Rc::new(guard);
-        Ok(Self::complete_inline_report(guard, result))
+        self.collect_report_or_inline(task, "single-order reports", async |client| {
+            client.generate_order_status_report(cmd).await
+        })
+        .await
     }
 
-    #[expect(
-        clippy::await_holding_refcell_ref,
-        reason = "live report polling runs on the single-threaded node runtime"
-    )]
     pub(crate) async fn collect_order_status_reports(
         &self,
         cmd: &GenerateOrderStatusReports,
     ) -> anyhow::Result<CollectedReport<Vec<OrderStatusReport>>> {
         let task = self.client.borrow().generate_order_status_reports_task(cmd);
-        if let Some(task) = task {
-            return self.collect_report(task).await;
-        }
-
-        log::debug!("{} collects bulk order reports inline", self.client_id);
-        let guard = self.reserve_report_task().await?;
-
-        let result = {
-            self.client
-                .borrow()
-                .generate_order_status_reports(cmd)
-                .await
-        };
-
-        let guard = Rc::new(guard);
-        Ok(Self::complete_inline_report(guard, result))
+        self.collect_report_or_inline(task, "bulk order reports", async |client| {
+            client.generate_order_status_reports(cmd).await
+        })
+        .await
     }
 
-    #[expect(
-        clippy::await_holding_refcell_ref,
-        reason = "live report polling runs on the single-threaded node runtime"
-    )]
     pub(crate) async fn collect_fill_reports(
         &self,
         cmd: GenerateFillReports,
     ) -> anyhow::Result<CollectedReport<Vec<FillReport>>> {
         let task = self.client.borrow().generate_fill_reports_task(&cmd);
-        if let Some(task) = task {
-            return self.collect_report(task).await;
-        }
-
-        log::debug!("{} collects fill reports inline", self.client_id);
-        let guard = self.reserve_report_task().await?;
-        let result = { self.client.borrow().generate_fill_reports(cmd).await };
-        let guard = Rc::new(guard);
-        Ok(Self::complete_inline_report(guard, result))
+        self.collect_report_or_inline(task, "fill reports", async move |client| {
+            client.generate_fill_reports(cmd).await
+        })
+        .await
     }
 
-    #[expect(
-        clippy::await_holding_refcell_ref,
-        reason = "live report polling runs on the single-threaded node runtime"
-    )]
     pub(crate) async fn collect_position_status_reports(
         &self,
         cmd: &GeneratePositionStatusReports,
@@ -182,22 +144,30 @@ impl LiveExecutionClient {
             .borrow()
             .generate_position_status_reports_task(cmd);
 
+        self.collect_report_or_inline(task, "position reports", async |client| {
+            client.generate_position_status_reports(cmd).await
+        })
+        .await
+    }
+
+    #[expect(
+        clippy::await_holding_refcell_ref,
+        reason = "live report polling runs on the single-threaded node runtime"
+    )]
+    async fn collect_report_or_inline<T: 'static>(
+        &self,
+        task: Option<ExecutionReportTask<T>>,
+        kind: &str,
+        collect_inline: impl AsyncFnOnce(&dyn ExecutionClient) -> anyhow::Result<T>,
+    ) -> anyhow::Result<CollectedReport<T>> {
         if let Some(task) = task {
             return self.collect_report(task).await;
         }
 
-        log::debug!("{} collects position reports inline", self.client_id);
+        log::debug!("{} collects {kind} inline", self.client_id);
         let guard = self.reserve_report_task().await?;
-
-        let result = {
-            self.client
-                .borrow()
-                .generate_position_status_reports(cmd)
-                .await
-        };
-
-        let guard = Rc::new(guard);
-        Ok(Self::complete_inline_report(guard, result))
+        let result = collect_inline(self.client.borrow().as_ref()).await;
+        Ok(Self::complete_inline_report(Rc::new(guard), result))
     }
 
     async fn collect_report<T>(
@@ -417,6 +387,12 @@ impl ExecutionClient for LiveExecutionClient {
         self.client.borrow().handles_order_venue(venue)
     }
 
+    fn supports_order_status_query(&self, instrument_id: InstrumentId) -> bool {
+        self.client
+            .borrow()
+            .supports_order_status_query(instrument_id)
+    }
+
     fn provides_bulk_position_coverage(&self, instrument_id: InstrumentId) -> bool {
         self.client
             .borrow()
@@ -625,6 +601,18 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
+
+    impl LiveExecutionClient {
+        pub(crate) async fn wait_for_report_task_completion(&self) {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while !self.report_task.borrow().as_ref().unwrap().is_finished() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+        }
+    }
 
     #[derive(Clone, Default)]
     struct ReportExecutionClient {
@@ -1126,6 +1114,19 @@ mod tests {
         })
         .await;
 
+        let competing_command = GenerateOrderStatusReportBuilder::default()
+            .ts_init(23.into())
+            .build()
+            .unwrap();
+        let error = client
+            .generate_order_status_report(&competing_command)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "REPORT report collection is already running"
+        );
+
         let receipt = if worker {
             drop(collection);
 
@@ -1410,13 +1411,7 @@ mod tests {
             started = started => { started.unwrap(); },
         }
         gate.release();
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while !client.report_task.borrow().as_ref().unwrap().is_finished() {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .unwrap();
+        client.wait_for_report_task_completion().await;
 
         let rejected = client
             .collect_report(ExecutionReportTask::new(async { Ok(61) }, Ok))
@@ -1455,13 +1450,7 @@ mod tests {
         }
         drop(collection);
         gate.release();
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while !client.report_task.borrow().as_ref().unwrap().is_finished() {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .unwrap();
+        client.wait_for_report_task_completion().await;
 
         let mut reservation = Box::pin(client.reserve_report_task());
         std::future::poll_fn(|context| {
@@ -1474,8 +1463,9 @@ mod tests {
 
             assert!(reservation.as_mut().poll(context).is_pending());
             assert!(client.report_collecting.get());
-            let mut overlapping =
-                Box::pin(client.collect_report(ExecutionReportTask::new(async { Ok(89) }, Ok)));
+            let mut overlapping = std::pin::pin!(
+                client.collect_report(ExecutionReportTask::new(async { Ok(89) }, Ok))
+            );
 
             let std::task::Poll::Ready(Err(rejected)) = overlapping.as_mut().poll(context) else {
                 panic!("overlapping collection was not rejected");
@@ -1511,7 +1501,7 @@ mod tests {
         let task = ExecutionReportTask {
             collection: Box::pin(async {}),
             finish: Box::new(move || {
-                let mut overlapping = Box::pin(
+                let mut overlapping = std::pin::pin!(
                     client_for_finish
                         .collect_report(ExecutionReportTask::new(async { Ok(71) }, Ok)),
                 );

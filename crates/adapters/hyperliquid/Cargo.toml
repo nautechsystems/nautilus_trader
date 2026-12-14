@@ -57,7 +57,7 @@ rustdoc-args = ["--cfg", "docsrs"]
 [dependencies]
 nautilus-common = { workspace = true, features = ["live"] }
 nautilus-core = { workspace = true }
-nautilus-live = { workspace = true }
+nautilus-live = { workspace = true, features = ["node"] }
 nautilus-model = { workspace = true }
 nautilus-network = { workspace = true, features = ["transport-sockudo"] }
 nautilus-serialization = { workspace = true, features = [

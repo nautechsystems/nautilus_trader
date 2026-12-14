@@ -106,7 +106,13 @@ fn trade(source: &http::models::Trade, instrument: &BinaryOption) {
 
     assert_eq!(tick.instrument_id, instrument.id);
     assert_eq!(tick.aggressor_side, AggressorSide::NoAggressor);
-    assert_eq!(Some(tick.trade_id.as_str()), source.id.as_deref());
+
+    let expected_id = source
+        .trade_id_exch_guid
+        .clone()
+        .or_else(|| source.trade_id_exch_int_inc.map(|id| id.to_string()))
+        .or_else(|| source.id.clone());
+    assert_eq!(Some(tick.trade_id.as_str()), expected_id.as_deref());
     assert_eq!(
         Some(tick.instrument_id.symbol.as_str()),
         source.market_id.as_deref()
@@ -119,7 +125,13 @@ fn trade(source: &http::models::Trade, instrument: &BinaryOption) {
         i128::from(tick.ts_event.as_u64()),
         source.timestamp.as_nanosecond()
     );
-    assert_eq!(tick.ts_init, tick.ts_event);
+    assert_eq!(
+        i128::from(tick.ts_init.as_u64()),
+        source
+            .time_coinapi
+            .unwrap_or(source.timestamp)
+            .as_nanosecond()
+    );
 }
 
 fn book(source: &http::models::Book, instrument: &BinaryOption) {

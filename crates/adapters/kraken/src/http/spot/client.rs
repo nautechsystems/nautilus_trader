@@ -1409,6 +1409,15 @@ pub(crate) type SpotBatchOrder = (
     Option<u16>,
 );
 
+/// Order status reports from a spot read, with what the read covered.
+pub(crate) struct SpotOrderReports {
+    pub(crate) reports: Vec<OrderStatusReport>,
+    pub(crate) coverage: ReportCoverage,
+    /// The Kraken order type of each open order read. A report's order type cannot tell a
+    /// trailing stop from a fixed one.
+    pub(crate) open_order_types: Vec<(VenueOrderId, KrakenOrderType)>,
+}
+
 /// High-level HTTP client for the Kraken Spot REST API.
 ///
 /// This client wraps the raw client and provides Nautilus domain types.
@@ -2352,10 +2361,11 @@ impl KrakenSpotHttpClient {
     ) -> anyhow::Result<Vec<OrderStatusReport>> {
         self.request_order_status_reports_checked(account_id, instrument_id, start, end, open_only)
             .await
-            .map(|(reports, _)| reports)
+            .map(|read| read.reports)
     }
 
-    /// Requests order status reports, also reporting what the read covered.
+    /// Requests order status reports, also reporting what the read covered and the Kraken order
+    /// type of each open order it read.
     ///
     /// An in-scope open order whose pair cannot be resolved, or that cannot be parsed, fails the
     /// read, except that a read scoped to one instrument skips an order whose pair it cannot
@@ -2372,12 +2382,13 @@ impl KrakenSpotHttpClient {
         start: Option<Timestamp>,
         end: Option<Timestamp>,
         open_only: bool,
-    ) -> anyhow::Result<(Vec<OrderStatusReport>, ReportCoverage)> {
+    ) -> anyhow::Result<SpotOrderReports> {
         const PAGE_SIZE: i32 = 50;
 
         let ts_init = self.generate_ts_init();
         let mut all_reports = Vec::new();
         let mut coverage = ReportCoverage::default();
+        let mut open_order_types = Vec::new();
 
         // A scoped read for an instrument this client does not hold can match nothing, so return
         // before the request rather than falling through and reporting every instrument's rows.
@@ -2391,7 +2402,12 @@ impl KrakenSpotHttpClient {
             if product_type_from_symbol(target_id.symbol.as_str()) == KrakenProductType::Spot {
                 coverage.truncate(None);
             }
-            return Ok((all_reports, coverage));
+
+            return Ok(SpotOrderReports {
+                reports: all_reports,
+                coverage,
+                open_order_types,
+            });
         }
 
         let open_orders = self.inner.get_open_orders(Some(true), None).await?;
@@ -2426,11 +2442,17 @@ impl KrakenSpotHttpClient {
                     .map_err(|e| {
                         anyhow::anyhow!("OpenOrders: failed to parse order {order_id}: {e}")
                     })?;
+
+            open_order_types.push((report.venue_order_id, order.descr.ordertype));
             all_reports.push(report);
         }
 
         if open_only {
-            return Ok((all_reports, coverage));
+            return Ok(SpotOrderReports {
+                reports: all_reports,
+                coverage,
+                open_order_types,
+            });
         }
 
         // Kraken API expects Unix timestamps in seconds
@@ -2497,7 +2519,11 @@ impl KrakenSpotHttpClient {
             offset += PAGE_SIZE;
         }
 
-        Ok((all_reports, coverage))
+        Ok(SpotOrderReports {
+            reports: all_reports,
+            coverage,
+            open_order_types,
+        })
     }
 
     /// Requests fill/trade reports from Kraken.
@@ -3167,10 +3193,16 @@ impl KrakenSpotHttpClient {
         )>,
         account_type: AccountType,
     ) -> anyhow::Result<Vec<String>> {
-        Ok(self
-            .send_order_batches(orders, account_type)
-            .await
+        let mut results: Vec<Option<anyhow::Result<SpotBatchOrderResponse>>> =
+            (0..orders.len()).map(|_| None).collect();
+        self.send_order_batches(orders, account_type, |idx, result| {
+            results[idx] = Some(result);
+        })
+        .await;
+
+        Ok(results
             .into_iter()
+            .map(|result| result.unwrap_or_else(|| Err(KrakenBatchOrderError::NotAttempted.into())))
             .map(|result| match result {
                 Ok(order) if order.txid.is_some() => "placed".to_string(),
                 Ok(order) => order.error.unwrap_or_else(|| "Unknown error".to_string()),
@@ -3187,18 +3219,19 @@ impl KrakenSpotHttpClient {
             .collect())
     }
 
+    /// Sends `orders` as one request per pair, split at the venue's batch limit, one request after
+    /// another, and passes each order's result to `settle` with its index in `orders` once the
+    /// request carrying it returns, before the next request is sent.
+    ///
+    /// An order whose parameters cannot be built settles before any request. Once a request fails
+    /// without per-order results, its orders settle with that error and every later order settles
+    /// as not attempted without being sent.
     pub(crate) async fn send_order_batches(
         &self,
         orders: Vec<SpotBatchOrder>,
         account_type: AccountType,
-    ) -> Vec<anyhow::Result<SpotBatchOrderResponse>> {
-        let count = orders.len();
-        if count == 0 {
-            return Vec::new();
-        }
-
-        let mut results: Vec<Option<anyhow::Result<SpotBatchOrderResponse>>> =
-            (0..count).map(|_| None).collect();
+        mut settle: impl FnMut(usize, anyhow::Result<SpotBatchOrderResponse>),
+    ) {
         let mut grouped: AHashMap<Ustr, Vec<(usize, KrakenSpotAddOrderParams)>> = AHashMap::new();
 
         for (
@@ -3247,12 +3280,13 @@ impl KrakenSpotHttpClient {
                 Ok(params) => {
                     grouped.entry(params.pair).or_default().push((idx, params));
                 }
-                Err(e) => {
-                    results[idx] = Some(Err(KrakenBatchOrderError::Validation {
+                Err(e) => settle(
+                    idx,
+                    Err(KrakenBatchOrderError::Validation {
                         reason: e.to_string(),
                     }
-                    .into()));
-                }
+                    .into()),
+                ),
             }
         }
 
@@ -3292,42 +3326,40 @@ impl KrakenSpotHttpClient {
                 // positional correlation unambiguous.
                 Ok(response) if response.orders.len() == batch.len() => {
                     for ((idx, _), order) in batch.iter().zip(response.orders) {
-                        results[*idx] = Some(Ok(order));
+                        settle(*idx, Ok(order));
                     }
                 }
                 Ok(response) => {
                     for (idx, _) in batch {
-                        results[*idx] = Some(Err(KrakenBatchOrderError::ResponseCount {
-                            expected: batch.len(),
-                            actual: response.orders.len(),
-                        }
-                        .into()));
+                        settle(
+                            *idx,
+                            Err(KrakenBatchOrderError::ResponseCount {
+                                expected: batch.len(),
+                                actual: response.orders.len(),
+                            }
+                            .into()),
+                        );
                     }
                 }
                 Err(e) => {
                     for (idx, _) in batch {
-                        results[*idx] = Some(Err(anyhow::Error::new(e.clone())));
+                        settle(*idx, Err(anyhow::Error::new(e.clone())));
                     }
 
                     for later_batch in &batches[batch_index + 1..] {
                         for (idx, _) in later_batch {
-                            results[*idx] = Some(Err(KrakenBatchOrderError::NotAttempted.into()));
+                            settle(*idx, Err(KrakenBatchOrderError::NotAttempted.into()));
                         }
                     }
                     break;
                 }
             }
         }
-
-        results
-            .into_iter()
-            .map(|result| result.unwrap_or_else(|| Err(KrakenBatchOrderError::NotAttempted.into())))
-            .collect()
     }
 
     /// Modifies an existing order on the Kraken Spot exchange using atomic amend.
     ///
-    /// Uses the AmendOrder endpoint which modifies the order in-place,
+    /// Uses the `AmendOrder` endpoint which modifies the order in-place,
     /// keeping the same order ID and queue position.
     ///
     /// Returns the supplied `venue_order_id` as `Some`, or `None` when amending
@@ -3394,7 +3426,7 @@ impl KrakenSpotHttpClient {
     ///
     /// Returns an error if:
     /// - Credentials are missing.
-    /// - Neither client_order_id nor venue_order_id is provided.
+    /// - Neither `client_order_id` nor `venue_order_id` is provided.
     /// - The request fails.
     /// - The order cancellation is rejected.
     pub async fn cancel_order(

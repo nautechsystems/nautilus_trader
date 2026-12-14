@@ -240,7 +240,7 @@ impl HyperliquidDataConverter {
         })
     }
 
-    /// Convert Hyperliquid HTTP L2Book snapshot to OrderBookDeltas
+    /// Convert Hyperliquid HTTP `L2Book` snapshot to `OrderBookDeltas`
     pub fn convert_http_snapshot(
         &self,
         data: &HyperliquidL2Book,
@@ -300,7 +300,7 @@ impl HyperliquidDataConverter {
         Ok(OrderBookDeltas::new(instrument_id, deltas))
     }
 
-    /// Convert Hyperliquid WebSocket book data to OrderBookDeltas
+    /// Convert Hyperliquid WebSocket book data to `OrderBookDeltas`
     pub fn convert_ws_snapshot(
         &self,
         data: &WsBookData,
@@ -360,7 +360,7 @@ impl HyperliquidDataConverter {
         Ok(OrderBookDeltas::new(instrument_id, deltas))
     }
 
-    /// Convert price/size changes to OrderBookDeltas
+    /// Convert price/size changes to `OrderBookDeltas`
     /// This would be used for incremental WebSocket updates if Hyperliquid provided them
     #[expect(clippy::too_many_arguments)]
     pub fn convert_delta_update(
@@ -560,7 +560,7 @@ pub enum ConversionError {
     InvalidPrice { value: String },
     /// Invalid size string format.
     InvalidSize { value: String },
-    /// Error creating OrderBookDeltas
+    /// Error creating `OrderBookDeltas`
     OrderBookDeltasError(String),
 }
 
@@ -587,7 +587,7 @@ impl std::error::Error for ConversionError {}
 /// Raw position data from Hyperliquid API for parsing position status reports.
 ///
 /// This struct is used only for parsing API responses and converting to Nautilus
-/// PositionStatusReport events. The actual position tracking is handled by the
+/// `PositionStatusReport` events. The actual position tracking is handled by the
 /// Nautilus platform, not the adapter.
 ///
 /// See Hyperliquid API documentation:
@@ -622,7 +622,7 @@ impl HyperliquidPositionData {
 /// Balance information from Hyperliquid API.
 ///
 /// Represents account balance for a specific asset (currency) as returned by Hyperliquid.
-/// Used for converting to Nautilus AccountBalance and AccountState events.
+/// Used for converting to Nautilus `AccountBalance` and `AccountState` events.
 ///
 /// See Hyperliquid API documentation:
 /// - [Perpetuals Account Summary](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/info-endpoint/perpetuals#retrieve-users-perpetuals-account-summary)
@@ -660,7 +660,7 @@ impl HyperliquidBalance {
 
 /// Simplified account state for Hyperliquid adapter.
 ///
-/// This tracks only the essential state needed for generating Nautilus AccountState events.
+/// This tracks only the essential state needed for generating Nautilus `AccountState` events.
 /// Position tracking is handled by the Nautilus platform, not the adapter.
 ///
 /// See Hyperliquid API documentation:
@@ -696,14 +696,14 @@ impl HyperliquidAccountState {
         self.balances.values().map(|balance| balance.total).sum()
     }
 
-    /// Convert HyperliquidAccountState to Nautilus AccountState event.
+    /// Convert `HyperliquidAccountState` to Nautilus `AccountState` event.
     ///
-    /// This creates a standard Nautilus AccountState from the Hyperliquid-specific account state,
+    /// This creates a standard Nautilus `AccountState` from the Hyperliquid-specific account state,
     /// converting balances and handling the margin account type since Hyperliquid supports leverage.
     ///
     /// # Returns
     ///
-    /// A Nautilus AccountState event that can be processed by the platform
+    /// A Nautilus `AccountState` event that can be processed by the platform
     pub fn to_account_state(
         &self,
         account_id: AccountId,
@@ -793,10 +793,10 @@ impl HyperliquidAccountState {
     }
 }
 
-/// Parse Hyperliquid position data into a Nautilus PositionStatusReport.
+/// Parse Hyperliquid position data into a Nautilus `PositionStatusReport`.
 ///
 /// This function converts raw position data from Hyperliquid API responses into
-/// the standardized Nautilus PositionStatusReport format. The actual position
+/// the standardized Nautilus `PositionStatusReport` format. The actual position
 /// tracking and management is handled by the Nautilus platform.
 ///
 /// See Hyperliquid API documentation:

@@ -27,7 +27,7 @@ use rust_decimal::Decimal;
 
 use crate::{
     common::{
-        parse::{make_customer_order_ref, make_customer_order_ref_legacy},
+        parse::make_customer_order_ref,
         types::{BetId, CustomerOrderRef, OrderSyncEntry},
     },
     stream::{messages::UnmatchedOrder, parse::FillTracker},
@@ -77,7 +77,7 @@ impl CustomerOrderRefResolution {
 
 #[derive(Clone, Debug, Default)]
 struct OrderCorrelation {
-    customer_order_refs: AHashSet<CustomerOrderRef>,
+    customer_order_ref: Option<CustomerOrderRef>,
     strategy_id: Option<StrategyId>,
     venue_order_id: Option<VenueOrderId>,
     venue_order_ids: AHashSet<BetId>,
@@ -130,16 +130,9 @@ impl OcmState {
         Ok(())
     }
 
-    /// Registers a customer_order_ref mapping for a new order.
+    /// Registers a `customer_order_ref` mapping for a new order.
     pub fn register_customer_order_ref(&mut self, client_order_id: ClientOrderId) {
         let _ = self.register_order_ref(client_order_id);
-    }
-
-    /// Registers both current and legacy customer_order_ref truncations.
-    pub fn register_customer_order_ref_with_legacy(&mut self, client_order_id: ClientOrderId) {
-        let current = make_customer_order_ref(client_order_id.as_str());
-        let legacy = make_customer_order_ref_legacy(client_order_id.as_str());
-        self.upsert_order_correlation(client_order_id, None, false, [current, legacy]);
     }
 
     /// Records the submitting strategy for a tracked order.
@@ -170,7 +163,7 @@ impl OcmState {
             return Err(customer_order_ref);
         }
 
-        self.upsert_order_correlation(client_order_id, None, false, [customer_order_ref]);
+        self.upsert_order_correlation(client_order_id, None, false, customer_order_ref);
         Ok(())
     }
 
@@ -180,9 +173,8 @@ impl OcmState {
         strategy_id: StrategyId,
         venue_order_id: VenueOrderId,
     ) {
-        let current = make_customer_order_ref(client_order_id.as_str());
-        let legacy = make_customer_order_ref_legacy(client_order_id.as_str());
-        self.upsert_order_correlation(client_order_id, Some(strategy_id), true, [current, legacy]);
+        let customer_order_ref = make_customer_order_ref(client_order_id.as_str());
+        self.upsert_order_correlation(client_order_id, Some(strategy_id), true, customer_order_ref);
         self.bind_venue_order_id(&client_order_id, venue_order_id);
     }
 
@@ -191,7 +183,7 @@ impl OcmState {
         client_order_id: ClientOrderId,
         strategy_id: Option<StrategyId>,
         accepted: bool,
-        customer_order_refs: impl IntoIterator<Item = String>,
+        customer_order_ref: CustomerOrderRef,
     ) {
         let correlation = self.order_correlations.entry(client_order_id).or_default();
         if let Some(strategy_id) = strategy_id {
@@ -199,18 +191,8 @@ impl OcmState {
         }
 
         correlation.accepted |= accepted;
-        let mut affected = Vec::new();
-
-        for customer_order_ref in customer_order_refs {
-            if correlation
-                .customer_order_refs
-                .insert(customer_order_ref.clone())
-            {
-                affected.push(customer_order_ref);
-            }
-        }
-
-        for customer_order_ref in affected {
+        if correlation.customer_order_ref.is_none() {
+            correlation.customer_order_ref = Some(customer_order_ref.clone());
             self.add_customer_order_ref(client_order_id, customer_order_ref);
         }
     }
@@ -301,13 +283,8 @@ impl OcmState {
         let Some(correlation) = self.order_correlations.remove(client_order_id) else {
             return;
         };
-        let OrderCorrelation {
-            customer_order_refs: affected,
-            venue_order_ids,
-            ..
-        } = correlation;
 
-        for customer_order_ref in affected {
+        if let Some(customer_order_ref) = correlation.customer_order_ref {
             if self
                 .customer_order_refs
                 .get(&customer_order_ref)
@@ -326,12 +303,12 @@ impl OcmState {
         self.pending_replace_state
             .retain(|(candidate, _), _| candidate != client_order_id);
 
-        for bet_id in venue_order_ids {
+        for bet_id in correlation.venue_order_ids {
             self.remove_venue_order_state(&bet_id);
         }
     }
 
-    /// Removes customer_order_ref mappings for a client_order_id.
+    /// Removes `customer_order_ref` mappings for a `client_order_id`.
     pub fn remove_customer_order_refs(&mut self, client_order_id: &ClientOrderId) {
         self.remove_order_correlation(client_order_id);
     }
@@ -340,7 +317,9 @@ impl OcmState {
         let mut owners = self
             .order_correlations
             .iter()
-            .filter(|(_, correlation)| correlation.customer_order_refs.contains(customer_order_ref))
+            .filter(|(_, correlation)| {
+                correlation.customer_order_ref.as_deref() == Some(customer_order_ref)
+            })
             .map(|(client_order_id, _)| *client_order_id);
         let resolution = owners.next().map(|client_order_id| {
             if owners.next().is_some() {
@@ -370,12 +349,27 @@ impl OcmState {
         customer_order_ref: Option<&str>,
         venue_order_id: &str,
     ) -> Option<CustomerOrderRefResolution> {
-        customer_order_ref
-            .and_then(|reference| self.customer_order_ref_resolution(reference))
-            .or_else(|| {
-                self.client_order_id_by_venue_order_id(venue_order_id)
-                    .map(CustomerOrderRefResolution::Unique)
-            })
+        let reference_owner =
+            customer_order_ref.and_then(|reference| self.customer_order_ref_resolution(reference));
+
+        match reference_owner {
+            Some(CustomerOrderRefResolution::Ambiguous) => return reference_owner,
+            Some(CustomerOrderRefResolution::Unique(client_order_id))
+                if self
+                    .order_correlations
+                    .get(&client_order_id)
+                    .is_some_and(|correlation| {
+                        correlation.venue_order_ids.contains(venue_order_id)
+                    }) =>
+            {
+                return reference_owner;
+            }
+            _ => {}
+        }
+
+        self.client_order_id_by_venue_order_id(venue_order_id)
+            .map(CustomerOrderRefResolution::Unique)
+            .or(reference_owner)
     }
 
     pub(crate) fn client_order_id_by_venue_order_id(
@@ -391,7 +385,7 @@ impl OcmState {
         owners.next().is_none().then_some(owner)
     }
 
-    /// Resolves a client_order_id from the unmatched order's rfo field.
+    /// Resolves a `client_order_id` from the unmatched order's rfo field.
     pub fn resolve_client_order_id(&self, rfo: Option<&str>) -> Option<ClientOrderId> {
         rfo.and_then(|customer_order_ref| {
             self.customer_order_ref_resolution(customer_order_ref)
@@ -499,13 +493,16 @@ impl OcmState {
 
         for (client_order_id, bet_id) in self.pending_replace_state.keys() {
             client_order_ids.insert(*client_order_id);
-            if let Some(correlation) = self.order_correlations.get(client_order_id) {
-                for customer_order_ref in &correlation.customer_order_refs {
-                    customer_order_refs
-                        .entry(customer_order_ref.clone())
-                        .or_insert_with(AHashSet::new)
-                        .insert(bet_id.clone());
-                }
+
+            if let Some(customer_order_ref) = self
+                .order_correlations
+                .get(client_order_id)
+                .and_then(|correlation| correlation.customer_order_ref.as_ref())
+            {
+                customer_order_refs
+                    .entry(customer_order_ref.clone())
+                    .or_insert_with(AHashSet::new)
+                    .insert(bet_id.clone());
             }
         }
 
@@ -994,14 +991,13 @@ mod tests {
     }
 
     #[rstest]
-    fn test_order_status_supplemental_ids_include_current_and_legacy_pending_replace_refs() {
+    fn test_order_status_supplemental_ids_include_pending_replace_ref() {
         let mut state = OcmState::default();
         let client_order_id =
             ClientOrderId::from("O-20240101-550e8400-e29b-41d4-a716-446655440000");
         let strategy_id = StrategyId::from("S-001");
         let old_bet_id = "old-bet";
         let current_ref = make_customer_order_ref(client_order_id.as_str());
-        let legacy_ref = make_customer_order_ref_legacy(client_order_id.as_str());
         state.restore_order(client_order_id, strategy_id, VenueOrderId::from(old_bet_id));
         state.register_pending_replace(
             client_order_id,
@@ -1011,14 +1007,10 @@ mod tests {
 
         let (bet_ids, customer_order_refs) = state.order_status_supplemental_ids(AHashSet::new());
 
-        assert_ne!(current_ref, legacy_ref);
         assert_eq!(bet_ids, AHashSet::from_iter([old_bet_id.to_string()]));
         assert_eq!(
             customer_order_refs,
-            AHashMap::from_iter([
-                (current_ref, AHashSet::from_iter([old_bet_id.to_string()])),
-                (legacy_ref, AHashSet::from_iter([old_bet_id.to_string()])),
-            ]),
+            AHashMap::from_iter([(current_ref, AHashSet::from_iter([old_bet_id.to_string()]))]),
         );
     }
 
@@ -1264,7 +1256,7 @@ mod tests {
     }
 
     #[rstest]
-    fn submission_collision_with_restored_legacy_reference_is_rejected() {
+    fn submission_can_use_restored_orders_former_prefix() {
         let reference = "12345678901234567890123456789012";
         let restored = ClientOrderId::from(format!("{reference}-RESTORED"));
         let fresh = ClientOrderId::from(format!("FRESH-{reference}"));
@@ -1272,14 +1264,18 @@ mod tests {
         let mut state = OcmState::default();
 
         state.restore_order(restored, strategy_id, VenueOrderId::from("bet-restored"));
-        let collision = state.register_submission(fresh, strategy_id);
+        state.register_submission(fresh, strategy_id).unwrap();
+        let restored_ref = make_customer_order_ref(restored.as_str());
 
-        assert_eq!(collision, Err(reference.to_string()));
+        assert_eq!(state.resolve_client_order_id(Some(reference)), Some(fresh));
         assert_eq!(
-            state.resolve_client_order_id(Some(reference)),
+            state.resolve_order_owner(Some(reference), "bet-restored"),
+            Some(CustomerOrderRefResolution::Unique(restored)),
+        );
+        assert_eq!(
+            state.resolve_client_order_id(Some(&restored_ref)),
             Some(restored),
         );
-        assert_eq!(state.order_strategy_id(&fresh), None);
     }
 
     #[rstest]
@@ -1308,26 +1304,6 @@ mod tests {
             Some(VenueOrderId::from("bet-2")),
         );
         assert!(!state.mark_accepted(second));
-    }
-
-    #[rstest]
-    fn restored_legacy_reference_ambiguity_recovers_after_cleanup() {
-        let prefix = "12345678901234567890123456789012";
-        let first = ClientOrderId::from(format!("{prefix}-FIRST"));
-        let second = ClientOrderId::from(format!("{prefix}-SECOND"));
-        let strategy_id = StrategyId::from("S-001");
-        let mut state = OcmState::default();
-
-        state.restore_order(first, strategy_id, VenueOrderId::from("bet-1"));
-        state.restore_order(second, strategy_id, VenueOrderId::from("bet-2"));
-
-        assert_eq!(
-            state.customer_order_ref_resolution(prefix),
-            Some(CustomerOrderRefResolution::Ambiguous),
-        );
-        assert_eq!(state.resolve_client_order_id(Some(prefix)), None);
-        state.remove_order_correlation(&second);
-        assert_eq!(state.resolve_client_order_id(Some(prefix)), Some(first));
     }
 
     #[rstest]

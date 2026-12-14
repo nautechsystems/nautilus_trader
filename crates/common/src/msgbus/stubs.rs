@@ -70,6 +70,7 @@ impl CallCheckHandler {
     #[must_use]
     pub fn new(id: Option<Ustr>) -> Self {
         let unique_id = id.unwrap_or_else(|| Ustr::from(UUID4::new().as_str()));
+
         Self {
             id: unique_id,
             called: Arc::new(AtomicBool::new(false)),
@@ -118,6 +119,7 @@ impl<T: Clone + 'static> AnySavingHandler<T> {
     #[must_use]
     pub fn new(id: Option<Ustr>) -> Self {
         let unique_id = id.unwrap_or_else(|| Ustr::from(UUID4::new().as_str()));
+
         Self {
             id: unique_id,
             messages: Rc::new(RefCell::new(Vec::new())),
@@ -217,6 +219,7 @@ impl<T: Clone + 'static> TypedMessageSavingHandler<T> {
     #[must_use]
     pub fn new(id: Option<Ustr>) -> Self {
         let unique_id = id.unwrap_or_else(|| Ustr::from(UUID4::new().as_str()));
+
         Self {
             id: unique_id,
             messages: Rc::new(RefCell::new(Vec::new())),
@@ -270,6 +273,7 @@ impl<T: 'static> TypedIntoMessageSavingHandler<T> {
     #[must_use]
     pub fn new(id: Option<Ustr>) -> Self {
         let unique_id = id.unwrap_or_else(|| Ustr::from(UUID4::new().as_str()));
+
         Self {
             id: unique_id,
             messages: Rc::new(RefCell::new(Vec::new())),
@@ -280,6 +284,7 @@ impl<T: 'static> TypedIntoMessageSavingHandler<T> {
     #[must_use]
     pub fn new_with_messages(id: Option<Ustr>, messages: Rc<RefCell<Vec<T>>>) -> Self {
         let unique_id = id.unwrap_or_else(|| Ustr::from(UUID4::new().as_str()));
+
         Self {
             id: unique_id,
             messages,
@@ -344,6 +349,7 @@ pub fn get_message_saving_handler<T: Clone + 'static>(id: Option<Ustr>) -> Share
     SAVING_HANDLERS.with(|handlers| {
         handlers.borrow_mut().insert(handler_id, Box::new(saver));
     });
+
     handler
 }
 
@@ -358,6 +364,7 @@ pub fn get_saved_messages<T: Clone + 'static>(handler: &ShareableMessageHandler)
         {
             return saver.get_messages();
         }
+
         Vec::new()
     })
 }

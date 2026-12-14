@@ -35,18 +35,18 @@ use crate::{instruments::FinFeedInstrumentSelection, loaders::FinFeedDataLoader}
 /// History bounds are timezone-aware datetimes; naive bounds raise `TypeError` and pre-epoch bounds
 /// raise `ValueError` before any request. Limits must be positive.
 #[derive(Debug)]
+#[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.adapters.finfeed")]
 #[pyclass(
     name = "FinFeedDataLoader",
     module = "nautilus_trader.adapters.finfeed",
     frozen
 )]
-#[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.adapters.finfeed")]
 pub struct PyFinFeedDataLoader {
     inner: Arc<FinFeedDataLoader>,
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl PyFinFeedDataLoader {
     /// Creates a loader with optional credentials and HTTP controls.
     ///

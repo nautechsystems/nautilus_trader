@@ -16,7 +16,7 @@
 //! Creates or derives Polymarket CLOB API credentials using L1 (EIP-712) authentication.
 //!
 //! Reads the private key from the `POLYMARKET_PK` environment variable,
-//! signs an EIP-712 ClobAuth message, and calls the CLOB auth endpoints
+//! signs an EIP-712 `ClobAuth` message, and calls the CLOB auth endpoints
 //! to create or derive API credentials.
 //!
 //! # Usage

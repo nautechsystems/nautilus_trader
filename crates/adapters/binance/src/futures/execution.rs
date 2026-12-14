@@ -208,7 +208,7 @@ impl BinanceFuturesExecutionClient {
     /// # Errors
     ///
     /// Returns an error if the HTTP client fails to initialize, credentials are
-    /// missing, or the product type is not a futures type (UsdM or CoinM).
+    /// missing, or the product type is not a futures type (`UsdM` or `CoinM`).
     pub fn new(
         core: ExecutionClientCore,
         config: BinanceExecutionClientConfig,
@@ -1186,7 +1186,7 @@ impl BinanceFuturesExecutionClient {
         Ok(())
     }
 
-    /// Returns the (price_precision, size_precision) for an instrument.
+    /// Returns the (`price_precision`, `size_precision`) for an instrument.
     fn get_instrument_precision(&self, instrument_id: InstrumentId) -> anyhow::Result<(u8, u8)> {
         self.http_client
             .instrument_reconciliation(&instrument_id)

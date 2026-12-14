@@ -339,7 +339,7 @@ impl WebSocketToken {
 
 // Spot Private Trading Models
 
-/// Order description from QueryOrders response (full details, required fields).
+/// Order description from `QueryOrders` response (full details, required fields).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct OrderDescription {
     pub pair: String,
@@ -353,7 +353,7 @@ pub struct OrderDescription {
     pub close: Option<String>,
 }
 
-/// Order description from AddOrder response (simpler, with optional fields).
+/// Order description from `AddOrder` response (simpler, with optional fields).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AddOrderDescription {
     #[serde(default)]

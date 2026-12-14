@@ -1,0 +1,72 @@
+[
+  {
+    "symbol_id": "TEST-OUTCOME_NO",
+    "time_exchange": "2026-10-08T00:00:04.4808293Z",
+    "time_coinapi": "2026-10-08T00:00:04.4808293Z",
+    "price": 0.74,
+    "size": 6,
+    "is_sell_ask": true,
+    "update_type": 3,
+    "id": ""
+  },
+  {
+    "symbol_id": "TEST-OUTCOME_NO",
+    "time_exchange": "2026-10-08T00:00:04.4808293Z",
+    "time_coinapi": "2026-10-08T00:00:04.4808293Z",
+    "price": 0.53,
+    "size": 40,
+    "is_sell_ask": false,
+    "update_type": 3,
+    "id": ""
+  },
+  {
+    "symbol_id": "TEST-OUTCOME_NO",
+    "time_exchange": "2026-10-08T00:01:00.0404396Z",
+    "time_coinapi": "2026-10-08T00:01:00.0404396Z",
+    "price": 0.01,
+    "size": 37.96,
+    "is_sell_ask": false,
+    "update_type": 1,
+    "id": ""
+  },
+  {
+    "symbol_id": "TEST-OUTCOME_NO",
+    "time_exchange": "2026-10-08T01:01:58.5508961Z",
+    "time_coinapi": "2026-10-08T01:01:58.5508962Z",
+    "price": 0.72,
+    "size": 6,
+    "is_sell_ask": true,
+    "update_type": 3,
+    "id": ""
+  },
+  {
+    "symbol_id": "TEST-OUTCOME_NO",
+    "time_exchange": "2026-10-08T01:01:58.5508961Z",
+    "time_coinapi": "2026-10-08T01:01:58.5508962Z",
+    "price": 0.06,
+    "size": 12,
+    "is_sell_ask": false,
+    "update_type": 3,
+    "id": ""
+  },
+  {
+    "symbol_id": "TEST-OUTCOME_NO",
+    "time_exchange": "2026-10-08T01:44:13.8406045Z",
+    "time_coinapi": "2026-10-08T01:44:13.8406046Z",
+    "price": 0.06,
+    "size": 10.09,
+    "is_sell_ask": false,
+    "update_type": 1,
+    "id": ""
+  },
+  {
+    "symbol_id": "TEST-OUTCOME_NO",
+    "time_exchange": "2026-10-08T01:49:38.6796144Z",
+    "time_coinapi": "2026-10-08T01:49:38.6796145Z",
+    "price": 0.06,
+    "size": 10.09,
+    "is_sell_ask": false,
+    "update_type": 2,
+    "id": ""
+  }
+]

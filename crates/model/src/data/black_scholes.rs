@@ -29,70 +29,94 @@ pub trait BlackScholesReal:
     + std::ops::Neg<Output = Self>
 {
     type Mask: Copy;
+
     fn splat(val: f64) -> Self;
+
     #[must_use]
     fn abs(self) -> Self;
+
     #[must_use]
     fn sqrt(self) -> Self;
+
     #[must_use]
     fn ln(self) -> Self;
+
     #[must_use]
     fn exp(self) -> Self;
+
     #[must_use]
     fn cdf(self) -> Self;
+
     fn cdf_with_pdf(self) -> (Self, Self);
+
     #[must_use]
     fn mul_add(self, a: Self, b: Self) -> Self;
+
     #[must_use]
     fn recip_precise(self) -> Self;
+
     fn select(mask: Self::Mask, t: Self, f: Self) -> Self;
+
     fn cmp_gt(self, other: Self) -> Self::Mask;
+
     #[must_use]
     fn max(self, other: Self) -> Self;
+
     #[must_use]
     fn min(self, other: Self) -> Self;
+
     #[must_use]
     fn signum(self) -> Self;
 }
 
 impl BlackScholesReal for f32 {
     type Mask = bool;
+
     #[inline(always)]
     fn splat(val: f64) -> Self {
         val as Self
     }
+
     #[inline(always)]
     fn abs(self) -> Self {
         self.abs()
     }
+
     #[inline(always)]
     fn sqrt(self) -> Self {
         self.sqrt()
     }
+
     #[inline(always)]
     fn select(mask: bool, t: Self, f: Self) -> Self {
         if mask { t } else { f }
     }
+
     #[inline(always)]
     fn cmp_gt(self, other: Self) -> bool {
         self > other
     }
+
     #[inline(always)]
     fn recip_precise(self) -> Self {
         1.0 / self
     }
+
     #[inline(always)]
     fn max(self, other: Self) -> Self {
         self.max(other)
     }
+
     #[inline(always)]
     fn min(self, other: Self) -> Self {
         self.min(other)
     }
+
     #[inline(always)]
     fn signum(self) -> Self {
         self.signum()
     }
+
     #[inline(always)]
     fn mul_add(self, a: Self, b: Self) -> Self {
         self.mul_add(a, b)
@@ -449,6 +473,7 @@ mod tests {
         assert_eq!(actual.is_nan(), expected.is_nan());
         assert_eq!(actual.is_infinite(), expected.is_infinite());
         assert_eq!(actual.is_sign_negative(), expected.is_sign_negative());
+
         if actual.is_finite() {
             assert!(
                 actual.to_bits().abs_diff(expected.to_bits()) <= max_ulps,
@@ -463,6 +488,7 @@ mod tests {
         assert_eq!(actual.is_nan(), expected.is_nan());
         assert_eq!(actual.is_infinite(), expected.is_infinite());
         assert_eq!(actual.is_sign_negative(), expected.is_sign_negative());
+
         if actual.is_finite() {
             assert!(
                 actual.to_bits().abs_diff(expected.to_bits()) <= max_ulps,
@@ -556,6 +582,7 @@ mod tests {
     #[rstest]
     fn test_exp_exponent_boundaries() {
         let ln_2 = std::f32::consts::LN_2;
+
         let inputs = [
             -126.5 * ln_2 - 0.000_1,
             -126.5 * ln_2 + 0.000_1,
@@ -603,6 +630,7 @@ mod tests {
                 "input={input}"
             );
         }
+
         assert!(<f32 as BlackScholesReal>::exp(f32::NAN).is_nan());
     }
 

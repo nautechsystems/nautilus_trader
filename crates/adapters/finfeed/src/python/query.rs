@@ -24,8 +24,8 @@ use crate::http::query::{
     Pagination,
 };
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl ListingsQuery {
     /// Full listings use an opaque cursor, not a page number.
     #[new]
@@ -47,8 +47,8 @@ impl ListingsQuery {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl ActiveQuery {
     /// Active IDs use a one-based page number.
     #[new]
@@ -69,8 +69,8 @@ impl ActiveQuery {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl ActivityQuery {
     /// Per-list record limit for latest activity.
     #[new]
@@ -85,15 +85,12 @@ impl ActivityQuery {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl HistoryQuery {
     /// One historical response, selected by a date or a start and optional end time.
     ///
-    /// Date and time bounds are mutually exclusive. No filtering, bound inclusion, or completeness
-    /// guarantee is inferred from the provider's response.
-    /// Trade, quote, and book history reject bounded selectors within one UTC hour. Use covering
-    /// UTC-hour bounds and filter the raw records locally. Date and start-only selectors are accepted.
+    /// Date and time bounds are mutually exclusive. Endpoints define their own bound semantics.
     #[new]
     #[pyo3(signature = (limit, date=None, time_start=None, time_end=None))]
     fn py_new(
@@ -115,7 +112,7 @@ impl HistoryQuery {
         })
     }
 
-    /// Maximum response records, in `[1, 10000]`.
+    /// Request limit in `[1, 10000]`. The endpoint defines how it applies the limit.
     #[getter(limit)]
     fn py_limit(&self) -> u32 {
         self.limit
@@ -140,8 +137,8 @@ impl HistoryQuery {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl FlatFileOhlcvQuery {
     /// Flat-file OHLCV selected by a date or a start and optional end time.
     ///
@@ -170,7 +167,7 @@ impl FlatFileOhlcvQuery {
         self.period.to_string()
     }
 
-    /// Maximum response records, in `[1, 10000]`.
+    /// Request limit in `[1, 10000]`. The endpoint defines how it applies the limit.
     #[getter(limit)]
     fn py_limit(&self) -> u32 {
         self.history.limit
@@ -195,8 +192,8 @@ impl FlatFileOhlcvQuery {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl OhlcvQuery {
     /// OHLCV query; `get_ohlcv_latest` rejects time bounds locally.
     ///
@@ -244,8 +241,8 @@ impl OhlcvQuery {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl Pagination {
     /// Bounds on a complete discovery traversal; exceeding either returns an error.
     #[new]

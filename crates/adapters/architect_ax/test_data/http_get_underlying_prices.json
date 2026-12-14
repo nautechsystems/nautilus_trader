@@ -1,0 +1,20 @@
+{
+  "underlying_prices": [
+    {
+      "symbol": "SPY-PERP",
+      "timestamp": "2026-12-01T21:34:00Z",
+      "price": "739.160000000000"
+    },
+    {
+      "symbol": "SPY-PERP",
+      "timestamp": "2026-12-01T21:29:00Z",
+      "price": "739.250000000000"
+    },
+    {
+      "symbol": "SPY-PERP",
+      "timestamp": "2026-12-01T21:25:00Z",
+      "price": "739.190000000000"
+    }
+  ],
+  "limit": 3
+}

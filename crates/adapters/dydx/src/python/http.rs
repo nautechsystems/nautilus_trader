@@ -34,8 +34,8 @@ use crate::{
     http::client::DydxHttpClient,
 };
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl DydxHttpClient {
     /// Provides a higher-level HTTP client for the [dYdX v4](https://dydx.trade) Indexer REST API.
     ///
@@ -153,7 +153,7 @@ impl DydxHttpClient {
         })
     }
 
-    /// Gets an instrument from the cache by InstrumentId.
+    /// Gets an instrument from the cache by `InstrumentId`.
     #[pyo3(name = "get_instrument")]
     fn py_get_instrument(&self, py: Python<'_>, symbol: &str) -> PyResult<Option<Py<PyAny>>> {
         use nautilus_model::identifiers::Symbol;

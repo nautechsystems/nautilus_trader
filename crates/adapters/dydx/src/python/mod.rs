@@ -32,7 +32,10 @@ pub mod urls;
 pub mod wallet;
 
 use nautilus_common::factories::{ClientConfig, DataClientFactory, ExecutionClientFactory};
-use nautilus_core::python::{to_pyruntime_err, to_pyvalue_err};
+use nautilus_core::{
+    python::{to_pyruntime_err, to_pyvalue_err},
+    register_pyo3_constants,
+};
 use nautilus_system::get_global_pyo3_registry;
 use pyo3::prelude::*;
 
@@ -90,9 +93,13 @@ fn extract_dydx_exec_config(py: Python<'_>, config: Py<PyAny>) -> PyResult<Box<d
 
 #[pymodule]
 pub fn dydx(_: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add(stringify!(DYDX), DYDX)?;
-    m.add(stringify!(DYDX_CLIENT_ID), *DYDX_CLIENT_ID)?;
-    m.add(stringify!(DYDX_VENUE), *DYDX_VENUE)?;
+    register_pyo3_constants!(
+        "nautilus_trader.adapters.dydx",
+        m,
+        DYDX,
+        DYDX_CLIENT_ID = *DYDX_CLIENT_ID,
+        DYDX_VENUE = *DYDX_VENUE,
+    );
     m.add_class::<crate::http::client::DydxHttpClient>()?;
     m.add_class::<crate::common::enums::DydxNetwork>()?;
     m.add_class::<crate::common::enums::DydxOrderSide>()?;

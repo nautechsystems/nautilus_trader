@@ -46,7 +46,7 @@ use nautilus_model::{
 pub use spot::KrakenSpotExecutionClient;
 
 use crate::{
-    common::enums::KrakenApiResult,
+    common::{enums::KrakenApiResult, parse::parse_venue_order_id},
     http::{
         coverage::ReportCoverage,
         error::{
@@ -211,11 +211,14 @@ fn command_failure_from_order_error(
     CommandFailure::not_sent(reason)
 }
 
+/// The venue order ID a spot batch item places its order under, or the failure the item reports.
+/// A `txid` that cannot be represented leaves the outcome ambiguous, as a submit response does.
 fn command_failure_from_spot_batch_item(
     item: SpotBatchOrderResponse,
-) -> Result<(), CommandFailure> {
+) -> Result<VenueOrderId, CommandFailure> {
     match (item.txid, item.error) {
-        (Some(_), None) => Ok(()),
+        (Some(txid), None) => parse_venue_order_id(&txid, "spot batch submit response")
+            .map_err(|e| CommandFailure::ambiguous(format!("{e:#}"))),
         (None, Some(reason)) => Err(CommandFailure::venue_rejected(reason)),
         (Some(_), Some(_)) => Err(CommandFailure::ambiguous(
             "Batch item response contained both a transaction ID and an error",
@@ -395,5 +398,52 @@ mod tests {
             command_failure_from_spot_cancel_error(error),
             CommandFailure::VenueRejected("EOrder:Rate limit exceeded".to_string())
         );
+    }
+
+    /// How a spot batch item settles its order.
+    #[derive(Debug, PartialEq)]
+    enum BatchItemOutcome {
+        Placed(VenueOrderId),
+        Rejected,
+        Ambiguous,
+    }
+
+    /// A spot batch item places its order only under a `txid` that can be represented and rejects
+    /// it only on an error alone. Any other item leaves the outcome ambiguous.
+    #[rstest]
+    #[case::txid(
+        Some("65LRD3-AHGRA-YAH8E5"),
+        None,
+        BatchItemOutcome::Placed(VenueOrderId::from("65LRD3-AHGRA-YAH8E5"))
+    )]
+    #[case::empty_txid(Some(""), None, BatchItemOutcome::Ambiguous)]
+    #[case::blank_txid(Some(" "), None, BatchItemOutcome::Ambiguous)]
+    #[case::non_ascii_txid(Some("65LRD3-AHGRA-YAH8E\u{c9}"), None, BatchItemOutcome::Ambiguous)]
+    #[case::error(None, Some("EOrder:Insufficient funds"), BatchItemOutcome::Rejected)]
+    #[case::txid_and_error(
+        Some("65LRD3-AHGRA-YAH8E5"),
+        Some("EOrder:Insufficient funds"),
+        BatchItemOutcome::Ambiguous
+    )]
+    #[case::neither(None, None, BatchItemOutcome::Ambiguous)]
+    fn test_spot_batch_item_places_its_order_only_under_a_valid_txid(
+        #[case] txid: Option<&str>,
+        #[case] error: Option<&str>,
+        #[case] expected: BatchItemOutcome,
+    ) {
+        let item = SpotBatchOrderResponse {
+            descr: None,
+            error: error.map(str::to_string),
+            txid: txid.map(str::to_string),
+        };
+
+        let outcome = match command_failure_from_spot_batch_item(item) {
+            Ok(venue_order_id) => BatchItemOutcome::Placed(venue_order_id),
+            Err(CommandFailure::VenueRejected(_)) => BatchItemOutcome::Rejected,
+            Err(CommandFailure::Ambiguous(_)) => BatchItemOutcome::Ambiguous,
+            Err(failure) => panic!("unexpected failure {failure:?}"),
+        };
+
+        assert_eq!(outcome, expected);
     }
 }

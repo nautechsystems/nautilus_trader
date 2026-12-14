@@ -111,28 +111,28 @@ impl WsDispatchState {
     pub fn new(subaccount_id: u64) -> Self {
         Self {
             subaccount_id,
-            delivery: Default::default(),
-            order_identities: Default::default(),
+            delivery: ReentrantMutex::default(),
+            order_identities: Mutex::default(),
             binding_updates: tokio::sync::Notify::new(),
-            instrument_precisions: Default::default(),
-            emitted_accepted: Default::default(),
-            triggers_active: Default::default(),
-            terminal_orders: Default::default(),
-            terminal_revision: Default::default(),
-            order_shapes: Default::default(),
-            emitted_canceled: Default::default(),
-            filled_orders: Default::default(),
-            emitted_trades: Default::default(),
-            bound_venue_order_ids: Default::default(),
-            submit_nonces: Default::default(),
-            pending_modifies: Default::default(),
-            modify_nonces: Default::default(),
-            deferred_trades: Default::default(),
-            undelivered_trades: Default::default(),
-            replace_completions: Default::default(),
-            venue_order_legs: Default::default(),
-            modify_targets: Default::default(),
-            unresolved_bindings: Default::default(),
+            instrument_precisions: Mutex::default(),
+            emitted_accepted: Mutex::default(),
+            triggers_active: Mutex::default(),
+            terminal_orders: Mutex::default(),
+            terminal_revision: Mutex::default(),
+            order_shapes: Mutex::default(),
+            emitted_canceled: Mutex::default(),
+            filled_orders: Mutex::default(),
+            emitted_trades: Mutex::default(),
+            bound_venue_order_ids: Mutex::default(),
+            submit_nonces: Mutex::default(),
+            pending_modifies: Mutex::default(),
+            modify_nonces: Mutex::default(),
+            deferred_trades: Mutex::default(),
+            undelivered_trades: Mutex::default(),
+            replace_completions: Mutex::default(),
+            venue_order_legs: Mutex::default(),
+            modify_targets: Mutex::default(),
+            unresolved_bindings: Mutex::default(),
         }
     }
 
@@ -174,7 +174,7 @@ impl WsDispatchState {
     }
 
     /// Registers an order identity captured at submission so subsequent WS
-    /// frames for the same client_order_id resolve to the tracked path.
+    /// frames for the same `client_order_id` resolve to the tracked path.
     pub fn register_identity(&self, client_order_id: ClientOrderId, identity: OrderIdentity) {
         self.terminal_orders.lock().remove(&client_order_id);
         self.order_identities

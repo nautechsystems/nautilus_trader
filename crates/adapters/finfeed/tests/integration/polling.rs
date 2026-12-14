@@ -63,6 +63,22 @@ async fn shared_latest_poll_preserves_every_field_ties_duplicates_and_older_even
         .unwrap()
         .insert(0, crossed);
 
+    let guid = "00000000-0000-4000-8000-000000000001";
+    let trades = activity["trades"].as_array_mut().unwrap();
+    let mut early = trades[0].clone();
+    early["id"] = "trade-early".into();
+    trades[0]["id"] = Value::Null;
+    trades[0]["trade_id_exch_guid"] = guid.into();
+    trades[0]["trade_id_exch_int_inc"] = 42.into();
+    trades[0]["time_coinapi"] = "2026-10-11T00:00:03Z".into();
+    trades[1]["trade_id_exch_int_inc"] = 9_007_199_254_740_993_i64.into();
+    trades[1]["time_coinapi"] = "2026-10-11T00:00:03Z".into();
+    trades[1]["timestamp"] = "2026-10-11T00:00:01Z".into();
+    trades[2] = trades[0].clone();
+    trades[2]["id"] = "repeated-with-different-legacy-id".into();
+    trades[2]["price"] = "0.33".into();
+    trades.push(early);
+
     let activity = activity.to_string();
     let (peer, http) = start_peer(vec![
         (200, "", EXCHANGES.to_owned()),
@@ -75,19 +91,40 @@ async fn shared_latest_poll_preserves_every_field_ties_duplicates_and_older_even
     let (mut client, mut receiver) = connected(http.clone()).await;
     subscribe_shared(&mut client, &peer, 100).await;
     let mut events = Vec::new();
-    for _ in 0..6 {
+    for _ in 0..7 {
         events.push(event(&mut receiver).await);
     }
 
     unsubscribe(&mut client, true, true);
     client.disconnect().await.unwrap();
+
+    let [guid_trade, integer_trade] = [
+        (guid, "0.31", "2.000002", 2),
+        ("9007199254740993", "0.32", "4.000004", 1),
+    ]
+    .map(|(trade_id, price, qty, event)| {
+        Data::Trade(
+            TradeTick::new_checked(
+                id(),
+                Price::from(price),
+                Quantity::from(qty),
+                AggressorSide::NoAggressor,
+                TradeId::from(trade_id),
+                timestamp(event),
+                timestamp(3),
+            )
+            .unwrap(),
+        )
+    });
+
     assert_eq!(
         events,
         vec![
             quote("0.3", "0.4", "3.000003", "4.000004", 1, 2),
             quote("0.31", "0.41", "7.000007", "8.000008", 1, 2),
-            trade("trade-1", "0.31", "2.000002", 2),
-            trade("trade-3", "0.32", "4.000004", 2),
+            trade("trade-early", "0.31", "2.000002", 2),
+            guid_trade,
+            integer_trade,
             quote("0.2", "0.3", "5.000005", "6.000006", 0, 1),
             trade("trade-2", "0.21", "3.000003", 1)
         ]

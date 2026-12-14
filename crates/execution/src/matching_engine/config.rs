@@ -70,6 +70,10 @@ impl Default for OrderMatchingEngineConfig {
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 #[cfg_attr(
     feature = "python",
+    pyo3_stub_gen::derive::gen_stub_pyclass_enum(module = "nautilus_trader.execution")
+)]
+#[cfg_attr(
+    feature = "python",
     pyo3::pyclass(
         frozen,
         eq,
@@ -78,10 +82,6 @@ impl Default for OrderMatchingEngineConfig {
         from_py_object,
         rename_all = "SCREAMING_SNAKE_CASE",
     )
-)]
-#[cfg_attr(
-    feature = "python",
-    pyo3_stub_gen::derive::gen_stub_pyclass_enum(module = "nautilus_trader.execution")
 )]
 pub enum OrderPriorityResetPolicy {
     /// Preserve quantity-only modifications and retain existing price-change handling.
@@ -94,8 +94,8 @@ pub enum OrderPriorityResetPolicy {
 }
 
 #[cfg(feature = "python")]
-#[pyo3::pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pyo3::pymethods]
 impl OrderPriorityResetPolicy {
     #[allow(
         clippy::trivially_copy_pass_by_ref,

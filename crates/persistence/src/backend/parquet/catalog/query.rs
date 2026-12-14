@@ -158,8 +158,8 @@ impl ParquetDataCatalog {
         for (index, file_path) in instrument_files.into_iter().enumerate() {
             let object_path = self.to_object_path_parsed(&file_path)?;
 
-            let (_, builder_schema) = self.execute_async(|| async {
-                read_parquet_from_object_store(self.object_store.clone(), &object_path).await
+            let builder_schema = self.execute_async(|| async {
+                read_parquet_schema_from_object_store(self.object_store.clone(), &object_path).await
             })?;
 
             validate_catalog_schema(&builder_schema)?;

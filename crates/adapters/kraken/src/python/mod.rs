@@ -21,7 +21,10 @@
 )]
 
 use nautilus_common::factories::{ClientConfig, DataClientFactory, ExecutionClientFactory};
-use nautilus_core::python::{to_pyruntime_err, to_pyvalue_err};
+use nautilus_core::{
+    python::{to_pyruntime_err, to_pyvalue_err},
+    register_pyo3_constants,
+};
 use nautilus_system::get_global_pyo3_registry;
 use pyo3::prelude::*;
 
@@ -49,8 +52,8 @@ pub mod http_spot;
 /// - `FF_` - Flex futures
 ///
 /// All other symbols are considered spot.
-#[pyfunction]
 #[pyo3_stub_gen::derive::gen_stub_pyfunction(module = "nautilus_trader.adapters.kraken")]
+#[pyfunction]
 #[pyo3(name = "kraken_product_type_from_symbol")]
 fn py_kraken_product_type_from_symbol(symbol: &str) -> KrakenProductType {
     crate::common::enums::product_type_from_symbol(symbol)
@@ -110,9 +113,13 @@ fn extract_kraken_exec_config(
 
 #[pymodule]
 pub fn kraken(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add(stringify!(KRAKEN), KRAKEN)?;
-    m.add(stringify!(KRAKEN_CLIENT_ID), *KRAKEN_CLIENT_ID)?;
-    m.add(stringify!(KRAKEN_VENUE), *KRAKEN_VENUE)?;
+    register_pyo3_constants!(
+        "nautilus_trader.adapters.kraken",
+        m,
+        KRAKEN,
+        KRAKEN_CLIENT_ID = *KRAKEN_CLIENT_ID,
+        KRAKEN_VENUE = *KRAKEN_VENUE,
+    );
     m.add_class::<KrakenEnvironment>()?;
     m.add_class::<KrakenProductType>()?;
     m.add_class::<KrakenSpotHttpClient>()?;

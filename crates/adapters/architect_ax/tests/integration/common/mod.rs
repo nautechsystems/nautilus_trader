@@ -15,6 +15,7 @@
 
 //! Common test utilities for Architect adapter integration tests.
 
+pub(crate) mod execution;
 pub(crate) mod server;
 
 use super::adapter;

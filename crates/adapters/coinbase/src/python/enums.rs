@@ -19,8 +19,8 @@ use pyo3::prelude::*;
 
 use crate::common::enums::CoinbaseEnvironment;
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl CoinbaseEnvironment {
     /// Coinbase environment selection (live vs sandbox).
     #[new]

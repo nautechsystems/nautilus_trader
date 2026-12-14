@@ -59,10 +59,10 @@ Read the Deribit documentation with this NautilusTrader integration guide.
 
 Each client loads the product families listed in its `product_types` configuration on connect, plus any
 `load_ids` those families did not already include. The data client then refreshes those product families
-every `update_instruments_interval_mins` and publishes the definitions,
-including new listings. A failed refresh keeps the cached definitions and retries at the next interval.
-The execution client does not refresh its instrument caches, so restart the node to trade newly listed
-instruments. On the data client, `auto_load_missing_instruments` also fetches an uncached instrument on
+every `update_instruments_interval_mins` and publishes the definitions, including new listings.
+A failed refresh keeps the cached definitions and retries at the next interval. The execution client
+applies published definitions for its `product_types`, `load_ids`, and instruments loaded from account
+activity. On the data client, `auto_load_missing_instruments` also fetches an uncached instrument on
 first subscribe. See [Lazy-load on subscribe](#lazy-load-on-subscribe).
 
 | Product type      | Data feed | Trading | Notes                                          |
@@ -459,19 +459,19 @@ tick-by-tick book updates.
 
 ### Sequence gap recovery
 
-The adapter tracks one `change_id` chain per instrument across its non-grouped book channels and
-checks the `prev_change_id` of each incremental update against it. A delta that arrives before the
-first snapshot is dropped. Grouped channels stream standalone snapshots, so each grouped channel
-tracks its own book; its snapshots need no chain validation.
+The adapter tracks sequence by exact channel. For non-grouped channels, it checks each incremental
+update's `prev_change_id` against the last accepted `change_id` and drops deltas before the first
+snapshot. Grouped channels stream standalone snapshots that need no chain validation.
 
 When a gap is detected (a missed message), or a level in a book message fails conversion to `Price`
-or `Quantity` (for example, a value beyond their range), the adapter starts a bounded recovery that
-automatically:
+or `Quantity` (for example, a value beyond their range), the adapter drops that message and starts
+a bounded recovery. A valid snapshot can reseed the sequence and complete recovery before the first
+subscription replacement starts. When recovery replaces a subscription, the adapter:
 
-1. Drops that message, and every further frame for the affected book.
-2. Unsubscribes from the book's channels.
+1. Suppresses updates for the affected book until it accepts a fresh snapshot.
+2. Unsubscribes from the affected channel.
 3. Resubscribes once the unsubscribe is acknowledged, to obtain a fresh snapshot.
-4. Resumes normal processing once a resubscribed channel delivers a snapshot that converts,
+4. Resumes normal processing once the channel delivers a snapshot that converts,
    reseeding the sequence from it.
 
 During recovery, the strategy will not receive stale or incomplete book updates. A user-initiated
@@ -480,8 +480,8 @@ retries transient failures with backoff, then keeps retrying on a 1-15 minute ce
 snapshot arrives. A rejected resubscribe retries within the budget for retryable venue codes
 and skips to the ceiling otherwise.
 
-A replacement resubscribes only after the venue acknowledges the unsubscribe for every channel;
-until then the attempt keeps the unsubscribe in flight and each retry re-sends it. Deribit echoes
+A replacement resubscribes only after the venue acknowledges the channel's unsubscribe. Until then,
+the attempt keeps the unsubscribe in flight and each retry re-sends it. Deribit echoes
 unsubscribed channels even when they were already gone, so a rejected resubscribe cannot stall
 later attempts waiting for an acknowledgement that never comes. Each replacement resubscribes at
 most once; a retrying attempt ignores late acknowledgements to earlier attempts.
@@ -499,11 +499,17 @@ than the stale threshold triggers an unsubscribe/resubscribe cycle. Set the thre
 disable stale recovery when that churn is unwanted; gaps and snapshot timeouts still start a
 recovery.
 
-:::warning[Subscribe each instrument to one non-grouped book channel]
-`DeribitWebSocketClient::subscribe_book` can open non-grouped channels such as `book.{instrument}.raw`
-and `book.{instrument}.100ms`. These channels share one sequence and recovery state per instrument,
-so subscribing both interleaves their `prev_change_id` chains and keeps triggering gap recovery.
-This warning does not apply to grouped depth subscriptions.
+:::note[Non-grouped book intervals]
+`DeribitWebSocketClient::subscribe_book` and `subscribe` reject a second non-grouped interval for
+the same instrument on one connection. A conflicting call sends no subscription requests.
+
+To switch intervals, release all subscriptions to the old interval before subscribing to the new
+one. Once the release takes effect, the client drops frames from the old channel. The new channel
+starts with its own snapshot, which can have a lower sequence or an earlier timestamp than the last
+update from the old interval.
+
+Grouped channels, including depth subscriptions, are outside this limit and recover independently.
+The data client uses a non-grouped channel for `raw` deltas and grouped channels for other intervals.
 :::
 
 The adapter logs a warning and skips a malformed level, including a value that does not parse as a
@@ -609,7 +615,7 @@ self.subscribe_data(
 
 ## Orders capability
 
-An order's instrument must be loaded by the execution client's `product_types` or `load_ids`.
+An order's instrument must be loaded by the execution client.
 The adapter validates order parameters and queues `OrderSubmitted` before sending an order.
 For an unsupported order type, the adapter queues `OrderDenied` with `UNSUPPORTED_ORDER_TYPE`
 and returns `Ok(())` without sending the order. If any other validation fails or the adapter
@@ -741,6 +747,17 @@ This provides several advantages:
 A modify command must carry the venue order ID and a price. If either is missing, the adapter emits
 `OrderModifyDenied` without reaching Deribit. Quantity is optional and falls back to the cached order's current
 quantity.
+
+#### Speed bumps
+
+On affected instruments, a speed bump briefly holds an order that would match immediately.
+
+- Under Deribit's [December 8, 2026 JSON-RPC release](https://docs.deribit.com/changelogs/jsonrpc#release-08-12-2026),
+  Deribit refuses a modify during the hold with error `11030` (`other_reject`). The adapter emits
+  `OrderModifyRejected`. The order can still trade at its existing terms, and a fresh modify can succeed
+  after the hold ends. Deribit also uses `11030` for other refusals.
+- An order canceled during the hold can still fill when Deribit releases it. Deribit cancels any unfilled
+  remainder. The adapter routes fills received after `OrderCanceled` through reconciliation.
 
 ### Position management
 
@@ -894,6 +911,10 @@ For more details, see the
 Deribit returns error code `10028` (too_many_requests) when you exceed the allowed quota.
 Repeated violations may result in temporary throttling.
 :::
+
+When a retryable HTTP read carries `data.wait` or `Retry-After`, the next attempt waits at least
+the longer of those hints and the configured backoff. If that delay does not fit the remaining
+retry budget, the read returns the error without waiting.
 
 ## Connection management
 
@@ -1098,8 +1119,23 @@ An unresolved closed order or fill inside the request window fails a direct repo
 mass-status query keeps the other reports and marks that history incomplete. An unbounded query does not.
 See [Bounded history safety](../concepts/execution/reconciliation.md#bounded-history-safety). Also set
 `reconciliation_instrument_ids` to the same set, or a continuous position check can treat an omitted
-position as flat. Connect loads named instruments that
-`product_types` did not already cache. Report generation does not fetch missing instruments.
+position as flat.
+
+The execution client waits up to 10 seconds after emitting the initial account snapshot for the
+account to appear in the engine cache. Connect fails if the account is still missing. If the private
+WebSocket reconnects, a repeated connect waits for the replacement session to authenticate and
+confirm its order, trade, and portfolio subscriptions.
+
+During startup the execution client spends up to five seconds trying to load missing definitions for
+in-scope open orders and non-flat positions. It publishes the definitions it loads before
+reconciliation and logs failed lookups. Report generation uses the adapter's HTTP cache and does
+not fetch missing definitions.
+
+After a stop or reset, the next connect refetches `load_ids` omitted from the `product_types` queries,
+even if they are cached. A new connection after stop also reloads the instruments needed by current
+account activity. Reset clears the adapter's HTTP and WebSocket instrument caches only when
+disconnected. A connected client keeps its definitions to decode order and fill updates and
+republishes retained account definitions missing from the engine cache on the next connect.
 
 ### Production configuration
 

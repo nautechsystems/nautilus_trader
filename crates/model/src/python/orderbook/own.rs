@@ -35,8 +35,8 @@ use crate::{
     types::{Price, Quantity},
 };
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl OwnBookOrder {
     /// Represents an own/user order for a book.
     ///
@@ -169,8 +169,8 @@ impl OwnBookOrder {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl OwnOrderBook {
     /// Creates a new `OwnOrderBook` instance.
     #[new]

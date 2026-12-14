@@ -45,8 +45,9 @@ use nautilus_common::{
         DataEvent, DataResponse, SystemEvent,
         data::{
             RequestInstrument, RequestInstruments, SubscribeBars, SubscribeBookDeltas,
-            SubscribeFundingRates, SubscribeInstrumentStatus, SubscribeQuotes, SubscribeTrades,
-            UnsubscribeBookDeltas, UnsubscribeQuotes,
+            SubscribeFundingRates, SubscribeIndexPrices, SubscribeInstrumentStatus,
+            SubscribeQuotes, SubscribeTrades, UnsubscribeBookDeltas, UnsubscribeIndexPrices,
+            UnsubscribeQuotes,
         },
         system::SocketState,
     },
@@ -55,7 +56,7 @@ use nautilus_common::{
 use nautilus_core::UUID4;
 use nautilus_live::{SocketReconnectRegistry, SocketReconnectRequestOutcome};
 use nautilus_model::{
-    data::{BarType, Data, InstrumentStatus, OrderBookDeltas, QuoteTick},
+    data::{BarType, Data, IndexPriceUpdate, InstrumentStatus, OrderBookDeltas, QuoteTick},
     enums::{BookAction, BookType, RecordFlag},
     identifiers::{ClientId, InstrumentId},
     instruments::Instrument,
@@ -1183,6 +1184,174 @@ async fn test_data_client_late_instrument_response_keeps_newer_definition() {
 
 #[rstest]
 #[tokio::test]
+async fn test_data_client_publishes_latest_index_price() {
+    let mut rx = setup_data_channel();
+    let (addr, _) = start_test_server().await.unwrap();
+    let client_id = ClientId::from("AX-TEST");
+    let mut client = create_data_client(addr, client_id, test_data_config());
+    client.connect().await.unwrap();
+
+    let instrument_id = InstrumentId::from("EURUSD-PERP.AX");
+    client
+        .subscribe_index_prices(SubscribeIndexPrices::new(
+            instrument_id,
+            Some(client_id),
+            None,
+            UUID4::new(),
+            0.into(),
+            None,
+            None,
+        ))
+        .unwrap();
+
+    let update = wait_for_index_price(&mut rx).await;
+
+    client.disconnect().await.unwrap();
+
+    assert_eq!(update.instrument_id, instrument_id);
+    assert_eq!(update.value, Price::from("739.1600"));
+    assert_eq!(update.ts_event.as_u64(), 1_796_160_840_000_000_000);
+}
+
+#[rstest]
+#[case::unsubscribe(false)]
+#[case::reconnect(true)]
+#[tokio::test]
+async fn test_data_client_index_price_resubscribe_emits_again(#[case] reconnect: bool) {
+    let mut rx = setup_data_channel();
+    let (addr, _) = start_test_server().await.unwrap();
+    let client_id = ClientId::from("AX-TEST");
+    let mut client = create_data_client(addr, client_id, test_data_config());
+    client.connect().await.unwrap();
+
+    let instrument_id = InstrumentId::from("EURUSD-PERP.AX");
+
+    let subscribe = || {
+        SubscribeIndexPrices::new(
+            instrument_id,
+            Some(client_id),
+            None,
+            UUID4::new(),
+            0.into(),
+            None,
+            None,
+        )
+    };
+
+    client.subscribe_index_prices(subscribe()).unwrap();
+    let first = wait_for_index_price(&mut rx).await;
+
+    if reconnect {
+        client.disconnect().await.unwrap();
+        client.connect().await.unwrap();
+    } else {
+        client
+            .unsubscribe_index_prices(&UnsubscribeIndexPrices::new(
+                instrument_id,
+                Some(client_id),
+                None,
+                UUID4::new(),
+                0.into(),
+                None,
+                None,
+            ))
+            .unwrap();
+    }
+
+    client.subscribe_index_prices(subscribe()).unwrap();
+    let second = wait_for_index_price(&mut rx).await;
+
+    client.disconnect().await.unwrap();
+
+    assert_eq!(
+        (second.instrument_id, second.value, second.ts_event),
+        (first.instrument_id, first.value, first.ts_event)
+    );
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_data_client_index_price_disconnect_aborts_inflight_poll() {
+    let _rx = setup_data_channel();
+    let (addr, state) = start_test_server().await.unwrap();
+    let client_id = ClientId::from("AX-TEST");
+    let mut client = create_data_client(addr, client_id, test_data_config());
+    client.connect().await.unwrap();
+
+    state
+        .underlying_prices_response_delay
+        .store(true, Ordering::Relaxed);
+    let entered = state.underlying_prices_response_entered.notified();
+    client
+        .subscribe_index_prices(subscribe_index_prices_cmd("EURUSD-PERP.AX", client_id))
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), entered)
+        .await
+        .expect("Index price poll did not enter the server");
+
+    let dropped = state.underlying_prices_response_dropped.notified();
+    client.disconnect().await.unwrap();
+    let request_aborted = tokio::time::timeout(Duration::from_secs(5), dropped)
+        .await
+        .is_ok();
+    state.underlying_prices_response_release.notify_one();
+
+    assert!(
+        request_aborted,
+        "Index price poll remained active after disconnect"
+    );
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_data_client_index_price_unsubscribe_drops_inflight_result() {
+    let mut rx = setup_data_channel();
+    let (addr, state) = start_test_server().await.unwrap();
+    let client_id = ClientId::from("AX-TEST");
+    let mut client = create_data_client(addr, client_id, test_data_config());
+    client.connect().await.unwrap();
+
+    let unsubscribed = InstrumentId::from("EURUSD-PERP.AX");
+    let subscribed = InstrumentId::from("NVDA-PERP.AX");
+    state
+        .underlying_prices_response_delay
+        .store(true, Ordering::Relaxed);
+    let entered = state.underlying_prices_response_entered.notified();
+    client
+        .subscribe_index_prices(subscribe_index_prices_cmd("EURUSD-PERP.AX", client_id))
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), entered)
+        .await
+        .expect("Index price poll did not enter the server");
+
+    client
+        .unsubscribe_index_prices(&UnsubscribeIndexPrices::new(
+            unsubscribed,
+            Some(client_id),
+            None,
+            UUID4::new(),
+            0.into(),
+            None,
+            None,
+        ))
+        .unwrap();
+    client
+        .subscribe_index_prices(subscribe_index_prices_cmd("NVDA-PERP.AX", client_id))
+        .unwrap();
+    state
+        .underlying_prices_response_delay
+        .store(false, Ordering::Relaxed);
+    state.underlying_prices_response_release.notify_one();
+
+    // One task polls in turn, so the held result is handled before the next subscription
+    let update = wait_for_index_price(&mut rx).await;
+    client.disconnect().await.unwrap();
+
+    assert_eq!(update.instrument_id, subscribed);
+}
+
+#[rstest]
+#[tokio::test]
 async fn test_data_client_publishes_latest_settled_funding_rate() {
     let mut rx = setup_data_channel();
     let (addr, _) = start_test_server().await.unwrap();
@@ -1771,6 +1940,34 @@ async fn wait_for_quote(rx: &mut tokio::sync::mpsc::UnboundedReceiver<DataEvent>
 
         if let DataEvent::Data(Data::Quote(quote)) = event {
             return quote;
+        }
+    }
+}
+
+fn subscribe_index_prices_cmd(instrument_id: &str, client_id: ClientId) -> SubscribeIndexPrices {
+    SubscribeIndexPrices::new(
+        InstrumentId::from(instrument_id),
+        Some(client_id),
+        None,
+        UUID4::new(),
+        0.into(),
+        None,
+        None,
+    )
+}
+
+async fn wait_for_index_price(
+    rx: &mut tokio::sync::mpsc::UnboundedReceiver<DataEvent>,
+) -> IndexPriceUpdate {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let event = tokio::time::timeout_at(deadline, rx.recv())
+            .await
+            .expect("Timeout waiting for index price")
+            .expect("Data event channel closed");
+
+        if let DataEvent::Data(Data::IndexPrice(update)) = event {
+            return update;
         }
     }
 }

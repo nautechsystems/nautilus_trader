@@ -69,7 +69,6 @@ impl DataSubscriptions {
 
     pub(super) fn seed_token_meta(&self, now_ns: UnixNanos) {
         let loaded = self.instruments.load();
-
         for instrument in loaded.values() {
             if is_instrument_expired_and_not_reported_open(instrument, now_ns) {
                 continue;
@@ -109,8 +108,7 @@ impl DataSubscriptions {
         };
 
         let token_id = Ustr::from(token_id);
-        let resolution_owned = self.active_instrument_status_subs.contains(&instrument_id)
-            || self.active_instrument_close_subs.contains(&instrument_id);
+        let resolution_owned = self.has_resolution_intent(instrument_id);
         self.token_meta.contains_key(&token_id)
             || (self.ws_open_tokens.contains(&token_id) && !resolution_owned)
     }
@@ -167,8 +165,12 @@ impl DataSubscriptions {
         self.order_books.remove(&instrument_id);
         self.last_quotes.remove(&instrument_id);
 
+        let mut state = self.instrument_update_state.lock();
+
         if let Some(token_id) = token_id {
-            self.token_meta.remove(&Ustr::from(token_id.as_str()));
+            let token_id = Ustr::from(token_id.as_str());
+            state.disagreements.remove(&token_id);
+            self.token_meta.remove(&token_id);
         } else {
             // Without a cache entry the token id is unresolvable, so match on the routing value
             self.token_meta
@@ -260,7 +262,6 @@ impl DataSubscriptions {
             .collect::<AHashSet<_>>();
 
         retiring_ids.extend(collect_live_ids());
-
         for instrument_id in retiring_ids {
             let retirement = self.retire_instrument(instrument_id);
 
@@ -442,6 +443,7 @@ mod tests {
             ]
             .into(),
         );
+
         binary.info = Some(info);
 
         InstrumentAny::BinaryOption(binary)
@@ -618,6 +620,7 @@ mod tests {
             }
             other => panic!("unexpected WS command: {other:?}"),
         }
+
         assert!(rx.try_recv().is_err());
         assert!(
             subscriptions
@@ -673,6 +676,7 @@ mod tests {
             ws_client,
             false,
         );
+
         subscriptions.subscribe_new_markets = true;
         let instrument = seed_expired_instrument("0xTOKEN_WATCHED", "0xCOND-WATCHED");
         let instrument_id = instrument.id();

@@ -89,12 +89,7 @@ where
     T: Serialize,
 {
     let py_object = to_pyobject_pyo3(py, value)?;
-    let py_dict = py_object
-        .bind(py)
-        .cast::<PyDict>()
-        .map_err(Into::<PyErr>::into)?
-        .clone()
-        .unbind();
+    let py_dict = py_object.bind(py).cast::<PyDict>()?.clone().unbind();
     Ok(py_dict)
 }
 

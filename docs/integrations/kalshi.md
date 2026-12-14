@@ -65,6 +65,16 @@ The lower-level clients and provider are Rust components.
 
 The Rust and Python testers use `LiveNode` and the public factories. Both select the demo
 environment. Replace the example instrument constants with open demo markets before running them.
+
+The data testers cover these instrument checks:
+
+- For [scoped TC-D01](../developer_guide/spec_data_testing.md#tc-d01-request-instruments), the testers
+  request and log definitions for configured `instrument_ids` that match the
+  [bulk filters](#request-filters). A complete venue inventory can exceed the
+  [page budget](#pagination-and-archived-definitions).
+- For [TC-D03](../developer_guide/spec_data_testing.md#tc-d03-load-specific-instrument), the data
+  client loads each configured market by ID into the node's cache at startup.
+
 The execution testers bypass shared pre-trade risk on a dedicated demo node; see
 [Limit-order submission](#limit-order-submission) for this limitation.
 
@@ -131,7 +141,8 @@ limitation. *Not currently implemented* identifies an adapter limitation.
   Set `subaccount` to a value in `[0, 63]`; the default `0` selects the primary account.
   Direct membership does not use a futures commission merchant (FCM).
 - **Restricted keys**: Set `subaccount` to the key's locked subaccount. Requests naming another
-  subaccount fail. These keys use conservative Basic [token budgets](#token-budgets). See
+  subaccount fail. These keys can set `quota_tier_override` or use conservative Basic
+  [token budgets](#token-budgets) through automatic discovery. See
   [Kalshi subaccounts](https://docs.kalshi.com/getting_started/subaccounts).
 - **Shard resources**: Each shard has its own matching engine and collateral.
 - **Shard identity**: The market's `exchange_index` identifies its shard; the ticker does not. The
@@ -235,8 +246,8 @@ settlement timestamp.
   navigation. Older files that contain only a custom scheme name require that scheme to be registered
   before loading. Other serialization formats require the retained grid and scheme to be restored.
   Catalog writes require any named scheme to be registered in the writing process.
-- **Live orders**: Submission independently fetches fresh metadata and validates the complete grid,
-  rejecting an off-grid price rather than rounding it.
+- **Live orders**: Submission validates the price against the instrument's grid and denies an
+  off-grid price rather than rounding it.
 
 ## Environments and authentication
 
@@ -349,9 +360,33 @@ A nonempty starting `cursor` is rejected.
 
 ### Metadata refreshes
 
-The data client refreshes metadata after each configured interval elapses from the preceding
-refresh's completion. It also refreshes before processing events from a new WebSocket generation
-and after lifecycle subscription acknowledgment. A failed refresh stops the stream.
+At startup, `connect()` waits synchronously for fresh instrument definitions and any selected-market
+refreshes triggered before `Ready` before streaming begins.
+
+After startup, lifecycle recovery runs in the background so WebSocket quotes, trades, and
+synchronized order book updates continue flowing without blocking on REST. Published market status
+can lag while background recovery is in progress.
+
+- **Triggers and gap ordering**: Selected `market_lifecycle_v2` notifications trigger a background
+  refresh for that instrument; WebSocket generation changes, lifecycle subscription acknowledgments,
+  lifecycle sequence gaps, and the periodic refresh timer run full scans across selected markets.
+  During recovery, lifecycle frames for each market wait for fresh REST metadata and apply in
+  arrival order. Scheduled status updates also wait for current metadata. Later lifecycle frames
+  wait for REST verification triggered by earlier frames for the same market. A single read can
+  cover several queued frames.
+- **Coalescing**: REST reads for the same market coalesce across full scans, lifecycle
+  notifications, and settlement rechecks so at most one read is active per market (with at most one
+  queued follow-up read). Overlapping recovery triggers never interrupt an active full scan before it
+  reaches later markets; instead they coalesce into one follow-up scan once the current scan
+  finishes, resetting the periodic timer upon completion.
+- **Transient REST failures and retries**: Background refreshes log transient HTTP and transport
+  failures (such as recognized rate-limit responses, transient server errors, network failures,
+  timeouts, or exhausted retry budgets) and keep the affected market pending on bounded backoff
+  (`250 ms`, `500 ms`, `1 s`, `2 s`, capped at `5 s`). Full scans advance to later markets while
+  market data keeps flowing.
+- **Fatal metadata errors**: Non-transient HTTP response errors (such as `400` or `501`), decode
+  errors, rejected market admission, and conflicting final settlement data across scans, lifecycle
+  notifications, and settlement rechecks are treated as errors and stop the stream.
 
 ## Market data
 
@@ -469,11 +504,9 @@ Quiet markets do not trigger stale-feed recovery.
   definitions supersede them. Duplicate or older notifications are ignored.
 - **Stream failures**: Unknown states, contradictory metadata, and malformed selected-market
   notifications stop the stream. An unavailable definition never implies closure.
-- **Response guard**: A correlated instrument response which contradicts newer lifecycle metadata
-  fails before it can replace the data engine's instrument cache. A selected-market request which
-  overlaps recovery can fail without a correlated response. Retry it after recovery completes.
-- **Refresh triggers**: The client refreshes REST definitions after a selected notification and
-  after a lifecycle sequence gap.
+- **Instrument requests without `start` or `end`** keep the data engine's newer published definition
+  when REST contradicts it for a selected market. The client logs the conflict and discards the
+  entire response, including other markets in a bulk request. Retry once REST reflects the update.
 - **Missing timestamps**: A notification without `sending_ts_ms` triggers fresh REST verification
   without applying an unordered overlay.
 - **Unchanged data**: Unchanged definitions and statuses produce no additional events. Snapshot
@@ -505,11 +538,13 @@ Quiet markets do not trigger stale-feed recovery.
   and `settlement_ts`.
 - **Verification**: A `settled` notification triggers REST verification without replacing a prior
   `PostClose` status.
-- **Rechecks**: If final metadata is not ready, the client rechecks after 250 milliseconds, 500
-  milliseconds, 1 second, and 2 seconds. Scheduled metadata refreshes provide recovery if these
-  checks fail.
-- **Deduplication**: Repeated final evidence is deduplicated across explicit reconnects; conflicting evidence
-  fails explicitly.
+- **Rechecks** run after 250 milliseconds, 500 milliseconds, 1 second, and 2 seconds while final
+  metadata is pending. Earlier reads can confirm settlement without consuming a scheduled recheck.
+  The client retries transient failures with backoff, and permanent metadata errors stop the stream.
+- **Final evidence** applies the final status, result, and settlement fields even if the response
+  carries older metadata. The client retains the newer remaining fields.
+- **Repeated final evidence** is deduplicated across explicit reconnects. Conflicting settlement
+  values or timestamps fail explicitly.
 - **Execution barrier**: Execution-enabled runtimes add the reconciliation barrier described in
   [Settlement and restart](#settlement-and-restart).
 
@@ -614,7 +649,7 @@ archive fallback after a live-definition 404.
 | `AT_THE_CLOSE` | -              | *Not currently implemented*.                                |
 
 - **Expiry validation**: Only `GTD` accepts an expiration. The adapter denies subsecond expiry
-  rather than rounding it and rechecks expiry after asynchronous preparation.
+  rather than rounding it and rechecks expiry at admission.
 - **Venue management**: Kalshi enforces GTD expiry, so leave `StrategyConfig.manage_gtd_expiry=false`.
 - **Recovery mapping**: Private recovery reports venue expiry as `OrderCanceled`; it does not infer
   `OrderExpired` from the local clock.
@@ -645,42 +680,49 @@ Prerequisites:
 
 - A cached binary instrument and a cached order routed to the execution client.
 - A reported USD cash account with borrowing and local account calculation disabled.
-- Netting OMS and completed private recovery for the account session.
+- Netting OMS and completed startup private recovery.
 - Direct client calls, or a dedicated Kalshi-only node with `LiveRiskEngineConfig.bypass=true`.
   The ordinary risk-enabled `LiveNode` pipeline does not support submission, order-list submission,
   or amendment with Kalshi's signed-binary cash model.
 
 :::warning
 Risk bypass disables every shared pre-trade risk check, including configured price, quantity,
-notional, trading-state, and rate checks. The adapter retains its own validation and cash
-reservations. Do not enable bypass on a mixed-adapter node.
+notional, trading-state, and rate checks. The adapter retains its own validation and reports cash
+reservations; Kalshi enforces funding. Do not enable bypass on a mixed-adapter node.
 :::
 
 Before dispatch, the adapter checks:
 
 - **Quantity and price**: Positive quantity with at most two decimals, and YES price in `(0, 1)`
-  with at most four decimals after normalization and on the market grid. Instrument quantity limits
-  also apply.
-- **Trading status**: Fresh market and exchange status which permits trading on the configured
-  shard.
+  with at most four decimals after normalization and on the cached instrument's price grid. The
+  cached instrument's quantity limits also apply.
 - **Identity**: Matching command, cached order, instrument, configured subaccount, and
   execution-client identity.
 - **Position binding**: Command, order, and cached position binding equal to
   `<instrument_id>-<strategy_id>` when a position ID is present.
-- **Fee metadata**: `quadratic` or `quadratic_with_maker_fees` with a nonnegative multiplier. Event
-  overrides must supply both the fee type and multiplier.
-- **Cash**: Sufficient free cash, including principal and the conservative fee allowance.
+- **Connection**: An active private connection on the generation that received the command, and
+  no [irreversible settlement block](#irreversible-blocks).
+
+Kalshi validates market, exchange, and shard trading status when it receives the order.
 
 #### Admission and readiness
 
 - **Admission failures**: Invalid orders are denied before `OrderSubmitted`.
 - **Readiness**: Private order, fill, and market-position notices and uncertain submission outcomes
-  temporarily remove readiness.
-  Orders submitted during that window are denied; retry with a new client order ID after recovery
-  publishes a fresh account balance and the engine consumes it.
-- **Reservations**: Each admission reserves principal and fees before dispatch. Concurrent
-  submissions cannot reuse the same cash or reducible contracts, and stale balance responses cannot
-  erase newer holds.
+  temporarily remove readiness until recovery publishes a fresh account balance and the engine
+  consumes it. Recovery runs in the background: readiness gates only reduce-only orders. Other
+  submissions, amendments, and cancellations proceed while recovery is incomplete.
+  Reduce-only orders submitted while readiness is down are denied; retry with a new client order ID
+  after recovery.
+- **Overlapping submissions**: Reservations, acknowledgments, and rejections can overtake a recovery
+  pass. The pass keeps the hold of each open order that its REST evidence does not show yet, so an
+  older balance response cannot erase a newer hold. An acknowledgment that reports fills not yet
+  recovered removes readiness until recovery covers them. A pass that applies order, fill, or
+  position changes also removes readiness until the engine consumes the account state it publishes.
+- **Reservations**: Each admission records a hold for the order principal before dispatch. The
+  account state reports holds as locked, capped at the cash total. Kalshi enforces funding: an order
+  the balance cannot fund is rejected by the venue rather than denied locally. Concurrent
+  submissions cannot reuse reducible contracts.
 
 #### Reduce-only orders
 
@@ -694,8 +736,8 @@ Before dispatch, the adapter checks:
 - **Exclusive flow**: The strategy and instrument must have no unresolved order, and external orders
   on the reducing side must resolve first. Until the reduction resolves, the client denies other
   orders for that strategy and instrument.
-- **Reservations**: Reductions retain their full opening principal and fee reservation. Expected
-  proceeds cannot fund another order.
+- **Reservations**: Reductions retain their full opening principal reservation. Expected proceeds
+  do not offset another order's hold.
 
 :::warning
 Reduce-only admission requires this runtime to be the sole venue writer for the instrument until
@@ -730,8 +772,8 @@ the account net but cannot reserve a strategy position against an external fill.
 
 #### Order lists and batch cancellation
 
-- **Pre-dispatch validation**: Every list child must pass validation, preparation, and cash
-  admission before the first write. A validation or preparation failure denies the whole list
+- **Pre-dispatch validation**: Every list child must pass validation, preparation, and admission
+  before the first write. A validation or preparation failure denies the whole list
   without a venue write.
 - **Admission failure**: If admission fails after earlier children reach `OrderSubmitted`, those
   children receive `OrderRejected` with `Order was not sent`, and the remaining children receive
@@ -741,12 +783,14 @@ the account net but cannot reserve a strategy position against an external fill.
 - **Chunking**: The client splits lists and selected-ID cancellations into chunks which fit the
   account's write capacity and endpoint cost.
 - **Per-child outcomes**: Responses correlate by child identity even when reordered. Missing,
-  duplicate, conflicting, or uncertain results retain those children for recovery.
+  duplicate, conflicting, or uncertain results retain those children for recovery. If a batch-create
+  request returns HTTP 429, the client rejects every child and releases its hold on receipt of the headers.
+  Other whole-request errors without per-child results can leave children unresolved.
 - **Later chunks**: If a chunk has an unresolved outcome or is not sent, later chunks are not sent.
-  Each chunk has at most one adapter-owned attempt.
+  A definitive HTTP 429 on batch create allows later chunks to proceed. Each chunk has at most one
+  adapter-owned attempt.
 - **Unsent later chunks**: Known unsent submissions receive `OrderRejected`; cancellations receive
-  `OrderCancelDenied`. A whole-request error without per-child results does not prove that every
-  child was rejected.
+  `OrderCancelDenied`.
 - **Cancel-all scope**: `cancel_all_orders` snapshots owned active orders matching trader, strategy,
   instrument, and optional side. It includes submitted orders awaiting venue IDs, never uses
   Kalshi's account-wide deletion endpoint, and does not add later orders.
@@ -771,20 +815,22 @@ the account net but cannot reserve a strategy position against an external fill.
 - **Unsupported changes**: Trigger-price and expiration-only changes are unsupported. Modification
   and cancellation reject nonempty command parameters.
 - **Market close**: After `close_time`, Kalshi rejects all order operations, including cancellation,
-  with `MARKET_INACTIVE` and cancels resting orders shortly after close.
-- **Admission window**: A single change requires an active connection and current private recovery.
-  It has 15 seconds from capture to complete recovery and preparation. Batch cancellation waits for
-  recovery and order identities until it completes, the client stops, or the client reconnects.
+  with HTTP 409 `market_inactive` and cancels resting orders shortly after close. The adapter
+  reports the rejection as `OrderRejected`, `OrderModifyRejected`, or `OrderCancelRejected`.
+- **Admission window**: A single change requires an active connection on the generation that
+  captured it and no irreversible settlement block; it does not wait for recovery. It has 15
+  seconds from capture to complete preparation. Batch cancellation admits each chunk only without an
+  irreversible settlement block and waits for missing order identities until it completes, the
+  client stops, or the client reconnects.
 - **Retry margin**: The default node inflight retry budget leaves at least 10 seconds for dispatch
   and recovery; custom settings must preserve that margin.
 - **Concurrent changes**: A second distinct change is denied while the first is in flight.
 - **Order drift**: A modification is denied if the private order's price, total quantity, or filled
   quantity changes while it waits.
-- **Reservation update**: An amendment reserves the greater of its requested hold and the existing
-  hold plus the cost of any quantity increase at the new price. This covers fills at the old terms
-  racing the amendment. Authoritative recovery replaces the holds with venue-reported terms.
-- **Post-dispatch**: Wait for fresh recovery and account observation before another submission. Use
-  order lists for submission bursts and batch cancellation for cancellation bursts.
+- **Reservation update**: An amendment keeps the order's existing hold. Recovery replaces it with a
+  hold for the venue-reported terms.
+- **Post-dispatch**: Recovery reconciles each change in the background. Use order lists for
+  submission bursts and batch cancellation for cancellation bursts.
 
 :::warning
 The shared inflight watchdog can emit `OrderCanceled` after status-query retries even when the
@@ -811,9 +857,11 @@ managing an uncertain modification or cancellation again.
 - **Ownership failures**: Commands whose ownership cannot be established fail without an order
   event.
 - **Shutdown**: Shutdown denies orders still in admission.
-- **Session changes**: A session change before transmission stops the queued write. Submissions
-  receive `OrderRejected`, and modifications or cancellations receive matching denials. Retry
-  proven-unsent commands after readiness returns.
+- **Connection changes**: A connection change before transmission stops the queued write. A
+  session change also stops a single reduce-only submission; a reduce-only list child is checked
+  only at admission. Submissions receive `OrderRejected`, and modifications or cancellations
+  receive matching denials. Retry proven-unsent commands after the client
+  reconnects, or after readiness returns for a reduce-only session change.
 - **Uncertain outcomes**: Timeouts, cancellation after transmission, malformed success responses,
   and other uncertain outcomes retain order identity, command context, and funds for recovery. They
   do not create a rejection. Reconcile venue evidence before retrying.
@@ -838,25 +886,23 @@ managing an uncertain modification or cancellation again.
   account-level net.
 - **Balance mapping**: The adapter maps the shard's `balance_dollars` available balance to Nautilus
   `total` and sets `free = total - locked`.
-- **Locks and cash updates**: Conservative locks cover open orders and unresolved commands. Fill and
-  settlement cash changes apply to `total`; fills not confirmed by a balance snapshot remain
-  tracked.
-- **Cash mismatches**: A non-fill cash change concurrent with unconfirmed fills can keep recovery
-  blocked. Verify the cash change and fill fees before recreating the client with complete cached
-  orders and positions. Reconnecting alone preserves the retained cash anchor.
-- **Funding boundaries**: The adapter never uses aggregate account value or another shard's balance
-  to fund an order.
+- **Locks**: Holds cover open orders, including submissions that REST does not show yet.
+- **Cash updates**: `total` is the balance that the latest recovery pass reads from REST. The
+  adapter does not derive cash from fills or settlements, so `total` changes only when recovery
+  publishes account state.
+- **Cash scope**: Reported cash never includes aggregate account value or another shard's balance.
 - **Opening reservations**: BUY reserves `quantity * price`; SELL reserves
-  `quantity * (1 - price)`. Both include a conservative fee allowance. Orders cannot be funded from
-  an expected reduction, opposite order, or future settlement.
+  `quantity * (1 - price)`. Holds do not net against an expected reduction, opposite order, or
+  future settlement.
 - **Cancellation release**: A reservation is released only after a confirmed terminal outcome with
   concurrent fills accounted for.
 
 **Worked reservation example**:
 
 Starting from flat cash of USD `100.00` with no fees, a BUY for `2.00` at `0.60` and a SELL for
-`3.00` at `0.70` reserve `1.20 + 0.90 = 2.10`. Cash of `1.50` cannot fund both orders, although
-each order alone fits.
+`3.00` at `0.70` reserve `1.20 + 0.90 = 2.10`. With cash of `1.50`, the adapter denies neither
+order for cash. While both holds exist, the account reports `1.50` locked and `0.00` free. Kalshi
+rejects an order the balance cannot fund, and the rejection releases that order's hold.
 
 | Scenario                              | Cash     | Locked | Free    | Signed net |
 | ------------------------------------- | -------- | ------ | ------- | ---------- |
@@ -918,10 +964,10 @@ Gross realized PnL is `-0.050000`, fees are `0.024000`, and the final cash chang
   revenue minus trade fee down to the member's balance grid. An accumulator spans all fills of one
   order across maker and taker changes. Rebates use the member's balance increment and cannot make a
   fill's net fee negative.
-- **Adapter fee handling**: The adapter interprets fill `fee_cost` as the net fee and checks that
-  interpretation against authoritative balance evidence. Kalshi's schema does not define whether it
-  includes every rounding and rebate component. A disagreement or missing or malformed fee keeps
-  recovery incomplete. Maker and taker totals are reconciliation checks, not additional commissions.
+- **Adapter fee handling**: The adapter reports fill `fee_cost` as the fill commission and does not
+  check it against the balance. Kalshi's schema does not define whether it includes every rounding
+  and rebate component. A missing, malformed, or negative fee fails the recovery pass. Order maker
+  and taker totals are not additional commissions.
 
 **Worked rounding example**:
 
@@ -954,18 +1000,36 @@ explains the rounding mechanics; it does not establish `fee_cost` semantics.
   does not refresh that set.
 - **Private streams**: Recovery subscribes to `user_orders`, `fill`, and `market_positions` before
   collecting REST evidence.
-- **Ownership**: Recovery validates account, subaccount, and shard ownership and requires received
-  fill IDs, order fill counts, and position economics to agree with REST evidence.
+- **Ownership**: Recovery validates account, subaccount, and shard ownership. It restores readiness
+  only when received fill IDs, order fill counts, and position economics agree with REST evidence.
 - **Subaccount identity**: Records naming another subaccount fail collection. Subaccount `0` accepts
   missing subaccount fields in scoped REST requests and private notices. Nonzero subaccounts
   require explicit matching identity: REST records without it fail collection, and private notices
   without it are ignored.
-- **Incomplete recovery**: Missing identities, fees, pagination, or conflicting evidence keep
-  recovery incomplete. Conflicting order terms remain pending across retries until REST covers
-  them. After cash is initialized, recovery can complete if REST covers the notices received
-  during the pass. If the balance changes between reads, the ending balance must match the cash
-  projected from fills and settlements. During cold startup, new private evidence or differing
-  balances force another pass.
+- **Failed passes**: Missing identities, fees, pagination, or conflicting evidence fail the pass.
+  A pass also fails when report generation, such as a reconciliation query, admits new order or
+  fill reports after the pass starts its REST reads. This keeps the pass from settling a market or
+  advancing its history window without those reports. The next pass retries. During cold startup,
+  new private evidence or a balance change between the two balance reads turns a missing-context
+  error into a retry instead of a startup failure.
+- **Incomplete passes**: Each pass applies the order, fill, and position evidence that REST reports,
+  even when REST does not cover every received notice yet. Readiness returns only after a pass
+  whose REST evidence covers every notice. Conflicting order terms remain pending across retries
+  until REST covers them.
+- **Continuous order flow**: When REST covers every notice received before a pass started its REST
+  reads, the pass clears those notices and advances its history window. Later notices that REST
+  does not show yet wait for the next pass. The window stays bounded while a strategy submits and
+  cancels without pause, but readiness still needs a pass that covers every notice.
+- **Pending settlement**: Recovery settles a market only after REST covers every notice received
+  for that market. A notice without market identity holds settlement for every market. This
+  prevents settlement from fixing the market's exposure before REST shows a notified fill, which
+  would trigger an [irreversible block](#irreversible-blocks).
+- **Held cancellations**: A canceled order stays open until REST shows the fills that its own order
+  and fill notices report. This prevents `OrderCanceled` before those fills. Fills that REST already
+  shows, on that order and on other orders, still publish. If the order's market settles while its
+  cancellation is held, each pass fails and retries until REST shows those fills.
+- **Position-only fills**: A fill that only a position notice reports does not hold a cancellation.
+  `OrderCanceled` can then come before that fill, which applies to the canceled order.
 
 #### Recovered orders
 
@@ -973,7 +1037,7 @@ explains the rounding mechanics; it does not establish `fee_cost` semantics.
 | --------------------------------------- | ---------------------------------------------------------------------------------------------------------- |
 | Node-owned orders                       | Retain command metadata, identity, and ownership.                                                          |
 | Unknown filled limit orders             | Recover only when complete fills and current position agree with retained opening context or a flat start. |
-| Unknown unfilled resting orders         | Recover with current totals and conservative cash holds.                                                   |
+| Unknown unfilled resting orders         | Recover with current totals and principal cash holds.                                                      |
 | Unknown canceled orders with fills      | Require enough history to establish final quantity; otherwise recovery fails.                              |
 | Nonzero positions without opening proof | Require complete fill and position evidence from a flat start or matching cached authority.                |
 
@@ -985,8 +1049,8 @@ explains the rounding mechanics; it does not establish `fee_cost` semantics.
 - **Owned unmapped classifications**: Independently valid fills for owned limit orders can publish
   even when the order type or status is unmapped, unless a same-market settlement or unconfirmed
   quantity prevents the pass. Replay does not repeat fill effects.
-- **Admission and reservations**: An unmapped classification keeps command admission blocked and
-  reservations unresolved after collateral consumed by those fills is accounted for.
+- **Readiness and reservations**: An unmapped classification keeps readiness down, which blocks
+  reduce-only admission, and keeps the order's hold for its remaining quantity.
 - **External unmapped orders**: An unmapped external order keeps the entire recovery pass
   incomplete.
 
@@ -995,6 +1059,10 @@ explains the rounding mechanics; it does not establish `fee_cost` semantics.
 - **Connection**: `connect()` waits for the current account session and recovered protocol
   generation. Node startup reconciliation must also finish before order flow. A failed data or execution
   connection aborts node startup; the startup error names the failed client without provider error text.
+- During **cold startup**, recovery compares the balance for the configured subaccount and shard
+  with the latest startup fill in completed REST recovery snapshots. A balance timestamp in an
+  earlier second triggers a retry within `ws_timeout_secs`. Recovery accepts a same-second
+  timestamp because the venue timestamp cannot establish posting order within a second.
 - **Context errors**: `KALSHI_ORDER_CONTEXT_REQUIRED` identifies a filled order without sufficient
   cached context. `KALSHI_OPENING_CONTEXT_REQUIRED` identifies a nonzero position without opening
   authority. The adapter logs each code with its recovery action. Restore complete cached orders
@@ -1022,14 +1090,14 @@ explains the rounding mechanics; it does not establish `fee_cost` semantics.
   traded volume, including offsetting fills. Purged orders, restarts without retained history, or
   trades through another client can leave gaps. These gaps keep the client unready and withhold
   final closes on its data channel. Starting a new runtime does not reconstruct that history.
-- **Recovery budget**: Each source has a 100-page budget. Recovery reads balance twice and requests
-  fee metadata for open orders. Shared rate limits can delay readiness; budget other clients against
-  the same account limits.
+- **Recovery budget**: Each source has a 100-page budget. Recovery reads balance twice. Shared rate
+  limits can delay readiness; budget other clients against the same account limits.
 - **Polling**: A one-second timer requests serial recovery while the private WebSocket is active.
   Passes can run back to back when reads take longer than the interval. Basic and Advanced accounts
-  have one balance read per second; each open order also requires event and series fee reads.
-- **Account history**: Each successful recovery publishes `AccountState`, including unchanged
-  balances. Set `LiveExecutionEngineConfig.purge_account_events_interval_mins` and
+  have one balance read per second.
+- **Account history**: Each recovery pass that applies REST evidence publishes `AccountState`,
+  including unchanged balances. A failed pass publishes no account state.
+  Set `LiveExecutionEngineConfig.purge_account_events_interval_mins` and
   `purge_account_events_lookback_mins` to bound in-memory history. Set `purge_from_database=True`
   to also purge persisted Redis account events. This flag also applies to closed-order and
   closed-position purges. PostgreSQL retains the full account history for replay. Check the
@@ -1088,7 +1156,7 @@ explains the rounding mechanics; it does not establish `fee_cost` semantics.
 | Order contingency, trigger, display, and activation fields | Absent from the supported order slice.                                                                                                         |
 | Order `order_list_id`                                      | Retained local independent-list identity, not venue contingency.                                                                               |
 | Fill `trade_id`, `last_qty`, `last_px`, `order_side`       | REST `fill_id` or equivalent `trade_id`, count, YES price, and canonical direction.                                                            |
-| Fill `commission`, `liquidity_side`                        | Exact `fee_cost` subject to balance verification; `is_taker` selects taker or maker.                                                           |
+| Fill `commission`, `liquidity_side`                        | Exact `fee_cost`; `is_taker` selects taker or maker.                                                                                           |
 | Fill `ts_event`, `avg_px`                                  | REST `created_time` or WebSocket `ts_ms`; no cumulative average for one fill.                                                                  |
 | Order/fill/position `venue_position_id`                    | Absent; no fabricated venue position identifier.                                                                                               |
 | Position `position_side`, `quantity`, `signed_decimal_qty` | Sign, absolute value, and exact value of `position_fp`; zero maps to flat.                                                                     |
@@ -1121,8 +1189,8 @@ payout = s * max(q, 0) + (1 - s) * max(-q, 0)
 - **Strategy PnL**: Strategy-level position PnL remains separate from the account cash credit.
 - **Exact credit**: Reconcile the actual credited amount and any rounding adjustment from venue
   evidence. Cent-valued settlement revenue is insufficient for fractional positions or payouts.
-- **Missing evidence**: Missing authoritative fractional-settlement evidence blocks reconciliation
-  and order flow.
+- **Missing evidence**: Missing authoritative fractional-settlement evidence blocks settlement
+  reconciliation and keeps reduce-only orders unready.
 
 #### Payout examples
 
@@ -1185,12 +1253,26 @@ cached orders. Keep clients active until their positions settle.
   tokens per second, capacity 200, cost 50 per request, and one balance request per second. Writes
   remain disabled until limits and costs load; restricted keys load Basic limits as described below.
 - **Restricted-key limits**: When `/account/limits` returns Kalshi's explicit subaccount-restriction
-  denial, the adapter uses Basic read and write limits: 200 and 100 tokens per second, respectively,
-  with one second of capacity and one balance request per second. Endpoint costs must still load
-  successfully.
+  denial during discovery, the adapter uses Basic read and write limits: 200 and 100 tokens per second, respectively,
+  with one second of capacity and one balance request per second, unless a configured tier
+  fallback applies (see below). Endpoint costs must still load successfully.
+- **Explicit tier**: For a key whose Predictions tier is known, set
+  `KalshiExecutionClientConfig(quota_tier_override="advanced")` (or `"basic"`).
+  Advanced read and write buckets each refill at 300 tokens per second and hold 900 tokens.
+  Basic reads refill at 200 and hold 600 tokens. Basic writes refill at 100 and hold 100.
+  Discovery always runs first: `/account/limits` is requested on every refresh, and the
+  configured tier applies only when discovery fails with a subaccount-restriction 403.
+  When discovery succeeds, the limits Kalshi reports are used instead, even if a tier is
+  configured. Endpoint costs, balance limits, and preemptive throttling still apply. Use
+  the tier granted to the account to avoid venue 429s: on the fallback path the configured
+  tier cannot be verified for a restricted key, so a tier above the account's actual tier
+  can still cause 429s. Transports sharing the quota owner use the same override. To
+  restore discovery-only behavior, clear the option and restart the process.
 - **Balance bucket**: Basic and Advanced tiers allow one balance read per second; higher known tiers
   allow five.
 - **Batch cost**: Cost scales per item, and the full chunk must fit before transmission.
+  For the Advanced tier, each batch create or cancel request can contain up to 30 orders. This cap
+  applies whether discovery reports the tier or the configured fallback supplies it.
 
 ### Shard and account budgets
 
@@ -1230,25 +1312,26 @@ cached orders. Keep clients active until their positions settle.
 | `http_timeout_secs`                | `60`         | REST attempt timeout in seconds.                                                 |
 | `ws_timeout_secs`                  | `30`         | WebSocket connection, subscription-restoration, and lifecycle-bootstrap timeout. |
 | `book_snapshot_timeout_secs`       | `10`         | Initial and recovery snapshot deadline; `0` disables deadlines.                  |
-| `update_instruments_interval_mins` | `60`         | Interval (minutes) after each instrument refresh completes.                      |
+| `update_instruments_interval_mins` | `60`         | Interval (minutes) after a full metadata refresh completes.                      |
 | `transport_backend`                | `Sockudo`    | Required WebSocket backend; `Tungstenite` is rejected.                           |
 
 ### Execution client configuration options
 
-| Option              | Default      | Description                                                                                 |
-| ------------------- | ------------ | ------------------------------------------------------------------------------------------- |
-| `environment`       | `Production` | Select production or demo endpoints and credential variables.                               |
-| `account_id`        | `KALSHI-001` | Nautilus account ID; use a distinct value for each subaccount and shard client.             |
-| `subaccount`        | `0`          | Direct subaccount in `[0, 63]`; must equal a restricted key's subaccount.                   |
-| `exchange_index`    | `0`          | Exchange shard for orders, reports, and collateral.                                         |
-| `api_key_id`        | `None`       | API key ID; must be paired with `private_key`.                                              |
-| `private_key`       | `None`       | PEM private-key text; must be paired with `api_key_id`.                                     |
-| `base_url_http`     | `None`       | Optional REST URL override.                                                                 |
-| `base_url_ws`       | `None`       | Optional WebSocket URL override.                                                            |
-| `proxy_url`         | `None`       | Optional explicit HTTP or HTTPS proxy.                                                      |
-| `http_timeout_secs` | `60`         | REST attempt timeout in seconds.                                                            |
-| `ws_timeout_secs`   | `30`         | WebSocket connection, subscription-restoration, bootstrap, and account-observation timeout. |
-| `transport_backend` | `Sockudo`    | Required WebSocket backend; `Tungstenite` is rejected.                                      |
+| Option                | Default      | Description                                                                                                                                                                     |
+| --------------------- | ------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `environment`         | `Production` | Select production or demo endpoints and credential variables.                                                                                                                   |
+| `account_id`          | `KALSHI-001` | Nautilus account ID; use a distinct value for each subaccount and shard client.                                                                                                 |
+| `subaccount`          | `0`          | Direct subaccount in `[0, 63]`; must equal a restricted key's subaccount.                                                                                                       |
+| `exchange_index`      | `0`          | Exchange shard for orders, reports, and collateral.                                                                                                                             |
+| `quota_tier_override` | `None`       | Set `basic` or `advanced` as a fallback when `/account/limits` discovery fails with a subaccount-restriction 403. Discovery always runs first; `None` uses automatic discovery. |
+| `api_key_id`          | `None`       | API key ID; must be paired with `private_key`.                                                                                                                                  |
+| `private_key`         | `None`       | PEM private-key text; must be paired with `api_key_id`.                                                                                                                         |
+| `base_url_http`       | `None`       | Optional REST URL override.                                                                                                                                                     |
+| `base_url_ws`         | `None`       | Optional WebSocket URL override.                                                                                                                                                |
+| `proxy_url`           | `None`       | Optional explicit HTTP or HTTPS proxy.                                                                                                                                          |
+| `http_timeout_secs`   | `60`         | REST attempt timeout in seconds.                                                                                                                                                |
+| `ws_timeout_secs`     | `30`         | WebSocket connection, subscription-restoration, bootstrap, and account-observation timeout.                                                                                     |
+| `transport_backend`   | `Sockudo`    | Required WebSocket backend; `Tungstenite` is rejected.                                                                                                                          |
 
 ### Shared validation
 

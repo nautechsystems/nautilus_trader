@@ -69,6 +69,7 @@ impl<S: order_modify_denied_spec_builder::IsComplete> OrderModifyDeniedSpecBuild
             spec.venue_order_id,
             spec.account_id,
         );
+
         event.causation_id = spec.causation_id;
         event
     }

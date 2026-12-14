@@ -1685,15 +1685,16 @@ async fn decoded_body_drops_encoding_and_wire_length_headers(#[case] payload: &'
 }
 
 #[rstest]
-#[case::at_decompressed_cap(4096, true)]
-#[case::above_decompressed_cap(4095, false)]
+#[case::at_decompressed_cap(Some(4096), true)]
+#[case::above_decompressed_cap(Some(4095), false)]
+#[case::inherits_wire_cap(None, false)]
 #[tokio::test]
-async fn decompression_is_bounded_by_max_decompressed_bytes_not_wire_limit(
-    #[case] max_decompressed_bytes: usize,
+async fn decompression_enforces_configured_or_inherited_limit(
+    #[case] max_decompressed_bytes: Option<usize>,
     #[case] accepted: bool,
 ) {
     // A compressed body within the wire limit can legitimately decode beyond it (Tardis serves
-    // all-symbol instrument lists of hundreds of MB this way), so only the decompressed cap applies
+    // all-symbol instrument lists of hundreds of MB this way) when an explicit decoded cap permits it
     let max_response_bytes = 1024;
     let payload = vec![b'x'; 4096];
     let body = gzip(&payload);
@@ -1713,13 +1714,13 @@ async fn decompression_is_bounded_by_max_decompressed_bytes_not_wire_limit(
         stream.write_all(&served).await.unwrap();
     });
 
-    let mut client = HttpClient::builder()
+    let client = HttpClient::builder()
         .use_system_proxy(false)
         .timeout_secs(3)
-        .max_decompressed_bytes(max_decompressed_bytes)
+        .max_response_bytes(max_response_bytes)
+        .maybe_max_decompressed_bytes(max_decompressed_bytes)
         .build()
         .unwrap();
-    client.client.max_response_bytes = max_response_bytes;
 
     let result = send(&client, Method::GET, format!("http://{addr}/large"), None).await;
     peer.await.unwrap();
@@ -1728,8 +1729,9 @@ async fn decompression_is_bounded_by_max_decompressed_bytes_not_wire_limit(
         assert_eq!(result.unwrap().body.as_ref(), payload.as_slice());
     } else {
         let error = result.unwrap_err();
+        let decompressed_limit = max_decompressed_bytes.unwrap_or(max_response_bytes);
         assert!(
-            matches!(error, HttpClientError::Error(ref message) if message.contains(&format!("decompressed HTTP response body exceeds maximum of {max_decompressed_bytes} bytes"))),
+            matches!(error, HttpClientError::Error(ref message) if message.contains(&format!("decompressed HTTP response body exceeds maximum of {decompressed_limit} bytes"))),
             "{error:?}"
         );
     }

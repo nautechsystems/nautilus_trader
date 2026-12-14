@@ -418,7 +418,7 @@ unsubscribes from all streams before shutdown.
 
 ## What the examples produce
 
-A 30-second mainnet run on April 28 (BTC near 76,800 USDT, expiry 2026-04-28 08:00 UTC) gives these results:
+A 30-second mainnet run on April 28 (BTC near 76,800 USDT, expiry `2026-04-28 08:00` UTC) gives these results:
 
 - The per-instrument tester captures **938 Greeks updates** across 22 BTC CALL contracts.
 - The chain tester captures **5 chain snapshots** with 7 strikes each.

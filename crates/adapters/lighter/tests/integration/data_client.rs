@@ -273,11 +273,11 @@ async fn handle_socket(socket: WebSocket, state: Arc<TestServerState>) {
                 let Ok(value) = serde_json::from_str::<Value>(&text) else {
                     continue;
                 };
+
                 let kind = value.get("type").and_then(Value::as_str).unwrap_or("");
                 match kind {
                     "subscribe" => {
                         state.subscribes.lock().await.push(value.clone());
-
                         if let Some(code) = state.pop_subscribe_error().await {
                             let error = json!({
                                 "type": "error",
@@ -292,6 +292,7 @@ async fn handle_socket(socket: WebSocket, state: Arc<TestServerState>) {
                             {
                                 break;
                             }
+
                             continue;
                         }
 
@@ -379,6 +380,7 @@ async fn start_server() -> (SocketAddr, Arc<TestServerState>) {
     tokio::spawn(async move {
         axum::serve(listener, router).await.expect("serve");
     });
+
     wait_until_async(
         || async { tokio::net::TcpStream::connect(addr).await.is_ok() },
         Duration::from_secs(2),
@@ -456,6 +458,7 @@ fn drain_pending(rx: &mut tokio::sync::mpsc::UnboundedReceiver<DataEvent>) -> us
     while rx.try_recv().is_ok() {
         drained += 1;
     }
+
     drained
 }
 
@@ -544,11 +547,13 @@ async fn collect_managed_book_batches(
         .expect("subscribe managed book deltas");
 
     await_subscribe_count(state, 1).await;
+
     let snapshot = next_event_matching(rx, Duration::from_secs(2), |event| {
         matches!(event, DataEvent::Data(Data::BookDeltas(_)))
     })
     .await
     .expect("expected snapshot deltas");
+
     let DataEvent::Data(Data::BookDeltas(snapshot)) = snapshot else {
         unreachable!("event predicate requires deltas")
     };
@@ -567,11 +572,13 @@ async fn collect_managed_book_batches(
         .expect("trigger incremental book push");
 
     await_subscribe_count(state, 2).await;
+
     let incremental = next_event_matching(rx, Duration::from_secs(2), |event| {
         matches!(event, DataEvent::Data(Data::BookDeltas(_)))
     })
     .await
     .expect("expected incremental deltas");
+
     let DataEvent::Data(Data::BookDeltas(incremental)) = incremental else {
         unreachable!("event predicate requires deltas")
     };
@@ -1926,6 +1933,7 @@ async fn test_request_bars_emits_response() {
         BarSpecification::new(1, BarAggregation::Minute, PriceType::Last),
         AggregationSource::External,
     );
+
     let start = Timestamp::from_millisecond(1_700_000_000_000).unwrap();
     let end = Timestamp::from_millisecond(1_700_000_120_000).unwrap();
 
@@ -2034,6 +2042,7 @@ async fn test_request_funding_rates_does_not_emit_partial_response_at_page_cap()
         Duration::from_secs(2),
     )
     .await;
+
     let response = next_event_matching(&mut rx, Duration::from_millis(100), |e| {
         matches!(e, DataEvent::Response(DataResponse::FundingRates(_)))
     })

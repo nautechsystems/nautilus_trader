@@ -974,6 +974,12 @@ cancel-replace modes and at least one enabled limit side. It is incompatible wit
 `test_modify_rejected`, and two-sided batch limit submission. Configuration validation rejects these
 combinations.
 
+When the instrument defines a tick scheme, ExecTester calculates the initial offset in
+`price_increment` units and aligns the price to the scheme. It waits for a quote that leaves
+room for the aligned price and a move of one scheme tick farther from the market.
+Hyperliquid's tick size varies with price.
+See [Hyperliquid price normalization](../integrations/hyperliquid.md#price-normalization).
+
 ### TC-E30: Modify limit BUY price
 
 | Field              | Value                                                                        |
@@ -986,8 +992,8 @@ combinations.
 
 **Considerations**:
 
-- `trigger_limit_order_maintenance_once=True` amends to a different valid price directly from
-  the first `OrderAccepted`, preferring one tick more passive. A quiet book is not inconclusive.
+- `trigger_limit_order_maintenance_once=True` amends directly from the first `OrderAccepted`,
+  preferring one tick farther from the market. It runs even when the book is quiet.
 - After the one-shot workflow starts, it stops further limit maintenance for that side. Thus, the tester does
   not immediately amend the order back to the TOB target.
 - Without that flag, the modify waits for the order price to drift from the target
@@ -1487,6 +1493,12 @@ exits with a conditional take-profit, set `bracket_contingency_type` to `OCO` an
 `bracket_tp_order_type` to `MARKET_IF_TOUCHED` or `LIMIT_IF_TOUCHED`, as supported by the adapter.
 For Lighter, use `OCO` and `MARKET_IF_TOUCHED`; see [contingent orders](../integrations/lighter.md#contingent-orders).
 
+Match the pre-fill checks to the adapter's bracket behavior. If the venue accepts the take-profit
+and stop-loss at submission, verify both are accepted. If the adapter stages the exits locally,
+verify both are linked to the entry, remain `INITIALIZED`, and have no venue order IDs before the
+entry's first fill. For Hyperliquid, which holds exits locally, see
+[Bracket orders](../integrations/hyperliquid.md#bracket-orders).
+
 | TC     | Name                         | Description                                  | Skip when           |
 | ------ | ---------------------------- | -------------------------------------------- | ------------------- |
 | TC-E50 | Bracket BUY                  | Entry limit buy + TP sell + SL stop sell.    | No bracket support. |
@@ -1496,13 +1508,17 @@ For Lighter, use `OCO` and `MARKET_IF_TOUCHED`; see [contingent orders](../integ
 
 ### TC-E50: Bracket BUY
 
-| Field              | Value                                                                                                                                   |
-| ------------------ | --------------------------------------------------------------------------------------------------------------------------------------- |
-| **Prerequisite**   | Adapter connected, instrument loaded, quotes flowing.                                                                                   |
-| **Action**         | ExecTester submits a bracket order: limit buy entry + take-profit sell + stop-loss sell.                                                |
-| **Event sequence** | Entry: `OrderInitialized` -> `OrderSubmitted` -> `OrderAccepted`. TP and SL: `OrderInitialized` -> `OrderSubmitted` -> `OrderAccepted`. |
-| **Pass criteria**  | Three orders created and accepted: entry below bid, TP above ask, SL below entry.                                                       |
-| **Skip when**      | Adapter does not support bracket orders.                                                                                                |
+ExecTester offsets the take-profit price and stop-loss trigger from the entry by
+`bracket_offset_ticks`. If `clamp_to_instrument_price_range` is enabled, check the resulting
+prices against the instrument limits.
+
+| Field              | Value                                                                                                            |
+| ------------------ | ---------------------------------------------------------------------------------------------------------------- |
+| **Prerequisite**   | Adapter connected, instrument loaded, quotes flowing.                                                            |
+| **Action**         | ExecTester submits a bracket order: limit buy entry + take-profit sell + stop-loss sell.                         |
+| **Event sequence** | Entry: `OrderInitialized` -> `OrderSubmitted` -> `OrderAccepted`. TP and SL: see pre-fill checks.                |
+| **Pass criteria**  | Entry accepted below bid. Linked TP above entry, SL trigger below entry. Both exits satisfy the pre-fill checks. |
+| **Skip when**      | Adapter does not support bracket orders.                                                                         |
 
 **Python config**:
 
@@ -1539,28 +1555,27 @@ ExecTesterConfig::builder()
 
 ### TC-E51: Bracket SELL
 
-| Field              | Value                                                           |
-| ------------------ | --------------------------------------------------------------- |
-| **Prerequisite**   | Adapter connected, instrument loaded, quotes flowing.           |
-| **Action**         | ExecTester submits bracket: limit sell entry + TP buy + SL buy. |
-| **Event sequence** | Same pattern as TC-E50 but for sell side.                       |
-| **Pass criteria**  | Three orders created and accepted on sell side.                 |
-| **Skip when**      | Adapter does not support bracket orders.                        |
+| Field              | Value                                                                                                            |
+| ------------------ | ---------------------------------------------------------------------------------------------------------------- |
+| **Prerequisite**   | Adapter connected, instrument loaded, quotes flowing.                                                            |
+| **Action**         | ExecTester submits bracket: limit sell entry + TP buy + SL buy.                                                  |
+| **Event sequence** | Same sequence as TC-E50, with a sell entry.                                                                      |
+| **Pass criteria**  | Entry accepted above ask. Linked TP below entry, SL trigger above entry. Both exits satisfy the pre-fill checks. |
+| **Skip when**      | Adapter does not support bracket orders.                                                                         |
 
 ### TC-E52: Bracket entry fill activates TP/SL
 
-| Field              | Value                                                                 |
-| ------------------ | --------------------------------------------------------------------- |
-| **Prerequisite**   | Bracket order from TC-E50 where entry order fills.                    |
-| **Action**         | Entry order fills. Verify contingent TP and SL orders activate.       |
-| **Event sequence** | Entry: `OrderFilled`. TP and SL transition from contingent to active. |
-| **Pass criteria**  | After entry fill, TP and SL orders are live on the venue.             |
-| **Skip when**      | Adapter does not support bracket orders.                              |
+| Field              | Value                                                                                                    |
+| ------------------ | -------------------------------------------------------------------------------------------------------- |
+| **Prerequisite**   | Bracket order from TC-E50 or TC-E51 where the entry fills.                                               |
+| **Action**         | Entry order fills. Verify contingent TP and SL orders activate.                                          |
+| **Event sequence** | Entry: `OrderFilled`. Staged exits: `OrderSubmitted` -> `OrderAccepted`. Venue-held exits become active. |
+| **Pass criteria**  | Both exits are active on the venue after the entry fill.                                                 |
+| **Skip when**      | Adapter does not support bracket orders.                                                                 |
 
 **Considerations**:
 
 - This requires the entry order to actually fill, which may need aggressive pricing.
-- The TP/SL activation mechanism varies by venue (some activate immediately, some are OCA groups).
 
 ### TC-E53: Bracket with post-only entry
 

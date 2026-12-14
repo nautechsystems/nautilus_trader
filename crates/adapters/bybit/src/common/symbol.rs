@@ -15,7 +15,7 @@
 
 //! Bybit-specific symbol parsing.
 
-use std::{borrow::Cow, fmt::Display};
+use std::{borrow::Cow, fmt::Display, str::FromStr};
 
 use nautilus_model::identifiers::{InstrumentId, Symbol};
 use ustr::Ustr;
@@ -96,6 +96,14 @@ impl Display for BybitSymbol {
     }
 }
 
+impl FromStr for BybitSymbol {
+    type Err = anyhow::Error;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        Self::new(value)
+    }
+}
+
 impl TryFrom<&str> for BybitSymbol {
     type Error = anyhow::Error;
 
@@ -122,6 +130,7 @@ mod tests {
     fn new_valid_symbol_is_uppercased() {
         let symbol = BybitSymbol::new("btcusdt-linear").unwrap();
         assert_eq!(symbol.to_string(), "BTCUSDT-LINEAR");
+        assert_eq!("btcusdt-linear".parse::<BybitSymbol>().unwrap(), symbol);
     }
 
     #[rstest]

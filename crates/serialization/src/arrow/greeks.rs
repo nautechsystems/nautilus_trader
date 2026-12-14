@@ -64,7 +64,10 @@ impl ArrowSchemaProvider for GreeksData {
 
         fields.extend(greek_fields());
         fields.push(Field::new("itm_prob", DataType::Float64, false));
-        Schema::new_with_metadata(fields, metadata_with_type_name("GreeksData", metadata))
+        Schema::new_with_metadata(
+            fields,
+            metadata_with_type_name(Self::type_name_static(), metadata),
+        )
     }
 }
 
@@ -210,7 +213,10 @@ impl ArrowSchemaProvider for PortfolioGreeks {
         ];
 
         fields.extend(greek_fields());
-        Schema::new_with_metadata(fields, metadata_with_type_name("PortfolioGreeks", metadata))
+        Schema::new_with_metadata(
+            fields,
+            metadata_with_type_name(Self::type_name_static(), metadata),
+        )
     }
 }
 
@@ -241,7 +247,7 @@ impl EncodeToRecordBatch for PortfolioGreeks {
     }
 
     fn metadata(&self) -> HashMap<String, String> {
-        metadata_with_type_name("PortfolioGreeks", None)
+        metadata_with_type_name(Self::type_name_static(), None)
     }
 }
 

@@ -168,11 +168,7 @@ impl StackStr {
     /// - `bytes` exceeds 36 bytes (excluding trailing null terminator).
     pub fn from_bytes(bytes: &[u8]) -> CorrectnessResult<Self> {
         // Strip trailing null terminator if present
-        let bytes = if bytes.last() == Some(&0) {
-            &bytes[..bytes.len() - 1]
-        } else {
-            bytes
-        };
+        let bytes = bytes.strip_suffix(&[0]).unwrap_or(bytes);
 
         let s = std::str::from_utf8(bytes).map_err(|e| CorrectnessError::PredicateViolation {
             message: format!("Invalid UTF-8: {e}"),
@@ -186,6 +182,11 @@ impl StackStr {
     /// For untrusted input from C code, use [`from_c_ptr_checked`](Self::from_c_ptr_checked)
     /// to avoid panics crossing FFI boundaries.
     ///
+    /// # Panics
+    ///
+    /// Panics if the C string contains invalid UTF-8 or violates any of the
+    /// safety invariants listed below.
+    ///
     /// # Safety
     ///
     /// - `ptr` must be a valid, non-null pointer to a null-terminated C string.
@@ -194,11 +195,6 @@ impl StackStr {
     ///
     /// Violating these requirements causes a panic. If this function is called
     /// from C code, such a panic is undefined behavior.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the C string contains invalid UTF-8 or violates any of the
-    /// safety invariants listed above.
     #[must_use]
     pub unsafe fn from_c_ptr(ptr: *const c_char) -> Self {
         // SAFETY: Caller guarantees ptr is valid and null-terminated

@@ -192,6 +192,49 @@ fn test_register_default_client(
 }
 
 #[rstest]
+fn test_register_client_can_decline_implicit_default_routing(
+    data_engine: Rc<RefCell<DataEngine>>,
+    clock: Rc<RefCell<VirtualClock>>,
+    cache: Rc<RefCell<Cache>>,
+) {
+    let mut data_engine = data_engine.borrow_mut();
+    let explicit_id = ClientId::new("EXPLICIT");
+    let default_id = ClientId::new("DEFAULT");
+
+    let mut explicit = MockDataClient::new(
+        Rc::clone(&clock) as Rc<RefCell<dyn Clock>>,
+        Rc::clone(&cache),
+        explicit_id,
+        None,
+    );
+
+    explicit.allow_implicit_default_routing = false;
+    let fallback = MockDataClient::new(clock, cache, default_id, None);
+
+    data_engine.register_client(
+        DataClientAdapter::new(explicit_id, None, true, true, Box::new(explicit)),
+        None,
+    );
+    assert!(data_engine.get_client(None, None).is_none());
+
+    data_engine.register_client(
+        DataClientAdapter::new(default_id, None, true, true, Box::new(fallback)),
+        None,
+    );
+    assert_eq!(
+        data_engine.get_client(None, None).unwrap().client_id(),
+        default_id,
+    );
+    assert_eq!(
+        data_engine
+            .get_client(Some(&explicit_id), None)
+            .unwrap()
+            .client_id(),
+        explicit_id,
+    );
+}
+
+#[rstest]
 fn test_register_venue_routing_routes_exchange_venue_to_client(
     data_engine: Rc<RefCell<DataEngine>>,
     clock: Rc<RefCell<VirtualClock>>,

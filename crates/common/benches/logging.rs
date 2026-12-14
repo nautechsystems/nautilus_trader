@@ -110,6 +110,7 @@ fn make_file_writer(name: &str) -> (TempDir, FileWriter) {
 
 fn make_file_writer_with_sync(name: &str, sync_on_flush: bool) -> (TempDir, FileWriter) {
     let dir = tempdir().expect("failed to create temporary benchmark directory");
+
     let config = FileWriterConfig::new(
         Some(dir.path().to_string_lossy().into_owned()),
         Some(name.to_string()),
@@ -184,6 +185,7 @@ fn log_direct_with_fields(
         ("venue", Value::from("BINANCE")),
         ("latency_ns", Value::from(value)),
     ];
+
     let args = format_args!("direct benchmark message {value}");
     let record = log::Record::builder()
         .args(args)
@@ -389,7 +391,6 @@ fn bench_file_flush(c: &mut Criterion) {
     group.bench_function("bufwriter_flush_after_write", |b| {
         let file = tempfile::tempfile().expect("failed to create benchmark temp file");
         let mut writer = BufWriter::new(file);
-
         b.iter(|| {
             writer
                 .write_all(black_box(CLEAN_FILE_LINE).as_bytes())
@@ -403,7 +404,6 @@ fn bench_file_flush(c: &mut Criterion) {
     group.bench_function("bufwriter_flush_sync_all_after_write", |b| {
         let file = tempfile::tempfile().expect("failed to create benchmark temp file");
         let mut writer = BufWriter::new(file);
-
         b.iter(|| {
             writer
                 .write_all(black_box(CLEAN_FILE_LINE).as_bytes())
@@ -461,7 +461,6 @@ fn bench_std_stream_proxy(c: &mut Criterion) {
     // `io::sink()` estimates the minimum overhead of the benchmark loop and write_all call.
     group.bench_function("direct_sink_line", |b| {
         let mut writer = io::sink();
-
         b.iter(|| {
             writer
                 .write_all(black_box(CLEAN_FILE_LINE).as_bytes())
@@ -473,7 +472,6 @@ fn bench_std_stream_proxy(c: &mut Criterion) {
     // If this is slower than direct sink, BufWriter can only win by reducing lower-level writes.
     group.bench_function("bufwriter_sink_line", |b| {
         let mut writer = BufWriter::new(io::sink());
-
         b.iter(|| {
             writer
                 .write_all(black_box(CLEAN_FILE_LINE).as_bytes())
@@ -485,7 +483,6 @@ fn bench_std_stream_proxy(c: &mut Criterion) {
     // This is not an exact terminal benchmark, but it shows the order of magnitude for kernel writes.
     group.bench_function("direct_temp_file_line", |b| {
         let mut file = tempfile::tempfile().expect("failed to create benchmark temp file");
-
         b.iter(|| {
             file.write_all(black_box(CLEAN_FILE_LINE).as_bytes())
                 .expect("file write should not fail");
@@ -496,7 +493,6 @@ fn bench_std_stream_proxy(c: &mut Criterion) {
     // This models conservative stderr/error semantics where each line should be visible immediately.
     group.bench_function("direct_temp_file_flush_each_line", |b| {
         let mut file = tempfile::tempfile().expect("failed to create benchmark temp file");
-
         b.iter(|| {
             file.write_all(black_box(CLEAN_FILE_LINE).as_bytes())
                 .expect("file write should not fail");
@@ -509,7 +505,6 @@ fn bench_std_stream_proxy(c: &mut Criterion) {
     group.bench_function("bufwriter_temp_file_line", |b| {
         let file = tempfile::tempfile().expect("failed to create benchmark temp file");
         let mut writer = BufWriter::new(file);
-
         b.iter(|| {
             writer
                 .write_all(black_box(CLEAN_FILE_LINE).as_bytes())
@@ -522,7 +517,6 @@ fn bench_std_stream_proxy(c: &mut Criterion) {
     group.bench_function("bufwriter_temp_file_flush_each_line", |b| {
         let file = tempfile::tempfile().expect("failed to create benchmark temp file");
         let mut writer = BufWriter::new(file);
-
         b.iter(|| {
             writer
                 .write_all(black_box(CLEAN_FILE_LINE).as_bytes())
@@ -539,6 +533,7 @@ fn bench_channel_send(c: &mut Criterion) {
     let with_two_fields = make_log_line_with_two_fields();
     let with_fields = make_log_line_with_fields();
     let (tx, rx) = std::sync::mpsc::channel::<LogEvent>();
+
     let drain = thread::spawn(move || {
         while let Ok(event) = rx.recv() {
             black_box(event);
@@ -680,7 +675,6 @@ fn bench_producer_direct(c: &mut Criterion) {
     // 8-slot TLS cache can hold. This bounds the miss-heavy producer fallback path.
     group.bench_function("no_filter_info_12_targets_no_fields", |b| {
         let mut target_index = 0_usize;
-
         b.iter(|| {
             let target = COMPONENT_TARGETS_12[target_index];
             target_index += 1;

@@ -24,8 +24,8 @@ use crate::{
     config::{DydxDataClientConfig, DydxExecutionClientConfig},
 };
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl DydxDataClientConfig {
     /// Configuration for the dYdX data client.
     #[new]
@@ -48,8 +48,8 @@ impl DydxDataClientConfig {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl DydxExecutionClientConfig {
     /// Configuration for the dYdX execution client.
     #[new]

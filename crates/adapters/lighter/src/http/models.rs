@@ -19,10 +19,11 @@ use std::{collections::BTreeMap, str::FromStr};
 
 use nautilus_core::serialization::{
     deserialize_decimal, deserialize_decimal_from_str, deserialize_decimal_or_zero,
-    deserialize_optional_decimal,
+    deserialize_optional_decimal, deserialize_optional_decimal_from_str,
+    deserialize_optional_decimal_token,
 };
 use rust_decimal::Decimal;
-use serde::{Deserialize, Serialize, de};
+use serde::{Deserialize, Serialize, Serializer, de};
 use ustr::Ustr;
 use zeroize::ZeroizeOnDrop;
 
@@ -36,6 +37,21 @@ use crate::common::enums::{
 pub struct LighterResultCode {
     pub code: i32,
     pub message: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct LighterApiKeys {
+    pub code: i32,
+    pub message: Option<String>,
+    pub api_keys: Vec<LighterApiKey>,
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct LighterApiKey {
+    pub account_index: i64,
+    pub api_key_index: u8,
+    pub key_type: Option<u8>,
+    pub public_key: String,
 }
 
 /// Response payload of `GET /api/v1/nextNonce`.
@@ -52,6 +68,8 @@ pub struct LighterNextNonce {
 }
 
 /// Response payload of `GET /api/v1/tx`.
+///
+/// `queued_at` and `executed_at` use milliseconds. `transaction_time` uses microseconds.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LighterTx {
     pub code: i32,
@@ -65,6 +83,72 @@ pub struct LighterTx {
     pub account_index: i64,
     pub nonce: i64,
     pub api_key_index: u8,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_tx_metadata",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub transaction_index: Option<i64>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_tx_metadata",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub l1_address: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_tx_metadata",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub expire_at: Option<i64>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_tx_metadata",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub block_height: Option<i64>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_tx_metadata",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub queued_at: Option<i64>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_tx_metadata",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub executed_at: Option<i64>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_tx_metadata",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub sequence_index: Option<i64>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_tx_metadata",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub parent_hash: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_tx_metadata",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub transaction_time: Option<i64>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_tx_metadata",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub committed_at: Option<i64>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_tx_metadata",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub verified_at: Option<i64>,
 }
 
 /// One account row from `GET /api/v1/account`.
@@ -87,13 +171,15 @@ pub struct LighterAccountsResponse {
     pub total: i64,
     #[serde(default, deserialize_with = "deserialize_null_vec")]
     pub accounts: Vec<LighterAccountDetail>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
 }
 
 /// Response payload of `GET /api/v1/getMakerOnlyApiKeys`.
 ///
-/// Lighter restricts maker-only keys to the 0ms speed-bump lane (PostOnly
+/// Lighter restricts maker-only keys to the 0ms speed-bump lane (`PostOnly`
 /// creates, modifies on ALO orders, cancel / cancel-all). Any tx kind outside
-/// that allowlist - for example `ApproveIntegrator` (tx_type 45) - is rejected
+/// that allowlist - for example `ApproveIntegrator` (`tx_type` 45) - is rejected
 /// with venue code `62007`. The adapter pre-flights this endpoint before
 /// submitting the integrator auto-approval so it can skip the doomed tx with
 /// a clear log line instead of swallowing the misleading 62007.
@@ -138,6 +224,7 @@ impl LighterSendTxRequest {
         if let Some(price_protection) = self.price_protection {
             fields.push(("price_protection", price_protection.to_string()));
         }
+
         fields
     }
 }
@@ -196,6 +283,9 @@ pub struct LighterOrderBooks {
     pub order_books: Vec<LighterOrderBook>,
 }
 
+/// Market metadata shared by discovery and order book details.
+///
+/// Perpetual details retain open interest on [`LighterPerpOrderBookDetail`].
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct LighterOrderBook {
     pub symbol: Ustr,
@@ -219,6 +309,58 @@ pub struct LighterOrderBook {
     pub supported_size_decimals: u8,
     pub supported_price_decimals: u8,
     pub supported_quote_decimals: u8,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub default_price: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub end_timestamp: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fee_collector_account_index: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub is_frozen: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub is_maker_fee_enabled: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub is_taker_fee_enabled: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub market_deployer: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_optional_decimal_from_str",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub multiplier: Option<Decimal>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_optional_decimal_from_str",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub open_interest: Option<Decimal>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_optional_decimal_from_str",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub open_interest_limit: Option<Decimal>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_optional_decimal_from_str",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub open_interest_usd: Option<Decimal>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub operator_account_index: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub settlement_cap: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub settlement_price: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub settlement_type: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub start_timestamp: Option<i64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -233,7 +375,7 @@ pub struct LighterOrderBookDetails {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct LighterPerpOrderBookDetail {
-    #[serde(flatten)]
+    #[serde(flatten, serialize_with = "serialize_perp_order_book")]
     pub order_book: LighterOrderBook,
     pub size_decimals: u8,
     pub price_decimals: u8,
@@ -261,6 +403,40 @@ pub struct LighterPerpOrderBookDetail {
     pub daily_chart: BTreeMap<String, Decimal>,
     pub market_config: LighterMarketConfig,
     pub strategy_index: u8,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_optional_decimal_from_str",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub base_interest_rate: Option<Decimal>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_optional_decimal_from_str",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub funding_clamp_big: Option<Decimal>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_optional_decimal_from_str",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub funding_clamp_small: Option<Decimal>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub funding_premium_multiplier: Option<u16>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_optional_decimal_from_str",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub index_price: Option<Decimal>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_optional_decimal_from_str",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub mark_price: Option<Decimal>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub market_flags: Option<i64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -339,7 +515,7 @@ pub struct LighterOrderBookDepth {
 }
 
 /// A single book level returned by the order-book REST snapshot and the
-/// WebSocket ticker / order_book / order_book_depth frames.
+/// WebSocket ticker / `order_book` / `order_book_depth` frames.
 ///
 /// Lighter sends empty strings on the bid or ask side of a ticker frame when
 /// that side currently has no resting orders; [`deserialize_decimal_or_zero`]
@@ -391,6 +567,34 @@ pub struct LighterCandle {
     pub volume_quote: Decimal,
     #[serde(rename = "i")]
     pub last_trade_id: i64,
+    #[serde(
+        rename = "O",
+        default,
+        deserialize_with = "deserialize_optional_decimal_token",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub unadjusted_open: Option<Decimal>,
+    #[serde(
+        rename = "H",
+        default,
+        deserialize_with = "deserialize_optional_decimal_token",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub unadjusted_high: Option<Decimal>,
+    #[serde(
+        rename = "L",
+        default,
+        deserialize_with = "deserialize_optional_decimal_token",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub unadjusted_low: Option<Decimal>,
+    #[serde(
+        rename = "C",
+        default,
+        deserialize_with = "deserialize_optional_decimal_token",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub unadjusted_close: Option<Decimal>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -427,6 +631,10 @@ pub struct LighterTrade {
     #[serde(rename = "type")]
     pub trade_type: LighterTradeType,
     pub market_id: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub market_kind: Option<Ustr>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub market_symbol: Option<Ustr>,
     #[serde(deserialize_with = "deserialize_decimal_from_str")]
     pub size: Decimal,
     #[serde(deserialize_with = "deserialize_decimal_from_str")]
@@ -435,8 +643,12 @@ pub struct LighterTrade {
     pub usd_amount: Decimal,
     pub ask_id: i64,
     pub ask_id_str: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ask_order_version: Option<u64>,
     pub bid_id: i64,
     pub bid_id_str: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bid_order_version: Option<u64>,
     pub ask_client_id: i64,
     pub ask_client_id_str: Option<String>,
     pub bid_client_id: i64,
@@ -447,19 +659,35 @@ pub struct LighterTrade {
     pub block_height: i64,
     pub timestamp: i64,
     pub taker_fee: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub integrator_taker_fee: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub integrator_taker_fee_collector_index: Option<i64>,
     #[serde(default, deserialize_with = "deserialize_optional_decimal")]
     pub taker_position_size_before: Option<Decimal>,
     #[serde(default, deserialize_with = "deserialize_optional_decimal")]
     pub taker_entry_quote_before: Option<Decimal>,
     pub taker_initial_margin_fraction_before: Option<u16>,
     pub taker_position_sign_changed: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub taker_allocated_margin_usdc_before: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub taker_allocated_margin_usdc_after: Option<i64>,
     pub maker_fee: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub integrator_maker_fee: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub integrator_maker_fee_collector_index: Option<i64>,
     #[serde(default, deserialize_with = "deserialize_optional_decimal")]
     pub maker_position_size_before: Option<Decimal>,
     #[serde(default, deserialize_with = "deserialize_optional_decimal")]
     pub maker_entry_quote_before: Option<Decimal>,
     pub maker_initial_margin_fraction_before: Option<u16>,
     pub maker_position_sign_changed: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub maker_allocated_margin_usdc_before: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub maker_allocated_margin_usdc_after: Option<i64>,
     pub transaction_time: i64,
     #[serde(default, deserialize_with = "deserialize_optional_decimal")]
     pub ask_account_pnl: Option<Decimal>,
@@ -481,8 +709,14 @@ pub struct LighterOrder {
     pub order_index: i64,
     pub client_order_index: i64,
     pub order_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub order_version: Option<u64>,
     pub client_order_id: String,
     pub market_index: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub market_kind: Option<Ustr>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub market_symbol: Option<Ustr>,
     pub owner_account_index: i64,
     #[serde(deserialize_with = "deserialize_decimal_from_str")]
     pub initial_base_amount: Decimal,
@@ -521,11 +755,41 @@ pub struct LighterOrder {
     pub integrator_taker_fee: Decimal,
     #[serde(deserialize_with = "deserialize_decimal_or_zero")]
     pub integrator_maker_fee: Decimal,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub order_flags: Option<i64>,
     pub block_height: i64,
     pub timestamp: i64,
     pub created_at: i64,
     pub updated_at: i64,
     pub transaction_time: i64,
+}
+
+// Invalid metadata must not discard a receipt used for execution recovery
+pub(crate) fn deserialize_tx_metadata<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::de::DeserializeOwned,
+{
+    Ok(T::deserialize(serde_json::Value::deserialize(deserializer)?).ok())
+}
+
+fn serialize_perp_order_book<S>(
+    order_book: &LighterOrderBook,
+    serializer: S,
+) -> Result<S::Ok, S::Error>
+where
+    S: Serializer,
+{
+    // The perp detail owns the flattened open_interest key
+    if order_book.open_interest.is_none() {
+        return order_book.serialize(serializer);
+    }
+
+    LighterOrderBook {
+        open_interest: None,
+        ..order_book.clone()
+    }
+    .serialize(serializer)
 }
 
 #[derive(Deserialize)]
@@ -569,6 +833,7 @@ where
 #[cfg(test)]
 mod tests {
     use rstest::rstest;
+    use rust_decimal_macros::dec;
 
     use super::*;
 
@@ -591,9 +856,12 @@ mod tests {
         include_str!("../../test_data/http_order_book_depth_null.json");
     const HTTP_ORDERS: &str = include_str!("../../test_data/http_orders.json");
     const HTTP_CANDLES: &str = include_str!("../../test_data/http_candles.json");
+    const HTTP_CANDLES_UNADJUSTED: &str =
+        include_str!("../../test_data/http_candles_unadjusted.json");
     const HTTP_CANDLES_NULL: &str = include_str!("../../test_data/http_candles_null.json");
     const HTTP_FUNDINGS: &str = include_str!("../../test_data/http_fundings.json");
     const HTTP_ACCOUNT: &str = include_str!("../../test_data/http_account.json");
+    const HTTP_TX: &str = include_str!("../../test_data/http_tx.json");
     const HTTP_SEND_TX_WITH_HEADROOM: &str =
         include_str!("../../test_data/http_send_tx_with_headroom.json");
     const HTTP_SEND_TX_LEGACY: &str = include_str!("../../test_data/http_send_tx_legacy.json");
@@ -601,6 +869,49 @@ mod tests {
         include_str!("../../test_data/http_send_tx_batch_with_headroom.json");
     const HTTP_SEND_TX_BATCH_LEGACY: &str =
         include_str!("../../test_data/http_send_tx_batch_legacy.json");
+
+    #[rstest]
+    fn test_tx_retains_lifecycle_metadata() {
+        let tx: LighterTx = serde_json::from_str(HTTP_TX).unwrap();
+
+        assert_eq!(tx.transaction_index, Some(13));
+        assert_eq!(
+            tx.l1_address.as_deref(),
+            Some("0x000000000000000000000000000000000000abcd")
+        );
+        assert_eq!(tx.expire_at, Some(1_700_000_995_001));
+        assert_eq!(tx.block_height, Some(1_500_002));
+        assert_eq!(tx.queued_at, Some(1_699_999_990_003));
+        assert_eq!(tx.executed_at, Some(1_700_000_000_005));
+        assert_eq!(tx.sequence_index, Some(9_007_199_254_740_993));
+        assert_eq!(tx.parent_hash.as_deref(), Some(""));
+        assert_eq!(tx.transaction_time, Some(1_700_000_000_005_019));
+        assert_eq!(tx.committed_at, Some(1_700_000_001_000));
+        assert_eq!(tx.verified_at, Some(0));
+        assert_eq!(
+            serde_json::to_value(tx).unwrap(),
+            serde_json::from_str::<serde_json::Value>(HTTP_TX).unwrap()
+        );
+    }
+
+    #[rstest]
+    fn test_tx_ignores_invalid_optional_metadata() {
+        let mut value: serde_json::Value = serde_json::from_str(HTTP_TX).unwrap();
+        value["transaction_index"] = "13".into();
+        value["parent_hash"] = 4.into();
+        value["committed_at"] = serde_json::Value::Null;
+        value.as_object_mut().unwrap().remove("executed_at");
+
+        let tx: LighterTx = serde_json::from_value(value).unwrap();
+
+        assert_eq!(tx.hash, "abc123");
+        assert_eq!(tx.status, LighterTxStatus::Executed);
+        assert_eq!(tx.transaction_index, None);
+        assert_eq!(tx.parent_hash, None);
+        assert_eq!(tx.committed_at, None);
+        assert_eq!(tx.executed_at, None);
+        assert_eq!(tx.verified_at, Some(0));
+    }
 
     #[rstest]
     fn test_account_response_deserializes_live_shape() {
@@ -705,6 +1016,132 @@ mod tests {
     }
 
     #[rstest]
+    fn test_market_wire_metadata_is_retained_in_summaries_and_details() {
+        let market_fields = serde_json::json!({
+            "created_at": "2026-01-02T03:04:05Z",
+            "default_price": 37,
+            "end_timestamp": 1_800_000_001,
+            "fee_collector_account_index": 281_474_976_710_654_i64,
+            "is_frozen": true,
+            "is_maker_fee_enabled": false,
+            "is_taker_fee_enabled": true,
+            "market_deployer": "0x000000000000000000000000000000000000abcd",
+            "multiplier": "1.0123456789012345678901234567",
+            "open_interest": "11.25",
+            "open_interest_limit": "72057594037927936.012345678901",
+            "open_interest_usd": "12.5317",
+            "operator_account_index": 343_597_383_691_i64,
+            "outcome": 2,
+            "settlement_cap": 100,
+            "settlement_price": 62,
+            "settlement_type": 1,
+            "start_timestamp": 1_799_999_999,
+        });
+        let mut books: serde_json::Value = serde_json::from_str(HTTP_ORDER_BOOKS).unwrap();
+        let mut details: serde_json::Value =
+            serde_json::from_str(HTTP_ORDER_BOOK_DETAILS_WIDENED_IDS).unwrap();
+
+        for (name, value) in market_fields.as_object().unwrap() {
+            books["order_books"][0][name] = value.clone();
+            details["order_book_details"][0][name] = value.clone();
+            details["spot_order_book_details"][0][name] = value.clone();
+        }
+
+        let perp = &mut details["order_book_details"][0];
+        perp["open_interest"] = serde_json::json!(23.125);
+        perp["base_interest_rate"] = "0.0001".into();
+        perp["funding_clamp_big"] = "0.008".into();
+        perp["funding_clamp_small"] = "0.0015".into();
+        perp["funding_premium_multiplier"] = 150_u16.into();
+        perp["index_price"] = "1301.12345678901234567890123".into();
+        perp["mark_price"] = "1302.25".into();
+        perp["market_flags"] = 9_007_199_254_740_993_i64.into();
+
+        let books: LighterOrderBooks = serde_json::from_value(books).unwrap();
+        let details: LighterOrderBookDetails = serde_json::from_value(details).unwrap();
+        let perp = &details.order_book_details[0];
+        let spot = &details.spot_order_book_details[0];
+        for market in [&books.order_books[0], &perp.order_book, &spot.order_book] {
+            assert_eq!(market.created_at.as_deref(), Some("2026-01-02T03:04:05Z"));
+            assert_eq!(market.default_price, Some(37));
+            assert_eq!(market.end_timestamp, Some(1_800_000_001));
+            assert_eq!(
+                market.fee_collector_account_index,
+                Some(281_474_976_710_654)
+            );
+            assert_eq!(market.is_frozen, Some(true));
+            assert_eq!(market.is_maker_fee_enabled, Some(false));
+            assert_eq!(market.is_taker_fee_enabled, Some(true));
+            assert_eq!(
+                market.market_deployer.as_deref(),
+                Some("0x000000000000000000000000000000000000abcd"),
+            );
+            assert_eq!(
+                market.multiplier,
+                Some(dec!(1.0123456789012345678901234567))
+            );
+            assert_eq!(
+                market.open_interest_limit,
+                Some(dec!(72057594037927936.012345678901))
+            );
+            assert_eq!(market.open_interest_usd, Some(dec!(12.5317)));
+            assert_eq!(market.operator_account_index, Some(343_597_383_691));
+            assert_eq!(market.outcome, Some(2));
+            assert_eq!(market.settlement_cap, Some(100));
+            assert_eq!(market.settlement_price, Some(62));
+            assert_eq!(market.settlement_type, Some(1));
+            assert_eq!(market.start_timestamp, Some(1_799_999_999));
+        }
+
+        assert_eq!(books.order_books[0].open_interest, Some(dec!(11.25)));
+        assert_eq!(spot.order_book.open_interest, Some(dec!(11.25)));
+        assert_eq!(perp.order_book.open_interest, None);
+        assert_eq!(perp.open_interest, dec!(23.125));
+        assert_eq!(perp.base_interest_rate, Some(dec!(0.0001)));
+        assert_eq!(perp.funding_clamp_big, Some(dec!(0.008)));
+        assert_eq!(perp.funding_clamp_small, Some(dec!(0.0015)));
+        assert_eq!(perp.funding_premium_multiplier, Some(150));
+        assert_eq!(perp.index_price, Some(dec!(1301.12345678901234567890123)));
+        assert_eq!(perp.mark_price, Some(dec!(1302.25)));
+        assert_eq!(perp.market_flags, Some(9_007_199_254_740_993));
+
+        let mut with_both = perp.clone();
+        with_both.order_book.open_interest = Some(dec!(11.25));
+        let serialized = serde_json::to_string(&with_both).unwrap();
+        assert_eq!(serialized.matches("\"open_interest\":").count(), 1);
+        assert_eq!(
+            serde_json::from_str::<LighterPerpOrderBookDetail>(&serialized).unwrap(),
+            *perp
+        );
+    }
+
+    #[rstest]
+    fn test_candles_retains_unadjusted_prices_at_source_precision() {
+        let candles: LighterCandles = serde_json::from_str(HTTP_CANDLES_UNADJUSTED).unwrap();
+        let candle = &candles.candles[0];
+
+        assert_eq!(candle.open, dec!(2361.11));
+        assert_eq!(
+            candle.unadjusted_open,
+            Some(dec!(1.0123456789012345678901234567))
+        );
+        assert_eq!(
+            candle.unadjusted_high,
+            Some(dec!(2.0123456789012345678901234567))
+        );
+        assert_eq!(candle.unadjusted_low, Some(Decimal::ZERO));
+        assert_eq!(
+            candle.unadjusted_close,
+            Some(dec!(1.5123456789012345678901234567))
+        );
+        let serialized = serde_json::to_value(candle).unwrap();
+        assert_eq!(serialized["O"], "1.0123456789012345678901234567");
+        assert_eq!(serialized["H"], "2.0123456789012345678901234567");
+        assert_eq!(serialized["L"], "0");
+        assert_eq!(serialized["C"], "1.5123456789012345678901234567");
+    }
+
+    #[rstest]
     fn test_order_book_details_deserializes_live_shape() {
         let details: LighterOrderBookDetails =
             serde_json::from_str(HTTP_ORDER_BOOK_DETAILS).unwrap();
@@ -783,6 +1220,27 @@ mod tests {
     }
 
     #[rstest]
+    #[case(None, None)]
+    #[case(Some(31), Some(72))]
+    fn test_trade_preserves_order_versions(#[case] ask: Option<u64>, #[case] bid: Option<u64>) {
+        let mut wire: serde_json::Value = serde_json::from_str(HTTP_RECENT_TRADES).unwrap();
+        if let (Some(ask), Some(bid)) = (ask, bid) {
+            wire["trades"][0]["ask_order_version"] = serde_json::json!(ask);
+            wire["trades"][0]["bid_order_version"] = serde_json::json!(bid);
+        }
+
+        let trades: LighterTrades = serde_json::from_value(wire.clone()).unwrap();
+
+        assert_eq!(trades.trades[0].ask_order_version, ask);
+        assert_eq!(trades.trades[0].bid_order_version, bid);
+        let encoded = serde_json::to_value(&trades.trades[0]).unwrap();
+
+        for key in ["ask_order_version", "bid_order_version"] {
+            assert_eq!(encoded.get(key), wire["trades"][0].get(key));
+        }
+    }
+
+    #[rstest]
     fn test_recent_trades_deserializes_null_trades_as_empty() {
         let trades: LighterTrades = serde_json::from_str(HTTP_RECENT_TRADES_NULL).unwrap();
 
@@ -812,6 +1270,10 @@ mod tests {
         assert_eq!(candles.candles[0].close, Decimal::new(236_131, 2));
         assert_eq!(candles.candles[0].volume_base, Decimal::new(12_345, 4));
         assert_eq!(candles.candles[0].last_trade_id, 19_211_490_282);
+        assert_eq!(candles.candles[0].unadjusted_open, None);
+        assert_eq!(candles.candles[0].unadjusted_high, None);
+        assert_eq!(candles.candles[0].unadjusted_low, None);
+        assert_eq!(candles.candles[0].unadjusted_close, None);
     }
 
     #[rstest]
@@ -846,6 +1308,7 @@ mod tests {
 
         let missing: LighterCandle = serde_json::from_value(missing).unwrap();
         let null: LighterCandle = serde_json::from_value(null).unwrap();
+
         let value_for = |candle: &LighterCandle| match field {
             "o" => candle.open,
             "h" => candle.high,
@@ -966,6 +1429,26 @@ mod tests {
         assert_eq!(orders.orders[0].trigger_status, LighterTriggerStatus::Na);
         assert_eq!(orders.orders[0].side, Some(LighterOrderSide::Sell));
         assert!(orders.orders[0].is_ask);
+    }
+
+    #[rstest]
+    #[case(None)]
+    #[case(Some(173))]
+    fn test_order_preserves_order_version(#[case] version: Option<u64>) {
+        let mut wire: serde_json::Value = serde_json::from_str(HTTP_ORDERS).unwrap();
+        if let Some(version) = version {
+            wire["orders"][0]["order_version"] = serde_json::json!(version);
+        }
+
+        let orders: LighterOrders = serde_json::from_value(wire.clone()).unwrap();
+
+        assert_eq!(orders.orders[0].order_version, version);
+        assert_eq!(
+            serde_json::to_value(&orders.orders[0])
+                .unwrap()
+                .get("order_version"),
+            wire["orders"][0].get("order_version"),
+        );
     }
 
     #[rstest]

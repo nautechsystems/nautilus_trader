@@ -84,7 +84,10 @@ use crate::{
     },
     websocket::{
         dispatch::{self, OrderIdentity, WsDispatchState},
-        futures::{client::KrakenFuturesWebSocketClient, messages::KrakenFuturesWsMessage},
+        futures::{
+            client::{FuturesExecutionMessage, KrakenFuturesWebSocketClient},
+            messages::KrakenFuturesWsMessage,
+        },
     },
 };
 
@@ -409,11 +412,12 @@ impl KrakenFuturesExecutionClient {
         });
     }
 
-    fn spawn_message_handler(&mut self) -> anyhow::Result<()> {
-        let mut rx = self
-            .ws
-            .take_output_rx()
-            .context("Failed to take futures WebSocket output receiver")?;
+    fn spawn_message_handler(
+        &self,
+        mut rx: tokio::sync::mpsc::UnboundedReceiver<FuturesExecutionMessage>,
+    ) -> anyhow::Result<()> {
+        self.ws_dispatch_state.invalidate_delta_links();
+
         let emitter = self.emitter.clone();
         let instruments = self.instruments.clone();
         let truncated_id_map = self.truncated_id_map.clone();
@@ -465,7 +469,7 @@ impl KrakenFuturesExecutionClient {
 
     #[expect(clippy::too_many_arguments)]
     fn handle_ws_message(
-        msg: KrakenFuturesWsMessage,
+        msg: FuturesExecutionMessage,
         emitter: &ExecutionEventEmitter,
         dispatch_state: &Arc<WsDispatchState>,
         instruments: &Arc<AtomicMap<InstrumentId, InstrumentAny>>,
@@ -478,9 +482,9 @@ impl KrakenFuturesExecutionClient {
     ) {
         let ts_init = clock.get_time_ns();
 
-        match msg {
+        match msg.message {
             KrakenFuturesWsMessage::OpenOrdersDelta(delta) => {
-                dispatch::futures::open_orders_delta(
+                dispatch::futures::open_orders_delta_with_fills_ready(
                     &delta,
                     dispatch_state,
                     emitter,
@@ -491,6 +495,7 @@ impl KrakenFuturesExecutionClient {
                     venue_order_qty,
                     account_id,
                     ts_init,
+                    msg.fills_ready,
                 );
             }
             KrakenFuturesWsMessage::OpenOrdersCancel(cancel) => {
@@ -522,6 +527,8 @@ impl KrakenFuturesExecutionClient {
                 log::debug!("Received challenge: length={}", challenge.len());
             }
             KrakenFuturesWsMessage::Reconnected => {
+                dispatch_state.invalidate_delta_links();
+
                 log::info!("Futures execution WebSocket reconnected");
             }
             KrakenFuturesWsMessage::Ticker(_)
@@ -777,8 +784,9 @@ impl ExecutionClient for KrakenFuturesExecutionClient {
         });
 
         let session_result = async {
-            self.ws
-                .connect()
+            let rx = self
+                .ws
+                .connect_execution()
                 .await
                 .context("Failed to connect futures WebSocket")?;
             self.ws
@@ -806,7 +814,7 @@ impl ExecutionClient for KrakenFuturesExecutionClient {
             self.emitter.send_account_state(account_state);
             self.await_account_registered(30.0).await?;
 
-            self.spawn_message_handler()?;
+            self.spawn_message_handler(rx)?;
 
             self.ws
                 .subscribe_executions()

@@ -194,13 +194,27 @@ mod tests {
     }
 
     #[rstest]
+    fn test_from_str_without_separator_returns_typed_error() {
+        let error = "BROKER".parse::<AccountId>().unwrap_err();
+
+        assert_eq!(
+            error,
+            CorrectnessError::MissingSubstring {
+                param: "value".to_owned(),
+                pattern: "-".to_owned(),
+                value: "BROKER".to_owned(),
+            }
+        );
+    }
+
+    #[rstest]
     #[case("-123456", "`value` issuer part (before '-') cannot be empty")]
     #[case("IB-", "`value` account part (after '-') cannot be empty")]
-    fn test_new_checked_with_empty_component_returns_typed_error(
+    fn test_from_str_with_empty_component_returns_typed_error(
         #[case] value: &str,
         #[case] expected: &str,
     ) {
-        let error = AccountId::new_checked(value).unwrap_err();
+        let error = value.parse::<AccountId>().unwrap_err();
 
         assert_eq!(
             error,

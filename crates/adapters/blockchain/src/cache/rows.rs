@@ -200,10 +200,10 @@ pub(crate) fn parse_cached_block_timestamp(value: &str) -> Result<UnixNanos, Par
     Ok(UnixNanos::from(timestamp))
 }
 
-/// Transforms a database row from the pool events UNION query into a DexPoolData enum variant.
+/// Transforms a database row from the pool events UNION query into a `DexPoolData` enum variant.
 ///
-/// This function directly processes a PostgreSQL row and creates the appropriate DexPoolData
-/// variant based on the event_type discriminator field, using the provided context.
+/// This function directly processes a PostgreSQL row and creates the appropriate `DexPoolData`
+/// variant based on the `event_type` discriminator field, using the provided context.
 ///
 /// # Errors
 ///

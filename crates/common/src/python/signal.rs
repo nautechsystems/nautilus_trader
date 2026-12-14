@@ -19,8 +19,8 @@ use ustr::Ustr;
 
 use crate::signal::Signal;
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl Signal {
     /// Represents a generic signal.
     #[new]

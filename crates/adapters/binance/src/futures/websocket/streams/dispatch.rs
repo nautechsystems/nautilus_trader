@@ -1086,7 +1086,7 @@ fn parse_optional_positive_price_at_precision(raw: &str, precision: u8) -> Optio
     Price::from_decimal_dp(decimal, precision).ok()
 }
 
-/// TRADE_LITE variant of [`emit_order_delta_if_changed`]. TRADE_LITE messages
+/// `TRADE_LITE` variant of [`emit_order_delta_if_changed`]. `TRADE_LITE` messages
 /// carry `q` and `p` only (no stop price), so this detects venue-side qty
 /// deltas (reduce-only auto-reduction) and price deltas (priceMatch) before
 /// the fill.
@@ -1188,12 +1188,12 @@ fn refresh_identity(
     }
 }
 
-/// Dispatches a TRADE_LITE fill.
+/// Dispatches a `TRADE_LITE` fill.
 ///
-/// TRADE_LITE carries the subset of fields needed to emit `OrderFilled`:
+/// `TRADE_LITE` carries the subset of fields needed to emit `OrderFilled`:
 /// no commission, position side, or reduce-only flag. Tracked orders emit
 /// `OrderFilled`; untracked orders are skipped (the matching full
-/// ORDER_TRADE_UPDATE will provide a proper reconciliation report).
+/// `ORDER_TRADE_UPDATE` will provide a proper reconciliation report).
 #[expect(clippy::too_many_arguments)]
 pub(crate) fn dispatch_trade_lite(
     msg: &BinanceFuturesTradeLiteMsg,

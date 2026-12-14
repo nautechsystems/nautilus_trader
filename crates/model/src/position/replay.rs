@@ -66,6 +66,7 @@ impl PositionReplayEvents {
         // Keep the derived state out of the container until the append is complete
         let index = self.index.take();
         self.events.push(event);
+
         if let Some(mut index) = index {
             index.record(self.events.len() - 1, &self.events);
             self.index = OnceLock::from(index);
@@ -86,6 +87,7 @@ impl PositionReplayEvents {
             for event_index in 0..self.events.len() {
                 index.record(event_index, &self.events);
             }
+
             index
         })
     }
@@ -200,8 +202,10 @@ mod tests {
 
     use super::*;
     use crate::{
+        enums::OrderSide,
         events::order::spec::OrderFilledSpec,
-        identifiers::ClientOrderId,
+        identifiers::{ClientOrderId, PositionId},
+        instruments::{Instrument, InstrumentAny, stubs::audusd_sim},
         position::Position,
         stubs::stub_position_long,
         types::{Price, Quantity},
@@ -234,6 +238,7 @@ mod tests {
             let id = TradeId::from(format!("T-{trade}"));
             assert_eq!(events.has_trade_id(id), prices.contains_key(&id));
         }
+
         assert_eq!(events.has_price_restatement(), restated);
     }
 
@@ -312,16 +317,19 @@ mod tests {
     fn test_panicking_mutation_and_partial_extend_remain_consistent() {
         let mut events: PositionReplayEvents = vec![event(0, 1), event(0, 2)].into();
         assert!(events.has_price_restatement());
+
         let result = catch_unwind(AssertUnwindSafe(|| {
             events.retain_mut(|item| {
                 *item = event(2, 1);
                 panic!("edit interrupted");
             });
         }));
+
         assert!(result.is_err());
         assert!(events.index.get().is_none());
         assert_matches_scan(&events);
         let index = std::ptr::from_ref(events.index());
+
         let result = catch_unwind(AssertUnwindSafe(|| {
             let mut count = 0;
             events.extend(std::iter::from_fn(|| {
@@ -330,6 +338,7 @@ mod tests {
                 Some(event(3, count))
             }));
         }));
+
         assert!(result.is_err());
         assert_eq!(std::ptr::from_ref(events.index()), index);
         assert_matches_scan(&events);
@@ -341,9 +350,11 @@ mod tests {
         let mut events: PositionReplayEvents = vec![event(0, 1)].into();
         assert_matches_scan(&events);
         let mut invalid = event(0, 2);
+
         let PositionReplayEvent::Filled(fill) = &mut invalid else {
             unreachable!();
         };
+
         // Public precision can bypass Price's checked constructors
         fill.last_px.precision = u8::MAX;
 
@@ -389,10 +400,12 @@ mod tests {
         assert_eq!(std::ptr::from_ref(next.replay_events.index()), old_index);
         assert!(next.has_replay_trade_id(old_trade));
         assert!(next.has_replay_trade_id(TradeId::from("T-8")));
+
         for snapshot in [next.clone_without_events(), next.clone_for_snapshot()] {
             assert!(snapshot.replay_events.is_empty());
             assert!(snapshot.replay_events.index.get().is_none());
         }
+
         let before = serde_json::to_value(&next).unwrap();
         let mut fill = next.events[0].clone();
         fill.trade_id = TradeId::from("INVALID");
@@ -433,6 +446,82 @@ mod tests {
         assert!(stub_position_long.has_replay_trade_id(other.trade_id));
         assert!(!stub_position_long.requires_replay_state());
         assert!(!stub_position_long.replay_events.has_price_restatement());
+    }
+
+    #[rstest]
+    #[case::json_cold(false, false)]
+    #[case::json_warm(false, true)]
+    #[case::msgpack_cold(true, false)]
+    #[case::msgpack_warm(true, true)]
+    fn test_carried_restatement_survives_recovery_and_further_fill(
+        #[case] messagepack: bool,
+        #[case] warm_after_reload: bool,
+    ) {
+        let instrument = InstrumentAny::CurrencyPair(audusd_sim());
+        let position_id = PositionId::from("RECOVERY");
+
+        let fill = |name: &str, side, price: &str| {
+            OrderFilledSpec::builder()
+                .instrument_id(instrument.id())
+                .client_order_id(ClientOrderId::from(format!("O-{name}")))
+                .trade_id(TradeId::from(format!("T-{name}")))
+                .position_id(position_id)
+                .order_side(side)
+                .last_qty(Quantity::from(1))
+                .last_px(Price::from(price))
+                .build()
+        };
+
+        let opening = fill("OPEN", OrderSide::Buy, "1.00000");
+        let mut position = Position::new(&instrument, opening.clone());
+        // Warm the index before the restatement updates it
+        assert!(position.has_replay_trade_id(opening.trade_id));
+        let mut correction = opening.clone();
+        correction.event_id = UUID4::new();
+        correction.last_px = Price::from("0.90000");
+        position.try_apply(&correction).unwrap();
+        assert_eq!(position.avg_px_open, correction.last_px.as_decimal());
+
+        position
+            .try_apply(&fill("CLOSE", OrderSide::Sell, "1.10000"))
+            .unwrap();
+        let reopening = fill("REOPEN", OrderSide::Buy, "1.20000");
+        position.try_apply(&reopening).unwrap();
+
+        assert_eq!(position.events, [reopening]);
+        assert!(position.requires_replay_state());
+        assert!(position.has_replay_trade_id(opening.trade_id));
+
+        let mut recovered: Position = if messagepack {
+            rmp_serde::from_slice(&rmp_serde::to_vec_named(&position).unwrap()).unwrap()
+        } else {
+            serde_json::from_slice(&serde_json::to_vec(&position).unwrap()).unwrap()
+        };
+
+        assert!(recovered.replay_events.index.get().is_none());
+
+        if warm_after_reload {
+            assert!(recovered.requires_replay_state());
+            assert!(recovered.has_replay_trade_id(opening.trade_id));
+        }
+
+        assert!(recovered.replay_events.iter().any(|event| {
+            matches!(event, PositionReplayEvent::Filled(fill) if fill == &correction)
+        }));
+
+        let further = fill("FURTHER", OrderSide::Buy, "1.40000");
+        position.try_apply(&further).unwrap();
+        recovered.try_apply(&further).unwrap();
+
+        assert_eq!(recovered.quantity, Quantity::from(2));
+        assert_eq!(recovered.avg_px_open, Price::from("1.30000").as_decimal());
+        assert!(recovered.requires_replay_state());
+        assert!(recovered.has_replay_trade_id(opening.trade_id));
+        assert!(recovered.has_replay_trade_id(further.trade_id));
+        assert_eq!(
+            serde_json::to_value(&recovered).unwrap(),
+            serde_json::to_value(&position).unwrap()
+        );
     }
 
     proptest! {

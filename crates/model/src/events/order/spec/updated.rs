@@ -62,6 +62,7 @@ impl<S: order_updated_spec_builder::IsComplete> OrderUpdatedSpecBuilder<S> {
     #[must_use]
     pub fn build(self) -> OrderUpdated {
         let spec = self.into_spec();
+
         OrderUpdated::new(
             spec.trader_id,
             spec.strategy_id,

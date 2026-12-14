@@ -57,6 +57,7 @@ impl<S: order_cancel_rejected_spec_builder::IsComplete> OrderCancelRejectedSpecB
     #[must_use]
     pub fn build(self) -> OrderCancelRejected {
         let spec = self.into_spec();
+
         OrderCancelRejected::new(
             spec.trader_id,
             spec.strategy_id,

@@ -4208,6 +4208,96 @@ fn test_book_pipeline_waits_for_final_partition(
 }
 
 #[rstest]
+fn test_book_pipeline_sorts_partition_before_snapshot_replay(
+    audusd_sim: CurrencyPair,
+    stub_msgbus: Rc<RefCell<MessageBus>>,
+    clock: Rc<RefCell<VirtualClock>>,
+    cache: Rc<RefCell<Cache>>,
+    client_id: ClientId,
+) {
+    let _ = stub_msgbus;
+    let instrument_id = audusd_sim.id;
+    let sibling_id = InstrumentId::from("GBP/USD.SIM");
+    cache
+        .borrow_mut()
+        .add_instrument(InstrumentAny::CurrencyPair(audusd_sim))
+        .unwrap();
+    let mut engine = DataEngine::new(clock, cache, None);
+    let root = UUID4::new();
+    let child = UUID4::new();
+    let start = UnixNanos::from(1_000);
+
+    let request = RequestBookDeltas::new(
+        instrument_id,
+        Some(start.to_datetime_utc()),
+        None,
+        None,
+        Some(client_id),
+        root,
+        UnixNanos::from(3_000),
+        None,
+    );
+
+    engine.new_request_pipeline(RequestCommand::BookDeltas(request), 1);
+    engine.register_request_pipeline_leg(child, root);
+    let (handler, saver) = get_typed_message_saving_handler::<DataResponseEnvelope>(None);
+    msgbus::register_response_handler(&root, handler);
+
+    let f_last = RecordFlag::F_LAST as u8;
+    let mut midnight = OrderBookDelta::clear(instrument_id, 0, 0.into(), 0.into());
+    midnight.flags |= f_last;
+    let mut before = delta_with_flag(instrument_id, 500, f_last);
+    before.sequence = 7;
+    let open = delta_with_flag(instrument_id, 1_500, 0);
+    let close = delta_with_flag(instrument_id, 1_500, f_last);
+    let later = delta_with_flag(instrument_id, 2_000, f_last);
+    let sibling = delta_with_flag(sibling_id, 1_800, f_last);
+
+    engine.response_envelope(DataResponseEnvelope::new(
+        leg_book_deltas_response(
+            child,
+            instrument_id,
+            client_id,
+            vec![midnight, later, before, open, close],
+        ),
+        false,
+        None,
+    ));
+    engine.response_envelope(DataResponseEnvelope::new(
+        leg_book_deltas_response(child, sibling_id, client_id, vec![sibling]),
+        true,
+        None,
+    ));
+
+    let delivered = delivered_book_deltas(&saver);
+
+    let [partition, sibling_partition, terminal] = delivered.as_slice() else {
+        panic!("expected two partitions and a terminal envelope");
+    };
+
+    let [clear, replayed, forwarded @ ..] = partition.as_slice() else {
+        panic!("expected a rebuilt snapshot and its trailing deltas");
+    };
+
+    assert_eq!(
+        *clear,
+        OrderBookDelta::clear(instrument_id, before.sequence, start, start)
+    );
+    assert_eq!(replayed.flags, RecordFlag::F_SNAPSHOT as u8 | f_last);
+    assert_eq!(replayed.ts_event, start);
+    assert_eq!(replayed.ts_init, start);
+    assert_eq!(replayed.order.price, before.order.price);
+    assert_eq!(replayed.order.size, before.order.size);
+    assert_eq!(replayed.order.side, before.order.side);
+    assert_eq!(forwarded, &[open, close, later]);
+    assert_eq!(sibling_partition.as_slice(), &[sibling]);
+    assert!(terminal.is_empty());
+    let envelopes = saver.get_messages();
+    assert!(envelopes[2].completed());
+    assert_eq!(envelopes[2].failure_reason(), None);
+}
+
+#[rstest]
 fn test_book_pipeline_fails_request_when_snapshot_replay_cannot_rebuild_book(
     audusd_sim: CurrencyPair,
     stub_msgbus: Rc<RefCell<MessageBus>>,

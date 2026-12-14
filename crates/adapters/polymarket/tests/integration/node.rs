@@ -178,6 +178,7 @@ fn build_node_with_execution_config(
         delay_post_stop: Duration::from_millis(50),
         ..Default::default()
     };
+
     let node = LiveNodeBuilder::from_config(config)
         .unwrap()
         .with_name(name)
@@ -612,6 +613,7 @@ async fn node_boots_connects_and_stops_clean() {
             DEADLINE,
         )
         .await;
+
         stop_handle.stop();
     });
 
@@ -718,6 +720,7 @@ async fn cancel_routes_through_node() {
             DEADLINE,
         )
         .await;
+
         driver_state
             .feed_user("ws_user_order_cancellation.json")
             .await;

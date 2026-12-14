@@ -288,6 +288,7 @@ impl Instrument for CurrencyPair {
     fn settlement_currency(&self) -> Currency {
         self.quote_currency
     }
+
     fn isin(&self) -> Option<Ustr> {
         None
     }

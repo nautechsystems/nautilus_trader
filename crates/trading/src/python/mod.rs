@@ -25,6 +25,8 @@ pub mod controller;
 pub mod sessions;
 pub mod strategy;
 
+mod delivery;
+
 #[cfg(feature = "examples")]
 mod examples;
 

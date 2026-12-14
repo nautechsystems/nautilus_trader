@@ -21,7 +21,10 @@ mod factories;
 use std::sync::OnceLock;
 
 use nautilus_common::factories::{ClientConfig, DataClientFactory, ExecutionClientFactory};
-use nautilus_core::python::{to_pyruntime_err, to_pyvalue_err};
+use nautilus_core::{
+    python::{to_pyruntime_err, to_pyvalue_err},
+    register_pyo3_constants,
+};
 use nautilus_system::get_global_pyo3_registry;
 use pyo3::prelude::*;
 
@@ -93,9 +96,13 @@ fn extract_kalshi_exec_config(
 /// Returns an error if a binding or extractor fails to register.
 #[pymodule]
 pub fn kalshi(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add(stringify!(KALSHI), KALSHI)?;
-    m.add(stringify!(KALSHI_CLIENT_ID), *KALSHI_CLIENT_ID)?;
-    m.add(stringify!(KALSHI_VENUE), *KALSHI_VENUE)?;
+    register_pyo3_constants!(
+        "nautilus_trader.adapters.kalshi",
+        m,
+        KALSHI,
+        KALSHI_CLIENT_ID = *KALSHI_CLIENT_ID,
+        KALSHI_VENUE = *KALSHI_VENUE,
+    );
     m.add_class::<KalshiEnvironment>()?;
     m.add_class::<KalshiDataClientConfig>()?;
     m.add_class::<KalshiDataClientFactory>()?;

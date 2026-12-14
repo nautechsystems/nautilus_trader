@@ -207,6 +207,7 @@ async fn run_scenario(mode: CollectionMode, orders: usize, cycles: usize, sample
                 UnixNanos::from(due.duration_since(origin).as_nanos() as u64),
                 UnixNanos::from(origin.elapsed().as_nanos() as u64),
             );
+
             sender.send(DataEvent::Data(Data::Trade(trade))).unwrap();
         }
     });

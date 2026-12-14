@@ -20,8 +20,8 @@ determines whether fills share a net position or stay in separate hedged positio
 
 The system opens a position on the first fill:
 
-- **NETTING OMS**: Opens on the first fill for an instrument and strategy. The position uses the
-  deterministic ID `{instrument_id}-{strategy_id}`.
+- **NETTING OMS**: Opens on the first fill for an instrument and strategy. Strategy positions use
+  the ID `{instrument_id}-{strategy_id}`. New unclaimed `EXTERNAL` positions use an account-scoped ID.
 - **HEDGING OMS**: Opens on first fill for a new `position_id` (multiple positions per instrument).
 
 A position tracks:
@@ -57,6 +57,18 @@ A position closes when the **net quantity becomes zero** (`FLAT`). At closure:
   the closed state to preserve historical PnL (see [Position snapshotting](#position-snapshotting)).
 
 ### Settlement at contract expiration
+
+Settlement can cover all accounts holding an instrument or a single account. Both paths use the same
+position accounting.
+
+```mermaid
+flowchart LR
+    Close["InstrumentClose<br/>CONTRACT_EXPIRED"] --> All["All accounts"]
+    Delivery["OptionDelivery"] --> Account["Reported account"]
+    Report["FillReport<br/>is_settlement = true"] --> Account
+    All --> Settle["Close positions<br/>and realize PnL"]
+    Account --> Settle
+```
 
 In a live node, an `InstrumentClose` of type `CONTRACT_EXPIRED` settles binary option positions only on venues
 served by the node's execution clients. Under that condition, it settles each open position in that instrument

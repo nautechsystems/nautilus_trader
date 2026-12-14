@@ -265,19 +265,26 @@ where
     /// If the key already exists, the value is updated (no eviction occurs).
     /// If the cache is at capacity and the key is new, the oldest entry is evicted.
     pub fn insert(&mut self, key: K, value: V) {
+        self.insert_with_eviction(key, value);
+    }
+
+    pub(super) fn insert_with_eviction(&mut self, key: K, value: V) -> Option<V> {
         if self.index.contains_key(&key) {
             self.index.insert(key, value);
-            return;
+            return None;
         }
 
-        if self.order.len() == N
-            && let Some(evicted) = self.order.pop_back()
-        {
-            self.index.remove(&evicted);
-        }
+        let evicted = if self.order.len() == N {
+            self.order
+                .pop_back()
+                .and_then(|key| self.index.remove(&key))
+        } else {
+            None
+        };
 
         self.order.push_front(key.clone());
         self.index.insert(key, value);
+        evicted
     }
 
     /// Removes a key from the cache, returning the value if present.
@@ -624,7 +631,6 @@ mod tests {
     fn test_map_get_mut() {
         let mut cache: FifoCacheMap<u32, String, 4> = FifoCacheMap::new();
         cache.insert(1, "one".to_string());
-
         if let Some(value) = cache.get_mut(&1) {
             value.push_str("_modified");
         }

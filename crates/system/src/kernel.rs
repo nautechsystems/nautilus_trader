@@ -1029,11 +1029,18 @@ impl NautilusKernel {
         self.order_emulator.reset();
         self.portfolio.borrow_mut().reset();
 
+        self.reset_run_state();
+
+        log::info!("Reset");
+    }
+
+    /// Clears kernel metadata and shutdown state from the previous run.
+    pub fn reset_run_state(&mut self) {
         self.ts_started = None;
         self.ts_shutdown = None;
         self.state_save_armed = false;
-
-        log::info!("Reset");
+        self.event_store_replay = false;
+        self.reset_shutdown_flag();
     }
 
     /// Disposes of the Nautilus system kernel, releasing resources.

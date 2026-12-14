@@ -28,7 +28,7 @@ pub struct PoolCreatedEvent {
     pub token1: Address,
     /// The blockchain address of the created liquidity pool contract.
     /// For V2/V3: the pool contract address
-    /// For V4: the PoolManager contract address
+    /// For V4: the `PoolManager` contract address
     pub pool_address: Address,
     /// The unique identifier for this pool.
     pub pool_identifier: PoolIdentifier,

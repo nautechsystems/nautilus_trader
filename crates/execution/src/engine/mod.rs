@@ -39,7 +39,7 @@ use config::ExecutionEngineConfig;
 use futures::future::join_all;
 use indexmap::{IndexMap, IndexSet};
 use nautilus_common::{
-    cache::{Cache, PositionRef},
+    cache::{Cache, PositionRef, external_netting_position_id},
     clients::ExecutionClient,
     clock::Clock,
     enums::LogColor,
@@ -85,7 +85,7 @@ use nautilus_model::{
     instruments::{Instrument, InstrumentAny},
     orderbook::own::{OwnBookOrder, OwnOrderBook, should_handle_own_book_order},
     orders::{FILL_REPORT_ORDER_TAG, Order, OrderAny, OrderError},
-    position::{Position, PositionReplayEvent},
+    position::{Position, PositionFillOutcome, PositionReplayEvent},
     reports::{ExecutionMassStatus, FillReport, OrderStatusReport, PositionStatusReport},
     types::{Money, Quantity},
 };
@@ -104,7 +104,7 @@ use crate::{
         generate_reconciliation_order_snapshot_events, initialize_external_order_price,
         is_lifecycle_replacement_fill, is_synthetic_position_fill,
         needs_external_order_price_placeholder, preserve_order_amendment,
-        reconcile_fill_report as reconcile_fill, snapshot_covering_fill,
+        reconcile_fill_report as reconcile_fill, reconcile_order_report, snapshot_covering_fill,
     },
 };
 
@@ -1073,10 +1073,13 @@ impl ExecutionEngine {
     /// authoritative fills accept submitted orders but defer fill-dependent status transitions when
     /// the report has missing executions.
     ///
-    /// When the order is not found in cache, creates an external order from the report.
-    /// Orders requiring authoritative fills are created and accepted while their fills and dependent
-    /// status transitions remain pending. This handles exchange-generated orders (liquidation, ADL,
-    /// settlement) that were not submitted locally.
+    /// Restores recently purged orders with their original state and trades. Defers reports
+    /// for orders identified by position fills alone.
+    ///
+    /// Creates an external order when neither the cache nor retained history identifies the order.
+    /// When the client requires authoritative fills, accepts the order and defers its fills and
+    /// dependent status transitions. This includes exchange-generated orders such as
+    /// liquidations, ADL, and settlements.
     pub fn reconcile_order_status_report(&mut self, report: &OrderStatusReport) {
         self.handle_order_status_report(report, false);
     }
@@ -1087,20 +1090,15 @@ impl ExecutionEngine {
             report,
         );
 
-        let cache = self.cache.borrow();
-
-        let order = report
-            .client_order_id
-            .and_then(|id| cache.order(&id).map(|o| o.clone()))
-            .or_else(|| {
-                cache
-                    .client_order_id(&report.venue_order_id)
-                    .and_then(|cid| cache.order(cid).map(|o| o.clone()))
-            });
-
-        let instrument = cache.instrument(&report.instrument_id).cloned();
-
-        drop(cache);
+        let Ok((order, instrument)) = self.resolve_order_for_report(
+            report.client_order_id,
+            report.venue_order_id,
+            report.account_id,
+            report.instrument_id,
+            is_snapshot,
+        ) else {
+            return;
+        };
 
         if let Some(order) = order {
             self.reconcile_cached_order_status(&order, report, instrument.as_ref(), is_snapshot);
@@ -1109,6 +1107,41 @@ impl ExecutionEngine {
         } else {
             self.create_external_order(report, instrument.as_ref());
         }
+    }
+
+    fn resolve_order_for_report(
+        &self,
+        client_order_id: Option<ClientOrderId>,
+        venue_order_id: VenueOrderId,
+        account_id: AccountId,
+        instrument_id: InstrumentId,
+        is_snapshot: bool,
+    ) -> Result<(Option<OrderAny>, Option<InstrumentAny>), ()> {
+        let mut cache = self.cache.borrow_mut();
+
+        let order = if is_snapshot {
+            client_order_id
+                .and_then(|id| cache.order_owned(&id))
+                .or_else(|| {
+                    cache
+                        .client_order_id(&venue_order_id)
+                        .and_then(|id| cache.order_owned(id))
+                })
+        } else {
+            cache
+                .order_for_runtime_report(
+                    client_order_id,
+                    venue_order_id,
+                    account_id,
+                    instrument_id,
+                )
+                .map_err(|e| {
+                    log::warn!("Deferring runtime reconciliation for {venue_order_id}: {e}");
+                })?
+        };
+
+        let instrument = cache.instrument(&instrument_id).cloned();
+        Ok((order, instrument))
     }
 
     fn reconcile_cached_order_status(
@@ -1146,6 +1179,45 @@ impl ExecutionEngine {
 
         for event in &events {
             self.handle_event(event);
+        }
+
+        if let [OrderEventAny::Filled(_)] = events.as_slice() {
+            self.reconcile_pending_filled_quantity(order, report, ts_now);
+        }
+    }
+
+    fn reconcile_pending_filled_quantity(
+        &mut self,
+        order: &OrderAny,
+        report: &OrderStatusReport,
+        ts_now: UnixNanos,
+    ) {
+        if !matches!(
+            order.status(),
+            OrderStatus::PendingCancel | OrderStatus::PendingUpdate
+        ) || report.order_status != OrderStatus::Filled
+            || report.quantity != report.filled_qty
+            || report.quantity >= order.quantity()
+        {
+            return;
+        }
+
+        let event = {
+            let cache = self.cache.borrow();
+
+            let Some(order) = cache.order(&order.client_order_id()) else {
+                return;
+            };
+
+            if order.is_closed() || order.filled_qty() != report.quantity {
+                return;
+            }
+
+            reconcile_order_report(&order, report, None, ts_now)
+        };
+
+        if let Some(event) = event {
+            self.handle_event(&event);
         }
     }
 
@@ -1372,8 +1444,7 @@ impl ExecutionEngine {
     /// quantity equal to the fill's `last_qty`, so the fill consumes the entire
     /// order on application.
     ///
-    /// This handles venue-initiated fills (most commonly Hyperliquid liquidations)
-    /// where the venue does not surface a user-level order on its order channel.
+    /// Venues can report liquidation fills without publishing a corresponding order.
     fn materialize_external_order_from_fill(&mut self, report: &FillReport) -> Option<OrderAny> {
         let strategy_id = self.resolve_external_strategy(&report.instrument_id);
         if self.should_filter_unclaimed_external_order(strategy_id) {
@@ -1525,11 +1596,11 @@ impl ExecutionEngine {
         Some(order)
     }
 
-    /// Resolves the execution client origin for a live-stream report by matching
-    /// the report account against registered clients. A unique match stamps the
-    /// materialized order's client origin; no match or an ambiguous match keeps
-    /// the order origin-free.
-    fn source_client_id_for_account(
+    /// Returns the sole registered client for the account that handles the instrument venue.
+    ///
+    /// Returns `None` when no client matches or more than one client matches.
+    #[must_use]
+    pub fn source_client_id_for_account(
         &self,
         account_id: AccountId,
         instrument_id: &InstrumentId,
@@ -1553,39 +1624,45 @@ impl ExecutionEngine {
     /// if the fill is not a duplicate and won't cause an overfill. When `allow_overfills` is
     /// disabled and the execution client allows a reconciliation overfill, the engine raises
     /// the order quantity to the filled quantity plus this fill before applying it. An already
-    /// filled order is not raised by this policy. When the order is not in cache, an external order is
-    /// bootstrapped from the fill so that venue-initiated closures (e.g. Hyperliquid
-    /// liquidations) that arrive without a companion order status report still update the
-    /// local position. The bootstrapped order's quantity can grow with each distinct fill,
-    /// even after it is filled.
+    /// filled order is not raised by this policy.
+    ///
+    /// Restores recently purged orders with their original state and trades. Defers the fill
+    /// when only position fills identify the order or the report conflicts with a known order.
+    /// Creates an external order from an unidentified fill so venue-initiated closures
+    /// such as liquidations can update the local position without a status report.
+    /// The external order's quantity can grow with each distinct fill, even after it is filled.
     ///
     /// Replayed fills update their orders only when a cached synthetic correction already covers
     /// them. Standalone reports check all strategies for the instrument and account.
     pub fn reconcile_fill_report(&mut self, report: &FillReport) {
+        self.handle_fill_report(report, false);
+    }
+
+    fn handle_fill_report(&mut self, report: &FillReport, is_snapshot: bool) {
         msgbus::publish_any(
             MessagingSwitchboard::reconciliation_raw_fill_report_topic(),
             report,
         );
+
+        if report.is_settlement {
+            self.reconcile_position_settlement(report);
+            return;
+        }
 
         if report.last_qty.is_zero() {
             log::warn!("Skipping zero-quantity fill report: {report}");
             return;
         }
 
-        let cache = self.cache.borrow();
-
-        let order = report
-            .client_order_id
-            .and_then(|id| cache.order(&id).map(|o| o.clone()))
-            .or_else(|| {
-                cache
-                    .client_order_id(&report.venue_order_id)
-                    .and_then(|cid| cache.order(cid).map(|o| o.clone()))
-            });
-
-        let instrument = cache.instrument(&report.instrument_id).cloned();
-
-        drop(cache);
+        let Ok((order, instrument)) = self.resolve_order_for_report(
+            report.client_order_id,
+            report.venue_order_id,
+            report.account_id,
+            report.instrument_id,
+            is_snapshot,
+        ) else {
+            return;
+        };
 
         let Some(instrument) = instrument else {
             log::debug!(
@@ -1644,6 +1721,26 @@ impl ExecutionEngine {
                 };
 
             self.handle_event_with_position_application(&event, application);
+        }
+    }
+
+    /// Applies an account position settlement after capture of its raw report.
+    ///
+    /// Returns whether the report could be reconciled against the cached account exposure.
+    pub fn reconcile_position_settlement(&self, report: &FillReport) -> bool {
+        let result = settlement::settle_position_report(&mut self.cache.borrow_mut(), report);
+        match result {
+            Ok((close, positions)) if !positions.is_empty() => {
+                let topic = MessagingSwitchboard::position_settlement_applied_topic();
+                msgbus::publish_any(topic, report);
+                self.publish_settled_positions(&close, positions);
+                true
+            }
+            Ok(_) => true,
+            Err(e) => {
+                log::warn!("Cannot reconcile position settlement: {e}");
+                false
+            }
         }
     }
 
@@ -1716,6 +1813,8 @@ impl ExecutionEngine {
     /// Adapters use this to emit ADL / liquidation / settlement events without
     /// losing real fill metadata.
     ///
+    /// Uses the same purged-order restoration rules as [`Self::reconcile_order_status_report`].
+    ///
     /// A decrease in cumulative filled quantity voids retained fills only for
     /// [`OrderStatus::Voided`] reports. Authoritative snapshot corrections use
     /// [`Self::reconcile_execution_mass_status`].
@@ -1739,17 +1838,15 @@ impl ExecutionEngine {
             msgbus::publish_any(fill_report_topic, fill);
         }
 
-        let cache = self.cache.borrow();
-        let order = report
-            .client_order_id
-            .and_then(|id| cache.order(&id).map(|o| o.clone()))
-            .or_else(|| {
-                cache
-                    .client_order_id(&report.venue_order_id)
-                    .and_then(|cid| cache.order(cid).map(|o| o.clone()))
-            });
-        let instrument = cache.instrument(&report.instrument_id).cloned();
-        drop(cache);
+        let Ok((order, instrument)) = self.resolve_order_for_report(
+            report.client_order_id,
+            report.venue_order_id,
+            report.account_id,
+            report.instrument_id,
+            is_snapshot,
+        ) else {
+            return;
+        };
 
         if order.is_none()
             && needs_external_order_price_placeholder(report)
@@ -1823,15 +1920,11 @@ impl ExecutionEngine {
                 self.handle_event(&event);
             }
 
-            // Refresh order after fill to keep filled_qty accurate for the next iteration.
-            if let Some(refreshed) = self
+            order = self
                 .cache
                 .borrow()
-                .order(&client_order_id)
-                .map(|o| o.clone())
-            {
-                order = refreshed;
-            }
+                .order_owned(&client_order_id)
+                .unwrap_or(order);
         }
 
         self.reconcile_cached_order_status(&order, report, Some(&instrument), is_snapshot);
@@ -2020,11 +2113,12 @@ impl ExecutionEngine {
                     continue;
                 }
 
-                self.reconcile_fill_report(fill_report);
+                self.handle_fill_report(fill_report, true);
             }
         }
 
-        self.reconcile_option_deliveries(mass_status);
+        self.reconcile_mass_status_settlements(mass_status);
+
         for position_reports in mass_status.position_reports().values() {
             for position_report in position_reports {
                 self.reconcile_position_report(position_report);
@@ -2116,8 +2210,8 @@ impl ExecutionEngine {
     /// Returns a cached position ID for a reconciliation fill without changing routing state.
     ///
     /// Requires a cached order and resolves indexed orders, explicit HEDGING IDs, and NETTING
-    /// routing. Returns `None` for HEDGING routing conflicts, missing positions, or unindexed
-    /// HEDGING orders whose fill has no `position_id`.
+    /// routing. Returns `None` for routing conflicts, missing positions, or unindexed HEDGING
+    /// orders whose fill has no `position_id`.
     /// The destination can change before application.
     #[must_use]
     pub fn reconciliation_position_id(&self, fill: &OrderFilled) -> Option<PositionId> {
@@ -2129,7 +2223,7 @@ impl ExecutionEngine {
         let position_id = match (indexed, oms_type) {
             (Some(id), _) => id,
             (None, OmsType::Hedging) => fill.position_id?,
-            (None, _) => self.determine_netting_position_id(fill, Some(&order)),
+            (None, _) => self.determine_netting_position_id(fill, Some(&order))?,
         };
 
         cache.position_ref(&position_id).map(|position| position.id)
@@ -3374,21 +3468,30 @@ impl ExecutionEngine {
                     return false;
                 };
                 let configured_oms_type = self.determine_oms_type(fill);
-                let Some(position_id) =
+
+                let Ok(position_id) =
                     self.determine_position_id(fill, configured_oms_type, Some(&order_before_fill))
                 else {
                     return false;
                 };
-                let oms_type = self
-                    .cache
-                    .borrow()
-                    .oms_type(&position_id)
+
+                let restatement = is_fill_price_restatement(&order_before_fill, fill);
+                let affects_quantity = fill_affects_quantity(apply_position, restatement);
+                if affects_quantity
+                    && position_id.is_none()
+                    && !self
+                        .load_fill_instrument(&fill.instrument_id)
+                        .is_some_and(|instrument| instrument.is_spread())
+                {
+                    return false;
+                }
+
+                let oms_type = position_id
+                    .and_then(|id| self.cache.borrow().oms_type(&id))
                     .unwrap_or(configured_oms_type);
 
                 let mut fill = fill.clone();
-                fill.position_id = Some(position_id);
-
-                let restatement = is_fill_price_restatement(&order_before_fill, &fill);
+                fill.position_id = position_id;
                 let validation = if apply_position {
                     self.validate_fill_for_order(&order_before_fill, &fill)
                 } else {
@@ -3399,8 +3502,8 @@ impl ExecutionEngine {
                     return false;
                 }
 
-                let affects_quantity = fill_affects_quantity(apply_position, restatement);
                 if affects_quantity
+                    && let Some(position_id) = position_id
                     && !self.validate_fill_for_external_position(
                         &order_before_fill,
                         &fill,
@@ -3635,7 +3738,11 @@ impl ExecutionEngine {
         }
 
         let oms_type = self.determine_oms_type(&fill);
-        let position_id = self.determine_leg_fill_position_id(&fill, oms_type);
+
+        let Some(position_id) = self.determine_leg_fill_position_id(&fill, oms_type) else {
+            return false;
+        };
+
         fill.position_id = Some(position_id);
 
         if !self.validate_fill_for_position(position_id, &fill) {
@@ -3669,7 +3776,7 @@ impl ExecutionEngine {
         &mut self,
         fill: &OrderFilled,
         oms_type: OmsType,
-    ) -> PositionId {
+    ) -> Option<PositionId> {
         let cache = self.cache.borrow();
         let cached_position_id = cache.position_id(&fill.client_order_id()).copied();
         drop(cache);
@@ -3685,15 +3792,15 @@ impl ExecutionEngine {
                 );
             }
 
-            return position_id;
+            return Some(position_id);
         }
 
         match oms_type {
-            OmsType::Hedging => self
-                .orderless_hedging_leg_position_id(fill)
-                .or(fill.position_id)
-                .unwrap_or_else(|| self.pos_id_generator.generate(fill.strategy_id, false)),
-            OmsType::Netting => self.determine_netting_position_id(fill, None),
+            OmsType::Hedging => Some(
+                self.orderless_hedging_leg_position_id(fill)
+                    .or(fill.position_id)
+                    .unwrap_or_else(|| self.pos_id_generator.generate(fill.strategy_id, false)),
+            ),
             _ => self.determine_netting_position_id(fill, None),
         }
     }
@@ -3773,25 +3880,51 @@ impl ExecutionEngine {
         client: &dyn ExecutionClient,
     ) -> Option<OrderDeniedReason> {
         let position_id = position_id?;
-
-        if self
-            .cache
-            .borrow()
-            .resolve_oms_type(strategy_id, Some(client.client_id()))
-            != OmsType::Netting
-        {
+        let cache = self.cache.borrow();
+        if cache.resolve_oms_type(strategy_id, Some(client.client_id())) != OmsType::Netting {
             return None;
         }
 
         let expected = netting_position_id(instrument_id, strategy_id);
         if position_id == expected {
+            if strategy_id.is_external()
+                && let Some(position) = cache.position_ref(&position_id)
+                && position.instrument_id != instrument_id
+            {
+                return Some(OrderDeniedReason::InvalidPositionId {
+                    position_id,
+                    detail: format!(
+                        "position belongs to {}, order targets {instrument_id}",
+                        position.instrument_id
+                    ),
+                });
+            }
+
             return None;
         }
+
+        let alternative = if strategy_id.is_external() {
+            let account_id = client.account_id();
+            if position_id == external_netting_position_id(instrument_id, account_id)
+                && cache.position_ref(&position_id).is_some_and(|position| {
+                    position.account_id == account_id
+                        && position.instrument_id == instrument_id
+                        && position.strategy_id == strategy_id
+                        && cache.oms_type(&position_id) == Some(OmsType::Netting)
+                })
+            {
+                return None;
+            }
+
+            " or a recovered EXTERNAL NETTING position for the submitting account"
+        } else {
+            ""
+        };
 
         Some(OrderDeniedReason::InvalidPositionId {
             position_id,
             detail: format!(
-                "not valid for NETTING OMS; expected '{expected}' (use HEDGING for custom position IDs)"
+                "not valid for NETTING OMS; expected '{expected}'{alternative} (use HEDGING for custom position IDs)"
             ),
         })
     }
@@ -3801,35 +3934,37 @@ impl ExecutionEngine {
         fill: &OrderFilled,
         oms_type: OmsType,
         order: Option<&OrderAny>,
-    ) -> Option<PositionId> {
-        let cached_position_id = self.cached_fill_position_id(fill, oms_type).ok()?;
-
+    ) -> Result<Option<PositionId>, ()> {
+        let cached_position_id = self.cached_fill_position_id(fill, oms_type)?;
         if let Some(position_id) = cached_position_id {
             if self.config.debug {
                 log::debug!("Assigned {position_id} to {}", fill.client_order_id());
             }
 
             if !self.validate_fill_for_position(position_id, fill) {
-                return None;
+                return Err(());
             }
 
-            return Some(position_id);
+            return Ok(Some(position_id));
         }
 
         let position_id = match (oms_type, fill.position_id) {
-            (OmsType::Hedging, Some(position_id)) => position_id,
-            (OmsType::Hedging, None) => self.determine_hedging_position_id(fill, order),
-            (OmsType::Netting, _) => self.determine_netting_position_id(fill, order),
+            (OmsType::Hedging, Some(position_id)) => Some(position_id),
+            (OmsType::Hedging, None) => Some(self.determine_hedging_position_id(fill, order)),
             _ => self.determine_netting_position_id(fill, order),
         };
 
+        let Some(position_id) = position_id else {
+            return Ok(None);
+        };
+
         if !self.validate_fill_for_position(position_id, fill) {
-            return None;
+            return Err(());
         }
 
         self.index_exec_spawn_position(fill.client_order_id, order, position_id);
 
-        Some(position_id)
+        Ok(Some(position_id))
     }
 
     fn cached_fill_position_id(
@@ -4083,39 +4218,50 @@ impl ExecutionEngine {
         &self,
         fill: &OrderFilled,
         order: Option<&OrderAny>,
-    ) -> PositionId {
-        let position_id = netting_position_id(fill.instrument_id, fill.strategy_id);
+    ) -> Option<PositionId> {
         let cache = self.cache.borrow();
+        let external = fill.strategy_id.is_external();
+        let position_id = if external {
+            cache.external_netting_position_id(fill.instrument_id, fill.account_id)
+        } else {
+            Some(netting_position_id(fill.instrument_id, fill.strategy_id))
+        };
 
-        if order.is_none_or(|order| !order.is_reduce_only())
-            || cache
-                .position_ref(&position_id)
+        if !external
+            && order.is_some_and(|order| order.is_reduce_only())
+            && !position_id
+                .and_then(|id| cache.position_ref(&id))
                 .is_some_and(|position| position.is_open())
         {
-            return position_id;
+            let mut candidates = cache
+                .positions_open(
+                    None,
+                    Some(&fill.instrument_id),
+                    Some(&StrategyId::external()),
+                    Some(&fill.account_id),
+                    None,
+                )
+                .into_iter()
+                .filter(|position| {
+                    position.is_opposite_side(fill.order_side)
+                        && cache.oms_type(&position.id) == Some(OmsType::Netting)
+                });
+
+            if let Some(position) = candidates.next()
+                && candidates.next().is_none()
+                && fill.last_qty <= position.quantity
+            {
+                return Some(position.id);
+            }
         }
 
-        let mut candidates = cache
-            .positions_open(
-                None,
-                Some(&fill.instrument_id),
-                Some(&StrategyId::external()),
-                Some(&fill.account_id),
-                None,
-            )
-            .into_iter()
-            .filter(|position| {
-                position.is_opposite_side(fill.order_side)
-                    && cache.oms_type(&position.id) == Some(OmsType::Netting)
-            });
-
-        let candidate = candidates.next();
-
-        if let Some(position) = candidate
-            && candidates.next().is_none()
-            && fill.last_qty <= position.quantity
-        {
-            return position.id;
+        if position_id.is_none() {
+            log::warn!(
+                "Cannot route automatic EXTERNAL NETTING fill {} for {}/{}",
+                fill.trade_id,
+                fill.instrument_id,
+                fill.account_id,
+            );
         }
 
         position_id
@@ -5109,24 +5255,13 @@ impl ExecutionEngine {
         &self,
         position: &mut Position,
         fill: &OrderFilled,
-    ) -> Option<PositionEvent> {
-        if let Err(e) = position.try_apply(fill) {
-            log::error!(
-                "Failed to apply fill {} to position {}: {e}",
-                fill.trade_id,
-                position.id
-            );
-            return None;
+    ) -> anyhow::Result<Option<PositionEvent>> {
+        if position.try_apply_with_outcome(fill)? == PositionFillOutcome::Ignored {
+            return Ok(None);
         }
 
-        // Check if position is closed after applying the fill
-        let is_closed = position.is_closed();
-
-        // Update position in cache - this should handle the closed state tracking
-        if let Err(e) = self.cache.borrow_mut().update_position(position) {
-            log::error!("Failed to update position: {e:?}");
-            return None;
-        }
+        // Persist and refresh cache state only for a fill the position applied.
+        self.cache.borrow_mut().update_position(position)?;
 
         // Create position state snapshot if enabled
         if self.config.snapshot_positions {
@@ -5135,12 +5270,12 @@ impl ExecutionEngine {
 
         let ts_init = self.clock.borrow().timestamp_ns();
 
-        if is_closed {
+        if position.is_closed() {
             let event = PositionClosed::create(position, fill, UUID4::new(), ts_init);
-            Some(PositionEvent::PositionClosed(event))
+            Ok(Some(PositionEvent::PositionClosed(event)))
         } else {
             let event = PositionChanged::create(position, fill, UUID4::new(), ts_init);
-            Some(PositionEvent::PositionChanged(event))
+            Ok(Some(PositionEvent::PositionChanged(event)))
         }
     }
 
@@ -5182,9 +5317,10 @@ impl ExecutionEngine {
         let position = match self
             .cache
             .borrow_mut()
-            .update_position_from_fill(position_id, fill)
+            .update_position_from_fill_if_applied(position_id, fill)
         {
-            Ok(position) => position,
+            Ok(Some(position)) => position,
+            Ok(None) => return None,
             Err(e) => {
                 log::error!("Failed to update position: {e:?}");
                 return None;
@@ -5230,7 +5366,7 @@ impl ExecutionEngine {
         self.publish_settled_positions(&close, settled);
     }
 
-    fn reconcile_option_deliveries(&self, status: &ExecutionMassStatus) {
+    fn reconcile_mass_status_settlements(&mut self, status: &ExecutionMassStatus) {
         for delivery in status
             .option_deliveries()
             .iter()
@@ -5242,6 +5378,12 @@ impl ExecutionEngine {
                 delivery,
             );
             self.publish_settled_positions(&delivery.close, settled);
+        }
+
+        for report in status.position_settlements().iter().filter(|report| {
+            report.account_id == status.account_id && report.instrument_id.venue == status.venue
+        }) {
+            self.reconcile_fill_report(report);
         }
     }
 
@@ -5371,15 +5513,24 @@ impl ExecutionEngine {
             return position_events;
         }
 
-        // A database error can leave the closing fill applied in memory
-        if let Some(position_event) = self.update_position(position, &fill_split1) {
-            position_events.push(position_event);
-        } else if !position
-            .events
-            .last()
-            .is_some_and(|event| event.event_id == fill_split1.event_id)
-        {
-            return position_events;
+        match self.update_position(position, &fill_split1) {
+            Ok(Some(event)) => position_events.push(event),
+            Ok(None) => return position_events,
+            Err(e) => {
+                log::error!(
+                    "Failed to apply or persist closing fill {} for position {}: {e:?}",
+                    fill_split1.trade_id,
+                    position.id
+                );
+                // A database error can leave the closing fill applied in memory.
+                if !position
+                    .events
+                    .last()
+                    .is_some_and(|event| event.event_id == fill_split1.event_id)
+                {
+                    return position_events;
+                }
+            }
         }
 
         // Snapshot closed position before reusing ID (NETTING mode)
@@ -5715,6 +5866,65 @@ mod tests {
         );
         assert!(cache.borrow().is_position_open(&position.id));
         assert!(!cache.borrow().is_position_closed(&position.id));
+    }
+
+    #[rstest]
+    #[case::continuing(OrderSide::Buy, 1)]
+    #[case::would_flip(OrderSide::Sell, 2)]
+    fn historical_duplicate_has_no_position_effect(#[case] side: OrderSide, #[case] quantity: u64) {
+        let cache = Rc::new(RefCell::new(Cache::default()));
+        let mut engine = ExecutionEngine::new(
+            Rc::new(RefCell::new(VirtualClock::new())),
+            Rc::clone(&cache),
+            None,
+        );
+        let instrument = InstrumentAny::CurrencyPair(audusd_sim());
+        let id = PositionId::from("AUDUSD-DUPLICATE");
+        let opening = OrderFilledSpec::builder()
+            .instrument_id(instrument.id())
+            .position_id(id)
+            .trade_id(TradeId::from("T-HISTORICAL"))
+            .last_qty(Quantity::from(1))
+            .last_px(Price::from("1.00000"))
+            .order_side(OrderSide::Buy)
+            .build();
+        let mut position = Position::new(&instrument, opening.clone());
+        let next = |trade, order_side, quantity| {
+            let mut fill = opening.clone();
+            fill.trade_id = TradeId::from(trade);
+            fill.client_order_id = ClientOrderId::from(trade);
+            fill.event_id = UUID4::new();
+            fill.order_side = order_side;
+            fill.last_qty = Quantity::from(quantity);
+            fill
+        };
+        position
+            .try_apply(&next("T-CLOSE", OrderSide::Sell, 1))
+            .unwrap();
+        position
+            .try_apply(&next("T-REOPEN", OrderSide::Buy, 1))
+            .unwrap();
+        let before = serde_json::to_value(&position).unwrap();
+        cache
+            .borrow_mut()
+            .add_position_without_order(&position, OmsType::Netting)
+            .unwrap();
+
+        let events = engine.handle_position_update(
+            &instrument,
+            next("T-HISTORICAL", side, quantity),
+            OmsType::Netting,
+        );
+
+        assert!(events.is_empty());
+        let cache = cache.borrow();
+        assert!(cache.is_position_open(&id));
+        assert!(!cache.is_position_closed(&id));
+        assert_eq!(cache.position_snapshot_count(&id), 0);
+        assert_eq!(
+            serde_json::to_value(&*cache.position(&id).unwrap()).unwrap(),
+            before
+        );
     }
 
     #[rstest]

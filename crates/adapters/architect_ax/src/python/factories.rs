@@ -19,8 +19,8 @@ use pyo3::prelude::*;
 
 use crate::factories::{AxDataClientFactory, AxExecutionClientFactory};
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl AxDataClientFactory {
     /// Factory for creating AX Exchange data clients.
     #[new]
@@ -34,8 +34,8 @@ impl AxDataClientFactory {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl AxExecutionClientFactory {
     /// Factory for creating AX Exchange execution clients.
     #[new]

@@ -430,6 +430,7 @@ mod tests {
         for _ in 0..3 {
             mgr.next_nonce(ACCOUNT, API_KEY).unwrap();
         }
+
         assert_eq!(
             mgr.baseline(ACCOUNT, API_KEY),
             Some(41),
@@ -473,6 +474,7 @@ mod tests {
         for _ in 0..4 {
             mgr.next_nonce(ACCOUNT, API_KEY).unwrap();
         }
+
         let err = mgr.next_nonce(ACCOUNT, API_KEY).expect_err("must error");
         match err {
             NonceError::SkipWindowExhausted {
@@ -596,6 +598,7 @@ mod tests {
                 mgr.ack_success(ACCOUNT, API_KEY, i - i64::from(window))
                     .unwrap();
             }
+
             issued.push(mgr.next_nonce(ACCOUNT, API_KEY).unwrap());
         }
 
@@ -628,6 +631,7 @@ mod tests {
         for _ in 0..2 {
             mgr.next_nonce(ACCOUNT, API_KEY).unwrap();
         }
+
         assert!(
             mgr.next_nonce(ACCOUNT, API_KEY).is_err(),
             "window must trip"
@@ -767,6 +771,7 @@ mod tests {
         for _ in 0..2 {
             mgr.next_nonce(ACCOUNT, API_KEY).unwrap();
         }
+
         assert!(
             mgr.next_nonce(ACCOUNT, API_KEY).is_err(),
             "window must trip"
@@ -806,10 +811,12 @@ mod tests {
                 })
             })
             .collect();
+
         let mut all = Vec::with_capacity(threads * per_thread);
         for h in handles {
             all.extend(h.join().unwrap());
         }
+
         all.sort_unstable();
         let expected: Vec<i64> = (0..(threads as i64) * (per_thread as i64)).collect();
         assert_eq!(
@@ -841,10 +848,12 @@ mod tests {
                 })
             })
             .collect();
+
         let mut all = Vec::with_capacity(threads * per_thread);
         for h in handles {
             all.extend(h.join().unwrap());
         }
+
         all.sort_unstable();
         let expected: Vec<i64> = (0..(threads as i64) * (per_thread as i64)).collect();
         assert_eq!(

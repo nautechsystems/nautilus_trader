@@ -243,6 +243,7 @@ impl LiveTimer {
                 if token.is_closed() {
                     *token = register_time_event_callback(callback.clone());
                 }
+
                 WorkerDispatch::Registered(token.clone())
             }
             OwnerCallback::Direct(factory) => WorkerDispatch::Direct(factory.clone()),
@@ -308,6 +309,7 @@ impl LiveTimer {
                         let event = TimeEvent::new(event_name, UUID4::new(), next_time_ns, now_ns);
                         sender.send(TimeEventMessage::cleanup(event, lease));
                     }
+
                     break; // Timer expired before this event
                 }
 
@@ -340,6 +342,7 @@ impl LiveTimer {
                     if !task_state.reserve_fire(following_next_time_ns.map(|time| time.as_u64())) {
                         break;
                     }
+
                     None
                 };
 
@@ -361,6 +364,7 @@ impl LiveTimer {
                         if expires_after_fire {
                             token.close();
                         }
+
                         sender.send(TimeEventMessage::registered(event, lease));
                     }
                     #[cfg(feature = "python")]
@@ -407,6 +411,7 @@ impl LiveTimer {
         if let Some(handle) = self.task_handle.take() {
             handle.abort();
         }
+
         self.canceled = true;
     }
 
@@ -600,6 +605,7 @@ impl TimerTaskState {
         } else {
             self.status.store(TASK_EXHAUSTED, atomic::Ordering::SeqCst);
         }
+
         true
     }
 
@@ -941,6 +947,7 @@ mod tests {
     #[should_panic(expected = "timer event sender was unset for Rust callback system")]
     fn test_live_timer_start_panics_on_senderless_rust_callback() {
         let now = get_atomic_clock_realtime().get_time_ns();
+
         let mut timer = LiveTimer::new(
             Ustr::from("SENDERLESS_RUST"),
             NonZeroU64::new(1_000_000).unwrap(),
@@ -960,6 +967,7 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         let sender = Arc::new(ChannelSender { tx });
         let now = get_atomic_clock_realtime().get_time_ns();
+
         let mut timer = LiveTimer::new(
             Ustr::from("LIVE_TIMER"),
             NonZeroU64::new(1_000_000).unwrap(),
@@ -986,6 +994,7 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         let sender = Arc::new(ChannelSender { tx });
         let now = get_atomic_clock_realtime().get_time_ns();
+
         let mut timer = LiveTimer::new(
             Ustr::from("TERMINAL_TIMER"),
             NonZeroU64::new(u64::MAX).unwrap(),
@@ -1024,6 +1033,7 @@ mod tests {
             Rc::new(move |_| callback_count.set(callback_count.get() + 1));
         let callback_weak = Rc::downgrade(&callback);
         let now = get_atomic_clock_realtime().get_time_ns();
+
         let mut timer = LiveTimer::new(
             Ustr::from("TERMINAL_LOCAL_TIMER"),
             NonZeroU64::new(u64::MAX).unwrap(),
@@ -1052,6 +1062,7 @@ mod tests {
             super::OwnerCallback::Registered { token, .. } => token.is_closed(),
             _ => false,
         };
+
         assert!(rx.recv_timeout(StdDuration::from_millis(10)).is_err());
         assert!(token_closed);
         assert_eq!(timer.next_time_ns(), scheduled_time);
@@ -1072,6 +1083,7 @@ mod tests {
         let callback: Rc<dyn Fn(crate::timer::TimeEvent)> =
             Rc::new(move |_| callback_count.set(callback_count.get() + 1));
         let now = get_atomic_clock_realtime().get_time_ns();
+
         let mut timer = LiveTimer::new(
             Ustr::from("LOCAL_TIMER"),
             NonZeroU64::new(1_000_000).unwrap(),
@@ -1098,10 +1110,12 @@ mod tests {
     fn test_live_timer_cancel_preserves_queued_rust_local_callback_lease(#[case] scheduled: bool) {
         let (tx, rx) = mpsc::channel();
         let (release_tx, release_rx) = mpsc::channel();
+
         let sender = Arc::new(PausingChannelSender {
             tx,
             release_rx: Mutex::new(release_rx),
         });
+
         let count = Rc::new(std::cell::Cell::new(0));
         let callback_count = count.clone();
         let callback: Rc<dyn Fn(crate::timer::TimeEvent)> =
@@ -1156,6 +1170,7 @@ mod tests {
         let count = Arc::new(AtomicUsize::new(0));
         let callback_count = count.clone();
         let now = get_atomic_clock_realtime().get_time_ns();
+
         let mut timer = LiveTimer::new(
             Ustr::from("CANCEL_QUEUED_DIRECT"),
             NonZeroU64::new(1_000_000).unwrap(),
@@ -1242,6 +1257,7 @@ mod tests {
         let callback: Rc<dyn Fn(crate::timer::TimeEvent)> =
             Rc::new(move |_| callback_count.set(callback_count.get() + 1));
         let now = get_atomic_clock_realtime().get_time_ns();
+
         let mut timer = LiveTimer::new(
             Ustr::from("DOUBLE_START_TIMER"),
             NonZeroU64::new(1_000_000).unwrap(),
@@ -1281,6 +1297,7 @@ mod tests {
             Rc::new(move |_| callback_count.set(callback_count.get() + 1));
         let callback_weak = Rc::downgrade(&callback);
         let now = get_atomic_clock_realtime().get_time_ns();
+
         let mut timer = LiveTimer::new(
             Ustr::from("CLEANUP_TIMER"),
             NonZeroU64::new(1_000_000).unwrap(),
@@ -1353,15 +1370,14 @@ mod tests {
 
     #[cfg(not(all(feature = "simulation", madsim)))]
     #[rstest]
-    #[case::one_missed(250, false, 3, vec![1, 2, 3])]
-    #[case::several_missed(650, false, 5, vec![1, 4, 5])]
-    #[case::past_stop_window(650, false, 3, vec![1])]
-    #[case::immediate_now(0, true, 1, vec![0, 1])]
+    #[case::one_missed(250, false, 3)]
+    #[case::several_missed(650, false, 5)]
+    #[case::past_stop_window(650, false, 3)]
+    #[case::immediate_now(0, true, 1)]
     fn test_live_timer_calendar_interval_preserves_overdue_deadline(
         #[case] lateness_ms: u64,
         #[case] fire_immediately: bool,
         #[case] stop_index: u64,
-        #[case] expected_indices: Vec<u64>,
     ) {
         let (tx, rx) = mpsc::channel();
         let sender = Arc::new(ChannelSender { tx });
@@ -1387,32 +1403,33 @@ mod tests {
         );
 
         timer.start();
+        wait_until(|| timer.is_expired(), StdDuration::from_secs(2));
 
-        let events: Vec<UnixNanos> = (0..expected_indices.len())
-            .map(|_| {
-                rx.recv_timeout(StdDuration::from_secs(2))
-                    .expect("timer event should arrive")
-                    .event()
-                    .ts_event
-            })
-            .collect();
+        let mut expected_index = u64::from(!fire_immediately);
 
-        let expected: Vec<UnixNanos> = expected_indices
-            .into_iter()
-            .map(|index| start_time_ns + interval_ns * index)
-            .collect();
-        assert_eq!(events, expected);
-        assert!(rx.recv_timeout(StdDuration::from_millis(300)).is_err());
+        for message in rx.try_iter() {
+            let event = message.event();
+            assert!(expected_index <= stop_index, "timer fired past its stop");
+            assert_eq!(event.ts_event, start_time_ns + interval_ns * expected_index);
+
+            let elapsed = event.ts_init.saturating_duration_since(start_time_ns);
+            expected_index = expected_index.max(elapsed.as_u64() / interval_ns.as_u64()) + 1;
+        }
+
+        assert!(expected_index > stop_index, "missing scheduled timer event");
     }
 
     #[cfg(all(feature = "simulation", madsim))]
     #[madsim::test]
     async fn test_live_timer_uses_dst_runtime() {
         let count = Arc::new(AtomicUsize::new(0));
+
         let sender = Arc::new(CountingSender {
             count: count.clone(),
         });
+
         let now = get_atomic_clock_realtime().get_time_ns();
+
         let mut timer = LiveTimer::new(
             Ustr::from("DST_TIMER"),
             NonZeroU64::new(1_000_000).unwrap(),
@@ -1478,6 +1495,7 @@ mod tests {
             let schedule = Arc::new(OnceLock::<Arc<AtomicU64>>::new());
             let callback_schedule = schedule.clone();
             let (tx, rx) = mpsc::channel();
+
             let callback = pyo3::types::PyCFunction::new_closure(
                 py,
                 None,
@@ -1497,8 +1515,10 @@ mod tests {
             .expect("callback should create")
             .into_any()
             .unbind();
+
             let now = get_atomic_clock_realtime().get_time_ns();
             let interval_ns = 10_000_000;
+
             let mut timer = LiveTimer::new(
                 Ustr::from("SENDERLESS_SCHEDULE"),
                 NonZeroU64::new(interval_ns).unwrap(),

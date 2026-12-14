@@ -785,7 +785,7 @@ fn test_cancel_replace_price_sources(
     }
 }
 
-/// GH-3827: a modify that completed via WS (cached venue_order_id already
+/// GH-3827: a modify that completed via WS (cached `venue_order_id` already
 /// advanced) emits `OrderUpdated` even if the modify HTTP call itself
 /// failed with a transport error.
 #[rstest]
@@ -1024,7 +1024,7 @@ fn test_report_without_client_order_id_is_external() {
 
 /// GH-4270: a `FillReport` carrying the replacement's new venue order id that
 /// arrives when the matching `ACCEPTED(new_voi)` was dropped must itself promote
-/// the binding (emit `OrderUpdated`, advance the cached venue_order_id, clear the
+/// the binding (emit `OrderUpdated`, advance the cached `venue_order_id`, clear the
 /// modify marker) and apply (`OrderFilled`). Buffering would strand the fill with
 /// no drain site, leaving an undetected naked position.
 #[rstest]
@@ -1075,8 +1075,8 @@ fn test_fill_during_pending_modify_promotes_when_accepted_dropped() {
 
 /// GH-4270 (no-fill recovery): when the replacement ACCEPTED is dropped on the
 /// WS stream and no fill arrives, a query surfaces the replacement leg
-/// (ACCEPTED, new venue_order_id) under the same client_order_id.
-/// `promote_replacement_from_query` promotes the binding (a single OrderUpdated)
+/// (ACCEPTED, new `venue_order_id`) under the same `client_order_id`.
+/// `promote_replacement_from_query` promotes the binding (a single `OrderUpdated`)
 /// so subsequent modifies/cancels target the live replacement rather than the
 /// canceled old leg.
 #[rstest]
@@ -1123,7 +1123,7 @@ fn test_query_promotes_inflight_modify_replacement_when_accepted_dropped() {
     }
 }
 
-/// A query report whose venue_order_id matches the cached one (no cancel-replace)
+/// A query report whose `venue_order_id` matches the cached one (no cancel-replace)
 /// is not promoted; the caller forwards it to the engine unchanged.
 #[rstest]
 fn test_query_does_not_promote_when_venue_order_id_unchanged() {
@@ -1158,8 +1158,8 @@ fn test_query_does_not_promote_when_venue_order_id_unchanged() {
 }
 
 /// GH-4270: when the replacement fill arrives before the ACCEPTED, the fill
-/// promotes the binding (OrderUpdated then OrderFilled). A later replacement
-/// ACCEPTED for the same venue_order_id is a no-op (no duplicate events).
+/// promotes the binding (`OrderUpdated` then `OrderFilled`). A later replacement
+/// ACCEPTED for the same `venue_order_id` is a no-op (no duplicate events).
 #[rstest]
 fn test_cancel_replace_fill_promotes_then_late_accepted_is_noop() {
     let (emitter, mut rx) = test_emitter();
@@ -1215,8 +1215,8 @@ fn test_cancel_replace_fill_promotes_then_late_accepted_is_noop() {
 }
 
 /// GH-4270: with the replacement ACCEPTED dropped, the first fill on the new
-/// leg promotes the binding (one OrderUpdated) and subsequent fills reconcile
-/// normally, so the engine sees a single OrderUpdated followed by the fills in
+/// leg promotes the binding (one `OrderUpdated`) and subsequent fills reconcile
+/// normally, so the engine sees a single `OrderUpdated` followed by the fills in
 /// arrival order.
 #[rstest]
 fn test_cancel_replace_promotes_on_first_fill_then_subsequent() {

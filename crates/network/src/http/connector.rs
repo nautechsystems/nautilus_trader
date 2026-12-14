@@ -56,18 +56,14 @@ impl Connector {
         user_agent: Option<HeaderValue>,
     ) -> Result<Self, HttpClientError> {
         let proxies = if let Some(proxy) = proxy {
+            let malformed = || HttpClientError::InvalidProxy("proxy URL is malformed".into());
+
             let mut url = match url::Url::parse(proxy) {
                 Ok(url) if url.has_host() => url,
                 Ok(_) | Err(url::ParseError::RelativeUrlWithoutBase) => {
-                    url::Url::parse(&format!("http://{proxy}")).map_err(|_| {
-                        HttpClientError::InvalidProxy("proxy URL is malformed".into())
-                    })?
+                    url::Url::parse(&format!("http://{proxy}")).map_err(|_| malformed())?
                 }
-                Err(_) => {
-                    return Err(HttpClientError::InvalidProxy(
-                        "proxy URL is malformed".into(),
-                    ));
-                }
+                Err(_) => return Err(malformed()),
             };
 
             if url.port().is_none()
@@ -81,9 +77,7 @@ impl Connector {
                 .intercept(&Uri::from_static("http://localhost/"))
                 .is_none()
             {
-                return Err(HttpClientError::InvalidProxy(
-                    "proxy URL is malformed".into(),
-                ));
+                return Err(malformed());
             }
 
             matcher

@@ -170,7 +170,7 @@ async fn test_send_navigation_returns_parsed_response() {
     assert!(!result.is_null(), "Expected non-null navigation response");
 }
 
-/// When `keep_alive` fails (e.g. NO_SESSION), `reconnect` performs a full
+/// When `keep_alive` fails (e.g. `NO_SESSION`), `reconnect` performs a full
 /// re-login and restores the session token.
 #[rstest]
 #[tokio::test]

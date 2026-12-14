@@ -59,6 +59,7 @@ impl<S: order_rejected_spec_builder::IsComplete> OrderRejectedSpecBuilder<S> {
     #[must_use]
     pub fn build(self) -> OrderRejected {
         let spec = self.into_spec();
+
         OrderRejected::new(
             spec.trader_id,
             spec.strategy_id,

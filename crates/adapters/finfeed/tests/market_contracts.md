@@ -79,14 +79,17 @@ an identity conflict. `NegRisk` fields do not establish FinFeed grouping semanti
 Keep data without a justified domain mapping in the [raw models](../src/http/models.rs).
 The [checked projections](../src/parse.rs) enforce these boundaries:
 
-| Field        | Checked behavior                                                  | Remaining limit                                                                  |
-| ------------ | ----------------------------------------------------------------- | -------------------------------------------------------------------------------- |
-| Prices       | Decode exact `Decimal`; reject rounding, overflow, and underflow. | Provider derivation and price precision remain unverified.                       |
-| Sizes        | Require exact share precision and positive trade size.            | Currency decimals do not establish increments or quantity.                       |
-| Trade IDs    | Preserve nullable IDs raw; require an ID for a checked tick.      | Origin, stability, uniqueness, corrections, and revisions are unverified.        |
-| Trade clocks | Copy the single trade timestamp to both native clocks.            | `ts_init` does not measure local receipt; per-venue clock meaning is unverified. |
-| Trade side   | Preserve raw side and optional outcome; use `NoAggressor`.        | A side or matching outcome does not establish maker/taker semantics.             |
-| Settlement   | Retain metadata without an authoritative settlement event.        | Status, price, winner, and end date do not establish final payout.               |
+| Field        | Checked behavior                                                       | Remaining limit                                                      |
+| ------------ | ---------------------------------------------------------------------- | -------------------------------------------------------------------- |
+| Prices       | Decode exact `Decimal`; reject rounding, overflow, and underflow.      | Provider derivation and price precision remain unverified.           |
+| Sizes        | Require exact share precision and positive trade size.                 | Currency decimals do not establish increments or quantity.           |
+| Trade IDs    | Use the exchange GUID or integer ID, with the provider ID as fallback. | Legacy ID stability, corrections, and revisions remain unverified.   |
+| Trade clocks | Use exchange time for `ts_event` and processing time for `ts_init`.    | `ts_init` does not measure local receipt.                            |
+| Trade side   | Preserve raw side and optional outcome; use `NoAggressor`.             | A side or matching outcome does not establish maker/taker semantics. |
+| Settlement   | Retain metadata without an authoritative settlement event.             | Status, price, winner, and end date do not establish final payout.   |
+
+When processing time is absent, the exchange timestamp supplies `ts_init`. Per-venue processing
+clock behavior remains unverified.
 
 [Polling](../src/data/poll.rs) retains the first valid event per instrument/trade ID; corrections under
 retained IDs are ignored. A UUID shape or tightly spaced timestamps proves neither ID stability,

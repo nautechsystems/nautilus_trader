@@ -33,11 +33,11 @@ use serde::{Deserialize, Serialize};
 #[serde(deny_unknown_fields)]
 #[cfg_attr(
     feature = "python",
-    pyo3::pyclass(module = "nautilus_trader.trading", subclass, from_py_object)
+    pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.trading")
 )]
 #[cfg_attr(
     feature = "python",
-    pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.trading")
+    pyo3::pyclass(module = "nautilus_trader.trading", subclass, from_py_object)
 )]
 pub struct ExecutionAlgorithmConfig {
     /// The unique ID for the execution algorithm.

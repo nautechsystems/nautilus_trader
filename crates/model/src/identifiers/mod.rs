@@ -106,6 +106,7 @@ pub fn new_generic_spread_id(
     );
 
     let first_venue = instrument_ratios[0].0.venue;
+
     for (instrument_id, ratio) in instrument_ratios {
         anyhow::ensure!(*ratio != 0, "ratio cannot be zero");
         anyhow::ensure!(*ratio != i64::MIN, "ratio cannot be i64::MIN");
@@ -247,9 +248,14 @@ pub fn interned_string_stats() {
 
 #[cfg(test)]
 mod tests {
+    use std::{fmt::Display, str::FromStr};
+
+    use nautilus_core::correctness::CorrectnessError;
     use rstest::rstest;
 
-    use super::{InstrumentId, new_generic_spread_id, parse_generic_spread_id_legs};
+    use super::*;
+
+    const NON_ASCII: &str = "é";
 
     #[rstest]
     fn test_new_generic_spread_id_sorts_and_formats_legs() {
@@ -350,5 +356,60 @@ mod tests {
                 (InstrumentId::from("ESM4 P5250.XCME"), 1),
             ]
         );
+    }
+
+    #[rstest]
+    #[case::account(parse::<AccountId>, "BROKER-123456", Err(non_ascii_error()))]
+    #[case::actor(parse::<ActorId>, "ACTOR-ALPHA", Err(non_ascii_error()))]
+    #[case::client(parse::<ClientId>, "CLIENT-7", Err(non_ascii_error()))]
+    #[case::client_order(parse::<ClientOrderId>, "ORDER-123", Err(non_ascii_error()))]
+    #[case::component(parse::<ComponentId>, "COMPONENT-8", Err(non_ascii_error()))]
+    #[case::exec_algorithm(parse::<ExecAlgorithmId>, "TWAP-9", Err(non_ascii_error()))]
+    #[case::order_list(parse::<OrderListId>, "LIST-10", Err(non_ascii_error()))]
+    #[case::position(parse::<PositionId>, "POSITION-11", Ok(NON_ASCII.to_owned()))]
+    #[case::strategy(parse::<StrategyId>, "STRATEGY-012", Err(non_ascii_error()))]
+    #[case::symbol(parse::<Symbol>, "BTC-USDT", Ok(NON_ASCII.to_owned()))]
+    #[case::trader(parse::<TraderId>, "TRADER-014", Err(non_ascii_error()))]
+    #[case::venue(parse::<Venue>, "XNAS", Err(non_ascii_error()))]
+    #[case::venue_order(parse::<VenueOrderId>, "VENUE-ORDER-15", Err(non_ascii_error()))]
+    fn test_from_str_preserves_values_and_validation(
+        #[case] parse: Parser,
+        #[case] value: &str,
+        #[case] expected_non_ascii: Result<String, CorrectnessError>,
+    ) {
+        let valid = parse(value);
+        let empty = parse("");
+        let whitespace = parse(" ");
+        let non_ascii = parse(NON_ASCII);
+
+        assert_eq!(valid, Ok(value.to_owned()));
+        assert_eq!(
+            empty,
+            Err(CorrectnessError::EmptyString {
+                param: "value".to_owned(),
+            })
+        );
+        assert_eq!(
+            whitespace,
+            Err(CorrectnessError::WhitespaceString {
+                param: "value".to_owned(),
+            })
+        );
+        assert_eq!(non_ascii, expected_non_ascii);
+    }
+
+    fn non_ascii_error() -> CorrectnessError {
+        CorrectnessError::NonAsciiString {
+            param: "value".to_owned(),
+            value: NON_ASCII.to_owned(),
+        }
+    }
+
+    type Parser = fn(&str) -> Result<String, CorrectnessError>;
+
+    fn parse<T: FromStr<Err = CorrectnessError> + Display>(
+        value: &str,
+    ) -> Result<String, CorrectnessError> {
+        value.parse::<T>().map(|value| value.to_string())
     }
 }

@@ -81,7 +81,6 @@ where
     // We first deserialize the value into an `Option<String>` so that missing / null JSON keys
     // gracefully map to `None`.
     let opt = Option::<String>::deserialize(deserializer)?;
-
     match opt {
         None => Ok(None),
         Some(hex_string) => from_str_hex_to_u64(hex_string.as_str())
@@ -101,7 +100,6 @@ where
     D: Deserializer<'de>,
 {
     let opt = Option::<String>::deserialize(deserializer)?;
-
     match opt {
         None => Ok(None),
         Some(hex_string) => {

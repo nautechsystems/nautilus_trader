@@ -11,6 +11,9 @@ if ! command -v rg &> /dev/null; then
   exit 0
 fi
 
+# shellcheck source=.pre-commit-hooks/workspace_search.bash
+source "$(dirname "${BASH_SOURCE[0]}")/workspace_search.bash" || exit 1
+
 # Color output
 RED='\033[0;31m'
 NC='\033[0m' # No Color
@@ -35,7 +38,7 @@ VIOLATIONS=0
 echo "Checking Rust error variable naming..."
 
 # Search for Err(err), Err(error), |err|, |error| patterns
-rust_err_output=$(rg -n 'Err\((err|error)\)|\|(err|error)\|' crates --type rust 2> /dev/null || true)
+rust_err_output=$(rg_workspace -n 'Err\((err|error)\)|\|(err|error)\|' crates --type rust 2> /dev/null || true)
 
 if [[ -n "$rust_err_output" ]]; then
   while IFS=: read -r file line_num line_content; do
@@ -96,7 +99,7 @@ while IFS=: read -r file line_num line_content; do
     echo
     VIOLATIONS=$((VIOLATIONS + 1))
   fi
-done < <(rg -n '^[[:space:]]*except[*]?.*[[:space:]]as[[:space:]]+[a-zA-Z_][a-zA-Z0-9_]*[[:space:]]*:' \
+done < <(rg_workspace -n '^[[:space:]]*except[*]?.*[[:space:]]as[[:space:]]+[a-zA-Z_][a-zA-Z0-9_]*[[:space:]]*:' \
   --type py \
   --glob '!scripts/security-audit.py' \
   . 2> /dev/null || true)

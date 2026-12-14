@@ -1,0 +1,52 @@
+{
+  "result": {
+    "category": "linear",
+    "list": [
+      {
+        "adlRankIndicator": 2,
+        "autoAddMargin": 0,
+        "avgPrice": "1391.01",
+        "breakEvenPrice": "1392.61750162",
+        "bustPrice": "",
+        "createdTime": "1776815834942",
+        "cumRealisedPnl": "-1.61692418",
+        "curRealisedPnl": "-0.00841562",
+        "isReduceOnly": false,
+        "leverage": "",
+        "leverageSysUpdatedTime": "",
+        "liqPrice": "",
+        "markPrice": "1391.47",
+        "mmrSysUpdatedTime": "",
+        "netDeltaRatio": "",
+        "openTime": 1796466965187,
+        "positionBalance": "",
+        "positionIM": "",
+        "positionIMByMp": "",
+        "positionIdx": 0,
+        "positionMM": "",
+        "positionMMByMp": "",
+        "positionStatus": "Normal",
+        "positionValue": "13.9147",
+        "riskId": 0,
+        "riskLimitValue": "",
+        "seq": 140679552782013,
+        "sessionAvgPrice": "",
+        "side": "Buy",
+        "size": "0.01",
+        "stopLoss": "",
+        "symbol": "ETHUSDT",
+        "takeProfit": "",
+        "tpslMode": "Full",
+        "tradeMode": 0,
+        "trailingStop": "0",
+        "unrealisedPnl": "0.0046",
+        "updatedTime": "1796466965187"
+      }
+    ],
+    "nextPageCursor": ""
+  },
+  "retCode": 0,
+  "retExtInfo": {},
+  "retMsg": "OK",
+  "time": 1796466976975
+}

@@ -128,7 +128,7 @@ financial results.
 - **Memory**: Account-event purging does not remove orders, positions, loaded market data, or portfolio
   snapshots. It limits one source of retained memory, not total backtest memory.
 
-See the [retention measurements](../../../crates/backtest/benches/BENCHMARKS.md#account-history-retention)
+See the [retention measurements](https://github.com/nautechsystems/nautilus_trader/blob/develop/crates/backtest/benches/BENCHMARKS.md#account-history-retention)
 for the workload, memory comparison, and reproduction commands.
 
 ## Margin models

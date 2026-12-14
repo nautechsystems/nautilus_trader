@@ -138,6 +138,7 @@ impl InstrumentId {
         if root.is_empty() || suffix.contains('.') {
             return None;
         }
+
         let class = InstrumentClass::try_from_parent_suffix(suffix)?;
         Some((root, class))
     }
@@ -177,6 +178,7 @@ impl FromStr for InstrumentId {
                             reason: e.to_string(),
                         })?
                 };
+
                 Symbol::new_checked(validated_symbol).map_err(|source| {
                     InstrumentIdError::InvalidSymbol {
                         value: s.to_string(),

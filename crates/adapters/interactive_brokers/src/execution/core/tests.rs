@@ -118,6 +118,48 @@ fn create_test_spread_instrument() -> InstrumentId {
     )
 }
 
+#[rstest]
+#[case::new_occ("AAPL  270115C00150000", "OPRA", "XCBO", true, false)]
+#[case::legacy_occ("AAPL  270115C00150000", "OPRA", "XCBO", false, true)]
+#[case::raw("AAPL=STK", "NASDAQ", "XNAS", false, true)]
+fn test_bulk_position_coverage_for_non_owner_listing(
+    #[case] symbol: &str,
+    #[case] owner_venue: &str,
+    #[case] alias_venue: &str,
+    #[case] qualified_by_id: bool,
+    #[case] alias_covered: bool,
+) {
+    let (client, _, _) = create_test_execution_client();
+    let mut owner = nautilus_model::instruments::stubs::option_contract_appl();
+    owner.id = InstrumentId::new(Symbol::from(symbol), Venue::from(owner_venue));
+    let owner_id = owner.id;
+    let mut alias = owner.clone();
+    alias.id = InstrumentId::new(owner.id.symbol, Venue::from(alias_venue));
+    let alias_id = alias.id;
+    if qualified_by_id {
+        alias.info = Some(Params::new(
+            [(
+                crate::providers::instruments::OCC_LISTING_BY_ID.to_string(),
+                serde_json::Value::Bool(true),
+            )]
+            .into(),
+        ));
+    }
+
+    client
+        .instrument_provider
+        .insert_test_instrument(alias.into(), 1001, 1);
+    client
+        .instrument_provider
+        .insert_test_instrument(owner.into(), 1001, 1);
+
+    assert!(client.provides_bulk_position_coverage(owner_id));
+    assert_eq!(
+        client.provides_bulk_position_coverage(alias_id),
+        alias_covered
+    );
+}
+
 fn create_test_leg_instrument() -> InstrumentId {
     InstrumentId::new(Symbol::from("SPY C400"), Venue::from("SMART"))
 }
@@ -1236,6 +1278,64 @@ fn order_notice_sub_200_error_rejects_pre_acceptance_order() {
 }
 
 #[rstest]
+#[case(354)]
+#[case(366)]
+fn order_notice_request_error_rejects_pre_acceptance_order(#[case] code: i32) {
+    let state = SubmitTrackingState::new();
+    let order_id = 7106;
+    let client_order_id = ClientOrderId::from("O-REQ-ERR");
+    let instrument_id = InstrumentId::new(Symbol::from("AAPL"), Venue::from("SMART"));
+    let account_id = AccountId::from("IB-001");
+    let (exec_sender, mut exec_receiver) = tokio::sync::mpsc::unbounded_channel();
+    state.cache(
+        order_id,
+        client_order_id,
+        instrument_id,
+        TraderId::from("TRADER-REQ-ERR"),
+        StrategyId::from("STRATEGY-REQ-ERR"),
+    );
+
+    // ibapi 5.0 classifies these codes as `RequestError`, not `OrderRejection`.
+    let notice = Notice {
+        request_id: Some(order_id),
+        code,
+        message: "Requested market data is not subscribed".to_string(),
+        error_time: None,
+        advanced_order_reject_json: String::new(),
+    };
+    assert_eq!(notice.category(), ibapi::NoticeCategory::RequestError);
+
+    InteractiveBrokersExecutionClient::handle_order_notice(
+        &notice,
+        &state.0,
+        &exec_sender.into(),
+        UnixNanos::new(45),
+        account_id,
+        None,
+    )
+    .unwrap();
+
+    match exec_receiver.try_recv().unwrap() {
+        ExecutionEvent::Order(OrderEventAny::Rejected(event)) => {
+            assert_eq!(event.client_order_id, client_order_id);
+            assert_eq!(event.account_id, account_id);
+        }
+        event => panic!("Expected rejected order event, was {event:?}"),
+    }
+
+    assert!(exec_receiver.try_recv().is_err());
+    assert!(
+        state
+            .0
+            .lock()
+            .unwrap()
+            .active_orders
+            .get(&order_id)
+            .is_none()
+    );
+}
+
+#[rstest]
 fn order_notice_for_accepted_order_with_pending_modify_emits_modify_rejected() {
     let state = SubmitTrackingState::new();
     let order_id = 7106;
@@ -1652,18 +1752,21 @@ fn absent_order_terminal_event_maps_completed_status() {
 }
 
 #[rstest]
-#[case(1.0, None, true)]
-#[case(2.0, Some(101.0), false)]
+#[case::unrelated_refresh(2.0, 1.0, None, true)]
+#[case::different_limit(2.0, 2.0, Some(100.0), true)]
+#[case::acknowledged(2.0, 2.0, Some(101.0), false)]
+#[case::rounded_qty(30_999_999.999_999_996, 31_000_000.0, Some(101.0), false)]
+#[case::different_fractional_lot(8_388_608.0, 8_388_608.000_000_01, Some(101.0), true)]
 #[tokio::test]
 async fn open_order_refresh_clears_pending_modify_only_on_match(
-    #[case] refresh_quantity: f64,
+    #[case] pending_qty: f64,
+    #[case] refresh_qty: f64,
     #[case] refresh_limit: Option<f64>,
     #[case] expect_pending_after: bool,
 ) {
     let order_id = 7501;
     let client_order_id = ClientOrderId::from("O-PENDING-MODIFY");
-    let equity = equity_aapl();
-    let instrument_id = equity.id();
+    let instrument_id = InstrumentId::from("ETH/USD.PAXOS");
     let orders = OrderTracker::new(NATIVE_CLIENT_ID);
     let instrument_provider = create_test_instrument_provider();
     let (exec_sender, mut exec_receiver) = tokio::sync::mpsc::unbounded_channel();
@@ -1671,11 +1774,24 @@ async fn open_order_refresh_clears_pending_modify_only_on_match(
     let pending_execution_cache = Arc::new(Mutex::new(PendingExecutionCache::new()));
     let position_tracker = create_position_tracker();
 
-    instrument_provider.insert_test_instrument(InstrumentAny::from(equity), 12345, 1);
+    let instrument = CurrencyPair::builder()
+        .instrument_id(instrument_id)
+        .raw_symbol(Symbol::from("ETH.USD"))
+        .base_currency(Currency::from("ETH"))
+        .quote_currency(Currency::USD())
+        .price_precision(2)
+        .size_precision(8)
+        .price_increment(Price::from("0.01"))
+        .size_increment(Quantity::from("0.00000001"))
+        .ts_event(UnixNanos::default())
+        .ts_init(UnixNanos::default())
+        .build()
+        .unwrap();
+    instrument_provider.insert_test_instrument(InstrumentAny::from(instrument), 12345, 1);
     let mut tracked = create_tracked_order_context(client_order_id, instrument_id);
     tracked.accepted = true;
     tracked.pending_modify = Some(PendingModifyValues {
-        total_quantity: Some(2.0),
+        total_quantity: Some(pending_qty),
         limit_price: Some(101.0),
         aux_price: None,
         trail_stop_price: None,
@@ -1684,7 +1800,10 @@ async fn open_order_refresh_clears_pending_modify_only_on_match(
     insert_tracked_order(&orders, order_id, tracked);
 
     let mut open_order = create_test_open_order(order_id, "Submitted", client_order_id.as_str());
-    open_order.order.total_quantity = refresh_quantity;
+    open_order.contract.symbol = IBSymbol::from("ETH");
+    open_order.contract.security_type = SecurityType::Crypto;
+    open_order.contract.exchange = Exchange::from("PAXOS");
+    open_order.order.total_quantity = refresh_qty;
     open_order.order.limit_price = refresh_limit;
     open_order.order.order_type = "LMT".to_string();
 
@@ -2105,7 +2224,64 @@ fn pending_modify_checks_trailing_trigger_only_when_requested(
         ..Default::default()
     };
 
-    assert_eq!(pending.matches(&order), expected);
+    let size_increment = Quantity::from(1);
+    assert_eq!(pending.matches(&order, size_increment), expected);
+}
+
+#[rstest]
+#[case::rounded_at_boundary(8_388_608.0, 8_388_608.0_f64.next_up(), "1", true)]
+#[case::rounded_down(15_200_000.000_000_002, 15_200_000.0, "1", true)]
+#[case::rounded_up(30_999_999.999_999_996, 31_000_000.0, "1", true)]
+#[case::rounded_fractional(8_388_608.0, 8_388_608.0_f64.next_up(), "0.00000001", true)]
+#[case::different_whole_lot(30_999_999.999_999_996, 31_000_001.0, "1", false)]
+#[case::different_fractional_lot(8_388_608.0, 8_388_608.000_000_01, "0.00000001", false)]
+fn pending_modify_matches_quantity_within_rounding_tolerance(
+    #[case] requested: f64,
+    #[case] reported: f64,
+    #[case] size_increment: &str,
+    #[case] expected: bool,
+) {
+    let pending = PendingModifyValues {
+        total_quantity: Some(requested),
+        limit_price: None,
+        aux_price: None,
+        trail_stop_price: None,
+    };
+
+    let order = IBOrder {
+        total_quantity: reported,
+        ..Default::default()
+    };
+
+    let size_increment = Quantity::from(size_increment);
+    assert_eq!(pending.matches(&order, size_increment), expected);
+}
+
+#[rstest]
+#[case::within_tolerance(100.0, 100.000_000_000_999_9, true)]
+#[case::outside_tolerance(100.0, 100.000_000_001_000_1, false)]
+#[case::infinite(f64::INFINITY, 100.0, false)]
+fn pending_modify_checks_trailing_offset_with_absolute_tolerance(
+    #[case] requested: f64,
+    #[case] reported: f64,
+    #[case] expected: bool,
+) {
+    let pending = PendingModifyValues {
+        total_quantity: None,
+        limit_price: None,
+        aux_price: Some(requested),
+        trail_stop_price: Some(95.0),
+    };
+
+    let order = IBOrder {
+        order_type: "TRAIL".to_string(),
+        aux_price: Some(reported),
+        trail_stop_price: Some(95.0),
+        ..Default::default()
+    };
+
+    let size_increment = Quantity::from(1);
+    assert_eq!(pending.matches(&order, size_increment), expected);
 }
 
 #[rstest]
@@ -2546,6 +2722,180 @@ async fn prepare_order_denies_unsupported_instruction_with_detail(
     );
     assert!(client.orders.lock().unwrap().awaiting_submission.is_empty());
     assert_eq!(*client.next_order_id.lock(), 100);
+}
+
+#[rstest]
+#[case::single_new_conflict(false, true, true)]
+#[case::list_new_conflict(true, true, true)]
+#[case::single_legacy_conflict(false, true, false)]
+#[case::list_legacy_conflict(true, true, false)]
+#[case::single_owned(false, false, true)]
+#[case::list_owned(true, false, true)]
+#[tokio::test]
+async fn prepares_occ_spread_orders_only_under_the_reported_leg_ids(
+    #[case] list: bool,
+    #[case] conflicting_leg: bool,
+    #[case] qualified_by_id: bool,
+) {
+    let (client, mut rx, _) = create_test_execution_client();
+    *client.next_order_id.lock() = 100;
+    let long_leg = InstrumentId::from("SPY   270115C00400000.XCBO");
+    let short_leg = InstrumentId::from("SPY   270115C00410000.XCBO");
+
+    let owner = if conflicting_leg {
+        InstrumentId::new(long_leg.symbol, Venue::from("OPRA"))
+    } else {
+        long_leg
+    };
+
+    let mut option = nautilus_model::instruments::stubs::option_contract_appl();
+    option.id = long_leg;
+    if qualified_by_id {
+        option.info = Some(Params::new(
+            [(
+                crate::providers::instruments::OCC_LISTING_BY_ID.to_string(),
+                serde_json::Value::Bool(true),
+            )]
+            .into(),
+        ));
+    }
+
+    client
+        .instrument_provider
+        .insert_test_instrument(option.into(), 12345, 1);
+
+    let spread_id =
+        crate::common::spreads::create_spread_instrument_id(&[(long_leg, 1), (short_leg, -1)])
+            .unwrap();
+    let contract = create_test_bag_execution_data(100, "exec").contract;
+    let mut spread = create_test_option_spread();
+    spread.id = spread_id;
+    client
+        .instrument_provider
+        .insert_test_instrument(spread.into(), 0, 1);
+    client
+        .instrument_provider
+        .insert_test_contract(spread_id, contract.clone());
+    client
+        .instrument_provider
+        .insert_test_contract_id_mapping(12345, owner);
+    client
+        .instrument_provider
+        .insert_test_contract_id_mapping(67890, short_leg);
+
+    let order = OrderTestBuilder::new(OrderType::Limit)
+        .instrument_id(spread_id)
+        .client_order_id(ClientOrderId::from("O-OCC"))
+        .side(OrderSide::Buy)
+        .quantity(Quantity::from(1))
+        .price(Price::from("5.00"))
+        .build();
+    InteractiveBrokersExecutionClient::register_awaiting_submission(
+        order.client_order_id(),
+        awaiting_submission(&order),
+        &client.orders,
+    )
+    .unwrap();
+    let exec_sender = get_exec_event_sender();
+
+    let prepared = if list {
+        let cmd = SubmitOrderList::new(
+            client.core.trader_id,
+            Some(client.core.client_id),
+            order.strategy_id(),
+            OrderList::new(
+                OrderListId::from("OL-OCC"),
+                spread_id,
+                order.strategy_id(),
+                vec![order.client_order_id()],
+                UnixNanos::default(),
+            ),
+            vec![OrderInitialized::from(&order)],
+            None,
+            None,
+            None,
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+        );
+
+        InteractiveBrokersExecutionClient::prepare_submit_order_list(
+            &cmd,
+            std::slice::from_ref(&order),
+            async { Ok(()) },
+            &client.orders,
+            &client.next_order_id,
+            &client.instrument_provider,
+            &exec_sender,
+            get_atomic_clock_realtime(),
+            client.ib_account,
+            order.strategy_id(),
+            &client.order_submit_lock,
+        )
+        .await
+        .map(|value| value.unwrap().orders[0].0.clone())
+    } else {
+        let cmd = SubmitOrder::from_order(
+            &order,
+            client.core.trader_id,
+            Some(client.core.client_id),
+            None,
+            UUID4::new(),
+            UnixNanos::default(),
+        );
+        InteractiveBrokersExecutionClient::prepare_submit_order(
+            &cmd,
+            async { Ok(1) },
+            &client.orders,
+            &client.next_order_id,
+            &client.instrument_provider,
+            &exec_sender,
+            get_atomic_clock_realtime(),
+            client.ib_account,
+            &client.order_submit_lock,
+        )
+        .await
+        .map(|value| value.unwrap().contract)
+    };
+
+    assert!(client.orders.lock().unwrap().awaiting_submission.is_empty());
+
+    if conflicting_leg && qualified_by_id {
+        let prefix = if list {
+            "ORDER_LIST_INVALID"
+        } else {
+            "ORDER_INVALID"
+        };
+
+        let detail =
+            format!("Cannot submit {spread_id}: IB contract ID 12345 is reported under {owner}");
+        let reason = format!("{prefix}: {detail}");
+
+        let expected_error = if list { &detail } else { &reason };
+        assert_eq!(prepared.unwrap_err().to_string(), *expected_error);
+
+        let OrderEventAny::Denied(event) = next_order_event(&mut rx) else {
+            panic!("expected order denial");
+        };
+
+        assert_eq!(event.client_order_id, order.client_order_id());
+        assert_eq!(event.instrument_id, spread_id);
+        assert_eq!(event.reason.as_str(), reason);
+        assert_eq!(client.orders.lock().unwrap().order_id_map.len(), 0);
+    } else {
+        assert_eq!(prepared.unwrap(), contract);
+        assert_eq!(
+            client
+                .orders
+                .lock()
+                .unwrap()
+                .order_id_map
+                .get(&order.client_order_id()),
+            Some(&100),
+        );
+    }
+
+    assert!(rx.try_recv().is_err());
 }
 
 #[rstest]
@@ -3323,6 +3673,89 @@ fn add_accepted_cache_order(
     cache.update_order(&accepted).unwrap();
 }
 
+#[rstest]
+#[case::same_owner(false, false)]
+#[case::accepted_changed_owner(true, false)]
+#[case::submitted_changed_owner(true, true)]
+fn test_startup_validates_occ_listings_for_working_spreads(
+    #[case] changed_owner: bool,
+    #[case] submitted: bool,
+) {
+    let (client, _, cache) = create_test_execution_client();
+    let mut alias = nautilus_model::instruments::stubs::option_contract_appl();
+    alias.id = InstrumentId::from("AAPL  270115C00150000.XCBO");
+    alias.info = Some(Params::new(
+        [(
+            crate::providers::instruments::OCC_LISTING_BY_ID.to_string(),
+            serde_json::Value::Bool(true),
+        )]
+        .into(),
+    ));
+    let alias_id = alias.id;
+    let owner_id = InstrumentId::new(alias_id.symbol, Venue::from("OPRA"));
+    let short_leg = InstrumentId::from("AAPL  270115C00155000.XCBO");
+    let spread_id =
+        crate::common::spreads::create_spread_instrument_id(&[(alias_id, 1), (short_leg, -1)])
+            .unwrap();
+    client
+        .instrument_provider
+        .insert_test_instrument(alias.into(), 1001, 1);
+
+    if changed_owner {
+        client
+            .instrument_provider
+            .insert_test_contract_id_mapping(1001, owner_id);
+    }
+
+    if submitted {
+        let order = OrderTestBuilder::new(OrderType::Limit)
+            .instrument_id(spread_id)
+            .client_order_id(ClientOrderId::from("O-WORKING-SPREAD"))
+            .side(OrderSide::Buy)
+            .price(Price::from("100.00"))
+            .quantity(Quantity::from(1))
+            .build();
+        let submitted = OrderEventAny::Submitted(OrderSubmitted::new(
+            order.trader_id(),
+            order.strategy_id(),
+            spread_id,
+            order.client_order_id(),
+            client.core.account_id,
+            UUID4::new(),
+            UnixNanos::default(),
+            UnixNanos::default(),
+        ));
+        let mut cache = cache.borrow_mut();
+        cache
+            .add_order(order, None, Some(*IB_CLIENT_ID), false)
+            .unwrap();
+        cache.update_order(&submitted).unwrap();
+    } else {
+        add_accepted_cache_order(
+            &cache,
+            "O-WORKING-SPREAD",
+            spread_id,
+            OrderSide::Buy,
+            "S-001",
+            "101",
+            client.core.account_id,
+        );
+    }
+
+    let outcome = client.validate_cached_occ_listings();
+
+    if changed_owner {
+        assert_eq!(
+            outcome.unwrap_err().to_string(),
+            format!(
+                "Cannot reconcile cached IB exposure for {alias_id}: contract ID 1001 is reported under {owner_id}"
+            ),
+        );
+    } else {
+        outcome.unwrap();
+    }
+}
+
 fn insert_side_tracked_order(
     client: &InteractiveBrokersExecutionClient,
     order_id: i32,
@@ -4033,6 +4466,59 @@ fn test_report_contract_resolution_uses_cached_bag_spread_id() {
 }
 
 #[tokio::test]
+async fn test_handle_spread_execution_resolves_tracked_leg_after_alias_remap() {
+    let instrument_provider = create_test_instrument_provider();
+    let mut leg = equity_aapl();
+    leg.id = create_test_leg_instrument();
+    let leg_id = leg.id;
+    let spread = create_test_option_spread();
+    let spread_instrument_id = spread.id;
+    instrument_provider.insert_test_instrument(InstrumentAny::from(leg), 12345, 1);
+    instrument_provider.insert_test_instrument(InstrumentAny::from(spread), 54321, 1);
+    instrument_provider.insert_test_contract_id_mapping(
+        12345,
+        InstrumentId::new(leg_id.symbol, Venue::from("CBOE")),
+    );
+    let (exec_sender, mut exec_receiver) = tokio::sync::mpsc::unbounded_channel();
+    let orders = OrderTracker::new(NATIVE_CLIENT_ID);
+    let exec_data = create_test_execution_data(213, "exec-001", 3.0, 5.25, "BOT");
+    let client_order_id = ClientOrderId::from("O-001");
+    let context = create_tracked_order_context(client_order_id, spread_instrument_id);
+    insert_tracked_order(&orders, exec_data.execution.order_id, context.clone());
+    let fill = SpreadFillContext {
+        order_id: exec_data.execution.order_id,
+        venue_order_id: VenueOrderId::from("213"),
+        client_order_id,
+        spread_instrument_id,
+        commission: 1.0,
+        commission_currency: "USD",
+        ts_init: UnixNanos::new(0),
+        account_id: AccountId::from("IB-001"),
+    };
+
+    let resolved = InteractiveBrokersExecutionClient::handle_spread_execution(
+        &exec_data,
+        &fill,
+        &instrument_provider,
+        &exec_sender.clone().into(),
+        &orders,
+        &context,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(resolved, Some(leg_id));
+
+    match exec_receiver.try_recv().unwrap() {
+        ExecutionEvent::Order(OrderEventAny::Filled(fill)) => {
+            assert_eq!(fill.instrument_id, leg_id);
+        }
+        other => panic!("unexpected leg event: {other:?}"),
+    }
+    assert!(exec_receiver.try_recv().is_err());
+}
+
+#[tokio::test]
 async fn test_handle_spread_execution_emits_only_leg_fill_event() {
     let instrument_provider = create_test_instrument_provider();
     let mut leg = equity_aapl();
@@ -4054,6 +4540,8 @@ async fn test_handle_spread_execution_emits_only_leg_fill_event() {
     insert_tracked_order(&orders, exec_data.execution.order_id, context.clone());
 
     let fill = SpreadFillContext {
+        order_id: exec_data.execution.order_id,
+        venue_order_id: VenueOrderId::from("213"),
         client_order_id,
         spread_instrument_id,
         commission: 1.0,
@@ -4129,6 +4617,8 @@ async fn test_handle_spread_execution_rejects_non_leg_execution() {
     insert_tracked_order(&orders, exec_data.execution.order_id, context.clone());
 
     let fill = SpreadFillContext {
+        order_id: exec_data.execution.order_id,
+        venue_order_id: VenueOrderId::from("213"),
         client_order_id,
         spread_instrument_id,
         commission: 1.0,
@@ -4180,6 +4670,8 @@ async fn test_handle_spread_execution_duplicate_detection() {
     }
 
     let fill = SpreadFillContext {
+        order_id: exec_data.execution.order_id,
+        venue_order_id: VenueOrderId::from("213"),
         client_order_id,
         spread_instrument_id,
         commission: 1.0,
@@ -4200,6 +4692,74 @@ async fn test_handle_spread_execution_duplicate_detection() {
 
     // Should return Ok(()) immediately without processing duplicate
     assert!(result.is_ok());
+}
+
+#[rstest]
+#[case::by_perm_id(0, 0, 9001, "")]
+#[case::by_order_ref(NATIVE_CLIENT_ID, 214, 0, "O-001")]
+#[tokio::test]
+async fn test_spread_leg_execution_correlated_to_tracked_order_fills_the_leg(
+    #[case] client_id: i32,
+    #[case] order_id: i32,
+    #[case] perm_id: i64,
+    #[case] order_ref: &str,
+) {
+    let instrument_provider = create_test_instrument_provider();
+    let mut leg = equity_aapl();
+    leg.id = create_test_leg_instrument();
+    let leg_id = leg.id;
+    let spread = create_test_option_spread();
+    let spread_instrument_id = spread.id;
+    instrument_provider.insert_test_instrument(InstrumentAny::from(leg), 12345, 1);
+    instrument_provider.insert_test_instrument(InstrumentAny::from(spread), 54321, 1);
+    let orders = OrderTracker::new(NATIVE_CLIENT_ID);
+    let client_order_id = ClientOrderId::from("O-001");
+    let mut context = create_tracked_order_context(client_order_id, spread_instrument_id);
+    context.accepted = true;
+    context.perm_id = 9001;
+    insert_tracked_order(&orders, 213, context);
+    let mut exec_data = create_test_execution_data(order_id, "exec-001", 3.0, 5.25, "BOT");
+    exec_data.execution.client_id = client_id;
+    exec_data.execution.perm_id = perm_id;
+    exec_data.execution.order_reference = order_ref.to_string();
+    let commission_cache = Arc::new(Mutex::new(CommissionCache::new()));
+    commission_cache
+        .lock()
+        .insert(String::from("exec-001"), (1.0, String::from("USD")));
+    let (exec_sender, mut exec_receiver) = tokio::sync::mpsc::unbounded_channel();
+
+    InteractiveBrokersExecutionClient::handle_execution_data(
+        &exec_data,
+        &orders,
+        &instrument_provider,
+        &exec_sender.into(),
+        UnixNanos::new(31),
+        AccountId::from("IB-001"),
+        Ustr::from("001"),
+        &commission_cache,
+        None,
+        &create_position_tracker(),
+        None,
+    )
+    .await
+    .unwrap();
+
+    let ExecutionEvent::Order(OrderEventAny::Filled(fill)) = exec_receiver.try_recv().unwrap()
+    else {
+        panic!("expected a leg fill");
+    };
+
+    assert_eq!(fill.instrument_id, leg_id);
+    assert_eq!(
+        fill.client_order_id,
+        ClientOrderId::from("O-001-LEG-SPY C400")
+    );
+    assert_eq!(fill.venue_order_id, VenueOrderId::from("PERM-9001-LEG-0"));
+    assert!(exec_receiver.try_recv().is_err());
+    assert_eq!(
+        orders.lock().unwrap().order(213).unwrap().spread_fill_ids,
+        AHashSet::from([String::from("exec-001")])
+    );
 }
 
 #[rstest]
@@ -6241,10 +6801,6 @@ async fn test_inline_reports_report_not_connected_while_disconnected() {
     assert_eq!(error.to_string(), "IB client not connected");
 }
 
-// -------------------------------------------------------------------------------------------------
-// Position reports
-// -------------------------------------------------------------------------------------------------
-
 fn create_test_position_report(
     instrument_id: InstrumentId,
     side: PositionSide,
@@ -6325,10 +6881,6 @@ fn test_upsert_position_report_keeps_latest_quantity_for_changed_position() {
     assert_eq!(reports[0].position_side, PositionSide::Flat);
     assert_eq!(reports[0].signed_decimal_qty, Decimal::ZERO);
 }
-
-// -------------------------------------------------------------------------------------------------
-// Fill evidence
-// -------------------------------------------------------------------------------------------------
 
 fn create_test_commission_report(execution_id: &str, commission: f64) -> CommissionReport {
     CommissionReport {
@@ -6889,6 +7441,36 @@ fn reconcile_startup_snapshot(
         .unresolved_positions
 }
 
+#[rstest]
+#[case::all_orders_reported(false, true)]
+#[case::completed_order_skipped(true, false)]
+fn test_startup_report_window_reflects_skipped_completed_orders(
+    #[case] skipped_completed_orders_in_window: bool,
+    #[case] complete: bool,
+) {
+    let (client, _, _) = create_test_execution_client();
+    let start = Some(UnixNanos::new(1));
+
+    let orders = OrderEvidence {
+        reports: Vec::new(),
+        open_order_ids: AHashSet::new(),
+        skipped_completed_orders_in_window,
+    };
+
+    let mass_status = client
+        .assemble_mass_status(
+            UnixNanos::new(2),
+            start,
+            orders,
+            FillEvidence::default(),
+            Vec::new(),
+        )
+        .unwrap();
+
+    assert_eq!(mass_status.lookback_start(), start);
+    assert_eq!(mass_status.reports_complete(), complete);
+}
+
 // The commission gap defers a terminal order. A working order would leave untracked exposure
 // if its report were dropped, so the snapshot must fail.
 #[rstest]
@@ -7039,6 +7621,7 @@ fn test_startup_reconciles_order_with_missing_commission(
     let order_evidence = OrderEvidence {
         reports: order_reports,
         open_order_ids,
+        skipped_completed_orders_in_window: false,
     };
 
     let mass_status = client.assemble_mass_status(
@@ -7150,6 +7733,7 @@ fn test_startup_proceeds_on_flat_account_with_execution_missing_commission() {
     let order_evidence = OrderEvidence {
         reports: order_reports,
         open_order_ids: AHashSet::new(),
+        skipped_completed_orders_in_window: false,
     };
 
     let mass_status = client
@@ -7259,6 +7843,7 @@ fn test_startup_covers_each_leg_of_a_deferred_combo() {
     let order_evidence = OrderEvidence {
         reports: vec![order],
         open_order_ids: AHashSet::new(),
+        skipped_completed_orders_in_window: false,
     };
 
     let mass_status = client
@@ -7784,6 +8369,133 @@ fn seed_instruments_from_cache_adds_instruments_loaded_by_data_client() {
         contract
     );
     assert!(client.instrument_provider.find(&absent_id).is_none());
+}
+
+#[rstest]
+#[case::option_alias(false, false, true)]
+#[case::spread_alias(true, false, true)]
+#[case::option_reporting_owner(false, true, true)]
+#[case::spread_reporting_owner(true, true, true)]
+#[case::option_loaded_from_cache(false, true, false)]
+fn seed_instruments_from_cache_keeps_runtime_occ_listing_provenance(
+    #[case] spread: bool,
+    #[case] mark_owner: bool,
+    #[case] alias_is_held: bool,
+) {
+    let (client, _, cache) = create_test_execution_client();
+    let provider = &client.instrument_provider;
+    let xcbo = InstrumentId::from("AAPL  270115C00150000.XCBO");
+    let opra = InstrumentId::new(xcbo.symbol, Venue::from("OPRA"));
+    let (alias_id, owner_id) = if mark_owner {
+        (opra, xcbo)
+    } else {
+        (xcbo, opra)
+    };
+
+    let contract_id = 12345;
+
+    let contract = Contract {
+        contract_id,
+        ..Default::default()
+    };
+
+    let mut option = nautilus_model::instruments::stubs::option_contract_appl();
+    option.id = alias_id;
+    option.underlying_instrument_id = Some(InstrumentId::from("AAPL.XNAS"));
+    if alias_is_held {
+        provider.insert_test_instrument(option.clone().into(), contract_id, 7);
+    } else {
+        option.info = Some(Params::new(
+            [
+                (
+                    String::from("contract"),
+                    crate::common::contracts::contract_to_json_value(&contract),
+                ),
+                (String::from("priceMagnifier"), serde_json::Value::from(1)),
+            ]
+            .into(),
+        ));
+        cache
+            .borrow_mut()
+            .add_instrument(option.clone().into())
+            .unwrap();
+    }
+
+    option.id = owner_id;
+    option.info = None;
+    provider.insert_test_instrument(option.clone().into(), contract_id, 7);
+
+    option.id = xcbo;
+
+    let published_contract = Contract {
+        exchange: Exchange::from("SMART"),
+        ..contract.clone()
+    };
+
+    option.underlying_instrument_id = None;
+    option.info = Some(Params::new(
+        [
+            (
+                crate::providers::instruments::OCC_LISTING_BY_ID.to_string(),
+                serde_json::Value::Bool(true),
+            ),
+            (
+                String::from("contract"),
+                crate::common::contracts::contract_to_json_value(&published_contract),
+            ),
+            (String::from("priceMagnifier"), serde_json::Value::from(9)),
+        ]
+        .into(),
+    ));
+    cache.borrow_mut().add_instrument(option.into()).unwrap();
+
+    let instrument_id = if spread {
+        let other_leg = InstrumentId::new(Symbol::from("AAPL  270115C00155000"), alias_id.venue);
+        let spread_id =
+            crate::common::spreads::create_spread_instrument_id(&[(alias_id, 1), (other_leg, -1)])
+                .unwrap();
+        provider.insert_test_contract(
+            spread_id,
+            create_test_bag_execution_data(100, "exec").contract,
+        );
+        spread_id
+    } else {
+        alias_id
+    };
+
+    assert!(
+        provider
+            .conflicting_occ_execution_owner(instrument_id)
+            .is_none()
+    );
+
+    client.seed_instruments_from_cache([instrument_id]);
+
+    let InstrumentAny::OptionContract(cached) = provider.find(&xcbo).unwrap() else {
+        panic!("expected cached option contract");
+    };
+
+    let error =
+        InteractiveBrokersExecutionClient::resolve_contract_for_instrument(instrument_id, provider)
+            .unwrap_err();
+
+    assert_eq!(
+        error.to_string(),
+        format!(
+            "Cannot submit {instrument_id}: IB contract ID {contract_id} is reported under {owner_id}"
+        ),
+    );
+    assert!(!client.provides_bulk_position_coverage(alias_id));
+    assert_eq!(
+        cached.underlying_instrument_id,
+        Some(InstrumentId::from("AAPL.XNAS"))
+    );
+    assert_eq!(provider.instrument_id_to_ib_contract(&xcbo), Some(contract));
+    assert_eq!(provider.price_magnifier(&xcbo), Some(7));
+    assert_eq!(
+        provider.get_instrument_id_by_contract_id(contract_id),
+        Some(owner_id)
+    );
 }
 
 /// Order-update stream stand-in that counts live instances, so a test can check that the

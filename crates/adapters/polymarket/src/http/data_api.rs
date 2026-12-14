@@ -76,11 +76,13 @@ pub(crate) fn build_polymarket_trade_id(transaction_hash: &str, asset: &str, seq
     } else {
         transaction_hash
     };
+
     let asset_suffix = if asset.len() > 4 {
         &asset[asset.len() - 4..]
     } else {
         asset
     };
+
     format!("{hash_suffix}-{asset_suffix}-{seq:06}")
 }
 
@@ -262,6 +264,7 @@ impl PolymarketDataApiHttpClient {
 
         let protocol = CursorProtocol::gamma(PATH_POSITIONS);
         let paginator = Paginator::new(PATH_POSITIONS, protocol, CollectAll::new());
+
         let completed = paginator
             .run(
                 |position| async move {
@@ -375,7 +378,9 @@ impl PolymarketDataApiHttpClient {
             end,
             limit: limit.map(|value| value as usize),
         };
+
         let paginator = Paginator::new(PATH_TRADES, protocol, reducer);
+
         let completed = paginator
             .run(
                 |position| async move {
@@ -418,7 +423,6 @@ impl PolymarketDataApiHttpClient {
         cursor: Option<&str>,
     ) -> Result<DataApiPage<DataApiTrade>> {
         let mut params = vec![("condition".to_string(), condition_id.to_string())];
-
         if let Some(limit) = limit {
             params.push(("limit".to_string(), limit.to_string()));
         }
@@ -469,12 +473,14 @@ fn parse_trades(
                 t.price
             )
         })?;
+
         let size = Quantity::from_decimal_dp(t.size, size_precision).with_context(|| {
             format!(
                 "failed to convert Data API trade size {} with precision {size_precision}",
                 t.size
             )
         })?;
+
         let aggressor_side = AggressorSide::from(t.side);
 
         let base_ns = (t.timestamp as u64) * 1_000_000_000;
@@ -488,6 +494,7 @@ fn parse_trades(
             .entry(key)
             .and_modify(|n| *n += 1)
             .or_insert(0);
+
         let trade_id = TradeId::new(build_polymarket_trade_id(
             &t.transaction_hash,
             &t.asset,
@@ -563,6 +570,7 @@ mod tests {
             end: Some(UnixNanos::from(100_000_000_000_u64)),
             limit,
         };
+
         let matching = make_trade(
             100,
             "0xmatch",
@@ -709,6 +717,7 @@ mod tests {
                 } else {
                     hash.as_str()
                 };
+
                 let trade_id = TradeId::new(trade_id_str);
                 let ts_event = nautilus_core::UnixNanos::from(t.timestamp as u64 * 1_000_000_000);
 
@@ -753,6 +762,7 @@ mod tests {
                 } else {
                     hash.as_str()
                 };
+
                 let trade_id = TradeId::new(trade_id_str);
                 let ts_event = nautilus_core::UnixNanos::from(t.timestamp as u64 * 1_000_000_000);
 
@@ -993,6 +1003,7 @@ mod tests {
         // Strictly increasing ts_event
         assert!(trades[0].ts_event < trades[1].ts_event);
         assert!(trades[1].ts_event < trades[2].ts_event);
+
         // Each trade is the first fill on its (tx, asset) so all have seq 0
         for trade in &trades {
             assert!(trade.trade_id.to_string().ends_with("-000000"));

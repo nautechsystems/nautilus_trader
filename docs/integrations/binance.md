@@ -447,7 +447,7 @@ orders appear in the queried history.
 
 For instruments without open orders or saved state, select them through `load_ids` with `load_all=False`,
 the provider's `symbols` filter, or `external_order_instrument_ids`. Broad `bases`, `quotes`, and
-`contract_types` filters do not initiate catalog-wide history scans.
+`contract_types` filters alone do not add instruments to the startup history requests.
 
 History requests run sequentially per instrument. Long lookbacks, many instruments, or heavy order activity
 can exceed the node's default 30-second `timeout_reconciliation`. Use a bounded `reconciliation_lookback_mins`
@@ -1195,7 +1195,7 @@ disable polling entirely.
 On connect, the adapter caches statuses from exchange info without emitting events. On the first
 status subscription the data engine sends for an instrument, the client emits its cached status
 if available, even with polling disabled.
-Later polls and catalog refreshes emit status changes. If a tracked symbol disappears from exchange
+Later polls and instrument cache refreshes emit status changes. If a tracked symbol disappears from exchange
 info after delisting or contract expiry, the adapter emits `NotAvailableForTrading`.
 
 Status polling does not reload instrument definitions. The separate `update_instruments_interval_mins` task
@@ -1211,7 +1211,7 @@ In data and execution configs, replace `instrument_refresh_interval_secs` with
 `update_instruments_interval_mins`. Divide values that are multiples of 60 by 60. For other values,
 choose a whole-minute interval. Keep `0` to disable refresh.
 
-Catalog refreshes and status polls serialize their requests and snapshot updates so overlapping responses
+Instrument cache refreshes and status polls serialize their requests and snapshot updates so overlapping responses
 cannot overwrite newer statuses or duplicate `InstrumentStatus` events. Each task keeps its own polling interval.
 The adapter also orders subscription replay with these updates so a replay cannot publish an older cached status
 after a newer one.
@@ -1605,10 +1605,8 @@ only supported key type in a future version. See [Key types](#key-types).
 :::
 
 :::warning
-The `BINANCE_ED25519_*` and `BINANCE_*_ED25519_*` environment variables have been removed for Spot. A client
-that finds one logs an error and treats the credential as missing. For Futures they are deprecated, still
-honored with a warning, and will be removed in a future version. Rename them to `BINANCE_API_KEY` /
-`BINANCE_API_SECRET` (Ed25519 keys are now auto-detected).
+If you use `BINANCE_ED25519_*` or `BINANCE_*_ED25519_*`, rename them to the variables listed for your
+environment. Binance clients detect Ed25519 keys from the secret value.
 :::
 
 When the trading node starts, you receive confirmation of whether your

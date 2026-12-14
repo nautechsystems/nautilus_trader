@@ -107,6 +107,7 @@ impl TradeModuleData {
             U256::from(self.recipient_id),
             self.is_bid,
         );
+
         Ok(tuple.abi_encode())
     }
 }

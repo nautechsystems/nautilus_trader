@@ -80,6 +80,7 @@ impl<S: order_fill_voided_spec_builder::IsComplete> OrderFillVoidedSpecBuilder<S
     #[must_use]
     pub fn build(self) -> OrderFillVoided {
         let spec = self.into_spec();
+
         OrderFillVoided::new(
             spec.trader_id,
             spec.strategy_id,

@@ -567,7 +567,7 @@ CREATE TABLE IF NOT EXISTS "custom" (
     updated_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
 );
 
-------------------- BLOCKCHAIN -------------------
+-- Blockchain tables
 
 CREATE TABLE IF NOT EXISTS "chain" (
     chain_id INTEGER PRIMARY KEY NOT NULL,

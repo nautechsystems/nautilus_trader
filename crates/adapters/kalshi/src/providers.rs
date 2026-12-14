@@ -388,6 +388,18 @@ pub(crate) fn request_bounds(
     Ok((start, end))
 }
 
+pub(crate) fn validate_selection(
+    params: &Params,
+    market: &Market,
+    event: &Event,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        Selection::new(Some(params))?.matches(market, event),
+        "definition does not satisfy request filters"
+    );
+    Ok(())
+}
+
 fn not_found(error: &KalshiHttpError) -> bool {
     matches!(
         error,

@@ -21,8 +21,8 @@ use pyo3::prelude::*;
 use super::transform_returns;
 use crate::{statistic::PortfolioStatistic, statistics::down_capture_ratio::DownCaptureRatio};
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl DownCaptureRatio {
     /// Calculates the down capture ratio of portfolio returns relative to a benchmark.
     ///

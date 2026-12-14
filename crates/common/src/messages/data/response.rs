@@ -629,6 +629,7 @@ mod tests {
             ts_init,
             params.clone(),
         );
+
         let serialized = serde_json::to_value(&response).unwrap();
 
         assert_eq!(response.correlation_id, request_id);

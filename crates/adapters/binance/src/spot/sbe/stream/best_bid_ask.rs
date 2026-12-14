@@ -13,7 +13,7 @@
 //  limitations under the License.
 // -------------------------------------------------------------------------------------------------
 
-//! BestBidAsk stream event decoder.
+//! `BestBidAsk` stream event decoder.
 //!
 //! Message layout (after 8-byte header):
 //! - eventTime: i64 (microseconds)

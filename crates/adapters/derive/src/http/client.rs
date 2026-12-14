@@ -36,7 +36,7 @@ use nautilus_core::string::secret::{REDACTED, SecretString, zeroize_json_value};
 use nautilus_network::{
     ConnectionUrl,
     http::{
-        HttpClient, HttpClientError, HttpRedirectPolicy, HttpResponse, Method, RETRY_AFTER,
+        HttpClient, HttpClientError, HttpRedirectPolicy, HttpResponse, Method, RETRY_AFTER, Url,
         create_standard_nautilus_headers, parse_retry_after,
     },
     retry::{RetryConfig, RetryManager},
@@ -127,7 +127,7 @@ pub struct DeriveHttpClient {
     credentials: Option<DeriveCredentials>,
     next_id: Arc<AtomicU64>,
     timeout_secs: u64,
-    retry_manager: Arc<RetryManager<DeriveHttpError>>,
+    retry_manager: Arc<RetryManager<HttpRetryError>>,
     rate_limiter: Arc<DeriveRateLimiter>,
 }
 
@@ -148,7 +148,7 @@ impl DeriveHttpClient {
     ) -> Result<Self> {
         let timeout_secs = timeout_secs.unwrap_or_else(|| HTTP_TIMEOUT.as_secs());
         let client = build_client(timeout_secs, proxy_url)?;
-        let base_url = trim_trailing_slash(base_url.into());
+        let base_url = normalize_base_url(base_url.into());
         let rate_limiter = Arc::new(DeriveRateLimiter::shared(&base_url, None, None, None));
 
         let retry_config = retry_config.unwrap_or_else(|| {
@@ -190,11 +190,12 @@ impl DeriveHttpClient {
             None,
             None,
         ));
+
         client.credentials = Some(credentials);
         Ok(client)
     }
 
-    /// Returns the configured base URL (no trailing slash).
+    /// Returns the base URL with its path normalized and trailing slashes removed.
     #[must_use]
     pub fn base_url(&self) -> &str {
         self.base_url.expose()
@@ -327,18 +328,29 @@ impl DeriveHttpClient {
         instrument_type: DeriveInstrumentType,
         expired: bool,
     ) -> Result<Vec<DeriveInstrument>> {
+        self.get_instruments_filtered(Some(currency), instrument_type, expired)
+            .await
+    }
+
+    pub(crate) async fn get_instruments_filtered(
+        &self,
+        currency: Option<&str>,
+        instrument_type: DeriveInstrumentType,
+        expired: bool,
+    ) -> Result<Vec<DeriveInstrument>> {
         let mut instruments = Vec::new();
         let mut names = HashSet::new();
         let mut pages = PaginationCursor::new_public();
 
         loop {
-            let params = serde_json::json!({
-                "currency": currency,
-                "instrument_type": instrument_type,
-                "expired": expired,
-                "page": pages.page(),
-                "page_size": 1000,
-            });
+            let params = GetInstrumentsParams {
+                currency,
+                instrument_type,
+                expired,
+                page: pages.page(),
+                page_size: 1000,
+            };
+
             let result: DeriveInstrumentsResult = self
                 .send_public("public/get_all_instruments", &params)
                 .await?;
@@ -528,35 +540,21 @@ impl DeriveHttpClient {
             .await
     }
 
-    /// Fetches the current ticker snapshot for one instrument.
+    /// Fetches the current ticker snapshot for one instrument via `public/get_ticker`.
     ///
-    /// This is a single-instrument convenience wrapper over
-    /// `public/get_tickers`, which replaced Derive's deprecated
-    /// `public/get_ticker` RPC.
+    /// The venue response omits the instrument name, so the returned snapshot carries
+    /// `instrument_name` from the request.
     ///
     /// # Errors
     ///
-    /// Returns an error if transport, HTTP, or JSON-RPC processing fails, or the response omits the
-    /// requested instrument.
+    /// Returns an error if transport, HTTP, or JSON-RPC processing fails, or the venue has no
+    /// ticker for the instrument.
     pub async fn get_ticker(&self, instrument_name: &str) -> Result<DeriveTickerSnapshot> {
-        let request = ticker_request(instrument_name)?;
-        let result = self
-            .get_tickers(
-                request.instrument_type,
-                Some(request.currency),
-                request.expiry_date,
-            )
-            .await?;
-
-        let mut ticker = result
-            .tickers
-            .get(instrument_name)
-            .cloned()
-            .ok_or_else(|| {
-                DeriveHttpError::decode(format!(
-                    "missing ticker `{instrument_name}` in public/get_tickers response"
-                ))
-            })?;
+        let params = serde_json::json!({
+            "instrument_name": instrument_name,
+        });
+        let mut ticker: DeriveTickerSnapshot =
+            self.send_public("public/get_ticker", &params).await?;
 
         ticker.instrument_name = instrument_name.into();
         Ok(ticker)
@@ -599,7 +597,7 @@ impl DeriveHttpClient {
         self.send_private_once("private/cancel_all", params).await
     }
 
-    /// Cancels every open order for the given user label on the subaccount.
+    /// Cancels open orders with the given label, optionally scoped to an instrument.
     ///
     /// # Errors
     ///
@@ -775,15 +773,11 @@ impl DeriveHttpClient {
         P: Serialize + ?Sized,
         R: DeserializeOwned,
     {
-        let url = format!(
-            "{}/{}",
-            self.base_url.expose(),
-            method.trim_start_matches('/')
-        );
+        let (base, suffix) = split_url_suffix(self.base_url.expose());
+        let method_path = method.trim_start_matches('/');
+        let url = format!("{base}/{method_path}{suffix}");
         let mut body_value = serde_json::to_value(params).map_err(DeriveHttpError::from)?;
         let body = serde_json::to_string(&body_value).map_err(DeriveHttpError::from);
-
-        let rate_class = rate_limit::rate_class_for_method(method);
 
         let instrument_name = instrument_name.or_else(|| {
             body_value
@@ -791,6 +785,8 @@ impl DeriveHttpClient {
                 .and_then(Value::as_str)
                 .map(Ustr::from)
         });
+
+        let rate_class = rate_limit::rate_class_for_method(method, instrument_name.is_some());
 
         zeroize_json_value(&mut body_value);
         let body = SecretString::from(body?);
@@ -843,13 +839,14 @@ impl DeriveHttpClient {
             self.retry_manager
                 .invocation(
                     method,
-                    attempt,
-                    should_retry_http_error,
-                    DeriveHttpError::Retry,
+                    || async { attempt().await.map_err(HttpRetryError) },
+                    |e| should_retry_http_error(&e.0),
+                    |e| HttpRetryError(DeriveHttpError::Retry(e)),
                 )
-                .retry_delay(&DeriveHttpError::retry_after)
+                .retry_delay(&|e| e.0.retry_after())
                 .execute()
                 .await
+                .map_err(|e| e.0)
         } else {
             attempt().await
         }
@@ -868,53 +865,18 @@ impl DeriveHttpClient {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
-struct TickerRequest<'a> {
+#[derive(Debug, thiserror::Error)]
+#[error("{}", .0.redacted_message())]
+struct HttpRetryError(DeriveHttpError);
+
+#[derive(Serialize)]
+struct GetInstrumentsParams<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    currency: Option<&'a str>,
     instrument_type: DeriveInstrumentType,
-    currency: &'a str,
-    expiry_date: Option<&'a str>,
-}
-
-fn ticker_request(instrument_name: &str) -> Result<TickerRequest<'_>> {
-    let Some((currency, suffix)) = instrument_name.split_once('-') else {
-        return Err(DeriveHttpError::decode(format!(
-            "invalid Derive instrument name `{instrument_name}`"
-        )));
-    };
-
-    if suffix == "PERP" {
-        return Ok(TickerRequest {
-            instrument_type: DeriveInstrumentType::Perp,
-            currency,
-            expiry_date: None,
-        });
-    }
-
-    let mut parts = suffix.split('-');
-
-    let Some(expiry_date) = parts.next() else {
-        return Ok(TickerRequest {
-            instrument_type: DeriveInstrumentType::Erc20,
-            currency,
-            expiry_date: None,
-        });
-    };
-
-    let has_option_tail = parts.clone().count() == 2;
-    if expiry_date.len() == 8 && expiry_date.chars().all(|c| c.is_ascii_digit()) && has_option_tail
-    {
-        return Ok(TickerRequest {
-            instrument_type: DeriveInstrumentType::Option,
-            currency,
-            expiry_date: Some(expiry_date),
-        });
-    }
-
-    Ok(TickerRequest {
-        instrument_type: DeriveInstrumentType::Erc20,
-        currency,
-        expiry_date: None,
-    })
+    expired: bool,
+    page: u32,
+    page_size: u32,
 }
 
 fn build_client(
@@ -931,12 +893,18 @@ fn build_client(
         .build()
 }
 
-fn trim_trailing_slash(url: String) -> String {
-    if url.ends_with('/') {
-        url.trim_end_matches('/').to_string()
+fn normalize_base_url(url: String) -> String {
+    let url = Url::parse(&url).map_or(url, String::from);
+    let (base, suffix) = split_url_suffix(&url);
+    if base.ends_with('/') {
+        format!("{}{suffix}", base.trim_end_matches('/'))
     } else {
         url
     }
+}
+
+fn split_url_suffix(url: &str) -> (&str, &str) {
+    url.split_at(url.find(['?', '#']).unwrap_or(url.len()))
 }
 
 fn decode_envelope<R: DeserializeOwned>(
@@ -959,7 +927,6 @@ fn decode_envelope<R: DeserializeOwned>(
 
     let is_success_status = (200..300).contains(&status);
     let body = response.body;
-
     let envelope: JsonRpcResponse<R> = match serde_json::from_slice(&body) {
         Ok(env) => env,
         Err(e) => {

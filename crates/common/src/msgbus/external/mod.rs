@@ -295,14 +295,12 @@ fn republish_pending_response<T: serde::de::DeserializeOwned + 'static>(
 pub fn republish_external_message(message: &BusMessage) -> anyhow::Result<()> {
     let topic =
         MStr::<Topic>::topic_from_ustr(message.topic).context("invalid external message topic")?;
-
     if !is_registered_streaming_type(message) {
         return Ok(());
     }
 
     let _guard = SuppressExternalGuard::new();
     let _source = ExternalSourceGuard::new(message.source);
-
     match message.payload_type {
         BusPayloadType::Custom(_) => {
             handle_custom_data(
@@ -1120,6 +1118,7 @@ mod tests {
             73.into(),
             None,
         );
+
         let publications = Rc::new(RefCell::new(Vec::new()));
         get_message_bus()
             .borrow_mut()

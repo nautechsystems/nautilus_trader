@@ -66,7 +66,7 @@ fn controller_for(slf: &PyRef<'_, PyController>) -> PyResult<Controller> {
     Ok(Controller::new(
         trader,
         Some(DataActorConfig {
-            actor_id: Some(slf.as_super().actor_id()),
+            actor_id: Some(slf.as_super().actor_id()?),
             ..Default::default()
         }),
     ))

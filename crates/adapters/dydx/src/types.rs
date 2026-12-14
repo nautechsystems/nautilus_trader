@@ -25,7 +25,7 @@ use nautilus_model::{identifiers::InstrumentId, types::Price};
 /// - Liquidation price determination
 /// - Funding rate calculations
 ///
-/// Oracle prices are streamed via the v4_markets WebSocket channel and represent
+/// Oracle prices are streamed via the `v4_markets` WebSocket channel and represent
 /// off-chain price feeds aggregated by dYdX validators.
 #[cfg_attr(
     feature = "python",

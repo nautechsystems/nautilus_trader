@@ -13,11 +13,23 @@
 //  limitations under the License.
 // -------------------------------------------------------------------------------------------------
 
-use nautilus_model::identifiers::InstrumentId;
+use nautilus_model::{
+    enums::OrderSide,
+    identifiers::{AccountId, ClientOrderId, InstrumentId, VenueOrderId},
+};
+
+#[derive(Clone, Copy)]
+pub(crate) struct ReconciliationOrderIdentity {
+    pub(crate) account_id: AccountId,
+    pub(crate) instrument_id: Option<InstrumentId>,
+    pub(crate) client_order_id: Option<ClientOrderId>,
+    pub(crate) side: Option<OrderSide>,
+}
 
 pub(crate) struct ReportRead<T> {
     pub(crate) reports: Vec<T>,
     pub(crate) historical_incomplete: bool,
+    pub(crate) order_identities: Vec<(VenueOrderId, ReconciliationOrderIdentity)>,
 }
 
 impl<T> ReportRead<T> {
@@ -25,6 +37,7 @@ impl<T> ReportRead<T> {
         Self {
             reports: Vec::new(),
             historical_incomplete: false,
+            order_identities: Vec::new(),
         }
     }
 
@@ -33,6 +46,28 @@ impl<T> ReportRead<T> {
             "Instrument {instrument_id} missing from reconciliation cache, history is incomplete"
         );
         self.historical_incomplete = true;
+    }
+
+    pub(crate) fn observe_order(
+        &mut self,
+        venue_order_id: &str,
+        account_id: AccountId,
+        instrument_id: Option<InstrumentId>,
+        client_order_id: Option<&str>,
+        side: Option<OrderSide>,
+    ) {
+        let Ok(venue_order_id) = VenueOrderId::new_checked(venue_order_id) else {
+            return;
+        };
+
+        let identity = ReconciliationOrderIdentity {
+            account_id,
+            instrument_id,
+            client_order_id: client_order_id.and_then(|id| ClientOrderId::new_checked(id).ok()),
+            side,
+        };
+
+        self.order_identities.push((venue_order_id, identity));
     }
 
     pub(crate) fn into_reports(self) -> anyhow::Result<Vec<T>> {

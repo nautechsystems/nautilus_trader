@@ -191,11 +191,13 @@ impl OrderFactory {
         client_order_id: Option<ClientOrderId>,
     ) -> anyhow::Result<OrderAny> {
         let client_order_id = client_order_id.unwrap_or_else(|| self.generate_client_order_id());
+
         let exec_spawn_id: Option<ClientOrderId> = if exec_algorithm_id.is_none() {
             None
         } else {
             Some(client_order_id)
         };
+
         let order = MarketOrder::new_checked(
             self.trader_id,
             self.strategy_id,
@@ -287,11 +289,13 @@ impl OrderFactory {
         client_order_id: Option<ClientOrderId>,
     ) -> anyhow::Result<OrderAny> {
         let client_order_id = client_order_id.unwrap_or_else(|| self.generate_client_order_id());
+
         let exec_spawn_id: Option<ClientOrderId> = if exec_algorithm_id.is_none() {
             None
         } else {
             Some(client_order_id)
         };
+
         let order = LimitOrder::new_checked(
             self.trader_id,
             self.strategy_id,
@@ -389,11 +393,13 @@ impl OrderFactory {
         client_order_id: Option<ClientOrderId>,
     ) -> anyhow::Result<OrderAny> {
         let client_order_id = client_order_id.unwrap_or_else(|| self.generate_client_order_id());
+
         let exec_spawn_id: Option<ClientOrderId> = if exec_algorithm_id.is_none() {
             None
         } else {
             Some(client_order_id)
         };
+
         let order = StopMarketOrder::new_checked(
             self.trader_id,
             self.strategy_id,
@@ -497,11 +503,13 @@ impl OrderFactory {
         client_order_id: Option<ClientOrderId>,
     ) -> anyhow::Result<OrderAny> {
         let client_order_id = client_order_id.unwrap_or_else(|| self.generate_client_order_id());
+
         let exec_spawn_id: Option<ClientOrderId> = if exec_algorithm_id.is_none() {
             None
         } else {
             Some(client_order_id)
         };
+
         let order = StopLimitOrder::new_checked(
             self.trader_id,
             self.strategy_id,
@@ -589,11 +597,13 @@ impl OrderFactory {
         client_order_id: Option<ClientOrderId>,
     ) -> anyhow::Result<OrderAny> {
         let client_order_id = client_order_id.unwrap_or_else(|| self.generate_client_order_id());
+
         let exec_spawn_id: Option<ClientOrderId> = if exec_algorithm_id.is_none() {
             None
         } else {
             Some(client_order_id)
         };
+
         let order = MarketToLimitOrder::new_checked(
             self.trader_id,
             self.strategy_id,
@@ -685,11 +695,13 @@ impl OrderFactory {
         client_order_id: Option<ClientOrderId>,
     ) -> anyhow::Result<OrderAny> {
         let client_order_id = client_order_id.unwrap_or_else(|| self.generate_client_order_id());
+
         let exec_spawn_id: Option<ClientOrderId> = if exec_algorithm_id.is_none() {
             None
         } else {
             Some(client_order_id)
         };
+
         let order = MarketIfTouchedOrder::new_checked(
             self.trader_id,
             self.strategy_id,
@@ -792,11 +804,13 @@ impl OrderFactory {
         client_order_id: Option<ClientOrderId>,
     ) -> anyhow::Result<OrderAny> {
         let client_order_id = client_order_id.unwrap_or_else(|| self.generate_client_order_id());
+
         let exec_spawn_id: Option<ClientOrderId> = if exec_algorithm_id.is_none() {
             None
         } else {
             Some(client_order_id)
         };
+
         let order = LimitIfTouchedOrder::new_checked(
             self.trader_id,
             self.strategy_id,
@@ -905,6 +919,7 @@ impl OrderFactory {
         client_order_id: Option<ClientOrderId>,
     ) -> anyhow::Result<OrderAny> {
         let client_order_id = client_order_id.unwrap_or_else(|| self.generate_client_order_id());
+
         let exec_spawn_id: Option<ClientOrderId> = if exec_algorithm_id.is_none() {
             None
         } else {
@@ -1033,6 +1048,7 @@ impl OrderFactory {
         client_order_id: Option<ClientOrderId>,
     ) -> anyhow::Result<OrderAny> {
         let client_order_id = client_order_id.unwrap_or_else(|| self.generate_client_order_id());
+
         let exec_spawn_id: Option<ClientOrderId> = if exec_algorithm_id.is_none() {
             None
         } else {
@@ -1112,7 +1128,6 @@ impl OrderFactory {
 
         let order_list_id = self.generate_order_list_id();
         let order_ids: Vec<ClientOrderId> = orders.iter().map(OrderAny::client_order_id).collect();
-
         for order in orders.iter_mut() {
             order.set_order_list_id(order_list_id);
         }
@@ -1794,6 +1809,7 @@ pub mod tests {
         let trader_id = trader_id();
         let strategy_id = strategy_id_ema_cross();
         let clock = Rc::new(RefCell::new(VirtualClock::new()));
+
         OrderFactory::new(
             trader_id,
             strategy_id,
@@ -1871,6 +1887,7 @@ pub mod tests {
         let trader_id = trader_id();
         let strategy_id = strategy_id_ema_cross();
         let clock = Rc::new(RefCell::new(VirtualClock::new()));
+
         OrderFactory::new(
             trader_id,
             strategy_id,
@@ -1887,6 +1904,7 @@ pub mod tests {
         let trader_id = trader_id();
         let strategy_id = strategy_id_ema_cross();
         let clock = Rc::new(RefCell::new(VirtualClock::new()));
+
         OrderFactory::new(
             trader_id,
             strategy_id,
@@ -1903,6 +1921,7 @@ pub mod tests {
         let trader_id = trader_id();
         let strategy_id = strategy_id_ema_cross();
         let clock = Rc::new(RefCell::new(VirtualClock::new()));
+
         OrderFactory::new(
             trader_id,
             strategy_id,

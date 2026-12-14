@@ -417,6 +417,7 @@ mod tests {
                 Ok(rpc_response) => rpc_response.params.result,
                 Err(e) => panic!("Failed to deserialize block response with error {e}"),
             };
+
         block.set_chain(Blockchain::Ethereum);
 
         assert_eq!(
@@ -453,6 +454,7 @@ mod tests {
                 Ok(rpc_response) => rpc_response.params.result,
                 Err(e) => panic!("Failed to deserialize block response with error {e}"),
             };
+
         block.set_chain(Blockchain::Polygon);
 
         assert_eq!(
@@ -488,6 +490,7 @@ mod tests {
                 Ok(rpc_response) => rpc_response.params.result,
                 Err(e) => panic!("Failed to deserialize block response with error {e}"),
             };
+
         block.set_chain(Blockchain::Base);
 
         assert_eq!(
@@ -524,6 +527,7 @@ mod tests {
                 Ok(rpc_response) => rpc_response.params.result,
                 Err(e) => panic!("Failed to deserialize block response with error {e}"),
             };
+
         block.set_chain(Blockchain::Arbitrum);
 
         assert_eq!(

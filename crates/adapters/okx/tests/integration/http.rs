@@ -7070,16 +7070,26 @@ async fn test_place_order_venue_error_preserves_submit_retry_gate(
 }
 
 #[rstest]
+#[case::regular("/api/v5/trade/amend-order")]
+#[case::batch("/api/v5/trade/amend-batch-orders")]
+#[case::algo("/api/v5/trade/amend-algos")]
 #[tokio::test]
-async fn test_amend_algo_order_preserves_ambiguous_first_attempt() {
+async fn test_amend_order_preserves_ambiguous_first_attempt(
+    #[case] path: &str,
+    #[values(false, true)] lose_response: bool,
+) {
     let attempt_count = Arc::new(AtomicUsize::new(0));
     let counter = Arc::clone(&attempt_count);
     let router = Router::new().route(
-        "/api/v5/trade/amend-algos",
+        path,
         post(move || {
             let counter = Arc::clone(&counter);
             async move {
                 if counter.fetch_add(1, Ordering::SeqCst) == 0 {
+                    if lose_response {
+                        return std::future::pending().await;
+                    }
+
                     (
                         StatusCode::GATEWAY_TIMEOUT,
                         Json(json!({"code": "50004", "msg": "timeout", "data": []})),
@@ -7087,9 +7097,7 @@ async fn test_amend_algo_order_preserves_ambiguous_first_attempt() {
                 } else {
                     (
                         StatusCode::BAD_REQUEST,
-                        Json(
-                            json!({"code": "51502", "msg": "order already triggered", "data": []}),
-                        ),
+                        Json(json!({"code": "51503", "msg": "order already filled", "data": []})),
                     )
                 }
             }
@@ -7104,7 +7112,7 @@ async fn test_amend_algo_order_preserves_ambiguous_first_attempt() {
         Some("test_secret".into()),
         Some("test_passphrase".into()),
         Some(format!("http://{addr}")),
-        2,
+        1,
         3,
         1,
         1,
@@ -7112,27 +7120,50 @@ async fn test_amend_algo_order_preserves_ambiguous_first_attempt() {
         None,
     )
     .unwrap();
-    let error = client
-        .amend_algo_order_with_domain_types(
-            InstrumentId::from("BTC-USDT-SWAP.OKX"),
-            "7003".into(),
-            Some(Price::from("54000.0")),
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-        )
-        .await
-        .unwrap_err();
+
+    let request = OKXAmendOrderRequest {
+        inst_id: "BTC-USDT-SWAP".to_string(),
+        ord_id: Some("7003".to_string()),
+        new_px: Some("54000.0".to_string()),
+        ..Default::default()
+    };
+
+    let error = match path {
+        "/api/v5/trade/amend-order" => client.amend_order(request).await.unwrap_err(),
+        "/api/v5/trade/amend-batch-orders" => client.amend_orders(vec![request]).await.unwrap_err(),
+        _ => client
+            .amend_algo_order_with_domain_types(
+                InstrumentId::from("BTC-USDT-SWAP.OKX"),
+                "7003".into(),
+                Some(Price::from("54000.0")),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap_err(),
+    };
+
     assert_eq!(attempt_count.load(Ordering::SeqCst), 1);
-    assert_eq!(error.to_string(), "Temporary OKX error 50004: timeout");
+
+    if lose_response {
+        assert!(matches!(
+            error,
+            OKXHttpError::HttpClientError(HttpClientError::TimeoutError(_))
+                | OKXHttpError::OperationTimeout { timeout_ms: 1_000 }
+        ));
+    } else {
+        assert_eq!(error.to_string(), "Temporary OKX error 50004: timeout");
+    }
+
     assert_eq!(
         classify_okx_http_failure(&error),
         CommandFailure::Ambiguous(error.to_string())

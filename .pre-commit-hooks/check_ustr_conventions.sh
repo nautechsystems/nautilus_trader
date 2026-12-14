@@ -36,6 +36,9 @@ if ! command -v rg &> /dev/null; then
   exit 0
 fi
 
+# shellcheck source=.pre-commit-hooks/workspace_search.bash
+source "$(dirname "${BASH_SOURCE[0]}")/workspace_search.bash" || exit 1
+
 RED='\033[0;31m'
 NC='\033[0m'
 
@@ -125,14 +128,14 @@ echo "Checking Ustr re-interning of identifier inner() values..."
 while IFS=: read -r file line_num content; do
   check_hit "rule1" "$file" "$line_num" "$content" \
     "Use '<expr>.inner()' directly; the value is already interned"
-done < <(rg -n --no-heading \
+done < <(rg_workspace -n --no-heading \
   '(ustr::)?Ustr::from\(&?[A-Za-z_][A-Za-z0-9_\.]*\.inner\(\)\.as_str\(\)\)' \
   crates --type rust 2> /dev/null || true)
 
 while IFS=: read -r file line_num content; do
   check_hit "rule1" "$file" "$line_num" "$content" \
     "Use '<expr>.inner()' directly; the value is already interned"
-done < <(rg -n --no-heading \
+done < <(rg_workspace -n --no-heading \
   '(ustr::)?Ustr::from\(&[A-Za-z_][A-Za-z0-9_\.]*\.inner\(\)\)' \
   crates --type rust 2> /dev/null || true)
 

@@ -2839,6 +2839,7 @@ mod tests {
             now_ns,
             now_ns,
         );
+
         cache.borrow_mut().add_quote(option_quote).unwrap();
         cache.borrow_mut().add_quote(underlying_quote).unwrap();
         cache
@@ -4080,6 +4081,7 @@ mod tests {
             now_ns,
             now_ns,
         );
+
         cache.borrow_mut().add_quote(call_quote).unwrap();
         cache.borrow_mut().add_quote(put_quote).unwrap();
 
@@ -4195,6 +4197,7 @@ mod tests {
             now_ns,
             now_ns,
         );
+
         cache.borrow_mut().add_quote(call_quote).unwrap();
         cache.borrow_mut().add_quote(put_quote).unwrap();
         cache
@@ -4328,6 +4331,7 @@ mod tests {
             now_ns,
             now_ns,
         );
+
         cache.borrow_mut().add_quote(call_quote).unwrap();
         cache.borrow_mut().add_quote(put_quote).unwrap();
         cache.borrow_mut().add_quote(target_call_quote).unwrap();
@@ -4408,6 +4412,7 @@ mod tests {
             now_ns,
             now_ns,
         );
+
         cache.borrow_mut().add_quote(call_quote).unwrap();
         cache
             .borrow_mut()
@@ -4486,6 +4491,7 @@ mod tests {
             now_ns,
             now_ns,
         );
+
         cache.borrow_mut().add_quote(future_quote).unwrap();
         cache
             .borrow_mut()
@@ -4506,6 +4512,7 @@ mod tests {
             now_ns,
             now_ns,
         );
+
         cache.borrow_mut().add_quote(call_quote).unwrap();
 
         let clock = Rc::new(RefCell::new(VirtualClock::new()));
@@ -6173,6 +6180,7 @@ mod tests {
             now_ns,
             now_ns,
         );
+
         cache.borrow_mut().add_quote(quote).unwrap();
         let position =
             position_from_fill(&instrument, "P-1", "O-1", "T-1", OrderSide::Buy, 1, "99.00");

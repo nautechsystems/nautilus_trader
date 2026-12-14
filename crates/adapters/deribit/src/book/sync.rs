@@ -15,14 +15,12 @@
 
 //! Per-book synchronization state for Deribit order books.
 //!
-//! Raw delta channels (`book.{instrument}.{interval}`) share one `change_id` chain per
-//! instrument, so they track by instrument name. Grouped channels
-//! (`book.{instrument}.{group}.{depth}.{interval}`) stream standalone snapshots, so they track
-//! by exact channel with delta and depth consumers sharing one entry.
+//! Each channel owns its sequence and snapshot lifecycle. Delta and depth consumers of
+//! the same grouped channel share one entry.
 
 use std::{fmt::Display, sync::Arc};
 
-use ahash::{AHashMap, AHashSet};
+use ahash::AHashMap;
 use futures_util::stream::FuturesUnordered;
 use nautilus_common::live::dst::time::{Duration, Instant};
 use nautilus_live::book::{
@@ -39,50 +37,31 @@ use crate::websocket::{enums::DeribitBookMsgType, error::DeribitWsError};
 
 type Book = BookSync<DeribitWsError, u64>;
 
-/// Key of one tracked Deribit book.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub(crate) enum BookKey {
-    /// Raw delta channels of one instrument, sharing its `change_id` chain.
-    Raw(Ustr),
-    /// One grouped channel, streaming standalone snapshots.
-    Grouped(String),
-}
+/// Key of one tracked Deribit book channel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) struct BookKey(Ustr);
 
 impl Display for BookKey {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Raw(instrument) => write!(f, "book.{instrument}"),
-            Self::Grouped(channel) => write!(f, "{channel}"),
-        }
+        Display::fmt(&self.0, f)
     }
 }
 
 impl BookKey {
-    /// Returns the tracked book for a channel, or `None` when it carries no book.
-    #[must_use]
+    /// Returns the key for a book subscription channel.
     pub(crate) fn for_channel(channel: &str) -> Option<Self> {
-        if !channel.starts_with("book.") {
-            return None;
-        }
-
-        if channel.split('.').count() == 5 {
-            return Some(Self::Grouped(channel.to_owned()));
-        }
-
-        let instrument = channel.split('.').nth(1).filter(|s| !s.is_empty())?;
-        Some(Self::Raw(Ustr::from(instrument)))
+        let (instrument, _) = channel.strip_prefix("book.")?.split_once('.')?;
+        (!instrument.is_empty()).then(|| Self(Ustr::from(channel)))
     }
 
-    /// Decomposes the key into recovery command parts: the instrument name plus the grouped
-    /// channel when the book tracks one exact channel.
-    pub(crate) fn command_parts(&self) -> (Ustr, Option<String>) {
-        match self {
-            Self::Raw(instrument) => (*instrument, None),
-            Self::Grouped(channel) => {
-                let instrument = channel.split('.').nth(1).unwrap_or("");
-                (Ustr::from(instrument), Some(channel.clone()))
-            }
-        }
+    /// Looks up an interned channel without interning unsolicited frames.
+    pub(crate) fn existing(channel: &str) -> Option<Self> {
+        Ustr::from_existing(channel).map(Self)
+    }
+
+    /// Returns the exact venue subscription channel.
+    pub(crate) fn channel(self) -> Ustr {
+        self.0
     }
 }
 
@@ -100,8 +79,8 @@ pub(crate) enum SubscribedOutcome {
 /// Outcome of an unsubscribe acknowledgement for a tracked book.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum UnsubscribedOutcome {
-    /// Every replacement channel is unsubscribed; resubscribe these.
-    Resubscribe(Vec<String>),
+    /// The replacement channel is unsubscribed and can be resubscribed.
+    Resubscribe,
     /// A running recovery lost its replacement; its attempt must fail so it retries.
     RejectRecovery,
     /// The acknowledgement belongs to no tracked replacement.
@@ -258,7 +237,6 @@ impl BookSyncTracker {
         recovery: &Arc<BookRecovery>,
         gate: SnapshotGate,
         completion: tokio::sync::oneshot::Sender<Result<(), DeribitWsError>>,
-        channels: Vec<String>,
     ) -> bool {
         let Some(book) = self.books.get_mut(key) else {
             return false;
@@ -281,9 +259,7 @@ impl BookSyncTracker {
         book.pending = Some(PendingReplacement {
             generation: CancellationToken::new(),
             completion,
-            channels,
-            unsubscribed: AHashSet::new(),
-            resubscribed: false,
+            awaiting_subscribe: false,
         });
 
         true
@@ -312,9 +288,8 @@ impl BookSyncTracker {
 
         // Any acknowledgement resolves the initial wait the monitor bounds
         book.subscribed_at = None;
-
         if let Some(pending) = book.pending.as_ref() {
-            if pending.generation.is_cancelled() || !pending.awaiting_subscribe() {
+            if pending.generation.is_cancelled() || !pending.awaiting_subscribe {
                 return SubscribedOutcome::Ignored;
             }
 
@@ -348,7 +323,6 @@ impl BookSyncTracker {
     pub(crate) fn unsubscribed(
         &mut self,
         key: &BookKey,
-        channel: &str,
         lost_error: DeribitWsError,
     ) -> UnsubscribedOutcome {
         let Some(book) = self.books.get_mut(key) else {
@@ -356,19 +330,12 @@ impl BookSyncTracker {
         };
 
         if let Some(pending) = book.pending.as_mut() {
-            if pending.generation.is_cancelled() || !pending.channels.iter().any(|c| c == channel) {
+            if pending.generation.is_cancelled() || pending.awaiting_subscribe {
                 return UnsubscribedOutcome::Ignored;
             }
 
-            pending.unsubscribed.insert(channel.to_owned());
-            if pending.awaiting_subscribe() && !pending.resubscribed {
-                // The transition fires once: late or duplicate acknowledgements
-                // from superseded attempts must not resubscribe again
-                pending.resubscribed = true;
-                return UnsubscribedOutcome::Resubscribe(pending.channels.clone());
-            }
-
-            return UnsubscribedOutcome::Ignored;
+            pending.awaiting_subscribe = true;
+            return UnsubscribedOutcome::Resubscribe;
         }
 
         if book.sync.reject(lost_error) {
@@ -402,7 +369,7 @@ impl BookSyncTracker {
                     // start recovery must not warn on every monitor pass
                     book.subscribed_at = None;
                     recoveries.push((
-                        key.clone(),
+                        *key,
                         BookSyncSignal {
                             instrument_id: book.instrument_id,
                             kind: BookSyncSignalKind::SnapshotMissing,
@@ -417,7 +384,7 @@ impl BookSyncTracker {
                     {
                         book.subscribed_at = Some(now);
                         recoveries.push((
-                            key.clone(),
+                            *key,
                             BookSyncSignal {
                                 instrument_id: book.instrument_id,
                                 kind: BookSyncSignalKind::Stale { elapsed },
@@ -441,7 +408,7 @@ impl BookSyncTracker {
 
             if let Some(kind) = kind {
                 recoveries.push((
-                    key.clone(),
+                    *key,
                     BookSyncSignal {
                         instrument_id: book.instrument_id,
                         kind,
@@ -450,7 +417,7 @@ impl BookSyncTracker {
             }
         }
 
-        recoveries.sort_by(|a, b| a.0.cmp(&b.0));
+        recoveries.sort_by_key(|(key, _)| *key);
         recoveries
     }
 
@@ -507,15 +474,7 @@ struct TrackedWrite {
 struct PendingReplacement {
     generation: CancellationToken,
     completion: tokio::sync::oneshot::Sender<Result<(), DeribitWsError>>,
-    channels: Vec<String>,
-    unsubscribed: AHashSet<String>,
-    resubscribed: bool,
-}
-
-impl PendingReplacement {
-    fn awaiting_subscribe(&self) -> bool {
-        !self.channels.is_empty() && self.channels.iter().all(|c| self.unsubscribed.contains(c))
-    }
+    awaiting_subscribe: bool,
 }
 
 #[cfg(test)]
@@ -534,17 +493,17 @@ mod tests {
     }
 
     fn raw_key() -> BookKey {
-        BookKey::Raw(Ustr::from("BTC-PERPETUAL"))
+        BookKey::for_channel(RAW_CHANNEL).unwrap()
     }
 
     fn grouped_key() -> BookKey {
-        BookKey::Grouped(GROUPED_CHANNEL.to_owned())
+        BookKey::for_channel(GROUPED_CHANNEL).unwrap()
     }
 
     fn subscribed_tracker() -> BookSyncTracker {
         let mut tracker = BookSyncTracker::default();
         let key = raw_key();
-        tracker.record_subscription(key.clone(), instrument_id());
+        tracker.record_subscription(key, instrument_id());
         assert_eq!(
             tracker.subscribed(&key, Duration::from_secs(10), Instant::now()),
             SubscribedOutcome::Initial
@@ -570,7 +529,11 @@ mod tests {
         assert_eq!(BookKey::for_channel(RAW_CHANNEL), Some(raw_key()),);
         assert_eq!(
             BookKey::for_channel("book.BTC-PERPETUAL.100ms"),
-            Some(raw_key()),
+            BookKey::existing("book.BTC-PERPETUAL.100ms"),
+        );
+        assert_ne!(
+            BookKey::for_channel("book.BTC-PERPETUAL.100ms"),
+            Some(raw_key())
         );
         assert_eq!(BookKey::for_channel(GROUPED_CHANNEL), Some(grouped_key()),);
         assert_eq!(BookKey::for_channel("trades.BTC-PERPETUAL.raw"), None);
@@ -608,7 +571,7 @@ mod tests {
     fn snapshot_before_write_confirmation_is_suppressed() {
         let mut tracker = BookSyncTracker::default();
         let key = raw_key();
-        tracker.record_subscription(key.clone(), instrument_id());
+        tracker.record_subscription(key, instrument_id());
 
         assert_eq!(
             tracker.validate(
@@ -626,7 +589,7 @@ mod tests {
     fn missing_acknowledgement_is_bounded_by_snapshot_timeout() {
         let mut tracker = BookSyncTracker::default();
         let key = raw_key();
-        tracker.record_subscription(key.clone(), instrument_id());
+        tracker.record_subscription(key, instrument_id());
 
         // No acknowledgement arrives; the expired wait still owns the book
         let now = Instant::now() + Duration::from_secs(11);
@@ -671,7 +634,7 @@ mod tests {
     fn unacked_subscription_is_bounded_by_stale_threshold() {
         let mut tracker = BookSyncTracker::default();
         let key = raw_key();
-        tracker.record_subscription(key.clone(), instrument_id());
+        tracker.record_subscription(key, instrument_id());
 
         // A recent subscribe reports nothing even with the snapshot timer off
         let now = Instant::now();
@@ -717,19 +680,13 @@ mod tests {
     fn unacked_subscription_skips_stale_while_replacement_runs() {
         let mut tracker = BookSyncTracker::default();
         let key = raw_key();
-        tracker.record_subscription(key.clone(), instrument_id());
+        tracker.record_subscription(key, instrument_id());
 
         // Beginning a replacement clears the subscribe baseline it owns
         let recovery = tracker.claim(&key).expect("episode");
         let gate = recovery.gate.clone();
         let (completion, _rx) = tokio::sync::oneshot::channel();
-        assert!(tracker.begin_recovery_write(
-            &key,
-            &recovery,
-            gate,
-            completion,
-            vec![RAW_CHANNEL.to_owned()]
-        ));
+        assert!(tracker.begin_recovery_write(&key, &recovery, gate, completion));
 
         let later = Instant::now() + Duration::from_secs(121);
         assert!(
@@ -749,13 +706,7 @@ mod tests {
         let recovery = tracker.claim(&key).expect("episode");
         let gate = recovery.gate.clone();
         let (completion, _rx) = tokio::sync::oneshot::channel();
-        assert!(tracker.begin_recovery_write(
-            &key,
-            &recovery,
-            gate,
-            completion,
-            vec![RAW_CHANNEL.to_owned()]
-        ));
+        assert!(tracker.begin_recovery_write(&key, &recovery, gate, completion));
 
         assert_eq!(
             tracker.reject_snapshot(&key, DeribitWsError::Transport("corrupt".into())),
@@ -776,13 +727,7 @@ mod tests {
         let recovery = tracker.claim(&key).expect("episode");
         let gate = recovery.gate.clone();
         let (completion, _rx) = tokio::sync::oneshot::channel();
-        assert!(tracker.begin_recovery_write(
-            &key,
-            &recovery,
-            gate,
-            completion,
-            vec![RAW_CHANNEL.to_owned()]
-        ));
+        assert!(tracker.begin_recovery_write(&key, &recovery, gate, completion));
 
         // A validated delta always delivers its error, even with the gate closed
         tracker.reject_delta(&key, DeribitWsError::Transport("corrupt".into()));
@@ -805,13 +750,7 @@ mod tests {
         // The retry begins before the replay acknowledgement arrives
         let gate = recovery.gate.clone();
         let (completion, _rx) = tokio::sync::oneshot::channel();
-        assert!(tracker.begin_recovery_write(
-            &key,
-            &recovery,
-            gate,
-            completion,
-            vec![RAW_CHANNEL.to_owned()]
-        ));
+        assert!(tracker.begin_recovery_write(&key, &recovery, gate, completion));
 
         // The replay acknowledgement arrives while the replacement still waits
         // for its unsubscribe acks, so it is ignored without retiring anything
@@ -822,8 +761,8 @@ mod tests {
 
         // The replacement then runs its own ack flow to completion
         assert_eq!(
-            tracker.unsubscribed(&key, RAW_CHANNEL, DeribitWsError::Transport("lost".into())),
-            UnsubscribedOutcome::Resubscribe(vec![RAW_CHANNEL.to_owned()])
+            tracker.unsubscribed(&key, DeribitWsError::Transport("lost".into())),
+            UnsubscribedOutcome::Resubscribe
         );
         assert_eq!(
             tracker.subscribed(&key, Duration::from_secs(10), Instant::now()),
@@ -875,7 +814,7 @@ mod tests {
     fn first_delta_without_snapshot_requests_recovery() {
         let mut tracker = BookSyncTracker::default();
         let key = raw_key();
-        tracker.record_subscription(key.clone(), instrument_id());
+        tracker.record_subscription(key, instrument_id());
         assert_eq!(
             tracker.subscribed(&key, Duration::ZERO, Instant::now()),
             SubscribedOutcome::Initial
@@ -996,7 +935,7 @@ mod tests {
     fn grouped_book_tracks_by_channel() {
         let mut tracker = BookSyncTracker::default();
         let key = grouped_key();
-        tracker.record_subscription(key.clone(), instrument_id());
+        tracker.record_subscription(key, instrument_id());
         assert_eq!(
             tracker.subscribed(&key, Duration::from_secs(10), Instant::now()),
             SubscribedOutcome::Initial
@@ -1004,7 +943,7 @@ mod tests {
         accept_snapshot(&mut tracker, &key, 999);
 
         // Another grouped channel for the same instrument tracks independently
-        let other = BookKey::Grouped("book.BTC-PERPETUAL.1.10.100ms".to_owned());
+        let other = BookKey::for_channel("book.BTC-PERPETUAL.1.10.100ms").unwrap();
         assert_eq!(
             tracker.validate(
                 &other,
@@ -1036,13 +975,7 @@ mod tests {
         let recovery = tracker.claim(&key).expect("claim admits one episode");
         let gate = recovery.gate.clone();
         let (completion, mut rx) = tokio::sync::oneshot::channel();
-        assert!(tracker.begin_recovery_write(
-            &key,
-            &recovery,
-            gate,
-            completion,
-            vec![RAW_CHANNEL.to_owned()]
-        ));
+        assert!(tracker.begin_recovery_write(&key, &recovery, gate, completion));
 
         // Snapshots stay gated until the venue confirms the resubscribe
         assert_eq!(
@@ -1057,8 +990,8 @@ mod tests {
         );
 
         assert_eq!(
-            tracker.unsubscribed(&key, RAW_CHANNEL, DeribitWsError::Transport("lost".into())),
-            UnsubscribedOutcome::Resubscribe(vec![RAW_CHANNEL.to_owned()])
+            tracker.unsubscribed(&key, DeribitWsError::Transport("lost".into())),
+            UnsubscribedOutcome::Resubscribe
         );
         assert_eq!(
             tracker.subscribed(&key, Duration::from_secs(10), Instant::now()),
@@ -1097,28 +1030,16 @@ mod tests {
 
         let recovery = tracker.claim(&key).expect("claim admits one episode");
         let (first_tx, mut first_rx) = tokio::sync::oneshot::channel();
-        assert!(tracker.begin_recovery_write(
-            &key,
-            &recovery,
-            recovery.gate.clone(),
-            first_tx,
-            vec![RAW_CHANNEL.to_owned()]
-        ));
+        assert!(tracker.begin_recovery_write(&key, &recovery, recovery.gate.clone(), first_tx));
         let (second_tx, mut second_rx) = tokio::sync::oneshot::channel();
-        assert!(tracker.begin_recovery_write(
-            &key,
-            &recovery,
-            recovery.gate.clone(),
-            second_tx,
-            vec![RAW_CHANNEL.to_owned()]
-        ));
+        assert!(tracker.begin_recovery_write(&key, &recovery, recovery.gate.clone(), second_tx));
 
         // The first attempt's write is abandoned
         assert!(first_rx.try_recv().is_err());
 
         assert_eq!(
-            tracker.unsubscribed(&key, RAW_CHANNEL, DeribitWsError::Transport("lost".into())),
-            UnsubscribedOutcome::Resubscribe(vec![RAW_CHANNEL.to_owned()])
+            tracker.unsubscribed(&key, DeribitWsError::Transport("lost".into())),
+            UnsubscribedOutcome::Resubscribe
         );
         assert_eq!(
             tracker.subscribed(&key, Duration::from_secs(10), Instant::now()),
@@ -1135,21 +1056,15 @@ mod tests {
 
         let recovery = tracker.claim(&key).expect("episode");
         let (completion, _rx) = tokio::sync::oneshot::channel();
-        assert!(tracker.begin_recovery_write(
-            &key,
-            &recovery,
-            recovery.gate.clone(),
-            completion,
-            vec![RAW_CHANNEL.to_owned()]
-        ));
+        assert!(tracker.begin_recovery_write(&key, &recovery, recovery.gate.clone(), completion));
 
         // A late or duplicate acknowledgement must not resubscribe again
         assert_eq!(
-            tracker.unsubscribed(&key, RAW_CHANNEL, DeribitWsError::Transport("lost".into())),
-            UnsubscribedOutcome::Resubscribe(vec![RAW_CHANNEL.to_owned()])
+            tracker.unsubscribed(&key, DeribitWsError::Transport("lost".into())),
+            UnsubscribedOutcome::Resubscribe
         );
         assert_eq!(
-            tracker.unsubscribed(&key, RAW_CHANNEL, DeribitWsError::Transport("lost".into())),
+            tracker.unsubscribed(&key, DeribitWsError::Transport("lost".into())),
             UnsubscribedOutcome::Ignored
         );
     }
@@ -1197,13 +1112,7 @@ mod tests {
 
         let recovery = tracker.claim(&key).expect("claim admits one episode");
         let (completion, mut rx) = tokio::sync::oneshot::channel();
-        assert!(tracker.begin_recovery_write(
-            &key,
-            &recovery,
-            recovery.gate.clone(),
-            completion,
-            vec![RAW_CHANNEL.to_owned()]
-        ));
+        assert!(tracker.begin_recovery_write(&key, &recovery, recovery.gate.clone(), completion));
 
         tracker.reset_on_reconnect();
 
@@ -1232,7 +1141,7 @@ mod tests {
     fn zero_timeout_disables_deadlines() {
         let mut tracker = BookSyncTracker::default();
         let key = raw_key();
-        tracker.record_subscription(key.clone(), instrument_id());
+        tracker.record_subscription(key, instrument_id());
         assert_eq!(
             tracker.subscribed(&key, Duration::ZERO, Instant::now()),
             SubscribedOutcome::Initial

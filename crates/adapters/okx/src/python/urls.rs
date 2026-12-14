@@ -23,33 +23,33 @@ use crate::common::{
 };
 
 /// Returns the OKX HTTP base URL for the given region.
+#[pyo3_stub_gen::derive::gen_stub_pyfunction(module = "nautilus_trader.adapters.okx")]
 #[pyfunction]
 #[pyo3(signature = (region = None))]
-#[pyo3_stub_gen::derive::gen_stub_pyfunction(module = "nautilus_trader.adapters.okx")]
 pub fn get_okx_http_base_url(region: Option<OKXRegion>) -> String {
     urls::get_http_base_url(region.unwrap_or_default()).to_string()
 }
 
 /// Returns the OKX WebSocket URL for public data (market data).
+#[pyo3_stub_gen::derive::gen_stub_pyfunction(module = "nautilus_trader.adapters.okx")]
 #[pyfunction]
 #[pyo3(signature = (environment, region = None))]
-#[pyo3_stub_gen::derive::gen_stub_pyfunction(module = "nautilus_trader.adapters.okx")]
 pub fn get_okx_ws_url_public(environment: OKXEnvironment, region: Option<OKXRegion>) -> String {
     urls::get_ws_base_url_public(region.unwrap_or_default(), environment).to_string()
 }
 
 /// Returns the OKX WebSocket URL for private data (account/order management).
+#[pyo3_stub_gen::derive::gen_stub_pyfunction(module = "nautilus_trader.adapters.okx")]
 #[pyfunction]
 #[pyo3(signature = (environment, region = None))]
-#[pyo3_stub_gen::derive::gen_stub_pyfunction(module = "nautilus_trader.adapters.okx")]
 pub fn get_okx_ws_url_private(environment: OKXEnvironment, region: Option<OKXRegion>) -> String {
     urls::get_ws_base_url_private(region.unwrap_or_default(), environment).to_string()
 }
 
 /// Returns the OKX WebSocket URL for business data (bars/candlesticks).
+#[pyo3_stub_gen::derive::gen_stub_pyfunction(module = "nautilus_trader.adapters.okx")]
 #[pyfunction]
 #[pyo3(signature = (environment, region = None))]
-#[pyo3_stub_gen::derive::gen_stub_pyfunction(module = "nautilus_trader.adapters.okx")]
 pub fn get_okx_ws_url_business(environment: OKXEnvironment, region: Option<OKXRegion>) -> String {
     urls::get_ws_base_url_business(region.unwrap_or_default(), environment).to_string()
 }

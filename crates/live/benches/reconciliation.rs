@@ -286,6 +286,7 @@ fn mass_fixture(count: usize, amends: usize, fill: bool) -> MassFixture {
 
     let mut reports = Vec::with_capacity(count);
     let mut fills = Vec::with_capacity(if fill { count } else { 0 });
+
     for index in 0..count {
         let mut order = OrderTestBuilder::new(OrderType::Limit)
             .instrument_id(instrument.id())

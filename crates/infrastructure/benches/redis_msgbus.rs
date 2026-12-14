@@ -156,6 +156,10 @@ async fn measure_transport(port: u16) {
             }
 
             let message: BusMessage = serde_json::from_value(fixture["message"].clone()).unwrap();
+            if message.payload_type == BusPayloadType::AccountState {
+                continue;
+            }
+
             let mut times =
                 measure_delivery(&publisher, &mut incoming, &message, samples, warmup).await;
 

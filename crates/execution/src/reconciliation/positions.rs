@@ -850,10 +850,19 @@ fn extract_fills_for_instrument(
         }
     }
 
+    let recovers_pending_cancel_fills = order_map.values().any(|order| {
+        order.account_id == mass_status.account_id
+            && order.order_status == OrderStatus::PendingCancel
+    });
+
     // Extract fills
     for (venue_order_id, fill_reports) in mass_status.fill_reports() {
         for fill in fill_reports {
             if fill.instrument_id == instrument_id {
+                if recovers_pending_cancel_fills && fill.account_id != mass_status.account_id {
+                    continue;
+                }
+
                 if fill.last_qty.is_zero() {
                     log::warn!("Skipping zero-quantity fill report: {fill}");
                     continue;

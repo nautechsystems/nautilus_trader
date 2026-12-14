@@ -33,8 +33,8 @@ ADAPTERS_ROOT = Path(__file__).resolve().parents[3] / "nautilus_trader" / "adapt
 ADAPTERS = sorted(p.name for p in ADAPTERS_ROOT.iterdir() if (p / "__init__.py").exists())
 
 # Venue adapters expose canonical <VENUE>, <VENUE>_CLIENT_ID, <VENUE>_VENUE constants.
-# Data providers (coinapi, databento, finfeed, tardis), the blockchain data client, the sandbox exec
-# client, and the multi-venue interactive_brokers broker intentionally omit them.
+# Data providers, the blockchain data client, the sandbox exec client, and the multi-venue
+# interactive_brokers broker intentionally omit them.
 VENUE_ADAPTERS = {
     "architect_ax": "AX",
     "betfair": "BETFAIR",
@@ -228,6 +228,7 @@ def test_known_adapter_set_is_complete() -> None:
     """
     # Guards against a new adapter landing without a deliberate facade decision.
     expected = {
+        "aperiodic",
         "architect_ax",
         "betfair",
         "binance",

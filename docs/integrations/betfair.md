@@ -310,8 +310,13 @@ Startup:
 1. Connect the HTTP client and fetch initial account funds.
 2. Seed OCM state from cached orders.
 3. Connect the Betfair execution stream and subscribe to order updates.
-4. Generate order and fill reports from the same `listCurrentOrders` observations.
-5. Reconcile order and fill reports into the execution engine.
+4. Handle the initial order stream image before marking the subscription ready.
+5. Generate order and fill reports from the same `listCurrentOrders` observations.
+6. Reconcile order and fill reports into the execution engine.
+
+When the REST snapshot includes a queued fill for an untracked bet, reconciliation uses the trade
+ID from the order stream. If the snapshot trails a queued fill for a cached order, startup
+reconciliation applies the queued fill and skips the stale status.
 
 Cached open orders with venue identity are restored as already accepted. The adapter also restores
 retained identity for up to 10,000 recent closed cached orders. Neither path emits another
@@ -572,10 +577,19 @@ suffixes distinct across tracked orders. A new submission whose reference matche
 colliding leg is denied.
 :::
 
-When OCM state is synchronized from cached orders, the adapter also recognizes the legacy
-first-32-character format. If either truncation identifies more than one tracked order, OCM and
-reconciliation order status and fill reports omit `client_order_id` and retain the Bet ID so
-reconciliation can match by venue identity.
+If a reference identifies more than one tracked order, OCM and reconciliation order status and fill
+reports omit `client_order_id` and retain the Bet ID so reconciliation can match by venue identity.
+Recovery can match historical orders by a known Bet ID.
+
+:::warning[Upgrade from the former reference format]
+Before upgrading to `2.0.0rc11` or later, resolve pending replacements of legacy Betfair orders on the
+previous version. Confirm that no affected order remains in `PENDING_UPDATE` and no bet using a legacy
+reference remains `EXECUTABLE` on Betfair, including replacement bets.
+
+The adapter switched from the first 32 characters of long client order IDs to the last 32 characters in
+`1.223.0` on February 21, 2026. A replacement keeps its original reference, even if a newer version submitted
+the replacement. IDs of 32 characters or fewer use the full ID in both formats.
+:::
 
 ### Retry and ambiguity
 
@@ -646,6 +660,8 @@ markets excluded from the filter miss live fill and cancel updates from the stre
 
 The adapter handles several edge cases when processing fills from the stream:
 
+- **Untracked bets**: the adapter sends each fill with its order status. The status supplies the
+  order type, full size, and any limit price when the engine creates the order.
 - **Incremental fills**: Betfair reports cumulative matched sizes per Bet ID. The adapter tracks a
   separate fill cursor for every current or historical Bet ID and restores those cursors from
   cached events during reconciliation.

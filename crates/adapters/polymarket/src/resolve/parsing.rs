@@ -48,6 +48,7 @@ fn parse_string_array_param(value: &serde_json::Value) -> Option<Vec<String>> {
             if single.is_empty() {
                 return None;
             }
+
             Some(vec![single.clone()])
         }
         serde_json::Value::Array(items) => {
@@ -57,8 +58,10 @@ fn parse_string_array_param(value: &serde_json::Value) -> Option<Vec<String>> {
                 if value.is_empty() {
                     return None;
                 }
+
                 parsed.push(value.to_string());
             }
+
             (!parsed.is_empty()).then_some(parsed)
         }
         _ => None,
@@ -69,13 +72,12 @@ fn parse_outcome_prices(raw: &Option<String>) -> Option<Vec<Decimal>> {
     let raw = raw.as_ref()?;
     let encoded = serde_json::from_str::<Vec<Box<serde_json::value::RawValue>>>(raw).ok()?;
     let mut values = Vec::with_capacity(encoded.len());
-
     for value in encoded {
         let value = decimal_from_json(&value).ok()?;
-
         if !(Decimal::ZERO..=Decimal::ONE).contains(&value) {
             return None;
         }
+
         values.push(value);
     }
 
@@ -94,6 +96,7 @@ fn strict_winner_index(prices: &[Decimal]) -> Option<usize> {
             if winner_idx.is_some() {
                 return None;
             }
+
             winner_idx = Some(idx);
         } else if value > Decimal::new(1, 3) {
             return None;
@@ -225,6 +228,7 @@ pub(crate) fn build_resolved_market_from_clob_market(
             if winner_idx.is_some() {
                 return None;
             }
+
             winner_idx = Some(idx);
         }
     }

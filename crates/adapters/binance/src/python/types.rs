@@ -40,8 +40,8 @@ use crate::{
     },
 };
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl BinanceBar {
     fn __richcmp__(&self, other: &Self, op: CompareOp, py: Python<'_>) -> Py<PyAny> {
         match op {
@@ -188,8 +188,8 @@ impl BinanceBar {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl BinanceSpotTicker {
     #[getter]
     fn instrument_id(&self) -> InstrumentId {
@@ -285,8 +285,8 @@ impl BinanceSpotTicker {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl BinanceFuturesMarkPriceUpdate {
     #[getter]
     fn instrument_id(&self) -> InstrumentId {
@@ -322,8 +322,8 @@ impl BinanceFuturesMarkPriceUpdate {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl BinanceFuturesOpenInterestHistPoint {
     #[getter]
     #[pyo3(name = "sum_open_interest")]
@@ -344,8 +344,8 @@ impl BinanceFuturesOpenInterestHistPoint {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl BinanceFuturesOpenInterestHist {
     #[getter]
     #[pyo3(name = "instrument_id")]

@@ -98,7 +98,6 @@ pub fn compare_pool_profiler_detailed(
     let comparison = compare_pool_state(profiler, snapshot);
     let ticks_match = compare_ticks(profiler, snapshot);
     let positions_match = compare_positions(profiler, snapshot);
-
     if !ticks_match || !positions_match {
         return PoolProfilerComparison::Mismatch;
     }

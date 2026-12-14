@@ -163,7 +163,6 @@ impl Error {
     /// Classifies a raw status code (as `u16`) and body into the appropriate error variant.
     pub fn from_status_code(status: u16, body: &[u8]) -> Self {
         let message = venue_error_message(body);
-
         match status {
             429 => Self::rate_limit_response("unknown", 0, None, message, false),
             _ => Self::http(status, message),
@@ -269,7 +268,6 @@ pub(crate) fn decode_response<T: DeserializeOwned>(response: &HttpResponse) -> R
 #[must_use]
 pub(crate) fn strategy_rejection_reason(reason: &str) -> String {
     let reason = sanitize_error_text(reason);
-
     if reason == ORDER_VERSION_MISMATCH {
         ORDER_VERSION_MISMATCH_REASON.to_string()
     } else {
@@ -304,6 +302,7 @@ pub(crate) fn sanitize_error_text(text: &str) -> String {
     } else {
         text.to_string()
     };
+
     let normalized = normalize_error_text(&visible);
     let normalized = if normalized.is_empty() {
         "empty response body".to_string()
@@ -426,6 +425,7 @@ mod tests {
             message: "slow down".to_string(),
             signer_limited: false,
         };
+
         assert_eq!(
             err.to_string(),
             "HTTP 429 rate limit on /orders (token_cost=10) retry_after_ms=Some(60000): slow down"

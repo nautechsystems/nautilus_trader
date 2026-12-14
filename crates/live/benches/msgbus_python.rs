@@ -143,6 +143,7 @@ fn measure_processor(
     }
 
     let mut times = Vec::with_capacity(samples);
+
     for _ in 0..samples {
         let started = Instant::now();
         call_processor(black_box(message), callback);

@@ -45,6 +45,8 @@ pub(crate) const BYBIT_RATE_LIMIT_STATUS_HEADER: &str = "X-Bapi-Limit-Status";
 pub(crate) const BYBIT_RATE_LIMIT_RESET_HEADER: &str = "X-Bapi-Limit-Reset-Timestamp";
 pub(crate) const BYBIT_HTTP_IP_COOLDOWN: Duration = Duration::from_secs(10 * 60);
 pub(crate) const BYBIT_OPTION_SUBSCRIPTION_LIMIT: usize = 2_000;
+pub(crate) const BYBIT_WITHDRAWAL_RECORDS_ENDPOINT: &str = "/v5/asset/withdraw/query-record";
+pub(crate) const BYBIT_WITHDRAWAL_RECORDS_WINDOW_MS: u64 = 60_000;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct TransportScope {
@@ -344,14 +346,14 @@ impl BybitRateLimiter {
         reset_timestamp_ms: Option<i64>,
     ) {
         if let Some(scope) = &self.account_scope {
-            let (route, configured_limit) = account_limit(endpoint, category);
+            let (route, configured_limit, period) = account_limit(endpoint, category);
             self.limits.observe(
                 &LimitKey::Account {
                     scope: scope.clone(),
                     route,
                 },
                 configured_limit,
-                Duration::from_secs(1),
+                period,
                 limit,
                 remaining,
                 reset_timestamp_ms,
@@ -391,11 +393,11 @@ impl BybitRateLimiter {
         weight: u32,
     ) -> Option<OwnedReservation> {
         let scope = self.account_scope.clone()?;
-        let (route, limit) = account_limit(endpoint, category);
+        let (route, limit, period) = account_limit(endpoint, category);
         Some(OwnedReservation {
             key: LimitKey::Account { scope, route },
             limit,
-            period: Duration::from_secs(1),
+            period,
             weight,
         })
     }
@@ -556,16 +558,23 @@ fn environment_scope(url: &str) -> String {
     }
 }
 
-fn account_limit(endpoint: &str, category: Option<BybitProductType>) -> (String, u32) {
+fn account_limit(endpoint: &str, category: Option<BybitProductType>) -> (String, u32, Duration) {
     let endpoint = endpoint.split('?').next().unwrap_or(endpoint);
     let category_name = category.map_or("all", BybitProductType::as_str);
     let key = format!("{endpoint}:{category_name}");
+
     let limit = match endpoint {
+        "/v5/asset/withdraw/query-record" => {
+            return (
+                key,
+                300,
+                Duration::from_millis(BYBIT_WITHDRAWAL_RECORDS_WINDOW_MS),
+            );
+        }
         "/v5/account/borrow" | "/v5/account/no-convert-repay" | "/v5/account/repay" => 1,
         "/v5/account/fee-rate"
         | "/v5/account/set-margin-mode"
         | "/v5/asset/withdraw/create"
-        | "/v5/asset/withdraw/query-record"
         | "/v5/user/escrow_sub_members"
         | "/v5/user/submembers"
         | "/v5/user/update-api"
@@ -600,7 +609,8 @@ fn account_limit(endpoint: &str, category: Option<BybitProductType>) -> (String,
         | "/v5/user/sub-apikeys" => 10,
         _ => 10,
     };
-    (key, limit)
+
+    (key, limit, Duration::from_secs(1))
 }
 
 #[cfg(test)]
@@ -807,7 +817,6 @@ mod tests {
     #[case("/v5/account/fee-rate", None, 5)]
     #[case("/v5/account/set-margin-mode", None, 5)]
     #[case("/v5/asset/withdraw/create", None, 5)]
-    #[case("/v5/asset/withdraw/query-record", None, 5)]
     #[case("/v5/user/escrow_sub_members", None, 5)]
     #[case("/v5/user/submembers", None, 5)]
     #[case("/v5/user/update-api", None, 5)]
@@ -847,7 +856,28 @@ mod tests {
         #[case] category: Option<BybitProductType>,
         #[case] expected: u32,
     ) {
-        assert_eq!(account_limit(endpoint, category).1, expected);
+        let (_, limit, period) = account_limit(endpoint, category);
+        assert_eq!((limit, period), (expected, Duration::from_secs(1)));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn withdrawal_records_quota_uses_a_minute_after_observing_headers() {
+        let endpoint = "/v5/asset/withdraw/query-record";
+        let limiter = BybitRateLimiter::for_http(
+            "https://withdrawal-records-quota.invalid",
+            Some("test-key"),
+            None,
+        );
+        let quota = limiter.account_reservation(endpoint, None, 1).unwrap();
+        assert_eq!(quota.limit, 300);
+
+        let start = tokio::time::Instant::now();
+        limiter.acquire_http(endpoint, None, 1, true).await.unwrap();
+        tokio::time::advance(Duration::from_secs(2)).await;
+        limiter.observe_account(endpoint, None, 300, 0, None);
+
+        limiter.acquire_http(endpoint, None, 1, true).await.unwrap();
+        assert_eq!(start.elapsed(), Duration::from_mins(1));
     }
 
     #[rstest::rstest]

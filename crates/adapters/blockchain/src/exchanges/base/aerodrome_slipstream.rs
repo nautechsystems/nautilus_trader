@@ -25,7 +25,7 @@ use crate::exchanges::{extended::DexExtended, parsing::uniswap_v3};
 /// Aerodrome Slipstream DEX on Base.
 ///
 /// Slipstream is a Uniswap V3 fork; pool events reuse the V3 parsers. The factory
-/// PoolCreated layout differs (tickSpacing in place of fee) and is left empty until
+/// `PoolCreated` layout differs (tickSpacing in place of fee) and is left empty until
 /// a Slipstream parser is written, since advertising a topic without a parser would
 /// abort pool discovery.
 pub static AERODROME_SLIPSTREAM: LazyLock<DexExtended> = LazyLock::new(|| {

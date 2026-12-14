@@ -204,7 +204,7 @@ async fn handle_subscribe(
         let topic = subscription_topic(channel_str, id_str);
 
         let fail_list = state.fail_next_subscriptions.lock().await.clone();
-        let should_fail = fail_list.contains(&channel_str.to_string());
+        let should_fail = fail_list.iter().any(|i: &String| i == channel_str);
 
         state
             .subscription_events

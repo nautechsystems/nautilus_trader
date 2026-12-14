@@ -329,15 +329,18 @@ pub fn default_fx_ccy(symbol: Symbol, venue: Option<Venue>) -> CurrencyPair {
     let base_currency = symbol.as_str().split('/').next().unwrap();
     let quote_currency = symbol.as_str().split('/').next_back().unwrap();
     let price_precision = if quote_currency == "JPY" { 3 } else { 5 };
+
     let tick_scheme = if quote_currency == "JPY" {
         "FOREX_3DECIMAL"
     } else {
         "FOREX_5DECIMAL"
     };
+
     let price_increment = Price::new(
         1.0 / 10.0_f64.powi(i32::from(price_precision)),
         price_precision,
     );
+
     CurrencyPair::builder()
         .instrument_id(instrument_id)
         .raw_symbol(symbol)
@@ -718,6 +721,7 @@ pub fn binary_option() -> BinaryOption {
     let raw_symbol = Symbol::new(
         "0x12a0cb60174abc437bf1178367c72d11f069e1a3add20b148fb0ab4279b772b2-92544998123698303655208967887569360731013655782348975589292031774495159624905",
     );
+
     let activation = timestamp(2023, 11, 6, 20, 54, 7);
     let expiration = timestamp(2024, 2, 23, 22, 59, 0);
     let price_increment = Price::from("0.001");

@@ -46,8 +46,8 @@ use crate::{
     replay::run_tardis_machine_replay_from_config,
 };
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl ReplayNormalizedRequestOptions {
     #[staticmethod]
     #[pyo3(name = "from_json")]
@@ -64,8 +64,8 @@ impl ReplayNormalizedRequestOptions {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl StreamNormalizedRequestOptions {
     #[staticmethod]
     #[pyo3(name = "from_json")]
@@ -82,8 +82,8 @@ impl StreamNormalizedRequestOptions {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl TardisMachineClient {
     /// Provides a client for connecting to a [Tardis Machine Server](https://docs.tardis.dev/api/tardis-machine).
     #[new]
@@ -293,8 +293,8 @@ impl TardisMachineClient {
 /// # Errors
 ///
 /// Returns an error if reading the config file or replay execution fails.
-#[pyfunction]
 #[pyo3_stub_gen::derive::gen_stub_pyfunction(module = "nautilus_trader.adapters.tardis")]
+#[pyfunction]
 #[pyo3(name = "run_tardis_machine_replay")]
 #[pyo3(signature = (config_filepath))]
 pub fn py_run_tardis_machine_replay(

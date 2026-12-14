@@ -33,8 +33,8 @@ use crate::{
     python::common::EnumIterator,
 };
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl AccountType {
     /// An account type provided by a trading venue or execution provider.
     #[new]
@@ -77,8 +77,8 @@ impl AccountType {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl PositionAdjustmentType {
     /// The type of position adjustment.
     #[new]
@@ -121,8 +121,8 @@ impl PositionAdjustmentType {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl AggregationSource {
     /// An aggregation source for derived data.
     #[new]
@@ -165,8 +165,8 @@ impl AggregationSource {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl AggressorSide {
     /// The side for the aggressing order of a trade in a market.
     #[new]
@@ -209,8 +209,8 @@ impl AggressorSide {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl AssetClass {
     /// A broad financial market asset class.
     #[new]
@@ -253,8 +253,8 @@ impl AssetClass {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl AvgPxReconciliation {
     /// How position reconciliation may use a venue-reported average entry price.
     #[new]
@@ -297,8 +297,8 @@ impl AvgPxReconciliation {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl InstrumentClass {
     /// The instrument class.
     #[new]
@@ -380,8 +380,8 @@ impl InstrumentClass {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl BarAggregation {
     /// The aggregation method through which a bar is generated and closed.
     #[new]
@@ -424,8 +424,8 @@ impl BarAggregation {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl BarIntervalType {
     /// The interval type for bar aggregation.
     #[new]
@@ -468,8 +468,8 @@ impl BarIntervalType {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl BetSide {
     /// Represents the side of a bet in a betting market.
     #[new]
@@ -524,8 +524,8 @@ impl BetSide {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl BookAction {
     /// The type of order book action for an order book event.
     #[new]
@@ -632,8 +632,8 @@ impl ContingencyType {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl ContinuousFutureAdjustmentType {
     /// The price-adjustment scheme applied when stitching segment contracts into a
     /// continuous future series.
@@ -702,8 +702,8 @@ impl ContinuousFutureAdjustmentType {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl CurrencyType {
     /// The broad currency type.
     #[new]
@@ -746,8 +746,8 @@ impl CurrencyType {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl ExerciseStyle {
     /// The exercise style of an option, independent of its kind and settlement type.
     #[new]
@@ -790,8 +790,8 @@ impl ExerciseStyle {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl InstrumentCloseType {
     /// The type of event for an instrument close.
     #[new]
@@ -834,8 +834,8 @@ impl InstrumentCloseType {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl LiquiditySide {
     /// The liquidity side for a trade.
     #[new]
@@ -878,8 +878,8 @@ impl LiquiditySide {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl MarketStatus {
     /// The status of an individual market on a trading venue.
     #[new]
@@ -922,8 +922,8 @@ impl MarketStatus {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl MarketStatusAction {
     /// An action affecting the status of an individual market on a trading venue.
     #[new]
@@ -966,8 +966,8 @@ impl MarketStatusAction {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl OmsType {
     /// The order management system (OMS) type for a trading venue or trading strategy.
     #[new]
@@ -1010,8 +1010,8 @@ impl OmsType {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl OptionKind {
     /// The kind of option contract.
     #[new]
@@ -1054,8 +1054,8 @@ impl OptionKind {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl OptionPremiumStyle {
     /// The timing of an option's premium and variation cash flows.
     #[new]
@@ -1098,8 +1098,8 @@ impl OptionPremiumStyle {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl OptionSideFilter {
     /// Selects which option kinds an option chain carries at each strike position.
     #[new]
@@ -1142,8 +1142,8 @@ impl OptionSideFilter {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl GreeksConvention {
     /// The numeraire convention for option greeks published by a venue.
     ///
@@ -1196,8 +1196,8 @@ impl GreeksConvention {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl OtoTriggerMode {
     /// Defines when OTO (One-Triggers-Other) child orders are released.
     #[new]
@@ -1302,8 +1302,8 @@ impl OrderSide {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl OrderStatus {
     /// The status for a specific order.
     ///
@@ -1366,8 +1366,8 @@ impl OrderStatus {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl OrderType {
     /// The type of order.
     #[new]
@@ -1472,8 +1472,8 @@ impl PositionSide {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl PriceType {
     /// The type of price for an instrument in a market.
     #[new]
@@ -1523,8 +1523,8 @@ impl PriceType {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl RecordFlag {
     /// A record flag bit field, indicating event end and data information.
     #[new]
@@ -1573,8 +1573,8 @@ impl RecordFlag {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl SettlementType {
     /// The contractual settlement of an option, independent of its exercise style.
     #[new]
@@ -1617,8 +1617,8 @@ impl SettlementType {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl TimeInForce {
     /// The 'Time in Force' instruction for an order.
     #[new]
@@ -1785,8 +1785,8 @@ impl TriggerType {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl BookType {
     /// The order book type, representing the type of levels granularity and delta updating heuristics.
     #[new]
@@ -1829,8 +1829,8 @@ impl BookType {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl TradingState {
     /// The trading state for a node.
     #[new]

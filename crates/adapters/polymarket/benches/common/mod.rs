@@ -119,10 +119,12 @@ pub(crate) fn instrument_precisions() -> (u8, u8) {
         InstrumentAny::BinaryOption(b) => b.price_precision,
         _ => unreachable!(),
     };
+
     let size_precision = match &inst {
         InstrumentAny::BinaryOption(b) => b.size_precision,
         _ => unreachable!(),
     };
+
     (price_precision, size_precision)
 }
 

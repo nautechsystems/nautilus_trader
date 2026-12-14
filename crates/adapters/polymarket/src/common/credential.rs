@@ -77,7 +77,6 @@ impl EvmPrivateKey {
     pub fn new(key: &str) -> Result<Self> {
         let key = Zeroizing::new(key.trim().to_string());
         let hex_key = key.strip_prefix("0x").unwrap_or(&key);
-
         if hex_key.len() != 64 {
             return Err(Error::bad_request(
                 "EVM private key must be 32 bytes (64 hex chars)",

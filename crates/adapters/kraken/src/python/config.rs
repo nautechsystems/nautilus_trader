@@ -25,8 +25,8 @@ use crate::{
     config::{KrakenDataClientConfig, KrakenExecutionClientConfig},
 };
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl KrakenDataClientConfig {
     /// Configuration for the Kraken data client.
     #[new]
@@ -121,8 +121,8 @@ impl KrakenDataClientConfig {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl KrakenExecutionClientConfig {
     /// Configuration for the Kraken execution client.
     #[new]

@@ -87,8 +87,9 @@ mod serial_tests {
                 crypto_option_btc_deribit, crypto_option_spread_btc_deribit,
                 crypto_perpetual_ethusdt, currency_pair_ethusdt, equity_aapl, futures_contract_es,
                 futures_spread_es, index_instrument_spx, option_contract_appl, option_spread,
-                perpetual_contract_eurusd,
+                perpetual_contract_eurusd, tokenized_asset_aaplx,
             },
+            tick_scheme::SIGNIFICANT_FIGURES_TICK_SCHEME_NAME,
         },
         orders::{Order, OrderAny, builder::OrderTestBuilder, stubs::TestOrderEventStubs},
         position::Position,
@@ -99,7 +100,10 @@ mod serial_tests {
     use rstest::rstest;
     use rust_decimal::Decimal;
     use serde::Serialize;
-    use sqlx::{AssertSqlSafe, FromRow, PgPool, Postgres, Transaction, postgres::PgConnectOptions};
+    use sqlx::{
+        AssertSqlSafe, FromRow, PgPool, Postgres, Transaction,
+        postgres::{PgConnectOptions, PgPoolOptions},
+    };
     use tokio::process::Command;
     use ustr::Ustr;
 
@@ -2525,6 +2529,104 @@ mod serial_tests {
         database.close().unwrap();
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_cache_queries_report_invalid_instrument_and_order_scalars() {
+        let options = get_postgres_connect_options(None, None, None, None, None);
+        let pool = PgPoolOptions::new()
+            .max_connections(1)
+            .acquire_timeout(POSTGRES_SETUP_TIMEOUT)
+            .connect_with(options.into())
+            .await
+            .unwrap();
+
+        // Session-local views supply synthetic rows through the pool's single connection
+        sqlx::raw_sql(
+            r#"
+            CREATE TEMP VIEW instrument AS
+            SELECT 'DEMO.XNAS'::text AS id, 'BINARY_OPTION'::text AS kind,
+                   'DEMO'::text AS raw_symbol, 'EQUITY'::text AS asset_class,
+                   'USD'::text AS quote_currency, '1'::text AS activation_ns,
+                   '2'::text AS expiration_ns, 2 AS price_precision, 0 AS size_precision,
+                   ''::text AS price_increment, NULL::text AS base_currency,
+                   NULL::text AS settlement_currency, NULL::text AS strike_currency;
+            CREATE TEMP VIEW betting_instrument AS SELECT NULL::text AS instrument_id;
+            CREATE TEMP VIEW order_event AS
+            SELECT '00000000-0000-4000-8000-000000000000'::text AS id,
+                   'OrderInitialized'::text AS kind, 'DEMO-001'::text AS trader_id,
+                   'DEMO-002'::text AS strategy_id, 'DEMO.XNAS'::text AS instrument_id,
+                   'DEMO-003'::text AS client_order_id, ''::text AS order_type,
+                   CURRENT_TIMESTAMP AS created_at;
+            CREATE TEMP VIEW "order" AS
+            SELECT trader_id, strategy_id, instrument_id, client_order_id, order_type,
+                   NULL::text AS venue_order_id, NULL::text AS position_id,
+                   NULL::text AS account_id, NULL::text AS last_trade_id
+            FROM order_event;
+            "#,
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let instrument_id = InstrumentId::from("DEMO.XNAS");
+        let trader_id = TraderId::new("DEMO-001");
+        let order_id = ClientOrderId::new("DEMO-003");
+        let mut database = get_test_pg_cache_database_for_trader(trader_id)
+            .await
+            .unwrap();
+        let original_pool = std::mem::replace(&mut database.pool, pool.clone());
+
+        let snapshot_error = database.load_order_snapshot(&order_id).unwrap_err();
+        let snapshot_message = snapshot_error.to_string();
+
+        let errors = [
+            (
+                DatabaseQueries::load_instrument(&pool, &instrument_id)
+                    .await
+                    .unwrap_err(),
+                "price_increment",
+            ),
+            (
+                DatabaseQueries::load_instruments(&pool).await.unwrap_err(),
+                "price_increment",
+            ),
+            (
+                DatabaseQueries::load_order(&pool, &order_id, &trader_id)
+                    .await
+                    .unwrap_err(),
+                "order_type",
+            ),
+            (
+                DatabaseQueries::load_orders(&pool, &trader_id)
+                    .await
+                    .unwrap_err(),
+                "order_type",
+            ),
+            (
+                database.load_order(&order_id).await.unwrap_err(),
+                "order_type",
+            ),
+            (snapshot_error, "order_type"),
+        ];
+
+        for (error, field) in errors {
+            let Some(sqlx::Error::Decode(source)) = error.downcast_ref::<sqlx::Error>() else {
+                panic!("Expected a decode error for {field}, was {error:#}");
+            };
+
+            assert!(
+                source
+                    .to_string()
+                    .starts_with(&format!("Invalid {field}: "))
+            );
+        }
+
+        assert!(snapshot_message.contains(order_id.as_str()));
+        assert!(snapshot_message.contains("Invalid order_type"));
+
+        database.close().unwrap();
+        original_pool.close().await;
+    }
+
     #[rstest]
     #[case(binary_option().into_any())]
     #[case(cfd_gold().into_any())]
@@ -2540,6 +2642,7 @@ mod serial_tests {
     #[case(index_instrument_spx().into_any())]
     #[case(option_contract_appl().into_any())]
     #[case(perpetual_contract_eurusd().into_any())]
+    #[case(tokenized_asset_aaplx().into_any())]
     #[tokio::test(flavor = "multi_thread")]
     async fn test_instrument_info_round_trip(#[case] instrument: InstrumentAny) {
         let mut database = get_test_pg_cache_database().await.unwrap();
@@ -2587,6 +2690,78 @@ mod serial_tests {
             assert_eq!(serde_json::to_value(loaded.info()).unwrap(), info);
             assert_eq!(serde_json::to_value(all[&id].info()).unwrap(), info);
         }
+        reset_test_database(&database).await;
+        database.close().unwrap();
+    }
+
+    #[rstest]
+    #[case::perpetual("CRYPTO_PERPETUAL", crypto_perpetual_ethusdt().into_any())]
+    #[case::spot("CURRENCY_PAIR", currency_pair_ethusdt().into_any())]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_significant_figures_tick_scheme_round_trip(
+        #[case] kind: &str,
+        #[case] mut instrument: InstrumentAny,
+    ) {
+        let mut database = get_test_pg_cache_database().await.unwrap();
+        let unknown = Ustr::from("CACHE_TEST_UNREGISTERED_GRID");
+        let significant_figures = Ustr::from(SIGNIFICANT_FIGURES_TICK_SCHEME_NAME);
+        let mut option = binary_option();
+        option.tick_scheme = Some(unknown);
+        let option = option.into_any();
+        let option_id = option.id();
+
+        for currency in [
+            instrument.base_currency(),
+            Some(instrument.quote_currency()),
+            Some(instrument.settlement_currency()),
+            Some(option.quote_currency()),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            DatabaseQueries::add_currency(&database.pool, currency)
+                .await
+                .unwrap();
+        }
+
+        DatabaseQueries::add_instrument(&database.pool, "BINARY_OPTION", Box::new(option))
+            .await
+            .unwrap();
+
+        let id = instrument.id();
+        for (scheme, expected_scheme, expected_bid) in [
+            (None, None, "2599.99"),
+            (
+                Some(significant_figures),
+                Some(significant_figures),
+                "2599.90",
+            ),
+            (Some(unknown), None, "2599.99"),
+        ] {
+            match &mut instrument {
+                InstrumentAny::CryptoPerpetual(perpetual) => perpetual.tick_scheme = scheme,
+                InstrumentAny::CurrencyPair(spot) => spot.tick_scheme = scheme,
+                _ => unreachable!("expected a crypto perpetual or currency pair"),
+            }
+
+            DatabaseQueries::add_instrument(&database.pool, kind, Box::new(instrument.clone()))
+                .await
+                .unwrap();
+
+            let loaded = database.load_instrument(&id).await.unwrap().unwrap();
+            let all = database.load_instruments().await.unwrap();
+            assert_eq!(loaded.tick_scheme(), expected_scheme);
+            assert_eq!(all[&id].tick_scheme(), expected_scheme);
+            assert_eq!(all[&option_id].tick_scheme(), None);
+
+            if kind == "CRYPTO_PERPETUAL" {
+                assert_eq!(
+                    loaded.next_price_from_decimal(OrderSide::Buy, Decimal::from(2600), 1),
+                    Some(Price::from(expected_bid)),
+                );
+            }
+        }
+
         reset_test_database(&database).await;
         database.close().unwrap();
     }

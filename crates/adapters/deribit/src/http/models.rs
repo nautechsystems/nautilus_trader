@@ -78,7 +78,7 @@ pub struct DeribitInstrument {
     pub creation_timestamp: i64,
     /// The time when the instrument will expire (milliseconds since UNIX epoch)
     pub expiration_timestamp: Option<i64>,
-    /// Future type (deprecated, use instrument_type instead)
+    /// Future type (deprecated, use `instrument_type` instead)
     pub future_type: Option<String>,
     /// Instrument ID
     pub instrument_id: i64,
@@ -88,7 +88,7 @@ pub struct DeribitInstrument {
     pub instrument_type: Option<String>,
     /// Indicates if the instrument can currently be traded
     pub is_active: bool,
-    /// Product type: "future", "option", "spot", "future_combo", "option_combo"
+    /// Product type: `"future"`, `"option"`, `"spot"`, `"future_combo"`, `"option_combo"`
     pub kind: DeribitProductType,
     /// Maker commission for instrument
     #[serde(deserialize_with = "deserialize_decimal_token_or_zero_borrowed")]
@@ -328,7 +328,7 @@ pub struct DeribitAccountSummary {
     /// Portfolio margining enabled
     #[serde(default)]
     pub portfolio_margining_enabled: Option<bool>,
-    /// Margin model (e.g., "segregated_sm", "cross_sm", "cross_pm")
+    /// Margin model (e.g., `"segregated_sm"`, `"cross_sm"`, `"cross_pm"`)
     #[serde(default)]
     pub margin_model: Option<String>,
     /// Whether cross-collateral is enabled for this currency
@@ -526,7 +526,7 @@ pub struct DeribitAccountSummaryExtended {
         deserialize_with = "deserialize_optional_decimal_token_borrowed"
     )]
     pub fee_balance: Option<Decimal>,
-    /// Margin model (e.g., "segregated_sm", "cross_pm")
+    /// Margin model (e.g., `"segregated_sm"`, `"cross_pm"`)
     #[serde(default)]
     pub margin_model: Option<String>,
     /// Cross collateral enabled
@@ -709,7 +709,7 @@ pub struct DeribitTradingViewChartData {
     /// List of prices at open (one per candle)
     #[serde(deserialize_with = "deserialize_decimal_token_vec_borrowed")]
     pub open: Vec<Decimal>,
-    /// Status of the query: "ok" or "no_data"
+    /// Status of the query: `"ok"` or `"no_data"`
     pub status: String,
     /// Values of the time axis given in milliseconds since UNIX epoch
     pub ticks: Vec<i64>,
@@ -843,7 +843,7 @@ pub struct DeribitOrderBook {
         deserialize_with = "deserialize_optional_decimal_token_borrowed"
     )]
     pub underlying_price: Option<Decimal>,
-    /// Name of the underlying future, or index_price (options only)
+    /// Name of the underlying future, or `index_price` (options only)
     #[serde(default)]
     pub underlying_index: Option<serde_json::Value>,
     /// Interest rate used in implied volatility calculations (options only)

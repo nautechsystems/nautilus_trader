@@ -52,7 +52,7 @@ FIELDS = {
     "FinFeedExchange": "exchange_id market_name_institution_description website",
     "FinFeedMarket": "exchange_id market_id outcome_type outcome_name mechanism status price title description exchange source_specific_data",
     "FinFeedMarketsPage": "data next_cursor",
-    "FinFeedTrade": "market_id id outcome side price quantity timestamp",
+    "FinFeedTrade": "market_id id outcome side price quantity timestamp time_coinapi trade_id_exch_guid trade_id_exch_int_inc",
     "FinFeedQuote": "bid ask bid_volume ask_volume entry_time recv_time",
     "FinFeedActivityCurrent": "quote trade",
     "FinFeedActivityBatch": "quotes trades",
@@ -285,6 +285,36 @@ def test_read_only_operations_preserve_every_field(method, args, path, fixture, 
         assert requests == [(f"/v1/{path}", "python-rest-secret", "nautilus")]
         assert client.attempts_remaining == 29
         assert repr(client) == "FinFeedHttpClient"
+
+
+def test_raw_trade_history_preserves_guid_and_signed_integer_ids() -> None:
+    """
+    Preserve full exchange identifiers through raw Python trade history.
+    """
+    known = _response("exact-trade.json")
+    integer_field = b'"trade_id_exch_int_inc":9007199254740993'
+    guid = known.replace(
+        integer_field,
+        b'"trade_id_exch_guid":"00000000-0000-4000-8000-000000000001"',
+    )
+    integer = known.replace(integer_field, b'"trade_id_exch_int_inc":-9223372036854775808')
+    body = b"[" + guid + b"," + integer + b"]"
+
+    with _peer([(200, body)]) as (client, *_):
+
+        async def run():
+            return await client.get_trades_history(
+                "MYRIAD",
+                "m",
+                ff.FinFeedHistoryQuery(2, date="2026-10-11"),
+            )
+
+        trades = asyncio.run(run())
+
+    assert [(trade.trade_id_exch_guid, trade.trade_id_exch_int_inc) for trade in trades] == [
+        ("00000000-0000-4000-8000-000000000001", None),
+        (None, -9_223_372_036_854_775_808),
+    ]
 
 
 def test_listing_traversal_converts_market_results() -> None:

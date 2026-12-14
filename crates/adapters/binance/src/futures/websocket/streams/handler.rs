@@ -21,6 +21,7 @@
 
 use std::{
     fmt::Debug,
+    pin::Pin,
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -28,10 +29,13 @@ use std::{
 };
 
 use ahash::AHashMap;
+use futures_util::future::OptionFuture;
 use nautilus_network::{
     RECONNECTED,
+    error::SendError,
     websocket::{SubscriptionState, WebSocketClient},
 };
+use parking_lot::Mutex;
 use serde::Deserialize;
 use tokio_tungstenite::tungstenite::Message;
 
@@ -49,13 +53,45 @@ use super::{
     parse_data::extract_event_type,
 };
 use crate::common::{
-    consts::BINANCE_RATE_LIMIT_KEY_SUBSCRIPTION,
+    consts::{BINANCE_RATE_LIMIT_KEY_SUBSCRIPTION, BINANCE_WS_SUBSCRIPTION_QUOTA},
     enums::{BinanceWsEventType, BinanceWsMethod},
-    websocket::{
-        PendingSubscriptionRequest, PendingSubscriptionRequests, json_field_present,
-        reset_requests_after_reconnect,
-    },
+    websocket::{PendingSubscriptionRequest, PendingSubscriptionRequests, json_field_present},
 };
+
+type SubscriptionSend = Pin<Box<dyn Future<Output = (u64, Result<(), SendError>)> + Send + Sync>>;
+
+fn active_epoch(client: &WebSocketClient) -> Option<u64> {
+    // Sample the writer first: its epoch advances before the transport becomes active
+    let epoch = client.connection_epoch();
+    client.is_active().then_some(epoch)
+}
+
+fn subscription_send(
+    client: Arc<WebSocketClient>,
+    epoch: u64,
+    id: u64,
+    json: String,
+) -> SubscriptionSend {
+    Box::pin(async move {
+        loop {
+            let result = client
+                .send_text_on_connection(
+                    json.clone(),
+                    Some(BINANCE_RATE_LIMIT_KEY_SUBSCRIPTION.as_slice()),
+                    epoch,
+                )
+                .await;
+
+            if !matches!(result, Err(SendError::BufferFull)) {
+                return (id, result);
+            }
+
+            // BufferFull is rejected before enqueue. Keep this request at the head
+            // of the queue and give the writer time to drain, even without a limiter.
+            tokio::time::sleep(BINANCE_WS_SUBSCRIPTION_QUOTA.replenish_interval()).await;
+        }
+    })
+}
 
 /// Handler for Binance Futures WebSocket JSON streams.
 ///
@@ -69,7 +105,13 @@ pub struct BinanceFuturesDataWsFeedHandler {
     raw_rx: RawFrames,
     #[allow(dead_code)]
     out_tx: tokio::sync::mpsc::UnboundedSender<BinanceFuturesWsStreamsMessage>,
-    inner: Option<WebSocketClient>,
+    inner: Option<Arc<WebSocketClient>>,
+    // None while a newly installed byte-only client is waiting for its active marker
+    connection_epoch: Option<u64>,
+    sending: Option<SubscriptionSend>,
+    assigned_streams: Option<Arc<Mutex<Vec<String>>>>,
+    // Commands already in the pool queue at handoff, and the slot's intent at that point
+    queued_at_handoff: Option<(usize, Vec<String>)>,
     subscriptions_state: SubscriptionState,
     request_id_counter: Arc<AtomicU64>,
     pending_requests: PendingSubscriptionRequests,
@@ -118,11 +160,20 @@ impl BinanceFuturesDataWsFeedHandler {
             raw_rx,
             out_tx,
             inner: None,
+            connection_epoch: Some(0),
+            sending: None,
+            assigned_streams: None,
+            queued_at_handoff: None,
             subscriptions_state,
             request_id_counter,
             pending_requests: PendingSubscriptionRequests::default(),
             unsubscribe_correlations: AHashMap::new(),
         }
+    }
+
+    pub(super) fn with_assigned_streams(mut self, streams: Arc<Mutex<Vec<String>>>) -> Self {
+        self.assigned_streams = Some(streams);
+        self
     }
 
     /// Returns the next message from the handler.
@@ -135,10 +186,21 @@ impl BinanceFuturesDataWsFeedHandler {
             }
 
             tokio::select! {
-                Some(cmd) = self.cmd_rx.recv() => {
-                    self.handle_command(cmd).await;
+                Some((id, result)) = OptionFuture::from(self.sending.as_mut()), if self.sending.is_some() => {
+                    self.sending = None;
+                    if let Err(e) = result {
+                        if let Some(request) = self.pending_requests.take(id) {
+                            request.mark_failure(&self.subscriptions_state);
+                        }
+                        log::error!("Failed to send subscription command: {e}");
+                    }
                 }
-                Some(raw) = self.raw_rx.recv() => {
+                Some(cmd) = self.cmd_rx.recv(), if self.sending.is_none() => {
+                    if let Some(msg) = self.handle_command(cmd).await {
+                        return Some(msg);
+                    }
+                }
+                Some((epoch, raw)) = self.raw_rx.recv() => {
                     let data = match &raw {
                         Message::Binary(data) => data.as_ref(),
                         Message::Text(text) => text.as_bytes(),
@@ -146,7 +208,7 @@ impl BinanceFuturesDataWsFeedHandler {
                         Message::Ping(_) | Message::Pong(_) | Message::Frame(_) => continue,
                     };
 
-                    if let Some(msg) = self.handle_raw_message(data) {
+                    if let Some(msg) = self.handle_raw_message(data, epoch) {
                         return Some(msg);
                     }
                 }
@@ -157,10 +219,31 @@ impl BinanceFuturesDataWsFeedHandler {
         }
     }
 
-    async fn handle_command(&mut self, cmd: BinanceFuturesWsStreamsCommand) {
+    async fn handle_command(
+        &mut self,
+        mut cmd: BinanceFuturesWsStreamsCommand,
+    ) -> Option<BinanceFuturesWsStreamsMessage> {
+        if let Some((remaining, assigned)) = &mut self.queued_at_handoff {
+            let superseded = if let BinanceFuturesWsStreamsCommand::Subscribe { streams } = &mut cmd
+            {
+                streams.retain(|s| assigned.contains(s));
+                streams.is_empty()
+            } else {
+                false
+            };
+            *remaining -= 1;
+            if *remaining == 0 {
+                self.queued_at_handoff = None;
+            }
+
+            if superseded {
+                return None;
+            }
+        }
+
         match cmd {
             BinanceFuturesWsStreamsCommand::SetClient(client) => {
-                self.inner = Some(client);
+                return self.set_client(Arc::new(client));
             }
             BinanceFuturesWsStreamsCommand::Disconnect => {
                 if let Some(client) = &self.inner {
@@ -169,24 +252,46 @@ impl BinanceFuturesDataWsFeedHandler {
                 self.inner = None;
             }
             BinanceFuturesWsStreamsCommand::Subscribe { streams } => {
-                self.send_subscribe(streams).await;
+                self.send_subscribe(streams);
             }
             BinanceFuturesWsStreamsCommand::Unsubscribe {
                 streams,
                 correlation,
             } => {
-                self.send_unsubscribe(streams, correlation).await;
+                self.send_unsubscribe(streams, correlation);
             }
         }
+        None
     }
 
-    async fn send_subscribe(&mut self, streams: Vec<String>) {
+    pub(super) fn set_client(
+        &mut self,
+        client: Arc<WebSocketClient>,
+    ) -> Option<BinanceFuturesWsStreamsMessage> {
+        if matches!(self.raw_rx, RawFrames::Payloads(_)) {
+            self.connection_epoch = active_epoch(&client);
+        }
+
+        self.inner = Some(client);
+
+        // Disconnect drops the transport, not the handler's subscription intent.
+        let abandoned = self.restore_subscriptions();
+        if !abandoned.is_empty() {
+            return Some(BinanceFuturesWsStreamsMessage::Reconnected(abandoned));
+        }
+        None
+    }
+
+    fn send_subscribe(&mut self, streams: Vec<String>) {
         for stream in &streams {
             self.subscriptions_state.mark_subscribe(stream);
         }
 
         let Some(client) = &self.inner else {
             log::warn!("Cannot subscribe: no client connected");
+            return;
+        };
+        let Some(epoch) = self.connection_epoch else {
             return;
         };
 
@@ -209,18 +314,15 @@ impl BinanceFuturesDataWsFeedHandler {
         self.pending_requests
             .insert(request_id, PendingSubscriptionRequest::subscribe(streams));
 
-        if let Err(e) = client
-            .send_text(json, Some(BINANCE_RATE_LIMIT_KEY_SUBSCRIPTION.as_slice()))
-            .await
-        {
-            if let Some(request) = self.pending_requests.take(request_id) {
-                request.mark_failure(&self.subscriptions_state);
-            }
-            log::error!("Failed to send subscribe request: {e}");
-        }
+        self.sending = Some(subscription_send(
+            Arc::clone(client),
+            epoch,
+            request_id,
+            json,
+        ));
     }
 
-    async fn send_unsubscribe(&mut self, streams: Vec<String>, correlation: Option<u64>) {
+    fn send_unsubscribe(&mut self, streams: Vec<String>, correlation: Option<u64>) {
         for stream in &streams {
             self.subscriptions_state.mark_unsubscribe(stream);
         }
@@ -236,6 +338,9 @@ impl BinanceFuturesDataWsFeedHandler {
 
         let Some(client) = &self.inner else {
             log::warn!("Cannot unsubscribe: no client connected");
+            return;
+        };
+        let Some(epoch) = self.connection_epoch else {
             return;
         };
 
@@ -256,26 +361,38 @@ impl BinanceFuturesDataWsFeedHandler {
         self.pending_requests
             .insert(request_id, PendingSubscriptionRequest::unsubscribe(streams));
 
-        if let Err(e) = client
-            .send_text(json, Some(BINANCE_RATE_LIMIT_KEY_SUBSCRIPTION.as_slice()))
-            .await
-        {
-            self.pending_requests.take(request_id);
-            log::error!("Failed to send unsubscribe request: {e}");
-        }
+        self.sending = Some(subscription_send(
+            Arc::clone(client),
+            epoch,
+            request_id,
+            json,
+        ));
     }
 
-    fn handle_raw_message(&mut self, raw: &[u8]) -> Option<BinanceFuturesWsStreamsMessage> {
+    fn handle_raw_message(
+        &mut self,
+        raw: &[u8],
+        epoch: Option<u64>,
+    ) -> Option<BinanceFuturesWsStreamsMessage> {
         if raw == RECONNECTED.as_bytes() {
-            let abandoned = self
-                .unsubscribe_correlations
-                .values()
-                .map(|(correlation, _)| *correlation)
-                .collect();
-            self.unsubscribe_correlations.clear();
-            reset_requests_after_reconnect(&mut self.pending_requests, &self.subscriptions_state);
-            log::debug!("WebSocket reconnected signal received");
-            return Some(BinanceFuturesWsStreamsMessage::Reconnected(abandoned));
+            let epoch = match epoch {
+                Some(epoch) => epoch,
+                None => {
+                    // The writer advances its epoch before activation
+                    let epoch = active_epoch(self.inner.as_ref()?)?;
+                    if self.connection_epoch == Some(epoch) {
+                        return None;
+                    }
+
+                    epoch
+                }
+            };
+
+            self.connection_epoch = Some(epoch);
+            log::info!("WebSocket reconnected, restoring subscriptions");
+            return Some(BinanceFuturesWsStreamsMessage::Reconnected(
+                self.restore_subscriptions(),
+            ));
         }
 
         if let Some(message) = decode_market_data(raw) {
@@ -291,6 +408,8 @@ impl BinanceFuturesDataWsFeedHandler {
         };
 
         if json.get("result").is_some() || json.get("id").is_some() {
+            // While an installed client awaits activation, replies belong to the old client
+            self.connection_epoch?;
             return self.handle_subscription_response(&json);
         }
 
@@ -308,6 +427,39 @@ impl BinanceFuturesDataWsFeedHandler {
         }
 
         self.handle_stream_data(json)
+    }
+
+    fn restore_subscriptions(&mut self) -> Vec<u64> {
+        self.sending = None;
+        self.pending_requests.clear();
+        let mut streams = self.subscriptions_state.reset_after_reconnect();
+
+        if self.connection_epoch.is_none() {
+            return Vec::new();
+        }
+
+        let abandoned = self
+            .unsubscribe_correlations
+            .drain()
+            .map(|(_, (id, _))| id)
+            .collect();
+
+        // A pool removal takes effect even if its unsubscribe is still queued
+        if let Some(assigned) = &self.assigned_streams {
+            let assigned = assigned.lock();
+            streams.retain(|s| assigned.contains(s));
+            // Pool sends and assignment changes share this lock. Later commands must
+            // not be filtered against the intent captured for this replacement.
+            let queued = self.cmd_rx.len();
+            self.queued_at_handoff = (queued != 0).then(|| (queued, assigned.clone()));
+        }
+
+        // Replay already processed intent before dequeuing newer subscription changes
+        if !streams.is_empty() {
+            self.send_subscribe(streams);
+        }
+
+        abandoned
     }
 
     fn handle_subscription_response(
@@ -516,17 +668,17 @@ impl BinanceFuturesDataWsFeedHandler {
 
 pub(super) enum RawFrames {
     Payloads(tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>),
-    WebSocket(tokio::sync::mpsc::UnboundedReceiver<Message>),
+    WebSocket(tokio::sync::mpsc::UnboundedReceiver<(u64, Message)>),
 }
 
 impl RawFrames {
-    async fn recv(&mut self) -> Option<Message> {
+    async fn recv(&mut self) -> Option<(Option<u64>, Message)> {
         match self {
             Self::Payloads(rx) => rx
                 .recv()
                 .await
-                .map(|payload| Message::Binary(payload.into())),
-            Self::WebSocket(rx) => rx.recv().await,
+                .map(|payload| (None, Message::Binary(payload.into()))),
+            Self::WebSocket(rx) => rx.recv().await.map(|(epoch, msg)| (Some(epoch), msg)),
         }
     }
 }
@@ -672,12 +824,8 @@ mod tests {
             request_id_counter,
         );
 
-        handler
-            .send_subscribe(vec![subscribe_topic.to_string()])
-            .await;
-        handler
-            .send_unsubscribe(vec![unsubscribe_topic.to_string()], None)
-            .await;
+        handler.send_subscribe(vec![subscribe_topic.to_string()]);
+        handler.send_unsubscribe(vec![unsubscribe_topic.to_string()], None);
 
         assert_eq!(
             subscriptions.pending_subscribe_topics(),
@@ -693,7 +841,7 @@ mod tests {
 
     #[rstest]
     #[tokio::test]
-    async fn test_correlated_unsubscribe_without_client_is_abandoned_on_reconnect() {
+    async fn test_correlated_unsubscribe_without_client_survives_stale_marker() {
         let signal = Arc::new(AtomicBool::new(false));
         let request_id_counter = Arc::new(AtomicU64::new(1));
         let (_cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -712,16 +860,14 @@ mod tests {
 
         // Without a connected client the wire send cannot happen, but the correlation
         // must survive so the reconnect abandons the drain it protects
-        handler
-            .send_unsubscribe(vec!["btcusdt@depth5@100ms".to_string()], Some(7))
-            .await;
+        handler.send_unsubscribe(vec!["btcusdt@depth5@100ms".to_string()], Some(7));
 
-        let msg = handler.handle_raw_message(RECONNECTED.as_bytes());
-
-        let Some(BinanceFuturesWsStreamsMessage::Reconnected(abandoned)) = msg else {
-            panic!("expected Reconnected");
-        };
-        assert_eq!(abandoned, vec![7]);
+        assert!(
+            handler
+                .handle_raw_message(RECONNECTED.as_bytes(), None)
+                .is_none()
+        );
+        assert_eq!(handler.restore_subscriptions(), [7]);
         assert!(out_rx.try_recv().is_err());
     }
 

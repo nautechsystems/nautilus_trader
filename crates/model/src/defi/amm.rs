@@ -204,7 +204,6 @@ impl Pool {
     pub fn get_base_token(&self) -> &Token {
         let priority0 = self.token0.get_token_priority();
         let priority1 = self.token1.get_token_priority();
-
         if priority0 < priority1 {
             &self.token1
         } else {
@@ -221,7 +220,6 @@ impl Pool {
     pub fn get_quote_token(&self) -> &Token {
         let priority0 = self.token0.get_token_priority();
         let priority1 = self.token1.get_token_priority();
-
         if priority0 < priority1 {
             &self.token0
         } else {
@@ -283,6 +281,7 @@ mod tests {
     #[rstest]
     fn test_pool_constructor_and_methods() {
         let chain = Arc::new(chains::ETHEREUM.clone());
+
         let dex = Dex::new(
             chains::ETHEREUM.clone(),
             DexType::UniswapV3,

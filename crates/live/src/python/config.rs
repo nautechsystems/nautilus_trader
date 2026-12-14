@@ -70,6 +70,10 @@ fn coerce_bar_interval_type(value: &Py<PyAny>) -> PyResult<BarIntervalType> {
 
 /// Converts a Python value into a [`serde_json::Value`].
 fn py_to_json_value(bound: &pyo3::Bound<'_, PyAny>) -> PyResult<serde_json::Value> {
+    if bound.is_none() {
+        return Ok(serde_json::Value::Null);
+    }
+
     // Check bool before int since Python `bool` is a subclass of `int`
     if let Ok(b) = bound.extract::<bool>() {
         Ok(serde_json::Value::Bool(b))
@@ -151,6 +155,7 @@ pub fn coerce_json_config<S: BuildHasher>(
 ) -> PyResult<HashMap<String, serde_json::Value>> {
     Python::attach(|py| -> PyResult<HashMap<String, serde_json::Value>> {
         let mut result = HashMap::with_capacity(raw.len());
+
         for (key, value) in raw {
             let json_value = py_to_json_value(value.bind(py))?;
             result.insert(key, json_value);
@@ -168,6 +173,7 @@ fn coerce_max_notional_per_order(
 ) -> PyResult<HashMap<String, String>> {
     Python::attach(|py| -> PyResult<HashMap<String, String>> {
         let mut result = HashMap::with_capacity(raw.len());
+
         for (instrument_id, value) in raw {
             let value_str: String = value.bind(py).str()?.extract()?;
             result.insert(instrument_id, value_str);
@@ -1139,8 +1145,8 @@ impl QueueMonitorConfig {
 impl LiveNodeConfig {
     /// Configuration for live Nautilus system nodes.
     ///
-    /// Connection, disconnection, and post-stop durations must fit in an unsigned 64-bit nanosecond
-    /// count and in the platform's monotonic timer range.
+    /// Connection, reconciliation, disconnection, and post-stop durations must fit in an unsigned
+    /// 64-bit nanosecond count and in the platform's monotonic timer range.
     #[new]
     #[expect(clippy::too_many_arguments)]
     #[pyo3(signature = (environment=None, trader_id=None, load_state=None, save_state=None, shutdown_on_error=None, logging=None, instance_id=None, timeout_connection_secs=None, timeout_reconciliation_secs=None, timeout_portfolio_secs=None, timeout_disconnection_secs=None, delay_post_stop_secs=None, cache=None, msgbus=None, portfolio=None, queue_monitor=None, loop_debug=None, data_engine=None, risk_engine=None, exec_engine=None, controller=None, plugins=None, streaming=None, catalogs=None, *, data_clients=None, exec_clients=None))]
@@ -1426,6 +1432,38 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
+
+    #[rstest]
+    fn plugin_config_round_trips_none_and_literal_none() {
+        Python::initialize();
+        Python::attach(|py| {
+            let input = py
+                .eval(
+                    c"{'null': None, 'literal': 'None', \
+                       'nested': {'null': None, 'values': [None, 'None']}}",
+                    None,
+                    None,
+                )
+                .unwrap();
+            let config = PluginConfig::py_new(
+                "plugin.so".to_string(),
+                "Actor".to_string(),
+                Some(input.extract().unwrap()),
+                None,
+            )
+            .unwrap();
+
+            assert_eq!(
+                serde_json::to_value(&config.config).unwrap(),
+                serde_json::json!({
+                    "null": null,
+                    "literal": "None",
+                    "nested": {"null": null, "values": [null, "None"]},
+                })
+            );
+            assert!(config.config(py).unwrap().bind(py).eq(input).unwrap());
+        });
+    }
 
     #[rstest]
     fn json_value_to_py_preserves_unsigned_integer() {

@@ -958,8 +958,8 @@ pub struct AssetIndexConfig {
 
 /// Algo order update event from user data stream (Binance Futures Algo Service).
 ///
-/// This event is triggered for conditional orders (STOP_MARKET, STOP_LIMIT,
-/// TAKE_PROFIT, TAKE_PROFIT_MARKET, TRAILING_STOP_MARKET) managed by the
+/// This event is triggered for conditional orders (`STOP_MARKET`, `STOP_LIMIT`,
+/// `TAKE_PROFIT`, `TAKE_PROFIT_MARKET`, `TRAILING_STOP_MARKET`) managed by the
 /// Algo Service.
 ///
 /// # References
@@ -967,7 +967,7 @@ pub struct AssetIndexConfig {
 /// - <https://developers.binance.com/docs/derivatives/usds-margined-futures/user-data-streams/Event-Algo-Order-Update>
 #[derive(Clone, Debug, Deserialize)]
 pub struct BinanceFuturesAlgoUpdateMsg {
-    /// Event type ("ALGO_UPDATE").
+    /// Event type (`"ALGO_UPDATE"`).
     #[serde(rename = "e")]
     pub event_type: String,
     /// Event time in milliseconds.
@@ -993,7 +993,7 @@ pub struct AlgoOrderUpdateData {
     /// Algo type (currently only `Conditional`).
     #[serde(rename = "at")]
     pub algo_type: BinanceAlgoType,
-    /// Order type (STOP_MARKET, STOP, TAKE_PROFIT, TAKE_PROFIT_MARKET, TRAILING_STOP_MARKET).
+    /// Order type (`STOP_MARKET`, STOP, `TAKE_PROFIT`, `TAKE_PROFIT_MARKET`, `TRAILING_STOP_MARKET`).
     #[serde(rename = "o")]
     pub order_type: BinanceFuturesOrderType,
     /// Symbol.

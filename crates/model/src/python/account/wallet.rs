@@ -32,8 +32,8 @@ use crate::{
     types::{AccountBalance, Currency, Money, Price, Quantity},
 };
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl WalletAccount {
     /// Represents a blockchain wallet account holding native and ERC-20 token balances.
     #[new]
@@ -216,6 +216,7 @@ impl WalletAccount {
         if liquidity_side == LiquiditySide::NoLiquiditySide {
             return Err(to_pyvalue_err("Invalid liquidity side"));
         }
+
         let instrument = pyobject_to_instrument_any(py, instrument)?;
         let fee_rates = MakerTakerFeeRates::new(maker_rate, taker_rate);
         self.calculate_commission(

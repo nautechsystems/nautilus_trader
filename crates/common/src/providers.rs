@@ -159,6 +159,7 @@ pub trait InstrumentProvider {
         for instrument_id in instrument_ids {
             self.load(instrument_id, filters).await?;
         }
+
         Ok(())
     }
 
@@ -252,8 +253,8 @@ mod tests {
             "DOTUSDT-PERP.BINANCE",
             "AVAXUSDT-PERP.BINANCE",
         ];
-        let expected: Vec<InstrumentId> = ids.iter().map(|id| InstrumentId::from(*id)).collect();
 
+        let expected: Vec<InstrumentId> = ids.iter().map(|id| InstrumentId::from(*id)).collect();
         for id in ids {
             let mut variant = base.clone();
             variant.id = InstrumentId::from(id);

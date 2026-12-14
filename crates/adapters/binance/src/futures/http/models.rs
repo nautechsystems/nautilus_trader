@@ -231,8 +231,8 @@ pub struct BinanceFuturesUsdSymbol {
     pub symbol: Ustr,
     /// Trading pair (e.g., "BTCUSDT").
     pub pair: Ustr,
-    /// Contract type (PERPETUAL, TRADIFI_PERPETUAL, CURRENT_MONTH, NEXT_MONTH,
-    /// CURRENT_QUARTER, NEXT_QUARTER).
+    /// Contract type (PERPETUAL, `TRADIFI_PERPETUAL`, `CURRENT_MONTH`, `NEXT_MONTH`,
+    /// `CURRENT_QUARTER`, `NEXT_QUARTER`).
     pub contract_type: String,
     /// Delivery date timestamp.
     pub delivery_date: i64,
@@ -305,11 +305,11 @@ pub struct BinanceFuturesCoinExchangeInfo {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BinanceFuturesCoinSymbol {
-    /// Symbol name (e.g., "BTCUSD_PERP").
+    /// Symbol name (e.g., `"BTCUSD_PERP"`).
     pub symbol: Ustr,
     /// Trading pair (e.g., "BTCUSD").
     pub pair: Ustr,
-    /// Contract type (PERPETUAL, CURRENT_QUARTER, NEXT_QUARTER).
+    /// Contract type (PERPETUAL, `CURRENT_QUARTER`, `NEXT_QUARTER`).
     pub contract_type: String,
     /// Delivery date timestamp.
     pub delivery_date: i64,
@@ -742,7 +742,7 @@ pub struct BinanceIncomeRecord {
     /// Symbol name (may be empty for transfers).
     #[serde(default)]
     pub symbol: Option<Ustr>,
-    /// Income type (e.g., FUNDING_FEE, COMMISSION).
+    /// Income type (e.g., `FUNDING_FEE`, COMMISSION).
     pub income_type: BinanceIncomeType,
     /// Income amount.
     pub income: String,
@@ -1085,7 +1085,7 @@ pub struct BinanceFuturesOrder {
     /// Trailing callback rate.
     #[serde(default)]
     pub price_rate: Option<String>,
-    /// Working type (CONTRACT_PRICE or MARK_PRICE).
+    /// Working type (`CONTRACT_PRICE` or `MARK_PRICE`).
     #[serde(default)]
     pub working_type: Option<BinanceWorkingType>,
     /// Whether price protection is enabled.
@@ -1390,8 +1390,8 @@ impl ListenKeyResponse {
 
 /// Algo order response from Binance Futures Algo Service API.
 ///
-/// Algo orders are conditional orders (STOP_MARKET, STOP_LIMIT, TAKE_PROFIT,
-/// TAKE_PROFIT_MARKET, TRAILING_STOP_MARKET) that are managed by Binance's
+/// Algo orders are conditional orders (`STOP_MARKET`, `STOP_LIMIT`, `TAKE_PROFIT`,
+/// `TAKE_PROFIT_MARKET`, `TRAILING_STOP_MARKET`) that are managed by Binance's
 /// Algo Service rather than the traditional order matching engine.
 ///
 /// # References
@@ -1406,7 +1406,7 @@ pub struct BinanceFuturesAlgoOrder {
     pub client_algo_id: String,
     /// Algo type (currently only `Conditional` is supported).
     pub algo_type: BinanceAlgoType,
-    /// Order type (STOP_MARKET, STOP, TAKE_PROFIT, TAKE_PROFIT_MARKET, TRAILING_STOP_MARKET).
+    /// Order type (`STOP_MARKET`, STOP, `TAKE_PROFIT`, `TAKE_PROFIT_MARKET`, `TRAILING_STOP_MARKET`).
     #[serde(rename = "orderType", alias = "type")]
     pub order_type: BinanceFuturesOrderType,
     /// Trading symbol.
@@ -1428,10 +1428,10 @@ pub struct BinanceFuturesAlgoOrder {
     /// Trigger price for the conditional order.
     #[serde(default)]
     pub trigger_price: Option<String>,
-    /// Limit price (for STOP/TAKE_PROFIT limit orders).
+    /// Limit price (for `STOP/TAKE_PROFIT` limit orders).
     #[serde(default)]
     pub price: Option<String>,
-    /// Working type for trigger price calculation (CONTRACT_PRICE or MARK_PRICE).
+    /// Working type for trigger price calculation (`CONTRACT_PRICE` or `MARK_PRICE`).
     #[serde(default)]
     pub working_type: Option<BinanceWorkingType>,
     /// Close all position flag.
@@ -1443,10 +1443,10 @@ pub struct BinanceFuturesAlgoOrder {
     /// Reduce-only flag.
     #[serde(default)]
     pub reduce_only: Option<bool>,
-    /// Activation price for TRAILING_STOP_MARKET orders.
+    /// Activation price for `TRAILING_STOP_MARKET` orders.
     #[serde(default)]
     pub activate_price: Option<String>,
-    /// Callback rate for TRAILING_STOP_MARKET orders (0.1 to 10, where 1 = 1%).
+    /// Callback rate for `TRAILING_STOP_MARKET` orders (0.1 to 10, where 1 = 1%).
     #[serde(default)]
     pub callback_rate: Option<String>,
     /// Good till date in milliseconds.

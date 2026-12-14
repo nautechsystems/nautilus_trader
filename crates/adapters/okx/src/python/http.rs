@@ -102,8 +102,8 @@ fn parse_attach_algo_ords(
         .transpose()
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl OKXHttpClient {
     /// Provides a higher-level HTTP client for the [OKX](https://okx.com) REST API.
     ///

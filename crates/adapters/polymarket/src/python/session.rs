@@ -24,20 +24,20 @@ use crate::session::{
     PolymarketSessionKey, PolymarketSessionKeyClient, PolymarketSessionKeyClientConfig,
 };
 
+#[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.adapters.polymarket")]
 #[pyclass(
     module = "nautilus_trader.adapters.polymarket",
     name = "PolymarketSessionKeyClientConfig",
     frozen,
     from_py_object
 )]
-#[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.adapters.polymarket")]
 #[derive(Clone, Debug)]
 pub struct PyPolymarketSessionKeyClientConfig {
     inner: PolymarketSessionKeyClientConfig,
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl PyPolymarketSessionKeyClientConfig {
     #[new]
     #[expect(clippy::too_many_arguments)]
@@ -97,19 +97,19 @@ impl PyPolymarketSessionKeyClientConfig {
     }
 }
 
+#[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.adapters.polymarket")]
 #[pyclass(
     module = "nautilus_trader.adapters.polymarket",
     name = "PolymarketSessionKey",
     frozen
 )]
-#[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.adapters.polymarket")]
 #[derive(Clone, Debug)]
 pub struct PyPolymarketSessionKey {
     inner: PolymarketSessionKey,
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl PyPolymarketSessionKey {
     #[getter]
     fn address(&self) -> &str {
@@ -131,18 +131,18 @@ impl PyPolymarketSessionKey {
     }
 }
 
+#[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.adapters.polymarket")]
 #[pyclass(
     module = "nautilus_trader.adapters.polymarket",
     name = "PolymarketSessionKeyClient"
 )]
-#[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.adapters.polymarket")]
 #[derive(Debug)]
 pub struct PyPolymarketSessionKeyClient {
     inner: Arc<PolymarketSessionKeyClient>,
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl PyPolymarketSessionKeyClient {
     #[new]
     fn py_new(config: PyPolymarketSessionKeyClientConfig) -> PyResult<Self> {

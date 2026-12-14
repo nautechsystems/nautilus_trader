@@ -33,8 +33,8 @@ use crate::{
     identifiers::InstrumentId,
 };
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl Chain {
     /// Defines a blockchain with its unique identifiers and connection details for network interaction.
     #[new]
@@ -131,8 +131,8 @@ impl Chain {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl Token {
     /// Represents a cryptocurrency token on a blockchain network.
     #[new]
@@ -202,8 +202,8 @@ impl Token {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl Dex {
     /// Represents a decentralized exchange (DEX) in a blockchain ecosystem.
     #[new]
@@ -319,8 +319,8 @@ impl Dex {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl Pool {
     /// Represents a liquidity pool in a decentralized exchange.
     ///
@@ -473,11 +473,12 @@ mod tests {
     use super::*;
 
     #[rstest]
+    #[allow(clippy::unreadable_literal, reason = "chain IDs")]
     fn test_chain_hypersync_endpoint() {
         Python::initialize();
 
         Python::attach(|py| {
-            let chain = Chain::new(Blockchain::Saakuru, 7_225_878);
+            let chain = Chain::new(Blockchain::Saakuru, 7225878);
             let chain = Py::new(py, chain).unwrap();
             let chain = chain.bind(py);
             let endpoint = "https://indexer.example.com";
@@ -495,7 +496,7 @@ mod tests {
             assert_eq!(configured, endpoint);
             assert!(cleared);
             assert_eq!(chain.name, Blockchain::Saakuru);
-            assert_eq!(chain.chain_id, 7_225_878);
+            assert_eq!(chain.chain_id, 7225878);
             assert_eq!(chain.rpc_url, None);
             assert_eq!(chain.native_currency_decimals, 18);
         });

@@ -21,7 +21,10 @@ pub mod factories;
 pub mod loaders;
 
 use nautilus_common::factories::{ClientConfig, DataClientFactory};
-use nautilus_core::python::{to_pyruntime_err, to_pyvalue_err};
+use nautilus_core::{
+    python::{to_pyruntime_err, to_pyvalue_err},
+    register_pyo3_constants,
+};
 use nautilus_system::get_global_pyo3_registry;
 use pyo3::prelude::*;
 
@@ -64,8 +67,12 @@ fn extract_coinapi_data_config(
 /// Returns an error if adding module attributes or registering an extractor fails.
 #[pymodule]
 pub fn coinapi(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add(stringify!(COINAPI), COINAPI)?;
-    m.add(stringify!(COINAPI_CLIENT_ID), *COINAPI_CLIENT_ID)?;
+    register_pyo3_constants!(
+        "nautilus_trader.adapters.coinapi",
+        m,
+        COINAPI,
+        COINAPI_CLIENT_ID = *COINAPI_CLIENT_ID,
+    );
     m.add_class::<CoinApiDataClientConfig>()?;
     m.add_class::<CoinApiDataClientFactory>()?;
     m.add_class::<loaders::PyCoinApiDataLoader>()?;

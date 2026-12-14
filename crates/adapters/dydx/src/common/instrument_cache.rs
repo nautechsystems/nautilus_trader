@@ -21,9 +21,9 @@
 //! # Design
 //!
 //! dYdX uses different identifiers in different contexts:
-//! - **InstrumentId** ("BTC-USD-PERP.DYDX"): Nautilus internal identifier (primary key)
+//! - **`InstrumentId`** ("BTC-USD-PERP.DYDX"): Nautilus internal identifier (primary key)
 //! - **Market ticker** ("BTC-USD"): Used in public WebSocket channels
-//! - **clob_pair_id** (0, 1, 2...): Used in blockchain transactions and order messages
+//! - **`clob_pair_id`** (0, 1, 2...): Used in blockchain transactions and order messages
 //!
 //! This cache provides O(1) lookups by any of these identifiers through internal indices.
 //! Using `InstrumentId` as the primary key provides better type safety and eliminates
@@ -51,17 +51,17 @@ pub(crate) const MARKET_INFO_KEY: &str = "dydx_market";
 /// Thread-safe instrument cache with multiple lookup indices.
 ///
 /// Shared between HTTP client, WebSocket client, and execution client via `Arc`.
-/// Provides O(1) lookups by `InstrumentId`, market ticker, or clob_pair_id.
+/// Provides O(1) lookups by `InstrumentId`, market ticker, or `clob_pair_id`.
 
 #[derive(Debug, Default)]
 pub struct InstrumentCache {
-    /// Primary storage: InstrumentId → InstrumentAny
+    /// Primary storage: `InstrumentId` → `InstrumentAny`
     instruments: DashMap<InstrumentId, InstrumentAny>,
-    /// Index: clob_pair_id (0, 1, 2...) → InstrumentId (direct lookup)
+    /// Index: `clob_pair_id` (0, 1, 2...) → `InstrumentId` (direct lookup)
     clob_pair_id_index: DashMap<u32, InstrumentId>,
-    /// Index: market ticker ("BTC-USD") → InstrumentId (direct lookup)
+    /// Index: market ticker ("BTC-USD") → `InstrumentId` (direct lookup)
     market_index: DashMap<Ustr, InstrumentId>,
-    /// Market parameters: InstrumentId → PerpetualMarket
+    /// Market parameters: `InstrumentId` → `PerpetualMarket`
     market_params: DashMap<InstrumentId, PerpetualMarket>,
     /// Whether cache has been initialized with instrument data
     initialized: AtomicBool,
@@ -208,7 +208,7 @@ impl InstrumentCache {
         self.initialized.store(true, Ordering::Release);
     }
 
-    /// Gets an instrument by InstrumentId.
+    /// Gets an instrument by `InstrumentId`.
     #[must_use]
     pub fn get(&self, instrument_id: &InstrumentId) -> Option<InstrumentAny> {
         self.instruments.get(instrument_id).map(|r| r.clone())
@@ -225,7 +225,7 @@ impl InstrumentCache {
             .and_then(|instrument_id| self.instruments.get(&*instrument_id).map(|r| r.clone()))
     }
 
-    /// Gets an instrument by clob_pair_id (e.g., 0, 1, 2).
+    /// Gets an instrument by `clob_pair_id` (e.g., 0, 1, 2).
     ///
     /// This is the identifier used in blockchain transactions and order messages.
     #[must_use]
@@ -235,7 +235,7 @@ impl InstrumentCache {
             .and_then(|instrument_id| self.instruments.get(&*instrument_id).map(|r| r.clone()))
     }
 
-    /// Gets an InstrumentId by clob_pair_id.
+    /// Gets an `InstrumentId` by `clob_pair_id`.
     ///
     /// Returns directly from index without cloning full instrument.
     #[must_use]
@@ -243,7 +243,7 @@ impl InstrumentCache {
         self.clob_pair_id_index.get(&clob_pair_id).map(|r| *r)
     }
 
-    /// Gets an InstrumentId by market ticker.
+    /// Gets an `InstrumentId` by market ticker.
     ///
     /// Returns directly from index without cloning full instrument.
     #[must_use]
@@ -252,7 +252,7 @@ impl InstrumentCache {
         self.market_index.get(&ticker_ustr).map(|r| *r)
     }
 
-    /// Gets full market parameters by InstrumentId.
+    /// Gets full market parameters by `InstrumentId`.
     ///
     /// Returns the complete `PerpetualMarket` data including margin requirements,
     /// quantization parameters, and current oracle price.
@@ -264,7 +264,7 @@ impl InstrumentCache {
     /// Gets order market parameters for order building.
     ///
     /// Returns the subset of market data needed for constructing orders
-    /// (quantization, clob_pair_id, etc.).
+    /// (quantization, `clob_pair_id`, etc.).
     #[must_use]
     pub fn get_order_market_params(
         &self,
@@ -319,19 +319,19 @@ impl InstrumentCache {
         self.instruments.iter().map(|r| r.clone()).collect()
     }
 
-    /// Returns all InstrumentIds.
+    /// Returns all `InstrumentIds`.
     #[must_use]
     pub fn all_instrument_ids(&self) -> Vec<InstrumentId> {
         self.instruments.iter().map(|r| r.value().id()).collect()
     }
 
-    /// Checks if an instrument exists by InstrumentId.
+    /// Checks if an instrument exists by `InstrumentId`.
     #[must_use]
     pub fn contains(&self, instrument_id: &InstrumentId) -> bool {
         self.instruments.contains_key(instrument_id)
     }
 
-    /// Checks if an instrument exists by clob_pair_id.
+    /// Checks if an instrument exists by `clob_pair_id`.
     #[must_use]
     pub fn contains_clob_id(&self, clob_pair_id: u32) -> bool {
         self.clob_pair_id_index.contains_key(&clob_pair_id)
@@ -344,7 +344,7 @@ impl InstrumentCache {
         self.market_index.contains_key(&ticker_ustr)
     }
 
-    /// Returns a HashMap of all instruments keyed by InstrumentId.
+    /// Returns a `HashMap` of all instruments keyed by `InstrumentId`.
     ///
     /// This is useful for parsing functions that expect `HashMap<InstrumentId, InstrumentAny>`.
     /// Note: Creates a snapshot copy, so frequent calls should be avoided.
@@ -356,7 +356,7 @@ impl InstrumentCache {
             .collect()
     }
 
-    /// Returns a HashMap of oracle prices keyed by InstrumentId.
+    /// Returns a `HashMap` of oracle prices keyed by `InstrumentId`.
     ///
     /// This is useful for parsing functions like `parse_account_state` that need oracle prices.
     /// Note: Creates a snapshot copy, so frequent calls should be avoided.
@@ -370,7 +370,7 @@ impl InstrumentCache {
             .collect()
     }
 
-    /// Logs a warning about a missing instrument for a clob_pair_id, listing known mappings.
+    /// Logs a warning about a missing instrument for a `clob_pair_id`, listing known mappings.
     pub fn log_missing_clob_pair_id(&self, clob_pair_id: u32) {
         let known: Vec<(u32, String)> = self
             .clob_pair_id_index

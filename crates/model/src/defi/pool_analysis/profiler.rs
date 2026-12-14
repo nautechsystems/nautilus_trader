@@ -109,7 +109,6 @@ impl PoolProfiler {
     pub fn new(pool: SharedPool) -> Self {
         let tick_spacing = pool.tick_spacing.expect("Pool tick spacing must be set");
         let mut state = PoolState::default();
-
         if let Some((fee_protocol0, fee_protocol1)) =
             initial_protocol_fee_basis_points(pool.dex.name, pool.fee)
         {
@@ -181,6 +180,7 @@ impl PoolProfiler {
                 event_kind,
             });
         }
+
         Ok(())
     }
 
@@ -256,6 +256,7 @@ impl PoolProfiler {
                     "Skipping already processed event at block {block} tx {tx_idx} log {log_idx}"
                 );
             }
+
             return should_skip;
         }
 
@@ -267,11 +268,9 @@ impl PoolProfiler {
         // Auto-update reporter if enabled
         if let Some(reporter) = &mut self.reporter {
             let blocks_processed = current_block.saturating_sub(self.last_reported_block);
-
             if blocks_processed > 0 {
                 reporter.update(blocks_processed as usize);
                 self.last_reported_block = current_block;
-
                 if reporter.should_log_progress(current_block, current_block) {
                     reporter.log_progress(current_block);
                 }
@@ -391,6 +390,7 @@ impl PoolProfiler {
             self.tick_map.liquidity,
             self.state.current_tick,
         );
+
         Ok(swap_event)
     }
 
@@ -476,6 +476,7 @@ impl PoolProfiler {
                 liquidity_math_add(self.tick_map.liquidity, liquidity_net)
             };
         }
+
         self.analytics.total_swaps += 1;
 
         debug_assert_eq!(
@@ -873,6 +874,7 @@ impl PoolProfiler {
         let liquidity_delta = i128::try_from(update.position_liquidity).map_err(|_| {
             anyhow::anyhow!("Liquidity {} exceeds i128::MAX", update.position_liquidity)
         })?;
+
         let location = self.event_location(
             PoolEventKind::Burn,
             update.block,
@@ -998,9 +1000,9 @@ impl PoolProfiler {
         ) {
             return Ok(());
         }
+
         let position_key =
             PoolPosition::get_position_key(&collect.owner, collect.tick_lower, collect.tick_upper);
-
         if let Some(position) = self.positions.get_mut(&position_key) {
             position.collect_fees(collect.amount0, collect.amount1);
         }
@@ -1387,6 +1389,7 @@ impl PoolProfiler {
         if total_liquidity == U256::ZERO {
             return 0.0;
         }
+
         let ratio = FullMath::mul_div(
             U256::from(active_liquidity),
             U256::from(PRECISION),
@@ -1424,6 +1427,7 @@ impl PoolProfiler {
         if tick_lower < PoolTick::MIN_TICK || tick_upper > PoolTick::MAX_TICK {
             anyhow::bail!("Invalid tick bounds for {tick_lower} and {tick_upper}");
         }
+
         Ok(())
     }
 
@@ -1504,6 +1508,7 @@ impl PoolProfiler {
 
         // Rebuild positions AHashMap
         self.positions.clear();
+
         for position in snapshot.positions {
             let key = PoolPosition::get_position_key(
                 &position.owner,
@@ -1878,6 +1883,7 @@ impl PoolProfiler {
         if let Some(reporter) = &self.reporter {
             reporter.log_final_stats();
         }
+
         self.reporter = None;
     }
 }

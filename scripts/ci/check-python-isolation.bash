@@ -9,7 +9,7 @@ export PYTHONWARNINGS="${PYTHONWARNINGS:+$PYTHONWARNINGS,}error::EncodingWarning
 source "$(dirname "${BASH_SOURCE[0]}")/../native-path.bash"
 
 checking() {
-  printf '%bChecking %s ...%b\n' "${CHECKING_COLOR:-}" "$1" "${CHECKING_RESET:-}"
+  printf '%bChecking %s%b\n' "${CHECKING_COLOR:-}" "$1" "${CHECKING_RESET:-}"
 }
 
 project_dir="${1:?Expected isolated Python project directory}"

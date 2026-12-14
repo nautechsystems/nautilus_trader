@@ -432,6 +432,7 @@ mod tests {
     #[rstest]
     fn test_validate_accepts_well_formed_list() {
         let orders = create_client_order_ids(3);
+
         let order_list = OrderList::new(
             OrderListId::from("OL-VALID-001"),
             InstrumentId::from("AUD/USD.SIM"),
@@ -439,6 +440,7 @@ mod tests {
             orders,
             UnixNanos::default(),
         );
+
         order_list
             .validate()
             .expect("well-formed list should validate");
@@ -453,6 +455,7 @@ mod tests {
             Vec::new(),
             UnixNanos::default(),
         );
+
         let err = order_list.validate().expect_err("empty list should fail");
         assert_eq!(
             err,
@@ -466,6 +469,7 @@ mod tests {
     #[rstest]
     fn test_validate_rejects_duplicate_client_order_ids() {
         let id = ClientOrderId::from("O-001");
+
         let order_list = OrderList::new(
             OrderListId::from("OL-DUP-001"),
             InstrumentId::from("AUD/USD.SIM"),
@@ -473,6 +477,7 @@ mod tests {
             vec![id, id],
             UnixNanos::default(),
         );
+
         let err = order_list
             .validate()
             .expect_err("duplicate client_order_ids should fail");

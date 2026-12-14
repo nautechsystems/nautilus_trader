@@ -75,10 +75,10 @@ pub struct DeribitSubscriptionParams<T> {
     pub data: T,
 }
 
-/// Authentication request parameters for client_signature grant.
+/// Authentication request parameters for `client_signature` grant.
 #[derive(Clone, Debug, Serialize, Zeroize)]
 pub struct DeribitAuthParams {
-    /// Grant type (client_signature for HMAC auth).
+    /// Grant type (`client_signature` for HMAC auth).
     pub grant_type: String,
     /// Client ID (API key).
     pub client_id: SecretString,
@@ -91,8 +91,8 @@ pub struct DeribitAuthParams {
     /// Data string (empty for WebSocket auth).
     pub data: SecretString,
     /// Optional scope for session-based authentication.
-    /// Use "session:name" for persistent session auth (allows skipping access_token in private requests).
-    /// Use "connection" (default) for per-connection auth (requires access_token in each private request).
+    /// Use "session:name" for persistent session auth (allows skipping `access_token` in private requests).
+    /// Use "connection" (default) for per-connection auth (requires `access_token` in each private request).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub scope: Option<String>,
 }
@@ -100,7 +100,7 @@ pub struct DeribitAuthParams {
 /// Token refresh request parameters.
 #[derive(Clone, Debug, Serialize, Zeroize)]
 pub struct DeribitRefreshTokenParams {
-    /// Grant type (always "refresh_token").
+    /// Grant type (always `"refresh_token"`).
     pub grant_type: String,
     /// The refresh token obtained from authentication.
     pub refresh_token: SecretString,
@@ -511,7 +511,7 @@ pub struct DeribitOrderParams {
     /// Order amount in contracts.
     #[serde(serialize_with = "decimal::serialize")]
     pub amount: Decimal,
-    /// Order type: "limit", "market", "stop_limit", "stop_market", "take_limit", "take_market".
+    /// Order type: `"limit"`, `"market"`, `"stop_limit"`, `"stop_market"`, `"take_limit"`, `"take_market"`.
     #[serde(rename = "type")]
     pub order_type: String,
     /// User-defined label (client order ID), max 64 chars alphanumeric.
@@ -523,15 +523,15 @@ pub struct DeribitOrderParams {
         serialize_with = "decimal::serialize_optional"
     )]
     pub price: Option<Decimal>,
-    /// Time in force: "good_til_cancelled", "good_til_day", "fill_or_kill", "immediate_or_cancel".
+    /// Time in force: `"good_til_cancelled"`, `"good_til_day"`, `"fill_or_kill"`, `"immediate_or_cancel"`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub time_in_force: Option<String>,
     /// Post-only flag. If true and order would take liquidity, price is adjusted
-    /// to be just below the spread (unless reject_post_only is true).
+    /// to be just below the spread (unless `reject_post_only` is true).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub post_only: Option<bool>,
-    /// If true with post_only, order is rejected instead of price being adjusted.
-    /// Only valid when post_only is true.
+    /// If true with `post_only`, order is rejected instead of price being adjusted.
+    /// Only valid when `post_only` is true.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reject_post_only: Option<bool>,
     /// Reduce-only flag (only reduces position).
@@ -543,7 +543,7 @@ pub struct DeribitOrderParams {
         serialize_with = "decimal::serialize_optional"
     )]
     pub trigger_price: Option<Decimal>,
-    /// Trigger type: "last_price", "index_price", "mark_price".
+    /// Trigger type: `"last_price"`, `"index_price"`, `"mark_price"`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub trigger: Option<String>,
     /// Maximum display quantity for iceberg orders.
@@ -564,7 +564,7 @@ pub struct DeribitCancelParams {
     pub order_id: String,
 }
 
-/// Cancel all orders parameters for private/cancel_all_by_instrument request.
+/// Cancel all orders parameters for `private/cancel_all_by_instrument` request.
 #[derive(Clone, Debug, Serialize)]
 pub struct DeribitCancelAllByInstrumentParams {
     /// Instrument name.
@@ -598,11 +598,11 @@ pub struct DeribitEditParams {
     )]
     pub trigger_price: Option<Decimal>,
     /// Post-only flag. If true and order would take liquidity, price is adjusted
-    /// to be just below the spread (unless reject_post_only is true).
+    /// to be just below the spread (unless `reject_post_only` is true).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub post_only: Option<bool>,
-    /// If true with post_only, order is rejected instead of price being adjusted.
-    /// Only valid when post_only is true.
+    /// If true with `post_only`, order is rejected instead of price being adjusted.
+    /// Only valid when `post_only` is true.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reject_post_only: Option<bool>,
     /// Reduce-only flag.
@@ -610,7 +610,7 @@ pub struct DeribitEditParams {
     pub reduce_only: Option<bool>,
 }
 
-/// Get order state parameters for private/get_order_state request.
+/// Get order state parameters for `private/get_order_state` request.
 #[derive(Clone, Debug, Serialize)]
 pub struct DeribitGetOrderStateParams {
     /// Venue order ID.
@@ -660,7 +660,7 @@ pub struct DeribitOrderMsg {
     pub instrument_name: Ustr,
     /// Order direction: "buy" or "sell".
     pub direction: String,
-    /// Order type: "limit", "market", "stop_limit", "stop_market", "take_limit", "take_market".
+    /// Order type: `"limit"`, `"market"`, `"stop_limit"`, `"stop_market"`, `"take_limit"`, `"take_market"`.
     pub order_type: String,
     /// Order state: "open", "filled", "rejected", "cancelled", "untriggered".
     pub order_state: String,
@@ -711,7 +711,7 @@ pub struct DeribitOrderMsg {
         deserialize_with = "deserialize_optional_decimal_token_borrowed"
     )]
     pub trigger_price: Option<Decimal>,
-    /// Trigger type: "last_price", "index_price", "mark_price".
+    /// Trigger type: `"last_price"`, `"index_price"`, `"mark_price"`.
     pub trigger: Option<String>,
     /// Max show quantity for iceberg orders.
     #[serde(
@@ -828,7 +828,7 @@ pub struct DeribitPortfolioMsg {
     /// Maintenance margin requirement. Maps to MarginBalance.maintenance.
     #[serde(deserialize_with = "deserialize_decimal_token_borrowed")]
     pub maintenance_margin: Decimal,
-    /// Margin model (e.g., "segregated_sm", "cross_sm", "cross_pm")
+    /// Margin model (e.g., `"segregated_sm"`, `"cross_sm"`, `"cross_pm"`)
     #[serde(default)]
     pub margin_model: Option<String>,
     /// Whether cross-collateral is enabled for this currency
@@ -957,7 +957,7 @@ pub enum NautilusWsMessage {
     AuthenticationFailed(String),
 }
 
-/// Parses a raw JSON message into a DeribitWsMessage.
+/// Parses a raw JSON message into a `DeribitWsMessage`.
 ///
 /// # Errors
 ///

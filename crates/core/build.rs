@@ -18,7 +18,7 @@
 //! This script propagates version information through the `NAUTILUS_VERSION` and
 //! `NAUTILUS_USER_AGENT` compile-time environment variables.
 
-const NAUTILUS_VERSION: &str = "2.0.0rc10";
+const NAUTILUS_VERSION: &str = "2.0.0rc11";
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");

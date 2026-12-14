@@ -36,7 +36,7 @@ simulation may not reproduce. See
 
 See the [`Strategy` API Reference](/docs/python-api-latest/trading.html) for all available methods.
 
-:::info Rust implementation
+:::info[Rust implementation]
 Rust strategy authors implement the `DataActor` callbacks they need and use `nautilus_strategy!` to generate
 the `Strategy` implementation. They then call facade methods such as `clock()`, `cache()`, `order()`, and
 `portfolio()` on `self`.
@@ -83,6 +83,10 @@ Subscribed data, order, and position handlers dispatch only while the strategy i
 Messages that arrive in any other state are logged but not passed to your handlers. Request
 responses are not gated this way: an `on_historical_*` handler still runs if its response lands
 after the strategy stops.
+
+During a backtest or live run, the system queues handler calls and delivers them in publication
+order at boundary points. A handler can therefore read cache state that is newer than its event.
+See [Callback Queueing](callback_queueing.md).
 
 #### Stateful actions
 
@@ -384,7 +388,7 @@ In live trading, `set_timer_zoned()` fires the next pending occurrence immediate
 scheduled timestamp, then resumes at the first deadline after now. Virtual clocks emit each due occurrence
 during advancement. Event timestamps stay UTC UNIX nanoseconds.
 
-:::info Rust implementation
+:::info[Rust implementation]
 Use `ClockApi::set_timer_zoned()` in Rust strategies. With a raw `Clock`, pass
 `Arc::new(CalendarSchedule::new(&start_time, span)?)` to `set_timer_schedule()`. The schedule implements
 `TimerSchedule` and supplies UTC deadlines. Clocks and timers own delivery and cancellation.
@@ -1025,7 +1029,7 @@ strategy ID is already registered. Two different strategy IDs that share an orde
 `RuntimeError` that reports the tag conflict.
 :::
 
-:::info Rust implementation
+:::info[Rust implementation]
 Rust treats `StrategyConfig` as immutable construction input. The runtime
 `StrategyId` carries the order ID tag, matching the Python behavior. This keeps
 actor registration, client order ID generation, order list ID generation, and

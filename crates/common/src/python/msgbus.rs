@@ -114,8 +114,8 @@ pub fn get_global_msgbus_factory_registry() -> &'static MessageBusFactoryRegistr
     &GLOBAL_MSGBUS_FACTORY_REGISTRY
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl BusMessage {
     #[getter]
     #[pyo3(name = "topic")]
@@ -150,8 +150,8 @@ impl BusMessage {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl MessageBusConfig {
     /// Configuration for `MessageBus` instances.
     #[new]
@@ -175,6 +175,7 @@ impl MessageBusConfig {
         heartbeat_interval_secs: Option<u16>,
     ) -> PyResult<Self> {
         let default = Self::default();
+
         let config = Self {
             encoding: encoding.unwrap_or(default.encoding),
             encoding_market_data,
@@ -356,8 +357,8 @@ fn make_handler(py: Python<'_>, callable: Py<PyAny>) -> PyResult<ShareableMessag
 /// Publish, subscribe, and request/response calls from Python route through the
 /// single Rust bus. Python custom events travel through the Any-based dispatch
 /// path via [`PyMessage`] wrappers.
-#[pyclass(module = "nautilus_trader.common", name = "MessageBus", unsendable)]
 #[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.common")]
+#[pyclass(module = "nautilus_trader.common", name = "MessageBus", unsendable)]
 pub struct PyMessageBus {
     trader_id: TraderId,
     instance_id: UUID4,
@@ -384,8 +385,8 @@ impl Debug for PyMessageBus {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl PyMessageBus {
     /// Creates a new `MessageBus` instance.
     ///
@@ -551,7 +552,6 @@ impl PyMessageBus {
 
         let bus = get_message_bus();
         let bus_ref = bus.borrow();
-
         Ok(match filter {
             Some(filter) => bus_ref
                 .subscriptions()
@@ -654,7 +654,6 @@ impl PyMessageBus {
     #[expect(clippy::needless_pass_by_value)]
     fn py_response(&mut self, py: Python<'_>, response: Py<PyAny>) -> PyResult<()> {
         let correlation_id: UUID4 = response.getattr(py, "correlation_id")?.extract(py)?;
-
         if let Some(callback) = self.correlation_index.remove(&correlation_id) {
             callback.call1(py, (&response,))?;
         } else {
@@ -759,6 +758,7 @@ impl PyMessageBus {
     ) -> PyResult<()> {
         let (types_filter, serializer, backing, listeners) = {
             let bus = slf.try_borrow()?;
+
             (
                 bus.types_filter.as_ref().map(|value| value.clone_ref(py)),
                 bus.serializer.as_ref().map(|value| value.clone_ref(py)),
@@ -803,6 +803,7 @@ impl PyMessageBus {
             if l.call_method0("is_closed")?.extract::<bool>()? {
                 continue;
             }
+
             l.call_method1("publish", (topic, &payload))?;
         }
 
@@ -927,11 +928,12 @@ impl PyMessageBusScope {
         *self.bus.borrow_mut() = Weak::new();
     }
 
-    pub(crate) fn clear(&self) {
-        if self.clearing.replace(true) {
-            return;
+    pub(crate) fn clear(self: &Rc<Self>) -> Option<RetiredTopicSubscriptions> {
+        if self.clearing.get() || self.subscriptions.borrow().is_empty() {
+            return None;
         }
 
+        self.clearing.set(true);
         let subscriptions = std::mem::take(&mut *self.subscriptions.borrow_mut());
 
         if let Some(bus) = self.bus.borrow().upgrade() {
@@ -941,9 +943,10 @@ impl PyMessageBusScope {
             }
         }
 
-        // Callable finalizers may re-enter Python; release them after all bookkeeping borrows
-        drop(subscriptions);
-        self.clearing.set(false);
+        Some(RetiredTopicSubscriptions {
+            scope: self.clone(),
+            subscriptions,
+        })
     }
 
     fn active_bus(&self) -> PyResult<Rc<RefCell<MessageBus>>> {
@@ -955,6 +958,7 @@ impl PyMessageBusScope {
             self.bus.borrow().upgrade().ok_or_else(|| {
                 to_pyruntime_err("Component's registered message bus is unavailable")
             })?;
+
         let active = try_get_message_bus()
             .ok_or_else(|| to_pyruntime_err("No runtime message bus is active on this thread"))?;
 
@@ -965,6 +969,20 @@ impl PyMessageBusScope {
         }
 
         Ok(registered)
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct RetiredTopicSubscriptions {
+    scope: Rc<PyMessageBusScope>,
+    subscriptions: Vec<ScopedSubscription>,
+}
+
+impl Drop for RetiredTopicSubscriptions {
+    fn drop(&mut self) {
+        // Attach so PyO3 cannot defer finalizers until after the clearing flag resets
+        Python::attach(|_| self.subscriptions.clear());
+        self.scope.clearing.set(false);
     }
 }
 
@@ -1016,7 +1034,7 @@ mod tests {
 
     use super::*;
     use crate::{
-        actor::registry::with_actor_registry,
+        actor::{QueuedCallbackScope, registry::with_actor_registry},
         cache::Cache,
         clock::VirtualClock,
         component::{release_component_subscriptions, with_component_registry},
@@ -1167,6 +1185,7 @@ mod tests {
             assert_eq!(len, 1);
         });
     }
+
     #[rstest]
     fn test_py_message_bus_scope_object_identity_nested_delivery_and_subscription_ownership() {
         Python::initialize();
@@ -1400,6 +1419,7 @@ assert_runtime_errors(actor)
             let endpoint_handler = ShareableMessageHandler::from_typed(move |value: &i32| {
                 received.borrow_mut().push(*value);
             });
+
             msgbus_api::register_any("app.endpoint".into(), endpoint_handler);
             let quotes_received = Rc::new(RefCell::new(Vec::new()));
             let received = Rc::clone(&quotes_received);
@@ -1438,6 +1458,7 @@ actor.dispose()
             )
             .unwrap();
             msgbus_api::send_any("app.endpoint".into(), &73_i32);
+
             let quote = QuoteTick::new(
                 "BTCUSDT.BINANCE".into(),
                 Price::from("101.25"),
@@ -1447,6 +1468,7 @@ actor.dispose()
                 123.into(),
                 456.into(),
             );
+
             msgbus_api::publish_quote("app.quotes".into(), &quote);
             assert_eq!(*endpoint_received.borrow(), vec![73]);
             assert_eq!(*quotes_received.borrow(), vec![quote]);
@@ -1459,9 +1481,12 @@ actor.dispose()
     }
 
     #[rstest]
-    fn test_py_message_bus_scope_failed_disposal_and_finalizer_reentry() {
+    #[case::attached(true)]
+    #[case::detached(false)]
+    fn test_py_message_bus_scope_failed_disposal_and_finalizer_reentry(#[case] attached: bool) {
         Python::initialize();
-        Python::attach(|py| {
+
+        let locals = Python::attach(|py| {
             set_message_bus(Rc::new(RefCell::new(MessageBus::default())));
             let actor = registered_actor(py, "MESSAGE-FINALIZER");
             let locals = PyDict::new(py);
@@ -1483,9 +1508,12 @@ assert seen == [79]
 class Finalizer:
     def __call__(self, value): pass
     def __del__(self):
+        try: access = str(actor.is_faulted())
+        except RuntimeError as e: access = str(e)
         try: actor.subscribe_topic("app.events", handler)
-        except RuntimeError: finalized.append("rejected")
-        else: finalized.append("subscribed")
+        except RuntimeError as e: subscription = str(e)
+        else: subscription = "subscribed"
+        finalized.append((access, subscription))
 actor.subscribe_topic("app.finalize", Finalizer())
 
 "#
@@ -1494,15 +1522,31 @@ actor.subscribe_topic("app.finalize", Finalizer())
                 None,
             )
             .unwrap();
-            release_component_subscriptions(&"MESSAGE-FINALIZER".into()).unwrap();
+            locals.unbind()
+        });
+
+        let release = || release_component_subscriptions(&"MESSAGE-FINALIZER".into());
+        let queued_delivery = QueuedCallbackScope::enter();
+
+        let result = if attached {
+            Python::attach(|_| release())
+        } else {
+            release()
+        };
+
+        drop(queued_delivery);
+        result.unwrap();
+
+        Python::attach(|py| {
+            let locals = locals.bind(py);
             assert_eq!(
                 locals
                     .get_item("finalized")
                     .unwrap()
                     .unwrap()
-                    .extract::<Vec<String>>()
+                    .extract::<Vec<(String, String)>>()
                     .unwrap(),
-                vec!["rejected"]
+                [("True".into(), "Component is releasing subscriptions".into())]
             );
             assert_eq!(get_message_bus().borrow().subscriptions().len(), 0);
             locals.clear();
@@ -1577,9 +1621,10 @@ class Actor(DataActor):
             .unwrap()
             .cast_into::<PyDataActor>()
             .unwrap();
+
         {
             let mut borrowed = actor.borrow_mut();
-            borrowed.set_actor_id(ActorId::from(id));
+            borrowed.set_actor_id(ActorId::from(id)).unwrap();
             borrowed.set_python_instance(actor.as_any()).unwrap();
             borrowed
                 .register(
@@ -1590,6 +1635,7 @@ class Actor(DataActor):
                 .unwrap();
             borrowed.register_in_global_registries().unwrap();
         }
+
         actor
     }
 }

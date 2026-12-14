@@ -139,22 +139,43 @@ mod tests {
     use crate::identifiers::{TradeId, stubs::*};
 
     #[rstest]
-    fn test_trade_id_new_valid() {
-        let trade_id = TradeId::new("TRADE12345");
-        assert_eq!(trade_id.to_string(), "TRADE12345");
+    fn test_from_str_preserves_value() {
+        let trade_id = "TRADE-13".parse::<TradeId>().unwrap();
+
+        assert_eq!(trade_id.to_string(), "TRADE-13");
     }
 
     #[rstest]
-    fn test_trade_id_new_checked_returns_typed_error_with_stable_display() {
-        let error = TradeId::new_checked("").unwrap_err();
+    #[case("", "String is empty")]
+    #[case(" ", "String contains only whitespace")]
+    #[case("é", "String contains non-ASCII character")]
+    #[case("trade\0id", "String contains interior NUL byte")]
+    fn test_from_str_rejects_invalid_input(#[case] input: &str, #[case] expected: &str) {
+        let error = input.parse::<TradeId>().unwrap_err();
 
         assert_eq!(
             error,
             CorrectnessError::PredicateViolation {
-                message: "String is empty".to_string(),
+                message: expected.to_owned(),
             }
         );
-        assert_eq!(error.to_string(), "String is empty");
+        assert_eq!(error.to_string(), expected);
+    }
+
+    #[rstest]
+    fn test_from_str_preserves_length_limit() {
+        let maximum = "123456789012345678901234567890123456";
+        let excessive = format!("{maximum}7");
+        let valid = maximum.parse::<TradeId>();
+        let error = excessive.parse::<TradeId>().unwrap_err();
+
+        assert_eq!(valid.map(|id| id.to_string()), Ok(maximum.to_owned()));
+        assert_eq!(
+            error,
+            CorrectnessError::PredicateViolation {
+                message: "String exceeds maximum length of 36 characters, was 37".to_owned(),
+            }
+        );
     }
 
     #[rstest]

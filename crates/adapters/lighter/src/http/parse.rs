@@ -167,11 +167,13 @@ pub fn parse_trade_tick(
     let price = price_from_decimal(trade.price, instrument.price_precision())?;
     let size = quantity_from_decimal(trade.size, instrument.size_precision())?;
     let aggressor_side = aggressor_side_from_is_maker_ask(trade.is_maker_ask);
+
     let trade_id = match trade.trade_id_str.as_deref() {
         Some(s) => TradeId::new_checked(s),
         None => TradeId::new_checked(trade.trade_id.to_string()),
     }
     .context("invalid Lighter trade identifier")?;
+
     let timestamp_ms =
         u64::try_from(trade.timestamp).context("negative Lighter trade timestamp")?;
     let ts_event = parse_millis_to_nanos(timestamp_ms)?;
@@ -296,10 +298,10 @@ pub fn parse_order_book_snapshot(
     let total_levels = snapshot.bids.len() + snapshot.asks.len();
     let mut deltas = Vec::with_capacity(total_levels + 1);
     let mut clear = OrderBookDelta::clear(instrument_id, 0, ts_event, ts_init);
-
     if total_levels == 0 {
         clear.flags |= RecordFlag::F_LAST as u8;
     }
+
     deltas.push(clear);
 
     let mut processed = 0_usize;
@@ -378,7 +380,6 @@ pub fn parse_l2_order_book_snapshot(
 
     sequence += 1;
     book.clear(sequence, ts_event);
-
     for (price, size) in bid_levels {
         sequence += 1;
         let order = BookOrder::new(OrderSide::Buy, price, size, 0);
@@ -408,6 +409,7 @@ fn aggregate_order_levels(
         {
             continue;
         }
+
         *levels.entry(order.price).or_insert(Decimal::ZERO) += order.remaining_base_amount;
     }
 
@@ -421,6 +423,7 @@ fn aggregate_order_levels(
                     return None;
                 }
             };
+
             let size = match Quantity::from_decimal_dp(size, size_precision) {
                 Ok(q) => q,
                 Err(e) => {
@@ -428,6 +431,7 @@ fn aggregate_order_levels(
                     return None;
                 }
             };
+
             Some((price, size))
         })
         .collect()
@@ -446,6 +450,7 @@ fn snapshot_flags(processed: usize, total_levels: usize) -> u8 {
     if processed == total_levels {
         flags |= RecordFlag::F_LAST as u8;
     }
+
     flags
 }
 
@@ -645,6 +650,7 @@ fn spot_symbol_currencies(symbol: &str) -> anyhow::Result<(Currency, Currency)> 
 
 fn symbol_currencies(symbol: &str, default_quote: &str) -> (Currency, Currency) {
     let (base, quote) = symbol.split_once('/').unwrap_or((symbol, default_quote));
+
     (
         Currency::get_or_create_crypto(base),
         Currency::get_or_create_crypto(quote),
@@ -697,7 +703,7 @@ fn margin_fraction(value: u16) -> Decimal {
 
 #[cfg(test)]
 mod tests {
-    use std::str::FromStr;
+    use std::{collections::BTreeMap, str::FromStr};
 
     use nautilus_model::{
         data::{BarSpecification, BarType},
@@ -752,13 +758,17 @@ mod tests {
             tx_hash: "000000128b1ee814".to_string(),
             trade_type: LighterTradeType::Trade,
             market_id: 0,
+            market_kind: None,
+            market_symbol: None,
             size: Decimal::from_str("0.1336").unwrap(),
             price: Decimal::from_str("2352.73").unwrap(),
             usd_amount: Decimal::from_str("314.343").unwrap(),
             ask_id: 281_476_929_510_102,
             ask_id_str: Some("281476929510102".to_string()),
+            ask_order_version: None,
             bid_id: 562_947_905_631_053,
             bid_id_str: Some("562947905631053".to_string()),
+            bid_order_version: None,
             ask_client_id: 0,
             ask_client_id_str: Some("0".to_string()),
             bid_client_id: 7_001_011_966,
@@ -769,15 +779,23 @@ mod tests {
             block_height: 227_535_535,
             timestamp: 1_777_941_384_181,
             taker_fee: Some(238),
+            integrator_taker_fee: None,
+            integrator_taker_fee_collector_index: None,
             taker_position_size_before: Some(Decimal::from_str("-31.5754").unwrap()),
             taker_entry_quote_before: Some(Decimal::from_str("72515.683629").unwrap()),
             taker_initial_margin_fraction_before: Some(200),
             taker_position_sign_changed: None,
+            taker_allocated_margin_usdc_before: None,
+            taker_allocated_margin_usdc_after: None,
             maker_fee: Some(34),
+            integrator_maker_fee: None,
+            integrator_maker_fee_collector_index: None,
             maker_position_size_before: Some(Decimal::from_str("-1.4442").unwrap()),
             maker_entry_quote_before: Some(Decimal::from_str("3399.343032").unwrap()),
             maker_initial_margin_fraction_before: Some(500),
             maker_position_sign_changed: None,
+            maker_allocated_margin_usdc_before: None,
+            maker_allocated_margin_usdc_after: None,
             transaction_time: 1_777_941_384_181_586,
             ask_account_pnl: None,
             bid_account_pnl: None,
@@ -805,6 +823,24 @@ mod tests {
             supported_size_decimals: 4,
             supported_price_decimals: 2,
             supported_quote_decimals: 6,
+            created_at: None,
+            default_price: None,
+            end_timestamp: None,
+            fee_collector_account_index: None,
+            is_frozen: None,
+            is_maker_fee_enabled: None,
+            is_taker_fee_enabled: None,
+            market_deployer: None,
+            multiplier: None,
+            open_interest: None,
+            open_interest_limit: None,
+            open_interest_usd: None,
+            operator_account_index: None,
+            outcome: None,
+            settlement_cap: None,
+            settlement_price: None,
+            settlement_type: None,
+            start_timestamp: None,
         }
     }
 
@@ -826,7 +862,7 @@ mod tests {
             daily_price_high: Decimal::ZERO,
             daily_price_change: Decimal::ZERO,
             open_interest: Decimal::ZERO,
-            daily_chart: Default::default(),
+            daily_chart: BTreeMap::new(),
             market_config: LighterMarketConfig {
                 market_margin_mode: LighterPositionMarginMode::Cross,
                 insurance_fund_account_index: 281_474_976_710_655,
@@ -838,6 +874,13 @@ mod tests {
                 rfq_enabled: true,
             },
             strategy_index: 2,
+            base_interest_rate: None,
+            funding_clamp_big: None,
+            funding_clamp_small: None,
+            funding_premium_multiplier: None,
+            index_price: None,
+            mark_price: None,
+            market_flags: None,
         }
     }
 
@@ -853,7 +896,7 @@ mod tests {
             daily_price_low: Decimal::ZERO,
             daily_price_high: Decimal::ZERO,
             daily_price_change: Decimal::ZERO,
-            daily_chart: Default::default(),
+            daily_chart: BTreeMap::new(),
         }
     }
 
@@ -929,12 +972,14 @@ mod tests {
     fn test_parse_funding_rate_update_maps_direction_to_signed_rate() {
         let instrument = create_test_instrument();
         let ts_init = UnixNanos::from(1);
+
         let long_pays = LighterFunding {
             timestamp: 1_778_702_400,
             value: Decimal::ZERO,
             rate: Decimal::new(12, 4),
             direction: LighterFundingDirection::Long,
         };
+
         let short_pays = LighterFunding {
             direction: LighterFundingDirection::Short,
             ..long_pays
@@ -958,6 +1003,7 @@ mod tests {
     #[rstest]
     fn test_parse_funding_rate_update_rejects_negative_timestamp() {
         let instrument = create_test_instrument();
+
         let funding = LighterFunding {
             timestamp: -1,
             value: Decimal::ZERO,
@@ -1076,6 +1122,7 @@ mod tests {
     #[rstest]
     fn test_parse_order_book_snapshot_includes_clear_and_last_flag() {
         let instrument = create_test_instrument();
+
         let snapshot = LighterOrderBookOrders {
             code: 200,
             message: None,
@@ -1102,6 +1149,7 @@ mod tests {
                 transaction_time: 0,
             }],
         };
+
         let ts_event = UnixNanos::from(10);
         let ts_init = UnixNanos::from(20);
 
@@ -1136,6 +1184,7 @@ mod tests {
     #[rstest]
     fn test_parse_order_book_snapshot_marks_empty_clear_as_last() {
         let instrument = create_test_instrument();
+
         let snapshot = LighterOrderBookOrders {
             code: 200,
             message: None,
@@ -1166,6 +1215,7 @@ mod tests {
     #[rstest]
     fn test_parse_order_book_snapshot_rejects_negative_order_index() {
         let instrument = create_test_instrument();
+
         let snapshot = LighterOrderBookOrders {
             code: 200,
             message: None,
@@ -1200,6 +1250,7 @@ mod tests {
     #[rstest]
     fn test_parse_order_book_snapshot_rejects_zero_size_level() {
         let instrument = create_test_instrument();
+
         let snapshot = LighterOrderBookOrders {
             code: 200,
             message: None,
@@ -1237,6 +1288,7 @@ mod tests {
     fn stub_simple_order(price: &str, remaining_base_amount: &str) -> LighterSimpleOrder {
         let amount = Decimal::from_str(remaining_base_amount).unwrap();
         let price = Decimal::from_str(price).unwrap();
+
         LighterSimpleOrder {
             order_index: 0,
             order_id: "0".to_string(),
@@ -1252,6 +1304,7 @@ mod tests {
     #[rstest]
     fn test_parse_l2_order_book_snapshot_two_sided_aggregates_per_price() {
         let instrument = create_test_instrument();
+
         let snapshot = LighterOrderBookOrders {
             code: 200,
             message: None,
@@ -1291,6 +1344,7 @@ mod tests {
     #[rstest]
     fn test_parse_l2_order_book_snapshot_one_sided_only_populates_asks() {
         let instrument = create_test_instrument();
+
         let snapshot = LighterOrderBookOrders {
             code: 200,
             message: None,
@@ -1315,6 +1369,7 @@ mod tests {
     #[rstest]
     fn test_parse_l2_order_book_snapshot_empty_book_yields_empty_book() {
         let instrument = create_test_instrument();
+
         let snapshot = LighterOrderBookOrders {
             code: 200,
             message: None,
@@ -1349,6 +1404,7 @@ mod tests {
         // chose typed correctness over per-order resilience to garbage from
         // the venue.
         let instrument = create_test_instrument();
+
         let snapshot = LighterOrderBookOrders {
             code: 200,
             message: None,
@@ -1428,7 +1484,7 @@ mod tests {
             daily_price_high: Decimal::ZERO,
             daily_price_change: Decimal::ZERO,
             open_interest: Decimal::ZERO,
-            daily_chart: Default::default(),
+            daily_chart: BTreeMap::new(),
             market_config: LighterMarketConfig {
                 market_margin_mode: LighterPositionMarginMode::Cross,
                 insurance_fund_account_index: 281_474_976_710_655,
@@ -1440,6 +1496,13 @@ mod tests {
                 rfq_enabled: true,
             },
             strategy_index: 2,
+            base_interest_rate: None,
+            funding_clamp_big: None,
+            funding_clamp_small: None,
+            funding_premium_multiplier: None,
+            index_price: None,
+            mark_price: None,
+            market_flags: None,
         }];
 
         register_perp_order_book_details(&registry, &details);
@@ -1472,7 +1535,7 @@ mod tests {
             daily_price_high: Decimal::ZERO,
             daily_price_change: Decimal::ZERO,
             open_interest: Decimal::ZERO,
-            daily_chart: Default::default(),
+            daily_chart: BTreeMap::new(),
             market_config: LighterMarketConfig {
                 market_margin_mode: LighterPositionMarginMode::Cross,
                 insurance_fund_account_index: 281_474_976_710_655,
@@ -1484,6 +1547,13 @@ mod tests {
                 rfq_enabled: true,
             },
             strategy_index: 2,
+            base_interest_rate: None,
+            funding_clamp_big: None,
+            funding_clamp_small: None,
+            funding_premium_multiplier: None,
+            index_price: None,
+            mark_price: None,
+            market_flags: None,
         }];
 
         let err =
@@ -1625,6 +1695,7 @@ mod tests {
                 .unwrap();
 
         assert_eq!(instruments.len(), 1);
+
         match &instruments[0] {
             InstrumentAny::CryptoPerpetual(perp) => {
                 assert_eq!(perp.id.venue, venue);

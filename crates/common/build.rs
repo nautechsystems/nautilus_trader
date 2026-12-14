@@ -64,6 +64,7 @@ fn main() {
         emit_unavailable_lock_metadata();
         return;
     };
+
     println!("cargo:rerun-if-changed={}", lock_path.display());
 
     let lock_bytes = fs::read(&lock_path).expect("failed to read Cargo.lock");
@@ -74,7 +75,6 @@ fn main() {
 
     let current_package = env::var("CARGO_PKG_NAME").unwrap_or_default();
     let current_version = env::var("CARGO_PKG_VERSION").unwrap_or_default();
-
     for (package, variable) in DIRECT_VERSION_PACKAGES {
         let version = resolved_package_version(&lock, &current_package, &current_version, package)
             .unwrap_or_default();
@@ -178,11 +178,13 @@ fn crc32_ieee(data: &[u8]) -> u32 {
             }
         }
     }
+
     !crc
 }
 
 fn rustc_version() -> String {
     let rustc = env::var("RUSTC").unwrap_or_else(|_| "rustc".to_string());
+
     let Ok(output) = Command::new(rustc).arg("--version").output() else {
         return String::new();
     };
@@ -207,10 +209,12 @@ fn resolved_package_version(
     package: &str,
 ) -> Option<String> {
     let packages = lock.get("package")?.as_array()?;
+
     let current = packages.iter().find(|entry| {
         entry.get("name").and_then(toml::Value::as_str) == Some(current_package)
             && entry.get("version").and_then(toml::Value::as_str) == Some(current_version)
     })?;
+
     let dependency = current
         .get("dependencies")?
         .as_array()?
@@ -222,8 +226,8 @@ fn resolved_package_version(
                     .strip_prefix(package)
                     .is_some_and(|suffix| suffix.starts_with(' '))
         })?;
-    let specified_version = dependency.strip_prefix(package)?.split_whitespace().next();
 
+    let specified_version = dependency.strip_prefix(package)?.split_whitespace().next();
     if let Some(version) = specified_version {
         return packages
             .iter()
@@ -239,11 +243,13 @@ fn resolved_package_version(
 
 fn resolved_unique_package_version(lock: &toml::Value, package: &str) -> Option<String> {
     let packages = lock.get("package")?.as_array()?;
+
     let mut versions = packages.iter().filter_map(|entry| {
         (entry.get("name").and_then(toml::Value::as_str) == Some(package))
             .then(|| entry.get("version").and_then(toml::Value::as_str))
             .flatten()
     });
+
     let version = versions.next()?;
     versions.next().is_none().then(|| version.to_string())
 }

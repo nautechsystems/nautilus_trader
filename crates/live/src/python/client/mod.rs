@@ -121,7 +121,7 @@ use self::{
     },
     responses::extract_response,
 };
-use super::runtime::PythonOperation;
+use super::{INSTRUMENT_HANDLER_NAME, runtime::PythonOperation};
 
 static CACHE_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -130,15 +130,15 @@ thread_local! {
 }
 
 /// Read-only access to the owning node's cache.
-#[pyclass(name = "ClientCache", module = "nautilus_trader.live", frozen)]
 #[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.live")]
+#[pyclass(name = "ClientCache", module = "nautilus_trader.live", frozen)]
 #[derive(Debug)]
 pub struct PyClientCache {
     id: u64,
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl PyClientCache {
     #[pyo3(name = "instrument")]
     fn py_instrument(
@@ -433,13 +433,13 @@ impl PyClientCache {
 }
 
 /// Queues typed client output on its owner thread.
+#[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.live")]
 #[pyclass(
     name = "_ClientOutput",
     module = "nautilus_trader.live",
     frozen,
     from_py_object
 )]
-#[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.live")]
 #[derive(Clone, Debug)]
 pub struct ClientOutput {
     state: Arc<Mutex<OutputState>>,
@@ -458,8 +458,8 @@ struct OutputState {
     venue: Option<Venue>,
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl ClientOutput {
     #[new]
     fn py_new() -> Self {
@@ -1088,6 +1088,7 @@ impl PythonClients {
 
             let result = (|| {
                 owner.runtime.call_method0(py, "dispose")?;
+
                 if owner.runtime.getattr(py, "complete")?.extract::<bool>(py)? {
                     return Ok(true);
                 }
@@ -1279,6 +1280,7 @@ impl PythonClients {
 
                 let venue = client.getattr(py, "venue")?.extract::<Option<Venue>>(py)?;
                 let output = client.getattr(py, "_output")?.extract::<ClientOutput>(py)?;
+
                 if client
                     .getattr(py, "cache")?
                     .extract::<PyRef<'_, PyClientCache>>(py)?
@@ -1962,7 +1964,7 @@ impl PythonExecutionClient {
     fn apply_instrument(runtime: &Py<PyAny>, client_id: ClientId, instrument: InstrumentAny) {
         if let Err(e) = Python::attach(|py| -> PyResult<()> {
             let instrument = instrument_any_to_pyobject(py, instrument)?;
-            runtime.call_method1(py, "admit", ("_on_instrument", (instrument,)))?;
+            runtime.call_method1(py, "admit", (INSTRUMENT_HANDLER_NAME, (instrument,)))?;
             Ok(())
         }) {
             log::error!("Client {client_id} instrument update failed: {e}");
@@ -2439,6 +2441,10 @@ fn mass_status_matches(
             .flatten()
             .all(|report| report.account_id == account_id)
         && report
+            .position_settlements()
+            .iter()
+            .all(|report| report.account_id == account_id)
+        && report
             .position_reports()
             .values()
             .flatten()
@@ -2619,7 +2625,7 @@ class Runtime:
             for call in calls.bind(py).try_iter().unwrap() {
                 let call = call.unwrap();
                 let operation = call.get_item(0).unwrap();
-                if operation.extract::<String>().unwrap() == "_on_instrument" {
+                if operation.extract::<String>().unwrap() == INSTRUMENT_HANDLER_NAME {
                     let payload = call.get_item(1).unwrap().get_item(0).unwrap();
                     let instrument = payload.extract::<PyRef<'_, CryptoPerpetual>>().unwrap();
                     received.push(instrument.id);
@@ -3335,6 +3341,7 @@ class Runtime:
 
         Python::attach(|py| {
             let client_id = ClientId::from(if foreign_client { "OTHER" } else { "HISTORY" });
+
             let correlation_id = if foreign_client {
                 root
             } else {

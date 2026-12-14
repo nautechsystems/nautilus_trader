@@ -60,6 +60,7 @@ impl UnsubscribeCustomData {
         params: Option<Params>,
     ) -> Self {
         check_client_id_or_venue(&client_id, &venue);
+
         Self {
             client_id,
             venue,
@@ -115,6 +116,7 @@ impl UnsubscribeInstrument {
             .into_instrument_ids()
             .expect("invalid instrument identifier list");
         check_client_id_or_venue(&client_id, &venue);
+
         Self {
             instrument_ids,
             client_id,
@@ -240,6 +242,7 @@ impl UnsubscribeBookDeltas {
             .into_instrument_ids()
             .expect("invalid instrument identifier list");
         check_client_id_or_venue(&client_id, &venue);
+
         Self {
             instrument_ids,
             client_id,
@@ -326,6 +329,7 @@ impl UnsubscribeBookDepth {
             .into_instrument_ids()
             .expect("invalid instrument identifier list");
         check_client_id_or_venue(&client_id, &venue);
+
         Self {
             instrument_ids,
             client_id,
@@ -407,6 +411,7 @@ impl UnsubscribeBookSnapshots {
             .into_instrument_ids()
             .expect("invalid instrument identifier list");
         check_client_id_or_venue(&client_id, &venue);
+
         Self {
             instrument_ids,
             interval_ms,
@@ -495,6 +500,7 @@ impl UnsubscribeQuotes {
             .into_instrument_ids()
             .expect("invalid instrument identifier list");
         check_client_id_or_venue(&client_id, &venue);
+
         Self {
             instrument_ids,
             client_id,
@@ -581,6 +587,7 @@ impl UnsubscribeTrades {
             .into_instrument_ids()
             .expect("invalid instrument identifier list");
         check_client_id_or_venue(&client_id, &venue);
+
         Self {
             instrument_ids,
             client_id,
@@ -665,6 +672,7 @@ impl UnsubscribeBars {
     ) -> Self {
         let bar_types = bar_types.into_bar_types().expect("invalid bar type list");
         check_client_id_or_venue(&client_id, &venue);
+
         Self {
             bar_types,
             client_id,
@@ -749,6 +757,7 @@ impl UnsubscribeMarkPrices {
             .into_instrument_ids()
             .expect("invalid instrument identifier list");
         check_client_id_or_venue(&client_id, &venue);
+
         Self {
             instrument_ids,
             client_id,
@@ -835,6 +844,7 @@ impl UnsubscribeIndexPrices {
             .into_instrument_ids()
             .expect("invalid instrument identifier list");
         check_client_id_or_venue(&client_id, &venue);
+
         Self {
             instrument_ids,
             client_id,
@@ -921,6 +931,7 @@ impl UnsubscribeFundingRates {
             .into_instrument_ids()
             .expect("invalid instrument identifier list");
         check_client_id_or_venue(&client_id, &venue);
+
         Self {
             instrument_ids,
             client_id,
@@ -1007,6 +1018,7 @@ impl UnsubscribeInstrumentStatus {
             .into_instrument_ids()
             .expect("invalid instrument identifier list");
         check_client_id_or_venue(&client_id, &venue);
+
         Self {
             instrument_ids,
             client_id,
@@ -1093,6 +1105,7 @@ impl UnsubscribeOptionGreeks {
             .into_instrument_ids()
             .expect("invalid instrument identifier list");
         check_client_id_or_venue(&client_id, &venue);
+
         Self {
             instrument_ids,
             client_id,
@@ -1179,6 +1192,7 @@ impl UnsubscribeInstrumentClose {
             .into_instrument_ids()
             .expect("invalid instrument identifier list");
         check_client_id_or_venue(&client_id, &venue);
+
         Self {
             instrument_ids,
             client_id,
@@ -1245,6 +1259,7 @@ impl UnsubscribeOptionChain {
         venue: Option<Venue>,
     ) -> Self {
         check_client_id_or_venue(&client_id, &venue);
+
         Self {
             series_id,
             command_id,

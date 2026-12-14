@@ -92,7 +92,7 @@ pub fn get_timezone(name: &str) -> Result<TimeZone, jiff::Error> {
     BUNDLED_TIME_ZONE_DATABASE.get(name)
 }
 
-fn civil_from_days(days_since_epoch: u32) -> (i32, u32, u32) {
+fn civil_from_days(days_since_epoch: u32) -> (u32, u32, u32) {
     // Howard Hinnant's civil calendar algorithm maps UTC epoch days to a
     // Gregorian date using integer arithmetic only. The input is already UTC,
     // so no timezone or leap-second rules are involved in this formatter.
@@ -114,11 +114,11 @@ fn civil_from_days(days_since_epoch: u32) -> (i32, u32, u32) {
 
     let year = year + u32::from(month <= 2);
 
-    (i32::try_from(year).expect("year fits in i32"), month, day)
+    (year, month, day)
 }
 
 struct DateTimeParts {
-    year: i32,
+    year: u32,
     month: u32,
     day: u32,
     hour: u32,
@@ -155,9 +155,8 @@ fn push_3_digits(out: &mut String, value: u32) {
     push_2_digits(out, value % 100);
 }
 
-fn push_4_digits(out: &mut String, value: i32) {
-    debug_assert!((0..=9_999).contains(&value));
-    let value = u32::try_from(value).expect("year is non-negative");
+fn push_4_digits(out: &mut String, value: u32) {
+    debug_assert!(value < 10_000);
     push_2_digits(out, value / 100);
     push_2_digits(out, value % 100);
 }
@@ -192,26 +191,18 @@ fn split_unix_nanos(unix_nanos: UnixNanos) -> DateTimeParts {
     }
 }
 
-fn push_iso8601_prefix(
-    out: &mut String,
-    year: i32,
-    month: u32,
-    day: u32,
-    hour: u32,
-    minute: u32,
-    second: u32,
-) {
-    push_4_digits(out, year);
+fn push_iso8601_prefix(out: &mut String, parts: &DateTimeParts) {
+    push_4_digits(out, parts.year);
     out.push('-');
-    push_2_digits(out, month);
+    push_2_digits(out, parts.month);
     out.push('-');
-    push_2_digits(out, day);
+    push_2_digits(out, parts.day);
     out.push('T');
-    push_2_digits(out, hour);
+    push_2_digits(out, parts.hour);
     out.push(':');
-    push_2_digits(out, minute);
+    push_2_digits(out, parts.minute);
     out.push(':');
-    push_2_digits(out, second);
+    push_2_digits(out, parts.second);
     out.push('.');
 }
 
@@ -226,54 +217,24 @@ pub const WEEKDAYS: [Weekday; 5] = [
 
 /// Converts seconds to nanoseconds (ns), rounding to the nearest nanosecond.
 ///
+/// Returns 0 for a negative input.
+///
 /// # Errors
 ///
 /// Returns an error if `secs` is non-finite or cannot be represented as `u64` nanoseconds.
-#[expect(
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    clippy::cast_precision_loss,
-    reason = "Intentional for unit conversion, may lose precision after clamping"
-)]
 pub fn secs_to_nanos(secs: f64) -> anyhow::Result<u64> {
-    anyhow::ensure!(secs.is_finite(), "seconds must be finite, was {secs}");
-
-    if secs <= 0.0 {
-        return Ok(0);
-    }
-
-    let nanos = secs * NANOSECONDS_IN_SECOND as f64;
-    anyhow::ensure!(
-        nanos < U64_UPPER_BOUND_F64,
-        "seconds {secs} is out of range for `u64` nanoseconds"
-    );
-    Ok(nanos.round() as u64)
+    scale_to_u64(secs, NANOSECONDS_IN_SECOND, "seconds", "nanoseconds")
 }
 
 /// Converts seconds to milliseconds (ms), rounding to the nearest millisecond.
 ///
+/// Returns 0 for a negative input.
+///
 /// # Errors
 ///
 /// Returns an error if `secs` is non-finite or cannot be represented as `u64` milliseconds.
-#[expect(
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    clippy::cast_precision_loss,
-    reason = "Intentional for unit conversion, may lose precision after clamping"
-)]
 pub fn secs_to_millis(secs: f64) -> anyhow::Result<u64> {
-    anyhow::ensure!(secs.is_finite(), "seconds must be finite, was {secs}");
-
-    if secs <= 0.0 {
-        return Ok(0);
-    }
-
-    let millis = secs * MILLISECONDS_IN_SECOND as f64;
-    anyhow::ensure!(
-        millis < U64_UPPER_BOUND_F64,
-        "seconds {secs} is out of range for `u64` milliseconds"
-    );
-    Ok(millis.round() as u64)
+    scale_to_u64(secs, MILLISECONDS_IN_SECOND, "seconds", "milliseconds")
 }
 
 /// Converts seconds to nanoseconds (ns), panicking on invalid input.
@@ -312,28 +273,13 @@ pub const fn checked_mins_to_secs(mins: u64) -> Option<u64> {
 /// # Errors
 ///
 /// Returns an error if `millis` is non-finite or cannot be represented as `u64` nanoseconds.
-#[expect(
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    clippy::cast_precision_loss,
-    reason = "Intentional for unit conversion, may lose precision after clamping"
-)]
 pub fn millis_to_nanos(millis: f64) -> anyhow::Result<u64> {
-    anyhow::ensure!(
-        millis.is_finite(),
-        "milliseconds must be finite, was {millis}"
-    );
-
-    if millis <= 0.0 {
-        return Ok(0);
-    }
-
-    let nanos = millis * NANOSECONDS_IN_MILLISECOND as f64;
-    anyhow::ensure!(
-        nanos < U64_UPPER_BOUND_F64,
-        "milliseconds {millis} is out of range for `u64` nanoseconds"
-    );
-    Ok(nanos.round() as u64)
+    scale_to_u64(
+        millis,
+        NANOSECONDS_IN_MILLISECOND,
+        "milliseconds",
+        "nanoseconds",
+    )
 }
 
 /// Converts milliseconds (ms) to nanoseconds (ns), panicking on invalid input.
@@ -353,28 +299,13 @@ pub fn millis_to_nanos_unchecked(millis: f64) -> u64 {
 /// # Errors
 ///
 /// Returns an error if `micros` is non-finite or cannot be represented as `u64` nanoseconds.
-#[expect(
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    clippy::cast_precision_loss,
-    reason = "Intentional for unit conversion, may lose precision after clamping"
-)]
 pub fn micros_to_nanos(micros: f64) -> anyhow::Result<u64> {
-    anyhow::ensure!(
-        micros.is_finite(),
-        "microseconds must be finite, was {micros}"
-    );
-
-    if micros <= 0.0 {
-        return Ok(0);
-    }
-
-    let nanos = micros * NANOSECONDS_IN_MICROSECOND as f64;
-    anyhow::ensure!(
-        nanos < U64_UPPER_BOUND_F64,
-        "microseconds {micros} is out of range for `u64` nanoseconds"
-    );
-    Ok(nanos.round() as u64)
+    scale_to_u64(
+        micros,
+        NANOSECONDS_IN_MICROSECOND,
+        "microseconds",
+        "nanoseconds",
+    )
 }
 
 /// Converts microseconds (μs) to nanoseconds (ns), panicking on invalid input.
@@ -385,6 +316,27 @@ pub fn micros_to_nanos(micros: f64) -> anyhow::Result<u64> {
 #[must_use]
 pub fn micros_to_nanos_unchecked(micros: f64) -> u64 {
     micros_to_nanos(micros).expect("micros_to_nanos_unchecked: invalid or overflowing input")
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_precision_loss,
+    reason = "Intentional for unit conversion, may lose precision after clamping"
+)]
+fn scale_to_u64(value: f64, factor: u64, unit: &str, target_unit: &str) -> anyhow::Result<u64> {
+    anyhow::ensure!(value.is_finite(), "{unit} must be finite, was {value}");
+
+    if value <= 0.0 {
+        return Ok(0);
+    }
+
+    let scaled = value * factor as f64;
+    anyhow::ensure!(
+        scaled < U64_UPPER_BOUND_F64,
+        "{unit} {value} is out of range for `u64` {target_unit}"
+    );
+    Ok(scaled.round() as u64)
 }
 
 /// Converts nanoseconds (ns) to seconds.
@@ -423,15 +375,7 @@ pub fn unix_nanos_to_iso8601(unix_nanos: UnixNanos) -> String {
     let parts = split_unix_nanos(unix_nanos);
 
     let mut out = String::with_capacity(30);
-    push_iso8601_prefix(
-        &mut out,
-        parts.year,
-        parts.month,
-        parts.day,
-        parts.hour,
-        parts.minute,
-        parts.second,
-    );
+    push_iso8601_prefix(&mut out, &parts);
     push_9_digits(&mut out, parts.subsec_nanos);
     out.push('Z');
     out
@@ -476,15 +420,7 @@ pub fn unix_nanos_to_iso8601_millis(unix_nanos: UnixNanos) -> String {
     let parts = split_unix_nanos(unix_nanos);
 
     let mut out = String::with_capacity(24);
-    push_iso8601_prefix(
-        &mut out,
-        parts.year,
-        parts.month,
-        parts.day,
-        parts.hour,
-        parts.minute,
-        parts.second,
-    );
+    push_iso8601_prefix(&mut out, &parts);
     push_3_digits(
         &mut out,
         parts.subsec_nanos / NANOSECONDS_IN_MILLISECOND_U32,
@@ -503,7 +439,9 @@ pub const fn floor_to_nearest_microsecond(unix_nanos: u64) -> u64 {
 ///
 /// # Errors
 ///
-/// Returns an error if the date is invalid.
+/// Returns an error if:
+/// - The date is invalid.
+/// - The weekday falls before the UNIX epoch or past the `UnixNanos` range.
 pub fn last_weekday_nanos(year: i32, month: u32, day: u32) -> anyhow::Result<UnixNanos> {
     let date = Date::new(
         i16::try_from(year).map_err(|_| anyhow::anyhow!("Invalid date"))?,
@@ -524,15 +462,16 @@ pub fn last_weekday_nanos(year: i32, month: u32, day: u32) -> anyhow::Result<Uni
     let last_closest = date.checked_sub(Span::new().days(offset))?;
 
     // Convert to UNIX nanoseconds
-    let unix_timestamp_ns = last_closest
+    let timestamp = last_closest
         .at(0, 0, 0, 0)
         .to_zoned(TimeZone::UTC)?
-        .timestamp()
-        .as_nanosecond();
-
-    let ns_u64 = u64::try_from(unix_timestamp_ns)
-        .map_err(|_| anyhow::anyhow!("Negative timestamp: {unix_timestamp_ns}"))?;
-    Ok(UnixNanos::from(ns_u64))
+        .timestamp();
+    let unix_timestamp_ns = timestamp.as_nanosecond();
+    anyhow::ensure!(
+        unix_timestamp_ns >= 0,
+        "Negative timestamp: {unix_timestamp_ns}"
+    );
+    try_datetime_to_unix_nanos(timestamp)
 }
 
 /// Check whether the given UNIX nanoseconds timestamp is within the last 24 hours.
@@ -589,11 +528,7 @@ pub fn add_n_months(datetime: Timestamp, n: u32) -> anyhow::Result<Timestamp> {
 pub fn subtract_n_months_nanos(unix_nanos: UnixNanos, n: u32) -> anyhow::Result<UnixNanos> {
     let datetime = unix_nanos.to_datetime_utc();
     let result = subtract_n_months(datetime, n)?;
-    let timestamp = result.as_nanosecond();
-
-    let nanos =
-        u64::try_from(timestamp).map_err(|_| anyhow::anyhow!("Negative timestamp not allowed"))?;
-    Ok(UnixNanos::from(nanos))
+    shifted_to_unix_nanos(result)
 }
 
 /// Add `n` months to a given UNIX nanoseconds timestamp.
@@ -604,11 +539,7 @@ pub fn subtract_n_months_nanos(unix_nanos: UnixNanos, n: u32) -> anyhow::Result<
 pub fn add_n_months_nanos(unix_nanos: UnixNanos, n: u32) -> anyhow::Result<UnixNanos> {
     let datetime = unix_nanos.to_datetime_utc();
     let result = add_n_months(datetime, n)?;
-    let timestamp = result.as_nanosecond();
-
-    let nanos =
-        u64::try_from(timestamp).map_err(|_| anyhow::anyhow!("Negative timestamp not allowed"))?;
-    Ok(UnixNanos::from(nanos))
+    shifted_to_unix_nanos(result)
 }
 
 /// Add `n` years to a Jiff [`Timestamp`].
@@ -647,11 +578,7 @@ pub fn subtract_n_years(datetime: Timestamp, n: u32) -> anyhow::Result<Timestamp
 pub fn add_n_years_nanos(unix_nanos: UnixNanos, n: u32) -> anyhow::Result<UnixNanos> {
     let datetime = unix_nanos.to_datetime_utc();
     let result = add_n_years(datetime, n)?;
-    let timestamp = result.as_nanosecond();
-
-    let nanos =
-        u64::try_from(timestamp).map_err(|_| anyhow::anyhow!("Negative timestamp not allowed"))?;
-    Ok(UnixNanos::from(nanos))
+    shifted_to_unix_nanos(result)
 }
 
 /// Subtract `n` years from a given UNIX nanoseconds timestamp.
@@ -662,11 +589,15 @@ pub fn add_n_years_nanos(unix_nanos: UnixNanos, n: u32) -> anyhow::Result<UnixNa
 pub fn subtract_n_years_nanos(unix_nanos: UnixNanos, n: u32) -> anyhow::Result<UnixNanos> {
     let datetime = unix_nanos.to_datetime_utc();
     let result = subtract_n_years(datetime, n)?;
-    let timestamp = result.as_nanosecond();
+    shifted_to_unix_nanos(result)
+}
 
-    let nanos =
-        u64::try_from(timestamp).map_err(|_| anyhow::anyhow!("Negative timestamp not allowed"))?;
-    Ok(UnixNanos::from(nanos))
+fn shifted_to_unix_nanos(timestamp: Timestamp) -> anyhow::Result<UnixNanos> {
+    anyhow::ensure!(
+        timestamp.as_nanosecond() >= 0,
+        "Negative timestamp not allowed"
+    );
+    try_datetime_to_unix_nanos(timestamp)
 }
 
 /// Convert an optional [`Timestamp`] to an optional [`UnixNanos`] timestamp.
@@ -837,6 +768,56 @@ mod tests {
         let err = convert(invalid).unwrap_err();
         assert!(err.to_string().contains("out of range"));
         assert_eq!(convert(previous).unwrap(), expected);
+    }
+
+    #[rstest]
+    #[case(secs_to_nanos)]
+    #[case(secs_to_millis)]
+    #[case(millis_to_nanos)]
+    #[case(micros_to_nanos)]
+    fn test_float_conversion_clamps_negative_to_zero(
+        #[case] convert: fn(f64) -> anyhow::Result<u64>,
+    ) {
+        assert_eq!(convert(-1.5).unwrap(), 0);
+        assert_eq!(convert(-0.0).unwrap(), 0);
+    }
+
+    #[rstest]
+    #[case(secs_to_nanos, f64::NAN, "seconds must be finite, was NaN")]
+    #[case(
+        secs_to_nanos,
+        1e11,
+        "seconds 100000000000 is out of range for `u64` nanoseconds"
+    )]
+    #[case(secs_to_millis, f64::INFINITY, "seconds must be finite, was inf")]
+    #[case(
+        secs_to_millis,
+        1e17,
+        "seconds 100000000000000000 is out of range for `u64` milliseconds"
+    )]
+    #[case(
+        millis_to_nanos,
+        f64::NEG_INFINITY,
+        "milliseconds must be finite, was -inf"
+    )]
+    #[case(
+        millis_to_nanos,
+        1e14,
+        "milliseconds 100000000000000 is out of range for `u64` nanoseconds"
+    )]
+    #[case(micros_to_nanos, f64::NAN, "microseconds must be finite, was NaN")]
+    #[case(
+        micros_to_nanos,
+        1e17,
+        "microseconds 100000000000000000 is out of range for `u64` nanoseconds"
+    )]
+    fn test_float_conversion_error_messages(
+        #[case] convert: fn(f64) -> anyhow::Result<u64>,
+        #[case] value: f64,
+        #[case] expected: &str,
+    ) {
+        let err = convert(value).unwrap_err();
+        assert_eq!(err.to_string(), expected);
     }
 
     #[rstest]
@@ -1057,6 +1038,24 @@ mod tests {
     fn test_last_closest_weekday_nanos_with_invalid_conversion() {
         let result = last_weekday_nanos(9999, 12, 31);
         assert!(result.is_err());
+    }
+
+    #[rstest]
+    #[case(1969, 12, 31, "Negative timestamp: -86400000000000")]
+    #[case(
+        3000,
+        1,
+        1,
+        "DateTime timestamp out of range for UnixNanos: 32503680000000000000"
+    )]
+    fn test_last_weekday_nanos_outside_unix_nanos_range_errors(
+        #[case] year: i32,
+        #[case] month: u32,
+        #[case] day: u32,
+        #[case] expected: &str,
+    ) {
+        let err = last_weekday_nanos(year, month, day).unwrap_err();
+        assert_eq!(err.to_string(), expected);
     }
 
     #[rstest]
@@ -1313,6 +1312,23 @@ mod tests {
         assert!(add_n_months_nanos(large, 1).is_err());
         assert!(add_n_years_nanos(large, 1).is_err());
         assert!(subtract_n_years_nanos(large, 1).is_ok());
+    }
+
+    #[rstest]
+    #[case(
+        add_n_months_nanos,
+        "DateTime timestamp out of range for UnixNanos: 18449422473709551615"
+    )]
+    #[case(
+        add_n_years_nanos,
+        "DateTime timestamp out of range for UnixNanos: 18478280073709551615"
+    )]
+    fn test_month_and_year_arithmetic_overflow_reports_out_of_range(
+        #[case] shift: fn(UnixNanos, u32) -> anyhow::Result<UnixNanos>,
+        #[case] expected: &str,
+    ) {
+        let err = shift(UnixNanos::max(), 1).unwrap_err();
+        assert_eq!(err.to_string(), expected);
     }
 
     #[rstest]

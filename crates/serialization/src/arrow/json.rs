@@ -28,13 +28,14 @@ use arrow::{
     error::ArrowError,
     record_batch::RecordBatch,
 };
+use nautilus_model::identifiers::InstrumentId;
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Map, Number, Value};
 
 use super::{
-    EncodingError, KEY_IDENTIFIER, KEY_TYPE_NAME, StringColumnRef, enum_dictionary_data_type,
-    extract_column, extract_column_string, identifier_array_from_display, json_string_field,
-    metadata_with_type_name,
+    EncodingError, KEY_IDENTIFIER, KEY_INSTRUMENT_ID, KEY_TYPE_NAME, StringColumnRef,
+    enum_dictionary_data_type, extract_column, extract_column_string,
+    identifier_array_from_display, json_string_field, metadata_with_type_name,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -140,6 +141,15 @@ impl JsonFieldSpec {
 #[must_use]
 pub fn metadata_for_type(type_name: &'static str) -> HashMap<String, String> {
     metadata_with_type_name(type_name, None)
+}
+
+pub(crate) fn instrument_metadata(
+    type_name: &'static str,
+    instrument_id: InstrumentId,
+) -> HashMap<String, String> {
+    let mut metadata = metadata_for_type(type_name);
+    metadata.insert(KEY_INSTRUMENT_ID.to_string(), instrument_id.to_string());
+    metadata
 }
 
 #[must_use]

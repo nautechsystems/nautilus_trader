@@ -165,6 +165,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         base: DataActorConfig::default(),
         client_id,
     };
+
     let actor = NewMarketMonitor::new(actor_config);
 
     node.add_actor(actor)?;

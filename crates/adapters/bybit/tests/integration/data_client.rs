@@ -77,7 +77,7 @@ use nautilus_model::{
     instruments::Instrument,
     types::{Price, Quantity},
 };
-use nautilus_network::http::HttpClient;
+use nautilus_network::{http::HttpClient, websocket::TransportBackend};
 use rstest::rstest;
 use rust_decimal::Decimal;
 use serde_json::{Value, json};
@@ -599,7 +599,7 @@ fn create_test_config(addr: SocketAddr) -> BybitDataClientConfig {
         update_instruments_interval_mins: None,
         instrument_poll_interval_secs: None,
         book_snapshot_timeout_secs: 10,
-        transport_backend: Default::default(),
+        transport_backend: TransportBackend::default(),
         bars_timestamp_on_close: true,
     }
 }

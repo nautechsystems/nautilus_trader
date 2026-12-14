@@ -635,15 +635,15 @@ below the venue minimums. The risk engine denies five orders below the minimum q
 one below the minimum notional.
 
 The strategy triggers 3,073 times in the hour with a one-second cooldown. With no delay, 3,067
-FOK orders fill. With 300 ms of delay, 2,032 fill and 1,035 cancel. For example, at 15:00:01.192149
+FOK orders fill. With 300 ms of delay, 2,032 fill and 1,035 cancel. For example, at `15:00:01.192149`
 UTC the strategy submits a buy at the best ask of 89.33 USDC. When the replay processes the
-order at 15:00:01.527446 UTC, the best ask is 89.34 USDC and the order cancels unfilled.
+order at `15:00:01.527446` UTC, the best ask is 89.34 USDC and the order cancels unfilled.
 
 The fill report counts 2,036 executions. Two FOK orders and the closing buy each fill at
 two price levels.
 
 After the last update, the strategy submits a market buy to close a short of 86.8989 contract
-units. The backtest settles the order after the 300 ms delay, at 16:00:00.217869800 UTC.
+units. The backtest settles the order after the 300 ms delay, at `16:00:00.217869800` UTC.
 The data ends before that timestamp, so the two fills consume the final available book.
 
 | Level | Quantity | Price (USDC) |
@@ -677,7 +677,7 @@ logarithmic scale.
 
 **Figure 3.** Cumulative signed fills take the position from a peak long of 9.2500 units to a
 peak short of 103.8989 units. The closing market buy brings the remaining position back to zero.
-With the open position marked at the midpoint, total PnL peaks at about 85.95 USDC around 15:43.
+With the open position marked at the midpoint, total PnL peaks at about 85.95 USDC around `15:43`.
 The account balance records PnL when fills reduce or close positions.
 
 At the final midpoint of 88.785 USDC, total PnL before the closing fills is -118.2889555

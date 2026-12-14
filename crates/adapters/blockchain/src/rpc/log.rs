@@ -208,7 +208,7 @@ mod tests {
 
     use super::*;
 
-    /// Real RPC log from Arbitrum PoolCreated event at block 185
+    /// Real RPC log from Arbitrum `PoolCreated` event at block 185
     /// Pool: 0xB9Fc136980D98C034a529AadbD5651c087365D5f
     /// token0: 0x2E5353426C89F4eCD52D1036DA822D47E73376C4
     /// token1: 0x838930cFE7502dd36B0b1ebbef8001fbF94f3bFb

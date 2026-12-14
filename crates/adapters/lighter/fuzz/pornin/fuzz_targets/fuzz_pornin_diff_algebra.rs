@@ -26,6 +26,7 @@ fn fp5_from_slice(bytes: &[u8]) -> Fp5 {
         chunk.copy_from_slice(&bytes[i * 8..(i + 1) * 8]);
         *slot = u64::from_le_bytes(chunk);
     }
+
     Fp5::from_u64s_reduce(limbs)
 }
 

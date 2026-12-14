@@ -12,7 +12,10 @@
 use nautilus_common::live::sender::EventSender;
 
 use super::{core::*, incarnations::duplicate_client_order_id};
-use crate::common::spreads::parse_spread_instrument_id_to_legs;
+use crate::{
+    common::spreads::{is_spread_instrument_id, parse_spread_instrument_id_to_legs},
+    providers::instruments::HELD_LEG_DETAILS_TIMEOUT,
+};
 
 impl TrackedOrder {
     pub(super) fn new(
@@ -236,15 +239,28 @@ impl InteractiveBrokersExecutionClient {
         instrument_ids: impl IntoIterator<Item = InstrumentId>,
     ) {
         let cache = self.core.cache();
-        let instruments: Vec<_> = instrument_ids
-            .into_iter()
-            .filter(|instrument_id| self.instrument_provider.find(instrument_id).is_none())
-            .filter_map(|instrument_id| cache.instrument(&instrument_id).cloned())
-            .collect();
+
+        let instruments = instrument_ids.into_iter().filter_map(|instrument_id| {
+            self.instrument_provider
+                .seed_occ_listing_from_cache(&cache, &instrument_id);
+            if let Ok(legs) = parse_spread_instrument_id_to_legs(&instrument_id) {
+                for (leg_id, _) in legs {
+                    self.instrument_provider
+                        .seed_occ_listing_from_cache(&cache, &leg_id);
+                }
+            }
+
+            if self.instrument_provider.find(&instrument_id).is_some() {
+                return None;
+            }
+
+            cache.instrument(&instrument_id).cloned()
+        });
+
         self.instrument_provider.add_cached_instruments(instruments);
     }
 
-    pub(super) async fn preload_cached_instruments(&self, client: &Client) {
+    pub(super) async fn preload_cached_instruments(&self, client: &Client) -> anyhow::Result<()> {
         let instrument_ids = {
             let cache = self.core.cache();
             self.instrument_provider.seed_from_cache(&cache);
@@ -256,12 +272,33 @@ impl InteractiveBrokersExecutionClient {
             )
         };
 
+        // Spreads whose legs are restored from the cache wait for the legs' contract details,
+        // which IB can leave unanswered, so their builds share one deadline.
+        let held_leg_deadline = tokio::time::Instant::now() + HELD_LEG_DETAILS_TIMEOUT;
+
         for instrument_id in instrument_ids {
-            match self
-                .instrument_provider
-                .load_with_return_async(client, instrument_id, None)
-                .await
-            {
+            let loaded = if is_spread_instrument_id(&instrument_id) {
+                self.instrument_provider
+                    .fetch_spread_instrument_within(
+                        client,
+                        instrument_id,
+                        false,
+                        None,
+                        held_leg_deadline,
+                    )
+                    .await
+                    .map(|_| {
+                        self.instrument_provider
+                            .find(&instrument_id)
+                            .map(|_| instrument_id)
+                    })
+            } else {
+                self.instrument_provider
+                    .load_with_return_async(client, instrument_id, None)
+                    .await
+            };
+
+            match loaded {
                 Ok(Some(loaded)) if loaded == instrument_id => {
                     tracing::debug!("Preloaded cached IB instrument {instrument_id}");
                 }
@@ -273,6 +310,35 @@ impl InteractiveBrokersExecutionClient {
                 ),
             }
         }
+
+        self.validate_cached_occ_listings()
+    }
+
+    pub(super) fn validate_cached_occ_listings(&self) -> anyhow::Result<()> {
+        let cache = self.core.cache();
+        let account_id = &self.core.account_id;
+        let positions = cache.positions_open_refs(None, None, None, Some(account_id), None);
+        let orders = cache.orders_open_refs(None, None, None, Some(account_id), None);
+        let inflight = cache.orders_inflight_refs(None, None, None, Some(account_id), None);
+        let position_ids = positions.iter().map(|position| position.instrument_id);
+
+        let order_ids = orders
+            .iter()
+            .chain(&inflight)
+            .map(|order| order.instrument_id());
+
+        // A fresh provider can see cached aliases in a different order from the prior session
+        for id in position_ids.chain(order_ids) {
+            if let Some((id, contract_id, owner)) =
+                self.instrument_provider.conflicting_occ_execution_owner(id)
+            {
+                anyhow::bail!(
+                    "Cannot reconcile cached IB exposure for {id}: contract ID {contract_id} is reported under {owner}",
+                );
+            }
+        }
+
+        Ok(())
     }
 
     // A combo order's report resolves only once its spread is cached, and startup
@@ -308,6 +374,7 @@ impl InteractiveBrokersExecutionClient {
             Err(_) => tracing::warn!("Timed out reading IB orders for combo instruments"),
         }
 
+        let held_leg_deadline = tokio::time::Instant::now() + HELD_LEG_DETAILS_TIMEOUT;
         let mut loaded = AHashSet::new();
         for contract in contracts
             .iter()
@@ -317,7 +384,10 @@ impl InteractiveBrokersExecutionClient {
                 continue;
             }
 
-            if let Err(e) = self.publish_combo_instruments(client, contract).await {
+            if let Err(e) = self
+                .publish_combo_instruments(client, contract, held_leg_deadline)
+                .await
+            {
                 tracing::warn!(
                     "Failed to load IB combo contract ID {}, its orders cannot be reconciled: {e:#}",
                     contract.contract_id
@@ -330,6 +400,7 @@ impl InteractiveBrokersExecutionClient {
         &self,
         client: &Client,
         contract: &Contract,
+        held_leg_deadline: tokio::time::Instant,
     ) -> anyhow::Result<()> {
         // IB serves contract details for the legs but not for a BAG itself
         for combo_leg in &contract.combo_legs {
@@ -358,9 +429,9 @@ impl InteractiveBrokersExecutionClient {
 
         let spread_id = self
             .instrument_provider
-            .spread_instrument_id_for_contract(contract)?;
+            .spread_instrument_id_with_cached_definitions(contract, &self.core.cache())?;
         self.instrument_provider
-            .fetch_spread_instrument(client, spread_id, false, None)
+            .fetch_spread_instrument_within(client, spread_id, false, None, held_leg_deadline)
             .await?;
         let spread = self
             .instrument_provider
@@ -454,9 +525,19 @@ impl InteractiveBrokersExecutionClient {
         instrument_id: InstrumentId,
         instrument_provider: &Arc<InteractiveBrokersInstrumentProvider>,
     ) -> anyhow::Result<ibapi::contracts::Contract> {
-        instrument_provider
+        let contract = instrument_provider
             .resolve_contract_for_instrument(instrument_id)
-            .context("Failed to convert instrument ID to IB contract")
+            .context("Failed to convert instrument ID to IB contract")?;
+
+        if let Some((_, contract_id, owner)) =
+            instrument_provider.conflicting_occ_execution_owner(instrument_id)
+        {
+            anyhow::bail!(
+                "Cannot submit {instrument_id}: IB contract ID {contract_id} is reported under {owner}",
+            );
+        }
+
+        Ok(contract)
     }
 
     pub(super) fn contract_with_order_exchange_param(

@@ -32,7 +32,7 @@ fn test_process_cancel_all_includes_submitted_orders_for_selected_account() {
         AccountType::Margin,
         clock,
         Rc::clone(&cache),
-        Default::default(),
+        OrderMatchingEngineConfig::default(),
     );
     let selected_account = AccountId::from("ACCOUNT-001");
     let other_account = AccountId::from("ACCOUNT-002");
@@ -139,7 +139,7 @@ fn test_process_cancel_all_excluding_leaves_excluded_orders_untouched() {
         AccountType::Margin,
         clock,
         Rc::clone(&cache),
-        Default::default(),
+        OrderMatchingEngineConfig::default(),
     );
     let account_id = AccountId::from("ACCOUNT-001");
     let strategy_id = StrategyId::from("STRATEGY-001");
@@ -237,7 +237,7 @@ fn test_process_cancel_all_excluding_spares_an_excluded_contingent_order() {
         AccountType::Margin,
         clock,
         Rc::clone(&cache),
-        Default::default(),
+        OrderMatchingEngineConfig::default(),
     );
     assert!(engine.config.support_contingent_orders);
     let account_id = AccountId::from("ACCOUNT-001");

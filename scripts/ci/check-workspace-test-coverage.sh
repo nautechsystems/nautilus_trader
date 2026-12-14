@@ -54,16 +54,15 @@ def is_cache_dir(path: Path) -> bool:
     return (path / "CACHEDIR.TAG").exists()
 
 
-def rust_sources(package: dict, package_roots: set[Path]) -> set[Path]:
+def rust_sources(package: dict) -> set[Path]:
     package_root = Path(package["manifest_path"]).parent
-    nested_roots = package_roots - {package_root}
     sources = set()
     for current, dirnames, filenames in os.walk(package_root):
         current_path = Path(current)
         dirnames[:] = [
             dirname
             for dirname in dirnames
-            if current_path / dirname not in nested_roots
+            if not (current_path / dirname / "Cargo.toml").is_file()
             and not is_cache_dir(current_path / dirname)
         ]
         sources.update(current_path / filename for filename in filenames if filename.endswith(".rs"))
@@ -90,9 +89,6 @@ workspace_packages = {
     package["name"]: package for package in metadata["packages"] if package["id"] in member_ids
 }
 workspace_members = set(workspace_packages)
-package_roots = {
-    Path(package["manifest_path"]).parent for package in workspace_packages.values()
-}
 
 lines = make_lines(root / "Makefile")
 inventory_names = ("CORE_CRATES", "ADAPTER_CRATES", "NO_TEST_CRATES")
@@ -127,7 +123,7 @@ for crate in inventories["NO_TEST_CRATES"]:
 
     test_sources = sorted(
         source.relative_to(root).as_posix()
-        for source in rust_sources(package, package_roots)
+        for source in rust_sources(package)
         if TEST_ATTRIBUTE_PATTERN.search(source.read_text(encoding="utf-8"))
     )
     if test_sources:

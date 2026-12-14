@@ -106,9 +106,11 @@ log an error for each incompatible payload instead of invoking the Python callba
 
 Python object publication does not send the object to external message-bus storage or transport.
 
-Delivery is **synchronous**. Nested publication finishes before the publishing callback continues. Higher
-subscription priorities run first. Equal priority does not imply subscription insertion order. Use distinct
-priorities when callback order matters, including reproducible backtests.
+Delivery is **synchronous**, also during a run, when the system
+[queues typed handlers](callback_queueing.md). Nested publication finishes before the publishing
+callback continues. Higher subscription priorities run first. Equal priority does not imply
+subscription insertion order. Use distinct priorities when callback order matters, including
+reproducible backtests.
 
 A handler exception is logged, and delivery continues to the remaining handlers. This delivery model does not
 make it safe to re-enter a component that is already executing in the publishing call stack.
@@ -264,10 +266,12 @@ The Signal messaging approach works well when you need:
   receive `signal.value` as a `str`. Complex data structures are not preserved.
 - Differentiate between signals in the `on_signal` handler with `signal.name`.
 
-:::warning Signal callback reentry
-Signal publication can synchronously reenter an active actor, directly or through another subscriber,
-causing undefined behavior in Rust and Python-authored actors. **Releasing cache borrows does not make
-actor reentry safe.** Avoid publication cycles that invoke an actor before its current callback returns.
+:::warning[Signal callback reentry]
+During a backtest or live run, signal callbacks are [queued](callback_queueing.md) and cannot reenter
+an actor. Under [synchronous delivery](callback_queueing.md#synchronous-delivery), signal publication
+can reenter an active actor, directly or through another subscriber, causing undefined behavior in
+Rust and Python-authored actors. **Releasing cache borrows does not make actor reentry safe.** Avoid
+publication cycles that invoke an actor before its current callback returns.
 :::
 
 #### Quick overview code
@@ -369,11 +373,17 @@ type to be registered for streaming and skips unregistered types without decodin
 When the `DataEngine` registers its handlers, external data-client registrations in its cache enable
 built-in market-data processing. Messages whose inbound topic exactly matches the engine's topic for
 that payload use normal cache updates, publication, and managed-book maintenance.
-See [external streams](#external-streams) for configuration.
 Custom data, DeFi data, other topics, and buses without a registered engine retain direct republishing.
-Inbound `AccountState` messages go through Portfolio's account endpoint rather than directly to the
-inbound topic. Portfolio must be registered; it updates the cache before publishing accepted states
-on `events.account.{account_id}`. Rejected account updates are not published.
+See [external streams](#external-streams) for configuration.
+
+The built-in Redis ingress cannot authorize publishers for individual accounts. It rejects
+`AccountState` messages and logs an error for each rejection. Use [`types_filter`](#types-filtering)
+to exclude `AccountState` from a producer's outbound streams.
+
+A custom `MessageBusExternalIngress` must authorize the publisher for the target account before
+forwarding `AccountState` with a valid topic. The bus routes these messages to Portfolio's account
+endpoint regardless of topic. Portfolio must be registered. It updates the cache before publishing
+accepted states on `events.account.{account_id}`.
 
 A Rust ingress implementation can attach optional `BusMessageSource` provenance: the publisher ID,
 process instance ID, stream, and sequence. Rust `msgbus::current_external_source()` exposes it while

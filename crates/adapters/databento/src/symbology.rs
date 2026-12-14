@@ -367,13 +367,16 @@ pub(crate) fn resolve_futures_instrument_id(
     let mut timestamp = record.raw_index_ts();
     let definition = record.get::<dbn::InstrumentDefMsg>();
     let maturity_year = definition
-        .filter(|msg| msg.instrument_class as u8 != b'S')
+        .filter(|msg| msg.instrument_class.to_ne_bytes()[0] != b'S')
         .map(|msg| msg.maturity_year)
         .filter(|year| !matches!(*year, 0 | u16::MAX))
         .map(i32::from);
 
     if let Some(msg) = definition {
-        if !matches!(msg.instrument_class as u8 as char, 'F' | 'S' | 'C' | 'P') {
+        if !matches!(
+            msg.instrument_class.to_ne_bytes()[0],
+            b'F' | b'S' | b'C' | b'P'
+        ) {
             return Ok(instrument_id);
         }
 

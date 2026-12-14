@@ -122,6 +122,7 @@ blocked_dependencies_file="${work_dir}/blocked-dependencies.tsv"
 blocked_dependency_sources_file="${work_dir}/blocked-dependency-sources.tsv"
 response_file="${work_dir}/response.json"
 index_response_file="${work_dir}/sparse-index.json"
+consumer_seed_lock="${work_dir}/consumer-seed.lock"
 
 cargo metadata --no-deps --format-version=1 > "$metadata_file"
 
@@ -307,6 +308,7 @@ version_exists() {
 index_version_exists() {
   local crate_name=$1
   local crate_version=$2
+  local require_unyanked=${3:-false}
   local http_status
 
   http_status="$(curl_sparse_index "$crate_name")" || {
@@ -315,7 +317,8 @@ index_version_exists() {
   }
   case "$http_status" in
     200)
-      jq -se --arg version "$crate_version" 'any(.[]; .vers == $version)' \
+      jq -se --arg version "$crate_version" --argjson require_unyanked "$require_unyanked" \
+        'any(.[]; .vers == $version and (($require_unyanked | not) or .yanked == false))' \
         "$index_response_file" > /dev/null
       ;;
     404)
@@ -328,6 +331,96 @@ index_version_exists() {
       return 2
       ;;
   esac
+}
+
+write_consumer_seed_lock() {
+  local allowed_versions
+  local audit_log="${work_dir}/cooldown-audit.log"
+  local audited_versions
+  local seed_versions="${work_dir}/consumer-seed.tsv"
+  local crate_name
+  local crate_version
+  local status
+
+  allowed_versions="$(jq -c '.metadata.cooldown.allow // {}' "$metadata_file")"
+  if [[ "$allowed_versions" == '{}' ]]; then
+    return
+  fi
+
+  if ! bash "${script_dir}/../check-cargo-cooldown.sh" --all --lock Cargo.lock > "$audit_log"; then
+    cat "$audit_log" >&2
+    return 1
+  fi
+
+  # Only seed versions the cooldown checker actually audited and reported as fresh
+  audited_versions="$(awk '
+    /^OK: [0-9]+ audited exception\(s\) inside the / { in_summary = 1; next }
+    in_summary && /^  - / { print $2 "\t" $3; next }
+    in_summary { exit }
+  ' "$audit_log")"
+  while IFS=$'\t' read -r crate_name crate_version; do
+    if [[ -z "$crate_name" ]]; then
+      continue
+    fi
+    if ! jq -e --arg name "$crate_name" --arg version "$crate_version" \
+      '.[$name] == $version' <<< "$allowed_versions" > /dev/null; then
+      continue
+    fi
+    status=0
+    index_version_exists "$crate_name" "$crate_version" true || status=$?
+    case "$status" in
+      0)
+        printf '%s\t%s\n' "$crate_name" "$crate_version" >> "$seed_versions"
+        ;;
+      1) ;;
+      *)
+        return "$status"
+        ;;
+    esac
+  done <<< "$audited_versions"
+
+  if [[ ! -s "$seed_versions" ]]; then
+    return
+  fi
+
+  # Cargo preserves these locked releases while applying the cooldown to the rest of the graph
+  python3 - "${script_dir}/../../Cargo.lock" "$consumer_seed_lock" "$seed_versions" \
+    "$metadata_file" << 'PY'
+import json
+import sys
+import tomllib
+from pathlib import Path
+
+workspace_lock, consumer_lock, seed_versions, workspace_metadata = map(Path, sys.argv[1:])
+audited = {tuple(line.split("\t")) for line in seed_versions.read_text(encoding="utf-8").splitlines()}
+with workspace_lock.open("rb") as file:
+    workspace = tomllib.load(file)
+
+metadata = json.loads(workspace_metadata.read_text(encoding="utf-8"))["metadata"]
+audit_store = workspace_lock.parent / metadata["vet"]["store"]["path"]
+with (audit_store / "audits.toml").open("rb") as file:
+    audits = tomllib.load(file).get("audits", {})
+
+seed = []
+for package in workspace["package"]:
+    name, version = package["name"], package["version"]
+    if (
+        package.get("source") == "registry+https://github.com/rust-lang/crates.io-index"
+        and (name, version) in audited
+        and any(
+            audit.get("version") == version
+            or audit.get("delta", "").partition("->")[2].strip() == version
+            for audit in audits.get(name, [])
+        )
+    ):
+        seed.append("\n[[package]]\n")
+        for key in ("name", "version", "source", "checksum"):
+            seed.append(f"{key} = {json.dumps(package[key])}\n")
+
+if seed:
+    header = f'version = {workspace["version"]}\n'
+    Path(consumer_lock).write_text(header + "".join(seed), encoding="utf-8")
+PY
 }
 
 check_dependency_sources() {
@@ -573,7 +666,8 @@ case "$publish_mode" in
     if [[ -s "$pending_plan_file" ]]; then
       publish_packages --dry-run
     fi
-    bash "$consumer_check" "$publish_plan_file"
+    write_consumer_seed_lock
+    bash "$consumer_check" "$publish_plan_file" "$consumer_seed_lock"
     echo "Finished dry-running Cargo crates."
     ;;
   publish)

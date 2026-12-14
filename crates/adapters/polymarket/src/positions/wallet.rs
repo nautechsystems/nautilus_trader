@@ -124,6 +124,7 @@ impl WalletVerifier {
         let ownership = self.call(wallet, ownerCall {}.abi_encode()).await?;
         let owner = ownerCall::abi_decode_returns_validate(&ownership)
             .map_err(|e| Error::decode(format!("Invalid Deposit Wallet owner: {e}")))?;
+
         if owner != signer {
             return Err(Error::bad_request("Deposit Wallet signer is not its owner"));
         }
@@ -253,14 +254,17 @@ impl WalletVerifier {
             )
             .await
             .map_err(Error::from_http_client)?;
+
         if !response.status.is_success() {
             return Err(Error::from_status_code(
                 response.status.as_u16(),
                 b"Polygon RPC request failed",
             ));
         }
+
         let response: RpcResponse = serde_json::from_slice(&response.body)
             .map_err(|_| Error::decode("Polygon RPC returned an invalid response"))?;
+
         if response.jsonrpc != "2.0" || response.id != 1 {
             return Err(Error::decode(
                 "Polygon RPC did not return a successful matching response",

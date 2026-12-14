@@ -31,7 +31,7 @@ use super::{
     ArrowSchemaProvider, DecodeDataFromRecordBatch, DecodeFromRecordBatch, EncodeToRecordBatch,
     EncodingError, KEY_IDENTIFIER, KEY_INSTRUMENT_ID, decode_required_timestamp,
     enum_dictionary_array, enum_dictionary_data_type, extract_column, extract_column_string,
-    identifier_array_from_display, json::metadata_for_type, metadata_with_type_name,
+    identifier_array_from_display, json::instrument_metadata, metadata_with_type_name,
     validate_required_column,
 };
 
@@ -57,13 +57,6 @@ impl ArrowSchemaProvider for OptionGreeks {
         ];
 
         Schema::new_with_metadata(fields, metadata_with_type_name(TYPE_NAME, metadata))
-    }
-}
-
-fn append_optional_f64(builder: &mut Float64Builder, value: Option<f64>) {
-    match value {
-        Some(value) => builder.append_value(value),
-        None => builder.append_null(),
     }
 }
 
@@ -102,11 +95,11 @@ impl EncodeToRecordBatch for OptionGreeks {
             vega_builder.append_value(greeks.vega);
             theta_builder.append_value(greeks.theta);
             rho_builder.append_value(greeks.rho);
-            append_optional_f64(&mut mark_iv_builder, greeks.mark_iv);
-            append_optional_f64(&mut bid_iv_builder, greeks.bid_iv);
-            append_optional_f64(&mut ask_iv_builder, greeks.ask_iv);
-            append_optional_f64(&mut underlying_price_builder, greeks.underlying_price);
-            append_optional_f64(&mut open_interest_builder, greeks.open_interest);
+            mark_iv_builder.append_option(greeks.mark_iv);
+            bid_iv_builder.append_option(greeks.bid_iv);
+            ask_iv_builder.append_option(greeks.ask_iv);
+            underlying_price_builder.append_option(greeks.underlying_price);
+            open_interest_builder.append_option(greeks.open_interest);
             ts_event_builder.append_value(greeks.ts_event.as_u64());
             ts_init_builder.append_value(greeks.ts_init.as_u64());
         }
@@ -143,12 +136,7 @@ impl EncodeToRecordBatch for OptionGreeks {
     }
 
     fn metadata(&self) -> HashMap<String, String> {
-        let mut metadata = metadata_for_type(TYPE_NAME);
-        metadata.insert(
-            KEY_INSTRUMENT_ID.to_string(),
-            self.instrument_id.to_string(),
-        );
-        metadata
+        instrument_metadata(TYPE_NAME, self.instrument_id)
     }
 }
 

@@ -13,7 +13,7 @@
 //  limitations under the License.
 // -------------------------------------------------------------------------------------------------
 
-//! LiveNode routing, managed books, and DataTester lifecycle.
+//! `LiveNode` routing, managed books, and `DataTester` lifecycle.
 
 #![cfg(not(all(feature = "simulation", madsim)))]
 

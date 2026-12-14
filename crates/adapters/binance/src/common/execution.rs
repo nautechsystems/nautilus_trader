@@ -118,7 +118,7 @@ pub async fn await_pending_tasks(pending_tasks: &TaskGroup) -> anyhow::Result<()
 /// Polls the cache until the account is registered or timeout is reached.
 ///
 /// Each iteration borrows and drops the cache Ref to avoid holding the
-/// RefCell borrow across await points, which would block mutable access
+/// `RefCell` borrow across await points, which would block mutable access
 /// when the account state is registered by another task.
 ///
 /// # Errors

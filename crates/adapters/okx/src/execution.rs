@@ -2529,8 +2529,8 @@ impl ExecutionClient for OKXExecutionClient {
                 let denied = invalid
                     .iter()
                     .find(|(client_order_id, _)| client_order_id == &order.client_order_id())
-                    .map_or_else(
-                        || OrderDeniedReason::OrderListDenied { order_list_id },
+                    .map_or(
+                        OrderDeniedReason::OrderListDenied { order_list_id },
                         |(_, reason)| reason.clone(),
                     );
                 self.emitter.emit_order_denied(order, &denied.to_string());

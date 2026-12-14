@@ -1160,7 +1160,6 @@ impl<'de> Deserialize<'de> for DataResponseEnvelope {
 
         let wire = Wire::deserialize(deserializer)?;
         let completed = wire.completed || wire.failure_reason.is_some();
-
         if wire.response.is_none() && !completed {
             return Err(serde::de::Error::custom(
                 "a payload-free response must complete its request",
@@ -1414,6 +1413,7 @@ mod tests {
             UnixNanos::from(29),
             None,
         );
+
         let source = UUID4::new();
         let intermediate =
             DataResponseEnvelope::new(DataResponse::Quotes(response), false, Some(source));
@@ -1867,6 +1867,7 @@ mod tests {
             Some(UUID4::new()),
             Some(serde_json::from_value(serde_json::json!({"route": 59})).unwrap()),
         );
+
         let same = command.with_bar_types([second, first]);
         let mut other = serde_json::to_value(command.with_bar_types(second)).unwrap();
 

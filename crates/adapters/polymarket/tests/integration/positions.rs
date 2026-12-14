@@ -44,7 +44,7 @@ use nautilus_polymarket::{
     },
     positions::{PolymarketPositionClient, PolymarketPositionOutcome},
     signing::eip712::{
-        CTF_COLLATERAL_ADAPTER, DEPOSIT_WALLET_FACTORY, EXCHANGE_V3,
+        CTF_COLLATERAL_ADAPTER, DEPOSIT_WALLET_FACTORY, DepositWalletCall, EXCHANGE_V3,
         NEG_RISK_CTF_COLLATERAL_ADAPTER, POLYMARKET_COLLATERAL_TOKEN, POSITION_MANAGER, ROUTER,
     },
 };
@@ -158,6 +158,7 @@ async fn handle_market(
     } else {
         state.market.lock().await.clone()
     };
+
     (status, Json(body)).into_response()
 }
 
@@ -396,6 +397,7 @@ async fn test_redeem_positions_batch_preserves_calls(#[values(1, 4, 51)] count: 
             .await
             .push_back((market, Duration::ZERO));
     }
+
     let condition_ids = conditions.iter().map(String::as_str).collect::<Vec<_>>();
     let addr = start_mock_server(state.clone()).await;
     position_client(&addr)
@@ -407,6 +409,7 @@ async fn test_redeem_positions_batch_preserves_calls(#[values(1, 4, 51)] count: 
     assert_eq!(submit["metadata"], "Redeem positions batch");
     let calls = submit["depositWalletParams"]["calls"].as_array().unwrap();
     assert_eq!(calls.len(), count);
+
     for (i, (call, condition)) in calls.iter().zip(&conditions).enumerate() {
         let expected = nautilus_polymarket::positions::calldata::encode_redeem_positions(
             condition,
@@ -418,6 +421,7 @@ async fn test_redeem_positions_batch_preserves_calls(#[values(1, 4, 51)] count: 
             &json!({"target": format!("{:#x}", expected.target), "value": "0", "data": expected.data.to_string()})
         );
     }
+
     assert_eq!(state.submit_count.load(Ordering::SeqCst), 1);
 }
 
@@ -428,6 +432,7 @@ async fn test_batch_preparation_submits_nothing(
 ) {
     install_log_capture();
     let state = TestServerState::default();
+
     let mut market = if failure == "v2" {
         market_v2_json(1)
     } else {
@@ -437,6 +442,7 @@ async fn test_batch_preparation_submits_nothing(
     if failure != "v2" {
         market["condition_id"] = json!(CONDITION_ID_2);
     }
+
     let condition = market["condition_id"].as_str().unwrap().to_string();
     match failure {
         "id" => market["condition_id"] = json!(CONDITION_ID),
@@ -446,11 +452,13 @@ async fn test_batch_preparation_submits_nothing(
         "serde" => market["tokens"] = json!(0),
         _ => {}
     }
+
     let delay = if matches!(failure, "timeout" | "cancelled") {
         Duration::from_secs(3)
     } else {
         Duration::ZERO
     };
+
     state.market_responses.lock().await.extend([
         (market_json(false), Duration::ZERO),
         (market.clone(), delay),
@@ -462,6 +470,7 @@ async fn test_batch_preparation_submits_nothing(
     } else {
         vec![CONDITION_ID, &condition]
     };
+
     let client = position_client(&addr);
     let preparation = client.redeem_positions_batch(&conditions);
 
@@ -477,6 +486,7 @@ async fn test_batch_preparation_submits_nothing(
     } else {
         Some(preparation.await.unwrap_err())
     };
+
     assert_eq!(
         state.market_requests.lock().await.len(),
         if empty { 0 } else { 2 }
@@ -498,6 +508,7 @@ async fn test_batch_preparation_submits_nothing(
                     "serde" => assert!(matches!(e, Error::Serde(_))),
                     _ => assert!(matches!(e, Error::BadRequest(_))),
                 }
+
                 state
                     .market_responses
                     .lock()
@@ -509,6 +520,7 @@ async fn test_batch_preparation_submits_nothing(
             }
         }
     }
+
     position_client(&addr)
         .redeem_positions(CONDITION_ID)
         .await
@@ -776,6 +788,43 @@ async fn test_wait_rejects_mismatched_transaction_id(#[case] transaction_id: Opt
 
 #[rstest]
 #[tokio::test]
+async fn test_relayer_preserves_signature_on_wire() {
+    let state = TestServerState::default();
+    let addr = start_mock_server(state.clone()).await;
+    let client = PolymarketRelayerHttpClient::new(
+        RelayerApiKey::new("relayer-key".into(), TEST_SIGNER).unwrap(),
+        Some(format!("http://{addr}")),
+        2,
+    )
+    .unwrap();
+
+    let call = DepositWalletCall {
+        target: CTF_COLLATERAL_ADAPTER,
+        value: alloy_primitives::U256::ZERO,
+        data: alloy_primitives::Bytes::from_static(&[0xab, 0xcd]),
+    };
+
+    let signature = "synthetic-signature-sentinel";
+
+    client
+        .submit_wallet_batch(RelayerWalletSubmit {
+            signer: TEST_SIGNER.parse().unwrap(),
+            deposit_wallet: TEST_DEPOSIT_WALLET.parse().unwrap(),
+            nonce: alloy_primitives::U256::from(7),
+            deadline: alloy_primitives::U256::from(11),
+            signature,
+            metadata: "signature transport test",
+            calls: &[call],
+        })
+        .await
+        .unwrap();
+
+    let submit = state.last_submit.lock().await;
+    assert_eq!(submit.as_ref().unwrap()["signature"], signature);
+}
+
+#[rstest]
+#[tokio::test]
 async fn test_relayer_rejects_cross_origin_redirect() {
     let sink_state = TestServerState::default();
     let sink = start_mock_server(sink_state.clone()).await;
@@ -802,16 +851,16 @@ async fn test_relayer_rejects_cross_origin_redirect() {
 
     let call = nautilus_polymarket::signing::eip712::DepositWalletCall {
         target: CTF_COLLATERAL_ADAPTER,
-        value: Default::default(),
-        data: Default::default(),
+        value: alloy_primitives::U256::ZERO,
+        data: alloy_primitives::Bytes::new(),
     };
 
     let err = client
         .submit_wallet_batch(RelayerWalletSubmit {
             signer: TEST_SIGNER.parse().unwrap(),
             deposit_wallet: TEST_DEPOSIT_WALLET.parse().unwrap(),
-            nonce: Default::default(),
-            deadline: Default::default(),
+            nonce: alloy_primitives::U256::ZERO,
+            deadline: alloy_primitives::U256::ZERO,
             signature: "dummy-signature",
             metadata: "redirect test",
             calls: &[call],
@@ -852,6 +901,7 @@ async fn test_recovery_record_precedes_submit_response(
             (market, Duration::ZERO),
         ]);
     }
+
     *state.submit_delay.lock().await = if matches!(response, "cancelled" | "timeout") {
         Duration::from_secs(3)
     } else {
@@ -865,10 +915,8 @@ async fn test_recovery_record_precedes_submit_response(
     }
 
     let addr = start_mock_server(state.clone()).await;
-
     let task = tokio::spawn(async move {
         let client = position_client(&addr);
-
         match operation {
             "split" => client.split_position(CONDITION_ID, dec!(1.234567)).await,
             "merge" => client.merge_positions(CONDITION_ID, dec!(2.345678)).await,
@@ -921,6 +969,7 @@ async fn test_recovery_record_precedes_submit_response(
     let params = &body["depositWalletParams"];
     let calls = params["calls"].as_array().unwrap();
     assert_eq!(records.len(), calls.len());
+
     for (call, record) in calls.iter().zip(records) {
         let expected = format!(
             "{prefix} nonce=7, deadline={}, operation={}, target={}, value=0, data={}",
@@ -931,6 +980,7 @@ async fn test_recovery_record_precedes_submit_response(
         );
         assert_eq!(record, (Level::Info, expected));
     }
+
     assert_eq!(body["nonce"], "7");
     assert_eq!(state.submit_count.load(Ordering::SeqCst), 1);
 }
@@ -1040,7 +1090,6 @@ async fn handle_rpc(State(state): State<TestServerState>, Json(body): Json<Value
 
 async fn position_rpc_response(state: &TestServerState, data: &str) -> Option<Value> {
     let call_selector = &data[..10];
-
     let value = match call_selector {
         "0x70a08231" => Some(*state.collateral_balance.lock().await),
         "0xdd62ed3e" => Some(*state.router_allowance.lock().await),
@@ -1076,6 +1125,7 @@ async fn test_concurrent_clients_do_not_sign_competing_wallet_nonces(
     #[values("ctf", "v2", "batch")] operation: &str,
 ) {
     let v2 = operation == "v2";
+
     let state = TestServerState {
         market: Arc::new(tokio::sync::Mutex::new(if v2 {
             market_v2_json(1)
@@ -1155,7 +1205,6 @@ async fn test_cancelled_submit_retains_wallet_reservation() {
     let state = TestServerState::default();
     *state.submit_delay.lock().await = Duration::from_secs(10);
     let addr = start_mock_server(state.clone()).await;
-
     let task = tokio::spawn(async move {
         position_client(&addr)
             .split_position(CONDITION_ID, dec!(1))
@@ -1234,7 +1283,6 @@ async fn test_wallet_validation_prevents_submission(
         .unwrap()
         .to_string();
     let addr = start_mock_server(state.clone()).await;
-
     match failure {
         "wrong_wallet" => *state.wallet.lock().await = TEST_SIGNER.into(),
         "wrong_owner" => *state.owner.lock().await = TEST_DEPOSIT_WALLET.into(),
@@ -1438,6 +1486,7 @@ async fn test_v2_operations_use_router_and_asset_holder(
         ),
         _ => {
             let outcome = u8::from(operation == "redeem_no");
+
             (
                 client.redeem_position(condition, outcome, amount).await,
                 nautilus_polymarket::positions::calldata::encode_redeem_position_v2(
@@ -1743,11 +1792,13 @@ async fn test_python_redemption_arguments_reach_wallet_submission(
     };
 
     let state = TestServerState::default();
+
     let market = if input == "v2" {
         market_v2_json(1)
     } else {
         market_json(false)
     };
+
     let condition = market["condition_id"].as_str().unwrap().to_string();
     *state.market.lock().await = market;
     let addr = start_mock_server(state.clone()).await;
@@ -1797,6 +1848,7 @@ asyncio.run(check())", Some(&locals), Some(&locals)).unwrap();
     } else {
         nautilus_polymarket::positions::calldata::encode_redeem_positions(&condition, false)
     };
+
     let expected_data = expected.unwrap().data.to_string();
     let calls = submit["depositWalletParams"]["calls"].as_array().unwrap();
     assert_eq!(calls[0]["data"], expected_data);

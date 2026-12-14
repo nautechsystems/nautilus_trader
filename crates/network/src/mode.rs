@@ -317,6 +317,12 @@ impl ReadSessionFence {
     pub(crate) fn is_valid(&self) -> bool {
         self.valid.load(Ordering::SeqCst)
     }
+
+    /// Returns whether the read task may deliver: the client is active and the fence is valid.
+    #[must_use]
+    pub(crate) fn can_deliver(&self, connection_mode: &AtomicU8) -> bool {
+        ConnectionMode::from_atomic(connection_mode).is_active() && self.is_valid()
+    }
 }
 
 const CONTROLLER_CLOSED: usize = 1 << (usize::BITS - 1);

@@ -23,7 +23,7 @@ use std::{collections::HashMap, sync::Arc};
 use ahash::AHashMap;
 use anyhow::Context;
 use arrow::{
-    array::UInt64Array,
+    array::{Array, UInt32Array, UInt64Array},
     compute::{SortColumn, SortOptions, concat_batches, lexsort_to_indices, take_record_batch},
     datatypes::{Metadata, Schema},
     record_batch::RecordBatch,
@@ -38,19 +38,17 @@ use object_store::{
     ClientConfigKey, aws::AmazonS3ConfigKey, azure::AzureConfigKey, gcp::GoogleConfigKey,
 };
 use object_store::{
-    ObjectMeta, ObjectStore, ObjectStoreExt, PutMode, PutOptions, buffered::BufReader,
-    path::Path as ObjectPath,
+    ObjectMeta, ObjectStore, ObjectStoreExt, PutMode, PutOptions, path::Path as ObjectPath,
 };
 use parquet::{
     arrow::{
-        ArrowSchemaConverter, ArrowWriter, ParquetRecordBatchStreamBuilder,
-        arrow_reader::ParquetRecordBatchReaderBuilder,
+        ArrowSchemaConverter, ArrowWriter,
+        arrow_reader::{ArrowReaderMetadata, ArrowReaderOptions, ParquetRecordBatchReaderBuilder},
     },
     basic::{Compression, Encoding, ZstdLevel},
     file::{
-        metadata::{KeyValue, SortingColumn},
+        metadata::{FooterTail, KeyValue, ParquetMetaData, ParquetMetaDataReader, SortingColumn},
         properties::WriterProperties,
-        reader::{FileReader, SerializedFileReader},
         statistics::Statistics,
     },
     schema::types::ColumnPath,
@@ -60,6 +58,13 @@ use url::Url;
 use super::consolidation_state;
 pub(crate) use crate::common::paths::file_uri_to_native_path;
 pub use crate::common::paths::normalize_path_to_uri;
+use crate::common::storage::{
+    CatalogReadError, MAX_CATALOG_ARRAY_BYTES, MAX_CATALOG_DATA_BYTES, can_read_without_head,
+    check_object_size, get_bounded_object, get_object_range, get_object_tail, retain_catalog_batch,
+};
+
+const MAX_PARQUET_FOOTER_BYTES: u64 = 16 * 1024 * 1024;
+const PARQUET_TAIL_BYTES: u64 = 8;
 
 pub(crate) struct ObjectStoreLocation {
     pub object_store: Arc<dyn ObjectStore>,
@@ -73,19 +78,69 @@ pub(crate) struct ObjectStoreLocation {
 ///
 /// # Errors
 ///
-/// Returns an error if the object cannot be fetched or its footer cannot be parsed.
+/// Returns an error if the object cannot be fetched or its footer is invalid or exceeds the read limit.
 pub async fn read_parquet_schema_from_object_store(
     object_store: Arc<dyn ObjectStore>,
     path: &ObjectPath,
 ) -> anyhow::Result<Arc<Schema>> {
-    let object = object_store.head(path).await?;
-    if object.size == 0 {
+    let Some(metadata) = read_parquet_arrow_metadata(object_store.as_ref(), path).await? else {
         return Ok(Arc::new(Schema::empty()));
-    }
+    };
 
-    let reader = BufReader::new(object_store, &object);
-    let builder = ParquetRecordBatchStreamBuilder::new(reader).await?;
-    Ok(builder.schema().clone())
+    Ok(metadata.schema().clone())
+}
+
+pub(super) async fn read_parquet_arrow_metadata(
+    object_store: &dyn ObjectStore,
+    path: &ObjectPath,
+) -> anyhow::Result<Option<ArrowReaderMetadata>> {
+    read_parquet_footer(object_store, path)
+        .await?
+        .map(|metadata| {
+            ArrowReaderMetadata::try_new(Arc::new(metadata), ArrowReaderOptions::default())
+                .context("failed to parse Parquet Arrow schema")
+        })
+        .transpose()
+}
+
+async fn read_parquet_footer(
+    object_store: &dyn ObjectStore,
+    path: &ObjectPath,
+) -> anyhow::Result<Option<ParquetMetaData>> {
+    let object_size = match object_store.head(path).await {
+        Ok(object) if object.size == 0 => return Ok(None),
+        Ok(object) => Some(object.size),
+        Err(e) if can_read_without_head(&e) => None,
+        Err(e) => return Err(e.into()),
+    };
+
+    let tail = get_object_tail(object_store, path, object_size, PARQUET_TAIL_BYTES).await?;
+    let object = tail.meta.clone();
+    let tail_start = tail.range.start;
+    let tail_bytes = tail.bytes().await?;
+    let footer_start = parquet_footer_start(&tail_bytes, tail_start)?;
+    let footer = get_object_range(object_store, &object, footer_start..tail_start)
+        .await?
+        .bytes()
+        .await?;
+    let metadata = ParquetMetaDataReader::decode_metadata(&footer)
+        .context("failed to parse Parquet metadata")?;
+    Ok(Some(metadata))
+}
+
+fn parquet_footer_start(tail: &[u8], tail_start: u64) -> anyhow::Result<u64> {
+    let tail = FooterTail::try_from(tail).context("failed to parse Parquet footer tail")?;
+    let size = tail.metadata_length() as u64;
+    let start = tail_start
+        .checked_sub(size)
+        .filter(|start| *start >= 4 && size != 0)
+        .context("Parquet footer length is invalid for the object size")?;
+    anyhow::ensure!(
+        !tail.is_encrypted_footer(),
+        "encrypted Parquet footers are unsupported"
+    );
+    check_object_size(size, MAX_PARQUET_FOOTER_BYTES, "Parquet footer metadata")?;
+    Ok(start)
 }
 
 /// Reads a Parquet file from an object store and returns all record batches plus
@@ -95,19 +150,36 @@ pub async fn read_parquet_schema_from_object_store(
 ///
 /// # Errors
 ///
-/// Returns an error if the path cannot be read or Parquet parsing fails.
+/// Returns an error if the object cannot be read or decoded, or the read limits are exceeded.
 pub async fn read_parquet_from_object_store(
     object_store: Arc<dyn ObjectStore>,
     path: &ObjectPath,
 ) -> anyhow::Result<(Vec<RecordBatch>, Arc<Schema>)> {
-    let data = object_store.get(path).await?.bytes().await?;
+    let object = get_bounded_object(
+        object_store.as_ref(),
+        path,
+        MAX_CATALOG_DATA_BYTES,
+        "Parquet object",
+    )
+    .await?;
+    let data = object.bytes().await?;
     if data.is_empty() {
         return Ok((Vec::new(), Arc::new(Schema::empty())));
     }
 
-    let builder = ParquetRecordBatchReaderBuilder::try_new(data)?;
+    let builder =
+        ParquetRecordBatchReaderBuilder::try_new(data).context("failed to parse Parquet object")?;
     let schema = builder.schema().clone();
-    let batches = builder.build()?.collect::<Result<Vec<_>, _>>()?;
+    let mut batches = Vec::new();
+    let mut remaining = MAX_CATALOG_ARRAY_BYTES;
+    let reader = builder
+        .build()
+        .context("failed to open Parquet batch reader")?;
+
+    for batch in reader {
+        let batch = batch.context("failed to decode Parquet batch")?;
+        retain_catalog_batch(&mut batches, batch, &mut remaining, "Parquet object")?;
+    }
 
     Ok((batches, schema))
 }
@@ -134,7 +206,6 @@ pub async fn write_batches_to_object_store(
         max_row_group_size,
         key_value_metadata,
         PutMode::Overwrite,
-        None,
     )
     .await
 }
@@ -155,15 +226,10 @@ pub(crate) async fn write_batches_to_object_store_create(
         max_row_group_size,
         key_value_metadata,
         PutMode::Create,
-        None,
     )
     .await
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "private writer keeps storage mode and footer identity separate"
-)]
 async fn write_batches_to_object_store_with_mode(
     batches: &[RecordBatch],
     object_store: Arc<dyn ObjectStore>,
@@ -172,8 +238,37 @@ async fn write_batches_to_object_store_with_mode(
     max_row_group_size: Option<usize>,
     key_value_metadata: Option<Vec<KeyValue>>,
     put_mode: PutMode,
-    created_by: Option<String>,
 ) -> anyhow::Result<()> {
+    let buffer = encode_parquet_batches(
+        batches,
+        path,
+        compression,
+        max_row_group_size,
+        key_value_metadata,
+        None,
+    )?;
+    object_store
+        .put_opts(
+            path,
+            buffer.into(),
+            PutOptions {
+                mode: put_mode,
+                ..Default::default()
+            },
+        )
+        .await?;
+
+    Ok(())
+}
+
+fn encode_parquet_batches(
+    batches: &[RecordBatch],
+    path: &ObjectPath,
+    compression: Option<Compression>,
+    max_row_group_size: Option<usize>,
+    key_value_metadata: Option<Vec<KeyValue>>,
+    created_by: Option<String>,
+) -> anyhow::Result<Vec<u8>> {
     let Some(first) = batches.first() else {
         anyhow::bail!("Cannot write Parquet file {path} with no record batches");
     };
@@ -218,19 +313,7 @@ async fn write_batches_to_object_store_with_mode(
 
     writer.close()?;
 
-    // Upload the buffer to object store
-    object_store
-        .put_opts(
-            path,
-            buffer.into(),
-            PutOptions {
-                mode: put_mode,
-                ..Default::default()
-            },
-        )
-        .await?;
-
-    Ok(())
+    Ok(buffer)
 }
 
 fn parquet_sorting_columns(schema: &Schema) -> anyhow::Result<Option<Vec<SortingColumn>>> {
@@ -271,7 +354,7 @@ fn parquet_sorting_columns(schema: &Schema) -> anyhow::Result<Option<Vec<Sorting
     Ok(Some(columns))
 }
 
-/// Deduplicates a slice of `RecordBatch` items, removing rows that are identical across all columns.
+/// Deduplicates record batches, removing rows that are identical across all columns.
 ///
 /// Rows are compared by encoding each row to a canonical byte sequence using Arrow's row format.
 /// Only the first occurrence of each unique row is retained; the relative order of unique rows
@@ -279,13 +362,16 @@ fn parquet_sorting_columns(schema: &Schema) -> anyhow::Result<Option<Vec<Sorting
 ///
 /// # Errors
 ///
-/// Returns an error if the row converter cannot be constructed or if the `take` kernel fails.
-fn deduplicate_record_batches(batches: &[RecordBatch]) -> anyhow::Result<Vec<RecordBatch>> {
-    if batches.is_empty() {
+/// Returns an error if the row converter or Arrow kernel fails, or a copy exceeds the array budget.
+fn deduplicate_record_batches(
+    batches: Vec<RecordBatch>,
+    remaining_arrays: &mut usize,
+) -> anyhow::Result<Vec<RecordBatch>> {
+    let Some(first) = batches.first() else {
         return Ok(Vec::new());
-    }
+    };
 
-    let schema = batches[0].schema();
+    let schema = first.schema();
 
     let fields: Vec<arrow::row::SortField> = schema
         .fields()
@@ -307,15 +393,29 @@ fn deduplicate_record_batches(batches: &[RecordBatch]) -> anyhow::Result<Vec<Rec
             }
         }
 
-        if !indices.is_empty() {
-            let index_array = arrow::array::UInt32Array::from(indices);
-            let deduped_columns: Vec<arrow::array::ArrayRef> = batch
-                .columns()
-                .iter()
-                .map(|col| arrow::compute::take(col.as_ref(), &index_array, None))
-                .collect::<Result<_, _>>()?;
-            result.push(RecordBatch::try_new(schema.clone(), deduped_columns)?);
+        let input_size = batch.get_array_memory_size();
+        if indices.is_empty() {
+            drop(batch);
+            *remaining_arrays += input_size;
+            continue;
         }
+
+        if indices.len() == batch.num_rows() {
+            result.push(batch);
+            continue;
+        }
+
+        let indices = UInt32Array::from(indices);
+        let indices_size = indices.get_array_memory_size();
+        let copy_space = consolidation_bytes_after_copy(*remaining_arrays, indices_size)?;
+        consolidation_bytes_after_copy(copy_space, input_size)?;
+        let replacement = take_record_batch(&batch, &indices)?;
+        let remaining =
+            consolidation_bytes_after_copy(copy_space, replacement.get_array_memory_size())?;
+        drop(indices);
+        drop(batch);
+        *remaining_arrays = remaining + input_size + indices_size;
+        result.push(replacement);
     }
 
     Ok(result)
@@ -340,16 +440,16 @@ pub async fn combine_parquet_files_from_object_store(
         return Ok(());
     };
 
-    write_batches_to_object_store(
+    let buffer = encode_parquet_batches(
         &merged.batches,
-        object_store.clone(),
         new_file_path,
         compression,
         max_row_group_size,
         None,
-    )
-    .await?;
-
+        None,
+    )?;
+    check_consolidation_output(&buffer)?;
+    object_store.put(new_file_path, buffer.into()).await?;
     for source in merged.sources {
         if source.location != *new_file_path {
             object_store.delete(&source.location).await?;
@@ -373,21 +473,31 @@ pub(crate) async fn consolidate_parquet_files_from_object_store(
         return Ok(());
     };
 
-    let created_by =
-        consolidation_state::begin(&object_store, new_file_path, &merged.sources).await?;
-    write_batches_to_object_store_with_mode(
+    let pending = consolidation_state::PendingConsolidation::new(new_file_path, &merged.sources);
+    let created_by = pending.created_by();
+    let buffer = encode_parquet_batches(
         &merged.batches,
-        object_store.clone(),
         new_file_path,
         compression,
         max_row_group_size,
         None,
-        PutMode::Overwrite,
         Some(created_by),
-    )
-    .await?;
+    )?;
+    check_consolidation_output(&buffer)?;
+    pending.write(&object_store).await?;
+    object_store.put(new_file_path, buffer.into()).await?;
     let directory = new_file_path.parent().unwrap_or_default();
     consolidation_state::recover(&object_store, &directory).await
+}
+
+fn check_consolidation_output(buffer: &[u8]) -> anyhow::Result<()> {
+    let size = buffer.len() as u64;
+    check_object_size(size, MAX_CATALOG_DATA_BYTES, "Parquet consolidation output")?;
+    let tail_start = size
+        .checked_sub(PARQUET_TAIL_BYTES)
+        .context("Parquet output is shorter than its footer tail")?;
+    parquet_footer_start(&buffer[usize::try_from(tail_start)?..], tail_start)?;
+    Ok(())
 }
 
 struct MergedParquet {
@@ -409,13 +519,23 @@ async fn read_combined_batches(
     let mut schema_source: Option<&ObjectPath> = None;
     let mut field_metadata_sources = HashMap::new();
     let mut sources = Vec::with_capacity(file_paths.len());
+    let mut remaining_input = MAX_CATALOG_DATA_BYTES;
+    let mut remaining_arrays = MAX_CATALOG_ARRAY_BYTES;
 
     // Read all files from object store
     for path in file_paths {
-        let object = object_store.get(path).await?;
+        let object = get_bounded_object(
+            object_store.as_ref(),
+            path,
+            remaining_input,
+            "Parquet consolidation input",
+        )
+        .await?;
+        remaining_input -= object.meta.size;
         sources.push(object.meta.clone());
         let data = object.bytes().await?;
-        let builder = ParquetRecordBatchReaderBuilder::try_new(data)?;
+        let builder = ParquetRecordBatchReaderBuilder::try_new(data)
+            .context("failed to parse Parquet consolidation input")?;
 
         let candidate_schema = builder.schema().clone();
         schema_with_metadata = Some(
@@ -445,8 +565,17 @@ async fn read_combined_batches(
             },
         );
 
-        for batch in builder.build()? {
-            all_batches.push(batch?);
+        for batch in builder
+            .build()
+            .context("failed to open Parquet consolidation input")?
+        {
+            let batch = batch.context("failed to decode Parquet consolidation batch")?;
+            retain_catalog_batch(
+                &mut all_batches,
+                batch,
+                &mut remaining_arrays,
+                "Parquet consolidation input",
+            )?;
         }
     }
 
@@ -461,19 +590,22 @@ async fn read_combined_batches(
 
     // Deduplicate rows if requested
     let batches_to_write = if deduplicate.unwrap_or(false) {
-        deduplicate_record_batches(&all_batches)?
+        deduplicate_record_batches(all_batches, &mut remaining_arrays)?
     } else {
         all_batches
     };
 
-    let batches_to_write = sort_consolidation_batches(batches_to_write)?;
+    let batches_to_write = sort_consolidation_batches(batches_to_write, remaining_arrays)?;
     Ok(Some(MergedParquet {
         batches: batches_to_write,
         sources,
     }))
 }
 
-fn sort_consolidation_batches(batches: Vec<RecordBatch>) -> anyhow::Result<Vec<RecordBatch>> {
+fn sort_consolidation_batches(
+    batches: Vec<RecordBatch>,
+    remaining_arrays: usize,
+) -> anyhow::Result<Vec<RecordBatch>> {
     let Some(first) = batches.first() else {
         return Ok(batches);
     };
@@ -505,9 +637,23 @@ fn sort_consolidation_batches(batches: Vec<RecordBatch>) -> anyhow::Result<Vec<R
         return Ok(batches);
     }
 
+    let input_size = batches.iter().map(RecordBatch::get_array_memory_size).sum();
+    consolidation_bytes_after_copy(remaining_arrays, input_size)?;
     let schema = first.schema();
     let batch = concat_batches(&schema, &batches)?;
+    let batch_size = batch.get_array_memory_size();
+    let remaining_arrays = consolidation_bytes_after_copy(remaining_arrays, batch_size)?;
+    drop(batches);
+    let remaining_arrays = remaining_arrays + input_size;
+    consolidation_bytes_after_copy(remaining_arrays, batch_size)?;
+    let index_estimate = batch
+        .num_rows()
+        .saturating_mul(size_of::<u64>() + size_of::<u32>())
+        .saturating_add(size_of::<UInt64Array>() + size_of::<UInt32Array>());
+    consolidation_bytes_after_copy(remaining_arrays, index_estimate)?;
     let original_index = Arc::new(UInt64Array::from_iter_values(0..batch.num_rows() as u64));
+    let index_space =
+        consolidation_bytes_after_copy(remaining_arrays, original_index.get_array_memory_size())?;
 
     let options = Some(SortOptions {
         descending: false,
@@ -531,7 +677,24 @@ fn sort_consolidation_batches(batches: Vec<RecordBatch>) -> anyhow::Result<Vec<R
         None,
     )?;
 
-    Ok(vec![take_record_batch(&batch, &indices)?])
+    let index_size = indices.get_array_memory_size();
+    consolidation_bytes_after_copy(index_space, index_size)?;
+    let copy_space = consolidation_bytes_after_copy(remaining_arrays, index_size)?;
+    consolidation_bytes_after_copy(copy_space, batch_size)?;
+    let sorted = take_record_batch(&batch, &indices)?;
+    consolidation_bytes_after_copy(copy_space, sorted.get_array_memory_size())?;
+    Ok(vec![sorted])
+}
+
+fn consolidation_bytes_after_copy(
+    remaining: usize,
+    size: usize,
+) -> Result<usize, CatalogReadError> {
+    remaining
+        .checked_sub(size)
+        .ok_or(CatalogReadError::DecodedSize {
+            kind: "Parquet consolidation transform",
+        })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -663,17 +826,16 @@ fn field_metadata_keys(schema: &Schema) -> impl Iterator<Item = (String, String)
 ///
 /// # Errors
 ///
-/// Returns an error if the file cannot be read, metadata parsing fails, or the column is missing or has no statistics.
+/// Returns an error if the footer cannot be read within the metadata limit, its contents are
+/// invalid, or the column is missing or has no statistics.
 pub async fn min_max_from_parquet_metadata_object_store(
     object_store: Arc<dyn ObjectStore>,
     file_path: &ObjectPath,
     column_name: &str,
 ) -> anyhow::Result<(u64, u64)> {
-    // Download the parquet file from object store
-    let data = object_store.get(file_path).await?.bytes().await?;
-    let reader = SerializedFileReader::new(data)?;
-
-    let metadata = reader.metadata();
+    let metadata = read_parquet_footer(object_store.as_ref(), file_path)
+        .await?
+        .context("Parquet object has no footer")?;
     let mut overall_min_value: Option<i64> = None;
     let mut overall_max_value: Option<i64> = None;
 
@@ -1097,15 +1259,279 @@ mod tests {
     #[cfg(feature = "cloud")]
     use ahash::AHashMap;
     use arrow::{
-        array::{Array, ArrayRef, StringArray, TimestampNanosecondArray, UInt64Array},
+        array::{ArrayRef, Int64Array, StringArray, TimestampNanosecondArray, UInt64Array},
         datatypes::{DataType, Field, Schema},
     };
+    use futures::TryStreamExt;
     use nautilus_serialization::arrow::{json_string_field, timestamp_data_type};
-    use parquet::file::{properties::ReaderProperties, serialized_reader::ReadOptionsBuilder};
+    use object_store::GetRange;
+    use parquet::file::{
+        properties::ReaderProperties,
+        reader::{FileReader, SerializedFileReader},
+        serialized_reader::ReadOptionsBuilder,
+    };
     use rstest::rstest;
 
     use super::*;
-    use crate::common::paths::escape_local_file_uri;
+    use crate::common::{paths::escape_local_file_uri, storage::tests::RecordingStore};
+
+    fn parquet_fixture() -> (Vec<u8>, RecordBatch) {
+        let values: ArrayRef = Arc::new(Int64Array::from(vec![11, 22]));
+        let batch = RecordBatch::try_from_iter([("value", values)]).unwrap();
+        let path = ObjectPath::from("data.parquet");
+        let bytes = encode_parquet_batches(
+            std::slice::from_ref(&batch),
+            &path,
+            None,
+            Some(1),
+            None,
+            None,
+        )
+        .unwrap();
+        (bytes, batch)
+    }
+
+    #[rstest]
+    fn deduplication_budgets_the_replacement_while_the_source_is_live() {
+        let values: ArrayRef = Arc::new(Int64Array::from(vec![22, 22, 11]));
+        let batch = RecordBatch::try_from_iter([("value", values)]).unwrap();
+        let input_size = batch.get_array_memory_size();
+        let mut too_small = input_size;
+        let mut sufficient = input_size * 2;
+        let expected_values: ArrayRef = Arc::new(Int64Array::from(vec![22, 11]));
+        let expected = RecordBatch::try_from_iter([("value", expected_values)]).unwrap();
+
+        let error = deduplicate_record_batches(vec![batch.clone()], &mut too_small).unwrap_err();
+        let result = deduplicate_record_batches(vec![batch], &mut sufficient).unwrap();
+
+        assert!(matches!(
+            error.downcast_ref(),
+            Some(CatalogReadError::DecodedSize {
+                kind: "Parquet consolidation transform"
+            })
+        ));
+        assert_eq!(
+            sufficient,
+            input_size * 3 - result[0].get_array_memory_size()
+        );
+        assert_eq!(result, [expected]);
+    }
+
+    #[rstest]
+    fn consolidation_sort_budgets_the_copy_and_preserves_timestamp_ties() {
+        let first = timestamped_batch(vec![22, 11], vec![8, 9]);
+        let second = timestamped_batch(vec![22, 33], vec![10, 11]);
+        let input_size = first.get_array_memory_size() + second.get_array_memory_size();
+        let expected = timestamped_batch(vec![11, 22, 22, 33], vec![9, 8, 10, 11]);
+
+        let error = sort_consolidation_batches(vec![first.clone(), second.clone()], 0).unwrap_err();
+        let sorted = sort_consolidation_batches(vec![first, second], input_size * 2).unwrap();
+
+        assert!(matches!(
+            error.downcast_ref(),
+            Some(CatalogReadError::DecodedSize {
+                kind: "Parquet consolidation transform"
+            })
+        ));
+        assert_eq!(sorted, [expected]);
+    }
+
+    #[rstest]
+    fn consolidation_sort_charges_indices_while_copying_the_batch() {
+        let batch = timestamped_batch(vec![22, 11], vec![8, 9]);
+        let available = batch.get_array_memory_size();
+
+        let error = sort_consolidation_batches(vec![batch], available).unwrap_err();
+
+        assert!(matches!(
+            error.downcast_ref(),
+            Some(CatalogReadError::DecodedSize {
+                kind: "Parquet consolidation transform"
+            })
+        ));
+    }
+
+    fn timestamped_batch(timestamps: Vec<u64>, values: Vec<i64>) -> RecordBatch {
+        let timestamps: ArrayRef = Arc::new(UInt64Array::from(timestamps));
+        let values: ArrayRef = Arc::new(Int64Array::from(values));
+        RecordBatch::try_from_iter([("ts_init", timestamps), ("value", values)]).unwrap()
+    }
+
+    #[rstest]
+    #[case::missing_length(
+        RecordingStore::without_head_length(),
+        "failed to verify consolidation source identity before publication"
+    )]
+    #[case::missing_head_etag(
+        RecordingStore::without_head_etag(),
+        "Cannot verify consolidation source identity before publication"
+    )]
+    #[case::missing_etag_and_version(
+        RecordingStore::without_etag(),
+        "Consolidation source data/first.parquet has no strong ETag or object version"
+    )]
+    #[tokio::test]
+    async fn consolidation_rejects_sources_recovery_cannot_verify(
+        #[case] recording: RecordingStore,
+        #[case] expected: &str,
+    ) {
+        let store = Arc::new(recording);
+        let first = ObjectPath::from("data/first.parquet");
+        let second = ObjectPath::from("data/second.parquet");
+        let target = ObjectPath::from("data/target.parquet");
+        let (bytes, _) = parquet_fixture();
+        store.put(&first, bytes.clone().into()).await.unwrap();
+        store.put(&second, bytes.into()).await.unwrap();
+
+        let error = consolidate_parquet_files_from_object_store(
+            store.clone(),
+            vec![first.clone(), second.clone()],
+            &target,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap_err();
+        let mut locations = store
+            .list(None)
+            .map_ok(|meta| meta.location)
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        locations.sort();
+
+        assert_eq!(error.to_string(), expected);
+        assert_eq!(locations, [first, second]);
+    }
+
+    #[rstest]
+    #[case::head_size(RecordingStore::default(), true)]
+    #[case::suffix_size(RecordingStore::without_head_length(), false)]
+    #[case::head_without_etag(RecordingStore::without_head_etag(), true)]
+    #[tokio::test]
+    async fn catalog_bounds_read_parquet_metadata_using_only_footer_ranges(
+        #[case] recording: RecordingStore,
+        #[case] head_has_size: bool,
+    ) {
+        let path = ObjectPath::from("data.parquet");
+        let (bytes, _) = parquet_fixture();
+        let size = bytes.len() as u64;
+        let tail_start = size - PARQUET_TAIL_BYTES;
+        let tail = FooterTail::try_from(&bytes[usize::try_from(tail_start).unwrap()..]).unwrap();
+        let footer_start = tail_start - tail.metadata_length() as u64;
+        let tail_range = if head_has_size {
+            GetRange::Bounded(tail_start..size)
+        } else {
+            GetRange::Suffix(PARQUET_TAIL_BYTES)
+        };
+
+        let store = Arc::new(recording);
+        store.put(&path, bytes.into()).await.unwrap();
+
+        let result = min_max_from_parquet_metadata_object_store(store.clone(), &path, "value")
+            .await
+            .unwrap();
+
+        assert_eq!(result, (11, 22));
+        assert_eq!(
+            store.reads(),
+            [
+                (path.clone(), true, None),
+                (path.clone(), false, Some(tail_range)),
+                (
+                    path,
+                    false,
+                    Some(GetRange::Bounded(footer_start..tail_start))
+                ),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn catalog_bounds_reject_parquet_before_body_request() {
+        let path = ObjectPath::from("data.parquet");
+        let size = MAX_CATALOG_DATA_BYTES + 1;
+        let store = Arc::new(RecordingStore::with_reported_size(path.clone(), size));
+        let (bytes, _) = parquet_fixture();
+        store.put(&path, bytes.into()).await.unwrap();
+
+        let error = read_parquet_from_object_store(store.clone(), &path)
+            .await
+            .unwrap_err();
+
+        assert!(
+            matches!(error.downcast_ref(), Some(CatalogReadError::Size { kind: "Parquet object", size: actual, limit: MAX_CATALOG_DATA_BYTES }) if *actual == size)
+        );
+        assert_eq!(store.reads(), [(path, true, None)]);
+    }
+
+    #[tokio::test]
+    async fn catalog_bounds_consolidation_stops_before_reading_a_source_over_the_remaining_budget()
+    {
+        let first = ObjectPath::from("data/first.parquet");
+        let second = ObjectPath::from("data/second.parquet");
+        let target = ObjectPath::from("data/target.parquet");
+        let (bytes, _) = parquet_fixture();
+        let remaining = MAX_CATALOG_DATA_BYTES - bytes.len() as u64;
+
+        let store = Arc::new(RecordingStore::with_reported_size(
+            second.clone(),
+            remaining + 1,
+        ));
+
+        store.put(&first, bytes.clone().into()).await.unwrap();
+        store.put(&second, bytes.into()).await.unwrap();
+
+        let error = consolidate_parquet_files_from_object_store(
+            store.clone(),
+            vec![first.clone(), second.clone()],
+            &target,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap_err();
+        let mut locations = store
+            .list(None)
+            .map_ok(|meta| meta.location)
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        locations.sort();
+
+        assert!(
+            matches!(error.downcast_ref(), Some(CatalogReadError::Size { kind: "Parquet consolidation input", size, limit }) if *size == remaining + 1 && *limit == remaining)
+        );
+        assert_eq!(locations, [first.clone(), second.clone()]);
+        assert_eq!(
+            store.reads(),
+            [
+                (first.clone(), true, None),
+                (first, false, None),
+                (second, true, None)
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn catalog_bounds_malformed_parquet_reports_parse_context() {
+        let path = ObjectPath::from("data.parquet");
+        let store = Arc::new(RecordingStore::default());
+        store.put(&path, b"invalid".to_vec().into()).await.unwrap();
+
+        let error = read_parquet_from_object_store(store, &path)
+            .await
+            .unwrap_err();
+
+        assert_eq!(error.to_string(), "failed to parse Parquet object");
+        assert!(
+            error
+                .downcast_ref::<parquet::errors::ParquetError>()
+                .is_some()
+        );
+    }
 
     #[rstest]
     #[tokio::test]

@@ -90,7 +90,7 @@ const INSTRUMENT_REFRESH_INTERVAL: Duration = Duration::from_secs(60);
 
 /// dYdX data client for live market data streaming and historical data requests.
 ///
-/// This client integrates with the Nautilus DataEngine to provide:
+/// This client integrates with the Nautilus `DataEngine` to provide:
 /// - Real-time market data via WebSocket subscriptions
 /// - Historical data via REST API requests
 /// - Automatic instrument discovery and caching
@@ -1280,7 +1280,7 @@ impl DataClient for DydxDataClient {
 }
 
 impl DydxDataClient {
-    /// Returns a cached instrument by InstrumentId.
+    /// Returns a cached instrument by `InstrumentId`.
     #[must_use]
     pub fn get_instrument(&self, instrument_id: &InstrumentId) -> Option<InstrumentAny> {
         self.instrument_cache.get(instrument_id)
@@ -1311,7 +1311,7 @@ impl DydxDataClient {
             .or_insert_with(|| OrderBook::new(instrument_id, book_type));
     }
 
-    /// Returns the BarType for a given WebSocket candle topic.
+    /// Returns the `BarType` for a given WebSocket candle topic.
     #[must_use]
     pub fn get_bar_type_for_topic(&self, topic: &str) -> Option<BarType> {
         self.bar_type_mappings.load().get(topic).copied()

@@ -140,11 +140,11 @@ pub struct UserOrderUpdate {
 /// Nautilus-typed messages produced by the feed handler.
 #[derive(Clone, Debug)]
 pub enum NautilusWsMessage {
-    /// Trade tick from market_trades channel.
+    /// Trade tick from `market_trades` channel.
     Trade(TradeTick),
     /// Quote tick from ticker channel.
     Quote(QuoteTick),
-    /// Order book deltas from l2_data channel.
+    /// Order book deltas from `l2_data` channel.
     Deltas(OrderBookDeltas),
     /// Bar from candles channel.
     Bar(Bar),

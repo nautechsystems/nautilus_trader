@@ -32,9 +32,7 @@ use super::{to_pykey_err, to_pyvalue_err};
 ///
 /// Returns an error if the key is missing or value extraction fails.
 pub fn get_required_string(dict: &Bound<'_, PyDict>, key: &str) -> PyResult<String> {
-    dict.get_item(key)?
-        .ok_or_else(|| to_pykey_err(format!("Missing required key: {key}")))?
-        .extract()
+    get_required::<String>(dict, key)
 }
 
 /// Extracts a required value from a Python dictionary.

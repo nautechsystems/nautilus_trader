@@ -564,7 +564,7 @@ fn collision_engine() -> (OrderMatchingEngine, Rc<RefCell<Cache>>, VenueOrderId)
         AccountType::Margin,
         Rc::new(RefCell::new(VirtualClock::new())),
         Rc::clone(&cache),
-        Default::default(),
+        OrderMatchingEngineConfig::default(),
     );
 
     (engine, cache, venue_order_id)

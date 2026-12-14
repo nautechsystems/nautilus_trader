@@ -34,7 +34,7 @@ use nautilus_betfair::{
             METHOD_LIST_CURRENT_ORDERS, METHOD_LIST_EVENTS, METHOD_LIST_MARKET_CATALOGUE,
             METHOD_PLACE_ORDERS, METHOD_REPLACE_ORDERS,
         },
-        parse::{make_customer_order_ref, make_customer_order_ref_legacy, parse_betfair_timestamp},
+        parse::{make_customer_order_ref, parse_betfair_timestamp},
     },
     config::BetfairExecutionClientConfig,
     execution::BetfairExecutionClient,
@@ -3709,8 +3709,8 @@ async fn test_open_only_ambiguous_reference_preserves_known_bet_accounting(
     });
 
     let reference = "12345678901234567890123456789012";
-    let first = format!("{reference}-first");
-    let second = format!("{reference}-second");
+    let first = format!("first-{reference}");
+    let second = format!("second-{reference}");
     let instrument_id = "1.179082386-235.BETFAIR";
     add_order_to_cache(
         &cache,
@@ -5410,6 +5410,76 @@ async fn test_query_order_emits_order_status_report() {
 
 #[rstest]
 #[tokio::test]
+async fn test_query_order_ignores_bet_owned_by_another_order_with_same_reference() {
+    let (addr, state) = start_mock_http().await;
+    let (stream_port, listener) = start_mock_stream().await;
+    let (mut client, mut rx, _data_rx, cache) = create_test_execution_client(addr, stream_port);
+    let (server_done_tx, server_done_rx) = tokio::sync::oneshot::channel();
+
+    let server = tokio::spawn(async move {
+        let (_reader, _writer) = accept_and_activate(&listener).await;
+        let _ = server_done_rx.await;
+    });
+
+    let reference = "12345678901234567890123456789012";
+    let restored_id = format!("{reference}-restored");
+    let client_order_id = format!("current-{reference}");
+    let instrument_id = "1.179082386-235.BETFAIR";
+    add_order_to_cache(
+        &cache,
+        make_accepted_test_order(instrument_id, &restored_id, "restored-bet", "2.50", "10"),
+    );
+    add_order_to_cache(
+        &cache,
+        make_accepted_test_order(instrument_id, &client_order_id, "current-bet", "3.00", "8"),
+    );
+    connect_execution_ready(&mut client).await;
+
+    while rx.try_recv().is_ok() {}
+
+    let restored = current_order_leg("restored-bet", reference, 10.0, 2.0, 8.0, 2.5);
+    let current = current_order_leg("current-bet", reference, 8.0, 3.0, 0.0, 3.0);
+    *state.betting_current_orders.lock() = Some(vec![restored, current.clone()]);
+
+    let command = QueryOrder::new(
+        TraderId::from("TESTER-001"),
+        Some(*BETFAIR_CLIENT_ID),
+        StrategyId::from("S-001"),
+        InstrumentId::from(instrument_id),
+        ClientOrderId::from(client_order_id.as_str()),
+        Some(VenueOrderId::from("current-bet")),
+        UUID4::new(),
+        UnixNanos::default(),
+        None,
+        None,
+    );
+
+    client.query_order(command).unwrap();
+    let event = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+
+    let ExecutionEvent::Report(ExecutionReport::Order(report)) = event else {
+        panic!("expected the queried order report, was {event:?}");
+    };
+
+    let current = serde_json::from_value(current).unwrap();
+    let mut expected =
+        parse_current_order_report(&current, AccountId::from("BETFAIR-001"), report.ts_init)
+            .unwrap();
+    expected.report_id = report.report_id;
+    expected.client_order_id = Some(ClientOrderId::from(client_order_id.as_str()));
+
+    assert_eq!(*report, expected);
+
+    client.disconnect().await.unwrap();
+    let _ = server_done_tx.send(());
+    server.await.unwrap();
+}
+
+#[rstest]
+#[tokio::test]
 async fn test_query_order_resolves_terminal_replacement_once() {
     let (addr, state) = start_mock_http().await;
     let (stream_port, listener) = start_mock_stream().await;
@@ -5546,8 +5616,6 @@ async fn test_query_order_resolves_terminal_replacement_once() {
 async fn test_query_order_no_match_emits_nothing() {
     let (addr, state) = start_mock_http().await;
 
-    // Empty response: none of the lookups (ref, legacy ref, bet_id) return
-    // any orders, so query_order must log-and-skip without emitting.
     let fixture = load_fixture("rest/list_current_orders_empty.json");
     let v: Value = serde_json::from_str(&fixture).unwrap();
     state
@@ -5573,13 +5641,17 @@ async fn test_query_order_no_match_emits_nothing() {
         .is_ok()
     {}
 
+    let client_order_id = "O-20260418-550e8400-e29b-41d4-a716-446655440000";
+    let expected_bet_lookup = serde_json::json!({"betIds": ["missing-bet"]});
+    state.betting_request_params.lock().clear();
+
     let cmd = QueryOrder::new(
         TraderId::from("TESTER-001"),
         Some(*BETFAIR_CLIENT_ID),
         StrategyId::from("S-001"),
         InstrumentId::from("1.180575118-39980.BETFAIR"),
-        ClientOrderId::from("O-20260418-MISS"),
-        None,
+        ClientOrderId::from(client_order_id),
+        Some(VenueOrderId::from("missing-bet")),
         UUID4::new(),
         UnixNanos::default(),
         None,
@@ -5587,6 +5659,17 @@ async fn test_query_order_no_match_emits_nothing() {
     );
 
     client.query_order(cmd).unwrap();
+
+    wait_for_mock_state(&state, "Bet ID lookup", |state| {
+        state
+            .betting_request_params
+            .lock()
+            .iter()
+            .any(|(method, params)| {
+                method == METHOD_LIST_CURRENT_ORDERS && params == &expected_bet_lookup
+            })
+    })
+    .await;
 
     // Nothing should be emitted. Give the spawned task time to run and
     // confirm no Report event lands.
@@ -5601,6 +5684,20 @@ async fn test_query_order_no_match_emits_nothing() {
     assert!(
         !report_seen,
         "query_order should not emit a report when no orders match",
+    );
+    let requests: Vec<_> = state
+        .betting_request_params
+        .lock()
+        .iter()
+        .filter(|(method, _)| method == METHOD_LIST_CURRENT_ORDERS)
+        .map(|(_, params)| params.clone())
+        .collect();
+    assert_eq!(
+        requests,
+        [
+            serde_json::json!({"customerOrderRefs": [make_customer_order_ref(client_order_id)]}),
+            expected_bet_lookup,
+        ]
     );
 
     client.disconnect().await.unwrap();
@@ -5638,7 +5735,7 @@ fn make_submit_order_list_cmd(
 }
 
 /// `submit_order_list` with the batch-success fixture must emit
-/// OrderSubmitted + OrderAccepted for every leg, with each leg's
+/// `OrderSubmitted` + `OrderAccepted` for every leg, with each leg's
 /// venue order id taken from the matching instruction report.
 #[rstest]
 #[tokio::test]
@@ -5743,7 +5840,7 @@ async fn test_submit_order_list_success_emits_accepted_for_each_leg() {
 }
 
 /// `submit_order_list` with a partial-failure fixture must emit
-/// OrderAccepted for the success leg and OrderRejected for the failure leg.
+/// `OrderAccepted` for the success leg and `OrderRejected` for the failure leg.
 #[rstest]
 #[tokio::test]
 async fn test_submit_order_list_partial_failure_emits_mixed_events() {
@@ -5867,7 +5964,7 @@ fn make_batch_cancel_cmd(
 }
 
 /// A batch-cancel that succeeds for every leg must not emit any
-/// CancelRejected events; the venue acknowledges via the OCM stream.
+/// `CancelRejected` events; the venue acknowledges via the OCM stream.
 #[rstest]
 #[tokio::test]
 async fn test_batch_cancel_orders_success_no_rejected_events() {
@@ -6009,7 +6106,7 @@ async fn test_batch_cancel_orders_splits_more_than_sixty_instructions() {
     server.await.unwrap();
 }
 
-/// A mixed per-item batch result must emit CancelRejected for the explicit
+/// A mixed per-item batch result must emit `CancelRejected` for the explicit
 /// failing leg only, leaving the successful leg alone.
 #[rstest]
 #[tokio::test]
@@ -6320,7 +6417,7 @@ async fn test_batch_cancel_orders_missing_venue_id_emits_no_rejected_locally() {
 }
 
 /// A modify with quantity reduction (no price change) must succeed without
-/// emitting a ModifyRejected; the venue acknowledges via the OCM stream.
+/// emitting a `ModifyRejected`; the venue acknowledges via the OCM stream.
 #[rstest]
 #[tokio::test]
 async fn test_modify_order_quantity_reduction_does_not_reject() {
@@ -6561,15 +6658,15 @@ async fn test_ocm_multiple_incremental_fills_emits_one_report_per_step() {
 
     client.connect().await.unwrap();
 
-    while rx.try_recv().is_ok() {}
-
     let mut fill_reports = 0;
 
     for _ in 0..20 {
         match tokio::time::timeout(Duration::from_secs(3), rx.recv()).await {
-            Ok(Some(ExecutionEvent::Report(ExecutionReport::Fill(_)))) => {
-                fill_reports += 1;
-                if fill_reports >= 3 {
+            Ok(Some(ExecutionEvent::Report(ExecutionReport::OrderWithFills(_, fills)))) => {
+                assert_eq!(fills.len(), 1);
+                fill_reports += fills.len();
+
+                if fill_reports == 3 {
                     break;
                 }
             }
@@ -6619,13 +6716,11 @@ async fn test_ocm_duplicate_frame_dedupes_fill_report() {
 
     client.connect().await.unwrap();
 
-    while rx.try_recv().is_ok() {}
-
     let mut fill_reports = 0;
 
     while let Ok(Some(event)) = tokio::time::timeout(Duration::from_secs(2), rx.recv()).await {
-        if matches!(event, ExecutionEvent::Report(ExecutionReport::Fill(_))) {
-            fill_reports += 1;
+        if let ExecutionEvent::Report(ExecutionReport::OrderWithFills(_, fills)) = event {
+            fill_reports += fills.len();
         }
     }
 
@@ -7030,7 +7125,7 @@ async fn test_modify_order_quantity_increase_denied() {
 
 /// A handicap-bearing instrument id (e.g. `1.M-S-1.5.BETFAIR`) must round-trip
 /// the handicap into the place instruction so Betfair routes to the correct
-/// runner (handicap markets are keyed by selection_id + handicap).
+/// runner (handicap markets are keyed by `selection_id` + handicap).
 #[rstest]
 #[tokio::test]
 async fn test_submit_order_with_handicap_includes_handicap_in_instruction() {
@@ -8585,7 +8680,7 @@ async fn test_generate_order_status_reports_recovers_from_no_session(
     client.disconnect().await.unwrap();
 }
 
-/// `generate_fill_reports` has its own copy of the NO_SESSION recovery
+/// `generate_fill_reports` has its own copy of the `NO_SESSION` recovery
 /// branch (`execution.rs:1311`). The duplicated logic means a regression in
 /// only the fill-reports path could pass while the order-status-reports test
 /// still goes green; cover it with the same one-shot setup.
@@ -8659,7 +8754,7 @@ async fn test_generate_fill_reports_recovers_from_no_session(#[values(false, tru
 }
 
 /// `query_order` runs through `list_current_orders_with_retry`
-/// (`execution.rs:2522`), which is the third copy of the NO_SESSION recovery
+/// (`execution.rs:2522`), which is the third copy of the `NO_SESSION` recovery
 /// branch. Verify that path also recovers transparently.
 #[rstest]
 #[tokio::test]
@@ -8762,7 +8857,7 @@ async fn test_query_order_recovers_from_no_session() {
 /// Replace-flow reconciliation: after a successful `replaceOrders`, the OCM
 /// will publish a cancel for the *old* bet id (Betfair models a price modify
 /// as cancel-old + place-new). The handler must recognize that cancel as part
-/// of the replace and suppress it; emitting a CancelRejected or Canceled
+/// of the replace and suppress it; emitting a `CancelRejected` or Canceled
 /// here would make the strategy think its order was killed even though a
 /// fresh bet has just been placed.
 #[rstest]
@@ -9682,12 +9777,7 @@ async fn test_open_only_refreshes_same_reference_for_successive_pending_replacem
 
     let instrument_id = "1.179082386-235.BETFAIR";
     let client_order_id = "O-20261004-550e8400-e29b-41d4-a716-446655440000";
-    let mut references = [
-        make_customer_order_ref(client_order_id),
-        make_customer_order_ref_legacy(client_order_id),
-    ];
-    references.sort();
-    assert_ne!(references[0], references[1]);
+    let reference = make_customer_order_ref(client_order_id);
     add_order_to_cache(
         &cache,
         make_accepted_test_order(instrument_id, client_order_id, "same-ref-a", "2.50", "10"),
@@ -9705,15 +9795,14 @@ async fn test_open_only_refreshes_same_reference_for_successive_pending_replacem
     )
     .await;
 
-    let predecessor = current_order_leg("same-ref-a", &references[0], 10.0, 4.0, 0.0, 2.5);
-    let current = current_order_leg("same-ref-b", &references[0], 6.0, 2.0, 4.0, 3.0);
+    let predecessor = current_order_leg("same-ref-a", &reference, 10.0, 4.0, 0.0, 2.5);
+    let current = current_order_leg("same-ref-b", &reference, 6.0, 2.0, 4.0, 3.0);
     state.betting_response_sequences.lock().insert(
         METHOD_LIST_CURRENT_ORDERS.to_string(),
         VecDeque::from([
             serde_json::json!({"currentOrders": [current.clone()], "moreAvailable": false}),
             serde_json::json!({"currentOrders": [predecessor.clone()], "moreAvailable": false}),
             serde_json::json!({"currentOrders": [current], "moreAvailable": false}),
-            serde_json::json!({"currentOrders": [], "moreAvailable": false}),
         ]),
     );
     *state.betting_current_orders.lock() = Some(vec![predecessor.clone()]);
@@ -9722,7 +9811,7 @@ async fn test_open_only_refreshes_same_reference_for_successive_pending_replacem
     let gate = MockResponseGate {
         method: METHOD_LIST_CURRENT_ORDERS.to_string(),
         waiters: Arc::new(AtomicUsize::new(0)),
-        semaphore: Arc::new(tokio::sync::Semaphore::new(3)),
+        semaphore: Arc::new(tokio::sync::Semaphore::new(2)),
     };
 
     *state.betting_response_gate.lock() = Some(gate.clone());
@@ -9732,16 +9821,16 @@ async fn test_open_only_refreshes_same_reference_for_successive_pending_replacem
         .open_only(true)
         .build()
         .unwrap();
-    let previous = current_order_leg("same-ref-b", &references[0], 6.0, 2.0, 0.0, 3.0);
-    let successor = current_order_leg("same-ref-c", &references[0], 4.0, 1.0, 0.0, 4.0);
+    let previous = current_order_leg("same-ref-b", &reference, 6.0, 2.0, 0.0, 3.0);
+    let successor = current_order_leg("same-ref-c", &reference, 4.0, 1.0, 0.0, 4.0);
 
     let resolving = {
         let pending = generate_test_order_reports(&client, &command, worker);
         tokio::pin!(pending);
         tokio::select! {
-            result = &mut pending => panic!("second reference request was not gated: {result:?}"),
-            () = wait_for_mock_state(&state, "second reference query blocked after stale successor", |_| {
-                gate.waiters.load(Ordering::Relaxed) == 4
+            result = &mut pending => panic!("reference request was not gated: {result:?}"),
+            () = wait_for_mock_state(&state, "reference query with stale successor blocked", |_| {
+                gate.waiters.load(Ordering::Relaxed) == 3
             }) => {}
         }
         let requests: Vec<_> = state
@@ -9756,8 +9845,7 @@ async fn test_open_only_refreshes_same_reference_for_successive_pending_replacem
             vec![
                 serde_json::json!({"orderProjection": "EXECUTABLE", "marketIds": ["1.179082386"]}),
                 serde_json::json!({"orderProjection": "ALL", "betIds": ["same-ref-a"]}),
-                serde_json::json!({"orderProjection": "ALL", "customerOrderRefs": [references[0]]}),
-                serde_json::json!({"orderProjection": "ALL", "customerOrderRefs": [references[1]]}),
+                serde_json::json!({"orderProjection": "ALL", "customerOrderRefs": [reference]}),
             ]
         );
 
@@ -9773,7 +9861,7 @@ async fn test_open_only_refreshes_same_reference_for_successive_pending_replacem
         unmatched["sr"] = Value::from(4);
         unmatched["avp"] = Value::from(3.0);
         unmatched["side"] = Value::from("L");
-        unmatched["rfo"] = Value::from(references[0].clone());
+        unmatched["rfo"] = Value::from(reference.clone());
         ocm_tx.send(replacement.to_string()).unwrap();
         let event = tokio::time::timeout(Duration::from_secs(5), rx.recv())
             .await
@@ -9836,10 +9924,9 @@ async fn test_open_only_refreshes_same_reference_for_successive_pending_replacem
         .filter(|(method, _)| method == METHOD_LIST_CURRENT_ORDERS)
         .map(|(_, params)| params.clone())
         .collect();
-    assert_eq!(requests.len(), 6);
-    assert_eq!(requests[4], requests[2]);
-    assert_eq!(requests[5], requests[3]);
-    assert_eq!(gate.waiters.load(Ordering::Relaxed), 4);
+    assert_eq!(requests.len(), 4);
+    assert_eq!(requests[3], requests[2]);
+    assert_eq!(gate.waiters.load(Ordering::Relaxed), 3);
 
     let repeated = generate_test_order_reports(&client, &command, worker)
         .await
@@ -11008,7 +11095,7 @@ async fn test_submit_limit_at_the_close_sends_limit_on_close_payload() {
     server.await.unwrap();
 }
 
-/// A Market AtTheClose order must serialize as a `marketOnCloseOrder` (BSP)
+/// A Market `AtTheClose` order must serialize as a `marketOnCloseOrder` (BSP)
 /// with the order quantity used as `liability`, not as a regular limit.
 #[rstest]
 #[tokio::test]
@@ -11071,7 +11158,7 @@ async fn test_submit_order_market_on_close_sends_bsp_instruction() {
 }
 
 /// A submit failure that is "ambiguous" (5xx, network error, timeout) leaves
-/// the order in SUBMITTED rather than emitting OrderRejected, because the
+/// the order in SUBMITTED rather than emitting `OrderRejected`, because the
 /// venue may have processed the order and OCM will reconcile it.
 #[rstest]
 #[tokio::test]
@@ -11231,15 +11318,16 @@ async fn test_ocm_duplicate_terminal_event_is_deduped() {
 
     client.connect().await.unwrap();
 
-    while rx.try_recv().is_ok() {}
-
     let mut order_status_reports = 0;
     let mut fill_reports = 0;
 
     while let Ok(Some(event)) = tokio::time::timeout(Duration::from_secs(2), rx.recv()).await {
         match event {
             ExecutionEvent::Report(ExecutionReport::Order(_)) => order_status_reports += 1,
-            ExecutionEvent::Report(ExecutionReport::Fill(_)) => fill_reports += 1,
+            ExecutionEvent::Report(ExecutionReport::OrderWithFills(_, fills)) => {
+                order_status_reports += 1;
+                fill_reports += fills.len();
+            }
             _ => {}
         }
     }

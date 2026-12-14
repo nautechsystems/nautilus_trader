@@ -22,8 +22,8 @@ use pyo3::{prelude::*, types::PyDict};
 
 use crate::data::DataType;
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl DataType {
     /// Represents a data type including metadata.
     #[new]
@@ -38,6 +38,7 @@ impl DataType {
             None => None,
             Some(d) => pydict_to_params(py, &d)?,
         };
+
         Self::try_new(type_name, params, identifier).map_err(to_pyvalue_err)
     }
 

@@ -19,8 +19,8 @@ use pyo3::prelude::*;
 
 use crate::factories::{BybitDataClientFactory, BybitExecutionClientFactory};
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl BybitDataClientFactory {
     /// Factory for creating Bybit data clients.
     #[new]
@@ -34,8 +34,8 @@ impl BybitDataClientFactory {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl BybitExecutionClientFactory {
     /// Factory for creating Bybit execution clients.
     #[new]

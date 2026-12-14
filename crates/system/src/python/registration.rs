@@ -15,23 +15,19 @@
 
 //! Registration of Python actors, strategies, controllers, and execution algorithms.
 //!
-//! Every Python component reaches the trader through one of the `add_python_*` methods here, so the
+//! Every Python component reaches the trader through a registration method in this module, so the
 //! sequence each component needs (component clock, register, global registries, lifecycle tracking)
 //! is expressed once. Registering in the global registries retains the component's Python wrapper,
-//! so a caller of that path cannot forget the wrapper. A [`PyExecutionAlgorithm`] registers through
-//! the native path instead, so [`Trader::add_py_execution_algorithm_instance`] retains its wrapper
-//! directly and is the only place that has to.
+//! so a caller of that path cannot forget the wrapper. The component and actor registries hold each
+//! component's shared inner state, the same allocation its Python facade uses.
 
 use std::{cell::RefCell, collections::HashMap, rc::Rc};
 
 use nautilus_common::{
-    actor::{DataActorNative, data_actor::ImportableActorConfig},
-    python::{
-        actor::{
-            PyDataActor, PyDataActorInner, prepare_python_actor,
-            register_python_exec_algorithm_endpoint,
-        },
-        wrappers::retain_python_wrapper,
+    actor::data_actor::ImportableActorConfig,
+    python::actor::{
+        PyDataActor, PyDataActorInner, prepare_python_actor,
+        register_python_exec_algorithm_endpoint,
     },
 };
 use nautilus_model::identifiers::{
@@ -40,7 +36,7 @@ use nautilus_model::identifiers::{
 use nautilus_trading::{
     ImportableControllerConfig, ImportableStrategyConfig,
     python::{
-        algorithm::PyExecutionAlgorithm,
+        algorithm::{PyExecutionAlgorithm, PyExecutionAlgorithmInner},
         strategy::{PyStrategy, PyStrategyInner},
     },
 };
@@ -222,8 +218,8 @@ impl Trader {
 
             // Mirrors the native path: a configured ID is kept, otherwise the runtime class name
             // takes the configured order ID tag, or the next unused numeric tag
-            let runtime_order_id_tag = py_strategy_ref.order_id_tag();
-            let strategy_id = if let Some(strategy_id) = py_strategy_ref.configured_strategy_id() {
+            let runtime_order_id_tag = py_strategy_ref.order_id_tag()?;
+            let strategy_id = if let Some(strategy_id) = py_strategy_ref.configured_strategy_id()? {
                 strategy_id
             } else {
                 let order_id_tag = normalize_order_id_tag(runtime_order_id_tag.as_deref())
@@ -242,7 +238,7 @@ impl Trader {
             py_strategy_ref.set_strategy_id(strategy_id)?;
             py_strategy_ref.set_python_instance(bound)?;
 
-            Ok(py_strategy_ref.strategy_id())
+            Ok(py_strategy_ref.strategy_id()?)
         })?;
 
         // Rejected here as well as on commit so a caller which acts between the two phases, such
@@ -268,7 +264,7 @@ impl Trader {
                 .extract::<PyRef<PyStrategy>>()
                 .map_err(Into::<PyErr>::into)
                 .map_err(|e| anyhow::anyhow!("Failed to extract PyStrategy: {e}"))?
-                .strategy_id())
+                .strategy_id()?)
         })?;
 
         let component_id = ComponentId::from(strategy_id);
@@ -310,7 +306,7 @@ impl Trader {
 
             log::debug!(
                 "Internal PyStrategy registered: {}",
-                py_strategy_ref.is_registered()
+                py_strategy_ref.is_registered()?
             );
 
             Ok(())
@@ -330,19 +326,20 @@ impl Trader {
 
     /// Adds a constructed [`PyExecutionAlgorithm`] instance to the trader.
     ///
-    /// `wrapper` is the Python object which owns `algorithm`; the trader's registries keep it
-    /// alive for as long as the algorithm stays registered.
+    /// Attach the live Python object with `set_python_instance` before calling. Registration
+    /// retains that object for as long as the algorithm stays registered.
     ///
     /// # Errors
     ///
-    /// Returns an error if the trader already tracks a component under the algorithm's ID, or if
-    /// the algorithm cannot be registered or tracked.
+    /// Returns an error if:
+    /// - The trader already tracks a component under the algorithm's ID.
+    /// - The trader is not `PreInitialized`, `Ready`, or `Stopped`.
+    /// - The algorithm is already registered or has no live Python object attached.
     pub fn add_py_execution_algorithm_instance(
         &mut self,
-        algorithm: PyExecutionAlgorithm,
-        wrapper: &Py<PyAny>,
+        mut algorithm: PyExecutionAlgorithm,
     ) -> anyhow::Result<ExecAlgorithmId> {
-        let exec_algorithm_id = algorithm.exec_algorithm_id();
+        let exec_algorithm_id = algorithm.exec_algorithm_id()?;
 
         // Checked before the shared guard so a same-kind duplicate keeps its own message
         if self.exec_algorithm_ids.contains(&exec_algorithm_id) {
@@ -352,18 +349,38 @@ impl Trader {
         let component_id = ComponentId::from(exec_algorithm_id);
         self.ensure_component_id_available(component_id)?;
 
-        let message_bus = algorithm.core().message_bus();
-        if let Err(e) = self.add_exec_algorithm(algorithm) {
+        if let Err(e) =
+            self.register_py_execution_algorithm_components(&mut algorithm, exec_algorithm_id)
+        {
             // Without this the guard sees the stranded clock and dead-ends this ID until disposal
             self.release_component(component_id);
             return Err(e);
         }
 
-        Python::attach(|py| {
-            retain_python_wrapper(component_id, wrapper.clone_ref(py), message_bus);
-        });
-
+        log::info!(
+            "Registered Python execution algorithm {exec_algorithm_id} with trader {}",
+            self.trader_id
+        );
         Ok(exec_algorithm_id)
+    }
+
+    fn register_py_execution_algorithm_components(
+        &mut self,
+        algorithm: &mut PyExecutionAlgorithm,
+        exec_algorithm_id: ExecAlgorithmId,
+    ) -> anyhow::Result<()> {
+        self.validate_exec_algorithm_registration()?;
+
+        let clock = self.create_component_clock(ComponentId::from(exec_algorithm_id));
+        algorithm.register(
+            self.trader_id,
+            clock,
+            self.cache.clone(),
+            self.portfolio.clone(),
+        )?;
+        algorithm.register_in_global_registries()?;
+
+        self.add_exec_algorithm_id_with_wiring::<PyExecutionAlgorithmInner>(exec_algorithm_id)
     }
 
     /// Adds a constructed Python actor instance to the trader as an execution algorithm.
@@ -439,8 +456,8 @@ impl Trader {
 
             log::debug!(
                 "Internal PyDataActor registered: {}, state: {:?}",
-                py_data_actor_ref.is_registered(),
-                py_data_actor_ref.state()
+                py_data_actor_ref.is_registered()?,
+                py_data_actor_ref.state()?
             );
 
             Ok(())
@@ -650,11 +667,11 @@ fn configure_py_strategy(
     }
 
     if let Some(log_events) = extract_bool_config_attr(config_obj, "log_events") {
-        strategy.set_log_events(log_events);
+        strategy.set_log_events(log_events)?;
     }
 
     if let Some(log_commands) = extract_bool_config_attr(config_obj, "log_commands") {
-        strategy.set_log_commands(log_commands);
+        strategy.set_log_commands(log_commands)?;
     }
 
     Ok(())

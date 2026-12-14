@@ -31,13 +31,13 @@ use crate::common::enums::{
 #[serde(rename_all = "camelCase")]
 #[builder(setter(into, strip_option), build_fn(validate = "Self::validate"))]
 pub struct KrakenFuturesSendOrderParams {
-    /// The symbol of the futures contract (e.g., "PI_XBTUSD").
+    /// The symbol of the futures contract (e.g., `"PI_XBTUSD"`).
     pub symbol: Ustr,
 
     /// The order side: "buy" or "sell".
     pub side: KrakenOrderSide,
 
-    /// The order type: lmt, ioc, post, mkt, stp, take_profit, stop_loss.
+    /// The order type: lmt, ioc, post, mkt, stp, `take_profit`, `stop_loss`.
     pub order_type: KrakenFuturesOrderType,
 
     /// The order size in contracts.
@@ -142,7 +142,7 @@ pub struct KrakenFuturesBatchCancelItem {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub order_id: Option<String>,
 
-    /// The client order ID to cancel (alternative to order_id).
+    /// The client order ID to cancel (alternative to `order_id`).
     #[serde(rename = "cliOrdId", skip_serializing_if = "Option::is_none")]
     pub cli_ord_id: Option<String>,
 }

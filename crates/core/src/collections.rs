@@ -883,6 +883,7 @@ mod tests {
         map.rcu(|m| {
             m.remove(&"a".to_string());
             m.insert("c".to_string(), 3);
+
             if let Some(v) = m.get_mut(&"b".to_string()) {
                 *v = 20;
             }
@@ -1158,7 +1159,7 @@ mod tests {
                 ..ProptestConfig::default()
             })]
 
-            /// AtomicSet matches AHashSet behavior for any sequence of ops.
+            /// `AtomicSet` matches `AHashSet` behavior for any sequence of ops
             #[rstest]
             fn atomic_set_matches_ahashset(ops in proptest::collection::vec(set_op_strategy(), 0..MAX_REFERENCE_OPERATIONS)) {
                 let atomic = AtomicSet::new();
@@ -1198,7 +1199,7 @@ mod tests {
                 }
             }
 
-            /// store() followed by reads yields exactly the stored contents.
+            /// `store()` followed by reads yields exactly the stored contents
             #[rstest]
             fn atomic_set_store_snapshot(items in proptest::collection::vec(any::<u16>(), 0..100)) {
                 let set = AtomicSet::new();
@@ -1256,7 +1257,7 @@ mod tests {
                 }
             }
 
-            /// load() returns a frozen snapshot unaffected by subsequent writes.
+            /// `load()` returns a frozen snapshot unaffected by subsequent writes
             #[rstest]
             fn atomic_set_snapshot_isolation(
                 initial in proptest::collection::vec(any::<u16>(), 1..50),
@@ -1325,7 +1326,7 @@ mod tests {
                 ..ProptestConfig::default()
             })]
 
-            /// AtomicMap matches AHashMap behavior for any sequence of ops.
+            /// `AtomicMap` matches `AHashMap` behavior for any sequence of ops
             #[rstest]
             fn atomic_map_matches_ahashmap(ops in proptest::collection::vec(map_op_strategy(), 0..MAX_REFERENCE_OPERATIONS)) {
                 let atomic = AtomicMap::new();
@@ -1391,7 +1392,7 @@ mod tests {
                 }
             }
 
-            /// store() followed by reads yields exactly the stored contents.
+            /// `store()` followed by reads yields exactly the stored contents
             #[rstest]
             fn atomic_map_store_snapshot(
                 items in proptest::collection::vec((any::<u16>(), any::<u32>()), 0..100),
@@ -1451,7 +1452,7 @@ mod tests {
                 }
             }
 
-            /// load() returns a frozen snapshot unaffected by subsequent writes.
+            /// `load()` returns a frozen snapshot unaffected by subsequent writes
             #[rstest]
             fn atomic_map_snapshot_isolation(
                 initial in proptest::collection::vec((any::<u16>(), any::<u32>()), 1..50),

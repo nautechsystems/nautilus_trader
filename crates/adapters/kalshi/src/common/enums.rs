@@ -41,6 +41,10 @@ use strum::{AsRefStr, Display, EnumIter, EnumString, FromRepr};
 #[strum(ascii_case_insensitive, serialize_all = "lowercase")]
 #[cfg_attr(
     feature = "python",
+    pyo3_stub_gen::derive::gen_stub_pyclass_enum(module = "nautilus_trader.adapters.kalshi")
+)]
+#[cfg_attr(
+    feature = "python",
     pyo3::pyclass(
         eq,
         eq_int,
@@ -48,10 +52,6 @@ use strum::{AsRefStr, Display, EnumIter, EnumString, FromRepr};
         from_py_object,
         rename_all = "SCREAMING_SNAKE_CASE",
     )
-)]
-#[cfg_attr(
-    feature = "python",
-    pyo3_stub_gen::derive::gen_stub_pyclass_enum(module = "nautilus_trader.adapters.kalshi")
 )]
 pub enum KalshiEnvironment {
     /// Production trading environment.

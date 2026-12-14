@@ -195,6 +195,7 @@ mod tests {
     fn test_token_display_with_special_characters() {
         // Test edge case where token names/symbols contain formatting characters
         let chain = Arc::new(chains::ETHEREUM.clone());
+
         let token = Token::new(
             chain,
             "0xA0b86a33E6441b936662bb6B5d1F8Fb0E2b57A5D"

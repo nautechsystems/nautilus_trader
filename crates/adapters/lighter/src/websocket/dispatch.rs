@@ -24,6 +24,7 @@
 use std::{
     collections::VecDeque,
     hash::{BuildHasher, Hasher},
+    num::NonZeroU64,
     sync::{
         Arc, LazyLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -35,7 +36,11 @@ use ahash::{AHashMap, AHashSet, RandomState};
 use anyhow::Context;
 use dashmap::{DashMap, DashSet, mapref::entry::Entry, try_result::TryResult};
 use nautilus_common::messages::execution::ModifyOrder;
-use nautilus_core::{AtomicTime, UUID4, UnixNanos, string::secret::SecretString};
+use nautilus_core::{
+    AtomicTime, UUID4, UnixNanos,
+    datetime::{MILLISECONDS_IN_SECOND, NANOSECONDS_IN_MILLISECOND, SECONDS_IN_DAY},
+    string::secret::SecretString,
+};
 use nautilus_execution::reconciliation::inferred_reconciliation_trade_ids;
 use nautilus_model::{
     enums::{ContingencyType, OrderSide, OrderStatus, OrderType, TimeInForce},
@@ -65,11 +70,11 @@ use crate::{
             LighterAccountOrdersQuery,
         },
     },
-    signing::{auth_token::build_auth_token_for, nonce::NonceManager},
+    signing::{auth_token::build_auth_token_for, nonce::NonceManager, tx::MAX_ORDER_VERSION},
     websocket::parse::{ParsedOrderEvent, parse_ws_order_status_report},
 };
 
-/// Default GTC / Day order lifetime when the caller did not specify an
+/// Default GTC order lifetime when the caller did not specify an
 /// explicit expire-time. The adapter uses an explicit 28-day window because
 /// the venue has rejected `OrderExpiry = -1` in this path with
 /// `21711 invalid expiry`; this matches the upstream venue convention.
@@ -113,7 +118,9 @@ pub(crate) struct OrderIdentity {
 #[derive(Debug, Default)]
 struct OrderIdentityBinding {
     venue_order_id: Option<VenueOrderId>,
+    order_version: Option<NonZeroU64>,
     submission_nonce: Option<i64>,
+    require_venue_order_id: bool,
     external_venue_ids: AHashSet<VenueOrderId>,
     create_resolution: CreateResolution,
     trigger_price: Option<Price>,
@@ -472,6 +479,32 @@ impl OrderIdentity {
         self.binding.lock().venue_order_id
     }
 
+    pub(crate) fn order_version(&self, venue_order_id: VenueOrderId) -> Option<u64> {
+        let binding = self.binding.lock();
+        binding
+            .order_version
+            .filter(|_| binding.venue_order_id == Some(venue_order_id))
+            .map(NonZeroU64::get)
+    }
+
+    pub(crate) fn record_order_version(
+        &self,
+        venue_order_id: VenueOrderId,
+        order_version: Option<u64>,
+    ) -> Option<u64> {
+        let version = order_version
+            .filter(|&version| version <= MAX_ORDER_VERSION)
+            .and_then(NonZeroU64::new)?;
+        let mut binding = self.binding.lock();
+        if binding.venue_order_id != Some(venue_order_id) {
+            return None;
+        }
+
+        let previous = binding.order_version;
+        binding.order_version = previous.max(Some(version));
+        previous.map(NonZeroU64::get)
+    }
+
     pub(crate) fn shares_submission(&self, other: &Self) -> bool {
         let nonce = self.binding.lock().submission_nonce;
         nonce.is_some() && nonce == other.binding.lock().submission_nonce
@@ -486,6 +519,7 @@ impl OrderIdentity {
         if binding.create_resolution == CreateResolution::Rejected {
             return false;
         }
+
         binding.create_resolution = CreateResolution::Confirmed;
         drop(binding);
         !self.accepted_emitted.swap(true, Ordering::AcqRel)
@@ -512,6 +546,7 @@ impl OrderIdentity {
         {
             return false;
         }
+
         binding.create_resolution = CreateResolution::Confirmed;
         true
     }
@@ -532,14 +567,15 @@ impl OrderIdentity {
         {
             return false;
         }
-        binding.create_resolution = CreateResolution::Rejected;
 
+        binding.create_resolution = CreateResolution::Rejected;
         if connection_epoch
             .is_some_and(|(current, expected)| current.load(Ordering::Acquire) != expected)
         {
             binding.create_resolution = CreateResolution::Pending;
             return false;
         }
+
         true
     }
 }
@@ -558,7 +594,7 @@ pub(crate) fn fills_for_order<'a>(
 
 /// In-flight sendTx awaiting a venue response.
 ///
-/// Every signed sendTx (create, cancel, modify, update_leverage) enqueues an
+/// Every signed sendTx (create, cancel, modify, `update_leverage`) enqueues an
 /// entry keyed by the signed `tx_hash`, which the venue echoes in its ACK.
 /// Responses that carry the hash remove their matching entry directly;
 /// responses without one fall back to FIFO-head attribution, so the queue
@@ -572,6 +608,7 @@ pub(crate) struct PendingSendTx {
     pub(crate) kind: PendingSendTxKind,
     pub(crate) submitted_at: UnixNanos,
     pub(crate) nonce: i64,
+    pub(crate) nonce_hold_until: Option<i64>,
     pub(crate) nonce_allocation_id: u64,
     pub(crate) api_key_index: u8,
     pub(crate) tx_hash: String,
@@ -582,7 +619,7 @@ pub(crate) struct PendingSendTx {
 #[derive(Clone, Debug)]
 pub(crate) enum PendingSendTxKind {
     /// Create-order submit. On rejection: emit `OrderRejected`, evict the
-    /// cloid_map slot, and forget the order identity.
+    /// `cloid_map` slot, and forget the order identity.
     Create {
         order: Box<OrderAny>,
         client_order_index: i64,
@@ -612,17 +649,30 @@ pub(crate) enum PendingSendTxKind {
 }
 
 impl PendingSendTxKind {
+    fn ioc_create(&self) -> Option<(&OrderAny, i64)> {
+        let Self::Create {
+            order,
+            client_order_index,
+        } = self
+        else {
+            return None;
+        };
+
+        (!order.is_post_only()
+            && (order.order_type() == OrderType::Market
+                || (order.order_type() == OrderType::Limit
+                    && order.time_in_force() == TimeInForce::Ioc)))
+            .then_some((order.as_ref(), *client_order_index))
+    }
+
     pub(crate) fn is_ioc_create_for(
         &self,
         instrument_id: InstrumentId,
         client_order_id: ClientOrderId,
     ) -> bool {
-        matches!(self, Self::Create { order, .. }
-            if order.instrument_id() == instrument_id
-                && order.client_order_id() == client_order_id
-                && !order.is_post_only()
-                && (order.order_type() == OrderType::Market
-                    || (order.order_type() == OrderType::Limit && order.time_in_force() == TimeInForce::Ioc)))
+        self.ioc_create().is_some_and(|(order, _)| {
+            order.instrument_id() == instrument_id && order.client_order_id() == client_order_id
+        })
     }
 
     pub(crate) fn creates(&self) -> impl Iterator<Item = (&OrderAny, i64)> {
@@ -659,7 +709,7 @@ struct RetiredOrderIdentity {
 }
 
 #[derive(Debug)]
-pub(crate) struct RetiredOrderCache {
+struct RetiredOrderCache {
     inner: Mutex<RetiredOrderCacheInner>,
     capacity: usize,
 }
@@ -700,7 +750,6 @@ impl RetiredOrderCache {
 
         let seq = inner.next_seq;
         inner.next_seq = inner.next_seq.wrapping_add(1);
-
         if let Some((old_index, old_venue_order_id)) = inner.by_cloid.get(&cloid).copied()
             && (old_index, old_venue_order_id) != binding
         {
@@ -725,9 +774,9 @@ impl RetiredOrderCache {
             inner.by_cloid.remove(&old.cloid);
             inner.publications.remove(&old.cloid);
         }
+
         inner.by_cloid.insert(cloid, binding);
         inner.queue.push_back((index, venue_order_id, seq));
-
         while inner.queue.len() > self.capacity
             && let Some((old_index, old_venue_order_id, old_seq)) = inner.queue.pop_front()
         {
@@ -735,6 +784,7 @@ impl RetiredOrderCache {
                 if bindings.get(&old_venue_order_id).map(|(_, seq)| *seq) != Some(old_seq) {
                     return None;
                 }
+
                 let (old, _) = bindings.remove(&old_venue_order_id)?;
                 Some((old.cloid, bindings.is_empty()))
             });
@@ -876,6 +926,7 @@ struct PendingCancel {
 struct PendingModify {
     command_id: UUID4,
     shape: Option<OrderShapeSnapshot>,
+    order_version: Option<u64>,
     submission: Option<(u64, i64)>,
     transaction: Option<PendingSendTx>,
     executed: bool,
@@ -971,7 +1022,7 @@ impl DeferredOrderEvents {
 }
 
 #[derive(Debug)]
-pub(crate) struct TradeDedupCache {
+struct TradeDedupCache {
     inner: Mutex<TradeDedupCacheInner>,
     capacity: usize,
 }
@@ -1015,6 +1066,7 @@ impl TradeDedupCache {
                 );
             }
         }
+
         None
     }
 }
@@ -1064,26 +1116,29 @@ struct PositionSnapshot {
 #[derive(Clone, Debug)]
 pub(crate) struct WsDispatchState {
     pub(crate) cloid_map: Arc<DashMap<i64, ClientOrderId>>,
-    pub(crate) retired_orders: Arc<RetiredOrderCache>,
+    retired_orders: Arc<RetiredOrderCache>,
     pub(crate) venue_id_map: Arc<DashMap<ClientOrderId, VenueOrderId>>,
     pub(crate) nonce_manager: Arc<NonceManager>,
-    pub(crate) last_account_state: Arc<Mutex<Option<AccountState>>>,
+    last_account_state: Arc<Mutex<Option<AccountState>>>,
     pub(crate) active_markets: Arc<DashSet<i64>>,
     position_snapshot: Arc<Mutex<PositionSnapshot>>,
     pub(crate) order_identities: Arc<DashMap<ClientOrderId, OrderIdentity>>,
     order_restorations: Arc<DashMap<VenueOrderId, OrderAny>>,
     create_registry: Arc<Mutex<()>>,
-    pub(crate) seen_trade_ids: Arc<TradeDedupCache>,
-    pub(crate) triggered_emitted: Arc<DashSet<ClientOrderId>>,
-    pub(crate) order_snapshots: Arc<DashMap<ClientOrderId, OrderShapeSnapshot>>,
+    seen_trade_ids: Arc<TradeDedupCache>,
+    triggered_emitted: Arc<DashSet<ClientOrderId>>,
+    order_snapshots: Arc<DashMap<ClientOrderId, OrderShapeSnapshot>>,
     pub(crate) order_events: Arc<Mutex<AHashMap<ClientOrderId, DeferredOrderEvents>>>,
     pub(crate) terminals_pending: Arc<Mutex<AHashMap<ClientOrderId, PendingTerminal>>>,
     pub(crate) terminals_recover: Arc<tokio::sync::Notify>,
     fill_sequence: Arc<AtomicU64>,
     pending_order_actions: Arc<DashMap<ClientOrderId, PendingOrderActionState>>,
+    unanswered_creates: Arc<Mutex<UnansweredCreates>>,
     pub(crate) pending_sendtx: Arc<Mutex<VecDeque<PendingSendTx>>>,
     pub(crate) account_streams_ready: Arc<AccountStreamsReady>,
 }
+
+type UnansweredCreates = AHashMap<(u8, i64), Vec<PendingSendTx>>;
 
 /// Compact snapshot of the mutable shape of a tracked order used by the
 /// consumption loop to detect real modifies vs unchanged echoes.
@@ -1299,6 +1354,7 @@ impl WsDispatchState {
             terminals_recover: Arc::new(tokio::sync::Notify::new()),
             fill_sequence: Arc::new(AtomicU64::new(0)),
             pending_order_actions: Arc::new(DashMap::new()),
+            unanswered_creates: Arc::new(Mutex::new(AHashMap::new())),
             pending_sendtx: Arc::new(Mutex::new(VecDeque::new())),
             account_streams_ready: Arc::new(AccountStreamsReady::new()),
         }
@@ -1348,6 +1404,7 @@ impl WsDispatchState {
         if pending.batch_id.is_some() || matches.next().is_some() {
             return None;
         }
+
         queue.remove(position)
     }
 
@@ -1370,10 +1427,11 @@ impl WsDispatchState {
         if pending.batch_id.is_some() || matches.next().is_some() || !fresh {
             return None;
         }
+
         queue.remove(position)
     }
 
-    /// Remove a pending entry by connection epoch and nonce.
+    #[cfg(test)]
     pub(crate) fn remove_pending_sendtx_by_nonce(
         &self,
         connection_epoch: u64,
@@ -1400,21 +1458,85 @@ impl WsDispatchState {
         let pos = q.iter().position(|p| {
             p.connection_epoch == connection_epoch && tx_hash_matches(&p.tx_hash, tx_hash)
         })?;
+
         q.remove(pos)
     }
 
-    /// Drain pending entries owned by one disconnected connection.
-    pub(crate) fn drain_pending_sendtx(&self, connection_epoch: u64) -> Vec<PendingSendTx> {
-        let mut queue = self.pending_sendtx.lock();
-        let (drained, retained) = std::mem::take(&mut *queue)
-            .into_iter()
-            .partition(|pending| pending.connection_epoch == connection_epoch);
-        *queue = retained;
-        drained.into()
+    pub(crate) fn release_pending_nonce(&self, api_key_index: u8, nonce: i64, tx_hash: &str) {
+        if let Some(pending) = self.pending_sendtx.lock().iter_mut().find(|pending| {
+            pending.api_key_index == api_key_index
+                && pending.nonce == nonce
+                && tx_hash_matches(&pending.tx_hash, tx_hash)
+        }) {
+            self.release_nonce_hold(pending);
+        }
+    }
+
+    pub(crate) fn release_nonce_hold(&self, pending: &mut PendingSendTx) {
+        if let Some((order, client_order_index)) = pending.kind.ioc_create()
+            && let Some(identity) = self.order_identities.get(&order.client_order_id())
+            && identity.client_order_index == client_order_index
+        {
+            let mut binding = identity.binding.lock();
+            if binding.submission_nonce == Some(pending.nonce) {
+                binding.require_venue_order_id = true;
+            }
+        }
+
+        pending.nonce_hold_until = None;
     }
 
     pub(crate) fn take_pending_sendtx(&self) -> Vec<PendingSendTx> {
         std::mem::take(&mut *self.pending_sendtx.lock()).into()
+    }
+
+    pub(crate) fn retain_unanswered_creates(&self, drained: Vec<PendingSendTx>) {
+        let is_unresolved = |tx: &PendingSendTx| {
+            tx.kind.creates().next().is_some()
+                && tx.kind.creates().all(|(order, index)| {
+                    self.create_submission_is_pending(&order.client_order_id(), index, tx.nonce)
+                })
+        };
+
+        let mut unanswered = self.unanswered_creates.lock();
+        unanswered.retain(|_, txs| {
+            txs.retain(is_unresolved);
+            !txs.is_empty()
+        });
+
+        for tx in drained.into_iter().filter(is_unresolved) {
+            unanswered
+                .entry((tx.api_key_index, tx.nonce))
+                .or_default()
+                .push(tx);
+        }
+    }
+
+    pub(crate) fn take_unanswered_creates(
+        &self,
+        api_key_index: u8,
+        nonce: i64,
+    ) -> Vec<PendingSendTx> {
+        self.unanswered_creates
+            .lock()
+            .remove(&(api_key_index, nonce))
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn has_other_unanswered_create(
+        &self,
+        api_key_index: u8,
+        nonce: i64,
+        tx_hash: &str,
+    ) -> bool {
+        self.unanswered_creates
+            .lock()
+            .get(&(api_key_index, nonce))
+            .is_some_and(|txs| txs.iter().any(|tx| !tx_hash_matches(&tx.tx_hash, tx_hash)))
+    }
+
+    pub(crate) fn clear_unanswered_creates(&self) {
+        self.unanswered_creates.lock().clear();
     }
 
     /// First-time check for an `OrderTriggered` event for `cloid`. Returns
@@ -1468,6 +1590,7 @@ impl WsDispatchState {
         state.modify = Some(PendingModify {
             command_id: cmd.command_id,
             shape: None,
+            order_version: None,
             submission: None,
             transaction: None,
             executed: false,
@@ -1528,12 +1651,27 @@ impl WsDispatchState {
         })
     }
 
-    pub(crate) fn set_pending_modify_shape(&self, cmd: &ModifyOrder, shape: OrderShapeSnapshot) {
+    pub(crate) fn pending_modify_order_version(&self, cloid: &ClientOrderId) -> Option<u64> {
+        self.pending_order_actions.get(cloid).and_then(|state| {
+            state
+                .modify
+                .as_ref()
+                .and_then(|modify| modify.order_version)
+        })
+    }
+
+    pub(crate) fn set_pending_modify_shape(
+        &self,
+        cmd: &ModifyOrder,
+        shape: OrderShapeSnapshot,
+        order_version: Option<u64>,
+    ) {
         if let Some(mut state) = self.pending_order_actions.get_mut(&cmd.client_order_id)
             && let Some(modify) = state.modify.as_mut()
             && modify.command_id == cmd.command_id
         {
             modify.shape = Some(shape);
+            modify.order_version = order_version;
         }
     }
 
@@ -1689,12 +1827,13 @@ impl WsDispatchState {
         trigger_price: Option<Price>,
     ) {
         self.clear_pending_modify_matching(cloid, |modify| {
-            modify.shape.as_ref()
-                == Some(&OrderShapeSnapshot {
-                    quantity,
-                    price,
-                    trigger_price,
-                })
+            modify.order_version.is_none()
+                && modify.shape.as_ref()
+                    == Some(&OrderShapeSnapshot {
+                        quantity,
+                        price,
+                        trigger_price,
+                    })
         });
     }
 
@@ -1986,6 +2125,7 @@ impl WsDispatchState {
         venue_order_id: VenueOrderId,
     ) -> bool {
         let _guard = self.create_registry.lock();
+
         let Some(identity) = self
             .order_identities
             .get(cloid)
@@ -1999,6 +2139,7 @@ impl WsDispatchState {
         {
             return false;
         }
+
         self.venue_id_map.insert(*cloid, venue_order_id);
         true
     }
@@ -2012,6 +2153,7 @@ impl WsDispatchState {
         connection_epoch: Option<(&AtomicU64, u64)>,
     ) -> bool {
         let _guard = self.create_registry.lock();
+
         let Some(identity) = self
             .order_identities
             .get(cloid)
@@ -2257,7 +2399,7 @@ impl WsDispatchState {
             .insert(trade_id, TradeDedupSource::Reconciliation)
     }
 
-    /// Record a market_index as having reported account activity.
+    /// Record a `market_index` as having reported account activity.
     pub(crate) fn note_active_market(&self, market_index: i64) {
         self.active_markets.insert(market_index);
     }
@@ -2300,6 +2442,7 @@ impl WsDispatchState {
                     if self.retired_orders.contains_index(candidate) {
                         continue;
                     }
+
                     entry.insert(cloid);
 
                     if attempt > 0 {
@@ -2308,6 +2451,7 @@ impl WsDispatchState {
                              cloid {cloid} re-derived to {candidate} after {attempt} probe(s)",
                         );
                     }
+
                     return Ok(candidate);
                 }
                 Entry::Occupied(entry) => {
@@ -2317,6 +2461,7 @@ impl WsDispatchState {
                 }
             }
         }
+
         anyhow::bail!(
             "Lighter client_order_index probe exhausted after {} attempts for cloid {cloid}",
             CLOID_INDEX_PROBE_LIMIT + 1,
@@ -2493,6 +2638,7 @@ impl WsDispatchState {
             } else if order.is_triggered() == Some(true) {
                 self.mark_triggered_emitted(cloid);
             }
+
             return Ok(());
         }
 
@@ -2547,6 +2693,7 @@ impl WsDispatchState {
                 }
             }
         }
+
         Ok(())
     }
 
@@ -2577,7 +2724,6 @@ impl WsDispatchState {
         }
 
         let index = raw_client_id.parse::<i64>().ok()?;
-
         if let Some(cloid) = self.cloid_map.get(&index).map(|entry| *entry.value())
             && let Some(identity) = self.order_identity(&cloid)
         {
@@ -2641,6 +2787,73 @@ impl WsDispatchState {
             && let Some(identity) = self.order_identity(&cloid)
         {
             identity.record_reduction(quantity);
+        }
+    }
+
+    pub(crate) fn record_order_version(
+        &self,
+        client_order_index: i64,
+        venue_order_id: VenueOrderId,
+        instrument_id: InstrumentId,
+        order_version: Option<u64>,
+    ) {
+        self.record_order_version_for(
+            client_order_index,
+            venue_order_id,
+            instrument_id,
+            order_version,
+            |cloid| self.order_identity(cloid),
+        );
+    }
+
+    pub(crate) fn record_fill_order_version(
+        &self,
+        client_order_index: i64,
+        venue_order_id: VenueOrderId,
+        instrument_id: InstrumentId,
+        order_version: Option<u64>,
+    ) {
+        self.record_order_version_for(
+            client_order_index,
+            venue_order_id,
+            instrument_id,
+            order_version,
+            |cloid| {
+                self.order_identities
+                    .get(cloid)
+                    .filter(|identity| !identity.strategy_id.is_external())
+                    .map(|identity| identity.value().clone())
+            },
+        );
+    }
+
+    fn record_order_version_for(
+        &self,
+        client_order_index: i64,
+        venue_order_id: VenueOrderId,
+        instrument_id: InstrumentId,
+        order_version: Option<u64>,
+        identity_for_cloid: impl Fn(&ClientOrderId) -> Option<OrderIdentity>,
+    ) {
+        if !order_version.is_some_and(|version| (1..=MAX_ORDER_VERSION).contains(&version)) {
+            return;
+        }
+
+        let identity = self
+            .cloid_map
+            .get(&client_order_index)
+            .map(|entry| *entry.value())
+            .and_then(|cloid| identity_for_cloid(&cloid))
+            .filter(|identity| identity.matches_venue_order_id(venue_order_id))
+            .or_else(|| {
+                self.resolve_client_order_index_for_venue(client_order_index, venue_order_id)
+                    .and_then(|cloid| identity_for_cloid(&cloid))
+            });
+
+        if let Some(identity) = identity
+            && identity.instrument_id == instrument_id
+        {
+            identity.record_order_version(venue_order_id, order_version);
         }
     }
 
@@ -2752,20 +2965,34 @@ impl WsDispatchState {
             Some(PendingOrderAction::Cancel) => OrderStatus::PendingCancel,
             Some(PendingOrderAction::CancelUnmarked) | None => return report,
         };
+
         report
     }
 
     /// Substitute a numeric venue cloid only when its venue order is bound.
     pub(crate) fn translate_fill_cloid(&self, mut report: FillReport) -> FillReport {
-        if let Some(cloid) = report.client_order_id
-            && let Ok(index) = cloid.as_str().parse::<i64>()
-        {
-            report.client_order_id = Some(
-                self.resolve_client_order_index_for_venue(index, report.venue_order_id)
-                    .unwrap_or_else(|| ClientOrderId::new(report.venue_order_id.as_str())),
-            );
+        if let Some(reported) = report.client_order_id {
+            report.client_order_id =
+                Some(self.resolve_fill_cloid(reported, report.venue_order_id).0);
         }
+
         report
+    }
+
+    pub(crate) fn resolve_fill_cloid(
+        &self,
+        reported: ClientOrderId,
+        venue_order_id: VenueOrderId,
+    ) -> (ClientOrderId, bool) {
+        let Ok(index) = reported.as_str().parse::<i64>() else {
+            return (reported, false);
+        };
+
+        self.resolve_client_order_index_for_venue(index, venue_order_id)
+            .map_or_else(
+                || (ClientOrderId::new(venue_order_id.as_str()), false),
+                |cloid| (cloid, true),
+            )
     }
 
     /// Return the actual collision-probed index used for `cloid`.
@@ -2848,8 +3075,10 @@ impl WsDispatchState {
             for market_id in covered_market_ids {
                 skipped.remove(market_id);
             }
+
             skipped.extend(skipped_market_ids.iter().copied());
         }
+
         removed
     }
 
@@ -2858,6 +3087,7 @@ impl WsDispatchState {
         &self,
     ) -> (Vec<PositionStatusReport>, Option<AHashSet<i64>>) {
         let snapshot = self.position_snapshot.lock();
+
         (
             snapshot.reports.values().cloned().collect(),
             snapshot.skipped_market_ids.clone(),
@@ -2882,6 +3112,7 @@ fn replace_position_reports(
     for report in snapshot {
         current.insert(report.instrument_id, report.clone());
     }
+
     removed
 }
 
@@ -2898,6 +3129,7 @@ fn update_position_reports(
     for report in updates {
         current.insert(report.instrument_id, report.clone());
     }
+
     removed
 }
 
@@ -3004,12 +3236,15 @@ pub(crate) async fn lookup_create_order_status_report(
         .market_index(&instrument_id)
         .ok_or_else(|| anyhow::anyhow!("no Lighter market_index for instrument {instrument_id}"))?;
     let auth = mint_auth_token(credential)?;
+
     let query = Zeroizing::new(LighterAccountActiveOrdersQuery {
         authorization: None,
         auth: Some(auth.clone()),
         account_index: credential.account_index(),
         market_id: market_index,
+        market_type: None,
     });
+
     let active = http_client
         .get_account_active_orders(&query)
         .await
@@ -3019,9 +3254,11 @@ pub(crate) async fn lookup_create_order_status_report(
         .orders
         .iter()
         .filter(|order| order.client_order_index == client_order_index && order.nonce == nonce);
+
     let Some(order) = matches.next() else {
         return Ok(None);
     };
+
     anyhow::ensure!(
         matches.next().is_none(),
         "ambiguous Lighter active-order lookup for client_order_index {client_order_index} and nonce {nonce}",
@@ -3084,13 +3321,18 @@ impl OrderReportLookup {
                     .and_then(|voi| voi.as_str().parse::<i64>().ok())
             });
 
+        // Check the queue first so a concurrent acknowledgement cannot hide the guard
         if target_venue_index.is_none()
             && let Some(cloid) = client_order_id
-            && dispatch
+            && (dispatch
                 .pending_sendtx
                 .lock()
                 .iter()
                 .any(|pending| pending.kind.is_ioc_create_for(instrument_id, *cloid))
+                || dispatch.order_identity(cloid).is_some_and(|identity| {
+                    identity.instrument_id == instrument_id
+                        && identity.binding.lock().require_venue_order_id
+                }))
         {
             anyhow::bail!("Lighter order report deferred pending the unanswered IOC receipt");
         }
@@ -3162,7 +3404,6 @@ impl OrderReportLookup {
         (report, supplied): (OrderStatusReport, Option<ClientOrderId>),
     ) -> OrderStatusReport {
         let mut report = dispatch.translate_order_cloid(report);
-
         if let Some(cloid) = supplied {
             report = report.with_client_order_id(cloid);
         }
@@ -3256,16 +3497,19 @@ pub(crate) async fn collect_order_while_pending(
             pages <= MAX_RECONCILIATION_PAGES,
             "Lighter inactive-order lookup exceeded {MAX_RECONCILIATION_PAGES} pages",
         );
+
         let query = Zeroizing::new(LighterAccountInactiveOrdersQuery {
             authorization: None,
             auth: Some(auth.clone()),
             account_index: credential.account_index(),
             market_id: Some(market_index),
+            market_type: None,
             ask_filter: None,
             between_timestamps: None,
             cursor: cursor.clone(),
             limit: LIGHTER_REST_PAGE_SIZE,
         });
+
         let inactive = http_client
             .get_account_inactive_orders(&query)
             .await
@@ -3309,6 +3553,7 @@ async fn collect_active_order(
         auth: Some(auth.clone()),
         account_index: credential.account_index(),
         market_id: market_index,
+        market_type: None,
     });
 
     let active = http_client
@@ -3416,9 +3661,8 @@ fn mint_auth_token(credential: &Credential) -> anyhow::Result<SecretString> {
 
 /// Translate a Nautilus [`TimeInForce`] into the venue's `LighterTimeInForce`.
 ///
-/// For limit-style orders, `Day` is mapped through `GoodTillTime` because
-/// the venue has no `DAY` concept; the engine handles end-of-day expiry on
-/// the client side.
+/// For limit-style orders, `Day` uses `GoodTillTime` with a venue expiry at
+/// the next UTC midnight.
 ///
 /// `post_only` overrides the TIF mapping when set: Lighter exposes a
 /// dedicated `PostOnly` TIF (slot 2) which the venue treats as a maker-only
@@ -3495,10 +3739,11 @@ pub(crate) fn nautilus_to_lighter_order_type(
 ///
 /// - `MARKET`: `ORDER_EXPIRY_IOC` (`0`) because it has no resting trigger
 ///   lifetime.
-/// - Conditional orders: positive expiry from `GTD` or the default GTC window.
+/// - Conditional orders: positive expiry from `DAY`, `GTD`, or the default GTC window.
 ///   Lighter uses `TimeInForce` as the post-trigger execution instruction,
 ///   while `OrderExpiry` controls how long the trigger can rest.
-/// - `Gtd` with an explicit expire_time: the millisecond timestamp, provided
+/// - `Day`: the next UTC midnight, subject to the native minimum lifetime.
+/// - `Gtd` with an explicit `expire_time`: the millisecond timestamp, provided
 ///   it is within the venue's 5-minute to 30-day lifetime range. When
 ///   `use_gtd` is false, the strategy expiry must fit within the venue's
 ///   default 28-day fallback window; the strategy's local GTD manager
@@ -3506,18 +3751,27 @@ pub(crate) fn nautilus_to_lighter_order_type(
 ///   is intentionally not applied in this mode.
 /// - `Ioc` / `Fok`: `ORDER_EXPIRY_IOC` (`0`): Lighter requires this exact
 ///   value for IOC semantics; any other value is rejected by the sequencer.
-/// - `Gtc` / `Day` / `Gtd` without expiry: `now_ms + ORDER_EXPIRY_DEFAULT_GTC_MS`.
+/// - `Gtc` / `Gtd` without expiry: `now_ms + ORDER_EXPIRY_DEFAULT_GTC_MS`.
 ///   The adapter uses an explicit 28-day expiry for these TIFs because the
 ///   venue has rejected `-1` with `21711 invalid expiry`.
 pub(crate) fn order_expiry_for(
     order_type: OrderType,
     tif: &TimeInForce,
     expire_time: Option<UnixNanos>,
-    now_ms: i64,
+    now: UnixNanos,
     use_gtd: bool,
 ) -> anyhow::Result<i64> {
     if order_type == OrderType::Market {
         return Ok(ORDER_EXPIRY_IOC);
+    }
+
+    let now_ms = now.as_millis() as i64;
+
+    if *tif == TimeInForce::Day {
+        let day_ms = (SECONDS_IN_DAY * MILLISECONDS_IN_SECOND) as i64;
+        let expiry_ms = now_ms + (day_ms - now_ms.rem_euclid(day_ms));
+        validate_day_order_expiry(now, expiry_ms)?;
+        return Ok(expiry_ms);
     }
 
     if matches!(tif, TimeInForce::Gtd)
@@ -3564,6 +3818,15 @@ pub(crate) fn order_expiry_for(
     }
 
     Ok(now_ms.saturating_add(ORDER_EXPIRY_DEFAULT_GTC_MS))
+}
+
+pub(crate) fn validate_day_order_expiry(now: UnixNanos, expiry_ms: i64) -> anyhow::Result<()> {
+    let now_ms_ceil = now.as_u64().div_ceil(NANOSECONDS_IN_MILLISECOND) as i64;
+    anyhow::ensure!(
+        expiry_ms - now_ms_ceil >= ORDER_EXPIRY_MIN_GTD_MS,
+        "Lighter DAY order expiry must be at least 5 minutes from now (plus 1 second transport margin)",
+    );
+    Ok(())
 }
 
 fn is_conditional_market_order(order_type: OrderType) -> bool {
@@ -3637,6 +3900,7 @@ pub(crate) fn derive_market_order_price_ticks(
     } else {
         scaled.floor()
     };
+
     let value = decimal_trunc_to_i64(rounded).with_context(|| {
         format!("derived market price `{widened}` overflows i64 at precision {price_precision}",)
     })?;
@@ -3681,7 +3945,7 @@ mod tests {
     }
 
     impl TradeDedupCache {
-        pub(crate) fn contains(&self, trade_id: &TradeId) -> bool {
+        fn contains(&self, trade_id: &TradeId) -> bool {
             self.inner.lock().entries.contains_key(trade_id)
         }
     }
@@ -3696,6 +3960,16 @@ mod tests {
 
         pub(crate) fn pop_pending_sendtx_head(&self) -> Option<PendingSendTx> {
             self.pending_sendtx.lock().pop_front()
+        }
+
+        /// Drain pending entries owned by one disconnected connection.
+        pub(crate) fn drain_pending_sendtx(&self, connection_epoch: u64) -> Vec<PendingSendTx> {
+            let mut queue = self.pending_sendtx.lock();
+            let (drained, retained) = std::mem::take(&mut *queue)
+                .into_iter()
+                .partition(|pending| pending.connection_epoch == connection_epoch);
+            *queue = retained;
+            drained.into()
         }
 
         pub(crate) fn pending_sendtx_len(&self) -> usize {
@@ -3974,6 +4248,7 @@ mod tests {
         );
 
         assert!(removed.is_empty());
+
         let mut actual: Vec<(String, String)> = state
             .snapshot_positions_with_coverage()
             .0
@@ -3985,6 +4260,7 @@ mod tests {
                 )
             })
             .collect();
+
         actual.sort();
         assert_eq!(
             actual,
@@ -4119,6 +4395,7 @@ mod tests {
 
         assert!(result.is_err());
         assert_eq!(state.cloid_map.len(), existing.len());
+
         for (index, cid) in existing {
             assert_eq!(
                 state.cloid_map.get(&index).map(|entry| *entry.value()),
@@ -4134,6 +4411,7 @@ mod tests {
         // twice must surface no diff.
         let state = WsDispatchState::new();
         let cid = cloid("SNAPSHOT-CLOID");
+
         let shape = OrderShapeSnapshot {
             quantity: Quantity::from("0.01"),
             price: Some(Price::from("2352.74")),
@@ -4149,11 +4427,13 @@ mod tests {
     fn store_snapshot_replaces_on_modify() {
         let state = WsDispatchState::new();
         let cid = cloid("SNAPSHOT-CLOID-2");
+
         let first = OrderShapeSnapshot {
             quantity: Quantity::from("0.01"),
             price: Some(Price::from("2352.74")),
             trigger_price: None,
         };
+
         let second = OrderShapeSnapshot {
             quantity: Quantity::from("0.02"),
             price: Some(Price::from("2400.00")),
@@ -4198,6 +4478,7 @@ mod tests {
     #[rstest]
     fn retired_order_cache_evicts_oldest_identity_and_index() {
         let cache = RetiredOrderCache::new(2);
+
         let identities = [
             (cloid("RETIRED-1"), 1),
             (cloid("RETIRED-2"), 2),
@@ -4547,6 +4828,7 @@ mod tests {
         // their identity and accepted marker.
         let state = WsDispatchState::new();
         let cid = cloid("TERMINAL-CLEANUP");
+
         let identity = OrderIdentity::new(
             InstrumentId::from("ETH-PERP.LIGHTER"),
             StrategyId::new("S-T"),
@@ -4590,6 +4872,7 @@ mod tests {
     fn order_identity_lifecycle_register_then_forget() {
         let state = WsDispatchState::new();
         let cid = cloid("ORDER-LIFECYCLE");
+
         let identity = OrderIdentity::new(
             InstrumentId::from("ETH-PERP.LIGHTER"),
             StrategyId::new("S-T"),
@@ -5046,14 +5329,15 @@ mod tests {
         assert!(err.to_string().contains("does not support"));
     }
 
-    const NOW_MS: i64 = 1_700_000_000_000;
+    const NOW: UnixNanos = UnixNanos::from_millis(1_700_000_000_000);
+    const NOW_MS: i64 = NOW.as_millis() as i64;
 
     #[rstest]
     fn order_expiry_for_gtd_with_expiry_returns_millis() {
         let expiry_ms = NOW_MS + ORDER_EXPIRY_MIN_GTD_MS + 123;
         let ts = UnixNanos::from((expiry_ms as u64) * 1_000_000);
         assert_eq!(
-            order_expiry_for(OrderType::Limit, &TimeInForce::Gtd, Some(ts), NOW_MS, true).unwrap(),
+            order_expiry_for(OrderType::Limit, &TimeInForce::Gtd, Some(ts), NOW, true).unwrap(),
             expiry_ms,
         );
     }
@@ -5066,8 +5350,8 @@ mod tests {
         #[case] expected: &str,
     ) {
         let ts = UnixNanos::from(((NOW_MS + offset_ms) as u64) * 1_000_000);
-        let error = order_expiry_for(OrderType::Limit, &TimeInForce::Gtd, Some(ts), NOW_MS, true)
-            .unwrap_err();
+        let error =
+            order_expiry_for(OrderType::Limit, &TimeInForce::Gtd, Some(ts), NOW, true).unwrap_err();
 
         assert!(error.to_string().contains(expected));
     }
@@ -5081,7 +5365,7 @@ mod tests {
         let ts = UnixNanos::from((expiry_ms as u64) * 1_000_000);
 
         assert_eq!(
-            order_expiry_for(OrderType::Limit, &TimeInForce::Gtd, Some(ts), NOW_MS, false).unwrap(),
+            order_expiry_for(OrderType::Limit, &TimeInForce::Gtd, Some(ts), NOW, false).unwrap(),
             NOW_MS + ORDER_EXPIRY_DEFAULT_GTC_MS,
         );
     }
@@ -5093,7 +5377,7 @@ mod tests {
         let expiry_ms = NOW_MS + ORDER_EXPIRY_DEFAULT_GTC_MS + 1;
         let ts = UnixNanos::from((expiry_ms as u64) * 1_000_000);
 
-        let error = order_expiry_for(OrderType::Limit, &TimeInForce::Gtd, Some(ts), NOW_MS, false)
+        let error = order_expiry_for(OrderType::Limit, &TimeInForce::Gtd, Some(ts), NOW, false)
             .unwrap_err();
 
         assert!(error.to_string().contains("locally managed GTD"));
@@ -5108,7 +5392,7 @@ mod tests {
         let ts = UnixNanos::from((expiry_ms as u64) * 1_000_000);
 
         assert_eq!(
-            order_expiry_for(order_type, &TimeInForce::Gtd, Some(ts), NOW_MS, false).unwrap(),
+            order_expiry_for(order_type, &TimeInForce::Gtd, Some(ts), NOW, false).unwrap(),
             NOW_MS + ORDER_EXPIRY_DEFAULT_GTC_MS,
         );
     }
@@ -5118,26 +5402,61 @@ mod tests {
         // The opt-out only rewrites the explicit GTD expiry path; GTC and IOC
         // never carried a strategy expiry and must keep their existing values.
         assert_eq!(
-            order_expiry_for(OrderType::Limit, &TimeInForce::Gtc, None, NOW_MS, false).unwrap(),
+            order_expiry_for(OrderType::Limit, &TimeInForce::Gtc, None, NOW, false).unwrap(),
             NOW_MS + ORDER_EXPIRY_DEFAULT_GTC_MS,
         );
         assert_eq!(
-            order_expiry_for(OrderType::Limit, &TimeInForce::Ioc, None, NOW_MS, false).unwrap(),
+            order_expiry_for(OrderType::Limit, &TimeInForce::Ioc, None, NOW, false).unwrap(),
             ORDER_EXPIRY_IOC,
         );
     }
 
     #[rstest]
     #[case(TimeInForce::Gtc, None)]
-    #[case(TimeInForce::Day, None)]
     #[case(TimeInForce::Gtd, None)]
     fn order_expiry_for_default_returns_now_plus_28d(
         #[case] tif: TimeInForce,
         #[case] expire: Option<UnixNanos>,
     ) {
         assert_eq!(
-            order_expiry_for(OrderType::Limit, &tif, expire, NOW_MS, true).unwrap(),
+            order_expiry_for(OrderType::Limit, &tif, expire, NOW, true).unwrap(),
             NOW_MS + ORDER_EXPIRY_DEFAULT_GTC_MS,
+        );
+    }
+
+    #[rstest]
+    #[case::midnight(1_700_006_400_000, 1_700_092_800_000, OrderType::Limit, true)]
+    #[case::limit_at_minimum(1_700_006_099_000, 1_700_006_400_000, OrderType::Limit, true)]
+    #[case::conditional(1_700_000_000_000, 1_700_006_400_000, OrderType::StopMarket, false)]
+    fn order_expiry_for_day_returns_next_utc_midnight(
+        #[case] now_ms: u64,
+        #[case] expiry_ms: i64,
+        #[case] order_type: OrderType,
+        #[case] use_gtd: bool,
+    ) {
+        assert_eq!(
+            order_expiry_for(
+                order_type,
+                &TimeInForce::Day,
+                None,
+                UnixNanos::from_millis(now_ms),
+                use_gtd,
+            )
+            .unwrap(),
+            expiry_ms,
+        );
+    }
+
+    #[rstest]
+    fn order_expiry_for_day_denies_lifetime_below_minimum() {
+        let cutoff = UnixNanos::from_millis(1_700_006_099_000);
+        let now = UnixNanos::from(cutoff.as_u64() + 1);
+        let error =
+            order_expiry_for(OrderType::Limit, &TimeInForce::Day, None, now, false).unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            "Lighter DAY order expiry must be at least 5 minutes from now (plus 1 second transport margin)",
         );
     }
 
@@ -5148,7 +5467,7 @@ mod tests {
         // Lighter requires `0` for IOC semantics; -1 is rejected as an
         // invalid expiry timestamp by the sequencer.
         assert_eq!(
-            order_expiry_for(OrderType::Limit, &tif, None, NOW_MS, true).unwrap(),
+            order_expiry_for(OrderType::Limit, &tif, None, NOW, true).unwrap(),
             ORDER_EXPIRY_IOC
         );
     }
@@ -5156,7 +5475,7 @@ mod tests {
     #[rstest]
     fn order_expiry_for_market_orders_returns_zero() {
         assert_eq!(
-            order_expiry_for(OrderType::Market, &TimeInForce::Gtc, None, NOW_MS, true).unwrap(),
+            order_expiry_for(OrderType::Market, &TimeInForce::Gtc, None, NOW, true).unwrap(),
             ORDER_EXPIRY_IOC
         );
     }
@@ -5168,7 +5487,7 @@ mod tests {
         #[case] order_type: OrderType,
     ) {
         assert_eq!(
-            order_expiry_for(order_type, &TimeInForce::Gtc, None, NOW_MS, true).unwrap(),
+            order_expiry_for(order_type, &TimeInForce::Gtc, None, NOW, true).unwrap(),
             NOW_MS + ORDER_EXPIRY_DEFAULT_GTC_MS,
         );
     }
@@ -5182,7 +5501,7 @@ mod tests {
         let expiry_ms = NOW_MS + ORDER_EXPIRY_MIN_GTD_MS + 456;
         let ts = UnixNanos::from((expiry_ms as u64) * 1_000_000);
         assert_eq!(
-            order_expiry_for(order_type, &TimeInForce::Gtd, Some(ts), NOW_MS, true).unwrap(),
+            order_expiry_for(order_type, &TimeInForce::Gtd, Some(ts), NOW, true).unwrap(),
             expiry_ms,
         );
     }
@@ -5192,7 +5511,7 @@ mod tests {
     #[case(OrderType::LimitIfTouched)]
     fn order_expiry_for_conditional_limit_ioc_uses_positive_expiry(#[case] order_type: OrderType) {
         assert_eq!(
-            order_expiry_for(order_type, &TimeInForce::Ioc, None, NOW_MS, true).unwrap(),
+            order_expiry_for(order_type, &TimeInForce::Ioc, None, NOW, true).unwrap(),
             NOW_MS + ORDER_EXPIRY_DEFAULT_GTC_MS,
         );
     }
@@ -5372,6 +5691,7 @@ mod tests {
             .client_order_id(ClientOrderId::new(client_order_id))
             .quantity(Quantity::from("0.01"))
             .build();
+
         PendingSendTx {
             batch_id: None,
             connection_epoch: 0,
@@ -5381,6 +5701,7 @@ mod tests {
             },
             submitted_at: UnixNanos::from(submitted_at_ns),
             nonce,
+            nonce_hold_until: Some(i64::MAX),
             nonce_allocation_id: 0,
             api_key_index: 0,
             tx_hash: format!("hash{nonce:02x}"),
@@ -5394,6 +5715,7 @@ mod tests {
             kind: PendingSendTxKind::Other,
             submitted_at: UnixNanos::from(submitted_at_ns),
             nonce,
+            nonce_hold_until: Some(i64::MAX),
             nonce_allocation_id: 0,
             api_key_index: 0,
             tx_hash: format!("hash{nonce:02x}"),
@@ -5443,7 +5765,6 @@ mod tests {
         let mut pending = stub_pending_other(17, 1_000_000_000);
         pending.batch_id = Some("cancel-batch:member".to_string());
         state.enqueue_pending_sendtx(pending);
-
         let popped = if within_window {
             state.pop_pending_sendtx_if_only_within(0, UnixNanos::from(1_500_000_000), 1_000)
         } else {
@@ -5807,6 +6128,7 @@ mod tests {
         // from satisfying `query_account` after the new session's initial
         // assets frame failed to parse.
         let state = WsDispatchState::new();
+
         let account_state = AccountState::new(
             AccountId::from("LIGHTER-TEST"),
             AccountType::Margin,
@@ -5818,6 +6140,7 @@ mod tests {
             UnixNanos::from(2),
             None,
         );
+
         state.cache_account_state(account_state);
         assert!(state.snapshot_account_state().is_some());
 
@@ -5846,6 +6169,7 @@ mod tests {
             vec!["orders", "trades", "positions", "assets", "user_stats"]
         );
     }
+
     #[rstest]
     #[case(PendingOrderAction::Cancel, true)]
     #[case(PendingOrderAction::CancelUnmarked, false)]
@@ -5947,6 +6271,7 @@ mod tests {
             None,
             None,
         );
+
         state.register_cancel_command(id, first, marked);
         state.promote_pending_cancel(&id, first, 3, 41, marked);
         let token = state.pending_cancel_token(&id, 3, 41).unwrap();
@@ -6003,11 +6328,13 @@ mod tests {
         #[case] emit_rejected: bool,
     ) {
         let state = WsDispatchState::new();
+
         let ids = [
             ClientOrderId::from("CANCEL-OLD"),
             ClientOrderId::from("CANCEL-CURRENT"),
             ClientOrderId::from("CANCEL-NEWER"),
         ];
+
         let mut tokens = Vec::new();
 
         for (i, id) in ids.iter().enumerate() {
@@ -6068,6 +6395,7 @@ mod tests {
             None,
             None,
         );
+
         assert!(state.set_pending_modify_action(&command));
         state.set_pending_modify_nonce(&id, command.command_id, 1, 40);
         state.set_pending_order_action(id, PendingOrderAction::Cancel);

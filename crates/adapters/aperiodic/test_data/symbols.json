@@ -1,0 +1,16 @@
+{
+  "exchange": "hyperliquid-perps",
+  "symbols": ["perpetual-BTC-USDC:USDC", "perpetual-XYZ:TSLA-USDC:USDC"],
+  "assets": [
+    {
+      "symbol": "perpetual-BTC-USDC:USDC",
+      "asset_class": "crypto",
+      "underlying": "Bitcoin"
+    },
+    {
+      "symbol": "perpetual-XYZ:TSLA-USDC:USDC",
+      "asset_class": "stock",
+      "underlying": "Tesla"
+    }
+  ]
+}

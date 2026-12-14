@@ -82,7 +82,6 @@ impl OrderContextRegistry {
 
     pub(crate) fn set_closed(&self, client_order_id: ClientOrderId, closed: bool) {
         let mut guard = self.inner.lock();
-
         if closed {
             guard.closed.insert(client_order_id);
         } else {
@@ -219,6 +218,7 @@ mod tests {
             time_in_force,
             ..test_context()
         };
+
         registry.register_context(vid, expected);
         let context = registry.get(&vid).expect("identity registered");
         assert_eq!(context, expected);
@@ -273,7 +273,6 @@ mod tests {
         let registry = OrderContextRegistry::default();
         let retained = VenueOrderId::from("V-RETAIN");
         registry.register_context(retained, test_context());
-
         for index in 0..10_000 {
             registry.register_context(
                 VenueOrderId::from(format!("V-FLOOD-{index}").as_str()),

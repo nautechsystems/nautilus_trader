@@ -66,6 +66,7 @@ pub fn register_loaded_currencies(currencies: &mut AHashMap<Ustr, Currency>) -> 
         let Some(registered) = Currency::try_from_str(code) else {
             continue;
         };
+
         let mut differences: Vec<String> = Vec::new();
         if registered.precision != currency.precision {
             differences.push(format!(

@@ -15,7 +15,7 @@
 
 //! Generic SBE primitive decoders.
 
-use super::{MAX_GROUP_SIZE, SbeCursor, SbeDecodeError};
+use super::{SbeCursor, SbeDecodeError};
 
 /// Group header encoding (u16 block length + u32 count).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -35,25 +35,13 @@ impl GroupSizeEncoding {
     /// # Errors
     ///
     /// Returns an error if fewer than 6 bytes are available or `num_in_group` exceeds
-    /// [`MAX_GROUP_SIZE`].
+    /// [`MAX_GROUP_SIZE`](super::MAX_GROUP_SIZE).
     pub fn decode(buf: &[u8]) -> Result<Self, SbeDecodeError> {
-        if buf.len() < Self::ENCODED_LENGTH {
-            return Err(SbeDecodeError::BufferTooShort {
-                expected: Self::ENCODED_LENGTH,
-                actual: buf.len(),
-            });
-        }
-
-        let num_in_group = u32::from_le_bytes([buf[2], buf[3], buf[4], buf[5]]);
-        if num_in_group > MAX_GROUP_SIZE {
-            return Err(SbeDecodeError::GroupSizeTooLarge {
-                count: num_in_group,
-                max: MAX_GROUP_SIZE,
-            });
-        }
-
+        let mut cursor = SbeCursor::new(buf);
+        cursor.require(Self::ENCODED_LENGTH)?;
+        let (block_length, num_in_group) = cursor.read_group_header()?;
         Ok(Self {
-            block_length: u16::from_le_bytes([buf[0], buf[1]]),
+            block_length,
             num_in_group,
         })
     }
@@ -77,25 +65,13 @@ impl GroupSize16Encoding {
     /// # Errors
     ///
     /// Returns an error if fewer than 4 bytes are available or `num_in_group` exceeds
-    /// [`MAX_GROUP_SIZE`].
+    /// [`MAX_GROUP_SIZE`](super::MAX_GROUP_SIZE).
     pub fn decode(buf: &[u8]) -> Result<Self, SbeDecodeError> {
-        if buf.len() < Self::ENCODED_LENGTH {
-            return Err(SbeDecodeError::BufferTooShort {
-                expected: Self::ENCODED_LENGTH,
-                actual: buf.len(),
-            });
-        }
-
-        let num_in_group = u16::from_le_bytes([buf[2], buf[3]]);
-        if u32::from(num_in_group) > MAX_GROUP_SIZE {
-            return Err(SbeDecodeError::GroupSizeTooLarge {
-                count: u32::from(num_in_group),
-                max: MAX_GROUP_SIZE,
-            });
-        }
-
+        let mut cursor = SbeCursor::new(buf);
+        cursor.require(Self::ENCODED_LENGTH)?;
+        let (block_length, num_in_group) = cursor.read_group_header_16()?;
         Ok(Self {
-            block_length: u16::from_le_bytes([buf[0], buf[1]]),
+            block_length,
             num_in_group,
         })
     }
@@ -120,6 +96,7 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
+    use crate::sbe::MAX_GROUP_SIZE;
 
     #[rstest]
     fn test_group_size_decode_too_short() {

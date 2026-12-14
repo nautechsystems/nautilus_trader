@@ -614,7 +614,7 @@ async fn spawn_one_drop_echo_server(received: Arc<Mutex<Vec<String>>>) -> Socket
     addr
 }
 
-/// The client must send `Proxy-Authorization` when proxy_url embeds basic
+/// The client must send `Proxy-Authorization` when `proxy_url` embeds basic
 /// auth credentials. Without this assertion, a regression that drops the
 /// header would only surface against a real authenticated proxy.
 #[rstest]

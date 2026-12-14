@@ -103,8 +103,8 @@ fn call_python(py: Python, callback: &Py<PyAny>, py_obj: Py<PyAny>) {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl DatabentoLiveClient {
     /// Creates a new `DatabentoLiveClient` instance.
     ///

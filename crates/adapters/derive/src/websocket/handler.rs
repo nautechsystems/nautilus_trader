@@ -859,6 +859,7 @@ mod tests {
                 .await
                 .unwrap(),
         );
+
         let cancel = CancellationToken::new();
         let generation = CancellationToken::new();
 
@@ -1538,7 +1539,6 @@ mod tests {
         });
 
         let error = response_rx.await.unwrap().expect_err("request failed");
-
         match error {
             DeriveWsError::JsonRpc {
                 code,

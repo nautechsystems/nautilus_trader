@@ -22,8 +22,8 @@ use pyo3::prelude::*;
 
 use crate::redis::cache::RedisCacheConfig;
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl RedisCacheConfig {
     /// Configuration for a Redis-backed cache database.
     ///

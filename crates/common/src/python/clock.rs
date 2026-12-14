@@ -39,18 +39,18 @@ use crate::{
 /// It intentionally does **not** expose a `__new__` constructor to Python -
 /// clocks should be created from Rust and handed over to Python as needed.
 #[allow(non_camel_case_types)]
+#[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.common")]
 #[pyo3::pyclass(
     module = "nautilus_trader.common",
     name = "Clock",
     unsendable,
     from_py_object
 )]
-#[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.common")]
 #[derive(Clone, Debug)]
 pub struct PyClock(Rc<RefCell<dyn Clock>>);
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl PyClock {
     #[staticmethod]
     #[pyo3(name = "new_test")]
@@ -91,6 +91,7 @@ impl PyClock {
     #[pyo3(name = "set_time")]
     fn py_set_time(&mut self, to_time_ns: u64) -> PyResult<()> {
         let mut clock = self.0.borrow_mut();
+
         let Some(test_clock) = clock.as_any_mut().downcast_mut::<VirtualClock>() else {
             return Err(to_pyvalue_err(
                 "set_time is only supported by virtual clocks",
@@ -197,6 +198,7 @@ impl PyClock {
         if interval <= SignedDuration::ZERO {
             return Err(to_pyvalue_err("Interval must be positive"));
         }
+
         let interval_ns =
             DurationNanos::try_from(interval).map_err(|_| to_pyvalue_err("Interval too large"))?;
 

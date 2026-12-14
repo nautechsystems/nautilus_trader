@@ -7700,12 +7700,14 @@ fn execution_transition_allowed(current: &str, next: TransactionStatus) -> bool 
 
 #[cfg(test)]
 pub(crate) mod tests {
+    #[cfg(all(feature = "hypersync", not(madsim)))]
+    use std::collections::BTreeSet;
     use std::time::Duration;
 
     use anyhow::Context;
-    use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
+    use sqlx::postgres::{PgConnectOptions, PgConnection, PgPoolOptions};
 
-    use super::{BlockchainCacheDatabase, ExecutionVerifiedHeader};
+    use super::{BlockchainCacheDatabase, ExecutionPayloadLease, ExecutionVerifiedHeader};
     use crate::rpc::verification::VERIFICATION_SCHEMA_VERSION;
 
     pub(crate) struct ExecutionVerificationResume {
@@ -7717,16 +7719,69 @@ pub(crate) mod tests {
     pub(crate) async fn connect_test_database(
         pg_options: PgConnectOptions,
     ) -> anyhow::Result<BlockchainCacheDatabase> {
-        let pool = PgPoolOptions::new()
+        connect_test_database_with_pool_options(pg_options, test_pool_options()).await
+    }
+
+    impl ExecutionPayloadLease {
+        pub(crate) async fn backend_pid(&mut self) -> i32 {
+            let Self {
+                _transaction: transaction,
+            } = self;
+            postgres_backend_pid(transaction).await
+        }
+    }
+
+    pub(crate) async fn postgres_backend_pid(connection: &mut PgConnection) -> i32 {
+        sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(connection)
+            .await
+            .unwrap()
+    }
+
+    pub(crate) fn test_pool_options() -> PgPoolOptions {
+        PgPoolOptions::new()
             .max_connections(32)
             .min_connections(1)
             .acquire_timeout(Duration::from_secs(3))
-            .connect_with(pg_options)
-            .await?;
+    }
+
+    pub(crate) async fn connect_test_database_with_pool_options(
+        pg_options: PgConnectOptions,
+        pool_options: PgPoolOptions,
+    ) -> anyhow::Result<BlockchainCacheDatabase> {
+        let pool = pool_options.connect_with(pg_options).await?;
         Ok(BlockchainCacheDatabase { pool })
     }
 
+    #[cfg(not(madsim))]
+    pub(crate) fn disconnected_test_database() -> BlockchainCacheDatabase {
+        let options = PgConnectOptions::new().host("127.0.0.1").port(1);
+        let pool = PgPoolOptions::new().connect_lazy_with(options);
+        BlockchainCacheDatabase { pool }
+    }
+
     impl BlockchainCacheDatabase {
+        #[cfg(all(feature = "hypersync", not(madsim)))]
+        pub(crate) async fn session_settings(&self) -> BTreeSet<(String, String)> {
+            let count = self.pool.size().max(2) as usize;
+            let mut connections = Vec::with_capacity(count);
+            let mut settings = BTreeSet::new();
+
+            for _ in 0..count {
+                let mut connection = self.pool.acquire().await.unwrap();
+                let session = sqlx::query_as(
+                    "SELECT current_setting('synchronous_commit'), current_setting('work_mem')",
+                )
+                .fetch_one(&mut *connection)
+                .await
+                .unwrap();
+                settings.insert(session);
+                connections.push(connection);
+            }
+
+            settings
+        }
+
         /// Loads the complete durable finalized-header ledger for tests
         pub(crate) async fn load_execution_verification_resume(
             &self,

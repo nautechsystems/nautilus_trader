@@ -23,9 +23,8 @@ use nautilus_core::python::to_pyvalue_err;
 use nautilus_model::defi::{Pool, PoolProfiler};
 use nautilus_model::{
     data::{
-        Bar, BarType, CustomData, DataType, FundingRateUpdate, InstrumentClose, InstrumentStatus,
-        QuoteTick, TradeTick, YieldCurve,
-        prices::{IndexPriceUpdate, MarkPriceUpdate},
+        Bar, BarType, CustomData, DataType, FundingRateUpdate, IndexPriceUpdate, InstrumentClose,
+        InstrumentStatus, MarkPriceUpdate, QuoteTick, TradeTick, YieldCurve,
     },
     enums::{AggregationSource, OmsType, OrderSide, PositionSide, PriceType},
     identifiers::{
@@ -69,13 +68,13 @@ pub fn get_global_cache_database_factory_registry() -> &'static CacheDatabaseFac
 /// This wrapper holds an `Rc<RefCell<Cache>>` allowing actors to share
 /// the same cache instance. All methods delegate to the underlying cache.
 #[allow(non_camel_case_types)]
+#[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.common")]
 #[pyo3::pyclass(
     module = "nautilus_trader.common",
     name = "Cache",
     unsendable,
     from_py_object
 )]
-#[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.common")]
 #[derive(Clone, Debug)]
 pub struct PyCache(Rc<RefCell<Cache>>);
 
@@ -93,8 +92,8 @@ impl PyCache {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl PyCache {
     #[new]
     #[pyo3(signature = (config=None))]
@@ -662,6 +661,7 @@ impl PyCache {
                 }
             }
         }
+
         Ok(py_instruments)
     }
 
@@ -1509,6 +1509,7 @@ mod tests {
         if let Some(side) = side {
             book.add(book_order(side, "0.70000", "10", 1), 0, 1, 1.into());
         }
+
         let mut cache = Cache::default();
         cache.add_order_book(book).unwrap();
         let cache = PyCache::from_rc(Rc::new(RefCell::new(cache)));
@@ -1542,12 +1543,14 @@ mod tests {
             let original = py_cache
                 .call_method1(py, "top_of_book", (instrument_id,))
                 .unwrap();
+
             let expected = (
                 Price::from("0.70000"),
                 Quantity::from("10"),
                 Price::from("0.70010"),
                 Quantity::from("20"),
             );
+
             assert_eq!(
                 original
                     .extract::<(Price, Quantity, Price, Quantity)>(py)
@@ -1571,6 +1574,7 @@ mod tests {
                     4.into(),
                 );
             }
+
             let updated = py_cache
                 .call_method1(py, "top_of_book", (instrument_id,))
                 .unwrap()
@@ -1646,6 +1650,7 @@ mod tests {
             book.delete(first_bid, 0, 5, 5.into());
             book.delete(first_ask, 0, 6, 6.into());
         }
+
         assert_eq!(
             cache.py_top_of_book(instrument_id),
             Some((
@@ -1691,6 +1696,7 @@ mod tests {
     #[rstest]
     fn test_add_instrument_close_replaces_existing() {
         let first = stub_instrument_close();
+
         let replacement = InstrumentClose::new(
             first.instrument_id,
             Price::from("0.00000"),
@@ -1698,6 +1704,7 @@ mod tests {
             UnixNanos::from(3_u64),
             UnixNanos::from(4_u64),
         );
+
         let mut py_cache = PyCache::from_rc(Rc::new(RefCell::new(Cache::default())));
 
         py_cache.py_add_instrument_close(first).unwrap();
@@ -1712,6 +1719,7 @@ mod tests {
     #[rstest]
     fn test_py_cache_constructor_returns_value_error_for_invalid_config() {
         Python::initialize();
+
         let config = CacheConfig {
             data_capacity: 0,
             ..Default::default()
@@ -1725,6 +1733,7 @@ mod tests {
     #[rstest]
     fn test_native_cache_binding_returns_value_error_for_invalid_config() {
         Python::initialize();
+
         let config = CacheConfig {
             bar_capacity: 0,
             ..Default::default()
@@ -1737,8 +1746,8 @@ mod tests {
 }
 
 #[cfg(feature = "defi")]
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl PyCache {
     #[pyo3(name = "pool")]
     fn py_pool(&self, instrument_id: InstrumentId) -> Option<Pool> {
@@ -1757,8 +1766,8 @@ impl PyCache {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl CacheConfig {
     /// Configuration for `Cache` instances.
     #[new]
@@ -1805,6 +1814,7 @@ impl CacheConfig {
             persist_account_events: persist_account_events.unwrap_or(true),
             save_market_data: save_market_data.unwrap_or(false),
         };
+
         config.validate().map_err(config_error_to_pyvalue_err)?;
         Ok(config)
     }
@@ -2351,8 +2361,8 @@ impl Cache {
 
     /// Adds the `position` to the cache.
     ///
-    /// For `OmsType.Unspecified`, IDs matching `{instrument_id}-{strategy_id}` resolve to
-    /// `OmsType.Netting`. Other IDs retain the supplied OMS type.
+    /// With `OmsType.Unspecified`, the cache infers `OmsType.Netting` for IDs matching
+    /// `{instrument_id}-{strategy_id}` or the account-scoped EXTERNAL NETTING ID.
     ///
     /// Persistence failures are logged without failing the operation.
     ///

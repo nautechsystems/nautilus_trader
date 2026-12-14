@@ -67,6 +67,7 @@ fn bench_decode_trade(c: &mut Criterion) {
             black_box(msg);
         });
     });
+
     group.finish();
 }
 
@@ -78,6 +79,7 @@ fn bench_decode_book(c: &mut Criterion) {
             black_box(msg);
         });
     });
+
     group.finish();
 }
 
@@ -89,6 +91,7 @@ fn bench_decode_price_change(c: &mut Criterion) {
             black_box(msg);
         });
     });
+
     group.finish();
 }
 
@@ -100,6 +103,7 @@ fn bench_decode_best_bid_ask(c: &mut Criterion) {
             black_box(msg);
         });
     });
+
     group.finish();
 }
 
@@ -111,6 +115,7 @@ fn bench_decode_user_order(c: &mut Criterion) {
             black_box(msg);
         });
     });
+
     group.finish();
 }
 
@@ -122,6 +127,7 @@ fn bench_decode_user_order_captured(c: &mut Criterion) {
             black_box(msg);
         });
     });
+
     group.finish();
 }
 
@@ -138,6 +144,7 @@ fn bench_decode_user_order_dispatch(c: &mut Criterion) {
             }
         });
     });
+
     group.finish();
 }
 
@@ -149,6 +156,7 @@ fn bench_decode_user_trade(c: &mut Criterion) {
             black_box(msg);
         });
     });
+
     group.finish();
 }
 
@@ -160,6 +168,7 @@ fn bench_decode_user_batch(c: &mut Criterion) {
             black_box(msgs);
         });
     });
+
     group.finish();
 }
 
@@ -204,6 +213,7 @@ fn bench_parse_trade(c: &mut Criterion) {
             black_box(tick);
         });
     });
+
     group.finish();
 }
 
@@ -225,6 +235,7 @@ fn bench_parse_book_snapshot(c: &mut Criterion) {
             black_box(deltas);
         });
     });
+
     group.finish();
 }
 
@@ -236,6 +247,7 @@ fn bench_parse_book_deltas(c: &mut Criterion) {
         MarketWsMessage::PriceChange(q) => q,
         _ => unreachable!(),
     };
+
     let changes = quotes.price_changes.iter().collect::<Vec<_>>();
     let ts_event = parse_timestamp_ms(&quotes.timestamp).unwrap();
 
@@ -253,6 +265,7 @@ fn bench_parse_book_deltas(c: &mut Criterion) {
             black_box(deltas);
         });
     });
+
     group.finish();
 }
 
@@ -281,6 +294,7 @@ fn bench_parse_quote_from_snapshot(c: &mut Criterion) {
             black_box(quote);
         });
     });
+
     group.finish();
 }
 
@@ -292,6 +306,7 @@ fn bench_parse_quote_from_price_change(c: &mut Criterion) {
         MarketWsMessage::PriceChange(quotes) => quotes,
         _ => unreachable!(),
     };
+
     let change = &quotes.price_changes[0];
     let ts_event = parse_timestamp_ms(&quotes.timestamp).unwrap();
 
@@ -313,6 +328,7 @@ fn bench_parse_quote_from_price_change(c: &mut Criterion) {
             black_box(quote);
         });
     });
+
     group.finish();
 }
 
@@ -324,6 +340,7 @@ fn bench_parse_best_bid_ask(c: &mut Criterion) {
         MarketWsMessage::BestBidAsk(bba) => bba,
         _ => unreachable!(),
     };
+
     let ts_event = parse_timestamp_ms(&bba.timestamp).unwrap();
     let bid_top = Some((Price::from("0.50"), Quantity::from("200.0")));
     let ask_top = Some((Price::from("0.51"), Quantity::from("150.0")));
@@ -347,6 +364,7 @@ fn bench_parse_best_bid_ask(c: &mut Criterion) {
             black_box(quote);
         });
     });
+
     group.finish();
 }
 
@@ -495,6 +513,7 @@ fn bench_event_filled_construct(c: &mut Criterion) {
                 Some(commission),
                 None,
             );
+
             black_box(filled);
         });
     });
@@ -524,6 +543,7 @@ fn bench_event_accepted_construct(c: &mut Criterion) {
                 UnixNanos::from(2),
                 false,
             );
+
             black_box(accepted);
         });
     });

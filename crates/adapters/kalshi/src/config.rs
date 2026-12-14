@@ -30,7 +30,7 @@ use crate::{
     common::{
         consts::MAX_SUBACCOUNT,
         credential::validate_credentials,
-        enums::KalshiEnvironment,
+        enums::{ApiUsageTier, KalshiEnvironment},
         parse::parse_ticker,
         urls::{kalshi_http_base_url, kalshi_ws_url},
     },
@@ -232,6 +232,12 @@ pub struct KalshiExecutionClientConfig {
     /// Selected subaccount in [0, 63]; zero selects the primary account.
     #[builder(default)]
     pub subaccount: u32,
+    /// Explicit Predictions API quota tier (`basic` or `advanced`) used as a fallback.
+    /// `/account/limits` discovery always runs first; the configured tier applies only
+    /// when discovery fails with a subaccount-restriction 403. When discovery succeeds,
+    /// the limits Kalshi reports are used instead. None uses automatic discovery only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub quota_tier_override: Option<ApiUsageTier>,
 }
 
 #[cfg(feature = "python")]
@@ -298,6 +304,17 @@ impl KalshiExecutionClientConfig {
     /// venue environment or have an invalid format, the backend is unsupported, timing values
     /// are zero or overflow, or the subaccount is outside `[0, 63]`.
     pub fn validate(&self) -> ConfigResult<()> {
+        if self
+            .quota_tier_override
+            .as_ref()
+            .is_some_and(|tier| !matches!(tier, ApiUsageTier::Basic | ApiUsageTier::Advanced))
+        {
+            return Err(ConfigError::invalid_value(
+                "quota_tier_override",
+                "must be basic or advanced",
+            ));
+        }
+
         if self.subaccount > MAX_SUBACCOUNT {
             return Err(ConfigError::invalid_value(
                 "subaccount",
@@ -473,6 +490,20 @@ mod tests {
     use super::*;
 
     #[rstest]
+    #[case("basic", true)]
+    #[case("advanced", true)]
+    #[case("expert", false)]
+    #[case("unknown", false)]
+    fn quota_tier_override_config(#[case] tier: &str, #[case] supported: bool) {
+        let cfg: KalshiExecutionClientConfig =
+            toml::from_str(&format!("quota_tier_override = '{tier}'")).unwrap();
+        assert_eq!(cfg.quota_tier_override.as_ref().unwrap().as_ref(), tier);
+        assert_eq!(cfg.validate().is_ok(), supported);
+        let serialized = serde_json::to_value(&cfg).unwrap();
+        assert_eq!(serialized["quota_tier_override"], tier);
+    }
+
+    #[rstest]
     #[case(0, true)]
     #[case(7, true)]
     #[case(63, true)]
@@ -534,6 +565,7 @@ mod tests {
                 ws_timeout_secs: 30,
                 exchange_index: 0,
                 subaccount: 0,
+                quota_tier_override: None,
                 transport_backend: TransportBackend::Sockudo,
             }
         );

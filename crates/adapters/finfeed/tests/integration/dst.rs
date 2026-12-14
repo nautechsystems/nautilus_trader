@@ -1703,8 +1703,6 @@ async fn malformed_overflow_and_overfull_pages_fail_at_transport_boundary() {
 
 #[rstest]
 #[case("active")]
-#[case("trades")]
-#[case("quotes")]
 #[case("ohlcv_history")]
 #[case("ohlcv_latest")]
 #[cfg_attr(all(feature = "simulation", madsim), madsim::test)]
@@ -1712,8 +1710,6 @@ async fn malformed_overflow_and_overfull_pages_fail_at_transport_boundary() {
 async fn overfull_typed_responses_fail_after_admission(#[case] endpoint: &str) {
     let body = match endpoint {
         "active" => r#"["first_NO","second_NO"]"#.to_owned(),
-        "trades" => TRADES.to_owned(),
-        "quotes" => QUOTES.to_owned(),
         "ohlcv_history" | "ohlcv_latest" => {
             let mut rows: Vec<serde_json::Value> = serde_json::from_str(BARS).unwrap();
             rows.push(rows[0].clone());
@@ -1723,22 +1719,9 @@ async fn overfull_typed_responses_fail_after_admission(#[case] endpoint: &str) {
     };
     let (peer, config) = start_peer(vec![(200, "", body)]).await;
     let client = new_client(config);
-    let history = HistoryQuery {
-        limit: 2,
-        ..history()
-    };
-
     let result = match endpoint {
         "active" => client
             .get_active("POLYMARKET", &ActiveQuery { limit: 1, page: 1 })
-            .await
-            .map(|_| ()),
-        "trades" => client
-            .get_trades_history("KALSHI", "id", &history)
-            .await
-            .map(|_| ()),
-        "quotes" => client
-            .get_quotes_history("POLYMARKET", "id", &history)
             .await
             .map(|_| ()),
         "ohlcv_history" => client
@@ -1768,34 +1751,99 @@ async fn overfull_typed_responses_fail_after_admission(#[case] endpoint: &str) {
     assert_eq!(peer.await.unwrap().len(), 1);
 }
 
-#[cfg(not(all(feature = "simulation", madsim)))]
-#[tokio::test]
-async fn explicit_http_proxy_routes_and_authenticates() {
-    let (peer, proxy) = start_peer(vec![(200, "", EXCHANGES)]).await;
+#[rstest]
+#[case("trades", TRADES)]
+#[case("quotes", QUOTES)]
+#[cfg_attr(all(feature = "simulation", madsim), madsim::test)]
+#[cfg_attr(not(all(feature = "simulation", madsim)), tokio::test)]
+async fn raw_whole_hour_history_accepts_rows_above_threshold(
+    #[case] endpoint: &str,
+    #[case] body: &'static str,
+) {
+    let (peer, config) = start_peer(vec![(
+        200,
+        "X-Next-Time-Start: 2026-10-11T01:00:00Z\r\n",
+        body,
+    )])
+    .await;
+    let client = new_client(config);
 
-    let config = FinFeedHttpConfig {
-        base_url: "http://127.0.0.1:9/v1/".into(),
-        proxy_url: Some(SecretString::from(
-            proxy
-                .base_url
-                .expose_secret()
-                .replace("/v1/", "/")
-                .replace("http://", "http://user:pass@"),
-        )),
-        ..proxy
+    let query = HistoryQuery {
+        limit: 2,
+        ..history()
     };
 
-    let client = new_client(config);
-    assert!(!format!("{client:?}").contains("user:pass"));
-    assert_eq!(client.get_exchanges().await.unwrap().len(), 9);
-    let request = &peer.await.unwrap()[0];
-    assert_eq!(
-        request.lines().next().unwrap(),
-        "GET http://127.0.0.1:9/v1/exchanges HTTP/1.1"
+    match endpoint {
+        "trades" => {
+            let records = client
+                .get_trades_history("KALSHI", "id", &query)
+                .await
+                .unwrap();
+            assert_eq!(records, serde_json::from_str::<Vec<Trade>>(body).unwrap());
+        }
+        "quotes" => {
+            let records = client
+                .get_quotes_history("POLYMARKET", "id", &query)
+                .await
+                .unwrap();
+            assert_eq!(records, serde_json::from_str::<Vec<Quote>>(body).unwrap());
+        }
+        _ => unreachable!(),
+    }
+
+    assert_eq!(client.attempts_remaining(), 99);
+    assert_eq!(peer.await.unwrap().len(), 1);
+}
+
+#[rstest]
+#[case("http://finfeed.invalid/v1/", None, false)]
+#[case("http://localhost/v1/", None, false)]
+#[case("http://127.1/v1/", None, false)]
+#[case("http://127.0.0.1:80/v1/", None, true)]
+#[case("http://[::1]/v1/", None, true)]
+#[case("http://127.0.0.1/v1/", Some("http://proxy.invalid:3128"), false)]
+#[case("http://127.0.0.1/v1/", Some("https://proxy.invalid:3128"), false)]
+#[cfg_attr(
+    not(all(feature = "simulation", madsim)),
+    case(
+        "https://finfeed.invalid/v1/",
+        Some("https://proxy.invalid:3128"),
+        true
+    )
+)]
+fn authenticated_endpoint_transport(
+    #[case] url: &str,
+    #[case] proxy: Option<&str>,
+    #[case] accepted: bool,
+) {
+    let result = FinFeedHttpClient::new(
+        Some("test-api-key".into()),
+        FinFeedHttpConfig {
+            base_url: url.into(),
+            proxy_url: proxy.map(Into::into),
+            ..Default::default()
+        },
     );
-    assert!(request.contains("\r\nproxy-authorization: Basic dXNlcjpwYXNz\r\n"));
-    assert!(request.contains("\r\nauthorization: test-api-key\r\n"));
-    assert!(request.contains("\r\nx-referrer: nautilus\r\n"));
+
+    if accepted {
+        result.unwrap();
+    } else {
+        assert!(matches!(result, Err(Error::Validation(_))));
+    }
+}
+
+#[cfg(not(all(feature = "simulation", madsim)))]
+#[rstest]
+fn authenticated_endpoint_transport_preserves_public_metadata_config() {
+    FinFeedHttpClient::new(
+        Some("test-api-key".into()),
+        FinFeedHttpConfig {
+            proxy_url: Some("https://proxy.invalid:3128".into()),
+            kalshi_metadata_url: Some("http://localhost:8080/trade-api/v2/".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
 }
 
 #[cfg(not(all(feature = "simulation", madsim)))]
@@ -2564,7 +2612,7 @@ async fn instrument_startup_and_fresh_requests_return_exact_selections() {
 
 #[cfg_attr(all(feature = "simulation", madsim), madsim::test)]
 #[cfg_attr(not(all(feature = "simulation", madsim)), tokio::test)]
-async fn instrument_startup_failure_preserves_the_entire_previous_catalog() {
+async fn instrument_startup_failure_preserves_instrument_cache() {
     let (no_id, no_body, yes_id, _) = binary_metadata_pair();
     let (peer, config) = start_peer(vec![
         (200, "", EXCHANGES.to_owned()),
@@ -2681,7 +2729,7 @@ async fn fresh_instrument_failures_preserve_prior_definition() {
 
 #[cfg_attr(all(feature = "simulation", madsim), madsim::test)]
 #[cfg_attr(not(all(feature = "simulation", madsim)), tokio::test)]
-async fn duplicate_startup_outcome_tokens_preserve_the_entire_previous_catalog() {
+async fn duplicate_startup_outcome_tokens_preserve_instrument_cache() {
     let (no_id, no_body, yes_id, yes_body) = binary_metadata_pair();
     let alias_id = "ALIAS_NO";
     let mut alias: serde_json::Value = serde_json::from_str(&no_body).unwrap();

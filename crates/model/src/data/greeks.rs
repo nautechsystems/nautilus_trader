@@ -402,6 +402,7 @@ pub fn imply_vol_and_greeks_checked(
     };
 
     let upper = if is_call { forward } else { k };
+
     if !forward.is_finite()
         || !forward_price.is_finite()
         || forward_price <= intrinsic
@@ -681,6 +682,7 @@ impl GreeksData {
 
 impl Deref for GreeksData {
     type Target = OptionGreekValues;
+
     fn deref(&self) -> &Self::Target {
         &self.greeks
     }
@@ -821,6 +823,7 @@ impl PortfolioGreeks {
 
 impl Deref for PortfolioGreeks {
     type Target = OptionGreekValues;
+
     fn deref(&self) -> &Self::Target {
         &self.greeks
     }
@@ -1168,6 +1171,7 @@ mod tests {
             itm_prob: 0.55,
             rho: 1.75,
         };
+
         let result2 = result1;
         let result3 = result1;
 
@@ -1187,6 +1191,7 @@ mod tests {
             itm_prob: 0.55,
             rho: 1.75,
         };
+
         let debug_str = format!("{result:?}");
 
         assert!(debug_str.contains("BlackScholesGreeksResult"));
@@ -2222,6 +2227,7 @@ mod tests {
         } else {
             8e-6 // Standard tolerance for normal/long expiry (~6.1 significant decimals)
         };
+
         let abs_tolerance = 1e-10; // Minimum absolute tolerance for near-zero values
 
         // Check relative error with seven significant decimal places
@@ -2242,6 +2248,7 @@ mod tests {
                 // Use relative tolerance
                 exact.abs().max(abs_tolerance) * rel_tolerance
             };
+
             let rel_diff = if exact.abs() > abs_tolerance {
                 abs_diff / exact.abs()
             } else {
@@ -2300,6 +2307,7 @@ mod tests {
         // Very short (0.01) or very long (2.0) expiry can make convergence more challenging
         // Deep ITM/OTM with very short expiry is especially problematic for imply_vol
         let vol_abs_tolerance = 1e-6;
+
         let vol_rel_tolerance = if is_deep_edge_case {
             // Deep ITM/OTM with very short expiry: imply_vol often fails, use very lenient tolerance
             2.0 // Very lenient to effectively skip when imply_vol fails for these edge cases
@@ -2414,6 +2422,7 @@ mod tests {
         let imply_vol_failed = implied_result.vol < 1e-6
             || (t < 0.1 && (implied_result.vol - target_vol).abs() / target_vol.max(1e-6) > 0.5)
             || is_deep_edge_case;
+
         let effective_greeks_tolerance = if imply_vol_failed || is_deep_edge_case {
             1.0 // Very lenient to effectively skip when imply_vol fails or for deep ITM/OTM edge cases
         } else {
@@ -2430,6 +2439,7 @@ mod tests {
             }
 
             let abs_diff = (refined - implied).abs();
+
             // If both values are very small, use absolute tolerance instead of relative
             // For deep ITM/OTM with short expiry, use more lenient absolute tolerance
             let small_value_threshold = if is_deep_edge_case { 1e-3 } else { 1e-6 };
@@ -2439,6 +2449,7 @@ mod tests {
                 } else {
                     abs_diff / implied.abs().max(greeks_abs_tolerance)
                 };
+
             // Gamma is more sensitive, use higher multiplier for it, especially for low vols and extreme expiry
             let gamma_multiplier = if (0.1..=1.5).contains(&t) {
                 // Normal expiry
@@ -2447,11 +2458,13 @@ mod tests {
                 // Extreme expiry: gamma is very sensitive
                 if target_vol <= 0.15 { 10.0 } else { 5.0 }
             };
+
             let tolerance = if is_gamma {
                 effective_greeks_tolerance * gamma_multiplier
             } else {
                 effective_greeks_tolerance
             };
+
             // For deep ITM/OTM with very short expiry and very small values, use absolute tolerance
             let max_allowed = if is_deep_edge_case && implied.abs() < 1e-3 {
                 2e-5 // Very lenient absolute tolerance for deep edge cases with small values

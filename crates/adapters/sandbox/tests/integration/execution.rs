@@ -2644,6 +2644,7 @@ fn test_client_start_restore_fills_only_remaining_quantity(
     trader_id: TraderId,
     account_id: AccountId,
     instrument: InstrumentAny,
+    #[values(LiquiditySide::Maker, LiquiditySide::Taker)] liquidity_side: LiquiditySide,
 ) {
     *msgbus::get_message_bus().borrow_mut() = MessageBus::default();
 
@@ -2673,7 +2674,7 @@ fn test_client_start_restore_fills_only_remaining_quantity(
         None,
         Some(Price::from("100.00")),
         Some(Quantity::from("0.400")),
-        None,
+        Some(liquidity_side),
         None,
         Some(UnixNanos::from(2)),
         Some(account_id),
@@ -2725,6 +2726,7 @@ fn test_client_start_restore_fills_only_remaining_quantity(
         Quantity::from("0.600"),
         "fill must cap at the remaining leaves quantity, not the original order quantity",
     );
+    assert_eq!(restore_fills[0].liquidity_side, liquidity_side);
     assert!(
         !fill_events
             .iter()

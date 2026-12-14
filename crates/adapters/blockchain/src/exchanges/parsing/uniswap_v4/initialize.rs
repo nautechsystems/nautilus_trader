@@ -43,10 +43,10 @@ sol! {
     }
 }
 
-/// Parses a UniswapV4 Initialize event from a HyperSync log.
+/// Parses a `UniswapV4` Initialize event from a HyperSync log.
 ///
-/// UniswapV4 uses the Initialize event for pool discovery (no separate PoolCreated event).
-/// The PoolManager is a singleton contract that manages all V4 pools.
+/// `UniswapV4` uses the Initialize event for pool discovery (no separate `PoolCreated` event).
+/// The `PoolManager` is a singleton contract that manages all V4 pools.
 ///
 /// Initialize event signature:
 /// ```solidity
@@ -152,7 +152,7 @@ pub fn parse_initialize_event_hypersync(log: HypersyncLog) -> anyhow::Result<Poo
     }
 }
 
-/// Parses a UniswapV4 Initialize event from an RPC log.
+/// Parses a `UniswapV4` Initialize event from an RPC log.
 ///
 /// # Errors
 ///

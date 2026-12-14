@@ -39,8 +39,6 @@ use nautilus_model::identifiers::{ClientId, TraderId, Venue};
 use nautilus_portfolio::config::PortfolioConfig;
 #[cfg(feature = "streaming")]
 use nautilus_system::config::StreamingConfig;
-#[cfg(feature = "python")]
-use nautilus_system::trader::Trader;
 use nautilus_system::{
     clock_factory::ClockFactory,
     event_store::{EventStoreFactory, KernelEventStore},
@@ -612,18 +610,7 @@ impl LiveNodeBuilder {
                 .with_event_store_factory(self.event_store_factory.take()),
         )?;
 
-        #[cfg(feature = "python")]
-        if let Some(controller) = self.config.controller.as_ref() {
-            Trader::add_controller_from_importable_config(&kernel.trader, controller)?;
-        }
-
-        #[cfg(not(feature = "python"))]
-        if let Some(controller) = self.config.controller.as_ref() {
-            anyhow::bail!(
-                "LiveNodeConfig.controller for importable controller '{}' requires the python feature",
-                controller.controller_path
-            );
-        }
+        LiveNode::register_configured_controller(&kernel, &self.config)?;
 
         let (external_egress, external_ingress) = self.create_external_msgbus(&kernel)?;
         if let Some(external_egress) = external_egress {
@@ -652,7 +639,7 @@ impl LiveNodeBuilder {
             );
         }
 
-        let mut node = LiveNode::new_from_builder(
+        let mut node = LiveNode::from_parts(
             kernel,
             runner,
             self.config.clone(),
@@ -660,7 +647,6 @@ impl LiveNodeBuilder {
             exec_manager,
             exec_clients,
             socket_registry,
-            None,
             external_ingress,
             Rc::clone(process_owner),
         );
@@ -932,7 +918,7 @@ mod tests {
     use nautilus_trading::ImportableControllerConfig;
     use rstest::rstest;
 
-    use super::LiveNodeBuilder;
+    use super::{LiveNode, LiveNodeBuilder, LiveNodeConfig};
 
     #[rstest]
     fn test_with_controller_sets_config_controller() {
@@ -947,5 +933,32 @@ mod tests {
             .with_controller(controller);
 
         assert!(builder.config.controller.is_some());
+    }
+
+    #[rstest]
+    #[case::direct(false)]
+    #[case::builder(true)]
+    fn test_build_rejects_invalid_importable_controller(#[case] use_builder: bool) {
+        let config = LiveNodeConfig {
+            controller: Some(ImportableControllerConfig {
+                controller_path: "InvalidControllerPath".to_string(),
+                config_path: "module:ControllerConfig".to_string(),
+                config: HashMap::new(),
+            }),
+            ..Default::default()
+        };
+
+        let result = if use_builder {
+            LiveNodeBuilder::from_config(config).unwrap().build()
+        } else {
+            LiveNode::build("DirectNode".to_string(), Some(config))
+        };
+
+        #[cfg(feature = "python")]
+        let expected = "actor_path must be in format 'module.path:ClassName'";
+        #[cfg(not(feature = "python"))]
+        let expected = "LiveNodeConfig.controller for importable controller 'InvalidControllerPath' requires the python feature";
+
+        assert_eq!(result.unwrap_err().to_string(), expected);
     }
 }

@@ -502,8 +502,24 @@ total at or below the filled quantity.
 
 A modify's new trigger price goes to Kraken Futures as the edit's `stopPrice`,
 and the open-orders update that follows emits `OrderUpdated` with the new
-trigger. Kraken Spot receives it as the WebSocket amend's `trigger_price`. A
-Spot amend sent over REST does not carry a new trigger price.
+trigger. Kraken Spot receives it as the amend's `trigger_price`, over WebSocket or
+REST. A trigger amend uses the Kraken venue order ID. For a tracked order, an
+`amended` executions frame with a static trigger emits `OrderUpdated` with the
+new trigger, as does the response to a WebSocket amend. If an `amended` frame
+omits the trigger units, the adapter uses the tracked order's last known
+absolute trigger units when available. It applies the confirmed quantity and
+limit price independently of the trigger.
+Kraken Spot holds a trailing stop's trigger at an offset from
+the market, while a modify carries an absolute trigger price. Reconciliation
+rebuilds a Kraken trailing stop as a stop-market or stop-limit order, so the
+adapter records each order's Kraken type from its REST open-order reads and
+executions frames. A modify that moves a Spot trailing stop's trigger is denied
+with `OrderModifyDenied` and nothing is sent, and one that restates the trigger
+goes out without it. A fixed stop sends its trigger as given. A stop that
+reconciliation created and whose Kraken type the adapter has not read is denied
+a moved trigger and leaves a restated one out. When the local order is missing,
+the adapter checks the recorded venue type and denies the trigger if the type is
+trailing or unknown. A modify left with nothing to change is denied.
 
 Kraken Futures reports each edit's outcome in `editStatus.status`. `edited` and `filled` confirm the
 edit, and the private feeds carry the update or the fills. These statuses refuse the edit and emit
@@ -636,6 +652,17 @@ reconciliation establish the order's state and cumulative fills.
   private updates or reconciliation to resolve it. The adapter does not automatically replay mutations.
 
 #### Order-update feed
+
+A working-order delta without a valid client order ID can match an earlier tracked delta from the
+same WebSocket connection by venue order ID. This lets a resting partial-fill update wait for the
+actual execution on the fills stream. The link starts with a placement that arrives after the
+fills snapshot, matches the tracked size, and reports no fills. Updates without a client order ID
+go through reconciliation if the venue order ID changes or the adapter cannot parse a fill for
+the linked order.
+
+Orders linked before a reconnect also reconcile updates without a client order ID so that
+reconciliation can account for missed fills. This also applies after a working update without
+a client order ID that reduces the order size or leaves no open quantity.
 
 The fills stream supplies terminal full fills, so the adapter skips `full_fill` removals. For other
 tracked cancellations, a full `is_cancel=true` delta closes the order only after that stream accounts
@@ -802,6 +829,12 @@ order ID, so if a submitted order's stream frames are lost too and no open check
 before the in-flight retries run out, `SubmissionRecoveryPolicy::ResolveLocally` closes it locally, even while the venue
 holds it. The default `SubmissionRecoveryPolicy::RetainUnresolved` instead leaves it unresolved for later venue evidence.
 
+A trade or fill ID that is empty, blank, not ASCII, or longer than 36 characters is handled like an unrepresentable
+venue order ID: a report row carrying one counts as unparsable, and a stream fill or public trade carrying one is
+dropped. A client order ID echo that is not a valid ID, which another tool on the account may send, names no order, so
+the order is identified by its venue order ID alone. A frame naming an empty or blank symbol finds no instrument, as
+one naming an unknown symbol does.
+
 `query_order` reads open orders only, so it emits no report for an order the venue has closed. Under
 `RetainUnresolved`, a cancel or modify timeout restores the prior order status. When periodic open-order checks
 are enabled, bulk history in full-history mode or a targeted status query in open-only mode can recover the
@@ -856,6 +889,10 @@ page, with a cap of 500 pages per read. Reaching the cap logs a warning:
 - Startup mass status reads closed orders alongside open ones, so an order that reached a terminal
   state while the node was down is reconciled. The reconciliation lookback bounds the read, and a
   closed-order read cut short by the page cap leaves the mass status incomplete.
+- A Spot order row has no partially filled status. Every read, the startup mass status included,
+  reports an open order with a filled quantity as `ACCEPTED` with that filled quantity, so
+  reconciliation infers no fill from the row alone. A trade read or the executions stream delivers
+  the trade under its venue trade ID, and a fill neither delivers is inferred when the order closes.
 - A report carries the order's own prices, not the row's top-level `price`. That field is the average fill
   price and reads zero on an unfilled order. The report's `avg_px` comes from `cost` and `vol_exec`.
 
@@ -901,20 +938,143 @@ The execution client resubscribes with `snap_orders` after a WebSocket reconnect
 each open order's side, type, quantity, and limit. An entry refreshes the retained terms or
 initializes an order the stream first sees in the snapshot. The snapshot supplies order terms.
 Fills missed during the gap stay eligible for REST reconciliation under their venue trade IDs.
-The initial connection omits the snapshot and clears terms from any prior session.
+The initial connection clears terms from any prior session. It asks for the snapshot only when the
+Spot client tracks an order, such as one it restores (see
+[Orders open across a restart](#orders-open-across-a-restart)), and skips the snapshot's entries for
+any other order, which stays with startup reconciliation as on a connection without the snapshot.
 
 Each frame reports alone, and a trade's fill arrives as its own report, for an order the adapter
 keeps nothing of or one the engine cannot rebuild from its `pending_new` frame or snapshot entry.
-That covers orders open before the node connected, including orders resting across a restart,
-until a reconnect restates them, orders whose trigger `price_type` is not `static`,
-take-profit-limit orders whose trigger sits above a buy limit or below a sell limit, and GTD
-orders whose expiry is absent.
+That covers orders open before the node connected that the Spot client does not restore (see
+[Orders open across a restart](#orders-open-across-a-restart)), until a reconnect restates them,
+orders whose trigger `price_type` is not `static`, take-profit-limit orders whose trigger sits
+above a buy limit or below a sell limit, and GTD orders whose expiry is absent.
 
 #### Fill reports
 
 - Trade history: Fetches execution history with pagination.
 - Time-bounded queries: Supports filtering by start/end timestamps.
 - All fill types: Market, limit, and conditional order fills.
+
+#### Orders open across a restart
+
+Before subscribing to executions, the Spot execution client restores the orders it submitted that the
+cache holds open or in flight. Their stream updates then apply as order events, and a fill carries the
+venue trade ID and fee. For an order Kraken had accepted, the restore also seeds its symbol, so a frame
+that omits `symbol` still applies. It marks a triggered order, so an open-orders snapshot does not
+trigger it again, and a frame that omits `order_qty` keeps the latest quantity Kraken confirmed, even
+when it echoes the order's `cl_ord_id`.
+
+When the client tracks an order at connect, such as one it restored, it asks for Kraken's open-orders
+snapshot on its first executions subscription. The snapshot states the terms Kraken holds for the
+order, such as a resize made while the node was down, and they apply before the order's next fill, as
+a reconnect's snapshot applies terms changed while the stream was down. Like the reconnect path, this
+relies on Kraken sending the snapshot ahead of the subscription's updates, as a captured executions
+stream does. Kraken's documentation does not state that order. A triggered stop-limit whose limit the
+snapshot states as resting stays triggered.
+
+Until the client's startup read of the venue ends, a restored order's fill reaches the engine as a
+fill report rather than an order event. The node applies stream events received while it connects
+before it reconciles, and holds back those received while it reconciles, so a trade the startup
+balance read holds moves the position once either way: a fill report applied before reconciliation
+is already in the position that reconciliation compares with the balance, and a fill report held
+back leaves alone a position that a correction from that balance has already moved. The read ends
+once the startup mass status has read the venue, when the mass status fails, or at the client's
+first trading command, since the trader starts only after startup reconciliation. With startup
+reconciliation off, fills before the first command arrive as fill reports, which still apply.
+
+As with its fills, a snapshot entry, an `amended` or `restated` frame, or a trigger of an order the
+client has accepted restates the order as a report until the read ends, stating the fills the stream
+delivered, so the node applies it in stream order with the order's fill reports and infers no fill
+from it. After the read, an entry restates the order as an order update, sent only when a quantity,
+price or trigger price it states differs from what the client last sent the engine, and carrying
+only the terms the order's type takes. A trailing stop's entry restates its quantity alone. Such an
+update keeps a pending cancel, and a modify whose terms the entry does not state yet stays pending.
+A restatement or amendment during the read that changes the terms of an order with a cancel pending
+since before the restart reaches the engine only as an acceptance, which ends the pending cancel and
+leaves the order at its cached terms.
+
+A restored order's fill reported during the read also joins the startup mass status when the read's
+row of the order counts it, with a filled quantity that reaches the frame's `cum_qty`, and the trade
+history read lacks the trade. Startup reconciliation then applies the fill under its venue trade ID
+with the row that counts it, rather than inferring it from a row that reports the order filled, and
+the fill report the stream sent applies as a duplicate.
+A fill whose frame omits `cum_qty`, or whose report the engine's channel did not take, does not join.
+
+With wallet position reports (`use_spot_position_reports` in cash mode), a restored order's fill
+still reaches the engine as a fill report after the read when the startup `Balance` read reported the
+order's instrument and returned at or after the trade, so a correction from that balance covers a
+trade whose frame arrives late. The fill of a later trade, or of a trade on an instrument that read
+did not report, applies as an order event.
+
+Fills made while the node was down reach the engine through reconciliation: startup reconciliation
+applies those a trade read holds, and the stream's later fills apply on top. It infers none from an
+open order's row, so a fill no trade read holds, such as one older than the lookback, reaches the
+engine when the order closes. The `filled` frame of a restored order closes it at Kraken's cumulative
+quantity, and a `canceled` or `expired` frame that states a cumulative quantity beyond the fills the
+stream delivered closes it as a report, so the engine infers those fills either way. The same holds
+with startup reconciliation off or the order filtered out of it by `filtered_client_order_ids` or
+`reconciliation_instrument_ids`. The client
+takes a restored order's quantity from the stream alone, since the startup read of the open orders
+can predate a frame the stream has already applied. An order the read reports closed stops
+dispatching as a restored order.
+
+The snapshot sizes an order Kraken resized while the node was down for the engine and the client
+alike, whether startup reconciliation applies the resize, filters the order out or is off. An order
+the cache holds in flight takes its acceptance from a snapshot entry that echoes its `cl_ord_id`, at
+its cached terms: a resize Kraken made to it reaches the engine only through startup
+reconciliation, and the client tracks it at its cached quantity.
+
+Kraken keeps an order's venue order ID through an amend, so another venue order whose frames echo the
+`cl_ord_id` of an order restored with a venue order ID is a new order reusing that ID, shortened or
+not. Its frames report without the client order ID, so they apply to the order holding their own venue
+order ID and leave the restored order alone. This covers a quote-quantity order's ID as well.
+
+These orders are not restored, and until a reconnect restates them each of their frames reports alone,
+as described under [Orders placed outside the node](#orders-placed-outside-the-node). Kraken's documented
+`trade` frame omits `order_qty`, so such a report can carry the filled quantity as the order quantity, and
+reconciliation can reduce the order to what has filled:
+
+- Quote-quantity orders.
+- Orders of the `EXTERNAL` strategy or of another execution client.
+- Orders the engine rebuilt from reports.
+
+An order not yet accepted at the restart has no venue order ID, so until a frame that carries its
+`cl_ord_id` and `symbol` arrives, such as its snapshot entry, its frames that omit `symbol` are
+dropped and those that omit only `cl_ord_id` are reported. The snapshot asked for at connect skips
+such an order's entry when it omits `cl_ord_id`, as for an order the client does not track. Kraken
+Futures does not restore orders.
+
+Known limits of the restore:
+
+- Kraken's `Balance` response carries no timestamp, and the engine stamps a position correction with
+  the time of reconciliation. A trade made after Kraken sampled the balance whose fill reaches the
+  engine as a fill report, because its frame arrives during the read or the trade is no later than
+  the `Balance` read returned, counts as covered when a correction on its instrument exists for
+  another reason, so the position misses it. A clock offset between Kraken and the node moves that
+  boundary.
+- A restatement carries no change Kraken made to an order's display quantity or expiry.
+- An order with a cancel pending since before the restart that Kraken resizes while the client
+  connects stays at its cached quantity, so a fill from the same window can close it while Kraken
+  keeps the rest working.
+- With wallet position reports, a fill no trade read holds moves the position twice: once through
+  the startup position correction from the balance, and again when the order's close infers it, as
+  on develop.
+- A stop-limit that triggered while the stream was down, with a cancel pending, gets a trigger the
+  engine does not apply to an order pending cancel.
+- If the WebSocket reconnects while the client connects, before it subscribes to executions, the first
+  snapshot dispatches every entry as a reconnect's snapshot does, which imports an open order the
+  client does not track.
+- The node applies the reports it holds back while the client connects ahead of the order events it
+  holds back. An order the cache holds in flight at the restart that Kraken accepts, or triggers
+  before accepting, in that window gets the acceptance as an order event, which can apply after the
+  order's fill reports from the same window.
+- A restored order that fills completely while the client connects, after fills made while the node
+  was down, closes from its `filled` frame before startup reconciliation reads the venue trades of
+  those fills, so the engine infers them.
+- A later connect in the same process opens the startup read again. When no mass status follows, only
+  the client's next trading command ends it, and until then tracked fills, amendments and triggers
+  reach the engine as reports, which still apply.
 
 #### Pair spelling
 

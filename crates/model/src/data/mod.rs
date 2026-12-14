@@ -31,11 +31,11 @@ pub mod deltas;
 pub mod depth;
 pub mod funding;
 pub mod greeks;
+pub mod index;
+pub mod mark;
 pub mod option_chain;
 pub mod order;
-pub mod prices;
 pub mod quote;
-pub mod registry;
 pub mod status;
 pub mod trade;
 
@@ -68,7 +68,8 @@ pub use close::InstrumentClose;
 #[cfg(feature = "python")]
 pub use custom::PythonCustomDataWrapper;
 pub use custom::{
-    CustomData, CustomDataTrait, ensure_custom_data_json_registered, register_custom_data_json,
+    CustomData, CustomDataTrait, deserialize_custom_from_json, ensure_custom_data_json_registered,
+    ensure_json_deserializer_registered, register_custom_data_json, register_json_deserializer,
 };
 #[cfg(feature = "python")]
 pub use custom::{
@@ -83,28 +84,27 @@ pub use greeks::{
     BlackScholesGreeksResult, GreeksData, HasGreeks, OptionGreekValues, PortfolioGreeks,
     YieldCurve, black_scholes_greeks, imply_vol_and_greeks, refine_vol_and_greeks,
 };
+pub use index::IndexPriceUpdate;
+pub use mark::MarkPriceUpdate;
 pub use option_chain::{
     OptionChainSlice, OptionGreeks, OptionStrikeData, StrikeRange, StrikeSearchProfile,
 };
 pub use order::{BookOrder, NULL_ORDER};
-pub use prices::{IndexPriceUpdate, MarkPriceUpdate};
 pub use quote::QuoteTick;
+pub use status::InstrumentStatus;
+pub use trade::TradeTick;
+
 #[cfg(feature = "arrow")]
-pub use registry::{
+pub use crate::arrow::{
     ArrowDecoder, ArrowEncoder, decode_custom_from_arrow, encode_custom_to_arrow,
     ensure_arrow_registered, get_arrow_schema, register_arrow, validate_custom_arrow_schema,
 };
 #[cfg(feature = "python")]
-pub use registry::{
+pub use crate::python::data::custom::{
     PyExtractor, ensure_py_extractor_registered, ensure_rust_extractor_factory_registered,
     ensure_rust_extractor_registered, get_rust_extractor, register_py_extractor,
     register_rust_extractor, register_rust_extractor_factory, try_extract_from_py,
 };
-pub use registry::{
-    deserialize_custom_from_json, ensure_json_deserializer_registered, register_json_deserializer,
-};
-pub use status::InstrumentStatus;
-pub use trade::TradeTick;
 
 /// Arrow schema-map name for compact string enum columns.
 pub const ARROW_ENUM_DICTIONARY: &str = "Dictionary(Int8, Utf8)";
@@ -426,6 +426,7 @@ impl<T> BatchView<T> {
     #[must_use]
     pub fn full(data: Arc<Vec<T>>) -> Self {
         let len = data.len();
+
         Self {
             data,
             range: 0..len,
@@ -452,6 +453,7 @@ impl<T> BatchView<T> {
     pub fn slice(&self, start: usize, end: usize) -> Self {
         assert!(start <= end, "invalid batch slice range");
         assert!(end <= self.len(), "batch slice range exceeds view length");
+
         Self {
             data: Arc::clone(&self.data),
             range: (self.range.start + start)..(self.range.start + end),
@@ -1473,6 +1475,7 @@ mod tests {
             matches!(&batches[0], DataBatch::BookDeltas(rows) if rows.len() == 1 && rows[0].deltas == vec![delta])
         );
     }
+
     #[rstest]
     fn test_batch_view_make_mut_reuses_unshared_backing() {
         let mut view = BatchView::new(Arc::new(vec![9, 3, 1, 2, 8]), 1..4);

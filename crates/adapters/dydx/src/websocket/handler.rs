@@ -15,7 +15,7 @@
 
 //! Message handler for dYdX WebSocket streams.
 //!
-//! The handler owns the WebSocketClient exclusively and runs in a dedicated
+//! The handler owns the `WebSocketClient` exclusively and runs in a dedicated
 //! Tokio task within the lock-free I/O boundary. It deserializes raw messages
 //! into venue-specific types without converting to Nautilus domain objects.
 
@@ -71,8 +71,8 @@ pub enum HandlerCommand {
 
 /// Deserializes incoming WebSocket messages into venue-specific types.
 ///
-/// The handler owns the WebSocketClient exclusively within the lock-free I/O boundary,
-/// eliminating RwLock contention on the hot path.
+/// The handler owns the `WebSocketClient` exclusively within the lock-free I/O boundary,
+/// eliminating `RwLock` contention on the hot path.
 pub struct FeedHandler {
     cmd_rx: tokio::sync::mpsc::UnboundedReceiver<HandlerCommand>,
     out_tx: tokio::sync::mpsc::UnboundedSender<DydxWsOutputMessage>,

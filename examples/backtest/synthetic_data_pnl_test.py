@@ -1,5 +1,8 @@
 """
-Example of synthetic data pnl test.
+Example of a backtest with synthetic data and PnL reports.
+
+Install the ``visualization`` extra to generate the pandas reports printed at the end.
+
 """
 
 from datetime import UTC
@@ -133,29 +136,23 @@ class MinimalStrategy(Strategy):
 
         is_flat = self.portfolio.is_completely_net_flat()
 
-        # Debug point 1: Open position
-        # Problem is, that , but Portfolio return None: `self.portfolio.unrealized_pnl(self._config.instrument_id)`
+        # Open position: unrealized PnL reflects the current bar's price.
         if self.bars_processed == 5:
-            # See value of 2 variables:
             realized_pnl = self.portfolio.realized_pnl(
                 self._config.instrument_id,
-            )  # Has only commission -2.50. Is OK as no trade was closed yet.
+            )  # Only the opening commission is realized so far.
             unrealized_pnl = self.portfolio.unrealized_pnl(self._config.instrument_id)
             log_msg = f"self.bars_processed={self.bars_processed!r}, realized_pnl={realized_pnl!r}, unrealized_pnl={unrealized_pnl!r}"
             self.log.info(log_msg)
-            # <------------------- PUT DEBUG POINT HERE
 
-        # Debug point 2: Closed position
-        # Problem is, that , but Portfolio return None: `self.portfolio.unrealized_pnl(self._config.instrument_id)`
+        # Closed position: unrealized PnL is zero.
         if self.bars_processed == 10:
-            # See value of 2 variables:
             realized_pnl = self.portfolio.realized_pnl(self._config.instrument_id)
             unrealized_pnl = self.portfolio.unrealized_pnl(
                 self._config.instrument_id,
-            )  # Returns 0, that is OK when closed position
+            )
             log_msg = f"self.bars_processed={self.bars_processed!r}, realized_pnl={realized_pnl!r}, unrealized_pnl={unrealized_pnl!r}"
             self.log.info(log_msg)
-            # <------------------- PUT DEBUG POINT HERE
 
         # Open positions at bar(s): 1
         if is_flat and self.bars_processed in {1}:

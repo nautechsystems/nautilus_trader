@@ -16,10 +16,10 @@
 
 | Platform           | Rust    | Python    |
 | :----------------- | :------ | :-------- |
-| `Linux (x86_64)`   | 1.100.0 | 3.13-3.15 |
-| `Linux (ARM64)`    | 1.100.0 | 3.13-3.15 |
-| `macOS (ARM64)`    | 1.100.0 | 3.13-3.15 |
-| `Windows (x86_64)` | 1.100.0 | 3.13-3.15 |
+| `Linux (x86_64)`   | 1.100.1 | 3.13-3.15 |
+| `Linux (ARM64)`    | 1.100.1 | 3.13-3.15 |
+| `macOS (ARM64)`    | 1.100.1 | 3.13-3.15 |
+| `Windows (x86_64)` | 1.100.1 | 3.13-3.15 |
 
 - **Docs**: <https://nautilustrader.io/docs/>
 - **Website**: <https://nautilustrader.io>
@@ -106,6 +106,7 @@ The following integrations are available or planned; see [docs/integrations/](ht
 
 | Name                                                       | ID                    | Type                    | Status                                               | Docs                                              |
 | :--------------------------------------------------------- | :-------------------- | :---------------------- | :--------------------------------------------------- | :------------------------------------------------ |
+| [Aperiodic](https://aperiodic.io/?ref=nautilus)            | `APERIODIC`           | Data Provider           | ![Beta](https://img.shields.io/badge/beta-yellow)    | [Guide](docs/integrations/aperiodic.md)           |
 | [AX Exchange](https://architect.exchange)                  | `AX`                  | Derivatives Exchange    | ![status](https://img.shields.io/badge/stable-green) | [Guide](docs/integrations/architect_ax.md)        |
 | [Betfair](https://betfair.com)                             | `BETFAIR`             | Sports Betting Exchange | ![status](https://img.shields.io/badge/stable-green) | [Guide](docs/integrations/betfair.md)             |
 | [Binance](https://binance.com)                             | `BINANCE`             | Crypto Exchange (CEX)   | ![status](https://img.shields.io/badge/stable-green) | [Guide](docs/integrations/binance.md)             |
@@ -197,7 +198,7 @@ or email <security@nautechsystems.io> (PGP key available on request).
 See the following for details:
 
 - [Security Policy](SECURITY.md): scope, coordinated disclosure, and step-by-step release verification.
-- [Security Architecture](docs/developer_guide/security.md): the release supply chain from build to publication.
+- [Security Architecture](docs/developer_guide/security.md): release integrity and runtime security boundaries.
 - [Responsible Disclosure](https://nautilustrader.io/security/responsible-disclosure/): full disclosure policy.
 - [Supply Chain Security](https://nautilustrader.io/security/supply-chain/): full supply chain policy.
 - [CI/CD security](.github/OVERVIEW.md#security): GitHub Actions security controls.

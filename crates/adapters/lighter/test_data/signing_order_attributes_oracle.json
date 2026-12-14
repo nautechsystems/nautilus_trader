@@ -1,0 +1,160 @@
+{
+  "metadata": {
+    "source": "lighter-sdk 1.3.2 source distribution",
+    "sha256": "a3bfe1435b4bd2f929f3f3e7551361bae8713b4ada03e64e8ee2ba6be6963b0a",
+    "license": "Apache-2.0 (lighter-go and lighter-python)"
+  },
+  "vectors": [
+    {
+      "kind": "modify_order",
+      "chain_id": 300,
+      "sk": "0b8e0f63c24d8baacd9d29ad4e9a4b73c4a8d2bb8b16dc4fa9d7c2e1d3a8b1f0e8d3a4c5b6e7f001",
+      "account_index": 12345,
+      "api_key_index": 5,
+      "nonce": 80,
+      "fields": {
+        "market_index": 4098,
+        "index": 129678,
+        "base_amount": 100,
+        "price": 238116,
+        "trigger_price": 0,
+        "integrator_account_index": 0,
+        "integrator_taker_fee": 0,
+        "integrator_maker_fee": 0,
+        "skip_nonce": 0,
+        "order_version": 42
+      },
+      "tx_type": 17,
+      "tx_info": "{\"AccountIndex\":12345,\"ApiKeyIndex\":5,\"MarketIndex\":4098,\"Index\":129678,\"BaseAmount\":100,\"Price\":238116,\"TriggerPrice\":0,\"ExpiredAt\":1797126554312,\"Nonce\":80,\"Sig\":\"IxlISi8/7OparFzgtjqopp5JgttNLWDfTH9YYJxK29nlaTzUwJfFW/62XxoUXT9+ULk9/mz9tiHln2z/xkq0yaZyMuIvpaB2p0CO88BdAVk=\",\"L2TxAttributes\":{\"8\":42}}",
+      "tx_hash": "1610f222a13d34f0f5ad89c4d098cdbad7a77829e39a5d212db0dc0eb696f3027e574c968da35ddf",
+      "sig": "2319484a2f3fecea5aac5ce0b63aa8a69e4982db4d2d60df4c7f58609c4adbd9e5693cd4c097c55bfeb65f1a145d3f7e50b93dfe6cfdb621e59f6cffc64ab4c9a67232e22fa5a076a7408ef3c05d0159",
+      "expired_at": 1797126554312
+    },
+    {
+      "kind": "modify_order",
+      "chain_id": 300,
+      "sk": "0b8e0f63c24d8baacd9d29ad4e9a4b73c4a8d2bb8b16dc4fa9d7c2e1d3a8b1f0e8d3a4c5b6e7f001",
+      "account_index": 12345,
+      "api_key_index": 5,
+      "nonce": 81,
+      "fields": {
+        "market_index": 4098,
+        "index": 129678,
+        "base_amount": 100,
+        "price": 238116,
+        "trigger_price": 0,
+        "integrator_account_index": 723813,
+        "integrator_taker_fee": 0,
+        "integrator_maker_fee": 0,
+        "skip_nonce": 0,
+        "order_version": 173
+      },
+      "tx_type": 17,
+      "tx_info": "{\"AccountIndex\":12345,\"ApiKeyIndex\":5,\"MarketIndex\":4098,\"Index\":129678,\"BaseAmount\":100,\"Price\":238116,\"TriggerPrice\":0,\"ExpiredAt\":1797126554334,\"Nonce\":81,\"Sig\":\"vPbJ1s9GR9XzKlXEL0tOQRCy8nAystGaBp5nFpx1mxNGSlLkWKOodFB438PXuSYD+4yGUyAwuSTWrDSWxqsXkBRtl7Eif+4cAzPoWJxByCU=\",\"L2TxAttributes\":{\"1\":723813,\"8\":173}}",
+      "tx_hash": "1a4c87b80ad9655615ce13ffef05e9f9936e3632f5f0edba8a1edaecd075960f8784571fec327ae8",
+      "sig": "bcf6c9d6cf4647d5f32a55c42f4b4e4110b2f27032b2d19a069e67169c759b13464a52e458a3a8745078dfc3d7b92603fb8c86532030b924d6ac3496c6ab1790146d97b1227fee1c0333e8589c41c825",
+      "expired_at": 1797126554334
+    },
+    {
+      "kind": "modify_order",
+      "chain_id": 300,
+      "sk": "0b8e0f63c24d8baacd9d29ad4e9a4b73c4a8d2bb8b16dc4fa9d7c2e1d3a8b1f0e8d3a4c5b6e7f001",
+      "account_index": 12345,
+      "api_key_index": 5,
+      "nonce": 82,
+      "fields": {
+        "market_index": 4098,
+        "index": 129678,
+        "base_amount": 100,
+        "price": 238116,
+        "trigger_price": 0,
+        "integrator_account_index": 0,
+        "integrator_taker_fee": 0,
+        "integrator_maker_fee": 0,
+        "skip_nonce": 0,
+        "order_version": 281474976710655
+      },
+      "tx_type": 17,
+      "tx_info": "{\"AccountIndex\":12345,\"ApiKeyIndex\":5,\"MarketIndex\":4098,\"Index\":129678,\"BaseAmount\":100,\"Price\":238116,\"TriggerPrice\":0,\"ExpiredAt\":1797126554334,\"Nonce\":82,\"Sig\":\"3kB0T/yiZ8CfYUikLh6RII+W0UkJLoaucLtw/Bx9Chelu5zTYI8eDUEljrSL0FiifcbZvmqIjQ7RPtP3Yt/vv4gkfASb6rBTCbOxHI+/MV0=\",\"L2TxAttributes\":{\"8\":281474976710655}}",
+      "tx_hash": "4d5ca59acf7cda11cfc050074ad825dc8e3e66c3a39defc4cfa96eb009341b592403503b19b6a6bc",
+      "sig": "de40744ffca267c09f6148a42e1e91208f96d149092e86ae70bb70fc1c7d0a17a5bb9cd3608f1e0d41258eb48bd058a27dc6d9be6a888d0ed13ed3f762dfefbf88247c049beab05309b3b11c8fbf315d",
+      "expired_at": 1797126554334
+    },
+    {
+      "kind": "cancel_all_orders",
+      "chain_id": 300,
+      "sk": "0b8e0f63c24d8baacd9d29ad4e9a4b73c4a8d2bb8b16dc4fa9d7c2e1d3a8b1f0e8d3a4c5b6e7f001",
+      "account_index": 12345,
+      "api_key_index": 5,
+      "nonce": 83,
+      "fields": {
+        "time_in_force": 0,
+        "scheduled_time_ms": 0,
+        "cancel_all_market_index": 0,
+        "skip_nonce": 0
+      },
+      "tx_type": 16,
+      "tx_info": "{\"AccountIndex\":12345,\"ApiKeyIndex\":5,\"TimeInForce\":0,\"Time\":0,\"ExpiredAt\":1797126554334,\"Nonce\":83,\"Sig\":\"lWeCsxfoh5D2bAfhbrHTLuNP8B2EvH9aRaPR5pKJfizEVOg9WF9wU1jEQ4PZNmCmRDyXjjL2x+OWBdyIHqZNdD33+4nKoDQZ21dJ2oKDpDY=\",\"L2TxAttributes\":{\"5\":0}}",
+      "tx_hash": "6643c18c0eb3f628a39c9695345c86444abd1f897cf57739730c742eb9b95f68e44f6ebc01aa13f8",
+      "sig": "956782b317e88790f66c07e16eb1d32ee34ff01d84bc7f5a45a3d1e692897e2cc454e83d585f705358c44383d93660a6443c978e32f6c7e39605dc881ea64d743df7fb89caa03419db5749da8283a436",
+      "expired_at": 1797126554334
+    },
+    {
+      "kind": "cancel_all_orders",
+      "chain_id": 300,
+      "sk": "0b8e0f63c24d8baacd9d29ad4e9a4b73c4a8d2bb8b16dc4fa9d7c2e1d3a8b1f0e8d3a4c5b6e7f001",
+      "account_index": 12345,
+      "api_key_index": 5,
+      "nonce": 84,
+      "fields": {
+        "time_in_force": 0,
+        "scheduled_time_ms": 0,
+        "cancel_all_market_index": 4098,
+        "skip_nonce": 0
+      },
+      "tx_type": 16,
+      "tx_info": "{\"AccountIndex\":12345,\"ApiKeyIndex\":5,\"TimeInForce\":0,\"Time\":0,\"ExpiredAt\":1797126554335,\"Nonce\":84,\"Sig\":\"RHs62CPisMObH0vcrAO4HBX2+WT4iBcrVwTPC5R1ZYsEq3VyXM5AFDhLoGWcPM2tFP30ea5VF/Q4mEnZcn7/42BKmTsbu3KNZD4aiFLKxm4=\",\"L2TxAttributes\":{\"5\":4098}}",
+      "tx_hash": "d5742656c17d4aef9243eff1fc862959a58c86b662d276233bac645b13a38aadddffc666343b3ca2",
+      "sig": "447b3ad823e2b0c39b1f4bdcac03b81c15f6f964f888172b5704cf0b9475658b04ab75725cce4014384ba0659c3ccdad14fdf479ae5517f4389849d9727effe3604a993b1bbb728d643e1a8852cac66e",
+      "expired_at": 1797126554335
+    },
+    {
+      "kind": "cancel_all_orders",
+      "chain_id": 300,
+      "sk": "0b8e0f63c24d8baacd9d29ad4e9a4b73c4a8d2bb8b16dc4fa9d7c2e1d3a8b1f0e8d3a4c5b6e7f001",
+      "account_index": 12345,
+      "api_key_index": 5,
+      "nonce": 85,
+      "fields": {
+        "time_in_force": 0,
+        "scheduled_time_ms": 0,
+        "cancel_all_market_index": 255,
+        "skip_nonce": 0
+      },
+      "tx_type": 16,
+      "tx_info": "{\"AccountIndex\":12345,\"ApiKeyIndex\":5,\"TimeInForce\":0,\"Time\":0,\"ExpiredAt\":1797126554335,\"Nonce\":85,\"Sig\":\"lv5dHBCn3m42VM7tQgLF/8R9qU39506e0KsOeDmSGiItq3lC5Jr3J5TDmXBM9TayUJXrJm6jklrJqhv5jly0sYDfUR5YLHy1jvcysYpK7QI=\",\"L2TxAttributes\":null}",
+      "tx_hash": "7f084f19a4b0d7f21559de8103a07442349f26fa8867e3d4a09c57fa44091eed89a50b947e6c91eb",
+      "sig": "96fe5d1c10a7de6e3654ceed4202c5ffc47da94dfde74e9ed0ab0e7839921a222dab7942e49af72794c399704cf536b25095eb266ea3925ac9aa1bf98e5cb4b180df511e582c7cb58ef732b18a4aed02",
+      "expired_at": 1797126554335
+    },
+    {
+      "kind": "cancel_all_orders",
+      "chain_id": 300,
+      "sk": "0b8e0f63c24d8baacd9d29ad4e9a4b73c4a8d2bb8b16dc4fa9d7c2e1d3a8b1f0e8d3a4c5b6e7f001",
+      "account_index": 12345,
+      "api_key_index": 5,
+      "nonce": 86,
+      "fields": {
+        "time_in_force": 0,
+        "scheduled_time_ms": 0,
+        "cancel_all_market_index": 281474976710655,
+        "skip_nonce": 0
+      },
+      "tx_type": 16,
+      "tx_info": "{\"AccountIndex\":12345,\"ApiKeyIndex\":5,\"TimeInForce\":0,\"Time\":0,\"ExpiredAt\":1797126554335,\"Nonce\":86,\"Sig\":\"4na0LD9aYsMd94rWiBwUwM3htpTTRWeIrImT7NY49ctxHgWu4qZURUZgiRdHxMMZUHFaUvXUKutQ8QK3veJyumRrXx8PsWfwPcWZc23aZ30=\",\"L2TxAttributes\":{\"5\":281474976710655}}",
+      "tx_hash": "5b3084cc377b869adb8f52f9bf35cac7afa4982d893bf165c310a1c3a482815dacbd8ffcaaf9d26e",
+      "sig": "e276b42c3f5a62c31df78ad6881c14c0cde1b694d3456788ac8993ecd638f5cb711e05aee2a654454660891747c4c31950715a52f5d42aeb50f102b7bde272ba646b5f1f0fb167f03dc599736dda677d",
+      "expired_at": 1797126554335
+    }
+  ]
+}

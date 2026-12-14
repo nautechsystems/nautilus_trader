@@ -13,7 +13,7 @@
 //  limitations under the License.
 // -------------------------------------------------------------------------------------------------
 
-//! Integration tests for ExecutionManager.
+//! Integration tests for `ExecutionManager`.
 //!
 //! These tests focus on observable behavior through the public API.
 //! Internal state tests are in the in-module tests in manager.rs.
@@ -333,7 +333,7 @@ fn create_limit_order(
         .build()
 }
 
-/// Creates an order that has been submitted (has account_id set)
+/// Creates an order that has been submitted (has `account_id` set)
 fn create_submitted_order(
     client_order_id: &str,
     instrument_id: InstrumentId,
@@ -533,7 +533,7 @@ fn create_bounded_fill_lifecycle(
     (order_report, fill_report)
 }
 
-/// Creates an accepted order with venue_order_id set
+/// Creates an accepted order with `venue_order_id` set
 fn create_accepted_order(
     client_order_id: &str,
     instrument_id: InstrumentId,

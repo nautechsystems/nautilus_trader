@@ -47,6 +47,11 @@ The event types that drive the system: order events, position events, account
 events, and time events. Covers handler dispatch, the causal chain from order
 fills to position events, and tracing orders to positions.
 
+## Callback Queueing
+
+[Callback Queueing](callback_queueing.md) explains when actor and strategy handlers run during a
+backtest or live run, what state they read, and how a delivery failure ends a run.
+
 ## Event Sourcing
 
 The durable event-store log for state-affecting messages, including capture boundaries,

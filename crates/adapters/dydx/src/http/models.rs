@@ -122,7 +122,7 @@ pub struct PerpetualMarket {
     pub open_interest: Decimal,
     /// Atomic resolution (power of 10 for quantum conversion).
     pub atomic_resolution: i32,
-    /// Quantum conversion exponent (deprecated, use atomic_resolution).
+    /// Quantum conversion exponent (deprecated, use `atomic_resolution`).
     pub quantum_conversion_exponent: i32,
     /// Subticks per tick.
     pub subticks_per_tick: u32,
@@ -385,7 +385,7 @@ pub struct Order {
     /// Good-til-time (ISO8601).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub good_til_block_time: Option<Timestamp>,
-    /// Creation height (not present for BEST_EFFORT_OPENED orders).
+    /// Creation height (not present for `BEST_EFFORT_OPENED` orders).
     #[serde(
         default,
         with = "display_fromstr_opt",
@@ -402,7 +402,7 @@ pub struct Order {
         skip_serializing_if = "Option::is_none"
     )]
     pub trigger_price: Option<Decimal>,
-    /// Condition type (STOP_LOSS, TAKE_PROFIT, UNSPECIFIED).
+    /// Condition type (`STOP_LOSS`, `TAKE_PROFIT`, UNSPECIFIED).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub condition_type: Option<DydxConditionType>,
     /// Conditional order trigger in subticks.
@@ -415,10 +415,10 @@ pub struct Order {
     /// Order execution type.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub execution: Option<DydxOrderExecution>,
-    /// Updated timestamp (not present for BEST_EFFORT_OPENED orders).
+    /// Updated timestamp (not present for `BEST_EFFORT_OPENED` orders).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub updated_at: Option<Timestamp>,
-    /// Updated height (not present for BEST_EFFORT_OPENED orders).
+    /// Updated height (not present for `BEST_EFFORT_OPENED` orders).
     #[serde(
         default,
         with = "display_fromstr_opt",
@@ -496,7 +496,7 @@ pub struct TransfersResponse {
 pub struct Transfer {
     /// Unique transfer ID.
     pub id: String,
-    /// Transfer type (DEPOSIT, WITHDRAWAL, TRANSFER_OUT, TRANSFER_IN).
+    /// Transfer type (DEPOSIT, WITHDRAWAL, `TRANSFER_OUT`, `TRANSFER_IN`).
     #[serde(rename = "type")]
     pub transfer_type: DydxTransferType,
     /// Sender address.

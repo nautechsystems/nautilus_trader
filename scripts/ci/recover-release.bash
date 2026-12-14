@@ -208,9 +208,9 @@ validate_source() {
   jq -e 'group_by(.name) | map(max_by(.run_attempt // 0))
     | any(.[]; .name == "tag-release" and .conclusion == "success")' \
     "${diagnostics}/source-jobs.json" > /dev/null || {
-    echo "Error: Source run did not pass its tag-release prerequisite gates" >&2
-    exit 1
-  }
+      echo "Error: Source run did not pass its tag-release prerequisite gates" >&2
+      exit 1
+    }
   echo "Validated ${TAG_NAME} against source run ${source_run} at ${source_sha}"
 }
 

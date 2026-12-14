@@ -25,8 +25,8 @@ use crate::{
     http::{TardisHttpClient, query::InstrumentFilterBuilder},
 };
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl TardisHttpClient {
     /// A Tardis HTTP API client.
     /// See <https://docs.tardis.dev/api/http>.

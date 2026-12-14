@@ -26,6 +26,7 @@ use std::{
     time::Duration,
 };
 
+use ahash::AHashSet;
 use axum::{
     Router,
     body::Body,
@@ -3399,7 +3400,7 @@ async fn test_refresh_retains_halted_symbol_after_explicit_instrument_request() 
     let mut timers = tokio::task::JoinSet::new();
     spawn_instrument_timer(
         &mut timers,
-        client.instrument_refresh(Some(Default::default())).unwrap(),
+        client.instrument_refresh(Some(AHashSet::new())).unwrap(),
     )
     .await;
     advance_instrument_clock(Duration::from_secs(59)).await;
@@ -3524,7 +3525,7 @@ async fn test_instrument_status_updates_do_not_overlap(#[case] poll_first: bool)
     };
 
     let mut previous_non_trading = None;
-    let refresh = BinanceSpotDataClient::refresh_instrument_catalog(
+    let refresh = BinanceSpotDataClient::refresh_instrument_cache(
         &client.http_client,
         &client.config.instrument_provider,
         client.config.us,
@@ -3632,7 +3633,7 @@ async fn test_instrument_status_updates_do_not_overlap(#[case] poll_first: bool)
 
     assert_eq!(statuses.len(), 3);
 
-    // The poll may remove BTC before the explicit request adds ETH to the catalog
+    // The poll may remove BTC before the explicit request adds ETH to the instrument cache
     if !poll_first && statuses[1].instrument_id == btc {
         changes.swap(1, 2);
     }

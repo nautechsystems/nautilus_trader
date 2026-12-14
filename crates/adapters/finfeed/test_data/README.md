@@ -1,8 +1,7 @@
 # FinFeed Fixture Provenance
 
-Fixtures use API Bricks' published examples and independently authored scenarios. This directory does
-not contain independently captured API responses. Live checks use caller-supplied samples outside the
-fixture corpus.
+Fixtures use API Bricks' published examples, sanitized captures, and independently authored
+scenarios. Live checks can also use caller-supplied samples outside the fixture corpus.
 
 ## Published examples
 
@@ -29,6 +28,19 @@ provider coverage or original response bytes.
 the HTTP client. The published market lacks required Polymarket source fields, so it cannot bootstrap
 a checked instrument. The published listing array needs the authored `data`/`next_cursor` envelope
 used by the client. These adaptations do not establish additional provider guarantees.
+
+## Sanitized captures
+
+These samples come from bounded Prediction Markets API reads on 4 December 2026. Market and trade
+identifiers use test values. The selected rows retain their timestamps, order, and exact numeric
+values. They do not establish overall file coverage.
+
+- [Sub-hour quotes](quote-history-subhour.json) and [sub-hour trades](trade-history-subhour.json)
+  preserve the three Polymarket quote rows and four Kalshi trade rows from the bounded reads. The
+  loader regression checks inclusive public bounds using a shared instrument fixture.
+- [Book cursor replay](book-history-hour-cursor.json) comes from Polymarket pages of 696 and 837 rows
+  at a threshold of 100. The test uses three rows from the first page and four from the resumed page,
+  including the SET and SUB of 10.09 at the 0.06 bid.
 
 ## Authored scenarios
 

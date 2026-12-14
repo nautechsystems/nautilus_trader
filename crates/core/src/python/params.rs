@@ -24,7 +24,10 @@ use serde_json::Value;
 
 use crate::{
     params::Params,
-    python::{serialization::serialize_pyobject_pyo3, to_pyvalue_err},
+    python::{
+        serialization::{serialize_pyobject_pyo3, to_pyobject_pyo3},
+        to_pyvalue_err,
+    },
 };
 
 /// Converts a Python dict to `Params`.
@@ -119,14 +122,7 @@ pub fn value_to_pyobject(py: Python<'_>, val: &Value) -> PyResult<Py<PyAny>> {
 
             py_list.into_py_any(py)
         }
-        Value::Object(_) => {
-            // For nested objects, convert to dict recursively
-            let json_str = serde_json::to_string(val).map_err(to_pyvalue_err)?;
-            let py_dict: Py<PyDict> = PyModule::import(py, "json")?
-                .call_method("loads", (json_str,), None)?
-                .extract()?;
-            py_dict.into_py_any(py)
-        }
+        Value::Object(_) => to_pyobject_pyo3(py, val),
     }
 }
 

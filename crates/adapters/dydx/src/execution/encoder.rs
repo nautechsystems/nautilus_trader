@@ -17,21 +17,21 @@
 //!
 //! dYdX chain requires u32 client IDs, but Nautilus uses string-based `ClientOrderId`.
 //! This module provides deterministic encoding that:
-//! - Encodes the full ClientOrderId into (client_id, client_metadata) u32 pair
-//! - Decodes back to the exact original ClientOrderId string
+//! - Encodes the full `ClientOrderId` into (`client_id`, `client_metadata`) u32 pair
+//! - Decodes back to the exact original `ClientOrderId` string
 //! - Works across restarts without persisted state
 //! - Enables reconciliation of orders from previous sessions
 //!
 //! # Encoding Scheme
 //!
-//! For O-format ClientOrderIds (`O-YYYYMMDD-HHMMSS-TTT-SSS-CCC`):
+//! For O-format `ClientOrderIds` (`O-YYYYMMDD-HHMMSS-TTT-SSS-CCC`):
 //! - `client_id` (32 bits): `[trader:10][strategy:10][count:12]` - **unique per order**
 //! - `client_metadata` (32 bits): Seconds since base epoch (2020-01-01 00:00:00 UTC)
 //!
 //! **IMPORTANT**: dYdX uses `client_id` for order identity/deduplication, so the
 //! unique part (trader+strategy+count) must be in `client_id`, not `client_metadata`.
 //!
-//! For numeric ClientOrderIds (e.g., "12345"):
+//! For numeric `ClientOrderIds` (e.g., "12345"):
 //! - `client_id`: The parsed u32 value
 //! - `client_metadata`: `DEFAULT_RUST_CLIENT_METADATA` (4) - legacy marker
 //!
@@ -50,22 +50,22 @@ use thiserror::Error;
 pub const DYDX_BASE_EPOCH: i64 = 1_577_836_800;
 
 /// Value used to identify legacy/numeric client IDs.
-/// When `client_metadata == 4`, the client_id is treated as a literal numeric ID.
+/// When `client_metadata == 4`, the `client_id` is treated as a literal numeric ID.
 pub const DEFAULT_RUST_CLIENT_METADATA: u32 = 4;
 
 /// Maximum safe client order ID value before warning about overflow.
 /// Leave room for ~1000 additional orders after reaching this threshold.
 pub const MAX_SAFE_CLIENT_ID: u32 = u32::MAX - 1000;
 
-/// Bit positions for client_metadata packing.
+/// Bit positions for `client_metadata` packing.
 const TRADER_SHIFT: u32 = 22; // Bits [31:22]
 const STRATEGY_SHIFT: u32 = 12; // Bits [21:12]
 const COUNT_MASK: u32 = 0xfff; // Bits [11:0] = 12 bits
 const TRADER_MASK: u32 = 0x3ff; // 10 bits
 const STRATEGY_MASK: u32 = 0x3ff; // 10 bits
 
-/// Marker value for client_metadata to identify sequential allocation.
-/// Sequential IDs use: client_id = counter (unique), client_metadata = SEQUENTIAL_METADATA_MARKER
+/// Marker value for `client_metadata` to identify sequential allocation.
+/// Sequential IDs use: `client_id` = counter (unique), `client_metadata` = `SEQUENTIAL_METADATA_MARKER`
 /// This marker (0xFFFFFFFF) won't collide with O-format metadata (timestamps) until year ~2156.
 const SEQUENTIAL_METADATA_MARKER: u32 = u32::MAX;
 
@@ -91,7 +91,7 @@ pub enum EncoderError {
     )]
     CounterOverflow(u32),
 
-    /// Failed to parse the O-format ClientOrderId.
+    /// Failed to parse the O-format `ClientOrderId`.
     #[error("Failed to parse O-format ClientOrderId: {0}")]
     ParseError(String),
 
@@ -100,7 +100,7 @@ pub enum EncoderError {
     ValueOverflow(String),
 }
 
-/// Manages bidirectional mapping of ClientOrderId ↔ (client_id, client_metadata) for dYdX.
+/// Manages bidirectional mapping of `ClientOrderId` ↔ (`client_id`, `client_metadata`) for dYdX.
 ///
 /// # Encoding Strategy
 ///
@@ -113,9 +113,9 @@ pub enum EncoderError {
 /// All operations are thread-safe using `DashMap` and `AtomicU32`.
 #[derive(Debug)]
 pub struct ClientOrderIdEncoder {
-    /// Forward mapping for non-deterministic IDs: ClientOrderId → EncodedClientOrderId
+    /// Forward mapping for non-deterministic IDs: `ClientOrderId` → `EncodedClientOrderId`
     forward: DashMap<ClientOrderId, EncodedClientOrderId>,
-    /// Reverse mapping for non-deterministic IDs: (client_id, client_metadata) → ClientOrderId
+    /// Reverse mapping for non-deterministic IDs: (`client_id`, `client_metadata`) → `ClientOrderId`
     reverse: DashMap<(u32, u32), ClientOrderId>,
     /// Next ID to allocate for sequential fallback (starts at 1, never 0)
     next_id: AtomicU32,
@@ -123,7 +123,7 @@ pub struct ClientOrderIdEncoder {
     /// Client IDs seen during reconciliation from previous sessions.
     ///
     /// Used to detect collisions when a new O-format encoding or sequential
-    /// allocation produces a client_id that was already used by a prior session's
+    /// allocation produces a `client_id` that was already used by a prior session's
     /// order. The set is intentionally unbounded: each entry is a `u32` and the
     /// set only needs to grow as long as those IDs are still live on the venue;
     /// bounding it would let old IDs silently become reusable and reintroduce
@@ -149,16 +149,16 @@ impl ClientOrderIdEncoder {
         }
     }
 
-    /// Registers a client_id observed during order reconciliation.
+    /// Registers a `client_id` observed during order reconciliation.
     ///
     /// This prevents the encoder from producing a new order with the same
-    /// client_id, which would generate an identical venue order UUID and
+    /// `client_id`, which would generate an identical venue order UUID and
     /// cause overfill/collision errors.
     pub fn register_known_client_id(&self, client_id: u32) {
         self.known_client_ids.insert(client_id);
     }
 
-    /// Encodes a ClientOrderId to (client_id, client_metadata) pair.
+    /// Encodes a `ClientOrderId` to (`client_id`, `client_metadata`) pair.
     ///
     /// # Encoding Rules
     ///
@@ -371,7 +371,7 @@ impl ClientOrderIdEncoder {
         }
     }
 
-    /// Decodes (client_id, client_metadata) back to the original ClientOrderId.
+    /// Decodes (`client_id`, `client_metadata`) back to the original `ClientOrderId`.
     ///
     /// # Decoding Rules
     ///
@@ -489,7 +489,7 @@ impl ClientOrderIdEncoder {
 
     /// Removes the mapping for a given encoded pair.
     ///
-    /// Returns the original ClientOrderId if it was mapped.
+    /// Returns the original `ClientOrderId` if it was mapped.
     pub fn remove(&self, client_id: u32, client_metadata: u32) -> Option<ClientOrderId> {
         if let Some((_, client_order_id)) = self.reverse.remove(&(client_id, client_metadata)) {
             self.forward.remove(&client_order_id);
@@ -499,7 +499,7 @@ impl ClientOrderIdEncoder {
     }
 
     /// Legacy remove method for backward compatibility.
-    /// Removes by client_id only, assumes DEFAULT_RUST_CLIENT_METADATA.
+    /// Removes by `client_id` only, assumes `DEFAULT_RUST_CLIENT_METADATA`.
     pub fn remove_by_client_id(&self, client_id: u32) -> Option<ClientOrderId> {
         // Try with default metadata first
         if let result @ Some(_) = self.remove(client_id, DEFAULT_RUST_CLIENT_METADATA) {

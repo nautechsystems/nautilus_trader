@@ -19,8 +19,8 @@ use pyo3::prelude::*;
 
 use crate::factories::{DeribitDataClientFactory, DeribitExecutionClientFactory};
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl DeribitDataClientFactory {
     /// Factory for creating Deribit data clients.
     #[new]
@@ -34,8 +34,8 @@ impl DeribitDataClientFactory {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl DeribitExecutionClientFactory {
     /// Factory for creating Deribit execution clients.
     #[new]

@@ -104,6 +104,7 @@ struct PoolDrain<'a> {
 impl<'a> PoolDrain<'a> {
     fn take(owner: &'a Mutex<PoolState>) -> Self {
         let state = std::mem::take(&mut *owner.lock());
+
         Self {
             owner,
             state,
@@ -150,6 +151,7 @@ struct ShardClose<'a> {
 impl<'a> ShardClose<'a> {
     fn new(owner: &'a Mutex<PoolState>, id: usize, mut shard: Box<ShardEntry>) -> Self {
         shard.closing = true;
+
         Self {
             owner,
             id,
@@ -283,9 +285,11 @@ impl PolymarketMarketConnectionPool {
 
         let handle = {
             let state = self.inner.state.lock();
+
             if self.inner.closed.load(Ordering::Acquire) {
                 anyhow::bail!("Market connection pool is closed");
             }
+
             state
                 .shards
                 .get(&PRIMARY_SHARD_ID)
@@ -317,6 +321,7 @@ impl PolymarketMarketConnectionPool {
         let _wire = self.inner.wire_mutex.lock().await;
 
         let mut drain = PoolDrain::take(&self.inner.state);
+
         {
             let errors = Mutex::new(&mut drain.state.shutdown_errors);
             let mut disconnects = drain
@@ -325,6 +330,7 @@ impl PolymarketMarketConnectionPool {
                 .iter_mut()
                 .map(|(&shard_id, shard)| {
                     let errors = &errors;
+
                     async move {
                         let mut failed = false;
                         shard.forwarder.abort();
@@ -359,6 +365,7 @@ impl PolymarketMarketConnectionPool {
                                 .lock()
                                 .push(format!("market shard {shard_id} disconnect failed: {e}"));
                         }
+
                         (shard_id, failed)
                     }
                 })
@@ -437,9 +444,11 @@ impl PolymarketMarketPoolHandle {
     pub async fn subscribe_market(&self, asset_ids: Vec<String>) -> anyhow::Result<()> {
         let _wire = self.inner.wire_mutex.lock().await;
         self.inner.ensure_open()?;
+
         for asset_id in asset_ids {
             self.inner.subscribe_one(asset_id).await?;
         }
+
         Ok(())
     }
 
@@ -451,9 +460,11 @@ impl PolymarketMarketPoolHandle {
     pub async fn unsubscribe_market(&self, asset_ids: Vec<String>) -> anyhow::Result<()> {
         let _wire = self.inner.wire_mutex.lock().await;
         self.inner.ensure_open()?;
+
         for asset_id in asset_ids {
             self.inner.unsubscribe_one(asset_id).await?;
         }
+
         Ok(())
     }
 
@@ -475,7 +486,6 @@ impl PolymarketMarketPoolHandle {
         gate: &SnapshotGate,
     ) -> anyhow::Result<CycleMarketOutcome> {
         let mut outcome = CycleMarketOutcome::Completed;
-
         for asset_id in asset_ids {
             outcome = self.inner.cycle_one(&asset_id, cancel, gate).await?;
 
@@ -529,6 +539,7 @@ impl PoolInner {
         if self.closed.load(Ordering::Acquire) {
             anyhow::bail!("Market connection pool is closed");
         }
+
         Ok(())
     }
 }
@@ -586,8 +597,10 @@ impl PoolInner {
             {
                 anyhow::bail!("{e}; subscription rollback failed: {close_error}");
             }
+
             return Err(e);
         }
+
         Ok(())
     }
 
@@ -595,7 +608,6 @@ impl PoolInner {
     async fn unsubscribe_one(&self, asset_id: String) -> anyhow::Result<()> {
         self.ensure_open()?;
         let token = Ustr::from(asset_id.as_str());
-
         match self.release(token) {
             ReleaseOutcome::NotOwned => Ok(()),
             ReleaseOutcome::Unsubscribe(handle) => handle.unsubscribe_market(vec![asset_id]).await,
@@ -669,6 +681,7 @@ impl PoolInner {
                     shard.owned += 1;
                     shard.handle.clone()
                 };
+
                 state.assignments.insert(token, id);
                 return Ok(Some(handle));
             }
@@ -685,6 +698,7 @@ impl PoolInner {
                     shard.owned += 1;
                     shard.handle.clone()
                 };
+
                 state.assignments.insert(token, id);
                 return Ok(Some(handle));
             }
@@ -713,6 +727,7 @@ impl PoolInner {
             let Some(shard) = state.shards.get_mut(&id) else {
                 return ReleaseOutcome::NotOwned;
             };
+
             shard.owned = shard.owned.saturating_sub(1);
             shard.owned
         };
@@ -763,6 +778,7 @@ impl PoolInner {
                          {close_error}"
                     );
                 }
+
                 anyhow::bail!("Failed to start market shard forwarder: {e}");
             }
         };
@@ -774,6 +790,7 @@ impl PoolInner {
             owned: 0,
             closing: false,
         };
+
         let rejected_shard = {
             let mut state = self.state.lock();
 
@@ -789,6 +806,7 @@ impl PoolInner {
             if let Err(e) = self.close_shard(id, Box::new(shard)).await {
                 anyhow::bail!("Market connection pool is closed; shard rollback failed: {e}");
             }
+
             anyhow::bail!("Market connection pool is closed");
         }
 
@@ -814,13 +832,13 @@ impl PoolInner {
         };
 
         let factory = self.socket_factory.lock().clone();
-
         if let Some(factory) = factory {
             let endpoint = if shard_id == PRIMARY_SHARD_ID {
                 MARKET_STREAMS_ENDPOINT.to_string()
             } else {
                 format!("{MARKET_STREAMS_ENDPOINT}-{shard_id}")
             };
+
             client.with_socket_control(factory.control(endpoint))
         } else {
             client
@@ -860,12 +878,14 @@ impl PoolInner {
         }) {
             return Err((e, forwarder));
         }
+
         Ok(forwarder)
     }
 
     async fn close_shard(&self, id: usize, shard: Box<ShardEntry>) -> anyhow::Result<()> {
         let mut close = ShardClose::new(&self.state, id, shard);
         close.shard_mut().forwarder.abort();
+
         let forwarder_stopped = match finish_task(
             &mut close.shard_mut().forwarder,
             std::time::Duration::ZERO,
@@ -896,7 +916,6 @@ impl PoolInner {
         }
 
         let errors = std::mem::take(&mut self.state.lock().shutdown_errors);
-
         if errors.is_empty() {
             Ok(())
         } else {
@@ -929,6 +948,7 @@ fn available_shard_id(state: &PoolState) -> usize {
     while state.shards.contains_key(&id) {
         id = id.checked_add(1).expect("market shard ID space exhausted");
     }
+
     id
 }
 
@@ -1051,6 +1071,7 @@ mod tests {
                 },
             );
         }
+
         state
     }
 
@@ -1108,9 +1129,11 @@ mod tests {
         assert!(matches!(outcome, TaskJoinOutcome::Completed(())));
 
         let forwarded = out_rx.try_recv().unwrap();
+
         let PolymarketWsMessage::Market(MarketWsMessage::BestBidAsk(message)) = forwarded else {
             panic!("unexpected forwarded message: {forwarded:?}");
         };
+
         assert_eq!(
             message.asset_id,
             Ustr::from(
@@ -1170,10 +1193,12 @@ mod tests {
     async fn blocked_forwarder() -> (TaskSlot<()>, std::sync::mpsc::Sender<()>) {
         let (release, blocked) = std::sync::mpsc::channel();
         let (started, ready) = tokio::sync::oneshot::channel();
+
         let handle = tokio::task::spawn_blocking(move || {
             let _ = started.send(());
             let _ = blocked.recv();
         });
+
         ready.await.unwrap();
         (TaskSlot::from_handle(handle), release)
     }
@@ -1193,18 +1218,22 @@ mod tests {
             releases.push(release);
             state.assignments.insert(Ustr::from(&id.to_string()), id);
         }
+
         *pool.inner.state.lock() = state;
 
         let started = tokio::time::Instant::now();
         let expected = Duration::from_secs(2);
         let mut disconnect = std::pin::pin!(pool.disconnect());
+
         let result = loop {
             if let std::task::Poll::Ready(result) = futures_util::poll!(disconnect.as_mut()) {
                 break result;
             }
+
             assert!(started.elapsed() < expected + Duration::from_secs(1));
             tokio::time::advance(Duration::from_millis(100)).await;
         };
+
         assert!(started.elapsed() >= expected);
         let error = result.unwrap_err().to_string();
         let failures = error.matches("forwarder did not stop after abort");
@@ -1232,6 +1261,7 @@ mod tests {
             let mut disconnect = std::pin::pin!(pool.disconnect());
             assert!(futures_util::poll!(disconnect.as_mut()).is_pending());
         }
+
         assert_eq!(pool.connection_count(), 1);
         assert_eq!(
             pool.inner.state.lock().assignments,
@@ -1259,9 +1289,11 @@ mod tests {
                 std::future::pending::<()>().await;
             })
             .expect("spawn forwarder");
+
         started_rx.await.expect("forwarder should start");
 
         let (cmd_tx, _cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+
         let shard = Box::new(ShardEntry {
             client: PolymarketWebSocketClient::new_market(None, false, TransportBackend::default()),
             handle: WsSubscriptionHandle::from_sender(cmd_tx),
@@ -1269,6 +1301,7 @@ mod tests {
             owned: 0,
             closing: false,
         });
+
         let close_inner = Arc::clone(&inner);
         let close = tokio::spawn(async move {
             let _result = close_inner.close_shard(1, shard).await;
@@ -1278,8 +1311,10 @@ mod tests {
             if blocking.0.lock().0 {
                 break;
             }
+
             tokio::task::yield_now().await;
         }
+
         close.abort();
         let _ = close.await;
 
@@ -1296,6 +1331,7 @@ mod tests {
             state.lock().1 = true;
             wake.notify_all();
         }
+
         let shard = inner
             .state
             .lock()
@@ -1407,6 +1443,7 @@ mod tests {
             HandlerCommand::SubscribeMarket(ids) => assert_eq!(ids, vec!["token-a".to_string()]),
             other => panic!("unexpected command: {other:?}"),
         }
+
         assert_eq!(handle.inner.subscription_count_for_test(), 1);
     }
 
@@ -1448,6 +1485,7 @@ mod tests {
             HandlerCommand::UnsubscribeMarket(ids) => assert_eq!(ids, vec!["token-a".to_string()]),
             other => panic!("unexpected command: {other:?}"),
         }
+
         assert_eq!(handle.inner.subscription_count_for_test(), 0);
     }
 

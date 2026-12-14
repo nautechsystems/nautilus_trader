@@ -28,6 +28,10 @@ const STATE_MASK: u8 = !STOP_REQUESTED;
 #[repr(u8)]
 #[cfg_attr(
     feature = "python",
+    pyo3_stub_gen::derive::gen_stub_pyclass_enum(module = "nautilus_trader.live")
+)]
+#[cfg_attr(
+    feature = "python",
     pyo3::pyclass(
         frozen,
         eq,
@@ -36,10 +40,6 @@ const STATE_MASK: u8 = !STOP_REQUESTED;
         from_py_object,
         rename_all = "SCREAMING_SNAKE_CASE",
     )
-)]
-#[cfg_attr(
-    feature = "python",
-    pyo3_stub_gen::derive::gen_stub_pyclass_enum(module = "nautilus_trader.live")
 )]
 pub enum NodeState {
     #[default]
@@ -136,6 +136,7 @@ impl LiveNodeHandle {
     }
 
     pub(crate) fn set_starting(&self) {
+        self.metrics.clear_final_drain();
         self.set_state(NodeState::Starting);
     }
 
@@ -188,7 +189,7 @@ impl LiveNodeHandle {
         self.state().is_running()
     }
 
-    /// Returns a by-value snapshot of `LiveNode::run` dispatch metrics after startup.
+    /// Returns a by-value snapshot of the runner's metrics and final drain progress.
     #[must_use]
     pub fn metrics_snapshot(&self) -> RunnerMetricsSnapshot {
         self.metrics.snapshot()

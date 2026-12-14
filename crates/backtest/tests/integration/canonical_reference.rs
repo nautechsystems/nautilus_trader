@@ -13,7 +13,7 @@
 //  limitations under the License.
 // -------------------------------------------------------------------------------------------------
 
-use std::sync::LazyLock;
+use std::{collections::BTreeMap, sync::LazyLock};
 
 use rstest::rstest;
 use serde_json::Value;
@@ -271,7 +271,7 @@ fn test_numerical_pointer_tokens_are_escaped() {
         Value::String("3ff0000000000000".to_string()),
     );
     let mut value = Value::Object(value);
-    let mut numerical_values = Default::default();
+    let mut numerical_values = BTreeMap::new();
 
     extract_numerical_map(&mut value, "/statistics/returns", &mut numerical_values).unwrap();
 

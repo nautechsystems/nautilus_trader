@@ -45,7 +45,7 @@ use crate::{
 /// Provides Polymarket instruments via the Gamma API.
 ///
 /// Wraps [`PolymarketGammaHttpClient`] with an [`InstrumentStore`] and a
-/// token_id index for resolving WebSocket asset IDs to instruments.
+/// `token_id` index for resolving WebSocket asset IDs to instruments.
 ///
 /// Optional [`InstrumentFilter`]s control which instruments are loaded
 /// during `load_all()`. Without filters, all active markets are fetched.
@@ -194,6 +194,7 @@ impl PolymarketInstrumentProvider {
             self.token_index
                 .insert(Ustr::from(inst.raw_symbol().as_str()), inst.id());
         }
+
         self.store.add_bulk(instruments);
     }
 
@@ -233,26 +234,19 @@ impl PolymarketInstrumentProvider {
 
         let should_load_all = has_bootstrap_scope(&self.config, &self.filters);
         let has_load_ids = self.config.has_load_ids();
-
         if !should_load_all && !has_load_ids {
             if self.config.log_warnings {
                 log::warn!(
                     "No Polymarket instrument bootstrap configured: set instrument_config.load_all, instrument_config.load_ids, instrument_config.filters, instrument_config.event_slugs, instrument_config.market_slugs, instrument_config.event_slug_builder, or instrument_config.series_ids, or register an instrument filter"
                 );
             }
+
             return Ok(());
         }
 
         // Registered `InstrumentFilter`s take precedence over the Gamma filter map,
         // so say when the map is being dropped rather than ignoring it silently.
-        if self.config.log_warnings
-            && !self.filters.is_empty()
-            && self.config.has_nonempty_filters()
-        {
-            log::warn!(
-                "Registered instrument filters take precedence: instrument_config.filters is ignored for this bootstrap"
-            );
-        }
+        self.log_filter_precedence();
 
         if should_load_all {
             self.load_scoped_all().await?;
@@ -271,13 +265,30 @@ impl PolymarketInstrumentProvider {
         // accept-only filter loads nothing while `should_load_all()` still reports true. Latching
         // empty would strand the provider against a later `initialize(false)`.
         let sourced_by_registered_filters = !has_load_ids && !self.filters.is_empty();
-
         if sourced_by_registered_filters && self.store.count() == 0 {
             return Ok(());
         }
 
         self.store.set_initialized();
         Ok(())
+    }
+
+    pub(crate) async fn fetch_bootstrap_candidates(
+        &self,
+    ) -> anyhow::Result<(Vec<InstrumentAny>, Vec<InstrumentAny>)> {
+        self.log_filter_precedence();
+        fetch_configured_scope(&self.http_client, &self.config, &self.filters, true).await
+    }
+
+    fn log_filter_precedence(&self) {
+        if self.config.log_warnings
+            && !self.filters.is_empty()
+            && self.config.has_nonempty_filters()
+        {
+            log::warn!(
+                "Registered instrument filters take precedence: instrument_config.filters is ignored for this bootstrap"
+            );
+        }
     }
 
     async fn load_scoped_all(&mut self) -> anyhow::Result<()> {
@@ -360,10 +371,33 @@ impl PolymarketInstrumentProvider {
         self.token_index.clear();
         self.add_instruments(instruments);
     }
+
+    pub(crate) fn replace_bootstrap_instruments(&mut self, instruments: Vec<InstrumentAny>) {
+        self.replace_instruments(instruments);
+
+        if self.config.has_load_ids() || self.filters.is_empty() || self.store.count() != 0 {
+            self.store.set_initialized();
+        }
+    }
 }
 
 /// Fetches instruments from the Gamma API, respecting any configured filters.
 pub async fn fetch_instruments(
+    http_client: &PolymarketGammaHttpClient,
+    filters: &[Arc<dyn InstrumentFilter>],
+) -> anyhow::Result<Vec<InstrumentAny>> {
+    let mut instruments = fetch_instrument_sources(http_client, filters).await?;
+    retain_first_instruments(&mut instruments);
+    instruments.retain(|inst| filters.iter().all(|f| f.accept(inst)));
+    Ok(instruments)
+}
+
+pub(crate) fn retain_first_instruments(instruments: &mut Vec<InstrumentAny>) {
+    let mut seen = AHashSet::new();
+    instruments.retain(|inst| seen.insert(inst.id()));
+}
+
+pub(crate) async fn fetch_instrument_sources(
     http_client: &PolymarketGammaHttpClient,
     filters: &[Arc<dyn InstrumentFilter>],
 ) -> anyhow::Result<Vec<InstrumentAny>> {
@@ -417,10 +451,6 @@ pub async fn fetch_instruments(
         }
     }
 
-    let mut seen = AHashSet::new();
-    instruments.retain(|inst| seen.insert(inst.id()));
-    instruments.retain(|inst| filters.iter().all(|f| f.accept(inst)));
-
     Ok(instruments)
 }
 
@@ -431,8 +461,34 @@ pub async fn fetch_configured_instruments(
     config: &PolymarketInstrumentProviderConfig,
     filters: &[Arc<dyn InstrumentFilter>],
 ) -> anyhow::Result<Vec<InstrumentAny>> {
+    let (mut candidates, explicit) =
+        fetch_configured_candidates(http_client, config, filters).await?;
+    retain_first_instruments(&mut candidates);
+    candidates.retain(|inst| filters.iter().all(|f| f.accept(inst)));
+    candidates.extend(explicit);
+    let mut seen = AHashSet::new();
+    candidates.retain(|inst| seen.insert(inst.id()));
+    Ok(candidates)
+}
+
+// Explicit scopes bypass acceptance predicates, including when they overlap a filter source.
+pub(crate) async fn fetch_configured_candidates(
+    http_client: &PolymarketGammaHttpClient,
+    config: &PolymarketInstrumentProviderConfig,
+    filters: &[Arc<dyn InstrumentFilter>],
+) -> anyhow::Result<(Vec<InstrumentAny>, Vec<InstrumentAny>)> {
+    fetch_configured_scope(http_client, config, filters, false).await
+}
+
+async fn fetch_configured_scope(
+    http_client: &PolymarketGammaHttpClient,
+    config: &PolymarketInstrumentProviderConfig,
+    filters: &[Arc<dyn InstrumentFilter>],
+    bootstrap: bool,
+) -> anyhow::Result<(Vec<InstrumentAny>, Vec<InstrumentAny>)> {
     config.validate()?;
 
+    let mut candidates = Vec::new();
     let mut instruments = Vec::new();
 
     if has_bootstrap_scope(config, filters) {
@@ -455,7 +511,7 @@ pub async fn fetch_configured_instruments(
         // This mirrors `load_scoped_all`, which the interval refresh and
         // `request_instruments` paths must stay consistent with.
         if !filters.is_empty() {
-            instruments.extend(fetch_instruments(http_client, filters).await?);
+            candidates = fetch_instrument_sources(http_client, filters).await?;
         } else if let Some(map) = config.filters.as_ref().filter(|map| !map.is_empty()) {
             let params = build_gamma_params_from_hashmap(map)?;
             instruments.extend(http_client.request_instruments_by_params(params).await?);
@@ -489,38 +545,75 @@ pub async fn fetch_configured_instruments(
     }
 
     if config.has_load_ids() {
-        // Queried by condition ID alone. Merging `config.filters` in here would
-        // intersect an explicit scope with a filter scope, so an ID outside those
-        // filters would never load despite being named directly. Mirrors the
-        // `load_ids` call in `initialize`.
-        let condition_ids = config
-            .load_ids
-            .clone()
-            .unwrap_or_default()
-            .into_iter()
-            .map(|id| validated_condition_id(&id))
-            .collect::<anyhow::Result<AHashSet<_>>>()?
-            .into_iter()
-            .collect::<Vec<_>>();
+        let load_ids = config.load_ids.as_deref().unwrap_or_default();
+        load_configured_ids(
+            http_client,
+            load_ids,
+            &candidates,
+            &mut instruments,
+            bootstrap,
+        )
+        .await?;
+    }
 
-        for chunk in condition_ids.chunks(GAMMA_CONDITION_IDS_BATCH_SIZE) {
-            let params = GetGammaMarketsParams {
-                condition_ids: Some(chunk.to_vec()),
-                ..Default::default()
-            };
-            instruments.extend(http_client.request_instruments_by_params(params).await?);
+    Ok((candidates, instruments))
+}
+
+async fn load_configured_ids(
+    http_client: &PolymarketGammaHttpClient,
+    load_ids: &[InstrumentId],
+    candidates: &[InstrumentAny],
+    explicit: &mut Vec<InstrumentAny>,
+    reuse_loaded_ids: bool,
+) -> anyhow::Result<()> {
+    let mut conditions = if reuse_loaded_ids {
+        missing_configured_conditions(load_ids, candidates, explicit)?
+    } else {
+        load_ids
+            .iter()
+            .map(validated_condition_id)
+            .collect::<anyhow::Result<Vec<_>>>()?
+    };
+
+    conditions.sort_unstable();
+    conditions.dedup();
+
+    // Extra predicates would omit instruments explicitly named outside the discovery scope
+    for chunk in conditions.chunks(GAMMA_CONDITION_IDS_BATCH_SIZE) {
+        let params = GetGammaMarketsParams {
+            condition_ids: Some(chunk.to_vec()),
+            ..Default::default()
+        };
+
+        explicit.extend(http_client.request_instruments_by_params(params).await?);
+    }
+
+    Ok(())
+}
+
+fn missing_configured_conditions(
+    load_ids: &[InstrumentId],
+    candidates: &[InstrumentAny],
+    explicit: &mut Vec<InstrumentAny>,
+) -> anyhow::Result<Vec<String>> {
+    let mut found: AHashSet<_> = explicit.iter().map(Instrument::id).collect();
+    let candidates: AHashMap<_, _> = candidates.iter().map(|inst| (inst.id(), inst)).collect();
+    let mut missing = Vec::new();
+
+    for id in load_ids {
+        let condition = validated_condition_id(id)?;
+        if !found.insert(*id) {
+            continue;
+        }
+
+        if let Some(instrument) = candidates.get(id) {
+            explicit.push((*instrument).clone());
+        } else {
+            missing.push(condition);
         }
     }
 
-    // Deduplicated but NOT filtered by `accept` here. `fetch_instruments` already
-    // applies acceptance to the results of filter-driven queries, which is the only
-    // place it belongs: applying it again across the whole collection would let a
-    // registered filter reject series, slug, and ID instruments that the provider's
-    // `load_scoped_all` adds unconditionally, so a refresh would silently drop
-    // instruments the bootstrap had loaded.
-    let mut seen = AHashSet::new();
-    instruments.retain(|inst| seen.insert(inst.id()));
-    Ok(instruments)
+    Ok(missing)
 }
 
 // Registered filters live on the provider, not the config, so the config predicate alone cannot
@@ -547,8 +640,8 @@ fn series_events_params(series_ids: Vec<u64>) -> GetGammaEventsParams {
 /// Extracts the condition ID from an instrument symbol.
 ///
 /// Polymarket instrument symbols follow the pattern `{condition_id}-{token_id}`.
-/// The condition_id is a hex string (e.g. `0xabc123...`) and the token_id is a
-/// large decimal number. This extracts the condition_id by splitting at the last `-`.
+/// The `condition_id` is a hex string (e.g. `0xabc123...`) and the `token_id` is a
+/// large decimal number. This extracts the `condition_id` by splitting at the last `-`.
 pub fn extract_condition_id(instrument_id: &InstrumentId) -> anyhow::Result<String> {
     let symbol = instrument_id.symbol.as_str();
     symbol
@@ -578,7 +671,7 @@ pub(crate) fn validated_condition_id(instrument_id: &InstrumentId) -> anyhow::Re
 /// Extracts the token ID from an instrument symbol.
 ///
 /// Polymarket instrument symbols follow the pattern `{condition_id}-{token_id}`. This extracts the
-/// token_id by splitting at the last `-`.
+/// `token_id` by splitting at the last `-`.
 pub(crate) fn extract_token_id(instrument_id: &InstrumentId) -> anyhow::Result<String> {
     let symbol = instrument_id.symbol.as_str();
     symbol
@@ -589,6 +682,35 @@ pub(crate) fn extract_token_id(instrument_id: &InstrumentId) -> anyhow::Result<S
         })
 }
 
+macro_rules! apply_gamma_filters {
+    ($map:ident, $params:ident, $scope:literal, { $($field:ident => $parse:ident,)* }) => {
+        for key in $map.keys() {
+            match key.as_str() {
+                "is_active" $(| stringify!($field))* => {}
+                _ => anyhow::bail!("Unknown Gamma {} filter key '{key}'", $scope),
+            }
+        }
+
+        // Explicit fields override the legacy is_active shorthand
+        if $map
+            .get("is_active")
+            .map(|value| parse_gamma_filter_bool($scope, "is_active", value))
+            .transpose()?
+            .unwrap_or(false)
+        {
+            $params.active = Some(true);
+            $params.archived = Some(false);
+            $params.closed = Some(false);
+        }
+
+        $(
+            if let Some(value) = $map.get(stringify!($field)) {
+                $params.$field = Some($parse($scope, stringify!($field), value)?);
+            }
+        )*
+    };
+}
+
 /// Builds validated market keyset parameters from string key/value filters.
 ///
 /// # Errors
@@ -597,207 +719,42 @@ pub(crate) fn extract_token_id(instrument_id: &InstrumentId) -> anyhow::Result<S
 pub fn build_gamma_params_from_hashmap(
     map: &HashMap<String, String>,
 ) -> anyhow::Result<GetGammaMarketsParams> {
-    for key in map.keys() {
-        match key.as_str() {
-            "is_active"
-            | "active"
-            | "closed"
-            | "archived"
-            | "id"
-            | "limit"
-            | "offset"
-            | "order"
-            | "ascending"
-            | "slug"
-            | "clob_token_ids"
-            | "condition_ids"
-            | "question_ids"
-            | "market_maker_address"
-            | "liquidity_num_min"
-            | "liquidity_num_max"
-            | "volume_num_min"
-            | "volume_num_max"
-            | "start_date_min"
-            | "start_date_max"
-            | "end_date_min"
-            | "end_date_max"
-            | "tag_id"
-            | "related_tags"
-            | "tag_match"
-            | "decimalized"
-            | "cyom"
-            | "rfq_enabled"
-            | "uma_resolution_status"
-            | "game_id"
-            | "sports_market_types"
-            | "include_tag"
-            | "locale"
-            | "max_markets" => {}
-            _ => anyhow::bail!("Unknown Gamma market filter key '{key}'"),
-        }
-    }
-
     let mut params = GetGammaMarketsParams::default();
-
-    if map
-        .get("is_active")
-        .map(|value| parse_gamma_filter_bool("market", "is_active", value))
-        .transpose()?
-        .unwrap_or(false)
-    {
-        params.active = Some(true);
-        params.archived = Some(false);
-        params.closed = Some(false);
-    }
-
-    if let Some(v) = map.get("active") {
-        params.active = Some(parse_gamma_filter_bool("market", "active", v)?);
-    }
-
-    if let Some(v) = map.get("closed") {
-        params.closed = Some(parse_gamma_filter_bool("market", "closed", v)?);
-    }
-
-    if let Some(v) = map.get("archived") {
-        params.archived = Some(parse_gamma_filter_bool("market", "archived", v)?);
-    }
-
-    if let Some(v) = map.get("id") {
-        params.id = Some(parse_gamma_numeric_filter_list("market", "id", v)?);
-    }
-
-    if let Some(v) = map.get("slug") {
-        params.slug = Some(parse_gamma_filter_list("market", "slug", v)?);
-    }
-
-    if let Some(v) = map.get("tag_id") {
-        params.tag_id = Some(parse_gamma_numeric_filter_list("market", "tag_id", v)?);
-    }
-
-    if let Some(v) = map.get("condition_ids") {
-        params.condition_ids = Some(parse_gamma_filter_list("market", "condition_ids", v)?);
-    }
-
-    if let Some(v) = map.get("clob_token_ids") {
-        params.clob_token_ids = Some(parse_gamma_filter_list("market", "clob_token_ids", v)?);
-    }
-
-    if let Some(v) = map.get("question_ids") {
-        params.question_ids = Some(parse_gamma_filter_list("market", "question_ids", v)?);
-    }
-
-    if let Some(v) = map.get("market_maker_address") {
-        params.market_maker_address = Some(parse_gamma_filter_list(
-            "market",
-            "market_maker_address",
-            v,
-        )?);
-    }
-
-    if let Some(v) = map.get("liquidity_num_min") {
-        params.liquidity_num_min = Some(parse_gamma_filter_decimal(
-            "market",
-            "liquidity_num_min",
-            v,
-        )?);
-    }
-
-    if let Some(v) = map.get("liquidity_num_max") {
-        params.liquidity_num_max = Some(parse_gamma_filter_decimal(
-            "market",
-            "liquidity_num_max",
-            v,
-        )?);
-    }
-
-    if let Some(v) = map.get("volume_num_min") {
-        params.volume_num_min = Some(parse_gamma_filter_decimal("market", "volume_num_min", v)?);
-    }
-
-    if let Some(v) = map.get("volume_num_max") {
-        params.volume_num_max = Some(parse_gamma_filter_decimal("market", "volume_num_max", v)?);
-    }
-
-    if let Some(v) = map.get("order") {
-        params.order = Some(parse_gamma_filter_string("market", "order", v)?);
-    }
-
-    if let Some(v) = map.get("ascending") {
-        params.ascending = Some(parse_gamma_filter_bool("market", "ascending", v)?);
-    }
-
-    if let Some(v) = map.get("limit") {
-        params.limit = Some(parse_gamma_filter_u32("market", "limit", v)?.min(100));
-    }
-
-    if let Some(v) = map.get("offset") {
-        params.offset = Some(parse_gamma_filter_u32("market", "offset", v)?);
-    }
-
-    if let Some(v) = map.get("start_date_min") {
-        params.start_date_min = Some(parse_gamma_filter_string("market", "start_date_min", v)?);
-    }
-
-    if let Some(v) = map.get("start_date_max") {
-        params.start_date_max = Some(parse_gamma_filter_string("market", "start_date_max", v)?);
-    }
-
-    if let Some(v) = map.get("end_date_min") {
-        params.end_date_min = Some(parse_gamma_filter_string("market", "end_date_min", v)?);
-    }
-
-    if let Some(v) = map.get("end_date_max") {
-        params.end_date_max = Some(parse_gamma_filter_string("market", "end_date_max", v)?);
-    }
-
-    if let Some(v) = map.get("related_tags") {
-        params.related_tags = Some(parse_gamma_filter_bool("market", "related_tags", v)?);
-    }
-
-    if let Some(v) = map.get("tag_match") {
-        params.tag_match = Some(parse_gamma_filter_string("market", "tag_match", v)?);
-    }
-
-    if let Some(v) = map.get("decimalized") {
-        params.decimalized = Some(parse_gamma_filter_bool("market", "decimalized", v)?);
-    }
-
-    if let Some(v) = map.get("cyom") {
-        params.cyom = Some(parse_gamma_filter_bool("market", "cyom", v)?);
-    }
-
-    if let Some(v) = map.get("rfq_enabled") {
-        params.rfq_enabled = Some(parse_gamma_filter_bool("market", "rfq_enabled", v)?);
-    }
-
-    if let Some(v) = map.get("uma_resolution_status") {
-        params.uma_resolution_status = Some(parse_gamma_filter_string(
-            "market",
-            "uma_resolution_status",
-            v,
-        )?);
-    }
-
-    if let Some(v) = map.get("game_id") {
-        params.game_id = Some(parse_gamma_filter_string("market", "game_id", v)?);
-    }
-
-    if let Some(v) = map.get("sports_market_types") {
-        params.sports_market_types =
-            Some(parse_gamma_filter_list("market", "sports_market_types", v)?);
-    }
-
-    if let Some(v) = map.get("include_tag") {
-        params.include_tag = Some(parse_gamma_filter_bool("market", "include_tag", v)?);
-    }
-
-    if let Some(v) = map.get("locale") {
-        params.locale = Some(parse_gamma_filter_string("market", "locale", v)?);
-    }
-
-    if let Some(v) = map.get("max_markets") {
-        params.max_markets = Some(parse_gamma_filter_u32("market", "max_markets", v)?);
-    }
+    apply_gamma_filters!(map, params, "market", {
+        active => parse_gamma_filter_bool,
+        closed => parse_gamma_filter_bool,
+        archived => parse_gamma_filter_bool,
+        id => parse_gamma_numeric_filter_list,
+        slug => parse_gamma_filter_list,
+        tag_id => parse_gamma_numeric_filter_list,
+        condition_ids => parse_gamma_filter_list,
+        clob_token_ids => parse_gamma_filter_list,
+        question_ids => parse_gamma_filter_list,
+        market_maker_address => parse_gamma_filter_list,
+        liquidity_num_min => parse_gamma_filter_decimal,
+        liquidity_num_max => parse_gamma_filter_decimal,
+        volume_num_min => parse_gamma_filter_decimal,
+        volume_num_max => parse_gamma_filter_decimal,
+        order => parse_gamma_filter_string,
+        ascending => parse_gamma_filter_bool,
+        limit => parse_gamma_market_limit,
+        offset => parse_gamma_filter_u32,
+        start_date_min => parse_gamma_filter_string,
+        start_date_max => parse_gamma_filter_string,
+        end_date_min => parse_gamma_filter_string,
+        end_date_max => parse_gamma_filter_string,
+        related_tags => parse_gamma_filter_bool,
+        tag_match => parse_gamma_filter_string,
+        decimalized => parse_gamma_filter_bool,
+        cyom => parse_gamma_filter_bool,
+        rfq_enabled => parse_gamma_filter_bool,
+        uma_resolution_status => parse_gamma_filter_string,
+        game_id => parse_gamma_filter_string,
+        sports_market_types => parse_gamma_filter_list,
+        include_tag => parse_gamma_filter_bool,
+        locale => parse_gamma_filter_string,
+        max_markets => parse_gamma_filter_u32,
+    });
 
     params.validate_keyset().map_err(|e| anyhow::anyhow!(e))?;
     Ok(params)
@@ -811,142 +768,59 @@ pub fn build_gamma_params_from_hashmap(
 pub fn build_gamma_event_params_from_hashmap(
     map: &HashMap<String, String>,
 ) -> anyhow::Result<GetGammaEventsParams> {
-    for key in map.keys() {
-        match key.as_str() {
-            "is_active" | "active" | "closed" | "archived" | "id" | "slug" | "live"
-            | "featured" | "cyom" | "title_search" | "liquidity_min" | "liquidity_max"
-            | "volume_min" | "volume_max" | "start_date_min" | "start_date_max"
-            | "end_date_min" | "end_date_max" | "start_time_min" | "start_time_max" | "tag_id"
-            | "tag_slug" | "exclude_tag_id" | "related_tags" | "tag_match" | "series_id"
-            | "game_id" | "event_date" | "event_week" | "featured_order" | "recurrence"
-            | "created_by" | "parent_event_id" | "include_children" | "partner_slug"
-            | "include_chat" | "include_template" | "include_best_lines" | "locale" | "order"
-            | "ascending" | "limit" | "offset" | "max_events" => {}
-            _ => anyhow::bail!("Unknown Gamma event filter key '{key}'"),
-        }
-    }
-
     let mut params = GetGammaEventsParams::default();
-
-    if map
-        .get("is_active")
-        .map(|value| parse_gamma_filter_bool("event", "is_active", value))
-        .transpose()?
-        .unwrap_or(false)
-    {
-        params.active = Some(true);
-        params.archived = Some(false);
-        params.closed = Some(false);
-    }
-
-    macro_rules! set_bool {
-        ($field:ident) => {
-            if let Some(value) = map.get(stringify!($field)) {
-                params.$field = Some(parse_gamma_filter_bool("event", stringify!($field), value)?);
-            }
-        };
-    }
-    macro_rules! set_string {
-        ($field:ident) => {
-            if let Some(value) = map.get(stringify!($field)) {
-                params.$field = Some(parse_gamma_filter_string(
-                    "event",
-                    stringify!($field),
-                    value,
-                )?);
-            }
-        };
-    }
-    macro_rules! set_decimal {
-        ($field:ident) => {
-            if let Some(value) = map.get(stringify!($field)) {
-                params.$field = Some(parse_gamma_filter_decimal(
-                    "event",
-                    stringify!($field),
-                    value,
-                )?);
-            }
-        };
-    }
-    macro_rules! set_u32 {
-        ($field:ident) => {
-            if let Some(value) = map.get(stringify!($field)) {
-                params.$field = Some(parse_gamma_filter_u32("event", stringify!($field), value)?);
-            }
-        };
-    }
-    macro_rules! set_u64 {
-        ($field:ident) => {
-            if let Some(value) = map.get(stringify!($field)) {
-                params.$field = Some(parse_gamma_filter_u64("event", stringify!($field), value)?);
-            }
-        };
-    }
-    macro_rules! set_strings {
-        ($field:ident) => {
-            if let Some(value) = map.get(stringify!($field)) {
-                params.$field = Some(parse_gamma_filter_list("event", stringify!($field), value)?);
-            }
-        };
-    }
-    macro_rules! set_u64s {
-        ($field:ident) => {
-            if let Some(value) = map.get(stringify!($field)) {
-                params.$field = Some(parse_gamma_numeric_filter_list(
-                    "event",
-                    stringify!($field),
-                    value,
-                )?);
-            }
-        };
-    }
-
-    set_bool!(active);
-    set_bool!(closed);
-    set_bool!(archived);
-    set_bool!(live);
-    set_bool!(featured);
-    set_bool!(cyom);
-    set_bool!(related_tags);
-    set_bool!(featured_order);
-    set_bool!(include_children);
-    set_bool!(include_chat);
-    set_bool!(include_template);
-    set_bool!(include_best_lines);
-    set_bool!(ascending);
-    set_strings!(slug);
-    set_strings!(created_by);
-    set_u64s!(id);
-    set_u64s!(tag_id);
-    set_u64s!(exclude_tag_id);
-    set_u64s!(series_id);
-    set_u64s!(game_id);
-    set_string!(title_search);
-    set_string!(start_date_min);
-    set_string!(start_date_max);
-    set_string!(end_date_min);
-    set_string!(end_date_max);
-    set_string!(start_time_min);
-    set_string!(start_time_max);
-    set_string!(tag_slug);
-    set_string!(tag_match);
-    set_string!(event_date);
-    set_string!(recurrence);
-    set_string!(partner_slug);
-    set_string!(locale);
-    set_string!(order);
-    set_decimal!(liquidity_min);
-    set_decimal!(liquidity_max);
-    set_decimal!(volume_min);
-    set_decimal!(volume_max);
-    set_u32!(event_week);
-    set_u32!(limit);
-    set_u32!(offset);
-    set_u32!(max_events);
-    set_u64!(parent_event_id);
+    apply_gamma_filters!(map, params, "event", {
+        active => parse_gamma_filter_bool,
+        closed => parse_gamma_filter_bool,
+        archived => parse_gamma_filter_bool,
+        live => parse_gamma_filter_bool,
+        featured => parse_gamma_filter_bool,
+        cyom => parse_gamma_filter_bool,
+        related_tags => parse_gamma_filter_bool,
+        featured_order => parse_gamma_filter_bool,
+        include_children => parse_gamma_filter_bool,
+        include_chat => parse_gamma_filter_bool,
+        include_template => parse_gamma_filter_bool,
+        include_best_lines => parse_gamma_filter_bool,
+        ascending => parse_gamma_filter_bool,
+        slug => parse_gamma_filter_list,
+        created_by => parse_gamma_filter_list,
+        id => parse_gamma_numeric_filter_list,
+        tag_id => parse_gamma_numeric_filter_list,
+        exclude_tag_id => parse_gamma_numeric_filter_list,
+        series_id => parse_gamma_numeric_filter_list,
+        game_id => parse_gamma_numeric_filter_list,
+        title_search => parse_gamma_filter_string,
+        start_date_min => parse_gamma_filter_string,
+        start_date_max => parse_gamma_filter_string,
+        end_date_min => parse_gamma_filter_string,
+        end_date_max => parse_gamma_filter_string,
+        start_time_min => parse_gamma_filter_string,
+        start_time_max => parse_gamma_filter_string,
+        tag_slug => parse_gamma_filter_string,
+        tag_match => parse_gamma_filter_string,
+        event_date => parse_gamma_filter_string,
+        recurrence => parse_gamma_filter_string,
+        partner_slug => parse_gamma_filter_string,
+        locale => parse_gamma_filter_string,
+        order => parse_gamma_filter_string,
+        liquidity_min => parse_gamma_filter_decimal,
+        liquidity_max => parse_gamma_filter_decimal,
+        volume_min => parse_gamma_filter_decimal,
+        volume_max => parse_gamma_filter_decimal,
+        event_week => parse_gamma_filter_u32,
+        limit => parse_gamma_filter_u32,
+        offset => parse_gamma_filter_u32,
+        max_events => parse_gamma_filter_u32,
+        parent_event_id => parse_gamma_filter_u64,
+    });
 
     params.validate_keyset().map_err(anyhow::Error::msg)?;
     Ok(params)
+}
+
+fn parse_gamma_market_limit(scope: &str, key: &str, value: &str) -> anyhow::Result<u32> {
+    Ok(parse_gamma_filter_u32(scope, key, value)?.min(100))
 }
 
 fn parse_gamma_filter_bool(scope: &str, key: &str, value: &str) -> anyhow::Result<bool> {
@@ -1011,6 +885,7 @@ fn parse_gamma_filter_string(scope: &str, key: &str, value: &str) -> anyhow::Res
     if value.trim().is_empty() {
         anyhow::bail!("Gamma {scope} filter '{key}' cannot be empty")
     }
+
     Ok(value.to_string())
 }
 
@@ -1074,7 +949,6 @@ impl InstrumentProvider for PolymarketInstrumentProvider {
             .collect::<anyhow::Result<_>>()?;
         condition_ids.sort();
         condition_ids.dedup();
-
         if condition_ids.is_empty() {
             return Ok(());
         }
@@ -1089,6 +963,7 @@ impl InstrumentProvider for PolymarketInstrumentProvider {
                 condition_ids: Some(chunk.to_vec()),
                 ..base_params.clone()
             };
+
             let instruments = self
                 .http_client
                 .request_instruments_by_params(params)
@@ -1149,6 +1024,37 @@ mod tests {
 
     use super::*;
     use crate::{config::PolymarketUpDownEventSlugConfig, filters::MarketSlugFilter};
+
+    #[rstest]
+    fn gamma_filter_limits_are_endpoint_specific() {
+        let filters = HashMap::from([("limit".to_string(), "250".to_string())]);
+
+        let markets = build_gamma_params_from_hashmap(&filters).unwrap();
+        let events = build_gamma_event_params_from_hashmap(&filters).unwrap();
+
+        assert_eq!((markets.limit, events.limit), (Some(100), Some(250)));
+    }
+
+    #[rstest]
+    #[case::markets(false, "Unknown Gamma market filter key 'unknown'")]
+    #[case::events(true, "Unknown Gamma event filter key 'unknown'")]
+    fn gamma_filters_reject_unknown_keys_before_parsing(
+        #[case] events: bool,
+        #[case] expected: &str,
+    ) {
+        let filters = HashMap::from([
+            ("active".to_string(), "invalid".to_string()),
+            ("unknown".to_string(), "true".to_string()),
+        ]);
+
+        let error = if events {
+            build_gamma_event_params_from_hashmap(&filters).unwrap_err()
+        } else {
+            build_gamma_params_from_hashmap(&filters).unwrap_err()
+        };
+
+        assert_eq!(error.to_string(), expected);
+    }
 
     #[rstest]
     #[case("0xcondition-0xtoken", Some("0xtoken"))]

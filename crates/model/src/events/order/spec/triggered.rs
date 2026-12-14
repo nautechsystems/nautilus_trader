@@ -54,6 +54,7 @@ impl<S: order_triggered_spec_builder::IsComplete> OrderTriggeredSpecBuilder<S> {
     #[must_use]
     pub fn build(self) -> OrderTriggered {
         let spec = self.into_spec();
+
         OrderTriggered::new(
             spec.trader_id,
             spec.strategy_id,

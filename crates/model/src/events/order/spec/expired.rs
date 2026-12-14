@@ -54,6 +54,7 @@ impl<S: order_expired_spec_builder::IsComplete> OrderExpiredSpecBuilder<S> {
     #[must_use]
     pub fn build(self) -> OrderExpired {
         let spec = self.into_spec();
+
         OrderExpired::new(
             spec.trader_id,
             spec.strategy_id,

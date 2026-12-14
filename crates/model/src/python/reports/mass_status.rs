@@ -31,8 +31,8 @@ use crate::{
     },
 };
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl ExecutionMassStatus {
     /// Represents an execution mass status report for an execution client - including
     /// status of all orders, trades for those orders and open positions.
@@ -115,7 +115,9 @@ impl ExecutionMassStatus {
         self.order_reports()
     }
 
-    /// Get a copy of the fill reports map.
+    /// Returns a copy of the order fills grouped by venue order ID.
+    ///
+    /// Use `Self.position_settlements` for account settlements.
     #[getter]
     #[pyo3(name = "fill_reports")]
     fn py_fill_reports(&self) -> IndexMap<VenueOrderId, Vec<FillReport>> {
@@ -135,7 +137,7 @@ impl ExecutionMassStatus {
         self.add_order_reports(reports);
     }
 
-    /// Add fill reports to the mass status.
+    /// Adds fill reports, keeping position settlements separate from order fills.
     #[pyo3(name = "add_fill_reports")]
     fn py_add_fill_reports(&mut self, reports: Vec<FillReport>) {
         self.add_fill_reports(reports);
@@ -177,6 +179,7 @@ impl ExecutionMassStatus {
         for (key, value) in &self.order_reports() {
             order_reports_dict.set_item(key.to_string(), value.py_to_dict(py)?)?;
         }
+
         dict.set_item("order_reports", order_reports_dict)?;
 
         let fill_reports_dict = PyDict::new(py);
@@ -184,6 +187,7 @@ impl ExecutionMassStatus {
             let reports: PyResult<Vec<_>> = value.iter().map(|r| r.py_to_dict(py)).collect();
             fill_reports_dict.set_item(key.to_string(), reports?)?;
         }
+
         dict.set_item("fill_reports", fill_reports_dict)?;
 
         let position_reports_dict = PyDict::new(py);
@@ -191,11 +195,21 @@ impl ExecutionMassStatus {
             let reports: PyResult<Vec<_>> = value.iter().map(|r| r.py_to_dict(py)).collect();
             position_reports_dict.set_item(key.to_string(), reports?)?;
         }
+
         dict.set_item("position_reports", position_reports_dict)?;
 
         if !self.option_deliveries().is_empty() {
             let deliveries = to_pyobject_pyo3(py, &self.option_deliveries())?;
             dict.set_item("option_deliveries", deliveries)?;
+        }
+
+        if !self.position_settlements().is_empty() {
+            let settlements: PyResult<Vec<_>> = self
+                .position_settlements()
+                .iter()
+                .map(|report| report.py_to_dict(py))
+                .collect();
+            dict.set_item("position_settlements", settlements?)?;
         }
 
         Ok(dict.into())

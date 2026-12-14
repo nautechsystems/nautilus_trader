@@ -61,7 +61,6 @@ impl<T: ?Sized> FactoryRegistry<T> {
         extractor: FactoryExtractor<T>,
     ) -> anyhow::Result<()> {
         let mut extractors = self.extractors_by_type.lock();
-
         if let Some(registered) = extractors.get(&type_name) {
             if std::ptr::fn_addr_eq(*registered, extractor) {
                 return Ok(());
@@ -88,7 +87,6 @@ impl<T: ?Sized> FactoryRegistry<T> {
             .getattr(py, "__name__")?
             .extract::<String>(py)?;
         let extractors = self.extractors_by_type.lock();
-
         match extractors.get(&type_name) {
             Some(extractor) => extractor(py, factory),
             None => Err(to_pynotimplemented_err(format!(

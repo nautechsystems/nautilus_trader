@@ -91,11 +91,7 @@ impl DydxCredential {
         private_key_hex: &str,
         authenticator_ids: Vec<u64>,
     ) -> anyhow::Result<Self> {
-        // Decode hex private key
-        let key_bytes = Zeroizing::new(
-            hex::decode(private_key_hex.trim_start_matches("0x"))
-                .context("Invalid hex private key")?,
-        );
+        let key_bytes = decode_private_key(private_key_hex)?;
 
         let signing_key = SigningKey::from_slice(&key_bytes)
             .map_err(|e| anyhow::anyhow!("Invalid secp256k1 private key: {e}"))?;
@@ -128,9 +124,9 @@ impl DydxCredential {
         authenticator_ids: Vec<u64>,
     ) -> anyhow::Result<Option<Self>> {
         let (private_key_env, _) = credential_env_vars(network);
-
-        if let Some(private_key) =
-            get_or_env_var_opt(None, private_key_env).filter(|s| !s.trim().is_empty())
+        if let Some(private_key) = get_or_env_var_opt(None, private_key_env)
+            .map(Zeroizing::new)
+            .filter(|s| !s.trim().is_empty())
         {
             return Ok(Some(Self::from_private_key(
                 &private_key,
@@ -164,14 +160,7 @@ impl DydxCredential {
             return Ok(Some(Self::from_private_key(pk, authenticator_ids)?));
         }
 
-        // 2. Try private key from env var
-        let (private_key_env, _) = credential_env_vars(network);
-        if let Some(pk) = get_or_env_var_opt(None, private_key_env).filter(|s| !s.trim().is_empty())
-        {
-            return Ok(Some(Self::from_private_key(&pk, authenticator_ids)?));
-        }
-
-        Ok(None)
+        Self::from_env(network, authenticator_ids)
     }
 
     /// Returns the account ID for this credential.
@@ -185,13 +174,13 @@ impl DydxCredential {
             .map_err(|e| anyhow::anyhow!("Failed to parse account ID: {e}"))
     }
 
-    /// Signs a transaction SignDoc.
+    /// Signs a transaction `SignDoc`.
     ///
     /// This produces the signature bytes that will be included in the transaction.
     ///
     /// # Errors
     ///
-    /// Returns an error if SignDoc serialization or signing fails.
+    /// Returns an error if `SignDoc` serialization or signing fails.
     pub fn sign(&self, sign_doc: &SignDoc) -> anyhow::Result<Vec<u8>> {
         let sign_bytes = sign_doc
             .clone()
@@ -224,6 +213,25 @@ impl DydxCredential {
     pub fn public_key(&self) -> PublicKey {
         self.signing_key.public_key()
     }
+}
+
+pub(crate) fn decode_private_key(private_key_hex: &str) -> anyhow::Result<Zeroizing<Box<[u8]>>> {
+    let (pairs, tail) = private_key_hex
+        .trim_start_matches("0x")
+        .as_bytes()
+        .as_chunks::<2>();
+
+    if !tail.is_empty() {
+        return Err(hex::DecodeError::OddLength).context("Invalid hex private key");
+    }
+
+    let mut bytes = Zeroizing::new(vec![0; pairs.len()].into_boxed_slice());
+    for (slot, pair) in bytes.iter_mut().zip(pairs) {
+        let [byte] = hex::decode_array(pair).context("Invalid hex private key")?;
+        *slot = byte;
+    }
+
+    Ok(bytes)
 }
 
 /// Resolves wallet address from config value or environment variable.
@@ -261,8 +269,24 @@ mod tests {
         let credential = DydxCredential::from_private_key(TEST_PRIVATE_KEY, vec![])
             .expect("Failed to create credential from private key");
 
-        assert!(credential.address.starts_with("dydx"));
+        assert_eq!(
+            credential.address,
+            "dydx1w508d6qejxtdg4y5r3zarvary0c5xw7knye700"
+        );
         assert!(credential.authenticator_ids.is_empty());
+    }
+
+    #[rstest]
+    #[case::odd_length("0", hex::DecodeError::OddLength)]
+    #[case::invalid_character("001z", hex::DecodeError::InvalidChar(b'z'))]
+    fn test_from_private_key_reports_invalid_hex(
+        #[case] private_key: &str,
+        #[case] expected: hex::DecodeError,
+    ) {
+        let e = DydxCredential::from_private_key(private_key, vec![]).unwrap_err();
+
+        assert_eq!(e.to_string(), "Invalid hex private key");
+        assert_eq!(e.downcast_ref::<hex::DecodeError>(), Some(&expected));
     }
 
     #[rstest]

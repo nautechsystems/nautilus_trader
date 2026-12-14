@@ -33,8 +33,8 @@ use crate::{
     types::{Currency, Money, Price, Quantity},
 };
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl BinaryOption {
     /// Represents a generic binary option instrument.
     #[expect(clippy::too_many_arguments)]
@@ -302,7 +302,6 @@ impl BinaryOption {
         dict.set_item("ts_init", self.ts_init.as_u64())?;
         dict.set_item("info", self.py_info(py)?)?;
         dict.set_item("event_id", self.event_id.map(|value| value.to_string()))?;
-
         match &self.outcome {
             Some(value) => dict.set_item("outcome", value.to_string())?,
             None => dict.set_item("outcome", py.None())?,
@@ -342,6 +341,7 @@ impl BinaryOption {
             Some(value) => dict.set_item("min_price", value.to_string())?,
             None => dict.set_item("min_price", py.None())?,
         }
+
         dict.set_item(
             "tick_scheme",
             crate::python::instruments::tick_scheme_to_py(self),
@@ -432,6 +432,7 @@ mod tests {
             )]
             .into(),
         );
+
         let mut info = info.to_shared_map();
 
         let event = Arc::new(
@@ -439,6 +440,7 @@ mod tests {
                 .to_string()
                 .into(),
         );
+
         info.insert("gamma_event".to_string(), Arc::clone(&event));
         let info = nautilus_core::Params::from_shared(info);
         let retained = info.estimated_heap_size();

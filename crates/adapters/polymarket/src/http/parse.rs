@@ -319,7 +319,6 @@ fn classify_market(market: &GammaMarket) -> Option<FeeCategory> {
     }
 
     let mut candidates = Vec::new();
-
     if let Some(category) = market.category.as_deref()
         && let Some(matched) = classify_label(category)
     {
@@ -327,7 +326,6 @@ fn classify_market(market: &GammaMarket) -> Option<FeeCategory> {
     }
 
     candidates.extend(classify_tags(market.tags.as_deref()));
-
     if let Some(parent) = market.parent_event.as_ref() {
         if let Some(category) = parent.category.as_deref()
             && let Some(matched) = classify_label(category)
@@ -366,7 +364,6 @@ fn classify_market(market: &GammaMarket) -> Option<FeeCategory> {
 
 fn classify_fee_type(fee_type: &str) -> Option<FeeCategory> {
     let normalized = fee_type.trim().to_lowercase();
-
     if normalized.contains("crypto") {
         return Some(FeeCategory::Crypto);
     }
@@ -410,7 +407,6 @@ fn classify_tags(tags: Option<&[GammaTag]>) -> Vec<FeeCategory> {
 
 fn classify_label(value: &str) -> Option<FeeCategory> {
     let normalized = value.trim().to_lowercase();
-
     if normalized.contains("crypto") {
         return Some(FeeCategory::Crypto);
     }
@@ -698,6 +694,7 @@ fn get_currency(code: &str) -> Currency {
         if let Err(e) = Currency::register(currency, false) {
             log::error!("Failed to register currency '{code}': {e}");
         }
+
         currency
     })
 }
@@ -1048,7 +1045,6 @@ mod tests {
         let ts_init = UnixNanos::from(1_000_000_000_u64);
 
         let instrument = create_instrument_from_def(&defs[0], ts_init).unwrap();
-
         let binary = match &instrument {
             InstrumentAny::BinaryOption(b) => b,
             other => panic!("Expected BinaryOption, was {other:?}"),
@@ -1074,7 +1070,6 @@ mod tests {
         let ts_init = UnixNanos::from(1_000_000_000_u64);
 
         let instrument = create_instrument_from_def(&defs[0], ts_init).unwrap();
-
         let binary = match &instrument {
             InstrumentAny::BinaryOption(b) => b,
             other => panic!("Expected BinaryOption, was {other:?}"),
@@ -1129,6 +1124,7 @@ mod tests {
         let InstrumentAny::BinaryOption(binary) = instrument else {
             panic!("Expected BinaryOption");
         };
+
         let info = binary.info.as_ref().expect("info should be Some");
 
         assert_eq!(info.get_str("description"), expected);
@@ -1199,6 +1195,7 @@ mod tests {
         let InstrumentAny::BinaryOption(binary) = instrument else {
             panic!("Expected BinaryOption");
         };
+
         let info = binary.info.as_ref().expect("info should be Some");
 
         assert_eq!(info.get_str("end_date"), Some("2026-08-22T16:05:00Z"));
@@ -1230,6 +1227,7 @@ mod tests {
         let InstrumentAny::BinaryOption(binary) = instrument else {
             panic!("Expected BinaryOption");
         };
+
         let info = binary.info.as_ref().expect("info should be Some");
 
         assert_eq!(info.get_bool("neg_risk"), None);
@@ -1257,6 +1255,7 @@ mod tests {
                 InstrumentAny::BinaryOption(binary) => binary,
                 other => panic!("Expected BinaryOption, was {other:?}"),
             };
+
             let info = binary.info.as_ref().expect("info should be present");
 
             assert_eq!(info.get_bool("closed"), None);
@@ -1270,7 +1269,6 @@ mod tests {
         let ts_init = UnixNanos::from(1_000_000_000_u64);
 
         let instrument = create_instrument_from_def(&defs[0], ts_init).unwrap();
-
         let binary = match &instrument {
             InstrumentAny::BinaryOption(b) => b,
             other => panic!("Expected BinaryOption, was {other:?}"),
@@ -1350,7 +1348,6 @@ mod tests {
         let ts_init = UnixNanos::from(1_000_000_000_u64);
 
         let instrument = create_instrument_from_def(&defs[0], ts_init).unwrap();
-
         let binary = match &instrument {
             InstrumentAny::BinaryOption(b) => b,
             other => panic!("Expected BinaryOption, was {other:?}"),
@@ -1502,10 +1499,12 @@ mod tests {
             InstrumentAny::BinaryOption(b) => b,
             _ => panic!(),
         };
+
         let new_bo = match &rebuilt {
             InstrumentAny::BinaryOption(b) => b,
             _ => panic!(),
         };
+
         assert_eq!(new_bo.outcome, orig_bo.outcome);
         assert_eq!(new_bo.currency, orig_bo.currency);
     }

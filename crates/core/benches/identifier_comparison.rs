@@ -13,7 +13,7 @@
 //  limitations under the License.
 // -------------------------------------------------------------------------------------------------
 
-//! Benchmarks comparing StackStr vs Ustr for identifier workloads.
+//! Benchmarks comparing `StackStr` vs Ustr for identifier workloads.
 
 use std::hint::black_box;
 

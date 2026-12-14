@@ -329,11 +329,14 @@ fn merge_series<T: Clone, K: Ord>(
         data = rows.into();
     }
 
+    sort_series(&mut data, key);
+    Some(data)
+}
+
+pub(super) fn sort_series<T: Clone, K: Ord>(data: &mut BatchView<T>, key: impl Fn(&T) -> K) {
     if !data.is_sorted_by_key(&key) {
         data.make_mut().sort_by_key(key);
     }
-
-    Some(data)
 }
 
 fn merge_instrument_data(

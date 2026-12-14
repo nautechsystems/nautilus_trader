@@ -261,6 +261,7 @@ mod tests {
             Quantity::from("100000"),
             12345,
         );
+
         OrderBookDelta::new(
             InstrumentId::from("EURUSD.SIM"),
             BookAction::Add,
@@ -296,6 +297,7 @@ mod tests {
             Quantity::from("50000"),
             67890,
         );
+
         let result = OrderBookDelta::new_checked(
             InstrumentId::from("GBPUSD.SIM"),
             BookAction::Update,
@@ -383,6 +385,7 @@ mod tests {
             Quantity::from(0),
             123_456,
         );
+
         let result = OrderBookDelta::new_checked(
             InstrumentId::from("TEST.SIM"),
             BookAction::Delete,
@@ -559,6 +562,7 @@ mod tests {
             Quantity::from("1000"),
             123_456,
         );
+
         let delta = OrderBookDelta::new(
             InstrumentId::from("TEST.SIM"),
             BookAction::Add,
@@ -582,6 +586,7 @@ mod tests {
             Quantity::from("999999999.9999"),
             u64::MAX,
         );
+
         let delta = OrderBookDelta::new(
             InstrumentId::from("TEST.SIM"),
             BookAction::Update,
@@ -674,12 +679,14 @@ mod tests {
     #[rstest]
     fn test_order_book_delta_hash_different_deltas() {
         let delta1 = create_test_delta();
+
         let order2 = BookOrder::new(
             OrderSide::Sell,
             Price::from("1.0505"),
             Quantity::from("50000"),
             67890,
         );
+
         let delta2 = OrderBookDelta::new(
             InstrumentId::from("EURUSD.SIM"),
             BookAction::Add,
@@ -714,6 +721,7 @@ mod tests {
             Quantity::from("100000"),
             12345,
         );
+
         let delta3 = OrderBookDelta::new(
             InstrumentId::from("GBPUSD.SIM"),
             BookAction::Add,

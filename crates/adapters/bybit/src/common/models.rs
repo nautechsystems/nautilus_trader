@@ -123,7 +123,7 @@ pub struct OptionLotSizeFilter {
     pub qty_step: String,
 }
 
-/// Trait for Bybit response types that contain ret_code and ret_msg fields.
+/// Trait for Bybit response types that contain `ret_code` and `ret_msg` fields.
 pub trait BybitResponseCheck {
     /// Returns the response code (0 = success).
     fn ret_code(&self) -> i64;

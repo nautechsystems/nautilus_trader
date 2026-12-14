@@ -111,7 +111,6 @@ impl NonceManager {
         let state = self.state_for(wallet, subaccount_id);
         loop {
             let last = state.load(Ordering::Acquire);
-
             let candidate = if last == NONCE_UNINITIALIZED || now_ns > last {
                 now_ns
             } else {
@@ -215,6 +214,7 @@ mod tests {
     #[rstest]
     fn test_sequential_calls_within_same_ns_are_monotonic() {
         let mgr = NonceManager::new();
+
         let nonces = [
             mgr.next_nonce_at(WALLET_A, 2, NOW_NS).unwrap(),
             mgr.next_nonce_at(WALLET_A, 2, NOW_NS).unwrap(),

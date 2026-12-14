@@ -14,6 +14,7 @@
 // -------------------------------------------------------------------------------------------------
 
 use std::{
+    any::Any,
     cell::{Cell, RefCell},
     fmt::Debug,
     rc::Rc,
@@ -26,25 +27,30 @@ use nautilus_backtest::{
     config::{BacktestEngineConfig, SimulatedVenueConfig},
     engine::BacktestEngine,
     modules::{
-        AccountAdjustmentOutcome, CfdSwapModule, ExchangeContext, SimulationModule,
-        SimulationModuleHandle, SimulationModuleResult,
+        AccountAdjustmentOutcome, CfdSwapModule, ExchangeContext, FXRolloverInterestModule,
+        SimulationModule, SimulationModuleHandle, SimulationModuleResult,
     },
     result::CanonicalBacktestResult,
 };
 use nautilus_common::{
     actor::{
-        CallbackDispatchError, DataActor, DataActorCore, callback_failure,
-        data_actor::DataActorConfig, drain_callbacks, registry::try_get_actor_unchecked,
+        CallbackDispatchError, DataActor, DataActorCore, DataActorNative, QueuedCallbackScope,
+        callback_failure, callbacks_queued,
+        data_actor::DataActorConfig,
+        drain_callbacks,
+        registry::{ActorAccessError, ActorEntry, try_get_actor_unchecked},
     },
     component::Component,
     enums::ComponentState,
-    msgbus::{self, TypedHandler},
+    msgbus::{self, ShareableMessageHandler, TypedHandler},
     nautilus_actor,
+    signal::Signal,
     timer::{TimeEvent, TimeEventCallback},
 };
 use nautilus_core::{DurationNanos, UUID4, UnixNanos, datetime::get_timezone};
+use nautilus_data::engine::DataEngine;
 use nautilus_execution::{
-    engine::stubs::StubExecutionClient,
+    engine::{ExecutionEngine, stubs::StubExecutionClient},
     models::{
         fee::{FeeModelAny, FeeModelHandle, FixedFeeModel, MakerTakerFeeModel},
         latency::{LatencyModelHandle, StaticLatencyModel},
@@ -71,7 +77,8 @@ use nautilus_model::{
         PriceType, SettlementType, TimeInForce, TrailingOffsetType, TriggerType,
     },
     events::{
-        AccountState, OrderEventAny, OrderEventType, OrderFilled, OrderModifyRejected, OrderUpdated,
+        AccountState, OrderAccepted, OrderEventAny, OrderEventType, OrderFilled, OrderInitialized,
+        OrderModifyRejected, OrderSubmitted, OrderUpdated, PositionOpened,
     },
     identifiers::{
         AccountId, ActorId, ClientId, ClientOrderId, ExecAlgorithmId, InstrumentId, PositionId,
@@ -162,7 +169,7 @@ impl DataActor for FailingStartStrategy {
         );
 
         if self.fail_dispatch {
-            latch_callback_failure();
+            latch_publication_failure();
         }
 
         anyhow::bail!("simulated backtest strategy start failure")
@@ -238,6 +245,442 @@ impl DataActor for CustomDataRecorder {
         self.received.borrow_mut().push(payload.value);
         Ok(())
     }
+}
+
+#[derive(Debug)]
+struct NestedSignalActor {
+    core: DataActorCore,
+    first: bool,
+    instrument_id: InstrumentId,
+    data_engine: Rc<RefCell<DataEngine>>,
+    trace: Rc<RefCell<Vec<(ActorId, Ustr)>>>,
+}
+
+nautilus_actor!(NestedSignalActor);
+
+impl DataActor for NestedSignalActor {
+    fn on_start(&mut self) -> anyhow::Result<()> {
+        self.record_entry("start");
+        self.subscribe_signal("a", Some(if self.first { 100 } else { 10 }));
+
+        if self.first {
+            self.subscribe_signal("ready", None);
+        } else {
+            self.publish_signal("ready", "startup".into(), self.clock().timestamp_ns());
+        }
+
+        self.record("returned");
+        Ok(())
+    }
+
+    fn on_quote(&mut self, quote: &QuoteTick) -> anyhow::Result<()> {
+        self.record_entry("quote");
+        self.subscribe_signal("b", None);
+        self.publish_signal("a", "outer".into(), quote.ts_event);
+        self.record("returned");
+        Ok(())
+    }
+
+    fn on_signal(&mut self, signal: &Signal) -> anyhow::Result<()> {
+        self.record_entry(signal.name.as_str());
+        self.unsubscribe_signal(signal.name.as_str());
+        if signal.name == "ready" {
+            self.subscribe_quotes(self.instrument_id, None, None);
+        } else if self.first && signal.name == "a" {
+            self.publish_signal("b", "nested".into(), signal.ts_event);
+            self.subscribe_book_deltas(
+                self.instrument_id,
+                BookType::L2_MBP,
+                None,
+                None,
+                true,
+                None,
+            );
+        }
+
+        self.record("returned");
+        Ok(())
+    }
+}
+
+impl NestedSignalActor {
+    fn record_entry(&self, name: &str) {
+        let entry = ActorEntry::<Self>::find(&self.core.actor_id().inner()).unwrap();
+        assert_eq!(entry.read(|_| ()), Err(ActorAccessError::Busy));
+        assert!(self.data_engine.try_borrow_mut().is_ok());
+        assert!(
+            !self
+                .cache_rc()
+                .borrow_mut()
+                .has_order_book(&self.instrument_id)
+        );
+        self.record(name);
+    }
+
+    fn record(&self, name: &str) {
+        self.trace
+            .borrow_mut()
+            .push((self.core.actor_id(), name.into()));
+    }
+}
+
+#[rstest]
+fn test_nested_signal_settles_before_book_subscription(crypto_perpetual_ethusdt: CryptoPerpetual) {
+    let mut engine = create_engine();
+    let instrument = InstrumentAny::CryptoPerpetual(crypto_perpetual_ethusdt);
+    let instrument_id = instrument.id();
+    engine.add_instrument(&instrument).unwrap();
+    let trace = Rc::new(RefCell::new(Vec::new()));
+    let first = ActorId::from("FIRST");
+    let second = ActorId::from("SECOND");
+    for id in [first, second] {
+        engine
+            .add_actor(NestedSignalActor {
+                core: DataActorCore::new(DataActorConfig {
+                    actor_id: Some(id),
+                    ..Default::default()
+                }),
+                first: id == first,
+                instrument_id,
+                data_engine: engine.kernel().data_engine.clone(),
+                trace: trace.clone(),
+            })
+            .unwrap();
+    }
+
+    engine
+        .add_data(
+            vec![quote(instrument_id, "1000.00", "1001.00", 1)],
+            None,
+            true,
+            true,
+        )
+        .unwrap();
+
+    engine.run(None, None, None, true).unwrap();
+
+    let expected = [
+        (first, "start"),
+        (second, "start"),
+        (first, "ready"),
+        (first, "quote"),
+        (first, "a"),
+        (second, "a"),
+        (first, "b"),
+    ]
+    .map(|(id, name)| [(id, Ustr::from(name)), (id, Ustr::from("returned"))]);
+    assert_eq!(trace.borrow().as_slice(), expected.as_flattened());
+
+    {
+        let cache = engine.kernel().cache.borrow();
+        let book = cache.order_book(&instrument_id).unwrap();
+        assert_eq!(
+            (book.instrument_id, book.book_type),
+            (instrument_id, BookType::L2_MBP)
+        );
+    }
+
+    engine.end().unwrap();
+}
+
+#[rstest]
+fn test_startup_panic_discards_callbacks_until_reset(
+    #[values(false, true)] previously_queued: bool,
+) {
+    #[derive(Debug)]
+    struct Publisher {
+        core: DataActorCore,
+        data: CustomData,
+        panic_on_start: bool,
+    }
+
+    nautilus_actor!(Publisher);
+
+    impl DataActor for Publisher {
+        #[expect(
+            clippy::panic_in_result_fn,
+            reason = "the regression requires the first startup hook to unwind after publishing"
+        )]
+        fn on_start(&mut self) -> anyhow::Result<()> {
+            self.publish_data(&self.data.data_type, &self.data);
+            assert!(!std::mem::take(&mut self.panic_on_start), "startup panic");
+            Ok(())
+        }
+    }
+
+    let mut engine = create_engine();
+    let data = stub_custom_data(1, 7, None, None);
+    let received = Rc::new(RefCell::new(Vec::new()));
+    let recorder = CustomDataRecorder::new(data.data_type.clone(), received.clone());
+    engine.add_actor(recorder).unwrap();
+    engine
+        .add_actor(Publisher {
+            core: DataActorCore::new(DataActorConfig::default()),
+            data,
+            panic_on_start: true,
+        })
+        .unwrap();
+
+    let queued_delivery = previously_queued.then(QueuedCallbackScope::enter);
+
+    let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        engine.run(None, None, None, true)
+    }))
+    .unwrap_err();
+
+    assert_eq!(panic.downcast_ref::<&str>(), Some(&"startup panic"));
+    assert_eq!(callbacks_queued(), previously_queued);
+    assert_eq!(drain_callbacks(1), Ok(false));
+
+    for result in [engine.end(), engine.run(None, None, None, true)] {
+        assert_eq!(
+            result.unwrap_err().downcast_ref::<CallbackDispatchError>(),
+            Some(&CallbackDispatchError::RuntimeUnwound),
+        );
+    }
+
+    assert!(received.borrow().is_empty());
+    let canonical = engine.get_canonical_result().unwrap().to_bytes().unwrap();
+    let result: serde_json::Value = serde_json::from_slice(&canonical).unwrap();
+    assert_eq!(result["run"]["outcome"], "failed");
+
+    engine.reset().unwrap();
+    engine.run(None, None, None, false).unwrap();
+    assert_eq!(received.borrow().as_slice(), [7]);
+    assert_eq!(callbacks_queued(), previously_queued);
+    drop(queued_delivery);
+}
+
+#[rstest]
+#[case::replay(false)]
+#[case::standalone_end(true)]
+fn test_panic_discards_callbacks_during_replay_or_end(
+    #[case] panic_on_stop: bool,
+    crypto_perpetual_ethusdt: CryptoPerpetual,
+) {
+    #[derive(Debug)]
+    struct Publisher {
+        core: DataActorCore,
+        data: CustomData,
+        instrument_id: InstrumentId,
+        panic_on_stop: bool,
+    }
+
+    nautilus_actor!(Publisher);
+
+    impl Publisher {
+        fn publish_and_panic(&self) -> ! {
+            self.publish_data(&self.data.data_type, &self.data);
+            panic!("publisher panic")
+        }
+    }
+
+    impl DataActor for Publisher {
+        fn on_start(&mut self) -> anyhow::Result<()> {
+            self.subscribe_quotes(self.instrument_id, None, None);
+            Ok(())
+        }
+
+        fn on_quote(&mut self, _: &QuoteTick) -> anyhow::Result<()> {
+            if !self.panic_on_stop {
+                self.publish_and_panic();
+            }
+
+            Ok(())
+        }
+
+        fn on_stop(&mut self) -> anyhow::Result<()> {
+            if self.panic_on_stop {
+                self.publish_and_panic();
+            }
+
+            Ok(())
+        }
+    }
+
+    let mut engine = create_engine();
+    let instrument = InstrumentAny::CryptoPerpetual(crypto_perpetual_ethusdt);
+    let instrument_id = instrument.id();
+    engine.add_instrument(&instrument).unwrap();
+    let received = Rc::new(RefCell::new(Vec::new()));
+    let data = stub_custom_data(1, 7, None, None);
+    let recorder = CustomDataRecorder::new(data.data_type.clone(), received.clone());
+    engine
+        .add_actor(Publisher {
+            core: DataActorCore::new(DataActorConfig::default()),
+            data,
+            instrument_id,
+            panic_on_stop,
+        })
+        .unwrap();
+
+    engine.add_actor(recorder).unwrap();
+    engine
+        .add_data(
+            vec![quote(instrument_id, "1000.00", "1001.00", 1)],
+            None,
+            true,
+            true,
+        )
+        .unwrap();
+
+    if panic_on_stop {
+        engine.run(None, None, None, true).unwrap();
+    }
+
+    let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if panic_on_stop {
+            engine.end()
+        } else {
+            engine.run(None, None, None, true)
+        }
+    }))
+    .unwrap_err();
+
+    assert_eq!(panic.downcast_ref::<&str>(), Some(&"publisher panic"));
+    assert!(!callbacks_queued());
+    assert_eq!(drain_callbacks(1), Ok(false));
+    assert!(received.borrow().is_empty());
+
+    if panic_on_stop {
+        assert_eq!(
+            engine.kernel().trader.borrow().state(),
+            ComponentState::Stopping
+        );
+        assert_eq!(
+            engine.reset().unwrap_err().to_string(),
+            "Invalid state trigger STOPPING -> RESET",
+        );
+    }
+
+    assert_eq!(
+        engine
+            .end()
+            .unwrap_err()
+            .downcast_ref::<CallbackDispatchError>(),
+        Some(&CallbackDispatchError::RuntimeUnwound),
+    );
+    engine.dispose();
+    assert!(engine.kernel().trader.borrow().is_disposed());
+    assert!(engine.kernel().trader.borrow().actor_ids().is_empty());
+}
+
+// One more signal than the backtest callback drain budget
+const TIMER_SIGNAL_COUNT: usize = 1025;
+
+#[derive(Debug)]
+struct TimerSignalActor {
+    core: DataActorCore,
+    instrument_id: InstrumentId,
+    data_engine: Rc<RefCell<DataEngine>>,
+    trace: Rc<RefCell<Vec<(String, u64, bool)>>>,
+}
+
+nautilus_actor!(TimerSignalActor);
+
+impl DataActor for TimerSignalActor {
+    fn on_start(&mut self) -> anyhow::Result<()> {
+        self.subscribe_quotes(self.instrument_id, None, None);
+        self.subscribe_signal("timer", None);
+
+        for name in ["b_observe", "a_publish"] {
+            self.clock().set_time_alert_ns(name, 2.into(), None, None)?;
+        }
+
+        Ok(())
+    }
+
+    fn on_quote(&mut self, quote: &QuoteTick) -> anyhow::Result<()> {
+        self.record(quote.bid_price.to_string());
+        Ok(())
+    }
+
+    fn on_time_event(&mut self, event: &TimeEvent) -> anyhow::Result<()> {
+        self.record(event.name.to_string());
+        if event.name.as_str() == "a_publish" {
+            for i in 1..=TIMER_SIGNAL_COUNT {
+                self.publish_signal("timer", i.to_string(), event.ts_event);
+            }
+
+            self.record("published".to_owned());
+        }
+
+        Ok(())
+    }
+
+    fn on_signal(&mut self, signal: &Signal) -> anyhow::Result<()> {
+        self.record(signal.value.clone());
+        if signal.value.parse::<usize>()? == TIMER_SIGNAL_COUNT {
+            self.subscribe_book_deltas(
+                self.instrument_id,
+                BookType::L2_MBP,
+                None,
+                None,
+                true,
+                None,
+            );
+        }
+
+        Ok(())
+    }
+}
+
+impl TimerSignalActor {
+    fn record(&self, name: String) {
+        let entry = ActorEntry::<Self>::find(&self.core.actor_id().inner()).unwrap();
+        assert_eq!(entry.read(|_| ()), Err(ActorAccessError::Busy));
+        assert!(self.data_engine.try_borrow_mut().is_ok());
+        let has_book = self
+            .cache_rc()
+            .borrow_mut()
+            .has_order_book(&self.instrument_id);
+        self.trace
+            .borrow_mut()
+            .push((name, self.core.timestamp_ns().as_u64(), has_book));
+    }
+}
+
+#[rstest]
+fn test_same_timestamp_timers_settle_queued_signals(crypto_perpetual_ethusdt: CryptoPerpetual) {
+    let mut engine = create_engine();
+    let instrument = InstrumentAny::CryptoPerpetual(crypto_perpetual_ethusdt);
+    let instrument_id = instrument.id();
+    engine.add_instrument(&instrument).unwrap();
+    let trace = Rc::new(RefCell::new(Vec::new()));
+    engine
+        .add_actor(TimerSignalActor {
+            core: DataActorCore::new(DataActorConfig::default()),
+            instrument_id,
+            data_engine: engine.kernel().data_engine.clone(),
+            trace: trace.clone(),
+        })
+        .unwrap();
+
+    let quotes = [
+        ("1000.00", 1),
+        ("1000.01", 2),
+        ("1000.02", 2),
+        ("1000.03", 3),
+    ]
+    .map(|(bid, ts)| quote(instrument_id, bid, "1001.00", ts));
+    engine.add_data(quotes.into(), None, true, true).unwrap();
+
+    engine.run(None, None, None, true).unwrap();
+    engine.end().unwrap();
+
+    let mut expected = vec![
+        ("1000.00".to_owned(), 1, false),
+        ("1000.01".to_owned(), 2, false),
+        ("1000.02".to_owned(), 2, false),
+        ("a_publish".to_owned(), 2, false),
+        ("published".to_owned(), 2, false),
+    ];
+    expected.extend((1..=TIMER_SIGNAL_COUNT).map(|i| (i.to_string(), 2, false)));
+    expected.extend([
+        ("b_observe".to_owned(), 2, true),
+        ("1000.03".to_owned(), 3, true),
+    ]);
+    assert_eq!(*trace.borrow(), expected);
 }
 
 struct RecurringTimerShutdownActor {
@@ -676,6 +1119,7 @@ mod defi {
         identifiers::{ActorId, ClientId, InstrumentId},
     };
     use rstest::rstest;
+    use ruint::aliases::U256;
     use ustr::Ustr;
 
     struct DefiBlockActor {
@@ -968,8 +1412,8 @@ mod defi {
             None,
             validate_address("0x0000000000000000000000000000000000000004").unwrap(),
             liquidity,
-            Default::default(),
-            Default::default(),
+            U256::ZERO,
+            U256::ZERO,
             -10,
             10,
             UnixNanos::from(30),
@@ -1477,6 +1921,26 @@ fn test_run_with_empty_data_and_new_york_cfd_swap_rollover() {
                 Weekday::Wednesday,
                 get_timezone("America/New_York").unwrap(),
             ),
+        )])
+        .fee_model(FeeModelAny::MakerTaker(MakerTakerFeeModel::zero()).into())
+        .build()
+        .unwrap();
+    engine.add_venue(venue_config).unwrap();
+
+    engine.run(None, None, None, false).unwrap();
+}
+
+#[rstest]
+fn test_run_with_empty_data_and_fx_rollover() {
+    let mut engine = BacktestEngine::new(BacktestEngineConfig::default()).unwrap();
+    let venue_config = SimulatedVenueConfig::builder()
+        .venue(Venue::from("SIM"))
+        .oms_type(OmsType::Netting)
+        .account_type(AccountType::Margin)
+        .book_type(BookType::L1_MBP)
+        .starting_balances(vec![Money::from("1_000_000 USD")])
+        .modules(vec![SimulationModuleHandle::new(
+            FXRolloverInterestModule::new(vec![]),
         )])
         .fee_model(FeeModelAny::MakerTaker(MakerTakerFeeModel::zero()).into())
         .build()
@@ -3490,7 +3954,7 @@ fn test_run_propagates_strategy_start_failure(
         usize::from(fail_dispatch)
     );
     assert_eq!(
-        err.to_string().contains("Callback delivery unwound"),
+        err.to_string().contains("Callback publication unwound"),
         fail_dispatch
     );
     assert_eq!(dispatch_error, None);
@@ -3501,17 +3965,22 @@ fn test_run_propagates_strategy_start_failure(
 }
 
 #[rstest]
-#[case("run")]
-#[case("end")]
-#[case("reset")]
+#[case::run("run", false)]
+#[case::end("end", false)]
+#[case::reset("reset", false)]
+#[case::deferred_stop("end", true)]
 fn test_latched_callback_failure_stops_backtest(
     crypto_perpetual_ethusdt: CryptoPerpetual,
     #[case] operation: &str,
+    #[case] stop_trader: bool,
 ) {
     let mut engine = create_engine();
     let instrument = InstrumentAny::CryptoPerpetual(crypto_perpetual_ethusdt);
     engine.add_instrument(&instrument).unwrap();
-    engine.add_strategy(EmptyStrategy::new()).unwrap();
+    let mut strategy = EmptyStrategy::new();
+    strategy.core.config.manage_stop = true;
+    let strategy_id = strategy.actor_id().inner();
+    engine.add_strategy(strategy).unwrap();
     engine
         .add_data(
             vec![quote(instrument.id(), "1000.00", "1000.10", 1_000_000_000)],
@@ -3522,6 +3991,15 @@ fn test_latched_callback_failure_stops_backtest(
         .unwrap();
     engine.run(None, None, None, true).unwrap();
     assert!(engine.kernel().trader.borrow().is_running());
+
+    if stop_trader {
+        engine.kernel_mut().stop_trader();
+        assert!(engine.kernel().trader.borrow().is_stopped());
+        let strategy = try_get_actor_unchecked::<EmptyStrategy>(&strategy_id).unwrap();
+        assert!(strategy.is_exiting());
+        assert_eq!(strategy.clock_rc().borrow().timer_count(), 1);
+    }
+
     latch_callback_failure();
 
     let error = match operation {
@@ -3531,10 +4009,26 @@ fn test_latched_callback_failure_stops_backtest(
         _ => unreachable!(),
     }
     .unwrap_err();
+
     let trader_running = engine.kernel().trader.borrow().is_running();
     let dispatch_error = callback_failure();
     let data_queue_empty = nautilus_common::runner::data_cmd_queue_is_empty();
     let trading_queue_empty = nautilus_common::runner::trading_cmd_queue_is_empty();
+
+    {
+        let strategy = try_get_actor_unchecked::<EmptyStrategy>(&strategy_id).unwrap();
+
+        let state = if operation == "reset" {
+            ComponentState::Ready
+        } else {
+            ComponentState::Stopped
+        };
+
+        assert_eq!(strategy.state(), state);
+        assert!(!strategy.is_exiting());
+        assert!(strategy.clock_rc().borrow().timer_names().is_empty());
+    }
+
     engine.dispose();
 
     assert_eq!(
@@ -3545,6 +4039,177 @@ fn test_latched_callback_failure_stops_backtest(
     assert_eq!(dispatch_error, None);
     assert!(data_queue_empty);
     assert!(trading_queue_empty);
+}
+
+#[rstest]
+#[case::reset_during_market_exit(false)]
+#[case::dispose_after_deferred_stop(true)]
+fn test_panic_cleanup_cancels_managed_market_exit(#[case] deferred_stop: bool) {
+    let mut engine = create_engine();
+    let mut strategy = EmptyStrategy::new();
+    strategy.core.config.manage_stop = true;
+    let id = strategy.actor_id().inner();
+    engine.add_strategy(strategy).unwrap();
+    engine.run(None, Some(2.into()), None, true).unwrap();
+    if deferred_stop {
+        engine.kernel_mut().stop_trader();
+        assert!(engine.kernel().trader.borrow().is_stopped());
+    } else {
+        ActorEntry::<EmptyStrategy>::find(&id)
+            .unwrap()
+            .step(|strategy| strategy.market_exit())
+            .unwrap()
+            .unwrap();
+    }
+
+    {
+        let strategy = try_get_actor_unchecked::<EmptyStrategy>(&id).unwrap();
+        assert!(strategy.is_running());
+        assert!(strategy.is_exiting());
+        assert_eq!(strategy.clock_rc().borrow().timer_count(), 1);
+    }
+
+    let timer = TimeEventCallback::RustLocal(Rc::new(|_| panic!("timer panic")));
+    engine
+        .kernel()
+        .clock
+        .borrow_mut()
+        .set_time_alert_ns("panic", 1.into(), Some(timer), None)
+        .unwrap();
+
+    let panic =
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| engine.end())).unwrap_err();
+
+    assert_eq!(panic.downcast_ref::<&str>(), Some(&"timer panic"));
+
+    if !deferred_stop {
+        engine.reset().unwrap();
+        engine.run(None, None, None, true).unwrap();
+        let strategy = try_get_actor_unchecked::<EmptyStrategy>(&id).unwrap();
+        assert!(strategy.is_running());
+        assert!(!strategy.is_exiting());
+        assert!(strategy.clock_rc().borrow().timer_names().is_empty());
+        let strategy_id = strategy.strategy_id().unwrap();
+        drop(strategy);
+        engine
+            .kernel()
+            .trader
+            .borrow_mut()
+            .remove_strategy(&strategy_id)
+            .unwrap();
+    }
+
+    engine.dispose();
+    assert!(engine.kernel().trader.borrow().is_disposed());
+    assert!(try_get_actor_unchecked::<EmptyStrategy>(&id).is_none());
+}
+
+#[rstest]
+fn test_reset_after_panic_discards_gtd_expiry_before_order_id_reuse(
+    crypto_perpetual_ethusdt: CryptoPerpetual,
+) {
+    let mut engine = create_engine();
+    let instrument = InstrumentAny::CryptoPerpetual(crypto_perpetual_ethusdt);
+    let instrument_id = instrument.id();
+    engine.add_instrument(&instrument).unwrap();
+    let mut strategy = EmptyStrategy::new();
+    strategy.core.config.manage_gtd_expiry = true;
+    let strategy_id = strategy.actor_id().inner();
+    engine.add_strategy(strategy).unwrap();
+    let entry = ActorEntry::<EmptyStrategy>::find(&strategy_id).unwrap();
+    let id = ClientOrderId::from("REUSED-001");
+
+    let submit = |tif: TimeInForce, expiry: Option<UnixNanos>| {
+        entry
+            .step(|strategy| {
+                let order = strategy.order().limit(
+                    instrument_id,
+                    OrderSide::Buy,
+                    Quantity::from("1.000"),
+                    Price::from("900.00"),
+                    Some(tif),
+                    expiry,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    Some(id),
+                );
+                strategy.submit_order(order, None, None, None)
+            })
+            .unwrap()
+            .unwrap();
+    };
+
+    engine
+        .add_data(
+            vec![quote(instrument_id, "1000.00", "1000.10", 1)],
+            None,
+            true,
+            true,
+        )
+        .unwrap();
+    engine.run(None, Some(4.into()), None, true).unwrap();
+    submit(TimeInForce::Gtd, Some(10.into()));
+    assert!(entry.step(|s| s.has_gtd_expiry_timer(&id)).unwrap());
+    let stale_alerts = Rc::new(Cell::new(0));
+    let fired = stale_alerts.clone();
+    let alert = TimeEventCallback::RustLocal(Rc::new(move |_| fired.set(fired.get() + 1)));
+    entry
+        .step(|strategy| {
+            strategy
+                .clock_mut()
+                .set_time_alert_ns("sibling", 11.into(), Some(alert.clone()), None)
+        })
+        .unwrap()
+        .unwrap();
+
+    engine
+        .kernel()
+        .clock
+        .borrow_mut()
+        .set_time_alert_ns("host", 11.into(), Some(alert), None)
+        .unwrap();
+    let timer = TimeEventCallback::RustLocal(Rc::new(|_| panic!("before expiry")));
+    engine
+        .kernel()
+        .clock
+        .borrow_mut()
+        .set_time_alert_ns("panic", 3.into(), Some(timer), None)
+        .unwrap();
+
+    let panic =
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| engine.end())).unwrap_err();
+    assert_eq!(panic.downcast_ref::<&str>(), Some(&"before expiry"));
+    engine.reset().unwrap();
+    assert!(!entry.step(|s| s.has_gtd_expiry_timer(&id)).unwrap());
+    engine.run(None, None, None, true).unwrap();
+    submit(TimeInForce::Gtc, None);
+    engine.clear_data();
+    engine
+        .add_data(
+            vec![quote(instrument_id, "1000.00", "1000.10", 12)],
+            None,
+            true,
+            true,
+        )
+        .unwrap();
+    engine.run(None, None, None, true).unwrap();
+
+    {
+        let cache = engine.kernel().cache.borrow();
+        let replacement = cache.order(&id).unwrap();
+        assert_eq!(replacement.time_in_force(), TimeInForce::Gtc);
+        assert_eq!(replacement.status(), OrderStatus::Accepted);
+    }
+
+    assert_eq!(stale_alerts.get(), 0);
+    engine.dispose();
 }
 
 #[rstest]
@@ -3582,7 +4247,7 @@ fn test_timer_callback_failure_prevents_later_work(crypto_perpetual_ethusdt: Cry
             fired.borrow_mut().push(name);
 
             if fail {
-                latch_callback_failure();
+                latch_publication_failure();
             }
         }));
         engine
@@ -3604,7 +4269,7 @@ fn test_timer_callback_failure_prevents_later_work(crypto_perpetual_ethusdt: Cry
 
     assert_eq!(
         error.downcast_ref::<CallbackDispatchError>(),
-        Some(&CallbackDispatchError::DeliveryUnwound)
+        Some(&CallbackDispatchError::PublicationUnwound)
     );
     assert_eq!(*fired.borrow(), ["failure"]);
     assert_eq!(timestamp, UnixNanos::from(1_500_000_000));
@@ -3631,6 +4296,22 @@ fn latch_callback_failure() {
     assert_eq!(
         callback_failure(),
         Some(CallbackDispatchError::DeliveryUnwound)
+    );
+}
+
+// A timer callback runs inside a publication scope, which defers a drain
+fn latch_publication_failure() {
+    msgbus::subscribe_any(
+        "callback.failure".into(),
+        ShareableMessageHandler::from_any(|_: &dyn Any| panic!("simulated subscriber failure")),
+        None,
+    );
+    let result = std::panic::catch_unwind(|| msgbus::publish_any("callback.failure".into(), &0));
+
+    assert!(result.is_err());
+    assert_eq!(
+        callback_failure(),
+        Some(CallbackDispatchError::PublicationUnwound)
     );
 }
 
@@ -4436,6 +5117,210 @@ fn test_streaming_shutdown_on_last_tick_finalizes_engine(
     );
 }
 
+const SKIPPED_PRECISION_MISMATCH: &str = "execution.skipped_precision_mismatch";
+const REPEATED_END_MARKER: &str = "Calling end after streaming shutdown";
+
+fn engine_with_perpetual(instrument: CryptoPerpetual) -> BacktestEngine {
+    let mut engine = create_engine();
+    engine
+        .add_instrument(&InstrumentAny::CryptoPerpetual(instrument))
+        .unwrap();
+    engine
+}
+
+fn skipped_precision_mismatch(engine: &BacktestEngine) -> Option<String> {
+    engine
+        .get_result()
+        .summary
+        .get(SKIPPED_PRECISION_MISMATCH)
+        .cloned()
+}
+
+fn assert_canonical_omits_skipped_precision_mismatch(engine: &BacktestEngine) {
+    let canonical = engine.get_canonical_result().unwrap();
+    assert!(
+        canonical.as_value()["summary"]
+            .get(SKIPPED_PRECISION_MISMATCH)
+            .is_none()
+    );
+}
+
+#[rstest]
+fn test_skipped_precision_mismatch_counts_each_event(crypto_perpetual_ethusdt: CryptoPerpetual) {
+    let id = crypto_perpetual_ethusdt.id;
+    let mut engine = engine_with_perpetual(crypto_perpetual_ethusdt.clone());
+
+    let mut updated = crypto_perpetual_ethusdt;
+    updated.price_precision = 1;
+    updated.price_increment = Price::from("0.1");
+    updated.ts_event = 6.into();
+    updated.ts_init = 6.into();
+    let bar = |bar_type: &str, volume: &str, ts: u64| {
+        let price = Price::from("1000.00");
+        Data::Bar(Bar::new(
+            BarType::from(bar_type),
+            price,
+            price,
+            price,
+            price,
+            Quantity::from(volume),
+            ts.into(),
+            ts.into(),
+        ))
+    };
+    let data = vec![
+        bar("ETHUSDT-PERP.BINANCE-1-MINUTE-LAST-EXTERNAL", "10.0", 1),
+        quote_with_size(id, "1000.0", "1001.0", "1.0", 2),
+        trade(id, "1000.00", "1.0", 3),
+        // The fourth consecutive rejection is skipped without a warning
+        quote(id, "1000.0", "1001.0", 4),
+        bar("ETHUSDT-PERP.BINANCE-1-MINUTE-MARK-EXTERNAL", "10.000", 5),
+        InstrumentAny::CryptoPerpetual(updated).into(),
+        quote(id, "1000.0", "1001.0", 7),
+    ];
+    engine.add_data(data, None, true, true).unwrap();
+    engine.run(None, None, None, false).unwrap();
+
+    assert_eq!(skipped_precision_mismatch(&engine).as_deref(), Some("4"));
+    assert_canonical_omits_skipped_precision_mismatch(&engine);
+}
+
+#[rstest]
+#[case::matching_size("1.000", None)]
+#[case::mismatched_size("1.0", Some("1"))]
+fn test_skipped_precision_mismatch_for_stale_trade(
+    crypto_perpetual_ethusdt: CryptoPerpetual,
+    #[case] size: &str,
+    #[case] expected: Option<&str>,
+) {
+    let id = crypto_perpetual_ethusdt.id;
+    let mut engine = engine_with_perpetual(crypto_perpetual_ethusdt);
+    // The trade arrives after a newer quote, so only a precision rejection counts
+    let late_trade = TradeTick::new(
+        id,
+        Price::from("1000.00"),
+        Quantity::from(size),
+        AggressorSide::NoAggressor,
+        TradeId::from("T-001"),
+        1.into(),
+        3.into(),
+    );
+    let data = vec![quote(id, "1000.00", "1001.00", 2), Data::Trade(late_trade)];
+    engine.add_data(data, None, true, true).unwrap();
+    engine.run(None, None, None, false).unwrap();
+
+    assert_eq!(skipped_precision_mismatch(&engine).as_deref(), expected);
+}
+
+#[rstest]
+fn test_skipped_precision_mismatch_post_run_warning() {
+    // The logger is process-wide, so the runs log in an isolated child process
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "backtest_engine::skipped_precision_mismatch_warning_child",
+            "--exact",
+            "--ignored",
+            "--nocapture",
+        ])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success(),
+        "{stdout}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let (before_end, after_end) = stdout.split_once(REPEATED_END_MARKER).unwrap();
+    let warnings: Vec<&str> = before_end
+        .lines()
+        .filter(|line| line.contains(SKIPPED_PRECISION_MISMATCH))
+        .collect();
+    assert_eq!(warnings.len(), 2, "{warnings:?}");
+    assert!(warnings.iter().all(|line| line.contains("[WARN]")));
+    assert!(warnings[0].contains("Skipped 4 market data events"));
+    assert!(warnings[1].contains("Skipped 1 market data events"));
+    assert!(!after_end.contains(SKIPPED_PRECISION_MISMATCH));
+}
+
+#[rstest]
+#[ignore = "runs only in an isolated child process"]
+fn skipped_precision_mismatch_warning_child(crypto_perpetual_ethusdt: CryptoPerpetual) {
+    let id = crypto_perpetual_ethusdt.id;
+    let mut engine = engine_with_perpetual(crypto_perpetual_ethusdt);
+    // The valid quote ends the consecutive streak, the warning still reports the total
+    let mut data: Vec<Data> = (1..=4)
+        .map(|ts| quote(id, "1000.0", "1001.0", ts))
+        .collect();
+    data.push(quote(id, "1000.00", "1001.00", 5));
+    engine.add_data(data, None, true, true).unwrap();
+    engine.run(None, None, None, false).unwrap();
+    assert_eq!(skipped_precision_mismatch(&engine).as_deref(), Some("4"));
+
+    // Ending again after a streaming shutdown repeats neither the count nor the warning
+    engine.reset().unwrap();
+    engine.clear_data();
+    engine.add_strategy(ShutdownOnTick::new(id, 2)).unwrap();
+    let data = vec![
+        quote(id, "1000.0", "1001.0", 1),
+        quote(id, "1000.00", "1001.00", 2),
+    ];
+    engine.add_data(data, None, true, true).unwrap();
+    engine.run(None, None, None, true).unwrap();
+    assert!(engine.run_finished().is_some());
+    engine.clear_data();
+    log::info!("{REPEATED_END_MARKER}");
+    engine.end().unwrap();
+    assert_eq!(skipped_precision_mismatch(&engine).as_deref(), Some("1"));
+    assert_canonical_omits_skipped_precision_mismatch(&engine);
+}
+
+#[rstest]
+fn test_skipped_precision_mismatch_across_venues_and_batches(
+    crypto_perpetual_ethusdt: CryptoPerpetual,
+) {
+    let mut engine = create_engine();
+    let venue = Venue::from("OKX");
+    engine
+        .add_venue(
+            SimulatedVenueConfig::builder()
+                .venue(venue)
+                .oms_type(OmsType::Netting)
+                .account_type(AccountType::Margin)
+                .book_type(BookType::L1_MBP)
+                .starting_balances(vec![Money::from("1_000_000 USDT")])
+                .fee_model(FeeModelAny::MakerTaker(MakerTakerFeeModel::zero()).into())
+                .build()
+                .unwrap(),
+        )
+        .unwrap();
+    let other_venue = perpetual_with_venue(&crypto_perpetual_ethusdt, venue);
+    let mut other_symbol = crypto_perpetual_ethusdt.clone();
+    other_symbol.id = InstrumentId::from("BTCUSDT-PERP.BINANCE");
+    let ids = [crypto_perpetual_ethusdt.id, other_symbol.id, other_venue.id];
+    for instrument in [crypto_perpetual_ethusdt, other_symbol, other_venue] {
+        engine
+            .add_instrument(&InstrumentAny::CryptoPerpetual(instrument))
+            .unwrap();
+    }
+
+    let first = vec![
+        quote(ids[0], "1000.0", "1001.0", 1),
+        quote(ids[1], "1000.0", "1001.0", 2),
+    ];
+    engine.add_data(first, None, true, true).unwrap();
+    engine.run(None, None, None, true).unwrap();
+    engine.clear_data();
+    let second = vec![
+        quote(ids[2], "1000.0", "1001.0", 3),
+        quote(ids[0], "1000.00", "1001.00", 4),
+    ];
+    engine.add_data(second, None, true, true).unwrap();
+    engine.run(None, None, None, false).unwrap();
+
+    assert_eq!(skipped_precision_mismatch(&engine).as_deref(), Some("3"));
+}
+
 #[rstest]
 fn test_streaming_mode_processes_data_in_batches(crypto_perpetual_ethusdt: CryptoPerpetual) {
     let mut engine = create_engine();
@@ -4827,14 +5712,20 @@ fn test_ema_cross_with_batched_data(crypto_perpetual_ethusdt: CryptoPerpetual) {
 // exercising the engine's settle loop for cascading commands.
 struct CascadingStopStrategy {
     core: StrategyCore,
+    exec_engine: Rc<RefCell<ExecutionEngine>>,
     instrument_id: InstrumentId,
     trade_size: Quantity,
     entry_submitted: Cell<bool>,
     stop_submitted: Cell<bool>,
+    trace: Rc<RefCell<Vec<&'static str>>>,
 }
 
 impl CascadingStopStrategy {
-    fn new(instrument_id: InstrumentId, trade_size: Quantity) -> Self {
+    fn new(
+        instrument_id: InstrumentId,
+        trade_size: Quantity,
+        exec_engine: Rc<RefCell<ExecutionEngine>>,
+    ) -> Self {
         let config = StrategyConfig {
             strategy_id: Some(StrategyId::from("CASCADE-001")),
             order_id_tag: Some("001".to_string()),
@@ -4842,16 +5733,25 @@ impl CascadingStopStrategy {
         };
         Self {
             core: StrategyCore::new(config),
+            exec_engine,
             instrument_id,
             trade_size,
             entry_submitted: Cell::new(false),
             stop_submitted: Cell::new(false),
+            trace: Rc::default(),
         }
     }
 }
 
 nautilus_strategy!(CascadingStopStrategy, {
+    fn on_order_initialized(&mut self, event: OrderInitialized) {
+        if event.order_type == OrderType::StopMarket {
+            self.record_entry("stop initialized");
+        }
+    }
+
     fn on_order_filled(&mut self, _event: &OrderFilled) {
+        self.record_entry("filled");
         // Submit stop-loss in response to fill (cascading command)
         if !self.stop_submitted.get() {
             self.stop_submitted.set(true);
@@ -4878,8 +5778,23 @@ nautilus_strategy!(CascadingStopStrategy, {
             self.submit_order(order, None, None, None)
                 .expect("failed to submit cascading stop loss");
         }
+        self.trace.borrow_mut().push("fill returned");
+    }
+
+    fn on_position_opened(&mut self, _event: PositionOpened) {
+        self.record_entry("opened");
     }
 });
+
+impl CascadingStopStrategy {
+    fn record_entry(&self, event: &'static str) {
+        let entry = ActorEntry::<Self>::find(&self.actor_id().inner()).unwrap();
+        assert_eq!(entry.read(|_| ()), Err(ActorAccessError::Busy));
+        assert!(self.exec_engine.try_borrow_mut().is_ok());
+        assert!(self.cache_rc().try_borrow_mut().is_ok());
+        self.trace.borrow_mut().push(event);
+    }
+}
 
 impl Debug for CascadingStopStrategy {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -4923,7 +5838,13 @@ fn test_cascading_stop_loss_on_fill_settled_same_tick(crypto_perpetual_ethusdt: 
     let instrument_id = instrument.id();
     engine.add_instrument(&instrument).unwrap();
 
-    let strategy = CascadingStopStrategy::new(instrument_id, Quantity::from("1.000"));
+    let strategy = CascadingStopStrategy::new(
+        instrument_id,
+        Quantity::from("1.000"),
+        engine.kernel().exec_engine.clone(),
+    );
+
+    let trace = strategy.trace.clone();
     engine.add_strategy(strategy).unwrap();
 
     let quotes = vec![
@@ -4932,7 +5853,8 @@ fn test_cascading_stop_loss_on_fill_settled_same_tick(crypto_perpetual_ethusdt: 
     ];
     engine.add_data(quotes, None, true, true).unwrap();
 
-    engine.run(None, None, None, false).unwrap();
+    let result = engine.run(None, None, None, false);
+    result.unwrap();
 
     let bt_result = engine.get_result();
 
@@ -4942,6 +5864,263 @@ fn test_cascading_stop_loss_on_fill_settled_same_tick(crypto_perpetual_ethusdt: 
         "Expected 2 orders (entry + cascading stop-loss), was {}",
         bt_result.total_orders
     );
+    let expected = ["filled", "fill returned", "opened", "stop initialized"];
+    assert_eq!(trace.borrow().as_slice(), expected);
+}
+
+type LifecycleTrace = Rc<RefCell<Vec<(String, u64, Option<OrderStatus>, usize)>>>;
+
+// Records each hook of one order lifecycle with the clock time, and with the entry order status
+// and open position count that the hook reads from the cache
+struct OrderLifecycleStrategy {
+    core: StrategyCore,
+    instrument_id: InstrumentId,
+    entry_id: Cell<Option<ClientOrderId>>,
+    trace: LifecycleTrace,
+}
+
+nautilus_strategy!(OrderLifecycleStrategy, {
+    fn on_order_initialized(&mut self, _event: OrderInitialized) {
+        self.record("on_order_initialized");
+    }
+
+    fn on_order_submitted(&mut self, _event: OrderSubmitted) {
+        self.record("on_order_submitted");
+    }
+
+    fn on_order_accepted(&mut self, _event: OrderAccepted) {
+        self.record("on_order_accepted");
+    }
+
+    fn on_order_filled(&mut self, event: &OrderFilled) {
+        self.record("on_order_filled");
+        self.publish_signal("lifecycle", "filled".to_owned(), event.ts_event);
+        self.record("on_order_filled returned");
+    }
+
+    fn on_order_event(&mut self, event: OrderEventAny) {
+        self.record(format!("on_order_event {:?}", event.event_type()));
+    }
+
+    fn on_position_opened(&mut self, _event: PositionOpened) {
+        self.record("on_position_opened");
+    }
+});
+
+impl OrderLifecycleStrategy {
+    fn record(&self, hook: impl Into<String>) {
+        let cache = self.cache_rc();
+        let cache = cache.borrow();
+        let status = self
+            .entry_id
+            .get()
+            .and_then(|id| cache.order(&id).map(|order| order.status()));
+        let open = cache.positions_open_count(None, Some(&self.instrument_id), None, None, None);
+        let ts = self.clock().timestamp_ns().as_u64();
+        self.trace
+            .borrow_mut()
+            .push((format!("strategy {}", hook.into()), ts, status, open));
+    }
+}
+
+impl Debug for OrderLifecycleStrategy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct(stringify!(OrderLifecycleStrategy)).finish()
+    }
+}
+
+impl DataActor for OrderLifecycleStrategy {
+    fn on_start(&mut self) -> anyhow::Result<()> {
+        self.subscribe_quotes(self.instrument_id, None, None);
+        self.subscribe_signal("lifecycle", Some(100));
+        self.clock()
+            .set_time_alert_ns("alert", 1_000_000_000.into(), None, None)?;
+        Ok(())
+    }
+
+    fn on_quote(&mut self, quote: &QuoteTick) -> anyhow::Result<()> {
+        self.record(format!("on_quote {}", quote.bid_price));
+
+        if self.entry_id.get().is_none() {
+            let instrument_id = self.instrument_id;
+            let order = self.order().limit(
+                instrument_id,
+                OrderSide::Buy,
+                Quantity::from("1.000"),
+                quote.ask_price,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            );
+            self.entry_id.set(Some(order.client_order_id()));
+            self.submit_order(order, None, None, None)?;
+            self.record("submit_order returned");
+        }
+
+        Ok(())
+    }
+
+    fn on_time_event(&mut self, event: &TimeEvent) -> anyhow::Result<()> {
+        self.record(format!("on_time_event {}", event.name));
+        Ok(())
+    }
+
+    fn on_signal(&mut self, signal: &Signal) -> anyhow::Result<()> {
+        self.record(format!("on_signal {}", signal.value));
+
+        if signal.value == "filled" {
+            self.publish_signal("lifecycle", "acknowledged".to_owned(), signal.ts_event);
+            self.record("on_signal returned");
+        }
+
+        Ok(())
+    }
+}
+
+// Receives each lifecycle signal after the strategy, which subscribes with a higher priority
+#[derive(Debug)]
+struct LifecycleObserver {
+    core: DataActorCore,
+    instrument_id: InstrumentId,
+    trace: LifecycleTrace,
+}
+
+nautilus_actor!(LifecycleObserver);
+
+impl DataActor for LifecycleObserver {
+    fn on_start(&mut self) -> anyhow::Result<()> {
+        self.subscribe_signal("lifecycle", Some(10));
+        Ok(())
+    }
+
+    fn on_signal(&mut self, signal: &Signal) -> anyhow::Result<()> {
+        let open = self.cache_rc().borrow().positions_open_count(
+            None,
+            Some(&self.instrument_id),
+            None,
+            None,
+            None,
+        );
+        let ts = self.clock().timestamp_ns().as_u64();
+        self.trace.borrow_mut().push((
+            format!("observer on_signal {}", signal.value),
+            ts,
+            None,
+            open,
+        ));
+        Ok(())
+    }
+}
+
+fn run_order_lifecycle(
+    instrument: &InstrumentAny,
+) -> Vec<(String, u64, Option<OrderStatus>, usize)> {
+    let mut engine = create_engine();
+    let instrument_id = instrument.id();
+    engine.add_instrument(instrument).unwrap();
+    let trace = LifecycleTrace::default();
+    engine
+        .add_actor(LifecycleObserver {
+            core: DataActorCore::new(DataActorConfig::default()),
+            instrument_id,
+            trace: trace.clone(),
+        })
+        .unwrap();
+
+    let config = StrategyConfig {
+        strategy_id: Some(StrategyId::from("LIFECYCLE-001")),
+        order_id_tag: Some("001".to_string()),
+        ..Default::default()
+    };
+
+    engine
+        .add_strategy(OrderLifecycleStrategy {
+            core: StrategyCore::new(config),
+            instrument_id,
+            entry_id: Cell::new(None),
+            trace: trace.clone(),
+        })
+        .unwrap();
+
+    let quotes = vec![
+        quote(instrument_id, "1000.00", "1001.00", 1_000_000_000),
+        quote(instrument_id, "1000.50", "1001.50", 2_000_000_000),
+    ];
+    engine.add_data(quotes, None, true, true).unwrap();
+    engine.run(None, None, None, false).unwrap();
+    engine.dispose();
+
+    trace.take()
+}
+
+#[rstest]
+fn test_order_lifecycle_hooks_follow_publication_order(crypto_perpetual_ethusdt: CryptoPerpetual) {
+    let instrument = InstrumentAny::CryptoPerpetual(crypto_perpetual_ethusdt);
+
+    let first = run_order_lifecycle(&instrument);
+    let second = run_order_lifecycle(&instrument);
+
+    let initialized = Some(OrderStatus::Initialized);
+    let submitted = Some(OrderStatus::Submitted);
+    let filled = Some(OrderStatus::Filled);
+    let expected = [
+        ("strategy on_quote 1000.00", 1_000_000_000, None, 0),
+        (
+            "strategy submit_order returned",
+            1_000_000_000,
+            initialized,
+            0,
+        ),
+        (
+            "strategy on_order_initialized",
+            1_000_000_000,
+            initialized,
+            0,
+        ),
+        (
+            "strategy on_order_event Initialized",
+            1_000_000_000,
+            initialized,
+            0,
+        ),
+        ("strategy on_order_submitted", 1_000_000_000, submitted, 0),
+        (
+            "strategy on_order_event Submitted",
+            1_000_000_000,
+            submitted,
+            0,
+        ),
+        ("strategy on_order_accepted", 1_000_000_000, filled, 1),
+        ("strategy on_order_event Accepted", 1_000_000_000, filled, 1),
+        ("strategy on_order_filled", 1_000_000_000, filled, 1),
+        (
+            "strategy on_order_filled returned",
+            1_000_000_000,
+            filled,
+            1,
+        ),
+        ("strategy on_order_event Filled", 1_000_000_000, filled, 1),
+        ("strategy on_position_opened", 1_000_000_000, filled, 1),
+        ("strategy on_signal filled", 1_000_000_000, filled, 1),
+        ("strategy on_signal returned", 1_000_000_000, filled, 1),
+        ("observer on_signal filled", 1_000_000_000, None, 1),
+        ("strategy on_signal acknowledged", 1_000_000_000, filled, 1),
+        ("observer on_signal acknowledged", 1_000_000_000, None, 1),
+        ("strategy on_time_event alert", 1_000_000_000, filled, 1),
+        ("strategy on_quote 1000.50", 2_000_000_000, filled, 1),
+    ]
+    .map(|(hook, ts, status, open)| (hook.to_owned(), ts, status, open));
+    assert_eq!(first, expected);
+    assert_eq!(second, first);
 }
 
 #[rstest]
@@ -5075,14 +6254,8 @@ fn test_stop_modify_rejection_reaches_strategy(
             "STOP_MARKET SELL order new stop px of 110.00 was in the market: bid=103.00, ask=103.00"
         ),
     );
-    assert_eq!(
-        rejections[0].1,
-        if cancel_on_update {
-            OrderStatus::PendingCancel
-        } else {
-            OrderStatus::Accepted
-        },
-    );
+    // A queued rejection callback runs after the venue has applied the cancel
+    assert_eq!(rejections[0].1, expected_status);
     assert_eq!(
         request_events.iter().find_map(|event| match event {
             OrderEventAny::ModifyRejected(rejection) => Some(rejection),
@@ -7709,7 +8882,9 @@ impl SimulationModule for CountingSimulationModule {
 }
 
 #[derive(Debug)]
-struct FailingDiagnosticsSimulationModule;
+struct FailingDiagnosticsSimulationModule {
+    fail_dispatch: bool,
+}
 
 impl SimulationModule for FailingDiagnosticsSimulationModule {
     fn pre_process(&self, _data: &Data) -> anyhow::Result<()> {
@@ -7729,7 +8904,12 @@ impl SimulationModule for FailingDiagnosticsSimulationModule {
     }
 
     fn log_diagnostics(&self) -> anyhow::Result<()> {
-        anyhow::bail!("diagnostics failure")
+        if self.fail_dispatch {
+            latch_publication_failure();
+            Ok(())
+        } else {
+            anyhow::bail!("diagnostics failure")
+        }
     }
 
     fn reset(&self) -> anyhow::Result<()> {
@@ -7738,7 +8918,9 @@ impl SimulationModule for FailingDiagnosticsSimulationModule {
 }
 
 #[rstest]
-fn test_end_reports_simulation_module_diagnostics_error() {
+fn test_end_reports_simulation_module_diagnostics_error(
+    #[values(false, true)] fail_dispatch: bool,
+) {
     let config = BacktestEngineConfig::default();
     let mut engine = BacktestEngine::new(config).unwrap();
     let venue_config = SimulatedVenueConfig::builder()
@@ -7748,7 +8930,7 @@ fn test_end_reports_simulation_module_diagnostics_error() {
         .book_type(BookType::L1_MBP)
         .starting_balances(vec![Money::from("1_000_000 USD")])
         .modules(vec![SimulationModuleHandle::new(
-            FailingDiagnosticsSimulationModule,
+            FailingDiagnosticsSimulationModule { fail_dispatch },
         )])
         .fee_model(FeeModelAny::MakerTaker(MakerTakerFeeModel::zero()).into())
         .build()
@@ -7758,10 +8940,18 @@ fn test_end_reports_simulation_module_diagnostics_error() {
 
     let error = engine.end().unwrap_err();
 
-    assert_eq!(
-        error.to_string(),
-        "Simulation module 0 log_diagnostics failed: diagnostics failure"
-    );
+    if fail_dispatch {
+        assert_eq!(
+            error.downcast_ref::<CallbackDispatchError>(),
+            Some(&CallbackDispatchError::PublicationUnwound)
+        );
+    } else {
+        assert_eq!(
+            error.to_string(),
+            "Simulation module 0 log_diagnostics failed: diagnostics failure"
+        );
+    }
+
     assert!(engine.kernel().trader.borrow().is_stopped());
     assert!(engine.run_finished().is_some());
 }

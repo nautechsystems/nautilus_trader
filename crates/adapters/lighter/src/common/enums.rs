@@ -45,6 +45,10 @@ use strum::{AsRefStr, Display, EnumIter, EnumString};
 #[strum(ascii_case_insensitive, serialize_all = "lowercase")]
 #[cfg_attr(
     feature = "python",
+    pyo3_stub_gen::derive::gen_stub_pyclass_enum(module = "nautilus_trader.adapters.lighter")
+)]
+#[cfg_attr(
+    feature = "python",
     pyo3::pyclass(
         eq,
         eq_int,
@@ -52,10 +56,6 @@ use strum::{AsRefStr, Display, EnumIter, EnumString};
         from_py_object,
         rename_all = "SCREAMING_SNAKE_CASE",
     )
-)]
-#[cfg_attr(
-    feature = "python",
-    pyo3_stub_gen::derive::gen_stub_pyclass_enum(module = "nautilus_trader.adapters.lighter")
 )]
 pub enum LighterDeployment {
     /// The Lighter deployment.
@@ -85,6 +85,10 @@ pub enum LighterDeployment {
 #[strum(ascii_case_insensitive, serialize_all = "lowercase")]
 #[cfg_attr(
     feature = "python",
+    pyo3_stub_gen::derive::gen_stub_pyclass_enum(module = "nautilus_trader.adapters.lighter")
+)]
+#[cfg_attr(
+    feature = "python",
     pyo3::pyclass(
         eq,
         eq_int,
@@ -92,10 +96,6 @@ pub enum LighterDeployment {
         from_py_object,
         rename_all = "SCREAMING_SNAKE_CASE",
     )
-)]
-#[cfg_attr(
-    feature = "python",
-    pyo3_stub_gen::derive::gen_stub_pyclass_enum(module = "nautilus_trader.adapters.lighter")
 )]
 pub enum LighterEnvironment {
     /// Mainnet trading environment.
@@ -244,6 +244,7 @@ impl LighterCandleResolution {
             Self::OneDay => (1, BarAggregation::Day),
             Self::OneWeek => (1, BarAggregation::Week),
         };
+
         BarSpecification::new(step, aggregation, PriceType::Last)
     }
 
@@ -541,6 +542,10 @@ impl LighterOrderStatus {
             Self::CanceledInvalidBalance => Some("invalid-balance"),
             _ => None,
         }
+    }
+
+    pub(crate) fn is_working(self) -> bool {
+        matches!(self, Self::Pending | Self::Open)
     }
 
     // An unknown status is not known to be terminal, so order tracking stays in place
@@ -956,9 +961,14 @@ pub enum LighterTxType {
     L1SetSystemConfig = 38,
     ForceBurnShares = 40,
     UpdateAccountConfig = 41,
+    UpdateAccountAssetConfig = 42,
     StrategyTransfer = 43,
     UpdateMarketConfig = 44,
     ApproveIntegrator = 45,
+    BinaryOptionsOperatorCreateMarket = 49,
+    BinaryOptionsOperatorSettleMarket = 50,
+    BinaryOptionsOperatorUpdateMarket = 52,
+    ChangeEcdsaPubKey = 54,
 }
 
 #[cfg(test)]
@@ -1423,6 +1433,19 @@ mod tests {
             serde_json::to_string(&LighterTxType::UpdateMarketConfig).unwrap(),
             "44",
         );
+    }
+
+    #[rstest]
+    #[case(42, LighterTxType::UpdateAccountAssetConfig)]
+    #[case(49, LighterTxType::BinaryOptionsOperatorCreateMarket)]
+    #[case(50, LighterTxType::BinaryOptionsOperatorSettleMarket)]
+    #[case(52, LighterTxType::BinaryOptionsOperatorUpdateMarket)]
+    #[case(54, LighterTxType::ChangeEcdsaPubKey)]
+    fn test_tx_type_discriminant(#[case] discriminant: u8, #[case] kind: LighterTxType) {
+        let wire = discriminant.to_string();
+        assert_eq!(kind as u8, discriminant);
+        assert_eq!(serde_json::to_string(&kind).unwrap(), wire);
+        assert_eq!(serde_json::from_str::<LighterTxType>(&wire).unwrap(), kind);
     }
 
     fn lighter_bar_type(

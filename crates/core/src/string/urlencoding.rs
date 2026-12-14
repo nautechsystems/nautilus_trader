@@ -30,6 +30,8 @@ use std::{borrow::Cow, string::FromUtf8Error};
 
 use thiserror::Error;
 
+use crate::hex::DECODE_NIBBLE;
+
 const UNRESERVED: [bool; 256] = {
     let mut table = [false; 256];
     let mut i = b'0';
@@ -63,25 +65,6 @@ const ENCODE_PAIR: [[u8; 2]; 256] = {
     let mut i = 0_u16;
     while i < 256 {
         table[i as usize] = [NIBBLE[(i >> 4) as usize], NIBBLE[(i & 0x0f) as usize]];
-        i += 1;
-    }
-
-    table
-};
-
-// 0xFF sentinel marks non-hex characters
-const DECODE_NIBBLE: [u8; 256] = {
-    let mut table = [0xff_u8; 256];
-    let mut i = 0_u8;
-    while i < 10 {
-        table[(b'0' + i) as usize] = i;
-        i += 1;
-    }
-
-    i = 0;
-    while i < 6 {
-        table[(b'a' + i) as usize] = 10 + i;
-        table[(b'A' + i) as usize] = 10 + i;
         i += 1;
     }
 
@@ -466,6 +449,7 @@ mod tests {
     // strong evidence the tuned version is spec-correct.
     fn reference_encode(input: &[u8]) -> Vec<u8> {
         let mut out = Vec::with_capacity(input.len());
+
         for &b in input {
             let is_unreserved =
                 b.is_ascii_alphanumeric() || b == b'-' || b == b'.' || b == b'_' || b == b'~';

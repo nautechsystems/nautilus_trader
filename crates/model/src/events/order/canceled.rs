@@ -323,6 +323,7 @@ impl OrderEvent for OrderCanceled {
     fn ts_init(&self) -> UnixNanos {
         self.ts_init
     }
+
     fn causation_id(&self) -> Option<UUID4> {
         self.causation_id
     }
@@ -340,6 +341,7 @@ mod tests {
             reason: Some(Ustr::from("not-enough-liquidity")),
             ..OrderCanceled::default()
         };
+
         let json = serde_json::to_string(&original).unwrap();
         let deserialized: OrderCanceled = serde_json::from_str(&json).unwrap();
         assert_eq!(original, deserialized);

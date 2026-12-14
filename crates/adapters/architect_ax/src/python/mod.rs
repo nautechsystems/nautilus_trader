@@ -27,7 +27,10 @@ pub mod http;
 use std::str::FromStr;
 
 use nautilus_common::factories::{ClientConfig, DataClientFactory, ExecutionClientFactory};
-use nautilus_core::python::{to_pyruntime_err, to_pyvalue_err};
+use nautilus_core::{
+    python::{to_pyruntime_err, to_pyvalue_err},
+    register_pyo3_constants,
+};
 use nautilus_system::get_global_pyo3_registry;
 use pyo3::{prelude::*, types::PyType};
 
@@ -87,8 +90,8 @@ fn extract_ax_exec_config(py: Python<'_>, config: Py<PyAny>) -> PyResult<Box<dyn
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl AxEnvironment {
     fn __repr__(&self) -> String {
         format!(
@@ -124,8 +127,8 @@ impl AxEnvironment {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl AxMarketDataLevel {
     fn __repr__(&self) -> String {
         format!(
@@ -161,8 +164,8 @@ impl AxMarketDataLevel {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl AxSelfTradeBehavior {
     fn __repr__(&self) -> String {
         format!(
@@ -217,9 +220,13 @@ impl AxSelfTradeBehavior {
 /// Returns an error if registering any module components fails.
 #[pymodule]
 pub fn architect_ax(_: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add(stringify!(AX), AX)?;
-    m.add(stringify!(AX_CLIENT_ID), *AX_CLIENT_ID)?;
-    m.add(stringify!(AX_VENUE), *AX_VENUE)?;
+    register_pyo3_constants!(
+        "nautilus_trader.adapters.architect_ax",
+        m,
+        AX,
+        AX_CLIENT_ID = *AX_CLIENT_ID,
+        AX_VENUE = *AX_VENUE,
+    );
     m.add_class::<AxEnvironment>()?;
     m.add_class::<AxMarketDataLevel>()?;
     m.add_class::<AxSelfTradeBehavior>()?;

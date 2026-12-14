@@ -35,8 +35,8 @@ use crate::{
     http::KrakenFuturesHttpClient,
 };
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl KrakenFuturesHttpClient {
     /// High-level HTTP client for the Kraken Futures REST API.
     ///
@@ -514,7 +514,7 @@ impl KrakenFuturesHttpClient {
     ///
     /// Returns an error if:
     /// - Credentials are missing.
-    /// - Neither client_order_id nor venue_order_id is provided.
+    /// - Neither `client_order_id` nor `venue_order_id` is provided.
     /// - The request fails.
     /// - The order cancellation is rejected.
     #[pyo3(name = "cancel_order")]

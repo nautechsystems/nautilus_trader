@@ -207,6 +207,7 @@ impl QuoteTick {
             }
             _ => anyhow::bail!("Cannot extract price from quote with price type {price_type}"),
         };
+
         Ok(price)
     }
 
@@ -231,6 +232,7 @@ impl QuoteTick {
             }
             _ => anyhow::bail!("Cannot extract size from quote with price type {price_type}"),
         };
+
         Ok(size)
     }
 }

@@ -171,6 +171,13 @@ impl IbReportContext {
 pub(super) struct OrderEvidence {
     pub(super) reports: Vec<OrderStatusReport>,
     pub(super) open_order_ids: AHashSet<VenueOrderId>,
+    pub(super) skipped_completed_orders_in_window: bool,
+}
+
+#[derive(Clone, Copy)]
+enum OrderReportMode {
+    Strict,
+    MassStatus,
 }
 
 /// Owned Interactive Brokers report collection.
@@ -239,12 +246,24 @@ impl IbReportClient {
         &self,
         cmd: &GenerateOrderStatusReports,
     ) -> anyhow::Result<Vec<OrderStatusReport>> {
-        Ok(self.generate_order_evidence(cmd).await?.reports)
+        Ok(self
+            .generate_order_evidence(cmd, OrderReportMode::Strict)
+            .await?
+            .reports)
     }
 
-    pub(super) async fn generate_order_evidence(
+    pub(super) async fn generate_mass_order_evidence(
         &self,
         cmd: &GenerateOrderStatusReports,
+    ) -> anyhow::Result<OrderEvidence> {
+        self.generate_order_evidence(cmd, OrderReportMode::MassStatus)
+            .await
+    }
+
+    async fn generate_order_evidence(
+        &self,
+        cmd: &GenerateOrderStatusReports,
+        mode: OrderReportMode,
     ) -> anyhow::Result<OrderEvidence> {
         let client = self.client.as_ref();
 
@@ -306,10 +325,13 @@ impl IbReportClient {
         }
 
         let open_order_ids = reports.iter().map(|report| report.venue_order_id).collect();
-        if !cmd.open_only {
-            self.collect_completed_orders(cmd, &mut reports, &mut ib_orders, ts_init)
-                .await?;
-        }
+
+        let skipped_completed_orders_in_window = if cmd.open_only {
+            false
+        } else {
+            self.collect_completed_orders(cmd, mode, &mut reports, &mut ib_orders, ts_init)
+                .await?
+        };
 
         link_order_contingencies(&mut reports, &ib_orders);
         if !cmd.open_only {
@@ -319,16 +341,18 @@ impl IbReportClient {
         Ok(OrderEvidence {
             reports,
             open_order_ids,
+            skipped_completed_orders_in_window,
         })
     }
 
     async fn collect_completed_orders(
         &self,
         cmd: &GenerateOrderStatusReports,
+        mode: OrderReportMode,
         reports: &mut Vec<OrderStatusReport>,
         ib_orders: &mut Vec<IBOrder>,
         ts_init: UnixNanos,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<bool> {
         let client = self.client.as_ref();
         let timeout_dur = self.request_timeout;
         let ib_account = self.ib_account;
@@ -336,6 +360,7 @@ impl IbReportClient {
             .await
             .context("Timeout requesting completed orders")??;
         let mut completed = completed.filter_data();
+        let mut skipped_in_window = false;
 
         while let Some(order_result) = completed.next().await {
             let Orders::OrderData(data) = order_result? else {
@@ -356,7 +381,7 @@ impl IbReportClient {
                 continue;
             }
 
-            let instrument_id = self
+            let instrument = self
                 .context
                 .resolve_report_contract_instrument_id(&data.contract)
                 .with_context(|| {
@@ -364,7 +389,28 @@ impl IbReportClient {
                         "Failed to resolve completed IB order contract ID {} ({:?})",
                         data.contract.contract_id, data.contract.security_type
                     )
-                })?;
+                });
+
+            let instrument_id = match (mode, instrument) {
+                (_, Ok(instrument_id)) => instrument_id,
+                (OrderReportMode::Strict, Err(e)) => return Err(e),
+                (OrderReportMode::MassStatus, Err(e)) => {
+                    tracing::warn!(
+                        order_id = data.order.order_id,
+                        perm_id = data.order.perm_id,
+                        order_ref = data.order.order_ref.as_str(),
+                        error = %format_args!("{e:#}"),
+                        "Skipping completed IB order report for unresolved contract",
+                    );
+                    let completed_at = parse_execution_time(&data.order_state.completed_time).ok();
+                    skipped_in_window |= completed_at.is_none_or(|ts| {
+                        cmd.start.is_none_or(|start| ts >= start)
+                            && cmd.end.is_none_or(|end| ts <= end)
+                    });
+
+                    continue;
+                }
+            };
 
             if cmd
                 .instrument_id
@@ -391,7 +437,7 @@ impl IbReportClient {
             }
         }
 
-        Ok(())
+        Ok(skipped_in_window)
     }
 
     pub(super) async fn generate_fill_reports(
@@ -564,6 +610,10 @@ impl IbReportClient {
 
         if reports.is_empty()
             && let Some(instrument_id) = cmd.instrument_id
+            && self
+                .context
+                .instrument_provider
+                .has_position_report_coverage(instrument_id)
         {
             let report = self.context.flat_position_report(instrument_id, ts_init);
             reports.push(report);
@@ -840,13 +890,20 @@ impl<'a> FillReportCollector<'a> {
 
 #[cfg(test)]
 mod tests {
-    use nautilus_model::{enums::ContingencyType, instruments::stubs::equity_aapl};
+    use nautilus_common::messages::execution::GenerateOrderStatusReportBuilder;
+    use nautilus_model::{
+        enums::ContingencyType,
+        instruments::stubs::{equity_aapl, option_contract_appl, option_spread},
+    };
     use rstest::rstest;
-    use serde::Deserialize;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     use super::*;
-    use crate::config::InteractiveBrokersInstrumentProviderConfig;
+    use crate::{
+        common::spreads::create_spread_instrument_id,
+        config::InteractiveBrokersInstrumentProviderConfig,
+        providers::instruments::OCC_LISTING_BY_ID,
+        stubs::{IbExchange, serve_ib_exchanges, with_ib_replay},
+    };
 
     #[rstest]
     #[tokio::test]
@@ -858,7 +915,7 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let (done_tx, done_rx) = tokio::sync::oneshot::channel();
-        let server = tokio::spawn(serve_report_exchanges(listener, exchanges, done_rx));
+        let server = tokio::spawn(serve_ib_exchanges(listener, exchanges, done_rx));
 
         let config = InteractiveBrokersInstrumentProviderConfig::default();
         let provider = Arc::new(InteractiveBrokersInstrumentProvider::new(config).unwrap());
@@ -903,6 +960,100 @@ mod tests {
     }
 
     #[rstest]
+    #[case::qualified_by_id(true, "OPRA", true)]
+    #[case::non_owner_alias(true, "XCBO", false)]
+    #[case::loaded_by_contract(false, "XCBO", true)]
+    #[tokio::test]
+    async fn test_position_attribution_after_another_option_listing_is_published(
+        #[case] qualified_by_id: bool,
+        #[case] position_venue: &str,
+        #[case] covered: bool,
+    ) {
+        let mut exchanges: Vec<IbExchange> = serde_json::from_str(include_str!(
+            "../../test_data/position_snapshot_responses.json"
+        ))
+        .unwrap();
+        replace_frame_bytes(&mut exchanges[1].responses[2], b"STK", b"OPT");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(serve_ib_exchanges(listener, exchanges, done_rx));
+
+        let config = InteractiveBrokersInstrumentProviderConfig::default();
+        let provider = Arc::new(InteractiveBrokersInstrumentProvider::new(config).unwrap());
+        let mut loaded = option_contract_appl();
+        loaded.id = InstrumentId::from("AAPL  211217C00150000.OPRA");
+        let position_id = InstrumentId::new(loaded.id.symbol, Venue::from(position_venue));
+        provider.insert_test_instrument(loaded.into(), 265_598, 1);
+
+        let contract = Contract {
+            contract_id: 265_598,
+            security_type: SecurityType::Option,
+            ..Default::default()
+        };
+        let mut published = option_contract_appl();
+        published.id = InstrumentId::from("AAPL  211217C00150000.XCBO");
+        let mut info = [
+            (
+                "contract".to_string(),
+                crate::common::contract_to_json_value(&contract),
+            ),
+            ("priceMagnifier".to_string(), serde_json::Value::from(1)),
+        ]
+        .into_iter()
+        .collect::<indexmap::IndexMap<_, _>>();
+
+        if qualified_by_id {
+            info.insert(OCC_LISTING_BY_ID.to_string(), serde_json::Value::Bool(true));
+        }
+
+        published.info = Some(Params::new(info));
+        provider.update_cached_instrument(published.into());
+
+        let mut command = GeneratePositionStatusReportsBuilder::default()
+            .ts_init(UnixNanos::new(1))
+            .build()
+            .unwrap();
+        command.instrument_id = Some(position_id);
+
+        let reports = tokio::time::timeout(Duration::from_secs(10), async {
+            let client = Arc::new(Client::connect(&address.to_string(), 7).await.unwrap());
+            let context = IbReportContext::new(provider, AccountId::from("IB-DU123"));
+
+            let report_client = IbReportClient::new(
+                client.clone(),
+                context,
+                Ustr::from("DU123"),
+                Duration::from_secs(2),
+            );
+
+            let reports = report_client
+                .generate_position_status_reports(&command)
+                .await
+                .unwrap();
+            client.disconnect().await;
+            done_tx.send(()).unwrap();
+            server.await.unwrap();
+            reports
+        })
+        .await
+        .unwrap();
+
+        if !covered {
+            assert!(reports.is_empty());
+            return;
+        }
+
+        let [report] = reports.as_slice() else {
+            panic!("expected one IB position report");
+        };
+
+        assert_eq!(report.instrument_id, position_id);
+        assert_eq!(report.position_side, PositionSide::Long);
+        assert_eq!(report.signed_decimal_qty, Decimal::from(3));
+    }
+
+    #[rstest]
     #[case::unbounded(None, None, false, true, false)]
     #[case::before_start(Some("20260924 12:02:05 UTC"), None, false, false, false)]
     #[case::after_end(None, Some("20260924 12:02:03 UTC"), false, false, false)]
@@ -929,7 +1080,7 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let (done_tx, done_rx) = tokio::sync::oneshot::channel();
-        let server = tokio::spawn(serve_report_exchanges(listener, exchanges, done_rx));
+        let server = tokio::spawn(serve_ib_exchanges(listener, exchanges, done_rx));
 
         let config = InteractiveBrokersInstrumentProviderConfig::default();
         let provider = InteractiveBrokersInstrumentProvider::new(config).unwrap();
@@ -955,7 +1106,7 @@ mod tests {
             );
 
             let evidence = report_client
-                .generate_order_evidence(&command)
+                .generate_order_evidence(&command, OrderReportMode::Strict)
                 .await
                 .unwrap();
             client.disconnect().await;
@@ -1051,7 +1202,8 @@ mod tests {
             }
         }
 
-        exchanges.push(ReportExchange {
+        exchanges.push(IbExchange {
+            request_body: None,
             request: exchanges[1].request,
             responses: exchanges[1].responses.clone(),
         });
@@ -1059,7 +1211,7 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let (done_tx, done_rx) = tokio::sync::oneshot::channel();
-        let server = tokio::spawn(serve_report_exchanges(listener, exchanges, done_rx));
+        let server = tokio::spawn(serve_ib_exchanges(listener, exchanges, done_rx));
         let config = InteractiveBrokersInstrumentProviderConfig::default();
         let provider = InteractiveBrokersInstrumentProvider::new(config).unwrap();
         let instrument = equity_aapl();
@@ -1081,13 +1233,25 @@ mod tests {
                 let mut reports = Vec::new();
                 let mut orders = Vec::new();
                 report_client
-                    .collect_completed_orders(&command, &mut reports, &mut orders, command.ts_init)
+                    .collect_completed_orders(
+                        &command,
+                        OrderReportMode::Strict,
+                        &mut reports,
+                        &mut orders,
+                        command.ts_init,
+                    )
                     .await
                     .unwrap();
                 let reports_first = reports.clone();
                 let orders_first = orders.clone();
                 report_client
-                    .collect_completed_orders(&command, &mut reports, &mut orders, command.ts_init)
+                    .collect_completed_orders(
+                        &command,
+                        OrderReportMode::Strict,
+                        &mut reports,
+                        &mut orders,
+                        command.ts_init,
+                    )
                     .await
                     .unwrap();
                 client.disconnect().await;
@@ -1122,6 +1286,204 @@ mod tests {
         }
     }
 
+    #[rstest]
+    #[case::at_start("20260924 12:02:04 UTC", true, true)]
+    #[case::before_start("20260924 12:02:05 UTC", true, false)]
+    #[case::unknown_completion("20260924 12:02:05 UTC", false, true)]
+    #[tokio::test]
+    async fn test_mass_order_evidence_skips_unresolved_completed_bag(
+        #[case] start: &str,
+        #[case] known_completion: bool,
+        #[case] skipped_in_window: bool,
+    ) {
+        let mut exchanges = report_exchanges();
+        let completed = &mut exchanges[2].responses;
+        let mut resolved = completed[0].clone();
+        replace_frame_bytes(&mut resolved, &[0x18, 10], &[0x18, 13]);
+        replace_frame_bytes(
+            &mut resolved,
+            b"20260924 12:02:04 UTC",
+            b"20260924 12:02:06 UTC",
+        );
+        completed.insert(1, resolved);
+        make_unresolved_bag(&mut completed[0]);
+
+        if !known_completion {
+            replace_frame_bytes(
+                &mut completed[0],
+                b"20260924 12:02:04 UTC",
+                b"00000000 00:00:00 UTC",
+            );
+        }
+
+        let command = GenerateOrderStatusReportsBuilder::default()
+            .ts_init(UnixNanos::new(1))
+            .open_only(false)
+            .start(Some(parse_execution_time(start).unwrap()))
+            .build()
+            .unwrap();
+
+        let evidence = with_report_client(exchanges, async |client| {
+            client.generate_mass_order_evidence(&command).await
+        })
+        .await
+        .unwrap();
+
+        let ids: Vec<_> = evidence
+            .reports
+            .iter()
+            .map(|report| report.venue_order_id.as_str())
+            .collect();
+        assert_eq!(ids, ["PERM-11", "PERM-12", "PERM-13"]);
+        assert_eq!(
+            evidence.skipped_completed_orders_in_window,
+            skipped_in_window
+        );
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn test_mass_order_evidence_fails_on_unresolved_open_bag() {
+        let mut exchanges = report_exchanges();
+        exchanges.truncate(2);
+        make_unresolved_bag(&mut exchanges[1].responses[0]);
+        let command = GenerateOrderStatusReportsBuilder::default()
+            .ts_init(UnixNanos::new(1))
+            .open_only(false)
+            .build()
+            .unwrap();
+
+        let result = with_report_client(exchanges, async |client| {
+            client.generate_mass_order_evidence(&command).await
+        })
+        .await;
+
+        assert_eq!(
+            result.err().unwrap().to_string(),
+            "Failed to resolve IB order 2 contract ID 265599 (Spread)",
+        );
+    }
+
+    #[rstest]
+    #[case::matching_leg_ids(false)]
+    #[case::conflicting_leg_ids(true)]
+    #[tokio::test]
+    async fn test_mass_order_evidence_resolves_cached_open_bag(#[case] conflicting_alias: bool) {
+        let config = InteractiveBrokersInstrumentProviderConfig::default();
+        let provider = InteractiveBrokersInstrumentProvider::new(config).unwrap();
+        let mut long = option_contract_appl();
+        long.id = InstrumentId::from("AAPL  270115C00150000.XCBO");
+        let long_id = long.id;
+        let mut short = option_contract_appl();
+        short.id = InstrumentId::from("AAPL  270115C00155000.XCBO");
+        let mut spread = option_spread();
+        spread.id = create_spread_instrument_id(&[(long.id, 1), (short.id, -2)]).unwrap();
+        let spread_id = spread.id;
+        let mut alias = long.clone();
+        alias.id = InstrumentId::new(long.id.symbol, Venue::from("OPRA"));
+        let alias_id = alias.id;
+        provider.insert_test_instrument(long.into(), 1001, 1);
+        provider.insert_test_instrument(short.into(), 1002, 1);
+        if conflicting_alias {
+            provider.insert_test_instrument(alias.into(), 1001, 1);
+        }
+
+        provider.insert_test_instrument(spread.into(), 0, 1);
+
+        let mut exchanges = report_exchanges();
+        exchanges.truncate(2);
+        exchanges[1].responses.remove(1);
+        let frame = &mut exchanges[1].responses[0];
+        make_unresolved_bag(frame);
+        // OpenOrder's Contract is the first length-delimited field. Add two ComboLeg records.
+        let legs = b"\xa2\x01\x11\x08\xea\x07\x10\x02\x1a\x04SELL\x22\x04CBOE\
+                     \xa2\x01\x10\x08\xe9\x07\x10\x01\x1a\x03BUY\x22\x04CBOE";
+        assert_eq!(&frame[8..12], &[8, 2, 18, 35]);
+        let end = 12 + usize::from(frame[11]);
+        frame.splice(end..end, legs.iter().copied());
+        frame[11] += u8::try_from(legs.len()).unwrap();
+        let body_len = u32::try_from(frame.len() - 4).unwrap();
+        frame[..4].copy_from_slice(&body_len.to_be_bytes());
+
+        let command = GenerateOrderStatusReportsBuilder::default()
+            .ts_init(UnixNanos::new(1))
+            .open_only(true)
+            .build()
+            .unwrap();
+        let context = IbReportContext::new(Arc::new(provider), AccountId::from("IB-DU123"));
+        let evidence = with_ib_replay(exchanges, async move |client| {
+            IbReportClient::new(client, context, Ustr::from("DU123"), Duration::from_secs(2))
+                .generate_mass_order_evidence(&command)
+                .await
+        })
+        .await;
+
+        if conflicting_alias {
+            assert_eq!(
+                format!("{:#}", evidence.err().unwrap()),
+                format!(
+                    "Failed to resolve IB order 2 contract ID 265599 (Spread): Failed to resolve IBKR report contract to instrument ID: Cannot reconcile IB BAG {spread_id}: {long_id} has contract ID 1001, reported under {alias_id}",
+                ),
+            );
+            return;
+        }
+
+        let evidence = evidence.unwrap();
+
+        let [report] = evidence.reports.as_slice() else {
+            panic!("expected one open BAG order report");
+        };
+
+        assert_eq!(report.instrument_id, spread_id);
+        assert_eq!(report.venue_order_id, VenueOrderId::from("PERM-11"));
+        assert!(!evidence.skipped_completed_orders_in_window);
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn test_targeted_order_report_fails_on_unresolved_completed_bag() {
+        let mut exchanges = report_exchanges();
+        make_unresolved_bag(&mut exchanges[2].responses[0]);
+        let command = GenerateOrderStatusReportBuilder::default()
+            .client_order_id(Some(ClientOrderId::from("O-ENTRY")))
+            .venue_order_id(Some(VenueOrderId::from("PERM-10")))
+            .ts_init(UnixNanos::new(1))
+            .build()
+            .unwrap();
+
+        let result = with_report_client(exchanges, async |client| {
+            client.generate_order_status_report(&command).await
+        })
+        .await;
+
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "Failed to resolve completed IB order contract ID 265599 (Spread)",
+        );
+    }
+
+    fn make_unresolved_bag(frame: &mut [u8]) {
+        replace_frame_bytes(frame, b"\x08\xfe\x9a\x10", b"\x08\xff\x9a\x10");
+        replace_frame_bytes(frame, b"\x1a\x03STK", b"\x1a\x03BAG");
+    }
+
+    async fn with_report_client<T>(
+        exchanges: Vec<IbExchange>,
+        run: impl AsyncFnOnce(&IbReportClient) -> T,
+    ) -> T {
+        let config = InteractiveBrokersInstrumentProviderConfig::default();
+        let provider = InteractiveBrokersInstrumentProvider::new(config).unwrap();
+        provider.insert_test_instrument(equity_aapl().into(), 265_598, 1);
+        let context = IbReportContext::new(Arc::new(provider), AccountId::from("IB-DU123"));
+
+        with_ib_replay(exchanges, async move |client| {
+            let report_client =
+                IbReportClient::new(client, context, Ustr::from("DU123"), Duration::from_secs(2));
+            run(&report_client).await
+        })
+        .await
+    }
+
     #[derive(Clone, Copy, Debug)]
     enum CompletedOrderCase {
         ForeignAccount,
@@ -1130,13 +1492,7 @@ mod tests {
         ZeroQuantity,
     }
 
-    #[derive(Deserialize)]
-    struct ReportExchange {
-        request: i32,
-        responses: Vec<Vec<u8>>,
-    }
-
-    fn report_exchanges() -> Vec<ReportExchange> {
+    fn report_exchanges() -> Vec<IbExchange> {
         serde_json::from_str(include_str!("../../test_data/order_report_responses.json")).unwrap()
     }
 
@@ -1147,38 +1503,5 @@ mod tests {
             .position(|bytes| bytes == original)
             .unwrap();
         frame[offset..offset + original.len()].copy_from_slice(replacement);
-    }
-
-    async fn serve_report_exchanges(
-        listener: tokio::net::TcpListener,
-        exchanges: Vec<ReportExchange>,
-        done: tokio::sync::oneshot::Receiver<()>,
-    ) {
-        let (mut socket, _) = listener.accept().await.unwrap();
-        let mut magic = [0_u8; 4];
-        socket.read_exact(&mut magic).await.unwrap();
-        assert_eq!(magic, *b"API\0");
-        let _version = read_ib_frame(&mut socket).await;
-        let handshake = b"213\x0020260924 12:03:00 UTC\0";
-        socket.write_u32(handshake.len() as u32).await.unwrap();
-        socket.write_all(handshake).await.unwrap();
-        for exchange in exchanges {
-            let request = read_ib_frame(&mut socket).await;
-            let message_id = i32::from_be_bytes(request[..4].try_into().unwrap());
-            assert_eq!(message_id, exchange.request);
-
-            for response in exchange.responses {
-                socket.write_all(&response).await.unwrap();
-            }
-        }
-
-        done.await.unwrap();
-    }
-
-    async fn read_ib_frame(socket: &mut tokio::net::TcpStream) -> Vec<u8> {
-        let length = socket.read_u32().await.unwrap();
-        let mut frame = vec![0; length as usize];
-        socket.read_exact(&mut frame).await.unwrap();
-        frame
     }
 }

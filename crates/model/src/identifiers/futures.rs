@@ -130,6 +130,7 @@ pub fn resolve_futures_year(year_digits: &str, reference_year: i32) -> Option<i3
     }
 
     let partial = year_digits.parse::<i32>().ok()?;
+
     match year_digits.len() {
         1 => {
             let mut year = reference_year - reference_year.rem_euclid(10) + partial;

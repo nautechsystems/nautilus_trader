@@ -95,7 +95,6 @@ impl MessageBusConfig {
     /// override selects an encoding unsupported by any payload type in that category.
     pub fn validate(&self) -> ConfigResult<()> {
         let mut errors = ConfigErrorCollector::new();
-
         if !BusPayloadType::Custom(Ustr::from("Custom")).supports(self.encoding) {
             errors.push(ConfigError::unsupported_value(
                 "MessageBusConfig.encoding",

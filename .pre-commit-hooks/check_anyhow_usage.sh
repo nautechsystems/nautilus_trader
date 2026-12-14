@@ -11,6 +11,9 @@ if ! command -v rg &> /dev/null; then
   exit 0
 fi
 
+# shellcheck source=.pre-commit-hooks/workspace_search.bash
+source "$(dirname "${BASH_SOURCE[0]}")/workspace_search.bash" || exit 1
+
 # Color output
 RED='\033[0;31m'
 NC='\033[0m' # No Color
@@ -47,7 +50,7 @@ while IFS=: read -r file line_num line_content; do
   echo "  Use fully qualified paths for other items (anyhow::bail!, anyhow::Result, etc.)"
   echo
   VIOLATIONS=$((VIOLATIONS + 1))
-done < <(rg -n "$PATTERN" crates --type rust 2> /dev/null || true)
+done < <(rg_workspace -n "$PATTERN" crates --type rust 2> /dev/null || true)
 
 if [ $VIOLATIONS -gt 0 ]; then
   echo -e "${RED}Found $VIOLATIONS anyhow import violation(s)${NC}"
@@ -71,7 +74,7 @@ while IFS=: read -r file line_num line_content; do
   echo "  Replace 'return Err(anyhow::anyhow!(...))' with 'anyhow::bail!(...)'"
   echo
   USAGE_VIOLATIONS=$((USAGE_VIOLATIONS + 1))
-done < <(rg -n 'return\s+Err\(anyhow::anyhow!' crates --type rust 2> /dev/null || true)
+done < <(rg_workspace -n 'return\s+Err\(anyhow::anyhow!' crates --type rust 2> /dev/null || true)
 
 if [ $USAGE_VIOLATIONS -gt 0 ]; then
   echo -e "${RED}Found $USAGE_VIOLATIONS anyhow usage violation(s)${NC}"

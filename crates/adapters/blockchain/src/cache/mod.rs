@@ -887,9 +887,9 @@ impl BlockchainCache {
     /// Adds a pool snapshot to the cache database.
     ///
     /// This method saves the complete snapshot including:
-    /// - Pool state and analytics (pool_snapshot table)
-    /// - All positions at this snapshot (pool_position table)
-    /// - All ticks at this snapshot (pool_tick table)
+    /// - Pool state and analytics (`pool_snapshot` table)
+    /// - All positions at this snapshot (`pool_position` table)
+    /// - All ticks at this snapshot (`pool_tick` table)
     ///
     /// # Errors
     ///
@@ -1153,7 +1153,7 @@ impl BlockchainCache {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::{
         str::FromStr,
         sync::Arc,
@@ -1161,6 +1161,7 @@ mod tests {
     };
 
     use alloy::primitives::{B256, I256, U160, U256, address};
+    use anyhow::Context;
     use futures_util::TryStreamExt;
     use nautilus_core::UnixNanos;
     use nautilus_infrastructure::sql::pg::{PostgresConnectOptions, get_postgres_connect_options};
@@ -1183,6 +1184,7 @@ mod tests {
 
     use super::*;
     use crate::{
+        cache::database::tests::{connect_test_database_with_pool_options, test_pool_options},
         config::BlockchainDataClientConfig,
         data::core::{BlockchainDataClientCore, SnapshotValidation},
     };
@@ -2878,6 +2880,13 @@ mod tests {
 
     async fn connect_cache_test_database()
     -> anyhow::Result<Option<(BlockchainCacheDatabase, TestSchema)>> {
+        connect_cache_test_database_with_options(&[], test_pool_options()).await
+    }
+
+    pub(crate) async fn connect_cache_test_database_with_options(
+        options: &[(&str, &str)],
+        pool_options: PgPoolOptions,
+    ) -> anyhow::Result<Option<(BlockchainCacheDatabase, TestSchema)>> {
         let config = get_postgres_connect_options(None, None, None, None, None);
         let mut connect_options: PgConnectOptions = config.clone().into();
         let Some(mut admin_pool) =
@@ -2898,17 +2907,23 @@ mod tests {
             );
             admin_pool.close().await;
             connect_options = postgres_test_connect_options(&config);
-            let Some(postgres_pool) =
-                connect_cache_test_pool(connect_options.clone(), "postgres").await
-            else {
-                return Err(e);
-            };
-            admin_pool = postgres_pool;
+            admin_pool = test_pool_options()
+                .max_connections(1)
+                .min_connections(0)
+                .connect_with(connect_options.clone())
+                .await
+                .with_context(|| {
+                    format!("failed to connect as postgres after cache test schema creation failed: {e:#}")
+                })?;
+
             create_cache_test_schema(&admin_pool, &schema_name).await?;
         }
 
-        let database = crate::cache::database::tests::connect_test_database(
-            connect_options.options([("search_path", format!("{schema_name},public"))]),
+        let database = connect_test_database_with_pool_options(
+            connect_options
+                .options([("search_path", format!("{schema_name},public"))])
+                .options(options.iter().copied()),
+            pool_options,
         )
         .await?;
 
@@ -2965,13 +2980,13 @@ mod tests {
         }
     }
 
-    struct TestSchema {
+    pub(crate) struct TestSchema {
         admin_pool: PgPool,
         name: String,
     }
 
     impl TestSchema {
-        async fn cleanup(self) -> anyhow::Result<()> {
+        pub(crate) async fn cleanup(self) -> anyhow::Result<()> {
             drop_cache_test_schema(&self.admin_pool, &self.name).await?;
             self.admin_pool.close().await;
             Ok(())

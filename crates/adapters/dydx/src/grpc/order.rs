@@ -204,7 +204,7 @@ pub struct OrderBuilder {
     subaccount_owner: String,
     subaccount_number: u32,
     client_id: u32,
-    /// Client metadata for bidirectional ClientOrderId encoding.
+    /// Client metadata for bidirectional `ClientOrderId` encoding.
     /// Used to store identity bits (trader/strategy/count) for deterministic decoding.
     client_metadata: u32,
     flags: OrderFlags,
@@ -228,7 +228,7 @@ impl OrderBuilder {
     /// * `subaccount_owner` - The wallet address that owns the subaccount
     /// * `subaccount_number` - The subaccount number (usually 0)
     /// * `client_id` - The primary client order ID (u32)
-    /// * `client_metadata` - Metadata for bidirectional ClientOrderId encoding
+    /// * `client_metadata` - Metadata for bidirectional `ClientOrderId` encoding
     #[must_use]
     pub fn new(
         market_params: OrderMarketParams,

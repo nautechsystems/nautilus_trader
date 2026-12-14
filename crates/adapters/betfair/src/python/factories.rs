@@ -22,8 +22,8 @@ use crate::{
     factories::{BetfairDataClientFactory, BetfairExecutionClientFactory},
 };
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl BetfairDataClientFactory {
     /// Factory for creating Betfair data clients.
     #[new]
@@ -37,8 +37,8 @@ impl BetfairDataClientFactory {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl BetfairExecutionClientFactory {
     /// Factory for creating Betfair execution clients.
     #[new]

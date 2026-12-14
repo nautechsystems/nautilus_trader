@@ -76,6 +76,7 @@ impl Harness {
         let mock_state = TestServerState::default();
         mock_state.configure_default_order_success().await;
         let addr = start_mock_server(mock_state.clone()).await;
+
         let core = ExecutionClientCore::new(
             trader_id,
             *POLYMARKET_CLIENT_ID,
@@ -86,6 +87,7 @@ impl Harness {
             None,
             execution.cache().clone(),
         );
+
         let sockets = SocketReconnectRegistry::default();
         let mut client = sockets
             .scope(|| PolymarketExecutionClient::new(core, execution_config(addr)))

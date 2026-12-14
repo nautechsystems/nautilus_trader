@@ -86,7 +86,6 @@ fn initialize_runtime() -> NautilusRuntime {
         .unwrap_or_default();
 
     let mut builder = Builder::new_multi_thread();
-
     if worker_threads > 0 {
         builder.worker_threads(worker_threads);
     }
@@ -97,6 +96,7 @@ fn initialize_runtime() -> NautilusRuntime {
         .enable_all()
         .build()
         .expect("Failed to create tokio runtime");
+
     NautilusRuntime {
         runtime,
         injected: false,
@@ -222,6 +222,7 @@ where
     F::Output: Send,
 {
     let run = move || get_runtime().block_on(async move { create_future().await });
+
     let Ok(handle) = tokio::runtime::Handle::try_current() else {
         return run();
     };
@@ -279,6 +280,7 @@ mod tests {
     #[rstest]
     fn test_custom_runtime_installation_and_rejection() {
         const MARKER: &str = "custom-runtime-installation";
+
         if !in_runtime_child(MARKER) {
             run_runtime_child("test_custom_runtime_installation_and_rejection", MARKER);
             return;
@@ -332,10 +334,12 @@ mod tests {
     #[rstest]
     fn set_runtime_rejects_current_thread_runtime() {
         const MARKER: &str = "reject-current-thread";
+
         if std::env::var(RUNTIME_CHILD_ENV).as_deref() != Ok(MARKER) {
             run_runtime_child("set_runtime_rejects_current_thread_runtime", MARKER);
             return;
         }
+
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -352,10 +356,12 @@ mod tests {
     #[rstest]
     fn injected_runtime_drives_bridge_future() {
         const MARKER: &str = "injected-bridge";
+
         if std::env::var(RUNTIME_CHILD_ENV).as_deref() != Ok(MARKER) {
             run_runtime_child("injected_runtime_drives_bridge_future", MARKER);
             return;
         }
+
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
@@ -383,6 +389,7 @@ mod tests {
             .enable_all()
             .build()
             .unwrap();
+
         let value = runtime.block_on(async {
             block_on_nautilus_with(|| async {
                 tokio::time::sleep(Duration::from_millis(1)).await;
@@ -399,6 +406,7 @@ mod tests {
             .enable_all()
             .build()
             .unwrap();
+
         let value = runtime.block_on(async {
             block_on_nautilus_with(|| async {
                 tokio::time::sleep(Duration::from_millis(1)).await;
@@ -417,6 +425,7 @@ mod tests {
             .build()
             .unwrap();
         let local_set = tokio::task::LocalSet::new();
+
         let value = runtime.block_on(local_set.run_until(async {
             block_on_nautilus_with(|| async {
                 tokio::time::sleep(Duration::from_millis(1)).await;
@@ -456,11 +465,13 @@ mod tests {
             get_runtime()
                 .spawn(async {
                     let caller_thread = std::thread::current().id();
+
                     let (factory_thread, value) = block_on_nautilus_with(|| async {
                         let factory_thread = std::thread::current().id();
                         tokio::time::sleep(Duration::from_millis(1)).await;
                         (factory_thread, 42)
                     });
+
                     (caller_thread, factory_thread, value)
                 })
                 .await

@@ -20,6 +20,7 @@ With an L1 book, including books updated from quotes, trades, or bars:
 
 For example, with `prob_slippage=0.5`, each BUY fill has a 50% chance of moving one tick higher.
 Set `random_seed` when a run must reproduce the model's random draws.
+`BacktestEngine.reset()` restarts an explicitly seeded built-in model from its seed.
 
 If a venue does not specify a fill model, it uses `DefaultFillModel` with:
 
@@ -32,7 +33,7 @@ market-style orders.
 :::warning
 Historical order book data stays immutable after a fill. With `liquidity_consumption=False`, the same
 displayed size can support more than one simulated order in an iteration. Set `liquidity_consumption=True` to
-track consumed size per level until fresh data arrives. See
+track how much displayed liquidity simulated orders consume. See
 [order book immutability](fill-prices-and-matching.md#order-book-immutability).
 :::
 
@@ -198,6 +199,6 @@ If the model returns a book, the engine fills against its levels. If it returns 
 uses the recorded book.
 
 :::warning[Synthetic book consumption]
-Per-level `liquidity_consumption` tracking does not apply to a synthetic model book. A custom model
-must represent any desired consumption behavior in the books it returns.
+Engine liquidity consumption tracking applies to the recorded book. Synthetic books from built-in
+models have no consumption tracking. A custom model can track consumption for its own synthetic books.
 :::

@@ -241,7 +241,8 @@ the executable runs its existing stream-field construction benchmarks. Supply ca
 `NAUTILUS_BENCH_REPLAY_DIR`. Use a disposable Redis instance with persistence disabled.
 
 The transport run creates a unique stream, waits for reader readiness, sends one message at a time,
-asserts every received envelope field, and deletes its stream at completion. It uses immediate flush
-and an approximate maximum stream length of 64. Results include local Redis and scheduling costs and
-exclude payload encoding and decoding. They provide no remote-network latency claim. Retain actual
-transport results separately from the bounded in-memory backing rows.
+asserts every received envelope field, and deletes its stream at completion. It skips `AccountState`
+fixtures because Redis ingress rejects them. It uses immediate flush and an approximate maximum stream
+length of 64. Results include local Redis and scheduling costs and exclude payload encoding and
+decoding. They provide no remote-network latency claim. Retain actual transport results separately
+from the bounded in-memory backing rows.

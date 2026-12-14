@@ -102,8 +102,8 @@ use crate::{
 /// remainder of a hosted run. Every method then fails with a clear error rather than aliasing the
 /// node the run future is driving. Capture `cache`, `portfolio`, and `handle` before starting a
 /// hosted run; each is an independent handle that stays usable while the node runs.
-#[pyo3::pyclass(module = "nautilus_trader.live", name = "LiveNode", unsendable)]
 #[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.live")]
+#[pyo3::pyclass(module = "nautilus_trader.live", name = "LiveNode", unsendable)]
 #[derive(Debug)]
 pub struct PyLiveNode {
     // Drop Python clients while the Rust node still owns the process slot
@@ -156,8 +156,8 @@ impl PyLiveNode {
 ///
 /// Stays valid for the node's whole lifetime, including while a hosted run owns the node, and is
 /// safe to call from any thread or from a signal handler.
-#[pyo3::pyclass(module = "nautilus_trader.live", name = "LiveNodeHandle", frozen)]
 #[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.live")]
+#[pyo3::pyclass(module = "nautilus_trader.live", name = "LiveNodeHandle", frozen)]
 #[derive(Clone, Debug)]
 pub struct PyLiveNodeHandle {
     inner: LiveNodeHandle,
@@ -1318,10 +1318,10 @@ impl PyLiveNode {
                     && let Some(claims) =
                         extract_external_order_instrument_ids_config_attr(config_obj)?
                 {
-                    py_strategy_ref.set_external_order_instrument_ids(Some(claims));
+                    py_strategy_ref.set_external_order_instrument_ids(Some(claims))?;
                 }
 
-                let claims = py_strategy_ref.external_order_instrument_ids();
+                let claims = py_strategy_ref.external_order_instrument_ids()?;
                 let oms_type = config_obj
                     .as_ref()
                     .and_then(|cfg| cfg.getattr("oms_type").ok())
@@ -1335,6 +1335,7 @@ impl PyLiveNode {
 
         let external_order_instrument_ids =
             external_order_instrument_ids.filter(|claims| !claims.is_empty());
+
         if let Some(claims) = &external_order_instrument_ids {
             self.node_mut()?
                 .register_external_order_claims(strategy_id, claims)
@@ -1435,7 +1436,7 @@ impl PyLiveNode {
             .kernel_mut()
             .trader
             .borrow_mut()
-            .add_py_execution_algorithm_instance(py_exec_algorithm, &exec_algorithm)
+            .add_py_execution_algorithm_instance(py_exec_algorithm)
             .map_err(to_pyruntime_err)?;
 
         log::info!("Registered Python exec algorithm {exec_algorithm_id}");
@@ -1536,16 +1537,16 @@ impl LiveNode {
     /// Requires an initialized Python interpreter with the strategy and configuration
     /// modules on its import path.
     ///
-    /// # Panics
-    ///
-    /// Panics if Python has not been initialized.
-    ///
     /// # Errors
     ///
     /// Returns an error if:
     /// - The node is not idle.
     /// - The strategy or configuration path is invalid.
     /// - Python import, construction, or registration fails.
+    ///
+    /// # Panics
+    ///
+    /// Panics if Python has not been initialized.
     pub fn add_python_strategy_from_config(
         &mut self,
         config: &ImportableStrategyConfig,
@@ -1615,7 +1616,7 @@ impl LiveNode {
             if let Some(config_obj) = config_obj.as_ref()
                 && let Some(claims) = extract_external_order_instrument_ids_config_attr(config_obj)?
             {
-                py_strategy_ref.set_external_order_instrument_ids(Some(claims));
+                py_strategy_ref.set_external_order_instrument_ids(Some(claims))?;
             }
 
             Ok(())
@@ -1631,12 +1632,13 @@ impl LiveNode {
                     .map_err(Into::<PyErr>::into)
                     .map_err(|e| anyhow::anyhow!("Failed to extract PyStrategy: {e}"))?;
 
-                Ok(py_strategy_ref.external_order_instrument_ids())
+                Ok(py_strategy_ref.external_order_instrument_ids()?)
             })
             .map_err(to_pyruntime_err)?;
 
         let external_order_instrument_ids =
             external_order_instrument_ids.filter(|claims| !claims.is_empty());
+
         if let Some(claims) = &external_order_instrument_ids {
             self.register_external_order_claims(strategy_id, claims)
                 .map_err(to_pyruntime_err)?;
@@ -1709,7 +1711,7 @@ impl LiveNode {
             self.kernel_mut()
                 .trader
                 .borrow_mut()
-                .add_py_execution_algorithm_instance(py_execution_algorithm, &python_exec_algorithm)
+                .add_py_execution_algorithm_instance(py_execution_algorithm)
                 .map_err(to_pyruntime_err)?
         } else {
             // Phase 2: Register the DataActor-backed algorithm through the trader's single Python
@@ -1902,7 +1904,7 @@ fn prepare_python_exec_algorithm(
         }
 
         py_exec_algorithm_ref.set_python_instance(algorithm)?;
-        let actor_id = ActorId::new(py_exec_algorithm_ref.exec_algorithm_id().inner());
+        let actor_id = ActorId::new(py_exec_algorithm_ref.exec_algorithm_id()?.inner());
 
         return Ok((Some(py_exec_algorithm_ref.clone()), actor_id));
     }
@@ -1915,21 +1917,21 @@ fn prepare_python_exec_algorithm(
     // Extract ID from config: prefer exec_algorithm_id, fall back to actor_id
     if let Some(config_obj) = config {
         if let Some(actor_id) = extract_exec_algorithm_actor_id(config_obj)? {
-            py_data_actor_ref.set_actor_id(actor_id);
+            py_data_actor_ref.set_actor_id(actor_id)?;
         }
 
         if let Some(val) = extract_bool_config_attr(config_obj, "log_events") {
-            py_data_actor_ref.set_log_events(val);
+            py_data_actor_ref.set_log_events(val)?;
         }
 
         if let Some(val) = extract_bool_config_attr(config_obj, "log_commands") {
-            py_data_actor_ref.set_log_commands(val);
+            py_data_actor_ref.set_log_commands(val)?;
         }
     }
 
     py_data_actor_ref.set_python_instance(algorithm)?;
 
-    let actor_id = py_data_actor_ref.actor_id();
+    let actor_id = py_data_actor_ref.actor_id()?;
 
     Ok((None, actor_id))
 }
@@ -2211,8 +2213,8 @@ fn register_data_tester(node: &mut LiveNode, config: &Bound<'_, PyAny>) -> PyRes
 
 /// Python wrapper for `LiveNodeBuilder` that uses interior mutability
 /// to work around PyO3's shared ownership model.
-#[pyclass(name = "LiveNodeBuilder", module = "nautilus_trader.live", unsendable)]
 #[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.live")]
+#[pyclass(name = "LiveNodeBuilder", module = "nautilus_trader.live", unsendable)]
 pub struct PyLiveNodeBuilder {
     clients: PythonClients,
     state: Rc<Cell<PyLiveNodeBuilderState>>,
@@ -2781,7 +2783,7 @@ mod tests {
     use async_trait::async_trait;
     use indexmap::IndexMap;
     use nautilus_common::{
-        actor::DataActor,
+        actor::{DataActor, registry::try_get_actor_unchecked},
         cache::{
             CacheConfig, CacheView,
             database::{CacheDatabaseAdapter, CacheDatabaseFactory},
@@ -2801,8 +2803,10 @@ mod tests {
             MessagingSwitchboard, get_message_bus,
         },
         python::{
-            actor::PyDataActor, cache::get_global_cache_database_factory_registry,
-            msgbus::get_global_msgbus_factory_registry, wrappers::get_python_wrapper,
+            actor::{PyDataActor, PyDataActorInner},
+            cache::get_global_cache_database_factory_registry,
+            msgbus::get_global_msgbus_factory_registry,
+            wrappers::get_python_wrapper,
         },
         runner::{TradingCommandMessage, get_trading_cmd_sender},
         testing::{wait_until, wait_until_async},
@@ -2823,7 +2827,10 @@ mod tests {
     use nautilus_testkit::cache::{TestCacheDatabase, TestCacheDatabaseControl};
     use nautilus_trading::{
         ImportableExecutionAlgorithmConfig, ImportableStrategyConfig, nautilus_strategy,
-        python::{algorithm::PyExecutionAlgorithm, strategy::PyStrategy},
+        python::{
+            algorithm::{PyExecutionAlgorithm, PyExecutionAlgorithmInner},
+            strategy::PyStrategy,
+        },
         strategy::{StrategyConfig, StrategyCore},
     };
     use parking_lot::Mutex;
@@ -3676,12 +3683,7 @@ primary = KeyboardInterrupt("run failed")
 
     struct VenueLessDataClient {
         client_id: ClientId,
-    }
-
-    impl VenueLessDataClient {
-        fn new(client_id: ClientId) -> Self {
-            Self { client_id }
-        }
+        implicit_default: bool,
     }
 
     #[async_trait(?Send)]
@@ -3692,6 +3694,10 @@ primary = KeyboardInterrupt("run failed")
 
         fn venue(&self) -> Option<Venue> {
             None
+        }
+
+        fn allows_implicit_default_routing(&self) -> bool {
+            self.implicit_default
         }
 
         fn start(&mut self) -> anyhow::Result<()> {
@@ -3728,7 +3734,9 @@ primary = KeyboardInterrupt("run failed")
     }
 
     #[derive(Debug)]
-    struct VenueLessDataClientFactory;
+    struct VenueLessDataClientFactory {
+        implicit_default: bool,
+    }
 
     impl DataClientFactory for VenueLessDataClientFactory {
         fn create(
@@ -3738,7 +3746,10 @@ primary = KeyboardInterrupt("run failed")
             _cache: CacheView,
             _clock: Rc<RefCell<dyn Clock>>,
         ) -> anyhow::Result<Box<dyn DataClient>> {
-            Ok(Box::new(VenueLessDataClient::new(ClientId::from(name))))
+            Ok(Box::new(VenueLessDataClient {
+                client_id: ClientId::from(name),
+                implicit_default: self.implicit_default,
+            }))
         }
 
         fn name(&self) -> &'static str {
@@ -3758,7 +3769,9 @@ primary = KeyboardInterrupt("run failed")
         _py: Python<'_>,
         _factory: Py<pyo3::PyAny>,
     ) -> pyo3::PyResult<Box<dyn DataClientFactory>> {
-        Ok(Box::new(VenueLessDataClientFactory))
+        Ok(Box::new(VenueLessDataClientFactory {
+            implicit_default: true,
+        }))
     }
 
     #[expect(
@@ -4730,50 +4743,63 @@ class ClaimsStrategy(Strategy):
     }
 
     #[rstest]
-    fn test_build_routes_venue_less_data_client_with_venue_routing() {
+    #[case::implicit_default(true, false, "IB")]
+    #[case::implicit_and_explicit_default(true, true, "IB")]
+    #[case::different_default(false, false, "DEFAULT")]
+    #[case::same_default(false, true, "IB")]
+    fn test_build_routes_venue_less_data_client(
+        #[case] implicit_default: bool,
+        #[case] ib_is_default: bool,
+        #[case] expected_default: &str,
+    ) {
         Python::initialize();
 
         let routing = RoutingConfig::builder()
+            .default(ib_is_default)
             .venues(vec!["IBIS".to_string()])
             .build();
-        let node = LiveNode::builder(TraderId::from("TEST-001"), Environment::Sandbox)
+        let builder = LiveNode::builder(TraderId::from("TEST-001"), Environment::Sandbox)
             .unwrap()
             .with_reconciliation(false)
             .with_timeout_connection_secs(1)
             .add_data_client_with_routing(
                 Some("IB".to_string()),
-                Box::new(VenueLessDataClientFactory),
+                Box::new(VenueLessDataClientFactory { implicit_default }),
                 Box::new(TestDataClientConfig),
                 routing,
             )
-            .unwrap()
-            .build();
+            .unwrap();
 
-        assert!(node.is_ok(), "build should succeed: {:?}", node.err());
-    }
+        let builder = if implicit_default || ib_is_default {
+            builder
+        } else {
+            builder
+                .add_data_client_with_routing(
+                    Some("DEFAULT".to_string()),
+                    Box::new(VenueLessDataClientFactory {
+                        implicit_default: false,
+                    }),
+                    Box::new(TestDataClientConfig),
+                    RoutingConfig::builder().default(true).build(),
+                )
+                .unwrap()
+        };
 
-    #[rstest]
-    fn test_build_routes_venue_less_data_client_with_default_and_venues() {
-        Python::initialize();
+        let node = builder.build().unwrap();
+        let mut engine = node.kernel().data_engine.borrow_mut();
 
-        let routing = RoutingConfig::builder()
-            .default(true)
-            .venues(vec!["IBIS".to_string()])
-            .build();
-        let node = LiveNode::builder(TraderId::from("TEST-001"), Environment::Sandbox)
-            .unwrap()
-            .with_reconciliation(false)
-            .with_timeout_connection_secs(1)
-            .add_data_client_with_routing(
-                Some("IB".to_string()),
-                Box::new(VenueLessDataClientFactory),
-                Box::new(TestDataClientConfig),
-                routing,
-            )
-            .unwrap()
-            .build();
-
-        assert!(node.is_ok(), "build should succeed: {:?}", node.err());
+        assert_eq!(
+            engine
+                .get_client(None, Some(&Venue::from("IBIS")))
+                .map(|client| client.client_id),
+            Some(ClientId::from("IB")),
+        );
+        assert_eq!(
+            engine
+                .get_client(None, Some(&Venue::from("UNMAPPED")))
+                .map(|client| client.client_id),
+            Some(ClientId::from(expected_default)),
+        );
     }
 
     #[rstest]
@@ -4982,8 +5008,8 @@ class ClaimsStrategy(Strategy):
             node.py_add_actor(&actor).expect("actor should register");
 
             let actor = actor.extract::<PyRef<PyDataActor>>().unwrap();
-            assert_eq!(actor.actor_id(), actor_id);
-            assert!(actor.is_registered());
+            assert_eq!(actor.actor_id().unwrap(), actor_id);
+            assert!(actor.is_registered().unwrap());
         });
 
         assert_eq!(
@@ -5023,7 +5049,7 @@ class ClaimsStrategy(Strategy):
                 error.to_string(),
                 "RuntimeError: Cannot add actor while node is running, add actors before running the node"
             );
-            assert!(!actor.is_registered());
+            assert!(!actor.is_registered().unwrap());
         });
 
         assert!(
@@ -5166,15 +5192,20 @@ class ClaimsStrategy(Strategy):
         register().unwrap();
         let error = register().unwrap_err();
 
-        let flags = Python::attach(|py| {
-            let wrapper = get_python_wrapper(ExecAlgorithmId::from("HOST-ALGO").into()).unwrap();
+        let flags = Python::attach(|_py| {
+            // The registration retains the wrapper under the algorithm ID
+            get_python_wrapper(ExecAlgorithmId::from("HOST-ALGO").into()).unwrap();
+
             if class == "NativeAlgorithm" {
-                let algorithm = wrapper.extract::<PyRef<PyExecutionAlgorithm>>(py).unwrap();
+                let algorithm =
+                    try_get_actor_unchecked::<PyExecutionAlgorithmInner>(&"HOST-ALGO".into())
+                        .unwrap();
                 let config = DataActor::config(&*algorithm);
                 (config.log_events, config.log_commands)
             } else {
-                let actor = wrapper.extract::<PyRef<PyDataActor>>(py).unwrap();
-                let config = &actor.config;
+                let actor =
+                    try_get_actor_unchecked::<PyDataActorInner>(&"HOST-ALGO".into()).unwrap();
+                let config = DataActor::config(&*actor);
                 (config.log_events, config.log_commands)
             }
         });
@@ -5768,7 +5799,8 @@ class NoConfigActorAlgorithm(ActorAlgorithm):
             let is_registered = conflicting_strategy
                 .extract::<PyRef<PyStrategy>>()
                 .unwrap()
-                .is_registered();
+                .is_registered()
+                .unwrap();
 
             (error, is_registered)
         });
@@ -5869,7 +5901,8 @@ class NoConfigActorAlgorithm(ActorAlgorithm):
             let is_registered = duplicate_strategy
                 .extract::<PyRef<PyStrategy>>()
                 .unwrap()
-                .is_registered();
+                .is_registered()
+                .unwrap();
 
             (error, is_registered)
         });

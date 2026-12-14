@@ -27,7 +27,6 @@ import pandas as pd
 import pyarrow as pa
 import pytest
 
-from nautilus_trader.common import Cache
 from nautilus_trader.common import Clock
 from nautilus_trader.common import Environment
 from nautilus_trader.model import Bar
@@ -672,14 +671,18 @@ def test_streaming_feather_writer_construction(tmp_path: Path) -> None:
     path = str(tmp_path / "streaming")
     os.makedirs(path, exist_ok=True)
 
-    writer = StreamingFeatherWriter(
-        path=path,
-        cache=Cache(),
-        clock=Clock.new_test(),
-    )
+    writer = StreamingFeatherWriter(path, Clock.new_test())
 
-    assert writer is not None
-    assert isinstance(writer.is_closed, bool)
+    assert writer.is_closed is True
+    writer.close()
+
+
+def test_streaming_feather_writer_rejects_cache_argument(tmp_path: Path) -> None:
+    """
+    Test streaming Feather writer rejects the former cache argument.
+    """
+    with pytest.raises(TypeError, match="unexpected keyword argument 'cache'"):
+        StreamingFeatherWriter(str(tmp_path), clock=Clock.new_test(), cache=None)
 
 
 def test_streaming_feather_writer_write_and_flush(tmp_path: Path) -> None:
@@ -691,7 +694,6 @@ def test_streaming_feather_writer_write_and_flush(tmp_path: Path) -> None:
 
     writer = StreamingFeatherWriter(
         path=path,
-        cache=Cache(),
         clock=Clock.new_test(),
     )
 
@@ -709,7 +711,6 @@ def test_streaming_feather_writer_write_trade(tmp_path: Path) -> None:
 
     writer = StreamingFeatherWriter(
         path=path,
-        cache=Cache(),
         clock=Clock.new_test(),
     )
 
@@ -770,7 +771,6 @@ def test_streaming_feather_writer_uses_one_file_per_type(
 
     writer = StreamingFeatherWriter(
         path=str(path),
-        cache=Cache(),
         clock=Clock.new_test(),
         include_types=[data_type],
     )
@@ -794,7 +794,6 @@ def test_streaming_feather_writer_replace_removes_local_files(tmp_path: Path) ->
 
     writer = StreamingFeatherWriter(
         path=str(path),
-        cache=Cache(),
         clock=Clock.new_test(),
         include_types=[NautilusDataType.QuoteTick],
     )
@@ -805,7 +804,6 @@ def test_streaming_feather_writer_replace_removes_local_files(tmp_path: Path) ->
 
     replacement = StreamingFeatherWriter(
         path=str(path),
-        cache=Cache(),
         clock=Clock.new_test(),
         include_types=[NautilusDataType.QuoteTick],
         replace=True,
@@ -826,7 +824,6 @@ def test_streaming_feather_writer_recovers_partial_files_on_start(tmp_path: Path
 
     writer = StreamingFeatherWriter(
         path=str(path),
-        cache=Cache(),
         clock=Clock.new_test(),
         include_types=[NautilusDataType.QuoteTick],
     )
@@ -840,7 +837,6 @@ def test_streaming_feather_writer_recovers_partial_files_on_start(tmp_path: Path
 
     restarted = StreamingFeatherWriter(
         path=str(path),
-        cache=Cache(),
         clock=Clock.new_test(),
         include_types=[NautilusDataType.QuoteTick],
     )
@@ -861,7 +857,6 @@ def test_streaming_feather_writer_rejects_string_include_type(tmp_path: Path) ->
     ):
         StreamingFeatherWriter(
             path=str(tmp_path),
-            cache=Cache(),
             clock=Clock.new_test(),
             include_types=["quotes"],
         )
@@ -874,7 +869,6 @@ def test_streaming_feather_writer_rejects_remote_path() -> None:
     with pytest.raises(OSError, match="writer path must be local, was s3://test-bucket/stream"):
         StreamingFeatherWriter(
             path="s3://test-bucket/stream",
-            cache=Cache(),
             clock=Clock.new_test(),
         )
 
@@ -1017,7 +1011,6 @@ def test_streaming_feather_writer_close(tmp_path: Path) -> None:
 
     writer = StreamingFeatherWriter(
         path=path,
-        cache=Cache(),
         clock=Clock.new_test(),
     )
 
@@ -1032,7 +1025,6 @@ def test_streaming_feather_writer_rotation_modes(tmp_path: Path) -> None:
     """
     Test streaming feather writer rotation modes.
     """
-    cache = Cache()
     clock = Clock.new_test()
 
     for index, rotation_config in enumerate(
@@ -1048,7 +1040,6 @@ def test_streaming_feather_writer_rotation_modes(tmp_path: Path) -> None:
 
         writer = StreamingFeatherWriter(
             path=path,
-            cache=cache,
             clock=clock,
             rotation_config=rotation_config,
         )
@@ -1086,7 +1077,6 @@ def test_streaming_feather_writer_scheduled_rotation_matches_python_across_dst(
 
     writer = StreamingFeatherWriter(
         path=path,
-        cache=Cache(),
         clock=clock,
         rotation_config=RotationConfig.scheduled_dates(
             86_400_000_000_000,
@@ -1128,7 +1118,6 @@ def test_streaming_feather_writer_include_types(tmp_path: Path) -> None:
 
     writer = StreamingFeatherWriter(
         path=path,
-        cache=Cache(),
         clock=Clock.new_test(),
         include_types=[NautilusDataType.QuoteTick, NautilusDataType.TradeTick],
     )
@@ -1145,7 +1134,6 @@ def test_streaming_feather_writer_flush_interval(tmp_path: Path) -> None:
 
     writer = StreamingFeatherWriter(
         path=path,
-        cache=Cache(),
         clock=Clock.new_test(),
         flush_interval_ms=500,
     )

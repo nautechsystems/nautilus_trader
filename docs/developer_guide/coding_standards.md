@@ -34,6 +34,10 @@ structure, testing, formatting, and linting requirements.
 6. Keep comments concise. Favor clarity and only explain the non-obvious - *less is more*.
 7. Avoid emoji symbols in text.
 
+Avoid decorative banner and separator comments in source and configuration files. The banner check
+exempts copyright and license headers. Set file-specific exceptions on the banner hook in
+`.pre-commit-config.yaml`.
+
 ### Doc comment mood
 
 Write Rust doc comments in the **indicative mood**, for example, *"Returns a cached client."* This
@@ -122,7 +126,7 @@ exports agree exactly.
 
 A venue adapter exposes its canonical identity constants plus the supported public surface:
 
-- `<VENUE>`, `<VENUE>_CLIENT_ID`, `<VENUE>_VENUE`, registered from Rust via `m.add` in the adapter's
+- `<VENUE>`, `<VENUE>_CLIENT_ID`, `<VENUE>_VENUE`, registered with `register_pyo3_constants!` in the adapter's
   `python/mod.rs`
 - data types, `*Config`, `*Factory`, user-facing enums (such as `*Environment` and `*ProductType`)
 - stateful provider `*DataLoader` classes

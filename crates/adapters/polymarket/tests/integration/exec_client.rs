@@ -445,6 +445,7 @@ async fn test_report_tasks_match_inline_fields() {
     assert_eq!(worker_fills.len(), 1);
     assert_eq!(inline_positions.len(), 1);
     assert_eq!(worker_positions.len(), 1);
+
     let pairs = [
         (
             serde_json::to_value(inline_single).unwrap(),
@@ -523,6 +524,7 @@ async fn test_report_task_recovery_uses_current_cache_after_collection(#[case] a
         None,
         None,
     );
+
     let task = client.generate_order_status_report_task(&command).unwrap();
     let worker = nautilus_common::live::get_runtime().spawn(task.collection);
     wait_until_async(
@@ -632,6 +634,7 @@ async fn test_report_task_reads_instrument_update_during_collection(
         None,
         None,
     );
+
     let task = client.generate_order_status_report_task(&command).unwrap();
     let worker = nautilus_common::live::get_runtime().spawn(task.collection);
     wait_until_async(
@@ -900,6 +903,7 @@ async fn test_exec_client_poly1271_requires_distinct_funder() {
     let trader_id = TraderId::from("TESTER-001");
     let account_id = AccountId::from("POLYMARKET-001");
     let cache = Rc::new(RefCell::new(Cache::default()));
+
     let core = ExecutionClientCore::new(
         trader_id,
         *POLYMARKET_CLIENT_ID,
@@ -910,6 +914,7 @@ async fn test_exec_client_poly1271_requires_distinct_funder() {
         None,
         cache,
     );
+
     let mut config = create_test_exec_config(addr);
     config.signature_type = PolymarketSignatureType::Poly1271;
     config.funder = Some(TEST_SIGNER_ADDRESS.to_string());
@@ -931,6 +936,7 @@ async fn test_exec_client_poly1271_uses_signer_for_api_auth() {
     let trader_id = TraderId::from("TESTER-001");
     let account_id = AccountId::from("POLYMARKET-001");
     let cache = Rc::new(RefCell::new(Cache::default()));
+
     let core = ExecutionClientCore::new(
         trader_id,
         *POLYMARKET_CLIENT_ID,
@@ -941,6 +947,7 @@ async fn test_exec_client_poly1271_uses_signer_for_api_auth() {
         None,
         cache,
     );
+
     let mut config = create_test_exec_config(addr);
     let funder = "0x1111111111111111111111111111111111111111".to_string();
     config.signature_type = PolymarketSignatureType::Poly1271;
@@ -1055,6 +1062,7 @@ fn test_calculate_commission_returns_fee_in_quote_currency(
         )]
         .into(),
     );
+
     binary.info = Some(info);
     let instrument = InstrumentAny::BinaryOption(binary);
 
@@ -1472,6 +1480,7 @@ async fn test_repeated_heartbeat_request_timeout_marks_execution_unhealthy() {
     for _ in 0..started {
         state.heartbeat_request_gate.release();
     }
+
     assert_eq!(started, 2);
     assert_eq!(state.heartbeat_post_count.load(Ordering::Acquire), 2);
     assert!(!client.is_connected());
@@ -1499,6 +1508,7 @@ async fn test_heartbeat_request_deadline_marks_execution_unhealthy() {
     for _ in 0..started {
         state.heartbeat_request_gate.release();
     }
+
     assert_eq!(started, 1);
     assert_eq!(state.heartbeat_post_count.load(Ordering::Acquire), 2);
     assert!(!client.is_connected());
@@ -1826,6 +1836,7 @@ async fn test_generate_order_status_reports_explicit_target_ignores_load_ids_sco
         load_ids: Some(vec![InstrumentId::from(OTHER_INSTRUMENT_ID)]),
         ..Default::default()
     });
+
     let (mut client, _rx, cache) = create_test_execution_client_from_config(config);
     add_instrument_to_cache_with_size_precision(&cache, instrument_id, 4);
     let instrument = cache.borrow().instrument(&instrument_id).unwrap().clone();
@@ -1871,6 +1882,7 @@ async fn test_generate_fill_reports_explicit_target_ignores_load_ids_scope(
         load_ids: Some(vec![InstrumentId::from(OTHER_INSTRUMENT_ID)]),
         ..Default::default()
     });
+
     let (mut client, _rx, cache) = create_test_execution_client_from_config(config);
     add_instrument_to_cache_with_size_precision(&cache, instrument_id, 4);
     let instrument = cache.borrow().instrument(&instrument_id).unwrap().clone();
@@ -2266,6 +2278,7 @@ async fn test_generate_order_status_reports_ignores_unselected_duplicate_order_i
         load_ids: Some(vec![instrument_id]),
         ..Default::default()
     });
+
     let (mut client, _rx, cache) = create_test_execution_client_from_config(config);
     add_instrument_to_cache_with_size_precision(&cache, instrument_id, 4);
     let instrument = cache.borrow().instrument(&instrument_id).unwrap().clone();
@@ -2348,6 +2361,7 @@ async fn test_generate_order_status_reports_recovers_confirmed_rest_fill(
         .add_order(cached_order.clone(), None, None, false)
         .unwrap();
     submit_and_accept_order(&cache, &mut cached_order, venue_order_id_str);
+
     let cmd = GenerateOrderStatusReports {
         command_id: UUID4::new(),
         ts_init: UnixNanos::default(),
@@ -2433,31 +2447,63 @@ async fn test_generate_order_status_reports_rejects_contradictory_confirmed_rest
     OrderSide::Buy,
     false,
     "0.050000",
-    "7.000000",
-    "11.000000",
-    true
+    ("7.000000", "11.000000"),
+    true,
+    None
 )]
-#[case::maker_buy(true, OrderSide::Buy, false, "0.000000", "7.000000", "11.000000", true)]
+#[case::maker_buy(
+    true,
+    OrderSide::Buy,
+    false,
+    "0.000000",
+    ("7.000000", "11.000000"),
+    true,
+    Some(Value::Null)
+)]
 #[case::taker_sell(
     false,
     OrderSide::Sell,
     false,
     "0.050000",
-    "7.000000",
-    "3.000000",
-    true
+    ("7.000000", "3.000000"),
+    true,
+    Some(json!([]))
 )]
-#[case::maker_sell(true, OrderSide::Sell, false, "0.000000", "7.000000", "3.000000", true)]
-#[case::session_taker(false, OrderSide::Buy, true, "0.050000", "0.000000", "4.000000", true)]
-#[case::session_maker(true, OrderSide::Buy, true, "0.000000", "0.000000", "4.000000", true)]
+#[case::maker_sell(
+    true,
+    OrderSide::Sell,
+    false,
+    "0.000000",
+    ("7.000000", "3.000000"),
+    true,
+    None
+)]
+#[case::session_taker(
+    false,
+    OrderSide::Buy,
+    true,
+    "0.050000",
+    ("0.000000", "4.000000"),
+    true,
+    Some(json!(["trade-recovery", "trade-recovery"]))
+)]
+#[case::session_maker(
+    true,
+    OrderSide::Buy,
+    true,
+    "0.000000",
+    ("0.000000", "4.000000"),
+    true,
+    Some(json!(["trade-recovery", "trade-recovery"]))
+)]
 #[case::in_window(
     false,
     OrderSide::Buy,
     false,
     "0.050000",
-    "7.000000",
-    "11.000000",
-    false
+    ("7.000000", "11.000000"),
+    false,
+    Some(json!([]))
 )]
 #[tokio::test]
 async fn test_generate_mass_status_recovers_open_order_history_before_completion(
@@ -2465,10 +2511,11 @@ async fn test_generate_mass_status_recovers_open_order_history_before_completion
     #[case] side: OrderSide,
     #[case] session: bool,
     #[case] commission: &str,
-    #[case] startup_qty: &str,
-    #[case] completed_qty: &str,
+    #[case] position_quantities: (&str, &str),
     #[case] pre_window: bool,
+    #[case] associations: Option<Value>,
 ) {
+    let (startup_qty, completed_qty) = position_quantities;
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
@@ -2481,7 +2528,13 @@ async fn test_generate_mass_status_recovers_open_order_history_before_completion
     order["size_matched"] = json!("4.000000");
     order["side"] = json!(side.to_string());
     order["created_at"] = json!(now - 10800);
-    order["associate_trades"] = json!(["trade-recovery", "trade-recovery"]);
+    let has_associations = associations
+        .as_ref()
+        .and_then(Value::as_array)
+        .is_some_and(|ids| !ids.is_empty());
+    let fields = order.as_object_mut().unwrap();
+    fields.remove("associate_trades");
+    fields.extend(associations.map(|ids| ("associate_trades".to_string(), ids)));
     let venue_order_id = order["id"].as_str().unwrap().to_string();
     let mut trades = recovery_trades_response(&venue_order_id, "4.000000", "0.5000");
     trades["data"][0]["match_time"] = json!(match_secs.to_string());
@@ -2494,6 +2547,21 @@ async fn test_generate_mass_status_recovers_open_order_history_before_completion
         });
         trades["data"][0]["maker_orders"][0]["side"] = json!(side.to_string());
         trades["data"][0]["maker_orders"][0]["matched_amount"] = json!("4.000000");
+    }
+
+    if pre_window {
+        let duplicate = trades["data"][0].clone();
+        let mut unrelated = duplicate.clone();
+        unrelated["id"] = json!("unrelated-history");
+        unrelated["taker_order_id"] = json!("unrelated-taker");
+        if maker {
+            unrelated["maker_orders"][0]["order_id"] = json!("unrelated-maker");
+        }
+
+        trades["data"]
+            .as_array_mut()
+            .unwrap()
+            .extend([duplicate, unrelated]);
     }
 
     *state.orders_response_override.lock().await = Some(json!({
@@ -2529,13 +2597,21 @@ async fn test_generate_mass_status_recovers_open_order_history_before_completion
     assert_eq!(queries.len(), if pre_window { 2 } else { 1 });
     assert!(queries[0].contains_key("after"));
 
-    if pre_window {
+    if pre_window && has_associations {
         assert_eq!(
             queries[1].get("id").map(String::as_str),
             Some("trade-recovery")
         );
         assert!(!queries[1].contains_key("after"));
         assert!(!queries[1].contains_key("before"));
+    } else if pre_window {
+        assert_eq!(queries[1]["market"], TEST_CONDITION_ID);
+        assert_eq!(queries[1]["after"], (now - 10801).to_string());
+        assert_eq!(
+            queries[1]["before"].parse::<u64>().unwrap(),
+            queries[0]["after"].parse::<u64>().unwrap() + 2,
+        );
+        assert!(!queries[1].contains_key("id"));
     }
 
     assert_eq!(mass_status.position_reports().is_empty(), session);
@@ -2545,6 +2621,14 @@ async fn test_generate_mass_status_recovers_open_order_history_before_completion
     );
     let old_fill =
         mass_status.fill_reports()[&VenueOrderId::from(venue_order_id.as_str())][0].clone();
+    assert_eq!(
+        old_fill.trade_id,
+        TradeId::from(if maker {
+            "trade-recovery-00000001"
+        } else {
+            "trade-recovery"
+        })
+    );
     assert_eq!(old_fill.order_side, side);
     assert_eq!(old_fill.last_qty, Quantity::from("4.000000"));
     assert_eq!(old_fill.last_px, Price::from("0.5000"));
@@ -2600,6 +2684,8 @@ async fn test_generate_mass_status_recovers_open_order_history_before_completion
         .await
         .unwrap()
         .unwrap();
+    assert!(replay.reports_complete());
+    assert_eq!(state.trade_queries.lock().await.len(), queries.len() + 1);
     let engine = Rc::new(RefCell::new(engine));
     let mut restarted = ExecutionManager::new(
         Rc::new(RefCell::new(VirtualClock::new())),
@@ -3225,6 +3311,10 @@ async fn test_generate_mass_status_preserves_cached_closed_lifecycle(
 #[case::unowned("unowned", "not owned")]
 #[case::invalid_time("invalid_time", "match_time")]
 #[case::contradiction("contradiction", "contradictory evidence")]
+#[case::historical_conflict(
+    "historical_conflict",
+    "historical trade trade-recovery conflicts with earlier trade evidence"
+)]
 #[case::request_failure("request_failure", "failed to recover associated trade trade-recovery")]
 #[case::zero_missing("zero_missing", "associated trade trade-recovery is missing")]
 #[case::zero_wrong_side("zero_wrong_side", "side SELL does not match known order side BUY")]
@@ -3248,7 +3338,10 @@ async fn test_generate_mass_status_rejects_invalid_associated_history(
         "0.0000"
     } else if fault.starts_with("positive_") {
         "1.0000"
-    } else if matches!(fault, "cumulative_undercount" | "cached_undercount") {
+    } else if matches!(
+        fault,
+        "cumulative_undercount" | "cached_undercount" | "historical_conflict"
+    ) {
         "5.0000"
     } else {
         "4.0000"
@@ -3298,6 +3391,13 @@ async fn test_generate_mass_status_rejects_invalid_associated_history(
             let mut duplicate = evidence["data"][0].clone();
             duplicate["size"] = json!("5.0000");
             evidence["data"].as_array_mut().unwrap().push(duplicate);
+        }
+        "historical_conflict" => {
+            state.trades_filter_after.store(true, Ordering::Release);
+            evidence["data"][0]["match_time"] = json!("1704067200");
+            let mut historical = evidence.clone();
+            historical["data"][0]["status"] = json!("FAILED");
+            *state.trades_response_override.lock().await = Some(historical);
         }
         "request_failure" => status = axum::http::StatusCode::BAD_REQUEST,
         _ => unreachable!(),
@@ -3419,7 +3519,11 @@ async fn test_generate_mass_status_associated_unsettled_trade_does_not_book_wall
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(state.trade_queries.lock().await.len(), 2);
+    assert_eq!(
+        state.trade_queries.lock().await.len(),
+        if zero_matched { 2 } else { 3 }
+    );
+    assert_eq!(mass.reports_complete(), zero_matched);
     let report = mass.order_reports()[&VenueOrderId::from(venue_order_id)].clone();
     assert_eq!(report.filled_qty, Quantity::from("0.0000"));
     assert_eq!(report.order_status, OrderStatus::Accepted);
@@ -3594,6 +3698,128 @@ async fn test_generate_mass_status_lookback_sets_report_window() {
 }
 
 #[rstest]
+#[case::settlement_progresses("progresses")]
+#[case::bulk_copy_conflicts("conflicts")]
+#[case::unlinked_copy_conflicts("unlinked_copy")]
+#[case::history_read_fails("unavailable")]
+#[case::history_has_invalid_timestamp("invalid_timestamp")]
+#[case::history_has_invalid_timestamp_and_fee("invalid_fee")]
+#[tokio::test]
+async fn test_generate_mass_status_handles_older_market_evidence(#[case] scenario: &str) {
+    let state = TestServerState::default();
+    let mut order = load_json("http_open_orders_page.json")["data"][0].clone();
+    order["size_matched"] = json!("4.0000");
+    let venue_order_id = order["id"].as_str().unwrap().to_string();
+    let mut confirmed = recovery_trades_response(&venue_order_id, "4.0000", "0.5000");
+    let mut window = json!({"data": [], "next_cursor": "LTE="});
+    let mut older_status = axum::http::StatusCode::OK;
+
+    match scenario {
+        "progresses" => {
+            order["associate_trades"] = json!(["trade-recovery"]);
+            let mut mined = confirmed.clone();
+            mined["data"][0]["status"] = json!("MINED");
+            mined["data"][0]["last_update"] = json!("2024-01-01T00:00:01Z");
+            mined["data"][0]["transaction_hash"] = Value::Null;
+            state
+                .trades_response_by_id
+                .lock()
+                .await
+                .insert("trade-recovery".to_string(), (older_status, mined));
+        }
+        "conflicts" => {
+            window = confirmed.clone();
+            window["data"][0]["status"] = json!("FAILED");
+        }
+        "unlinked_copy" => {
+            let mut unlinked = confirmed["data"][0].clone();
+            unlinked["taker_order_id"] =
+                json!("0x2222222222222222222222222222222222222222222222222222222222222222");
+            confirmed["data"].as_array_mut().unwrap().push(unlinked);
+        }
+        "unavailable" => older_status = axum::http::StatusCode::BAD_REQUEST,
+        "invalid_timestamp" => {
+            confirmed = recovery_trades_response(&venue_order_id, "1.0000", "0.5000");
+            let mut invalid = confirmed["data"][0].clone();
+            invalid["id"] = json!("trade-invalid-time");
+            invalid["size"] = json!("3.0000");
+            invalid["match_time"] = json!("invalid");
+            confirmed["data"].as_array_mut().unwrap().push(invalid);
+        }
+        "invalid_fee" => confirmed["data"][0]["match_time"] = json!("invalid"),
+        other => panic!("unexpected history scenario {other}"),
+    }
+
+    *state.orders_response_override.lock().await =
+        Some(json!({"data": [order], "next_cursor": "LTE="}));
+    *state.trades_response_override.lock().await = Some(window);
+    state
+        .trades_response_by_market
+        .lock()
+        .await
+        .insert(TEST_CONDITION_ID.to_string(), (older_status, confirmed));
+    let addr = start_mock_server(state.clone()).await;
+    let (mut client, _, cache) = create_test_execution_client(addr);
+    let instrument_id = InstrumentId::from("TEST-TOKEN.POLYMARKET");
+    add_instrument_to_cache_with_size_precision(&cache, instrument_id, 4);
+    if scenario == "invalid_fee" {
+        replace_fee_schedule(&cache, instrument_id, "-0.01", "1");
+    }
+
+    client.on_instrument(cache.borrow().instrument(&instrument_id).unwrap().clone());
+
+    let result = client.generate_mass_status(Some(60)).await;
+    let queries = state.trade_queries.lock().await;
+    assert_eq!(queries.len(), if scenario == "progresses" { 3 } else { 2 });
+    assert_eq!(queries.last().unwrap()["market"], TEST_CONDITION_ID);
+
+    if scenario == "invalid_fee" {
+        let error = result.unwrap_err();
+        assert!(format!("{error:#}").contains("fee rate must be non-negative"));
+        return;
+    }
+
+    if matches!(scenario, "conflicts" | "unlinked_copy") {
+        let error = result.unwrap_err();
+
+        let expected = if scenario == "conflicts" {
+            "historical trade trade-recovery conflicts with earlier trade evidence"
+        } else {
+            "provider trade trade-recovery repeats with contradictory evidence"
+        };
+
+        assert!(format!("{error:#}").contains(expected));
+        return;
+    }
+
+    let mass = result.unwrap().unwrap();
+    let venue_order_id = VenueOrderId::from(venue_order_id);
+    let orders = mass.order_reports();
+    let report = &orders[&venue_order_id];
+    let fills = mass.fill_reports();
+
+    if matches!(scenario, "progresses" | "invalid_timestamp") {
+        let complete = scenario == "progresses";
+        let qty = Quantity::from(if complete { "4.0000" } else { "1.0000" });
+        assert_eq!(mass.reports_complete(), complete);
+        assert_eq!(report.order_status, OrderStatus::PartiallyFilled);
+        assert_eq!(report.filled_qty, qty);
+        assert_eq!(fills[&venue_order_id].len(), 1);
+        assert_eq!(
+            fills[&venue_order_id][0].trade_id,
+            TradeId::from("trade-recovery")
+        );
+        assert_eq!(fills[&venue_order_id][0].last_qty, qty);
+        assert_eq!(fills[&venue_order_id][0].last_px, Price::from("0.5000"));
+    } else {
+        assert!(!mass.reports_complete());
+        assert_eq!(report.order_status, OrderStatus::Accepted);
+        assert_eq!(report.filled_qty, Quantity::from("0.0000"));
+        assert!(fills.is_empty());
+    }
+}
+
+#[rstest]
 #[case::observed(true)]
 #[case::unobserved(false)]
 #[tokio::test]
@@ -3643,7 +3869,7 @@ async fn test_generate_mass_status_lookback_keeps_open_order_filled_qty(#[case] 
         Quantity::from(if observed { "4.0000" } else { "0.0000" })
     );
     assert!(mass_status.lookback_start().is_some());
-    assert!(mass_status.reports_complete());
+    assert_eq!(mass_status.reports_complete(), observed);
 }
 
 #[rstest]
@@ -3715,6 +3941,7 @@ async fn test_startup_reconciliation_applies_closed_order_fills_with_commissions
         .duration_since(std::time::UNIX_EPOCH)
         .expect("system time after epoch")
         .as_secs();
+
     let closed_fills = [
         (
             "0xbuy1",
@@ -4056,6 +4283,7 @@ async fn test_startup_cancel_replace_recovers_exposure_and_successor(#[case] ret
         None,
         None,
     );
+
     state.single_order_request_gate.enable();
     engine.borrow().execute(TradingCommand::QueryOrder(query));
     wait_until_async(
@@ -5032,6 +5260,7 @@ async fn test_cached_order_does_not_conceal_unmapped_in_scope_history() {
         load_ids: Some(vec![instrument_id, unmapped_instrument_id]),
         ..Default::default()
     });
+
     let (mut client, _rx, cache) = create_test_execution_client_from_config(config);
     add_instrument_to_cache_with_size_precision(&cache, instrument_id, 4);
     let instrument = cache.borrow().instrument(&instrument_id).unwrap().clone();
@@ -5121,6 +5350,7 @@ async fn test_generate_mass_status_validates_owned_binding_before_lookback_time(
         load_ids: Some(vec![instrument_id]),
         ..Default::default()
     });
+
     let (mut client, _rx, cache) = create_test_execution_client_from_config(config);
     add_instrument_to_cache_with_size_precision(&cache, instrument_id, 4);
     let instrument = cache.borrow().instrument(&instrument_id).unwrap().clone();
@@ -5159,6 +5389,7 @@ async fn test_generate_mass_status_validates_owned_maker_binding_before_lookback
         load_ids: Some(vec![instrument_id]),
         ..Default::default()
     });
+
     let (mut client, _rx, cache) = create_test_execution_client_from_config(config);
     add_instrument_to_cache_with_size_precision(&cache, instrument_id, 4);
     let instrument = cache.borrow().instrument(&instrument_id).unwrap().clone();
@@ -5229,6 +5460,7 @@ async fn test_generate_mass_status_ignores_out_of_scope_unparsable_maker_trade()
         load_ids: Some(vec![instrument_id]),
         ..Default::default()
     });
+
     let (mut client, _rx, cache) = create_test_execution_client_from_config(config);
     add_instrument_to_cache_with_size_precision(&cache, instrument_id, 4);
     let instrument = cache.borrow().instrument(&instrument_id).unwrap().clone();
@@ -5281,6 +5513,7 @@ async fn test_generate_mass_status_ignores_loaded_out_of_scope_trade_before_vali
         load_ids: Some(vec![InstrumentId::from(OTHER_INSTRUMENT_ID)]),
         ..Default::default()
     });
+
     let (mut client, _rx, cache) = create_test_execution_client_from_config(config);
     add_instrument_to_cache_with_size_precision(&cache, loaded_instrument_id, 4);
     let instrument = cache
@@ -5338,6 +5571,7 @@ async fn test_generate_mass_status_applies_load_ids_to_all_report_types() {
         load_ids: Some(vec![InstrumentId::from(OTHER_INSTRUMENT_ID)]),
         ..Default::default()
     });
+
     let (mut client, _rx, cache) = create_test_execution_client_from_config(config);
     add_instrument_to_cache_with_size_precision(&cache, loaded_instrument_id, 4);
     let instrument = cache
@@ -5662,6 +5896,7 @@ async fn test_generate_mass_status_rejects_malformed_in_scope_unmapped_position(
         load_ids: Some(vec![position_instrument_id]),
         ..Default::default()
     });
+
     let (client, _rx, _cache) = create_test_execution_client_from_config(config);
 
     let error = client
@@ -5812,6 +6047,7 @@ async fn test_generate_mass_status_treats_condition_hex_case_as_same_load_scope(
         load_ids: Some(vec![configured_id]),
         ..Default::default()
     });
+
     let (client, _rx, _cache) = create_test_execution_client_from_config(config);
 
     let mass_status = client
@@ -5874,7 +6110,6 @@ async fn test_generate_fill_reports_scopes_venue_order_before_binding(#[case] tr
     let mut target = load_json("http_trade_report.json");
     target["market"] = json!(TEST_CONDITION_ID);
     target["trader_side"] = json!(trader_side);
-
     let (trades, contradiction_field) = if trader_side == "MAKER" {
         let mut target_leg = target["maker_orders"][0].clone();
         target_leg["owner"] = json!("00000000-0000-0000-0000-000000000001");
@@ -6316,6 +6551,7 @@ async fn test_generate_fill_reports_rejects_invalid_selected_identifiers(
     } else {
         vec![trade]
     };
+
     *state.trades_response_override.lock().await = Some(json!({
         "data": data,
         "next_cursor": "LTE=",
@@ -6534,6 +6770,7 @@ async fn test_generate_fill_reports_ignores_invalid_identifiers_on_unrelated_tar
         unrelated["taker_order_id"] = json!(unrelated_order_id);
         vec![target, unrelated]
     };
+
     *state.trades_response_override.lock().await = Some(json!({
         "data": trades,
         "next_cursor": "LTE=",
@@ -6686,6 +6923,7 @@ async fn test_generate_fill_reports_rejects_negative_selected_quantity(
     } else {
         invalid["size"] = json!("-1.0000");
     }
+
     trades["data"]
         .as_array_mut()
         .expect("trade page data array")
@@ -6798,6 +7036,7 @@ async fn test_generate_fill_reports_rejects_invalid_selected_price(
     } else {
         invalid["price"] = json!(price);
     }
+
     trades["data"]
         .as_array_mut()
         .expect("trade page data array")
@@ -6946,7 +7185,6 @@ async fn test_generate_fill_reports_rejects_known_target_order_side_contradictio
     trade["market"] = json!(TEST_CONDITION_ID);
     trade["taker_order_id"] = json!(target_order_id);
     trade["side"] = json!("SELL");
-
     for maker in trade["maker_orders"].as_array_mut().unwrap() {
         maker["side"] = json!("BUY");
     }
@@ -7010,7 +7248,6 @@ async fn test_generate_fill_reports_rejects_known_target_instrument_without_comm
     trade["market"] = json!(other_condition);
     trade["asset_id"] = json!(other_token);
     trade["taker_order_id"] = json!(target_order_id);
-
     for maker in trade["maker_orders"].as_array_mut().unwrap() {
         maker["asset_id"] = json!(other_token);
     }
@@ -7194,7 +7431,6 @@ async fn test_generate_fill_reports_rejects_target_order_on_wrong_loaded_instrum
         target["maker_orders"] = json!([leg]);
     } else {
         target["taker_order_id"] = json!(target_order_id);
-
         for maker in target["maker_orders"].as_array_mut().unwrap() {
             maker["asset_id"] = json!(other_token);
         }
@@ -7260,6 +7496,7 @@ async fn test_generate_fill_reports_drops_out_of_scope_unmapped_history() {
         load_ids: Some(vec![InstrumentId::from(OTHER_INSTRUMENT_ID)]),
         ..Default::default()
     });
+
     let (client, _rx, _cache) = create_test_execution_client_from_config(config);
 
     let reports = client
@@ -7371,10 +7608,12 @@ async fn test_commission_failure_errors_direct_mass_and_targeted_rest_requests()
         })
         .await
         .expect_err("direct fill request must fail as a unit");
+
     let mass_error = client
         .generate_mass_status(None)
         .await
         .expect_err("mass status must not omit the failed fill");
+
     let targeted_error = client
         .generate_order_status_report(&GenerateOrderStatusReport {
             command_id: UUID4::new(),
@@ -7499,6 +7738,7 @@ fn test_inferred_fill_commission_failure_defers_and_recovers_once(
         UnixNanos::from(4_000_000_000),
         None,
     );
+
     mass.add_order_reports(vec![report]);
 
     let snapshot = || {
@@ -7655,6 +7895,7 @@ async fn test_generate_position_status_reports_explicit_target_ignores_load_ids_
         load_ids: Some(vec![InstrumentId::from(OTHER_INSTRUMENT_ID)]),
         ..Default::default()
     });
+
     let (mut client, _rx, cache) = create_test_execution_client_from_config(config);
     add_instrument_to_cache_with_size_precision(&cache, instrument_id, 4);
     let instrument = cache.borrow().instrument(&instrument_id).unwrap().clone();
@@ -7754,6 +7995,7 @@ async fn test_generate_order_status_report_single_returns_report(
     add_instrument_to_cache_with_size_precision(&cache, instrument_id, 4);
     let instrument = cache.borrow().instrument(&instrument_id).unwrap().clone();
     client.on_instrument(instrument);
+
     let cmd = GenerateOrderStatusReport {
         command_id: UUID4::new(),
         ts_init: UnixNanos::default(),
@@ -7825,6 +8067,7 @@ async fn test_rest_order_reports_reject_invalid_generic_gtd_expiration(
         })
         .await
         .expect_err("venue-only GTD evidence requires a valid positive expiration");
+
     let plural_error = client
         .generate_order_status_reports(&GenerateOrderStatusReports {
             command_id: UUID4::new(),
@@ -7840,6 +8083,7 @@ async fn test_rest_order_reports_reject_invalid_generic_gtd_expiration(
         })
         .await
         .expect_err("plural GTD evidence requires a valid positive expiration");
+
     let bounded_mass_error = client
         .generate_mass_status(Some(60))
         .await
@@ -8306,8 +8550,10 @@ async fn test_limit_submit_normalizes_signed_quantity_for_reporting(#[case] side
             assert_eq!(updated.quantity.as_decimal(), dec!(23.45));
             assert!(!updated.is_quote_quantity);
         }
+
         cache.borrow_mut().update_order(&event).unwrap();
     }
+
     assert_eq!(
         cache
             .borrow()
@@ -8406,6 +8652,7 @@ async fn test_generate_order_status_report_rejects_ambiguous_client_bound_order_
     client.on_instrument(instrument);
     let client_order_id = ClientOrderId::from("O-AMBIGUOUS-AUTHORITY");
     let venue_order_id = VenueOrderId::from(venue_order_id_str);
+
     let mut cached_order = if order_type == OrderType::Market {
         make_market_order(
             client_order_id.as_str(),
@@ -8424,6 +8671,7 @@ async fn test_generate_order_status_report_rejects_ambiguous_client_bound_order_
             TimeInForce::Gtc,
         )
     };
+
     cache
         .borrow_mut()
         .add_order(cached_order.clone(), None, None, false)
@@ -8617,6 +8865,7 @@ async fn test_generate_order_status_report_validates_pending_trade_side(
         .add_order(order.clone(), None, None, false)
         .unwrap();
     submit_and_accept_order(&cache, &mut order, venue_order_id_str);
+
     let cmd = GenerateOrderStatusReport {
         command_id: UUID4::new(),
         ts_init: UnixNanos::default(),
@@ -8697,6 +8946,7 @@ async fn test_generate_order_status_report_rejects_invalid_pending_target_values
     client.on_instrument(instrument);
     let venue_order_id = VenueOrderId::from(venue_order_id_str);
     let client_order_id = ClientOrderId::from("O-RECOVERY-PENDING-VALUES");
+
     let mut order = make_limit_order(
         client_order_id.as_str(),
         instrument_id,
@@ -8710,6 +8960,7 @@ async fn test_generate_order_status_report_rejects_invalid_pending_target_values
         false,
         TimeInForce::Gtc,
     );
+
     cache
         .borrow_mut()
         .add_order(order.clone(), None, None, false)
@@ -8941,9 +9192,11 @@ async fn test_generate_order_status_report_validates_all_target_evidence_before_
     contradictory["status"] = json!(status);
     contradictory["market"] =
         json!("0x3333333333333333333333333333333333333333333333333333333333333333");
+
     if !target_contradiction {
         contradictory["taker_order_id"] = json!(unrelated_order_id);
     }
+
     trades["data"].as_array_mut().unwrap().push(contradictory);
     *state.trades_response_override.lock().await = Some(trades);
     let addr = start_mock_server(state).await;
@@ -9163,6 +9416,7 @@ async fn test_generate_active_order_report_scopes_confirmed_rest_fill_by_venue_o
         .add_order(cached_order.clone(), None, None, false)
         .unwrap();
     submit_and_accept_order(&cache, &mut cached_order, venue_order_id_str);
+
     let cmd = GenerateOrderStatusReport {
         command_id: UUID4::new(),
         ts_init: UnixNanos::default(),
@@ -9200,6 +9454,7 @@ async fn test_generate_active_order_report_rejects_target_fill_contradiction(
     order["original_size"] = Value::String("10.0000".to_string());
     order["size_matched"] = Value::String("10.0000".to_string());
     *state.single_order_response.lock().await = Some(order);
+
     let mut trades = if wrong_side {
         recovery_trades_response(venue_order_id_str, "10.0000", "0.5000")
     } else {
@@ -9234,6 +9489,7 @@ async fn test_generate_active_order_report_rejects_target_fill_contradiction(
         .add_order(cached_order.clone(), None, None, false)
         .unwrap();
     submit_and_accept_order(&cache, &mut cached_order, venue_order_id_str);
+
     let cmd = GenerateOrderStatusReport {
         command_id: UUID4::new(),
         ts_init: UnixNanos::default(),
@@ -9831,6 +10087,7 @@ async fn test_generate_order_status_report_returns_none_without_cached_order() {
 
     let venue_order_id =
         VenueOrderId::from("0xnocache000000000000000000000000000000000000000000000000000000ff");
+
     let cmd = GenerateOrderStatusReport {
         command_id: UUID4::new(),
         ts_init: UnixNanos::default(),
@@ -10399,6 +10656,7 @@ async fn test_modify_order_cancel_replace_uses_final_fills_and_rotates_venue_id(
     }
 
     let updated_event = assert_order_event(recv_execution_event(&mut rx).await, "Updated");
+
     let OrderEventAny::Updated(updated) = &updated_event else {
         unreachable!("assert_order_event checked the variant")
     };
@@ -10480,6 +10738,7 @@ async fn test_modify_order_cancel_replace_uses_final_fills_and_rotates_venue_id(
     }
 
     let final_updated_event = assert_order_event(recv_execution_event(&mut rx).await, "Updated");
+
     let OrderEventAny::Updated(updated) = &final_updated_event else {
         unreachable!("assert_order_event checked the variant")
     };
@@ -10534,6 +10793,7 @@ async fn test_modify_order_cancel_replace_uses_final_fills_and_rotates_venue_id(
         "1.0000",
         "0.7000",
     ));
+
     let report = client
         .generate_order_status_report(&GenerateOrderStatusReport {
             command_id: UUID4::new(),
@@ -10548,6 +10808,7 @@ async fn test_modify_order_cancel_replace_uses_final_fills_and_rotates_venue_id(
         .await
         .unwrap()
         .expect("current replacement leg should reconcile");
+
     assert_eq!(report.quantity, Quantity::from("15.0000"));
     assert_eq!(report.filled_qty, Quantity::from("6.0000"));
 }
@@ -10634,9 +10895,11 @@ async fn test_modify_order_replacement_size_accounts_for_fill_void(
         Some(AccountId::from("POLYMARKET-001")),
     );
     cache.borrow_mut().update_order(&filled_event).unwrap();
+
     let OrderEventAny::Filled(fill) = &filled_event else {
         unreachable!("TestOrderEventStubs::filled always returns Filled")
     };
+
     let fill_voided = OrderFillVoidedSpec::builder()
         .trader_id(fill.trader_id)
         .strategy_id(fill.strategy_id)
@@ -10688,9 +10951,11 @@ async fn test_modify_order_replacement_size_accounts_for_fill_void(
     }
 
     let updated_event = assert_order_event(recv_execution_event(&mut rx).await, "Updated");
+
     let OrderEventAny::Updated(updated) = &updated_event else {
         unreachable!("assert_order_event checked the variant")
     };
+
     assert_eq!(updated.quantity, Quantity::from(target_quantity));
 
     let request = state.last_body.lock().await.clone().expect("order request");
@@ -10776,9 +11041,11 @@ async fn test_modify_order_twice_after_fill_void_replaces_order() {
         Some(AccountId::from("POLYMARKET-001")),
     );
     cache.borrow_mut().update_order(&filled_event).unwrap();
+
     let OrderEventAny::Filled(fill) = &filled_event else {
         unreachable!("TestOrderEventStubs::filled always returns Filled")
     };
+
     let fill_voided = OrderFillVoidedSpec::builder()
         .trader_id(fill.trader_id)
         .strategy_id(fill.strategy_id)
@@ -10815,10 +11082,13 @@ async fn test_modify_order_twice_after_fill_void_replaces_order() {
         }
         other => panic!("Expected reconciled fill report, was {other:?}"),
     }
+
     let first_update = assert_order_event(recv_execution_event(&mut rx).await, "Updated");
+
     let OrderEventAny::Updated(updated) = &first_update else {
         unreachable!("assert_order_event checked the variant")
     };
+
     assert_eq!(updated.quantity, Quantity::from("12.0000"));
     let replacement_venue_order_id = updated.venue_order_id.expect("replacement venue order ID");
     cache.borrow_mut().update_order(&first_update).unwrap();
@@ -10845,9 +11115,11 @@ async fn test_modify_order_twice_after_fill_void_replaces_order() {
         .unwrap();
 
     let second_update = assert_order_event(recv_execution_event(&mut rx).await, "Updated");
+
     let OrderEventAny::Updated(updated) = &second_update else {
         unreachable!("assert_order_event checked the variant")
     };
+
     assert_eq!(updated.quantity, Quantity::from("14.0000"));
     assert_ne!(updated.venue_order_id, Some(replacement_venue_order_id));
 
@@ -10914,9 +11186,11 @@ async fn test_modify_order_waits_for_canceled_status_before_replacing() {
     client.modify_order(modify_cmd).unwrap();
 
     let updated = assert_order_event(recv_execution_event(&mut rx).await, "Updated");
+
     let OrderEventAny::Updated(updated) = updated else {
         unreachable!("assert_order_event checked the variant")
     };
+
     assert_eq!(updated.client_order_id, order.client_order_id());
     assert_ne!(
         updated.venue_order_id,
@@ -10925,6 +11199,154 @@ async fn test_modify_order_waits_for_canceled_status_before_replacing() {
     assert_eq!(updated.quantity, Quantity::from("12.0000"));
     assert_eq!(state.single_order_get_count.load(Ordering::Acquire), 2);
     assert_eq!(*state.order_post_count.lock().await, 1);
+    assert_no_execution_event(&mut rx).await;
+}
+
+enum CancelStatusReply {
+    Missing,
+    Live,
+    WrongOrder,
+    HttpError,
+}
+
+#[rstest]
+#[case::missing(
+    CancelStatusReply::Missing,
+    2,
+    "Canceled order is unavailable for final fill reconciliation"
+)]
+#[case::nonterminal(
+    CancelStatusReply::Live,
+    2,
+    "Canceled order reconciliation returned Accepted; replacement not submitted"
+)]
+#[case::wrong_order(
+    CancelStatusReply::WrongOrder,
+    1,
+    "Canceled order reconciliation failed: provider venue order 0xwrong-order does not match requested venue order 0xmodify-unverified-cancel"
+)]
+#[case::lookup_error(
+    CancelStatusReply::HttpError,
+    1,
+    "Failed to reconcile canceled order: Failed to fetch order status: HTTP error 400: order lookup failed"
+)]
+#[tokio::test]
+async fn test_modify_order_rejects_unverified_terminal_status(
+    #[case] reply: CancelStatusReply,
+    #[case] expected_lookups: usize,
+    #[case] expected_reason: &str,
+) {
+    let state = TestServerState::default();
+    state.single_order_request_gate.enable();
+    let old_venue_order_id = "0xmodify-unverified-cancel";
+    *state.cancel_response.lock().await = Some(json!({
+        "canceled": [old_venue_order_id],
+        "not_canceled": {}
+    }));
+
+    let response = match reply {
+        CancelStatusReply::Missing => Value::Null,
+        CancelStatusReply::Live => {
+            let mut order =
+                canceled_order_response(old_venue_order_id, "10.0000", "0.0000", "0.5000");
+            order["status"] = json!("LIVE");
+            order
+        }
+        CancelStatusReply::WrongOrder => {
+            canceled_order_response("0xwrong-order", "10.0000", "0.0000", "0.5000")
+        }
+        CancelStatusReply::HttpError => {
+            state
+                .single_order_response_statuses
+                .lock()
+                .await
+                .push_back(StatusCode::BAD_REQUEST);
+            Value::Null
+        }
+    };
+
+    *state.single_order_response.lock().await = Some(response);
+
+    let addr = start_mock_server(state.clone()).await;
+    let mut config = create_test_exec_config_with_retries(addr, 1);
+    config.http_timeout_secs = 30;
+    let (mut client, mut rx, cache) = create_test_execution_client_from_config(config);
+    client.start().unwrap();
+
+    let instrument_id = InstrumentId::from("TEST-TOKEN.POLYMARKET");
+    add_instrument_to_cache_with_size_precision(&cache, instrument_id, 4);
+    let quantity = Quantity::from("10.0000");
+    let mut order = make_limit_order_at_price_and_quantity(
+        "O-MODIFY-UNVERIFIED-CANCEL",
+        instrument_id,
+        OrderSide::Buy,
+        false,
+        false,
+        false,
+        TimeInForce::Gtc,
+        Price::from("0.5000"),
+        quantity,
+    );
+    cache
+        .borrow_mut()
+        .add_order(order.clone(), None, None, false)
+        .unwrap();
+    submit_and_accept_order(&cache, &mut order, old_venue_order_id);
+
+    let venue_order_id = Some(VenueOrderId::from(old_venue_order_id));
+    let modify_cmd = make_modify_cmd(
+        "O-MODIFY-UNVERIFIED-CANCEL",
+        instrument_id,
+        Some(Quantity::from("12.0000")),
+        None,
+    );
+    let cause = modify_cmd.command_id;
+    mark_order_pending_update(&cache, &mut order, cause);
+
+    client.modify_order(modify_cmd).unwrap();
+
+    let status_path = format!("/data/order/{old_venue_order_id}");
+
+    for lookup in 1..=expected_lookups {
+        wait_until_async(
+            || async { state.single_order_request_gate.started() == lookup },
+            Duration::from_secs(5),
+        )
+        .await;
+        assert_eq!(*state.last_path.lock().await, status_path);
+        state.single_order_request_gate.release();
+    }
+
+    let rejected = assert_order_event(recv_execution_event(&mut rx).await, "ModifyRejected");
+
+    let OrderEventAny::ModifyRejected(event) = &rejected else {
+        unreachable!("assert_order_event checked the variant");
+    };
+
+    assert_eq!(event.client_order_id, order.client_order_id());
+    assert_eq!(event.instrument_id, instrument_id);
+    assert_eq!(event.venue_order_id, venue_order_id);
+    assert_eq!(event.causation_id, Some(cause));
+    assert_eq!(event.reason.as_str(), expected_reason);
+    cache.borrow_mut().update_order(&rejected).unwrap();
+
+    let canceled = assert_order_event(recv_execution_event(&mut rx).await, "Canceled");
+    let order = cache.borrow_mut().update_order(&canceled).unwrap();
+
+    assert_eq!(order.status(), OrderStatus::Canceled);
+    assert_eq!(order.venue_order_id(), venue_order_id);
+    assert_eq!(order.quantity(), quantity);
+    assert_eq!(order.filled_qty(), Quantity::from("0.0000"));
+    assert_eq!(*state.cancel_delete_count.lock().await, 1);
+    assert_eq!(
+        *state.last_body.lock().await,
+        Some(json!({"orderID": old_venue_order_id}))
+    );
+    assert_eq!(
+        state.single_order_get_count.load(Ordering::Acquire),
+        expected_lookups
+    );
+    assert_eq!(*state.order_post_count.lock().await, 0);
     assert_no_execution_event(&mut rx).await;
 }
 
@@ -11006,6 +11428,7 @@ async fn test_cancel_order_before_replacement_preserves_pending_cancel_through_m
         false,
         order.venue_order_id(),
     );
+
     order = cache
         .borrow_mut()
         .update_order(&OrderEventAny::PendingCancel(pending_cancel))
@@ -11355,6 +11778,7 @@ async fn test_cancel_order_uses_replacement_before_cache_update(#[case] during_s
         Duration::from_secs(5),
     )
     .await;
+
     assert_eq!(*state.cancel_delete_count.lock().await, 2);
     assert_eq!(
         state
@@ -11375,6 +11799,7 @@ async fn test_cancel_order_uses_replacement_before_cache_update(#[case] during_s
     let OrderEventAny::Updated(updated) = updated else {
         unreachable!("assert_order_event checked the variant")
     };
+
     assert_eq!(
         updated.venue_order_id,
         Some(VenueOrderId::from(replacement_venue_order_id.as_str()))
@@ -11612,9 +12037,11 @@ async fn test_modify_order_definitive_replacement_failure_closes_canceled_order(
     assert_eq!(order.status(), OrderStatus::Accepted);
 
     let canceled_event = assert_order_event(recv_execution_event(&mut rx).await, "Canceled");
+
     let OrderEventAny::Canceled(canceled) = &canceled_event else {
         unreachable!("assert_order_event checked the variant")
     };
+
     order = cache.borrow_mut().update_order(&canceled_event).unwrap();
 
     assert_eq!(
@@ -11701,6 +12128,7 @@ async fn test_modify_order_ambiguous_replacement_is_recovered_by_order_reconcili
         Duration::from_secs(5),
     )
     .await;
+
     let open_order_ids = state.open_order_ids.lock().await.clone();
     assert_eq!(open_order_ids.len(), 1);
     assert!(!open_order_ids.contains(old_venue_order_id));
@@ -11739,6 +12167,7 @@ async fn test_modify_order_ambiguous_replacement_is_recovered_by_order_reconcili
         "data": [old_leg, replacement],
         "next_cursor": "LTE=",
     }));
+
     let reports = client
         .generate_order_status_reports(&GenerateOrderStatusReports {
             command_id: UUID4::new(),
@@ -11756,6 +12185,7 @@ async fn test_modify_order_ambiguous_replacement_is_recovered_by_order_reconcili
         .unwrap();
 
     let updated_event = assert_order_event(recv_execution_event(&mut rx).await, "Updated");
+
     let OrderEventAny::Updated(updated) = &updated_event else {
         unreachable!("assert_order_event checked the variant")
     };
@@ -11782,6 +12212,7 @@ async fn test_modify_order_ambiguous_replacement_is_recovered_by_order_reconcili
         Duration::from_secs(5),
     )
     .await;
+
     assert_eq!(
         state
             .last_body
@@ -11879,9 +12310,11 @@ async fn test_modify_order_ambiguous_replacement_after_fill_void_reconciles_leg(
         );
         order = cache.borrow_mut().update_order(&filled).unwrap();
     }
+
     let Some(OrderEventAny::Filled(fill)) = order.events().last().copied() else {
         panic!("expected the failed trade's fill");
     };
+
     let fill_voided = OrderFillVoidedSpec::builder()
         .trader_id(fill.trader_id)
         .strategy_id(fill.strategy_id)
@@ -11922,6 +12355,7 @@ async fn test_modify_order_ambiguous_replacement_after_fill_void_reconciles_leg(
         Duration::from_secs(5),
     )
     .await;
+
     let open_order_ids = state.open_order_ids.lock().await.clone();
     assert!(!open_order_ids.contains(old_venue_order_id));
     let replacement_venue_order_id = open_order_ids.into_iter().next().unwrap();
@@ -11934,6 +12368,7 @@ async fn test_modify_order_ambiguous_replacement_after_fill_void_reconciles_leg(
         }
         other => panic!("Expected reconciled fill report, was {other:?}"),
     }
+
     assert_no_execution_event(&mut rx).await;
 
     let old_leg = canceled_order_response(old_venue_order_id, "10.0000", "3.0000", "0.5000");
@@ -11959,11 +12394,13 @@ async fn test_modify_order_ambiguous_replacement_after_fill_void_reconciles_leg(
             .unwrap()
             .push(replacement_trade["data"][0].clone());
     }
+
     *state.trades_response_override.lock().await = Some(trades);
     *state.orders_response_override.lock().await = Some(json!({
         "data": [old_leg, replacement],
         "next_cursor": "LTE=",
     }));
+
     let generate = GenerateOrderStatusReports {
         command_id: UUID4::new(),
         ts_init: UnixNanos::default(),
@@ -11976,15 +12413,18 @@ async fn test_modify_order_ambiguous_replacement_after_fill_void_reconciles_leg(
         correlation_id: None,
         causation_id: None,
     };
+
     let reports = client
         .generate_order_status_reports(&generate)
         .await
         .unwrap();
 
     let updated_event = assert_order_event(recv_execution_event(&mut rx).await, "Updated");
+
     let OrderEventAny::Updated(updated) = &updated_event else {
         unreachable!("assert_order_event checked the variant")
     };
+
     assert_eq!(updated.quantity, Quantity::from("12.0000"));
     assert_eq!(reports.len(), 1);
     assert_eq!(reports[0].quantity, Quantity::from("12.0000"));
@@ -12108,10 +12548,12 @@ async fn test_modify_order_suppresses_old_leg_rest_cancel_during_replacement_sub
         Duration::from_secs(5),
     )
     .await;
+
     let query_event = tokio::time::timeout(Duration::from_millis(100), rx.recv()).await;
 
     state.order_request_gate.release();
     let updated = assert_order_event(recv_execution_event(&mut rx).await, "Updated");
+
     let OrderEventAny::Updated(updated) = updated else {
         unreachable!("assert_order_event checked the variant")
     };
@@ -12198,6 +12640,7 @@ async fn test_modify_order_ambiguous_terminal_replacement_is_recovered_by_order_
         Duration::from_secs(5),
     )
     .await;
+
     let replacement_venue_order_id = state
         .open_order_ids
         .lock()
@@ -12220,6 +12663,7 @@ async fn test_modify_order_ambiguous_terminal_replacement_is_recovered_by_order_
         "data": [],
         "next_cursor": "LTE=",
     }));
+
     *state.trades_response_override.lock().await = if venue_filled == "0.0000" {
         Some(json!({"data": [], "next_cursor": "LTE="}))
     } else {
@@ -12248,6 +12692,7 @@ async fn test_modify_order_ambiguous_terminal_replacement_is_recovered_by_order_
         .unwrap();
 
     let updated = assert_order_event(recv_execution_event(&mut rx).await, "Updated");
+
     let OrderEventAny::Updated(updated) = updated else {
         unreachable!("assert_order_event checked the variant")
     };
@@ -12372,7 +12817,6 @@ async fn test_modify_order_guard_rejects_without_venue_requests(
     client.start().unwrap();
     add_test_account_to_cache(&cache, AccountId::from("POLYMARKET-001"));
     let instrument_id = InstrumentId::from("TEST-TOKEN.POLYMARKET");
-
     if !matches!(guard, ModifyGuard::InstrumentNotCached) {
         add_instrument_to_cache_with_tick(&cache, instrument_id, "0.01", 0);
     }
@@ -12460,6 +12904,7 @@ async fn test_modify_order_guard_rejects_without_venue_requests(
             let OrderEventAny::Filled(fill) = &fill else {
                 unreachable!("TestOrderEventStubs::filled always returns Filled")
             };
+
             let fill_voided = OrderFillVoidedSpec::builder()
                 .trader_id(fill.trader_id)
                 .strategy_id(fill.strategy_id)
@@ -12494,7 +12939,6 @@ async fn test_modify_order_guard_rejects_without_venue_requests(
     };
 
     let mut cmd = make_modify_cmd(client_order_id, instrument_id, quantity, price);
-
     match guard {
         ModifyGuard::TriggerPrice => cmd.trigger_price = Some(Price::from("0.4500")),
         ModifyGuard::VenueOrderIdMismatch => {
@@ -12569,7 +13013,6 @@ async fn test_modify_order_market_minimum_rejects_without_cancel(
         .add_order(order.clone(), None, None, false)
         .unwrap();
     submit_and_accept_order(&cache, &mut order, venue_order_id);
-
     if let Some(filled) = filled {
         let instrument = cache.borrow().instrument(&instrument_id).unwrap().clone();
         let fill = TestOrderEventStubs::filled(
@@ -12685,6 +13128,7 @@ async fn test_modify_order_fill_during_cancel_below_market_minimum_is_not_submit
         }
         other => panic!("Expected reconciled fill report, was {other:?}"),
     }
+
     let rejected = assert_order_event(recv_execution_event(&mut rx).await, "ModifyRejected");
     assert_eq!(
         order_event_reason(&rejected),
@@ -12754,9 +13198,11 @@ async fn test_modify_order_at_market_minimum_submits_replacement() {
         .unwrap();
 
     let updated = assert_order_event(recv_execution_event(&mut rx).await, "Updated");
+
     let OrderEventAny::Updated(updated) = updated else {
         unreachable!("assert_order_event checked the variant")
     };
+
     assert_eq!(updated.quantity, Quantity::from("5.0000"));
     assert_eq!(updated.price, Some(Price::from("0.6000")));
     assert_ne!(
@@ -13285,7 +13731,8 @@ async fn test_submit_market_order_buy_quote_to_base_conversion() {
     // Book with a single ask at 0.50 so crossing price is exactly 0.50
     *state.book_response.lock().await = Some(json!({
         "bids": [{"price": "0.48", "size": "100.00"}],
-        "asks": [{"price": "0.50", "size": "100.00"}]
+        "asks": [{"price": "0.50", "size": "100.00"}],
+        "tick_size": "0.0001"
     }));
     let addr = start_mock_server(state.clone()).await;
     let (mut client, mut rx, cache) = create_test_execution_client(addr);
@@ -13354,7 +13801,8 @@ async fn test_submit_market_order_normalizes_crossing_price_before_signing(
     *state.order_response.lock().await = Some(constructed_order_response("live"));
     *state.book_response.lock().await = Some(json!({
         "bids": [{"price": crossing_price, "size": "100.00"}],
-        "asks": [{"price": crossing_price, "size": "100.00"}]
+        "asks": [{"price": crossing_price, "size": "100.00"}],
+        "tick_size": tick_size
     }));
     let addr = start_mock_server(state.clone()).await;
     let (mut client, mut rx, cache) = create_test_execution_client(addr);
@@ -13376,6 +13824,7 @@ async fn test_submit_market_order_normalizes_crossing_price_before_signing(
     if side == OrderSide::Buy {
         assert_order_event(recv_execution_event(&mut rx).await, "Updated");
     }
+
     assert_order_event(recv_execution_event(&mut rx).await, "Accepted");
 
     assert_eq!(*state.order_post_count.lock().await, 1);
@@ -13392,13 +13841,244 @@ async fn test_submit_market_order_normalizes_crossing_price_before_signing(
 }
 
 #[rstest]
+#[case::buy(OrderSide::Buy, true, "10000000", "19801980")]
+#[case::sell(OrderSide::Sell, false, "10000000", "5050000")]
+#[tokio::test]
+async fn test_submit_market_order_signs_book_tick_not_cached_tick(
+    #[case] side: OrderSide,
+    #[case] quote_quantity: bool,
+    #[case] expected_maker_amount: &str,
+    #[case] expected_taker_amount: &str,
+) {
+    let state = TestServerState::default();
+    *state.order_response.lock().await = Some(constructed_order_response("live"));
+    *state.book_response.lock().await = Some(json!({
+        "bids": [{"price": "0.505", "size": "100.00"}],
+        "asks": [{"price": "0.505", "size": "100.00"}],
+        "tick_size": "0.001"
+    }));
+    let addr = start_mock_server(state.clone()).await;
+    let (mut client, mut rx, cache) = create_test_execution_client(addr);
+    client.start().unwrap();
+
+    let instrument_id = InstrumentId::from("TEST-TOKEN-STALE-TICK.POLYMARKET");
+    add_instrument_to_cache_with_tick(&cache, instrument_id, "0.01", 2);
+    let order = make_market_order("O-MKT-STALE-TICK", instrument_id, side, quote_quantity);
+    cache
+        .borrow_mut()
+        .add_order(order.clone(), None, None, false)
+        .unwrap();
+
+    client
+        .submit_order(make_submit_cmd(&order, instrument_id))
+        .unwrap();
+
+    assert_order_event(recv_execution_event(&mut rx).await, "Submitted");
+    if side == OrderSide::Buy {
+        assert_order_event(recv_execution_event(&mut rx).await, "Updated");
+    }
+
+    assert_order_event(recv_execution_event(&mut rx).await, "Accepted");
+
+    let body = state.last_body.lock().await.clone().unwrap();
+    let signed_order = body.get("order").unwrap();
+    assert_eq!(
+        signed_order.get("makerAmount").and_then(Value::as_str),
+        Some(expected_maker_amount),
+    );
+    assert_eq!(
+        signed_order.get("takerAmount").and_then(Value::as_str),
+        Some(expected_taker_amount),
+    );
+}
+
+#[rstest]
+#[case::free(None, "9340000", "11675000")]
+#[case::reserved(Some(OrderStatus::Accepted), "7470000", "9337500")]
+#[case::unsettled(Some(OrderStatus::Filled), "7470000", "9337500")]
+#[tokio::test]
+async fn test_submit_market_buy_two_price_book_signs_fee_bound(
+    #[case] earlier_order_status: Option<OrderStatus>,
+    #[case] expected_maker_amount: &str,
+    #[case] expected_taker_amount: &str,
+) {
+    let state = TestServerState::default();
+    state.balance_response.lock().await["balance"] = Value::String("10000000".to_string());
+    *state.order_response.lock().await = Some(constructed_order_response("live"));
+    *state.book_response.lock().await = Some(json!({
+        "bids": [{"price": "0.10", "size": "100.00"}],
+        "asks": [
+            {"price": "0.20", "size": "25.00"},
+            {"price": "0.80", "size": "100.00"}
+        ],
+        "tick_size": "0.01"
+    }));
+    let addr = start_mock_server(state.clone()).await;
+    let registry = SocketReconnectRegistry::default();
+    let (mut client, mut rx, cache) = registry.scope(|| create_test_execution_client(addr));
+    let account_id = client.account_id();
+    add_test_account_to_cache(&cache, account_id);
+    let instrument_id = InstrumentId::from("TEST-TOKEN-TWO-PRICE.POLYMARKET");
+    add_instrument_to_cache_with_tick_and_taker_fee(&cache, instrument_id, "0.01", 2, dec!(0.07));
+    client.start().unwrap();
+    client.connect().await.unwrap();
+    assert!(matches!(
+        recv_execution_event(&mut rx).await,
+        ExecutionEvent::Account(_)
+    ));
+
+    if let Some(status) = earlier_order_status {
+        let limit_order = make_limit_order_at_price_and_quantity(
+            "O-LIMIT-2-PUSD",
+            instrument_id,
+            OrderSide::Buy,
+            true,
+            false,
+            false,
+            TimeInForce::Gtc,
+            Price::from("0.50"),
+            Quantity::from("4"),
+        );
+        cache
+            .borrow_mut()
+            .add_order(limit_order.clone(), None, None, false)
+            .unwrap();
+        let submitted = TestOrderEventStubs::submitted(&limit_order, account_id);
+        cache.borrow_mut().update_order(&submitted).unwrap();
+        let accepted =
+            TestOrderEventStubs::accepted(&limit_order, account_id, VenueOrderId::from("V-LIMIT"));
+        let limit_order = cache.borrow_mut().update_order(&accepted).unwrap();
+        let topic = msgbus::switchboard::get_event_order_topic(limit_order.strategy_id());
+        msgbus::publish_order_event(topic, &accepted);
+
+        if status == OrderStatus::Filled {
+            let instrument = cache.borrow().instrument(&instrument_id).unwrap().clone();
+            let filled = TestOrderEventStubs::filled(
+                &limit_order,
+                &instrument,
+                Some(TradeId::from("UNSETTLED-BUY")),
+                None,
+                Some(Price::from("0.50")),
+                Some(Quantity::from("4")),
+                Some(LiquiditySide::Maker),
+                Some(Money::from("0 pUSD")),
+                Some(UnixNanos::from(1_u64)),
+                Some(account_id),
+            );
+            cache.borrow_mut().update_order(&filled).unwrap();
+            msgbus::publish_order_event(topic, &filled);
+        }
+    }
+
+    let order =
+        make_market_order_with_quantity("O-MKT-TWO-PRICE", instrument_id, Quantity::from("10"));
+    cache
+        .borrow_mut()
+        .add_order(order.clone(), None, None, false)
+        .unwrap();
+
+    client
+        .submit_order(make_submit_cmd(&order, instrument_id))
+        .unwrap();
+
+    assert_order_event(recv_execution_event(&mut rx).await, "Submitted");
+    assert_order_event(recv_execution_event(&mut rx).await, "Updated");
+    assert_order_event(recv_execution_event(&mut rx).await, "Accepted");
+
+    let body = state.last_body.lock().await.clone().unwrap();
+    let signed_order = body.get("order").unwrap();
+    assert_eq!(
+        signed_order.get("makerAmount").and_then(Value::as_str),
+        Some(expected_maker_amount),
+    );
+    assert_eq!(
+        signed_order.get("takerAmount").and_then(Value::as_str),
+        Some(expected_taker_amount),
+    );
+    client.disconnect().await.unwrap();
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_submit_market_buy_retries_balance_after_account_refresh() {
+    let state = TestServerState::default();
+    state.balance_response.lock().await["balance"] = json!("10000000");
+    *state.order_response.lock().await = Some(constructed_order_response("live"));
+    *state.book_response.lock().await = Some(json!({
+        "bids": [],
+        "asks": [{"price": "0.80", "size": "100.00"}],
+        "tick_size": "0.01"
+    }));
+    let addr = start_mock_server(state.clone()).await;
+    let (mut client, mut rx, cache) = create_test_execution_client(addr);
+    client.start().unwrap();
+
+    let instrument_id = InstrumentId::from("TEST-TOKEN-BALANCE-REFRESH.POLYMARKET");
+    add_instrument_to_cache_with_tick_and_taker_fee(&cache, instrument_id, "0.01", 2, dec!(0.07));
+    let order = make_market_order_with_quantity(
+        "O-MKT-BALANCE-REFRESH",
+        instrument_id,
+        Quantity::from("10"),
+    );
+    cache
+        .borrow_mut()
+        .add_order(order.clone(), None, None, false)
+        .unwrap();
+
+    let gate = &state.balance_response_gate;
+    gate.enable();
+    client
+        .submit_order(make_submit_cmd(&order, instrument_id))
+        .unwrap();
+    wait_until_async(|| async { gate.started() == 1 }, Duration::from_secs(5)).await;
+
+    state.balance_response.lock().await["balance"] = json!("8000000");
+    gate.disable();
+    client
+        .query_account(QueryAccount::new(
+            order.trader_id(),
+            Some(*POLYMARKET_CLIENT_ID),
+            client.account_id(),
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+            None,
+        ))
+        .unwrap();
+
+    let ExecutionEvent::Account(account) = recv_execution_event(&mut rx).await else {
+        panic!("Expected account refresh before releasing the older balance reply");
+    };
+
+    gate.release();
+
+    assert_order_event(recv_execution_event(&mut rx).await, "Submitted");
+    assert_order_event(recv_execution_event(&mut rx).await, "Updated");
+    assert_order_event(recv_execution_event(&mut rx).await, "Accepted");
+
+    assert_eq!(
+        account.balances,
+        [AccountBalance::new(
+            Money::from("8 pUSD"),
+            Money::from("0 pUSD"),
+            Money::from("8 pUSD"),
+        )]
+    );
+    let body = state.last_body.lock().await.clone().unwrap();
+    let signed_order = body.get("order").unwrap();
+    assert_eq!(signed_order["makerAmount"].as_str(), Some("7470000"));
+    assert_eq!(signed_order["takerAmount"].as_str(), Some("9337500"));
+}
+
+#[rstest]
 #[tokio::test]
 async fn test_submit_market_buy_uses_normalized_price_for_fee_adjustment() {
     let state = TestServerState::default();
     *state.order_response.lock().await = Some(constructed_order_response("live"));
     *state.book_response.lock().await = Some(json!({
         "bids": [{"price": "0.48", "size": "100.00"}],
-        "asks": [{"price": "0.5059", "size": "100.00"}]
+        "asks": [{"price": "0.5059", "size": "100.00"}],
+        "tick_size": "0.005"
     }));
     let addr = start_mock_server(state.clone()).await;
     let (mut client, mut rx, cache) = create_test_execution_client(addr);
@@ -13425,11 +14105,11 @@ async fn test_submit_market_buy_uses_normalized_price_for_fee_adjustment() {
     let signed_order = body.get("order").unwrap();
     assert_eq!(
         signed_order.get("makerAmount").and_then(Value::as_str),
-        Some("35730000"),
+        Some("34090000"),
     );
     assert_eq!(
         signed_order.get("takerAmount").and_then(Value::as_str),
-        Some("70752470"),
+        Some("67504950"),
     );
 }
 
@@ -13437,50 +14117,58 @@ async fn test_submit_market_buy_uses_normalized_price_for_fee_adjustment() {
 #[case::buy_below_range(
     OrderSide::Buy,
     true,
-    "0.005",
+    Some("0.005"),
     "0.0049",
     "Derived market price 0.004 outside Polymarket range [0.005, 0.995]"
 )]
 #[case::sell_above_range(
     OrderSide::Sell,
     false,
-    "0.0025",
+    Some("0.0025"),
     "1.0000",
     "market-book price must be in (0, 1)"
 )]
 #[case::buy_off_half_cent(
     OrderSide::Buy,
     true,
-    "0.005",
+    Some("0.005"),
     "0.5019",
     "Derived market price 0.501 does not conform to Polymarket tick size 0.005"
 )]
 #[case::sell_off_quarter_cent(
     OrderSide::Sell,
     false,
-    "0.0025",
+    Some("0.0025"),
     "0.50129",
     "Derived market price 0.5012 does not conform to Polymarket tick size 0.0025"
+)]
+#[case::missing_tick(
+    OrderSide::Buy,
+    true,
+    None,
+    "0.505",
+    "market book is missing tick_size"
 )]
 #[tokio::test]
 async fn test_submit_market_order_denies_invalid_derived_price_before_post(
     #[case] side: OrderSide,
     #[case] quote_quantity: bool,
-    #[case] tick_size: &str,
+    #[case] tick_size: Option<&str>,
     #[case] crossing_price: &str,
     #[case] expected_reason: &str,
 ) {
     let state = TestServerState::default();
     *state.book_response.lock().await = Some(json!({
         "bids": [{"price": crossing_price, "size": "100.00"}],
-        "asks": [{"price": crossing_price, "size": "100.00"}]
+        "asks": [{"price": crossing_price, "size": "100.00"}],
+        "tick_size": tick_size
     }));
     let addr = start_mock_server(state.clone()).await;
     let (mut client, mut rx, cache) = create_test_execution_client(addr);
     client.start().unwrap();
 
     let instrument_id = InstrumentId::from("TEST-TOKEN-INVALID-PRICE.POLYMARKET");
-    add_instrument_to_cache_with_tick(&cache, instrument_id, tick_size, 2);
+    add_instrument_to_cache_with_tick(&cache, instrument_id, tick_size.unwrap_or("0.01"), 2);
     let order = make_market_order("O-MKT-INVALID-PRICE", instrument_id, side, quote_quantity);
     cache
         .borrow_mut()
@@ -13522,7 +14210,8 @@ async fn test_submit_market_buy_quote_to_base_uses_signed_taker_amount() {
         "asks": [
             {"price": "0.50", "size": "10.00"},
             {"price": "0.99", "size": "100.00"},
-        ]
+        ],
+        "tick_size": "0.0001"
     }));
     let addr = start_mock_server(state.clone()).await;
     let (mut client, mut rx, cache) = create_test_execution_client(addr);
@@ -13551,7 +14240,6 @@ async fn test_submit_market_buy_quote_to_base_uses_signed_taker_amount() {
         .unwrap()
         .unwrap();
     let updated = assert_order_event(event, "Updated");
-
     if let OrderEventAny::Updated(ref u) = updated {
         // 10 pUSD / 0.99 crossing = 10.10 shares -> 10 at size_precision=0.
         // Book walk would have produced 15 shares; we must emit 10 since
@@ -13582,7 +14270,8 @@ async fn test_submit_market_buy_quote_to_base_at_size_precision_two() {
         "asks": [
             {"price": "0.50", "size": "10.00"},
             {"price": "0.55", "size": "100.00"},
-        ]
+        ],
+        "tick_size": "0.0001"
     }));
     let addr = start_mock_server(state.clone()).await;
     let (mut client, mut rx, cache) = create_test_execution_client(addr);
@@ -13611,7 +14300,6 @@ async fn test_submit_market_buy_quote_to_base_at_size_precision_two() {
         .unwrap()
         .unwrap();
     let updated = assert_order_event(event, "Updated");
-
     if let OrderEventAny::Updated(ref u) = updated {
         // Signed taker_amount = 10/0.55 truncated to (price_prec + lot_scale)=4
         // decimals = 18.1818, then expressed at size_precision=2 -> 18.18.
@@ -13624,9 +14312,10 @@ async fn test_submit_market_buy_quote_to_base_at_size_precision_two() {
 
 #[rstest]
 #[tokio::test]
-async fn test_submit_market_order_sell_no_updated_event() {
+async fn test_submit_market_order_sell_does_not_require_collateral_or_update_quantity() {
     let state = TestServerState::default();
     *state.order_response.lock().await = Some(constructed_order_response("live"));
+    *state.balance_response_status.lock().await = StatusCode::INTERNAL_SERVER_ERROR;
     let addr = start_mock_server(state.clone()).await;
     let (mut client, mut rx, cache) = create_test_execution_client(addr);
     client.start().unwrap();
@@ -13657,6 +14346,8 @@ async fn test_submit_market_order_sell_no_updated_event() {
         .unwrap()
         .unwrap();
     assert_order_event(event, "Accepted");
+    assert_eq!(*state.order_post_count.lock().await, 1);
+    assert!(state.balance_queries.lock().await.is_empty());
 }
 
 #[rstest]
@@ -13675,7 +14366,8 @@ async fn test_submit_market_order_http_5xx_submit_outcome_unknown(
         "asks": [
             {"price": "0.50", "size": "10.00"},
             {"price": "0.55", "size": "100.00"},
-        ]
+        ],
+        "tick_size": "0.0001"
     }));
     let addr = start_mock_server(state.clone()).await;
     let (mut client, mut rx, cache) = create_test_execution_client(addr);
@@ -13708,6 +14400,7 @@ async fn test_submit_market_order_http_5xx_submit_outcome_unknown(
         Duration::from_secs(5),
     )
     .await;
+
     assert_no_execution_event(&mut rx).await;
     assert_eq!(updated.quantity, expected_base_qty);
     assert!(!updated.is_quote_quantity);
@@ -13751,6 +14444,7 @@ async fn test_submit_market_order_ambiguous_retry_then_bad_request_remains_unkno
         Duration::from_secs(5),
     )
     .await;
+
     assert_no_execution_event(&mut rx).await;
 }
 
@@ -13799,6 +14493,7 @@ async fn test_submit_market_order_ambiguous_retry_then_fak_no_match_remains_unkn
         Duration::from_secs(5),
     )
     .await;
+
     assert_no_execution_event(&mut rx).await;
 
     let body = state.last_body.lock().await.clone().unwrap();
@@ -13821,7 +14516,8 @@ async fn test_submit_market_order_denied_empty_book(
     #[case] quote_quantity: bool,
 ) {
     let state = TestServerState::default();
-    *state.book_response.lock().await = Some(json!({"bids": [], "asks": []}));
+    *state.book_response.lock().await =
+        Some(json!({"bids": [], "asks": [], "tick_size": "0.0001"}));
     let addr = start_mock_server(state.clone()).await;
     let (mut client, mut rx, cache) = create_test_execution_client(addr);
     client.start().unwrap();
@@ -13941,11 +14637,15 @@ async fn test_submit_market_order_denied_decode_error_is_bounded() {
 }
 
 #[rstest]
-#[case::zero_balance("0", Quantity::from("10"), "market-buy balance must be positive")]
+#[case::zero_balance(
+    "0",
+    Quantity::from("10"),
+    "market-buy available collateral must be positive"
+)]
 #[case::sub_cent(
     "100000000",
     Quantity::from("0.009"),
-    "Failed to build market order: Polymarket market BUY amount 0.009 pUSD truncates to zero at 2 decimal places"
+    "market-buy principal 0.009 pUSD truncates to zero at 2 decimal places"
 )]
 #[tokio::test]
 async fn test_submit_market_order_denied_preparation_failure(
@@ -14024,7 +14724,8 @@ async fn test_submit_market_order_executes_cancel_deferred_during_post() {
     let state = TestServerState::default();
     *state.book_response.lock().await = Some(json!({
         "bids": [{"price": "0.48", "size": "100.00"}],
-        "asks": [{"price": "0.50", "size": "100.00"}]
+        "asks": [{"price": "0.50", "size": "100.00"}],
+        "tick_size": "0.0001"
     }));
     *state.order_response.lock().await = Some(constructed_order_response("live"));
     *state.cancel_response.lock().await = Some(json!({
@@ -14404,6 +15105,7 @@ async fn test_modify_order_suppresses_deferred_fok_terminal_status(
             "not_canceled": {(old_venue_order_id): "cancel rejected"}
         })
     });
+
     *state.trades_response_override.lock().await = Some(json!({
         "data": [],
         "next_cursor": "LTE="
@@ -14479,6 +15181,7 @@ async fn test_modify_order_suppresses_deferred_fok_terminal_status(
         )
         .await;
     }
+
     let expected_get_count = if replacement_confirmed { 2 } else { 1 };
     wait_until_async(
         || {
@@ -14490,14 +15193,17 @@ async fn test_modify_order_suppresses_deferred_fok_terminal_status(
         Duration::from_secs(7),
     )
     .await;
+
     assert_no_execution_event(&mut rx).await;
 
     if replacement_confirmed {
         state.order_request_gate.release();
         let updated = assert_order_event(recv_execution_event(&mut rx).await, "Updated");
+
         let OrderEventAny::Updated(updated) = updated else {
             unreachable!("assert_order_event checked the variant")
         };
+
         assert_eq!(updated.client_order_id, order.client_order_id());
         assert_ne!(
             updated.venue_order_id,
@@ -14509,12 +15215,15 @@ async fn test_modify_order_suppresses_deferred_fok_terminal_status(
         let rejected = assert_order_event(recv_execution_event(&mut rx).await, "ModifyRejected");
         assert!(order_event_reason(&rejected).contains("Cancel not confirmed"));
         let canceled = assert_order_event(recv_execution_event(&mut rx).await, "Canceled");
+
         let OrderEventAny::Canceled(canceled) = canceled else {
             unreachable!("assert_order_event checked the variant")
         };
+
         assert_eq!(canceled.client_order_id, order.client_order_id());
         assert_eq!(canceled.venue_order_id, order.venue_order_id());
     }
+
     assert_no_execution_event(&mut rx).await;
 }
 
@@ -14573,6 +15282,7 @@ async fn test_limit_fok_deferred_check_rejects_contradictory_signed_quantity() {
     for expected in ["Submitted", "Updated", "Accepted"] {
         assert_order_event(recv_execution_event(&mut rx).await, expected);
     }
+
     tokio::time::timeout(Duration::from_secs(7), async {
         wait_until_async(
             || {
@@ -14663,7 +15373,6 @@ async fn test_fok_deferred_check_filled_report_requires_base_limit(#[case] order
     if order_type == OrderType::Limit {
         // A MATCHED FOK report excludes provisional quantity until the trade confirms
         let event = recv_execution_event(&mut rx).await;
-
         match event {
             ExecutionEvent::Report(ExecutionReport::Order(report)) => {
                 assert_eq!(report.client_order_id, Some(order.client_order_id()));
@@ -14916,6 +15625,7 @@ fn make_submit_cmd(order: &OrderAny, instrument_id: InstrumentId) -> SubmitOrder
 
 fn make_submit_order_list_cmd(instrument_id: InstrumentId, orders: &[OrderAny]) -> SubmitOrderList {
     let strategy_id = StrategyId::from("S-001");
+
     let order_list = OrderList::new(
         OrderListId::from("OL-001"),
         instrument_id,
@@ -14923,6 +15633,7 @@ fn make_submit_order_list_cmd(instrument_id: InstrumentId, orders: &[OrderAny]) 
         orders.iter().map(Order::client_order_id).collect(),
         UnixNanos::default(),
     );
+
     let order_inits = orders
         .iter()
         .map(|order| order.init_event().clone())
@@ -15077,6 +15788,7 @@ fn set_min_order_size(
     min_order_size: Option<Value>,
 ) {
     let mut instrument = cache.borrow().instrument(&instrument_id).unwrap().clone();
+
     let InstrumentAny::BinaryOption(binary) = &mut instrument else {
         panic!("expected binary option test instrument");
     };
@@ -15134,6 +15846,7 @@ fn add_instrument_to_cache_with_values(
 ) {
     let price_increment =
         Price::from_decimal_dp(tick_size.parse().unwrap(), POLYMARKET_PRICE_PRECISION).unwrap();
+
     let size_increment = if size_precision == 0 {
         Quantity::from("1")
     } else {
@@ -15142,6 +15855,7 @@ fn add_instrument_to_cache_with_values(
             "0".repeat((size_precision as usize).saturating_sub(1))
         ))
     };
+
     let raw_symbol = Symbol::from(token_id);
     let outcome = binding.map(|(_, outcome)| Ustr::from(outcome));
 
@@ -15160,6 +15874,7 @@ fn add_instrument_to_cache_with_values(
                 "rebateRate": "0",
             });
         }
+
         serde_json::from_value(value).expect("valid test instrument metadata")
     });
 
@@ -15245,6 +15960,7 @@ fn mark_order_pending_update(cache: &Rc<RefCell<Cache>>, order: &mut OrderAny, c
         false,
         order.venue_order_id(),
     );
+
     pending_update.causation_id = Some(command_id);
     *order = cache
         .borrow_mut()
@@ -15373,6 +16089,7 @@ async fn test_submit_gtd_order_list_denies_invalid_legs_before_batch_post() {
     let expire_time = get_atomic_clock_realtime()
         .get_time_ns()
         .saturating_add(DurationNanos::from_secs(179));
+
     let orders = [
         make_gtd_limit_order_expiring_at(
             "O-GTD-LIST-INVALID-1",
@@ -15410,6 +16127,7 @@ async fn test_submit_gtd_order_list_denies_invalid_legs_before_batch_post() {
             .to_string(),
         );
     }
+
     assert_eq!(*state.order_post_count.lock().await, 0);
     assert_eq!(*state.batch_order_post_count.lock().await, 0);
     assert_no_execution_event(&mut rx).await;
@@ -15432,6 +16150,7 @@ async fn test_submit_gtd_order_list_preserves_valid_legs() {
     let ts_now = get_atomic_clock_realtime().get_time_ns();
     let invalid_expire_time = ts_now.saturating_add(DurationNanos::from_secs(179));
     let valid_expire_time = ts_now.saturating_add(DurationNanos::from_secs(181));
+
     let orders = [
         make_gtd_limit_order_expiring_at(
             "O-GTD-LIST-BELOW-BUFFER",
@@ -15553,9 +16272,11 @@ async fn test_submit_collateral_limit_buy_signs_and_normalizes_exact_quantity(
 
     assert_order_event(recv_execution_event(&mut rx).await, "Submitted");
     let updated = assert_order_event(recv_execution_event(&mut rx).await, "Updated");
+
     let OrderEventAny::Updated(updated) = updated else {
         unreachable!()
     };
+
     assert_eq!(updated.quantity.as_decimal(), dec!(20));
     assert!(!updated.is_quote_quantity);
     assert_order_event(recv_execution_event(&mut rx).await, "Accepted");
@@ -16061,10 +16782,12 @@ async fn test_submit_limit_order_serializes_amount_matrix(
 
     let body = state.last_body.lock().await.clone().unwrap();
     let signed_order = body.get("order").unwrap();
+
     let (expected_maker, expected_taker) = match side {
         OrderSide::Buy => (notional_amount, quantity_amount),
         OrderSide::Sell => (quantity_amount, notional_amount),
     };
+
     assert_eq!(
         signed_order.get("makerAmount").and_then(Value::as_str),
         Some(expected_maker),
@@ -16299,6 +17022,7 @@ async fn test_submit_order_denied_before_post(#[case] denial: SubmitDenial) {
     let (order, expected_reason) = match denial {
         SubmitDenial::NegativeFeeRate => {
             replace_fee_schedule(&cache, instrument_id, "-0.01", "1");
+
             (
                 make_market_order("O-DENY-RATE", instrument_id, OrderSide::Buy, true),
                 "fee rate must be non-negative".to_string(),
@@ -16306,6 +17030,7 @@ async fn test_submit_order_denied_before_post(#[case] denial: SubmitDenial) {
         }
         SubmitDenial::NegativeFeeExponent => {
             replace_fee_schedule(&cache, instrument_id, "0.05", "-1");
+
             (
                 make_market_order("O-DENY-EXPONENT", instrument_id, OrderSide::Buy, true),
                 "fee exponent must be non-negative".to_string(),
@@ -16568,9 +17293,11 @@ async fn test_submit_order_http_5xx_submit_outcome_unknown(#[case] quote_quantit
     assert_order_event(recv_execution_event(&mut rx).await, "Submitted");
     if quote_quantity {
         let updated = assert_order_event(recv_execution_event(&mut rx).await, "Updated");
+
         let OrderEventAny::Updated(updated) = updated else {
             unreachable!()
         };
+
         assert_eq!(updated.quantity.as_decimal(), dec!(20));
         assert!(!updated.is_quote_quantity);
     }
@@ -16583,6 +17310,7 @@ async fn test_submit_order_http_5xx_submit_outcome_unknown(#[case] quote_quantit
         Duration::from_secs(5),
     )
     .await;
+
     assert_no_execution_event(&mut rx).await;
 }
 
@@ -16626,6 +17354,7 @@ async fn test_submit_order_malformed_success_response_remains_unknown() {
         Duration::from_secs(5),
     )
     .await;
+
     assert_no_execution_event(&mut rx).await;
 
     let body = state.last_body.lock().await.clone().unwrap();
@@ -16650,6 +17379,7 @@ async fn test_submit_order_malformed_success_response_remains_unknown() {
         false,
         None,
     );
+
     cache
         .borrow_mut()
         .update_order(&OrderEventAny::PendingCancel(pending_cancel))
@@ -16715,6 +17445,7 @@ async fn test_submit_order_too_early_retries_then_remains_unknown() {
         Duration::from_secs(5),
     )
     .await;
+
     assert_no_execution_event(&mut rx).await;
 }
 
@@ -16761,6 +17492,7 @@ async fn test_submit_order_bare_429_retries_then_remains_unknown() {
         Duration::from_secs(5),
     )
     .await;
+
     assert_no_execution_event(&mut rx).await;
 }
 
@@ -16902,6 +17634,7 @@ async fn test_submit_order_ambiguous_retry_then_bad_request_remains_unknown() {
         Duration::from_secs(5),
     )
     .await;
+
     assert_no_execution_event(&mut rx).await;
 }
 
@@ -16945,6 +17678,7 @@ async fn test_submit_order_ambiguous_retry_then_response_rejection_remains_unkno
         Duration::from_secs(5),
     )
     .await;
+
     assert_no_execution_event(&mut rx).await;
 }
 
@@ -17057,6 +17791,7 @@ async fn test_submit_order_ambiguous_retry_then_immediate_rejection_remains_unkn
         Duration::from_secs(5),
     )
     .await;
+
     assert_no_execution_event(&mut rx).await;
 
     let body = state.last_body.lock().await.clone().unwrap();
@@ -17112,6 +17847,7 @@ async fn test_submit_order_5xx_exhausts_retries_submit_outcome_unknown() {
         Duration::from_secs(5),
     )
     .await;
+
     assert_no_execution_event(&mut rx).await;
 
     // Initial attempt + 2 retries = 3 POSTs, then give up.
@@ -17196,12 +17932,15 @@ async fn test_submit_order_list_serializes_amount_matrix(
     let body = state.last_body.lock().await.clone().unwrap();
     let entries = body.as_array().unwrap();
     assert_eq!(entries.len(), 2);
+
     for (entry, side) in entries.iter().zip([OrderSide::Buy, OrderSide::Sell]) {
         let signed_order = entry.get("order").unwrap();
+
         let (expected_maker, expected_taker) = match side {
             OrderSide::Buy => (notional_amount, quantity_amount),
             OrderSide::Sell => (quantity_amount, notional_amount),
         };
+
         assert_eq!(
             signed_order.get("makerAmount").and_then(Value::as_str),
             Some(expected_maker),
@@ -17227,6 +17966,7 @@ async fn test_submit_order_list_quantizes_immediate_buys_before_post() {
 
     let instrument_id = InstrumentId::from("TEST-TOKEN.POLYMARKET");
     add_instrument_to_cache_with_tick(&cache, instrument_id, "0.001", 6);
+
     let orders = [
         make_limit_order_at_price_and_quantity(
             "O-LIST-FAK-FRACTIONAL-CENT",
@@ -17354,7 +18094,6 @@ async fn test_submit_order_list_posts_batch_and_accepts_orders(
 
     for entry in entries {
         let signed: PolymarketOrder = serde_json::from_value(entry["order"].clone()).unwrap();
-
         let protocol = if signed.token_id.as_str() == "1" {
             other_version
         } else {
@@ -17404,6 +18143,7 @@ async fn test_submit_order_list_fok_absent_status_checks_each_leg_concurrently()
 
     let instrument_id = InstrumentId::from("TEST-TOKEN.POLYMARKET");
     add_instrument_to_cache(&cache, instrument_id);
+
     let orders: Vec<OrderAny> = (0..2)
         .map(|index| {
             make_limit_order(
@@ -17432,6 +18172,7 @@ async fn test_submit_order_list_fok_absent_status_checks_each_leg_concurrently()
     for expected in ["Submitted", "Submitted", "Accepted", "Accepted"] {
         assert_order_event(recv_execution_event(&mut rx).await, expected);
     }
+
     tokio::time::timeout(Duration::from_secs(7), async {
         wait_until_async(
             || {
@@ -17444,6 +18185,7 @@ async fn test_submit_order_list_fok_absent_status_checks_each_leg_concurrently()
     })
     .await
     .expect("batch FOK checks should run concurrently");
+
     assert_eq!(state.single_order_get_count.load(Ordering::Acquire), 2);
     assert_no_execution_event(&mut rx).await;
 }
@@ -17728,6 +18470,7 @@ async fn test_submit_order_list_fok_unfilled_error_rejects_immediately() {
 
     let instrument_id = InstrumentId::from("TEST-TOKEN.POLYMARKET");
     add_instrument_to_cache(&cache, instrument_id);
+
     let orders: Vec<OrderAny> = (0..2)
         .map(|index| {
             make_limit_order(
@@ -17759,6 +18502,7 @@ async fn test_submit_order_list_fok_unfilled_error_rejects_immediately() {
         let rejected = assert_order_event(recv_execution_event(&mut rx).await, "Rejected");
         assert_eq!(order_event_reason(&rejected), reason);
     }
+
     assert_eq!(state.single_order_get_count.load(Ordering::Acquire), 0);
     assert_no_execution_event(&mut rx).await;
 }
@@ -17782,6 +18526,7 @@ async fn test_submit_order_list_fak_no_match_rejects_only_failed_leg() {
 
     let instrument_id = InstrumentId::from("TEST-TOKEN.POLYMARKET");
     add_instrument_to_cache(&cache, instrument_id);
+
     let orders: Vec<OrderAny> = ["O-BATCH-FAK-REJECTED", "O-BATCH-FAK-MATCHED"]
         .into_iter()
         .map(|client_order_id| {
@@ -17850,6 +18595,7 @@ async fn test_submit_order_list_matched_fok_status_overrides_error_and_skips_che
 
     let instrument_id = InstrumentId::from("TEST-TOKEN.POLYMARKET");
     add_instrument_to_cache(&cache, instrument_id);
+
     let orders: Vec<OrderAny> = (0..2)
         .map(|index| {
             make_limit_order(
@@ -17878,6 +18624,7 @@ async fn test_submit_order_list_matched_fok_status_overrides_error_and_skips_che
     for expected in ["Submitted", "Submitted", "Accepted", "Accepted"] {
         assert_order_event(recv_execution_event(&mut rx).await, expected);
     }
+
     assert!(
         tokio::time::timeout(Duration::from_millis(5_500), rx.recv())
             .await
@@ -17915,6 +18662,7 @@ async fn test_submit_order_list_denies_invalid_orders_before_batch_post(
         false,
         TimeInForce::Gtc,
     );
+
     let invalid = if out_of_range_price {
         make_limit_order_at_price(
             "O-LIST-INVALID",
@@ -17937,6 +18685,7 @@ async fn test_submit_order_list_denies_invalid_orders_before_batch_post(
             TimeInForce::Ioc,
         )
     };
+
     let valid2 = make_limit_order(
         "O-LIST-VALID-2",
         instrument_id,
@@ -18118,7 +18867,6 @@ async fn submit_single_leg_order_list(
         time_in_force,
     );
     orders.push(trailing.clone());
-
     for order in &orders {
         cache
             .borrow_mut()
@@ -18516,6 +19264,7 @@ async fn test_submit_order_list_normalizes_signed_limit_quantities() {
 
     let instrument_id = InstrumentId::from("TEST-TOKEN.POLYMARKET");
     add_instrument_to_cache_with_size_precision(&cache, instrument_id, 4);
+
     let orders = [
         make_limit_order_at_price_and_quantity(
             "O-LIST-SIGNED-BUY",
@@ -18565,6 +19314,7 @@ async fn test_submit_order_list_normalizes_signed_limit_quantities() {
             assert_eq!(updated.quantity.as_decimal(), dec!(23.45));
             assert!(!updated.is_quote_quantity);
         }
+
         cache.borrow_mut().update_order(&event).unwrap();
     }
 
@@ -18595,6 +19345,7 @@ async fn test_submit_order_list_signs_and_normalizes_collateral_limit_buys() {
 
     let instrument_id = InstrumentId::from("TEST-TOKEN.POLYMARKET");
     add_instrument_to_cache_with_tick(&cache, instrument_id, "0.0025", 6);
+
     let orders = [
         make_limit_order_at_price_and_quantity(
             "O-LIST-COLLATERAL-1",
@@ -18638,9 +19389,11 @@ async fn test_submit_order_list_signs_and_normalizes_collateral_limit_buys() {
 
     for expected_quantity in [dec!(20), dec!(8)] {
         let event = assert_order_event(recv_execution_event(&mut rx).await, "Updated");
+
         let OrderEventAny::Updated(updated) = &event else {
             unreachable!()
         };
+
         assert_eq!(updated.quantity.as_decimal(), expected_quantity);
         assert!(!updated.is_quote_quantity);
         cache.borrow_mut().update_order(&event).unwrap();
@@ -18665,6 +19418,7 @@ async fn test_submit_order_list_signs_and_normalizes_collateral_limit_buys() {
     let body = state.last_body.lock().await.clone().unwrap();
     let entries = body.as_array().unwrap();
     assert_eq!(entries.len(), 2);
+
     for (entry, (expected_maker, expected_taker)) in entries
         .iter()
         .zip([("10050000", "20000000"), ("4020000", "8000000")])
@@ -18776,6 +19530,7 @@ async fn test_submit_order_list_denies_invalid_collateral_limit_orders_before_po
     client.start().unwrap();
 
     let instrument_id = InstrumentId::from("TEST-TOKEN.POLYMARKET");
+
     let orders = [
         make_limit_order_at_price_and_quantity(
             "O-LIST-COLLATERAL-SELL",
@@ -19109,6 +19864,7 @@ async fn test_submit_order_list_does_not_retry_batch_post_on_http_error() {
         Duration::from_secs(5),
     )
     .await;
+
     assert_no_execution_event(&mut rx).await;
 
     // Confirm no background retry fires after the unknown outcome.
@@ -19182,6 +19938,7 @@ async fn test_submit_order_list_routes_market_order_through_single_path() {
             other => panic!("Unexpected event: {other:?}"),
         }
     }
+
     assert_eq!(submitted.len(), 3, "one Submitted per order in the list");
     assert_eq!(accepted.len(), 3, "one Accepted per order in the list");
 
@@ -19604,6 +20361,7 @@ async fn test_submit_order_list_chunks_beyond_batch_order_limit() {
                 false,
                 TimeInForce::Gtc,
             );
+
             cache
                 .borrow_mut()
                 .add_order(order.clone(), None, None, false)
@@ -19746,6 +20504,7 @@ async fn test_cancel_order_ambiguous_http_failure_does_not_emit_cancel_rejected(
         Duration::from_secs(5),
     )
     .await;
+
     assert_no_execution_event(&mut rx).await;
 }
 
@@ -19824,6 +20583,7 @@ async fn test_cancel_order_parse_failure_after_send_does_not_emit_cancel_rejecte
         Duration::from_secs(5),
     )
     .await;
+
     assert_no_execution_event(&mut rx).await;
 }
 
@@ -19864,6 +20624,7 @@ async fn test_cancel_order_already_done_suppresses_rejection() {
         Duration::from_secs(5),
     )
     .await;
+
     assert_no_execution_event(&mut rx).await;
 }
 
@@ -20160,6 +20921,7 @@ async fn test_batch_cancel_duplicate_targets_preserve_causes_when_busy() {
         make_cancel_cmd("O-DUPLICATE-BUSY", instrument_id),
         make_cancel_cmd("O-DUPLICATE-BUSY", instrument_id),
     ];
+
     let causes = cancels.each_ref().map(|command| command.command_id);
     client
         .batch_cancel_orders(BatchCancelOrders::new(
@@ -20386,6 +21148,7 @@ async fn test_cancel_all_with_side_skips_order_cancel_in_flight() {
             .add_order(order.clone(), None, None, false)
             .unwrap();
     }
+
     submit_and_accept_order(&cache, &mut pending_order, pending_venue_order_id);
     submit_and_accept_order(&cache, &mut available_order, available_venue_order_id);
 
@@ -20469,9 +21232,11 @@ async fn test_cancel_all_without_side_processes_cross_strategy_rejection() {
         .unwrap();
 
     let event = assert_order_event(recv_execution_event(&mut rx).await, "CancelRejected");
+
     let OrderEventAny::CancelRejected(event) = event else {
         unreachable!();
     };
+
     assert_eq!(event.strategy_id, sibling_strategy_id);
     assert_eq!(
         event.client_order_id,
@@ -20843,6 +21608,7 @@ async fn test_cancel_all_market_ambiguous_failure_retries_without_rejection() {
         Duration::from_secs(5),
     )
     .await;
+
     assert_no_execution_event(&mut rx).await;
 }
 
@@ -21291,7 +22057,6 @@ async fn test_group_cancel_preserves_completed_chunks_on_later_failure(
     }
 
     let ambiguous = failure_status == StatusCode::INTERNAL_SERVER_ERROR;
-
     let expected_count = if ambiguous {
         command_count - 120
     } else {
@@ -21360,17 +22125,14 @@ async fn test_group_cancel_preserves_completed_chunks_on_later_failure(
         [120, 120],
     );
 
-    let expected_pairs = root_cause.map_or_else(
-        || expected_pairs,
-        |cause| {
-            bodies
-                .iter()
-                .flat_map(|body| body.as_array().unwrap())
-                .map(|id| (client_ids[id.as_str().unwrap()], Some(cause)))
-                .chain(unsent_ids.iter().map(|id| (*id, Some(cause))))
-                .collect::<Vec<_>>()
-        },
-    );
+    let expected_pairs = root_cause.map_or(expected_pairs, |cause| {
+        bodies
+            .iter()
+            .flat_map(|body| body.as_array().unwrap())
+            .map(|id| (client_ids[id.as_str().unwrap()], Some(cause)))
+            .chain(unsent_ids.iter().map(|id| (*id, Some(cause))))
+            .collect::<Vec<_>>()
+    });
 
     let expected_outcomes = expected_pairs
         .into_iter()
@@ -21508,6 +22270,7 @@ async fn test_group_cancel_orders_bounds_retries_and_result_processing(
 
         assert!(processed_client_order_ids.insert(event.client_order_id.to_string()));
     }
+
     assert_no_execution_event(&mut rx).await;
 
     let bodies = state.batch_cancel_bodies.lock().await;
@@ -21535,6 +22298,7 @@ async fn test_group_cancel_orders_bounds_retries_and_result_processing(
         CancelChunkRetry::Exhausts => &[0],
         CancelChunkRetry::Downgrades => &[0, 2, 3],
     };
+
     let successful_order_ids = bodies
         .iter()
         .enumerate()
@@ -21542,6 +22306,7 @@ async fn test_group_cancel_orders_bounds_retries_and_result_processing(
         .flat_map(|(_, body)| body.as_array().unwrap())
         .map(|order_id| order_id.as_str().unwrap().to_string())
         .collect::<HashSet<_>>();
+
     let expected_successful_order_ids = if matches!(chunk_retry, CancelChunkRetry::Exhausts) {
         venue_order_ids[..120].iter().cloned().collect()
     } else {
@@ -21629,6 +22394,7 @@ async fn test_batch_cancel_orders_whole_http_failure_does_not_emit_cancel_reject
         Duration::from_secs(5),
     )
     .await;
+
     assert_no_execution_event(&mut rx).await;
 }
 
@@ -21708,6 +22474,7 @@ async fn test_stop_does_not_abort_shutdown_cancel_response(#[case] mode: Shutdow
         ShutdownCancelMode::CancelAll => state.market_cancel_request_gate.clone(),
         ShutdownCancelMode::Batch => state.batch_cancel_request_gate.clone(),
     };
+
     wait_until_async(
         || {
             let gate = gate.clone();
@@ -22030,6 +22797,7 @@ fn mark_pending_cancel(cache: &Rc<RefCell<Cache>>, order: &mut OrderAny) {
         false,
         order.venue_order_id(),
     );
+
     *order = cache
         .borrow_mut()
         .update_order(&OrderEventAny::PendingCancel(pending_cancel))
@@ -22075,6 +22843,7 @@ fn submit_and_pending_cancel(cache: &Rc<RefCell<Cache>>, order: &mut OrderAny) {
         false,
         None, // No venue_order_id yet
     );
+
     *order = cache
         .borrow_mut()
         .update_order(&OrderEventAny::PendingCancel(pending_cancel))
@@ -22145,6 +22914,7 @@ async fn test_cancel_order_deferred_when_no_venue_order_id() {
         Duration::from_secs(5),
     )
     .await;
+
     assert_no_execution_event(&mut rx).await;
 }
 
@@ -22180,6 +22950,7 @@ async fn test_group_cancel_around_batch_submit_ack_is_not_lost(
 
     let instrument_id = InstrumentId::from("TEST-TOKEN.POLYMARKET");
     add_instrument_to_cache(&cache, instrument_id);
+
     let mut orders: Vec<OrderAny> = (0..2)
         .map(|index| {
             make_limit_order(
@@ -22268,6 +23039,7 @@ async fn test_group_cancel_around_batch_submit_ack_is_not_lost(
     wait_until_async(
         || {
             let state = state.clone();
+
             async move {
                 if cancel_before_ack {
                     *state.cancel_delete_count.lock().await == 2
@@ -22438,6 +23210,7 @@ async fn test_repeated_submit_cancel_shutdown_interleavings_leave_no_open_orders
             Duration::from_secs(1),
         )
         .await;
+
         assert_order_event(recv_execution_event(&mut rx).await, "Accepted");
         assert!(state.open_order_ids.lock().await.is_empty());
     }
@@ -22482,6 +23255,7 @@ async fn test_batch_submit_cancel_shutdown_cancels_orders_accepted_during_shutdo
 
     let instrument_id = InstrumentId::from("TEST-TOKEN.POLYMARKET");
     add_instrument_to_cache(&cache, instrument_id);
+
     let mut orders: Vec<OrderAny> = (0..2)
         .map(|index| {
             make_limit_order(
@@ -22618,6 +23392,7 @@ async fn test_cancel_order_deferred_with_already_done_response() {
         Duration::from_secs(5),
     )
     .await;
+
     assert_no_execution_event(&mut rx).await;
 }
 
@@ -22679,6 +23454,7 @@ async fn test_cancel_order_deferred_ambiguous_http_failure_does_not_emit_cancel_
         Duration::from_secs(5),
     )
     .await;
+
     assert_no_execution_event(&mut rx).await;
 }
 
@@ -23223,6 +23999,7 @@ async fn test_query_order_rejects_mismatched_returned_venue_order_id() {
         Duration::from_secs(5),
     )
     .await;
+
     assert_no_execution_event(&mut rx).await;
 }
 
@@ -23343,6 +24120,7 @@ async fn test_order_queries_use_registered_identity_after_delayed_submit() {
         Duration::from_secs(5),
     )
     .await;
+
     assert_no_execution_event(&mut rx).await;
 
     let query = QueryOrder::new(
@@ -23357,6 +24135,7 @@ async fn test_order_queries_use_registered_identity_after_delayed_submit() {
         None,
         None,
     );
+
     client.query_order(query).unwrap();
 
     match recv_execution_event(&mut rx).await {
@@ -23370,6 +24149,7 @@ async fn test_order_queries_use_registered_identity_after_delayed_submit() {
         }
         other => panic!("Expected Order report, was {other:?}"),
     }
+
     assert_eq!(
         *state.last_path.lock().await,
         format!("/data/order/{venue_order_id}")
@@ -23447,6 +24227,7 @@ async fn test_query_order_excludes_unconfirmed_matched_quantity() {
         .add_order(order.clone(), None, None, false)
         .unwrap();
     submit_and_accept_order(&cache, &mut order, venue_order_id);
+
     let cmd = QueryOrder::new(
         TraderId::from("TESTER-001"),
         Some(*POLYMARKET_CLIENT_ID),
@@ -23561,6 +24342,7 @@ async fn test_query_order_does_not_emit_report_for_target_fill_contradiction(
     order["original_size"] = json!("10.0000");
     order["size_matched"] = json!("10.0000");
     *state.single_order_response.lock().await = Some(order);
+
     let mut trades = if wrong_side {
         recovery_trades_response(venue_order_id_str, "10.0000", "0.5000")
     } else {
@@ -23619,6 +24401,7 @@ async fn test_query_order_does_not_emit_report_for_target_fill_contradiction(
         Duration::from_secs(5),
     )
     .await;
+
     assert_no_execution_event(&mut rx).await;
 }
 
@@ -23745,12 +24528,14 @@ async fn test_account_refresh_uses_own_order_reservations(#[case] fill_remaining
         if id == "FOREIGN-1" {
             continue;
         }
+
         let accepted = TestOrderEventStubs::accepted(&order, owner, VenueOrderId::from(id));
         let order = cache.borrow_mut().update_order(&accepted).unwrap();
         if id == "BUY-1" {
             buy = Some(order);
         }
     }
+
     client.start().unwrap();
     client.connect().await.unwrap();
     // Connect reads open orders to load wallet instruments
@@ -23761,14 +24546,17 @@ async fn test_account_refresh_uses_own_order_reservations(#[case] fill_remaining
         Rc::clone(&cache),
         None,
     );
+
     let mut order = buy.unwrap();
     let initial = tokio::time::timeout(Duration::from_secs(5), rx.recv())
         .await
         .unwrap()
         .unwrap();
+
     let ExecutionEvent::Account(initial) = initial else {
         panic!("Expected account state");
     };
+
     assert_eq!(
         initial.balances,
         vec![AccountBalance::new(
@@ -23831,9 +24619,11 @@ async fn test_account_refresh_uses_own_order_reservations(#[case] fill_remaining
             .await
             .unwrap()
             .unwrap();
+
         let ExecutionEvent::Account(event) = event else {
             panic!("Expected account state");
         };
+
         let total = Money::from_decimal(
             total.parse::<Decimal>().unwrap() / dec!(1000000),
             Currency::pUSD(),
@@ -23863,6 +24653,7 @@ async fn test_account_refresh_uses_own_order_reservations(#[case] fill_remaining
     } else {
         TestOrderEventStubs::canceled(&order, account_id, order.venue_order_id())
     };
+
     let balance_guard = state.balance_response.lock().await;
     let requests_before = state.startup_request_paths.lock().await.len();
     client
@@ -23891,6 +24682,7 @@ async fn test_account_refresh_uses_own_order_reservations(#[case] fill_remaining
         .await
         .unwrap()
         .unwrap();
+
     let ExecutionEvent::Account(event) = event else {
         panic!("Expected account state");
     };
@@ -23906,6 +24698,7 @@ async fn test_account_refresh_uses_own_order_reservations(#[case] fill_remaining
         expected_locked,
         Money::from("98.4 pUSD") - expected_locked,
     );
+
     assert_eq!(event.balances, vec![expected_balance]);
     let handle = registry
         .handle(*POLYMARKET_CLIENT_ID, Ustr::from("polymarket-user-streams"))
@@ -23918,6 +24711,7 @@ async fn test_account_refresh_uses_own_order_reservations(#[case] fill_remaining
         .await
         .unwrap()
         .unwrap();
+
     let ExecutionEvent::Account(event) = event else {
         panic!("Expected reconnect account state");
     };
@@ -24011,6 +24805,7 @@ fn recovered_filled_report(
         UnixNanos::from(1_000_000_000),
         None,
     );
+
     report.price = Some(Price::from("0.5800"));
     report.avg_px = Some(dec!(0.56));
     report
@@ -24176,6 +24971,7 @@ async fn test_recovered_buy_overfill_applies_exact_fill_through_engine() {
 
     engine.reconcile_fill_report(&dust_fill);
     engine.reconcile_fill_report(&dust_fill);
+
     {
         let order = cache
             .borrow()
@@ -24225,6 +25021,7 @@ async fn test_recovered_buy_overfill_applies_exact_fill_through_engine() {
         "0.261000 pUSD",
     );
     engine.reconcile_fill_report(&improved_fill);
+
     {
         let order = cache
             .borrow()
@@ -24242,6 +25039,7 @@ async fn test_recovered_buy_overfill_applies_exact_fill_through_engine() {
     engine.reconcile_fill_report(&sell_fill);
     engine.reconcile_fill_report(&quote_fill);
     engine.reconcile_fill_report(&wrong_venue);
+
     {
         let cache = cache.borrow();
         assert_eq!(
@@ -24285,6 +25083,7 @@ async fn test_recovered_buy_overfill_applies_exact_fill_through_engine() {
         "0.030000 pUSD",
     );
     engine.reconcile_fill_report(&fitting_fill);
+
     {
         let order = cache
             .borrow()
@@ -24433,6 +25232,7 @@ async fn test_recovered_buy_overfill_applies_exact_fill_through_engine() {
         "4.000000",
     );
     engine.reconcile_order_with_fills(&within_report, &[within_fill]);
+
     {
         let order = cache
             .borrow()

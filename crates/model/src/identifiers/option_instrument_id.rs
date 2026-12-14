@@ -253,7 +253,6 @@ pub fn cme_globex_option_symbol(
 
     let week = (expiry.day() - 1) / 7 + 1;
     let month = expiry.month();
-
     let option_root = match root {
         "ES" | "NQ" | "RTY" | "MES" | "MNQ" => equity_root(root, future_month, expiry, day, week)?,
         "SR3" => sofr_root(expiry, mid_curve, day, week)?,

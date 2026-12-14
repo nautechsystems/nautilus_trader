@@ -32,8 +32,8 @@ use rust_decimal::Decimal;
 
 use crate::{DataTesterConfig, ExecTesterConfig};
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl DataTesterConfig {
     /// Configuration for the data tester actor.
     #[new]
@@ -402,8 +402,8 @@ impl DataTesterConfig {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl ExecTesterConfig {
     /// Configuration for the execution tester strategy.
     #[new]

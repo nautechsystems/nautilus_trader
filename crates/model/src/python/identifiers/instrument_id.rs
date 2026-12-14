@@ -33,8 +33,8 @@ use crate::{
     python::instrument_id_error_to_pyvalue_err,
 };
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl InstrumentId {
     /// Represents a valid instrument ID.
     ///

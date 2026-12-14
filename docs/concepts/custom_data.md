@@ -66,23 +66,20 @@ sequenceDiagram
 
 ## Core components
 
-### Registry module
+### Custom data registries
 
-`crates/model/src/data/registry.rs` holds the process-wide JSON, Arrow, and
-Python extraction registries. Registration uses atomic `DashMap::entry()`
-operations so concurrent `register_*` and `ensure_*` calls do not race when
-claiming an entry.
+NautilusTrader stores registrations in process-wide registries keyed by `type_name`.
 
-The module initializes its registry state through `OnceLock` and stores:
+- `crates/model/src/data/custom.rs` stores JSON deserializers.
+- `crates/model/src/arrow.rs` stores Arrow schemas, encoders, and decoders.
+- `crates/model/src/python/data/custom.rs` stores Python extractors that convert Python objects
+  into `Arc<dyn CustomDataTrait>` and Rust factories that produce extractors for same-binary types.
 
-- JSON deserializers keyed by `type_name`.
-- Arrow schemas, encoders, and decoders keyed by `type_name`.
-- Python extractors that convert a Python object into
-  `Arc<dyn CustomDataTrait>`.
-- Rust extractor factories that produce Python extractors for same-binary types.
+Each registry initializes through `OnceLock`. Atomic `DashMap::entry()` operations let concurrent
+`register_*` and `ensure_*` calls claim entries safely.
 
-Instead of hardcoding each type into the main binary, NautilusTrader resolves handlers at runtime using the
-`type_name` stored in `DataType` and Parquet metadata.
+NautilusTrader resolves handlers at runtime using the `type_name` stored in `DataType` and Parquet
+metadata.
 
 ### `CustomData`
 
@@ -120,12 +117,12 @@ When serialized to JSON, such as for `to_json_bytes` / `from_json_bytes`, the SQ
 - `data_type`: An object with `type_name`, `metadata`, and optional
   `identifier`.
 - `payload`: The inner payload only (the result of `CustomDataTrait::to_json`
-  parsed as a value). Registered deserializers pass only this value to
-  `from_json`, so user structs can use any field names, including `value`,
-  without conflicting with wrapper metadata.
+  parsed as a value).
 
-This envelope is produced by Rust `CustomData` serialization and consumed by
-the registry module when deserializing custom data from JSON.
+Rust `CustomData` serialization writes this envelope.
+`deserialize_custom_from_json` in `crates/model/src/data/custom.rs` reads it and passes only
+`payload` to the registered deserializer for `from_json`. User structs can use any field names,
+including `value`, without conflicting with wrapper metadata.
 
 ### `DataType`
 

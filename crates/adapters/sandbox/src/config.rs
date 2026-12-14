@@ -135,7 +135,7 @@ pub struct SandboxExecutionClientConfig {
     /// If limit order queue position tracking is enabled during trade execution.
     #[builder(default)]
     pub queue_position: bool,
-    /// If order book liquidity consumption should be tracked per level.
+    /// If simulated fills should consume order book liquidity.
     #[builder(default)]
     pub liquidity_consumption: bool,
     /// If bar high/low processing order adapts to the bar's shape.
@@ -325,7 +325,7 @@ mod tests {
     use nautilus_core::DurationNanos;
     use nautilus_execution::models::{
         fee::{FeeModelAny, ProbabilityPriceFeeModel},
-        fill::FillModelAny,
+        fill::{DefaultFillModel, FillModelAny},
         latency::{LatencyModelAny, StaticLatencyModel},
     };
     use rstest::rstest;
@@ -454,7 +454,7 @@ mod tests {
     #[rstest]
     fn test_exec_config_toml_rejects_serializing_runtime_fill_model() {
         let config = SandboxExecutionClientConfig {
-            fill_model: Some(FillModelAny::Default(Default::default())),
+            fill_model: Some(FillModelAny::Default(DefaultFillModel::default())),
             ..SandboxExecutionClientConfig::default()
         };
 

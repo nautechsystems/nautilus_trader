@@ -342,6 +342,631 @@ async fn test_position_check_reconciles_venue_only_nonflat_report() {
 }
 
 #[rstest]
+#[case::same_timestamp(false)]
+#[case::fresh_timestamp(true)]
+#[tokio::test]
+async fn test_external_netting_correction_retries_after_fill_rejection(#[case] refresh: bool) {
+    let config = ExecutionManagerConfig {
+        position_check_threshold_ns: DurationNanos::ZERO,
+        ..Default::default()
+    };
+
+    let mut ctx = TestContext::with_config(config);
+    let instrument = test_instrument();
+    let instrument_id = instrument.id();
+    let account_id = test_account_id();
+    ctx.add_instrument(instrument.clone());
+    ctx.exec_engine
+        .borrow_mut()
+        .register_oms_type(StrategyId::external(), OmsType::Netting);
+
+    let report = PositionStatusReport::new(
+        account_id,
+        instrument_id,
+        PositionSide::Long,
+        Quantity::from("3.000"),
+        UnixNanos::from(1_000_000),
+        UnixNanos::from(1_000_000),
+        None,
+        None,
+        Some(dec!(3000.00)),
+    );
+
+    let mock_client = MockPositionExecutionClient::new(vec![], vec![report.clone()]);
+    let clients: Vec<&dyn ExecutionClient> = vec![&mock_client];
+    let events = ctx.manager.check_positions_consistency(&clients).await;
+
+    let [
+        accepted @ OrderEventAny::Accepted(_),
+        fill @ OrderEventAny::Filled(_),
+    ] = events.as_slice()
+    else {
+        panic!("Expected acceptance and fill for the synthetic correction");
+    };
+
+    let order_id = accepted.client_order_id();
+    let position_id = ctx
+        .cache
+        .borrow()
+        .external_netting_position_id(instrument_id, account_id)
+        .unwrap();
+    ctx.exec_engine.borrow_mut().process(accepted);
+
+    // Model an incompatible ID appearing between correction generation and application
+    let foreign_account = AccountId::from("OTHER-001");
+    let foreign = create_test_position_for_account(
+        &instrument,
+        position_id,
+        OrderSide::Buy,
+        "1.000",
+        "3000.00",
+        foreign_account,
+    );
+    let foreign = close_test_long_position(foreign, &instrument, "1.000", TradeId::from("T-CLOSE"));
+    ctx.add_position(&foreign);
+    ctx.exec_engine.borrow_mut().process(fill);
+    let rejected_order = ctx.get_order(&order_id).unwrap();
+    assert_eq!(rejected_order.status(), OrderStatus::Accepted);
+    assert_eq!(rejected_order.filled_qty().as_decimal(), Decimal::ZERO);
+
+    let mut mass_status = ExecutionMassStatus::new(
+        test_client_id(),
+        account_id,
+        instrument_id.venue,
+        0.into(),
+        None,
+    );
+
+    mass_status.add_position_reports(vec![report.clone()]);
+    let blocked = ctx
+        .manager
+        .reconcile_execution_mass_status(&mass_status, &ctx.exec_engine);
+    assert!(blocked.events.is_empty());
+    assert_eq!(blocked.unresolved_positions.len(), 1);
+
+    {
+        let cache = ctx.cache.borrow();
+        let position = cache.position_ref(&position_id).unwrap();
+        assert_eq!(position.account_id, foreign_account);
+        assert_eq!(position.quantity.as_decimal(), Decimal::ZERO);
+        assert_eq!(position.events, foreign.events);
+        assert_eq!(cache.orders(None, None, None, None, None).len(), 1);
+    }
+
+    let mut fresh_report = report.clone();
+    fresh_report.ts_last = UnixNanos::from(2_000_000);
+    let fresh_client = MockPositionExecutionClient::new(vec![], vec![fresh_report.clone()]);
+    let periodic_events = ctx
+        .manager
+        .check_positions_consistency(&[&fresh_client])
+        .await;
+    assert!(periodic_events.is_empty());
+    assert_eq!(
+        ctx.cache
+            .borrow()
+            .orders_total_count(None, None, None, None, None),
+        1
+    );
+    ctx.cache
+        .borrow_mut()
+        .purge_position(position_id, false)
+        .unwrap();
+
+    let mut recovery_status = ExecutionMassStatus::new(
+        test_client_id(),
+        account_id,
+        instrument_id.venue,
+        0.into(),
+        None,
+    );
+
+    recovery_status.add_position_reports(vec![if refresh { fresh_report } else { report }]);
+    let recovered = ctx
+        .manager
+        .reconcile_execution_mass_status(&recovery_status, &ctx.exec_engine);
+
+    let [OrderEventAny::Filled(fill)] = recovered.events.as_slice() else {
+        panic!("Expected only the inferred fill on retry");
+    };
+
+    assert!(recovered.unresolved_positions.is_empty());
+    assert_eq!(fill.client_order_id, order_id);
+    assert_eq!(fill.account_id, account_id);
+    assert_eq!(fill.last_qty.as_decimal(), dec!(3));
+    let replayed = ctx
+        .manager
+        .reconcile_execution_mass_status(&recovery_status, &ctx.exec_engine);
+    assert!(replayed.events.is_empty());
+    assert!(replayed.unresolved_positions.is_empty());
+    let cache = ctx.cache.borrow();
+    let position = cache.position_ref(&position_id).unwrap();
+    assert_eq!(position.account_id, account_id);
+    assert_eq!(position.quantity.as_decimal(), dec!(3));
+    assert_eq!(position.events.len(), 1);
+    assert_eq!(position.events[0].trade_id, fill.trade_id);
+    assert_eq!(cache.orders(None, None, None, None, None).len(), 1);
+    assert_eq!(
+        cache.order_ref(&order_id).unwrap().status(),
+        OrderStatus::Filled
+    );
+}
+
+#[tokio::test]
+async fn test_external_netting_cross_zero_only_retries_an_order_once() {
+    let config = ExecutionManagerConfig {
+        position_check_threshold_ns: DurationNanos::ZERO,
+        ..Default::default()
+    };
+
+    let mut ctx = TestContext::with_config(config);
+    let instrument = test_instrument();
+    let instrument_id = instrument.id();
+    let account_id = test_account_id();
+    ctx.add_instrument(instrument);
+    ctx.exec_engine
+        .borrow_mut()
+        .register_oms_type(StrategyId::external(), OmsType::Netting);
+
+    let mut status = create_mass_status(vec![], vec![]);
+    status.add_position_reports(vec![correction_report(
+        instrument_id,
+        PositionSide::Long,
+        1,
+    )]);
+    let opened = ctx
+        .manager
+        .reconcile_execution_mass_status(&status, &ctx.exec_engine);
+    assert!(opened.unresolved_positions.is_empty());
+
+    let client = MockPositionExecutionClient::new(
+        vec![],
+        vec![correction_report(instrument_id, PositionSide::Flat, 2)],
+    );
+
+    let events = ctx.manager.check_positions_consistency(&[&client]).await;
+
+    let [
+        accepted @ OrderEventAny::Accepted(_),
+        OrderEventAny::Filled(_),
+    ] = events.as_slice()
+    else {
+        panic!("Expected a synthetic close");
+    };
+
+    ctx.exec_engine.borrow_mut().process(accepted);
+
+    let mut status = create_mass_status(vec![], vec![]);
+    status.add_position_reports(vec![correction_report(
+        instrument_id,
+        PositionSide::Short,
+        3,
+    )]);
+    let flipped = ctx
+        .manager
+        .reconcile_execution_mass_status(&status, &ctx.exec_engine);
+
+    let [
+        OrderEventAny::Filled(close),
+        OrderEventAny::Accepted(opened),
+        OrderEventAny::Filled(open),
+    ] = flipped.events.as_slice()
+    else {
+        panic!("Expected a retried close followed by a distinct synthetic open");
+    };
+
+    assert!(flipped.unresolved_positions.is_empty());
+    assert_eq!(close.client_order_id, accepted.client_order_id());
+    assert_eq!(open.client_order_id, opened.client_order_id);
+    assert_ne!(open.client_order_id, close.client_order_id);
+    assert_ne!(open.trade_id, close.trade_id);
+    assert_eq!(open.last_qty, Quantity::from(2));
+    assert_eq!(close.last_qty, Quantity::from(2));
+
+    let replay = ctx
+        .manager
+        .reconcile_execution_mass_status(&status, &ctx.exec_engine);
+    assert!(replay.events.is_empty());
+    assert!(replay.unresolved_positions.is_empty());
+    let cache = ctx.cache.borrow();
+    let position_id = cache
+        .external_netting_position_id(instrument_id, account_id)
+        .unwrap();
+    assert_eq!(
+        cache
+            .position_ref(&position_id)
+            .unwrap()
+            .signed_decimal_qty(),
+        dec!(-2)
+    );
+
+    for id in [close.client_order_id, open.client_order_id] {
+        assert_eq!(cache.order_ref(&id).unwrap().status(), OrderStatus::Filled);
+    }
+}
+
+#[rstest]
+#[case::close(PositionSide::Flat, "0.000", "2.000")]
+#[case::open(PositionSide::Long, "1.000", "1.000")]
+#[tokio::test]
+async fn test_external_netting_cross_zero_preserves_position_when_a_leg_is_ambiguous(
+    #[case] pending_target: PositionSide,
+    #[case] pending_target_qty: &str,
+    #[case] pending_fill_qty: &str,
+) {
+    let mut ctx = TestContext::with_config(ExecutionManagerConfig {
+        position_check_threshold_ns: DurationNanos::ZERO,
+        ..Default::default()
+    });
+
+    let instrument = test_instrument();
+    let instrument_id = instrument.id();
+    let account_id = test_account_id();
+    ctx.add_instrument(instrument);
+    ctx.exec_engine
+        .borrow_mut()
+        .register_oms_type(StrategyId::external(), OmsType::Netting);
+
+    let mut status = create_mass_status(vec![], vec![]);
+    status.add_position_reports(vec![correction_report(
+        instrument_id,
+        PositionSide::Long,
+        1,
+    )]);
+    let opened = ctx
+        .manager
+        .reconcile_execution_mass_status(&status, &ctx.exec_engine);
+    assert!(opened.unresolved_positions.is_empty());
+    let position_id = ctx
+        .cache
+        .borrow()
+        .external_netting_position_id(instrument_id, account_id)
+        .unwrap();
+    let before = ctx
+        .cache
+        .borrow()
+        .position_ref(&position_id)
+        .unwrap()
+        .events
+        .clone();
+
+    let mut pending = Vec::new();
+
+    for ts_last in [2, 3] {
+        let client = MockPositionExecutionClient::new(
+            vec![],
+            vec![PositionStatusReport::new(
+                account_id,
+                instrument_id,
+                pending_target,
+                Quantity::from(pending_target_qty),
+                ts_last.into(),
+                ts_last.into(),
+                None,
+                None,
+                Some(dec!(3000.00)),
+            )],
+        );
+
+        let events = ctx.manager.check_positions_consistency(&[&client]).await;
+
+        let [
+            accepted @ OrderEventAny::Accepted(_),
+            OrderEventAny::Filled(fill),
+        ] = events.as_slice()
+        else {
+            panic!("Expected a synthetic close");
+        };
+
+        assert_eq!(fill.order_side, OrderSide::Sell);
+        assert_eq!(fill.last_qty, Quantity::from(pending_fill_qty));
+        pending.push(accepted.clone());
+    }
+
+    assert_ne!(pending[0].client_order_id(), pending[1].client_order_id());
+
+    for accepted in &pending {
+        ctx.exec_engine.borrow_mut().process(accepted);
+    }
+
+    let mut status = create_mass_status(vec![], vec![]);
+    status.add_position_reports(vec![PositionStatusReport::new(
+        account_id,
+        instrument_id,
+        PositionSide::Short,
+        Quantity::from("1.000"),
+        4.into(),
+        4.into(),
+        None,
+        None,
+        Some(dec!(3100.00)),
+    )]);
+    let result = ctx
+        .manager
+        .reconcile_execution_mass_status(&status, &ctx.exec_engine);
+
+    assert!(result.events.is_empty());
+    assert_eq!(result.unresolved_positions.len(), 1);
+    let cache = ctx.cache.borrow();
+    let position = cache.position_ref(&position_id).unwrap();
+    assert_eq!(position.signed_decimal_qty(), dec!(2));
+    assert_eq!(position.events, before);
+    assert_eq!(cache.orders_total_count(None, None, None, None, None), 3);
+
+    for acceptance in pending {
+        let order = cache.order_ref(&acceptance.client_order_id()).unwrap();
+        assert_eq!(order.status(), OrderStatus::Accepted);
+        assert!(order.filled_qty().is_zero());
+    }
+}
+
+#[tokio::test]
+async fn test_external_netting_cross_zero_preserves_position_when_open_order_is_initialized() {
+    let mut ctx = TestContext::with_config(ExecutionManagerConfig {
+        position_check_threshold_ns: DurationNanos::ZERO,
+        ..Default::default()
+    });
+
+    let instrument = test_instrument();
+    let instrument_id = instrument.id();
+    let account_id = test_account_id();
+    ctx.add_instrument(instrument);
+    ctx.exec_engine
+        .borrow_mut()
+        .register_oms_type(StrategyId::external(), OmsType::Netting);
+    let mut opening_status = create_mass_status(vec![], vec![]);
+    opening_status.add_position_reports(vec![correction_report(
+        instrument_id,
+        PositionSide::Long,
+        1,
+    )]);
+    let opened = ctx
+        .manager
+        .reconcile_execution_mass_status(&opening_status, &ctx.exec_engine);
+    assert!(opened.unresolved_positions.is_empty());
+    let position_id = ctx
+        .cache
+        .borrow()
+        .external_netting_position_id(instrument_id, account_id)
+        .unwrap();
+    let before = ctx
+        .cache
+        .borrow()
+        .position_ref(&position_id)
+        .unwrap()
+        .events
+        .clone();
+    let report = correction_report(instrument_id, PositionSide::Short, 2);
+    let client = MockPositionExecutionClient::new(vec![], vec![report.clone()]);
+    let events = ctx.manager.check_positions_consistency(&[&client]).await;
+
+    let [
+        close @ OrderEventAny::Accepted(_),
+        OrderEventAny::Filled(_),
+        OrderEventAny::Accepted(open),
+        OrderEventAny::Filled(_),
+    ] = events.as_slice()
+    else {
+        panic!("Expected a synthetic close and open");
+    };
+
+    ctx.exec_engine.borrow_mut().process(close);
+    let mut retry_status = create_mass_status(vec![], vec![]);
+    retry_status.add_position_reports(vec![report]);
+    let result = ctx
+        .manager
+        .reconcile_execution_mass_status(&retry_status, &ctx.exec_engine);
+
+    assert!(result.events.is_empty());
+    assert_eq!(result.unresolved_positions.len(), 1);
+    let cache = ctx.cache.borrow();
+    let position = cache.position_ref(&position_id).unwrap();
+    assert_eq!(position.signed_decimal_qty(), dec!(2));
+    assert_eq!(position.events, before);
+    assert_eq!(cache.orders_total_count(None, None, None, None, None), 3);
+    assert_eq!(
+        cache.order_ref(&close.client_order_id()).unwrap().status(),
+        OrderStatus::Accepted
+    );
+    assert_eq!(
+        cache.order_ref(&open.client_order_id).unwrap().status(),
+        OrderStatus::Initialized
+    );
+}
+
+#[tokio::test]
+async fn test_external_netting_does_not_retry_a_correction_in_position_history() {
+    let mut ctx = TestContext::with_config(ExecutionManagerConfig {
+        position_check_threshold_ns: DurationNanos::ZERO,
+        ..Default::default()
+    });
+
+    let instrument = test_instrument();
+    let instrument_id = instrument.id();
+    let account_id = test_account_id();
+    ctx.add_instrument(instrument);
+    ctx.exec_engine
+        .borrow_mut()
+        .register_oms_type(StrategyId::external(), OmsType::Netting);
+
+    let report = |qty, ts: u64| {
+        PositionStatusReport::new(
+            account_id,
+            instrument_id,
+            PositionSide::Long,
+            Quantity::from(qty),
+            ts.into(),
+            ts.into(),
+            None,
+            None,
+            Some(dec!(3000.00)),
+        )
+    };
+
+    let mut status = create_mass_status(vec![], vec![]);
+    status.add_position_reports(vec![report("2.000", 1)]);
+    let opened = ctx
+        .manager
+        .reconcile_execution_mass_status(&status, &ctx.exec_engine);
+    assert!(opened.unresolved_positions.is_empty());
+
+    let client = MockPositionExecutionClient::new(vec![], vec![report("4.000", 2)]);
+    let events = ctx.manager.check_positions_consistency(&[&client]).await;
+
+    let [
+        accepted @ OrderEventAny::Accepted(_),
+        filled @ OrderEventAny::Filled(_),
+    ] = events.as_slice()
+    else {
+        panic!("Expected a synthetic increase");
+    };
+
+    let order_id = accepted.client_order_id();
+    ctx.exec_engine.borrow_mut().process(accepted);
+    let backed_order = ctx.get_order(&order_id).unwrap();
+    ctx.exec_engine.borrow_mut().process(filled);
+
+    {
+        // Restore the accepted order state while retaining its fill in the position
+        let mut cache = ctx.cache.borrow_mut();
+        cache.purge_order(order_id, false).unwrap();
+        cache.add_order(backed_order, None, None, false).unwrap();
+        cache.build_index();
+        assert_eq!(cache.position_id(&order_id), None);
+    }
+
+    let mut status = create_mass_status(vec![], vec![]);
+    status.add_position_reports(vec![report("6.000", 3)]);
+    let reconciled = ctx
+        .manager
+        .reconcile_execution_mass_status(&status, &ctx.exec_engine);
+
+    let [
+        OrderEventAny::Accepted(accepted),
+        OrderEventAny::Filled(fill),
+    ] = reconciled.events.as_slice()
+    else {
+        panic!("Expected a new correction rather than reuse of the filled order");
+    };
+
+    assert!(reconciled.unresolved_positions.is_empty());
+    assert_eq!(fill.client_order_id, accepted.client_order_id);
+    assert_ne!(fill.client_order_id, order_id);
+    let cache = ctx.cache.borrow();
+    let position_id = cache
+        .external_netting_position_id(instrument_id, account_id)
+        .unwrap();
+    let position = cache.position_ref(&position_id).unwrap();
+    assert_eq!(position.signed_decimal_qty(), dec!(6));
+    assert_eq!(position.events.len(), 3);
+    assert_eq!(position.events[1].client_order_id, order_id);
+    assert_eq!(position.events[2].client_order_id, fill.client_order_id);
+    assert_eq!(
+        cache.order_ref(&order_id).unwrap().status(),
+        OrderStatus::Accepted
+    );
+}
+
+#[tokio::test]
+async fn test_external_netting_replay_does_not_retry_another_correction() {
+    let config = ExecutionManagerConfig {
+        position_check_threshold_ns: DurationNanos::ZERO,
+        ..Default::default()
+    };
+
+    let mut ctx = TestContext::with_config(config);
+    let instrument = test_instrument();
+    let instrument_id = instrument.id();
+    ctx.add_instrument(instrument);
+    ctx.exec_engine
+        .borrow_mut()
+        .register_oms_type(StrategyId::external(), OmsType::Netting);
+
+    let mut original = create_mass_status(vec![], vec![]);
+    original.add_position_reports(vec![correction_report(
+        instrument_id,
+        PositionSide::Long,
+        1,
+    )]);
+    let opened = ctx
+        .manager
+        .reconcile_execution_mass_status(&original, &ctx.exec_engine);
+
+    let [_, OrderEventAny::Filled(first_fill)] = opened.events.as_slice() else {
+        panic!("Expected a filled original correction");
+    };
+
+    let mut flat = create_mass_status(vec![], vec![]);
+    flat.add_position_reports(vec![correction_report(
+        instrument_id,
+        PositionSide::Flat,
+        2,
+    )]);
+    let closed = ctx
+        .manager
+        .reconcile_execution_mass_status(&flat, &ctx.exec_engine);
+    assert!(closed.unresolved_positions.is_empty());
+
+    let client = MockPositionExecutionClient::new(
+        vec![],
+        vec![correction_report(instrument_id, PositionSide::Long, 3)],
+    );
+
+    let events = ctx.manager.check_positions_consistency(&[&client]).await;
+
+    let [
+        accepted @ OrderEventAny::Accepted(_),
+        OrderEventAny::Filled(_),
+    ] = events.as_slice()
+    else {
+        panic!("Expected a new synthetic open");
+    };
+
+    let new_order_id = accepted.client_order_id();
+    assert_ne!(new_order_id, first_fill.client_order_id);
+    ctx.exec_engine.borrow_mut().process(accepted);
+    let first = ctx.get_order(&first_fill.client_order_id).unwrap();
+    let second = ctx.get_order(&new_order_id).unwrap();
+
+    let replay = ctx
+        .manager
+        .reconcile_execution_mass_status(&original, &ctx.exec_engine);
+
+    assert!(replay.events.is_empty());
+    assert_eq!(replay.unresolved_positions.len(), 1);
+    let cache = ctx.cache.borrow();
+    let completed = cache.order_ref(&first_fill.client_order_id).unwrap();
+    let pending = cache.order_ref(&new_order_id).unwrap();
+    assert_eq!(completed.status(), OrderStatus::Filled);
+    assert_eq!(completed.events(), first.events());
+    assert_eq!(pending.status(), OrderStatus::Accepted);
+    assert_eq!(pending.events(), second.events());
+    assert_eq!(
+        cache.positions_open_count(None, Some(&instrument_id), None, None, None),
+        0
+    );
+}
+
+fn correction_report(
+    instrument_id: InstrumentId,
+    side: PositionSide,
+    ts_last: u64,
+) -> PositionStatusReport {
+    let flat = side == PositionSide::Flat;
+
+    PositionStatusReport::new(
+        test_account_id(),
+        instrument_id,
+        side,
+        Quantity::from(if flat { "0.000" } else { "2.000" }),
+        ts_last.into(),
+        ts_last.into(),
+        None,
+        None,
+        (!flat).then_some(dec!(3000.00)),
+    )
+}
+
+#[rstest]
 #[case::venue_only(false, PositionSide::Long)]
 #[case::increase(true, PositionSide::Long)]
 #[case::cross_zero(true, PositionSide::Short)]

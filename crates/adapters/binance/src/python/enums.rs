@@ -19,8 +19,8 @@ use pyo3::prelude::*;
 
 use crate::common::enums::{BinanceEnvironment, BinanceProductType};
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl BinanceProductType {
     fn __repr__(&self) -> String {
         format!(
@@ -47,8 +47,8 @@ impl BinanceProductType {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl BinanceEnvironment {
     fn __repr__(&self) -> String {
         format!(

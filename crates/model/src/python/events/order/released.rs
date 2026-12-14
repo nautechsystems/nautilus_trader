@@ -25,8 +25,8 @@ use crate::{
     types::Price,
 };
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl OrderReleased {
     /// Represents an event where an order was released from the `OrderEmulated` by the Nautilus system.
     #[expect(clippy::too_many_arguments)]
@@ -145,6 +145,7 @@ impl OrderReleased {
             Some(causation_id) => dict.set_item("causation_id", causation_id.to_string())?,
             None => dict.set_item("causation_id", py.None())?,
         }
+
         Ok(dict.into())
     }
 }

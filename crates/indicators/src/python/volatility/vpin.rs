@@ -19,8 +19,8 @@ use pyo3::prelude::*;
 
 use crate::{indicator::Indicator, volatility::vpin::Vpin};
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl Vpin {
     /// Volume-synchronized probability of informed trading (VPIN).
     ///

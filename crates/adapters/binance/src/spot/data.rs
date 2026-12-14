@@ -476,7 +476,7 @@ impl BinanceSpotDataClient {
             loop {
                 tokio::select! {
                     _ = interval.tick() => {
-                        if let Err(e) = Self::refresh_instrument_catalog(
+                        if let Err(e) = Self::refresh_instrument_cache(
                             &http,
                             &provider,
                             us,
@@ -502,7 +502,7 @@ impl BinanceSpotDataClient {
     }
 
     #[expect(clippy::too_many_arguments)]
-    async fn refresh_instrument_catalog(
+    async fn refresh_instrument_cache(
         http: &BinanceSpotHttpClient,
         provider: &crate::config::BinanceInstrumentProviderConfig,
         us: bool,
@@ -1122,7 +1122,7 @@ impl DataClient for BinanceSpotDataClient {
             });
 
         let mut previous_non_trading = None;
-        Self::refresh_instrument_catalog(
+        Self::refresh_instrument_cache(
             &self.http_client,
             &self.config.instrument_provider,
             self.config.us,

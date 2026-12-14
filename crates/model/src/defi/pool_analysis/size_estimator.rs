@@ -100,6 +100,7 @@ impl SizeForImpactResult {
         if self.target_impact_bps == 0 {
             return 100.0;
         }
+
         let diff = f64::from(self.actual_impact_bps.abs_diff(self.target_impact_bps));
         let target = f64::from(self.target_impact_bps);
         100.0 - (diff / target * 100.0).min(100.0)
@@ -152,7 +153,6 @@ pub fn estimate_max_size_for_impact(
     let q96 = U256::from(1_u128) << 96;
     let liquidity_u256 = U256::from(liquidity);
     let impact_ratio = U256::from(impact_bps);
-
     let base = if zero_for_one {
         (liquidity_u256 * q96 * impact_ratio) / (sqrt_price * U256::from(10000))
     } else {
@@ -224,6 +224,7 @@ fn binary_search_for_size(
     if impact_bps > 10000 {
         anyhow::bail!("Impact cannot exceed 100% (10000 bps)");
     }
+
     profiler.check_if_initialized(PoolEventKind::Swap)?;
 
     // Estimate initial bounds
@@ -242,7 +243,6 @@ fn binary_search_for_size(
 
         // Calculate midpoint
         let mid = (low + high) / U256::from(2);
-
         if mid.is_zero() {
             break;
         }

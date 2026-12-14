@@ -106,6 +106,7 @@ impl Scalar {
                 return false;
             }
         }
+
         false
     }
 
@@ -115,11 +116,11 @@ impl Scalar {
     pub const fn is_zero(self) -> bool {
         let mut acc: u64 = 0;
         let mut i = 0;
-
         while i < LIMBS {
             acc |= self.0[i];
             i += 1;
         }
+
         acc == 0
     }
 
@@ -130,6 +131,7 @@ impl Scalar {
         for (i, limb) in self.0.iter().enumerate() {
             out[i * 8..(i + 1) * 8].copy_from_slice(&limb.to_le_bytes());
         }
+
         out
     }
 
@@ -184,6 +186,7 @@ impl Scalar {
             *slot = t2;
             carry = u8::from(c1) | u8::from(c2);
         }
+
         Self(r)
     }
 
@@ -202,6 +205,7 @@ impl Scalar {
             *slot = t2;
             borrow = u8::from(b1) | u8::from(b2);
         }
+
         let mask = if borrow != 0 { u64::MAX } else { 0 };
         (Self(r), mask)
     }
@@ -232,11 +236,11 @@ impl Scalar {
                 let s2 = prod_n + u128::from(s1_lo) + u128::from(cc2);
                 cc2 = (s2 >> 64) as u64;
                 let s2_lo = s2 as u64;
-
                 if j > 0 {
                     r[j - 1] = s2_lo;
                 }
             }
+
             r[LIMBS - 1] = cc1.wrapping_add(cc2);
         }
 
@@ -271,6 +275,7 @@ impl Scalar {
                 out[i * 16 + j] = ((self.0[i] >> (j * 4)) & 0xf) as u8;
             }
         }
+
         out
     }
 
@@ -301,7 +306,6 @@ pub fn recode_signed_from_limbs(limbs: &[u64], ss: &mut [i32], w: u32) {
     let mut j: usize = 0;
     let mut cc: u32 = 0;
     let w_i32 = w as i32;
-
     for slot in ss.iter_mut() {
         let bb: u32 = if acc_len < w_i32 {
             if j < limbs.len() {
@@ -543,8 +547,10 @@ mod tests {
             for j in 0..16 {
                 v |= u64::from(nibbles[i * 16 + j]) << (j * 4);
             }
+
             *slot = v;
         }
+
         out
     }
 
@@ -561,6 +567,7 @@ mod tests {
             if shift >= ((LIMBS + 2) as u64) * 64 {
                 continue;
             }
+
             let limb_idx = (shift / 64) as usize;
             let bit_off = (shift % 64) as u32;
             // Each digit lies in roughly `-(2^(w-1)+1) ..= 2^(w-1)+1` and
@@ -580,6 +587,7 @@ mod tests {
             *slot = v as u64;
             carry = v >> 64;
         }
+
         out
     }
 

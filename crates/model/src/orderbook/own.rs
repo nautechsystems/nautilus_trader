@@ -531,6 +531,7 @@ impl OwnOrderBook {
 
         for client_order_id in bids_to_remove {
             log_audit_removal(&client_order_id);
+
             if let Err(e) = self.bids.remove(&client_order_id) {
                 log::error!("{e}");
             }
@@ -538,6 +539,7 @@ impl OwnOrderBook {
 
         for client_order_id in asks_to_remove {
             log_audit_removal(&client_order_id);
+
             if let Err(e) = self.asks.remove(&client_order_id) {
                 log::error!("{e}");
             }
@@ -739,7 +741,6 @@ impl OwnBookLadder {
         }
 
         self.cache.insert(order.client_order_id, book_price);
-
         if let Some(level) = self.levels.get_mut(&book_price) {
             level.add(order);
         } else {
@@ -777,6 +778,7 @@ impl OwnBookLadder {
                     self.levels.remove(&price);
                 }
             }
+
             return Ok(());
         }
 
@@ -827,6 +829,7 @@ impl OwnBookLadder {
         if level.is_empty() {
             self.levels.remove(&price);
         }
+
         self.cache.shift_remove(client_order_id);
 
         Ok(())
@@ -867,9 +870,11 @@ impl Debug for OwnBookLadder {
 impl Display for OwnBookLadder {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         writeln!(f, "{}(side={})", stringify!(OwnBookLadder), self.side)?;
+
         for (price, level) in &self.levels {
             writeln!(f, "  {} -> {} orders", price, level.len())?;
         }
+
         Ok(())
     }
 }
@@ -897,6 +902,7 @@ impl OwnBookLevel {
             price: order.to_book_price(),
             orders: IndexMap::new(),
         };
+
         level.orders.insert(order.client_order_id, order);
         level
     }
@@ -992,6 +998,7 @@ impl OwnBookLevel {
                 price: self.price,
             });
         }
+
         Ok(())
     }
 }

@@ -122,6 +122,7 @@ mod tests {
     fn test_registration() {
         let currency = Currency::new("MYC", 4, 0, "My Currency", CurrencyType::Crypto);
         currency_register(currency);
+
         unsafe {
             assert_eq!(currency_exists(str_to_cstr("MYC")), 1);
         }
@@ -131,9 +132,11 @@ mod tests {
     fn test_currency_from_py() {
         let code = CString::new("MYC").unwrap();
         let name = CString::new("My Currency").unwrap();
+
         let currency = unsafe {
             super::currency_from_py(code.as_ptr(), 4, 0, name.as_ptr(), CurrencyType::Crypto)
         };
+
         assert_eq!(currency.code, "MYC");
         assert_eq!(currency.name, "My Currency");
         assert_eq!(currency.currency_type, CurrencyType::Crypto);

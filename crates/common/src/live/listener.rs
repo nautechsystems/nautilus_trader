@@ -143,6 +143,7 @@ mod tests {
 
         let stream = MessageBusListener::stream(rx);
         futures::pin_mut!(stream);
+
         let result = tokio::time::timeout(tokio::time::Duration::from_secs(1), async {
             let mut received = Vec::new();
 

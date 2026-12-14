@@ -670,11 +670,11 @@ impl Default for InstrumentProviderConfig {
 /// Shared configuration for data clients registered with a live node.
 #[cfg_attr(
     feature = "python",
-    pyo3::pyclass(module = "nautilus_trader.live", subclass, from_py_object)
+    pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.live")
 )]
 #[cfg_attr(
     feature = "python",
-    pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.live")
+    pyo3::pyclass(module = "nautilus_trader.live", subclass, from_py_object)
 )]
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, bon::Builder)]
 #[serde(default, deny_unknown_fields)]
@@ -693,11 +693,11 @@ pub struct DataClientConfig {
 /// Shared configuration for execution clients registered with a live node.
 #[cfg_attr(
     feature = "python",
-    pyo3::pyclass(module = "nautilus_trader.live", subclass, from_py_object)
+    pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.live")
 )]
 #[cfg_attr(
     feature = "python",
-    pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.live")
+    pyo3::pyclass(module = "nautilus_trader.live", subclass, from_py_object)
 )]
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, bon::Builder)]
 #[serde(default, deny_unknown_fields)]
@@ -744,8 +744,8 @@ impl Default for PluginConfig {
 
 /// Configuration for live Nautilus system nodes.
 ///
-/// Connection, disconnection, and post-stop durations must fit in an unsigned 64-bit nanosecond
-/// count and in the platform's monotonic timer range.
+/// Connection, reconciliation, disconnection, and post-stop durations must fit in an unsigned
+/// 64-bit nanosecond count and in the platform's monotonic timer range.
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(module = "nautilus_trader.live", dict, from_py_object)
@@ -876,6 +876,7 @@ impl LiveNodeConfig {
         let now = dst::time::Instant::now();
         for (field, duration) in [
             ("timeout_connection", self.timeout_connection),
+            ("timeout_reconciliation", self.timeout_reconciliation),
             ("timeout_disconnection", self.timeout_disconnection),
             ("delay_post_stop", self.delay_post_stop),
         ] {

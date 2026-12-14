@@ -60,7 +60,6 @@ mod tests {
             let own_book = Py::new(py, OwnOrderBook::new(instrument_id)).unwrap();
             let kwargs = PyDict::new(py);
             kwargs.set_item("accepted_buffer_ns", 1).unwrap();
-
             let py_err = if filtered_book_method {
                 kwargs.set_item("own_book", own_book.bind(py)).unwrap();
                 let book = Py::new(py, OrderBook::new(instrument_id, BookType::L2_MBP)).unwrap();
@@ -70,6 +69,7 @@ mod tests {
                 } else {
                     book.bind(py).call_method(method_name, (), Some(&kwargs))
                 };
+
                 result.unwrap_err()
             } else {
                 own_book

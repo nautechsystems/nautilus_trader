@@ -116,7 +116,7 @@ pub struct PolymarketExecutionClient {
     void_observer: Option<TypedHandler<OrderEventAny>>,
     decline_observer: Option<TypedHandler<OrderEventAny>>,
     instrument_subscription: Option<InstrumentSubscription>,
-    shared_token_instruments: Arc<AtomicMap<Ustr, InstrumentAny>>,
+    shared_token_instruments: Arc<AtomicMap<Ustr, Arc<InstrumentAny>>>,
     neg_risk_index: Arc<AtomicMap<InstrumentId, bool>>,
     instruments_pending: Rc<RefCell<Option<Vec<InstrumentAny>>>>,
     pending_submits: PendingSubmitTracker,
@@ -222,6 +222,7 @@ impl PolymarketExecutionClient {
 
         let clock = get_atomic_clock_realtime();
         let pusd = get_pusd_currency();
+
         let emitter = ExecutionEventEmitter::new(
             clock,
             core.trader_id,
@@ -332,7 +333,7 @@ impl PolymarketExecutionClient {
     }
 
     fn apply_instrument(
-        shared_token_instruments: &AtomicMap<Ustr, InstrumentAny>,
+        shared_token_instruments: &AtomicMap<Ustr, Arc<InstrumentAny>>,
         neg_risk_index: &AtomicMap<InstrumentId, bool>,
         instruments_pending: &RefCell<Option<Vec<InstrumentAny>>>,
         instrument: InstrumentAny,
@@ -667,7 +668,6 @@ mod tests {
     #[tokio::test]
     async fn test_gate_report_rechecks_settlement_after_venue_reads() {
         let settlement = SettlementRegistry::new(AccountId::from("POLYMARKET-001"));
-
         let result = gate_report(|| settlement.ensure_resolved(None, "mass status"), async {
             settlement.quarantine_invalid_trade("trade-quarantined-during-read");
             Ok(())

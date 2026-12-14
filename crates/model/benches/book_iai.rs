@@ -72,6 +72,7 @@ fn bench_orderbook_delete() {
 fn bench_orderbook_apply_deltas() {
     let instrument_id = InstrumentId::from("AAPL.XNAS");
     let mut book = OrderBook::new(instrument_id, BookType::L3_MBO);
+
     let deltas = OrderBookDeltas {
         instrument_id,
         deltas: vec![OrderBookDelta {

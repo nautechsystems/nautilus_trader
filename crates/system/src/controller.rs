@@ -19,7 +19,7 @@ use nautilus_common::{
     actor::{
         DataActor, DataActorCore, DataActorNative,
         data_actor::{DataActorConfig, ImportableActorConfig},
-        registry::try_get_actor_unchecked,
+        registry::ActorEntry,
     },
     component::Component,
     msgbus::{Endpoint, MStr, TypedHandler, get_message_bus},
@@ -362,12 +362,25 @@ impl Controller {
     fn register_execute_endpoint(&self) {
         let controller_id = self.core.actor_id().inner();
         let handler = TypedHandler::from(move |command: &ControllerCommand| {
-            if let Some(mut controller) = try_get_actor_unchecked::<Self>(&controller_id) {
-                if let Err(e) = controller.execute(command.clone()) {
-                    log::error!("Controller command failed for {controller_id}: {e}");
-                }
-            } else {
+            let Some(entry) = ActorEntry::<Self>::find(&controller_id) else {
                 log::error!("Controller {controller_id} not found for command handling");
+                return;
+            };
+
+            // The command runs with access released, so a hook it runs can send another command
+            let detached = entry.read(|controller| {
+                let config = DataActorConfig {
+                    actor_id: Some(controller.core.actor_id()),
+                    ..Default::default()
+                };
+
+                Self::new(controller.trader.clone(), Some(config))
+            });
+
+            match detached.map(|mut controller| controller.execute(command.clone())) {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => log::error!("Controller command failed for {controller_id}: {e}"),
+                Err(e) => log::error!("Cannot access controller {controller_id}: {e}"),
             }
         });
 
@@ -442,9 +455,13 @@ mod tests {
     #[cfg(feature = "python")]
     use nautilus_common::python::actor::{PyDataActor, PyDataActorInner};
     use nautilus_common::{
-        actor::data_actor::ImportableActorConfig,
+        actor::{
+            QueuedCallbackScope, data_actor::ImportableActorConfig,
+            registry::try_get_actor_unchecked,
+        },
         cache::Cache,
         clock::VirtualClock,
+        component::component_state,
         enums::{ComponentState, Environment},
         msgbus::{MessageBus, set_message_bus},
     };
@@ -1391,7 +1408,9 @@ class FailingStrategy(CommandStrategy):
     }
 
     #[rstest]
-    fn test_controller_exit_market_allows_reentrant_controller_commands() {
+    fn test_controller_exit_market_allows_reentrant_controller_commands(
+        #[values(false, true)] queued: bool,
+    ) {
         let (trader, controller_id) = create_running_controller();
         let controller_actor_id = controller_id.inner();
 
@@ -1426,7 +1445,10 @@ class FailingStrategy(CommandStrategy):
         };
 
         Controller::send(&start_strategy_command(strategy_id)).unwrap();
-        Controller::send(&ControllerCommand::ExitMarket(strategy_id)).unwrap();
+        let queued_delivery = queued.then(QueuedCallbackScope::enter);
+        let sent = Controller::send(&ControllerCommand::ExitMarket(strategy_id));
+        drop(queued_delivery);
+        sent.unwrap();
 
         let target_actor =
             try_get_actor_unchecked::<TestDataActor>(&target_actor_id.inner()).unwrap();
@@ -1441,6 +1463,53 @@ class FailingStrategy(CommandStrategy):
         Controller::send(&stop_strategy_command(strategy_id)).unwrap();
         Controller::send(&remove_strategy_command(strategy_id)).unwrap();
         Controller::send(&remove_actor_command(target_actor_id)).unwrap();
+        trader.borrow_mut().stop().unwrap();
+        trader.borrow_mut().dispose_components().unwrap();
+    }
+
+    #[rstest]
+    #[case::queued(true, false, ComponentState::Running)]
+    #[case::queued_and_held(true, true, ComponentState::Ready)]
+    #[case::synchronous(false, false, ComponentState::Running)]
+    fn test_controller_endpoint_rejects_a_held_controller_under_queued_delivery(
+        #[case] queued: bool,
+        #[case] held: bool,
+        #[case] expected: ComponentState,
+    ) {
+        let (trader, controller_id) = create_running_controller();
+        let controller_actor_id = controller_id.inner();
+
+        let actor_id = {
+            let controller = try_get_actor_unchecked::<Controller>(&controller_actor_id).unwrap();
+            controller
+                .create_actor(
+                    TestDataActor::new(DataActorConfig {
+                        actor_id: Some(ActorId::from("TestActor-001")),
+                        ..Default::default()
+                    }),
+                    false,
+                )
+                .unwrap()
+        };
+
+        let command = start_actor_command(actor_id);
+        let entry = ActorEntry::<Controller>::find(&controller_actor_id).unwrap();
+
+        let queued_delivery = queued.then(QueuedCallbackScope::enter);
+
+        // Only a checked step can be held across the call without aliasing its reference
+        let sent = if held {
+            entry.step(|_| Controller::send(&command)).unwrap()
+        } else {
+            Controller::send(&command)
+        };
+
+        let state = component_state(&actor_id.inner());
+        drop(queued_delivery);
+
+        sent.unwrap();
+        assert_eq!(state.unwrap(), expected);
+
         trader.borrow_mut().stop().unwrap();
         trader.borrow_mut().dispose_components().unwrap();
     }
