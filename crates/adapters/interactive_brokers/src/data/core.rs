@@ -1615,7 +1615,8 @@ impl DataClient for InteractiveBrokersDataClient {
         let end_nanos = cmd.end.map(datetime_to_unix_nanos);
 
         // Handle batch loading if contracts are provided or force_update is requested
-        if !contract_specs_to_load.is_empty() || refresh_all {
+        let contract_count = contract_specs_to_load.len();
+        if contract_count > 0 || refresh_all {
             let live_provider = instrument_provider;
             let instrument_provider =
                 self.instrument_request_provider(cmd.start.is_some() || cmd.end.is_some())?;
@@ -1686,7 +1687,10 @@ impl DataClient for InteractiveBrokersDataClient {
                 let instruments = instrument_provider.find_all(&loaded_instrument_ids);
                 let instruments_count = instruments.len();
                 let coverage = instrument_window_coverage(
-                    instruments_coverage(force_update, &failures), &instruments, cmd.start, cmd.end,
+                    instruments_coverage(force_update, contract_count, &failures),
+                    &instruments,
+                    cmd.start,
+                    cmd.end,
                 );
 
                 let response = DataResponse::Instruments(InstrumentsResponse::new(
@@ -1721,7 +1725,7 @@ impl DataClient for InteractiveBrokersDataClient {
                 self.clock.get_time_ns(),
                 cmd.params,
             ));
-            let coverage = instruments_coverage(force_update, &failures);
+            let coverage = instruments_coverage(force_update, contract_count, &failures);
 
             if let Err(e) = self
                 .data_sender
@@ -2928,12 +2932,16 @@ fn instrument_window_coverage(
     coverage
 }
 
-/// Returns the coverage of an instruments request that failed with `failures`, if any.
+/// Returns coverage for a request for multiple instruments.
 ///
-/// A forced refresh follows the caller's selectors or the known IDs in the live provider;
-/// refreshing these definitions does not establish coverage of the whole venue.
-fn instruments_coverage(force_update: bool, failures: &[String]) -> HistoryCoverage {
-    let coverage = if force_update {
+/// Without contract selectors a request can return an empty response without querying IB.
+/// A forced refresh only covers the supplied selectors or the provider's known instruments.
+fn instruments_coverage(
+    force_update: bool,
+    contract_count: usize,
+    failures: &[String],
+) -> HistoryCoverage {
+    let coverage = if force_update || contract_count == 0 {
         HistoryCoverage::Unverified
     } else {
         HistoryCoverage::Complete
@@ -4458,26 +4466,40 @@ mod tests {
     }
 
     #[rstest]
-    #[case::complete(false, &[], HistoryCoverage::Complete)]
-    #[case::forced_refresh(true, &[], HistoryCoverage::Unverified)]
+    #[case::no_contracts(false, 0, &[], HistoryCoverage::Unverified)]
+    #[case::forced_refresh_without_contracts(true, 0, &[], HistoryCoverage::Unverified)]
+    #[case::invalid_selector(
+        false,
+        0,
+        &["invalid selector"],
+        HistoryCoverage::Failed("invalid selector".to_string())
+    )]
+    #[case::complete(false, 1, &[], HistoryCoverage::Complete)]
+    #[case::forced_refresh(true, 1, &[], HistoryCoverage::Unverified)]
     #[case::failed(
         false,
+        1,
         &["spec failed"],
         HistoryCoverage::Failed("spec failed".to_string())
     )]
     #[case::forced_refresh_failed(
         true,
+        1,
         &["spec failed"],
         HistoryCoverage::Failed("spec failed".to_string())
     )]
     fn test_instruments_coverage(
         #[case] force_update: bool,
+        #[case] contract_count: usize,
         #[case] failures: &[&str],
         #[case] expected: HistoryCoverage,
     ) {
         let failures: Vec<String> = failures.iter().map(ToString::to_string).collect();
 
-        assert_eq!(instruments_coverage(force_update, &failures), expected);
+        assert_eq!(
+            instruments_coverage(force_update, contract_count, &failures),
+            expected
+        );
     }
 
     #[rstest]
