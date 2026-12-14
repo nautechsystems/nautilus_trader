@@ -1568,6 +1568,13 @@
       "msg": {}
     },
     {
+      "type": "event_finalized",
+      "sid": 11,
+      "seq": 3,
+      "sending_ts_ms": 1234,
+      "msg": {}
+    },
+    {
       "type": "market_position",
       "sid": 11,
       "seq": 3,

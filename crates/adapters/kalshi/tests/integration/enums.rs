@@ -422,6 +422,11 @@ fn every_documented_data_message_has_a_distinct_variant_and_channel() {
             KalshiWsMessage::EventFeeUpdate,
         ),
         (
+            "event_finalized",
+            KalshiChannel::MarketLifecycleV2,
+            KalshiWsMessage::EventFinalized,
+        ),
+        (
             "user_order",
             KalshiChannel::UserOrders,
             KalshiWsMessage::UserOrder,

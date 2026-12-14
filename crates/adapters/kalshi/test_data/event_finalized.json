@@ -1,0 +1,10 @@
+{
+  "type": "event_finalized",
+  "sending_ts_ms": 1669149841234,
+  "sid": 5,
+  "seq": 11,
+  "msg": {
+    "event_ticker": "KXBTCD-26MAY2018",
+    "finalized_ts": 1669149841
+  }
+}
