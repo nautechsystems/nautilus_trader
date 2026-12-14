@@ -5450,7 +5450,7 @@ checksum = "034a0ad7deebf0c2abcf2435950a6666c3c15ea9d8fad0c0f48efa8a7f843fed"
 
 [[package]]
 name = "nautilus-analysis"
-version = "0.70.0"
+version = "0.71.0"
 dependencies = [
  "ahash",
  "anyhow",
@@ -5466,7 +5466,7 @@ dependencies = [
 
 [[package]]
 name = "nautilus-aperiodic"
-version = "0.70.0"
+version = "0.71.0"
 dependencies = [
  "anyhow",
  "arrow",
@@ -5502,7 +5502,7 @@ dependencies = [
 
 [[package]]
 name = "nautilus-architect-ax"
-version = "0.70.0"
+version = "0.71.0"
 dependencies = [
  "ahash",
  "anyhow",
@@ -5550,7 +5550,7 @@ dependencies = [
 
 [[package]]
 name = "nautilus-backtest"
-version = "0.70.0"
+version = "0.71.0"
 dependencies = [
  "ahash",
  "anyhow",
@@ -5590,7 +5590,7 @@ dependencies = [
 
 [[package]]
 name = "nautilus-betfair"
-version = "0.70.0"
+version = "0.71.0"
 dependencies = [
  "ahash",
  "anyhow",
@@ -5645,7 +5645,7 @@ dependencies = [
 
 [[package]]
 name = "nautilus-binance"
-version = "0.70.0"
+version = "0.71.0"
 dependencies = [
  "ahash",
  "anyhow",
@@ -5699,7 +5699,7 @@ dependencies = [
 
 [[package]]
 name = "nautilus-blockchain"
-version = "0.70.0"
+version = "0.71.0"
 dependencies = [
  "ahash",
  "alloy",
@@ -5747,7 +5747,7 @@ dependencies = [
 
 [[package]]
 name = "nautilus-bybit"
-version = "0.70.0"
+version = "0.71.0"
 dependencies = [
  "ahash",
  "anyhow",
@@ -5801,7 +5801,7 @@ dependencies = [
 
 [[package]]
 name = "nautilus-cli"
-version = "0.70.0"
+version = "0.71.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -5819,7 +5819,7 @@ dependencies = [
 
 [[package]]
 name = "nautilus-coinapi"
-version = "0.70.0"
+version = "0.71.0"
 dependencies = [
  "ahash",
  "anyhow",
@@ -5863,7 +5863,7 @@ dependencies = [
 
 [[package]]
 name = "nautilus-coinbase"
-version = "0.70.0"
+version = "0.71.0"
 dependencies = [
  "ahash",
  "anyhow",
@@ -5907,7 +5907,7 @@ dependencies = [
 
 [[package]]
 name = "nautilus-common"
-version = "0.70.0"
+version = "0.71.0"
 dependencies = [
  "ahash",
  "alloy-primitives",
@@ -5955,7 +5955,7 @@ dependencies = [
 
 [[package]]
 name = "nautilus-core"
-version = "0.70.0"
+version = "0.71.0"
 dependencies = [
  "ahash",
  "anyhow",
@@ -5989,7 +5989,7 @@ dependencies = [
 
 [[package]]
 name = "nautilus-cryptography"
-version = "0.70.0"
+version = "0.71.0"
 dependencies = [
  "log",
  "rstest",
@@ -5999,7 +5999,7 @@ dependencies = [
 
 [[package]]
 name = "nautilus-data"
-version = "0.70.0"
+version = "0.71.0"
 dependencies = [
  "ahash",
  "alloy-primitives",
@@ -6030,7 +6030,7 @@ dependencies = [
 
 [[package]]
 name = "nautilus-databento"
-version = "0.70.0"
+version = "0.71.0"
 dependencies = [
  "ahash",
  "anyhow",
@@ -6076,7 +6076,7 @@ dependencies = [
 
 [[package]]
 name = "nautilus-deribit"
-version = "0.70.0"
+version = "0.71.0"
 dependencies = [
  "ahash",
  "anyhow",
@@ -6125,7 +6125,7 @@ dependencies = [
 
 [[package]]
 name = "nautilus-derive"
-version = "0.70.0"
+version = "0.71.0"
 dependencies = [
  "ahash",
  "alloy",
@@ -6172,7 +6172,7 @@ dependencies = [
 
 [[package]]
 name = "nautilus-dydx"
-version = "0.70.0"
+version = "0.71.0"
 dependencies = [
  "ahash",
  "anyhow",
@@ -6222,7 +6222,7 @@ dependencies = [
 
 [[package]]
 name = "nautilus-event-store"
-version = "0.70.0"
+version = "0.71.0"
 dependencies = [
  "ahash",
  "anyhow",
@@ -6251,7 +6251,7 @@ dependencies = [
 
 [[package]]
 name = "nautilus-execution"
-version = "0.70.0"
+version = "0.71.0"
 dependencies = [
  "ahash",
  "anyhow",
@@ -6285,7 +6285,7 @@ dependencies = [
 
 [[package]]
 name = "nautilus-finfeed"
-version = "0.70.0"
+version = "0.71.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -6320,7 +6320,7 @@ dependencies = [
 
 [[package]]
 name = "nautilus-hyperliquid"
-version = "0.70.0"
+version = "0.71.0"
 dependencies = [
  "ahash",
  "alloy",
@@ -6376,7 +6376,7 @@ dependencies = [
 
 [[package]]
 name = "nautilus-indicators"
-version = "0.70.0"
+version = "0.71.0"
 dependencies = [
  "anyhow",
  "arraydeque",
@@ -6391,7 +6391,7 @@ dependencies = [
 
 [[package]]
 name = "nautilus-infrastructure"
-version = "0.70.0"
+version = "0.71.0"
 dependencies = [
  "ahash",
  "anyhow",
@@ -6432,7 +6432,7 @@ dependencies = [
 
 [[package]]
 name = "nautilus-interactive-brokers"
-version = "0.70.0"
+version = "0.71.0"
 dependencies = [
  "ahash",
  "anyhow",
@@ -6474,7 +6474,7 @@ dependencies = [
 
 [[package]]
 name = "nautilus-kalshi"
-version = "0.70.0"
+version = "0.71.0"
 dependencies = [
  "ahash",
  "anyhow",
@@ -6520,7 +6520,7 @@ dependencies = [
 
 [[package]]
 name = "nautilus-kraken"
-version = "0.70.0"
+version = "0.71.0"
 dependencies = [
  "ahash",
  "anyhow",
@@ -6573,7 +6573,7 @@ dependencies = [
 
 [[package]]
 name = "nautilus-lighter"
-version = "0.70.0"
+version = "0.71.0"
 dependencies = [
  "ahash",
  "anyhow",
@@ -6627,7 +6627,7 @@ dependencies = [
 
 [[package]]
 name = "nautilus-live"
-version = "0.70.0"
+version = "0.71.0"
 dependencies = [
  "ahash",
  "anyhow",
@@ -6674,7 +6674,7 @@ dependencies = [
 
 [[package]]
 name = "nautilus-macros"
-version = "0.70.0"
+version = "0.71.0"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -6684,7 +6684,7 @@ dependencies = [
 
 [[package]]
 name = "nautilus-model"
-version = "0.70.0"
+version = "0.71.0"
 dependencies = [
  "ahash",
  "alloy-primitives",
@@ -6722,7 +6722,7 @@ dependencies = [
 
 [[package]]
 name = "nautilus-network"
-version = "0.70.0"
+version = "0.71.0"
 dependencies = [
  "ahash",
  "anyhow",
@@ -6780,7 +6780,7 @@ dependencies = [
 
 [[package]]
 name = "nautilus-okx"
-version = "0.70.0"
+version = "0.71.0"
 dependencies = [
  "ahash",
  "anyhow",
@@ -6830,7 +6830,7 @@ dependencies = [
 
 [[package]]
 name = "nautilus-persistence"
-version = "0.70.0"
+version = "0.71.0"
 dependencies = [
  "ahash",
  "anyhow",
@@ -6866,7 +6866,7 @@ dependencies = [
 
 [[package]]
 name = "nautilus-plugin"
-version = "0.70.0"
+version = "0.71.0"
 dependencies = [
  "log",
  "nautilus-core",
@@ -6876,7 +6876,7 @@ dependencies = [
 
 [[package]]
 name = "nautilus-polymarket"
-version = "0.70.0"
+version = "0.71.0"
 dependencies = [
  "ahash",
  "alloy",
@@ -6931,7 +6931,7 @@ dependencies = [
 
 [[package]]
 name = "nautilus-portfolio"
-version = "0.70.0"
+version = "0.71.0"
 dependencies = [
  "ahash",
  "anyhow",
@@ -6953,7 +6953,7 @@ dependencies = [
 
 [[package]]
 name = "nautilus-pyo3"
-version = "0.70.0"
+version = "0.71.0"
 dependencies = [
  "mimalloc",
  "nautilus-analysis",
@@ -7002,7 +7002,7 @@ dependencies = [
 
 [[package]]
 name = "nautilus-pyo3-stubgen"
-version = "0.70.0"
+version = "0.71.0"
 dependencies = [
  "anyhow",
  "indexmap 2.14.2",
@@ -7019,7 +7019,7 @@ dependencies = [
 
 [[package]]
 name = "nautilus-risk"
-version = "0.70.0"
+version = "0.71.0"
 dependencies = [
  "ahash",
  "bon",
@@ -7041,7 +7041,7 @@ dependencies = [
 
 [[package]]
 name = "nautilus-sandbox"
-version = "0.70.0"
+version = "0.71.0"
 dependencies = [
  "ahash",
  "anyhow",
@@ -7073,7 +7073,7 @@ dependencies = [
 
 [[package]]
 name = "nautilus-serialization"
-version = "0.70.0"
+version = "0.71.0"
 dependencies = [
  "anyhow",
  "arrow",
@@ -7096,7 +7096,7 @@ dependencies = [
 
 [[package]]
 name = "nautilus-system"
-version = "0.70.0"
+version = "0.71.0"
 dependencies = [
  "ahash",
  "anyhow",
@@ -7132,7 +7132,7 @@ dependencies = [
 
 [[package]]
 name = "nautilus-tardis"
-version = "0.70.0"
+version = "0.71.0"
 dependencies = [
  "ahash",
  "anyhow",
@@ -7181,7 +7181,7 @@ dependencies = [
 
 [[package]]
 name = "nautilus-testkit"
-version = "0.70.0"
+version = "0.71.0"
 dependencies = [
  "ahash",
  "anyhow",
@@ -7219,7 +7219,7 @@ dependencies = [
 
 [[package]]
 name = "nautilus-trader"
-version = "0.70.0"
+version = "0.71.0"
 dependencies = [
  "nautilus-common",
  "nautilus-core",
@@ -7228,7 +7228,7 @@ dependencies = [
 
 [[package]]
 name = "nautilus-trading"
-version = "0.70.0"
+version = "0.71.0"
 dependencies = [
  "ahash",
  "anyhow",
@@ -7260,7 +7260,7 @@ dependencies = [
 
 [[package]]
 name = "nautilus-tutorials"
-version = "0.70.0"
+version = "0.71.0"
 dependencies = [
  "anyhow",
  "aws-lc-rs",
