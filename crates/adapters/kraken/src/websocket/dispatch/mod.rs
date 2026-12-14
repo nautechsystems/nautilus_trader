@@ -87,6 +87,19 @@ pub struct PendingRemoval {
     pub ts_event: UnixNanos,
 }
 
+/// What status reports for a tracked Futures order told reconciliation, which infers fills from
+/// them.
+#[derive(Clone, Copy, Debug)]
+struct ReportedFills {
+    client_order_id: ClientOrderId,
+    /// Total order quantity on the venue order's latest delta.
+    quantity: Quantity,
+    /// Highest cumulative filled quantity reported.
+    filled: Quantity,
+    /// Whether a reported cancellation made `filled` final.
+    is_terminal: bool,
+}
+
 /// Snapshot of the mutable fields seen on a tracked `OpenOrdersDelta`.
 ///
 /// Used by the futures delta path to discriminate partial fills (filled
@@ -302,6 +315,10 @@ pub struct WsDispatchState {
     /// populated by the futures delta side of dispatch and resolved by the
     /// fill side.
     pub pending_removals: DashMap<ClientOrderId, PendingRemoval>,
+    /// Fills stated by status reports sent to reconciliation for tracked Futures orders, keyed by
+    /// venue `order_id`, until the order leaves dispatch. Bounded by `DEDUP_CAPACITY` as a safety
+    /// net.
+    reported_fills: DashMap<String, ReportedFills>,
     /// Trade IDs for which an `OrderFilled` event has been emitted.
     ///
     /// Bounded FIFO dedup: when capacity is reached, the oldest entry is
@@ -375,6 +392,7 @@ impl Default for WsDispatchState {
             delta_snapshots: DashMap::new(),
             order_filled_qty: DashMap::new(),
             pending_removals: DashMap::new(),
+            reported_fills: DashMap::new(),
             emitted_trades: Mutex::new(IndexSet::with_capacity(DEDUP_CAPACITY)),
             spot_order_shapes: Mutex::new(FifoCacheMap::new()),
             unlinked_closes: Mutex::new(FifoCacheMap::new()),
@@ -693,6 +711,8 @@ impl WsDispatchState {
         self.pending_removals.remove(client_order_id);
         self.restored_orders.remove(client_order_id);
         self.sent_prices.remove(client_order_id);
+        self.reported_fills
+            .retain(|_, reported| reported.client_order_id != *client_order_id);
     }
 
     /// Records cumulative filled quantity for a tracked order. Used by the
@@ -724,6 +744,62 @@ impl WsDispatchState {
     /// Removes the parked removal for the order, if any.
     pub fn remove_pending_removal(&self, client_order_id: &ClientOrderId) {
         self.pending_removals.remove(client_order_id);
+    }
+
+    /// Records the quantities of a status report sent to reconciliation for a tracked order.
+    pub(crate) fn record_reported_fills(
+        &self,
+        venue_order_id: &str,
+        client_order_id: ClientOrderId,
+        quantity: Quantity,
+        filled: Quantity,
+        is_terminal: bool,
+    ) {
+        self.evict_map_if_full(&self.reported_fills);
+        self.reported_fills
+            .entry(venue_order_id.to_string())
+            .and_modify(|reported| {
+                reported.client_order_id = client_order_id;
+                reported.quantity = quantity;
+                reported.filled = reported.filled.max(filled);
+                reported.is_terminal |= is_terminal;
+            })
+            .or_insert(ReportedFills {
+                client_order_id,
+                quantity,
+                filled,
+                is_terminal,
+            });
+    }
+
+    /// Updates the total quantity of a venue order whose fills a status report has stated.
+    pub(crate) fn update_reported_quantity(&self, venue_order_id: &str, quantity: Quantity) {
+        if let Some(mut reported) = self.reported_fills.get_mut(venue_order_id) {
+            reported.quantity = quantity;
+        }
+    }
+
+    /// Returns whether a status report sent to reconciliation already stated a fill of the venue
+    /// order that leaves `remaining` open.
+    ///
+    /// The fill's cumulative position is the order's latest total quantity less `remaining`, so a
+    /// fill whose frame arrives after a later size change of its order is placed wrongly, and a
+    /// fill without `remaining` is not placed. Every fill after a reported cancellation is stated,
+    /// since the cancellation's filled quantity is final.
+    pub(crate) fn report_states_fill(
+        &self,
+        venue_order_id: &str,
+        remaining: Option<Quantity>,
+    ) -> bool {
+        self.reported_fills
+            .get(venue_order_id)
+            .is_some_and(|reported| {
+                reported.is_terminal
+                    || remaining.is_some_and(|remaining| {
+                        remaining <= reported.quantity
+                            && reported.quantity - remaining <= reported.filled
+                    })
+            })
     }
 
     /// Records the latest delta snapshot for a tracked order. Used by the

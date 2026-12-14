@@ -137,6 +137,7 @@ pub(crate) fn open_orders_delta_with_fills_ready(
     // Cancel-only messages need both cached fields for the external fallback
     order_instrument_map.insert(delta.order.order_id.clone(), instrument.id());
     venue_order_qty.insert(delta.order.order_id.clone(), qty);
+    state.update_reported_quantity(&delta.order.order_id, qty);
 
     let echoed_id = delta
         .order
@@ -228,6 +229,22 @@ pub(crate) fn open_orders_delta_with_fills_ready(
         Ok(mut report) => {
             if let Some(cid) = echoed_id {
                 report = report.with_client_order_id(cid);
+            }
+
+            // Reconciliation infers the fills a tracked order's report states ahead of the stream
+            if let Some(client_order_id) = venue_client_map
+                .load()
+                .get(delta.order.order_id.as_str())
+                .copied()
+                && state.order_identities.contains_key(&client_order_id)
+            {
+                state.record_reported_fills(
+                    &delta.order.order_id,
+                    client_order_id,
+                    report.quantity,
+                    report.filled_qty,
+                    delta.is_cancel,
+                );
             }
             emitter.send_order_status_report(report);
         }
@@ -659,24 +676,35 @@ fn single_fill(
                 );
                 return;
             }
-            ensure_accepted_emitted(
-                client_order_id,
-                report.venue_order_id,
-                account_id,
-                &identity,
-                state,
-                emitter,
-                report.ts_event,
-                ts_init,
-            );
-            let filled = fill_report_to_order_filled(
-                &report,
-                emitter.trader_id(),
-                &identity,
-                instrument.quote_currency(),
-                client_order_id,
-            );
-            emitter.send_order_event(OrderEventAny::Filled(filled));
+
+            let remaining = fill_remaining_qty(fill, instrument.size_precision());
+
+            if state.report_states_fill(&fill.order_id, remaining) {
+                log::warn!(
+                    "Fill {} for {client_order_id} was already inferred from a status report, \
+                     skipping its trade ID and commission",
+                    report.trade_id,
+                );
+            } else {
+                ensure_accepted_emitted(
+                    client_order_id,
+                    report.venue_order_id,
+                    account_id,
+                    &identity,
+                    state,
+                    emitter,
+                    report.ts_event,
+                    ts_init,
+                );
+                let filled = fill_report_to_order_filled(
+                    &report,
+                    emitter.trader_id(),
+                    &identity,
+                    instrument.quote_currency(),
+                    client_order_id,
+                );
+                emitter.send_order_event(OrderEventAny::Filled(filled));
+            }
 
             // Update cumulative filled and cleanup on terminal fill.
             let previous = state
@@ -693,7 +721,7 @@ fn single_fill(
 
             if cumulative >= identity.quantity
                 && !stale_size
-                && !fill_leaves_order_open(fill, instrument.size_precision())
+                && !remaining.is_some_and(|remaining| remaining.is_positive())
             {
                 state.insert_filled(client_order_id);
                 state.cleanup_terminal(&client_order_id);
@@ -736,17 +764,16 @@ fn single_fill(
     emitter.send_fill_report(report);
 }
 
-/// Returns whether the fill reports quantity still open on its order.
+/// Returns the quantity the fill reports still open on its order, if valid.
 ///
 /// An amendment that reaches dispatch only as a status report leaves the tracked quantity at its
-/// earlier size, so a fill reaching that size closes the order only if the venue reports nothing
-/// left. A zero, absent or invalid remaining defers to the tracked quantity: the venue figure only
-/// keeps an order open, since Kraken does not document what it reports for an order canceled
+/// earlier size, so a fill reaching that size closes the order only if this quantity is not
+/// positive. A zero, absent or invalid remaining defers to the tracked quantity: the venue figure
+/// only keeps an order open, since Kraken does not document what it reports for an order canceled
 /// while a fill is in flight.
-fn fill_leaves_order_open(fill: &KrakenFuturesFill, size_precision: u8) -> bool {
+fn fill_remaining_qty(fill: &KrakenFuturesFill, size_precision: u8) -> Option<Quantity> {
     fill.remaining_order_qty
         .and_then(|remaining| Quantity::from_decimal_dp(remaining, size_precision).ok())
-        .is_some_and(|remaining| remaining.is_positive())
 }
 
 #[inline]

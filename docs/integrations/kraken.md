@@ -664,6 +664,13 @@ Orders linked before a reconnect also reconcile updates without a client order I
 reconciliation can account for missed fills. This also applies after a working update without
 a client order ID that reduces the order size or leaves no open quantity.
 
+Reconciliation infers the fills such an update reports for a tracked order. When a fill frame
+arrives after an update that already reported its fill, the adapter counts the fill without an
+`OrderFilled`, so the engine keeps the inferred fill without the venue trade ID and commission. The
+adapter places the fill at the order's latest total size less its `remaining_order_qty`, and treats
+every fill after a reported cancellation as reported. A frame without `remaining_order_qty`, or one
+that arrives before the update, is applied, and the update then infers nothing for it.
+
 The fills stream supplies terminal full fills, so the adapter skips `full_fill` removals. For other
 tracked cancellations, a full `is_cancel=true` delta closes the order only after that stream accounts
 for the delta's cumulative filled quantity. Cancellation cannot overtake those fills.
