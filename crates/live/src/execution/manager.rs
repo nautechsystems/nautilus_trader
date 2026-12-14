@@ -2593,27 +2593,23 @@ impl ExecutionManager {
         clients: &[&dyn ExecutionClient],
     ) -> ReportClientCoverage {
         let instrument_id = order.instrument_id();
-        let owner = self
+        let client_ids = self
             .cache
             .borrow()
             .client_id(&order.client_order_id())
-            .copied();
+            .copied()
+            .map_or_else(
+                || responsible_client_ids(order.account_id(), instrument_id.venue, clients),
+                |client_id| IndexSet::from([client_id]),
+            );
 
-        if let Some(client_id) = owner {
-            let client_ids = IndexSet::from([client_id]);
-            if clients.iter().any(|client| {
-                client.client_id() == client_id
-                    && !client.supports_order_status_query(instrument_id)
-            }) {
-                return ReportClientCoverage::Unavailable(client_ids);
-            }
-
-            return ReportClientCoverage::Resolved(client_ids);
-        }
-
-        let client_ids = responsible_client_ids(order.account_id(), instrument_id.venue, clients);
         if client_ids.is_empty() {
             ReportClientCoverage::Unresolved
+        } else if clients.iter().any(|client| {
+            client_ids.contains(&client.client_id())
+                && !client.supports_order_status_query(instrument_id)
+        }) {
+            ReportClientCoverage::Unavailable(client_ids)
         } else {
             ReportClientCoverage::Resolved(client_ids)
         }
@@ -2880,7 +2876,7 @@ impl ExecutionManager {
             coverage if self.order_coverage_warnings.insert(client_order_id) => {
                 let reason = match coverage {
                     Some(ReportClientCoverage::Unavailable(_)) => {
-                        "cached execution client excludes the instrument from targeted status queries"
+                        "responsible execution client excludes the instrument from targeted status queries"
                     }
                     _ => "responsible execution client coverage is unresolved",
                 };
@@ -11468,6 +11464,244 @@ pub(crate) mod tests {
                     client_id
                 ])))
             );
+        }
+
+        struct OrderCoverageStubClient {
+            targeted_queries: Rc<RefCell<Vec<ClientOrderId>>>,
+        }
+
+        #[async_trait::async_trait(?Send)]
+        impl ExecutionClient for OrderCoverageStubClient {
+            fn is_connected(&self) -> bool {
+                true
+            }
+
+            fn client_id(&self) -> ClientId {
+                ClientId::from("BYBIT")
+            }
+
+            fn account_id(&self) -> AccountId {
+                AccountId::from("TEST-001")
+            }
+
+            fn venue(&self) -> Venue {
+                Venue::from("BYBIT")
+            }
+
+            fn oms_type(&self) -> OmsType {
+                OmsType::Netting
+            }
+
+            fn get_account(&self) -> Option<AccountAny> {
+                None
+            }
+
+            fn supports_order_status_query(&self, instrument_id: InstrumentId) -> bool {
+                !instrument_id.symbol.as_str().ends_with("-SPOT")
+            }
+
+            fn generate_account_state(
+                &self,
+                _balances: Vec<AccountBalance>,
+                _margins: Vec<MarginBalance>,
+                _reported: bool,
+                _ts_event: UnixNanos,
+                _info: Option<Params>,
+            ) -> anyhow::Result<()> {
+                Ok(())
+            }
+
+            fn start(&mut self) -> anyhow::Result<()> {
+                Ok(())
+            }
+
+            fn stop(&mut self) -> anyhow::Result<()> {
+                Ok(())
+            }
+
+            async fn generate_order_status_reports(
+                &self,
+                _cmd: &GenerateOrderStatusReports,
+            ) -> anyhow::Result<Vec<OrderStatusReport>> {
+                Ok(Vec::new())
+            }
+
+            async fn generate_order_status_report(
+                &self,
+                cmd: &GenerateOrderStatusReport,
+            ) -> anyhow::Result<Option<OrderStatusReport>> {
+                let Some(client_order_id) = cmd.client_order_id else {
+                    return Ok(None);
+                };
+                self.targeted_queries.borrow_mut().push(client_order_id);
+
+                let Some(instrument_id) = cmd.instrument_id else {
+                    return Ok(None);
+                };
+                if !self.supports_order_status_query(instrument_id) {
+                    anyhow::bail!("unsupported instrument {instrument_id}");
+                }
+
+                Ok(Some(OrderStatusReport::new(
+                    self.account_id(),
+                    instrument_id,
+                    Some(client_order_id),
+                    cmd.venue_order_id
+                        .unwrap_or_else(|| VenueOrderId::from("V-COVERED")),
+                    Some(OrderSide::Buy),
+                    OrderType::Limit,
+                    TimeInForce::Gtc,
+                    OrderStatus::Canceled,
+                    Quantity::from("10.0"),
+                    Quantity::zero(1),
+                    UnixNanos::default(),
+                    UnixNanos::default(),
+                    UnixNanos::default(),
+                    None,
+                )))
+            }
+        }
+
+        fn insert_unowned_open_limit_order(
+            cache: &Rc<RefCell<Cache>>,
+            client_order_id: ClientOrderId,
+            venue_order_id: VenueOrderId,
+            instrument_id: InstrumentId,
+            account_id: AccountId,
+        ) {
+            let order = OrderTestBuilder::new(OrderType::Limit)
+                .client_order_id(client_order_id)
+                .instrument_id(instrument_id)
+                .quantity(Quantity::from("10.0"))
+                .price(Price::from("100.0"))
+                .build();
+            cache
+                .borrow_mut()
+                .add_order(order, None, None, false)
+                .unwrap();
+
+            let order = cache.borrow().order_owned(&client_order_id).unwrap();
+            let submitted = TestOrderEventStubs::submitted(&order, account_id);
+            let order = cache.borrow_mut().update_order(&submitted).unwrap();
+            let accepted = TestOrderEventStubs::accepted(&order, account_id, venue_order_id);
+            cache.borrow_mut().update_order(&accepted).unwrap();
+        }
+
+        #[rstest]
+        #[case::by_account(AccountId::from("TEST-001"))]
+        #[case::by_venue(AccountId::from("OTHER-001"))]
+        fn test_prepare_open_order_report_check_marks_unowned_excluded_order_unavailable(
+            #[case] account_id: AccountId,
+        ) {
+            let clock = Rc::new(RefCell::new(VirtualClock::new()));
+            let cache = Rc::new(RefCell::new(Cache::default()));
+            let mut manager =
+                ExecutionManager::new(clock, cache.clone(), ExecutionManagerConfig::default())
+                    .expect("valid config");
+
+            let covered = InstrumentAny::CryptoPerpetual(btcusd_bybit());
+            let excluded = test_bybit_spot_instrument();
+            cache.borrow_mut().add_instrument(covered.clone()).unwrap();
+            cache.borrow_mut().add_instrument(excluded.clone()).unwrap();
+
+            let covered_id = ClientOrderId::from("O-COVERED-UNOWNED");
+            let excluded_id = ClientOrderId::from("O-EXCLUDED-UNOWNED");
+            insert_unowned_open_limit_order(
+                &cache,
+                covered_id,
+                VenueOrderId::from("V-COVERED-UNOWNED"),
+                covered.id(),
+                account_id,
+            );
+            insert_unowned_open_limit_order(
+                &cache,
+                excluded_id,
+                VenueOrderId::from("V-EXCLUDED-UNOWNED"),
+                excluded.id(),
+                account_id,
+            );
+
+            let client = LiveExecutionClient::new(Box::new(OrderCoverageStubClient {
+                targeted_queries: Rc::new(RefCell::new(Vec::new())),
+            }));
+            let client: &dyn ExecutionClient = &client;
+            let check = manager.prepare_open_order_report_check(UUID4::new(), &[client]);
+            let client_id = ClientId::from("BYBIT");
+
+            assert_eq!(
+                check.client_coverage.get(&covered_id),
+                Some(&ReportClientCoverage::Resolved(IndexSet::from([client_id])))
+            );
+            assert_eq!(
+                check.client_coverage.get(&excluded_id),
+                Some(&ReportClientCoverage::Unavailable(IndexSet::from([
+                    client_id
+                ])))
+            );
+        }
+
+        #[rstest]
+        #[tokio::test]
+        async fn test_check_open_orders_skips_unowned_excluded_order_and_preserves_query_budget() {
+            let clock = Rc::new(RefCell::new(VirtualClock::new()));
+            let cache = Rc::new(RefCell::new(Cache::default()));
+            let mut manager = ExecutionManager::new(
+                clock,
+                cache.clone(),
+                ExecutionManagerConfig {
+                    open_check_open_only: false,
+                    open_check_lookback_mins: None,
+                    open_check_missing_retries: 1,
+                    max_single_order_queries_per_cycle: 1,
+                    single_order_query_delay_ms: 0,
+                    open_check_threshold_ns: DurationNanos::ZERO,
+                    ..Default::default()
+                },
+            )
+            .expect("valid config");
+
+            let covered = InstrumentAny::CryptoPerpetual(btcusd_bybit());
+            let excluded = test_bybit_spot_instrument();
+            cache.borrow_mut().add_instrument(covered.clone()).unwrap();
+            cache.borrow_mut().add_instrument(excluded.clone()).unwrap();
+
+            let excluded_id = ClientOrderId::from("O-A-EXCLUDED-UNOWNED");
+            let covered_id = ClientOrderId::from("O-B-COVERED-UNOWNED");
+            let account_id = AccountId::from("TEST-001");
+            insert_unowned_open_limit_order(
+                &cache,
+                excluded_id,
+                VenueOrderId::from("V-A-EXCLUDED"),
+                excluded.id(),
+                account_id,
+            );
+            insert_unowned_open_limit_order(
+                &cache,
+                covered_id,
+                VenueOrderId::from("V-B-COVERED"),
+                covered.id(),
+                account_id,
+            );
+            assert!(cache.borrow().client_id(&excluded_id).is_none());
+            assert!(cache.borrow().client_id(&covered_id).is_none());
+
+            let targeted_queries = Rc::new(RefCell::new(Vec::new()));
+            let client = OrderCoverageStubClient {
+                targeted_queries: targeted_queries.clone(),
+            };
+            let events = manager.check_open_orders(&[&client]).await;
+
+            assert_eq!(
+                events.len(),
+                1,
+                "expected only covered order event: {events:?}"
+            );
+            assert!(matches!(
+                &events[0],
+                OrderEventAny::Canceled(canceled) if canceled.client_order_id == covered_id
+            ));
+            assert_eq!(manager.recon_check_retry_count(&excluded_id), 0);
+            assert_eq!(*targeted_queries.borrow(), vec![covered_id]);
         }
     }
 }
