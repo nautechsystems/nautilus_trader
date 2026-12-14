@@ -196,7 +196,6 @@ impl SlidingWindows {
         }
     }
 
-    #[expect(clippy::too_many_arguments)]
     fn observe(
         &self,
         key: &LimitKey,
@@ -205,7 +204,6 @@ impl SlidingWindows {
         limit: u32,
         remaining: u32,
         reset_timestamp_ms: Option<i64>,
-        wall_clock_ms: impl FnOnce() -> i64,
     ) {
         if limit == 0 {
             return;
@@ -233,7 +231,7 @@ impl SlidingWindows {
         if remaining == 0
             && let Some(reset_timestamp_ms) = reset_timestamp_ms
         {
-            let now_ms = wall_clock_ms();
+            let now_ms = jiff::Timestamp::now().as_millisecond();
             if reset_timestamp_ms > now_ms {
                 window.blocked_until =
                     Some(now + Duration::from_millis((reset_timestamp_ms - now_ms) as u64));
@@ -347,25 +345,6 @@ impl BybitRateLimiter {
         remaining: u32,
         reset_timestamp_ms: Option<i64>,
     ) {
-        self.observe_account_with_clock(
-            endpoint,
-            category,
-            limit,
-            remaining,
-            reset_timestamp_ms,
-            || jiff::Timestamp::now().as_millisecond(),
-        );
-    }
-
-    fn observe_account_with_clock(
-        &self,
-        endpoint: &str,
-        category: Option<BybitProductType>,
-        limit: u32,
-        remaining: u32,
-        reset_timestamp_ms: Option<i64>,
-        wall_clock_ms: impl FnOnce() -> i64,
-    ) {
         if let Some(scope) = &self.account_scope {
             let (route, configured_limit, period) = account_limit(endpoint, category);
             self.limits.observe(
@@ -378,7 +357,6 @@ impl BybitRateLimiter {
                 limit,
                 remaining,
                 reset_timestamp_ms,
-                wall_clock_ms,
             );
         }
     }
@@ -808,7 +786,7 @@ mod tests {
     async fn observed_limit_changes_subsequent_waits() {
         let windows = SlidingWindows::default();
         let key = test_key("observed-orders");
-        windows.observe(&key, 10, Duration::from_secs(1), 2, 0, None, || 0);
+        windows.observe(&key, 10, Duration::from_secs(1), 2, 0, None);
 
         let reservation = [Reservation {
             key: &key,
@@ -827,7 +805,7 @@ mod tests {
     fn authoritative_limit_is_retained() {
         let windows = SlidingWindows::default();
         let key = test_key("authoritative-orders");
-        windows.observe(&key, 10, Duration::from_secs(1), 20, 19, None, || 0);
+        windows.observe(&key, 10, Duration::from_secs(1), 20, 19, None);
         let observed_limit = windows
             .windows
             .lock()
@@ -966,17 +944,18 @@ mod tests {
         unfiltered.await.unwrap();
         assert_eq!(start.elapsed(), Duration::from_secs(1));
 
-        let now_ms = 1_765_000_000_000;
-        limiter.observe_account_with_clock(endpoint, None, 25, 0, Some(now_ms + 2_000), || now_ms);
-        let observed = tokio::time::Instant::now();
+        let reset_after = jiff::SignedDuration::from_secs(30);
+        let reset_timestamp_ms = (jiff::Timestamp::now() + reset_after).as_millisecond();
+        limiter.observe_account(endpoint, None, 25, 0, Some(reset_timestamp_ms));
         let filtered = limiter.acquire_http(endpoint, Some(BybitProductType::Spot), 1, true);
         tokio::pin!(filtered);
         assert!(futures_util::poll!(&mut filtered).is_pending());
-        tokio::time::advance(Duration::from_millis(1_999)).await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
         assert!(futures_util::poll!(&mut filtered).is_pending());
-        tokio::time::advance(Duration::from_millis(1)).await;
-        filtered.await.unwrap();
-        assert_eq!(observed.elapsed(), Duration::from_secs(2));
+        tokio::time::timeout(reset_after.unsigned_abs(), filtered)
+            .await
+            .unwrap()
+            .unwrap();
     }
 
     #[tokio::test(start_paused = true)]

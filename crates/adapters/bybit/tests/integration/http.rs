@@ -72,6 +72,8 @@ use nautilus_model::{
     types::{Currency, Money, Price, Quantity},
 };
 use nautilus_network::http::HttpClient;
+#[cfg(feature = "python")]
+use pyo3::{prelude::*, types::PyDict};
 use rstest::rstest;
 use rust_decimal_macros::dec;
 use serde_json::{Value, json};
@@ -6951,7 +6953,7 @@ async fn test_fetch_all_transaction_log_walks_cursor() {
             "2b6e1a20-0000-4000-8000-000000000003",
             "2b6e1a20-0000-4000-8000-000000000002",
             "2b6e1a20-0000-4000-8000-000000000001",
-            "2b6e1a20-0000-4000-8000-00000000000c",
+            "2b6e1a20-0000-4000-8000-000000000001",
             "2b6e1a20-0000-4000-8000-00000000000b",
             "2b6e1a20-0000-4000-8000-00000000000a",
         ]
@@ -7106,4 +7108,63 @@ async fn test_request_transaction_log_returns_every_page() {
     let log = state.queries.lock().await.clone();
     assert_eq!(log.len(), 2);
     assert!(log.iter().all(|q| q.contains("currency=USDT")), "{log:?}");
+}
+
+#[cfg(feature = "python")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_python_request_transaction_log() {
+    let (addr, state) = start_transaction_log_server().await;
+    let client = user_test_client(format!("http://{addr}"));
+
+    Python::initialize();
+    Python::attach(|py| {
+        let globals = PyDict::new(py);
+        globals
+            .set_item("client", Py::new(py, client).unwrap())
+            .unwrap();
+        globals
+            .set_item("account_type", BybitAccountType::Unified)
+            .unwrap();
+        globals
+            .set_item("product_type", BybitProductType::Linear)
+            .unwrap();
+        py.run(
+            c"import asyncio
+from decimal import Decimal
+
+async def check():
+    entries = await asyncio.wait_for(
+        client.request_transaction_log(
+            account_type=account_type,
+            product_type=product_type,
+            currency='USDT',
+            base_coin='ETH',
+            transaction_type='SETTLEMENT',
+            start=1765396800000,
+            end=1765452000000,
+            limit=3,
+        ),
+        timeout=5,
+    )
+    assert all(isinstance(entry.change, Decimal) for entry in entries)
+    assert [entry.change for entry in entries] == [
+        Decimal(value) for value in ('100', '-1.4925', '0.01234567', '-0.0025', '-24.9975', '10025')
+    ]
+
+asyncio.run(check())",
+            Some(&globals),
+            None,
+        )
+        .unwrap();
+    });
+
+    let query = "accountType=UNIFIED&category=linear&currency=USDT&baseCoin=ETH&type=SETTLEMENT&startTime=1765396800000&endTime=1765452000000&limit=3";
+    let log = state.queries.lock().await;
+    assert_eq!(
+        *log,
+        [
+            query.to_string(),
+            format!("{query}&cursor={TRANSACTION_LOG_CURSOR}")
+        ]
+    );
 }

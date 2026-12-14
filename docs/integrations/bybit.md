@@ -1080,21 +1080,21 @@ as independently audited, exchange-wide ground truth of every liquidation.
 
 The adapter queues requests against exact rolling windows before it creates an authentication
 timestamp or signature. HTTP clients and the trade WebSocket share UID state for the same API key
-and environment. Data and execution clients also share IP state when they use the same origin and
-proxy.
+on the default hosts for an environment. Custom hosts have separate UID state per API key and host.
+Data and execution clients also share IP state when they use the same origin and proxy.
 
 | Scope                         | Bybit limit                           | Adapter behavior                              |
 | ----------------------------- | ------------------------------------- | --------------------------------------------- |
 | HTTP IP                       | 600 requests per 5 seconds            | Shared by origin and proxy                    |
-| HTTP and trade WebSocket UID  | Varies by endpoint and product        | Shared by API key and environment             |
+| HTTP and trade WebSocket UID  | Varies by endpoint and product        | Shared by API key and environment or host     |
 | Trade WebSocket IP            | 3,000 requests per second             | Shared by WebSocket origin and proxy          |
 | WebSocket connection attempts | 500 attempts per 5 minutes per domain | Shared across initial connects and reconnects |
 | Option subscriptions          | 2,000 arguments per connection        | Rejected before subscription state changes    |
 
 The UID limiter includes the documented lower-rate account and user routes, 50-request read
 routes, product-specific order routes, cancel-all limits, and weighted batch operations. Within one
-process, transaction-log requests that use the same API key and environment share one
-25-request-per-second quota whatever their category filter. Withdrawal history allows 300 requests
+process, transaction-log requests to the same REST host with the same API key share one
+25-request-per-second quota across category filters. Withdrawal history allows 300 requests
 per rolling minute. Each withdrawal-history attempt budgets one extra minute for a quota wait. HTTP
 and trade WebSocket responses update the configured UID limit from `X-Bapi-Limit`, track
 `X-Bapi-Limit-Status`, and honor a future `X-Bapi-Limit-Reset-Timestamp` when the remaining count

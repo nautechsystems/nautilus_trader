@@ -2937,10 +2937,12 @@ mod tests {
         assert_eq!(trade.category, "linear");
         assert_eq!(trade.side, "Buy");
         assert_eq!(trade.transaction_time, "1765450800000");
+        assert_eq!(trade.funding, None);
         assert_eq!(trade.fee, Some(dec!(-0.0075)));
         assert_eq!(trade.fee_rate, Some(dec!(-0.000005)));
         assert_eq!(trade.change, Some(dec!(-1.4925)));
         assert_eq!(trade.cash_balance, Some(dec!(9998.51984567)));
+        assert_eq!(trade.bonus_change, Some(dec!(-0.1430544)));
         assert_eq!(trade.order_link_id, "test-close-1");
 
         let settlement = &entries[2];
