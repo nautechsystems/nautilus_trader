@@ -9342,7 +9342,6 @@ fn test_query_order_rest_and_ws_fill_identity_agree() {
     }
 }
 
-#[rstest]
 #[tokio::test(flavor = "multi_thread")]
 async fn test_external_filled_status_waits_for_ws_fills() {
     let state = query_recovery_state().await;
