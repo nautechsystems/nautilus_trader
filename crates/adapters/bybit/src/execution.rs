@@ -1648,13 +1648,11 @@ impl ExecutionClient for BybitExecutionClient {
                 .await?
                 .into_reports()?;
 
-                if let Some(start) = command.start {
-                    reports.retain(|report| report.ts_last >= start);
-                }
-
-                if let Some(end) = command.end {
-                    reports.retain(|report| report.ts_last <= end);
-                }
+                reports.retain(|report| {
+                    !report.order_status.is_closed()
+                        || (command.start.is_none_or(|start| report.ts_last >= start)
+                            && command.end.is_none_or(|end| report.ts_last <= end))
+                });
 
                 let mut collected = Vec::with_capacity(reports.len());
                 for report in reports {
@@ -7765,29 +7763,79 @@ mod tests {
     }
 
     #[rstest]
-    #[case::unbounded(None, None, vec!["open-order-1", "open-order-2"])]
-    #[case::after_first(Some(1_761_355_905_607), None, vec!["open-order-2"])]
-    #[case::before_second(None, Some(1_761_355_905_608), vec!["open-order-1"])]
-    #[case::inclusive_bounds(Some(1_761_355_905_606), Some(1_761_355_905_606), vec!["open-order-1"])]
+    #[case::unbounded(None, None)]
+    #[case::after_first(Some(1_761_355_905_607), None)]
+    #[case::before_second(None, Some(1_761_355_905_608))]
+    #[case::inclusive_bounds(Some(1_761_355_905_606), Some(1_761_355_905_606))]
     #[tokio::test]
-    async fn test_bulk_report_task_preserves_window_and_fused_parity(
+    async fn test_bulk_report_keeps_working_orders_outside_window(
         #[case] start_ms: Option<u64>,
         #[case] end_ms: Option<u64>,
-        #[case] expected: Vec<&str>,
+        #[values(false, true)] open_only: bool,
     ) {
         let orders = serde_json::from_str(&crate::common::testing::load_test_json(
             "http_get_orders_realtime.json",
         ))
         .unwrap();
+        assert_bulk_report_ids(
+            orders,
+            open_only,
+            start_ms.map(|ms| UnixNanos::from(ms * NANOSECONDS_IN_MILLISECOND)),
+            end_ms.map(|ms| UnixNanos::from(ms * NANOSECONDS_IN_MILLISECOND)),
+            vec!["open-order-1", "open-order-2"],
+        )
+        .await;
+    }
+
+    const CANCELED_MS: u64 = 1_761_355_905_610;
+    const CANCELED_NS: u64 = CANCELED_MS * NANOSECONDS_IN_MILLISECOND;
+
+    #[rstest]
+    #[case::unbounded(None, None, vec!["open-order-1", "open-order-2"])]
+    #[case::inside(Some(CANCELED_NS - 1), Some(CANCELED_NS + 1), vec!["open-order-1", "open-order-2"])]
+    #[case::inclusive(Some(CANCELED_NS), Some(CANCELED_NS), vec!["open-order-1", "open-order-2"])]
+    #[case::after_cancel(Some(CANCELED_NS + 1), None, vec!["open-order-1"])]
+    #[case::before_cancel(None, Some(CANCELED_NS - 1), vec!["open-order-1"])]
+    #[tokio::test]
+    async fn test_bulk_report_window_filters_only_closed_orders(
+        #[case] start: Option<u64>,
+        #[case] end: Option<u64>,
+        #[case] expected: Vec<&str>,
+        #[values(false, true)] open_only: bool,
+    ) {
+        let mut orders: serde_json::Value = serde_json::from_str(
+            &crate::common::testing::load_test_json("http_get_orders_realtime.json"),
+        )
+        .unwrap();
+        let canceled = &mut orders["result"]["list"][1];
+        canceled["orderStatus"] = serde_json::json!("Cancelled");
+        canceled["updatedTime"] = serde_json::json!(CANCELED_MS.to_string());
+        assert_bulk_report_ids(
+            orders,
+            open_only,
+            start.map(UnixNanos::from),
+            end.map(UnixNanos::from),
+            expected,
+        )
+        .await;
+    }
+
+    async fn assert_bulk_report_ids(
+        orders: serde_json::Value,
+        open_only: bool,
+        start: Option<UnixNanos>,
+        end: Option<UnixNanos>,
+        expected: Vec<&str>,
+    ) {
         let (client, _, server) = order_report_client(orders).await;
 
         let command = GenerateOrderStatusReports::new(
             UUID4::new(),
             UnixNanos::default(),
-            false,
+            open_only,
             Some(InstrumentId::from("ETHUSDT-LINEAR.BYBIT")),
-            start_ms.map(|ms| UnixNanos::from(ms * 1_000_000)),
-            end_ms.map(|ms| UnixNanos::from(ms * 1_000_000)),
+            start,
+            end,
             None,
             None,
         );
