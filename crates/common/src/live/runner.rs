@@ -277,6 +277,7 @@ mod tests {
             set_data_event_sender(tx2);
         })
         .join();
+
         assert!(result.is_err());
     }
 
@@ -289,6 +290,7 @@ mod tests {
             set_exec_event_sender(tx2);
         })
         .join();
+
         assert!(result.is_err());
     }
 
@@ -301,6 +303,7 @@ mod tests {
             set_system_event_sender(tx2);
         })
         .join();
+
         assert!(result.is_err());
     }
 
@@ -313,6 +316,7 @@ mod tests {
             set_system_command_sender(tx2);
         })
         .join();
+
         assert!(result.is_err());
     }
 

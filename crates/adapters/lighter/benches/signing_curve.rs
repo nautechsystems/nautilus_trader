@@ -64,6 +64,7 @@ fn bench_scalar_mul_var_time(c: &mut Criterion) {
     group.bench_function("Point::scalar_mul (var-time)", |b| {
         b.iter(|| black_box(black_box(g).scalar_mul(black_box(s))));
     });
+
     group.finish();
 }
 
@@ -75,6 +76,7 @@ fn bench_scalar_mul_ct(c: &mut Criterion) {
     group.bench_function("Point::scalar_mul_ct", |b| {
         b.iter(|| black_box(black_box(g).scalar_mul_ct(black_box(s))));
     });
+
     group.finish();
 }
 
@@ -103,6 +105,7 @@ fn bench_scalar_mul_arbitrary_base(c: &mut Criterion) {
     group.bench_function("Point::scalar_mul (non-generator)", |b| {
         b.iter(|| black_box(black_box(base).scalar_mul(black_box(s))));
     });
+
     group.finish();
 }
 

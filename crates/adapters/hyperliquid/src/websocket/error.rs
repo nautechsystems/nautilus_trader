@@ -18,7 +18,7 @@
 use nautilus_network::error::SendError;
 
 /// Errors that can occur during Hyperliquid WebSocket operations.
-#[derive(Debug, Clone, thiserror::Error)]
+#[derive(Clone, Debug, thiserror::Error)]
 pub enum HyperliquidWsError {
     #[error("URL parsing failed: {0}")]
     UrlParsing(String),

@@ -13,7 +13,7 @@
 //  limitations under the License.
 // -------------------------------------------------------------------------------------------------
 
-use alloy::primitives::Address;
+use alloy::primitives::{Address, B256};
 use nautilus_core::hex;
 
 use super::HypersyncLog;
@@ -53,24 +53,22 @@ pub fn extract_transaction_hash(log: &HypersyncLog) -> anyhow::Result<String> {
 ///
 /// # Errors
 ///
-/// Returns an error if the transaction index is not present in the log.
+/// Returns an error if the transaction index is absent or does not fit in `u32`.
 pub fn extract_transaction_index(log: &HypersyncLog) -> anyhow::Result<u32> {
     log.transaction_index
-        .as_ref()
-        .map(|index| **index as u32)
         .ok_or_else(|| anyhow::anyhow!("Missing transaction index in the log"))
+        .and_then(|index| u32::try_from(index).map_err(Into::into))
 }
 
 /// Extracts the log index from a log entry
 ///
 /// # Errors
 ///
-/// Returns an error if the log index is not present in the log.
+/// Returns an error if the log index is absent or does not fit in `u32`.
 pub fn extract_log_index(log: &HypersyncLog) -> anyhow::Result<u32> {
     log.log_index
-        .as_ref()
-        .map(|index| **index as u32)
         .ok_or_else(|| anyhow::anyhow!("Missing log index in the log"))
+        .and_then(|index| u32::try_from(index).map_err(Into::into))
 }
 
 /// Extracts the block number from a log entry
@@ -80,9 +78,14 @@ pub fn extract_log_index(log: &HypersyncLog) -> anyhow::Result<u32> {
 /// Returns an error if the block number is not present in the log.
 pub fn extract_block_number(log: &HypersyncLog) -> anyhow::Result<u64> {
     log.block_number
-        .as_ref()
-        .map(|number| **number)
         .ok_or_else(|| anyhow::anyhow!("Missing block number in the log"))
+}
+
+/// Extracts the block hash from a log entry.
+///
+/// Returns `None` when the query did not select the block hash field.
+pub fn extract_block_hash(log: &HypersyncLog) -> Option<B256> {
+    log.block_hash
 }
 
 /// Extracts the event signature from a log entry and returns it as a hex string
@@ -123,6 +126,8 @@ pub fn validate_event_signature_hash(
 
 #[cfg(test)]
 mod tests {
+    use std::str::FromStr;
+
     use rstest::*;
     use serde_json::json;
 
@@ -200,6 +205,35 @@ mod tests {
             "topics": [null]
         });
         serde_json::from_value(log_json).expect("Failed to deserialize log")
+    }
+
+    #[fixture]
+    fn log_with_block_hash() -> HypersyncLog {
+        let log_json = json!({
+            "removed": null,
+            "log_index": null,
+            "transaction_index": null,
+            "transaction_hash": null,
+            "block_hash": "0xd371b6c7b04ec33d6470f067a82e87d7b294b952bea7a46d7b939b4c7addc275",
+            "block_number": "0x1581b7e",
+            "address": "0x88e6a0c2ddd26feeb64f039a2c41296fcb3f5640",
+            "data": "0x",
+            "topics": []
+        });
+        serde_json::from_value(log_json).expect("Failed to deserialize log")
+    }
+
+    #[rstest]
+    fn test_extract_block_hash_selected(log_with_block_hash: HypersyncLog) {
+        let expected =
+            B256::from_str("0xd371b6c7b04ec33d6470f067a82e87d7b294b952bea7a46d7b939b4c7addc275")
+                .unwrap();
+        assert_eq!(extract_block_hash(&log_with_block_hash), Some(expected));
+    }
+
+    #[rstest]
+    fn test_extract_block_hash_unselected_returns_none(swap_log_1: HypersyncLog) {
+        assert_eq!(extract_block_hash(&swap_log_1), None);
     }
 
     #[rstest]
@@ -325,7 +359,7 @@ mod tests {
 
         let result = extract_transaction_index(&log);
         assert!(result.is_ok());
-        assert_eq!(result.unwrap(), 5u32);
+        assert_eq!(result.unwrap(), 5_u32);
     }
 
     #[rstest]
@@ -370,7 +404,7 @@ mod tests {
 
         let result = extract_log_index(&log);
         assert!(result.is_ok());
-        assert_eq!(result.unwrap(), 10u32);
+        assert_eq!(result.unwrap(), 10_u32);
     }
 
     #[rstest]
@@ -415,7 +449,7 @@ mod tests {
 
         let result = extract_block_number(&log);
         assert!(result.is_ok());
-        assert_eq!(result.unwrap(), 22551426u64); // 0x1581b82 in decimal
+        assert_eq!(result.unwrap(), 22_551_426_u64); // 0x1581b82 in decimal
     }
 
     #[rstest]

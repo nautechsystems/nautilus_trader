@@ -1,21 +1,18 @@
-# =============================================================================
 # NautilusTrader Code Owners
-# =============================================================================
+#
 # These files require explicit review to prevent supply chain attacks,
 # configuration errors, and unauthorized changes to critical infrastructure.
 #
 # More info: https://docs.github.com/en/repositories/managing-your-repositorys-settings-and-features/customizing-your-repository/about-code-owners
 
-# =============================================================================
 # GitHub Actions & Workflows - HIGH SECURITY RISK
-# =============================================================================
+
 /.github/workflows/              @nautechsystems/core
 /.github/actions/                @nautechsystems/core
 /.github/CODEOWNERS              @nautechsystems/core
 
-# =============================================================================
 # Rust Build & Dependencies - SUPPLY CHAIN RISK
-# =============================================================================
+
 /Cargo.toml                      @nautechsystems/core
 /Cargo.lock                      @nautechsystems/core
 /crates/Cargo.toml               @nautechsystems/core
@@ -28,21 +25,18 @@
 /.cargo/deny-fuzz.toml           @nautechsystems/core
 /.supply-chain/                  @nautechsystems/core
 
-# =============================================================================
 # Python Build & Dependencies - SUPPLY CHAIN RISK
-# =============================================================================
+
 /python/pyproject.toml           @nautechsystems/core
 /python/uv.lock                  @nautechsystems/core
 
-# =============================================================================
 # Build & CI Configuration
-# =============================================================================
+
 /Makefile                        @nautechsystems/core
 /.config/nextest.toml            @nautechsystems/core
 
-# =============================================================================
 # Code Quality & Formatting Configuration
-# =============================================================================
+
 /.pre-commit-config.yaml         @nautechsystems/core
 /.nautilus-engineering.lock      @nautechsystems/core
 /.nautilus-engineering/          @nautechsystems/core
@@ -53,24 +47,20 @@
 /.markdownlint.jsonc             @nautechsystems/core
 /.yamllint.yaml                  @nautechsystems/core
 
-# =============================================================================
 # Git Configuration
-# =============================================================================
+
 /.gitignore                      @nautechsystems/core
 /.gitattributes                  @nautechsystems/core
 
-# =============================================================================
 # Container Build & Docker - SUPPLY CHAIN RISK
-# =============================================================================
+
 /.docker/                        @nautechsystems/core
 /.dockerignore                   @nautechsystems/core
 
-# =============================================================================
 # Scripts - HIGH SECURITY RISK
-# =============================================================================
+
 /scripts/                        @nautechsystems/core
 
-# =============================================================================
 # Security & Documentation
-# =============================================================================
+
 /SECURITY.md                     @nautechsystems/core

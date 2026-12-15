@@ -25,15 +25,19 @@ use strum::{AsRefStr, Display, EnumString, FromRepr};
     Copy,
     Debug,
     Default,
-    Display,
-    AsRefStr,
-    EnumString,
-    FromRepr,
     PartialEq,
     Eq,
     Hash,
+    AsRefStr,
+    Display,
+    EnumString,
+    FromRepr,
     Serialize,
     Deserialize,
+)]
+#[cfg_attr(
+    feature = "python",
+    pyo3_stub_gen::derive::gen_stub_pyclass_enum(module = "nautilus_trader.adapters.kraken")
 )]
 #[cfg_attr(
     feature = "python",
@@ -46,10 +50,6 @@ use strum::{AsRefStr, Display, EnumString, FromRepr};
         from_py_object,
         rename_all = "SCREAMING_SNAKE_CASE",
     )
-)]
-#[cfg_attr(
-    feature = "python",
-    pyo3_stub_gen::derive::gen_stub_pyclass_enum(module = "nautilus_trader.adapters.kraken")
 )]
 #[serde(rename_all = "lowercase")]
 #[strum(ascii_case_insensitive, serialize_all = "lowercase")]
@@ -65,15 +65,19 @@ pub enum KrakenEnvironment {
     Copy,
     Debug,
     Default,
-    Display,
-    AsRefStr,
-    EnumString,
-    FromRepr,
     PartialEq,
     Eq,
     Hash,
+    AsRefStr,
+    Display,
+    EnumString,
+    FromRepr,
     Serialize,
     Deserialize,
+)]
+#[cfg_attr(
+    feature = "python",
+    pyo3_stub_gen::derive::gen_stub_pyclass_enum(module = "nautilus_trader.adapters.kraken")
 )]
 #[cfg_attr(
     feature = "python",
@@ -86,10 +90,6 @@ pub enum KrakenEnvironment {
         from_py_object,
         rename_all = "SCREAMING_SNAKE_CASE",
     )
-)]
-#[cfg_attr(
-    feature = "python",
-    pyo3_stub_gen::derive::gen_stub_pyclass_enum(module = "nautilus_trader.adapters.kraken")
 )]
 #[serde(rename_all = "lowercase")]
 #[strum(ascii_case_insensitive, serialize_all = "lowercase")]
@@ -104,13 +104,13 @@ pub enum KrakenProductType {
     Clone,
     Copy,
     Debug,
-    Display,
-    AsRefStr,
-    EnumString,
-    FromRepr,
     PartialEq,
     Eq,
     Hash,
+    AsRefStr,
+    Display,
+    EnumString,
+    FromRepr,
     Serialize,
     Deserialize,
 )]
@@ -144,6 +144,7 @@ pub enum KrakenOrderType {
     #[serde(rename = "settle-position")]
     #[strum(serialize = "settle-position")]
     SettlePosition,
+    Iceberg,
 }
 
 /// Kraken order side (buy or sell).
@@ -151,13 +152,13 @@ pub enum KrakenOrderType {
     Clone,
     Copy,
     Debug,
-    Display,
-    AsRefStr,
-    EnumString,
-    FromRepr,
     PartialEq,
     Eq,
     Hash,
+    AsRefStr,
+    Display,
+    EnumString,
+    FromRepr,
     Serialize,
     Deserialize,
 )]
@@ -177,13 +178,13 @@ pub enum KrakenOrderSide {
     Clone,
     Copy,
     Debug,
-    Display,
-    AsRefStr,
-    EnumString,
-    FromRepr,
     PartialEq,
     Eq,
     Hash,
+    AsRefStr,
+    Display,
+    EnumString,
+    FromRepr,
     Serialize,
     Deserialize,
 )]
@@ -213,13 +214,13 @@ pub enum KrakenTimeInForce {
     Clone,
     Copy,
     Debug,
-    Display,
-    AsRefStr,
-    EnumString,
-    FromRepr,
     PartialEq,
     Eq,
     Hash,
+    AsRefStr,
+    Display,
+    EnumString,
+    FromRepr,
     Serialize,
     Deserialize,
 )]
@@ -242,13 +243,13 @@ pub enum KrakenOrderStatus {
     Clone,
     Copy,
     Debug,
-    Display,
-    AsRefStr,
-    EnumString,
-    FromRepr,
     PartialEq,
     Eq,
     Hash,
+    AsRefStr,
+    Display,
+    EnumString,
+    FromRepr,
     Serialize,
     Deserialize,
 )]
@@ -268,13 +269,13 @@ pub enum KrakenPositionSide {
     Clone,
     Copy,
     Debug,
-    Display,
-    AsRefStr,
-    EnumString,
-    FromRepr,
     PartialEq,
     Eq,
     Hash,
+    AsRefStr,
+    Display,
+    EnumString,
+    FromRepr,
     Serialize,
     Deserialize,
 )]
@@ -305,13 +306,13 @@ pub enum KrakenPairStatus {
     Clone,
     Copy,
     Debug,
-    Display,
-    AsRefStr,
-    EnumString,
-    FromRepr,
     PartialEq,
     Eq,
     Hash,
+    AsRefStr,
+    Display,
+    EnumString,
+    FromRepr,
     Serialize,
     Deserialize,
 )]
@@ -337,13 +338,13 @@ pub enum KrakenSystemStatus {
     Clone,
     Copy,
     Debug,
-    Display,
-    AsRefStr,
-    EnumString,
-    FromRepr,
     PartialEq,
     Eq,
     Hash,
+    AsRefStr,
+    Display,
+    EnumString,
+    FromRepr,
     Serialize,
     Deserialize,
 )]
@@ -365,13 +366,13 @@ pub enum KrakenAssetClass {
     Clone,
     Copy,
     Debug,
-    Display,
-    AsRefStr,
-    EnumString,
-    FromRepr,
     PartialEq,
     Eq,
     Hash,
+    AsRefStr,
+    Display,
+    EnumString,
+    FromRepr,
     Serialize,
     Deserialize,
 )]
@@ -415,13 +416,13 @@ pub enum KrakenFuturesOrderType {
     Clone,
     Copy,
     Debug,
-    Display,
-    AsRefStr,
-    EnumString,
-    FromRepr,
     PartialEq,
     Eq,
     Hash,
+    AsRefStr,
+    Display,
+    EnumString,
+    FromRepr,
     Serialize,
     Deserialize,
 )]
@@ -451,13 +452,13 @@ pub enum KrakenFuturesOrderEventType {
     Clone,
     Copy,
     Debug,
-    Display,
-    AsRefStr,
-    EnumString,
-    FromRepr,
     PartialEq,
     Eq,
     Hash,
+    AsRefStr,
+    Display,
+    EnumString,
+    FromRepr,
     Serialize,
     Deserialize,
 )]
@@ -481,13 +482,13 @@ pub enum KrakenFuturesOrderStatus {
     Clone,
     Copy,
     Debug,
-    Display,
-    AsRefStr,
-    EnumString,
-    FromRepr,
     PartialEq,
     Eq,
     Hash,
+    AsRefStr,
+    Display,
+    EnumString,
+    FromRepr,
     Serialize,
     Deserialize,
 )]
@@ -514,13 +515,13 @@ pub enum KrakenFuturesOrderLifecycleStatus {
     Clone,
     Copy,
     Debug,
-    Display,
-    AsRefStr,
-    EnumString,
-    FromRepr,
     PartialEq,
     Eq,
     Hash,
+    AsRefStr,
+    Display,
+    EnumString,
+    FromRepr,
     Serialize,
     Deserialize,
 )]
@@ -556,13 +557,13 @@ pub enum KrakenTriggerSignal {
     Clone,
     Copy,
     Debug,
-    Display,
-    AsRefStr,
-    EnumString,
-    FromRepr,
     PartialEq,
     Eq,
     Hash,
+    AsRefStr,
+    Display,
+    EnumString,
+    FromRepr,
     Serialize,
     Deserialize,
 )]
@@ -584,13 +585,13 @@ pub enum KrakenSpotTrigger {
     Clone,
     Copy,
     Debug,
-    Display,
-    AsRefStr,
-    EnumString,
-    FromRepr,
     PartialEq,
     Eq,
     Hash,
+    AsRefStr,
+    Display,
+    EnumString,
+    FromRepr,
     Serialize,
     Deserialize,
 )]
@@ -617,13 +618,13 @@ pub enum KrakenFillType {
     Clone,
     Copy,
     Debug,
-    Display,
-    AsRefStr,
-    EnumString,
-    FromRepr,
     PartialEq,
     Eq,
     Hash,
+    AsRefStr,
+    Display,
+    EnumString,
+    FromRepr,
     Serialize,
     Deserialize,
 )]
@@ -643,13 +644,13 @@ pub enum KrakenApiResult {
     Clone,
     Copy,
     Debug,
-    Display,
-    AsRefStr,
-    EnumString,
-    FromRepr,
     PartialEq,
     Eq,
     Hash,
+    AsRefStr,
+    Display,
+    EnumString,
+    FromRepr,
     Serialize,
     Deserialize,
 )]
@@ -660,9 +661,9 @@ pub enum KrakenApiResult {
 #[serde(rename_all = "snake_case")]
 #[strum(ascii_case_insensitive, serialize_all = "snake_case")]
 pub enum KrakenInstrumentType {
-    /// Inverse perpetual futures (e.g., PI_XBTUSD).
+    /// Inverse perpetual futures (e.g., `PI_XBTUSD`).
     FuturesInverse,
-    /// Flexible/linear perpetual futures (e.g., PF_XBTUSD).
+    /// Flexible/linear perpetual futures (e.g., `PF_XBTUSD`).
     FlexibleFutures,
 }
 
@@ -671,13 +672,13 @@ pub enum KrakenInstrumentType {
     Clone,
     Copy,
     Debug,
-    Display,
-    AsRefStr,
-    EnumString,
-    FromRepr,
     PartialEq,
     Eq,
     Hash,
+    AsRefStr,
+    Display,
+    EnumString,
+    FromRepr,
     Serialize,
     Deserialize,
 )]
@@ -715,10 +716,6 @@ pub enum KrakenSendStatus {
     /// Post-only order would have crossed.
     PostWouldExecute,
     /// Immediate-or-cancel order would not execute.
-    ///
-    /// Also the final outcome of a Maker Protection hold that was converted
-    /// by a cancel and cannot trade at release: the venue releases the order
-    /// as immediate-or-cancel and reports this status when nothing fills.
     IocWouldNotExecute,
     /// Reduce-only order would increase position.
     ReduceOnlyWouldIncreasePosition,
@@ -739,13 +736,13 @@ pub enum KrakenSendStatus {
     Clone,
     Copy,
     Debug,
-    Display,
-    AsRefStr,
-    EnumString,
-    FromRepr,
     PartialEq,
     Eq,
     Hash,
+    AsRefStr,
+    Display,
+    EnumString,
+    FromRepr,
     Serialize,
     Deserialize,
 )]
@@ -810,6 +807,7 @@ impl From<KrakenOrderType> for OrderType {
             KrakenOrderType::TrailingStop => Self::StopMarket,
             KrakenOrderType::TrailingStopLimit => Self::StopLimit,
             KrakenOrderType::SettlePosition => Self::Market,
+            KrakenOrderType::Iceberg => Self::Limit,
         }
     }
 }

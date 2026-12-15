@@ -24,8 +24,8 @@ use crate::{
     identifiers::{AccountId, ClientOrderId, InstrumentId, StrategyId, TraderId, VenueOrderId},
 };
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl OrderPendingUpdate {
     /// Represents an event where an `ModifyOrder` command has been sent to the
     /// trading venue.
@@ -158,6 +158,7 @@ impl OrderPendingUpdate {
             Some(account_id) => dict.set_item("account_id", account_id.to_string())?,
             None => dict.set_item("account_id", py.None())?,
         }
+
         dict.set_item("event_id", self.event_id.to_string())?;
         dict.set_item("ts_event", self.ts_event.as_u64())?;
         dict.set_item("ts_init", self.ts_init.as_u64())?;
@@ -171,6 +172,7 @@ impl OrderPendingUpdate {
             Some(causation_id) => dict.set_item("causation_id", causation_id.to_string())?,
             None => dict.set_item("causation_id", py.None())?,
         }
+
         Ok(dict.into())
     }
 }

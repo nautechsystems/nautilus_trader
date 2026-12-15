@@ -26,19 +26,23 @@ use crate::{
 };
 
 #[derive(
-    Debug,
     Clone,
     Copy,
-    Hash,
-    PartialOrd,
+    Debug,
     PartialEq,
-    Ord,
     Eq,
+    PartialOrd,
+    Ord,
+    Hash,
     Display,
     EnumIter,
     EnumString,
     Serialize,
     Deserialize,
+)]
+#[cfg_attr(
+    feature = "python",
+    pyo3_stub_gen::derive::gen_stub_pyclass_enum(module = "nautilus_trader.model")
 )]
 #[cfg_attr(
     feature = "python",
@@ -51,10 +55,6 @@ use crate::{
         rename_all = "SCREAMING_SNAKE_CASE",
     )
 )]
-#[cfg_attr(
-    feature = "python",
-    pyo3_stub_gen::derive::gen_stub_pyclass_enum(module = "nautilus_trader.model")
-)]
 /// Represents the type of liquidity update operation in a DEX pool.
 #[non_exhaustive]
 pub enum PoolLiquidityUpdateType {
@@ -65,7 +65,7 @@ pub enum PoolLiquidityUpdateType {
 }
 
 /// Represents a liquidity update event in a decentralized exchange (DEX) pool.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(module = "nautilus_trader.model", from_py_object)

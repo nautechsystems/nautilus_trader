@@ -20,8 +20,8 @@ determines whether fills share a net position or stay in separate hedged positio
 
 The system opens a position on the first fill:
 
-- **NETTING OMS**: Opens on the first fill for an instrument and strategy. The position uses the
-  deterministic ID `{instrument_id}-{strategy_id}`.
+- **NETTING OMS**: Opens on the first fill for an instrument and strategy. Strategy positions use
+  the ID `{instrument_id}-{strategy_id}`. New unclaimed `EXTERNAL` positions use an account-scoped ID.
 - **HEDGING OMS**: Opens on first fill for a new `position_id` (multiple positions per instrument).
 
 A position tracks:
@@ -57,6 +57,18 @@ A position closes when the **net quantity becomes zero** (`FLAT`). At closure:
   the closed state to preserve historical PnL (see [Position snapshotting](#position-snapshotting)).
 
 ### Settlement at contract expiration
+
+Settlement can cover all accounts holding an instrument or a single account. Both paths use the same
+position accounting.
+
+```mermaid
+flowchart LR
+    Close["InstrumentClose<br/>CONTRACT_EXPIRED"] --> All["All accounts"]
+    Delivery["OptionDelivery"] --> Account["Reported account"]
+    Report["FillReport<br/>is_settlement = true"] --> Account
+    All --> Settle["Close positions<br/>and realize PnL"]
+    Account --> Settle
+```
 
 In a live node, an `InstrumentClose` of type `CONTRACT_EXPIRED` settles binary option positions only on venues
 served by the node's execution clients. Under that condition, it settles each open position in that instrument
@@ -272,10 +284,15 @@ The snapshot preserves:
 The cache stores snapshots by position ID. The active cache entry then represents the new cycle, while
 previous snapshots stay accessible. The Portfolio includes their realized PnL in instrument totals.
 
-A fill void that corrects a fill from an earlier cycle is the one exception. The correction moves the cycle
-boundaries the stored snapshots describe. Thus, the engine replaces them with the cycles the corrected history
-actually closes, keeping each counted once. See
-[Position replay across NETTING cycles](execution/index.md#position-replay-across-netting-cycles).
+A fill void invalidates archived cycle boundaries when it increases a prior-cycle trade's voided quantity
+or restores an archived cycle:
+
+- **Archive update**: The engine replaces the archive with one snapshot of corrected PnL for closed cycles
+  before the current one, or removes it if none remain. Archived and current PnL each count once.
+- **Replacement fields**: Earlier cycles supply `realized_pnl`; the current cycle supplies quantities,
+  prices, commissions, and `trade_ids`. `events` is empty.
+
+See [Position replay across NETTING cycles](execution/index.md#position-replay-across-netting-cycles).
 
 :::note
 This closed-cycle archive differs from optional position state snapshots:
@@ -329,6 +346,11 @@ Commissions in the position's cost currency affect realized PnL as each fill arr
 The position side selects the formula. Premium-based inverse instruments (such as coin-settled options) quote
 the premium in the base currency. Thus, they use the standard formula and report PnL and notional value in the
 base currency.
+
+Other inverse instruments average opening fills by base currency value. When a fill adds to an open
+position, the new `avg_px_open` is the weighted harmonic mean
+`(open_qty + fill_qty) / (open_qty / avg_px_open + fill_qty / fill_px)`. Here `open_qty` and
+`avg_px_open` are the quantity and average before the fill. A partial reduction keeps the existing average.
 
 ### Unrealized PnL
 
@@ -417,9 +439,11 @@ the calculation fails.
 ### Pricing and valuation
 
 - `avg_px_open`: Decimal average entry price.
-- `avg_px_close`: Decimal average exit price when closing.
+- `avg_px_close`: Decimal quantity-weighted arithmetic average of exit fills.
 - `realized_pnl`: Realized profit/loss.
-- `realized_return`: Floating-point return ratio (for example, 0.05 for 5%).
+- `realized_return`: Floating-point return ratio (for example, 0.05 for 5%). Non-premium inverse
+  positions divide cumulative gross closing PnL by the entry notional consumed by those closes.
+  Both amounts are in the settlement currency. The ratio excludes fees and funding.
 - `quote_currency`: Quote currency of the instrument.
 - `base_currency`: Base currency if applicable.
 - `settlement_currency`: Currency for PnL settlement.
@@ -500,10 +524,11 @@ The fallible fill, adjustment, settlement, purge, and fill-void operations leave
 
 ### Cost basis and rounding
 
-Opening and closing cost accumulators retain the amounts behind average prices. A rounded average never
-feeds the cost basis. A partial reduction retains unallocated opening cost, and the final reduction consumes
-that remainder. A separate Decimal PnL remainder retains fractions below the native Money scale between
-updates.
+For non-premium inverse positions, opening cost is the open quantity times the harmonic mean
+described in [Realized PnL](#realized-pnl). A partial reduction keeps that mean and updates the cost
+for the remaining quantity. Other cost accumulators retain fill values independently of rounded
+average prices. The final reduction consumes all remaining opening cost. A separate Decimal PnL
+remainder retains fractions below the native Money scale between updates.
 
 Derived Money amounts round midpoint to even at the native scale: nine decimal places in standard mode and
 16 in high-precision mode. A currency with a finer supported precision uses that precision instead. Currency

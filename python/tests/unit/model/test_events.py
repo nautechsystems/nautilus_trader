@@ -29,6 +29,7 @@ from nautilus_trader.model import InstrumentId
 from nautilus_trader.model import LiquiditySide
 from nautilus_trader.model import Money
 from nautilus_trader.model import OrderAccepted
+from nautilus_trader.model import OrderCancelDenied
 from nautilus_trader.model import OrderCanceled
 from nautilus_trader.model import OrderCancelRejected
 from nautilus_trader.model import OrderDenied
@@ -37,6 +38,7 @@ from nautilus_trader.model import OrderExpired
 from nautilus_trader.model import OrderFilled
 from nautilus_trader.model import OrderFillVoided
 from nautilus_trader.model import OrderInitialized
+from nautilus_trader.model import OrderModifyDenied
 from nautilus_trader.model import OrderModifyRejected
 from nautilus_trader.model import OrderPendingCancel
 from nautilus_trader.model import OrderPendingUpdate
@@ -48,7 +50,10 @@ from nautilus_trader.model import OrderTriggered
 from nautilus_trader.model import OrderType
 from nautilus_trader.model import OrderUpdated
 from nautilus_trader.model import PortfolioSnapshot
+from nautilus_trader.model import PositionChanged
+from nautilus_trader.model import PositionClosed
 from nautilus_trader.model import PositionId
+from nautilus_trader.model import PositionOpened
 from nautilus_trader.model import Price
 from nautilus_trader.model import Quantity
 from nautilus_trader.model import StrategyId
@@ -189,6 +194,7 @@ def test_account_state_info_roundtrip(account_id: AccountId, uuid: UUID4) -> Non
         locked=Money.from_str("0 USD"),
         free=Money.from_str("1_000_000 USD"),
     )
+
     info = {"total_wallet_balance": 1525.0, "available_balance": 1500.0}
 
     state = AccountState(
@@ -243,6 +249,7 @@ def test_portfolio_snapshot_valuation_metadata(
     Test portfolio snapshot valuation metadata.
     """
     usd = Currency.from_str("USD")
+
     snapshot = PortfolioSnapshot(
         account_id=account_id,
         account_type=AccountType.CASH,
@@ -350,6 +357,7 @@ def _make_order_events(
         "ts_event": 1,
         "ts_init": 2,
     }
+
     reconciled = {
         **common,
         "venue_order_id": venue_order_id,
@@ -359,6 +367,18 @@ def _make_order_events(
 
     return [
         OrderDenied(**common, reason="DENIED"),
+        OrderModifyDenied(
+            **common,
+            venue_order_id=venue_order_id,
+            account_id=account_id,
+            reason="MODIFY_DENIED",
+        ),
+        OrderCancelDenied(
+            **common,
+            venue_order_id=venue_order_id,
+            account_id=account_id,
+            reason="CANCEL_DENIED",
+        ),
         OrderFilled(
             **reconciled,
             trade_id=TradeId("1"),
@@ -425,6 +445,59 @@ def test_order_denied_to_dict_roundtrip(
     restored = OrderDenied.from_dict(event.to_dict())
 
     assert restored == event
+
+
+@pytest.mark.parametrize("event_type", [OrderModifyDenied, OrderCancelDenied])
+@pytest.mark.parametrize("with_metadata", [False, True])
+@pytest.mark.parametrize("with_cause", [False, True])
+def test_command_denied_preserves_all_fields(
+    event_type: type,
+    with_metadata: bool,
+    with_cause: bool,
+    trader_id: TraderId,
+    strategy_id: StrategyId,
+    audusd_id: InstrumentId,
+    account_id: AccountId,
+    client_order_id: ClientOrderId,
+    venue_order_id: VenueOrderId,
+    uuid: UUID4,
+) -> None:
+    """
+    Denied events retain every field through dictionary round trips.
+    """
+    cause = UUID4.from_str("a4f41181-2b03-49f3-a771-bbe98d176c0f") if with_cause else None
+
+    fields = {
+        "trader_id": trader_id,
+        "strategy_id": strategy_id,
+        "instrument_id": audusd_id,
+        "client_order_id": client_order_id,
+        "reason": "Command was not sent",
+        "event_id": uuid,
+        "ts_event": 11,
+        "ts_init": 29,
+        "venue_order_id": venue_order_id if with_metadata else None,
+        "account_id": account_id if with_metadata else None,
+        "causation_id": cause,
+    }
+
+    event = event_type(**fields)
+
+    encoded = {
+        "type": event_type.__name__,
+        **{name: str(value) if value is not None else None for name, value in fields.items()},
+        "ts_event": 11,
+        "ts_init": 29,
+    }
+
+    restored = event_type.from_dict(encoded)
+
+    assert event.to_dict() == encoded
+    assert restored.to_dict() == encoded
+
+    for name, value in fields.items():
+        assert getattr(event, name) == value
+        assert getattr(restored, name) == value
 
 
 def test_order_submitted(
@@ -1396,3 +1469,109 @@ def test_order_fill_voided_ordering_raises(order_fill_voided: object) -> None:
     """
     with pytest.raises(TypeError):
         _ = order_fill_voided < order_fill_voided
+
+
+@pytest.mark.parametrize(
+    ("event_type", "fields"),
+    [
+        pytest.param(PositionOpened, {"realized_pnl": "-12345678.12345678 USDT"}, id="opened"),
+        pytest.param(PositionOpened, {"realized_pnl": None}, id="opened-without-realized-pnl"),
+        pytest.param(
+            PositionChanged,
+            {
+                "peak_quantity": "23456789.234567891",
+                "avg_px_close": "2345.678901234567891234",
+                "realized_return": 0.03125,
+                "realized_pnl": "123456789.12345678 USDT",
+                "unrealized_pnl": "-234567890.23456789 USDT",
+                "ts_opened": 1_700_000_000_000_000_001,
+            },
+            id="changed",
+        ),
+        pytest.param(
+            PositionChanged,
+            {
+                "peak_quantity": "23456789.234567891",
+                "avg_px_close": None,
+                "realized_return": 0.0,
+                "realized_pnl": None,
+                "unrealized_pnl": "0.00000000 USDT",
+                "ts_opened": 1_700_000_000_000_000_005,
+            },
+            id="changed-without-close-price",
+        ),
+        pytest.param(
+            PositionClosed,
+            {
+                "closing_order_id": "O-CLOSE-002",
+                "side": "FLAT",
+                "signed_qty": "0",
+                "quantity": "0.000000000",
+                "peak_quantity": "34567890.345678912",
+                "avg_px_close": "4321.123456789123456789",
+                "realized_return": -0.0625,
+                "realized_pnl": "-345678901.34567891 USDT",
+                "unrealized_pnl": "0.00000000 USDT",
+                "duration": 1_234_567_890,
+                "ts_opened": 1_699_999_998_765_432_117,
+                "ts_closed": 1_700_000_000_000_000_007,
+            },
+            id="closed",
+        ),
+        pytest.param(
+            PositionClosed,
+            {
+                "closing_order_id": None,
+                "side": "FLAT",
+                "signed_qty": "0",
+                "quantity": "0.000000000",
+                "peak_quantity": "45678901.456789123",
+                "avg_px_close": None,
+                "realized_return": 0.0,
+                "realized_pnl": None,
+                "unrealized_pnl": "0.00000000 USDT",
+                "duration": 0,
+                "ts_opened": 1_700_000_000_000_000_002,
+                "ts_closed": None,
+            },
+            id="closed-without-optional-fields",
+        ),
+    ],
+)
+def test_position_lifecycle_event_to_dict_roundtrip(
+    event_type: type[PositionOpened | PositionChanged | PositionClosed],
+    fields: dict[str, str | int | float | None],
+) -> None:
+    """
+    Test that position event dictionaries preserve every field on round trip.
+    """
+    values = {
+        "type": event_type.__name__,
+        "trader_id": "TRADER-001",
+        "strategy_id": "TEST-002",
+        "instrument_id": "BTCUSDT.SIM",
+        "position_id": "P-003",
+        "account_id": "SIM-004",
+        "opening_order_id": "O-OPEN-001",
+        "entry": "SELL",
+        "side": "SHORT",
+        "signed_qty": "-12345678.123456789",
+        "quantity": "12345678.123456789",
+        "last_qty": "8765432.987654321",
+        "last_px": "9876.543210987",
+        "currency": "USDT",
+        "avg_px_open": "1234.567890123456789123",
+        "event_id": "91762096-b188-49ea-8562-8d8a4cc22ff2",
+        "ts_event": 1_700_000_000_000_000_011,
+        "ts_init": 1_700_000_000_000_000_019,
+        **fields,
+    }
+
+    event = event_type.from_dict(values)
+    encoded = event.to_dict()
+
+    assert encoded == values
+    for field, expected in values.items():
+        if field != "type":
+            actual = getattr(event, field)
+            assert (str(actual) if isinstance(expected, str) else actual) == expected

@@ -31,6 +31,7 @@ pub fn arbitrum() -> SharedChain {
 #[fixture]
 pub fn uniswap_v3() -> SharedDex {
     let arbitrum = arbitrum();
+
     let dex = Dex::new(
         (*arbitrum).clone(),
         DexType::UniswapV3,
@@ -43,6 +44,7 @@ pub fn uniswap_v3() -> SharedDex {
         "Burn",
         "Collect",
     );
+
     Arc::new(dex)
 }
 
@@ -87,6 +89,7 @@ pub fn rain_pool(
     weth: Token,
 ) -> SharedPool {
     let pool_address = address!("0xd13040d4fe917EE704158CfCB3338dCd2838B245");
+
     let pool = Pool::new(
         arbitrum,
         uniswap_v3,

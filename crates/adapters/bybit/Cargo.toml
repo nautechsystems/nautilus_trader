@@ -61,6 +61,7 @@ rustdoc-args = ["--cfg", "docsrs"]
 [dependencies]
 nautilus-common = { workspace = true, features = ["live"] }
 nautilus-core = { workspace = true }
+nautilus-execution = { workspace = true }
 nautilus-live = { workspace = true }
 nautilus-model = { workspace = true }
 nautilus-network = { workspace = true, features = ["transport-sockudo"] }
@@ -126,6 +127,12 @@ harness = false
 [[bench]]
 name = "market_data"
 harness = false
+
+[[bench]]
+name = "tick_to_trade"
+harness = true
+test = false
+required-features = ["python"]
 
 # Run with `cargo run -p nautilus-bybit --bin bybit-http`.
 [[bin]]

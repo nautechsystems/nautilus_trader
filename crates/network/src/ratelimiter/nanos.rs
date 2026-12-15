@@ -26,7 +26,7 @@ use super::clock;
 /// A number of nanoseconds from a reference point.
 ///
 /// Values are limited to `u64::MAX` nanoseconds, or approximately 584 years.
-#[derive(PartialEq, Eq, Default, Clone, Copy, PartialOrd, Ord)]
+#[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Nanos(u64);
 
 impl Nanos {

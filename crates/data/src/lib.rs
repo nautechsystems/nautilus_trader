@@ -55,6 +55,7 @@
     clippy::manual_let_else,
     clippy::option_if_let_else,
     clippy::or_fun_call,
+    clippy::redundant_closure_for_method_calls,
     clippy::redundant_else,
     clippy::similar_names,
     clippy::single_match_else,
@@ -138,13 +139,13 @@ pub mod option_chains;
 #[doc(hidden)]
 pub mod replay;
 
-#[cfg(feature = "python")]
-pub mod python;
+mod subscription;
 
 #[cfg(feature = "defi")]
 pub mod defi;
 
-mod subscription;
+#[cfg(feature = "python")]
+pub mod python;
 
 // Re-exports
 pub use aggregation::{

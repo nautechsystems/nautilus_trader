@@ -156,7 +156,7 @@ pub fn build_tx_rate_limiter(sendtx_per_min: Option<u32>) -> Arc<LighterTxRateLi
 /// client nor the WebSocket feed-handler task sleeps mid-loop.
 pub async fn await_tx_quota(limiter: &LighterTxRateLimiter) {
     limiter
-        .await_keys_ready(Some(&[Ustr::from(LIGHTER_TX_BUCKET)]))
+        .until_key_ready(&Ustr::from(LIGHTER_TX_BUCKET))
         .await;
 }
 
@@ -234,6 +234,7 @@ mod tests {
         for _ in 0..LIGHTER_WS_MESSAGE_BURST {
             assert!(limiter.check_key(&key).is_ok());
         }
+
         assert!(limiter.check_key(&key).is_err());
     }
 }

@@ -89,12 +89,7 @@ where
     T: Serialize,
 {
     let py_object = to_pyobject_pyo3(py, value)?;
-    let py_dict = py_object
-        .bind(py)
-        .cast::<PyDict>()
-        .map_err(Into::<PyErr>::into)?
-        .clone()
-        .unbind();
+    let py_dict = py_object.bind(py).cast::<PyDict>()?.clone().unbind();
     Ok(py_dict)
 }
 
@@ -146,6 +141,7 @@ where
             extract_typed_or_json_pyo3(py, &value)?,
         );
     }
+
     Ok(map)
 }
 
@@ -177,6 +173,7 @@ where
             extract_typed_or_json_pyo3(py, &value)?,
         );
     }
+
     Ok(map)
 }
 
@@ -194,6 +191,7 @@ where
     for (key, value) in value {
         dict.set_item(key.clone(), value.clone())?;
     }
+
     Ok(dict.into_any().unbind())
 }
 
@@ -215,6 +213,7 @@ where
     for (key, value) in value {
         dict.set_item(key.clone(), value.clone())?;
     }
+
     Ok(dict.into_any().unbind())
 }
 

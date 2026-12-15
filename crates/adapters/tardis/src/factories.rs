@@ -34,7 +34,7 @@ impl ClientConfig for TardisDataClientConfig {
 }
 
 /// Factory for creating Tardis data clients.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(module = "nautilus_trader.adapters.tardis", from_py_object)

@@ -36,8 +36,8 @@ use crate::{
 /// # Errors
 ///
 /// Returns an error if the class name is not recognized.
-#[pyfunction]
 #[pyo3_stub_gen::derive::gen_stub_pyfunction(module = "nautilus_trader.adapters.binance")]
+#[pyfunction]
 pub fn get_binance_arrow_schema_map(
     py: Python<'_>,
     cls: &Bound<'_, PyType>,
@@ -89,7 +89,7 @@ pub fn py_binance_bar_from_arrow_record_batch_bytes(
 
     for batch_result in reader {
         let batch = batch_result.map_err(to_pyruntime_err)?;
-        let metadata = batch.schema().metadata().clone();
+        let metadata = batch.schema_ref().metadata().into();
         let decoded = decode_binance_bar_batch(&metadata, &batch).map_err(to_pyvalue_err)?;
         results.extend(decoded);
     }

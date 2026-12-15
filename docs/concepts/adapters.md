@@ -75,7 +75,7 @@ Register the package's factories and configs with the node under distinct client
 keep venue-specific fields, and importable configs support loading factories from package paths. Set venue and
 default routes as you would for built-in clients, or select a client explicitly from a strategy.
 
-The [deterministic Python template](../../examples/live/_template/README.md) demonstrates data delivery,
+The [deterministic Python template](https://github.com/nautechsystems/nautilus_trader/blob/develop/examples/live/_template/README.md) demonstrates data delivery,
 execution reconciliation, and an order fill without a venue connection.
 
 ### Cache and state ownership

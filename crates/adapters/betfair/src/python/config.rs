@@ -27,8 +27,8 @@ fn stringify_ids(values: Option<Vec<u64>>) -> Option<Vec<String>> {
     values.map(|values| values.into_iter().map(|value| value.to_string()).collect())
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl BetfairDataClientConfig {
     /// Configuration for the Betfair live data client.
     #[new]
@@ -60,6 +60,7 @@ impl BetfairDataClientConfig {
         subscribe_race_data = false,
         subscribe_cricket_data = false,
         book_snapshot_timeout_secs = None,
+        certs_dir = None,
     ))]
     #[expect(clippy::too_many_arguments)]
     fn py_new(
@@ -90,6 +91,7 @@ impl BetfairDataClientConfig {
         subscribe_race_data: bool,
         subscribe_cricket_data: bool,
         book_snapshot_timeout_secs: Option<u64>,
+        certs_dir: Option<String>,
     ) -> PyResult<Self> {
         let config = Self {
             account_currency: account_currency.unwrap_or_else(|| "GBP".to_string()),
@@ -120,6 +122,7 @@ impl BetfairDataClientConfig {
             subscribe_cricket_data,
             book_snapshot_timeout_secs: book_snapshot_timeout_secs
                 .unwrap_or(DEFAULT_BOOK_SNAPSHOT_TIMEOUT_SECS),
+            certs_dir,
         };
 
         config.validate().map_err(to_pyvalue_err)?;
@@ -142,8 +145,8 @@ impl BetfairDataClientConfig {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl BetfairExecutionClientConfig {
     /// Configuration for the Betfair live execution client.
     #[new]
@@ -171,6 +174,7 @@ impl BetfairExecutionClientConfig {
         reconcile_market_ids = None,
         use_market_version = false,
         stream_gap_recovery_lookback_mins = 10,
+        certs_dir = None,
     ))]
     #[expect(clippy::too_many_arguments)]
     fn py_new(
@@ -197,6 +201,7 @@ impl BetfairExecutionClientConfig {
         reconcile_market_ids: Option<Vec<String>>,
         use_market_version: bool,
         stream_gap_recovery_lookback_mins: u64,
+        certs_dir: Option<String>,
     ) -> PyResult<Self> {
         let config = Self {
             account_id: account_id.unwrap_or_else(|| AccountId::from("BETFAIR-001")),
@@ -222,6 +227,7 @@ impl BetfairExecutionClientConfig {
             reconcile_market_ids,
             use_market_version,
             stream_gap_recovery_lookback_mins,
+            certs_dir,
         };
 
         config.validate().map_err(to_pyvalue_err)?;

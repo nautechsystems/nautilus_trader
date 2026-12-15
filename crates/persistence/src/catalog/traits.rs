@@ -49,7 +49,7 @@ fn unsupported(operation: &str) -> anyhow::Error {
 }
 
 /// Arrow schema metadata and the first queried timestamp where it is used.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CatalogMetadata {
     pub first_ts_init: UnixNanos,
     pub metadata: Params,

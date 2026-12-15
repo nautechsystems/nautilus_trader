@@ -23,16 +23,21 @@ crate-type = ["rlib", "cdylib"]
 [features]
 default = ["adapters"]
 adapters = [
+  "dep:nautilus-aperiodic",
   "dep:nautilus-architect-ax",
+  "dep:nautilus-betfair",
   "dep:nautilus-binance",
   "dep:nautilus-bybit",
+  "dep:nautilus-coinapi",
   "dep:nautilus-coinbase",
   "dep:nautilus-databento",
   "dep:nautilus-deribit",
   "dep:nautilus-derive",
   "dep:nautilus-dydx",
+  "dep:nautilus-finfeed",
   "dep:nautilus-hyperliquid",
   "dep:nautilus-interactive-brokers",
+  "dep:nautilus-kalshi",
   "dep:nautilus-kraken",
   "dep:nautilus-lighter",
   "dep:nautilus-okx",
@@ -48,16 +53,16 @@ arrow = [
   "nautilus-hyperliquid?/arrow",
   "nautilus-serialization/arrow",
 ]
-betfair = ["dep:nautilus-betfair", "nautilus-betfair/python"]
-coinapi = ["dep:nautilus-coinapi", "nautilus-coinapi/python"]
 defi = [
   "dep:nautilus-blockchain",
   "nautilus-backtest/defi",
   "nautilus-blockchain/python",
+  "nautilus-infrastructure/defi",
   "nautilus-persistence/defi",
 ]
 extension-module = [
   "nautilus-analysis/extension-module",
+  "nautilus-aperiodic?/extension-module",
   "nautilus-architect-ax?/extension-module",
   "nautilus-backtest/extension-module",
   "nautilus-betfair?/extension-module",
@@ -68,17 +73,18 @@ extension-module = [
   "nautilus-bybit?/extension-module",
   "nautilus-common/extension-module",
   "nautilus-core/extension-module",
-  "nautilus-cryptography/extension-module",
   "nautilus-data/extension-module",
   "nautilus-databento?/extension-module",
   "nautilus-deribit?/extension-module",
   "nautilus-derive?/extension-module",
   "nautilus-dydx?/extension-module",
   "nautilus-execution/extension-module",
+  "nautilus-finfeed?/extension-module",
   "nautilus-hyperliquid?/extension-module",
   "nautilus-indicators/extension-module",
   "nautilus-infrastructure/extension-module",
   "nautilus-interactive-brokers?/extension-module",
+  "nautilus-kalshi?/extension-module",
   "nautilus-kraken?/extension-module",
   "nautilus-lighter?/extension-module",
   "nautilus-live/extension-module",
@@ -99,6 +105,7 @@ high-precision = [
   "nautilus-model/high-precision",
   "nautilus-serialization/high-precision",
   "nautilus-testkit/high-precision",
+  "nautilus-aperiodic?/high-precision",
   "nautilus-betfair?/high-precision",
   "nautilus-binance?/high-precision",
   "nautilus-coinbase?/high-precision",
@@ -107,7 +114,9 @@ high-precision = [
   "nautilus-deribit?/high-precision",
   "nautilus-derive?/high-precision",
   "nautilus-dydx?/high-precision",
+  "nautilus-finfeed?/high-precision",
   "nautilus-hyperliquid?/high-precision",
+  "nautilus-kalshi?/high-precision",
   "nautilus-kraken?/high-precision",
   "nautilus-lighter?/high-precision",
   "nautilus-okx?/high-precision",
@@ -116,6 +125,7 @@ high-precision = [
   "nautilus-tardis?/high-precision",
 ]
 hypersync = ["defi", "nautilus-blockchain/hypersync"]
+interactive-brokers-gateway = ["nautilus-interactive-brokers?/gateway"]
 mimalloc = ["dep:mimalloc"]
 postgres = ["nautilus-infrastructure/postgres"]
 redis = ["nautilus-infrastructure/redis"]
@@ -130,7 +140,6 @@ nautilus-analysis = { workspace = true, features = ["python"] }
 nautilus-backtest = { workspace = true, features = ["python", "examples"] }
 nautilus-common = { workspace = true, features = ["python"] }
 nautilus-core = { workspace = true, features = ["python"] }
-nautilus-cryptography = { workspace = true, features = ["python"] }
 nautilus-data = { workspace = true, features = ["python"] }
 nautilus-execution = { workspace = true, features = ["python"] }
 nautilus-indicators = { workspace = true, features = ["python"] }
@@ -156,16 +165,19 @@ nautilus-testkit = { workspace = true, default-features = false, features = [
 nautilus-trading = { workspace = true, features = ["python"] }
 
 # Adapters
+nautilus-aperiodic = { workspace = true, optional = true, features = [
+  "python",
+] }
 nautilus-architect-ax = { workspace = true, optional = true, features = [
   "python",
 ] }
-nautilus-betfair = { workspace = true, optional = true }
+nautilus-betfair = { workspace = true, optional = true, features = ["python"] }
 nautilus-binance = { workspace = true, optional = true, features = ["python"] }
 nautilus-blockchain = { workspace = true, features = [
   "python",
 ], optional = true }
 nautilus-bybit = { workspace = true, optional = true, features = ["python"] }
-nautilus-coinapi = { workspace = true, optional = true }
+nautilus-coinapi = { workspace = true, optional = true, features = ["python"] }
 nautilus-coinbase = { workspace = true, optional = true, features = ["python"] }
 nautilus-databento = { workspace = true, optional = true, features = [
   "python",
@@ -174,12 +186,14 @@ nautilus-databento = { workspace = true, optional = true, features = [
 nautilus-deribit = { workspace = true, optional = true, features = ["python"] }
 nautilus-derive = { workspace = true, optional = true, features = ["python"] }
 nautilus-dydx = { workspace = true, optional = true, features = ["python"] }
+nautilus-finfeed = { workspace = true, optional = true, features = ["python"] }
 nautilus-hyperliquid = { workspace = true, optional = true, features = [
   "python",
 ] }
 nautilus-interactive-brokers = { workspace = true, optional = true, features = [
   "python",
 ] }
+nautilus-kalshi = { workspace = true, optional = true, features = ["python"] }
 nautilus-kraken = { workspace = true, optional = true, features = ["python"] }
 nautilus-lighter = { workspace = true, optional = true, features = ["python"] }
 nautilus-okx = { workspace = true, optional = true, features = ["python"] }
@@ -193,7 +207,6 @@ nautilus-tardis = { workspace = true, optional = true, features = [
 ] }
 
 pyo3 = { workspace = true }
-pyo3-stub-gen = { workspace = true }
 
 # local_dynamic_tls avoids exhausting static TLS space when the extension is dlopen'd
 [target.'cfg(target_os = "macos")'.dependencies]
@@ -211,10 +224,3 @@ mimalloc = { workspace = true, features = [
 
 [dev-dependencies]
 rstest = { workspace = true }
-
-# Run with `cargo run --bin python-stub-gen`
-[[bin]]
-name = "python-stub-gen"
-path = "bin/stub_gen.rs"
-doc = false
-test = false

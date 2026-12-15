@@ -17,7 +17,10 @@
 
 #![allow(unused_assignments)] // Fields are accessed externally, false positive from nightly
 
-use std::{collections::HashMap, fmt::Debug};
+use std::{
+    collections::HashMap,
+    fmt::{Debug, Display},
+};
 
 use aws_lc_rs::hmac;
 use nautilus_core::{
@@ -162,46 +165,20 @@ impl Credential {
     /// Hex-encoded HMAC-SHA256 signature
     #[must_use]
     pub fn sign_ws_auth(&self, timestamp: u64, nonce: &str, data: &str) -> String {
-        // Build string to sign: timestamp + "\n" + nonce + "\n" + data
-        let string_to_sign = format!("{timestamp}\n{nonce}\n{data}");
-
-        // Sign with HMAC-SHA256
-        let key = hmac::Key::new(hmac::HMAC_SHA256, &self.api_secret[..]);
-        let tag = hmac::sign(&key, string_to_sign.as_bytes());
-
-        // Return hex-encoded signature
-        hex::encode(tag.as_ref())
+        self.sign_message(timestamp, nonce, data)
     }
 
-    /// Signs a request message according to the Deribit HTTP authentication scheme.
-    ///
-    /// # Deribit Signature Specification
+    /// Signs a timestamp, nonce, and data payload according to the Deribit authentication scheme.
     ///
     /// ```text
-    /// RequestData = UPPERCASE(HTTP_METHOD) + "\n" + URI + "\n" + RequestBody + "\n"
-    /// StringToSign = Timestamp + "\n" + Nonce + "\n" + RequestData
+    /// StringToSign = Timestamp + "\n" + Nonce + "\n" + Data
     /// Signature = HEX_STRING(HMAC-SHA256(ClientSecret, StringToSign))
     /// ```
-    ///
-    /// # Parameters
-    ///
-    /// - `timestamp`: Milliseconds since UNIX epoch
-    /// - `nonce`: Random string (typically UUID v4)
-    /// - `request_data`: Pre-formatted string containing method, URI, and body
-    ///
-    /// # Returns
-    ///
-    /// Hex-encoded HMAC-SHA256 signature
     #[must_use]
-    fn sign_message(&self, timestamp: i64, nonce: &str, request_data: &str) -> String {
-        // Build string to sign: timestamp + "\n" + nonce + "\n" + request_data
-        let string_to_sign = format!("{timestamp}\n{nonce}\n{request_data}");
-
-        // Sign with HMAC-SHA256
+    fn sign_message(&self, timestamp: impl Display, nonce: &str, data: &str) -> String {
+        let string_to_sign = format!("{timestamp}\n{nonce}\n{data}");
         let key = hmac::Key::new(hmac::HMAC_SHA256, &self.api_secret[..]);
         let tag = hmac::sign(&key, string_to_sign.as_bytes());
-
-        // Return hex-encoded signature (not base64 like OKX)
         hex::encode(tag.as_ref())
     }
 
@@ -261,8 +238,6 @@ impl Credential {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
-
     use rstest::rstest;
 
     use super::*;
@@ -283,7 +258,7 @@ mod tests {
             "test_client_secret".to_string(),
         );
 
-        let timestamp = 1609459200000i64;
+        let timestamp = 1_609_459_200_000_i64;
         let nonce = "550e8400-e29b-41d4-a716-446655440000";
         let request_data = "POST\n/api/v2\n{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"private/get_account_summaries\",\"params\":{}}\n";
 
@@ -458,17 +433,20 @@ mod tests {
         let body = b"{}";
 
         let headers1 = credential.sign_auth_headers(method, uri, body).unwrap();
-        // Sleep briefly to ensure different timestamp
-        std::thread::sleep(Duration::from_millis(10));
         let headers2 = credential.sign_auth_headers(method, uri, body).unwrap();
 
         let auth1 = headers1.get("Authorization").unwrap();
         let auth2 = headers2.get("Authorization").unwrap();
 
-        // Headers should be different due to different timestamp and nonce
+        let [nonce1, nonce2] = [auth1, auth2].map(|auth| {
+            auth.split(',')
+                .find(|part| part.starts_with("nonce="))
+                .unwrap()
+        });
+
         assert_ne!(
-            auth1, auth2,
-            "Authorization headers should differ between calls due to timestamp/nonce"
+            nonce1, nonce2,
+            "Authorization nonces should differ between calls"
         );
     }
 
@@ -479,7 +457,7 @@ mod tests {
             "test_client_secret".to_string(),
         );
 
-        let timestamp = 1576074319000u64;
+        let timestamp = 1_576_074_319_000_u64;
         let nonce = "1iqt2wls";
         let data = "";
 
@@ -505,7 +483,7 @@ mod tests {
         // Expected signature from docs: 56590594f97921b09b18f166befe0d1319b198bbcdad7ca73382de2f88fe9aa1
         let credential = Credential::new("AMANDA".to_string(), "AMANDASECRECT".to_string());
 
-        let timestamp = 1576074319000u64;
+        let timestamp = 1_576_074_319_000_u64;
         let nonce = "1iqt2wls";
         let data = "";
 
@@ -519,7 +497,7 @@ mod tests {
 
     #[rstest]
     #[case(1000, 2000)]
-    #[case(1576074319000, 1576074320000)]
+    #[case(1_576_074_319_000, 1_576_074_320_000)]
     fn test_sign_ws_auth_changes_with_timestamp(#[case] ts1: u64, #[case] ts2: u64) {
         let credential = Credential::new("key".to_string(), "secret".to_string());
         let nonce = "nonce";
@@ -536,7 +514,7 @@ mod tests {
     #[case("abc123", "xyz789")]
     fn test_sign_ws_auth_changes_with_nonce(#[case] nonce1: &str, #[case] nonce2: &str) {
         let credential = Credential::new("key".to_string(), "secret".to_string());
-        let timestamp = 1576074319000u64;
+        let timestamp = 1_576_074_319_000_u64;
         let data = "";
 
         let sig1 = credential.sign_ws_auth(timestamp, nonce1, data);

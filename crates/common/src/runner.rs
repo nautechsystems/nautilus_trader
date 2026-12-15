@@ -20,7 +20,7 @@
 //! system-wide components that need to be accessible across threads.
 
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     fmt::{Debug, Display},
     num::NonZeroU64,
     sync::{
@@ -28,12 +28,13 @@ use std::{
         atomic::{AtomicU64, AtomicUsize, Ordering},
     },
     thread::{self, ThreadId},
+    vec::Drain,
 };
 
 use ahash::AHashMap;
 
 use crate::{
-    actor::ChainContext,
+    actor::{ChainContext, callback_failure},
     messages::{data::DataCommand, execution::TradingCommand},
     msgbus::{self, Endpoint, MStr, MessagingSwitchboard},
     timer::{TimeEvent, TimeEventCallback, TimeEventHandler},
@@ -46,7 +47,11 @@ static NEXT_TIME_EVENT_CALLBACK_ID: AtomicU64 = AtomicU64::new(1);
 /// A monitored message channel feeding the runner event loop.
 ///
 /// Each variant identifies an engine-facing channel tracked by the queue monitor.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(
+    feature = "python",
+    pyo3_stub_gen::derive::gen_stub_pyclass_enum(module = "nautilus_trader.common")
+)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(
@@ -58,10 +63,6 @@ static NEXT_TIME_EVENT_CALLBACK_ID: AtomicU64 = AtomicU64::new(1);
         rename_all = "SCREAMING_SNAKE_CASE",
     )
 )]
-#[cfg_attr(
-    feature = "python",
-    pyo3_stub_gen::derive::gen_stub_pyclass_enum(module = "nautilus_trader.common")
-)]
 pub enum SystemChannel {
     TimeEvents,
     ExecEvents,
@@ -70,7 +71,7 @@ pub enum SystemChannel {
     DataCommands,
 }
 
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct TimeEventCallbackId(NonZeroU64);
 
 #[derive(Debug)]
@@ -98,11 +99,13 @@ impl TimeEventCallbackToken {
         let id = TimeEventCallbackId(
             NonZeroU64::new(raw_id).expect("time event callback IDs exhausted"),
         );
+
         let token = Self(Arc::new(TimeEventCallbackTokenInner {
             id,
             owner: thread::current().id(),
             state: AtomicUsize::new(0),
         }));
+
         TIME_EVENT_CALLBACKS.with(|callbacks| {
             let previous = callbacks.borrow_mut().insert(
                 id,
@@ -111,8 +114,10 @@ impl TimeEventCallbackToken {
                     token: Arc::downgrade(&token.0),
                 },
             );
+
             debug_assert!(previous.is_none());
         });
+
         token
     }
 
@@ -122,6 +127,7 @@ impl TimeEventCallbackToken {
             if state & CALLBACK_CLOSED != 0 {
                 return None;
             }
+
             let leases = state & CALLBACK_LEASES;
             assert!(
                 leases < CALLBACK_LEASES,
@@ -190,6 +196,7 @@ impl Drop for TimeEventCallbackLease {
     fn drop(&mut self) {
         let previous = self.0.state.fetch_sub(1, Ordering::AcqRel);
         debug_assert!(previous & CALLBACK_LEASES > 0);
+
         if previous == CALLBACK_CLOSED | 1 && self.0.owner == thread::current().id() {
             // As in `remove_on_owner_thread`, this final lease can drop during
             // thread-local teardown with `TIME_EVENT_CALLBACKS` already gone;
@@ -347,6 +354,7 @@ impl TimeEventMessage {
                     );
                     return false;
                 }
+
                 let callback = TIME_EVENT_CALLBACKS.with(|callbacks| {
                     callbacks
                         .borrow()
@@ -367,6 +375,7 @@ impl TimeEventMessage {
                 if lease.0.owner != thread::current().id() {
                     log::error!("Dropping timer cleanup message outside its callback owner thread");
                 }
+
                 false
             }
         }
@@ -412,29 +421,61 @@ impl DataCommandSender for SyncDataCommandSender {
             context: ChainContext::capture(),
         };
 
-        DATA_CMD_QUEUE.with(|q| q.borrow_mut().push(command));
+        DATA_CMD_QUEUE.with_borrow_mut(|queue| queue.push(command));
     }
 }
 
 /// Drains all buffered data commands, dispatching each to the data engine.
 ///
-/// Commands enqueued by handlers stay queued for a subsequent drain.
+/// Commands enqueued by handlers stay queued for a subsequent drain. A latched callback dispatch
+/// failure stops the drain before its next command; undispatched commands stay queued, ahead of
+/// commands enqueued by handlers.
 ///
 /// # Panics
 ///
 /// Panics if a command handler panics; remaining commands in the collected batch are then dropped.
 pub fn drain_data_cmd_queue() {
-    DATA_CMD_QUEUE.with(|q| {
-        let commands: Vec<QueuedDataCommand> = q.borrow_mut().drain(..).collect();
-        let endpoint = MessagingSwitchboard::data_engine_execute();
+    let _ = drain_data_cmd_queue_with(|| {}, |()| Ok(()));
+}
 
-        for mut queued in commands {
-            let command = queued.command.take().expect("queued command is present");
-            queued
-                .context
-                .with_chain(|| msgbus::send_data_command(endpoint, command));
-        }
-    });
+/// Runs both hooks around each data command under that command's callback context.
+///
+/// Passes the first hook's return value to the settlement hook.
+///
+/// # Errors
+///
+/// Returns an error if the settlement hook fails, leaving undispatched commands queued.
+///
+/// # Panics
+///
+/// Panics if the command handler or either hook panics.
+#[doc(hidden)]
+pub fn drain_data_cmd_queue_with<T>(
+    mut before_dispatch: impl FnMut() -> T,
+    mut after_dispatch: impl FnMut(T) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    DATA_CMD_QUEUE.with(|queue| {
+        let mut result = Ok(());
+        DispatchQueue::drain(queue, |mut commands| {
+            let endpoint = MessagingSwitchboard::data_engine_execute();
+
+            while let Some(mut queued) = commands.next() {
+                if result.is_err() || callback_failure().is_some() {
+                    requeue_cmds(queue, queued, commands);
+                    return;
+                }
+
+                let command = queued.command.take().expect("queued command is present");
+                result = queued.context.with_chain(|| {
+                    let state = before_dispatch();
+                    msgbus::send_data_command(endpoint, command);
+                    after_dispatch(state)
+                });
+            }
+        });
+
+        result
+    })
 }
 
 struct QueuedDataCommand {
@@ -452,7 +493,7 @@ impl Drop for QueuedDataCommand {
 
 /// Returns `true` if the data command queue is empty.
 pub fn data_cmd_queue_is_empty() -> bool {
-    DATA_CMD_QUEUE.with(|q| q.borrow().is_empty())
+    DATA_CMD_QUEUE.with_borrow(DispatchQueue::is_empty)
 }
 
 /// Discards the current synchronous data and trading command batches without executing them.
@@ -460,8 +501,8 @@ pub fn data_cmd_queue_is_empty() -> bool {
 /// Queue borrows end before captures are destroyed. Commands emitted by capture destruction remain
 /// queued; callers must establish a safe teardown boundary before discarding work.
 pub fn clear_command_queues() {
-    let data = DATA_CMD_QUEUE.with(|queue| std::mem::take(&mut *queue.borrow_mut()));
-    let trading = TRADING_CMD_QUEUE.with(|queue| std::mem::take(&mut *queue.borrow_mut()));
+    let data = DATA_CMD_QUEUE.replace(DispatchQueue::new());
+    let trading = TRADING_CMD_QUEUE.replace(DispatchQueue::new());
     drop(data);
     drop(trading);
 }
@@ -670,6 +711,12 @@ pub fn capture_trading_cmd(message: TradingCommandMessage) {
         {
             TradingCommandDispatch::Unscoped(messages) => messages.push(message),
             TradingCommandDispatch::Sync(messages) => {
+                if messages.capacity() == 0 {
+                    *messages = TRADING_CMD_CHILD_BUFFER
+                        .try_with(Cell::take)
+                        .unwrap_or_default();
+                }
+
                 messages.push(QueuedTradingCommand::new(message));
             }
         }
@@ -697,25 +744,126 @@ pub struct SyncTradingCommandSender;
 impl TradingCommandSender for SyncTradingCommandSender {
     fn execute(&self, message: TradingCommandMessage) {
         let queued = QueuedTradingCommand::new(message);
-        TRADING_CMD_QUEUE.with(|q| q.borrow_mut().push(queued));
+        TRADING_CMD_QUEUE.with_borrow_mut(|queue| queue.push(queued));
     }
 }
 
 /// Drains all buffered trading commands to their direct endpoints.
 ///
 /// Deferred children run depth-first before the next command in the collected batch.
-/// Commands enqueued by handlers stay queued for a subsequent drain.
+/// Commands enqueued by handlers stay queued for a subsequent drain. A latched callback dispatch
+/// failure stops the drain before its next command, after the current command's children;
+/// undispatched commands stay queued, ahead of commands enqueued by handlers.
 ///
 /// # Panics
 ///
 /// Panics if a command handler panics; pending children and the remaining batch are then dropped.
 pub fn drain_trading_cmd_queue() {
-    TRADING_CMD_QUEUE.with(|q| {
-        let messages: Vec<QueuedTradingCommand> = q.borrow_mut().drain(..).collect();
-        for message in messages {
-            dispatch_trading_cmd(message, &mut |_| {});
-        }
+    TRADING_CMD_QUEUE.with(|queue| {
+        DispatchQueue::drain(queue, |mut commands| {
+            while let Some(command) = commands.next() {
+                if callback_failure().is_some() {
+                    requeue_cmds(queue, command, commands);
+                    return;
+                }
+
+                dispatch_trading_cmd(command, &mut |_| {});
+            }
+        });
     });
+}
+
+const DISPATCH_QUEUE_SPARE_MAX_CAPACITY: usize = 64;
+
+/// A FIFO queue that reuses storage across detached dispatch batches.
+#[derive(Debug)]
+#[doc(hidden)]
+pub struct DispatchQueue<T> {
+    pending: Vec<T>,
+    spare: Vec<T>,
+}
+
+impl<T> DispatchQueue<T> {
+    /// Creates an empty queue.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            pending: Vec::new(),
+            spare: Vec::new(),
+        }
+    }
+
+    /// Returns whether no items are queued for the next drain.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.pending.is_empty()
+    }
+
+    /// Appends an item to the queue.
+    pub fn push(&mut self, item: T) {
+        self.pending.push(item);
+    }
+
+    /// Discards queued items and keeps the allocated storage.
+    pub fn clear(&mut self) {
+        self.pending.clear();
+    }
+
+    /// Detaches queued items and passes them to `dispatch` in FIFO order.
+    ///
+    /// Skips `dispatch` when the queue is empty. Items added during dispatch stay in the queue
+    /// for a later drain. Items that `dispatch` leaves unconsumed are dropped.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a conflicting borrow of `queue` is active when this function borrows it, or if
+    /// `dispatch` panics.
+    pub fn drain(queue: &RefCell<Self>, dispatch: impl FnOnce(Drain<'_, T>)) {
+        if queue.borrow().is_empty() {
+            return;
+        }
+
+        let mut batch = {
+            let mut queue = queue.borrow_mut();
+            let mut spare = std::mem::take(&mut queue.spare);
+
+            // Keep large primary allocations available for reentrant enqueues
+            if queue.pending.capacity() > DISPATCH_QUEUE_SPARE_MAX_CAPACITY {
+                spare.append(&mut queue.pending);
+                spare
+            } else {
+                std::mem::replace(&mut queue.pending, spare)
+            }
+        };
+
+        dispatch(batch.drain(..));
+
+        let mut queue = queue.borrow_mut();
+        if queue.pending.is_empty() && batch.capacity() > queue.pending.capacity() {
+            std::mem::swap(&mut queue.pending, &mut batch);
+        }
+
+        if batch.capacity() <= DISPATCH_QUEUE_SPARE_MAX_CAPACITY
+            && batch.capacity() > queue.spare.capacity()
+        {
+            queue.spare = batch;
+        }
+    }
+}
+
+impl<T> Default for DispatchQueue<T> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+// Returns the undispatched batch ahead of commands that its handlers enqueued
+fn requeue_cmds<T>(queue: &RefCell<DispatchQueue<T>>, next: T, rest: impl Iterator<Item = T>) {
+    let mut queue = queue.borrow_mut();
+    let enqueued = std::mem::take(&mut queue.pending);
+    queue.pending.push(next);
+    queue.pending.extend(rest);
+    queue.pending.extend(enqueued);
 }
 
 #[cfg(feature = "live")]
@@ -733,15 +881,28 @@ pub(crate) fn dispatch_scoped_trading_command(
     );
 }
 
+const TRADING_CMD_CHILD_BUFFER_MAX_CAPACITY: usize = 64;
+
 fn dispatch_trading_cmd(
     message: QueuedTradingCommand,
     before: &mut impl FnMut(&TradingCommandMessage),
 ) {
-    // Reuse the child buffer so leaf commands need no traversal allocation
-    let mut messages = message.dispatch(before);
-    messages.reverse();
-    while let Some(message) = messages.pop() {
-        messages.extend(message.dispatch(before).into_iter().rev());
+    let mut pending = message.dispatch(before, Vec::new());
+    if pending.is_empty() {
+        return;
+    }
+
+    pending.reverse();
+    while let Some(message) = pending.pop() {
+        let pending_len = pending.len();
+        pending = message.dispatch(before, pending);
+
+        // Run new children in capture order before any older siblings
+        pending[pending_len..].reverse();
+    }
+
+    if pending.capacity() <= TRADING_CMD_CHILD_BUFFER_MAX_CAPACITY {
+        let _ = TRADING_CMD_CHILD_BUFFER.try_with(|buffer| buffer.set(pending));
     }
 }
 
@@ -758,13 +919,17 @@ impl QueuedTradingCommand {
         }
     }
 
-    fn dispatch(mut self, before: &mut impl FnMut(&TradingCommandMessage)) -> Vec<Self> {
+    fn dispatch(
+        mut self,
+        before: &mut impl FnMut(&TradingCommandMessage),
+        pending: Vec<Self>,
+    ) -> Vec<Self> {
         let message = self.message.take().expect("queued command is present");
         self.context.with_chain(|| {
             before(&message);
 
             let TradingCommandDispatch::Sync(messages) =
-                message.dispatch_with(TradingCommandDispatch::Sync(Vec::new()))
+                message.dispatch_with(TradingCommandDispatch::Sync(pending))
             else {
                 unreachable!("synchronous dispatch returns scoped commands");
             };
@@ -784,7 +949,7 @@ impl Drop for QueuedTradingCommand {
 
 /// Returns `true` if the trading command queue is empty.
 pub fn trading_cmd_queue_is_empty() -> bool {
-    TRADING_CMD_QUEUE.with(|q| q.borrow().is_empty())
+    TRADING_CMD_QUEUE.with_borrow(DispatchQueue::is_empty)
 }
 
 /// Gets the global trading command sender.
@@ -842,8 +1007,9 @@ thread_local! {
     static TIME_EVENT_SENDER: RefCell<Option<Arc<dyn TimeEventSender>>> = const { RefCell::new(None) };
     static DATA_CMD_SENDER: RefCell<Option<Arc<dyn DataCommandSender>>> = const { RefCell::new(None) };
     static EXEC_CMD_SENDER: RefCell<Option<Arc<dyn TradingCommandSender>>> = const { RefCell::new(None) };
-    static DATA_CMD_QUEUE: RefCell<Vec<QueuedDataCommand>> = const { RefCell::new(Vec::new()) };
-    static TRADING_CMD_QUEUE: RefCell<Vec<QueuedTradingCommand>> = const { RefCell::new(Vec::new()) };
+    static DATA_CMD_QUEUE: RefCell<DispatchQueue<QueuedDataCommand>> = const { RefCell::new(DispatchQueue::new()) };
+    static TRADING_CMD_QUEUE: RefCell<DispatchQueue<QueuedTradingCommand>> = const { RefCell::new(DispatchQueue::new()) };
+    static TRADING_CMD_CHILD_BUFFER: Cell<Vec<QueuedTradingCommand>> = const { Cell::new(Vec::new()) };
     static TRADING_CMD_DISPATCHES: RefCell<Vec<TradingCommandDispatch>> = const { RefCell::new(Vec::new()) };
 }
 
@@ -881,6 +1047,64 @@ mod tests {
 
     fn local_callback(count: Rc<Cell<usize>>) -> TimeEventCallback {
         TimeEventCallback::RustLocal(Rc::new(move |_| count.set(count.get() + 1)))
+    }
+
+    #[rstest]
+    #[case::small_batch(8, 0, 0, 8, 0)]
+    #[case::large_batch(128, 0, 128, 128, 0)]
+    #[case::small_batch_with_follow_ups(8, 4, 0, 4, 8)]
+    #[case::large_batch_with_follow_ups(128, 4, 128, 128, 0)]
+    #[case::large_batch_with_full_retry(128, 128, 128, 128, 0)]
+    #[case::large_batch_with_larger_follow_ups(128, 256, 128, 256, 0)]
+    fn test_dispatch_queue_retains_eligible_capacity(
+        #[case] count: usize,
+        #[case] follow_up_count: usize,
+        #[case] dispatch_capacity: usize,
+        #[case] pending_capacity: usize,
+        #[case] spare_capacity: usize,
+    ) {
+        let queue = RefCell::new(DispatchQueue::new());
+        let expected = (0..count).collect::<Vec<_>>();
+        let follow_ups = (count..count + follow_up_count).collect::<Vec<_>>();
+
+        let (capacity, allocation) = {
+            let mut queue = queue.borrow_mut();
+            queue.pending.extend_from_slice(&expected);
+            (queue.pending.capacity(), queue.pending.as_ptr())
+        };
+
+        let mut received = Vec::new();
+        let mut available_during_dispatch = None;
+        DispatchQueue::drain(&queue, |batch| {
+            received.extend(batch);
+
+            let mut queue = queue.borrow_mut();
+            available_during_dispatch = Some((
+                queue.pending.capacity(),
+                queue.pending.as_ptr() == allocation,
+            ));
+            queue.pending.extend_from_slice(&follow_ups);
+        });
+
+        assert_eq!(received, expected);
+        assert_eq!(
+            available_during_dispatch,
+            Some((dispatch_capacity, dispatch_capacity == capacity))
+        );
+        let queue = queue.borrow();
+        assert_eq!(queue.pending, follow_ups);
+        assert_eq!(queue.pending.capacity(), pending_capacity);
+        assert_eq!(queue.spare.capacity(), spare_capacity);
+        assert!(queue.spare.is_empty());
+
+        if pending_capacity == capacity {
+            assert_eq!(queue.pending.as_ptr(), allocation);
+        }
+
+        assert_eq!(
+            queue.spare.as_ptr() == allocation,
+            spare_capacity == capacity
+        );
     }
 
     #[rstest]
@@ -931,7 +1155,6 @@ mod tests {
         let token = register_time_event_callback(local_callback(count.clone()));
         let lease = token.acquire().unwrap();
         let message = TimeEventMessage::registered(event("wrong-thread"), lease);
-
         let dispatched = std::thread::spawn(move || message.dispatch())
             .join()
             .unwrap();
@@ -998,10 +1221,12 @@ mod tests {
     fn test_one_shot_callback_can_rearm_same_name_without_old_lease_removing_new_callback() {
         let replacement = Rc::new(RefCell::new(None));
         let replacement_slot = replacement.clone();
+
         let callback = TimeEventCallback::RustLocal(Rc::new(move |_| {
             let token = register_time_event_callback(TimeEventCallback::RustLocal(Rc::new(|_| {})));
             replacement_slot.replace(Some(token));
         }));
+
         let old = register_time_event_callback(callback);
         let message = TimeEventMessage::registered(event("rearm"), old.acquire().unwrap());
         old.close();
@@ -1095,6 +1320,7 @@ mod tests {
         let callback = TimeEventCallback::RustLocal(Rc::new(move |_| {
             assert_eq!(inner_lease.0.owner, std::thread::current().id());
         }));
+
         let outer = register_time_event_callback(callback);
         let outer_lease = via_final_lease.then(|| outer.acquire().unwrap());
         outer.close();
@@ -1202,6 +1428,7 @@ mod tests {
             set_data_cmd_sender(Arc::new(SyncDataCommandSender));
         })
         .join();
+
         assert!(result.is_err());
     }
 
@@ -1212,6 +1439,7 @@ mod tests {
             set_exec_cmd_sender(Arc::new(SyncTradingCommandSender));
         })
         .join();
+
         assert!(result.is_err());
     }
 
@@ -1222,6 +1450,7 @@ mod tests {
             set_time_event_sender(Arc::new(NoopTimeEventSender));
         })
         .join();
+
         assert!(result.is_err());
     }
 

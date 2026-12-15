@@ -38,7 +38,7 @@ const LAST_POST_INSTRUMENT_ID: &str = "last_post_instrument_id";
 const FIRST_PRE_INSTRUMENT_ID: &str = "first_pre_instrument_id";
 const BAR_TYPES: &str = "bar_types";
 
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub(super) struct RequestBarAggregation {
     pub(super) bar_types: Vec<BarType>,
     pub(super) update_subscriptions: bool,
@@ -57,7 +57,7 @@ impl RequestBarAggregation {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub(super) struct ContinuousFutureRequest {
     pub(super) primary_bar_type: BarType,
     pub(super) request_bar_aggregation: RequestBarAggregation,
@@ -67,7 +67,7 @@ pub(super) struct ContinuousFutureRequest {
     last_post_instrument_id: Option<InstrumentId>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub(super) struct ContinuousFutureRequestState {
     pub(super) parent: RequestBars,
     pub(super) request: ContinuousFutureRequest,
@@ -197,9 +197,7 @@ impl ContinuousFutureRequest {
     }
 
     pub(super) fn child_params(&self, parent_params: Option<&Params>, parent_id: UUID4) -> Params {
-        let mut child_params = parent_params
-            .map(|params| IndexMap::clone(params))
-            .unwrap_or_default();
+        let mut child_params = parent_params.map_or_default(|params| IndexMap::clone(params));
         child_params.shift_remove(CONTINUOUS_FUTURE_TRANSITIONS);
         child_params.shift_remove(CONTINUOUS_FUTURE_ADJUSTMENT_MODE);
         child_params.shift_remove(LAST_POST_INSTRUMENT_ID);
@@ -217,7 +215,7 @@ impl ContinuousFutureRequest {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub(super) struct ContinuousFutureTransition {
     pub(super) transition_time_ns: u64,
     pub(super) pre_instrument_id: InstrumentId,
@@ -226,14 +224,14 @@ pub(super) struct ContinuousFutureTransition {
     post_price: Decimal,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ContinuousFutureSource {
     Bars(BarType),
     Trades,
     Quotes,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct ContinuousFutureSegment {
     pub(super) index: usize,
     pub(super) instrument_id: InstrumentId,
@@ -522,6 +520,7 @@ fn parse_optional_chain_bound(
 
     let instrument_id = InstrumentId::from_str(raw)
         .with_context(|| format!("Invalid continuous future {key} for {target_instrument_id}"))?;
+
     if instrument_id.venue != target_instrument_id.venue {
         anyhow::bail!(
             "Continuous future {key} venue mismatch for {target_instrument_id}: target venue {}, {key} venue {}",
@@ -570,6 +569,7 @@ fn parse_transitions(
             parse_transition_instrument_id(row.get("pre_instrument_id"), target_bar_type)?;
         let post_instrument_id =
             parse_transition_instrument_id(row.get("post_instrument_id"), target_bar_type)?;
+
         if pre_instrument_id.venue != target_venue || post_instrument_id.venue != target_venue {
             anyhow::bail!(
                 "Continuous future segment venue mismatch for {target_bar_type}: target venue {target_venue}, segment venues pre={}, post={}",

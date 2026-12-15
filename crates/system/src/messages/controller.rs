@@ -236,7 +236,7 @@ impl RemoveStrategy {
 }
 
 /// Commands handled by the [`Controller`](crate::controller::Controller).
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub enum ControllerCommand {
     CreateActor(CreateActor),
     StartActor(StartActor),

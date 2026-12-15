@@ -29,10 +29,11 @@ mod common;
 
 use std::{hint::black_box, str::FromStr};
 
+use ahash::AHashMap;
 use common::{
     YES_TOKEN_ID, account_id, fixtures, instrument_precisions, yes_instrument, yes_instrument_id,
 };
-use criterion::{Criterion, criterion_group, criterion_main};
+use criterion::{BatchSize, Criterion, criterion_group, criterion_main};
 use nautilus_core::{UUID4, UnixNanos};
 use nautilus_model::{
     enums::{LiquiditySide, OrderSide, OrderType},
@@ -52,7 +53,7 @@ use nautilus_polymarket::{
         parse::{
             parse_book_deltas, parse_book_snapshot, parse_quote_from_best_bid_ask,
             parse_quote_from_price_change, parse_quote_from_snapshot, parse_timestamp_ms,
-            parse_trade_tick,
+            parse_trade,
         },
     },
 };
@@ -67,6 +68,7 @@ fn bench_decode_trade(c: &mut Criterion) {
             black_box(msg);
         });
     });
+
     group.finish();
 }
 
@@ -78,6 +80,7 @@ fn bench_decode_book(c: &mut Criterion) {
             black_box(msg);
         });
     });
+
     group.finish();
 }
 
@@ -89,6 +92,7 @@ fn bench_decode_price_change(c: &mut Criterion) {
             black_box(msg);
         });
     });
+
     group.finish();
 }
 
@@ -100,6 +104,7 @@ fn bench_decode_best_bid_ask(c: &mut Criterion) {
             black_box(msg);
         });
     });
+
     group.finish();
 }
 
@@ -111,6 +116,7 @@ fn bench_decode_user_order(c: &mut Criterion) {
             black_box(msg);
         });
     });
+
     group.finish();
 }
 
@@ -122,6 +128,7 @@ fn bench_decode_user_order_captured(c: &mut Criterion) {
             black_box(msg);
         });
     });
+
     group.finish();
 }
 
@@ -138,6 +145,7 @@ fn bench_decode_user_order_dispatch(c: &mut Criterion) {
             }
         });
     });
+
     group.finish();
 }
 
@@ -149,6 +157,7 @@ fn bench_decode_user_trade(c: &mut Criterion) {
             black_box(msg);
         });
     });
+
     group.finish();
 }
 
@@ -160,6 +169,7 @@ fn bench_decode_user_batch(c: &mut Criterion) {
             black_box(msgs);
         });
     });
+
     group.finish();
 }
 
@@ -192,18 +202,24 @@ fn bench_parse_trade(c: &mut Criterion) {
 
     let mut group = c.benchmark_group("parse_only");
     group.bench_function("trade", |b| {
-        b.iter(|| {
-            let tick = parse_trade_tick(
-                black_box(&trade),
-                id,
-                px_prec,
-                sz_prec,
-                UnixNanos::default(),
-            )
-            .unwrap();
-            black_box(tick);
-        });
+        b.iter_batched_ref(
+            || AHashMap::with_capacity(1),
+            |trade_id_suffixes| {
+                let tick = parse_trade(
+                    black_box(&trade),
+                    id,
+                    px_prec,
+                    sz_prec,
+                    trade_id_suffixes,
+                    UnixNanos::default(),
+                )
+                .unwrap();
+                black_box(tick);
+            },
+            BatchSize::SmallInput,
+        );
     });
+
     group.finish();
 }
 
@@ -225,6 +241,7 @@ fn bench_parse_book_snapshot(c: &mut Criterion) {
             black_box(deltas);
         });
     });
+
     group.finish();
 }
 
@@ -236,6 +253,7 @@ fn bench_parse_book_deltas(c: &mut Criterion) {
         MarketWsMessage::PriceChange(q) => q,
         _ => unreachable!(),
     };
+
     let changes = quotes.price_changes.iter().collect::<Vec<_>>();
     let ts_event = parse_timestamp_ms(&quotes.timestamp).unwrap();
 
@@ -253,6 +271,7 @@ fn bench_parse_book_deltas(c: &mut Criterion) {
             black_box(deltas);
         });
     });
+
     group.finish();
 }
 
@@ -281,6 +300,7 @@ fn bench_parse_quote_from_snapshot(c: &mut Criterion) {
             black_box(quote);
         });
     });
+
     group.finish();
 }
 
@@ -292,6 +312,7 @@ fn bench_parse_quote_from_price_change(c: &mut Criterion) {
         MarketWsMessage::PriceChange(quotes) => quotes,
         _ => unreachable!(),
     };
+
     let change = &quotes.price_changes[0];
     let ts_event = parse_timestamp_ms(&quotes.timestamp).unwrap();
 
@@ -313,6 +334,7 @@ fn bench_parse_quote_from_price_change(c: &mut Criterion) {
             black_box(quote);
         });
     });
+
     group.finish();
 }
 
@@ -324,6 +346,7 @@ fn bench_parse_best_bid_ask(c: &mut Criterion) {
         MarketWsMessage::BestBidAsk(bba) => bba,
         _ => unreachable!(),
     };
+
     let ts_event = parse_timestamp_ms(&bba.timestamp).unwrap();
     let bid_top = Some((Price::from("0.50"), Quantity::from("200.0")));
     let ask_top = Some((Price::from("0.51"), Quantity::from("150.0")));
@@ -347,6 +370,7 @@ fn bench_parse_best_bid_ask(c: &mut Criterion) {
             black_box(quote);
         });
     });
+
     group.finish();
 }
 
@@ -435,16 +459,21 @@ fn bench_trade_id_determine(c: &mut Criterion) {
     let size = "25.0";
     let ts = "1703875202000";
     c.bench_function("atom/trade_id_determine", |b| {
-        b.iter(|| {
-            let id = determine_trade_id(
-                black_box(asset_id),
-                black_box(side),
-                black_box(price),
-                black_box(size),
-                black_box(ts),
-            );
-            black_box(id);
-        });
+        b.iter_batched_ref(
+            || AHashMap::with_capacity(1),
+            |trade_id_suffixes| {
+                let id = determine_trade_id(
+                    black_box(asset_id),
+                    black_box(side),
+                    black_box(price),
+                    black_box(size),
+                    black_box(ts),
+                    trade_id_suffixes,
+                );
+                black_box(id);
+            },
+            BatchSize::SmallInput,
+        );
     });
 }
 
@@ -495,6 +524,7 @@ fn bench_event_filled_construct(c: &mut Criterion) {
                 Some(commission),
                 None,
             );
+
             black_box(filled);
         });
     });
@@ -524,6 +554,7 @@ fn bench_event_accepted_construct(c: &mut Criterion) {
                 UnixNanos::from(2),
                 false,
             );
+
             black_box(accepted);
         });
     });

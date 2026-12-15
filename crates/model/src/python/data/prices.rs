@@ -45,8 +45,8 @@ use crate::{
     types::price::{Price, PriceRaw},
 };
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl MarkPriceUpdate {
     /// Represents a mark price update.
     #[new]
@@ -94,7 +94,8 @@ impl MarkPriceUpdate {
     }
 
     #[staticmethod]
-    fn _safe_constructor() -> Self {
+    #[pyo3(name = "_safe_constructor")]
+    fn py_safe_constructor() -> Self {
         Self::new(
             InstrumentId::from("NULL.NULL"),
             Price::zero(0),
@@ -207,23 +208,26 @@ impl MarkPriceUpdate {
     }
 }
 
+#[pyo3_stub_gen::derive::gen_stub_pymethods]
 #[pymethods]
 impl MarkPriceUpdate {
     #[staticmethod]
     #[pyo3(name = "from_json")]
-    fn py_from_json(data: &[u8]) -> PyResult<Self> {
+    fn py_from_json(#[gen_stub(override_type(type_repr = "bytes"))] data: &[u8]) -> PyResult<Self> {
         Self::from_json_bytes(data).map_err(to_pyvalue_err)
     }
 
     #[staticmethod]
     #[pyo3(name = "from_msgpack")]
-    fn py_from_msgpack(data: &[u8]) -> PyResult<Self> {
+    fn py_from_msgpack(
+        #[gen_stub(override_type(type_repr = "bytes"))] data: &[u8],
+    ) -> PyResult<Self> {
         Self::from_msgpack_bytes(data).map_err(to_pyvalue_err)
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl IndexPriceUpdate {
     /// Represents an index price update.
     #[new]
@@ -271,7 +275,8 @@ impl IndexPriceUpdate {
     }
 
     #[staticmethod]
-    fn _safe_constructor() -> Self {
+    #[pyo3(name = "_safe_constructor")]
+    fn py_safe_constructor() -> Self {
         Self::new(
             InstrumentId::from("NULL.NULL"),
             Price::zero(0),
@@ -384,17 +389,20 @@ impl IndexPriceUpdate {
     }
 }
 
+#[pyo3_stub_gen::derive::gen_stub_pymethods]
 #[pymethods]
 impl IndexPriceUpdate {
     #[staticmethod]
     #[pyo3(name = "from_json")]
-    fn py_from_json(data: &[u8]) -> PyResult<Self> {
+    fn py_from_json(#[gen_stub(override_type(type_repr = "bytes"))] data: &[u8]) -> PyResult<Self> {
         Self::from_json_bytes(data).map_err(to_pyvalue_err)
     }
 
     #[staticmethod]
     #[pyo3(name = "from_msgpack")]
-    fn py_from_msgpack(data: &[u8]) -> PyResult<Self> {
+    fn py_from_msgpack(
+        #[gen_stub(override_type(type_repr = "bytes"))] data: &[u8],
+    ) -> PyResult<Self> {
         Self::from_msgpack_bytes(data).map_err(to_pyvalue_err)
     }
 }

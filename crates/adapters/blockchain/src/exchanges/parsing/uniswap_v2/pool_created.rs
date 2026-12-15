@@ -29,9 +29,9 @@ use crate::{
 const PAIR_CREATED_EVENT_SIGNATURE_HASH: &str =
     "0d3648bd0f6ba80134a33ba9275ac585d9d315f0ad8355cddefde31afa28d0e9";
 
-/// Parses a UniswapV2 PairCreated event from a HyperSync log.
+/// Parses a `UniswapV2` `PairCreated` event from a HyperSync log.
 ///
-/// UniswapV2 emits PairCreated with:
+/// `UniswapV2` emits `PairCreated` with:
 /// - topic0: event signature
 /// - topic1: token0 (indexed)
 /// - topic2: token1 (indexed)
@@ -75,7 +75,7 @@ pub fn parse_pool_created_event_hypersync(log: HypersyncLog) -> anyhow::Result<P
     }
 }
 
-/// Parses a UniswapV2 PairCreated event from an RPC log.
+/// Parses a `UniswapV2` `PairCreated` event from an RPC log.
 ///
 /// # Errors
 ///
@@ -168,7 +168,7 @@ mod tests {
         let event =
             parse_pool_created_event_hypersync(hypersync_log_weth_usdt).expect("Failed to parse");
 
-        assert_eq!(event.block_number, 150778518);
+        assert_eq!(event.block_number, 150_778_518);
         assert_eq!(
             event.token0.to_string().to_lowercase(),
             "0x82af49447d8a07e3bd95bd0d56f35241523fbab1"
@@ -189,7 +189,7 @@ mod tests {
     fn test_parse_pair_created_rpc(rpc_log_weth_usdt: RpcLog) {
         let event = parse_pool_created_event_rpc(&rpc_log_weth_usdt).expect("Failed to parse");
 
-        assert_eq!(event.block_number, 150778518);
+        assert_eq!(event.block_number, 150_778_518);
         assert_eq!(
             event.token0.to_string().to_lowercase(),
             "0x82af49447d8a07e3bd95bd0d56f35241523fbab1"

@@ -16,11 +16,13 @@
 //! Single-owner catalog worker for serialized query/write access.
 
 use std::{
-    sync::mpsc::{self, Receiver, Sender, SyncSender},
+    sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender, TrySendError},
     thread::{self, JoinHandle},
+    time::Instant,
 };
 
 use ahash::AHashMap;
+use nautilus_common::live::block_in_place_on_nautilus;
 use nautilus_core::{Params, UUID4, UnixNanos};
 use nautilus_model::{
     data::{DataBatch, NautilusDataType},
@@ -150,15 +152,35 @@ pub struct CatalogWorker {
     reason = "Worker methods forward channel and catalog errors directly"
 )]
 impl CatalogWorker {
+    /// Starts the catalog worker.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the operating system cannot start the worker thread.
     #[must_use]
-    pub fn start(mut catalog: DataCatalog) -> Self {
-        let (sender, receiver) = mpsc::sync_channel(COMMAND_QUEUE_CAPACITY);
-        let handle = thread::spawn(move || run_catalog_worker(&mut catalog, receiver));
+    pub fn start(catalog: DataCatalog) -> Self {
+        Self::spawn(catalog, true).expect("catalog worker thread starts")
+    }
 
-        Self {
+    /// Starts a worker that opens sessions directly on the supplied independent query catalog.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operating system cannot start the worker thread.
+    pub fn try_start_for_reads(catalog: DataCatalog) -> std::io::Result<Self> {
+        Self::spawn(catalog, false)
+    }
+
+    fn spawn(mut catalog: DataCatalog, fork_sessions: bool) -> std::io::Result<Self> {
+        let (sender, receiver) = mpsc::sync_channel(COMMAND_QUEUE_CAPACITY);
+
+        let handle = thread::Builder::new()
+            .spawn(move || run_catalog_worker(&mut catalog, receiver, fork_sessions))?;
+
+        Ok(Self {
             sender,
             handle: Some(handle),
-        }
+        })
     }
 
     fn send(&self, command: CatalogCommand) -> anyhow::Result<()> {
@@ -252,6 +274,116 @@ impl CatalogWorker {
         self.send(CatalogCommand::QueryBatchAsync { query, on_complete })
     }
 
+    // panics-doc-ok (transitive via block_in_place_on_nautilus)
+    /// Opens a session without waiting for queue space and reads until `deadline`.
+    ///
+    /// Calls `accept` on the calling thread before pulling the next batch. An error closes
+    /// the session and stops the read.
+    /// A [`CatalogReadTimeout`] can leave a read in progress. Abandon the dedicated worker
+    /// to release the caller without waiting for that read.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if submission fails, the catalog cannot open or read the session,
+    /// or `accept` fails.
+    ///
+    /// # Panics
+    ///
+    /// Panics if called from a Tokio `LocalSet` driven on a Nautilus runtime thread.
+    pub fn try_read_batches(
+        &self,
+        query: CatalogQuery,
+        deadline: Instant,
+        mut accept: impl FnMut(DataBatch) -> anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
+        let session = self.send_before(deadline, |reply| CatalogCommand::OpenSession {
+            query,
+            chunk_size: None,
+            reply,
+        })?;
+
+        let mut read = CatalogReadSession {
+            worker: self,
+            session: Some(session),
+        };
+
+        loop {
+            match self.send_before(deadline, |reply| CatalogCommand::PullSession {
+                session_id: session,
+                reply,
+            }) {
+                Ok(Some(batch)) => {
+                    if let Err(accept_error) = accept(batch) {
+                        let closed =
+                            self.send_before(deadline, |reply| CatalogCommand::CloseSession {
+                                session_id: session,
+                                reply,
+                            });
+
+                        if !matches!(&closed, Err(e) if e.is::<CatalogQueueFull>()) {
+                            read.session = None;
+                        }
+
+                        if let Err(e) = closed
+                            && e.is::<CatalogReadTimeout>()
+                        {
+                            return Err(e);
+                        }
+
+                        return Err(accept_error);
+                    }
+                }
+                result => {
+                    if !matches!(&result, Err(e) if e.is::<CatalogQueueFull>()) {
+                        read.session = None;
+                    }
+
+                    return result.map(|_| ());
+                }
+            }
+        }
+    }
+
+    /// Releases a dedicated read worker without waiting for a stalled backend call.
+    ///
+    /// The thread exits after the call returns and releases its catalog and sessions.
+    pub fn abandon(mut self) {
+        drop(self.handle.take());
+    }
+
+    fn send_before<T>(
+        &self,
+        deadline: Instant,
+        command: impl FnOnce(Reply<anyhow::Result<T>>) -> CatalogCommand,
+    ) -> anyhow::Result<T> {
+        block_in_place_on_nautilus(|| {
+            let now = Instant::now(); // dst-ok: wall-clock deadline for a channel wait
+            if now >= deadline {
+                return Err(CatalogReadTimeout.into());
+            }
+
+            let (reply, result) = mpsc::channel();
+            self.sender.try_send(command(reply)).map_err(|e| match e {
+                TrySendError::Full(_) => CatalogQueueFull.into(),
+                TrySendError::Disconnected(_) => anyhow::anyhow!("Catalog worker has stopped"),
+            })?;
+
+            let remaining = deadline.saturating_duration_since(Instant::now()); // dst-ok: wall-clock channel wait
+            let result = result.recv_timeout(remaining);
+            let received_at = Instant::now(); // dst-ok: reject late channel replies
+            if received_at >= deadline {
+                return Err(CatalogReadTimeout.into());
+            }
+
+            result.map_err(|e| match e {
+                RecvTimeoutError::Timeout => CatalogReadTimeout.into(),
+                RecvTimeoutError::Disconnected => {
+                    anyhow::anyhow!("Catalog worker stopped before replying to the read")
+                }
+            })?
+        })
+    }
+
     pub fn open_session(
         &self,
         query: CatalogQuery,
@@ -315,10 +447,31 @@ impl CatalogWorker {
 
 impl Drop for CatalogWorker {
     fn drop(&mut self) {
-        let _ = self.sender.send(CatalogCommand::Shutdown);
-
         if let Some(handle) = self.handle.take() {
+            let _ = self.sender.send(CatalogCommand::Shutdown);
             let _ = handle.join();
+        }
+    }
+}
+
+/// The wall-clock deadline for a catalog worker read elapsed.
+#[derive(Debug, thiserror::Error)]
+#[error("Timed out waiting for a catalog worker read")]
+pub struct CatalogReadTimeout;
+
+#[derive(Debug, thiserror::Error)]
+#[error("Catalog worker command queue is full")]
+struct CatalogQueueFull;
+
+struct CatalogReadSession<'a> {
+    worker: &'a CatalogWorker,
+    session: Option<UUID4>,
+}
+
+impl Drop for CatalogReadSession<'_> {
+    fn drop(&mut self) {
+        if let Some(session) = self.session {
+            let _ = block_in_place_on_nautilus(|| self.worker.close_session(session));
         }
     }
 }
@@ -328,7 +481,11 @@ impl Drop for CatalogWorker {
     clippy::too_many_lines,
     reason = "The worker thread owns the receiver for its whole lifetime"
 )]
-fn run_catalog_worker(catalog: &mut DataCatalog, receiver: Receiver<CatalogCommand>) {
+fn run_catalog_worker(
+    catalog: &mut DataCatalog,
+    receiver: Receiver<CatalogCommand>,
+    fork_sessions: bool,
+) {
     let mut async_errors: Vec<anyhow::Error> = Vec::new();
     let mut sessions: AHashMap<UUID4, DataBatchQueryResult> = AHashMap::new();
 
@@ -405,7 +562,7 @@ fn run_catalog_worker(catalog: &mut DataCatalog, receiver: Receiver<CatalogComma
                         "Catalog session limit of {MAX_OPEN_SESSIONS} reached; close finished sessions before opening more",
                     ))
                 } else {
-                    open_query_session(catalog, &query, chunk_size).map(|session| {
+                    open_query_session(catalog, &query, chunk_size, fork_sessions).map(|session| {
                         let session_id = UUID4::new();
                         sessions.insert(session_id, session);
                         session_id
@@ -425,7 +582,8 @@ fn run_catalog_worker(catalog: &mut DataCatalog, receiver: Receiver<CatalogComma
                 on_complete(pull_session(&mut sessions, session_id));
             }
             CatalogCommand::CloseSession { session_id, reply } => {
-                let _ = reply.send(Ok(sessions.remove(&session_id).is_some()));
+                let closed = sessions.remove(&session_id).is_some();
+                let _ = reply.send(Ok(closed));
             }
             CatalogCommand::QueryInstruments { query, reply } => {
                 let result = catalog.instruments(&query);
@@ -471,12 +629,15 @@ fn open_query_session(
     catalog: &mut DataCatalog,
     query: &CatalogQuery,
     chunk_size: Option<usize>,
+    fork_sessions: bool,
 ) -> anyhow::Result<DataBatchQueryResult> {
-    if let Some(mut query_catalog) = catalog.fork_query_catalog()? {
-        query_catalog.reset_session();
-        return query_catalog.query_batch_session(query, chunk_size);
-    }
+    let mut fork = if fork_sessions {
+        catalog.fork_query_catalog()?
+    } else {
+        None
+    };
 
+    let catalog = fork.as_mut().unwrap_or(catalog);
     catalog.reset_session();
     catalog.query_batch_session(query, chunk_size)
 }
@@ -729,6 +890,146 @@ mod tests {
     }
 
     #[rstest]
+    fn test_worker_reader_rejects_saturation_and_leaves_worker_available_between_pulls() {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+
+        let worker = CatalogWorker::try_start_for_reads(Box::new(RecordingCatalog {
+            calls: calls.clone(),
+            fork: true,
+            ..Default::default()
+        }))
+        .unwrap();
+
+        let (started, wait_started) = mpsc::channel();
+        let (release, wait_release) = mpsc::channel();
+        worker
+            .query_batch_async(
+                stub_query(),
+                Box::new(move |_| {
+                    started.send(()).unwrap();
+                    let _ = wait_release.recv_timeout(Duration::from_secs(5));
+                }),
+            )
+            .unwrap();
+
+        wait_started.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        for _ in 0..COMMAND_QUEUE_CAPACITY {
+            worker
+                .query_batch_async(stub_query(), Box::new(|_| ()))
+                .unwrap();
+        }
+
+        let saturated = worker
+            .try_read_batches(
+                stub_query(),
+                Instant::now() + Duration::from_secs(5),
+                |_| panic!("Saturated read accepted a batch"),
+            )
+            .unwrap_err();
+        release.send(()).unwrap();
+        worker.flush().unwrap();
+
+        let mut batches = Vec::new();
+        worker
+            .try_read_batches(
+                stub_query(),
+                Instant::now() + Duration::from_secs(5),
+                |batch| {
+                    batches.push(batch.to_data_vec_for_compat());
+                    let (reply, result) = mpsc::channel();
+                    worker.query_batch_async(
+                        stub_query(),
+                        Box::new(move |batch| {
+                            reply.send(batch).unwrap();
+                        }),
+                    )?;
+
+                    result.recv_timeout(Duration::from_secs(5))??;
+                    Ok(())
+                },
+            )
+            .unwrap();
+
+        assert_eq!(
+            saturated.to_string(),
+            "Catalog worker command queue is full"
+        );
+        assert_eq!(batches, [vec![Data::Quote(stub_quote())]]);
+        assert_eq!(
+            *calls.lock().unwrap(),
+            ["reset_session", "query_batch_session None"]
+        );
+    }
+
+    #[rstest]
+    fn test_worker_reader_allows_progress_on_a_single_runtime_worker() {
+        use std::process::Command;
+
+        use nautilus_common::live::{get_runtime, set_runtime};
+        use tempfile::TempDir;
+
+        use crate::backend::parquet::catalog::ParquetDataCatalog;
+
+        const CHILD: &str = "NAUTILUS_CATALOG_WORKER_RUNTIME_CHILD";
+
+        if std::env::var_os(CHILD).is_none() {
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "catalog::worker::tests::test_worker_reader_allows_progress_on_a_single_runtime_worker",
+                    "--exact",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        set_runtime(runtime).unwrap();
+        let directory = TempDir::new().unwrap();
+        let catalog = ParquetDataCatalog::builder()
+            .uri(directory.path())
+            .build()
+            .unwrap();
+        catalog
+            .write_to_parquet(&[stub_quote()], None, None, None)
+            .unwrap();
+        let worker = CatalogWorker::try_start_for_reads(Box::new(catalog)).unwrap();
+        let (reply, result) = mpsc::channel();
+
+        get_runtime().spawn(async move {
+            let mut rows = Vec::new();
+            let read = worker.try_read_batches(
+                stub_query(),
+                Instant::now() + Duration::from_secs(5),
+                |batch| {
+                    rows.extend(batch.to_data_vec_for_compat());
+                    Ok(())
+                },
+            );
+
+            reply.send(read.map(|()| rows)).unwrap();
+        });
+
+        let rows = result
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .unwrap();
+        assert_eq!(rows, [Data::Quote(stub_quote())]);
+    }
+
+    #[rstest]
     fn test_close_session_drops_open_session() {
         let worker = CatalogWorker::start(Box::new(StubCatalog {
             fail: false,
@@ -742,6 +1043,31 @@ mod tests {
 
         assert!(first_close);
         assert!(!second_close);
+    }
+
+    #[rstest]
+    fn test_reader_rejects_reply_buffered_after_deadline() {
+        let worker = CatalogWorker::start(Box::new(StubCatalog {
+            fail: false,
+            query_thread: Arc::new(Mutex::new(None)),
+        }));
+
+        let deadline = Instant::now() + Duration::from_millis(100);
+        let mut replied = false;
+
+        let result = worker.send_before(deadline, |reply| {
+            thread::sleep(deadline.saturating_duration_since(Instant::now()));
+            reply.send(Ok(true)).unwrap();
+            replied = true;
+
+            CatalogCommand::CloseSession {
+                session_id: UUID4::new(),
+                reply,
+            }
+        });
+
+        assert!(replied);
+        assert!(result.unwrap_err().is::<CatalogReadTimeout>());
     }
 
     #[rstest]
@@ -815,9 +1141,17 @@ mod tests {
         );
 
         assert!(worker.close_session(session_ids[0]).unwrap());
+        let rejected = worker
+            .try_read_batches(
+                stub_query(),
+                Instant::now() + Duration::from_secs(5),
+                |_| anyhow::bail!("Batch rejected"),
+            )
+            .unwrap_err();
+        assert_eq!(rejected.to_string(), "Batch rejected");
         assert!(
             worker.open_session(stub_query(), Some(1)).is_ok(),
-            "closing a session must free a slot",
+            "rejecting a batch must free the slot opened by its session",
         );
     }
 

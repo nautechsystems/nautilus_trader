@@ -31,11 +31,11 @@ pub mod deltas;
 pub mod depth;
 pub mod funding;
 pub mod greeks;
+pub mod index;
+pub mod mark;
 pub mod option_chain;
 pub mod order;
-pub mod prices;
 pub mod quote;
-pub mod registry;
 pub mod status;
 pub mod trade;
 
@@ -68,7 +68,8 @@ pub use close::InstrumentClose;
 #[cfg(feature = "python")]
 pub use custom::PythonCustomDataWrapper;
 pub use custom::{
-    CustomData, CustomDataTrait, ensure_custom_data_json_registered, register_custom_data_json,
+    CustomData, CustomDataTrait, deserialize_custom_from_json, ensure_custom_data_json_registered,
+    ensure_json_deserializer_registered, register_custom_data_json, register_json_deserializer,
 };
 #[cfg(feature = "python")]
 pub use custom::{
@@ -83,28 +84,27 @@ pub use greeks::{
     BlackScholesGreeksResult, GreeksData, HasGreeks, OptionGreekValues, PortfolioGreeks,
     YieldCurve, black_scholes_greeks, imply_vol_and_greeks, refine_vol_and_greeks,
 };
+pub use index::IndexPriceUpdate;
+pub use mark::MarkPriceUpdate;
 pub use option_chain::{
     OptionChainSlice, OptionGreeks, OptionStrikeData, StrikeRange, StrikeSearchProfile,
 };
 pub use order::{BookOrder, NULL_ORDER};
-pub use prices::{IndexPriceUpdate, MarkPriceUpdate};
 pub use quote::QuoteTick;
+pub use status::InstrumentStatus;
+pub use trade::TradeTick;
+
 #[cfg(feature = "arrow")]
-pub use registry::{
+pub use crate::arrow::{
     ArrowDecoder, ArrowEncoder, decode_custom_from_arrow, encode_custom_to_arrow,
     ensure_arrow_registered, get_arrow_schema, register_arrow, validate_custom_arrow_schema,
 };
 #[cfg(feature = "python")]
-pub use registry::{
+pub use crate::python::data::custom::{
     PyExtractor, ensure_py_extractor_registered, ensure_rust_extractor_factory_registered,
     ensure_rust_extractor_registered, get_rust_extractor, register_py_extractor,
     register_rust_extractor, register_rust_extractor_factory, try_extract_from_py,
 };
-pub use registry::{
-    deserialize_custom_from_json, ensure_json_deserializer_registered, register_json_deserializer,
-};
-pub use status::InstrumentStatus;
-pub use trade::TradeTick;
 
 /// Arrow schema-map name for compact string enum columns.
 pub const ARROW_ENUM_DICTIONARY: &str = "Dictionary(Int8, Utf8)";
@@ -139,7 +139,7 @@ pub enum Data {
 ///
 /// This is a type-level descriptor, not a decoded data value. [`Data::BookDeltas`] maps to
 /// [`NautilusDataType::OrderBookDelta`] because both share the same storage and request family.
-#[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum NautilusDataType {
     /// User-defined data type identified by `type_name`.
     Custom { type_name: String },
@@ -426,6 +426,7 @@ impl<T> BatchView<T> {
     #[must_use]
     pub fn full(data: Arc<Vec<T>>) -> Self {
         let len = data.len();
+
         Self {
             data,
             range: 0..len,
@@ -452,6 +453,7 @@ impl<T> BatchView<T> {
     pub fn slice(&self, start: usize, end: usize) -> Self {
         assert!(start <= end, "invalid batch slice range");
         assert!(end <= self.len(), "batch slice range exceeds view length");
+
         Self {
             data: Arc::clone(&self.data),
             range: (self.range.start + start)..(self.range.start + end),
@@ -880,7 +882,7 @@ impl FromDataBatch for DefiData {
 
 /// Catalog record selector used to query Arrow-backed persisted records.
 #[derive(
-    Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize, strum::Display, strum::EnumIter,
+    Clone, Copy, Debug, PartialEq, Eq, Hash, strum::Display, strum::EnumIter, Serialize, Deserialize,
 )]
 pub enum NautilusRecordType {
     AccountState,
@@ -892,11 +894,13 @@ pub enum NautilusRecordType {
     OrderRejected,
     OrderPendingCancel,
     OrderCanceled,
+    OrderCancelDenied,
     OrderCancelRejected,
     OrderExpired,
     OrderTriggered,
     OrderPendingUpdate,
     OrderReleased,
+    OrderModifyDenied,
     OrderModifyRejected,
     OrderUpdated,
     OrderFilled,
@@ -913,8 +917,6 @@ pub enum NautilusRecordType {
     ExecutionMassStatus,
     #[cfg(feature = "defi")]
     Defi,
-    GreeksData,
-    PortfolioGreeks,
 }
 
 impl FromStr for NautilusRecordType {
@@ -931,11 +933,13 @@ impl FromStr for NautilusRecordType {
             "OrderRejected" | "order_rejected" => Ok(Self::OrderRejected),
             "OrderPendingCancel" | "order_pending_cancel" => Ok(Self::OrderPendingCancel),
             "OrderCanceled" | "order_canceled" => Ok(Self::OrderCanceled),
+            "OrderCancelDenied" | "order_cancel_denied" => Ok(Self::OrderCancelDenied),
             "OrderCancelRejected" | "order_cancel_rejected" => Ok(Self::OrderCancelRejected),
             "OrderExpired" | "order_expired" => Ok(Self::OrderExpired),
             "OrderTriggered" | "order_triggered" => Ok(Self::OrderTriggered),
             "OrderPendingUpdate" | "order_pending_update" => Ok(Self::OrderPendingUpdate),
             "OrderReleased" | "order_released" => Ok(Self::OrderReleased),
+            "OrderModifyDenied" | "order_modify_denied" => Ok(Self::OrderModifyDenied),
             "OrderModifyRejected" | "order_modify_rejected" => Ok(Self::OrderModifyRejected),
             "OrderUpdated" | "order_updated" => Ok(Self::OrderUpdated),
             "OrderFilled" | "order_filled" => Ok(Self::OrderFilled),
@@ -950,8 +954,6 @@ impl FromStr for NautilusRecordType {
             "FillReport" | "fill_report" => Ok(Self::FillReport),
             "PositionStatusReport" | "position_status_report" => Ok(Self::PositionStatusReport),
             "ExecutionMassStatus" | "execution_mass_status" => Ok(Self::ExecutionMassStatus),
-            "GreeksData" | "greeks_data" => Ok(Self::GreeksData),
-            "PortfolioGreeks" | "portfolio_greeks" => Ok(Self::PortfolioGreeks),
             "custom" | "CustomData" => {
                 anyhow::bail!("custom data queries require NautilusDataType::Custom")
             }
@@ -1410,8 +1412,6 @@ mod tests {
     #[case(NautilusRecordType::OrderFilled, "OrderFilled")]
     #[case(NautilusRecordType::OrderFillVoided, "OrderFillVoided")]
     #[case(NautilusRecordType::ExecutionMassStatus, "ExecutionMassStatus")]
-    #[case(NautilusRecordType::GreeksData, "GreeksData")]
-    #[case(NautilusRecordType::PortfolioGreeks, "PortfolioGreeks")]
     fn nautilus_record_type_display_from_str_roundtrips(
         #[case] record_type: NautilusRecordType,
         #[case] expected: &str,
@@ -1425,13 +1425,23 @@ mod tests {
     #[case("order_filled", NautilusRecordType::OrderFilled)]
     #[case("order_fill_voided", NautilusRecordType::OrderFillVoided)]
     #[case("position_snapshot", NautilusRecordType::PositionSnapshot)]
-    #[case("greeks_data", NautilusRecordType::GreeksData)]
-    #[case("portfolio_greeks", NautilusRecordType::PortfolioGreeks)]
     fn nautilus_record_type_storage_names_parse(
         #[case] value: &str,
         #[case] expected: NautilusRecordType,
     ) {
         assert_eq!(value.parse::<NautilusRecordType>().unwrap(), expected);
+    }
+
+    #[rstest]
+    #[case("GreeksData")]
+    #[case("greeks_data")]
+    #[case("PortfolioGreeks")]
+    #[case("portfolio_greeks")]
+    fn nautilus_record_type_rejects_calculated_greeks(#[case] value: &str) {
+        assert_eq!(
+            value.parse::<NautilusRecordType>().unwrap_err().to_string(),
+            format!("Invalid `NautilusRecordType`: '{value}'")
+        );
     }
 
     #[rstest]
@@ -1465,6 +1475,7 @@ mod tests {
             matches!(&batches[0], DataBatch::BookDeltas(rows) if rows.len() == 1 && rows[0].deltas == vec![delta])
         );
     }
+
     #[rstest]
     fn test_batch_view_make_mut_reuses_unshared_backing() {
         let mut view = BatchView::new(Arc::new(vec![9, 3, 1, 2, 8]), 1..4);

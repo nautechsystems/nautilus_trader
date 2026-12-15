@@ -137,14 +137,14 @@ impl PyTradesResponse {
 }
 
 /// An owned `InstrumentResponse` response.
+#[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.live")]
 #[pyclass(
     name = "InstrumentResponse",
     module = "nautilus_trader.live",
     frozen,
     from_py_object
 )]
-#[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.live")]
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct PyInstrumentResponse {
     response: InstrumentResponse,
 }
@@ -234,14 +234,14 @@ impl PyInstrumentResponse {
 }
 
 /// An owned `InstrumentsResponse` response.
+#[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.live")]
 #[pyclass(
     name = "InstrumentsResponse",
     module = "nautilus_trader.live",
     frozen,
     from_py_object
 )]
-#[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.live")]
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct PyInstrumentsResponse {
     response: InstrumentsResponse,
 }
@@ -339,14 +339,14 @@ impl PyInstrumentsResponse {
 }
 
 /// An owned `CustomDataResponse` response.
+#[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.live")]
 #[pyclass(
     name = "CustomDataResponse",
     module = "nautilus_trader.live",
     frozen,
     from_py_object
 )]
-#[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.live")]
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct PyCustomDataResponse {
     response: CustomDataResponse,
 }
@@ -447,14 +447,14 @@ impl PyCustomDataResponse {
 }
 
 /// An owned `OptionChainReferencePriceResponse` response.
+#[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.live")]
 #[pyclass(
     name = "OptionChainReferencePriceResponse",
     module = "nautilus_trader.live",
     frozen,
     from_py_object
 )]
-#[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.live")]
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct PyOptionChainReferencePriceResponse {
     response: OptionChainReferencePriceResponse,
 }

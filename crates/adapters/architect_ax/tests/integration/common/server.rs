@@ -33,15 +33,11 @@ use axum::{
         Query, State,
         ws::{Message, WebSocket, WebSocketUpgrade},
     },
-    http::header::CONTENT_TYPE,
+    http::{StatusCode, Uri, header::CONTENT_TYPE},
     response::{IntoResponse, Response},
     routing::{get, post},
 };
 use futures_util::stream;
-use nautilus_architect_ax::{
-    common::consts::AX_VENUE,
-    http::query::{GetFillsParams, GetInstrumentParams, GetOpenOrdersParams, GetOrderStatusParams},
-};
 use nautilus_common::testing::wait_until_async;
 use nautilus_model::{
     enums::AssetClass,
@@ -53,6 +49,14 @@ use rust_decimal::Decimal;
 use serde::Deserialize;
 use serde_json::json;
 use ustr::Ustr;
+
+use super::adapter::{
+    common::consts::AX_VENUE,
+    http::query::{
+        GetFillsParams, GetInstrumentParams, GetOpenOrdersParams, GetOrderStatusParams,
+        GetUnderlyingPricesParams,
+    },
+};
 
 #[derive(Clone, Debug, Deserialize)]
 pub(crate) struct CapturedOrdersQuery {
@@ -75,6 +79,8 @@ pub(crate) struct TestServerState {
     pub invalid_book: Arc<AtomicBool>,
     // When set, an unsubscribe is answered with an L2 frame sent before the venue processed it
     pub trailing_book: Arc<AtomicBool>,
+    pub l2_book_timestamp_nanos: Arc<AtomicUsize>,
+    pub md_ticker_states: Arc<tokio::sync::Mutex<Vec<String>>>,
     pub authenticated: Arc<AtomicBool>,
     pub disconnect_trigger: Arc<AtomicBool>,
     pub ping_count: Arc<AtomicUsize>,
@@ -87,8 +93,14 @@ pub(crate) struct TestServerState {
     pub whoami_fail: Arc<AtomicBool>,
     pub whoami_payload: Arc<tokio::sync::Mutex<Option<serde_json::Value>>>,
     pub order_fill_payload: Arc<tokio::sync::Mutex<Option<serde_json::Value>>>,
+    pub omit_place_order_response: Arc<AtomicBool>,
     pub order_injected_events: Arc<tokio::sync::Mutex<Vec<serde_json::Value>>>,
     pub order_initial_events: Arc<tokio::sync::Mutex<Vec<serde_json::Value>>>,
+    pub order_login_response: Arc<AtomicBool>,
+    pub order_upgrade_reject: Arc<AtomicBool>,
+    pub order_login_cod: Arc<tokio::sync::Mutex<Option<bool>>>,
+    pub order_upgrade_queries: Arc<tokio::sync::Mutex<Vec<String>>>,
+    pub instruments_payload: Arc<tokio::sync::Mutex<Option<serde_json::Value>>>,
     pub instrument_queries: Arc<tokio::sync::Mutex<Vec<GetInstrumentParams>>>,
     pub instrument_payload: Arc<tokio::sync::Mutex<Option<serde_json::Value>>>,
     pub instrument_fail: Arc<AtomicBool>,
@@ -96,10 +108,15 @@ pub(crate) struct TestServerState {
     pub instrument_response_dropped: Arc<tokio::sync::Notify>,
     pub instrument_response_entered: Arc<tokio::sync::Notify>,
     pub instrument_response_release: Arc<tokio::sync::Notify>,
+    pub underlying_prices_response_delay: Arc<AtomicBool>,
+    pub underlying_prices_response_dropped: Arc<tokio::sync::Notify>,
+    pub underlying_prices_response_entered: Arc<tokio::sync::Notify>,
+    pub underlying_prices_response_release: Arc<tokio::sync::Notify>,
     pub preview_count: Arc<AtomicUsize>,
     pub preview_empty: Arc<AtomicBool>,
     pub preview_fail: Arc<AtomicBool>,
     pub preview_partial: Arc<AtomicBool>,
+    pub place_order_response_release: Arc<tokio::sync::Mutex<Option<Arc<tokio::sync::Notify>>>>,
     pub replace_order_response_delay: Arc<AtomicBool>,
     pub replace_order_response_release: Arc<tokio::sync::Notify>,
     pub replace_order_response_sent: Arc<tokio::sync::Notify>,
@@ -134,6 +151,8 @@ impl Default for TestServerState {
             withhold_book: Arc::new(AtomicBool::new(false)),
             invalid_book: Arc::new(AtomicBool::new(false)),
             trailing_book: Arc::new(AtomicBool::new(false)),
+            l2_book_timestamp_nanos: Arc::new(AtomicUsize::new(0)),
+            md_ticker_states: Arc::new(tokio::sync::Mutex::new(Vec::new())),
             authenticated: Arc::new(AtomicBool::new(false)),
             disconnect_trigger: Arc::new(AtomicBool::new(false)),
             ping_count: Arc::new(AtomicUsize::new(0)),
@@ -146,8 +165,14 @@ impl Default for TestServerState {
             whoami_fail: Arc::new(AtomicBool::new(false)),
             whoami_payload: Arc::new(tokio::sync::Mutex::new(None)),
             order_fill_payload: Arc::new(tokio::sync::Mutex::new(None)),
+            omit_place_order_response: Arc::new(AtomicBool::new(false)),
             order_injected_events: Arc::new(tokio::sync::Mutex::new(Vec::new())),
             order_initial_events: Arc::new(tokio::sync::Mutex::new(Vec::new())),
+            order_login_response: Arc::new(AtomicBool::new(true)),
+            order_upgrade_reject: Arc::new(AtomicBool::new(false)),
+            order_login_cod: Arc::new(tokio::sync::Mutex::new(None)),
+            order_upgrade_queries: Arc::new(tokio::sync::Mutex::new(Vec::new())),
+            instruments_payload: Arc::new(tokio::sync::Mutex::new(None)),
             instrument_queries: Arc::new(tokio::sync::Mutex::new(Vec::new())),
             instrument_payload: Arc::new(tokio::sync::Mutex::new(None)),
             instrument_fail: Arc::new(AtomicBool::new(false)),
@@ -155,10 +180,15 @@ impl Default for TestServerState {
             instrument_response_dropped: Arc::new(tokio::sync::Notify::new()),
             instrument_response_entered: Arc::new(tokio::sync::Notify::new()),
             instrument_response_release: Arc::new(tokio::sync::Notify::new()),
+            underlying_prices_response_delay: Arc::new(AtomicBool::new(false)),
+            underlying_prices_response_dropped: Arc::new(tokio::sync::Notify::new()),
+            underlying_prices_response_entered: Arc::new(tokio::sync::Notify::new()),
+            underlying_prices_response_release: Arc::new(tokio::sync::Notify::new()),
             preview_count: Arc::new(AtomicUsize::new(0)),
             preview_empty: Arc::new(AtomicBool::new(false)),
             preview_fail: Arc::new(AtomicBool::new(false)),
             preview_partial: Arc::new(AtomicBool::new(false)),
+            place_order_response_release: Arc::new(tokio::sync::Mutex::new(None)),
             replace_order_response_delay: Arc::new(AtomicBool::new(false)),
             replace_order_response_release: Arc::new(tokio::sync::Notify::new()),
             replace_order_response_sent: Arc::new(tokio::sync::Notify::new()),
@@ -191,16 +221,21 @@ impl TestServerState {
         self.subscriptions.lock().await.clear();
         self.subscription_events.lock().await.clear();
         self.fail_next_subscriptions.lock().await.clear();
+        self.md_ticker_states.lock().await.clear();
         self.authenticated.store(false, Ordering::Relaxed);
         self.disconnect_trigger.store(false, Ordering::Relaxed);
         self.ping_count.store(0, Ordering::Relaxed);
         self.pong_count.store(0, Ordering::Relaxed);
         self.heartbeat_count.store(0, Ordering::Relaxed);
         self.messages_received.lock().await.clear();
+        self.order_upgrade_queries.lock().await.clear();
         self.cancel_all_count.store(0, Ordering::Relaxed);
         self.instrument_fail.store(false, Ordering::Relaxed);
         self.instrument_response_delay
             .store(false, Ordering::Relaxed);
+        self.underlying_prices_response_delay
+            .store(false, Ordering::Relaxed);
+        *self.instruments_payload.lock().await = None;
         *self.instrument_payload.lock().await = None;
         self.order_status_queries.lock().await.clear();
         self.instrument_queries.lock().await.clear();
@@ -354,10 +389,25 @@ async fn handle_md_socket(mut socket: WebSocket, state: TestServerState) {
                         }
 
                         if level == "TRADES" || include_trades {
-                            let trade_msg = load_test_data("ws_md_trade.json");
+                            let mut trade_msg = load_test_data("ws_md_trade.json");
+                            trade_msg["s"] = json!(symbol);
 
                             if socket
                                 .send(Message::Text(trade_msg.to_string().into()))
+                                .await
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+
+                        for instrument_state in state.md_ticker_states.lock().await.clone() {
+                            let mut ticker = load_test_data("ws_md_ticker.json");
+                            ticker["s"] = json!(symbol);
+                            ticker["i"] = json!(instrument_state);
+
+                            if socket
+                                .send(Message::Text(ticker.to_string().into()))
                                 .await
                                 .is_err()
                             {
@@ -514,6 +564,11 @@ fn book_message(state: &TestServerState, level: &str) -> Option<serde_json::Valu
         _ => load_test_data("ws_md_book_l1.json"),
     };
 
+    let l2_timestamp_nanos = state.l2_book_timestamp_nanos.load(Ordering::Relaxed);
+    if level == "LEVEL_2" && l2_timestamp_nanos != 0 {
+        book_msg["tn"] = json!(l2_timestamp_nanos);
+    }
+
     if is_book && state.invalid_book.load(Ordering::Relaxed) {
         book_msg["st"] = json!(false);
     }
@@ -524,8 +579,17 @@ fn book_message(state: &TestServerState, level: &str) -> Option<serde_json::Valu
 async fn handle_orders_websocket(
     ws: WebSocketUpgrade,
     State(state): State<TestServerState>,
+    uri: Uri,
 ) -> Response {
-    ws.on_upgrade(|socket| handle_orders_socket(socket, state))
+    if state.order_upgrade_reject.load(Ordering::Relaxed) {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
+
+    let query = uri.query().unwrap_or("").to_string();
+    ws.on_upgrade(|socket| async move {
+        state.order_upgrade_queries.lock().await.push(query);
+        handle_orders_socket(socket, state).await;
+    })
 }
 
 async fn handle_orders_socket(mut socket: WebSocket, state: TestServerState) {
@@ -535,6 +599,9 @@ async fn handle_orders_socket(mut socket: WebSocket, state: TestServerState) {
     }
 
     state.authenticated.store(true, Ordering::Relaxed);
+    if !send_order_login(&mut socket, &state).await {
+        return;
+    }
 
     let initial_events = state.order_initial_events.lock().await.clone();
     for event in initial_events {
@@ -577,75 +644,8 @@ async fn handle_orders_socket(mut socket: WebSocket, state: TestServerState) {
             Err(_) => break,
         };
 
-        match msg {
-            Message::Text(text) => {
-                let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
-                    continue;
-                };
-
-                state.messages_received.lock().await.push(value.clone());
-
-                let msg_type = value.get("t").and_then(|v| v.as_str());
-
-                match msg_type {
-                    Some("p") => {
-                        if send_place_order_response(&mut socket, &state, &value)
-                            .await
-                            .is_err()
-                        {
-                            break;
-                        }
-                    }
-                    Some("x") => {
-                        // CancelOrder request: ack with a cancel-response shape
-                        let rid = value.get("rid").and_then(|v| v.as_i64()).unwrap_or(0);
-                        let ack = json!({
-                            "rid": rid,
-                            "res": {
-                                "cxl_rx": true,
-                            },
-                        });
-
-                        if socket
-                            .send(Message::Text(ack.to_string().into()))
-                            .await
-                            .is_err()
-                        {
-                            break;
-                        }
-                    }
-                    Some("o") => {
-                        let rid = value.get("rid").and_then(|v| v.as_i64()).unwrap_or(0);
-                        let mut response = load_test_data("ws_orders_open_orders.json");
-                        if let Some(obj) = response.as_object_mut() {
-                            obj.insert("rid".to_string(), json!(rid));
-                        }
-
-                        if socket
-                            .send(Message::Text(response.to_string().into()))
-                            .await
-                            .is_err()
-                        {
-                            break;
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            Message::Ping(_) => {
-                state.ping_count.fetch_add(1, Ordering::Relaxed);
-
-                if socket.send(Message::Pong(vec![].into())).await.is_err() {
-                    break;
-                }
-            }
-            Message::Pong(_) => {
-                state.pong_count.fetch_add(1, Ordering::Relaxed);
-            }
-            Message::Close(_) => {
-                break;
-            }
-            _ => {}
+        if !handle_order_frame(&mut socket, &state, msg).await {
+            break;
         }
     }
 
@@ -653,17 +653,113 @@ async fn handle_orders_socket(mut socket: WebSocket, state: TestServerState) {
     *count = count.saturating_sub(1);
 }
 
+async fn send_order_login(socket: &mut WebSocket, state: &TestServerState) -> bool {
+    if !state.order_login_response.load(Ordering::Relaxed) {
+        return true;
+    }
+
+    let cod = *state.order_login_cod.lock().await;
+    let mut result = json!({
+        "li": "test-user",
+        "o": [],
+    });
+
+    if let Some(cod) = cod {
+        result["cod"] = json!(cod);
+    }
+
+    let login = json!({
+        "rid": 0,
+        "res": result,
+    });
+
+    socket
+        .send(Message::Text(login.to_string().into()))
+        .await
+        .is_ok()
+}
+
+async fn handle_order_frame(
+    socket: &mut WebSocket,
+    state: &TestServerState,
+    message: Message,
+) -> bool {
+    match message {
+        Message::Text(text) => {
+            let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
+                return true;
+            };
+
+            state.messages_received.lock().await.push(value.clone());
+
+            let msg_type = value.get("t").and_then(|v| v.as_str());
+            match msg_type {
+                Some("p") => send_place_order_response(socket, state, &value)
+                    .await
+                    .is_ok(),
+                Some("x") => {
+                    // CancelOrder request: ack with a cancel-response shape
+                    let rid = value.get("rid").and_then(|v| v.as_i64()).unwrap_or(0);
+                    let ack = json!({
+                        "rid": rid,
+                        "res": {
+                            "cxl_rx": true,
+                        },
+                    });
+
+                    socket
+                        .send(Message::Text(ack.to_string().into()))
+                        .await
+                        .is_ok()
+                }
+                Some("o") => {
+                    let rid = value.get("rid").and_then(|v| v.as_i64()).unwrap_or(0);
+                    let mut response = load_test_data("ws_orders_open_orders.json");
+                    if let Some(obj) = response.as_object_mut() {
+                        obj.insert("rid".to_string(), json!(rid));
+                    }
+
+                    socket
+                        .send(Message::Text(response.to_string().into()))
+                        .await
+                        .is_ok()
+                }
+                _ => true,
+            }
+        }
+        Message::Ping(_) => {
+            state.ping_count.fetch_add(1, Ordering::Relaxed);
+            socket.send(Message::Pong(vec![].into())).await.is_ok()
+        }
+        Message::Pong(_) => {
+            state.pong_count.fetch_add(1, Ordering::Relaxed);
+            true
+        }
+        Message::Close(_) => false,
+        _ => true,
+    }
+}
+
 async fn send_place_order_response(
     socket: &mut WebSocket,
     state: &TestServerState,
     request: &serde_json::Value,
 ) -> Result<(), axum::Error> {
+    let release = state.place_order_response_release.lock().await.take();
+    if let Some(release) = release {
+        release.notified().await;
+    }
+
     let rid = request.get("rid").and_then(|v| v.as_i64()).unwrap_or(0);
-    let ack = json!({
-        "rid": rid,
-        "res": {"oid": format!("order-{rid}")},
-    });
-    socket.send(Message::Text(ack.to_string().into())).await?;
+
+    if !state.omit_place_order_response.load(Ordering::Relaxed) {
+        let ack = json!({
+            "rid": rid,
+            "res": {"oid": format!("order-{rid}")},
+        });
+        socket.send(Message::Text(ack.to_string().into())).await?;
+    }
+
     let fill = state.order_fill_payload.lock().await.clone();
 
     if let Some(mut fill) = fill {
@@ -689,8 +785,9 @@ pub(crate) fn load_test_data(filename: &str) -> serde_json::Value {
     serde_json::from_str(&content).unwrap_or_else(|_| json!({}))
 }
 
-async fn handle_get_instruments() -> Json<serde_json::Value> {
-    Json(load_test_data("http_get_instruments.json"))
+async fn handle_get_instruments(State(state): State<TestServerState>) -> Json<serde_json::Value> {
+    let payload = state.instruments_payload.lock().await.clone();
+    Json(payload.unwrap_or_else(|| load_test_data("http_get_instruments.json")))
 }
 
 async fn handle_get_instrument(
@@ -1055,6 +1152,45 @@ async fn handle_positions(State(state): State<TestServerState>) -> Json<serde_js
     Json(load_test_data("http_get_positions.json"))
 }
 
+async fn handle_underlying_prices(
+    State(state): State<TestServerState>,
+    Query(params): Query<GetUnderlyingPricesParams>,
+) -> Response {
+    let mut payload = load_test_data("http_get_underlying_prices.json");
+    for row in payload["underlying_prices"].as_array_mut().unwrap() {
+        row["symbol"] = json!(params.symbol.as_str());
+    }
+
+    if state
+        .underlying_prices_response_delay
+        .load(Ordering::Relaxed)
+    {
+        let dropped = Arc::clone(&state.underlying_prices_response_dropped);
+        let entered = Arc::clone(&state.underlying_prices_response_entered);
+        let release = Arc::clone(&state.underlying_prices_response_release);
+
+        let body = Body::from_stream(stream::once(async move {
+            let _drop_signal = DropSignal(dropped);
+            entered.notify_one();
+            release.notified().await;
+            Ok::<Bytes, std::convert::Infallible>(Bytes::from(payload.to_string()))
+        }));
+
+        return Response::builder()
+            .header(CONTENT_TYPE, "application/json")
+            .body(body)
+            .expect("valid delayed underlying prices response");
+    }
+
+    Json(payload).into_response()
+}
+
+async fn handle_funding_rates() -> Json<serde_json::Value> {
+    let mut payload = load_test_data("http_get_funding_rates.json");
+    payload["funding_rates"].as_array_mut().unwrap().reverse();
+    Json(payload)
+}
+
 fn create_test_router(state: TestServerState) -> Router {
     Router::new()
         // WebSocket routes
@@ -1068,6 +1204,8 @@ fn create_test_router(state: TestServerState) -> Router {
         .route("/risk-snapshot", get(handle_get_risk_snapshot))
         .route("/whoami", get(handle_get_whoami))
         .route("/positions", get(handle_positions))
+        .route("/underlying-prices", get(handle_underlying_prices))
+        .route("/funding-rates", get(handle_funding_rates))
         .route("/cancel-all-orders", post(handle_cancel_all_orders))
         .route(
             "/preview-aggressive-limit-order",

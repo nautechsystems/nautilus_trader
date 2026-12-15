@@ -29,7 +29,7 @@ use arrow::{
         UInt64Builder,
     },
     compute::cast,
-    datatypes::{DataType, Field, Schema},
+    datatypes::{DataType, Field, Metadata, Schema},
     record_batch::RecordBatch,
 };
 use nautilus_model::{
@@ -46,14 +46,15 @@ use rust_decimal::{Decimal, prelude::ToPrimitive};
 
 use super::{
     ArrowSchemaProvider, EncodingError, KEY_BAR_TYPE, KEY_IDENTIFIER, KEY_INSTRUMENT_ID,
-    KEY_PRICE_PRECISION, KEY_SIZE_PRECISION, U64ColumnRef,
+    KEY_PRICE_PRECISION, KEY_SIZE_PRECISION, KEY_TYPE_NAME, U64ColumnRef,
     custom::CustomDataDecoder,
     decode_decimal_price, decode_decimal_quantity,
     depth_display::{DepthSideBuilder, schema as depth_schema},
     display_conversion::{
         float64_field, price_to_f64, quantity_to_f64, timestamp_field, utf8_field,
     },
-    extract_column, extract_column_string, fixed_decimal_data_type,
+    extract_column, extract_column_by_name, extract_column_string, fixed_decimal_data_type,
+    metadata_with_type_name,
 };
 use crate::arrow::timestamp_data_type;
 
@@ -189,13 +190,8 @@ nautilus_model::for_each_data_type!(define_catalog_raw_schema_lookup);
 /// Returns an error if the data type is unsupported.
 pub fn catalog_raw_schema(data_type: &NautilusDataType) -> Result<Schema, EncodingError> {
     if let NautilusDataType::Custom { type_name } = data_type {
-        if get_arrow_schema(type_name).is_none() {
-            return Err(unsupported_display_type(data_type));
-        }
-        let metadata = HashMap::from([("type_name".to_string(), type_name.clone())]);
-        return Ok(super::schema_with_identifier_column(
-            &CustomDataDecoder::get_schema(Some(metadata)),
-        ));
+        return registered_custom_schema(type_name)
+            .ok_or_else(|| unsupported_display_type(data_type));
     }
 
     builtin_catalog_raw_schema(data_type).ok_or_else(|| unsupported_display_type(data_type))
@@ -215,8 +211,12 @@ pub fn catalog_display_schema(data_type: &NautilusDataType) -> Result<Schema, En
     if matches!(data_type, NautilusDataType::Custom { .. }) {
         let schema = catalog_raw_schema(data_type)?;
         let batch = RecordBatch::new_empty(Arc::new(schema));
-        return catalog_record_batch_to_display(data_type, batch.schema().metadata(), &batch)
-            .map(|batch| batch.schema().as_ref().clone());
+        return catalog_record_batch_to_display(
+            data_type,
+            &batch.schema().metadata().into(),
+            &batch,
+        )
+        .map(|batch| batch.schema().as_ref().clone());
     }
 
     builtin_catalog_display(data_type)
@@ -488,16 +488,14 @@ fn f64_col<'a>(
     batch: &'a RecordBatch,
     name: &'static str,
 ) -> Result<&'a Float64Array, EncodingError> {
-    let index = batch.schema().index_of(name)?;
-    extract_column::<Float64Array>(batch.columns(), name, index, DataType::Float64)
+    extract_column_by_name(batch, name, DataType::Float64)
 }
 
 fn bool_col<'a>(
     batch: &'a RecordBatch,
     name: &'static str,
 ) -> Result<&'a BooleanArray, EncodingError> {
-    let index = batch.schema().index_of(name)?;
-    extract_column::<BooleanArray>(batch.columns(), name, index, DataType::Boolean)
+    extract_column_by_name(batch, name, DataType::Boolean)
 }
 
 fn timestamp_array_from_nanos(values: &NanosColumn<'_>) -> ArrayRef {
@@ -545,10 +543,7 @@ fn fixed_precision_field_to_f64(
     Ok(Arc::new(builder.finish()))
 }
 
-fn custom_fixed_precision(
-    field_name: &str,
-    metadata: &HashMap<String, String>,
-) -> Option<(u8, bool)> {
+fn custom_fixed_precision(field_name: &str, metadata: &Metadata) -> Option<(u8, bool)> {
     let normalized = field_name.to_ascii_lowercase();
     let field_precision = metadata
         .get(&format!("{field_name}_precision"))
@@ -627,18 +622,6 @@ fn append_price(
     Ok(())
 }
 
-fn append_price_with_sentinel(
-    builder: &mut Float64Builder,
-    values: &FixedPrecisionColumn<'_>,
-    precision: u8,
-    field: &'static str,
-    row: usize,
-) -> Result<(), EncodingError> {
-    let price = values.price(precision, field, row)?;
-    builder.append_value(price_to_f64(&price));
-    Ok(())
-}
-
 fn append_optional_price_with_sentinel(
     builder: &mut Float64Builder,
     values: &FixedPrecisionColumn<'_>,
@@ -657,18 +640,6 @@ fn append_optional_price_with_sentinel(
 }
 
 fn append_quantity(
-    builder: &mut Float64Builder,
-    values: &FixedPrecisionColumn<'_>,
-    precision: u8,
-    field: &'static str,
-    row: usize,
-) -> Result<(), EncodingError> {
-    let quantity = values.quantity(precision, field, row)?;
-    builder.append_value(quantity_to_f64(&quantity));
-    Ok(())
-}
-
-fn append_quantity_with_sentinel(
     builder: &mut Float64Builder,
     values: &FixedPrecisionColumn<'_>,
     precision: u8,
@@ -935,6 +906,8 @@ fn convert_deltas(
     metadata: &HashMap<String, String>,
     batch: &RecordBatch,
 ) -> Result<RecordBatch, EncodingError> {
+    const NO_ORDER_SIDE: &str = "NO_ORDER_SIDE";
+
     let instrument_id = instrument_id(metadata)?;
     let price_precision = parse_price_precision(metadata)?;
     let size_precision = parse_size_precision(metadata)?;
@@ -968,17 +941,25 @@ fn convert_deltas(
         let action = BookAction::from_str(action_value)
             .map_err(|e| EncodingError::ParseError(stringify!(BookAction), e.to_string()))?;
         let side_value = side.value(row);
-        let side = OrderSide::from_str(side_value)
-            .map_err(|e| EncodingError::ParseError(stringify!(OrderSide), e.to_string()))?;
+
+        let side = if side_value.eq_ignore_ascii_case(NO_ORDER_SIDE) {
+            None
+        } else {
+            Some(
+                OrderSide::from_str(side_value)
+                    .map_err(|e| EncodingError::ParseError(stringify!(OrderSide), e.to_string()))?,
+            )
+        };
 
         action_builder.append_value(action.as_ref());
-        side_builder.append_value(side.as_ref());
+        side_builder.append_value(side.as_ref().map_or(NO_ORDER_SIDE, AsRef::as_ref));
+
         if action == BookAction::Clear {
             price_builder.append_value(f64::NAN);
             size_builder.append_value(f64::NAN);
         } else {
-            append_price_with_sentinel(&mut price_builder, &price, price_precision, "price", row)?;
-            append_quantity_with_sentinel(&mut size_builder, &size, size_precision, "size", row)?;
+            append_price(&mut price_builder, &price, price_precision, "price", row)?;
+            append_quantity(&mut size_builder, &size, size_precision, "size", row)?;
         }
         order_id_builder.append_value(u64_value(&order_id, row, "order_id")?.to_string());
         flags_builder.append_value(flags.value(row, "flags")?);
@@ -1685,14 +1666,10 @@ fn convert_custom(batch: &RecordBatch) -> Result<RecordBatch, EncodingError> {
         }
     }
 
-    let metadata = if let Some(type_name) = metadata.get("type_name")
-        && get_arrow_schema(type_name).is_some()
+    let metadata = if let Some(canonical_schema) = metadata
+        .get(KEY_TYPE_NAME)
+        .and_then(|type_name| registered_custom_schema(type_name))
     {
-        let canonical_metadata = HashMap::from([("type_name".to_string(), type_name.clone())]);
-        let canonical_schema = super::schema_with_identifier_column(
-            &CustomDataDecoder::get_schema(Some(canonical_metadata)),
-        );
-
         for field in &mut fields {
             if let Ok(canonical_field) = canonical_schema.field_with_name(field.name()) {
                 *field = Arc::new(
@@ -1709,6 +1686,14 @@ fn convert_custom(batch: &RecordBatch) -> Result<RecordBatch, EncodingError> {
     };
     let schema = Schema::new_with_metadata(fields, metadata);
     RecordBatch::try_new(Arc::new(schema), columns).map_err(EncodingError::from)
+}
+
+fn registered_custom_schema(type_name: &str) -> Option<Schema> {
+    get_arrow_schema(type_name)?;
+    let metadata = metadata_with_type_name(type_name, None);
+    Some(super::schema_with_identifier_column(
+        &CustomDataDecoder::get_schema(Some(metadata)),
+    ))
 }
 
 #[cfg(test)]
@@ -1730,8 +1715,9 @@ mod tests {
     use nautilus_model::{
         data::{
             FundingRateUpdate, OrderBookDepth, QuoteTick, ensure_arrow_registered,
-            stubs::stub_depth10,
+            greeks::OptionGreekValues, order::BookOrder, stubs::stub_depth10,
         },
+        enums::{GreeksConvention, MarketStatusAction},
         identifiers::InstrumentId,
         types::{Price, Quantity},
     };
@@ -1741,6 +1727,7 @@ mod tests {
     use super::*;
     use crate::arrow::{
         EncodeToRecordBatch, KEY_INSTRUMENT_ID, KEY_PRICE_PRECISION, KEY_SIZE_PRECISION,
+        book_deltas_to_arrow_record_batch_bytes, enum_dictionary_array,
     };
     #[cfg(feature = "arrow-display")]
     use crate::arrow::{
@@ -1750,6 +1737,154 @@ mod tests {
         },
         record_batch_without_identifier_column,
     };
+
+    #[rstest]
+    #[case::clear_only(false)]
+    #[case::mixed(true)]
+    fn test_catalog_display_converts_clear_deltas(#[case] mixed: bool) {
+        let instrument_id = InstrumentId::from("AAPL.XNAS");
+        let clear = OrderBookDelta::clear(instrument_id, 41, 101.into(), 102.into());
+        let mut deltas = vec![clear];
+        if mixed {
+            deltas.extend([
+                OrderBookDelta::new(
+                    instrument_id,
+                    BookAction::Add,
+                    BookOrder::new(
+                        OrderSide::Buy,
+                        Price::from("100.25"),
+                        Quantity::from("2.50"),
+                        9_007_199_254_740_993,
+                    ),
+                    128,
+                    42,
+                    103.into(),
+                    104.into(),
+                ),
+                OrderBookDelta::new(
+                    instrument_id,
+                    BookAction::Update,
+                    BookOrder::new(
+                        OrderSide::Sell,
+                        Price::from("101.75"),
+                        Quantity::from("3.25"),
+                        73,
+                    ),
+                    64,
+                    43,
+                    105.into(),
+                    106.into(),
+                ),
+            ]);
+        }
+
+        let raw = book_deltas_to_arrow_record_batch_bytes(&deltas).unwrap();
+        let display = catalog_record_batch_to_display(
+            &NautilusDataType::OrderBookDelta,
+            &raw.schema().metadata().into(),
+            &raw,
+        )
+        .unwrap();
+        let len = deltas.len();
+        let mut fields = deltas_schema().fields().to_vec();
+        fields.push(Arc::new(utf8_field(KEY_IDENTIFIER, true)));
+        let expected_schema = Schema::new(fields);
+        let expected: Vec<ArrayRef> = vec![
+            Arc::new(StringArray::from(vec!["AAPL.XNAS"; len])),
+            Arc::new(StringArray::from(
+                ["CLEAR", "ADD", "UPDATE"][..len].to_vec(),
+            )),
+            Arc::new(StringArray::from(
+                ["NO_ORDER_SIDE", "BUY", "SELL"][..len].to_vec(),
+            )),
+            Arc::new(Float64Array::from(
+                [f64::NAN, 100.25, 101.75][..len].to_vec(),
+            )),
+            Arc::new(Float64Array::from([f64::NAN, 2.50, 3.25][..len].to_vec())),
+            Arc::new(StringArray::from(
+                ["0", "9007199254740993", "73"][..len].to_vec(),
+            )),
+            Arc::new(UInt8Array::from([32, 128, 64][..len].to_vec())),
+            Arc::new(UInt64Array::from([41, 42, 43][..len].to_vec())),
+            Arc::new(
+                TimestampNanosecondArray::from([101, 103, 105][..len].to_vec())
+                    .with_timezone("UTC"),
+            ),
+            Arc::new(
+                TimestampNanosecondArray::from([102, 104, 106][..len].to_vec())
+                    .with_timezone("UTC"),
+            ),
+            Arc::new(StringArray::from(vec!["AAPL.XNAS"; len])),
+        ];
+
+        assert_eq!(display.schema().as_ref(), &expected_schema);
+        assert_eq!(display.num_rows(), len);
+        assert_eq!(display.num_columns(), expected.len());
+
+        for (actual, expected) in display.columns().iter().zip(&expected) {
+            if let Some(actual) = actual.as_any().downcast_ref::<Float64Array>() {
+                let expected = expected.as_any().downcast_ref::<Float64Array>().unwrap();
+                assert_eq!(actual.null_count(), 0);
+                assert!(actual.value(0).is_nan());
+                assert_eq!(&actual.values()[1..], &expected.values()[1..]);
+            } else {
+                assert_eq!(actual, expected);
+            }
+        }
+    }
+
+    #[rstest]
+    #[case("no_order_side", "NO_ORDER_SIDE")]
+    #[case("buy", "BUY")]
+    #[case("sell", "SELL")]
+    fn test_catalog_display_normalizes_delta_side(#[case] side: &str, #[case] expected: &str) {
+        let delta =
+            OrderBookDelta::clear(InstrumentId::from("AAPL.XNAS"), 41, 101.into(), 102.into());
+        let raw = book_deltas_to_arrow_record_batch_bytes(&[delta]).unwrap();
+        let mut columns = raw.columns().to_vec();
+        let side_index = raw.schema().index_of("side").unwrap();
+        let side = enum_dictionary_array([side]).unwrap();
+        columns[side_index] = Arc::new(side);
+        let raw = RecordBatch::try_new(raw.schema(), columns).unwrap();
+
+        let display = catalog_record_batch_to_display(
+            &NautilusDataType::OrderBookDelta,
+            &raw.schema().metadata().into(),
+            &raw,
+        )
+        .unwrap();
+
+        assert_eq!(
+            display.column_by_name("side").unwrap().as_ref(),
+            &StringArray::from(vec![expected])
+        );
+    }
+
+    #[rstest]
+    #[case::clear(BookAction::Clear)]
+    #[case::add(BookAction::Add)]
+    fn test_catalog_display_rejects_invalid_delta_side(#[case] action: BookAction) {
+        let instrument_id = InstrumentId::from("AAPL.XNAS");
+        let mut delta = OrderBookDelta::clear(instrument_id, 41, 101.into(), 102.into());
+        delta.action = action;
+        let raw = book_deltas_to_arrow_record_batch_bytes(&[delta]).unwrap();
+        let mut columns = raw.columns().to_vec();
+        let side_index = raw.schema().index_of("side").unwrap();
+        let side = enum_dictionary_array(["INVALID"]).unwrap();
+        columns[side_index] = Arc::new(side);
+        let raw = RecordBatch::try_new(raw.schema(), columns).unwrap();
+
+        let error = catalog_record_batch_to_display(
+            &NautilusDataType::OrderBookDelta,
+            &raw.schema().metadata().into(),
+            &raw,
+        )
+        .unwrap_err();
+
+        assert!(
+            matches!(error, EncodingError::ParseError("OrderSide", message) if message == "Matching variant not found")
+        );
+    }
 
     #[rstest]
     fn test_catalog_record_batch_to_display_converts_quote_prices_and_metadata() {
@@ -2149,7 +2284,7 @@ mod tests {
             &NautilusDataType::Custom {
                 type_name: "ViewCustom".to_string(),
             },
-            batch.schema().metadata(),
+            &batch.schema().metadata().into(),
             &batch,
         )
         .unwrap();
@@ -2224,6 +2359,113 @@ mod tests {
         assert_eq!(intervals.value(0), 480);
         assert!(next_funding_ns.is_null(0));
         assert_eq!(identifiers.value(0), "BTCUSDT-PERP.BINANCE");
+    }
+
+    #[rstest]
+    fn test_catalog_record_batch_to_display_converts_option_greeks() {
+        let greeks = OptionGreeks {
+            instrument_id: InstrumentId::from("BTC-20260529-100000-C.OKX"),
+            convention: GreeksConvention::BlackScholes,
+            greeks: OptionGreekValues {
+                delta: 0.55,
+                gamma: 0.012,
+                vega: 3.4,
+                theta: -1.2,
+                rho: 0.01,
+            },
+            mark_iv: Some(0.64),
+            bid_iv: None,
+            ask_iv: Some(0.66),
+            underlying_price: Some(100_000.0),
+            open_interest: None,
+            ts_event: 1.into(),
+            ts_init: 2.into(),
+        };
+
+        let metadata = greeks.metadata();
+        let raw_batch = OptionGreeks::encode_batch(&metadata, &[greeks]).unwrap();
+
+        let display =
+            catalog_record_batch_to_display(&NautilusDataType::OptionGreeks, &metadata, &raw_batch)
+                .unwrap();
+
+        let value = |name: &str| {
+            let column = display
+                .column_by_name(name)
+                .unwrap()
+                .as_any()
+                .downcast_ref::<Float64Array>()
+                .unwrap();
+            (!column.is_null(0)).then(|| column.value(0))
+        };
+
+        assert_eq!(
+            [
+                "delta",
+                "gamma",
+                "vega",
+                "theta",
+                "rho",
+                "mark_iv",
+                "bid_iv",
+                "ask_iv",
+                "underlying_price",
+                "open_interest",
+            ]
+            .map(value),
+            [
+                Some(0.55),
+                Some(0.012),
+                Some(3.4),
+                Some(-1.2),
+                Some(0.01),
+                Some(0.64),
+                None,
+                Some(0.66),
+                Some(100_000.0),
+                None,
+            ]
+        );
+    }
+
+    #[rstest]
+    fn test_catalog_record_batch_to_display_converts_instrument_status() {
+        let status = InstrumentStatus::new(
+            InstrumentId::from("MSFT.XNAS"),
+            MarketStatusAction::Trading,
+            UnixNanos::from(1),
+            UnixNanos::from(2),
+            None,
+            None,
+            Some(true),
+            Some(false),
+            None,
+        );
+
+        let metadata = status.metadata();
+        let raw_batch = InstrumentStatus::encode_batch(&metadata, &[status]).unwrap();
+
+        let display = catalog_record_batch_to_display(
+            &NautilusDataType::InstrumentStatus,
+            &metadata,
+            &raw_batch,
+        )
+        .unwrap();
+
+        let value = |name: &str| {
+            let column = display
+                .column_by_name(name)
+                .unwrap()
+                .as_any()
+                .downcast_ref::<BooleanArray>()
+                .unwrap();
+            (!column.is_null(0)).then(|| column.value(0))
+        };
+
+        assert_eq!(
+            ["is_trading", "is_quoting", "is_short_sell_restricted"].map(value),
+            [Some(true), Some(false), None]
+        );
     }
 
     #[rstest]
@@ -2336,7 +2578,8 @@ mod tests {
         };
 
         let displayed =
-            catalog_record_batch_to_display(&data_type, raw.schema().metadata(), &raw).unwrap();
+            catalog_record_batch_to_display(&data_type, &raw.schema().metadata().into(), &raw)
+                .unwrap();
         let identifier = Arc::clone(displayed.column_by_name(KEY_IDENTIFIER).unwrap());
         let without_identifier = record_batch_without_identifier_column(displayed).unwrap();
 

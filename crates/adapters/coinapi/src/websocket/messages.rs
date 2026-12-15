@@ -22,20 +22,23 @@ use serde::{Deserialize, Serialize};
 use ustr::Ustr;
 
 use super::error::Error;
-use crate::http::models::BookLevel;
+use crate::{
+    common::enums::{OhlcvPeriod, TakerSide},
+    http::models::BookLevel,
+};
 
 /// A market data stream type accepted in `subscribe_data_type`.
 #[derive(
-    Debug,
     Clone,
     Copy,
+    Debug,
     PartialEq,
     Eq,
     Hash,
-    Serialize,
-    Deserialize,
     strum::AsRefStr,
     strum::EnumString,
+    Serialize,
+    Deserialize,
 )]
 #[serde(rename_all = "snake_case")]
 #[strum(serialize_all = "snake_case")]
@@ -65,18 +68,19 @@ impl DataType {
 }
 
 /// A data type, plus its period for OHLCV.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Channel {
     pub data_type: DataType,
     /// Required for and only valid with [`DataType::Ohlcv`], for example `1MIN`.
-    pub period_id: Option<Ustr>,
+    pub period_id: Option<OhlcvPeriod>,
 }
 
 impl Channel {
     pub(super) fn validate(&self) -> Result<(), Error> {
         match (self.data_type, self.period_id) {
             (DataType::Ohlcv, Some(period))
-                if !period.is_empty() && period.bytes().all(|b| b.is_ascii_alphanumeric()) =>
+                if !period.as_ref().is_empty()
+                    && period.as_ref().bytes().all(|b| b.is_ascii_alphanumeric()) =>
             {
                 Ok(())
             }
@@ -92,7 +96,7 @@ impl Channel {
 }
 
 /// One symbol on one channel.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Subscription {
     pub channel: Channel,
     /// Full CoinAPI `symbol_id`, matched exactly.
@@ -119,7 +123,7 @@ impl Subscription {
 }
 
 /// A change to the session scope, applied in order with others that share one `hello`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ScopeChange {
     Subscribe(Subscription),
     Unsubscribe(Subscription),
@@ -147,7 +151,7 @@ pub(super) struct Hello {
     subscribe_data_type: Vec<DataType>,
     subscribe_filter_symbol_id: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    subscribe_filter_period_id: Vec<Ustr>,
+    subscribe_filter_period_id: Vec<OhlcvPeriod>,
 }
 
 impl Hello {
@@ -162,11 +166,11 @@ impl Hello {
         symbols.sort_unstable();
         symbols.dedup();
 
-        let mut periods: Vec<Ustr> = subscriptions
+        let mut periods: Vec<OhlcvPeriod> = subscriptions
             .iter()
             .filter_map(|s| s.channel.period_id)
             .collect();
-        periods.sort_unstable_by(|a, b| a.as_str().cmp(b.as_str()));
+        periods.sort_unstable_by(|a, b| a.as_ref().cmp(b.as_ref()));
         periods.dedup();
 
         Self {
@@ -182,7 +186,7 @@ impl Hello {
 /// An L2 book message from `book`, `book5`, `book20`, or `book50`.
 ///
 /// Only `book` carries `is_snapshot`; the fixed-depth types always list their top levels.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 pub struct Book {
     #[serde(rename = "type")]
     pub data_type: DataType,
@@ -196,7 +200,7 @@ pub struct Book {
 }
 
 /// An order-by-order book snapshot or update.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 pub struct BookL3 {
     pub symbol_id: Ustr,
     pub sequence: u64,
@@ -208,7 +212,7 @@ pub struct BookL3 {
 }
 
 /// An order entry; a missing identifier marks an aggregated L2 fallback entry.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 pub struct BookL3Entry {
     pub id: Option<String>,
     #[serde(deserialize_with = "decimal::deserialize_json")]
@@ -220,7 +224,7 @@ pub struct BookL3Entry {
 }
 
 /// How an L3 update changes an order.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum BookUpdateType {
     Add,
@@ -233,7 +237,7 @@ pub enum BookUpdateType {
 }
 
 /// A best bid and ask update; zero sizes mean the size is unknown.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 pub struct Quote {
     pub symbol_id: Ustr,
     pub sequence: u64,
@@ -250,7 +254,7 @@ pub struct Quote {
 }
 
 /// An executed trade.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 pub struct Trade {
     pub symbol_id: Ustr,
     pub sequence: u64,
@@ -261,15 +265,15 @@ pub struct Trade {
     pub price: Decimal,
     #[serde(deserialize_with = "decimal::deserialize_json")]
     pub size: Decimal,
-    pub taker_side: Ustr,
+    pub taker_side: TakerSide,
 }
 
 /// An OHLCV period update, sent on close or while the period is still open.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 pub struct Ohlcv {
     pub symbol_id: Ustr,
     pub sequence: u64,
-    pub period_id: Ustr,
+    pub period_id: OhlcvPeriod,
     pub time_period_start: Timestamp,
     pub time_period_end: Timestamp,
     pub time_open: Timestamp,
@@ -288,20 +292,20 @@ pub struct Ohlcv {
 }
 
 /// A server notice that the connection closes before `before_time`.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 pub struct Reconnect {
     pub within_seconds: u64,
     pub before_time: Timestamp,
 }
 
 /// A terminal venue error; the server closes the connection after sending it.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 pub struct VenueError {
     pub message: String,
 }
 
 /// Messages emitted by [`CoinApiWebSocketClient`](super::client::CoinApiWebSocketClient).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CoinApiWsMessage {
     Book(Book),
     BookL3(BookL3),
@@ -339,7 +343,7 @@ impl CoinApiWsMessage {
 }
 
 /// One decoded inbound text frame.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Frame {
     Data(CoinApiWsMessage),
     Heartbeat,
@@ -608,7 +612,7 @@ mod tests {
         Subscription {
             channel: Channel {
                 data_type,
-                period_id: period_id.map(Ustr::from),
+                period_id: period_id.map(OhlcvPeriod::from),
             },
             symbol_id: symbol_id.into(),
         }
@@ -675,7 +679,7 @@ mod tests {
         let subscription = Subscription {
             channel: Channel {
                 data_type,
-                period_id: period_id.map(Ustr::from),
+                period_id: period_id.map(OhlcvPeriod::from),
             },
             symbol_id: symbol_id.into(),
         };

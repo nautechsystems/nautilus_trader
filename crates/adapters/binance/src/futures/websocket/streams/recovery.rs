@@ -31,7 +31,11 @@ use nautilus_live::{
     SocketControlFactory,
     task::{TaskJoinOutcome, TaskSlot, finish_task},
 };
-use nautilus_model::identifiers::InstrumentId;
+use nautilus_model::{
+    identifiers::{InstrumentId, PositionId},
+    instruments::Instrument,
+    reports::OrderStatusReport,
+};
 use nautilus_network::websocket::TransportBackend;
 use parking_lot::{Mutex, RwLock};
 use tokio_util::sync::CancellationToken;
@@ -177,8 +181,7 @@ where
         + 'static,
 {
     let mut delay_ms = RECOVERY_RETRY_INITIAL_MS;
-    let mut attempt = 0u32;
-
+    let mut attempt = 0_u32;
     loop {
         attempt += 1;
 
@@ -237,6 +240,7 @@ where
 
     // Drain queued events from the old stream while the replacement buffers new events.
     let mut task_slot = ctx.ws_task.lock().await;
+
     if let Some(outcome) = finish_task(
         &mut task_slot,
         Duration::from_secs(2),
@@ -316,21 +320,35 @@ async fn emit_open_order_reports(ctx: &RecoveryCtx) -> anyhow::Result<()> {
     let ts_init = ctx.dispatch_ctx.clock.get_time_ns();
     let instruments = ctx.http_client.instruments_cache();
     let product_type = ctx.dispatch_ctx.product_type;
-    let mut emitted = 0usize;
+    let precision_for_symbol = |symbol: &ustr::Ustr| {
+        let id = format_instrument_id(symbol, product_type);
+        ctx.http_client.instrument_reconciliation(&id).map_or_else(
+            || resolve_precision(&instruments, symbol, product_type),
+            |instrument| {
+                Ok((
+                    id,
+                    instrument.price_precision(),
+                    instrument.size_precision(),
+                ))
+            },
+        )
+    };
+
+    let mut emitted = 0_usize;
 
     let open_ok = match open_orders_result {
         Ok(orders) => {
             for order in orders {
                 let symbol_ustr = order.symbol;
+
                 let (instrument_id, price_precision, size_precision) =
-                    resolve_precision(&instruments, &symbol_ustr, product_type).with_context(
-                        || {
-                            format!(
-                                "failed to resolve open order {} during recovery reconcile",
-                                order.symbol
-                            )
-                        },
-                    )?;
+                    precision_for_symbol(&symbol_ustr).with_context(|| {
+                        format!(
+                            "failed to resolve open order {} during recovery reconcile",
+                            order.symbol
+                        )
+                    })?;
+
                 let venue_position_id = make_venue_position_id(
                     ctx.dispatch_ctx.use_position_ids,
                     instrument_id,
@@ -346,12 +364,7 @@ async fn emit_open_order_reports(ctx: &RecoveryCtx) -> anyhow::Result<()> {
                     ts_init,
                 ) {
                     Ok(report) => {
-                        ctx.dispatch_ctx
-                            .emitter
-                            .send_order_status_report(with_venue_position_id(
-                                report,
-                                venue_position_id,
-                            ));
+                        emit_order_report(ctx, report, venue_position_id);
                         emitted += 1;
                     }
                     Err(e) => {
@@ -374,15 +387,15 @@ async fn emit_open_order_reports(ctx: &RecoveryCtx) -> anyhow::Result<()> {
         Ok(algo_orders) => {
             for algo_order in algo_orders {
                 let symbol_ustr = algo_order.symbol;
+
                 let (instrument_id, price_precision, size_precision) =
-                    resolve_precision(&instruments, &symbol_ustr, product_type).with_context(
-                        || {
-                            format!(
-                                "failed to resolve open algo order {} during recovery reconcile",
-                                algo_order.symbol
-                            )
-                        },
-                    )?;
+                    precision_for_symbol(&symbol_ustr).with_context(|| {
+                        format!(
+                            "failed to resolve open algo order {} during recovery reconcile",
+                            algo_order.symbol
+                        )
+                    })?;
+
                 let venue_position_id = make_venue_position_id(
                     ctx.dispatch_ctx.use_position_ids,
                     instrument_id,
@@ -397,12 +410,7 @@ async fn emit_open_order_reports(ctx: &RecoveryCtx) -> anyhow::Result<()> {
                     ts_init,
                 ) {
                     Ok(report) => {
-                        ctx.dispatch_ctx
-                            .emitter
-                            .send_order_status_report(with_venue_position_id(
-                                report,
-                                venue_position_id,
-                            ));
+                        emit_order_report(ctx, report, venue_position_id);
                         emitted += 1;
                     }
                     Err(e) => {
@@ -427,6 +435,28 @@ async fn emit_open_order_reports(ctx: &RecoveryCtx) -> anyhow::Result<()> {
 
     log::info!("Recovery reconcile emitted {emitted} OrderStatusReport(s)");
     Ok(())
+}
+
+fn emit_order_report(
+    ctx: &RecoveryCtx,
+    report: OrderStatusReport,
+    venue_position_id: Option<PositionId>,
+) {
+    if let Some(client_order_id) = report.client_order_id
+        && ctx
+            .dispatch_ctx
+            .dispatch_state
+            .order_identities
+            .contains_key(&client_order_id)
+    {
+        ctx.dispatch_ctx
+            .dispatch_state
+            .insert_accepted(client_order_id);
+    }
+
+    ctx.dispatch_ctx
+        .emitter
+        .send_order_status_report(with_venue_position_id(report, venue_position_id));
 }
 
 fn resolve_precision(
@@ -473,9 +503,10 @@ mod tests {
     use nautilus_core::{AtomicSet, time::get_atomic_clock_realtime};
     use nautilus_live::ExecutionEventEmitter;
     use nautilus_model::{
-        enums::AccountType,
-        identifiers::{AccountId, ClientOrderId, InstrumentId, PositionId, TraderId},
-        types::Currency,
+        enums::{AccountType, OrderSide, OrderType},
+        identifiers::{AccountId, ClientOrderId, InstrumentId, PositionId, StrategyId, TraderId},
+        instruments::stubs::crypto_perpetual_ethusdt,
+        types::{Currency, Price, Quantity},
     };
     use rstest::rstest;
     use rust_decimal::Decimal;
@@ -487,7 +518,7 @@ mod tests {
     use crate::{
         common::{
             consts::{BINANCE_CLIENT_ID, BINANCE_VENUE},
-            dispatch::WsDispatchState,
+            dispatch::{OrderIdentity, WsDispatchState},
             enums::{BinanceContractStatus, BinanceTradingStatus},
         },
         futures::http::{
@@ -986,13 +1017,47 @@ mod tests {
         #[case] mode: RecoveryServerMode,
         #[case] symbol: &str,
         #[case] expected_position_id: &str,
+        #[values(false, true)] parsed: bool,
     ) {
         let (base_url, server_task) = start_recovery_server(mode).await;
         let (context, mut event_rx) = recovery_context(base_url);
-        context
-            .http_client
-            .instruments_cache()
-            .insert(Ustr::from(symbol), usdm_instrument(symbol, 3));
+        let instrument_id = format_instrument_id(&Ustr::from(symbol), BinanceProductType::UsdM);
+
+        if parsed {
+            let mut definition = crypto_perpetual_ethusdt();
+            definition.id = instrument_id;
+            definition.raw_symbol = symbol.into();
+            definition.price_precision = 4;
+            definition.price_increment = Price::from("0.0001");
+            context
+                .http_client
+                .cache_reconciliation_instrument(definition.into());
+        } else {
+            context
+                .http_client
+                .instruments_cache()
+                .insert(Ustr::from(symbol), usdm_instrument(symbol, 3));
+        }
+
+        let client_order_id = ClientOrderId::from(match mode {
+            RecoveryServerMode::MissingRegular => "external-regular",
+            RecoveryServerMode::MissingAlgo => "external-algo",
+            RecoveryServerMode::FailedQueries => unreachable!(),
+        });
+
+        context.dispatch_ctx.dispatch_state.order_identities.insert(
+            client_order_id,
+            OrderIdentity {
+                instrument_id,
+                strategy_id: StrategyId::from("RECOVERY-001"),
+                order_side: OrderSide::Buy,
+                order_type: OrderType::Limit,
+                price: None,
+                quantity: Quantity::from(1),
+                is_quote_quantity: false,
+                venue_position_id: None,
+            },
+        );
 
         emit_open_order_reports(&context).await.unwrap();
         let event = event_rx.try_recv().unwrap();
@@ -1001,6 +1066,16 @@ mod tests {
         let ExecutionEvent::Report(ExecutionReport::Order(report)) = event else {
             panic!("Expected recovery order status report, was {event:?}");
         };
+
+        assert!(
+            context
+                .dispatch_ctx
+                .dispatch_state
+                .has_emitted_accepted(&client_order_id)
+        );
+        let report_price = report.price.or(report.trigger_price).unwrap();
+        assert_eq!(report.instrument_id, instrument_id);
+        assert_eq!(report_price.precision, if parsed { 4 } else { 2 });
         assert_eq!(
             report.venue_position_id,
             Some(PositionId::from(expected_position_id)),

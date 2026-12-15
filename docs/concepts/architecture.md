@@ -114,13 +114,12 @@ Manages order lifecycle and execution:
 - Routes trading commands to the appropriate execution clients.
 - Tracks order and position states.
 - Coordinates with risk management systems.
-- Handles execution reports and fills from venues.
-- Applies reconciliation events and reconciles individual venue reports.
+- Applies order events from `ReportReconciler`, live clients, and simulated exchanges.
 
 For live execution, `ExecutionManager` tracks reconciliation state and coordinates individual
 reconciliation operations. `LiveNode` owns recurring checks, deadlines, and cancellation. See the
 [reconciliation component diagram](execution/reconciliation.md#component-responsibilities)
-for their ownership and dependencies.
+for the path from venue reports to order and position updates.
 
 #### `RiskEngine`
 
@@ -207,15 +206,14 @@ sequenceDiagram
 :::note
 For quotes, trades, and bars, the engine attempts cache insertion before publication:
 
-- A synchronous persistence or enqueue error prevents the in-memory insertion, but the engine logs the error
-  and still publishes the value. A published quote can thus be absent from the cache after a synchronous
-  insertion failure.
+- A synchronous persistence or enqueue error is logged without preventing the in-memory insertion or
+  publication. See the [cache persistence failure policy](cache.md#persistence-failure-policy).
 - Built-in database backings perform the actual write asynchronously, so a later database error does not roll
   back the cache insertion.
 
 A callback can also observe newer cache state than the event it handles, including during synchronous reentry.
-Delivery order does not provide an event-time snapshot, and the [queued dispatch
-requirements](../developer_guide/callback_dispatch.md#maintenance-and-observable-state) do not add one.
+Neither queued nor synchronous delivery provides an event-time snapshot. See
+[Callback Queueing](callback_queueing.md#state-a-handler-reads).
 
 Order book deltas and depth snapshots are published directly, while `BookUpdater` subscriptions maintain book
 state separately.
@@ -478,9 +476,9 @@ Within a node, the core consumes and dispatches messages on a **single thread**.
 - Cache reads and writes.
 
 Serial processing coordinates state changes within the node. Synchronous reentry still has the constraints
-described above. The [queued dispatch requirements](../developer_guide/callback_dispatch.md) define
-publication ordering across nested callbacks. Live inputs and latency can cause behavioral differences from
-backtests. Components consume messages synchronously in a pattern *similar* to the
+described above. During a run, the node queues actor and strategy callbacks and delivers them in
+publication order, including across nested callbacks. See [Callback Queueing](callback_queueing.md).
+Live inputs and latency can cause behavioral differences from backtests. Components consume messages synchronously in a pattern *similar* to the
 [actor model](https://en.wikipedia.org/wiki/Actor_model).
 
 :::note
@@ -573,8 +571,8 @@ implementation.
 
 ### Infrastructure and runtimes
 
-- `network` and `cryptography`: Networking clients, transport support, signing, and cryptographic
-  providers.
+- `network` and `cryptography`: Networking clients, transport support, TLS configuration,
+  and cryptographic providers.
 - `infrastructure`, `persistence`, and `event_store`: Database backings, data catalogs, object
   storage, and event-store integration.
 - `system`: The kernel shared by backtest, sandbox, and live
@@ -720,9 +718,10 @@ supported because their runtime state is not isolated:
 - **Process-wide runtime state**: The Tokio runtime and logging worker are shared by the process.
 
 Sequential execution of multiple nodes is supported when each node is disposed before the next
-one starts. Before constructing a replacement `LiveNode` on the same thread, also drop the previous
-node, or release all references to it in Python. Disposal alone does not release its construction
-guard. Focused tests exercise sequential node construction and cache-backed state recovery.
+one starts. The `LiveNode` construction guard applies across all threads. Before constructing a
+replacement, drop the previous node or release all references to it in Python. Disposal alone does
+not release the guard. Focused tests exercise sequential node construction and cache-backed state
+recovery.
 
 For production deployments, add multiple strategies to one `LiveNode` within a process.
 For parallel execution or workload isolation, run each node in its own separate process.

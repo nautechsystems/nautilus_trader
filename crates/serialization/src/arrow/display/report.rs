@@ -27,7 +27,8 @@ use nautilus_model::reports::OrderStatusReport;
 use rust_decimal::prelude::ToPrimitive;
 
 use super::{
-    bool_field, float64_field, quantity_to_f64, timestamp_field, unix_nanos_to_i64, utf8_field,
+    bool_field, float64_field, price_to_f64, quantity_to_f64, timestamp_field, unix_nanos_to_i64,
+    utf8_field,
 };
 use crate::arrow::timestamp_data_type;
 
@@ -156,9 +157,9 @@ pub fn encode_order_status_reports(data: &[OrderStatusReport]) -> Result<RecordB
                 .map_or("NO_CONTINGENCY", AsRef::as_ref),
         );
         expire_time.append_option(report.expire_time.map(|v| unix_nanos_to_i64(v.as_u64())));
-        price.append_option(report.price.map(|v| v.as_f64()));
-        activation_price.append_option(report.activation_price.map(|v| v.as_f64()));
-        trigger_price.append_option(report.trigger_price.map(|v| v.as_f64()));
+        price.append_option(report.price.map(|v| price_to_f64(&v)));
+        activation_price.append_option(report.activation_price.map(|v| price_to_f64(&v)));
+        trigger_price.append_option(report.trigger_price.map(|v| price_to_f64(&v)));
         trigger_type.append_option(report.trigger_type.map(|v| format!("{v}")));
         limit_offset.append_option(report.limit_offset.and_then(|v| v.to_f64()));
         trailing_offset.append_option(report.trailing_offset.and_then(|v| v.to_f64()));
@@ -226,7 +227,10 @@ mod tests {
     use nautilus_model::{
         enums::{OrderSide, OrderStatus, OrderType, TimeInForce},
         identifiers::{AccountId, ClientOrderId, InstrumentId, VenueOrderId},
-        types::{Price, Quantity},
+        types::{
+            Price, Quantity,
+            price::{PRICE_ERROR, PRICE_UNDEF},
+        },
     };
     use rstest::rstest;
 
@@ -293,8 +297,10 @@ mod tests {
 
     #[rstest]
     fn test_encode_order_status_reports_values() {
-        let reports = vec![make_report("AAPL.XNAS", 1_000_000)];
-        let batch = encode_order_status_reports(&reports).unwrap();
+        let mut report = make_report("AAPL.XNAS", 1_000_000);
+        report.activation_price = Some(Price::from("101.25"));
+        report.trigger_price = Some(Price::from("99.75"));
+        let batch = encode_order_status_reports(&[report]).unwrap();
 
         assert_eq!(batch.num_rows(), 1);
 
@@ -313,6 +319,18 @@ mod tests {
             .as_any()
             .downcast_ref::<Float64Array>()
             .unwrap();
+        let activation_price_col = batch
+            .column_by_name("activation_price")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<Float64Array>()
+            .unwrap();
+        let trigger_price_col = batch
+            .column_by_name("trigger_price")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<Float64Array>()
+            .unwrap();
         let post_only_col = batch
             .column(29)
             .as_any()
@@ -327,6 +345,8 @@ mod tests {
         assert!((quantity_col.value(0) - 100.0).abs() < 1e-9);
         assert!((filled_qty_col.value(0) - 50.0).abs() < 1e-9);
         assert!((price_col.value(0) - 100.50).abs() < 1e-9);
+        assert!((activation_price_col.value(0) - 101.25).abs() < 1e-9);
+        assert!((trigger_price_col.value(0) - 99.75).abs() < 1e-9);
         assert!(post_only_col.value(0));
         assert_eq!(ts_accepted_col.value(0), 1_000_000);
     }
@@ -396,6 +416,31 @@ mod tests {
             .unwrap();
 
         assert_eq!(order_side_col.value(0), "NO_ORDER_SIDE");
+    }
+
+    #[rstest]
+    fn test_encode_order_status_reports_sentinel_prices_are_nan() {
+        let mut pathological = Price::from("1.0");
+        pathological.precision = 200;
+        let mut report = make_report("AAPL.XNAS", 1_000);
+        report.price = Some(Price::from_raw(PRICE_UNDEF, 0));
+        report.activation_price = Some(Price::from_raw(PRICE_ERROR, 0));
+        report.trigger_price = Some(pathological);
+
+        let batch = encode_order_status_reports(&[report]).unwrap();
+        let price_value = |name: &str| {
+            batch
+                .column_by_name(name)
+                .unwrap()
+                .as_any()
+                .downcast_ref::<Float64Array>()
+                .unwrap()
+                .value(0)
+        };
+
+        assert!(price_value("price").is_nan());
+        assert!(price_value("activation_price").is_nan());
+        assert!(price_value("trigger_price").is_nan());
     }
 
     #[rstest]

@@ -32,16 +32,14 @@
 //! [maturin](https://github.com/PyO3/maturin) and therefore provides a broad set of feature flags
 //! to toggle bindings and optional dependencies:
 //!
-//! - `adapters` (default): Enables all adapter Python bindings except Betfair, CoinAPI, and blockchain.
+//! - `adapters` (default): Enables all adapter Python bindings except blockchain.
 //! - `arrow`: Enables Apache Arrow support in dependent crates.
-//! - `betfair`: Enables the Betfair adapter and its Python bindings.
-//! - `coinapi`: Enables the CoinAPI adapter and its Python bindings.
 //! - `defi`: Enables DeFi (Decentralized Finance) support, including blockchain adapters.
 //! - `extension-module`: Builds as a Python extension module and is automatically enabled by
 //!   `maturin`.
 //! - `high-precision`: Uses 128-bit value types throughout the workspace.
-//! - `hypersync`: Enables [`hypersync-client`](https://crates.io/crates/hypersync-client)
-//!   support for the blockchain adapter.
+//! - `hypersync`: Enables HyperSync support for the blockchain adapter.
+//! - `interactive-brokers-gateway`: Enables the Interactive Brokers gateway bindings for the stub generator.
 //! - `mimalloc`: Sets [mimalloc](https://crates.io/crates/mimalloc) as Rust's global allocator.
 //! - `postgres`: Enables PostgreSQL (sqlx) back-ends in dependent crates.
 //! - `redis`: Enables Redis based infrastructure in dependent crates.
@@ -56,7 +54,7 @@
 #![deny(clippy::missing_panics_doc)]
 #![deny(rustdoc::broken_intra_doc_links)]
 
-use std::{path::Path, time::Duration};
+use std::time::Duration;
 
 #[cfg(feature = "mimalloc")]
 use mimalloc::MiMalloc;
@@ -120,11 +118,6 @@ fn _libnautilus(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
 
     let n = "common";
     let submodule = pyo3::wrap_pymodule!(nautilus_common::python::common);
-    m.add_wrapped(submodule)?;
-    sys_modules.set_item(format!("{module_name}.{n}"), m.getattr(n)?)?;
-
-    let n = "cryptography";
-    let submodule = pyo3::wrap_pymodule!(nautilus_cryptography::python::cryptography);
     m.add_wrapped(submodule)?;
     sys_modules.set_item(format!("{module_name}.{n}"), m.getattr(n)?)?;
 
@@ -210,13 +203,21 @@ fn _libnautilus(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
 
     #[cfg(feature = "adapters")]
     {
+        let n = "aperiodic";
+        let submodule = pyo3::wrap_pymodule!(nautilus_aperiodic::python::aperiodic);
+        m.add_wrapped(submodule)?;
+        sys_modules.set_item(format!("{module_name}.{n}"), m.getattr(n)?)?;
+    }
+
+    #[cfg(feature = "adapters")]
+    {
         let n = "architect_ax";
         let submodule = pyo3::wrap_pymodule!(nautilus_architect_ax::python::architect_ax);
         m.add_wrapped(submodule)?;
         sys_modules.set_item(format!("{module_name}.{n}"), m.getattr(n)?)?;
     }
 
-    #[cfg(feature = "betfair")]
+    #[cfg(feature = "adapters")]
     {
         let n = "betfair";
         let submodule = pyo3::wrap_pymodule!(nautilus_betfair::python::betfair);
@@ -240,7 +241,7 @@ fn _libnautilus(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
         sys_modules.set_item(format!("{module_name}.{n}"), m.getattr(n)?)?;
     }
 
-    #[cfg(feature = "coinapi")]
+    #[cfg(feature = "adapters")]
     {
         let n = "coinapi";
         let submodule = pyo3::wrap_pymodule!(nautilus_coinapi::python::coinapi);
@@ -290,8 +291,24 @@ fn _libnautilus(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
 
     #[cfg(feature = "adapters")]
     {
+        let n = "finfeed";
+        let submodule = pyo3::wrap_pymodule!(nautilus_finfeed::python::finfeed);
+        m.add_wrapped(submodule)?;
+        sys_modules.set_item(format!("{module_name}.{n}"), m.getattr(n)?)?;
+    }
+
+    #[cfg(feature = "adapters")]
+    {
         let n = "hyperliquid";
         let submodule = pyo3::wrap_pymodule!(nautilus_hyperliquid::python::hyperliquid);
+        m.add_wrapped(submodule)?;
+        sys_modules.set_item(format!("{module_name}.{n}"), m.getattr(n)?)?;
+    }
+
+    #[cfg(feature = "adapters")]
+    {
+        let n = "kalshi";
+        let submodule = pyo3::wrap_pymodule!(nautilus_kalshi::python::kalshi);
         m.add_wrapped(submodule)?;
         sys_modules.set_item(format!("{module_name}.{n}"), m.getattr(n)?)?;
     }
@@ -370,32 +387,4 @@ fn _libnautilus(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     atexit.call_method1("register", (shutdown_callable,))?;
 
     Ok(())
-}
-
-/// Generate Python type stub info for PyO3 bindings.
-///
-/// Assumes the pyproject.toml is located in the python/ directory relative to the workspace root.
-///
-/// # Panics
-///
-/// Panics if the path locating the pyproject.toml is incorrect.
-///
-/// # Errors
-///
-/// Returns an error if stub information generation fails.
-///
-/// # Reference
-///
-/// - <https://pyo3.rs/latest/python-typing-hints>
-/// - <https://crates.io/crates/pyo3-stub-gen>
-/// - <https://github.com/Jij-Inc/pyo3-stub-gen>
-pub fn stub_info() -> pyo3_stub_gen::Result<pyo3_stub_gen::StubInfo> {
-    let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .unwrap()
-        .parent()
-        .unwrap();
-    let pyproject_path = workspace_root.join("python").join("pyproject.toml");
-
-    pyo3_stub_gen::StubInfo::from_pyproject_toml(&pyproject_path)
 }

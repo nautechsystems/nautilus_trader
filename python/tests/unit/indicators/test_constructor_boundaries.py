@@ -31,6 +31,7 @@ from nautilus_trader.model import InstrumentId
 MAX_PERIOD = 1 << 24
 MAX_USIZE = 2 * sys.maxsize + 1
 INSTRUMENT_ID = InstrumentId.from_str("ETHUSDT-PERP.BINANCE")
+
 MOVING_AVERAGE_TYPES = (
     indicators.MovingAverageType.Simple,
     indicators.MovingAverageType.Exponential,
@@ -100,6 +101,11 @@ BOUNDED_CONSTRUCTORS = [
     ),
     ("AverageTrueRange", {"period": 2}, {"period": (1, MAX_PERIOD)}),
     ("VolatilityRatio", {"period": 2}, {"period": (1, MAX_PERIOD)}),
+    (
+        "Vpin",
+        {"bucket_volume": 10.0, "window": 2, "sigma_window": 3},
+        {"window": (1, MAX_PERIOD), "sigma_window": (2, MAX_PERIOD)},
+    ),
     ("DonchianChannel", {"period": 2}, {"period": (1, MAX_PERIOD)}),
     ("RelativeVolatilityIndex", {"period": 2}, {"period": (2, MAX_PERIOD)}),
     (
@@ -135,7 +141,9 @@ def test_bounded_constructor_rejects_invalid_sizes(
     Reject invalid sizes through ordinary Python exceptions.
     """
     expected = OverflowError if name == "ZScore" and invalid > sys.maxsize else ValueError
-    pattern = r"too (?:large|big)" if expected is OverflowError else r"period|displacement|slowing"
+    pattern = (
+        r"too (?:large|big)" if expected is OverflowError else r"period|displacement|slowing|window"
+    )
     with pytest.raises(expected, match=pattern):
         getattr(indicators, name)(**(kwargs | {field: invalid}))
 
@@ -344,6 +352,7 @@ def test_fuzzy_candle_constructor_preserves_distinct_fields() -> None:
         indicators.CandleWickSize.Small,
         indicators.CandleWickSize.Large,
     )
+
     assert candle.direction == indicators.CandleDirection.Bull
     assert candle.size == indicators.CandleSize.Large
     assert candle.body_size == indicators.CandleBodySize.Medium

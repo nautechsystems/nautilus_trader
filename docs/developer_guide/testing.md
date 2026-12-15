@@ -25,6 +25,15 @@ reach.
 Not every module requires every technique. Use this section to decide which layers apply
 before adding tests or `debug_assert!` statements.
 
+:::note
+
+Generally avoid log captures as evidence of correctness or as synchronization signals. Assert on returned
+values, emitted events, protocol traffic, or resulting state instead. Integration tests should usually avoid
+asserting exact log wording. Capture logs when logging itself is the contract, such as ensuring sensitive
+data is omitted, and prefer semantic checks over matching full messages.
+
+:::
+
 ### Mechanism ladder
 
 The [Rust guide](rust.md#design-by-contract) covers runtime contracts. The order of preference is:
@@ -215,7 +224,7 @@ need separate setup or observations.
   in both callers. Avoid broad patterns that match unrelated behaviors or select expected results
   from hidden state.
 - **Fixtures**: Put construction shared by independent test targets in `tests/common/`, as with the
-  [startup client fixture](../../crates/live/tests/common/startup.rs). Keep fixtures used by only one
+  [startup client fixture](https://github.com/nautechsystems/nautilus_trader/blob/develop/crates/live/tests/common/startup.rs). Keep fixtures used by only one
   suite local to it.
 - **World**: Scope it to the workflow under test. Do not grow a shared `World` or a general fixture
   framework for hypothetical future features.
@@ -255,7 +264,7 @@ tests for additional combinations that illustrate the same rule.
 
 Run changed scenarios and affected existing tests. Use a standard Rust test harness with one
 `#[tokio::test]` per suite so nextest discovers it. Follow the
-[live runner](../../crates/live/tests/spec/main.rs):
+[live runner](https://github.com/nautechsystems/nautilus_trader/blob/develop/crates/live/tests/spec/main.rs):
 
 - Use `fail_on_skipped()` so unmatched steps fail.
 - Assert that `execution_has_failed()` is false and at least one step passed. Failed assertions,
@@ -266,7 +275,7 @@ For a new or changed runner, verify discovery, filtering, and scenario/step fail
 Temporarily use a wrong expectation, an unmatched step, and an empty filter to confirm each exits
 nonzero. Restore valid scenarios and filter settings afterward. Count scenarios from Cucumber's
 summary; nextest reports each Gherkin suite as one test. See
-[running the startup scenarios](#gherkin-startup-reconciliation-scenarios) for commands and tag filtering.
+[running the startup scenarios](#gherkin-reconciliation-scenarios) for commands and tag filtering.
 
 The [Cucumber example-mapping guide](https://cucumber.io/docs/bdd/example-mapping/) describes how to
 develop rules and examples. The [Gherkin reference](https://cucumber.io/docs/gherkin/reference/)
@@ -309,6 +318,32 @@ Performance tests help evolve performance-critical components.
 Run tests with [pytest](https://docs.pytest.org), our primary test runner.
 Use parametrized tests and fixtures (e.g., `@pytest.mark.parametrize`) to avoid repetitive code and improve clarity.
 
+## Live callback soak tests
+
+Before releasing runtime changes that affect live callback scheduling, fan-out, or storage, run a soak
+test alongside the [deterministic callback tests](callback_dispatch.md#integration-requirements) and
+[benchmarks](benchmarking.md).
+
+1. Exercise each affected callback route on a live node for several hours. Use market data alone when
+   it covers those routes. For execution callbacks, use scripted events or a sandbox execution client.
+1. Repeat periods of steady traffic, high fan-out, and reduced load. Include nested publications
+   that span multiple [drain passes](callback_dispatch.md#live-running-loops).
+1. Sample [runner metrics](../concepts/live.md#rust-live-runner-metrics) at regular intervals. Record
+   input rates, expected and completed callback deliveries, delivery latency, and resident memory.
+1. After warm-up, compare periods with similar input rates and fan-out. Check whether channel queues
+   drain after bursts and whether latency, memory use, and time per drain stabilize across cycles.
+1. Stop the input and let pending work finish. Verify that completed deliveries match the expected count.
+   Investigate discrepancies or sustained degradation before release.
+
+The runner counts and times only drain passes at the start of a loop iteration that deliver callbacks
+or return a dispatch error. Use `RunnerMetricsDelta` to compare successive snapshots.
+
+- Divide `callback_drain_busy_ns` by `elapsed_ns` for the fraction of the interval spent in those passes.
+- Divide `callback_drain_busy_ns` by `callback_drains` for the mean time per measured pass. A single
+  pass can deliver many callbacks.
+
+Skip each calculation when its denominator is zero.
+
 ## Running tests
 
 CI runs `scripts/ci/check_test_network.py` through `make test-scripts` to flag direct network calls
@@ -334,6 +369,9 @@ global Rust state conflicts. Use `make pytest` rather than invoking pytest direc
 `make pytest` runs tests in parallel with pytest-xdist, using one worker per CPU up to 32. Set
 `PYTEST_XDIST_AUTO_NUM_WORKERS` to change the worker count, for example
 `make pytest PYTEST_XDIST_AUTO_NUM_WORKERS=8`.
+
+To run on Python 3.15, first set the
+[environment variables](environment_setup.md#1-install-dependencies) that exclude documentation dependencies.
 
 Local `make pytest` runs use the debug extension from `make build-debug`. CI tests a release wheel. Do not
 probe Rust panic paths in process in `python/tests/` with `pytest.raises(BaseException)` or similar broad
@@ -373,42 +411,43 @@ supported full-suite gate and is not guaranteed to pass. Plain `cargo test` rema
 doctests and focused tests known to work with the libtest runner.
 :::
 
-#### Gherkin startup reconciliation scenarios
+#### Gherkin reconciliation scenarios
 
-The live-node [feature file](../../crates/live/tests/spec/features/startup_reconciliation.feature)
-describes startup reconciliation in Given/When/Then steps.
-The [Rust step definitions](../../crates/live/tests/spec/main.rs) run the real node with scripted
-venue responses and observe recovered exposure inside the strategy's start callback.
+The [startup feature](https://github.com/nautechsystems/nautilus_trader/blob/develop/crates/live/tests/spec/features/reconciliation_startup.feature)
+exercises `start()` and `run()` with scripted venue responses. It checks what actors and strategies
+observe when they start, and whether replay after a restart preserves the recovered state.
 
-To display all scenarios and their steps, run:
+The [runtime feature](https://github.com/nautechsystems/nautilus_trader/blob/develop/crates/live/tests/spec/features/reconciliation_runtime.feature)
+drives individual runtime checks through the execution manager and applies their events through
+the execution engine. It checks the requests sent to scripted clients and the resulting order and
+position state. The tests control when each check runs and advance the clock for in-flight retries.
+Both features exercise the normal Tokio runtime. Deterministic simulation uses a separate test configuration.
 
-```bash
-CARGO_BUILD_JOBS=4 cargo test --locked -p nautilus-live --test spec --profile nextest \
-  startup_reconciliation -- --nocapture
-```
-
-To select the recovery scenarios, use Cucumber's tag filter:
-
-```bash
-CUCUMBER_FILTER_TAGS='@recovery' CARGO_BUILD_JOBS=4 \
-  cargo test --locked -p nautilus-live --test spec --profile nextest startup_reconciliation -- --nocapture
-```
-
-Nextest discovers the feature suite as one `startup_reconciliation` test. The `spec` target also
-contains a separate test for disposal after a panic; these commands select only the feature suite:
+Run both features and display their steps with Nextest.
 
 ```bash
 CARGO_BUILD_JOBS=4 NEXTEST_TEST_THREADS=2 \
   cargo nextest run --locked -p nautilus-live --test spec --cargo-profile nextest \
-  -E 'test(=startup_reconciliation)' --no-capture
+  -E 'test(=reconciliation_startup) | test(=runtime::reconciliation_runtime)' --no-capture
 ```
 
-The scenarios run sequentially on one runtime thread with a fresh node per scenario. A test guard
-disposes the node when the startup step returns or unwinds after a panic. Successful scenarios
-request stop from the strategy start callback and do not prove entry into `Running`.
-Both `start()` and `run()` use the real execution manager, cache, and portfolio. Missing or ambiguous
-step bindings and failed assertions fail the suite. A filter that selects no scenarios also fails.
-This suite uses the normal runtime; it does not establish deterministic-simulation coverage.
+To select startup recovery scenarios, use Cucumber's tag filter.
+
+```bash
+CUCUMBER_FILTER_TAGS='@recovery' CARGO_BUILD_JOBS=4 \
+  cargo test --locked -p nautilus-live --test spec --profile nextest \
+  reconciliation_startup -- --exact --nocapture
+```
+
+Each feature runs its scenarios sequentially on a single runtime thread. Most successful startup
+scenarios request stop from the strategy's start callback. The late-report and restart replay
+scenarios assert that the node reaches `Running`. The closing-fill replay scenario copies recovered
+orders and position state from the first node into a fresh node before replaying the reports.
+Both startup entry points use the live execution manager, cache, and portfolio.
+
+A startup fixture guard disposes the live node when it leaves scope, including during panic unwinding.
+The `spec` target also has a separate test for that disposal path. Failed assertions, missing or
+ambiguous step bindings, and empty tag filters fail the feature.
 
 #### Rust doctests
 
@@ -421,7 +460,7 @@ cargo test --doc --workspace --features "$(bash scripts/cargo-features.bash)" --
 ```
 
 Doc examples are a maintained test surface. The scheduled `nightly-tests` workflow runs this target
-with Python 3.13 and 3.14. See the [Rust guide](rust.md#doc-examples) for how to annotate a fence so
+with Python 3.13, 3.14, and 3.15. See the [Rust guide](rust.md#doc-examples) for how to annotate a fence so
 it compiles.
 
 #### Testing with optional features

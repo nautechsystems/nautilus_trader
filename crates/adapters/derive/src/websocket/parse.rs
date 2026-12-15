@@ -148,7 +148,6 @@ pub fn parse_orderbook_deltas(
     };
 
     let mut deltas = Vec::with_capacity(1 + msg.data.bids.len() + msg.data.asks.len());
-
     let clear_flags = if msg.data.bids.is_empty() && msg.data.asks.is_empty() {
         RecordFlag::F_SNAPSHOT as u8 | RecordFlag::F_LAST as u8
     } else {
@@ -373,7 +372,7 @@ pub fn parse_ticker_quote(
     )
 }
 
-/// Parses a REST `public/get_tickers` snapshot into a Nautilus top-of-book quote.
+/// Parses a REST `public/get_ticker` snapshot into a Nautilus top-of-book quote.
 ///
 /// # Errors
 ///
@@ -408,7 +407,7 @@ pub fn parse_ticker_quote_from_rest(
     )
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 struct BookDeltaContext {
     instrument_id: InstrumentId,
     sequence: u64,
@@ -469,7 +468,6 @@ fn fill_depth_side(
         orders[index] = BookOrder::new(side, price, size, 0);
         counts[index] = 1;
         index += 1;
-
         if index == DEPTH10_LEN {
             break;
         }
@@ -670,7 +668,7 @@ pub fn bar_spec_to_derive_period(aggregation: BarAggregation, step: u64) -> anyh
                 anyhow::bail!("Derive only supports 1 WEEK interval bars");
             }
 
-            Ok(604800)
+            Ok(604_800)
         }
         _ => anyhow::bail!("Derive does not support {aggregation:?} bars"),
     }
@@ -1268,6 +1266,7 @@ mod tests {
         let expected_bids = [
             "3500", "3498", "3497", "3496", "3495", "3494", "3493", "3492", "3491", "3490",
         ];
+
         let expected_asks = [("3501", "2"), ("3503", "3")];
 
         assert_eq!(depth.instrument_id, InstrumentId::from("ETH-PERP.DERIVE"));
@@ -1426,6 +1425,7 @@ mod tests {
             UnixNanos::from(1_700_000_000_000_000_000),
             UnixNanos::from(456),
         );
+
         assert_eq!(tick, expected);
     }
 
@@ -1453,7 +1453,6 @@ mod tests {
         );
 
         let parsed = parse_public_ws_data(&payload).unwrap();
-
         match parsed {
             DerivePublicWsData::Orderbook(msg) => {
                 assert_eq!(msg.channel, "orderbook.ETH-PERP.1.10");
@@ -1471,7 +1470,6 @@ mod tests {
         let payload = subscription_data_payload("trades.perp.ETH", &json!([]));
 
         let parsed = parse_public_ws_data(&payload).unwrap();
-
         match parsed {
             DerivePublicWsData::Trades(msg) => assert!(msg.trades.is_empty()),
             other => panic!("expected trades data, was {other:?}"),
@@ -1486,7 +1484,6 @@ mod tests {
         );
 
         let parsed = parse_public_ws_data(&payload).unwrap();
-
         match parsed {
             DerivePublicWsData::Ticker(msg) => {
                 assert_eq!(msg.channel, "ticker_slim.ETH-PERP.1000");
@@ -2201,7 +2198,7 @@ mod tests {
     #[case(BarAggregation::Hour, 4, 14400)]
     #[case(BarAggregation::Hour, 8, 28800)]
     #[case(BarAggregation::Day, 1, 86400)]
-    #[case(BarAggregation::Week, 1, 604800)]
+    #[case(BarAggregation::Week, 1, 604_800)]
     fn test_bar_spec_to_derive_period_maps_supported_intervals(
         #[case] aggregation: BarAggregation,
         #[case] step: u64,

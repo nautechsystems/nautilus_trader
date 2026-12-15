@@ -9,7 +9,7 @@ labels:
 
 Check the [open-source scope](https://github.com/nautechsystems/nautilus_trader/blob/develop/ROADMAP.md#open-source-scope)
 before opening this request. Broad changes, major refactorings, and process changes belong in an
-RFC instead. New venue integrations always start as an RFC, see
+RFC instead. New venue integrations always start as an RFC. See
 [Community-contributed integrations](https://github.com/nautechsystems/nautilus_trader/blob/develop/ROADMAP.md#community-contributed-integrations).
 
 - [ ] I've searched existing issues and discussions to avoid duplicates.
@@ -22,11 +22,9 @@ What problem are you trying to solve? What limitations exist in the current impl
 
 Detailed description of the feature you'd like to see implemented.
 
-## Example usage
+## Example usage (optional)
 
-```python
-# Show how the feature would be used
-```
+Show how you would use the feature.
 
 ## Alternatives considered
 

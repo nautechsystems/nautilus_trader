@@ -29,10 +29,12 @@ impl Money {
     /// range.
     pub fn from_u256(amount: U256, currency: Currency) -> CorrectnessResult<Self> {
         let quantity = Quantity::from_u256(amount, currency.precision)?;
+
         let raw =
             i128::try_from(quantity.raw()).map_err(|_| CorrectnessError::PredicateViolation {
                 message: format!("Amount for {currency} exceeds Money raw range"),
             })?;
+
         Self::from_raw_checked(raw, currency)
     }
 
@@ -217,7 +219,7 @@ mod tests {
     #[should_panic(expected = "raw wei value exceeds 128-bit range")]
     fn test_from_wei_overflow() {
         let eth = Currency::new("ETH", 18, 0, "Ethereum", CurrencyType::Crypto);
-        let overflow_wei = U256::from(u128::MAX) + U256::from(1u64);
+        let overflow_wei = U256::from(u128::MAX) + U256::from(1_u64);
         Money::from_wei(overflow_wei, eth);
     }
 

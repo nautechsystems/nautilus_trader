@@ -33,8 +33,8 @@ use crate::{
     python::instrument_id_error_to_pyvalue_err,
 };
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl InstrumentId {
     /// Represents a valid instrument ID.
     ///
@@ -75,7 +75,8 @@ impl InstrumentId {
     }
 
     #[staticmethod]
-    fn _safe_constructor() -> Self {
+    #[pyo3(name = "_safe_constructor")]
+    fn py_safe_constructor() -> Self {
         Self::from_str("NULL.NULL").unwrap() // Safe default
     }
 

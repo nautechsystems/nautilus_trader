@@ -147,6 +147,12 @@ impl TimeEventAccumulator {
         self.next_sequence = 0;
     }
 
+    /// Cancels accumulated events for a timer already advanced off its clock.
+    pub(crate) fn cancel_timer(&mut self, name: &str) {
+        self.heap
+            .retain(|handler| handler.0.handler.event.name.as_str() != name);
+    }
+
     /// Drain all events from the heap in timestamp order.
     ///
     /// This is provided for backwards compatibility with code that expects
@@ -384,7 +390,7 @@ mod tests {
 
             let mut accumulator = TimeEventAccumulator::new();
 
-            for ts in [300u64, 100, 200] {
+            for ts in [300_u64, 100, 200] {
                 let event = TimeEvent::new(Ustr::from("TEST"), UUID4::new(), ts.into(), ts.into());
                 accumulator.push(TimeEventHandler::new(event, callback.clone()));
             }
@@ -410,7 +416,7 @@ mod tests {
             let mut accumulator = TimeEventAccumulator::new();
             let mut popped_timestamps: Vec<u64> = Vec::new();
 
-            for ts in [100u64, 300] {
+            for ts in [100_u64, 300] {
                 let event = TimeEvent::new(Ustr::from("TEST"), UUID4::new(), ts.into(), ts.into());
                 accumulator.push(TimeEventHandler::new(event, callback.clone()));
             }

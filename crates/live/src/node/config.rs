@@ -26,6 +26,7 @@ use nautilus_common::{
         check_supported_field, check_valid_format,
     },
     enums::Environment,
+    live::dst,
     logging::logger::LoggerConfig,
     msgbus::MessageBusConfig,
     throttler::RateLimit,
@@ -85,7 +86,7 @@ pub(crate) fn validate_live_environment(environment: Environment) -> anyhow::Res
     clippy::struct_excessive_bools,
     reason = "config fields mirror the existing Python live data engine surface"
 )]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, bon::Builder)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, bon::Builder)]
 #[serde(default, deny_unknown_fields)]
 pub struct LiveDataEngineConfig {
     /// If time bar aggregators will build and emit bars with no new market updates.
@@ -184,7 +185,7 @@ impl From<LiveDataEngineConfig> for DataEngineConfig {
     feature = "python",
     pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.live")
 )]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, bon::Builder)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, bon::Builder)]
 #[serde(default, deny_unknown_fields)]
 pub struct LiveRiskEngineConfig {
     /// If all pre-trade risk checks should be bypassed.
@@ -263,13 +264,11 @@ pub(crate) fn parse_rate_limit(field: impl Into<String>, input: &str) -> ConfigR
     let (limit, interval) = input
         .split_once('/')
         .ok_or_else(|| ConfigError::invalid_format(field.clone(), RATE_LIMIT_FORMAT))?;
-
     let limit = limit
         .parse::<usize>()
         .map_err(|e| ConfigError::invalid_format(field.clone(), format!("limit: {e}")))?;
 
     let mut parts = interval.split(':');
-
     let mut next = |label: &str| -> ConfigResult<u64> {
         parts
             .next()
@@ -298,7 +297,6 @@ pub(crate) fn parse_rate_limit(field: impl Into<String>, input: &str) -> ConfigR
 
     let interval_ns = DurationNanos::try_from_secs(interval_secs)
         .map_err(|e| ConfigError::range(field.clone(), e.to_string()))?;
-
     RateLimit::new_checked(limit, interval_ns).map_err(|e| ConfigError::range(field, e.to_string()))
 }
 
@@ -404,7 +402,7 @@ pub(crate) fn duration_from_secs_f64(field: &str, value: f64) -> ConfigResult<Du
     clippy::struct_excessive_bools,
     reason = "config fields mirror the existing Python live execution engine surface"
 )]
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, bon::Builder)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, bon::Builder)]
 #[serde(default, deny_unknown_fields)]
 pub struct LiveExecutionEngineConfig {
     /// If the cache should be loaded on initialization.
@@ -463,7 +461,7 @@ pub struct LiveExecutionEngineConfig {
     /// The number of retry attempts for verifying in-flight order status.
     #[builder(default = 5)]
     pub inflight_check_retries: u32,
-    /// Policy when a submitted order exhausts automatic recovery.
+    /// Policy when a submitted order, or a pending cancel or update, exhausts automatic recovery.
     #[builder(default)]
     pub submission_recovery_policy: SubmissionRecoveryPolicy,
     /// The interval (seconds) between checks for open orders at the venue.
@@ -509,7 +507,8 @@ pub struct LiveExecutionEngineConfig {
     pub purge_account_events_interval_mins: Option<u32>,
     /// The time buffer (minutes) before account events can be purged.
     pub purge_account_events_lookback_mins: Option<u32>,
-    /// If purge operations should also delete from the backing database.
+    /// If purging also deletes persisted closed orders, closed positions, and Redis account events.
+    /// PostgreSQL retains the full account event history.
     #[builder(default)]
     pub purge_from_database: bool,
     /// The interval (seconds) between audits that remove own-book orders the cache no longer
@@ -625,7 +624,7 @@ impl From<&LiveExecutionEngineConfig> for ExecutionManagerConfig {
     feature = "python",
     pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.live")
 )]
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, bon::Builder)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, bon::Builder)]
 #[serde(default, deny_unknown_fields)]
 pub struct RoutingConfig {
     /// If the client should be registered as the default routing client.
@@ -644,7 +643,7 @@ pub struct RoutingConfig {
     feature = "python",
     pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.live")
 )]
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, bon::Builder)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, bon::Builder)]
 #[serde(default, deny_unknown_fields)]
 pub struct InstrumentProviderConfig {
     /// Whether to load all instruments on startup.
@@ -671,13 +670,13 @@ impl Default for InstrumentProviderConfig {
 /// Shared configuration for data clients registered with a live node.
 #[cfg_attr(
     feature = "python",
-    pyo3::pyclass(module = "nautilus_trader.live", subclass, from_py_object)
+    pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.live")
 )]
 #[cfg_attr(
     feature = "python",
-    pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.live")
+    pyo3::pyclass(module = "nautilus_trader.live", subclass, from_py_object)
 )]
-#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize, bon::Builder)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, bon::Builder)]
 #[serde(default, deny_unknown_fields)]
 pub struct DataClientConfig {
     /// If `DataClient` will emit bar updates when a new bar opens.
@@ -694,13 +693,13 @@ pub struct DataClientConfig {
 /// Shared configuration for execution clients registered with a live node.
 #[cfg_attr(
     feature = "python",
-    pyo3::pyclass(module = "nautilus_trader.live", subclass, from_py_object)
+    pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.live")
 )]
 #[cfg_attr(
     feature = "python",
-    pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.live")
+    pyo3::pyclass(module = "nautilus_trader.live", subclass, from_py_object)
 )]
-#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize, bon::Builder)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, bon::Builder)]
 #[serde(default, deny_unknown_fields)]
 pub struct ExecutionClientConfig {
     /// The client's instrument provider configuration.
@@ -720,7 +719,7 @@ pub struct ExecutionClientConfig {
     feature = "python",
     pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.live")
 )]
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, bon::Builder)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, bon::Builder)]
 #[serde(default, deny_unknown_fields)]
 pub struct PluginConfig {
     /// Path to the plug-in cdylib. Relative paths resolve from the process working directory.
@@ -744,6 +743,9 @@ impl Default for PluginConfig {
 }
 
 /// Configuration for live Nautilus system nodes.
+///
+/// Connection, reconciliation, disconnection, and post-stop durations must fit in an unsigned
+/// 64-bit nanosecond count and in the platform's monotonic timer range.
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(module = "nautilus_trader.live", dict, from_py_object)
@@ -756,7 +758,7 @@ impl Default for PluginConfig {
     clippy::struct_excessive_bools,
     reason = "config fields mirror the existing Python live node surface"
 )]
-#[derive(Debug, Clone, Serialize, Deserialize, bon::Builder)]
+#[derive(Clone, Debug, Serialize, Deserialize, bon::Builder)]
 #[serde(default, deny_unknown_fields)]
 pub struct LiveNodeConfig {
     /// The trading environment.
@@ -797,9 +799,6 @@ pub struct LiveNodeConfig {
     /// Retained submissions still unresolved at this boundary cause shutdown to return an error.
     #[builder(default = Duration::from_secs(10))]
     pub delay_post_stop: Duration,
-    /// The timeout to await pending tasks cancellation during shutdown.
-    #[builder(default = Duration::from_secs(5))]
-    pub timeout_shutdown: Duration,
     /// The cache configuration.
     pub cache: Option<CacheConfig>,
     /// The message bus configuration.
@@ -855,13 +854,12 @@ impl Default for LiveNodeConfig {
 }
 
 impl LiveNodeConfig {
-    /// Validates config fields that the Rust live runtime does not support yet, and checks
-    /// that supported fields hold values the downstream engine conversions can parse.
+    /// Validates whether the Rust live runtime supports the configured fields and values.
     ///
     /// # Errors
     ///
-    /// Returns an error if a config field would otherwise be ignored at runtime, or when a
-    /// supported field holds a value that cannot be converted to its engine-side representation.
+    /// Returns an error if a field is unsupported, a value falls outside the runtime's accepted
+    /// range, or the downstream engine configuration cannot parse a value.
     pub(crate) fn validate_runtime_support(&self) -> ConfigResult<()> {
         let mut collector = ConfigErrorCollector::new();
 
@@ -875,10 +873,19 @@ impl LiveNodeConfig {
             !self.loop_debug,
             RUST_RUNTIME_UNSUPPORTED,
         ));
+        let now = dst::time::Instant::now();
+        for (field, duration) in [
+            ("timeout_connection", self.timeout_connection),
+            ("timeout_reconciliation", self.timeout_reconciliation),
+            ("timeout_disconnection", self.timeout_disconnection),
+            ("delay_post_stop", self.delay_post_stop),
+        ] {
+            collector.collect(live_deadline(now, duration, field).map(|_| ()));
+        }
+
         collector.collect(self.data_engine.validate_runtime_support());
         collector.collect(self.risk_engine.validate_runtime_support());
         collector.collect(self.exec_engine.validate_runtime_support());
-
         if let Some(queue_monitor) = &self.queue_monitor {
             collector.collect(queue_monitor.validate());
         }
@@ -890,13 +897,31 @@ impl LiveNodeConfig {
 
     fn validate_plugin_configs(&self) -> ConfigResult<()> {
         let mut collector = ConfigErrorCollector::new();
-
         for (index, plugin) in self.plugins.iter().enumerate() {
             collector.collect(plugin.validate_runtime_support(index));
         }
 
         collector.into_result()
     }
+}
+
+pub(super) fn live_deadline(
+    now: dst::time::Instant,
+    duration: Duration,
+    field: &str,
+) -> ConfigResult<dst::time::Instant> {
+    // The engine's nanosecond range stays below Tokio's millisecond tick ceiling
+    DurationNanos::try_from(duration)
+        .ok()
+        .and_then(|_| now.checked_add(duration))
+        // Tokio rounds timer deadlines up to a millisecond
+        .filter(|deadline| deadline.checked_add(Duration::from_millis(1)).is_some())
+        .ok_or_else(|| {
+            ConfigError::range(
+                format!("LiveNodeConfig.{field}"),
+                "duration exceeds the monotonic deadline range",
+            )
+        })
 }
 
 impl PluginConfig {
@@ -1083,11 +1108,6 @@ impl LiveExecutionEngineConfig {
 
         let default = Self::default();
         collector.collect(check_supported_field(
-            "LiveExecutionEngineConfig.purge_from_database",
-            self.purge_from_database == default.purge_from_database,
-            RUST_RUNTIME_UNSUPPORTED,
-        ));
-        collector.collect(check_supported_field(
             "LiveExecutionEngineConfig.qsize",
             self.qsize == default.qsize,
             RUST_RUNTIME_UNSUPPORTED,
@@ -1144,10 +1164,6 @@ impl NautilusKernelConfig for LiveNodeConfig {
 
     fn delay_post_stop(&self) -> Duration {
         self.delay_post_stop
-    }
-
-    fn timeout_shutdown(&self) -> Duration {
-        self.timeout_shutdown
     }
 
     fn cache(&self) -> Option<CacheConfig> {
@@ -1321,6 +1337,19 @@ mean_dispatch_ns_clear = 700
     }
 
     #[rstest]
+    fn test_validate_runtime_support_accepts_database_purge() {
+        let config = LiveNodeConfig {
+            exec_engine: LiveExecutionEngineConfig {
+                purge_from_database: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        assert!(config.validate_runtime_support().is_ok());
+    }
+
+    #[rstest]
     fn test_validate_runtime_support_accepts_msgbus_config() {
         let config = LiveNodeConfig {
             msgbus: Some(MessageBusConfig::default()),
@@ -1373,7 +1402,6 @@ mean_dispatch_ns_clear = 700
         };
 
         let error = config.validate_runtime_support().unwrap_err();
-
         match error {
             ConfigError::Multiple { errors } => {
                 assert_eq!(errors.len(), 2);
@@ -1856,7 +1884,7 @@ mean_dispatch_ns_clear = 700
 
     #[rstest]
     #[case(0.0)]
-    #[case(0.5e-9)]
+    #[case(0.4e-9)]
     #[case(-1.0)]
     #[case(f64::NAN)]
     #[case(f64::INFINITY)]
@@ -1933,7 +1961,6 @@ mean_dispatch_ns_clear = 700
     #[case(86_400.1)]
     fn test_duration_from_secs_f64_rejects_invalid_values(#[case] value: f64) {
         let error = duration_from_secs_f64("LiveNodeConfig.timeout_connection", value).unwrap_err();
-
         match error {
             ConfigError::Range { field, reason } => {
                 assert_eq!(field, "LiveNodeConfig.timeout_connection");
@@ -2152,7 +2179,7 @@ mean_dispatch_ns_clear = 700
         assert_eq!(config.inflight_check_retries, 5);
         assert_eq!(
             config.submission_recovery_policy,
-            SubmissionRecoveryPolicy::ResolveLocally,
+            SubmissionRecoveryPolicy::RetainUnresolved,
         );
         assert_eq!(config.open_check_threshold_ms, 5_000);
         assert_eq!(config.open_check_lookback_mins, Some(60));
@@ -2172,11 +2199,11 @@ mean_dispatch_ns_clear = 700
 
         assert_eq!(
             deserialized.submission_recovery_policy,
-            SubmissionRecoveryPolicy::ResolveLocally,
+            SubmissionRecoveryPolicy::RetainUnresolved,
         );
         assert_eq!(
             built.submission_recovery_policy,
-            SubmissionRecoveryPolicy::ResolveLocally,
+            SubmissionRecoveryPolicy::RetainUnresolved,
         );
     }
 

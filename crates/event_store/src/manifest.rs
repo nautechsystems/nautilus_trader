@@ -23,7 +23,7 @@ use serde::{Deserialize, Serialize};
 use crate::wire;
 
 /// Lifecycle state of a captured run.
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum RunStatus {
     /// The run is open and accepting writes.
     Running,

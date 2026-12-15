@@ -13,8 +13,14 @@
 //  limitations under the License.
 // -------------------------------------------------------------------------------------------------
 
-use nautilus_core::{UUID4, python::IntoPyObjectNautilusExt};
-use pyo3::{basic::CompareOp, prelude::*};
+use nautilus_core::{
+    UUID4,
+    python::{
+        IntoPyObjectNautilusExt,
+        serialization::{from_dict_pyo3, to_dict_pyo3},
+    },
+};
+use pyo3::{basic::CompareOp, prelude::*, types::PyDict};
 
 use crate::{
     enums::AccountType,
@@ -23,8 +29,8 @@ use crate::{
     types::{AccountBalance, Currency, MarginBalance, Money},
 };
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl PortfolioSnapshot {
     /// Represents a point-in-time snapshot of portfolio state for a single account.
     ///
@@ -35,7 +41,7 @@ impl PortfolioSnapshot {
     /// UTC midnight, and at shutdown, including while the account is flat. An optional
     /// fine-grained stream records additional snapshots while positions are open.
     /// Totals span every venue the account holds positions on, so multi-venue
-    /// accounts (e.g., a prime broker routing across exchanges) produce a single
+    /// accounts (e.g., an execution provider routing across exchanges) produce a single
     /// account-wide snapshot rather than per-venue slices.
     #[expect(clippy::too_many_arguments)]
     #[new]
@@ -158,6 +164,11 @@ impl PortfolioSnapshot {
         self.ts_init.as_u64()
     }
 
+    #[getter]
+    fn is_registration(&self) -> bool {
+        self.is_registration
+    }
+
     fn __richcmp__(&self, other: &Self, op: CompareOp, py: Python<'_>) -> Py<PyAny> {
         match op {
             CompareOp::Eq => self.eq(other).into_py_any_unwrap(py),
@@ -172,5 +183,21 @@ impl PortfolioSnapshot {
 
     fn __str__(&self) -> String {
         self.to_string()
+    }
+
+    /// Restores a snapshot from a dictionary in the format returned by `to_dict`.
+    #[staticmethod]
+    #[pyo3(name = "from_dict")]
+    fn py_from_dict(py: Python<'_>, values: Py<PyDict>) -> PyResult<Self> {
+        from_dict_pyo3(py, values)
+    }
+
+    /// Returns the snapshot fields as a dictionary, with the class name under `type`.
+    #[pyo3(name = "to_dict")]
+    fn py_to_dict(&self, py: Python<'_>) -> PyResult<Py<PyDict>> {
+        let dict = to_dict_pyo3(py, self)?;
+        dict.bind(py)
+            .set_item("type", stringify!(PortfolioSnapshot))?;
+        Ok(dict)
     }
 }

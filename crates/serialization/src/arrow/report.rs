@@ -22,8 +22,10 @@ use nautilus_model::reports::{
 
 use super::{
     ArrowSchemaProvider, DecodeTypedFromRecordBatch, EncodeToRecordBatch, EncodingError,
-    KEY_INSTRUMENT_ID,
-    json::{JsonFieldSpec, decode_batch, encode_batch, metadata_for_type, schema_for_type},
+    json::{
+        JsonFieldSpec, decode_batch, encode_batch, instrument_metadata, metadata_for_type,
+        schema_for_type,
+    },
 };
 
 const ORDER_STATUS_REPORT_FIELDS: &[JsonFieldSpec] = &[
@@ -106,12 +108,6 @@ const EXECUTION_MASS_STATUS_FIELDS: &[JsonFieldSpec] = &[
     JsonFieldSpec::utf8_json("position_reports", false),
 ];
 
-fn instrument_metadata(type_name: &'static str, instrument_id: &str) -> HashMap<String, String> {
-    let mut metadata = metadata_for_type(type_name);
-    metadata.insert(KEY_INSTRUMENT_ID.to_string(), instrument_id.to_string());
-    metadata
-}
-
 macro_rules! impl_report_arrow {
     ($type:ty, $type_name:expr, $fields:expr) => {
         impl_report_arrow!($type, $type_name, $fields, |_: &RecordBatch| $fields);
@@ -140,7 +136,7 @@ macro_rules! impl_report_arrow {
             }
 
             fn metadata(&self) -> HashMap<String, String> {
-                instrument_metadata($type_name, &self.instrument_id.to_string())
+                instrument_metadata($type_name, self.instrument_id)
             }
         }
 
@@ -276,7 +272,8 @@ mod tests {
         let batch =
             OrderStatusReport::encode_batch(&metadata, std::slice::from_ref(&report)).unwrap();
         let decoded =
-            OrderStatusReport::decode_typed_batch(batch.schema().metadata(), batch).unwrap();
+            OrderStatusReport::decode_typed_batch(&batch.schema().metadata().into(), batch)
+                .unwrap();
 
         assert_eq!(decoded, vec![report]);
     }
@@ -307,7 +304,8 @@ mod tests {
         let batch =
             PositionStatusReport::encode_batch(&metadata, std::slice::from_ref(&report)).unwrap();
         let decoded =
-            PositionStatusReport::decode_typed_batch(batch.schema().metadata(), batch).unwrap();
+            PositionStatusReport::decode_typed_batch(&batch.schema().metadata().into(), batch)
+                .unwrap();
 
         assert_eq!(decoded, vec![report]);
     }
@@ -369,7 +367,8 @@ mod tests {
         };
 
         let decoded =
-            PositionStatusReport::decode_typed_batch(batch.schema().metadata(), batch).unwrap();
+            PositionStatusReport::decode_typed_batch(&batch.schema().metadata().into(), batch)
+                .unwrap();
 
         assert_eq!(decoded, vec![report]);
     }

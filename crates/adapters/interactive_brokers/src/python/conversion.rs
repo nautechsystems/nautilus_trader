@@ -58,7 +58,7 @@ pub fn py_to_json_value(obj: &Bound<'_, PyAny>) -> PyResult<serde_json::Value> {
     Err(to_pytype_err("Expected object with .json() or dict"))
 }
 
-/// Convert a Python object (IBContract or dict) to a Rust Contract.
+/// Convert a Python object (`IBContract` or dict) to a Rust Contract.
 ///
 /// # Errors
 ///
@@ -124,8 +124,7 @@ pub fn contract_to_pydict<'py>(
         contract
             .last_trade_date
             .as_ref()
-            .map(ToString::to_string)
-            .unwrap_or_default(),
+            .map_or_default(ToString::to_string),
     )?;
     dict.set_item("multiplier", &contract.multiplier)?;
     dict.set_item("strike", contract.strike)?;

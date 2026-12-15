@@ -28,8 +28,8 @@ use pyo3::{
 
 use crate::identifiers::symbol::Symbol;
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl Symbol {
     /// Represents a valid ticker symbol ID for a tradable instrument.
     #[new]
@@ -38,7 +38,8 @@ impl Symbol {
     }
 
     #[staticmethod]
-    fn _safe_constructor() -> Self {
+    #[pyo3(name = "_safe_constructor")]
+    fn py_safe_constructor() -> Self {
         Self::from("NULL")
     }
 

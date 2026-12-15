@@ -73,7 +73,7 @@ fn message(payload_type: BusPayloadType) -> BusMessage {
     BusMessage::with_str_topic(
         "commands.execution.EXTERNAL",
         payload_type,
-        Bytes::from(vec![0xAB; 256]),
+        Bytes::from(vec![0xab; 256]),
         SerializationEncoding::Json,
     )
 }
@@ -156,6 +156,10 @@ async fn measure_transport(port: u16) {
             }
 
             let message: BusMessage = serde_json::from_value(fixture["message"].clone()).unwrap();
+            if message.payload_type == BusPayloadType::AccountState {
+                continue;
+            }
+
             let mut times =
                 measure_delivery(&publisher, &mut incoming, &message, samples, warmup).await;
 

@@ -14,7 +14,6 @@ fields that describe the close and final result are:
 | ------------------ | ------------------------- | ----------------------------------------------------------- |
 | `closing_order_id` | `ClientOrderId` or `None` | The client order ID that closed the position, if available. |
 | `peak_quantity`    | `Quantity`                | The largest directional quantity reached by the position.   |
-| `peak_qty`         | `Quantity`                | Compatibility alias for `peak_quantity`.                    |
 | `avg_px_close`     | `float` or `None`         | The average close price, if available.                      |
 | `realized_return`  | `float`                   | The final realized return for the position.                 |
 | `realized_pnl`     | `Money` or `None`         | The final realized PnL, if available.                       |

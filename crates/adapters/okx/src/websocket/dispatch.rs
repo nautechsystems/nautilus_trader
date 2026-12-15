@@ -24,7 +24,10 @@ use std::{collections::VecDeque, fmt::Debug, hash::Hash, sync::Arc};
 
 use ahash::AHashMap;
 use dashmap::DashMap;
-use nautilus_common::cache::fifo::{FifoCache, FifoCacheMap};
+use nautilus_common::{
+    cache::fifo::{FifoCache, FifoCacheMap},
+    live::dst::time::{self, Duration, Instant},
+};
 use nautilus_core::{AtomicMap, UUID4, UnixNanos, time::AtomicTime};
 use nautilus_live::{
     ExecutionEventEmitter,
@@ -44,7 +47,7 @@ use nautilus_model::{
     },
     instruments::{Instrument, InstrumentAny},
     orders::TRIGGERABLE_ORDER_TYPES,
-    reports::FillReport,
+    reports::{FillReport, OrderStatusReport},
     types::Currency,
 };
 use parking_lot::Mutex;
@@ -57,14 +60,19 @@ use crate::{
             OKX_FIELD_SUBCODE, OKX_POST_ONLY_CANCEL_REASON, OKX_POST_ONLY_CANCEL_SOURCE,
             OKX_SUCCESS_CODE,
         },
-        enums::{OKXAlgoOrderStatus, OKXAlgoOrderType, OKXOrderStatus, OKXOrderType},
+        enums::{
+            OKXAdvanceOrderType, OKXAlgoOrderStatus, OKXAlgoOrderType, OKXOrderStatus, OKXOrderType,
+        },
         failure::{classify_okx_venue_code, classify_okx_ws_failure},
         parse::{
             is_market_price, parse_client_order_id, parse_millisecond_timestamp, parse_price,
             parse_quantity,
         },
     },
-    http::models::{OKXAccount, OKXCancelAlgoOrderResponse, OKXPosition, OKXSpreadOrder},
+    http::{
+        client::ChaseOrderLink,
+        models::{OKXAccount, OKXCancelAlgoOrderResponse, OKXPosition, OKXSpreadOrder},
+    },
     websocket::{
         client::PendingOrderInfo,
         enums::OKXWsOperation,
@@ -81,11 +89,20 @@ use crate::{
 
 /// Maximum entries held by the dedup sets before the oldest is evicted.
 const DEDUP_CAPACITY: usize = 10_000;
+const CHASE_CHILD_BIND_TIMEOUT: Duration = Duration::from_secs(2);
+const CHASE_ORDER_SOURCE: &str = "34";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct OrderVenueBinding {
-    parent: VenueOrderId,
-    child: Option<VenueOrderId>,
+pub(crate) struct OrderVenueBinding {
+    pub(crate) parent: VenueOrderId,
+    pub(crate) chase: Option<VenueOrderId>,
+    pub(crate) child: Option<VenueOrderId>,
+}
+
+impl OrderVenueBinding {
+    fn has_spawned_order(&self) -> bool {
+        self.chase.is_some() || self.child.is_some()
+    }
 }
 
 #[derive(Debug)]
@@ -114,10 +131,19 @@ impl OrderLifecycleBindings {
     }
 
     fn finish(&mut self, client_order_id: ClientOrderId, binding: OrderVenueBinding) {
-        self.client_by_parent.remove(&binding.parent);
         self.venue_by_client.remove(&client_order_id);
-        self.terminal_client_by_parent
-            .insert(binding.parent, client_order_id);
+
+        for id in [
+            Some(binding.parent),
+            binding.chase,
+            binding.child.filter(|_| binding.chase.is_some()),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            self.client_by_parent.remove(&id);
+            self.terminal_client_by_parent.insert(id, client_order_id);
+        }
     }
 }
 
@@ -140,6 +166,7 @@ struct PendingLinkedChild {
     parent_venue_order_id: VenueOrderId,
     candidate_client_order_ids: Vec<ClientOrderId>,
     message: OKXOrderMsg,
+    chase_deadline: Option<Instant>,
 }
 
 #[derive(Debug)]
@@ -183,6 +210,7 @@ pub struct WsDispatchState {
     pub(crate) pending_orders: Arc<DashMap<String, PendingOrderInfo>>,
     pub(crate) pending_cancels: Arc<DashMap<String, PendingOrderInfo>>,
     pub(crate) pending_amends: Arc<DashMap<String, PendingOrderInfo>>,
+    pub(crate) pending_command_ids: Arc<DashMap<String, Vec<(ClientOrderId, UUID4)>>>,
     accepted_venue_order_ids: Mutex<FifoCacheMap<ClientOrderId, VenueOrderId, DEDUP_CAPACITY>>,
     triggered_orders: DedupCache<ClientOrderId>,
     filled_orders: DedupCache<ClientOrderId>,
@@ -194,10 +222,11 @@ pub struct WsDispatchState {
     linked_child_notify: tokio::sync::Notify,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Debug)]
 pub(crate) struct AlgoOrderState {
     pub(crate) order_type: OKXAlgoOrderType,
     pub(crate) ts_last: UnixNanos,
+    pub(crate) advance_ord_type: Option<OKXAdvanceOrderType>,
 }
 
 impl Default for WsDispatchState {
@@ -209,6 +238,7 @@ impl Default for WsDispatchState {
             pending_orders: Arc::new(DashMap::new()),
             pending_cancels: Arc::new(DashMap::new()),
             pending_amends: Arc::new(DashMap::new()),
+            pending_command_ids: Arc::new(DashMap::new()),
             accepted_venue_order_ids: Mutex::new(FifoCacheMap::new()),
             triggered_orders: DedupCache::new(),
             filled_orders: DedupCache::new(),
@@ -229,11 +259,13 @@ impl WsDispatchState {
         pending_orders: Arc<DashMap<String, PendingOrderInfo>>,
         pending_cancels: Arc<DashMap<String, PendingOrderInfo>>,
         pending_amends: Arc<DashMap<String, PendingOrderInfo>>,
+        pending_command_ids: Arc<DashMap<String, Vec<(ClientOrderId, UUID4)>>>,
     ) -> Self {
         Self {
             pending_orders,
             pending_cancels,
             pending_amends,
+            pending_command_ids,
             ..Default::default()
         }
     }
@@ -254,6 +286,90 @@ impl WsDispatchState {
         self.insert_accepted(client_order_id, venue_order_id);
     }
 
+    pub(crate) fn restore_chase_order(
+        &self,
+        mut context: OrderContext,
+        link: ChaseOrderLink,
+        report: &OrderStatusReport,
+    ) {
+        let client_order_id = context.identity.client_order_id;
+        let venue_order_id = link.regular.or(link.chase).unwrap_or(link.parent);
+
+        if !report.order_status.is_open()
+            || context.identity.order_type != OrderType::StopMarket
+            || report.order_type != context.identity.order_type
+            || report.order_side != Some(context.identity.order_side)
+            || report.client_order_id != Some(client_order_id)
+            || report.venue_order_id != venue_order_id
+            || report.instrument_id != link.instrument_id
+            || context.identity.instrument_id != link.instrument_id
+        {
+            return;
+        }
+
+        let ts_last = report.ts_last;
+        let mut bindings = self.lifecycle_bindings.lock();
+
+        if self.contains_terminal(&client_order_id) {
+            return;
+        }
+
+        if let Some(current) = bindings.venue_by_client.get(&client_order_id)
+            && (current.parent != link.parent
+                || current.chase.is_some_and(|id| link.chase != Some(id))
+                || current.child.is_some_and(|id| link.regular != Some(id))
+                || self
+                    .algo_order_states
+                    .get(&client_order_id)
+                    .is_some_and(|state| state.ts_last > ts_last))
+        {
+            return;
+        }
+
+        let ids = [Some(link.parent), link.chase, link.regular];
+        if ids.iter().flatten().any(|id| {
+            bindings
+                .client_order_id(id)
+                .is_some_and(|id| id != client_order_id)
+        }) {
+            log::warn!("Ignoring conflicting recovered OKX chase binding for {client_order_id}");
+            return;
+        }
+
+        context.quantity = report.quantity;
+        context.trigger_price = report.trigger_price;
+        context.trigger_type = report.trigger_type;
+        self.track_order_context(context);
+        self.algo_order_states.insert(
+            client_order_id,
+            AlgoOrderState {
+                order_type: OKXAlgoOrderType::Trigger,
+                ts_last,
+                advance_ord_type: Some(OKXAdvanceOrderType::Chase),
+            },
+        );
+
+        for id in ids.into_iter().flatten() {
+            bindings.client_by_parent.insert(id, client_order_id);
+        }
+
+        bindings.venue_by_client.insert(
+            client_order_id,
+            OrderVenueBinding {
+                parent: link.parent,
+                chase: link.chase,
+                child: link.regular,
+            },
+        );
+
+        self.insert_accepted(client_order_id, venue_order_id);
+        if link.chase.is_some() {
+            self.insert_triggered(client_order_id);
+        }
+
+        self.linked_child_notify.notify_one();
+    }
+
     pub(crate) fn bind_order(&self, client_order_id: ClientOrderId, venue_order_id: VenueOrderId) {
         let mut bindings = self.lifecycle_bindings.lock();
         let binding = bindings.venue_by_client.get(&client_order_id).copied();
@@ -272,6 +388,7 @@ impl WsDispatchState {
             client_order_id,
             binding.unwrap_or(OrderVenueBinding {
                 parent: venue_order_id,
+                chase: None,
                 child: None,
             }),
         );
@@ -282,16 +399,56 @@ impl WsDispatchState {
         &self,
         client_order_id: ClientOrderId,
     ) -> Option<(VenueOrderId, bool)> {
+        self.order_binding(client_order_id).map(|binding| {
+            (
+                binding.child.or(binding.chase).unwrap_or(binding.parent),
+                binding.child.is_some(),
+            )
+        })
+    }
+
+    pub(crate) fn spawned_chase_id(&self, client_order_id: ClientOrderId) -> Option<VenueOrderId> {
+        self.order_binding(client_order_id)
+            .and_then(|binding| binding.chase)
+    }
+
+    pub(crate) fn attribute_chase_fills(&self, reports: &mut [FillReport]) {
         let bindings = self.lifecycle_bindings.lock();
-        bindings
+        for report in reports {
+            if let Some(id) = bindings.client_by_parent.get(&report.venue_order_id)
+                && bindings.venue_by_client.get(id).is_some_and(|binding| {
+                    binding.chase.is_some() && binding.child == Some(report.venue_order_id)
+                })
+                && self.order_context(*id).is_some_and(|context| {
+                    context.identity.instrument_id == report.instrument_id
+                        && context.identity.order_side == report.order_side
+                })
+            {
+                report.client_order_id = Some(*id);
+            }
+        }
+    }
+
+    pub(crate) fn order_binding(
+        &self,
+        client_order_id: ClientOrderId,
+    ) -> Option<OrderVenueBinding> {
+        self.lifecycle_bindings
+            .lock()
             .venue_by_client
             .get(&client_order_id)
-            .map(|binding| {
-                (
-                    binding.child.unwrap_or(binding.parent),
-                    binding.child.is_some(),
-                )
-            })
+            .copied()
+    }
+
+    pub(crate) fn allows_regular_child_query(&self, client_order_id: ClientOrderId) -> bool {
+        // The algo status lookup already follows the chase and its regular child
+        !self.is_chase_trigger(client_order_id)
+    }
+
+    fn is_chase_trigger(&self, client_order_id: ClientOrderId) -> bool {
+        self.algo_order_states
+            .get(&client_order_id)
+            .is_some_and(|state| state.advance_ord_type == Some(OKXAdvanceOrderType::Chase))
     }
 
     pub(crate) fn order_identity(&self, client_order_id: ClientOrderId) -> Option<OrderIdentity> {
@@ -311,6 +468,11 @@ impl WsDispatchState {
     }
 
     pub(crate) fn remove_order_tracking(&self, client_order_id: ClientOrderId) {
+        self.pending_command_ids.retain(|_, commands| {
+            commands.retain(|(id, _)| *id != client_order_id);
+            !commands.is_empty()
+        });
+
         let pending = self.pending_linked_children.lock();
         let removed_context = self.order_contexts.remove(&client_order_id);
         self.order_identities.remove(&client_order_id);
@@ -338,6 +500,7 @@ impl WsDispatchState {
         failure: &CommandFailure,
     ) {
         let bindings = self.lifecycle_bindings.lock();
+
         if matches!(failure, CommandFailure::Ambiguous(_))
             && bindings.venue_by_client.contains_key(&client_order_id)
         {
@@ -348,7 +511,22 @@ impl WsDispatchState {
     }
 
     pub(crate) async fn wait_for_linked_child_route(&self) {
-        self.linked_child_notify.notified().await;
+        let deadline = self
+            .pending_linked_children
+            .lock()
+            .iter()
+            .filter_map(|child| child.chase_deadline)
+            .min();
+
+        if let Some(deadline) = deadline {
+            tokio::select! {
+                biased;
+                () = self.linked_child_notify.notified() => {},
+                () = time::sleep_until(deadline) => {},
+            }
+        } else {
+            self.linked_child_notify.notified().await;
+        }
     }
 
     fn resolve_or_hold_linked_child(
@@ -356,6 +534,7 @@ impl WsDispatchState {
         parent_venue_order_id: VenueOrderId,
         instrument_id: InstrumentId,
         message: &OKXOrderMsg,
+        allow_chase_hold: bool,
     ) -> LinkedChildResolution {
         let candidate_client_order_ids = self
             .order_contexts
@@ -372,11 +551,18 @@ impl WsDispatchState {
         }
 
         let mut pending = self.pending_linked_children.lock();
+        let is_chase_order = message.source.as_deref() == Some(CHASE_ORDER_SOURCE);
+        let can_hold_chase = allow_chase_hold && is_chase_order;
+
         let candidate_client_order_ids = candidate_client_order_ids
             .iter()
             .filter(|client_order_id| {
                 self.order_contexts.contains_key(client_order_id)
-                    && !bindings.venue_by_client.contains_key(client_order_id)
+                    && if is_chase_order {
+                        can_hold_chase && self.awaiting_chase_binding(**client_order_id, &bindings)
+                    } else {
+                        !bindings.venue_by_client.contains_key(client_order_id)
+                    }
             })
             .copied()
             .collect::<Vec<_>>();
@@ -389,8 +575,21 @@ impl WsDispatchState {
             parent_venue_order_id,
             candidate_client_order_ids,
             message: message.clone(),
+            chase_deadline: can_hold_chase.then(|| Instant::now() + CHASE_CHILD_BIND_TIMEOUT),
         });
         LinkedChildResolution::Held
+    }
+
+    fn awaiting_chase_binding(
+        &self,
+        client_order_id: ClientOrderId,
+        bindings: &OrderLifecycleBindings,
+    ) -> bool {
+        self.is_chase_trigger(client_order_id)
+            && bindings
+                .venue_by_client
+                .get(&client_order_id)
+                .is_none_or(|binding| binding.chase.is_none())
     }
 
     fn take_routable_linked_children(&self) -> Vec<OKXOrderMsg> {
@@ -402,6 +601,7 @@ impl WsDispatchState {
         let mut pending = self.pending_linked_children.lock();
         let mut held = VecDeque::with_capacity(pending.len());
         let mut routable = Vec::new();
+        let now = Instant::now();
 
         while let Some(child) = pending.pop_front() {
             let is_bound = bindings
@@ -412,10 +612,17 @@ impl WsDispatchState {
                 .iter()
                 .any(|client_order_id| {
                     self.order_contexts.contains_key(client_order_id)
-                        && !bindings.venue_by_client.contains_key(client_order_id)
+                        && if child.chase_deadline.is_some() {
+                            self.awaiting_chase_binding(*client_order_id, &bindings)
+                        } else {
+                            !bindings.venue_by_client.contains_key(client_order_id)
+                        }
                 });
 
-            if is_bound || !is_pending {
+            if is_bound
+                || !is_pending
+                || child.chase_deadline.is_some_and(|deadline| now >= deadline)
+            {
                 routable.push(child.message);
             } else {
                 held.push_back(child);
@@ -547,6 +754,7 @@ pub fn dispatch_ws_message(
                     filled_qty_cache,
                     order_state_cache,
                     ts_init,
+                    false,
                 );
             }
             dispatch_order_messages(
@@ -559,6 +767,7 @@ pub fn dispatch_ws_message(
                 filled_qty_cache,
                 order_state_cache,
                 ts_init,
+                true,
             );
         }
         OKXWsMessage::SpreadOrders(order_msgs) => {
@@ -633,9 +842,34 @@ pub fn dispatch_ws_message(
             op,
             code,
             msg,
-            data,
+            mut data,
+            client_order_ids,
         } => {
+            let command_ids = id
+                .as_ref()
+                .and_then(|id| state.pending_command_ids.remove(id))
+                .map_or_default(|(_, ids)| ids);
             let ts_init = clock.get_time_ns();
+
+            if code != OKX_SUCCESS_CODE && data.is_empty() {
+                log::warn!(
+                    "Order response error (no data): id={id:?} op={op:?} code={code} msg={msg}"
+                );
+
+                // Aggregate batch codes cannot establish each command's outcome without item details
+                if code != "1" && code != "2" {
+                    data = client_order_ids
+                        .into_iter()
+                        .map(|client_order_id| {
+                            serde_json::json!({
+                                "clOrdId": client_order_id.as_str(),
+                                "sCode": code,
+                                "sMsg": msg,
+                            })
+                        })
+                        .collect();
+                }
+            }
 
             for item in &data {
                 let s_code = item
@@ -658,6 +892,7 @@ pub fn dispatch_ws_message(
 
                 if s_code == OKX_SUCCESS_CODE {
                     log::debug!("Order response ok: op={op:?} cl_ord_id={cl_ord_id}");
+
                     match op {
                         OKXWsOperation::Order
                         | OKXWsOperation::BatchOrders
@@ -742,6 +977,10 @@ pub fn dispatch_ws_message(
                             venue_order_id,
                             &reason,
                             ts_init,
+                            command_ids
+                                .iter()
+                                .find(|(id, _)| *id == client_order_id)
+                                .map(|(_, cause)| *cause),
                         );
                     }
                     OKXWsOperation::AmendOrder | OKXWsOperation::BatchAmendOrders => {
@@ -753,6 +992,10 @@ pub fn dispatch_ws_message(
                             venue_order_id,
                             &reason,
                             ts_init,
+                            command_ids
+                                .iter()
+                                .find(|(id, _)| *id == client_order_id)
+                                .map(|(_, cause)| *cause),
                         );
                     }
                     _ => {
@@ -763,12 +1006,6 @@ pub fn dispatch_ws_message(
                     }
                 }
             }
-
-            if code != "0" && data.is_empty() {
-                log::warn!(
-                    "Order response error (no data): id={id:?} op={op:?} code={code} msg={msg}"
-                );
-            }
         }
         OKXWsMessage::SendFailed {
             request_id,
@@ -776,56 +1013,15 @@ pub fn dispatch_ws_message(
             op,
             error,
         } => {
-            let failure = classify_okx_ws_failure(&error);
-            let is_ambiguous = matches!(failure, CommandFailure::Ambiguous(_));
-            log::warn!(
-                "WebSocket send failed without structured venue response: \
-                 request_id={request_id}, client_order_ids={client_order_ids:?}, \
-                 op={op:?}, {failure:?}"
+            dispatch_send_failure(
+                &request_id,
+                client_order_ids,
+                op.as_ref(),
+                &error,
+                emitter,
+                state,
+                clock,
             );
-
-            for client_order_id in client_order_ids {
-                let key = client_order_id.as_str();
-
-                match op {
-                    Some(
-                        OKXWsOperation::Order
-                        | OKXWsOperation::BatchOrders
-                        | OKXWsOperation::OrderAlgo,
-                    ) => {
-                        if !is_ambiguous {
-                            state.pending_orders.remove(key);
-                        }
-                        emit_send_failed_submit(&failure, state, emitter, clock, client_order_id);
-                    }
-                    Some(
-                        OKXWsOperation::CancelOrder
-                        | OKXWsOperation::BatchCancelOrders
-                        | OKXWsOperation::MassCancel
-                        | OKXWsOperation::CancelAlgos,
-                    ) => {
-                        if !is_ambiguous {
-                            state.pending_cancels.remove(key);
-                        }
-
-                        emit_send_failed_cancel(
-                            &failure,
-                            state,
-                            emitter,
-                            clock,
-                            client_order_id,
-                            None,
-                        );
-                    }
-                    Some(OKXWsOperation::AmendOrder | OKXWsOperation::BatchAmendOrders) => {
-                        if !is_ambiguous {
-                            state.pending_amends.remove(key);
-                        }
-                        emit_send_failed_modify(&failure, state, emitter, clock, client_order_id);
-                    }
-                    _ => {}
-                }
-            }
         }
         OKXWsMessage::ChannelData { channel, .. } => {
             log::debug!("Ignoring data channel message on execution client: {channel:?}");
@@ -869,6 +1065,92 @@ pub fn dispatch_ws_message(
     }
 }
 
+fn dispatch_send_failure(
+    request_id: &str,
+    client_order_ids: Vec<ClientOrderId>,
+    op: Option<&OKXWsOperation>,
+    error: &crate::websocket::error::OKXWsError,
+    emitter: &ExecutionEventEmitter,
+    state: &WsDispatchState,
+    clock: &AtomicTime,
+) {
+    let failure = classify_okx_ws_failure(error);
+    let is_ambiguous = matches!(failure, CommandFailure::Ambiguous(_));
+
+    let command_ids = if is_ambiguous {
+        state
+            .pending_command_ids
+            .get(request_id)
+            .map_or_default(|entry| entry.clone())
+    } else {
+        state
+            .pending_command_ids
+            .remove(request_id)
+            .map_or_default(|(_, ids)| ids)
+    };
+
+    log::warn!(
+        "WebSocket send failed without structured venue response: \
+                 request_id={request_id}, client_order_ids={client_order_ids:?}, \
+                 op={op:?}, {failure:?}"
+    );
+
+    for client_order_id in client_order_ids {
+        let key = client_order_id.as_str();
+        let causation_id = command_ids
+            .iter()
+            .find(|(id, _)| *id == client_order_id)
+            .map(|(_, cause)| *cause);
+
+        match op {
+            Some(
+                OKXWsOperation::Order | OKXWsOperation::BatchOrders | OKXWsOperation::OrderAlgo,
+            ) => {
+                if !is_ambiguous {
+                    state.pending_orders.remove(key);
+                }
+
+                emit_send_failed_submit(&failure, state, emitter, clock, client_order_id);
+            }
+            Some(
+                OKXWsOperation::CancelOrder
+                | OKXWsOperation::BatchCancelOrders
+                | OKXWsOperation::MassCancel
+                | OKXWsOperation::CancelAlgos,
+            ) => {
+                if !is_ambiguous {
+                    state.pending_cancels.remove(key);
+                }
+
+                emit_send_failed_cancel(
+                    &failure,
+                    state,
+                    emitter,
+                    clock,
+                    client_order_id,
+                    None,
+                    causation_id,
+                );
+            }
+            Some(OKXWsOperation::AmendOrder | OKXWsOperation::BatchAmendOrders) => {
+                if !is_ambiguous {
+                    state.pending_amends.remove(key);
+                }
+
+                emit_send_failed_modify(
+                    &failure,
+                    state,
+                    emitter,
+                    clock,
+                    client_order_id,
+                    causation_id,
+                );
+            }
+            _ => {}
+        }
+    }
+}
+
 fn route_algo_order_message(
     msg: &OKXAlgoOrderMsg,
     state: &WsDispatchState,
@@ -878,11 +1160,25 @@ fn route_algo_order_message(
         OKXAlgoOrderType::Iceberg
             | OKXAlgoOrderType::SmartIceberg
             | OKXAlgoOrderType::Twap
-            | OKXAlgoOrderType::Chase
             | OKXAlgoOrderType::Other
     ) || msg.state == OKXAlgoOrderStatus::Unknown
     {
         return ExecutionUpdateRoute::Suppressed;
+    }
+
+    if msg.ord_type == OKXAlgoOrderType::Chase {
+        let chase_id = VenueOrderId::new(msg.algo_id.as_str());
+        let bindings = state.lifecycle_bindings.lock();
+        return bindings
+            .client_order_id(&chase_id)
+            .and_then(|client_order_id| {
+                let binding = bindings.venue_by_client.get(&client_order_id)?;
+                (binding.chase == Some(chase_id) && !state.contains_terminal(&client_order_id))
+                    .then(|| state.order_context(client_order_id))
+                    .flatten()
+                    .map(|context| ExecutionUpdateRoute::Tracked(client_order_id, context))
+            })
+            .unwrap_or(ExecutionUpdateRoute::Suppressed);
     }
 
     let direct_client_order_id = parse_client_order_id(&msg.algo_cl_ord_id)
@@ -1001,8 +1297,24 @@ fn dispatch_tracked_algo_order_message(
         .copied()
         .unwrap_or(OrderVenueBinding {
             parent: parent_venue_order_id,
+            chase: None,
             child: None,
         });
+
+    if binding.chase == Some(parent_venue_order_id) {
+        dispatch_spawned_chase_order(
+            msg,
+            context,
+            &mut binding,
+            &mut bindings,
+            account_id,
+            ts_event,
+            ts_init,
+            emitter,
+            state,
+        );
+        return;
+    }
 
     if binding.parent != parent_venue_order_id {
         log::error!(
@@ -1012,7 +1324,7 @@ fn dispatch_tracked_algo_order_message(
         return;
     }
 
-    if binding.child.is_none() {
+    if !binding.has_spawned_order() {
         let Some(refreshed) = dispatch_pending_algo_order(
             msg, context, instrument, account_id, ts_event, ts_init, emitter, state,
         ) else {
@@ -1033,45 +1345,20 @@ fn dispatch_tracked_algo_order_message(
         | OKXAlgoOrderStatus::PartiallyEffective
         | OKXAlgoOrderStatus::Filled
         | OKXAlgoOrderStatus::PartiallyFailed => {
-            let child_venue_order_id = algo_child_venue_order_id(msg);
-            if let Some(child_venue_order_id) = child_venue_order_id {
-                bind_algo_child_and_emit_transition(
-                    client_order_id,
-                    parent_venue_order_id,
-                    child_venue_order_id,
-                    &mut binding,
-                    context,
-                    account_id,
-                    ts_event,
-                    ts_init,
-                    emitter,
-                    state,
-                );
-            } else {
-                ensure_accepted_emitted(
-                    client_order_id,
-                    account_id,
-                    parent_venue_order_id,
-                    &context.identity,
-                    emitter,
-                    state,
-                    ts_event,
-                    ts_init,
-                );
-            }
-
-            if matches!(
-                msg.state,
-                OKXAlgoOrderStatus::Filled | OKXAlgoOrderStatus::PartiallyFailed
-            ) {
-                log::debug!(
-                    "Deferring tracked algo {:?} update for {client_order_id} to regular child execution updates",
-                    msg.state,
-                );
-            }
+            dispatch_effective_algo_order(
+                msg,
+                context,
+                &mut binding,
+                &mut bindings,
+                account_id,
+                ts_event,
+                ts_init,
+                emitter,
+                state,
+            );
         }
         OKXAlgoOrderStatus::Canceled => {
-            if binding.child.is_some() {
+            if binding.has_spawned_order() {
                 log::debug!(
                     "Suppressing stale canceled algo parent for triggered order {client_order_id}"
                 );
@@ -1107,7 +1394,7 @@ fn dispatch_tracked_algo_order_message(
             }
         }
         OKXAlgoOrderStatus::OrderFailed => {
-            if binding.child.is_some() {
+            if binding.has_spawned_order() {
                 log::debug!(
                     "Suppressing stale failed algo parent for triggered order {client_order_id}"
                 );
@@ -1148,6 +1435,180 @@ fn dispatch_tracked_algo_order_message(
 
     drop(bindings);
     state.linked_child_notify.notify_one();
+}
+
+#[expect(clippy::too_many_arguments)]
+fn dispatch_effective_algo_order(
+    msg: &OKXAlgoOrderMsg,
+    context: OrderContext,
+    binding: &mut OrderVenueBinding,
+    bindings: &mut OrderLifecycleBindings,
+    account_id: AccountId,
+    ts_event: UnixNanos,
+    ts_init: UnixNanos,
+    emitter: &ExecutionEventEmitter,
+    state: &WsDispatchState,
+) {
+    let client_order_id = context.identity.client_order_id;
+    let parent_venue_order_id = binding.parent;
+
+    if state.is_chase_trigger(client_order_id) {
+        ensure_accepted_emitted(
+            client_order_id,
+            account_id,
+            parent_venue_order_id,
+            &context.identity,
+            emitter,
+            state,
+            ts_event,
+            ts_init,
+        );
+
+        if let Some(chase_id) = bind_spawned_chase(msg, client_order_id, binding, bindings)
+            && binding.child.is_none()
+        {
+            emit_algo_child_transition(
+                client_order_id,
+                parent_venue_order_id,
+                chase_id,
+                context,
+                account_id,
+                ts_event,
+                ts_init,
+                emitter,
+                state,
+            );
+        }
+
+        return;
+    }
+
+    let child_venue_order_id = algo_child_venue_order_id(msg);
+    if let Some(child_venue_order_id) = child_venue_order_id {
+        bind_algo_child_and_emit_transition(
+            client_order_id,
+            parent_venue_order_id,
+            child_venue_order_id,
+            binding,
+            context,
+            account_id,
+            ts_event,
+            ts_init,
+            emitter,
+            state,
+        );
+    } else {
+        ensure_accepted_emitted(
+            client_order_id,
+            account_id,
+            parent_venue_order_id,
+            &context.identity,
+            emitter,
+            state,
+            ts_event,
+            ts_init,
+        );
+    }
+
+    if matches!(
+        msg.state,
+        OKXAlgoOrderStatus::Filled | OKXAlgoOrderStatus::PartiallyFailed
+    ) {
+        log::debug!(
+            "Deferring tracked algo {:?} update for {client_order_id} to regular child execution updates",
+            msg.state,
+        );
+    }
+}
+
+fn bind_spawned_chase(
+    msg: &OKXAlgoOrderMsg,
+    client_order_id: ClientOrderId,
+    binding: &mut OrderVenueBinding,
+    bindings: &mut OrderLifecycleBindings,
+) -> Option<VenueOrderId> {
+    let [id] = msg.sub_algo_id_list.as_slice() else {
+        return None;
+    };
+
+    if id.is_empty() {
+        return None;
+    }
+
+    let chase_id = VenueOrderId::new(id);
+
+    if binding.chase.is_some_and(|id| id != chase_id)
+        || bindings
+            .client_order_id(&chase_id)
+            .is_some_and(|cid| cid != client_order_id)
+    {
+        log::warn!("Ignoring conflicting OKX chase child {chase_id} for {client_order_id}");
+        return None;
+    }
+
+    binding.chase = Some(chase_id);
+    bindings.client_by_parent.insert(chase_id, client_order_id);
+    Some(chase_id)
+}
+
+#[expect(clippy::too_many_arguments)]
+fn dispatch_spawned_chase_order(
+    msg: &OKXAlgoOrderMsg,
+    context: OrderContext,
+    binding: &mut OrderVenueBinding,
+    bindings: &mut OrderLifecycleBindings,
+    account_id: AccountId,
+    ts_event: UnixNanos,
+    ts_init: UnixNanos,
+    emitter: &ExecutionEventEmitter,
+    state: &WsDispatchState,
+) {
+    let client_order_id = context.identity.client_order_id;
+
+    if let Some(child_id) = algo_child_venue_order_id(msg) {
+        bind_algo_child_and_emit_transition(
+            client_order_id,
+            binding.parent,
+            child_id,
+            binding,
+            context,
+            account_id,
+            ts_event,
+            ts_init,
+            emitter,
+            state,
+        );
+
+        if binding.child == Some(child_id) {
+            bindings.client_by_parent.insert(child_id, client_order_id);
+            bindings.venue_by_client.insert(client_order_id, *binding);
+        }
+    } else if binding.child.is_none()
+        && matches!(
+            msg.state,
+            OKXAlgoOrderStatus::Canceled | OKXAlgoOrderStatus::OrderFailed
+        )
+    {
+        let canceled = OrderCanceled::new(
+            emitter.trader_id(),
+            context.identity.strategy_id,
+            context.identity.instrument_id,
+            client_order_id,
+            UUID4::new(),
+            ts_event,
+            ts_init,
+            false,
+            binding.chase,
+            Some(account_id),
+            None,
+        );
+
+        state.insert_terminal(client_order_id);
+        state.remove_accepted(&client_order_id);
+        state.remove_order_tracking(client_order_id);
+        bindings.finish(client_order_id, *binding);
+        emitter.send_order_event(OrderEventAny::Canceled(canceled));
+    }
 }
 
 fn algo_child_venue_order_id(msg: &OKXAlgoOrderMsg) -> Option<VenueOrderId> {
@@ -1239,12 +1700,20 @@ fn dispatch_pending_algo_order(
         }
     }
 
+    let advance_ord_type = msg.advance_ord_type.clone().or_else(|| {
+        state
+            .algo_order_states
+            .get(&client_order_id)
+            .and_then(|previous| previous.advance_ord_type.clone())
+    });
+
     state.track_order_context(context);
     state.algo_order_states.insert(
         client_order_id,
         AlgoOrderState {
             order_type: msg.ord_type,
             ts_last: ts_event,
+            advance_ord_type,
         },
     );
 
@@ -1321,6 +1790,31 @@ fn bind_algo_child_and_emit_transition(
     }
 
     binding.child = Some(child_venue_order_id);
+    emit_algo_child_transition(
+        client_order_id,
+        parent_venue_order_id,
+        child_venue_order_id,
+        context,
+        account_id,
+        ts_event,
+        ts_init,
+        emitter,
+        state,
+    );
+}
+
+#[expect(clippy::too_many_arguments)]
+fn emit_algo_child_transition(
+    client_order_id: ClientOrderId,
+    parent_venue_order_id: VenueOrderId,
+    child_venue_order_id: VenueOrderId,
+    context: OrderContext,
+    account_id: AccountId,
+    ts_event: UnixNanos,
+    ts_init: UnixNanos,
+    emitter: &ExecutionEventEmitter,
+    state: &WsDispatchState,
+) {
     state.track_order_context(context);
     ensure_accepted_emitted(
         client_order_id,
@@ -1447,6 +1941,7 @@ fn dispatch_order_messages(
     filled_qty_cache: &mut FilledQtyCache,
     order_state_cache: &mut AHashMap<ClientOrderId, OrderStateSnapshot>,
     ts_init: UnixNanos,
+    allow_chase_hold: bool,
 ) {
     for msg in order_msgs {
         let Some(instrument) = instruments.get(&msg.inst_id) else {
@@ -1454,17 +1949,6 @@ fn dispatch_order_messages(
             continue;
         };
 
-        let direct_client_order_id = state
-            .lifecycle_bindings
-            .lock()
-            .client_by_parent
-            .get(&VenueOrderId::new(msg.ord_id))
-            .copied()
-            .or_else(|| parse_client_order_id(&msg.cl_ord_id));
-        let parent_client_order_id = msg
-            .algo_cl_ord_id
-            .as_deref()
-            .and_then(parse_client_order_id);
         let linked_parent_venue_order_id = msg
             .algo_id
             .as_deref()
@@ -1477,49 +1961,15 @@ fn dispatch_order_messages(
             })
             .map(VenueOrderId::new);
 
-        // Triggered child orders may have a generated or empty cl_ord_id.
-        // Resolve the tracked parent before falling back to a report.
-        let direct_resolution = [direct_client_order_id, parent_client_order_id]
-            .into_iter()
-            .flatten()
-            .find_map(|client_order_id| {
-                state
-                    .order_identity(client_order_id)
-                    .map(|identity| (client_order_id, Some(identity)))
-            });
-
-        let bound_client_order_id = if direct_resolution.is_none()
-            && let Some(parent_venue_order_id) = linked_parent_venue_order_id
-        {
-            match state.resolve_or_hold_linked_child(parent_venue_order_id, instrument.id(), msg) {
-                LinkedChildResolution::Bound(client_order_id) => Some(client_order_id),
-                LinkedChildResolution::Held => {
-                    log::debug!(
-                        "Holding linked child update during algo parent binding: ord_id={} parent_id={parent_venue_order_id}",
-                        msg.ord_id,
-                    );
-                    continue;
-                }
-                LinkedChildResolution::External => None,
-            }
-        } else {
-            None
+        let Ok(resolved) = resolve_regular_order_identity(
+            msg,
+            state,
+            instrument.id(),
+            linked_parent_venue_order_id,
+            allow_chase_hold,
+        ) else {
+            continue;
         };
-
-        let resolved = direct_resolution
-            .or_else(|| {
-                bound_client_order_id.and_then(|client_order_id| {
-                    state
-                        .order_identity(client_order_id)
-                        .map(|identity| (client_order_id, Some(identity)))
-                })
-            })
-            .or_else(|| {
-                bound_client_order_id
-                    .or(parent_client_order_id)
-                    .or(direct_client_order_id)
-                    .map(|client_order_id| (client_order_id, None))
-            });
 
         let Some((client_order_id, identity)) = resolved else {
             log::debug!(
@@ -1546,71 +1996,28 @@ fn dispatch_order_messages(
                 .filter(|entry| OKX_CONDITIONAL_ORDER_TYPES.contains(&entry.identity.order_type))
                 .map(|entry| refresh_regular_child_context(msg, *entry, instrument));
             let mut lifecycle_bindings = context.map(|_| state.lifecycle_bindings.lock());
-
-            if let (Some(context), Some(bindings)) = (context, lifecycle_bindings.as_mut()) {
-                let parent_venue_order_id = linked_parent_venue_order_id.or_else(|| {
-                    bindings
-                        .venue_by_client
-                        .get(&client_order_id)
-                        .map(|binding| binding.parent)
-                });
-
-                let child_venue_order_id = VenueOrderId::new(msg.ord_id);
-                let parent_venue_order_id = parent_venue_order_id.unwrap_or(child_venue_order_id);
-                let mut binding = bindings
-                    .venue_by_client
-                    .get(&client_order_id)
-                    .copied()
-                    .unwrap_or(OrderVenueBinding {
-                        parent: parent_venue_order_id,
-                        child: None,
-                    });
-
-                if binding.parent != parent_venue_order_id {
-                    log::error!(
-                        "Suppressing conflicting child parent binding for {client_order_id}: expected={} received={parent_venue_order_id}",
-                        binding.parent,
-                    );
-                    continue;
-                }
-
-                bindings
-                    .client_by_parent
-                    .insert(parent_venue_order_id, client_order_id);
-                let ts_event = parse_millisecond_timestamp(msg.u_time);
-
-                if binding.child == Some(child_venue_order_id) {
-                    refresh_bound_child_and_emit_update(
-                        client_order_id,
-                        child_venue_order_id,
+            let chase_context =
+                if let (Some(context), Some(bindings)) = (context, lifecycle_bindings.as_mut()) {
+                    let Ok(chase_context) = bind_regular_algo_child(
+                        msg,
+                        linked_parent_venue_order_id,
                         context,
+                        bindings,
                         account_id,
-                        ts_event,
                         ts_init,
-                        emitter,
-                        state,
                         !order_state_cache.contains_key(&client_order_id),
-                    );
-                } else {
-                    bind_algo_child_and_emit_transition(
-                        client_order_id,
-                        parent_venue_order_id,
-                        child_venue_order_id,
-                        &mut binding,
-                        context,
-                        account_id,
-                        ts_event,
-                        ts_init,
                         emitter,
                         state,
-                    );
-                }
+                    ) else {
+                        continue;
+                    };
 
-                bindings.venue_by_client.insert(client_order_id, binding);
-            }
+                    chase_context
+                } else {
+                    None
+                };
 
-            let is_post_only_cancel = is_post_only_auto_cancel(msg);
-
+            let is_post_only_cancel = chase_context.is_none() && is_post_only_auto_cancel(msg);
             if is_post_only_cancel
                 || (!state.contains_accepted(&client_order_id) && is_unfilled_rpi_cancel(msg))
             {
@@ -1657,7 +2064,9 @@ fn dispatch_order_messages(
 
             let previous_fee = fee_cache.get(&msg.ord_id).copied();
             let previous_filled_qty = filled_qty_cache.get(&msg.ord_id).copied();
-            let previous_state = order_state_cache.get(&client_order_id);
+            let previous_state = order_state_cache
+                .get(&client_order_id)
+                .filter(|_| chase_context.is_none());
 
             match parse_order_event(
                 msg,
@@ -1671,7 +2080,13 @@ fn dispatch_order_messages(
                 previous_state,
                 ts_init,
             ) {
-                Ok(event) => {
+                Ok(mut event) => {
+                    if let Some(context) = chase_context
+                        && let ParsedOrderEvent::StatusOnly(report) = &mut event
+                    {
+                        project_chase_order_report(report, context);
+                    }
+
                     let needs_status =
                         matches!(event, ParsedOrderEvent::Fill(_) | ParsedOrderEvent::Skipped);
                     update_order_state_cache(msg, instrument, client_order_id, order_state_cache);
@@ -1707,6 +2122,7 @@ fn dispatch_order_messages(
                         state,
                         ts_init,
                         needs_status,
+                        chase_context,
                     );
 
                     if state.contains_terminal(&client_order_id)
@@ -1755,6 +2171,177 @@ fn dispatch_order_messages(
             );
         }
     }
+}
+
+#[expect(clippy::too_many_arguments)]
+fn bind_regular_algo_child(
+    msg: &OKXOrderMsg,
+    linked_parent_venue_order_id: Option<VenueOrderId>,
+    mut context: OrderContext,
+    bindings: &mut OrderLifecycleBindings,
+    account_id: AccountId,
+    ts_init: UnixNanos,
+    emit_update: bool,
+    emitter: &ExecutionEventEmitter,
+    state: &WsDispatchState,
+) -> Result<Option<OrderContext>, ()> {
+    let client_order_id = context.identity.client_order_id;
+    let binding = bindings.venue_by_client.get(&client_order_id).copied();
+    let parent_venue_order_id = linked_parent_venue_order_id
+        .map(|id| {
+            binding
+                .filter(|binding| binding.chase == Some(id))
+                .map_or(id, |binding| binding.parent)
+        })
+        .or_else(|| {
+            bindings
+                .venue_by_client
+                .get(&client_order_id)
+                .map(|binding| binding.parent)
+        });
+
+    let child_venue_order_id = VenueOrderId::new(msg.ord_id);
+    let parent_venue_order_id = parent_venue_order_id.unwrap_or(child_venue_order_id);
+
+    let mut binding = bindings
+        .venue_by_client
+        .get(&client_order_id)
+        .copied()
+        .unwrap_or(OrderVenueBinding {
+            parent: parent_venue_order_id,
+            chase: None,
+            child: None,
+        });
+
+    if binding.parent != parent_venue_order_id {
+        log::error!(
+            "Suppressing conflicting child parent binding for {client_order_id}: expected={} received={parent_venue_order_id}",
+            binding.parent,
+        );
+        return Err(());
+    }
+
+    let is_chase = binding.chase.is_some();
+    if is_chase && binding.child.is_some_and(|id| id != child_venue_order_id) {
+        log::warn!(
+            "Ignoring conflicting OKX chase regular order {child_venue_order_id} for {client_order_id}"
+        );
+        return Err(());
+    }
+
+    if is_chase {
+        context.price = None;
+    }
+
+    bindings
+        .client_by_parent
+        .insert(parent_venue_order_id, client_order_id);
+    let ts_event = parse_millisecond_timestamp(msg.u_time);
+
+    if binding.child == Some(child_venue_order_id) {
+        refresh_bound_child_and_emit_update(
+            client_order_id,
+            child_venue_order_id,
+            context,
+            account_id,
+            ts_event,
+            ts_init,
+            emitter,
+            state,
+            is_chase || emit_update,
+        );
+    } else {
+        bind_algo_child_and_emit_transition(
+            client_order_id,
+            parent_venue_order_id,
+            child_venue_order_id,
+            &mut binding,
+            context,
+            account_id,
+            ts_event,
+            ts_init,
+            emitter,
+            state,
+        );
+    }
+
+    bindings.venue_by_client.insert(client_order_id, binding);
+    if binding.chase.is_some() && binding.child == Some(child_venue_order_id) {
+        bindings
+            .client_by_parent
+            .insert(child_venue_order_id, client_order_id);
+    }
+
+    Ok(is_chase.then_some(context))
+}
+
+fn resolve_regular_order_identity(
+    msg: &OKXOrderMsg,
+    state: &WsDispatchState,
+    instrument_id: InstrumentId,
+    linked_parent_venue_order_id: Option<VenueOrderId>,
+    allow_chase_hold: bool,
+) -> Result<Option<(ClientOrderId, Option<OrderIdentity>)>, ()> {
+    let is_chase_order = msg.source.as_deref() == Some(CHASE_ORDER_SOURCE);
+    let direct_client_order_id = state
+        .lifecycle_bindings
+        .lock()
+        .client_order_id(&VenueOrderId::new(msg.ord_id))
+        .or_else(|| parse_client_order_id(&msg.cl_ord_id));
+    let parent_client_order_id = msg
+        .algo_cl_ord_id
+        .as_deref()
+        .and_then(parse_client_order_id);
+
+    // Triggered child orders may have a generated or empty cl_ord_id.
+    // Resolve the tracked parent before falling back to a report.
+    let direct_resolution = [direct_client_order_id, parent_client_order_id]
+        .into_iter()
+        .flatten()
+        .find_map(|client_order_id| {
+            state
+                .order_identity(client_order_id)
+                .map(|identity| (client_order_id, Some(identity)))
+        });
+
+    let bound_client_order_id = if (direct_resolution.is_none() || is_chase_order)
+        && let Some(parent_venue_order_id) = linked_parent_venue_order_id
+    {
+        match state.resolve_or_hold_linked_child(
+            parent_venue_order_id,
+            instrument_id,
+            msg,
+            allow_chase_hold,
+        ) {
+            LinkedChildResolution::Bound(client_order_id) => Some(client_order_id),
+            LinkedChildResolution::Held => {
+                log::debug!(
+                    "Holding linked child update during algo parent binding: ord_id={} parent_id={parent_venue_order_id}",
+                    msg.ord_id,
+                );
+                return Err(());
+            }
+            LinkedChildResolution::External => None,
+        }
+    } else {
+        None
+    };
+
+    let resolved = bound_client_order_id
+        .and_then(|client_order_id| {
+            state
+                .order_identity(client_order_id)
+                .map(|identity| (client_order_id, Some(identity)))
+        })
+        .or(direct_resolution)
+        .or_else(|| {
+            bound_client_order_id
+                .or(parent_client_order_id)
+                .or(direct_client_order_id)
+                .map(|client_order_id| (client_order_id, None))
+        });
+
+    Ok(resolved)
 }
 
 #[expect(clippy::too_many_arguments)]
@@ -2279,7 +2866,35 @@ fn dispatch_order_msg_as_report(
     ) {
         Ok(report) => {
             let needs_status = matches!(report, ExecutionReport::Fill(_));
-            dispatch_execution_reports(vec![report], emitter, state);
+
+            match report {
+                ExecutionReport::Fill(fill_report) => {
+                    let order_report = instruments.get(&msg.inst_id).and_then(|instrument| {
+                        parse_order_status_report(msg, instrument, account_id, ts_init)
+                            .inspect_err(|e| {
+                                log::error!("Failed to parse status for untracked order fill: {e}");
+                            })
+                            .ok()
+                    });
+
+                    match order_report {
+                        Some(order_report) => dispatch_order_with_fills_report(
+                            order_report,
+                            fill_report,
+                            emitter,
+                            state,
+                        ),
+                        None => dispatch_execution_reports(
+                            vec![ExecutionReport::Fill(fill_report)],
+                            emitter,
+                            state,
+                        ),
+                    }
+                }
+                report @ ExecutionReport::Order(_) => {
+                    dispatch_execution_reports(vec![report], emitter, state);
+                }
+            }
 
             if let Some(instrument) = instruments.get(&msg.inst_id) {
                 dispatch_filled_order_status(
@@ -2290,6 +2905,7 @@ fn dispatch_order_msg_as_report(
                     state,
                     ts_init,
                     needs_status,
+                    None,
                 );
                 update_fee_fill_caches(msg, instrument, fee_cache, filled_qty_cache);
             }
@@ -2298,6 +2914,10 @@ fn dispatch_order_msg_as_report(
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "A tracked chase needs its strategy terms on fallback reports"
+)]
 fn dispatch_filled_order_status(
     msg: &OKXOrderMsg,
     client_order_id: Option<ClientOrderId>,
@@ -2306,6 +2926,7 @@ fn dispatch_filled_order_status(
     state: &WsDispatchState,
     ts_init: UnixNanos,
     needs_status: bool,
+    chase_context: Option<OrderContext>,
 ) {
     if !needs_status || msg.state != OKXOrderStatus::Filled {
         return;
@@ -2321,6 +2942,9 @@ fn dispatch_filled_order_status(
         Ok((mut report, requested)) => {
             if report.filled_qty.is_positive() && report.quantity != requested {
                 report.client_order_id = client_order_id.or(report.client_order_id);
+                if let Some(context) = chase_context {
+                    project_chase_order_report(&mut report, context);
+                }
 
                 // The caller dispatches any real fill first; reconcile base shortfalls and quote sizing
                 dispatch_execution_reports(vec![ExecutionReport::Order(report)], emitter, state);
@@ -2331,6 +2955,14 @@ fn dispatch_filled_order_status(
             msg.ord_id
         ),
     }
+}
+
+fn project_chase_order_report(report: &mut OrderStatusReport, context: OrderContext) {
+    report.client_order_id = Some(context.identity.client_order_id);
+    report.order_type = context.identity.order_type;
+    report.price = None;
+    report.trigger_price = context.trigger_price;
+    report.trigger_type = context.trigger_type;
 }
 
 #[expect(clippy::too_many_arguments)]
@@ -2469,68 +3101,100 @@ pub fn dispatch_execution_reports(
     for report in reports {
         match report {
             ExecutionReport::Order(order_report) => {
-                if let Some(cid) = order_report.client_order_id {
-                    match order_report.order_status {
-                        // Guard form reformats awkwardly across multiple lines
-                        #[allow(clippy::collapsible_match)]
-                        OrderStatus::Accepted => {
-                            if state.contains_terminal(&cid)
-                                || state.contains_filled(&cid)
-                                || state.contains_triggered(&cid)
-                            {
-                                log::debug!(
-                                    "Skipping stale OrderStatusReport(Accepted) \
-                                     for {cid} (order already terminal)"
-                                );
-                                continue;
-                            }
-
-                            if !state.contains_accepted(&cid) {
-                                state.insert_accepted(cid, order_report.venue_order_id);
-                            }
-                        }
-                        OrderStatus::Triggered => {
-                            if state.contains_filled(&cid) {
-                                log::debug!(
-                                    "Skipping stale OrderStatusReport(Triggered) \
-                                     for {cid} (already filled)"
-                                );
-                                continue;
-                            }
-                            state.insert_triggered(cid);
-                        }
-                        OrderStatus::Filled => {
-                            state.insert_filled(cid);
-                            state.insert_terminal(cid);
-                            state.remove_triggered(&cid);
-                        }
-                        OrderStatus::Canceled | OrderStatus::Expired | OrderStatus::Rejected => {
-                            state.insert_terminal(cid);
-                            state.remove_triggered(&cid);
-                            state.remove_filled(&cid);
-                        }
-                        _ => {}
-                    }
+                if update_order_report_state(&order_report, state) {
+                    emitter.send_order_status_report(order_report);
                 }
-                emitter.send_order_status_report(order_report);
             }
             ExecutionReport::Fill(fill_report) => {
-                if state.check_and_insert_trade(fill_report.trade_id) {
-                    log::debug!(
-                        "Skipping duplicate fill report: trade_id={}",
-                        fill_report.trade_id
-                    );
-                    continue;
+                if update_fill_report_state(&fill_report, state) {
+                    emitter.send_fill_report(fill_report);
                 }
-
-                if let Some(cid) = fill_report.client_order_id {
-                    state.insert_filled(cid);
-                    state.remove_triggered(&cid);
-                }
-                emitter.send_fill_report(fill_report);
             }
         }
     }
+}
+
+fn dispatch_order_with_fills_report(
+    order_report: OrderStatusReport,
+    fill_report: FillReport,
+    emitter: &ExecutionEventEmitter,
+    state: &WsDispatchState,
+) {
+    if !update_fill_report_state(&fill_report, state) {
+        return;
+    }
+
+    if update_order_report_state(&order_report, state) {
+        let fills = vec![fill_report];
+        emitter.send_order_with_fills(order_report, fills);
+    } else {
+        emitter.send_fill_report(fill_report);
+    }
+}
+
+fn update_order_report_state(order_report: &OrderStatusReport, state: &WsDispatchState) -> bool {
+    if let Some(cid) = order_report.client_order_id {
+        match order_report.order_status {
+            // Guard form reformats awkwardly across multiple lines
+            #[allow(clippy::collapsible_match)]
+            OrderStatus::Accepted => {
+                if state.contains_terminal(&cid)
+                    || state.contains_filled(&cid)
+                    || state.contains_triggered(&cid)
+                {
+                    log::debug!(
+                        "Skipping stale OrderStatusReport(Accepted) \
+                         for {cid} (order already terminal)"
+                    );
+                    return false;
+                }
+
+                if !state.contains_accepted(&cid) {
+                    state.insert_accepted(cid, order_report.venue_order_id);
+                }
+            }
+            OrderStatus::Triggered => {
+                if state.contains_filled(&cid) {
+                    log::debug!(
+                        "Skipping stale OrderStatusReport(Triggered) for {cid} (already filled)"
+                    );
+                    return false;
+                }
+
+                state.insert_triggered(cid);
+            }
+            OrderStatus::Filled => {
+                state.insert_filled(cid);
+                state.insert_terminal(cid);
+                state.remove_triggered(&cid);
+            }
+            OrderStatus::Canceled | OrderStatus::Expired | OrderStatus::Rejected => {
+                state.insert_terminal(cid);
+                state.remove_triggered(&cid);
+                state.remove_filled(&cid);
+            }
+            _ => {}
+        }
+    }
+
+    true
+}
+
+fn update_fill_report_state(fill_report: &FillReport, state: &WsDispatchState) -> bool {
+    if state.check_and_insert_trade(fill_report.trade_id) {
+        log::debug!(
+            "Skipping duplicate fill report: trade_id={}",
+            fill_report.trade_id
+        );
+        return false;
+    }
+
+    if let Some(cid) = fill_report.client_order_id {
+        state.insert_filled(cid);
+        state.remove_triggered(&cid);
+    }
+
+    true
 }
 
 fn emit_send_failed_submit(
@@ -2564,6 +3228,7 @@ fn emit_send_failed_modify(
     emitter: &ExecutionEventEmitter,
     clock: &AtomicTime,
     client_order_id: ClientOrderId,
+    causation_id: Option<UUID4>,
 ) {
     let (CommandFailure::NotSent(reason) | CommandFailure::VenueRejected(reason)) = failure else {
         return;
@@ -2572,14 +3237,27 @@ fn emit_send_failed_modify(
         return;
     };
 
-    emitter.emit_order_modify_rejected_event(
-        ident.strategy_id,
-        ident.instrument_id,
-        client_order_id,
-        None,
-        reason,
-        clock.get_time_ns(),
-    );
+    if matches!(failure, CommandFailure::NotSent(_)) {
+        emitter.emit_order_modify_denied_event(
+            ident.strategy_id,
+            ident.instrument_id,
+            client_order_id,
+            None,
+            reason,
+            clock.get_time_ns(),
+            causation_id,
+        );
+    } else {
+        emitter.emit_order_modify_rejected_event(
+            ident.strategy_id,
+            ident.instrument_id,
+            client_order_id,
+            None,
+            reason,
+            clock.get_time_ns(),
+            causation_id,
+        );
+    }
 }
 
 pub(crate) fn emit_send_failed_cancel(
@@ -2589,6 +3267,7 @@ pub(crate) fn emit_send_failed_cancel(
     clock: &AtomicTime,
     client_order_id: ClientOrderId,
     venue_order_id: Option<VenueOrderId>,
+    causation_id: Option<UUID4>,
 ) {
     let (CommandFailure::NotSent(reason) | CommandFailure::VenueRejected(reason)) = failure else {
         return;
@@ -2603,18 +3282,32 @@ pub(crate) fn emit_send_failed_cancel(
         .map(|(venue_order_id, _)| venue_order_id)
         .or(venue_order_id);
 
-    emitter.emit_order_cancel_rejected_event(
-        ident.strategy_id,
-        ident.instrument_id,
-        client_order_id,
-        venue_order_id,
-        reason,
-        clock.get_time_ns(),
-    );
+    if matches!(failure, CommandFailure::NotSent(_)) {
+        emitter.emit_order_cancel_denied_event(
+            ident.strategy_id,
+            ident.instrument_id,
+            client_order_id,
+            venue_order_id,
+            reason,
+            clock.get_time_ns(),
+            causation_id,
+        );
+    } else {
+        emitter.emit_order_cancel_rejected_event(
+            ident.strategy_id,
+            ident.instrument_id,
+            client_order_id,
+            venue_order_id,
+            reason,
+            clock.get_time_ns(),
+            causation_id,
+        );
+    }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct AlgoCancelContext {
+    pub causation_id: Option<UUID4>,
     pub client_order_id: ClientOrderId,
     pub instrument_id: InstrumentId,
     pub strategy_id: StrategyId,
@@ -2668,6 +3361,7 @@ pub fn emit_algo_cancel_rejections(
                 ctx.venue_order_id,
                 &reason,
                 ts,
+                ctx.causation_id,
             );
         } else {
             log::warn!(
@@ -2714,8 +3408,9 @@ mod tests {
     use nautilus_core::time::get_atomic_clock_realtime;
     use nautilus_model::{
         enums::{AccountType, OrderSide, OrderType, TimeInForce, TriggerType},
+        events::order::spec::OrderUpdatedSpec,
         identifiers::Symbol,
-        instruments::{CryptoPerpetual, CurrencyPair},
+        instruments::CurrencyPair,
         orders::{Order, OrderTestBuilder, stubs::TestOrderEventStubs},
         types::{Price, Quantity},
     };
@@ -2727,6 +3422,7 @@ mod tests {
         common::{
             enums::{OKXInstrumentType, OKXSide, OKXTargetCurrency},
             parse::parse_spread_instrument,
+            testing::create_stub_instrument,
         },
         websocket::{error::OKXWsError, messages::OKXWsFrame},
     };
@@ -2776,21 +3472,7 @@ mod tests {
     }
 
     fn test_algo_instruments() -> AtomicMap<Ustr, InstrumentAny> {
-        let instrument = CryptoPerpetual::builder()
-            .instrument_id(InstrumentId::from("BTC-USDT-SWAP.OKX"))
-            .raw_symbol(Symbol::from("BTC-USDT-SWAP"))
-            .base_currency(Currency::BTC())
-            .quote_currency(Currency::USDT())
-            .settlement_currency(Currency::USDT())
-            .is_inverse(false)
-            .price_precision(2)
-            .size_precision(8)
-            .price_increment(Price::from("0.01"))
-            .size_increment(Quantity::from("0.00000001"))
-            .ts_event(UnixNanos::default())
-            .ts_init(UnixNanos::default())
-            .build()
-            .unwrap();
+        let instrument = create_stub_instrument();
         let instruments = AtomicMap::new();
         instruments.insert(
             Ustr::from("BTC-USDT-SWAP"),
@@ -3038,23 +3720,20 @@ mod tests {
                     panic!("expected terminal amendment and status report, was {events:?}");
                 };
 
-                let expected = OrderUpdated::new(
-                    emitter.trader_id(),
-                    order.strategy_id(),
-                    instrument_id,
-                    cid,
-                    Quantity::from("0.01"),
-                    updated.event_id,
-                    UnixNanos::from(1_781_827_200_123_000_000),
-                    updated.ts_init,
-                    true,
-                    Some(vid),
-                    Some(emitter.account_id()),
-                    Some(Price::from("1.00")),
-                    None,
-                    None,
-                    false,
-                );
+                let expected = OrderUpdatedSpec::builder()
+                    .trader_id(emitter.trader_id())
+                    .strategy_id(order.strategy_id())
+                    .instrument_id(instrument_id)
+                    .client_order_id(cid)
+                    .quantity(Quantity::from("0.01"))
+                    .event_id(updated.event_id)
+                    .ts_event(UnixNanos::from(1_781_827_200_123_000_000))
+                    .ts_init(updated.ts_init)
+                    .reconciliation(true)
+                    .venue_order_id(vid)
+                    .account_id(emitter.account_id())
+                    .price(Price::from("1.00"))
+                    .build();
                 assert_eq!(*updated, expected);
                 assert_eq!(report.order_status, OrderStatus::Filled);
                 assert_eq!(report.quantity, Quantity::from("0.01"));
@@ -3248,6 +3927,11 @@ mod tests {
                 ExecutionEvent::Report(CommonExecutionReport::Fill(fill)) => {
                     assert!(!tracked);
                     assert_eq!(fill.last_qty, Quantity::from(last_qty));
+                }
+                ExecutionEvent::Report(CommonExecutionReport::OrderWithFills(_, fills)) => {
+                    assert!(!tracked);
+                    assert_eq!(fills.len(), 1);
+                    assert_eq!(fills[0].last_qty, Quantity::from(last_qty));
                 }
                 other => panic!("Expected fill before terminal status, was {other:?}"),
             }
@@ -3614,8 +4298,12 @@ mod tests {
         let state = WsDispatchState::default();
         state.track_order_context(context);
 
-        let resolution =
-            state.resolve_or_hold_linked_child(parent, context.identity.instrument_id, &child);
+        let resolution = state.resolve_or_hold_linked_child(
+            parent,
+            context.identity.instrument_id,
+            &child,
+            true,
+        );
 
         assert_eq!(
             resolution,
@@ -3798,10 +4486,15 @@ mod tests {
         assert_eq!(events.len(), 1);
         assert!(matches!(
             &events[0],
-            ExecutionEvent::Report(CommonExecutionReport::Fill(report))
-                if report.client_order_id
+            ExecutionEvent::Report(CommonExecutionReport::OrderWithFills(order, fills))
+                if order.client_order_id
                     == Some(ClientOrderId::new("706620792746729474_0"))
-                    && report.venue_order_id == child_venue_order_id
+                    && order.venue_order_id == child_venue_order_id
+                    && order.order_status == OrderStatus::Filled
+                    && fills.len() == 1
+                    && fills[0].client_order_id
+                        == Some(ClientOrderId::new("706620792746729474_0"))
+                    && fills[0].venue_order_id == child_venue_order_id
         ));
         assert_eq!(
             state.order_venue_binding(client_order_id),
@@ -4449,6 +5142,7 @@ mod tests {
                 code,
                 msg,
                 data,
+                client_order_ids: Vec::new(),
             },
             &emitter,
             &state,
@@ -4518,6 +5212,7 @@ mod tests {
 
     #[rstest]
     fn cancel_send_failure_prefers_current_venue_binding() {
+        let cause = UUID4::new();
         let state = WsDispatchState::default();
         let client_order_id = ClientOrderId::from("O-rebound-cancel");
         let identity = test_algo_context(client_order_id).identity;
@@ -4532,15 +5227,17 @@ mod tests {
             get_atomic_clock_realtime(),
             client_order_id,
             Some(VenueOrderId::from("stale-venue")),
+            Some(cause),
         );
         let events = drain_execution_events(&mut receiver);
 
         assert_eq!(events.len(), 1);
 
-        let ExecutionEvent::Order(OrderEventAny::CancelRejected(event)) = &events[0] else {
+        let ExecutionEvent::Order(OrderEventAny::CancelDenied(event)) = &events[0] else {
             panic!("Expected cancel rejection, received {:?}", events[0]);
         };
 
+        assert_eq!(event.causation_id, Some(cause));
         assert_eq!(event.client_order_id, client_order_id);
         assert_eq!(
             event.venue_order_id,
@@ -4576,6 +5273,11 @@ mod tests {
         let instrument_id = InstrumentId::from("ETH-USDT-SWAP.OKX");
         let strategy_id = StrategyId::from("S-CANCEL-FAILURE");
         let reason = error.to_string();
+        let causes = [UUID4::new(), UUID4::new()];
+        state.pending_command_ids.insert(
+            "cancel-failure".to_string(),
+            client_order_ids.into_iter().zip(causes).collect(),
+        );
 
         for (index, client_order_id) in client_order_ids.into_iter().enumerate() {
             state.order_identities.insert(
@@ -4633,6 +5335,10 @@ mod tests {
         );
 
         let events = drain_execution_events(&mut receiver);
+        assert_eq!(
+            state.pending_command_ids.contains_key("cancel-failure"),
+            ambiguous
+        );
 
         assert_eq!(events.len(), if ambiguous { 0 } else { 2 });
 
@@ -4660,7 +5366,7 @@ mod tests {
                 continue;
             }
 
-            let ExecutionEvent::Order(OrderEventAny::CancelRejected(event)) = &events[index] else {
+            let ExecutionEvent::Order(OrderEventAny::CancelDenied(event)) = &events[index] else {
                 panic!("Expected cancel rejection, received {:?}", events[index]);
             };
 
@@ -4676,8 +5382,64 @@ mod tests {
             assert_eq!(event.reason.as_str(), reason);
             assert_eq!(event.ts_event, UnixNanos::from(123_456));
             assert_eq!(event.ts_init, UnixNanos::from(123_456));
-            assert_eq!(event.causation_id, None);
-            assert!(!event.reconciliation);
+            assert_eq!(event.causation_id, Some(causes[index]));
+        }
+    }
+
+    #[rstest]
+    #[case(false)]
+    #[case(true)]
+    fn modify_send_failures_preserve_request_causation(#[case] reverse: bool) {
+        let state = WsDispatchState::default();
+        let client_order_id = ClientOrderId::from("O-OVERLAPPING-MODIFY");
+        let identity = test_algo_context(client_order_id).identity;
+        state.order_identities.insert(client_order_id, identity);
+        let first = UUID4::new();
+        let second = UUID4::new();
+        state
+            .pending_command_ids
+            .insert("modify-first".to_string(), vec![(client_order_id, first)]);
+        state
+            .pending_command_ids
+            .insert("modify-second".to_string(), vec![(client_order_id, second)]);
+        let (emitter, mut receiver) = test_execution_emitter();
+        let mut requests = [("modify-first", first), ("modify-second", second)];
+        if reverse {
+            requests.reverse();
+        }
+
+        for (index, (request_id, cause)) in requests.into_iter().enumerate() {
+            dispatch_test_message(
+                OKXWsMessage::SendFailed {
+                    request_id: request_id.to_string(),
+                    client_order_ids: vec![client_order_id],
+                    op: Some(OKXWsOperation::AmendOrder),
+                    error: OKXWsError::NoActiveClient,
+                },
+                &emitter,
+                &state,
+                &AtomicMap::new(),
+            );
+
+            let events = drain_execution_events(&mut receiver);
+
+            let [ExecutionEvent::Order(OrderEventAny::ModifyDenied(event))] = events.as_slice()
+            else {
+                panic!("expected one modify denial: {events:?}")
+            };
+
+            assert_eq!(event.client_order_id, client_order_id);
+            assert_eq!(event.strategy_id, identity.strategy_id);
+            assert_eq!(event.instrument_id, identity.instrument_id);
+            assert_eq!(event.trader_id, TraderId::from("TRADER-001"));
+            assert_eq!(event.account_id, Some(AccountId::from("OKX-001")));
+            assert_eq!(event.venue_order_id, None);
+            assert_eq!(
+                event.reason.as_str(),
+                OKXWsError::NoActiveClient.to_string()
+            );
+            assert_eq!(event.causation_id, Some(cause));
+            assert_eq!(state.pending_command_ids.len(), 1 - index);
         }
     }
 

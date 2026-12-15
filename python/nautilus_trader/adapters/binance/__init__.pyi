@@ -50,7 +50,6 @@ BINANCE_VENUE: model.Venue
 
 @typing.final
 class BinanceBar:
-    def __hash__(self) -> int: ...
     @property
     def bar_type(self) -> model.BarType: ...
     @property
@@ -75,6 +74,7 @@ class BinanceBar:
     def ts_event(self) -> int: ...
     @property
     def ts_init(self) -> int: ...
+    def __hash__(self) -> int: ...
     @staticmethod
     def from_dict(values: dict) -> BinanceBar: ...
     def to_dict(self) -> typing.Any: ...
@@ -92,9 +92,11 @@ class BinanceDataClientConfig:
     @property
     def spot_market_data_mode(self) -> BinanceSpotMarketDataMode: ...
     @property
+    def use_usdm_raw_trades(self) -> bool: ...
+    @property
     def instrument_provider(self) -> BinanceInstrumentProviderConfig: ...
     @property
-    def instrument_refresh_interval_secs(self) -> int: ...
+    def update_instruments_interval_mins(self) -> int: ...
     @property
     def instrument_status_poll_secs(self) -> int: ...
     @property
@@ -111,8 +113,10 @@ class BinanceDataClientConfig:
     def us(self) -> bool: ...
     @property
     def transport_backend(self) -> network.TransportBackend: ...
-    def __init__(
-        self,
+    @property
+    def has_proxy_url(self) -> bool: ...
+    def __new__(
+        cls,
         product_type: BinanceProductType | None = None,
         environment: BinanceEnvironment | None = None,
         base_url_http: str | None = None,
@@ -121,7 +125,7 @@ class BinanceDataClientConfig:
         api_secret: str | None = None,
         spot_market_data_mode: BinanceSpotMarketDataMode | None = None,
         instrument_provider: BinanceInstrumentProviderConfig | None = None,
-        instrument_refresh_interval_secs: int | None = None,
+        update_instruments_interval_mins: int | None = None,
         instrument_status_poll_secs: int | None = None,
         proxy_url: str | None = None,
         recv_window_ms: int | None = None,
@@ -131,13 +135,12 @@ class BinanceDataClientConfig:
         retry_delay_initial_ms: int | None = None,
         retry_delay_max_ms: int | None = None,
         book_snapshot_timeout_secs: int | None = None,
-    ) -> None: ...
-    @property
-    def has_proxy_url(self) -> bool: ...
+        use_usdm_raw_trades: bool = False,
+    ) -> BinanceDataClientConfig: ...
 
 @typing.final
 class BinanceDataClientFactory:
-    def __init__(self) -> None: ...
+    def __new__(cls) -> BinanceDataClientFactory: ...
     def name(self) -> str: ...
 
 @typing.final
@@ -161,7 +164,7 @@ class BinanceExecutionClientConfig:
     @property
     def instrument_provider(self) -> BinanceInstrumentProviderConfig: ...
     @property
-    def instrument_refresh_interval_secs(self) -> int: ...
+    def update_instruments_interval_mins(self) -> int: ...
     @property
     def use_gtd(self) -> bool: ...
     @property
@@ -192,8 +195,10 @@ class BinanceExecutionClientConfig:
     def bnfcr_currency(self) -> model.Currency: ...
     @property
     def transport_backend(self) -> network.TransportBackend: ...
-    def __init__(
-        self,
+    @property
+    def has_proxy_url(self) -> bool: ...
+    def __new__(
+        cls,
         account_id: model.AccountId,
         product_type: BinanceProductType | None = None,
         environment: BinanceEnvironment | None = None,
@@ -203,7 +208,7 @@ class BinanceExecutionClientConfig:
         use_ws_trading: bool = True,
         ws_trading_setup_timeout_ms: int | None = None,
         instrument_provider: BinanceInstrumentProviderConfig | None = None,
-        instrument_refresh_interval_secs: int | None = None,
+        update_instruments_interval_mins: int | None = None,
         use_gtd: bool = True,
         use_position_ids: bool = True,
         oms_type: model.OmsType | None = None,
@@ -222,13 +227,11 @@ class BinanceExecutionClientConfig:
         max_retries: int | None = None,
         retry_delay_initial_ms: int | None = None,
         retry_delay_max_ms: int | None = None,
-    ) -> None: ...
-    @property
-    def has_proxy_url(self) -> bool: ...
+    ) -> BinanceExecutionClientConfig: ...
 
 @typing.final
 class BinanceExecutionClientFactory:
-    def __init__(self) -> None: ...
+    def __new__(cls) -> BinanceExecutionClientFactory: ...
     def name(self) -> str: ...
 
 @typing.final
@@ -406,15 +409,6 @@ class BinanceFuturesTicker:
 
 @typing.final
 class BinanceInstrumentProviderConfig:
-    def __init__(
-        self,
-        load_all: bool = True,
-        load_ids: typing.Sequence[str] | None = None,
-        filters: typing.Mapping[str, typing.Any] | None = None,
-        filter_callable: str | None = None,
-        log_warnings: bool = True,
-        query_commission_rates: bool = False,
-    ) -> None: ...
     @property
     def load_all(self) -> bool: ...
     @property
@@ -427,6 +421,15 @@ class BinanceInstrumentProviderConfig:
     def log_warnings(self) -> bool: ...
     @property
     def query_commission_rates(self) -> bool: ...
+    def __new__(
+        cls,
+        load_all: bool = True,
+        load_ids: typing.Sequence[str] | None = None,
+        filters: typing.Mapping[str, typing.Any] | None = None,
+        filter_callable: str | None = None,
+        log_warnings: bool = True,
+        query_commission_rates: bool = False,
+    ) -> BinanceInstrumentProviderConfig: ...
 
 @typing.final
 class BinanceSpotTicker:
@@ -509,9 +512,9 @@ class BinanceSpotMarketDataMode(enum.Enum):
     Sbe = ...
     Json = ...
 
-def get_binance_arrow_schema_map(cls: type) -> typing.Any: ...
 def decode_binance_futures_client_order_id(encoded: str) -> str: ...
 def decode_binance_spot_client_order_id(encoded: str) -> str: ...
+def get_binance_arrow_schema_map(cls: type) -> typing.Any: ...
 def load_binance_order_book_deltas(
     file_path: str | os.PathLike | pathlib.Path, nrows: int | None = None
 ) -> pd.DataFrame: ...

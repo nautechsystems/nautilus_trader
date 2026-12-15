@@ -1,172 +1,147 @@
 # Delta-Neutral Volatility
 
-Short volatility hedger for externally held OTM strangles, with delta hedging
-via the underlying perpetual swap.
+`DeltaNeutralVol` tracks a short strangle and hedges its net delta with a perpetual. Start with the
+[public market data tutorial](../../../../../../docs/tutorials/delta_neutral_options.md) for Bybit, Derive,
+OKX, or Deribit. The four example nodes disable execution and entry by default. **The Rust builder and
+Python constructor default to `enter_strangle=true`.** Set it to `false` to hedge existing positions
+without selling new options.
 
-## Strategy overview
+## Strategy lifecycle
 
-The strategy assumes an out-of-the-money call and an out-of-the-money put on
-the same underlying and expiry (a short strangle) already exist in the
-account. The combined position starts near delta-neutral because the call
-and put deltas roughly offset. As the underlying moves, the net delta drifts
-away from zero. The strategy monitors this drift and rehedges by trading the
-underlying perpetual swap whenever the portfolio delta exceeds a
-configurable threshold.
+1. Match the hedge venue and settlement currency, the configured underlying, and the optional symbol filter.
+   Subscribe to Black-Scholes Greeks for the nearest unexpired series and quotes for the hedge.
+1. Every 10 seconds, check the venue and receipt timestamps and skip Greeks older than 10 seconds.
+   If the series expires before selection, subscribe to the next matching series.
+1. Select the out-of-the-money call and put closest to their signed delta targets. Wait if the call strike
+   does not exceed the put strike. Unsubscribe from the other candidates.
+1. Load cached open positions on both options and the configured perpetual, including external positions.
+   The strategy keeps these strikes until it stops.
+1. Subscribe to option quotes if entry is enabled. Wait for both legs to publish new Greeks. With both legs
+   flat and no open or in-flight orders on them, price both limits before submitting either. One leg may
+   fill alone. The strategy does not resubmit rejected or canceled entries during the same run.
+1. On each selected Greeks update and timer tick, hedge if absolute delta exceeds the threshold and the
+   strategy has no pending or open hedge order. The timer uses the last known deltas. At expiry, stop
+   submitting new hedges.
+1. On stop, unsubscribe and request cancellation of the strategy's outstanding orders. Positions stay open.
 
-### Entry
+### Entry prices
 
-On startup the strategy:
+- **IV mode** is the default. Orders carry `mark_iv - entry_iv_offset` under `iv_param_key`. The local
+  limit price uses the positive ask or a Black-Scholes estimate at the entry IV.
+- **Premium mode** applies `entry_premium_offset_ticks` to the ask or an estimate based on ask IV or
+  mark IV. Orders carry no IV parameter.
 
-1. Queries the instrument cache for all options matching the configured
-   `option_family` (e.g. `BTC-USD`).
-2. Filters to the nearest expiry (or a specific expiry via `expiry_filter`).
-3. Selects a call and put using a strike-percentile heuristic derived from
-   `target_call_delta` and `target_put_delta`.
-4. Hydrates any existing positions from the cache (reconciliation may have
-   loaded them from a previous session).
-5. Subscribes to venue-provided Greeks for both legs and quotes for the
-   hedge instrument.
-6. Waits for Greeks from both option legs before enabling rehedging.
+The model uses zero rates and converts inverse premiums to the underlying currency. The strategy rounds
+sell prices up to the tick grid, applies any premium offset, and waits if either price is nonpositive.
 
-When `enter_strangle` is `true` (the default) and no option positions exist,
-the strategy places SELL limit orders for both legs once the first Greeks
-updates arrive. Orders are priced in implied volatility (`px_vol`) at the
-mark IV minus `entry_iv_offset`. An offset of 0.0 sells at mark; a positive
-offset (e.g. 0.02) sells 2 vol points below mark for faster fills.
+### Exposure
 
-Set `entry_premium_offset_ticks` to use explicit option premium prices
-instead of IV params. In that mode the strategy subscribes to quotes for both
-option legs and sells at the current ask plus the configured tick offset. If
-the quote side is empty, it computes a premium from the venue IV fields.
-
-When `enter_strangle` is `false` the strategy operates as a delta hedger
-for positions entered externally or carried forward from a previous session.
-
-### Rehedging
-
-The strategy rehedges on two triggers:
-
-- **Greeks update**: every time `on_option_greeks` fires, the strategy
-  recomputes portfolio delta and submits a hedge if the threshold is
-  breached. Rehedging starts only after both option legs have produced a
-  Greeks update.
-- **Periodic timer**: a safety net that checks portfolio delta on a fixed
-  interval (`rehedge_interval_secs`), catching cases where greeks updates
-  stop arriving.
-
-A `hedge_pending` guard prevents duplicate hedge submissions while a prior
-hedge order is still in flight.
-
-### Position tracking
-
-Positions are tracked via `on_order_filled`. Each fill on the hedge
-instrument, call leg, or put leg updates the corresponding position field.
-Portfolio delta is computed as:
-
-```
-portfolio_delta = call_delta * call_position
-                + put_delta * put_position
-                + hedge_position
+```text
+option_delta = signed_quantity * multiplier * delta
+hedge_delta_per_unit = multiplier                    (linear)
+hedge_delta_per_unit = multiplier / midpoint         (inverse)
+net_delta = call_delta + put_delta + signed_hedge_quantity * hedge_delta_per_unit
 ```
 
-### Exit
+Positive net delta calls for selling the hedge. Negative net delta calls for buying it. Divide the
+absolute exposure by the hedge delta per unit, round to the nearest size increment, and skip zero or
+below-minimum orders. Inverse hedging requires a positive two-sided quote.
 
-On stop the strategy cancels open hedge orders and unsubscribes from all
-data feeds. It leaves live positions unchanged.
+After loading positions, the strategy tracks its own fills. On `OrderFillVoided` it adjusts the corresponding
+position by the change in the cached order's filled quantity, excluding fills recorded after the void
+until their callbacks run. Later external fills do not update these balances.
+
+Use a dedicated account. Restarting can select different options and leave previous legs outside the hedge.
+The strategy does not roll or unwind positions. Short gamma, volatility changes, stale data, and limited
+liquidity can cause losses even when the measured delta is near zero.
 
 ## Configuration
 
-| Parameter                    | Type             | Default    | Description                                     |
-| ---------------------------- | ---------------- | ---------- | ----------------------------------------------- |
-| `option_family`              | `String`         | *required* | Option family filter, e.g. `BTC-USD`.           |
-| `hedge_instrument_id`        | `InstrumentId`   | *required* | Underlying hedge instrument.                    |
-| `client_id`                  | `ClientId`       | *required* | Data and execution client identifier.           |
-| `target_call_delta`          | `f64`            | `0.20`     | Startup call strike heuristic target.           |
-| `target_put_delta`           | `f64`            | `-0.20`    | Startup put strike heuristic target.            |
-| `contracts`                  | `u64`            | `1`        | Number of option contracts per leg.             |
-| `rehedge_delta_threshold`    | `f64`            | `0.5`      | Absolute portfolio delta that triggers a hedge. |
-| `rehedge_interval_secs`      | `u64`            | `30`       | Periodic rehedge timer interval in seconds.     |
-| `expiry_filter`              | `Option<String>` | `None`     | Restrict to a specific expiry, e.g. `260327`.   |
-| `enter_strangle`             | `bool`           | `true`     | Place strangle entry orders.                    |
-| `entry_iv_offset`            | `f64`            | `0.0`      | Vol points subtracted from mark IV.             |
-| `entry_time_in_force`        | `TimeInForce`    | `Gtc`      | Time-in-force for strangle entry orders.        |
-| `entry_premium_offset_ticks` | `Option<i32>`    | `None`     | Ticks above ask for explicit premium entry.     |
+The table lists the strategy builder defaults. Use a positive timer interval and a finite, nonnegative
+delta threshold. Entry requires a positive quantity per leg.
+Bybit sets `iv_param_key` to `"order_iv"`. Derive and Deribit set `entry_premium_offset_ticks` to one.
+OKX uses a threshold of 0.005 BTC and disables hyphens in client order IDs. On OKX, use a dedicated
+node or request only Black-Scholes Greeks on the first subscription for each shared instrument.
+Price-adjusted updates can overwrite Black-Scholes Greeks in the shared cache.
 
-### Inherited from `StrategyConfig`
+| Parameter                    | Type             | Default    | Description                                  |
+| ---------------------------- | ---------------- | ---------- | -------------------------------------------- |
+| `option_family`              | `String`         | *required* | Underlying code, e.g. `BTC`.                 |
+| `hedge_instrument_id`        | `InstrumentId`   | *required* | Perpetual instrument.                        |
+| `client_id`                  | `ClientId`       | *required* | Data and execution client.                   |
+| `target_call_delta`          | `f64`            | `0.20`     | Target call delta.                           |
+| `target_put_delta`           | `f64`            | `-0.20`    | Target put delta.                            |
+| `contracts`                  | `u64`            | `1`        | Option quantity per leg.                     |
+| `rehedge_delta_threshold`    | `f64`            | `0.5`      | Absolute delta in underlying units.          |
+| `rehedge_interval_secs`      | `u64`            | `30`       | Periodic check interval in seconds.          |
+| `expiry_filter`              | `Option<String>` | `None`     | Substring of the instrument symbol.          |
+| `enter_strangle`             | `bool`           | `true`     | Submit new option orders when flat.          |
+| `entry_iv_offset`            | `f64`            | `0.0`      | IV to subtract, e.g. `0.02` for two points.  |
+| `entry_time_in_force`        | `TimeInForce`    | `Gtc`      | Entry order time in force.                   |
+| `entry_premium_offset_ticks` | `Option<i32>`    | `None`     | Set for premium entry without IV params.     |
+| `iv_param_key`               | `String`         | `"px_vol"` | OKX uses `px_vol` and Bybit uses `order_iv`. |
 
-The `base` field carries the standard strategy configuration. The most
-relevant fields:
-
-- `strategy_id`: defaults to `DELTA_NEUTRAL_VOL-001`.
-- `order_id_tag`: defaults to `001`. Set to a unique value when running
-  multiple instances.
-- `use_uuid_client_order_ids`: set to `true` to avoid ID collisions across
-  restarts.
-
-## Risk considerations
-
-- **Gamma risk**: a short strangle has negative gamma. Large underlying
-  moves increase the delta exposure faster than the rehedge timer can
-  respond. Tighten `rehedge_delta_threshold` and reduce
-  `rehedge_interval_secs` for faster response, at the cost of higher
-  transaction costs.
-- **Vega risk**: a spike in implied volatility increases the mark-to-market
-  loss on the short options. The strategy does not manage vega exposure
-  directly.
-- **Lifecycle risk**: stopping the strategy disables further hedge updates.
-  It does not unwind either the options or the hedge. Any exit must be
-  managed separately.
-- **Liquidity**: OTM options on crypto venues can have wide spreads and
-  empty bid/ask arrays. The adapter's `QuoteCache` handles partial BBO
-  updates, and hedge quality can degrade when the market gaps or the hedge
-  instrument trades in coarse size increments.
-- **Contract multipliers**: the portfolio delta computation uses raw
-  contract counts. For instruments with non-unit multipliers (OKX inverse
-  options), the hedge quantity may need scaling by the contract value.
-  A production deployment should account for this.
+`base` carries `StrategyConfig`. Its default strategy ID is `DELTA_NEUTRAL_VOL-001` and its order ID tag
+is `001`. Use distinct IDs and tags for multiple instances. In Rust, set `base.use_uuid_client_order_ids`
+to `true` to avoid generated client order ID collisions across restarts.
 
 ## Rust usage
 
+Load BTC options and linear products on the Bybit node. These examples target 25-delta options and
+check a 0.3 BTC threshold every 15 seconds and on Greeks updates. They leave entry off. Existing
+exposure can still trigger hedges if the node has an execution client. The quantity and IV offset apply
+only if you enable entry.
+
+The examples use the nearest expiry. To target a specific date, replace `None` with a live symbol
+substring. For the captured Bybit sample, use `Some("15DEC26".to_string())` in Rust or `"15DEC26"` in Python.
+
 ```rust
-use nautilus_trading::examples::strategies::{DeltaNeutralVol, DeltaNeutralVolConfig};
+use nautilus_model::identifiers::{ClientId, InstrumentId};
+use nautilus_trading::examples::strategies::delta_neutral_vol::{
+    DeltaNeutralVol, DeltaNeutralVolConfig,
+};
 
 let config = DeltaNeutralVolConfig::builder()
-    .option_family("BTC-USD".to_string())
-    .hedge_instrument_id(InstrumentId::from("BTC-USD-SWAP.OKX"))
-    .client_id(ClientId::new("OKX"))
+    .option_family("BTC".to_string())
+    .hedge_instrument_id(InstrumentId::from("BTCUSDT-LINEAR.BYBIT"))
+    .client_id(ClientId::new("BYBIT"))
     .target_call_delta(0.25)
     .target_put_delta(-0.25)
     .contracts(5)
     .rehedge_delta_threshold(0.3)
     .rehedge_interval_secs(15)
-    .expiry_filter("260627".to_string())
-    .entry_iv_offset(0.02) // Sell 2 vol points below mark
+    .maybe_expiry_filter(None)
+    .enter_strangle(false)
+    .entry_iv_offset(0.02)
+    .iv_param_key("order_iv".to_string())
     .build();
 
-let strategy = DeltaNeutralVol::new(config);
-node.add_strategy(strategy)?;
+node.add_strategy(DeltaNeutralVol::new(config))?;
 ```
 
 ## Python usage (v2)
 
-Pass the config to `add_builtin_strategy` on a `LiveNode` or
-`BacktestEngine`. Python provides the configuration; the strategy
-runs entirely in Rust.
+Pass the equivalent configuration to `add_builtin_strategy` on a `LiveNode` or `BacktestEngine`.
+The strategy runs in Rust.
 
 ```python
+from nautilus_trader.model import ClientId
+from nautilus_trader.model import InstrumentId
 from nautilus_trader.trading import DeltaNeutralVolConfig
 
 config = DeltaNeutralVolConfig(
-    option_family="BTC-USD",
-    hedge_instrument_id=InstrumentId.from_str("BTC-USD-SWAP.OKX"),
-    client_id=ClientId("OKX"),
+    option_family="BTC",
+    hedge_instrument_id=InstrumentId.from_str("BTCUSDT-LINEAR.BYBIT"),
+    client_id=ClientId("BYBIT"),
     target_call_delta=0.25,
     target_put_delta=-0.25,
     contracts=5,
     rehedge_delta_threshold=0.3,
     rehedge_interval_secs=15,
-    expiry_filter="260627",
-    entry_iv_offset=0.02,  # Sell 2 vol points below mark
+    expiry_filter=None,
+    enter_strangle=False,
+    entry_iv_offset=0.02,
+    iv_param_key="order_iv",
 )
 
 node.add_builtin_strategy("DeltaNeutralVol", config)

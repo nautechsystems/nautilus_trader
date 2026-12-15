@@ -29,40 +29,40 @@ use crate::{
     runner::SystemChannel,
 };
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl SystemChannel {
     const fn __hash__(&self) -> isize {
         *self as isize
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl QueueCondition {
     const fn __hash__(&self) -> isize {
         *self as isize
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl QueueState {
     const fn __hash__(&self) -> isize {
         *self as isize
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl SocketState {
     const fn __hash__(&self) -> isize {
         *self as isize
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl ReconnectSocket {
     /// Command requesting reconnect of one socket endpoint owned by one client.
     #[new]
@@ -113,8 +113,8 @@ impl ReconnectSocket {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl QueueStateChanged {
     /// Represents an event where a runner queue pressure condition has changed.
     #[new]
@@ -210,8 +210,8 @@ impl QueueStateChanged {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl SocketStateChanged {
     /// Represents an event where a socket transport state has changed.
     #[new]

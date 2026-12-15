@@ -268,6 +268,7 @@ impl PartialEq for TrailingStopLimitOrder {
 
 impl Deref for TrailingStopLimitOrder {
     type Target = OrderCore;
+
     fn deref(&self) -> &Self::Target {
         &self.core
     }
@@ -283,6 +284,7 @@ impl Order for TrailingStopLimitOrder {
     fn activation_price(&self) -> Option<Price> {
         self.activation_price
     }
+
     fn into_any(self) -> OrderAny {
         OrderAny::TrailingStopLimit(self)
     }
@@ -493,6 +495,14 @@ impl Order for TrailingStopLimitOrder {
         self.ts_last
     }
 
+    fn has_pending_update_command(&self) -> bool {
+        self.core.has_pending_update_command()
+    }
+
+    fn has_pending_cancel_command(&self) -> bool {
+        self.core.has_pending_cancel_command()
+    }
+
     fn events(&self) -> Vec<&OrderEventAny> {
         self.events.iter().collect()
     }
@@ -553,6 +563,7 @@ impl Order for TrailingStopLimitOrder {
         if event.trigger_price.is_some() {
             self.trigger_price = event.trigger_price;
         }
+
         self.core.apply_updated_quantity(event.quantity);
     }
 
@@ -632,6 +643,7 @@ impl TryFrom<OrderInitialized> for TrailingStopLimitOrder {
                         "`trigger_type` is required for `TrailingStopLimitOrder` initialization"
                             .to_string(),
                 })?;
+
         let limit_offset =
             event
                 .limit_offset
@@ -640,6 +652,7 @@ impl TryFrom<OrderInitialized> for TrailingStopLimitOrder {
                         "`limit_offset` is required for `TrailingStopLimitOrder` initialization"
                             .to_string(),
                 })?;
+
         let trailing_offset =
             event
                 .trailing_offset
@@ -648,6 +661,7 @@ impl TryFrom<OrderInitialized> for TrailingStopLimitOrder {
                         "`trailing_offset` is required for `TrailingStopLimitOrder` initialization"
                             .to_string(),
                 })?;
+
         let trailing_offset_type =
             event
                 .trailing_offset_type
@@ -658,7 +672,8 @@ impl TryFrom<OrderInitialized> for TrailingStopLimitOrder {
                         .to_string(),
             }
                 })?;
-        Self::new_checked(
+
+        let mut order = Self::new_checked(
             event.trader_id,
             event.strategy_id,
             event.instrument_id,
@@ -690,7 +705,9 @@ impl TryFrom<OrderInitialized> for TrailingStopLimitOrder {
             event.tags,
             event.event_id,
             event.ts_event,
-        )
+        )?;
+        order.set_init_metadata(event.reconciliation, event.causation_id, event.ts_init);
+        Ok(order)
     }
 }
 

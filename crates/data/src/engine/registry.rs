@@ -30,7 +30,8 @@ impl DataEngine {
     /// # Panics
     ///
     /// Panics if a client with the same client ID has already been registered.
-    pub fn register_client(&mut self, client: DataClientAdapter, routing: Option<Venue>) {
+    pub fn register_client(&mut self, mut client: DataClientAdapter, routing: Option<Venue>) {
+        client.is_stopped = self.is_stopped;
         let client_id = client.client_id();
 
         check_key_not_in_map(&client_id, &self.clients, "client_id", "clients").expect(FAILED);
@@ -40,7 +41,10 @@ impl DataEngine {
             log::debug!("Set client {client_id} routing for {routing}");
         }
 
-        if client.venue.is_none() && self.default_client_id.is_none() {
+        if client.venue.is_none()
+            && self.default_client_id.is_none()
+            && client.get_client().allows_implicit_default_routing()
+        {
             self.default_client_id = Some(client_id);
             log::debug!("Registered client {client_id} for default routing");
         }
@@ -49,14 +53,14 @@ impl DataEngine {
         log::debug!("Registered client {client_id}");
     }
 
-    /// Deregisters the client for the `client_id`.
+    /// Deregisters the client for the `client_id`, releasing its option-chain ownership first.
     ///
     /// # Panics
     ///
     /// Panics if the client ID has not been registered.
     pub fn deregister_client(&mut self, client_id: &ClientId) {
         check_key_in_map(client_id, &self.clients, "client_id", "clients").expect(FAILED);
-
+        self.unsubscribe_option_chains_for_client(*client_id);
         if self.default_client_id.as_ref() == Some(client_id) {
             self.default_client_id = None;
         }
@@ -76,7 +80,8 @@ impl DataEngine {
     /// # Panics
     ///
     /// Panics if a default client has already been registered.
-    pub fn register_default_client(&mut self, client: DataClientAdapter) {
+    pub fn register_default_client(&mut self, mut client: DataClientAdapter) {
+        client.is_stopped = self.is_stopped;
         check_predicate_true(
             self.default_client_id.is_none(),
             "default client already registered",
@@ -84,6 +89,10 @@ impl DataEngine {
         .expect(FAILED);
 
         let client_id = client.client_id();
+        if self.clients.contains_key(&client_id) {
+            self.unsubscribe_option_chains_for_client(client_id);
+        }
+
         self.clients.insert(client_id, client);
         self.default_client_id = Some(client_id);
         log::debug!("Registered default client {client_id}");

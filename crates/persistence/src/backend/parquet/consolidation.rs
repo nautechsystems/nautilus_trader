@@ -20,6 +20,8 @@
     reason = "consolidation operations forward catalog/storage errors and operate on validated batches"
 )]
 
+use std::collections::BTreeMap;
+
 use ahash::AHashSet;
 use arrow::record_batch::RecordBatch;
 use nautilus_core::{ClosedInterval, UnixNanos, string::conversions::to_snake_case};
@@ -30,13 +32,13 @@ use nautilus_model::data::{
 use nautilus_serialization::arrow::{
     DecodeTypedFromRecordBatch, EncodeToRecordBatch, catalog_identifier_from_metadata,
 };
-use object_store::path::Path as ObjectPath;
+use object_store::{Error as ObjectStoreError, path::Path as ObjectPath};
 
 use crate::{
     backend::parquet::{
         catalog::ParquetDataCatalog,
         intervals::{are_intervals_contiguous, are_intervals_disjoint},
-        io::combine_parquet_files_from_object_store,
+        io::consolidate_parquet_files_from_object_store,
         paths::{
             extract_path_components, make_object_store_path, normalize_path_separators,
             parse_filename_timestamps, timestamps_to_filename,
@@ -46,11 +48,11 @@ use crate::{
         CatalogDataType, HasCatalogDataType, parquet_catalog_data_type_path_prefixes,
         parquet_data_path_prefix,
     },
-    common::coverage::merge_closed_intervals,
+    common::{coverage::merge_closed_intervals, storage::CatalogReadError},
 };
 
 /// Information about a consolidation query to be executed.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct ConsolidationQuery {
     /// Start timestamp for the query range (inclusive, in nanoseconds).
     pub query_start: u64,
@@ -95,13 +97,9 @@ impl ParquetDataCatalog {
     /// use nautilus_core::UnixNanos;
     /// use nautilus_persistence::backend::parquet::catalog::ParquetDataCatalog;
     ///
-    /// let mut catalog = ParquetDataCatalog::new(
-    ///     std::path::Path::new("/tmp/nautilus_data"),
-    ///     None,
-    ///     None,
-    ///     None,
-    ///     None,
-    /// );
+    /// let mut catalog = ParquetDataCatalog::builder()
+    ///     .uri("/tmp/nautilus_data")
+    ///     .build()?;
     ///
     /// // Consolidate all files in the catalog
     /// catalog.consolidate_catalog(None, None, None, None)?;
@@ -139,9 +137,8 @@ impl ParquetDataCatalog {
 
     /// Consolidates data files for a specific data type and identifier.
     ///
-    /// This method consolidates Parquet files within a specific directory (defined by data type
-    /// and optional identifier) by merging multiple files into a single file. This improves
-    /// query performance and can reduce storage overhead.
+    /// This method selects directories by data type and optional identifier, then merges files
+    /// within each directory. It preserves identifier partitions while reducing file count.
     ///
     /// # Parameters
     ///
@@ -169,13 +166,9 @@ impl ParquetDataCatalog {
     /// use nautilus_model::data::NautilusDataType;
     /// use nautilus_persistence::backend::parquet::catalog::ParquetDataCatalog;
     ///
-    /// let mut catalog = ParquetDataCatalog::new(
-    ///     std::path::Path::new("/tmp/nautilus_data"),
-    ///     None,
-    ///     None,
-    ///     None,
-    ///     None,
-    /// );
+    /// let mut catalog = ParquetDataCatalog::builder()
+    ///     .uri("/tmp/nautilus_data")
+    ///     .build()?;
     ///
     /// // Consolidate all quote files for a specific instrument
     /// catalog.consolidate_data(
@@ -297,11 +290,11 @@ impl ParquetDataCatalog {
     ///
     /// # Behavior
     ///
-    /// - Skips consolidation if directory contains 1 or fewer files.
+    /// - Skips directories containing 1 or fewer files.
     /// - Filters files by timestamp range if start/end are specified.
-    /// - Sorts intervals by start timestamp before consolidation.
+    /// - Sorts files by interval bounds and path before consolidation.
     /// - Creates a new file spanning the entire time range of input files.
-    /// - Validates interval disjointness after consolidation (if enabled).
+    /// - Validates interval disjointness and contiguity before merging (if enabled).
     ///
     /// # Errors
     ///
@@ -318,8 +311,39 @@ impl ParquetDataCatalog {
         ensure_contiguous_files: Option<bool>,
         deduplicate: Option<bool>,
     ) -> anyhow::Result<()> {
+        self.recover_consolidation(&self.to_object_path(directory)?)?;
         let parquet_files = self.list_parquet_files(directory)?;
+        let mut directories = BTreeMap::<ObjectPath, Vec<String>>::new();
 
+        for file in parquet_files {
+            let path = self.to_object_path_parsed(&file)?;
+            let directory = path.parent().unwrap_or_default();
+            directories.entry(directory).or_default().push(file);
+        }
+
+        for (directory, files) in directories {
+            self.consolidate_files(
+                &directory,
+                files,
+                start,
+                end,
+                ensure_contiguous_files,
+                deduplicate,
+            )?;
+        }
+
+        Ok(())
+    }
+
+    fn consolidate_files(
+        &self,
+        directory: &ObjectPath,
+        parquet_files: Vec<String>,
+        start: Option<UnixNanos>,
+        end: Option<UnixNanos>,
+        ensure_contiguous_files: Option<bool>,
+        deduplicate: Option<bool>,
+    ) -> anyhow::Result<()> {
         if parquet_files.len() <= 1 {
             return Ok(());
         }
@@ -338,15 +362,24 @@ impl ParquetDataCatalog {
             }
         }
 
-        files_to_consolidate.sort_by_key(|&(_, (interval_start, _))| interval_start);
+        files_to_consolidate.sort_by(|(path_a, interval_a), (path_b, interval_b)| {
+            interval_a.cmp(interval_b).then_with(|| path_a.cmp(path_b))
+        });
+
         let intervals: Vec<(u64, u64)> = files_to_consolidate
             .iter()
             .map(|&(_, interval)| interval)
             .collect();
 
-        // Validate disjointness before merging so source files are left untouched on failure
-        if ensure_contiguous_files.unwrap_or(true) && !are_intervals_disjoint(&intervals) {
-            anyhow::bail!("Intervals are not disjoint before consolidating a directory");
+        if ensure_contiguous_files.unwrap_or(true) {
+            anyhow::ensure!(
+                are_intervals_disjoint(&intervals),
+                "Intervals are not disjoint before consolidating a directory"
+            );
+            anyhow::ensure!(
+                are_intervals_contiguous(&intervals),
+                "Intervals are not contiguous before consolidating a directory"
+            );
         }
 
         let Some(last_end) = intervals.iter().map(|interval| interval.1).max() else {
@@ -355,7 +388,7 @@ impl ParquetDataCatalog {
 
         let file_name =
             timestamps_to_filename(UnixNanos::from(intervals[0].0), UnixNanos::from(last_end));
-        let path = make_object_store_path(directory, [&file_name]);
+        let path = directory.clone().join(file_name);
 
         let object_paths = files_to_consolidate
             .iter()
@@ -363,10 +396,10 @@ impl ParquetDataCatalog {
             .collect::<anyhow::Result<Vec<_>>>()?;
 
         self.execute_async(|| async {
-            combine_parquet_files_from_object_store(
+            consolidate_parquet_files_from_object_store(
                 self.object_store.clone(),
                 object_paths,
-                &ObjectPath::from(path),
+                &path,
                 Some(self.compression),
                 Some(self.max_row_group_size),
                 deduplicate,
@@ -424,13 +457,9 @@ impl ParquetDataCatalog {
     /// use nautilus_core::UnixNanos;
     /// use nautilus_persistence::backend::parquet::catalog::ParquetDataCatalog;
     ///
-    /// let mut catalog = ParquetDataCatalog::new(
-    ///     std::path::Path::new("/tmp/nautilus_data"),
-    ///     None,
-    ///     None,
-    ///     None,
-    ///     None,
-    /// );
+    /// let mut catalog = ParquetDataCatalog::builder()
+    ///     .uri("/tmp/nautilus_data")
+    ///     .build()?;
     ///
     /// // Consolidate all files in the catalog by 1-day periods
     /// catalog.consolidate_catalog_by_period(
@@ -586,13 +615,9 @@ impl ParquetDataCatalog {
     /// use nautilus_model::data::NautilusDataType;
     /// use nautilus_persistence::backend::parquet::catalog::ParquetDataCatalog;
     ///
-    /// let mut catalog = ParquetDataCatalog::new(
-    ///     std::path::Path::new("/tmp/nautilus_data"),
-    ///     None,
-    ///     None,
-    ///     None,
-    ///     None,
-    /// );
+    /// let mut catalog = ParquetDataCatalog::builder()
+    ///     .uri("/tmp/nautilus_data")
+    ///     .build()?;
     ///
     /// // Consolidate all quote files by 1-day periods
     /// catalog.consolidate_data_by_period(
@@ -1042,14 +1067,15 @@ impl ParquetDataCatalog {
         // Use optimize_file_loading=false to match Python behavior:
         // During consolidation, we want to read only the specific files being consolidated,
         // not the entire directory. This ensures precise file control during consolidation.
-        self.query::<T>(
-            instrument_ids,
-            Some(UnixNanos::from(query_info.query_start)),
-            Some(UnixNanos::from(query_info.query_end)),
-            None,
-            Some(files.to_vec()),
-            false, // optimize_file_loading=false for precise file control during consolidation
-        )
+        let start = UnixNanos::from(query_info.query_start);
+        let end = UnixNanos::from(query_info.query_end);
+        self.query::<T>()
+            .maybe_identifiers(instrument_ids)
+            .start(start)
+            .end(end)
+            .files(files.to_vec())
+            .optimize_file_loading(false)
+            .execute()
     }
 
     // Queries the custom data of one consolidation period from `files` only.
@@ -1386,25 +1412,132 @@ fn can_rewrite_consolidation_by_period(type_name: &str) -> bool {
 }
 
 fn is_schema_incompatibility(error: &anyhow::Error) -> bool {
-    let message = error.to_string().to_lowercase();
-    [
-        "schema",
-        "field",
-        "column",
-        "data type",
-        "datatype",
-        "not compatible",
-        "mismatch",
-    ]
-    .iter()
-    .any(|needle| message.contains(needle))
+    if error
+        .chain()
+        .any(|cause| cause.is::<CatalogReadError>() || cause.is::<ObjectStoreError>())
+    {
+        return false;
+    }
+
+    error.chain().any(|cause| {
+        let message = cause.to_string().to_lowercase();
+        [
+            "schema",
+            "field",
+            "column",
+            "data type",
+            "datatype",
+            "not compatible",
+            "mismatch",
+        ]
+        .iter()
+        .any(|needle| message.contains(needle))
+    })
 }
 
 #[cfg(test)]
 mod tests {
+    use nautilus_model::{
+        enums::AggressorSide,
+        identifiers::{InstrumentId, TradeId},
+        types::{Price, Quantity},
+    };
+    use nautilus_serialization::arrow::DecodeFromRecordBatch;
     use rstest::rstest;
 
     use super::*;
+    use crate::backend::parquet::io::{
+        read_parquet_from_object_store, write_batches_to_object_store,
+    };
+
+    #[rstest]
+    fn catalog_bounds_do_not_retry_through_schema_fallback() {
+        let error = anyhow::Error::new(CatalogReadError::DecodedSize {
+            kind: "Parquet consolidation input",
+        })
+        .context("schema metadata for consolidated input");
+
+        assert!(!is_schema_incompatibility(&error));
+    }
+
+    #[rstest]
+    fn repeated_consolidation_preserves_windows_encoded_target() {
+        let root = tempfile::tempdir().unwrap();
+        let catalog = ParquetDataCatalog::builder()
+            .uri(root.path())
+            .build()
+            .unwrap();
+        let id = "io:ANTH-USD-PERP.HYPERLIQUID";
+
+        let trades = [10_000_u64, 20_000].map(|ts| {
+            TradeTick::new(
+                InstrumentId::from(id),
+                Price::from("12.34"),
+                Quantity::from("5.67"),
+                AggressorSide::Buy,
+                TradeId::new(ts.to_string()),
+                (ts - 1).into(),
+                ts.into(),
+            )
+        });
+
+        let batches = catalog.data_to_record_batches(&trades).unwrap();
+        let filename = timestamps_to_filename(10_000.into(), 20_000.into());
+        let stored = ObjectPath::parse(format!(
+            "data/trades/io%3AANTH-USD-PERP.HYPERLIQUID/{filename}"
+        ))
+        .unwrap();
+        let directory = catalog.make_path("trades", Some(id)).unwrap();
+        let raw_target = ObjectPath::from(format!("{directory}/{filename}"));
+        let target = ParquetDataCatalog::encode_windows_colon_path(&raw_target);
+        catalog
+            .execute_async(|| async {
+                write_batches_to_object_store(
+                    &batches,
+                    catalog.object_store.clone(),
+                    &stored,
+                    None,
+                    None,
+                    None,
+                )
+                .await
+            })
+            .unwrap();
+
+        let query = ConsolidationQuery {
+            query_start: 10_000,
+            query_end: 20_000,
+            use_period_boundaries: false,
+        };
+
+        for _ in 0..2 {
+            let existing = catalog.list_parquet_files("data/trades").unwrap();
+            let mut files = ConsolidationFiles::new(&existing, None, None);
+            let write_target = files
+                .prepare_target(&catalog, target.as_ref(), &batches)
+                .unwrap();
+            files.complete(&catalog, &query, true).unwrap();
+            let remaining = catalog.list_parquet_files("data/trades").unwrap();
+
+            let (stored_batches, schema) = catalog
+                .execute_async(|| async {
+                    read_parquet_from_object_store(catalog.object_store.clone(), &stored).await
+                })
+                .unwrap();
+
+            let actual = stored_batches
+                .into_iter()
+                .flat_map(|batch| {
+                    TradeTick::decode_batch(&schema.metadata().into(), batch).unwrap()
+                })
+                .collect::<Vec<_>>();
+
+            assert_eq!(target, stored);
+            assert!(!write_target);
+            assert_eq!(remaining, vec![stored.to_string()]);
+            assert_eq!(actual, trades);
+        }
+    }
 
     #[rstest]
     #[case("quotes", true)]

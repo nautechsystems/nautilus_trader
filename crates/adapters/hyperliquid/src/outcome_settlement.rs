@@ -17,7 +17,7 @@
 //!
 //! Each periodic `outcomeMeta` poll calls
 //! [`crate::http::parse::derive_outcome_settlements`] to identify settled
-//! (outcome_index, outcome_side) pairs, then materializes position-closing
+//! (`outcome_index`, `outcome_side`) pairs, then materializes position-closing
 //! [`FillReport`]s for any spot balance still holding a settled side token.
 //! Settlements close at 0 (losing) or 1 (winning), with zero commission in
 //! the outcome instrument's quote currency.

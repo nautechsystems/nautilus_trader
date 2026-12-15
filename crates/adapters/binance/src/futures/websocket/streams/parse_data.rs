@@ -45,7 +45,7 @@ use super::{
 use crate::{
     common::{
         bar::BinanceBar,
-        enums::{BinanceKlineInterval, BinanceWsEventType},
+        enums::{BinanceFuturesTradeType, BinanceKlineInterval, BinanceWsEventType},
         parse::{
             parse_millis, parse_millis_or_init, parse_required_price_at_precision,
             parse_required_quantity_at_precision,
@@ -93,16 +93,34 @@ pub fn parse_agg_trade(
     ))
 }
 
-/// Parses a trade message into a `TradeTick`.
+/// Parses a raw trade message into a `TradeTick`.
+///
+/// Returns `None` for insurance fund, ADL, and `NA` messages, which the aggregate trade
+/// stream does not include. `NA` messages carry zero price and quantity.
 ///
 /// # Errors
 ///
-/// Returns an error if parsing fails.
+/// Returns an error if:
+/// - The trade type is unknown.
+/// - The price or quantity cannot be parsed, or the quantity is not positive.
 pub fn parse_trade(
     msg: &BinanceFuturesTradeMsg,
     instrument: &InstrumentAny,
     ts_init: UnixNanos,
-) -> BinanceWsResult<TradeTick> {
+) -> BinanceWsResult<Option<TradeTick>> {
+    match msg.trade_type {
+        BinanceFuturesTradeType::Market | BinanceFuturesTradeType::Rpi => {}
+        BinanceFuturesTradeType::InsuranceFund
+        | BinanceFuturesTradeType::Adl
+        | BinanceFuturesTradeType::Na => return Ok(None),
+        BinanceFuturesTradeType::Unknown => {
+            return Err(BinanceWsError::ParseError(format!(
+                "unknown trade type for {} trade {}",
+                msg.symbol, msg.trade_id
+            )));
+        }
+    }
+
     let instrument_id = instrument.id();
     let price_precision = instrument.price_precision();
     let size_precision = instrument.size_precision();
@@ -121,7 +139,7 @@ pub fn parse_trade(
     let ts_event = parse_millis_or_init(msg.trade_time, "Futures trade time", ts_init);
     let trade_id = TradeId::new(msg.trade_id.to_string());
 
-    Ok(TradeTick::new(
+    TradeTick::new_checked(
         instrument_id,
         price,
         size,
@@ -129,7 +147,9 @@ pub fn parse_trade(
         trade_id,
         ts_event,
         ts_init,
-    ))
+    )
+    .map(Some)
+    .map_err(|e| BinanceWsError::ParseError(e.to_string()))
 }
 
 /// Parses a book ticker message into a `QuoteTick`.
@@ -601,7 +621,7 @@ mod tests {
     }
 
     fn sample_instrument() -> InstrumentAny {
-        let ts = UnixNanos::from(1_700_000_000_000_000_000u64);
+        let ts = UnixNanos::from(1_700_000_000_000_000_000_u64);
         parse_usdm_instrument(&sample_futures_symbol(), ts, ts).unwrap()
     }
 
@@ -615,7 +635,7 @@ mod tests {
     fn test_parse_agg_trade() {
         let instrument = sample_instrument();
         let msg: BinanceFuturesAggTradeMsg = load_market_fixture("agg_trade_stream.json");
-        let ts_init = UnixNanos::from(1_700_000_001_000_000_000u64);
+        let ts_init = UnixNanos::from(1_700_000_001_000_000_000_u64);
 
         let trade = parse_agg_trade(&msg, &instrument, ts_init).unwrap();
 
@@ -624,7 +644,7 @@ mod tests {
         assert_eq!(trade.size, Quantity::new(100.0, SIZE_PRECISION));
         assert_eq!(trade.aggressor_side, AggressorSide::Sell);
         assert_eq!(trade.trade_id, TradeId::new("5933014"));
-        assert_eq!(trade.ts_event, UnixNanos::from(123_456_785_000_000u64));
+        assert_eq!(trade.ts_event, UnixNanos::from(123_456_785_000_000_u64));
         assert_eq!(trade.ts_init, ts_init);
     }
 
@@ -647,24 +667,83 @@ mod tests {
     fn test_parse_trade() {
         let instrument = sample_instrument();
         let msg: BinanceFuturesTradeMsg = load_market_fixture("trade_stream.json");
-        let ts_init = UnixNanos::from(1_700_000_001_000_000_000u64);
+        let ts_init = UnixNanos::from(1_794_270_806_238_000_000_u64);
 
-        let trade = parse_trade(&msg, &instrument, ts_init).unwrap();
+        let trade = parse_trade(&msg, &instrument, ts_init).unwrap().unwrap();
 
         assert_eq!(trade.instrument_id, instrument.id());
-        assert_eq!(trade.price, Price::new(0.001, PRICE_PRECISION));
-        assert_eq!(trade.size, Quantity::new(100.0, SIZE_PRECISION));
+        assert_eq!(trade.price, Price::new(75047.30, PRICE_PRECISION));
+        assert_eq!(trade.size, Quantity::new(0.201, SIZE_PRECISION));
         assert_eq!(trade.aggressor_side, AggressorSide::Sell);
-        assert_eq!(trade.trade_id, TradeId::new("5933014"));
-        assert_eq!(trade.ts_event, UnixNanos::from(123_456_785_000_000u64));
+        assert_eq!(trade.trade_id, TradeId::new("8251028467"));
+        assert_eq!(
+            trade.ts_event,
+            UnixNanos::from(1_794_270_806_233_000_000_u64)
+        );
         assert_eq!(trade.ts_init, ts_init);
+    }
+
+    #[rstest]
+    fn test_parse_trade_skips_na_message() {
+        let instrument = sample_instrument();
+        let msg: BinanceFuturesTradeMsg = load_market_fixture("trade_stream_na.json");
+
+        let trade = parse_trade(&msg, &instrument, UnixNanos::from(1)).unwrap();
+
+        assert_eq!(msg.trade_type, BinanceFuturesTradeType::Na);
+        assert_eq!(msg.price, "0");
+        assert_eq!(msg.quantity, "0");
+        assert_eq!(trade, None);
+    }
+
+    #[rstest]
+    #[case::rpi(BinanceFuturesTradeType::Rpi, Some(TradeId::new("8251028467")))]
+    #[case::insurance_fund(BinanceFuturesTradeType::InsuranceFund, None)]
+    #[case::adl(BinanceFuturesTradeType::Adl, None)]
+    fn test_parse_trade_emits_order_book_trades_only(
+        #[case] trade_type: BinanceFuturesTradeType,
+        #[case] expected_trade_id: Option<TradeId>,
+    ) {
+        let instrument = sample_instrument();
+        let mut msg: BinanceFuturesTradeMsg = load_market_fixture("trade_stream.json");
+        msg.trade_type = trade_type;
+
+        let trade = parse_trade(&msg, &instrument, UnixNanos::from(1)).unwrap();
+
+        assert_eq!(trade.map(|trade| trade.trade_id), expected_trade_id);
+    }
+
+    #[rstest]
+    fn test_parse_trade_rejects_unknown_trade_type() {
+        let instrument = sample_instrument();
+        let mut msg: BinanceFuturesTradeMsg = load_market_fixture("trade_stream.json");
+        msg.trade_type = BinanceFuturesTradeType::Unknown;
+
+        let result = parse_trade(&msg, &instrument, UnixNanos::from(1));
+
+        assert!(matches!(
+            result,
+            Err(BinanceWsError::ParseError(ref message))
+                if message == "unknown trade type for BTCUSDT trade 8251028467"
+        ));
+    }
+
+    #[rstest]
+    fn test_parse_trade_rejects_market_trade_without_quantity() {
+        let instrument = sample_instrument();
+        let mut msg: BinanceFuturesTradeMsg = load_market_fixture("trade_stream.json");
+        msg.quantity = "0".to_string();
+
+        let result = parse_trade(&msg, &instrument, UnixNanos::from(1));
+
+        assert!(matches!(result, Err(BinanceWsError::ParseError(_))));
     }
 
     #[rstest]
     fn test_parse_book_ticker() {
         let instrument = sample_instrument();
         let msg: BinanceFuturesBookTickerMsg = load_market_fixture("book_ticker_stream.json");
-        let ts_init = UnixNanos::from(1_700_000_001_000_000_000u64);
+        let ts_init = UnixNanos::from(1_700_000_001_000_000_000_u64);
 
         let quote = parse_book_ticker(&msg, &instrument, ts_init).unwrap();
 
@@ -675,7 +754,7 @@ mod tests {
         assert_eq!(quote.ask_size, Quantity::new(40.66, SIZE_PRECISION));
         assert_eq!(
             quote.ts_event,
-            UnixNanos::from(1_568_014_460_891_000_000u64)
+            UnixNanos::from(1_568_014_460_891_000_000_u64)
         );
         assert_eq!(quote.ts_init, ts_init);
     }
@@ -684,14 +763,14 @@ mod tests {
     fn test_parse_depth_update() {
         let instrument = sample_instrument();
         let msg: BinanceFuturesDepthUpdateMsg = load_market_fixture("depth_update_stream.json");
-        let ts_init = UnixNanos::from(1_700_000_001_000_000_000u64);
+        let ts_init = UnixNanos::from(1_700_000_001_000_000_000_u64);
 
         let deltas = parse_depth_update(&msg, &instrument, ts_init).unwrap();
 
         assert_eq!(deltas.instrument_id, instrument.id());
         assert_eq!(deltas.deltas.len(), 2);
         assert_eq!(deltas.sequence, 160);
-        assert_eq!(deltas.ts_event, UnixNanos::from(123_456_788_000_000u64));
+        assert_eq!(deltas.ts_event, UnixNanos::from(123_456_788_000_000_u64));
         assert_eq!(deltas.ts_init, ts_init);
         assert_eq!(deltas.deltas[0].action, BookAction::Update);
         assert_eq!(deltas.deltas[0].order.side, OrderSide::Buy.into());
@@ -735,7 +814,7 @@ mod tests {
     fn test_parse_depth_snapshot_replaces_levels(#[case] depth: usize) {
         let instrument = sample_instrument();
         let mut msg: BinanceFuturesDepthUpdateMsg = load_market_fixture("depth_update_stream.json");
-        let ts_init = UnixNanos::from(1_700_000_001_000_000_000u64);
+        let ts_init = UnixNanos::from(1_700_000_001_000_000_000_u64);
         let mut book = OrderBook::new(instrument.id(), BookType::L2_MBP);
 
         for offset in [0, 100] {
@@ -766,7 +845,7 @@ mod tests {
                         ),
                         RecordFlag::F_SNAPSHOT as u8,
                         msg.final_update_id,
-                        UnixNanos::from(123_456_788_000_000u64),
+                        UnixNanos::from(123_456_788_000_000_u64),
                         ts_init,
                     ));
                 }
@@ -829,7 +908,7 @@ mod tests {
         depth.asks[0][1] = "0.000".to_string();
 
         let agg = parse_agg_trade(&agg, &instrument, ts_init).unwrap();
-        let trade = parse_trade(&trade, &instrument, ts_init).unwrap();
+        let trade = parse_trade(&trade, &instrument, ts_init).unwrap().unwrap();
         let book = parse_book_ticker(&book, &instrument, ts_init).unwrap();
         let depth = parse_depth_update(&depth, &instrument, ts_init).unwrap();
 
@@ -850,23 +929,26 @@ mod tests {
     fn test_parse_mark_price() {
         let instrument = sample_instrument();
         let msg: BinanceFuturesMarkPriceMsg = load_market_fixture("mark_price_stream.json");
-        let ts_init = UnixNanos::from(1_700_000_001_000_000_000u64);
+        let ts_init = UnixNanos::from(1_700_000_001_000_000_000_u64);
 
         let (mark, index, funding, custom) = parse_mark_price(&msg, &instrument, ts_init).unwrap();
 
         assert_eq!(mark.instrument_id, instrument.id());
         assert_eq!(mark.value, Price::new(11794.15, PRICE_PRECISION));
         assert_eq!(index.value, Price::new(11784.62659091, PRICE_PRECISION));
-        assert_eq!(mark.ts_event, UnixNanos::from(1_562_305_380_000_000_000u64));
+        assert_eq!(
+            mark.ts_event,
+            UnixNanos::from(1_562_305_380_000_000_000_u64)
+        );
         assert_eq!(funding.instrument_id, instrument.id());
         assert_eq!(funding.rate.to_string(), "0.00038167");
         assert_eq!(
             funding.next_funding_ns,
-            Some(UnixNanos::from(1_562_306_400_000_000_000u64))
+            Some(UnixNanos::from(1_562_306_400_000_000_000_u64))
         );
         assert_eq!(
             funding.ts_event,
-            UnixNanos::from(1_562_305_380_000_000_000u64)
+            UnixNanos::from(1_562_305_380_000_000_000_u64)
         );
         assert_eq!(funding.ts_init, ts_init);
         assert_eq!(custom.instrument_id, instrument.id());
@@ -898,7 +980,7 @@ mod tests {
     fn test_parse_kline_closed() {
         let instrument = sample_instrument();
         let msg: BinanceFuturesKlineMsg = load_market_fixture("kline_stream_closed.json");
-        let ts_init = UnixNanos::from(1_700_000_001_000_000_000u64);
+        let ts_init = UnixNanos::from(1_700_000_001_000_000_000_u64);
 
         let bar = parse_kline(&msg, &instrument, ts_init).unwrap().unwrap();
 
@@ -912,7 +994,7 @@ mod tests {
         assert_eq!(bar.count, 100);
         assert_eq!(bar.taker_buy_base_volume, dec!(500));
         assert_eq!(bar.taker_buy_quote_volume, dec!(0.500));
-        assert_eq!(bar.ts_event, UnixNanos::from(1_638_747_719_999_000_000u64));
+        assert_eq!(bar.ts_event, UnixNanos::from(1_638_747_719_999_000_000_u64));
         assert_eq!(bar.ts_init, ts_init);
     }
 
@@ -951,7 +1033,7 @@ mod tests {
     fn test_parse_mark_price_funding_rate_fields() {
         let instrument = sample_instrument();
         let msg: BinanceFuturesMarkPriceMsg = load_market_fixture("mark_price_stream.json");
-        let ts_init = UnixNanos::from(1_700_000_001_000_000_000u64);
+        let ts_init = UnixNanos::from(1_700_000_001_000_000_000_u64);
 
         let (_mark, _index, funding, _custom) =
             parse_mark_price(&msg, &instrument, ts_init).unwrap();
@@ -961,11 +1043,11 @@ mod tests {
         assert!(funding.interval.is_none());
         assert_eq!(
             funding.next_funding_ns,
-            Some(UnixNanos::from(1_562_306_400_000_000_000u64))
+            Some(UnixNanos::from(1_562_306_400_000_000_000_u64))
         );
         assert_eq!(
             funding.ts_event,
-            UnixNanos::from(1_562_305_380_000_000_000u64)
+            UnixNanos::from(1_562_305_380_000_000_000_u64)
         );
         assert_eq!(funding.ts_init, ts_init);
     }
@@ -1000,14 +1082,14 @@ mod tests {
         assert_eq!(msg.low_price, "16456.51000000");
         assert_eq!(msg.volume, "122474.816");
         assert_eq!(msg.quote_volume, "2036102085.69746400");
-        assert_eq!(msg.num_trades, 142853);
+        assert_eq!(msg.num_trades, 142_853);
     }
 
     #[rstest]
     fn test_parse_ticker() {
         let instrument = sample_instrument();
         let msg: BinanceFuturesTickerMsg = load_market_fixture("ticker_stream.json");
-        let ts_init = UnixNanos::from(1_700_000_001_000_000_000u64);
+        let ts_init = UnixNanos::from(1_700_000_001_000_000_000_u64);
 
         let ticker = parse_ticker(&msg, &instrument, ts_init).unwrap();
 

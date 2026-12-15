@@ -39,7 +39,7 @@ use nautilus_model::{
 ///
 /// This cache is not thread-safe. If shared across threads, wrap it in an appropriate
 /// synchronization primitive such as `Arc<RwLock<QuoteCache>>` or `Arc<Mutex<QuoteCache>>`.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct QuoteCache {
     quotes: AHashMap<InstrumentId, QuoteTick>,
 }

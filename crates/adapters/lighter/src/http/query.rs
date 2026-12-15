@@ -14,30 +14,34 @@
 // -------------------------------------------------------------------------------------------------
 
 //! Query parameter builders for Lighter REST endpoints.
+//!
+//! Trade and account order queries send `authorization`, or legacy `auth` when unset,
+//! in the HTTP Authorization header. Serialization omits both fields.
 
 use derive_builder::Builder;
 use nautilus_core::string::secret::SecretString;
 use serde::{Deserialize, Serialize};
+use strum::{AsRefStr, EnumString};
 use zeroize::Zeroize;
 
 use crate::common::enums::{
     LighterCandleResolution, LighterFundingResolution, LighterOrderBookFilter, LighterTradeType,
 };
 
-#[derive(Copy, Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LighterTxLookup {
     Hash,
     SequenceIndex,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize, Builder, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Builder)]
 pub struct LighterTxQuery {
     pub by: LighterTxLookup,
     pub value: String,
 }
 
-#[derive(Clone, Debug, Default, Deserialize, Serialize, Builder, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, Builder)]
 #[builder(setter(strip_option), default)]
 pub struct LighterOrderBooksQuery {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -46,7 +50,7 @@ pub struct LighterOrderBooksQuery {
     pub filter: Option<LighterOrderBookFilter>,
 }
 
-#[derive(Clone, Debug, Default, Deserialize, Serialize, Builder, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, Builder)]
 #[builder(setter(strip_option), default)]
 pub struct LighterOrderBookDetailsQuery {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -55,19 +59,19 @@ pub struct LighterOrderBookDetailsQuery {
     pub filter: Option<LighterOrderBookFilter>,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize, Builder, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Builder)]
 pub struct LighterOrderBookOrdersQuery {
     pub market_id: i64,
     pub limit: u16,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize, Builder, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Builder)]
 pub struct LighterRecentTradesQuery {
     pub market_id: i64,
     pub limit: u16,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize, Builder, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Builder)]
 #[builder(setter(strip_option))]
 pub struct LighterCandlesQuery {
     pub market_id: i64,
@@ -78,9 +82,12 @@ pub struct LighterCandlesQuery {
     #[builder(default)]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub set_timestamp_to_end: Option<bool>,
+    #[builder(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub merge_mark_price: Option<bool>,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize, Builder, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Builder)]
 #[builder(setter(strip_option))]
 pub struct LighterFundingsQuery {
     pub market_id: i64,
@@ -90,26 +97,51 @@ pub struct LighterFundingsQuery {
     pub count_back: i64,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize, Builder, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Builder)]
 #[builder(setter(strip_option))]
 pub struct LighterTradesQuery {
     #[builder(default)]
     #[builder(setter(into, strip_option))]
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing)]
     pub authorization: Option<SecretString>,
     #[builder(default)]
     #[builder(setter(into, strip_option))]
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing)]
     pub auth: Option<SecretString>,
     #[builder(default)]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub market_id: Option<i64>,
+    #[builder(default)]
+    #[serde(
+        rename = "market_type",
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        serialize_with = "serialize_trade_market_types",
+        deserialize_with = "deserialize_trade_market_types"
+    )]
+    pub market_types: Vec<LighterTradeMarketType>,
     #[builder(default)]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub account_index: Option<i64>,
     #[builder(default)]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub order_index: Option<i64>,
+    /// Venue gives this precedence over [`Self::order_index`]; use for indexes above `i64::MAX`.
+    #[builder(default)]
+    #[builder(setter(into, strip_option))]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub order_index_str: Option<String>,
+    #[builder(default)]
+    #[builder(setter(into, strip_option))]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub skip_ask_order_id: Option<String>,
+    #[builder(default)]
+    #[builder(setter(into, strip_option))]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub skip_bid_order_id: Option<String>,
+    #[builder(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub integrator_account_index: Option<i64>,
     #[builder(default)]
     pub sort_by: LighterTradeSortBy,
     #[builder(default)]
@@ -140,13 +172,33 @@ pub struct LighterTradesQuery {
     pub aggregate: Option<bool>,
 }
 
-#[derive(Clone, Debug, Default, Deserialize, Serialize, Builder, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Builder)]
+#[builder(setter(strip_option))]
+pub struct LighterAccountOrdersQuery {
+    #[builder(default)]
+    #[builder(setter(into, strip_option))]
+    #[serde(skip_serializing)]
+    pub authorization: Option<SecretString>,
+    #[builder(default)]
+    #[builder(setter(into, strip_option))]
+    #[serde(skip_serializing)]
+    pub auth: Option<SecretString>,
+    pub account_index: i64,
+    /// Client order indexes encoded as one to 20 comma-separated values.
+    #[serde(
+        serialize_with = "serialize_client_order_indexes",
+        deserialize_with = "deserialize_client_order_indexes"
+    )]
+    pub client_order_indexes: Vec<i64>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, Builder)]
 pub struct LighterNextNonceQuery {
     pub account_index: i64,
     pub api_key_index: u8,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize, Builder, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Builder)]
 #[builder(setter(strip_option))]
 pub struct LighterMakerOnlyApiKeysQuery {
     #[builder(default)]
@@ -160,7 +212,7 @@ pub struct LighterMakerOnlyApiKeysQuery {
     pub account_index: i64,
 }
 
-#[derive(Copy, Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LighterAccountLookup {
     #[default]
@@ -168,42 +220,56 @@ pub enum LighterAccountLookup {
     L1Address,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize, Builder, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Builder)]
+#[builder(setter(strip_option))]
 pub struct LighterAccountQuery {
     pub by: LighterAccountLookup,
     pub value: String,
+    #[builder(default)]
+    #[builder(setter(into, strip_option))]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<String>,
+    #[builder(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub active_only: Option<bool>,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize, Builder, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Builder)]
 #[builder(setter(strip_option))]
 pub struct LighterAccountActiveOrdersQuery {
     #[builder(default)]
     #[builder(setter(into, strip_option))]
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing)]
     pub authorization: Option<SecretString>,
     #[builder(default)]
     #[builder(setter(into, strip_option))]
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing)]
     pub auth: Option<SecretString>,
     pub account_index: i64,
     pub market_id: i64,
+    #[builder(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub market_type: Option<LighterOrderMarketType>,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize, Builder, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Builder)]
 #[builder(setter(strip_option))]
 pub struct LighterAccountInactiveOrdersQuery {
     #[builder(default)]
     #[builder(setter(into, strip_option))]
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing)]
     pub authorization: Option<SecretString>,
     #[builder(default)]
     #[builder(setter(into, strip_option))]
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing)]
     pub auth: Option<SecretString>,
     pub account_index: i64,
     #[builder(default)]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub market_id: Option<i64>,
+    #[builder(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub market_type: Option<LighterOrderMarketType>,
     #[builder(default)]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ask_filter: Option<i8>,
@@ -216,6 +282,24 @@ pub struct LighterAccountInactiveOrdersQuery {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cursor: Option<String>,
     pub limit: u16,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LighterOrderMarketType {
+    All,
+    Perp,
+    Spot,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, AsRefStr, EnumString)]
+#[strum(serialize_all = "lowercase")]
+pub enum LighterTradeMarketType {
+    All,
+    Perp,
+    Spot,
+    #[strum(serialize = "bo")]
+    BinaryOptions,
 }
 
 macro_rules! impl_auth_query_zeroize {
@@ -233,8 +317,9 @@ impl_auth_query_zeroize!(LighterTradesQuery);
 impl_auth_query_zeroize!(LighterMakerOnlyApiKeysQuery);
 impl_auth_query_zeroize!(LighterAccountActiveOrdersQuery);
 impl_auth_query_zeroize!(LighterAccountInactiveOrdersQuery);
+impl_auth_query_zeroize!(LighterAccountOrdersQuery);
 
-#[derive(Copy, Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LighterTradeSortBy {
     BlockHeight,
@@ -243,15 +328,14 @@ pub enum LighterTradeSortBy {
     TradeId,
 }
 
-#[derive(Copy, Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum LighterSortDirection {
     #[default]
     Desc,
-    Asc,
 }
 
-#[derive(Copy, Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum LighterTradeRole {
     #[default]
@@ -260,7 +344,7 @@ pub enum LighterTradeRole {
     Taker,
 }
 
-#[derive(Copy, Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum LighterTradeQueryType {
     #[default]
@@ -271,13 +355,18 @@ pub enum LighterTradeQueryType {
     MarketSettlement,
 }
 
-impl From<LighterTradeType> for LighterTradeQueryType {
-    fn from(value: LighterTradeType) -> Self {
+impl TryFrom<LighterTradeType> for LighterTradeQueryType {
+    type Error = anyhow::Error;
+
+    fn try_from(value: LighterTradeType) -> Result<Self, Self::Error> {
         match value {
-            LighterTradeType::Trade => Self::Trade,
-            LighterTradeType::Liquidation => Self::Liquidation,
-            LighterTradeType::Deleverage => Self::Deleverage,
-            LighterTradeType::MarketSettlement => Self::MarketSettlement,
+            LighterTradeType::Trade => Ok(Self::Trade),
+            LighterTradeType::Liquidation => Ok(Self::Liquidation),
+            LighterTradeType::Deleverage => Ok(Self::Deleverage),
+            LighterTradeType::MarketSettlement => Ok(Self::MarketSettlement),
+            LighterTradeType::Other => Err(anyhow::anyhow!(
+                "Lighter trade type `{value}` has no trade query filter",
+            )),
         }
     }
 }
@@ -288,8 +377,13 @@ impl Default for LighterTradesQuery {
             authorization: None,
             auth: None,
             market_id: None,
+            market_types: Vec::new(),
             account_index: None,
             order_index: None,
+            order_index_str: None,
+            skip_ask_order_id: None,
+            skip_bid_order_id: None,
+            integrator_account_index: None,
             sort_by: LighterTradeSortBy::default(),
             sort_dir: None,
             cursor: None,
@@ -303,8 +397,75 @@ impl Default for LighterTradesQuery {
     }
 }
 
+fn serialize_trade_market_types<S>(
+    market_types: &[LighterTradeMarketType],
+    serializer: S,
+) -> Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    let joined = market_types
+        .iter()
+        .map(AsRef::as_ref)
+        .collect::<Vec<_>>()
+        .join(",");
+    serializer.serialize_str(&joined)
+}
+
+fn deserialize_trade_market_types<'de, D>(
+    deserializer: D,
+) -> Result<Vec<LighterTradeMarketType>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    String::deserialize(deserializer)?
+        .split(',')
+        .map(str::parse)
+        .collect::<Result<_, _>>()
+        .map_err(serde::de::Error::custom)
+}
+
+fn serialize_client_order_indexes<S>(values: &[i64], serializer: S) -> Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    validate_client_order_indexes(values).map_err(serde::ser::Error::custom)?;
+    let joined = values
+        .iter()
+        .map(i64::to_string)
+        .collect::<Vec<_>>()
+        .join(",");
+    serializer.serialize_str(&joined)
+}
+
+fn deserialize_client_order_indexes<'de, D>(deserializer: D) -> Result<Vec<i64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = String::deserialize(deserializer)?;
+    let values = value
+        .split(',')
+        .map(str::parse::<i64>)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(serde::de::Error::custom)?;
+    validate_client_order_indexes(&values).map_err(serde::de::Error::custom)?;
+    Ok(values)
+}
+
+pub(crate) fn validate_client_order_indexes(values: &[i64]) -> Result<(), String> {
+    if (1..=20).contains(&values.len()) {
+        Ok(())
+    } else {
+        Err(format!(
+            "client_order_indexes must contain between 1 and 20 values, was {}",
+            values.len()
+        ))
+    }
+}
+
 #[cfg(test)]
 mod tests {
+
     use rstest::rstest;
 
     use super::*;
@@ -370,7 +531,7 @@ mod tests {
 
     #[rstest]
     fn test_candles_query_serializes_resolution_and_timestamp_mode() {
-        let query = LighterCandlesQueryBuilder::default()
+        let mut query = LighterCandlesQueryBuilder::default()
             .market_id(0)
             .resolution(LighterCandleResolution::OneMinute)
             .start_timestamp(1_700_000_000_000)
@@ -380,7 +541,7 @@ mod tests {
             .build()
             .unwrap();
 
-        let value = serde_json::to_value(query).unwrap();
+        let value = serde_json::to_value(&query).unwrap();
 
         assert_eq!(value["market_id"], 0);
         assert_eq!(value["resolution"], "1m");
@@ -388,6 +549,13 @@ mod tests {
         assert_eq!(value["end_timestamp"], 1_700_000_060_000_i64);
         assert_eq!(value["count_back"], 500);
         assert_eq!(value["set_timestamp_to_end"], false);
+        assert!(value.get("merge_mark_price").is_none());
+
+        query.merge_mark_price = Some(true);
+        assert_eq!(
+            serde_json::to_value(query).unwrap()["merge_mark_price"],
+            true
+        );
     }
 
     #[rstest]
@@ -443,15 +611,25 @@ mod tests {
             authorization: Some(SecretString::from("bearer-token")),
             auth: Some(SecretString::from("auth-token")),
             market_id: Some(0),
+            market_types: vec![
+                LighterTradeMarketType::Perp,
+                LighterTradeMarketType::BinaryOptions,
+            ],
             account_index: Some(1234),
             order_index: Some(5678),
+            order_index_str: Some("18446744073709551615".to_string()),
+            skip_ask_order_id: Some("18446744073709551614".to_string()),
+            skip_bid_order_id: Some("18446744073709551613".to_string()),
+            integrator_account_index: Some(723_813),
             sort_by: LighterTradeSortBy::Timestamp,
             sort_dir: Some(LighterSortDirection::Desc),
             cursor: Some("cursor-1".to_string()),
             from_timestamp: Some(1_700_000_000_000),
             ask_filter: Some(1),
             role: Some(LighterTradeRole::Maker),
-            trade_type: Some(LighterTradeQueryType::from(LighterTradeType::Liquidation)),
+            trade_type: Some(
+                LighterTradeQueryType::try_from(LighterTradeType::Liquidation).unwrap(),
+            ),
             limit: 75,
             aggregate: Some(true),
         };
@@ -459,17 +637,24 @@ mod tests {
         let value = serde_json::to_value(&query).unwrap();
         let debug = format!("{query:?}");
 
-        assert_eq!(value["authorization"], "bearer-token");
-        assert_eq!(value["auth"], "auth-token");
+        assert!(value.get("authorization").is_none());
+        assert!(value.get("auth").is_none());
         assert_eq!(value["market_id"], 0);
+        assert_eq!(value["market_type"], "perp,bo");
+        assert_eq!(
+            serde_json::from_value::<LighterTradesQuery>(value.clone())
+                .unwrap()
+                .market_types,
+            query.market_types
+        );
         assert_eq!(value["account_index"], 1234);
         assert_eq!(value["order_index"], 5678);
+        assert_eq!(value["order_index_str"], "18446744073709551615");
+        assert_eq!(value["skip_ask_order_id"], "18446744073709551614");
+        assert_eq!(value["skip_bid_order_id"], "18446744073709551613");
+        assert_eq!(value["integrator_account_index"], 723_813);
         assert_eq!(value["sort_by"], "timestamp");
         assert_eq!(value["sort_dir"], "desc");
-        assert_eq!(
-            serde_json::to_value(LighterSortDirection::Asc).unwrap(),
-            "asc",
-        );
         assert_eq!(value["cursor"], "cursor-1");
         assert_eq!(value["from"], 1_700_000_000_000_i64);
         assert_eq!(value["ask_filter"], 1);
@@ -486,20 +671,91 @@ mod tests {
     }
 
     #[rstest]
+    fn test_trades_query_omits_announced_filters_when_unset() {
+        let query = LighterTradesQuery::default();
+
+        let value = serde_json::to_value(query).unwrap();
+
+        assert_eq!(
+            value,
+            serde_json::json!({"sort_by": "trade_id", "limit": 100})
+        );
+    }
+
+    #[rstest]
+    fn test_trade_sort_direction_rejects_ascending() {
+        assert!(serde_json::from_value::<LighterSortDirection>("asc".into()).is_err());
+    }
+
+    #[rstest]
+    #[case::single(vec![42], "42")]
+    #[case::multiple(vec![42, 43, 44], "42,43,44")]
+    fn test_account_orders_query_serializes_client_order_indexes(
+        #[case] indexes: Vec<i64>,
+        #[case] expected: &str,
+    ) {
+        let query = LighterAccountOrdersQueryBuilder::default()
+            .authorization("bearer-token")
+            .account_index(123)
+            .client_order_indexes(indexes.clone())
+            .build()
+            .unwrap();
+
+        let value = serde_json::to_value(&query).unwrap();
+        let decoded: LighterAccountOrdersQuery = serde_json::from_value(value.clone()).unwrap();
+
+        assert!(value.get("authorization").is_none());
+        assert_eq!(value["account_index"], 123);
+        assert_eq!(value["client_order_indexes"], expected);
+        assert!(value.get("auth").is_none());
+        assert_eq!(decoded.client_order_indexes, indexes);
+    }
+
+    #[rstest]
+    #[case::empty(vec![])]
+    #[case::too_many((1..=21).collect::<Vec<i64>>())]
+    fn test_account_orders_query_rejects_invalid_index_counts(#[case] indexes: Vec<i64>) {
+        let query = LighterAccountOrdersQueryBuilder::default()
+            .account_index(123)
+            .client_order_indexes(indexes)
+            .build()
+            .unwrap();
+
+        assert!(serde_json::to_value(query).is_err());
+    }
+
+    #[rstest]
+    #[case::empty("")]
+    #[case::too_many((1..=21).map(|index| index.to_string()).collect::<Vec<_>>().join(","))]
+    fn test_account_orders_query_rejects_invalid_index_count_deserialization(
+        #[case] indexes: String,
+    ) {
+        let value = serde_json::json!({
+            "account_index": 123,
+            "client_order_indexes": indexes,
+        });
+
+        assert!(serde_json::from_value::<LighterAccountOrdersQuery>(value).is_err());
+    }
+
+    #[rstest]
     fn test_account_active_orders_query_serializes_required_fields() {
-        let query = LighterAccountActiveOrdersQueryBuilder::default()
+        let mut query = LighterAccountActiveOrdersQueryBuilder::default()
             .auth("auth-token")
             .account_index(123)
             .market_id(0)
             .build()
             .unwrap();
 
-        let value = serde_json::to_value(query).unwrap();
+        let value = serde_json::to_value(&query).unwrap();
 
-        assert_eq!(value["auth"], "auth-token");
-        assert_eq!(value["account_index"], 123);
-        assert_eq!(value["market_id"], 0);
-        assert!(value.get("authorization").is_none());
+        assert_eq!(
+            value,
+            serde_json::json!({"account_index": 123, "market_id": 0})
+        );
+
+        query.market_type = Some(LighterOrderMarketType::Spot);
+        assert_eq!(serde_json::to_value(query).unwrap()["market_type"], "spot");
     }
 
     #[rstest]
@@ -508,6 +764,7 @@ mod tests {
             .authorization("bearer-token")
             .account_index(123)
             .market_id(0)
+            .market_type(LighterOrderMarketType::Perp)
             .ask_filter(1)
             .between_timestamps("1700000000-1700003600")
             .cursor("cursor-1")
@@ -517,13 +774,33 @@ mod tests {
 
         let value = serde_json::to_value(query).unwrap();
 
-        assert_eq!(value["authorization"], "bearer-token");
+        assert!(value.get("authorization").is_none());
         assert_eq!(value["account_index"], 123);
         assert_eq!(value["market_id"], 0);
+        assert_eq!(value["market_type"], "perp");
         assert_eq!(value["ask_filter"], 1);
         assert_eq!(value["between_timestamps"], "1700000000-1700003600",);
         assert_eq!(value["cursor"], "cursor-1");
         assert_eq!(value["limit"], 50);
         assert!(value.get("auth").is_none());
+    }
+
+    #[rstest]
+    #[case::trade(LighterTradeType::Trade, Some(LighterTradeQueryType::Trade))]
+    #[case::liquidation(
+        LighterTradeType::Liquidation,
+        Some(LighterTradeQueryType::Liquidation)
+    )]
+    #[case::deleverage(LighterTradeType::Deleverage, Some(LighterTradeQueryType::Deleverage))]
+    #[case::market_settlement(
+        LighterTradeType::MarketSettlement,
+        Some(LighterTradeQueryType::MarketSettlement)
+    )]
+    #[case::other(LighterTradeType::Other, None)]
+    fn test_trade_query_type_try_from_trade_type(
+        #[case] trade_type: LighterTradeType,
+        #[case] expected: Option<LighterTradeQueryType>,
+    ) {
+        assert_eq!(LighterTradeQueryType::try_from(trade_type).ok(), expected);
     }
 }

@@ -20,8 +20,7 @@ use nautilus_model::events::{OrderSnapshot, PositionSnapshot};
 
 use super::{
     ArrowSchemaProvider, DecodeTypedFromRecordBatch, EncodeToRecordBatch, EncodingError,
-    KEY_INSTRUMENT_ID,
-    json::{JsonFieldSpec, decode_batch, encode_batch, metadata_for_type, schema_for_type},
+    json::{JsonFieldSpec, decode_batch, encode_batch, instrument_metadata, schema_for_type},
 };
 
 const ORDER_SNAPSHOT_FIELDS: &[JsonFieldSpec] = &[
@@ -102,12 +101,6 @@ const POSITION_SNAPSHOT_FIELDS: &[JsonFieldSpec] = &[
     JsonFieldSpec::utf8_json("replay_state", true),
 ];
 
-fn instrument_metadata(type_name: &'static str, instrument_id: &str) -> HashMap<String, String> {
-    let mut metadata = metadata_for_type(type_name);
-    metadata.insert(KEY_INSTRUMENT_ID.to_string(), instrument_id.to_string());
-    metadata
-}
-
 macro_rules! impl_snapshot_arrow {
     ($type:ty, $type_name:expr, $fields:expr) => {
         impl ArrowSchemaProvider for $type {
@@ -133,7 +126,7 @@ macro_rules! impl_snapshot_arrow {
             }
 
             fn metadata(&self) -> HashMap<String, String> {
-                instrument_metadata($type_name, &self.instrument_id.to_string())
+                instrument_metadata($type_name, self.instrument_id)
             }
         }
 
@@ -189,7 +182,8 @@ mod tests {
         let metadata = snapshot.metadata();
         let batch =
             OrderSnapshot::encode_batch(&metadata, std::slice::from_ref(&snapshot)).unwrap();
-        let decoded = OrderSnapshot::decode_typed_batch(batch.schema().metadata(), batch).unwrap();
+        let decoded =
+            OrderSnapshot::decode_typed_batch(&batch.schema().metadata().into(), batch).unwrap();
 
         assert_eq!(decoded, vec![snapshot]);
     }
@@ -232,7 +226,8 @@ mod tests {
 
         let avg_px_field = batch.schema().field_with_name("avg_px").unwrap().clone();
         let slippage_field = batch.schema().field_with_name("slippage").unwrap().clone();
-        let decoded = OrderSnapshot::decode_typed_batch(batch.schema().metadata(), batch).unwrap();
+        let decoded =
+            OrderSnapshot::decode_typed_batch(&batch.schema().metadata().into(), batch).unwrap();
 
         assert_eq!(avg_px_field.data_type(), &DataType::Utf8);
         assert_eq!(slippage_field.data_type(), &DataType::Utf8);
@@ -245,7 +240,8 @@ mod tests {
         let metadata = snapshot.metadata();
         let batch =
             OrderSnapshot::encode_batch(&metadata, std::slice::from_ref(&snapshot)).unwrap();
-        let decoded = OrderSnapshot::decode_typed_batch(batch.schema().metadata(), batch).unwrap();
+        let decoded =
+            OrderSnapshot::decode_typed_batch(&batch.schema().metadata().into(), batch).unwrap();
 
         assert_eq!(decoded, vec![snapshot]);
     }
@@ -263,8 +259,8 @@ mod tests {
         )
         .unwrap();
 
-        let error =
-            OrderSnapshot::decode_typed_batch(batch.schema().metadata(), batch).unwrap_err();
+        let error = OrderSnapshot::decode_typed_batch(&batch.schema().metadata().into(), batch)
+            .unwrap_err();
 
         assert!(matches!(
             error,
@@ -312,7 +308,7 @@ mod tests {
         let batch =
             PositionSnapshot::encode_batch(&metadata, std::slice::from_ref(&snapshot)).unwrap();
         let decoded =
-            PositionSnapshot::decode_typed_batch(batch.schema().metadata(), batch).unwrap();
+            PositionSnapshot::decode_typed_batch(&batch.schema().metadata().into(), batch).unwrap();
 
         assert_eq!(decoded, vec![snapshot]);
     }
@@ -333,7 +329,7 @@ mod tests {
         let batch =
             PositionSnapshot::encode_batch(&metadata, std::slice::from_ref(&snapshot)).unwrap();
         let decoded =
-            PositionSnapshot::decode_typed_batch(batch.schema().metadata(), batch).unwrap();
+            PositionSnapshot::decode_typed_batch(&batch.schema().metadata().into(), batch).unwrap();
 
         assert_eq!(decoded, vec![snapshot]);
     }

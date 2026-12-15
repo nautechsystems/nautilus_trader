@@ -71,6 +71,7 @@ use std::{
 use ahash::{AHashMap, AHashSet};
 use async_trait::async_trait;
 use nautilus_common::{
+    cache::Cache,
     clients::{ExecutionClient, ExecutionReportTask},
     live::{
         runner::{get_data_event_sender, get_exec_event_sender},
@@ -130,10 +131,9 @@ use crate::{
             SortDir, StreamingOrderStatus, StreamingSide,
         },
         parse::{
-            extract_market_id, extract_selection_id, make_customer_order_ref,
-            make_customer_order_ref_legacy, make_instrument_id, parse_account_state,
-            parse_betfair_price, parse_betfair_quantity, parse_betfair_timestamp,
-            parse_millis_timestamp,
+            extract_market_id, extract_selection_id, make_customer_order_ref, make_instrument_id,
+            normalize_betfair_quantity, parse_account_state, parse_betfair_price,
+            parse_betfair_quantity, parse_betfair_timestamp, parse_millis_timestamp,
         },
         types::{BetId, OrderSyncEntry, SelectionId},
     },
@@ -1050,7 +1050,13 @@ impl BetfairExecutionClient {
                 price_restatement,
             )
         } else {
-            Self::emit_untracked_order_reports(&context, report, fill);
+            Self::emit_untracked_order_reports(
+                &context,
+                &mut state.fill_tracker,
+                report,
+                fill,
+                price_restatement,
+            );
             true
         };
 
@@ -1402,12 +1408,16 @@ impl BetfairExecutionClient {
 
     fn emit_untracked_order_reports(
         context: &UnmatchedOrderContext<'_>,
+        fill_tracker: &mut FillTracker,
         report: OrderStatusReport,
         fill: Option<FillReport>,
+        price_restatement: bool,
     ) {
-        // The fill must precede the cumulative status report to avoid an inferred duplicate.
         if let Some(mut fill_report) = fill {
             fill_report.client_order_id = report.client_order_id;
+            if !price_restatement {
+                fill_tracker.record_untracked_fill(&context.order.id, &fill_report);
+            }
 
             log::debug!(
                 "Fill: bet_id={}, last_qty={}, last_px={}",
@@ -1415,10 +1425,12 @@ impl BetfairExecutionClient {
                 fill_report.last_qty,
                 fill_report.last_px,
             );
-            context.emitter.send_fill_report(fill_report);
+            context
+                .emitter
+                .send_order_with_fills(report, vec![fill_report]);
+        } else {
+            context.emitter.send_order_status_report(report);
         }
-
-        context.emitter.send_order_status_report(report);
     }
 }
 
@@ -1431,6 +1443,7 @@ impl ExecutionClient for BetfairExecutionClient {
                 .stream_client
                 .as_ref()
                 .is_some_and(|client| client.is_order_ready());
+
         if !connected {
             return false;
         }
@@ -1930,7 +1943,7 @@ impl ExecutionClient for BetfairExecutionClient {
             // replace (old bet cancelled + new bet live), so this returns the
             // live replacement even when the cached bet_id is stale.
             let rfo = make_customer_order_ref(client_order_id.as_str());
-            let rfo_params = list_current_orders_filter_ref(rfo.clone());
+            let rfo_params = list_current_orders_filter_ref(rfo);
 
             match list_current_orders_with_retry(
                 &http_client,
@@ -1942,27 +1955,6 @@ impl ExecutionClient for BetfairExecutionClient {
             {
                 Ok(r) => extend_unique(&mut candidates, &mut seen_bet_ids, r.current_orders),
                 Err(e) => log::warn!("Betfair query_order ref lookup failed: {e}"),
-            }
-
-            if candidates.is_empty() {
-                let rfo_legacy = make_customer_order_ref_legacy(client_order_id.as_str());
-                if rfo_legacy != rfo {
-                    let legacy_params = list_current_orders_filter_ref(rfo_legacy);
-
-                    match list_current_orders_with_retry(
-                        &http_client,
-                        &legacy_params,
-                        stream_session,
-                        &mut session_refresh,
-                    )
-                    .await
-                    {
-                        Ok(r) => {
-                            extend_unique(&mut candidates, &mut seen_bet_ids, r.current_orders);
-                        }
-                        Err(e) => log::warn!("Betfair query_order legacy lookup failed: {e}"),
-                    }
-                }
             }
 
             // Always also query by bet_id when known. This rescues
@@ -1984,26 +1976,32 @@ impl ExecutionClient for BetfairExecutionClient {
                 }
             }
 
-            let order = if candidates.is_empty() {
-                log::warn!(
-                    "Betfair query_order found no order for client_order_id={client_order_id}, venue_order_id={venue_order_id:?}",
-                );
-                None
-            } else {
-                select_order_for_query(
-                    &candidates,
-                    instrument_id,
-                    client_order_id,
-                    venue_order_id,
-                )
-            };
+            {
+                let mut state = ocm_state.lock();
+                candidates.retain(|candidate| {
+                    state
+                        .client_order_id_by_venue_order_id(&candidate.bet_id)
+                        .is_none_or(|owner| owner == client_order_id)
+                });
 
-            if let Some(order) = order {
-                let ts_init = clock.get_time_ns();
-                match parse_current_order_report(order, account_id, ts_init) {
-                    Ok(mut report) => {
-                        let update = {
-                            let mut state = ocm_state.lock();
+                let order = if candidates.is_empty() {
+                    log::warn!(
+                        "Betfair query_order found no order for client_order_id={client_order_id}, venue_order_id={venue_order_id:?}",
+                    );
+                    None
+                } else {
+                    select_order_for_query(
+                        &candidates,
+                        instrument_id,
+                        client_order_id,
+                        venue_order_id,
+                    )
+                };
+
+                if let Some(order) = order {
+                    let ts_init = clock.get_time_ns();
+                    match parse_current_order_report(order, account_id, ts_init) {
+                        Ok(mut report) => {
                             let update = resolve_query_order_report(
                                 order,
                                 &mut report,
@@ -2026,16 +2024,17 @@ impl ExecutionClient for BetfairExecutionClient {
                                 reduced_quantity.is_some() || update.is_some(),
                             );
 
-                            update
-                        };
+                            drop(state);
 
-                        if let Some(update) = update {
-                            emitter.send_order_event(update);
+                            if let Some(update) = update {
+                                emitter.send_order_event(update);
+                            }
+
+                            emitter.send_order_status_report(report);
                         }
-                        emitter.send_order_status_report(report);
-                    }
-                    Err(e) => {
-                        log::warn!("Failed to parse order report for {}: {e}", order.bet_id);
+                        Err(e) => {
+                            log::warn!("Failed to parse order report for {}: {e}", order.bet_id);
+                        }
                     }
                 }
             }
@@ -2094,9 +2093,8 @@ impl ExecutionClient for BetfairExecutionClient {
 
         let mut fetched = fetched?;
         assign_report_owners(&mut fetched.reports, &self.ocm_state.lock());
-        retain_snapshot_fill_orders(&mut fetched.orders, start, None)?;
 
-        let snapshot = MassStatusSnapshot {
+        let mut snapshot = MassStatusSnapshot {
             client_id: self.core.client_id,
             account_id: self.core.account_id,
             currency: self.currency,
@@ -2110,7 +2108,11 @@ impl ExecutionClient for BetfairExecutionClient {
 
         let mut state = self.ocm_state.lock();
         let mut staged_state = state.clone();
-        let (mass_status, updates) = snapshot.build(&mut staged_state, &self.emitter)?;
+        let queued_fills =
+            snapshot.reconcile_queued_untracked_fills(&staged_state, &self.core.cache())?;
+        retain_snapshot_fill_orders(&mut snapshot.fill_orders, start, None)?;
+        let (mass_status, updates) =
+            snapshot.build_with_fills(&mut staged_state, &self.emitter, queued_fills)?;
 
         log::info!(
             "Received {} OrderStatusReports",
@@ -2553,7 +2555,20 @@ impl ExecutionClient for BetfairExecutionClient {
                         CommandFailure::Ambiguous(_) => log::warn!(
                             "Ambiguous cancel response for {client_order_id}, awaiting OCM reconciliation: {e}",
                         ),
-                        CommandFailure::NotSent(_) | CommandFailure::VenueRejected(_) => {
+                        CommandFailure::NotSent(_) => {
+                            let reason = format!("cancel-order error: {e}");
+                            let ts_event = clock.get_time_ns();
+                            emitter.emit_order_cancel_denied_event(
+                                strategy_id,
+                                instrument_id,
+                                client_order_id,
+                                Some(venue_order_id),
+                                &reason,
+                                ts_event,
+                                Some(cmd.command_id),
+                            );
+                        }
+                        CommandFailure::VenueRejected(_) => {
                             let reason = format!("cancel-order error: {e}");
                             let ts_event = clock.get_time_ns();
                             emitter.emit_order_cancel_rejected_event(
@@ -2563,6 +2578,7 @@ impl ExecutionClient for BetfairExecutionClient {
                                 Some(venue_order_id),
                                 &reason,
                                 ts_event,
+                                Some(cmd.command_id),
                             );
                         }
                     }
@@ -2635,9 +2651,19 @@ impl ExecutionClient for BetfairExecutionClient {
                 Err(CommandFailure::Ambiguous(_)) => log::warn!(
                     "Ambiguous cancel report for {client_order_id}, awaiting OCM reconciliation",
                 ),
-                Err(
-                    CommandFailure::NotSent(reason) | CommandFailure::VenueRejected(reason),
-                ) => {
+                Err(CommandFailure::NotSent(reason)) => {
+                    let ts_event = clock.get_time_ns();
+                    emitter.emit_order_cancel_denied_event(
+                        strategy_id,
+                        instrument_id,
+                        client_order_id,
+                        Some(venue_order_id),
+                        &reason,
+                        ts_event,
+                        Some(cmd.command_id),
+                    );
+                }
+                Err(CommandFailure::VenueRejected(reason)) => {
                     let ts_event = clock.get_time_ns();
                     emitter.emit_order_cancel_rejected_event(
                         strategy_id,
@@ -2646,6 +2672,7 @@ impl ExecutionClient for BetfairExecutionClient {
                         Some(venue_order_id),
                         &reason,
                         ts_event,
+                        Some(cmd.command_id),
                     );
                 }
             }
@@ -2683,13 +2710,14 @@ impl ExecutionClient for BetfairExecutionClient {
         // Betfair does not support atomic price+quantity modification
         if has_price_change && has_quantity_change {
             let ts_event = self.clock.get_time_ns();
-            self.emitter.emit_order_modify_rejected_event(
+            self.emitter.emit_order_modify_denied_event(
                 cmd.strategy_id,
                 instrument_id,
                 cmd.client_order_id,
                 Some(venue_order_id),
                 "cannot modify price and quantity simultaneously on Betfair",
                 ts_event,
+                Some(cmd.command_id),
             );
             return Ok(());
         }
@@ -2851,8 +2879,8 @@ impl ExecutionClient for BetfairExecutionClient {
                                 emitter.send_order_event(OrderEventAny::Canceled(canceled));
                             }
                             Err(
-                                CommandFailure::NotSent(reason)
-                                | CommandFailure::VenueRejected(reason),
+                                ref failure @ (CommandFailure::NotSent(ref reason)
+                                | CommandFailure::VenueRejected(ref reason)),
                             ) => {
                                 emit_replace_failure(
                                     &ocm_state,
@@ -2863,7 +2891,9 @@ impl ExecutionClient for BetfairExecutionClient {
                                     client_order_id,
                                     venue_order_id,
                                     &old_bet_id,
-                                    &reason,
+                                    reason,
+                                    failure,
+                                    cmd.command_id,
                                 );
                             }
                         }
@@ -2879,7 +2909,8 @@ impl ExecutionClient for BetfairExecutionClient {
                                     "Ambiguous replace response for {client_order_id}, awaiting reconciliation: {e}",
                                 );
                             }
-                            CommandFailure::NotSent(_) | CommandFailure::VenueRejected(_) => {
+                            failure @ (CommandFailure::NotSent(_)
+                            | CommandFailure::VenueRejected(_)) => {
                                 emit_replace_failure(
                                     &ocm_state,
                                     &emitter,
@@ -2890,6 +2921,8 @@ impl ExecutionClient for BetfairExecutionClient {
                                     venue_order_id,
                                     &old_bet_id,
                                     &format!("modify-order error: {e}"),
+                                    &failure,
+                                    cmd.command_id,
                                 );
                             }
                         }
@@ -2908,13 +2941,14 @@ impl ExecutionClient for BetfairExecutionClient {
 
             if new_qty >= existing_qty {
                 let ts_event = self.clock.get_time_ns();
-                self.emitter.emit_order_modify_rejected_event(
+                self.emitter.emit_order_modify_denied_event(
                     strategy_id,
                     instrument_id,
                     client_order_id,
                     Some(venue_order_id),
                     "can only reduce quantity on Betfair",
                     ts_event,
+                    Some(cmd.command_id),
                 );
                 return Ok(());
             }
@@ -2951,7 +2985,23 @@ impl ExecutionClient for BetfairExecutionClient {
                             CommandFailure::Ambiguous(_) => log::warn!(
                                 "Ambiguous quantity reduction for {client_order_id}, awaiting reconciliation: {e}",
                             ),
-                            CommandFailure::NotSent(_) | CommandFailure::VenueRejected(_) => {
+                            CommandFailure::NotSent(_) => {
+                                ocm_state
+                                    .lock()
+                                    .clear_pending_reduction(&client_order_id, &reduction_bet_id);
+
+                                let ts_event = clock.get_time_ns();
+                                emitter.emit_order_modify_denied_event(
+                                    strategy_id,
+                                    instrument_id,
+                                    client_order_id,
+                                    Some(venue_order_id),
+                                    &format!("modify-order error: {e}"),
+                                    ts_event,
+                                    Some(cmd.command_id),
+                                );
+                            }
+                            CommandFailure::VenueRejected(_) => {
                                 ocm_state
                                     .lock()
                                     .clear_pending_reduction(&client_order_id, &reduction_bet_id);
@@ -2964,6 +3014,7 @@ impl ExecutionClient for BetfairExecutionClient {
                                     Some(venue_order_id),
                                     &format!("modify-order error: {e}"),
                                     ts_event,
+                                    Some(cmd.command_id),
                                 );
                             }
                         }
@@ -2989,10 +3040,23 @@ impl ExecutionClient for BetfairExecutionClient {
                             Err(CommandFailure::Ambiguous(_)) => log::warn!(
                                 "Ambiguous quantity reduction report for {client_order_id}, awaiting reconciliation",
                             ),
-                            Err(
-                                CommandFailure::NotSent(reason)
-                                | CommandFailure::VenueRejected(reason),
-                            ) => {
+                            Err(CommandFailure::NotSent(reason)) => {
+                                ocm_state
+                                    .lock()
+                                    .clear_pending_reduction(&client_order_id, &reduction_bet_id);
+
+                                let ts_event = clock.get_time_ns();
+                                emitter.emit_order_modify_denied_event(
+                                    strategy_id,
+                                    instrument_id,
+                                    client_order_id,
+                                    Some(venue_order_id),
+                                    &reason,
+                                    ts_event,
+                                    Some(cmd.command_id),
+                                );
+                            }
+                            Err(CommandFailure::VenueRejected(reason)) => {
                                 ocm_state
                                     .lock()
                                     .clear_pending_reduction(&client_order_id, &reduction_bet_id);
@@ -3005,6 +3069,7 @@ impl ExecutionClient for BetfairExecutionClient {
                                     Some(venue_order_id),
                                     &reason,
                                     ts_event,
+                                    Some(cmd.command_id),
                                 );
                             }
                             Ok(()) => {
@@ -3065,13 +3130,14 @@ impl ExecutionClient for BetfairExecutionClient {
             });
         } else {
             let ts_event = self.clock.get_time_ns();
-            self.emitter.emit_order_modify_rejected_event(
+            self.emitter.emit_order_modify_denied_event(
                 strategy_id,
                 instrument_id,
                 client_order_id,
                 Some(venue_order_id),
                 "no effective change in price or quantity",
                 ts_event,
+                Some(cmd.command_id),
             );
         }
 
@@ -3139,6 +3205,7 @@ impl ExecutionClient for BetfairExecutionClient {
             };
 
             cancels.push(CancelOrderData {
+                command_id: cmd.command_id,
                 strategy_id: order.strategy_id(),
                 instrument_id: order.instrument_id(),
                 client_order_id,
@@ -3180,6 +3247,7 @@ impl ExecutionClient for BetfairExecutionClient {
                         .order(&cancel.client_order_id)
                         .is_some_and(|order| is_sp_order(&order));
                     cancels.push(CancelOrderData {
+                        command_id: cancel.command_id,
                         strategy_id: cancel.strategy_id,
                         instrument_id: cancel.instrument_id,
                         client_order_id: cancel.client_order_id,
@@ -3427,6 +3495,7 @@ const MAX_CANCEL_ORDERS_INSTRUCTIONS: usize = 60;
 
 #[derive(Clone, Copy, Debug)]
 struct CancelOrderData {
+    command_id: UUID4,
     strategy_id: StrategyId,
     instrument_id: InstrumentId,
     client_order_id: ClientOrderId,
@@ -3472,7 +3541,11 @@ impl BetfairExecutionClient {
                                 "Ambiguous {task_name} response for {} orders, awaiting OCM reconciliation: {e}",
                                 cancels.len(),
                             ),
-                            CommandFailure::NotSent(_) | CommandFailure::VenueRejected(_) => {
+                            CommandFailure::NotSent(_) => {
+                                let reason = format!("{task_name} error: {e}");
+                                emit_cancel_denials(&emitter, clock, cancels, &reason);
+                            }
+                            CommandFailure::VenueRejected(_) => {
                                 let reason = format!("{task_name} error: {e}");
 
                                 if emit_rejections {
@@ -3486,6 +3559,7 @@ impl BetfairExecutionClient {
                                             Some(cancel.venue_order_id),
                                             &reason,
                                             ts_event,
+                                            Some(cancel.command_id),
                                         );
                                     }
                                 } else {
@@ -3540,10 +3614,15 @@ impl BetfairExecutionClient {
                             "Ambiguous cancel result for {}, awaiting OCM reconciliation",
                             cancel.client_order_id,
                         ),
-                        Err(
-                            CommandFailure::NotSent(reason)
-                            | CommandFailure::VenueRejected(reason),
-                        ) => {
+                        Err(CommandFailure::NotSent(reason)) => {
+                            emit_cancel_denials(
+                                &emitter,
+                                clock,
+                                std::slice::from_ref(cancel),
+                                &reason,
+                            );
+                        }
+                        Err(CommandFailure::VenueRejected(reason)) => {
                             if emit_rejections {
                                 emitter.emit_order_cancel_rejected_event(
                                     cancel.strategy_id,
@@ -3552,6 +3631,7 @@ impl BetfairExecutionClient {
                                     Some(cancel.venue_order_id),
                                     &reason,
                                     clock.get_time_ns(),
+                                    Some(cancel.command_id),
                                 );
                             } else {
                                 log::warn!(
@@ -3569,19 +3649,46 @@ impl BetfairExecutionClient {
     }
 }
 
+fn emit_cancel_denials(
+    emitter: &ExecutionEventEmitter,
+    clock: &AtomicTime,
+    cancels: &[CancelOrderData],
+    reason: &str,
+) {
+    let ts_event = clock.get_time_ns();
+
+    for cancel in cancels {
+        emitter.emit_order_cancel_denied_event(
+            cancel.strategy_id,
+            cancel.instrument_id,
+            cancel.client_order_id,
+            Some(cancel.venue_order_id),
+            reason,
+            ts_event,
+            Some(cancel.command_id),
+        );
+    }
+}
+
+const BETFAIR_SUPPORTED_ORDER_TYPES: &[OrderType] = &[OrderType::Market, OrderType::Limit];
+
 fn validate_order(order: &impl Order) -> Result<(), OrderDeniedReason> {
     if order.is_reduce_only() {
         return Err(OrderDeniedReason::UnsupportedReduceOnly);
     }
 
-    match order.order_type() {
-        OrderType::Limit => Ok(()),
-        OrderType::Market if order.time_in_force() != TimeInForce::AtTheClose => Err(
-            OrderDeniedReason::UnsupportedTimeInForce(order.time_in_force()),
-        ),
-        OrderType::Market => Ok(()),
-        order_type => Err(OrderDeniedReason::UnsupportedOrderType { order_type }),
+    let order_type = order.order_type();
+    if !BETFAIR_SUPPORTED_ORDER_TYPES.contains(&order_type) {
+        return Err(OrderDeniedReason::UnsupportedOrderType { order_type });
     }
+
+    if order_type == OrderType::Market && order.time_in_force() != TimeInForce::AtTheClose {
+        return Err(OrderDeniedReason::UnsupportedTimeInForce(
+            order.time_in_force(),
+        ));
+    }
+
+    Ok(())
 }
 
 // SP bets cannot be cancelled once placed.
@@ -3745,12 +3852,6 @@ impl ReconciliationGate {
                 Err(actual) => current = actual,
             }
         }
-    }
-
-    #[cfg(test)]
-    fn try_resume(&self, generation: u64) -> bool {
-        let _commit = self.commit_lock.lock();
-        self.try_resume_locked(generation)
     }
 
     fn try_resume_locked(&self, generation: u64) -> bool {
@@ -4065,12 +4166,20 @@ fn finish_order_status_reports(
 
 fn assign_report_owners(reports: &mut [OrderStatusReport], state: &OcmState) {
     for report in reports {
-        if let Some(resolution) = state.resolve_order_owner(
-            report.client_order_id.as_ref().map(ClientOrderId::as_str),
-            report.venue_order_id.as_str(),
-        ) {
-            report.client_order_id = resolution.client_order_id();
-        }
+        assign_report_owner(&mut report.client_order_id, report.venue_order_id, state);
+    }
+}
+
+fn assign_report_owner(
+    client_order_id: &mut Option<ClientOrderId>,
+    venue_order_id: VenueOrderId,
+    state: &OcmState,
+) {
+    if let Some(resolution) = state.resolve_order_owner(
+        client_order_id.as_ref().map(ClientOrderId::as_str),
+        venue_order_id.as_str(),
+    ) {
+        *client_order_id = resolution.client_order_id();
     }
 }
 
@@ -4730,6 +4839,7 @@ fn replaced_leg_fills_from_candidates(
             .resolve_order_owner(candidate.customer_order_ref.as_deref(), &candidate.bet_id)
             .and_then(CustomerOrderRefResolution::client_order_id)
             .is_some_and(|client_order_id| client_order_id == owner_client_order_id);
+
         if !resolves_to_owner {
             continue;
         }
@@ -4924,18 +5034,18 @@ fn finish_fill_reports(
     ts_init: UnixNanos,
 ) -> anyhow::Result<Vec<FillReport>> {
     let mut state = ocm_state.lock();
-    let customer_order_refs = state.customer_order_refs.clone();
     let mut fill_tracker = state.fill_tracker.clone();
-    let reports = build_incremental_fill_reports(
-        orders,
-        &mut fill_tracker,
-        &customer_order_refs,
-        account_id,
-        currency,
-        ts_init,
-    )?;
+    let mut reports =
+        build_incremental_fill_reports(orders, &mut fill_tracker, account_id, currency, ts_init)?;
+    assign_fill_report_owners(&mut reports, &state);
     state.fill_tracker = fill_tracker;
     Ok(reports)
+}
+
+fn assign_fill_report_owners(reports: &mut [FillReport], state: &OcmState) {
+    for report in reports {
+        assign_report_owner(&mut report.client_order_id, report.venue_order_id, state);
+    }
 }
 
 async fn fetch_fill_orders_http(
@@ -5042,7 +5152,6 @@ fn current_order_match_sort_key(
 fn build_incremental_fill_reports(
     orders: &[CurrentOrderSummary],
     fill_tracker: &mut FillTracker,
-    customer_order_refs: &AHashMap<String, CustomerOrderRefResolution>,
     account_id: AccountId,
     currency: Currency,
     ts_init: UnixNanos,
@@ -5109,15 +5218,10 @@ fn build_incremental_fill_reports(
             continue;
         };
 
-        let mut report = parse_current_order_fill_report(
+        let report = parse_current_order_fill_report(
             order, account_id, currency, trade_id, last_qty, last_px, ts_init,
         )
         .map_err(|e| anyhow::anyhow!("Failed to parse fill report for {}: {e}", order.bet_id))?;
-        if let Some(ref customer_order_ref) = order.customer_order_ref
-            && let Some(resolution) = customer_order_refs.get(customer_order_ref).copied()
-        {
-            report.client_order_id = resolution.client_order_id();
-        }
         reports.push(report);
     }
 
@@ -5137,10 +5241,95 @@ struct MassStatusSnapshot {
 }
 
 impl MassStatusSnapshot {
+    fn reconcile_queued_untracked_fills(
+        &mut self,
+        state: &OcmState,
+        cache: &Cache,
+    ) -> anyhow::Result<Vec<FillReport>> {
+        let mut fills = Vec::new();
+        let mut stale_orders = AHashSet::new();
+
+        for order in &self.fill_orders {
+            let mut lots = state
+                .fill_tracker
+                .untracked_fill_lots(&order.bet_id)
+                .peekable();
+
+            if lots.peek().is_none() {
+                continue;
+            }
+
+            let venue_order_id = VenueOrderId::from(order.bet_id.as_str());
+            let cached_order = cache
+                .client_order_id(&venue_order_id)
+                .and_then(|id| cache.order(id));
+            let applied: AHashSet<_> = cached_order
+                .as_ref()
+                .into_iter()
+                .flat_map(|order| order.trade_ids())
+                .copied()
+                .collect();
+            let mut pending = lots.filter(|(id, ..)| !applied.contains(id)).peekable();
+            if pending.peek().is_none() {
+                continue;
+            }
+
+            let gross_matched =
+                order.size_matched.unwrap_or_default() + order.size_voided.unwrap_or_default();
+
+            if normalize_betfair_quantity(gross_matched)
+                < state.fill_tracker.gross_matched(&order.bet_id)
+            {
+                stale_orders.insert(venue_order_id);
+
+                if cached_order.is_none() {
+                    continue;
+                }
+            }
+
+            let owner =
+                state.resolve_order_owner(order.customer_order_ref.as_deref(), &order.bet_id);
+
+            for (trade_id, quantity, price, ts_event) in pending {
+                let mut fill = parse_current_order_fill_report(
+                    order,
+                    self.account_id,
+                    self.currency,
+                    trade_id,
+                    parse_betfair_quantity(quantity)?,
+                    price,
+                    self.ts_init,
+                )?;
+
+                if let Some(owner) = owner {
+                    fill.client_order_id = owner.client_order_id();
+                }
+
+                fill.ts_event = ts_event;
+                fills.push(fill);
+            }
+        }
+
+        self.order_reports
+            .retain(|report| !stale_orders.contains(&report.venue_order_id));
+        self.fill_orders
+            .retain(|order| !stale_orders.contains(&VenueOrderId::from(order.bet_id.as_str())));
+        Ok(fills)
+    }
+
     fn build(
         self,
         state: &mut OcmState,
         emitter: &ExecutionEventEmitter,
+    ) -> anyhow::Result<(ExecutionMassStatus, Vec<OrderEventAny>)> {
+        self.build_with_fills(state, emitter, Vec::new())
+    }
+
+    fn build_with_fills(
+        self,
+        state: &mut OcmState,
+        emitter: &ExecutionEventEmitter,
+        mut fills: Vec<FillReport>,
     ) -> anyhow::Result<(ExecutionMassStatus, Vec<OrderEventAny>)> {
         let mut order_reports = self.order_reports;
 
@@ -5152,14 +5341,16 @@ impl MassStatusSnapshot {
             emitter,
             None,
         );
-        let fill_reports = build_incremental_fill_reports(
+
+        let mut fill_reports = build_incremental_fill_reports(
             &self.fill_orders,
             &mut state.fill_tracker,
-            &state.customer_order_refs,
             self.account_id,
             self.currency,
             self.ts_init,
         )?;
+        assign_fill_report_owners(&mut fill_reports, state);
+        fills.extend(fill_reports);
 
         let mut mass_status = ExecutionMassStatus::new(
             self.client_id,
@@ -5169,7 +5360,7 @@ impl MassStatusSnapshot {
             None,
         );
         mass_status.add_order_reports(order_reports);
-        mass_status.add_fill_reports(fill_reports);
+        mass_status.add_fill_reports(fills);
         Ok((mass_status, updates))
     }
 }
@@ -5581,6 +5772,8 @@ fn emit_replace_failure(
     venue_order_id: VenueOrderId,
     old_bet_id: &str,
     reason: &str,
+    failure: &CommandFailure,
+    causation_id: UUID4,
 ) {
     let ts_event = clock.get_time_ns();
     let old_terminal = {
@@ -5595,6 +5788,18 @@ fn emit_replace_failure(
         }
         old_terminal
     };
+
+    if matches!(failure, CommandFailure::NotSent(_)) {
+        emitter.emit_order_modify_denied_event(
+            strategy_id,
+            instrument_id,
+            client_order_id,
+            Some(venue_order_id),
+            reason,
+            ts_event,
+            Some(causation_id),
+        );
+    }
 
     if old_terminal {
         let canceled = OrderCanceled::new(
@@ -5611,7 +5816,7 @@ fn emit_replace_failure(
             None,
         );
         emitter.send_order_event(OrderEventAny::Canceled(canceled));
-    } else {
+    } else if !matches!(failure, CommandFailure::NotSent(_)) {
         emitter.emit_order_modify_rejected_event(
             strategy_id,
             instrument_id,
@@ -5619,6 +5824,7 @@ fn emit_replace_failure(
             Some(venue_order_id),
             reason,
             ts_event,
+            Some(causation_id),
         );
     }
 }
@@ -6317,7 +6523,7 @@ mod tests {
     }
 
     #[rstest]
-    fn test_ocm_state_register_with_legacy() {
+    fn test_ocm_state_restore_registers_suffix_only() {
         let mut state = OcmState::default();
         let id = "O-20240101-550e8400-e29b-41d4-a716-446655440000";
         let client_oid = ClientOrderId::from(id);
@@ -6329,17 +6535,11 @@ mod tests {
         );
 
         let rfo_current = make_customer_order_ref(id);
-        let rfo_legacy = make_customer_order_ref_legacy(id);
-        assert_ne!(rfo_current, rfo_legacy);
-
         assert_eq!(
             state.resolve_client_order_id(Some(&rfo_current)),
             Some(client_oid)
         );
-        assert_eq!(
-            state.resolve_client_order_id(Some(&rfo_legacy)),
-            Some(client_oid)
-        );
+        assert_eq!(state.resolve_client_order_id(Some(&id[..32])), None);
     }
 
     #[rstest]
@@ -6356,9 +6556,7 @@ mod tests {
         state.remove_order_correlation(&client_oid);
 
         let rfo_current = make_customer_order_ref(id);
-        let rfo_legacy = make_customer_order_ref_legacy(id);
-        assert!(state.resolve_client_order_id(Some(&rfo_current)).is_none());
-        assert!(state.resolve_client_order_id(Some(&rfo_legacy)).is_none());
+        assert_eq!(state.resolve_client_order_id(Some(&rfo_current)), None);
     }
 
     #[rstest]
@@ -6464,7 +6662,7 @@ mod tests {
             status: crate::common::enums::StreamingOrderStatus::ExecutionComplete,
             pt: Some(crate::common::enums::StreamingPersistenceType::Lapse),
             ot: crate::common::enums::StreamingOrderType::Limit,
-            pd: 1617863365000,
+            pd: 1_617_863_365_000,
             bsp: None,
             rfo,
             rfs: None,
@@ -6495,7 +6693,7 @@ mod tests {
             status: crate::common::enums::StreamingOrderStatus::ExecutionComplete,
             pt: Some(crate::common::enums::StreamingPersistenceType::MarketOnClose),
             ot: crate::common::enums::StreamingOrderType::MarketOnClose,
-            pd: 1789423573000,
+            pd: 1_789_423_573_000,
             bsp: Some(Decimal::new(2, 0)),
             rfo,
             rfs: None,
@@ -7003,24 +7201,11 @@ mod tests {
     }
 
     #[rstest]
-    #[case::current(
-        "FIRST-12345678901234567890123456789012",
-        "SECOND-12345678901234567890123456789012",
-        "12345678901234567890123456789012"
-    )]
-    #[case::legacy(
-        "12345678901234567890123456789012-FIRST",
-        "12345678901234567890123456789012-SECOND",
-        "12345678901234567890123456789012"
-    )]
-    fn test_ambiguous_customer_order_ref_does_not_route_status_or_fill(
-        #[case] first_id: &str,
-        #[case] second_id: &str,
-        #[case] customer_order_ref: &str,
-    ) {
+    fn test_ambiguous_customer_order_ref_does_not_route_status_or_fill() {
         let account_id = AccountId::from("BETFAIR-001");
-        let first = ClientOrderId::from(first_id);
-        let second = ClientOrderId::from(second_id);
+        let customer_order_ref = "12345678901234567890123456789012";
+        let first = ClientOrderId::from(format!("FIRST-{customer_order_ref}"));
+        let second = ClientOrderId::from(format!("SECOND-{customer_order_ref}"));
         let mut state = OcmState::default();
         state.restore_order(
             first,
@@ -7053,21 +7238,21 @@ mod tests {
 
         assert!(processed);
 
-        match rx.try_recv().expect("expected a fill report") {
-            ExecutionEvent::Report(ExecutionReport::Fill(fill)) => {
-                assert_eq!(fill.client_order_id, None);
-                assert_eq!(fill.venue_order_id, VenueOrderId::from("bet-ambiguous"));
-            }
-            other => panic!("ambiguous reference must emit an unowned fill report: {other:?}"),
-        }
+        let event = rx.try_recv().unwrap();
 
-        match rx.try_recv().expect("expected a status report") {
-            ExecutionEvent::Report(ExecutionReport::Order(report)) => {
-                assert_eq!(report.client_order_id, None);
-                assert_eq!(report.venue_order_id, VenueOrderId::from("bet-ambiguous"));
-            }
-            other => panic!("ambiguous reference must emit an unowned status report: {other:?}"),
-        }
+        let ExecutionEvent::Report(ExecutionReport::OrderWithFills(report, fills)) = event else {
+            panic!("expected order and fill reports together, was {event:?}");
+        };
+
+        let [fill] = fills.as_slice() else {
+            panic!("expected one fill, was {fills:?}");
+        };
+
+        let venue_order_id = VenueOrderId::from("bet-ambiguous");
+        assert_eq!(report.client_order_id, None);
+        assert_eq!(report.venue_order_id, venue_order_id);
+        assert_eq!(fill.client_order_id, None);
+        assert_eq!(fill.venue_order_id, venue_order_id);
         assert!(rx.try_recv().is_err());
     }
 
@@ -7232,18 +7417,23 @@ mod tests {
 
         assert!(processed);
 
-        match rx.try_recv().expect("expected a fill report") {
-            ExecutionEvent::Report(ExecutionReport::Fill(fill)) => {
-                assert_eq!(fill.client_order_id, Some(client_order_id));
-                assert_eq!(fill.last_qty.as_decimal(), Decimal::new(10, 0));
-            }
-            other => panic!("expected a FillReport for untracked fill, was {other:?}"),
-        }
+        let event = rx.try_recv().unwrap();
 
-        match rx.try_recv().expect("expected a status report") {
-            ExecutionEvent::Report(ExecutionReport::Order(_)) => {}
-            other => panic!("expected an OrderStatusReport, was {other:?}"),
-        }
+        let ExecutionEvent::Report(ExecutionReport::OrderWithFills(report, fills)) = event else {
+            panic!("expected order and fill reports together, was {event:?}");
+        };
+
+        let [fill] = fills.as_slice() else {
+            panic!("expected one fill, was {fills:?}");
+        };
+
+        let venue_order_id = VenueOrderId::from("bet_ext_fill");
+        assert_eq!(report.client_order_id, Some(client_order_id));
+        assert_eq!(report.venue_order_id, venue_order_id);
+        assert_eq!(fill.client_order_id, Some(client_order_id));
+        assert_eq!(fill.venue_order_id, venue_order_id);
+        assert_eq!(fill.last_qty.as_decimal(), Decimal::new(10, 0));
+        assert!(rx.try_recv().is_err());
     }
 
     #[rstest]
@@ -7719,7 +7909,7 @@ mod tests {
             status: crate::common::enums::StreamingOrderStatus::Executable,
             pt: Some(crate::common::enums::StreamingPersistenceType::Lapse),
             ot: crate::common::enums::StreamingOrderType::Limit,
-            pd: 1617863365000,
+            pd: 1_617_863_365_000,
             bsp: None,
             rfo,
             rfs: None,
@@ -8644,7 +8834,11 @@ mod tests {
 
         assert_ne!(current, stale);
         assert_eq!(reconciliation_gate.current_generation(), current);
-        assert!(!reconciliation_gate.try_resume(stale));
+        assert!(
+            !reconciliation_gate
+                .commit(stale, || panic!("stale reconciliation must not publish"))
+                .unwrap()
+        );
 
         handler(stream_decode(br#"{"op":"ocm","id":2,"pt":1004,"ct":"HEARTBEAT"}"#).unwrap());
         assert_eq!(reconnect_rx.try_recv().unwrap(), current);
@@ -8688,9 +8882,13 @@ mod tests {
         let current = gate.halt();
 
         assert!(gate.is_halted());
-        assert!(!gate.try_resume(stale));
+        assert!(
+            !gate
+                .commit(stale, || panic!("stale reconciliation must not publish"))
+                .unwrap()
+        );
         assert!(gate.is_halted());
-        assert!(gate.try_resume(current));
+        assert!(gate.commit(current, || Ok(())).unwrap());
         assert!(!gate.is_halted());
     }
 
@@ -8785,7 +8983,6 @@ mod tests {
         let fills = build_incremental_fill_reports(
             &orders,
             &mut state.fill_tracker,
-            &state.customer_order_refs,
             account_id,
             Currency::GBP(),
             UnixNanos::default(),
@@ -10367,6 +10564,7 @@ mod tests {
         let fills = replaced_leg_fills_from_candidates(&candidates, &candidates[1], &state);
         assert!(!fills.matched.is_zero());
         let reduced_quantity = state.reduced_quantity(&new_order.bet_id);
+
         if !fills.matched.is_zero()
             && let Some(quantity) = reduced_quantity
         {
@@ -10777,7 +10975,7 @@ mod tests {
             status: crate::common::enums::StreamingOrderStatus::Executable,
             pt: Some(crate::common::enums::StreamingPersistenceType::Lapse),
             ot: crate::common::enums::StreamingOrderType::Limit,
-            pd: 1617863365000,
+            pd: 1_617_863_365_000,
             bsp: None,
             rfo: Some("O-FILL-001".to_string()),
             rfs: None,
@@ -10840,11 +11038,9 @@ mod tests {
             state.mark_terminal_order(order.bet_id.clone());
         }
 
-        let customer_order_refs = state.customer_order_refs.clone();
         let replay = build_incremental_fill_reports(
             &response.current_orders,
             &mut state.fill_tracker,
-            &customer_order_refs,
             account_id,
             currency,
             UnixNanos::default(),
@@ -10864,11 +11060,9 @@ mod tests {
             state.mark_terminal_order(order.bet_id.clone());
         }
 
-        let customer_order_refs = state.customer_order_refs.clone();
         let reports = build_incremental_fill_reports(
             &response.current_orders,
             &mut state.fill_tracker,
-            &customer_order_refs,
             AccountId::from("BETFAIR-001"),
             Currency::GBP(),
             UnixNanos::default(),
@@ -10897,7 +11091,6 @@ mod tests {
         let reports = build_incremental_fill_reports(
             &[order],
             &mut fill_tracker,
-            &AHashMap::new(),
             AccountId::from("BETFAIR-001"),
             Currency::GBP(),
             UnixNanos::default(),
@@ -10934,12 +11127,11 @@ mod tests {
         order.size_matched = Some(Decimal::new(10, 0));
         order.size_remaining = Some(Decimal::ZERO);
         order.average_price_matched = Some(Decimal::new(25, 1));
-        let customer_order_refs = state.customer_order_refs.clone();
+        let ocm_state = Arc::new(Mutex::new(state));
 
-        let reports = build_incremental_fill_reports(
+        let reports = finish_fill_reports(
             &[order],
-            &mut state.fill_tracker,
-            &customer_order_refs,
+            &ocm_state,
             AccountId::from("BETFAIR-001"),
             Currency::GBP(),
             UnixNanos::default(),
@@ -10952,6 +11144,49 @@ mod tests {
             reports[0].venue_order_id,
             VenueOrderId::from("bet-ambiguous"),
         );
+    }
+
+    #[rstest]
+    #[case::unrecognized(false)]
+    #[case::conflicting(true)]
+    fn test_rest_fill_uses_known_bet_id_for_former_reference(#[case] conflicting: bool) {
+        let reference = "12345678901234567890123456789012";
+        let client_order_id = ClientOrderId::from(format!("{reference}-RESTORED"));
+        let venue_order_id = VenueOrderId::from("bet-restored");
+        let strategy_id = StrategyId::from("S-001");
+        let mut state = OcmState::default();
+        state.restore_order(client_order_id, strategy_id, venue_order_id);
+
+        if conflicting {
+            let fresh = ClientOrderId::from(format!("FRESH-{reference}"));
+            state.register_submission(fresh, strategy_id).unwrap();
+        }
+
+        let mut order = make_summary(
+            venue_order_id.as_str(),
+            "1.100",
+            12345,
+            Decimal::ZERO,
+            BetfairOrderStatus::ExecutionComplete,
+            "2026-08-25T00:00:00Z",
+        );
+        order.customer_order_ref = Some(reference.to_string());
+        order.size_matched = Some(Decimal::from(10));
+        order.average_price_matched = Some(Decimal::new(25, 1));
+        let ocm_state = Arc::new(Mutex::new(state));
+
+        let reports = finish_fill_reports(
+            &[order],
+            &ocm_state,
+            AccountId::from("BETFAIR-001"),
+            Currency::GBP(),
+            UnixNanos::default(),
+        )
+        .unwrap();
+
+        assert_eq!(reports.len(), 1);
+        assert_eq!(reports[0].client_order_id, Some(client_order_id));
+        assert_eq!(reports[0].venue_order_id, venue_order_id);
     }
 
     #[rstest]
@@ -10971,11 +11206,9 @@ mod tests {
         let mut state = OcmState::default();
         let account_id = AccountId::from("BETFAIR-001");
 
-        let customer_order_refs = state.customer_order_refs.clone();
         let first = build_incremental_fill_reports(
             &[order.clone()],
             &mut state.fill_tracker,
-            &customer_order_refs,
             account_id,
             Currency::GBP(),
             UnixNanos::default(),
@@ -10986,7 +11219,6 @@ mod tests {
         let later = build_incremental_fill_reports(
             &[order],
             &mut state.fill_tracker,
-            &customer_order_refs,
             account_id,
             Currency::GBP(),
             UnixNanos::default(),
@@ -11014,12 +11246,10 @@ mod tests {
         order.size_remaining = Some(Decimal::ZERO);
         order.average_price_matched = Some(Decimal::from(12));
         let mut state = OcmState::default();
-        let customer_order_refs = state.customer_order_refs.clone();
         let account_id = AccountId::from("BETFAIR-001");
         let first = build_incremental_fill_reports(
             &[order.clone()],
             &mut state.fill_tracker,
-            &customer_order_refs,
             account_id,
             Currency::GBP(),
             UnixNanos::default(),
@@ -11029,7 +11259,6 @@ mod tests {
         let restated = build_incremental_fill_reports(
             &[order],
             &mut state.fill_tracker,
-            &customer_order_refs,
             account_id,
             Currency::GBP(),
             UnixNanos::default(),
@@ -11071,11 +11300,9 @@ mod tests {
         order.size_voided = Some(Decimal::new(20, 0));
         order.average_price_matched = Some(Decimal::new(20, 1));
 
-        let customer_order_refs = state.customer_order_refs.clone();
         let reports = build_incremental_fill_reports(
             &[order],
             &mut state.fill_tracker,
-            &customer_order_refs,
             AccountId::from("BETFAIR-001"),
             Currency::GBP(),
             UnixNanos::default(),
@@ -11089,7 +11316,7 @@ mod tests {
             status: crate::common::enums::StreamingOrderStatus::ExecutionComplete,
             pt: Some(crate::common::enums::StreamingPersistenceType::Lapse),
             ot: crate::common::enums::StreamingOrderType::Limit,
-            pd: 1617863365000,
+            pd: 1_617_863_365_000,
             bsp: None,
             rfo: None,
             rfs: None,
@@ -11129,7 +11356,7 @@ mod tests {
             status: crate::common::enums::StreamingOrderStatus::Executable,
             pt: Some(crate::common::enums::StreamingPersistenceType::Lapse),
             ot: crate::common::enums::StreamingOrderType::Limit,
-            pd: 1617863365000,
+            pd: 1_617_863_365_000,
             bsp: None,
             rfo: Some("O-SEED-001".to_string()),
             rfs: None,
@@ -11204,7 +11431,7 @@ mod tests {
             status: crate::common::enums::StreamingOrderStatus::Executable,
             pt: Some(crate::common::enums::StreamingPersistenceType::Persist),
             ot: crate::common::enums::StreamingOrderType::Limit,
-            pd: 1617863365000,
+            pd: 1_617_863_365_000,
             bsp: None,
             rfo: Some("O-INC-001".to_string()),
             rfs: None,
@@ -11267,7 +11494,7 @@ mod tests {
             status: crate::common::enums::StreamingOrderStatus::Executable,
             pt: Some(crate::common::enums::StreamingPersistenceType::Lapse),
             ot: crate::common::enums::StreamingOrderType::Limit,
-            pd: 1617863365000,
+            pd: 1_617_863_365_000,
             bsp: None,
             rfo: None,
             rfs: None,
@@ -11753,8 +11980,8 @@ mod tests {
 
     #[rstest]
     fn test_order_status_supplemental_ids_use_known_bet_when_reference_is_ambiguous() {
-        let first = ClientOrderId::from("12345678901234567890123456789012-first");
-        let second = ClientOrderId::from("12345678901234567890123456789012-second");
+        let first = ClientOrderId::from("first-12345678901234567890123456789012");
+        let second = ClientOrderId::from("second-12345678901234567890123456789012");
         let mut state = OcmState::default();
         state.restore_order(
             first,
@@ -11778,7 +12005,7 @@ mod tests {
             BetfairOrderStatus::Executable,
             "2026-10-01T00:00:00Z",
         );
-        order.customer_order_ref = Some(make_customer_order_ref_legacy(first.as_str()));
+        order.customer_order_ref = Some(make_customer_order_ref(first.as_str()));
         assert_eq!(
             state.customer_order_ref_resolution(order.customer_order_ref.as_ref().unwrap()),
             Some(CustomerOrderRefResolution::Ambiguous)

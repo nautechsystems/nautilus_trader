@@ -29,6 +29,8 @@ from nautilus_trader.backtest import BacktestDataConfig
 from nautilus_trader.backtest import BacktestEngineConfig
 from nautilus_trader.backtest import BacktestRunConfig
 from nautilus_trader.backtest import BacktestVenueConfig
+from nautilus_trader.backtest import CfdSwapModule
+from nautilus_trader.backtest import CfdSwapRate
 from nautilus_trader.backtest import FXRolloverInterestModule
 from nautilus_trader.backtest import InterestRateRecord
 from nautilus_trader.common import CacheConfig
@@ -79,7 +81,11 @@ def test_engine_config_defaults() -> None:
     assert config.shutdown_on_error is False
     assert config.bypass_logging is False
     assert config.run_analysis is True
-    assert config.timeout_connection == 60.0
+    assert config.timeout_connection_secs == 60.0
+    assert config.timeout_reconciliation_secs == 30.0
+    assert config.timeout_portfolio_secs == 10.0
+    assert config.timeout_disconnection_secs == 10.0
+    assert config.delay_post_stop_secs == 10.0
 
 
 def test_engine_config_with_params() -> None:
@@ -88,20 +94,32 @@ def test_engine_config_with_params() -> None:
     """
     instance_id = UUID4()
     logging = LoggerConfig(print_config=True)
+
     config = BacktestEngineConfig(
         load_state=True,
         save_state=True,
         shutdown_on_error=True,
         bypass_logging=True,
         run_analysis=False,
+        timeout_connection_secs=11,
+        timeout_reconciliation_secs=22,
+        timeout_portfolio_secs=33,
+        timeout_disconnection_secs=44,
+        delay_post_stop_secs=55,
         logging=logging,
         instance_id=instance_id,
     )
+
     assert config.load_state is True
     assert config.save_state is True
     assert config.shutdown_on_error is True
     assert config.bypass_logging is True
     assert config.run_analysis is False
+    assert config.timeout_connection_secs == 11.0
+    assert config.timeout_reconciliation_secs == 22.0
+    assert config.timeout_portfolio_secs == 33.0
+    assert config.timeout_disconnection_secs == 44.0
+    assert config.delay_post_stop_secs == 55.0
     assert config.logging.print_config is True
     assert config.instance_id == instance_id
 
@@ -183,12 +201,14 @@ def test_engine_config_accepts_streaming_and_catalog_configs(
     Test engine config retains streaming and catalog configs.
     """
     promotion_catalog = DataCatalogConfig(path="bucket/output", fs_protocol="s3")
+
     streaming = StreamingConfig(
         writer_path="/data/stream",
         catalog=promotion_catalog,
         flush_interval_ms=250,
         replace_existing=True,
     )
+
     catalog = DataCatalogConfig(path="/data/input", name="history")
 
     config = config_type(streaming=streaming, catalogs=[catalog])
@@ -446,6 +466,7 @@ def test_venue_config_required_params() -> None:
         book_type=BookType.L1_MBP,
         starting_balances=["1_000_000 USD"],
     )
+
     assert config.name == "SIM"
     assert config.oms_type == OmsType.HEDGING
     assert config.account_type == AccountType.MARGIN
@@ -480,9 +501,11 @@ def test_venue_config_optional_params() -> None:
     fill_model = BestPriceFillModel(prob_fill_on_limit=0.9, prob_slippage=0.1)
     margin_model = StandardMarginModel()
     latency_model = StaticLatencyModel(base_latency_nanos=1_000)
+
     module = FXRolloverInterestModule(
         records=[InterestRateRecord(location="USD", time="17:00", value=Decimal("0.01"))],
     )
+
     config = BacktestVenueConfig(
         name="BINANCE",
         oms_type=OmsType.NETTING,
@@ -514,6 +537,7 @@ def test_venue_config_optional_params() -> None:
         modules=[module],
         price_protection_points=7,
     )
+
     assert config.name == "BINANCE"
     assert config.routing is True
     assert config.frozen_account is True
@@ -596,6 +620,7 @@ def test_venue_config_defaults() -> None:
         book_type=BookType.L1_MBP,
         starting_balances=["1_000_000 USD"],
     )
+
     assert config.bar_execution is True
     assert config.trade_execution is True
 
@@ -659,6 +684,7 @@ def test_venue_config_accepts_custom_fee_model_through_run_config_clone() -> Non
             return Money.from_str("1.23 USD")
 
     fee_model = CustomFeeModel()
+
     venue = BacktestVenueConfig(
         name="SIM",
         oms_type=OmsType.HEDGING,
@@ -667,6 +693,7 @@ def test_venue_config_accepts_custom_fee_model_through_run_config_clone() -> Non
         starting_balances=["1_000_000 USD"],
         fee_model=fee_model,
     )
+
     run_config = BacktestRunConfig(venues=[venue], data=[])
 
     assert venue.fee_model is fee_model
@@ -684,6 +711,7 @@ def test_venue_config_repr() -> None:
         book_type=BookType.L1_MBP,
         starting_balances=["1_000_000 USD"],
     )
+
     assert "BacktestVenueConfig" in repr(config)
 
 
@@ -692,11 +720,13 @@ def test_data_config_minimal() -> None:
     Test data config minimal.
     """
     instrument_id = InstrumentId.from_str("EUR/USD.SIM")
+
     config = BacktestDataConfig(
         data_type=NautilusDataType.QuoteTick,
         catalog=DataCatalogConfig(path="/data/catalog"),
         instrument_id=instrument_id,
     )
+
     assert config.data_type == NautilusDataType.QuoteTick
     assert config.catalog.path == "/data/catalog"
     assert config.instrument_id == instrument_id
@@ -754,11 +784,13 @@ def test_data_config_with_instrument_id() -> None:
     Test data config with instrument id.
     """
     instrument_id = InstrumentId.from_str("EUR/USD.SIM")
+
     config = BacktestDataConfig(
         data_type=NautilusDataType.QuoteTick,
         catalog=DataCatalogConfig(path="/data/catalog"),
         instrument_id=instrument_id,
     )
+
     assert config.instrument_id == instrument_id
 
 
@@ -769,6 +801,7 @@ def test_data_config_readback_redacts_storage_option_values() -> None:
     instrument_id = InstrumentId.from_str("EUR/USD.SIM")
     client_id = ClientId("CATALOG")
     bar_spec = BarSpecification(1, BarAggregation.MINUTE, PriceType.LAST)
+
     config = BacktestDataConfig(
         data_type=NautilusDataType.Bar,
         catalog=DataCatalogConfig(
@@ -935,6 +968,7 @@ def test_data_config_repr() -> None:
         catalog=DataCatalogConfig(path="/data/catalog"),
         instrument_id=InstrumentId.from_str("EUR/USD.SIM"),
     )
+
     assert "BacktestDataConfig" in repr(config)
 
 
@@ -968,11 +1002,13 @@ def test_run_config_auto_id() -> None:
         book_type=BookType.L1_MBP,
         starting_balances=["1_000_000 USD"],
     )
+
     data = BacktestDataConfig(
         data_type=NautilusDataType.QuoteTick,
         catalog=DataCatalogConfig(path="/data/catalog"),
         instrument_id=InstrumentId.from_str("EUR/USD.SIM"),
     )
+
     config = BacktestRunConfig(venues=[venue], data=[data])
     assert len(config.id) > 0
 
@@ -988,11 +1024,13 @@ def test_run_config_explicit_id() -> None:
         book_type=BookType.L1_MBP,
         starting_balances=["1_000_000 USD"],
     )
+
     data = BacktestDataConfig(
         data_type=NautilusDataType.QuoteTick,
         catalog=DataCatalogConfig(path="/data/catalog"),
         instrument_id=InstrumentId.from_str("EUR/USD.SIM"),
     )
+
     config = BacktestRunConfig(venues=[venue], data=[data], id="my-run-001")
     assert config.id == "my-run-001"
 
@@ -1008,11 +1046,13 @@ def test_run_config_with_engine() -> None:
         book_type=BookType.L1_MBP,
         starting_balances=["1_000_000 USD"],
     )
+
     data = BacktestDataConfig(
         data_type=NautilusDataType.QuoteTick,
         catalog=DataCatalogConfig(path="/data/catalog"),
         instrument_id=InstrumentId.from_str("EUR/USD.SIM"),
     )
+
     engine = BacktestEngineConfig(bypass_logging=True)
     config = BacktestRunConfig(venues=[venue], data=[data], engine=engine)
     assert len(config.id) > 0
@@ -1032,11 +1072,13 @@ def test_run_config_options_are_readable() -> None:
         book_type=BookType.L1_MBP,
         starting_balances=["1_000_000 USD"],
     )
+
     data = BacktestDataConfig(
         data_type=NautilusDataType.QuoteTick,
         catalog=DataCatalogConfig(path="/data/catalog"),
         instrument_id=InstrumentId.from_str("EUR/USD.SIM"),
     )
+
     config = BacktestRunConfig(
         venues=[venue],
         data=[data],
@@ -1064,6 +1106,7 @@ def test_run_config_accepts_compatible_timestamp_inputs() -> None:
         account_type="MARGIN",
         starting_balances=["1_000_000 USD"],
     )
+
     config = BacktestRunConfig(
         venues=[venue],
         data=[],
@@ -1086,11 +1129,13 @@ def test_run_config_repr() -> None:
         book_type=BookType.L1_MBP,
         starting_balances=["1_000_000 USD"],
     )
+
     data = BacktestDataConfig(
         data_type=NautilusDataType.QuoteTick,
         catalog=DataCatalogConfig(path="/data/catalog"),
         instrument_id=InstrumentId.from_str("EUR/USD.SIM"),
     )
+
     config = BacktestRunConfig(venues=[venue], data=[data])
     assert "BacktestRunConfig" in repr(config)
 
@@ -1106,10 +1151,31 @@ def test_run_config_chunk_size_zero_rejected() -> None:
         book_type=BookType.L1_MBP,
         starting_balances=["1_000_000 USD"],
     )
+
     data = BacktestDataConfig(
         data_type=NautilusDataType.QuoteTick,
         catalog=DataCatalogConfig(path="/data/catalog"),
         instrument_id=InstrumentId.from_str("EUR/USD.SIM"),
     )
+
     with pytest.raises(ValueError, match="chunk_size"):
         BacktestRunConfig(venues=[venue], data=[data], chunk_size=0)
+
+
+def test_cfd_swap_module_rollover_time_zone() -> None:
+    """
+    Test CFD swap module rollover time zone.
+    """
+    rates = [
+        CfdSwapRate(
+            instrument_id=InstrumentId.from_str("GOLD-CFD.SIM"),
+            long_rate=Decimal("-0.0001"),
+            short_rate=Decimal("0.0002"),
+        ),
+    ]
+
+    module = CfdSwapModule(rates=rates, rollover_time_zone="America/New_York")
+
+    assert "America/New_York" in repr(module)
+    with pytest.raises(ValueError, match="Not/A_Zone"):
+        CfdSwapModule(rates=rates, rollover_time_zone="Not/A_Zone")

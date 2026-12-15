@@ -32,7 +32,7 @@ use std::{
     collections::{HashMap, VecDeque},
     fmt::Debug,
     sync::{
-        Arc,
+        Arc, Mutex, OnceLock, PoisonError,
         atomic::{AtomicBool, Ordering},
     },
     time::Duration,
@@ -72,8 +72,10 @@ const MSGBUS_STREAM: &str = "msgbus-stream";
 const MSGBUS_HEARTBEAT: &str = "msgbus-heartbeat";
 const HEARTBEAT_TOPIC: &str = "health:heartbeat";
 const TRIM_BUFFER_SECS: u64 = 60;
+const PUBLISH_BATCH_SIZE: usize = 1_000;
 
 type RedisStreamBulk = Vec<HashMap<String, Vec<HashMap<String, redis::Value>>>>;
+type PublishProgress = OnceLock<Mutex<tokio::time::Instant>>;
 
 /// Configuration for a Redis-backed message bus backing.
 ///
@@ -220,7 +222,7 @@ impl MessageBusBackingFactory for RedisMessageBusConfig {
 }
 
 /// Factory for constructing Redis message bus backings.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct RedisMessageBusFactory {
     config: RedisMessageBusConfig,
 }
@@ -251,6 +253,7 @@ pub struct RedisMessageBusBacking {
     pub instance_id: UUID4,
     pub_tx: tokio::sync::mpsc::UnboundedSender<BusMessage>,
     pub_handle: Option<tokio::task::JoinHandle<()>>,
+    pub_progress: Arc<PublishProgress>,
     stream_rx: Option<tokio::sync::mpsc::Receiver<BusMessage>>,
     stream_handle: Option<tokio::task::JoinHandle<()>>,
     stream_signal: Arc<AtomicBool>,
@@ -290,10 +293,20 @@ impl RedisMessageBusBacking {
         let publish = backing.clone();
 
         let (pub_tx, pub_rx) = tokio::sync::mpsc::unbounded_channel::<BusMessage>();
+        let pub_progress = Arc::new(OnceLock::new());
+        let progress = Arc::clone(&pub_progress);
 
         // Create publish task (start the runtime here for now)
         let pub_handle = Some(get_runtime().spawn(async move {
-            if let Err(e) = publish_messages(pub_rx, trader_id, instance_id, config, publish).await
+            if let Err(e) = publish_messages_with_progress(
+                pub_rx,
+                trader_id,
+                instance_id,
+                config,
+                publish,
+                Some(progress),
+            )
+            .await
             {
                 log_task_error(MSGBUS_PUBLISH, &e);
             }
@@ -341,6 +354,7 @@ impl RedisMessageBusBacking {
             instance_id,
             pub_tx,
             pub_handle,
+            pub_progress,
             stream_rx,
             stream_handle,
             stream_signal,
@@ -369,27 +383,10 @@ impl MessageBusBacking for RedisMessageBusBacking {
 
     /// Closes the message bus backing.
     fn close(&mut self) {
-        log::debug!("Closing");
-
-        self.stream_signal.store(true, Ordering::Relaxed);
-        self.heartbeat_signal.store(true, Ordering::Relaxed);
-
-        if !self.pub_tx.is_closed() {
-            let msg = BusMessage::new_close();
-
-            if let Err(e) = self.pub_tx.send(msg) {
-                log::warn!("Failed to send close message: {e:?}");
-            }
-        }
-
         // Keep close sync for now to avoid async trait method
         tokio::task::block_in_place(|| {
-            get_runtime().block_on(async {
-                self.close_async().await;
-            });
+            get_runtime().block_on(self.close_async());
         });
-
-        log::debug!("Closed");
     }
 }
 
@@ -418,31 +415,72 @@ impl RedisMessageBusBacking {
         }
     }
 
+    /// Requests worker shutdown and gives the publisher time to flush queued messages.
+    ///
+    /// Successful Redis writes renew the publisher's shutdown deadline. On timeout, requests
+    /// cancellation and retains the worker handle so a later close can observe termination.
     pub async fn close_async(&mut self) {
-        await_handle(self.pub_handle.take(), MSGBUS_PUBLISH).await;
-        await_handle(self.stream_handle.take(), MSGBUS_STREAM).await;
-        await_handle(self.heartbeat_handle.take(), MSGBUS_HEARTBEAT).await;
+        log::debug!("Closing");
+
+        self.stream_signal.store(true, Ordering::Relaxed);
+        self.heartbeat_signal.store(true, Ordering::Relaxed);
+
+        let first_close = self.pub_progress.get().is_none();
+        let progress = self
+            .pub_progress
+            .get_or_init(|| Mutex::new(tokio::time::Instant::now()));
+
+        if first_close
+            && self.pub_handle.is_some()
+            && !self.pub_tx.is_closed()
+            && let Err(e) = self.pub_tx.send(BusMessage::new_close())
+        {
+            log::warn!("Failed to send close message: {e:?}");
+        }
+
+        await_handle(&mut self.pub_handle, MSGBUS_PUBLISH, Some(progress)).await;
+        await_handle(&mut self.stream_handle, MSGBUS_STREAM, None).await;
+        await_handle(&mut self.heartbeat_handle, MSGBUS_HEARTBEAT, None).await;
+
+        log::debug!("Closed");
     }
 }
 
 /// Publishes messages received on `rx` to Redis streams for the given `trader_id` and `instance_id`, using `config`.
 ///
+/// Buffered messages are written in batches of at most 1,000 per `MULTI`/`EXEC`, and each batch
+/// is only removed once its `EXEC` is acknowledged. On a retryable write error the task keeps
+/// receiving, waits out the stream reader's backoff, and retries the same messages on a fresh
+/// connection, so a batch whose reply was lost can be written twice.
+///
 /// # Errors
 ///
 /// Returns an error if:
 /// - The backing configuration is missing in `config`.
-/// - Establishing the Redis connection fails.
-/// - Any Redis command fails during publishing.
+/// - Establishing the initial Redis connection fails.
+/// - A Redis write fails with a non-retryable error.
+/// - The buffered messages cannot be written when the task closes.
 pub async fn publish_messages(
-    mut rx: tokio::sync::mpsc::UnboundedReceiver<BusMessage>,
+    rx: tokio::sync::mpsc::UnboundedReceiver<BusMessage>,
     trader_id: TraderId,
     instance_id: UUID4,
     config: MessageBusConfig,
     backing: RedisMessageBusConfig,
 ) -> anyhow::Result<()> {
+    publish_messages_with_progress(rx, trader_id, instance_id, config, backing, None).await
+}
+
+async fn publish_messages_with_progress(
+    mut rx: tokio::sync::mpsc::UnboundedReceiver<BusMessage>,
+    trader_id: TraderId,
+    instance_id: UUID4,
+    config: MessageBusConfig,
+    backing: RedisMessageBusConfig,
+    progress: Option<Arc<PublishProgress>>,
+) -> anyhow::Result<()> {
     log_task_started(MSGBUS_PUBLISH);
 
-    let mut con = create_redis_connection(MSGBUS_PUBLISH, &backing).await?;
+    let con = create_redis_connection(MSGBUS_PUBLISH, &backing).await?;
     let stream_key = get_stream_key(trader_id, instance_id, &config);
 
     // Auto-trimming
@@ -455,10 +493,26 @@ pub async fn publish_messages(
         .filter(|&maxlen| maxlen > 0)
         .map(usize::try_from)
         .transpose()?;
-    let mut last_trim_index: HashMap<String, usize> = HashMap::new();
+
+    let mut writer = StreamWriter {
+        con: Some(con),
+        // Fresh connections fail fast, so this task's backoff governs rather than the
+        // connection manager's retry schedule, and a close is not held up behind it.
+        reconnect_config: RedisMessageBusConfig {
+            number_of_retries: 0,
+            ..backing
+        },
+        stream_key,
+        stream_per_topic: config.stream_per_topic,
+        autotrim_duration,
+        autotrim_maxlen,
+        last_trim_index: HashMap::new(),
+        buffer: VecDeque::new(),
+        write_error_count: 0,
+        progress,
+    };
 
     // Buffering
-    let mut buffer: VecDeque<BusMessage> = VecDeque::new();
     let buffer_interval = Duration::from_millis(u64::from(config.buffer_interval_ms.unwrap_or(0)));
 
     // A sleep used to trigger periodic flushing of the buffer.
@@ -467,100 +521,170 @@ pub async fn publish_messages(
     let flush_timer = tokio::time::sleep(buffer_interval);
     tokio::pin!(flush_timer);
 
+    // A sleep used to retry the buffer after a retryable write error,
+    // only polled while a retry is pending.
+    let retry_timer = tokio::time::sleep(Duration::ZERO);
+    tokio::pin!(retry_timer);
+
     loop {
-        tokio::select! {
+        let retry_delay = tokio::select! {
             maybe_msg = rx.recv() => {
-                if let Some(msg) = maybe_msg {
-                    if msg.topic == CLOSE_TOPIC {
-                        log::debug!("Received close message");
-                        // Ensure we exit the loop after flushing any remaining messages.
-                        if !buffer.is_empty() {
-                            drain_buffer(
-                                &mut con,
-                                &stream_key,
-                                config.stream_per_topic,
-                                autotrim_duration,
-                                autotrim_maxlen,
-                                &mut last_trim_index,
-                                &mut buffer,
-                            ).await?;
-                        }
-                        break;
-                    }
-
-                    buffer.push_back(msg);
-
-                    if buffer_interval.is_zero() {
-                        // Immediate flush mode
-                        drain_buffer(
-                            &mut con,
-                            &stream_key,
-                            config.stream_per_topic,
-                            autotrim_duration,
-                            autotrim_maxlen,
-                            &mut last_trim_index,
-                            &mut buffer,
-                        ).await?;
-                    }
-                } else {
+                let Some(msg) = maybe_msg else {
                     log::debug!("Channel hung up");
                     break;
+                };
+
+                if msg.topic == CLOSE_TOPIC {
+                    log::debug!("Received close message");
+                    break;
+                }
+
+                writer.buffer.push_back(msg);
+
+                // Immediate flush mode, unless a retry is pending
+                if buffer_interval.is_zero() && !writer.is_retrying() {
+                    writer.flush().await?
+                } else {
+                    None
                 }
             }
             // Only poll the timer when the interval is non-zero. This avoids
             // unnecessarily waking the task when immediate flushing is enabled.
             () = &mut flush_timer, if !buffer_interval.is_zero() => {
-                if !buffer.is_empty() {
-                    drain_buffer(
-                        &mut con,
-                        &stream_key,
-                        config.stream_per_topic,
-                        autotrim_duration,
-                        autotrim_maxlen,
-                        &mut last_trim_index,
-                        &mut buffer,
-                    ).await?;
-                }
+                let retry_delay = if writer.is_retrying() {
+                    None
+                } else {
+                    writer.flush().await?
+                };
 
                 // Schedule the next tick
                 flush_timer.as_mut().reset(tokio::time::Instant::now() + buffer_interval);
+                retry_delay
             }
+            () = &mut retry_timer, if writer.is_retrying() => writer.flush().await?,
+        };
+
+        if let Some(retry_delay) = retry_delay {
+            retry_timer
+                .as_mut()
+                .reset(tokio::time::Instant::now() + retry_delay);
         }
     }
 
-    // Drain any remaining messages
-    if !buffer.is_empty() {
-        drain_buffer(
-            &mut con,
-            &stream_key,
-            config.stream_per_topic,
-            autotrim_duration,
-            autotrim_maxlen,
-            &mut last_trim_index,
-            &mut buffer,
-        )
-        .await?;
+    // Drain any remaining messages, with a single attempt
+    if writer.flush().await?.is_some() {
+        anyhow::bail!(
+            "Failed to publish buffered messages before closing ({} unpublished)",
+            writer.buffer.len()
+        );
     }
 
     log_task_stopped(MSGBUS_PUBLISH);
     Ok(())
 }
 
-async fn drain_buffer(
+/// Holds the publish task's buffer and connection.
+///
+/// Messages leave the buffer only once their `EXEC` is acknowledged. A retryable write error
+/// drops the connection, so the next attempt opens a fresh one, as the stream reader does.
+struct StreamWriter {
+    con: Option<ConnectionManager>,
+    reconnect_config: RedisMessageBusConfig,
+    stream_key: String,
+    stream_per_topic: bool,
+    autotrim_duration: Option<Duration>,
+    autotrim_maxlen: Option<usize>,
+    last_trim_index: HashMap<String, usize>,
+    buffer: VecDeque<BusMessage>,
+    write_error_count: usize,
+    progress: Option<Arc<PublishProgress>>,
+}
+
+impl StreamWriter {
+    /// Returns whether a failed write is waiting to be retried.
+    const fn is_retrying(&self) -> bool {
+        self.write_error_count > 0
+    }
+
+    /// Writes the buffer in atomic pipelines of at most [`PUBLISH_BATCH_SIZE`] messages, removing
+    /// each batch once it is acknowledged.
+    ///
+    /// Returns the delay before the next attempt when a retryable error left messages buffered.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a write fails with a non-retryable error.
+    async fn flush(&mut self) -> anyhow::Result<Option<Duration>> {
+        while !self.buffer.is_empty() {
+            let mut con = match self.con.take() {
+                Some(con) => con,
+                None => {
+                    match create_redis_connection(MSGBUS_PUBLISH, &self.reconnect_config).await {
+                        Ok(con) => con,
+                        Err(e) => {
+                            log::error!("Error reconnecting to publish: {e:?}");
+                            return Ok(Some(self.next_retry_delay()));
+                        }
+                    }
+                }
+            };
+
+            let count = self.buffer.len().min(PUBLISH_BATCH_SIZE);
+            let result = write_buffer(
+                &mut con,
+                &self.stream_key,
+                self.stream_per_topic,
+                self.autotrim_duration,
+                self.autotrim_maxlen,
+                &mut self.last_trim_index,
+                self.buffer.range(..count),
+            )
+            .await;
+
+            match result {
+                Ok(()) => {
+                    self.buffer.drain(..count);
+                    self.con = Some(con);
+                    self.write_error_count = 0;
+
+                    if let Some(last_write) = self.progress.as_deref().and_then(OnceLock::get) {
+                        *last_write.lock().unwrap_or_else(PoisonError::into_inner) =
+                            tokio::time::Instant::now();
+                    }
+                }
+                Err(e) if is_retryable_write_error(&e) => {
+                    log::error!("Error publishing to stream: {e:?}");
+                    return Ok(Some(self.next_retry_delay()));
+                }
+                Err(e) => anyhow::bail!("Error publishing to stream: {e:?}"),
+            }
+        }
+
+        Ok(None)
+    }
+
+    fn next_retry_delay(&mut self) -> Duration {
+        let retry_delay = stream_retry_delay(&self.reconnect_config, self.write_error_count);
+        self.write_error_count = self.write_error_count.saturating_add(1);
+        retry_delay
+    }
+}
+
+async fn write_buffer(
     conn: &mut redis::aio::ConnectionManager,
     stream_key: &str,
     stream_per_topic: bool,
     autotrim_duration: Option<Duration>,
     autotrim_maxlen: Option<usize>,
     last_trim_index: &mut HashMap<String, usize>,
-    buffer: &mut VecDeque<BusMessage>,
-) -> anyhow::Result<()> {
+    messages: impl Iterator<Item = &BusMessage>,
+) -> redis::RedisResult<()> {
     let mut pipe = redis::pipe();
     pipe.atomic();
 
-    for msg in buffer.drain(..) {
+    for msg in messages {
         let encoding = msg.encoding.to_string();
-        let items = bus_message_fields(&msg, &encoding);
+        let items = bus_message_fields(msg, &encoding);
         let stream_key = if stream_per_topic {
             format!("{stream_key}:{}", msg.topic)
         } else {
@@ -600,6 +724,11 @@ async fn drain_buffer(
                 .await;
 
             if let Err(e) = result {
+                // A dropped connection fails the batch here, before the connection manager's
+                // own reconnect can hold up the pipeline below.
+                if is_retryable_write_error(&e) {
+                    return Err(e);
+                }
                 log::error!("Error trimming stream '{stream_key}': {e}");
             } else {
                 last_trim_index.insert(stream_key.clone(), unix_duration_now.as_millis() as usize);
@@ -607,10 +736,12 @@ async fn drain_buffer(
         }
     }
 
-    pipe.query_async(conn).await.map_err(anyhow::Error::from)
+    pipe.query_async(conn).await
 }
 
 /// Streams messages from Redis streams and sends them over the provided `tx` channel.
+///
+/// Skips account state messages because Redis ingress cannot authorize account publishers.
 ///
 /// # Errors
 ///
@@ -780,6 +911,21 @@ fn is_retryable_stream_error(error: &redis::RedisError) -> bool {
     )
 }
 
+// A transaction aborted with `EXECABORT` carries the errors its commands were queued with,
+// so it is retryable when all of them are, such as `LOADING` while Redis restarts.
+fn is_retryable_write_error(error: &redis::RedisError) -> bool {
+    if is_retryable_stream_error(error) {
+        return true;
+    }
+
+    error.clone().into_server_errors().is_some_and(|errors| {
+        !errors.is_empty()
+            && errors.iter().all(|(_, server_error)| {
+                is_retryable_stream_error(&redis::RedisError::from(server_error.clone()))
+            })
+    })
+}
+
 async fn wait_for_retry_delay(retry_delay: Duration, stream_signal: &Arc<AtomicBool>) -> bool {
     let retry_timer = tokio::time::sleep(retry_delay);
     let terminate = wait_for_stream_signal(stream_signal);
@@ -891,6 +1037,11 @@ fn decode_bus_message(stream_msg: &redis::Value) -> anyhow::Result<BusMessage> {
         None => BusPayloadType::Custom(Ustr::default()),
     };
 
+    anyhow::ensure!(
+        payload_type != BusPayloadType::AccountState,
+        "Redis ingress cannot authorize account state publishers"
+    );
+
     Ok(BusMessage::with_str_topic(
         topic,
         payload_type,
@@ -954,10 +1105,13 @@ fn create_heartbeat_msg() -> BusMessage {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::AtomicUsize;
+
     use nautilus_common::{msgbus::external_io_from_backing, testing::wait_until_async};
     use redis::Value;
     use rstest::*;
     use serde_json::json;
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
 
     use super::*;
 
@@ -1093,6 +1247,25 @@ mod tests {
         assert_eq!(msg.payload_type, BusPayloadType::QuoteTick);
         assert_eq!(msg.encoding, SerializationEncoding::MsgPack);
         assert_eq!(msg.payload, Bytes::from("data1"));
+    }
+
+    #[rstest]
+    fn test_decode_bus_message_rejects_account_state() {
+        let stream_msg = Value::Array(vec![
+            Value::BulkString(b"topic".to_vec()),
+            Value::BulkString(b"topic1".to_vec()),
+            Value::BulkString(b"type".to_vec()),
+            Value::BulkString(b"AccountState".to_vec()),
+            Value::BulkString(b"payload".to_vec()),
+            Value::BulkString(b"data1".to_vec()),
+        ]);
+
+        let error = decode_bus_message(&stream_msg).unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            "Redis ingress cannot authorize account state publishers"
+        );
     }
 
     #[rstest]
@@ -1429,14 +1602,165 @@ mod tests {
     #[tokio::test]
     async fn test_wait_for_retry_delay_returns_false_when_signaled() {
         let stream_signal = Arc::new(AtomicBool::new(true));
-        let signal = Arc::clone(&stream_signal);
-        let fut = async move { wait_for_retry_delay(Duration::from_secs(30), &signal).await };
+        let completed = tokio::time::timeout(
+            Duration::from_secs(1),
+            wait_for_retry_delay(Duration::from_secs(30), &stream_signal),
+        )
+        .await
+        .expect("a signaled retry delay should return immediately");
+        assert!(!completed);
+    }
 
-        let handle = tokio::spawn(fut);
+    #[rstest]
+    #[case::uninterrupted(false)]
+    #[case::resumed(true)]
+    #[tokio::test(start_paused = true)]
+    async fn test_close_async_cancels_stalled_worker(#[case] interrupt: bool) {
+        let (stream_tx, stream_rx) = tokio::sync::mpsc::channel(1);
+        let mut db = backing_with_stream_receiver(stream_rx);
 
-        wait_until_async(|| async { handle.is_finished() }, Duration::from_secs(1)).await;
+        db.stream_handle = Some(tokio::spawn(async move {
+            std::future::pending::<()>().await;
+            drop(stream_tx);
+        }));
 
-        assert!(!handle.await.unwrap());
+        let mut receiver = db.get_stream_receiver().unwrap();
+        if interrupt {
+            let close = db.close_async();
+            tokio::pin!(close);
+            assert!(futures::poll!(close.as_mut()).is_pending());
+        }
+
+        {
+            let close = db.close_async();
+            tokio::pin!(close);
+            assert!(futures::poll!(close.as_mut()).is_pending());
+            tokio::time::advance(Duration::from_millis(1_999)).await;
+            assert!(futures::poll!(close.as_mut()).is_pending());
+
+            tokio::time::timeout(Duration::from_millis(10), close)
+                .await
+                .expect("close should return within the worker shutdown bound");
+        }
+
+        assert!(db.stream_handle.is_some());
+        let received = tokio::time::timeout(Duration::from_secs(1), receiver.recv())
+            .await
+            .expect("the stalled worker should release its sender");
+
+        db.close_async().await;
+
+        assert!(received.is_none());
+        assert!(db.stream_handle.is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_close_async_drains_while_redis_writes_make_progress() {
+        let fake = FakeRedis::start("ERR syntax error", Duration::from_secs(1)).await;
+        fake.accept_writes.store(true, Ordering::SeqCst);
+        let mut db = RedisMessageBusBacking::new(
+            TraderId::from("tester-001"),
+            UUID4::new(),
+            MessageBusConfig::default(),
+            fake.config(),
+        )
+        .unwrap();
+
+        for _ in 0..3 {
+            db.publish(fake_bus_message());
+        }
+
+        tokio::time::timeout(Duration::from_secs(10), db.close_async())
+            .await
+            .expect("close should return after draining the publisher");
+
+        assert_eq!(fake.committed.load(Ordering::SeqCst), 3);
+        assert!(db.is_closed());
+    }
+
+    #[rstest]
+    #[case::loading("LOADING Redis is loading the dataset in memory")]
+    #[case::master_down(
+        "MASTERDOWN Link with MASTER is down and replica-serve-stale-data is set to 'no'."
+    )]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_publish_messages_retries_transaction_aborted_by_retryable_error(
+        #[case] queued_error: &'static str,
+    ) {
+        let fake = FakeRedis::start(queued_error, Duration::ZERO).await;
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<BusMessage>();
+        let backing = fake.config();
+
+        let handle = tokio::spawn(async move {
+            publish_messages(
+                rx,
+                TraderId::from("tester-001"),
+                UUID4::new(),
+                MessageBusConfig::default(),
+                backing,
+            )
+            .await
+        });
+
+        tx.send(fake_bus_message()).unwrap();
+        wait_until_async(
+            || {
+                let aborted = Arc::clone(&fake.aborted);
+                async move { aborted.load(Ordering::SeqCst) > 0 }
+            },
+            Duration::from_secs(5),
+        )
+        .await;
+        assert!(!handle.is_finished());
+
+        fake.accept_writes.store(true, Ordering::SeqCst);
+        wait_until_async(
+            || {
+                let committed = Arc::clone(&fake.committed);
+                async move { committed.load(Ordering::SeqCst) > 0 }
+            },
+            Duration::from_secs(5),
+        )
+        .await;
+
+        tx.send(BusMessage::new_close()).unwrap();
+        let result = handle.await.unwrap();
+
+        assert!(result.is_ok());
+    }
+
+    #[rstest]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_publish_messages_returns_transaction_aborted_by_unrecoverable_error() {
+        let fake = FakeRedis::start("ERR syntax error", Duration::ZERO).await;
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<BusMessage>();
+        let backing = fake.config();
+
+        let handle = tokio::spawn(async move {
+            publish_messages(
+                rx,
+                TraderId::from("tester-001"),
+                UUID4::new(),
+                MessageBusConfig::default(),
+                backing,
+            )
+            .await
+        });
+
+        tx.send(fake_bus_message()).unwrap();
+
+        let result = tokio::time::timeout(Duration::from_secs(5), handle)
+            .await
+            .expect("an unrecoverable aborted transaction should end the task")
+            .unwrap();
+
+        assert_eq!(fake.aborted.load(Ordering::SeqCst), 1);
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("Error publishing to stream")
+        );
     }
 
     #[rstest]
@@ -1469,6 +1793,7 @@ mod tests {
             instance_id: UUID4::new(),
             pub_tx,
             pub_handle: None,
+            pub_progress: Arc::new(OnceLock::new()),
             stream_rx: Some(stream_rx),
             stream_handle: None,
             stream_signal: Arc::new(AtomicBool::new(false)),
@@ -1476,18 +1801,142 @@ mod tests {
             heartbeat_signal: Arc::new(AtomicBool::new(false)),
         }
     }
+
+    fn fake_bus_message() -> BusMessage {
+        BusMessage::with_str_topic(
+            "test_topic",
+            BusPayloadType::QuoteTick,
+            Bytes::from("test_payload"),
+            SerializationEncoding::Json,
+        )
+    }
+
+    /// A loopback RESP server standing in for Redis, which answers every queued `XADD` with
+    /// `queued_error` until `accept_writes` is set, so each `EXEC` aborts with `EXECABORT`.
+    struct FakeRedis {
+        port: u16,
+        accept_writes: Arc<AtomicBool>,
+        aborted: Arc<AtomicUsize>,
+        committed: Arc<AtomicUsize>,
+    }
+
+    impl FakeRedis {
+        async fn start(queued_error: &'static str, exec_delay: Duration) -> Self {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let accept_writes = Arc::new(AtomicBool::new(false));
+            let aborted = Arc::new(AtomicUsize::new(0));
+            let committed = Arc::new(AtomicUsize::new(0));
+
+            let accept_writes_clone = Arc::clone(&accept_writes);
+            let aborted_clone = Arc::clone(&aborted);
+            let committed_clone = Arc::clone(&committed);
+
+            tokio::spawn(async move {
+                while let Ok((socket, _)) = listener.accept().await {
+                    let accept_writes = Arc::clone(&accept_writes_clone);
+                    let aborted = Arc::clone(&aborted_clone);
+                    let committed = Arc::clone(&committed_clone);
+
+                    tokio::spawn(async move {
+                        let (read, mut write) = socket.into_split();
+                        let mut reader = tokio::io::BufReader::new(read);
+                        let mut queued = 0;
+                        let mut queue_failed = false;
+
+                        while let Some(command) = read_resp_command(&mut reader).await {
+                            let reply = match command[0].to_ascii_uppercase().as_slice() {
+                                b"INFO" => {
+                                    let info = "redis_version:8.0.0\r\n";
+                                    format!("${}\r\n{info}\r\n", info.len())
+                                }
+                                b"MULTI" => {
+                                    queued = 0;
+                                    queue_failed = false;
+                                    "+OK\r\n".to_string()
+                                }
+                                b"XADD" if accept_writes.load(Ordering::SeqCst) => {
+                                    queued += 1;
+                                    "+QUEUED\r\n".to_string()
+                                }
+                                b"XADD" => {
+                                    queue_failed = true;
+                                    format!("-{queued_error}\r\n")
+                                }
+                                b"EXEC" if queue_failed => {
+                                    aborted.fetch_add(1, Ordering::SeqCst);
+                                    "-EXECABORT Transaction discarded because of previous errors.\r\n"
+                                        .to_string()
+                                }
+                                b"EXEC" => {
+                                    if !exec_delay.is_zero() {
+                                        tokio::time::sleep(exec_delay).await;
+                                    }
+
+                                    committed.fetch_add(1, Ordering::SeqCst);
+                                    format!("*{queued}\r\n{}", "$3\r\n0-1\r\n".repeat(queued))
+                                }
+                                _ => "+OK\r\n".to_string(),
+                            };
+
+                            if write.write_all(reply.as_bytes()).await.is_err() {
+                                break;
+                            }
+                        }
+                    });
+                }
+            });
+
+            Self {
+                port,
+                accept_writes,
+                aborted,
+                committed,
+            }
+        }
+
+        fn config(&self) -> RedisMessageBusConfig {
+            RedisMessageBusConfig {
+                port: Some(self.port),
+                ..Default::default()
+            }
+        }
+    }
+
+    async fn read_resp_command(
+        reader: &mut tokio::io::BufReader<tokio::net::tcp::OwnedReadHalf>,
+    ) -> Option<Vec<Vec<u8>>> {
+        let mut line = String::new();
+        if reader.read_line(&mut line).await.ok()? == 0 {
+            return None;
+        }
+        let count: usize = line.trim_end().strip_prefix('*')?.parse().ok()?;
+        let mut command = Vec::with_capacity(count);
+
+        for _ in 0..count {
+            line.clear();
+            reader.read_line(&mut line).await.ok()?;
+            let len: usize = line.trim_end().strip_prefix('$')?.parse().ok()?;
+            let mut arg = vec![0; len + 2];
+            reader.read_exact(&mut arg).await.ok()?;
+            arg.truncate(len);
+            command.push(arg);
+        }
+
+        Some(command)
+    }
 }
 
 #[cfg(target_os = "linux")] // Run Redis tests on Linux platforms only
 #[cfg(test)]
 mod serial_tests {
-    use std::{sync::mpsc, thread};
+    use std::{cell::RefCell, rc::Rc, sync::atomic::AtomicUsize, thread};
 
     #[cfg(feature = "python")]
     use nautilus_common::python::msgbus::get_global_msgbus_factory_registry;
     use nautilus_common::{
         enums::Environment,
-        msgbus::{self, TypedHandler},
+        msgbus::{self, MessageBus, TypedHandler, external_egress_from_backing},
         testing::wait_until_async,
     };
     use nautilus_live::{
@@ -1505,13 +1954,17 @@ mod serial_tests {
     #[fixture]
     async fn redis_connection() -> ConnectionManager {
         let config = RedisMessageBusConfig {
-            connection_timeout: 1,
             number_of_retries: 0,
             ..Default::default()
         };
-        create_redis_connection(MSGBUS_STREAM, &config)
-            .await
-            .expect("A running Redis service is required for this test")
+
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            create_redis_connection(MSGBUS_STREAM, &config),
+        )
+        .await
+        .expect("Redis test fixture did not connect before its deadline")
+        .expect("A running Redis service is required for this test")
     }
 
     fn redis_msgbus_factory(config: RedisMessageBusConfig) -> Box<dyn MessageBusBackingFactory> {
@@ -1833,13 +2286,16 @@ mod serial_tests {
             connection_timeout: 20,
             ..Default::default()
         };
+
         let stream_signal = Arc::new(AtomicBool::new(true));
-        let signal = Arc::clone(&stream_signal);
-        let handle = tokio::spawn(async move { connect_stream_connection(&config, &signal).await });
-
-        wait_until_async(|| async { handle.is_finished() }, Duration::from_secs(1)).await;
-
-        assert!(handle.await.unwrap().unwrap().is_none());
+        let connection = tokio::time::timeout(
+            Duration::from_secs(1),
+            connect_stream_connection(&config, &stream_signal),
+        )
+        .await
+        .expect("a signaled Redis connection should return immediately")
+        .unwrap();
+        assert!(connection.is_none());
     }
 
     #[rstest]
@@ -1973,99 +2429,222 @@ mod serial_tests {
     }
 
     #[rstest]
+    #[case::immediate(None)]
+    #[case::buffered(Some(10))]
     #[tokio::test(flavor = "multi_thread")]
-    async fn test_two_live_nodes_publish_and_ingest_external_redis_stream(
+    async fn test_publish_messages_retries_buffer_after_connection_loss(
+        #[future] redis_connection: ConnectionManager,
+        #[case] buffer_interval_ms: Option<u32>,
+    ) {
+        let mut con = redis_connection.await;
+        let proxy = RedisProxy::start().await;
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<BusMessage>();
+        let trader_id = TraderId::from("tester-001");
+        let instance_id = UUID4::new();
+        let config = MessageBusConfig {
+            use_instance_id: true,
+            stream_per_topic: false,
+            buffer_interval_ms,
+            ..Default::default()
+        };
+        let stream_key = get_stream_key(trader_id, instance_id, &config);
+        let backing = proxy.config();
+
+        let handle = tokio::spawn(async move {
+            publish_messages(rx, trader_id, instance_id, config, backing).await
+        });
+
+        tx.send(test_bus_message("first")).unwrap();
+        wait_for_stream_len(&con, &stream_key, 1).await;
+
+        // The next write fails on the dropped connection and new connections are closed at once,
+        // so the backlog builds up and is written in several batches once the proxy accepts again
+        proxy.interrupt().await;
+        let backlog: Vec<String> = (0..2_500).map(|i| format!("backlog-{i}")).collect();
+        for topic in &backlog {
+            tx.send(test_bus_message(topic)).unwrap();
+        }
+
+        tokio::time::timeout(Duration::from_secs(5), proxy.reconnect_rejected.notified())
+            .await
+            .expect("the publisher should try to reconnect during the outage");
+
+        assert_eq!(read_stream_topics(&mut con, &stream_key).await, ["first"]);
+        assert!(!handle.is_finished());
+
+        proxy.resume();
+        wait_for_last_topic(&con, &stream_key, backlog.last().unwrap()).await;
+        tx.send(test_bus_message("last")).unwrap();
+        wait_for_last_topic(&con, &stream_key, "last").await;
+
+        let topics = read_stream_topics(&mut con, &stream_key).await;
+        tx.send(BusMessage::new_close()).unwrap();
+        let result = handle.await.unwrap();
+        let _: usize = con.del(&stream_key).await.unwrap();
+
+        // Seeing `first` on the stream does not show that its acknowledgement reached the
+        // publisher before the interruption, and if it did not, `first` is written again.
+        let mut expected = vec!["first".to_string()];
+        if topics.get(1).is_some_and(|topic| topic == "first") {
+            expected.push("first".to_string());
+        }
+        expected.extend(backlog);
+        expected.push("last".to_string());
+        assert_eq!(topics, expected);
+        assert!(result.is_ok());
+    }
+
+    #[rstest]
+    #[case::no_autotrim(None)]
+    #[case::autotrim(Some(60))]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_publish_messages_close_returns_during_outage(
+        #[future] redis_connection: ConnectionManager,
+        #[case] autotrim_mins: Option<u32>,
+    ) {
+        let mut con = redis_connection.await;
+        let proxy = RedisProxy::start().await;
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<BusMessage>();
+        let trader_id = TraderId::from("tester-001");
+        let instance_id = UUID4::new();
+
+        // A stream per topic, so the write after the interruption is due a trim
+        let config = MessageBusConfig {
+            use_instance_id: true,
+            stream_per_topic: true,
+            autotrim_mins,
+            ..Default::default()
+        };
+        let stream_key = get_stream_key(trader_id, instance_id, &config);
+        let first_key = format!("{stream_key}:first");
+        let second_key = format!("{stream_key}:second");
+        let backing = proxy.config();
+
+        let handle = tokio::spawn(async move {
+            publish_messages(rx, trader_id, instance_id, config, backing).await
+        });
+
+        tx.send(test_bus_message("first")).unwrap();
+        wait_for_stream_len(&con, &first_key, 1).await;
+
+        proxy.interrupt().await;
+        tx.send(test_bus_message("second")).unwrap();
+        tx.send(BusMessage::new_close()).unwrap();
+
+        let result = tokio::time::timeout(Duration::from_secs(5), handle)
+            .await
+            .expect("close should return during an outage")
+            .unwrap();
+        let second_len: usize = con.xlen(&second_key).await.unwrap();
+        let _: usize = con.del(&[&first_key, &second_key]).await.unwrap();
+
+        // Seeing `first` on the stream does not show that its acknowledgement reached the
+        // publisher before the interruption, and if it did not, `first` is still buffered.
+        let error = result.unwrap_err().to_string();
+        let unpublished = ["1", "2"].map(|count| {
+            format!("Failed to publish buffered messages before closing ({count} unpublished)")
+        });
+        assert_eq!(second_len, 0);
+        assert!(unpublished.contains(&error), "{error}");
+    }
+
+    #[rstest]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_publish_messages_returns_unrecoverable_write_error(
         #[future] redis_connection: ConnectionManager,
     ) {
-        let _con = redis_connection.await;
-        let redis_config = RedisMessageBusConfig::default();
-        let trader_a = TraderId::from("NODEA-001");
-        let instance_a = UUID4::new();
-        let node_a_msgbus = MessageBusConfig {
+        let mut con = redis_connection.await;
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<BusMessage>();
+        let trader_id = TraderId::from("tester-001");
+        let instance_id = UUID4::new();
+        let config = MessageBusConfig {
             use_instance_id: true,
             stream_per_topic: false,
             ..Default::default()
         };
-        let stream_key = get_stream_key(trader_a, instance_a, &node_a_msgbus);
-        let node_b_msgbus = MessageBusConfig {
-            external_streams: Some(vec![stream_key]),
+        let stream_key = get_stream_key(trader_id, instance_id, &config);
+
+        let _: () = con.set(&stream_key, "not-a-stream").await.unwrap();
+
+        let handle = tokio::spawn(async move {
+            publish_messages(
+                rx,
+                trader_id,
+                instance_id,
+                config,
+                RedisMessageBusConfig::default(),
+            )
+            .await
+        });
+
+        tx.send(test_bus_message("first")).unwrap();
+
+        let result = tokio::time::timeout(Duration::from_secs(5), handle)
+            .await
+            .expect("a non-retryable write error should end the task")
+            .unwrap();
+        let _: usize = con.del(&stream_key).await.unwrap();
+
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("Error publishing to stream")
+        );
+    }
+
+    #[rstest]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_live_node_ingests_external_redis_stream(
+        #[future] redis_connection: ConnectionManager,
+    ) {
+        let mut con = redis_connection.await;
+        let redis_config = RedisMessageBusConfig::default();
+        let publisher_id = TraderId::from("PUBLISHER-001");
+        let publisher_instance = UUID4::new();
+
+        let publisher_config = MessageBusConfig {
+            use_instance_id: true,
+            stream_per_topic: false,
+            ..Default::default()
+        };
+
+        let stream_key = get_stream_key(publisher_id, publisher_instance, &publisher_config);
+
+        let node_msgbus = MessageBusConfig {
+            external_streams: Some(vec![stream_key.clone()]),
             stream_per_topic: false,
             ..Default::default()
         };
         let quote = QuoteTick::default();
         let trade = TradeTick::default();
         let ready_topic = "test.quotes.ready";
-        let (built_tx, built_rx) = mpsc::channel::<()>();
-        let (ready_tx, ready_rx) = mpsc::channel::<()>();
-        let (quote_tx, quote_rx) = mpsc::channel::<QuoteTick>();
-        let (trade_tx, trade_rx) = mpsc::channel::<TradeTick>();
+        let (built_tx, built_rx) = tokio::sync::oneshot::channel();
+        let (ready_tx, mut ready_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (quote_tx, mut quote_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (trade_tx, mut trade_rx) = tokio::sync::mpsc::unbounded_channel();
 
-        let node_b = thread::spawn({
-            let redis_config = redis_config.clone();
-            move || -> anyhow::Result<()> {
-                let runtime = tokio::runtime::Builder::new_multi_thread()
-                    .worker_threads(2)
-                    .enable_all()
-                    .build()?;
+        // Finish Python and shared runtime initialization before waiting on node readiness
+        let node_factory = redis_msgbus_factory(redis_config.clone());
 
-                runtime.block_on(async move {
-                    let config = LiveNodeConfig {
-                        environment: Environment::Sandbox,
-                        trader_id: TraderId::from("NODEB-001"),
-                        msgbus: Some(node_b_msgbus),
-                        exec_engine: LiveExecutionEngineConfig {
-                            reconciliation: false,
-                            ..Default::default()
-                        },
-                        delay_post_stop: Duration::ZERO,
-                        timeout_connection: Duration::from_millis(500),
-                        timeout_disconnection: Duration::from_millis(500),
-                        ..Default::default()
-                    };
-                    let mut node = LiveNodeBuilder::from_config(config)?
-                        .with_external_msgbus_factory(redis_msgbus_factory(redis_config))
-                        .build()?;
-                    let handle = node.handle();
-                    let quote_handler = TypedHandler::from({
-                        let quote_tx = quote_tx.clone();
-                        let handle = handle.clone();
-                        move |quote: &QuoteTick| {
-                            let _ = quote_tx.send(*quote);
-                            handle.stop();
-                        }
-                    });
-                    let trade_handler = TypedHandler::from(move |trade: &TradeTick| {
-                        let _ = trade_tx.send(*trade);
-                    });
+        let backing = redis_config
+            .create(publisher_id, publisher_instance, publisher_config.clone())
+            .unwrap();
 
-                    let ready_handler = TypedHandler::from(move |_: &QuoteTick| {
-                        let _ = ready_tx.send(());
-                    });
+        let publisher = Rc::new(RefCell::new(MessageBus::new(
+            publisher_id,
+            publisher_instance,
+            None,
+            None,
+        )));
 
-                    msgbus::subscribe_quotes(ready_topic.into(), ready_handler, None);
-                    msgbus::subscribe_quotes("data.quotes.*".into(), quote_handler, None);
-                    msgbus::subscribe_trades("data.trades.*".into(), trade_handler, None);
-                    msgbus::get_message_bus()
-                        .borrow_mut()
-                        .add_streaming_type(BusPayloadType::QuoteTick);
-                    built_tx.send(())?;
-                    let result = tokio::time::timeout(Duration::from_secs(10), node.run()).await;
-                    msgbus::get_message_bus().borrow_mut().dispose();
+        msgbus::set_message_bus(Rc::clone(&publisher));
+        publisher
+            .borrow_mut()
+            .set_external_egress_config(external_egress_from_backing(backing), &publisher_config)
+            .unwrap();
 
-                    match result {
-                        Ok(Ok(())) => Ok(()),
-                        Ok(Err(e)) => Err(e),
-                        Err(e) => anyhow::bail!("node B timed out: {e}"),
-                    }
-                })
-            }
-        });
-
-        built_rx
-            .recv_timeout(Duration::from_secs(5))
-            .expect("node B should build and register subscriptions");
-
-        let node_a = thread::spawn(move || -> anyhow::Result<()> {
+        let node = thread::spawn(move || -> anyhow::Result<()> {
             let runtime = tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(2)
                 .enable_all()
@@ -2074,9 +2653,8 @@ mod serial_tests {
             runtime.block_on(async move {
                 let config = LiveNodeConfig {
                     environment: Environment::Sandbox,
-                    trader_id: trader_a,
-                    instance_id: Some(instance_a),
-                    msgbus: Some(node_a_msgbus),
+                    trader_id: TraderId::from("NODEB-001"),
+                    msgbus: Some(node_msgbus),
                     exec_engine: LiveExecutionEngineConfig {
                         reconciliation: false,
                         ..Default::default()
@@ -2086,44 +2664,76 @@ mod serial_tests {
                     timeout_disconnection: Duration::from_millis(500),
                     ..Default::default()
                 };
-                let _node = LiveNodeBuilder::from_config(config)?
-                    .with_external_msgbus_factory(Box::new(redis_config))
+
+                let mut node = LiveNodeBuilder::from_config(config)?
+                    .with_external_msgbus_factory(node_factory)
                     .build()?;
+                let handle = node.handle();
 
-                // A running node does not guarantee its Redis reader has set its initial cursor
-                wait_until_async(
-                    || {
-                        let ready = ready_rx.try_recv().is_ok();
+                let quote_handler = TypedHandler::from(move |quote: &QuoteTick| {
+                    let _ = quote_tx.send(*quote);
+                    handle.stop();
+                });
 
-                        if !ready {
-                            msgbus::publish_quote(ready_topic.into(), &quote);
-                        }
+                let trade_handler = TypedHandler::from(move |trade: &TradeTick| {
+                    let _ = trade_tx.send(*trade);
+                });
 
-                        async move { ready }
-                    },
-                    Duration::from_secs(5),
-                )
-                .await;
+                let ready_handler = TypedHandler::from(move |_: &QuoteTick| {
+                    let _ = ready_tx.send(());
+                });
 
-                msgbus::publish_trade("data.trades.TEST".into(), &trade);
-                msgbus::publish_quote("data.quotes.TEST".into(), &quote);
+                msgbus::subscribe_quotes(ready_topic.into(), ready_handler, None);
+                msgbus::subscribe_quotes("data.quotes.*".into(), quote_handler, None);
+                msgbus::subscribe_trades("data.trades.*".into(), trade_handler, None);
+                msgbus::get_message_bus()
+                    .borrow_mut()
+                    .add_streaming_type(BusPayloadType::QuoteTick);
+                built_tx
+                    .send(())
+                    .expect("publisher should await subscriptions");
+                let result = tokio::time::timeout(Duration::from_secs(10), node.run()).await;
                 msgbus::get_message_bus().borrow_mut().dispose();
 
-                Ok(())
+                match result {
+                    Ok(Ok(())) => Ok(()),
+                    Ok(Err(e)) => Err(e),
+                    Err(e) => anyhow::bail!("node timed out: {e}"),
+                }
             })
         });
 
-        node_a
-            .join()
-            .expect("node A thread should not panic")
-            .expect("node A should publish externally");
-        let received_quote = quote_rx
-            .recv_timeout(Duration::from_secs(10))
-            .expect("node B should republish the registered quote type");
-        node_b
-            .join()
-            .expect("node B thread should not panic")
-            .expect("node B should ingest and stop cleanly");
+        tokio::time::timeout(Duration::from_secs(5), built_rx)
+            .await
+            .expect("node should build and register subscriptions")
+            .expect("node exited before registering subscriptions");
+
+        // A running node does not guarantee its Redis reader has set its initial cursor
+        wait_until_async(
+            || {
+                let ready = ready_rx.try_recv().is_ok();
+                if !ready {
+                    msgbus::publish_quote(ready_topic.into(), &quote);
+                }
+
+                async move { ready }
+            },
+            Duration::from_secs(5),
+        )
+        .await;
+
+        msgbus::publish_trade("data.trades.TEST".into(), &trade);
+        msgbus::publish_quote("data.quotes.TEST".into(), &quote);
+        publisher.borrow_mut().dispose();
+
+        let received_quote = tokio::time::timeout(Duration::from_secs(10), quote_rx.recv())
+            .await
+            .expect("node should republish the registered quote type")
+            .expect("node exited before republishing the quote");
+        node.join()
+            .expect("node thread should not panic")
+            .expect("node should ingest and stop cleanly");
+        let _: usize = con.del(&stream_key).await.unwrap();
 
         assert_eq!(received_quote, quote);
         assert!(
@@ -2271,14 +2881,26 @@ mod serial_tests {
     }
 
     #[rstest]
-    #[tokio::test(flavor = "multi_thread")]
-    async fn test_close() {
+    #[case::synchronous(false)]
+    #[case::asynchronous(true)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_close_drains_and_stops_workers(
+        #[future] redis_connection: ConnectionManager,
+        #[case] asynchronous: bool,
+    ) {
+        let mut con = redis_connection.await;
         let trader_id = TraderId::from("tester-001");
         let instance_id = UUID4::new();
         let config = MessageBusConfig {
             use_instance_id: true,
+            buffer_interval_ms: Some(60_000),
+            stream_per_topic: false,
+            external_streams: Some(vec![format!("external-{instance_id}")]),
+            heartbeat_interval_secs: Some(1),
             ..Default::default()
         };
+
+        let stream_key = get_stream_key(trader_id, instance_id, &config);
 
         let mut db = RedisMessageBusBacking::new(
             trader_id,
@@ -2287,9 +2909,39 @@ mod serial_tests {
             RedisMessageBusConfig::default(),
         )
         .unwrap();
+        let mut stream_rx = db.get_stream_receiver().unwrap();
+        let heartbeat = db.heartbeat_handle.as_ref().unwrap().abort_handle();
+        db.publish(test_bus_message("first"));
+        db.publish(test_bus_message("second"));
+        if asynchronous {
+            db.close_async().await;
+        } else {
+            MessageBusBacking::close(&mut db);
+        }
 
-        // Close the message bus backing (test should not hang)
-        MessageBusBacking::close(&mut db);
+        let publisher_closed = db.is_closed();
+        let ingress = stream_rx.try_recv();
+        let heartbeat_stopped = heartbeat.is_finished();
+
+        if asynchronous {
+            db.close_async().await;
+        } else {
+            MessageBusBacking::close(&mut db);
+        }
+
+        let mut topics = read_stream_topics(&mut con, &stream_key).await;
+        let _: usize = con.del(&stream_key).await.unwrap();
+        topics.retain(|topic| topic != HEARTBEAT_TOPIC);
+
+        assert_eq!(topics, ["first", "second"]);
+        assert!(db.stream_signal.load(Ordering::Relaxed));
+        assert!(db.heartbeat_signal.load(Ordering::Relaxed));
+        assert!(publisher_closed);
+        assert!(matches!(
+            ingress,
+            Err(tokio::sync::mpsc::error::TryRecvError::Disconnected)
+        ));
+        assert!(heartbeat_stopped);
     }
 
     #[rstest]
@@ -2315,43 +2967,156 @@ mod serial_tests {
         rx: &mut tokio::sync::mpsc::Receiver<BusMessage>,
         timeout: Duration,
     ) -> BusMessage {
-        let mut received = None;
-
-        wait_until_async(
-            || {
-                if received.is_none() {
-                    received = rx.try_recv().ok();
-                }
-
-                let has_received = received.is_some();
-                async move { has_received }
-            },
-            timeout,
-        )
-        .await;
-
-        received.unwrap()
+        tokio::time::timeout(timeout, rx.recv())
+            .await
+            .expect("timed out waiting for a Redis stream message")
+            .expect("the Redis stream ended before delivering a message")
     }
 
     async fn receive_unbounded_bus_message(
         rx: &mut tokio::sync::mpsc::UnboundedReceiver<BusMessage>,
         timeout: Duration,
     ) -> BusMessage {
-        let mut received = None;
+        tokio::time::timeout(timeout, rx.recv())
+            .await
+            .expect("timed out waiting for the Redis heartbeat")
+            .expect("the Redis heartbeat channel closed before delivering a message")
+    }
 
+    fn test_bus_message(topic: &str) -> BusMessage {
+        BusMessage::with_str_topic(
+            topic,
+            BusPayloadType::QuoteTick,
+            Bytes::from("test_payload"),
+            SerializationEncoding::Json,
+        )
+    }
+
+    async fn wait_for_stream_len(con: &ConnectionManager, stream_key: &str, len: usize) {
         wait_until_async(
             || {
-                if received.is_none() {
-                    received = rx.try_recv().ok();
+                let mut con = con.clone();
+                let stream_key = stream_key.to_string();
+                async move {
+                    let stream_len: usize = con.xlen(&stream_key).await.unwrap();
+                    stream_len >= len
                 }
-
-                let has_received = received.is_some();
-                async move { has_received }
             },
-            timeout,
+            Duration::from_secs(5),
         )
         .await;
+    }
 
-        received.unwrap()
+    async fn wait_for_last_topic(con: &ConnectionManager, stream_key: &str, topic: &str) {
+        wait_until_async(
+            || {
+                let mut con = con.clone();
+                let stream_key = stream_key.to_string();
+                let topic = topic.to_string();
+                async move {
+                    read_stream_topics(&mut con, &stream_key).await.last() == Some(&topic)
+                }
+            },
+            Duration::from_secs(5),
+        )
+        .await;
+    }
+
+    async fn read_stream_topics(con: &mut ConnectionManager, stream_key: &str) -> Vec<String> {
+        let messages: RedisStreamBulk = con.xread(&[stream_key], &["0"]).await.unwrap();
+        messages
+            .iter()
+            .flat_map(HashMap::values)
+            .flatten()
+            .flat_map(HashMap::values)
+            .map(|fields| decode_bus_message(fields).unwrap().topic.to_string())
+            .collect()
+    }
+
+    /// A loopback TCP proxy to the local Redis that can drop its connections and close new ones.
+    struct RedisProxy {
+        port: u16,
+        accepting: Arc<AtomicBool>,
+        open_connections: Arc<AtomicUsize>,
+        disconnect_tx: Arc<tokio::sync::watch::Sender<u64>>,
+        reconnect_rejected: Arc<tokio::sync::Notify>,
+    }
+
+    impl RedisProxy {
+        async fn start() -> Self {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let accepting = Arc::new(AtomicBool::new(true));
+            let open_connections = Arc::new(AtomicUsize::new(0));
+            let disconnect_tx = Arc::new(tokio::sync::watch::channel(0_u64).0);
+            let reconnect_rejected = Arc::new(tokio::sync::Notify::new());
+
+            let accepting_clone = Arc::clone(&accepting);
+            let open_connections_clone = Arc::clone(&open_connections);
+            let disconnect_tx_clone = Arc::clone(&disconnect_tx);
+            let reconnect_rejected_clone = Arc::clone(&reconnect_rejected);
+
+            tokio::spawn(async move {
+                while let Ok((mut inbound, _)) = listener.accept().await {
+                    // Subscribe before checking, so an interrupt cannot miss this connection
+                    let mut disconnect_rx = disconnect_tx_clone.subscribe();
+
+                    if !accepting_clone.load(Ordering::SeqCst) {
+                        drop(inbound);
+                        reconnect_rejected_clone.notify_one();
+                        continue;
+                    }
+
+                    let open_connections = Arc::clone(&open_connections_clone);
+                    open_connections.fetch_add(1, Ordering::SeqCst);
+
+                    tokio::spawn(async move {
+                        if let Ok(mut outbound) =
+                            tokio::net::TcpStream::connect("127.0.0.1:6379").await
+                        {
+                            tokio::select! {
+                                _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound) => {}
+                                _ = disconnect_rx.changed() => {}
+                            }
+                        }
+                        open_connections.fetch_sub(1, Ordering::SeqCst);
+                    });
+                }
+            });
+
+            Self {
+                port,
+                accepting,
+                open_connections,
+                disconnect_tx,
+                reconnect_rejected,
+            }
+        }
+
+        fn config(&self) -> RedisMessageBusConfig {
+            RedisMessageBusConfig {
+                port: Some(self.port),
+                ..Default::default()
+            }
+        }
+
+        /// Drops every open connection and closes new ones at once until [`Self::resume`].
+        async fn interrupt(&self) {
+            self.accepting.store(false, Ordering::SeqCst);
+            self.disconnect_tx.send_modify(|count| *count += 1);
+
+            wait_until_async(
+                || {
+                    let open_connections = Arc::clone(&self.open_connections);
+                    async move { open_connections.load(Ordering::SeqCst) == 0 }
+                },
+                Duration::from_secs(1),
+            )
+            .await;
+        }
+
+        fn resume(&self) {
+            self.accepting.store(true, Ordering::SeqCst);
+        }
     }
 }

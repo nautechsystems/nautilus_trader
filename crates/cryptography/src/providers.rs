@@ -13,7 +13,7 @@
 //  limitations under the License.
 // -------------------------------------------------------------------------------------------------
 
-use std::sync::Once;
+use std::sync::{Arc, Once};
 
 use rustls::crypto::{CryptoProvider, aws_lc_rs};
 
@@ -36,4 +36,17 @@ pub fn install_cryptographic_provider() {
             }
         }
     });
+}
+
+/// Returns the installed rustls provider, installing AWS-LC if needed.
+///
+/// # Panics
+///
+/// Panics if no provider is available after installation.
+#[must_use]
+pub fn cryptographic_provider() -> Arc<CryptoProvider> {
+    install_cryptographic_provider();
+    CryptoProvider::get_default()
+        .cloned()
+        .expect("rustls cryptographic provider is installed")
 }

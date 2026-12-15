@@ -134,40 +134,10 @@ fn parse_snapshot_level(
     side: &str,
     instrument_name: &str,
 ) -> Option<(Decimal, Decimal)> {
-    let (price_val, amount_val) = if level.len() >= 3 {
-        let price = deserialize_decimal_token_borrowed(level[1])
-            .ok()
-            .or_else(|| {
-                log::warn!(
-                    "Failed to parse {side} price at index {index} for {instrument_name}: {level:?}"
-                );
-                None
-            })?;
-
-        let amount = deserialize_decimal_token_borrowed(level[2]).ok().or_else(|| {
-            log::warn!(
-                "Failed to parse {side} amount at index {index} for {instrument_name}: {level:?}"
-            );
-            None
-        })?;
-        (price, amount)
+    let (price_index, amount_index) = if level.len() >= 3 {
+        (1, 2)
     } else if level.len() >= 2 {
-        let price = deserialize_decimal_token_borrowed(level[0])
-            .ok()
-            .or_else(|| {
-                log::warn!(
-                    "Failed to parse {side} price at index {index} for {instrument_name}: {level:?}"
-                );
-                None
-            })?;
-
-        let amount = deserialize_decimal_token_borrowed(level[1]).ok().or_else(|| {
-            log::warn!(
-                "Failed to parse {side} amount at index {index} for {instrument_name}: {level:?}"
-            );
-            None
-        })?;
-        (price, amount)
+        (0, 1)
     } else {
         log::warn!(
             "Invalid {side} format at index {index} for {instrument_name}: expected 2-3 elements, was {}",
@@ -175,6 +145,24 @@ fn parse_snapshot_level(
         );
         return None;
     };
+
+    let price_val = deserialize_decimal_token_borrowed(level[price_index])
+        .ok()
+        .or_else(|| {
+            log::warn!(
+                "Failed to parse {side} price at index {index} for {instrument_name}: {level:?}"
+            );
+            None
+        })?;
+
+    let amount_val = deserialize_decimal_token_borrowed(level[amount_index])
+        .ok()
+        .or_else(|| {
+            log::warn!(
+                "Failed to parse {side} amount at index {index} for {instrument_name}: {level:?}"
+            );
+            None
+        })?;
 
     if price_val <= Decimal::ZERO {
         log::warn!(
@@ -321,15 +309,7 @@ pub fn parse_book_snapshot(
     }
 
     if let Some(last) = deltas.last_mut() {
-        *last = OrderBookDelta::new(
-            last.instrument_id,
-            last.action,
-            last.order,
-            RecordFlag::F_SNAPSHOT as u8 | RecordFlag::F_LAST as u8,
-            last.sequence,
-            last.ts_event,
-            last.ts_init,
-        );
+        last.flags |= RecordFlag::F_LAST as u8;
     }
 
     Ok(OrderBookDeltas::new(instrument_id, deltas))
@@ -399,15 +379,7 @@ pub fn parse_book_delta(
 
     // Set F_LAST flag on the last delta
     if let Some(last) = deltas.last_mut() {
-        *last = OrderBookDelta::new(
-            last.instrument_id,
-            last.action,
-            last.order,
-            RecordFlag::F_LAST as u8,
-            last.sequence,
-            last.ts_event,
-            last.ts_init,
-        );
+        last.flags |= RecordFlag::F_LAST as u8;
     }
 
     Ok(OrderBookDeltas::new(instrument_id, deltas))
@@ -677,13 +649,13 @@ pub fn parse_perpetual_to_funding_rate(
     )
 }
 
-/// Converts a Deribit chart resolution and instrument to a Nautilus BarType.
+/// Converts a Deribit chart resolution and instrument to a Nautilus `BarType`.
 ///
 /// Deribit resolutions: "1", "3", "5", "10", "15", "30", "60", "120", "180", "360", "720", "1D"
 ///
 /// # Errors
 ///
-/// Returns an error if the resolution string is invalid or BarType construction fails.
+/// Returns an error if the resolution string is invalid or `BarType` construction fails.
 pub fn resolution_to_bar_type(
     instrument_id: InstrumentId,
     resolution: &str,
@@ -1006,39 +978,59 @@ pub fn parse_user_trade_msg(
     ))
 }
 
-/// Parses a Deribit position into a Nautilus `PositionStatusReport`.
+/// Parses a Deribit position into a Nautilus [`PositionStatusReport`].
 ///
-/// # Arguments
-/// - `position` - The Deribit position data from `/private/get_positions`
-/// - `instrument` - The corresponding Nautilus instrument
-/// - `account_id` - The account ID for the report
-/// - `ts_init` - Initialization timestamp
+/// The size is rounded to the instrument size precision. `direction` selects the side: `buy` is
+/// long, `sell` is short, and `zero` with a zero size is flat. The venue average price is passed
+/// through unrounded.
 ///
-/// # Returns
-/// A `PositionStatusReport` representing the current position state.
-#[must_use]
+/// # Errors
+///
+/// Returns an error if the size exceeds the `Quantity` range, if a non-zero size rounds to
+/// zero, if `direction` is `zero` with a non-zero size, or if `direction` is not `buy`,
+/// `sell`, or `zero`.
 pub fn parse_position_status_report(
     position: &DeribitPosition,
     instrument: &InstrumentAny,
     account_id: AccountId,
     ts_init: UnixNanos,
-) -> PositionStatusReport {
+) -> anyhow::Result<PositionStatusReport> {
     let instrument_id = instrument.id();
     let size_precision = instrument.size_precision();
 
-    let signed_qty = Quantity::from_decimal_dp(position.size.abs(), size_precision)
-        .unwrap_or_else(|_| Quantity::zero(size_precision));
+    let signed_qty =
+        Quantity::from_decimal_dp(position.size.abs(), size_precision).with_context(|| {
+            format!(
+                "position size {} for {} is not representable at precision {size_precision}",
+                position.size, position.instrument_name
+            )
+        })?;
+
+    if !position.size.is_zero() && signed_qty.is_zero() {
+        anyhow::bail!(
+            "position size {} for {} rounds to zero at precision {size_precision}",
+            position.size,
+            position.instrument_name
+        );
+    }
 
     let position_side = match position.direction.as_str() {
         "buy" => PositionSide::Long,
         "sell" => PositionSide::Short,
-        _ => PositionSide::Flat,
+        "zero" if position.size.is_zero() => PositionSide::Flat,
+        "zero" => anyhow::bail!(
+            "position direction zero for {} has non-zero size",
+            position.instrument_name
+        ),
+        other => anyhow::bail!(
+            "unknown position direction for {}: {other}",
+            position.instrument_name
+        ),
     };
 
-    // Use average_price directly as it's already a Decimal
     let avg_px_open = Some(position.average_price);
 
-    PositionStatusReport::new(
+    Ok(PositionStatusReport::new(
         account_id,
         instrument_id,
         position_side,
@@ -1048,14 +1040,14 @@ pub fn parse_position_status_report(
         Some(UUID4::new()),
         None, // venue_position_id
         avg_px_open,
-    )
+    ))
 }
 
 /// Parsed order event result from a Deribit order message.
 ///
 /// This enum represents the discrete order events that can be derived from
 /// Deribit order state transitions.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub enum ParsedOrderEvent {
     /// Order was accepted by the venue.
     Accepted(OrderAccepted),
@@ -1355,15 +1347,15 @@ pub fn determine_order_event_type(
 }
 
 /// Order event type to be emitted.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OrderEventType {
-    /// Emit OrderAccepted event.
+    /// Emit `OrderAccepted` event.
     Accepted,
-    /// Emit OrderCanceled event.
+    /// Emit `OrderCanceled` event.
     Canceled,
-    /// Emit OrderExpired event.
+    /// Emit `OrderExpired` event.
     Expired,
-    /// Emit OrderUpdated event.
+    /// Emit `OrderUpdated` event.
     Updated,
     /// No event to emit.
     None,
@@ -1382,7 +1374,7 @@ mod tests {
             parse::{parse_deribit_instrument_any, parse_portfolio_to_account_state},
             testing::load_test_json,
         },
-        http::models::{DeribitInstrument, DeribitJsonRpcResponse},
+        http::models::{DeribitInstrument, DeribitJsonRpcResponse, DeribitPosition},
         websocket::messages::{DeribitPortfolioMsg, DeribitWsMessage, parse_raw_message},
     };
 
@@ -1395,6 +1387,60 @@ mod tests {
         parse_deribit_instrument_any(instrument, UnixNanos::default(), UnixNanos::default())
             .unwrap()
             .unwrap()
+    }
+
+    #[rstest]
+    fn test_parse_position_status_report_rejects_unrepresentable_size_and_unknown_direction() {
+        let instrument = test_perpetual_instrument();
+        assert_eq!(instrument.size_precision(), 0);
+        let json = load_test_json("http_get_positions.json");
+        let response: DeribitJsonRpcResponse<Vec<DeribitPosition>> =
+            serde_json::from_str(&json).unwrap();
+        let mut position = response.result.unwrap().remove(0);
+        let account_id = AccountId::from("DERIBIT-001");
+
+        let report =
+            parse_position_status_report(&position, &instrument, account_id, UnixNanos::default())
+                .unwrap();
+        assert_eq!(report.quantity, instrument.make_qty(50.0, None));
+        assert_eq!(report.position_side, PositionSide::Long);
+        assert_eq!(report.avg_px_open, Some(dec!(7440.18)));
+
+        position.size = dec!(0.5);
+        let error =
+            parse_position_status_report(&position, &instrument, account_id, UnixNanos::default())
+                .unwrap_err();
+        assert!(
+            error.to_string().contains("rounds to zero"),
+            "size error was {error}"
+        );
+
+        position.size = dec!(0);
+        position.direction = "zero".to_string();
+        let flat =
+            parse_position_status_report(&position, &instrument, account_id, UnixNanos::default())
+                .unwrap();
+        assert_eq!(flat.position_side, PositionSide::Flat);
+        assert!(flat.quantity.is_zero());
+
+        position.size = dec!(50);
+        position.direction = "zero".to_string();
+        let error =
+            parse_position_status_report(&position, &instrument, account_id, UnixNanos::default())
+                .unwrap_err();
+        assert!(
+            error.to_string().contains("has non-zero size"),
+            "direction error was {error}"
+        );
+
+        position.direction = "closed".to_string();
+        let error =
+            parse_position_status_report(&position, &instrument, account_id, UnixNanos::default())
+                .unwrap_err();
+        assert!(
+            error.to_string().contains("unknown position direction"),
+            "direction error was {error}"
+        );
     }
 
     #[rstest]
@@ -1710,8 +1756,8 @@ mod tests {
         assert_eq!(quote.instrument_id, instrument.id());
         assert_eq!(quote.bid_price, instrument.make_price(92283.5));
         assert_eq!(quote.ask_price, instrument.make_price(92284.0));
-        assert_eq!(quote.bid_size, instrument.make_qty(117660.0, None));
-        assert_eq!(quote.ask_size, instrument.make_qty(186520.0, None));
+        assert_eq!(quote.bid_size, instrument.make_qty(117_660.0, None));
+        assert_eq!(quote.ask_size, instrument.make_qty(186_520.0, None));
         assert_eq!(quote.ts_event, UnixNanos::new(1_765_541_474_086_000_000));
     }
 
@@ -1736,7 +1782,7 @@ mod tests {
         assert_eq!(quote.instrument_id, instrument.id());
         assert_eq!(quote.bid_price, instrument.make_price(92288.0));
         assert_eq!(quote.ask_price, instrument.make_price(92288.5));
-        assert_eq!(quote.bid_size, instrument.make_qty(133440.0, None));
+        assert_eq!(quote.bid_size, instrument.make_qty(133_440.0, None));
         assert_eq!(quote.ask_size, instrument.make_qty(99470.0, None));
         assert_eq!(quote.ts_event, UnixNanos::new(1_765_541_767_174_000_000));
     }
@@ -1910,7 +1956,7 @@ mod tests {
         assert_eq!(first_bid.action, BookAction::Add);
         assert_eq!(first_bid.order.side, OrderSide::Buy.into());
         assert_eq!(first_bid.order.price, instrument.make_price(89532.5));
-        assert_eq!(first_bid.order.size, instrument.make_qty(254900.0, None));
+        assert_eq!(first_bid.order.size, instrument.make_qty(254_900.0, None));
 
         // Verify first ask was parsed correctly from [89533.0, 91570.0]
         let first_ask = &deltas.deltas[11];
@@ -2858,6 +2904,62 @@ mod tests {
                     BookAction::Add,
                     Some(OrderSide::Buy),
                     Price::from("42499.5"),
+                    Quantity::from("10"),
+                    1,
+                    RecordFlag::F_SNAPSHOT as u8 | RecordFlag::F_LAST as u8,
+                ),
+            ]
+        );
+    }
+
+    #[rstest]
+    #[case::short_level(serde_json::json!([42500.0]))]
+    #[case::invalid_price(serde_json::json!(["new", "not-a-price", 10.0]))]
+    #[case::invalid_amount(serde_json::json!(["new", 42500.0, "not-an-amount"]))]
+    #[case::zero_price(serde_json::json!(["new", 0.0, 10.0]))]
+    #[case::negative_price(serde_json::json!(["new", -1.0, 10.0]))]
+    fn test_parse_book_snapshot_skips_invalid_levels(#[case] invalid_level: serde_json::Value) {
+        let instrument = perpetual_instrument_with_increments("0.5", "1");
+        let json = load_test_json("ws_book_snapshot.json");
+        let mut response: serde_json::Value = serde_json::from_str(&json).unwrap();
+        response["params"]["data"]["bids"] =
+            serde_json::json!([invalid_level, ["new", 42500.0, 10.0],]);
+        response["params"]["data"]["asks"] = serde_json::json!([]);
+        let data = response["params"]["data"].to_string();
+        let msg: DeribitBookMsg = serde_json::from_str(&data).unwrap();
+
+        let deltas = parse_book_snapshot(&msg, &instrument, UnixNanos::default()).unwrap();
+
+        let actual: Vec<_> = deltas
+            .deltas
+            .iter()
+            .map(|delta| {
+                (
+                    delta.action,
+                    delta.order.side,
+                    delta.order.price,
+                    delta.order.size,
+                    delta.order.order_id,
+                    delta.flags,
+                )
+            })
+            .collect();
+
+        assert_eq!(
+            actual,
+            vec![
+                (
+                    BookAction::Clear,
+                    None,
+                    Price::from("0"),
+                    Quantity::from("0"),
+                    0,
+                    RecordFlag::F_SNAPSHOT as u8,
+                ),
+                (
+                    BookAction::Add,
+                    Some(OrderSide::Buy),
+                    Price::from("42500"),
                     Quantity::from("10"),
                     1,
                     RecordFlag::F_SNAPSHOT as u8 | RecordFlag::F_LAST as u8,

@@ -21,8 +21,10 @@ use rust_decimal::Decimal;
 use serde::Deserialize;
 use ustr::Ustr;
 
+use crate::common::enums::{SymbolType, TakerSide};
+
 /// Exchange identity and metadata.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 pub struct Exchange {
     pub exchange_id: Ustr,
     pub name: String,
@@ -39,11 +41,11 @@ pub struct Exchange {
 }
 
 /// Provider symbol identity and data resolution, without trading-increment inference.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 pub struct Symbol {
     pub symbol_id: Ustr,
     pub exchange_id: Ustr,
-    pub symbol_type: Ustr,
+    pub symbol_type: SymbolType,
     pub asset_id_base: Option<Ustr>,
     pub asset_id_quote: Option<Ustr>,
     pub asset_id_unit: Option<Ustr>,
@@ -86,7 +88,7 @@ pub struct Symbol {
 
 /// Venue metadata that CoinAPI forwards as string key-value pairs, limited to product
 /// classification keys.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SymbolRawKvp {
     pub contract_type: Option<Ustr>,
@@ -94,7 +96,7 @@ pub struct SymbolRawKvp {
 }
 
 /// A current provider order-book snapshot.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 pub struct Book {
     pub symbol_id: Ustr,
     pub time_exchange: Timestamp,
@@ -104,7 +106,7 @@ pub struct Book {
 }
 
 /// A book entry, retaining an order identifier when supplied.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 pub struct BookLevel {
     pub id: Option<String>,
     #[serde(deserialize_with = "decimal::deserialize_json")]
@@ -114,7 +116,7 @@ pub struct BookLevel {
 }
 
 /// A historical best bid and ask update.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 pub struct Quote {
     pub symbol_id: Option<Ustr>,
     pub time_exchange: Timestamp,
@@ -130,7 +132,7 @@ pub struct Quote {
 }
 
 /// An executed trade in provider wire terms.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 pub struct Trade {
     pub symbol_id: Option<Ustr>,
     pub time_exchange: Timestamp,
@@ -140,12 +142,12 @@ pub struct Trade {
     pub price: Decimal,
     #[serde(deserialize_with = "decimal::deserialize_json")]
     pub size: Decimal,
-    pub taker_side: Ustr,
+    pub taker_side: TakerSide,
     pub id_trade: Option<String>,
 }
 
 /// A provider OHLCV period.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 pub struct Ohlcv {
     pub time_period_start: Timestamp,
     pub time_period_end: Timestamp,

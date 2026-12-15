@@ -317,7 +317,7 @@ async fn test_bars_limit_returns_most_recent() {
     );
 }
 
-/// Test that BybitOpenOrdersResponse properly deserializes with cursor
+/// Test that `BybitOpenOrdersResponse` properly deserializes with cursor
 #[rstest]
 fn test_open_orders_response_with_cursor() {
     let json = r#"{
@@ -530,7 +530,7 @@ fn test_pagination_continues_with_valid_cursor() {
 #[rstest]
 fn test_limit_calculation() {
     // Test case 1: limit=10, total=0, should request min(10, 50) = 10
-    let limit = 10u32;
+    let limit = 10_u32;
     let total = 0;
     let remaining = (limit as usize).saturating_sub(total);
     let page_limit = std::cmp::min(remaining, 50);
@@ -553,7 +553,7 @@ fn test_limit_calculation() {
     assert_eq!(remaining, 0, "Should saturate at 0 when over limit");
 
     // Test case 5: limit=100, total=0, should request min(100, 50) = 50 (API max)
-    let limit = 100u32;
+    let limit = 100_u32;
     let total = 0;
     let remaining = (limit as usize).saturating_sub(total);
     let page_limit = std::cmp::min(remaining, 50);
@@ -584,14 +584,14 @@ fn test_limit_calculation() {
 #[rstest]
 fn test_execution_limit_calculation() {
     // Test case 1: limit=50, total=0, should request min(50, 100) = 50
-    let limit = 50u32;
+    let limit = 50_u32;
     let total = 0;
     let remaining = (limit as usize).saturating_sub(total);
     let page_limit = std::cmp::min(remaining, 100);
     assert_eq!(page_limit, 50, "Should request exactly 50 executions");
 
     // Test case 2: limit=150, total=0, should request min(150, 100) = 100 (API max)
-    let limit = 150u32;
+    let limit = 150_u32;
     let total = 0;
     let remaining = (limit as usize).saturating_sub(total);
     let page_limit = std::cmp::min(remaining, 100);
@@ -607,9 +607,7 @@ fn test_execution_limit_calculation() {
     );
 }
 
-// ---------------------------------------------------------------------------------------------
 // Execution endpoints: a `nextPageCursor` the venue stops advancing
-// ---------------------------------------------------------------------------------------------
 
 /// The cursor served with a repeating order page. Bybit composes it from the first and last row
 /// of the page, so a page that keeps being re-served keeps producing the same value.
@@ -720,7 +718,7 @@ fn stall_execution_row(exec_id: &str) -> Value {
         "underlyingPrice": "",
         "blockTradeId": "",
         "closedSize": "0.000",
-        "seq": 4688002127i64
+        "seq": 4_688_002_127_i64
     })
 }
 
@@ -734,7 +732,7 @@ fn stall_page(rows: &[Value], next_cursor: &str) -> Json<Value> {
             "nextPageCursor": next_cursor
         },
         "retExtInfo": {},
-        "time": 1789221005855i64
+        "time": 1_789_221_005_855_i64
     }))
 }
 
@@ -1058,9 +1056,7 @@ async fn test_fill_reports_terminate_on_repeated_cursor() {
     .await;
 }
 
-// ---------------------------------------------------------------------------------------------
 // Instrument pagination: a cursor cycle rather than a stall
-// ---------------------------------------------------------------------------------------------
 
 /// Records the `cursor` query parameter of every instruments-info request, in order.
 #[derive(Clone, Default)]
@@ -1126,7 +1122,7 @@ async fn mock_instruments_info_cycling(
             "list": [linear_instrument_definition(symbol, base_coin)]
         },
         "retExtInfo": {},
-        "time": 1789221005855i64
+        "time": 1_789_221_005_855_i64
     }))
 }
 
@@ -1218,5 +1214,41 @@ async fn test_instrument_pagination_ends_on_a_cursor_cycle() {
         symbols,
         vec!["BTCUSDT-LINEAR", "ETHUSDT-LINEAR", "SOLUSDT-LINEAR"],
         "the pages read before the cycle should still be returned"
+    );
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_instrument_status_pagination_rejects_a_cursor_cycle() {
+    let (addr, log) = start_cycling_instruments_server().await.unwrap();
+    let client = BybitHttpClient::new(
+        Some(format!("http://{addr}")),
+        60,
+        0,
+        1000,
+        10_000,
+        5_000,
+        None,
+    )
+    .unwrap();
+
+    let result = tokio::time::timeout(
+        tokio::time::Duration::from_secs(5),
+        client.request_instrument_statuses(BybitProductType::Linear),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(
+        result.unwrap_err().to_string(),
+        "/v5/market/instruments-info pagination repeated cursor \"cursor-a\"",
+    );
+    assert_eq!(
+        *log.cursors.lock().await,
+        vec![
+            None,
+            Some("cursor-a".to_string()),
+            Some("cursor-b".to_string())
+        ],
     );
 }

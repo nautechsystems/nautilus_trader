@@ -49,7 +49,7 @@ impl ClientConfig for HyperliquidExecutionClientConfig {
 }
 
 /// Factory for creating Hyperliquid data clients.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(module = "nautilus_trader.adapters.hyperliquid", from_py_object)
@@ -107,7 +107,7 @@ impl DataClientFactory for HyperliquidDataClientFactory {
 }
 
 /// Factory for creating Hyperliquid execution clients.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(module = "nautilus_trader.adapters.hyperliquid", from_py_object)

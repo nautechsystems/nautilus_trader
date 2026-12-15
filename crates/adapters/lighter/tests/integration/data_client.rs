@@ -125,6 +125,7 @@ fn client_id() -> ClientId {
     ClientId::new("LIGHTER")
 }
 
+// Queued test frames are sent one per subscribe acknowledgement in FIFO order
 #[derive(Clone, Default)]
 struct TestServerState {
     connection_count: Arc<tokio::sync::Mutex<usize>>,
@@ -132,9 +133,7 @@ struct TestServerState {
     unsubscribes: Arc<tokio::sync::Mutex<Vec<Value>>>,
     unsubscribe_received: Arc<tokio::sync::Notify>,
     subscribe_errors: Arc<tokio::sync::Mutex<Vec<u64>>>,
-    /// Frames queued by tests, drained one per `subscribe` ack in FIFO order.
     push_after_subscribe: Arc<tokio::sync::Mutex<Vec<String>>>,
-    /// When set, the server closes the socket after sending the next subscribe ack.
     drop_after_next_subscribe: Arc<AtomicBool>,
     funding_cap: Arc<AtomicBool>,
     funding_calls: Arc<AtomicUsize>,
@@ -274,11 +273,11 @@ async fn handle_socket(socket: WebSocket, state: Arc<TestServerState>) {
                 let Ok(value) = serde_json::from_str::<Value>(&text) else {
                     continue;
                 };
+
                 let kind = value.get("type").and_then(Value::as_str).unwrap_or("");
                 match kind {
                     "subscribe" => {
                         state.subscribes.lock().await.push(value.clone());
-
                         if let Some(code) = state.pop_subscribe_error().await {
                             let error = json!({
                                 "type": "error",
@@ -293,16 +292,17 @@ async fn handle_socket(socket: WebSocket, state: Arc<TestServerState>) {
                             {
                                 break;
                             }
+
                             continue;
                         }
 
                         let channel = value
                             .get("channel")
                             .and_then(Value::as_str)
-                            .map(|s| s.replace('/', ":"))
-                            .unwrap_or_default();
+                            .map_or_default(|s| s.replace('/', ":"));
 
                         let ack = json!({"type":"subscribed", "channel": channel});
+
                         if sink
                             .send(Message::Text(ack.to_string().into()))
                             .await
@@ -332,10 +332,10 @@ async fn handle_socket(socket: WebSocket, state: Arc<TestServerState>) {
                         let channel = value
                             .get("channel")
                             .and_then(Value::as_str)
-                            .map(|s| s.replace('/', ":"))
-                            .unwrap_or_default();
+                            .map_or_default(|s| s.replace('/', ":"));
 
                         let ack = json!({"type":"unsubscribed", "channel": channel});
+
                         if sink
                             .send(Message::Text(ack.to_string().into()))
                             .await
@@ -380,6 +380,7 @@ async fn start_server() -> (SocketAddr, Arc<TestServerState>) {
     tokio::spawn(async move {
         axum::serve(listener, router).await.expect("serve");
     });
+
     wait_until_async(
         || async { tokio::net::TcpStream::connect(addr).await.is_ok() },
         Duration::from_secs(2),
@@ -457,6 +458,7 @@ fn drain_pending(rx: &mut tokio::sync::mpsc::UnboundedReceiver<DataEvent>) -> us
     while rx.try_recv().is_ok() {
         drained += 1;
     }
+
     drained
 }
 
@@ -545,11 +547,13 @@ async fn collect_managed_book_batches(
         .expect("subscribe managed book deltas");
 
     await_subscribe_count(state, 1).await;
+
     let snapshot = next_event_matching(rx, Duration::from_secs(2), |event| {
         matches!(event, DataEvent::Data(Data::BookDeltas(_)))
     })
     .await
     .expect("expected snapshot deltas");
+
     let DataEvent::Data(Data::BookDeltas(snapshot)) = snapshot else {
         unreachable!("event predicate requires deltas")
     };
@@ -568,11 +572,13 @@ async fn collect_managed_book_batches(
         .expect("trigger incremental book push");
 
     await_subscribe_count(state, 2).await;
+
     let incremental = next_event_matching(rx, Duration::from_secs(2), |event| {
         matches!(event, DataEvent::Data(Data::BookDeltas(_)))
     })
     .await
     .expect("expected incremental deltas");
+
     let DataEvent::Data(Data::BookDeltas(incremental)) = incremental else {
         unreachable!("event predicate requires deltas")
     };
@@ -596,6 +602,49 @@ async fn test_connect_disconnect_lifecycle() {
     client.disconnect().await.expect("disconnect");
     assert!(!client.is_connected());
 
+    await_connection_count(&state, 0).await;
+}
+
+#[rstest]
+#[case::private_key(12_345, 5, "not-hex")]
+#[case::api_key_index(12_345, 255, PRIVATE_KEY_HEX)]
+#[case::account_index(u64::MAX, 5, PRIVATE_KEY_HEX)]
+#[tokio::test]
+async fn test_connect_ignores_unused_invalid_credentials(
+    #[case] account_index: u64,
+    #[case] api_key_index: u8,
+    #[case] private_key: &str,
+) {
+    let (addr, state) = start_server().await;
+
+    let config = LighterDataClientConfig {
+        account_index: Some(account_index),
+        api_key_index: Some(api_key_index),
+        private_key: Some(private_key.into()),
+        ..build_config(addr)
+    };
+
+    let (mut client, mut rx) = build_client(config);
+
+    client.connect().await.expect("public data must connect");
+
+    let event = next_event_matching(&mut rx, Duration::from_secs(2), |event| {
+        matches!(event, DataEvent::Data(Data::Instrument(_)))
+    })
+    .await
+    .expect("public instrument metadata must arrive");
+
+    assert!(client.is_connected());
+    assert!(client.has_credentials());
+
+    let DataEvent::Data(Data::Instrument(instrument)) = event else {
+        unreachable!("event predicate requires an instrument")
+    };
+
+    assert_eq!(instrument.id(), eth_perp_id());
+    await_connection_count(&state, 1).await;
+
+    client.disconnect().await.expect("disconnect");
     await_connection_count(&state, 0).await;
 }
 
@@ -1727,7 +1776,7 @@ async fn test_subscribe_bars_accepts_ws_streamable_resolution() {
 
 #[rstest]
 #[tokio::test]
-async fn test_request_instruments_emits_response() {
+async fn test_request_instruments_publishes_before_response() {
     let (addr, _state) = start_server().await;
     let (mut client, mut rx) = build_client(build_config(addr));
 
@@ -1746,23 +1795,40 @@ async fn test_request_instruments_emits_response() {
         ))
         .expect("request_instruments");
 
-    let event = next_event_matching(&mut rx, Duration::from_secs(2), |e| {
-        matches!(e, DataEvent::Response(DataResponse::Instruments(_)))
-    })
-    .await
-    .expect("expected Instruments response");
+    let Some(DataEvent::Data(Data::Instrument(published))) =
+        tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap()
+    else {
+        panic!("expected instrument update before the response");
+    };
 
-    if let DataEvent::Response(DataResponse::Instruments(response)) = event {
-        assert_eq!(response.data.len(), 1);
-        assert_eq!(response.data[0].id(), eth_perp_id());
-    }
+    let Some(DataEvent::Response(DataResponse::Instruments(response))) =
+        tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap()
+    else {
+        panic!("expected the Instruments response");
+    };
+
+    let [instrument] = response.data.as_slice() else {
+        panic!("expected one instrument, was {:?}", response.data);
+    };
+
+    assert_eq!(instrument.id(), eth_perp_id());
+    assert_eq!(published.id(), eth_perp_id());
+    assert_eq!(published.ts_init(), instrument.ts_init());
+    assert_eq!(published.price_increment(), instrument.price_increment());
+    assert_eq!(published.size_increment(), instrument.size_increment());
 
     client.disconnect().await.expect("disconnect");
 }
 
 #[rstest]
+#[case::live(false)]
+#[case::pre_epoch_bound(true)]
 #[tokio::test]
-async fn test_request_instrument_emits_response() {
+async fn test_request_instrument_publishes_only_for_live_requests(#[case] bounded: bool) {
     let (addr, _state) = start_server().await;
     let (mut client, mut rx) = build_client(build_config(addr));
 
@@ -1772,7 +1838,7 @@ async fn test_request_instrument_emits_response() {
     client
         .request_instrument(RequestInstrument::new(
             eth_perp_id(),
-            None,
+            bounded.then(|| "1969-12-31T23:59:59Z".parse().unwrap()),
             None,
             Some(client_id()),
             UUID4::new(),
@@ -1781,14 +1847,37 @@ async fn test_request_instrument_emits_response() {
         ))
         .expect("request_instrument");
 
-    let event = next_event_matching(&mut rx, Duration::from_secs(2), |e| {
-        matches!(e, DataEvent::Response(DataResponse::Instrument(_)))
-    })
-    .await
-    .expect("expected Instrument response");
+    let published = if bounded {
+        None
+    } else {
+        let Some(DataEvent::Data(Data::Instrument(published))) =
+            tokio::time::timeout(Duration::from_secs(2), rx.recv())
+                .await
+                .unwrap()
+        else {
+            panic!("expected instrument update before the response");
+        };
 
-    if let DataEvent::Response(DataResponse::Instrument(response)) = event {
-        assert_eq!(response.instrument_id, eth_perp_id());
+        Some(published)
+    };
+
+    let Some(DataEvent::Response(DataResponse::Instrument(response))) =
+        tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap()
+    else {
+        panic!("expected the Instrument response");
+    };
+
+    assert_eq!(response.instrument_id, eth_perp_id());
+    let instrument = &response.data;
+    assert_eq!(instrument.id(), eth_perp_id());
+
+    if let Some(published) = published {
+        assert_eq!(published.id(), eth_perp_id());
+        assert_eq!(published.ts_init(), instrument.ts_init());
+        assert_eq!(published.price_increment(), instrument.price_increment());
+        assert_eq!(published.size_increment(), instrument.size_increment());
     }
 
     client.disconnect().await.expect("disconnect");
@@ -1844,6 +1933,7 @@ async fn test_request_bars_emits_response() {
         BarSpecification::new(1, BarAggregation::Minute, PriceType::Last),
         AggregationSource::External,
     );
+
     let start = Timestamp::from_millisecond(1_700_000_000_000).unwrap();
     let end = Timestamp::from_millisecond(1_700_000_120_000).unwrap();
 
@@ -1952,6 +2042,7 @@ async fn test_request_funding_rates_does_not_emit_partial_response_at_page_cap()
         Duration::from_secs(2),
     )
     .await;
+
     let response = next_event_matching(&mut rx, Duration::from_millis(100), |e| {
         matches!(e, DataEvent::Response(DataResponse::FundingRates(_)))
     })

@@ -18,12 +18,11 @@
 use std::{borrow::Borrow, collections::HashMap, str::FromStr, sync::Arc};
 
 use arrow::{
-    array::{Array, StringArray, StringBuilder, UInt8Array, UInt64Array},
+    array::{StringArray, StringBuilder, UInt8Array, UInt64Array},
     datatypes::{DataType, Field, Schema},
     error::ArrowError,
     record_batch::RecordBatch,
 };
-use nautilus_core::Params;
 use nautilus_model::{
     enums::AssetClass,
     identifiers::{InstrumentId, Symbol},
@@ -33,7 +32,10 @@ use nautilus_model::{
 use rust_decimal::Decimal;
 use ustr::Ustr;
 
-use super::validate_required_instrument_columns;
+use super::{
+    decode_info, encode_info, optional_parsed_value, optional_str_value,
+    validate_required_instrument_columns,
+};
 use crate::arrow::{
     ArrowSchemaProvider, EncodeToRecordBatch, EncodingError, KEY_INSTRUMENT_ID,
     KEY_PRICE_PRECISION, KEY_SIZE_PRECISION, extract_column, extract_column_by_name,
@@ -114,11 +116,7 @@ impl EncodeToRecordBatch for FuturesContract {
             underlying_builder.append_value(fc.underlying);
             asset_class_builder.append_value(fc.asset_class);
 
-            if let Some(exchange) = fc.exchange {
-                exchange_builder.append_value(exchange);
-            } else {
-                exchange_builder.append_null();
-            }
+            exchange_builder.append_option(fc.exchange);
 
             currency_builder.append_value(fc.currency.to_string());
             price_precision_builder.append_value(fc.price_precision);
@@ -130,53 +128,22 @@ impl EncodeToRecordBatch for FuturesContract {
             activation_ns_builder.append_value(fc.activation_ns.as_u64());
             expiration_ns_builder.append_value(fc.expiration_ns.as_u64());
 
-            if let Some(max_quantity) = fc.max_quantity {
-                max_quantity_builder.append_value(max_quantity.to_string());
-            } else {
-                max_quantity_builder.append_null();
-            }
+            max_quantity_builder
+                .append_option(fc.max_quantity.map(|max_quantity| max_quantity.to_string()));
 
-            if let Some(min_quantity) = fc.min_quantity {
-                min_quantity_builder.append_value(min_quantity.to_string());
-            } else {
-                min_quantity_builder.append_null();
-            }
+            min_quantity_builder
+                .append_option(fc.min_quantity.map(|min_quantity| min_quantity.to_string()));
 
-            if let Some(max_price) = fc.max_price {
-                max_price_builder.append_value(max_price.to_string());
-            } else {
-                max_price_builder.append_null();
-            }
+            max_price_builder.append_option(fc.max_price.map(|max_price| max_price.to_string()));
 
-            if let Some(min_price) = fc.min_price {
-                min_price_builder.append_value(min_price.to_string());
-            } else {
-                min_price_builder.append_null();
-            }
+            min_price_builder.append_option(fc.min_price.map(|min_price| min_price.to_string()));
 
             margin_init_builder.append_value(fc.margin_init.to_string());
             margin_maint_builder.append_value(fc.margin_maint.to_string());
 
-            if let Some(tick_scheme) = fc.tick_scheme {
-                tick_scheme_builder.append_value(tick_scheme);
-            } else {
-                tick_scheme_builder.append_null();
-            }
+            tick_scheme_builder.append_option(fc.tick_scheme);
 
-            if let Some(ref info) = fc.info {
-                match serde_json::to_string(info) {
-                    Ok(json) => {
-                        info_builder.append_value(json);
-                    }
-                    Err(e) => {
-                        return Err(ArrowError::InvalidArgumentError(format!(
-                            "Failed to serialize info dict to JSON: {e}"
-                        )));
-                    }
-                }
-            } else {
-                info_builder.append_null();
-            }
+            info_builder.append_option(encode_info(fc.info.as_ref())?);
 
             ts_event_builder.append_value(fc.ts_event.as_u64());
             ts_init_builder.append_value(fc.ts_init.as_u64());
@@ -294,18 +261,7 @@ pub fn decode_futures_contract_batch(
         let asset_class = AssetClass::from_str(asset_class_values.value(i))
             .map_err(|e| EncodingError::ParseError("asset_class", format!("row {i}: {e}")))?;
 
-        let exchange = if exchange_values.is_null(i) {
-            None
-        } else {
-            let exchange_str = exchange_values
-                .as_any()
-                .downcast_ref::<StringArray>()
-                .ok_or_else(|| {
-                    EncodingError::ParseError("exchange", format!("row {i}: invalid type"))
-                })?
-                .value(i);
-            Some(Ustr::from(exchange_str))
-        };
+        let exchange = optional_str_value(Some(exchange_values), "exchange", i)?.map(Ustr::from);
 
         let currency = super::decode_currency(
             currency_values.value(i),
@@ -333,25 +289,7 @@ pub fn decode_futures_contract_batch(
         let margin_maint = Decimal::from_str(margin_maint_values.value(i))
             .map_err(|e| EncodingError::ParseError("margin_maint", format!("row {i}: {e}")))?;
 
-        let info = if info_values.is_null(i) {
-            None
-        } else {
-            let info_json = info_values
-                .as_any()
-                .downcast_ref::<StringArray>()
-                .ok_or_else(|| EncodingError::ParseError("info", format!("row {i}: invalid type")))?
-                .value(i);
-
-            match serde_json::from_str::<Params>(info_json) {
-                Ok(info_dict) => Some(info_dict),
-                Err(e) => {
-                    return Err(EncodingError::ParseError(
-                        "info",
-                        format!("row {i}: failed to deserialize JSON: {e}"),
-                    ));
-                }
-            }
-        };
+        let info = decode_info(info_values, i)?;
 
         let ts_event = nautilus_core::UnixNanos::from(ts_event_values.value(i));
         let ts_init = nautilus_core::UnixNanos::from(ts_init_values.value(i));
@@ -371,26 +309,18 @@ pub fn decode_futures_contract_batch(
             .price_increment(price_increment)
             .multiplier(multiplier)
             .lot_size(lot_size)
-            .maybe_max_quantity(super::optional_quantity_value(
+            .maybe_max_quantity(optional_parsed_value(
                 max_quantity_values,
                 "max_quantity",
                 i,
             )?)
-            .maybe_min_quantity(super::optional_quantity_value(
+            .maybe_min_quantity(optional_parsed_value(
                 min_quantity_values,
                 "min_quantity",
                 i,
             )?)
-            .maybe_max_price(super::optional_price_value(
-                max_price_values,
-                "max_price",
-                i,
-            )?)
-            .maybe_min_price(super::optional_price_value(
-                min_price_values,
-                "min_price",
-                i,
-            )?)
+            .maybe_max_price(optional_parsed_value(max_price_values, "max_price", i)?)
+            .maybe_min_price(optional_parsed_value(min_price_values, "min_price", i)?)
             .margin_init(margin_init)
             .margin_maint(margin_maint)
             .maybe_tick_scheme(tick_scheme)

@@ -17,7 +17,7 @@
 
 use std::sync::{
     Arc,
-    atomic::{AtomicBool, AtomicU64, Ordering},
+    atomic::{AtomicBool, Ordering},
 };
 
 use ahash::{AHashMap, AHashSet};
@@ -34,9 +34,10 @@ use nautilus_common::{
     messages::{
         DataEvent,
         data::{
-            BarsResponse, BookResponse, DataResponse, FundingRatesResponse, InstrumentResponse,
-            InstrumentsResponse, OptionChainReferencePriceResponse, RequestBars,
-            RequestBookSnapshot, RequestFundingRates, RequestInstrument, RequestInstruments,
+            BarsResponse, BookResponse, DataRequestFailed, DataResponse, DataResponseEnvelope,
+            FundingRatesResponse, InstrumentResponse, InstrumentsResponse,
+            OptionChainReferencePriceResponse, RequestBars, RequestBookSnapshot,
+            RequestFundingRates, RequestInstrument, RequestInstruments,
             RequestOptionChainReferencePrice, RequestTrades, SubscribeBars, SubscribeBookDeltas,
             SubscribeBookDepth, SubscribeFundingRates, SubscribeIndexPrices, SubscribeInstrument,
             SubscribeInstrumentStatus, SubscribeInstruments, SubscribeMarkPrices,
@@ -48,8 +49,9 @@ use nautilus_common::{
     },
 };
 use nautilus_core::{
-    AtomicMap, AtomicSet, Params, UnixNanos,
+    AtomicMap, AtomicSet, Params, UUID4, UnixNanos,
     datetime::datetime_to_unix_nanos,
+    env::get_or_env_var,
     time::{AtomicTime, get_atomic_clock_realtime},
 };
 use nautilus_live::{
@@ -73,24 +75,24 @@ use crate::{
     },
     common::{
         consts::{
-            OKX_VENUE, OKX_WS_HEARTBEAT_SECS, resolve_book_depth, resolve_instrument_families,
-            select_book_channel,
+            OKX_VENUE, OKX_WS_HEARTBEAT_SECS, contract_filter_with_config_types,
+            resolve_book_depth, resolve_instrument_families, select_book_channel,
         },
         enums::{
-            OKXBookAction, OKXBookChannel, OKXContractType, OKXGreeksType, OKXInstrumentStatus,
-            OKXInstrumentType, OKXVipLevel,
+            OKXBookAction, OKXBookChannel, OKXGreeksType, OKXInstrumentStatus, OKXInstrumentType,
+            OKXVipLevel,
         },
         models::OKXInstrument,
         parse::{
-            extract_inst_family, okx_instrument_type_from_symbol, okx_status_to_market_action,
-            parse_base_quote_from_symbol, parse_instrument_any, parse_instrument_id,
-            parse_millisecond_timestamp, parse_price, parse_quantity,
+            decode_messages, extract_inst_family, okx_instrument_type_from_symbol,
+            okx_status_to_market_action, parse_base_quote_from_symbol, parse_instrument_any,
+            parse_instrument_id, parse_millisecond_timestamp, parse_price, parse_quantity,
         },
         task::{spawn_task, terminate_tasks},
     },
     config::OKXDataClientConfig,
     http::{
-        client::{OKXHttpClient, OKXInstrumentDefinitionError},
+        client::{OKXHistoryCoverage, OKXHttpClient, OKXInstrumentDefinitionError},
         query::GetSpreadsParams,
     },
     websocket::{
@@ -98,10 +100,13 @@ use crate::{
         enums::OKXWsChannel,
         error::OKXWsError,
         handler::SnapshotGate,
-        messages::{NautilusWsMessage, OKXBookMsg, OKXOptionSummaryMsg, OKXWsMessage},
+        messages::{
+            NautilusWsMessage, OKXBookMsg, OKXMarketData, OKXOptionSummaryMsg, OKXWsInbound,
+            OKXWsMessage,
+        },
         parse::{
             extract_fees_from_cached_instrument, parse_book_depth_msg, parse_book_msg_vec,
-            parse_index_price_msg_vec, parse_option_summary_greeks, parse_rpi_book_msg_vec,
+            parse_index_prices, parse_option_summary_greeks, parse_rpi_book_msg_vec, parse_trades,
             parse_ws_message_data,
         },
     },
@@ -125,7 +130,7 @@ pub struct OKXDataClient {
     instruments_by_symbol: Arc<AtomicMap<Ustr, InstrumentAny>>,
     // Serializes instrument diff-update-publish sequences between the stream
     // tasks and the refresh task; only held for synchronous sections
-    instrument_update_lock: Arc<InstrumentUpdateLock>,
+    instrument_update_lock: Arc<parking_lot::Mutex<()>>,
     book_channels: Arc<AtomicMap<InstrumentId, OKXBookChannel>>,
     book_sync: BookSyncTracker,
     book_deltas: Arc<AtomicSet<InstrumentId>>,
@@ -169,9 +174,9 @@ impl OKXDataClient {
 
         let http_client = if config.has_api_credentials() {
             OKXHttpClient::with_credentials(
-                api_key,
-                api_secret,
-                api_passphrase,
+                api_key.clone(),
+                api_secret.clone(),
+                api_passphrase.clone(),
                 Some(config.http_base_url()),
                 config.http_timeout_secs,
                 config.max_retries,
@@ -192,11 +197,24 @@ impl OKXDataClient {
             )?
         };
 
+        let (ws_api_key, ws_api_secret, ws_api_passphrase) = if config
+            .vip_level
+            .is_some_and(|level| level >= OKXVipLevel::Vip4)
+        {
+            (
+                Some(get_or_env_var(api_key, "OKX_API_KEY")?),
+                Some(get_or_env_var(api_secret, "OKX_API_SECRET")?),
+                Some(get_or_env_var(api_passphrase, "OKX_API_PASSPHRASE")?),
+            )
+        } else {
+            (None, None, None)
+        };
+
         let ws_public = OKXWebSocketClient::new(
             Some(config.ws_public_url()),
-            None,
-            None,
-            None,
+            ws_api_key,
+            ws_api_secret,
+            ws_api_passphrase,
             None,
             Some(OKX_WS_HEARTBEAT_SECS),
             None,
@@ -252,7 +270,7 @@ impl OKXDataClient {
             tasks: TaskGroup::new(),
             data_sender,
             instruments_by_symbol: Arc::new(AtomicMap::new()),
-            instrument_update_lock: Arc::new(InstrumentUpdateLock::default()),
+            instrument_update_lock: Arc::new(parking_lot::Mutex::default()),
             book_channels: Arc::new(AtomicMap::new()),
             book_sync: BookSyncTracker::default(),
             book_deltas: Arc::new(AtomicSet::new()),
@@ -282,6 +300,27 @@ impl OKXDataClient {
         self.ws_business
             .as_ref()
             .context("business websocket client not available (credentials required)")
+    }
+
+    fn queue_quote_subscription(
+        &self,
+        instrument_id: InstrumentId,
+        subscribe: bool,
+    ) -> anyhow::Result<()> {
+        let (ws_client, channel) = if self.http_client.is_spread(instrument_id) {
+            (self.business_ws()?, OKXWsChannel::SprdBboTbt)
+        } else {
+            (self.public_ws()?, OKXWsChannel::BboTbt)
+        };
+
+        if !self.tasks.is_open() {
+            log::debug!("Skipping quote subscription change after OKX shutdown began");
+            return Ok(());
+        }
+
+        ws_client
+            .queue_quote_subscription(instrument_id, channel, subscribe)
+            .context("failed to queue OKX quote subscription change")
     }
 
     fn send_data(sender: &EventSender<DataEvent>, data: Data) {
@@ -521,7 +560,11 @@ impl OKXDataClient {
     }
 
     fn begin_generation_shutdown(&self) {
-        self.tasks.begin_shutdown();
+        {
+            let _guard = self.instrument_update_lock.lock();
+            self.tasks.begin_shutdown();
+        }
+
         self.is_connected.store(false, Ordering::Release);
 
         if let Some(ws) = self.ws_public.as_ref() {
@@ -571,12 +614,12 @@ impl OKXDataClient {
 
     #[expect(clippy::too_many_arguments)]
     fn handle_ws_message(
-        message: OKXWsMessage,
+        message: impl Into<OKXWsInbound<OKXWsMessage>>,
         data_sender: &EventSender<DataEvent>,
         instruments_by_symbol: &Arc<AtomicMap<Ustr, InstrumentAny>>,
         http_client: &OKXHttpClient,
         config: &OKXDataClientConfig,
-        instrument_update_lock: &InstrumentUpdateLock,
+        instrument_update_lock: &parking_lot::Mutex<()>,
         book_channels: &Arc<AtomicMap<InstrumentId, OKXBookChannel>>,
         book_sync: &BookSyncTracker,
         book_depths: &AtomicMap<InstrumentId, usize>,
@@ -592,6 +635,25 @@ impl OKXDataClient {
         tasks: &TaskSpawner,
         clock: &AtomicTime,
     ) {
+        let (message, received_at) = match message.into() {
+            OKXWsInbound::Standard(message) => (message, None),
+            OKXWsInbound::Timestamped {
+                message,
+                received_at,
+            } => (message, Some(received_at)),
+            OKXWsInbound::MarketData { inst_id, data } => {
+                Self::handle_market_data(
+                    inst_id,
+                    data,
+                    instruments_by_symbol,
+                    quote_cache,
+                    data_sender,
+                    clock,
+                );
+                return;
+            }
+        };
+
         // Book recovery must run on the socket that owns the failed channel:
         // the public websocket for market-data books, the business websocket
         // for spread books.
@@ -844,6 +906,14 @@ impl OKXDataClient {
 
                     drop(map_guard);
 
+                    let messages = match decode_messages(data) {
+                        Ok(messages) => messages,
+                        Err(e) => {
+                            log::error!("Failed to parse index price data: {e}");
+                            return;
+                        }
+                    };
+
                     let instruments_guard = instruments_by_symbol.load();
 
                     for sym in &symbols {
@@ -852,9 +922,9 @@ impl OKXDataClient {
                             continue;
                         };
 
-                        match parse_index_price_msg_vec(
-                            data.clone(),
-                            &instrument.id(),
+                        match parse_index_prices(
+                            &messages,
+                            instrument.id(),
                             instrument.price_precision(),
                             ts_init,
                         ) {
@@ -963,34 +1033,7 @@ impl OKXDataClient {
                         }
                     };
 
-                    for msg in &msgs {
-                        let bid = msg.bids.first();
-                        let ask = msg.asks.first();
-                        let bid_price =
-                            bid.and_then(|e| parse_price(&e.price, price_precision).ok());
-                        let bid_size =
-                            bid.and_then(|e| parse_quantity(&e.size, size_precision).ok());
-                        let ask_price =
-                            ask.and_then(|e| parse_price(&e.price, price_precision).ok());
-                        let ask_size =
-                            ask.and_then(|e| parse_quantity(&e.size, size_precision).ok());
-                        let ts_event = parse_millisecond_timestamp(msg.ts);
-
-                        match quote_cache.process(
-                            instrument_id,
-                            bid_price,
-                            ask_price,
-                            bid_size,
-                            ask_size,
-                            ts_event,
-                            ts_init,
-                        ) {
-                            Ok(quote) => Self::send_data(data_sender, Data::Quote(quote)),
-                            Err(e) => {
-                                log::debug!("Skipping partial BboTbt for {instrument_id}: {e}");
-                            }
-                        }
-                    }
+                    Self::send_quotes(&msgs, instrument, ts_init, quote_cache, data_sender);
 
                     return;
                 }
@@ -1013,10 +1056,14 @@ impl OKXDataClient {
                 }
             }
             OKXWsMessage::Instruments(okx_instruments) => {
-                let ts_init = clock.get_time_ns();
+                let ts_init = received_at.unwrap_or_else(|| clock.get_time_ns());
                 // Hold the instrument lock for the batch so a concurrent
                 // reconciliation cannot interleave diff, cache update, and publish
-                let _update_guard = instrument_update_lock.mutex.lock();
+                let _update_guard = instrument_update_lock.lock();
+
+                if tasks.cancellation_token().is_cancelled() {
+                    return;
+                }
 
                 for okx_inst in okx_instruments {
                     let inst_key = okx_inst.inst_id;
@@ -1030,20 +1077,13 @@ impl OKXDataClient {
                     match parse_instrument_any(&okx_inst, margin_init, margin_maint, ts_init) {
                         Ok(Some(inst_any)) => {
                             let instrument_id = inst_any.id();
-                            let is_new_or_changed = cached.is_none_or(|cached| {
-                                !instrument_definitions_match(&cached, &inst_any)
-                            });
-
-                            if is_new_or_changed
-                                && definition_in_scope(config, &okx_inst, &inst_any)
-                            {
-                                publish_instrument_updates(
+                            if definition_in_scope(config, &okx_inst, &inst_any) {
+                                apply_instrument_definitions(
                                     std::slice::from_ref(&inst_any),
                                     instruments_by_symbol,
                                     http_client,
                                     recovery_ws,
                                     business_ws,
-                                    instrument_update_lock,
                                     data_sender,
                                 );
                             }
@@ -1178,6 +1218,90 @@ impl OKXDataClient {
         }
     }
 
+    fn handle_market_data(
+        inst_id: Option<Ustr>,
+        data: OKXMarketData,
+        instruments: &AtomicMap<Ustr, InstrumentAny>,
+        quote_cache: &mut QuoteCache,
+        data_sender: &EventSender<DataEvent>,
+        clock: &AtomicTime,
+    ) {
+        let channel = data.channel();
+
+        let Some(inst_id) = inst_id else {
+            log::debug!("Channel data without inst_id: {channel:?}");
+            return;
+        };
+
+        let instruments = instruments.load();
+
+        let Some(instrument) = instruments.get(&inst_id) else {
+            log::warn!("No cached instrument for {channel:?}: {inst_id}");
+            return;
+        };
+
+        let ts_init = clock.get_time_ns();
+
+        match data {
+            OKXMarketData::Bbo(messages) => {
+                Self::send_quotes(&messages, instrument, ts_init, quote_cache, data_sender);
+            }
+            OKXMarketData::Trades(messages) => {
+                match parse_trades(
+                    &messages,
+                    instrument.id(),
+                    instrument.price_precision(),
+                    instrument.size_precision(),
+                    ts_init,
+                ) {
+                    Ok(trades) => {
+                        for trade in trades {
+                            Self::send_data(data_sender, trade);
+                        }
+                    }
+                    Err(e) => log::error!("Failed to parse {channel:?} data: {e}"),
+                }
+            }
+        }
+    }
+
+    fn send_quotes(
+        messages: &[OKXBookMsg],
+        instrument: &InstrumentAny,
+        ts_init: UnixNanos,
+        quote_cache: &mut QuoteCache,
+        data_sender: &EventSender<DataEvent>,
+    ) {
+        let instrument_id = instrument.id();
+        let price_precision = instrument.price_precision();
+        let size_precision = instrument.size_precision();
+
+        for msg in messages {
+            let bid = msg.bids.first();
+            let ask = msg.asks.first();
+            let bid_price = bid.and_then(|e| parse_price(&e.price, price_precision).ok());
+            let bid_size = bid.and_then(|e| parse_quantity(&e.size, size_precision).ok());
+            let ask_price = ask.and_then(|e| parse_price(&e.price, price_precision).ok());
+            let ask_size = ask.and_then(|e| parse_quantity(&e.size, size_precision).ok());
+            let ts_event = parse_millisecond_timestamp(msg.ts);
+
+            match quote_cache.process(
+                instrument_id,
+                bid_price,
+                ask_price,
+                bid_size,
+                ask_size,
+                ts_event,
+                ts_init,
+            ) {
+                Ok(quote) => Self::send_data(data_sender, Data::Quote(quote)),
+                Err(e) => {
+                    log::debug!("Skipping partial BboTbt for {instrument_id}: {e}");
+                }
+            }
+        }
+    }
+
     /// Establishes instrument context and both WebSocket transports.
     ///
     /// Any failure leaves partially started transports for [`Self::teardown_transports`].
@@ -1207,55 +1331,29 @@ impl OKXDataClient {
 
         let all_instruments = fetch_configured_instruments(&self.http_client, &self.config).await?;
 
-        // Diff before updating the cache so reconnects do not republish
-        // unchanged definitions; the writer tasks start after this point,
-        // so no instrument lock is needed here
-        let changed = changed_definitions(&all_instruments, &self.instruments_by_symbol);
-
-        self.instruments_by_symbol.rcu(|m| {
-            for instrument in &all_instruments {
-                m.insert(instrument.symbol().inner(), instrument.clone());
-            }
-        });
-
-        // Cache both websockets before connecting and before publishing, so
-        // every cache holds a definition before it is emitted
-        let instruments: Vec<_> = self
-            .instruments_by_symbol
-            .load()
-            .values()
-            .cloned()
-            .collect();
-
-        if let Some(ref ws) = self.ws_public {
-            ws.cache_instruments(&instruments);
+        {
+            let _guard = self.instrument_update_lock.lock();
+            apply_instrument_definitions(
+                &all_instruments,
+                &self.instruments_by_symbol,
+                &self.http_client,
+                self.ws_public.as_ref(),
+                self.ws_business.as_ref(),
+                &self.data_sender,
+            );
         }
-
-        if let Some(ref ws) = self.ws_business {
-            ws.cache_instruments(&instruments);
-        }
-
-        publish_instrument_updates(
-            &changed,
-            &self.instruments_by_symbol,
-            &self.http_client,
-            self.ws_public.as_ref(),
-            self.ws_business.as_ref(),
-            &self.instrument_update_lock,
-            &self.data_sender,
-        );
 
         let instrument_types = configured_instrument_types(&self.config);
 
         if let Some(ref mut ws) = self.ws_public {
-            ws.connect()
+            ws.connect_market_data()
                 .await
                 .context("failed to connect OKX public websocket")?;
             ws.wait_until_active(10.0)
                 .await
                 .context("public websocket did not become active")?;
 
-            let stream = ws.stream();
+            let stream = ws.inbound_stream();
             let sender = self.data_sender.clone();
             let insts = self.instruments_by_symbol.clone();
             let http = self.http_client.clone();
@@ -1338,7 +1436,7 @@ impl OKXDataClient {
                 .await
                 .context("business websocket did not become active")?;
 
-            let stream = ws.stream();
+            let stream = ws.inbound_stream();
             let sender = self.data_sender.clone();
             let insts = self.instruments_by_symbol.clone();
             let http = self.http_client.clone();
@@ -1457,6 +1555,7 @@ impl OKXDataClient {
                         &update_lock,
                         ws_public.as_ref(),
                         ws_business.as_ref(),
+                        &cancel,
                         &data_sender,
                     ) => result,
                 };
@@ -1571,13 +1670,37 @@ fn handle_book_sequence_outcome(
     }
 }
 
-/// Guards instrument definitions: serializes diff-update-publish sequences
-/// between writer tasks, and counts completed update batches so a pass can
-/// detect a write that raced its fetch and skip publishing a stale snapshot.
-#[derive(Debug, Default)]
-struct InstrumentUpdateLock {
-    mutex: parking_lot::Mutex<()>,
-    write_seq: AtomicU64,
+/// The event for a historical response, by whether OKX covered the requested window: a covered
+/// window completes the response envelope, so the data engine can write it back to a catalog; a
+/// window the page cap cut short fails the request with the rows fetched, so the requester can
+/// retry with smaller windows; otherwise a plain response, as a retry would not recover more.
+fn history_event(
+    request_id: UUID4,
+    response: DataResponse,
+    coverage: OKXHistoryCoverage,
+) -> DataEvent {
+    match coverage {
+        OKXHistoryCoverage::Complete => completed_response(response),
+        OKXHistoryCoverage::Truncated => DataEvent::RequestFailed(DataRequestFailed {
+            request_id,
+            reason: "OKX page limit reached before the start of the window".to_string(),
+            response: Some(response),
+        }),
+        OKXHistoryCoverage::Unverified => DataEvent::Response(response),
+    }
+}
+
+fn completed_response(response: DataResponse) -> DataEvent {
+    DataEvent::ResponseEnvelope(DataResponseEnvelope::new(response, true, None))
+}
+
+/// The event that completes a request whose HTTP fetch failed.
+fn request_failure(request_id: UUID4, error: &anyhow::Error) -> DataEvent {
+    DataEvent::RequestFailed(DataRequestFailed {
+        request_id,
+        reason: format!("{error:#}"),
+        response: None,
+    })
 }
 
 fn dispatch_parsed_data(
@@ -1652,83 +1775,63 @@ fn emit_instrument_status(
     }
 }
 
-fn changed_definitions(
+fn apply_instrument_definitions(
     fetched: &[InstrumentAny],
-    instruments_by_symbol: &Arc<AtomicMap<Ustr, InstrumentAny>>,
-) -> Vec<InstrumentAny> {
-    fetched
-        .iter()
-        .filter(|instrument| {
-            instruments_by_symbol
-                .get_cloned(&instrument.symbol().inner())
-                .is_none_or(|cached| !instrument_definitions_match(&cached, instrument))
-        })
-        .cloned()
-        .collect()
-}
-
-/// Updates the data client cache, HTTP client cache, and both WebSocket
-/// caches, then bumps the update sequence. Callers serialize diff-update
-/// sequences through the instrument update lock.
-fn cache_instrument_updates(
-    changed: &[InstrumentAny],
-    instruments_by_symbol: &Arc<AtomicMap<Ustr, InstrumentAny>>,
-    http_client: &OKXHttpClient,
+    instruments_by_symbol: &AtomicMap<Ustr, InstrumentAny>,
+    http: &OKXHttpClient,
     ws_public: Option<&OKXWebSocketClient>,
     ws_business: Option<&OKXWebSocketClient>,
-    instrument_update_lock: &InstrumentUpdateLock,
-) {
-    if changed.is_empty() {
-        return;
+    sender: &EventSender<DataEvent>,
+) -> usize {
+    let current = instruments_by_symbol.load();
+    let mut newest = indexmap::IndexMap::new();
+    for instrument in fetched {
+        let winner = newest
+            .entry(instrument.symbol().inner())
+            .or_insert(instrument);
+        if winner.ts_init() <= instrument.ts_init() {
+            *winner = instrument;
+        }
     }
 
-    instruments_by_symbol.rcu(|m| {
-        for instrument in changed {
-            m.insert(instrument.symbol().inner(), instrument.clone());
+    let mut accepted = Vec::new();
+    let mut changed = Vec::new();
+
+    for instrument in newest.into_values() {
+        let previous = current.get(&instrument.symbol().inner());
+        if previous.is_some_and(|previous| previous.ts_init() > instrument.ts_init()) {
+            continue;
+        }
+
+        if previous.is_none_or(|previous| !previous.same_definition(instrument)) {
+            changed.push(instrument);
+        }
+
+        accepted.push(instrument.clone());
+    }
+
+    if accepted.is_empty() {
+        return 0;
+    }
+
+    instruments_by_symbol.rcu(|cache| {
+        for instrument in &accepted {
+            cache.insert(instrument.symbol().inner(), instrument.clone());
         }
     });
-    http_client.cache_instruments(changed);
 
-    if let Some(ws) = ws_public {
-        ws.cache_instruments(changed);
+    http.cache_instruments(&accepted);
+    for ws in [ws_public, ws_business].into_iter().flatten() {
+        ws.cache_instruments(&accepted);
     }
 
-    if let Some(ws) = ws_business {
-        ws.cache_instruments(changed);
-    }
-
-    instrument_update_lock
-        .write_seq
-        .fetch_add(1, Ordering::SeqCst);
-}
-
-/// Publishes new or changed definitions as [`DataEvent::Data`] after
-/// updating every cache, so consumers never observe a definition the caches
-/// do not yet hold. Callers serialize diff-update-publish sequences through
-/// the instrument update lock.
-fn publish_instrument_updates(
-    changed: &[InstrumentAny],
-    instruments_by_symbol: &Arc<AtomicMap<Ustr, InstrumentAny>>,
-    http_client: &OKXHttpClient,
-    ws_public: Option<&OKXWebSocketClient>,
-    ws_business: Option<&OKXWebSocketClient>,
-    instrument_update_lock: &InstrumentUpdateLock,
-    data_sender: &EventSender<DataEvent>,
-) {
-    cache_instrument_updates(
-        changed,
-        instruments_by_symbol,
-        http_client,
-        ws_public,
-        ws_business,
-        instrument_update_lock,
-    );
-
-    for instrument in changed {
-        if let Err(e) = data_sender.send(DataEvent::Data(instrument.clone().into())) {
+    for instrument in &changed {
+        if let Err(e) = sender.send(DataEvent::Data((*instrument).clone().into())) {
             log::error!("Failed to emit instrument event: {e}");
         }
     }
+
+    changed.len()
 }
 
 fn contract_filter_with_config(config: &OKXDataClientConfig, instrument: &InstrumentAny) -> bool {
@@ -1777,21 +1880,6 @@ fn definition_in_scope(
     };
 
     families.iter().any(|family| family.as_str() == family_key)
-}
-
-fn contract_filter_with_config_types(
-    contract_types: Option<&Vec<OKXContractType>>,
-    instrument: &InstrumentAny,
-) -> bool {
-    match contract_types {
-        None => true,
-        Some(filter) if filter.is_empty() => true,
-        Some(filter) => {
-            let is_inverse = instrument.is_inverse();
-            (is_inverse && filter.contains(&OKXContractType::Inverse))
-                || (!is_inverse && filter.contains(&OKXContractType::Linear))
-        }
-    }
 }
 
 fn configured_instrument_types(config: &OKXDataClientConfig) -> Vec<OKXInstrumentType> {
@@ -1866,42 +1954,11 @@ async fn fetch_configured_instruments(
     Ok(all_instruments)
 }
 
-/// Returns `true` when two instruments carry the same tradable definition,
-/// ignoring event timestamps.
-///
-/// Comparison runs on the serialized form so every venue field, including
-/// the free-form `info` metadata, participates without listing each field.
-fn instrument_definitions_match(a: &InstrumentAny, b: &InstrumentAny) -> bool {
-    fn normalized(instrument: &InstrumentAny) -> Option<serde_json::Value> {
-        let mut value = serde_json::to_value(instrument).ok()?;
-
-        if let Some(definition) = value
-            .as_object_mut()
-            .and_then(|obj| obj.values_mut().next())
-            .and_then(serde_json::Value::as_object_mut)
-        {
-            definition.remove("ts_event");
-            definition.remove("ts_init");
-        }
-
-        Some(value)
-    }
-
-    // A serialization failure compares as changed so updates are never suppressed
-    match (normalized(a), normalized(b)) {
-        (Some(a), Some(b)) => a == b,
-        _ => false,
-    }
-}
-
 /// Summary of a single instrument reconciliation pass.
 #[derive(Debug)]
 struct InstrumentReconciliation {
-    /// Instruments returned by the REST API after filtering.
     fetched: usize,
-    /// New or materially changed definitions published downstream.
     changed: usize,
-    /// Cached instruments absent from the REST response, retained in place.
     missing: usize,
 }
 
@@ -1914,42 +1971,28 @@ struct InstrumentReconciliation {
 /// not republished. Cached instruments missing from the response are retained
 /// because they may still back open subscriptions; the instruments WebSocket
 /// channel communicates state changes such as suspension or delisting.
+#[expect(clippy::too_many_arguments)]
 async fn reconcile_instruments(
     http_client: &OKXHttpClient,
     config: &OKXDataClientConfig,
     instruments_by_symbol: &Arc<AtomicMap<Ustr, InstrumentAny>>,
-    instrument_update_lock: &InstrumentUpdateLock,
+    instrument_update_lock: &parking_lot::Mutex<()>,
     ws_public: Option<&OKXWebSocketClient>,
     ws_business: Option<&OKXWebSocketClient>,
+    cancel: &tokio_util::sync::CancellationToken,
     data_sender: &EventSender<DataEvent>,
 ) -> anyhow::Result<InstrumentReconciliation> {
-    let seq_before = instrument_update_lock.write_seq.load(Ordering::SeqCst);
     let fetched = fetch_configured_instruments(http_client, config).await?;
-
-    // Hold the instrument lock from the diff through publication so a concurrent
-    // instruments channel update cannot interleave with this pass
-    let _update_guard = instrument_update_lock.mutex.lock();
-
-    // A write during the fetch means the snapshot is stale relative to the
-    // instrument cache; skip publishing it and let the next pass reconcile fully
-    let changed = if instrument_update_lock.write_seq.load(Ordering::SeqCst) == seq_before {
-        changed_definitions(&fetched, instruments_by_symbol)
-    } else {
-        log::debug!("OKX instrument cache changed during refresh fetch, skipping publish");
-        Vec::new()
-    };
-
-    if !changed.is_empty() {
-        publish_instrument_updates(
-            &changed,
-            instruments_by_symbol,
-            http_client,
-            ws_public,
-            ws_business,
-            instrument_update_lock,
-            data_sender,
-        );
-    }
+    let _update_guard = instrument_update_lock.lock();
+    anyhow::ensure!(!cancel.is_cancelled(), "Instrument refresh cancelled");
+    let changed = apply_instrument_definitions(
+        &fetched,
+        instruments_by_symbol,
+        http_client,
+        ws_public,
+        ws_business,
+        data_sender,
+    );
 
     let fetched_symbols: AHashSet<Ustr> = fetched
         .iter()
@@ -1969,7 +2012,7 @@ async fn reconcile_instruments(
 
     Ok(InstrumentReconciliation {
         fetched: fetched.len(),
-        changed: changed.len(),
+        changed,
         missing,
     })
 }
@@ -2211,31 +2254,7 @@ impl DataClient for OKXDataClient {
 
     fn subscribe_quotes(&mut self, cmd: SubscribeQuotes) -> anyhow::Result<()> {
         execute_instrument_subscriptions(&cmd.instrument_ids, |instrument_id| {
-            if self.http_client.is_spread(instrument_id) {
-                let ws = self.business_ws()?.clone();
-                self.spawn_ws(
-                    async move {
-                        ws.subscribe_spread_quotes(instrument_id)
-                            .await
-                            .context("spread quotes subscription")
-                    },
-                    "spread quote subscription",
-                );
-
-                return Ok(());
-            }
-
-            let ws = self.public_ws()?.clone();
-            self.spawn_ws(
-                async move {
-                    ws.subscribe_quotes(instrument_id)
-                        .await
-                        .context("quotes subscription")
-                },
-                "quote subscription",
-            );
-
-            Ok(())
+            self.queue_quote_subscription(instrument_id, true)
         })
     }
 
@@ -2471,31 +2490,7 @@ impl DataClient for OKXDataClient {
 
     fn unsubscribe_quotes(&mut self, cmd: &UnsubscribeQuotes) -> anyhow::Result<()> {
         execute_instrument_subscriptions(&cmd.instrument_ids, |instrument_id| {
-            if self.http_client.is_spread(instrument_id) {
-                let ws = self.business_ws()?.clone();
-                self.spawn_ws(
-                    async move {
-                        ws.unsubscribe_spread_quotes(instrument_id)
-                            .await
-                            .context("spread quotes unsubscribe")
-                    },
-                    "spread quote unsubscribe",
-                );
-
-                return Ok(());
-            }
-
-            let ws = self.public_ws()?.clone();
-            self.spawn_ws(
-                async move {
-                    ws.unsubscribe_quotes(instrument_id)
-                        .await
-                        .context("quotes unsubscribe")
-                },
-                "quote unsubscribe",
-            );
-
-            Ok(())
+            self.queue_quote_subscription(instrument_id, false)
         })
     }
 
@@ -2675,6 +2670,7 @@ impl DataClient for OKXDataClient {
         let sender = self.data_sender.clone();
         let instruments_cache = self.instruments_by_symbol.clone();
         let update_lock = self.instrument_update_lock.clone();
+        let cancel = self.tasks.cancellation_token();
         let ws_public = self.ws_public.clone();
         let ws_business = self.ws_business.clone();
         let request_id = request.request_id;
@@ -2686,14 +2682,15 @@ impl DataClient for OKXDataClient {
         let clock = self.clock;
         let start_nanos = datetime_to_unix_nanos(start);
         let end_nanos = datetime_to_unix_nanos(end);
+        let publish = request.start.is_none() && request.end.is_none();
         let instrument_types = configured_instrument_types(&self.config);
         let contract_types = self.config.contract_types.clone();
         let instrument_families = self.config.instrument_families.clone();
         let load_spreads = self.config.load_spreads;
 
         self.spawn_task(async move {
-            let seq_before = update_lock.write_seq.load(Ordering::SeqCst);
             let mut all_instruments = Vec::new();
+            let mut failures = Vec::new();
 
             for inst_type in instrument_types {
                 let Some(families) = resolve_instrument_families(&instrument_families, inst_type)
@@ -2702,8 +2699,13 @@ impl DataClient for OKXDataClient {
                 };
 
                 if families.is_empty() {
-                    match http.request_instruments(inst_type, None).await {
-                        Ok((instruments, _inst_id_codes)) => {
+                    match http
+                        .request_instruments_with_parse_failures(inst_type, None)
+                        .await
+                    {
+                        Ok((instruments, _inst_id_codes, parse_failures)) => {
+                            failures.extend(parse_failures);
+
                             for instrument in instruments {
                                 if !contract_filter_with_config_types(
                                     contract_types.as_ref(),
@@ -2716,16 +2718,23 @@ impl DataClient for OKXDataClient {
                             }
                         }
                         Err(e) => {
-                            log::error!("Failed to fetch instruments for {inst_type:?}: {e:?}");
+                            failures.push(format!(
+                                "Failed to fetch instruments for {inst_type:?}: {e:#}"
+                            ));
                         }
                     }
                 } else {
                     for family in families {
                         match http
-                            .request_instruments(inst_type, Some(family.clone()))
+                            .request_instruments_with_parse_failures(
+                                inst_type,
+                                Some(family.clone()),
+                            )
                             .await
                         {
-                            Ok((instruments, _inst_id_codes)) => {
+                            Ok((instruments, _inst_id_codes, parse_failures)) => {
+                                failures.extend(parse_failures);
+
                                 for instrument in instruments {
                                     if !contract_filter_with_config_types(
                                         contract_types.as_ref(),
@@ -2738,9 +2747,9 @@ impl DataClient for OKXDataClient {
                                 }
                             }
                             Err(e) => {
-                                log::error!(
-                                    "Failed to fetch instruments for {inst_type:?} family {family}: {e:?}"
-                                );
+                                failures.push(format!(
+                                    "Failed to fetch instruments for {inst_type:?} family {family}: {e:#}"
+                                ));
                             }
                         }
                     }
@@ -2749,13 +2758,15 @@ impl DataClient for OKXDataClient {
 
             if load_spreads {
                 match http
-                    .request_spread_instruments(GetSpreadsParams {
+                    .request_spread_instruments_with_parse_failures(GetSpreadsParams {
                         state: Some("live".to_string()),
                         ..Default::default()
                     })
                     .await
                 {
-                    Ok(instruments) => {
+                    Ok((instruments, parse_failures)) => {
+                        failures.extend(parse_failures);
+
                         for instrument in instruments {
                             if !contract_filter_with_config_types(
                                 contract_types.as_ref(),
@@ -2768,30 +2779,26 @@ impl DataClient for OKXDataClient {
                         }
                     }
                     Err(e) => {
-                        log::error!("Failed to fetch OKX spread instruments: {e:?}");
+                        failures.push(format!("Failed to fetch OKX spread instruments: {e:#}"));
                     }
                 }
             }
 
-            {
-                let _update_guard = update_lock
-                    .mutex
-                    .lock();
+            let _update_guard = update_lock.lock();
 
-                if update_lock.write_seq.load(Ordering::SeqCst) == seq_before {
-                    cache_instrument_updates(
-                        &all_instruments,
-                        &instruments_cache,
-                        &http,
-                        ws_public.as_ref(),
-                        ws_business.as_ref(),
-                        &update_lock,
-                    );
-                } else {
-                    log::debug!(
-                        "OKX instrument cache changed during request fetch, skipping cache update"
-                    );
-                }
+            if cancel.is_cancelled() {
+                return;
+            }
+
+            if publish {
+                apply_instrument_definitions(
+                    &all_instruments,
+                    &instruments_cache,
+                    &http,
+                    ws_public.as_ref(),
+                    ws_business.as_ref(),
+                    &sender,
+                );
             }
 
             let response = DataResponse::Instruments(InstrumentsResponse::new(
@@ -2805,7 +2812,17 @@ impl DataClient for OKXDataClient {
                 params,
             ));
 
-            if let Err(e) = sender.send(DataEvent::Response(response)) {
+            let event = if failures.is_empty() {
+                completed_response(response)
+            } else {
+                DataEvent::RequestFailed(DataRequestFailed {
+                    request_id,
+                    reason: failures.join("; "),
+                    response: Some(response),
+                })
+            };
+
+            if let Err(e) = sender.send(event) {
                 log::error!("Failed to send instruments response: {e}");
             }
         });
@@ -2820,6 +2837,7 @@ impl DataClient for OKXDataClient {
         let sender = self.data_sender.clone();
         let instruments = self.instruments_by_symbol.clone();
         let update_lock = self.instrument_update_lock.clone();
+        let cancel = self.tasks.cancellation_token();
         let ws_public = self.ws_public.clone();
         let ws_business = self.ws_business.clone();
         let request_id = request.request_id;
@@ -2830,86 +2848,89 @@ impl DataClient for OKXDataClient {
         let clock = self.clock;
         let start_nanos = datetime_to_unix_nanos(start);
         let end_nanos = datetime_to_unix_nanos(end);
+        let publish = request.start.is_none() && request.end.is_none();
         let instrument_types = configured_instrument_types(&self.config);
         let contract_types = self.config.contract_types.clone();
         let load_spreads = self.config.load_spreads;
 
         self.spawn_task(async move {
-            let seq_before = update_lock.write_seq.load(Ordering::SeqCst);
 
-            match http
-                .request_instrument(instrument_id)
+            let instrument = match http
+                .fetch_instrument(instrument_id)
                 .await
                 .context("fetch instrument from API")
             {
-                Ok(instrument) => {
-                    let inst_id = instrument.id();
-                    let symbol = inst_id.symbol.as_str();
-
-                    if instrument.is_spread() {
-                        if !load_spreads {
-                            log::error!(
-                                "Instrument {instrument_id} is a spread but load_spreads is false"
-                            );
-                            return;
-                        }
+                Ok(instrument) => instrument,
+                Err(e) => {
+                    if e.downcast_ref::<OKXInstrumentDefinitionError>().is_some() {
+                        log::warn!("Instrument request skipped: {e:?}");
                     } else {
-                        let inst_type = okx_instrument_type_from_symbol(symbol);
-                        if !instrument_types.contains(&inst_type) {
-                            log::error!(
-                                "Instrument {instrument_id} type {inst_type:?} not in configured types {instrument_types:?}"
-                            );
-                            return;
-                        }
+                        log::error!("Instrument request failed: {e:?}");
                     }
 
-                    if !contract_filter_with_config_types(contract_types.as_ref(), &instrument) {
-                        log::error!(
-                            "Instrument {instrument_id} filtered out by contract_types config"
-                        );
-                        return;
+                    if let Err(e) = sender.send(request_failure(request_id, &e)) {
+                        log::error!("Failed to send instrument request failure: {e}");
                     }
 
-                    {
-                        let _update_guard = update_lock
-                            .mutex
-                            .lock();
-
-                        if update_lock.write_seq.load(Ordering::SeqCst) == seq_before {
-                            cache_instrument_updates(
-                                std::slice::from_ref(&instrument),
-                                &instruments,
-                                &http,
-                                ws_public.as_ref(),
-                                ws_business.as_ref(),
-                                &update_lock,
-                            );
-                        } else {
-                            log::debug!(
-                                "OKX instrument cache changed during request fetch, skipping cache update"
-                            );
-                        }
-                    }
-
-                    let response = DataResponse::Instrument(Box::new(InstrumentResponse::new(
-                        request_id,
-                        client_id,
-                        instrument.id(),
-                        instrument,
-                        start_nanos,
-                        end_nanos,
-                        clock.get_time_ns(),
-                        params,
-                    )));
-
-                    if let Err(e) = sender.send(DataEvent::Response(response)) {
-                        log::error!("Failed to send instrument response: {e}");
-                    }
+                    return;
                 }
-                Err(e) if e.downcast_ref::<OKXInstrumentDefinitionError>().is_some() => {
-                    log::warn!("Instrument request skipped: {e:?}");
+            };
+
+            let inst_id = instrument.id();
+            let symbol = inst_id.symbol.as_str();
+
+            if instrument.is_spread() && !load_spreads {
+                log::error!("Instrument {instrument_id} is a spread but load_spreads is false");
+                return;
+            }
+
+            if !instrument.is_spread() {
+                let inst_type = okx_instrument_type_from_symbol(symbol);
+                if !instrument_types.contains(&inst_type) {
+                    log::error!(
+                        "Instrument {instrument_id} type {inst_type:?} not in configured types {instrument_types:?}"
+                    );
+                    return;
                 }
-                Err(e) => log::error!("Instrument request failed: {e:?}"),
+            }
+
+            if !contract_filter_with_config_types(contract_types.as_ref(), &instrument) {
+                log::error!(
+                    "Instrument {instrument_id} filtered out by contract_types config"
+                );
+                return;
+            }
+
+            let _update_guard = update_lock.lock();
+
+            if cancel.is_cancelled() {
+                return;
+            }
+
+            if publish {
+                apply_instrument_definitions(
+                    std::slice::from_ref(&instrument),
+                    &instruments,
+                    &http,
+                    ws_public.as_ref(),
+                    ws_business.as_ref(),
+                    &sender,
+                );
+            }
+
+            let response = DataResponse::Instrument(Box::new(InstrumentResponse::new(
+                request_id,
+                client_id,
+                instrument.id(),
+                instrument,
+                start_nanos,
+                end_nanos,
+                clock.get_time_ns(),
+                params,
+            )));
+
+            if let Err(e) = sender.send(completed_response(response)) {
+                log::error!("Failed to send instrument response: {e}");
             }
         });
 
@@ -2955,7 +2976,13 @@ impl DataClient for OKXDataClient {
                         log::error!("Failed to send book snapshot response: {e}");
                     }
                 }
-                Err(e) => log::error!("Book snapshot request failed: {e:?}"),
+                Err(e) => {
+                    log::error!("Book snapshot request failed: {e:?}");
+
+                    if let Err(e) = sender.send(request_failure(request_id, &e)) {
+                        log::error!("Failed to send book snapshot request failure: {e}");
+                    }
+                }
             }
         });
 
@@ -2979,11 +3006,11 @@ impl DataClient for OKXDataClient {
 
         self.spawn_task(async move {
             match http
-                .request_trades(instrument_id, start, end, limit)
+                .request_trades_with_coverage(instrument_id, start, end, limit)
                 .await
                 .context("failed to request trades from OKX")
             {
-                Ok(trades) => {
+                Ok((trades, coverage)) => {
                     let response = DataResponse::Trades(TradesResponse::new(
                         request_id,
                         client_id,
@@ -2995,11 +3022,17 @@ impl DataClient for OKXDataClient {
                         params,
                     ));
 
-                    if let Err(e) = sender.send(DataEvent::Response(response)) {
+                    if let Err(e) = sender.send(history_event(request_id, response, coverage)) {
                         log::error!("Failed to send trades response: {e}");
                     }
                 }
-                Err(e) => log::error!("Trade request failed: {e:?}"),
+                Err(e) => {
+                    log::error!("Trade request failed: {e:?}");
+
+                    if let Err(e) = sender.send(request_failure(request_id, &e)) {
+                        log::error!("Failed to send trades request failure: {e}");
+                    }
+                }
             }
         });
 
@@ -3023,11 +3056,11 @@ impl DataClient for OKXDataClient {
 
         self.spawn_task(async move {
             match http
-                .request_bars(bar_type, start, end, limit)
+                .request_bars_with_coverage(bar_type, start, end, limit)
                 .await
                 .context("failed to request bars from OKX")
             {
-                Ok(bars) => {
+                Ok((bars, coverage)) => {
                     let response = DataResponse::Bars(BarsResponse::new(
                         request_id,
                         client_id,
@@ -3039,11 +3072,17 @@ impl DataClient for OKXDataClient {
                         params,
                     ));
 
-                    if let Err(e) = sender.send(DataEvent::Response(response)) {
+                    if let Err(e) = sender.send(history_event(request_id, response, coverage)) {
                         log::error!("Failed to send bars response: {e}");
                     }
                 }
-                Err(e) => log::error!("Bar request failed: {e:?}"),
+                Err(e) => {
+                    log::error!("Bar request failed: {e:?}");
+
+                    if let Err(e) = sender.send(request_failure(request_id, &e)) {
+                        log::error!("Failed to send bars request failure: {e}");
+                    }
+                }
             }
         });
 
@@ -3067,11 +3106,11 @@ impl DataClient for OKXDataClient {
 
         self.spawn_task(async move {
             match http
-                .request_funding_rates(instrument_id, start, end, limit)
+                .request_funding_rates_with_coverage(instrument_id, start, end, limit)
                 .await
                 .context("failed to request funding rates from OKX")
             {
-                Ok(funding_rates) => {
+                Ok((funding_rates, coverage)) => {
                     let response = DataResponse::FundingRates(FundingRatesResponse::new(
                         request_id,
                         client_id,
@@ -3083,11 +3122,17 @@ impl DataClient for OKXDataClient {
                         params,
                     ));
 
-                    if let Err(e) = sender.send(DataEvent::Response(response)) {
+                    if let Err(e) = sender.send(history_event(request_id, response, coverage)) {
                         log::error!("Failed to send funding rates response: {e}");
                     }
                 }
-                Err(e) => log::error!("Funding rates request failed: {e:?}"),
+                Err(e) => {
+                    log::error!("Funding rates request failed: {e:?}");
+
+                    if let Err(e) = sender.send(request_failure(request_id, &e)) {
+                        log::error!("Failed to send funding rates request failure: {e}");
+                    }
+                }
             }
         });
 
@@ -3189,18 +3234,15 @@ fn push_convention_str(out: &mut AHashSet<OKXGreeksType>, raw: &str) {
 }
 
 #[cfg(test)]
+#[path = "../benches/market_data/mod.rs"]
+mod market_data_tests;
+
+#[cfg(test)]
 mod tests {
     use std::{collections::HashMap, net::SocketAddr, sync::Arc};
 
-    use axum::{
-        Router,
-        extract::{
-            Query,
-            ws::{Message, WebSocketUpgrade},
-        },
-        response::Json,
-        routing::get,
-    };
+    use axum::{Router, extract::Query, response::Json, routing::get};
+    use futures_util::SinkExt;
     use nautilus_common::{
         config::ConfigError, live::runner::replace_data_event_sender, testing::wait_until_async,
     };
@@ -3216,15 +3258,61 @@ mod tests {
     use nautilus_network::websocket::TransportBackend;
     use rstest::rstest;
     use serde_json::{Value, json};
+    use tokio_tungstenite::{accept_async, tungstenite::Message};
 
     use super::*;
     use crate::{
         common::{
-            consts::OKX_CLIENT_ID, enums::OKXEnvironment, models::OKXInstrument,
+            consts::OKX_CLIENT_ID,
+            enums::{OKXContractType, OKXEnvironment},
+            models::OKXInstrument,
             testing::load_test_json,
         },
         websocket::{enums::OKXWsChannel, messages::OKXWsFrame},
     };
+
+    #[rstest]
+    #[case(None, None)]
+    #[case(Some(OKXVipLevel::Vip4), Some("vip-key"))]
+    fn vip_public_socket_receives_credentials(
+        #[case] vip_level: Option<OKXVipLevel>,
+        #[case] expected_key: Option<&str>,
+    ) {
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        replace_data_event_sender(sender);
+
+        let config = OKXDataClientConfig {
+            api_key: Some("vip-key".into()),
+            api_secret: Some("vip-secret".into()),
+            api_passphrase: Some("vip-passphrase".into()),
+            vip_level,
+            ..Default::default()
+        };
+
+        let client = OKXDataClient::new(*OKX_CLIENT_ID, config).unwrap();
+        assert_eq!(client.public_ws().unwrap().api_key(), expected_key);
+        assert_eq!(client.business_ws().unwrap().api_key(), None);
+    }
+
+    #[rstest]
+    fn vip_public_socket_rejects_empty_credentials() {
+        let config = OKXDataClientConfig {
+            api_key: Some(" ".into()),
+            api_secret: Some("vip-secret".into()),
+            api_passphrase: Some("vip-passphrase".into()),
+            vip_level: Some(OKXVipLevel::Vip4),
+            ..Default::default()
+        };
+
+        assert_eq!(
+            config.validate(),
+            Err(ConfigError::dependency(
+                "vip_level",
+                "api_key, api_secret, api_passphrase",
+                "VIP book channels require authentication"
+            ))
+        );
+    }
 
     #[rstest]
     #[case("BTC-USD_UM_XPERP-310404.OKX")]
@@ -3251,173 +3339,6 @@ mod tests {
             client.book_channel(instrument_id, None, None),
             OKXBookChannel::Book
         );
-    }
-
-    #[rstest]
-    #[case("BTC-USD_UM_XPERP-310404.OKX")]
-    #[case("BTC-USD_UM-261030.OKX")]
-    #[tokio::test]
-    async fn usd_margined_futures_use_regular_subscriptions(#[case] instrument_id: &str) {
-        let (captured, mut received) = tokio::sync::mpsc::unbounded_channel();
-        let router = Router::new().route(
-            "/public",
-            get(move |upgrade: WebSocketUpgrade| {
-                let captured = captured.clone();
-                async move {
-                    upgrade.on_upgrade(move |mut socket| async move {
-                        while let Some(Ok(Message::Text(text))) = socket.next().await {
-                            let request: Value = serde_json::from_str(&text).unwrap();
-                            if request["op"] == "subscribe" || request["op"] == "unsubscribe" {
-                                captured.send(request.clone()).unwrap();
-                                for arg in request["args"].as_array().unwrap() {
-                                    socket
-                                        .send(Message::Text(
-                                            json!({"event": request["op"], "arg": arg})
-                                                .to_string()
-                                                .into(),
-                                        ))
-                                        .await
-                                        .unwrap();
-                                }
-                            }
-                        }
-                    })
-                }
-            }),
-        );
-
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
-        replace_data_event_sender(sender);
-        let config = OKXDataClientConfig::builder()
-            .instrument_types(vec![OKXInstrumentType::Futures])
-            .base_url_ws_public(format!("ws://{addr}/public"))
-            .build();
-        let mut client = OKXDataClient::new(*OKX_CLIENT_ID, config).unwrap();
-        client.ws_public.as_mut().unwrap().connect().await.unwrap();
-        let instrument_id = InstrumentId::from(instrument_id);
-        client
-            .subscribe_quotes(SubscribeQuotes::new(
-                instrument_id,
-                Some(*OKX_CLIENT_ID),
-                None,
-                UUID4::new(),
-                UnixNanos::default(),
-                None,
-                None,
-            ))
-            .unwrap();
-        client
-            .subscribe_trades(SubscribeTrades::new(
-                instrument_id,
-                Some(*OKX_CLIENT_ID),
-                None,
-                UUID4::new(),
-                UnixNanos::default(),
-                None,
-                None,
-            ))
-            .unwrap();
-        client
-            .subscribe_book_depth(SubscribeBookDepth::new(
-                instrument_id,
-                BookType::L2_MBP,
-                Some(*OKX_CLIENT_ID),
-                None,
-                UUID4::new(),
-                UnixNanos::default(),
-                None,
-                false,
-                None,
-                None,
-            ))
-            .unwrap();
-        let mut frames = Vec::new();
-        for _ in 0..3 {
-            frames.push(
-                tokio::time::timeout(Duration::from_secs(5), received.recv())
-                    .await
-                    .unwrap()
-                    .unwrap(),
-            );
-        }
-
-        client
-            .unsubscribe_quotes(&UnsubscribeQuotes::new(
-                instrument_id,
-                Some(*OKX_CLIENT_ID),
-                None,
-                UUID4::new(),
-                UnixNanos::default(),
-                None,
-                None,
-            ))
-            .unwrap();
-        client
-            .unsubscribe_trades(&UnsubscribeTrades::new(
-                instrument_id,
-                Some(*OKX_CLIENT_ID),
-                None,
-                UUID4::new(),
-                UnixNanos::default(),
-                None,
-                None,
-            ))
-            .unwrap();
-        client
-            .unsubscribe_book_depth(&UnsubscribeBookDepth::new(
-                instrument_id,
-                Some(*OKX_CLIENT_ID),
-                None,
-                UUID4::new(),
-                UnixNanos::default(),
-                None,
-                None,
-            ))
-            .unwrap();
-
-        for _ in 0..3 {
-            frames.push(
-                tokio::time::timeout(Duration::from_secs(5), received.recv())
-                    .await
-                    .unwrap()
-                    .unwrap(),
-            );
-        }
-
-        client.ws_public.as_mut().unwrap().close().await.unwrap();
-        server.abort();
-
-        let mut actual = frames
-            .iter()
-            .map(|frame| {
-                (
-                    frame["op"].as_str().unwrap().to_string(),
-                    frame["args"].clone(),
-                )
-            })
-            .collect::<Vec<_>>();
-
-        let mut expected = ["subscribe", "unsubscribe"]
-            .into_iter()
-            .flat_map(|op| {
-                ["bbo-tbt", "trades", "books5"]
-                    .into_iter()
-                    .map(move |channel| {
-                        (
-                            op.to_string(),
-                            json!([{"channel": channel, "instId": instrument_id.symbol.as_str()}]),
-                        )
-                    })
-            })
-            .collect::<Vec<_>>();
-
-        actual.sort_by_cached_key(|item| format!("{}{}", item.0, item.1));
-        expected.sort_by_cached_key(|item| format!("{}{}", item.0, item.1));
-
-        assert_eq!(actual, expected);
     }
 
     #[rstest]
@@ -3555,8 +3476,8 @@ mod tests {
         let status = InstrumentStatus::new(
             InstrumentId::from("USDG-SGD.OKX"),
             MarketStatusAction::Trading,
-            UnixNanos::from(1u64),
-            UnixNanos::from(2u64),
+            UnixNanos::from(1_u64),
+            UnixNanos::from(2_u64),
             None,
             None,
             Some(true),
@@ -3608,7 +3529,7 @@ mod tests {
         let cancel = book_sync.record_subscription(instrument_id, subscribed_at, gate.clone());
         let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
         let http = offline_http_client();
-        let update_lock = InstrumentUpdateLock::default();
+        let update_lock = parking_lot::Mutex::default();
         let mut quote_cache = QuoteCache::new();
         let mut funding_cache: AHashMap<Ustr, (Ustr, u64)> = AHashMap::new();
         let index_ticker_map = Arc::new(AtomicMap::new());
@@ -3682,7 +3603,7 @@ mod tests {
         let book_sync = BookSyncTracker::default();
         let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
         let http = offline_http_client();
-        let update_lock = InstrumentUpdateLock::default();
+        let update_lock = parking_lot::Mutex::default();
         let mut quote_cache = QuoteCache::new();
         quote_cache
             .process(
@@ -3862,7 +3783,7 @@ mod tests {
         let book_sync = BookSyncTracker::default();
         let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
         let http = offline_http_client();
-        let update_lock = InstrumentUpdateLock::default();
+        let update_lock = parking_lot::Mutex::default();
         let mut quote_cache = QuoteCache::new();
         let mut funding_cache = AHashMap::new();
         let option_greeks_subs = Arc::new(AtomicMap::new());
@@ -3949,7 +3870,7 @@ mod tests {
         book_sync.record_subscription(instrument_id, Instant::now(), SnapshotGate::default());
         let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
         let http = offline_http_client();
-        let update_lock = InstrumentUpdateLock::default();
+        let update_lock = parking_lot::Mutex::default();
         let index_ticker_map = Arc::new(AtomicMap::new());
         let option_greeks_subs = Arc::new(AtomicMap::new());
         let task_group = TaskGroup::new();
@@ -4026,99 +3947,59 @@ mod tests {
     }
 
     #[rstest]
-    fn parse_conventions_returns_both_when_params_missing() {
-        let result = parse_greeks_conventions_from_params(None);
-        assert_eq!(result, both());
-    }
-
-    #[rstest]
-    fn parse_conventions_returns_both_when_key_absent() {
-        let params = Params::new([("other_key".to_string(), json!("value"))].into());
-        let result = parse_greeks_conventions_from_params(Some(&params));
-        assert_eq!(result, both());
-    }
-
-    #[rstest]
-    #[case("BLACK_SCHOLES", OKXGreeksType::Bs)]
-    #[case("PRICE_ADJUSTED", OKXGreeksType::Pa)]
-    #[case("black_scholes", OKXGreeksType::Bs)]
-    #[case("price_adjusted", OKXGreeksType::Pa)]
-    fn parse_conventions_accepts_single_string(#[case] raw: &str, #[case] expected: OKXGreeksType) {
-        let params = Params::new([("greeks_convention".to_string(), json!(raw))].into());
-        let result = parse_greeks_conventions_from_params(Some(&params));
-        assert_eq!(result, only(expected));
-    }
-
-    #[rstest]
-    fn parse_conventions_accepts_list_of_strings() {
-        let params = Params::new(
-            [(
-                "greeks_convention".to_string(),
-                json!(["BLACK_SCHOLES", "PRICE_ADJUSTED"]),
-            )]
-            .into(),
-        );
-        let result = parse_greeks_conventions_from_params(Some(&params));
-        assert_eq!(result, both());
-    }
-
-    #[rstest]
-    fn parse_conventions_accepts_single_entry_list() {
-        let params =
-            Params::new([("greeks_convention".to_string(), json!(["PRICE_ADJUSTED"]))].into());
-        let result = parse_greeks_conventions_from_params(Some(&params));
-        assert_eq!(result, only(OKXGreeksType::Pa));
-    }
-
-    #[rstest]
-    fn parse_conventions_deduplicates_list_entries() {
-        let params = Params::new(
-            [(
-                "greeks_convention".to_string(),
-                json!(["BLACK_SCHOLES", "black_scholes"]),
-            )]
-            .into(),
-        );
-        let result = parse_greeks_conventions_from_params(Some(&params));
-        assert_eq!(result, only(OKXGreeksType::Bs));
-    }
-
-    #[rstest]
-    fn parse_conventions_skips_unknown_list_entries() {
-        let params = Params::new(
-            [(
-                "greeks_convention".to_string(),
-                json!(["BOGUS", "PRICE_ADJUSTED"]),
-            )]
-            .into(),
-        );
-        let result = parse_greeks_conventions_from_params(Some(&params));
-        assert_eq!(result, only(OKXGreeksType::Pa));
-    }
-
-    #[rstest]
-    fn parse_conventions_falls_back_to_both_on_all_unknown() {
-        let params = Params::new([("greeks_convention".to_string(), json!(["BOGUS"]))].into());
-        let result = parse_greeks_conventions_from_params(Some(&params));
-        assert_eq!(result, both());
-    }
-
-    #[rstest]
-    #[case(json!(1))]
-    #[case(json!(null))]
-    #[case(json!(true))]
-    #[case(json!({"nested": "object"}))]
-    fn parse_conventions_falls_back_on_non_string_value(#[case] value: serde_json::Value) {
-        let params = Params::new([("greeks_convention".to_string(), value)].into());
-        let result = parse_greeks_conventions_from_params(Some(&params));
-        assert_eq!(result, both());
-    }
-
-    #[rstest]
-    fn parse_conventions_falls_back_on_unknown_single_string() {
-        let params = Params::new([("greeks_convention".to_string(), json!("BOGUS"))].into());
-        let result = parse_greeks_conventions_from_params(Some(&params));
-        assert_eq!(result, both());
+    #[case(None, both())]
+    #[case(Some(("other_key", json!("value"))), both())]
+    #[case(
+        Some(("greeks_convention", json!("BLACK_SCHOLES"))),
+        only(OKXGreeksType::Bs)
+    )]
+    #[case(
+        Some(("greeks_convention", json!("PRICE_ADJUSTED"))),
+        only(OKXGreeksType::Pa)
+    )]
+    #[case(
+        Some(("greeks_convention", json!("black_scholes"))),
+        only(OKXGreeksType::Bs)
+    )]
+    #[case(
+        Some(("greeks_convention", json!("price_adjusted"))),
+        only(OKXGreeksType::Pa)
+    )]
+    #[case(
+        Some((
+            "greeks_convention",
+            json!(["BLACK_SCHOLES", "PRICE_ADJUSTED"])
+        )),
+        both()
+    )]
+    #[case(
+        Some(("greeks_convention", json!(["PRICE_ADJUSTED"]))),
+        only(OKXGreeksType::Pa)
+    )]
+    #[case(
+        Some((
+            "greeks_convention",
+            json!(["BLACK_SCHOLES", "black_scholes"])
+        )),
+        only(OKXGreeksType::Bs)
+    )]
+    #[case(
+        Some(("greeks_convention", json!(["BOGUS", "PRICE_ADJUSTED"]))),
+        only(OKXGreeksType::Pa)
+    )]
+    #[case(Some(("greeks_convention", json!(["BOGUS"]))), both())]
+    #[case(Some(("greeks_convention", json!(1))), both())]
+    #[case(Some(("greeks_convention", json!(null))), both())]
+    #[case(Some(("greeks_convention", json!(true))), both())]
+    #[case(Some(("greeks_convention", json!({"nested": "object"}))), both())]
+    #[case(Some(("greeks_convention", json!("BOGUS"))), both())]
+    fn parse_conventions(
+        #[case] entry: Option<(&str, Value)>,
+        #[case] expected: AHashSet<OKXGreeksType>,
+    ) {
+        let params = entry.map(|(key, value)| Params::new([(key.to_string(), value)].into()));
+        let result = parse_greeks_conventions_from_params(params.as_ref());
+        assert_eq!(result, expected);
     }
 
     fn rpi_book_message(filename: &str) -> OKXWsMessage {
@@ -4206,11 +4087,11 @@ mod tests {
         config: &OKXDataClientConfig,
         recovery_ws: Option<&OKXWebSocketClient>,
         business_ws: Option<&OKXWebSocketClient>,
-        message: OKXWsMessage,
+        message: impl Into<OKXWsInbound<OKXWsMessage>>,
     ) {
         let book_channels = Arc::new(AtomicMap::new());
         let book_sync = BookSyncTracker::default();
-        let update_lock = InstrumentUpdateLock::default();
+        let update_lock = parking_lot::Mutex::default();
         let mut quote_cache = QuoteCache::new();
         let mut funding_cache = AHashMap::new();
         let index_ticker_map = Arc::new(AtomicMap::new());
@@ -4297,6 +4178,76 @@ mod tests {
         assert!(
             ws_business.instruments_snapshot().contains_key(&symbol),
             "business WebSocket cache must be updated before publishing"
+        );
+    }
+
+    #[rstest]
+    fn ws_instruments_rejects_stale_queued_definition() {
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        let instruments = Arc::new(AtomicMap::new());
+        let http = offline_http_client();
+        let config = OKXDataClientConfig::default();
+
+        for (received_at, tick) in [(20, "0.05"), (10, "0.1")] {
+            handle_instruments_message(
+                &sender.clone().into(),
+                &instruments,
+                &http,
+                &config,
+                None,
+                None,
+                OKXWsInbound::Timestamped {
+                    message: ws_instruments_message(swap_definition(tick)),
+                    received_at: UnixNanos::from(received_at),
+                },
+            );
+        }
+
+        let updates: Vec<_> = std::iter::from_fn(|| receiver.try_recv().ok())
+            .filter_map(|event| match event {
+                DataEvent::Data(Data::Instrument(instrument)) => Some(instrument),
+                _ => None,
+            })
+            .collect();
+
+        assert_eq!(updates.len(), 1);
+        let symbol = Ustr::from("BTC-USDT-SWAP");
+
+        for definition in [
+            &*updates[0],
+            &instruments.get_cloned(&symbol).unwrap(),
+            &http.get_instrument(&symbol).unwrap(),
+        ] {
+            assert_eq!(definition.ts_init(), UnixNanos::from(20));
+            assert_eq!(definition.price_increment(), Price::from("0.05"));
+        }
+    }
+
+    #[rstest]
+    fn apply_instrument_definitions_publishes_only_the_newest_row_for_each_symbol() {
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        let cache = AtomicMap::new();
+        let http = offline_http_client();
+
+        let fetched = [(20, "0.05"), (10, "0.1")].map(|(timestamp, tick)| {
+            let wire = serde_json::from_value(swap_definition(tick)).unwrap();
+            parse_instrument_any(&wire, None, None, UnixNanos::from(timestamp))
+                .unwrap()
+                .unwrap()
+        });
+
+        let changed =
+            apply_instrument_definitions(&fetched, &cache, &http, None, None, &sender.into());
+        let updates = instrument_events(&mut receiver);
+        assert_eq!(changed, 1);
+        assert_eq!(updates.len(), 1);
+        assert_eq!(updates[0].price_increment(), Price::from("0.05"));
+        assert_eq!(
+            cache
+                .get_cloned(&fetched[0].symbol().inner())
+                .unwrap()
+                .ts_init(),
+            UnixNanos::from(20)
         );
     }
 
@@ -4701,7 +4652,7 @@ mod tests {
             &okx_inst,
             None,
             None,
-            UnixNanos::from(1u64),
+            UnixNanos::from(1_u64),
         )
         .expect("parse events instrument");
         let matching = OKXDataClientConfig::builder()
@@ -4731,7 +4682,7 @@ mod tests {
             .instrument_types(vec![OKXInstrumentType::Swap])
             .build();
         let instruments_by_symbol = Arc::new(AtomicMap::new());
-        let update_lock = InstrumentUpdateLock::default();
+        let update_lock = parking_lot::Mutex::default();
         let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
 
         reconcile_instruments(
@@ -4741,6 +4692,7 @@ mod tests {
             &update_lock,
             None,
             None,
+            &tokio_util::sync::CancellationToken::new(),
             &sender.clone().into(),
         )
         .await
@@ -4780,14 +4732,14 @@ mod tests {
     fn definitions_match_ignores_event_timestamps() {
         let okx_instrument: OKXInstrument =
             serde_json::from_value(swap_definition("0.1")).expect("valid OKXInstrument");
-        let first = parse_instrument_any(&okx_instrument, None, None, UnixNanos::from(1u64))
+        let first = parse_instrument_any(&okx_instrument, None, None, UnixNanos::from(1_u64))
             .expect("parse")
             .expect("instrument");
-        let second = parse_instrument_any(&okx_instrument, None, None, UnixNanos::from(2u64))
+        let second = parse_instrument_any(&okx_instrument, None, None, UnixNanos::from(2_u64))
             .expect("parse")
             .expect("instrument");
 
-        assert!(instrument_definitions_match(&first, &second));
+        assert!(first.same_definition(&second));
     }
 
     #[rstest]
@@ -4795,13 +4747,13 @@ mod tests {
         let mut pair = currency_pair_btcusdt();
         let mut changed = pair.clone();
         changed.price_increment = Price::from("0.5");
-        pair.ts_event = UnixNanos::from(1u64);
-        changed.ts_event = UnixNanos::from(2u64);
+        pair.ts_event = UnixNanos::from(1_u64);
+        changed.ts_event = UnixNanos::from(2_u64);
 
-        assert!(!instrument_definitions_match(
-            &InstrumentAny::CurrencyPair(pair),
-            &InstrumentAny::CurrencyPair(changed),
-        ));
+        assert!(
+            !InstrumentAny::CurrencyPair(pair)
+                .same_definition(&InstrumentAny::CurrencyPair(changed),)
+        );
     }
 
     #[rstest]
@@ -4811,10 +4763,10 @@ mod tests {
         let info = Params::new([("okx_rpi_min_level".to_string(), json!(5))].into());
         changed.info = Some(info);
 
-        assert!(!instrument_definitions_match(
-            &InstrumentAny::CurrencyPair(pair),
-            &InstrumentAny::CurrencyPair(changed),
-        ));
+        assert!(
+            !InstrumentAny::CurrencyPair(pair)
+                .same_definition(&InstrumentAny::CurrencyPair(changed),)
+        );
     }
 
     #[rstest]
@@ -4823,10 +4775,10 @@ mod tests {
         let mut other = pair.clone();
         other.id = InstrumentId::from("ETH-USDT.OKX");
 
-        assert!(!instrument_definitions_match(
-            &InstrumentAny::CurrencyPair(pair),
-            &InstrumentAny::CurrencyPair(other),
-        ));
+        assert!(
+            !InstrumentAny::CurrencyPair(pair)
+                .same_definition(&InstrumentAny::CurrencyPair(other),)
+        );
     }
 
     #[derive(Clone, Default)]
@@ -4947,6 +4899,75 @@ mod tests {
         }
     }
 
+    #[rstest]
+    #[case::public("BTC-USDT.OKX", OKXWsChannel::BboTbt)]
+    #[case::business("BTC-USDT_BTC-USDT-SWAP.OKX", OKXWsChannel::SprdBboTbt)]
+    #[tokio::test]
+    async fn quote_resubscribe_records_intent_before_yield(
+        #[case] instrument: &str,
+        #[case] channel: OKXWsChannel,
+    ) {
+        let addr = start_refresh_server(spot_refresh_state()).await;
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        replace_data_event_sender(sender);
+        let config = OKXDataClientConfig::builder()
+            .base_url_http(format!("http://{addr}"))
+            .base_url_ws_public(format!("ws://{addr}/ws/public"))
+            .base_url_ws_business(format!("ws://{addr}/ws/business"))
+            .book_stale_check_interval_secs(0)
+            .update_instruments_interval_mins(0)
+            .build();
+        let mut client = OKXDataClient::new(*OKX_CLIENT_ID, config).unwrap();
+        client.connect().await.unwrap();
+
+        let id = InstrumentId::from(instrument);
+
+        let subscribe = SubscribeQuotes::new(
+            id,
+            Some(*OKX_CLIENT_ID),
+            None,
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+            None,
+        );
+
+        let unsubscribe = UnsubscribeQuotes::new(
+            id,
+            Some(*OKX_CLIENT_ID),
+            None,
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+            None,
+        );
+
+        let subscriptions = |client: &OKXDataClient| {
+            [
+                client.public_ws().unwrap().get_subscriptions(id),
+                client.business_ws().unwrap().get_subscriptions(id),
+            ]
+        };
+
+        let expected = if channel == OKXWsChannel::BboTbt {
+            [vec![channel], vec![]]
+        } else {
+            [vec![], vec![channel]]
+        };
+
+        client.subscribe_quotes(subscribe.clone()).unwrap();
+        assert_eq!(subscriptions(&client), expected);
+        client.unsubscribe_quotes(&unsubscribe).unwrap();
+        assert_eq!(subscriptions(&client), [vec![], vec![]]);
+        client.subscribe_quotes(subscribe).unwrap();
+        assert_eq!(subscriptions(&client), expected);
+
+        client.stop().unwrap();
+        client.unsubscribe_quotes(&unsubscribe).unwrap();
+        assert_eq!(subscriptions(&client), expected);
+        client.disconnect().await.unwrap();
+    }
+
     fn instrument_events(
         receiver: &mut tokio::sync::mpsc::UnboundedReceiver<DataEvent>,
     ) -> Vec<InstrumentAny> {
@@ -4964,7 +4985,7 @@ mod tests {
         let http = refresh_http_client(addr);
         let config = OKXDataClientConfig::default();
         let instruments_by_symbol = Arc::new(AtomicMap::new());
-        let update_lock = InstrumentUpdateLock::default();
+        let update_lock = parking_lot::Mutex::default();
         let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
 
         let summary = reconcile_instruments(
@@ -4974,6 +4995,7 @@ mod tests {
             &update_lock,
             None,
             None,
+            &tokio_util::sync::CancellationToken::new(),
             &sender.clone().into(),
         )
         .await
@@ -4991,6 +5013,7 @@ mod tests {
             &update_lock,
             None,
             None,
+            &tokio_util::sync::CancellationToken::new(),
             &sender.clone().into(),
         )
         .await
@@ -5014,6 +5037,7 @@ mod tests {
             &update_lock,
             None,
             None,
+            &tokio_util::sync::CancellationToken::new(),
             &sender.clone().into(),
         )
         .await
@@ -5042,6 +5066,7 @@ mod tests {
             &update_lock,
             None,
             None,
+            &tokio_util::sync::CancellationToken::new(),
             &sender.clone().into(),
         )
         .await
@@ -5067,6 +5092,7 @@ mod tests {
             &update_lock,
             None,
             None,
+            &tokio_util::sync::CancellationToken::new(),
             &sender.clone().into(),
         )
         .await
@@ -5096,7 +5122,7 @@ mod tests {
         let http = refresh_http_client(addr);
         let config = OKXDataClientConfig::default();
         let instruments_by_symbol = Arc::new(AtomicMap::new());
-        let update_lock = InstrumentUpdateLock::default();
+        let update_lock = parking_lot::Mutex::default();
         let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
 
         let result = reconcile_instruments(
@@ -5106,6 +5132,7 @@ mod tests {
             &update_lock,
             None,
             None,
+            &tokio_util::sync::CancellationToken::new(),
             &sender.clone().into(),
         )
         .await;
@@ -5133,7 +5160,7 @@ mod tests {
             .instrument_families(vec!["BTC-USD".to_string(), "BTC-USDT".to_string()])
             .build();
         let instruments_by_symbol = Arc::new(AtomicMap::new());
-        let update_lock = InstrumentUpdateLock::default();
+        let update_lock = parking_lot::Mutex::default();
         let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
 
         let summary = reconcile_instruments(
@@ -5143,6 +5170,7 @@ mod tests {
             &update_lock,
             None,
             None,
+            &tokio_util::sync::CancellationToken::new(),
             &sender.clone().into(),
         )
         .await
@@ -5190,7 +5218,7 @@ mod tests {
             .contract_types(filter)
             .build();
         let instruments_by_symbol = Arc::new(AtomicMap::new());
-        let update_lock = InstrumentUpdateLock::default();
+        let update_lock = parking_lot::Mutex::default();
         let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
 
         let summary = reconcile_instruments(
@@ -5200,6 +5228,7 @@ mod tests {
             &update_lock,
             None,
             None,
+            &tokio_util::sync::CancellationToken::new(),
             &sender.clone().into(),
         )
         .await
@@ -5232,7 +5261,7 @@ mod tests {
         let http = refresh_http_client(addr);
         let config = OKXDataClientConfig::builder().load_spreads(true).build();
         let instruments_by_symbol = Arc::new(AtomicMap::new());
-        let update_lock = InstrumentUpdateLock::default();
+        let update_lock = parking_lot::Mutex::default();
         let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
 
         let summary = reconcile_instruments(
@@ -5242,6 +5271,7 @@ mod tests {
             &update_lock,
             None,
             None,
+            &tokio_util::sync::CancellationToken::new(),
             &sender.clone().into(),
         )
         .await
@@ -5265,7 +5295,7 @@ mod tests {
         let http = refresh_http_client(addr);
         let config = OKXDataClientConfig::default();
         let instruments_by_symbol = Arc::new(AtomicMap::new());
-        let update_lock = Arc::new(InstrumentUpdateLock::default());
+        let update_lock = Arc::new(parking_lot::Mutex::default());
         let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
         let ws = offline_ws_client();
         let ws_business = offline_ws_client();
@@ -5284,6 +5314,7 @@ mod tests {
                 &update_lock_task,
                 Some(&ws_task),
                 Some(&ws_business_task),
+                &tokio_util::sync::CancellationToken::new(),
                 &sender.clone().into(),
             )
             .await
@@ -5319,8 +5350,14 @@ mod tests {
         reconcile.await.expect("reconcile task").expect("reconcile");
     }
 
+    #[rstest]
+    #[case::newer_change("0.5", true)]
+    #[case::newer_identical("0.1", false)]
     #[tokio::test]
-    async fn reconcile_skips_publish_when_cache_changes_during_fetch() {
+    async fn reconcile_keeps_newer_definition_when_cache_changes_during_fetch(
+        #[case] expected_increment: &str,
+        #[case] published: bool,
+    ) {
         let gate = Arc::new(tokio::sync::Semaphore::new(0));
         let state = RefreshServerState {
             gate_instruments: Some(gate.clone()),
@@ -5330,7 +5367,7 @@ mod tests {
         let http = refresh_http_client(addr);
         let config = OKXDataClientConfig::default();
         let instruments_by_symbol = Arc::new(AtomicMap::new());
-        let update_lock = Arc::new(InstrumentUpdateLock::default());
+        let update_lock = Arc::new(parking_lot::Mutex::default());
         let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
 
         gate.add_permits(1);
@@ -5341,6 +5378,7 @@ mod tests {
             &update_lock,
             None,
             None,
+            &tokio_util::sync::CancellationToken::new(),
             &sender.clone().into(),
         )
         .await
@@ -5362,6 +5400,7 @@ mod tests {
                     &update_lock,
                     None,
                     None,
+                    &tokio_util::sync::CancellationToken::new(),
                     &sender.clone().into(),
                 )
                 .await
@@ -5376,68 +5415,243 @@ mod tests {
 
         // A concurrent update lands while the refresh fetch is in flight
         let mut v2_item = test_payload("http_get_instruments_spot.json")["data"][0].clone();
-        v2_item["tickSz"] = json!("0.5");
+        v2_item["tickSz"] = json!(expected_increment);
         let v2: OKXInstrument = serde_json::from_value(v2_item).expect("valid OKXInstrument");
-        let v2 = parse_instrument_any(&v2, None, None, UnixNanos::from(1u64))
+        let v2 = parse_instrument_any(&v2, None, None, get_atomic_clock_realtime().get_time_ns())
             .expect("parse")
             .expect("instrument");
         {
-            let _guard = update_lock.mutex.lock();
-            publish_instrument_updates(
+            let _guard = update_lock.lock();
+            apply_instrument_definitions(
                 std::slice::from_ref(&v2),
                 &instruments_by_symbol,
                 &http,
                 None,
                 None,
-                &update_lock,
                 &sender.clone().into(),
             );
         }
 
-        match receiver.try_recv().expect("concurrent update event") {
-            DataEvent::Data(Data::Instrument(instrument)) => {
-                assert_eq!(instrument.price_increment(), Price::from("0.5"));
-            }
-            other => panic!("Expected DataEvent::Data(Data::Instrument(...)), was {other:?}"),
+        let events = instrument_events(&mut receiver);
+        assert_eq!(events.len(), usize::from(published));
+
+        if let Some(instrument) = events.first() {
+            assert_eq!(
+                instrument.price_increment(),
+                Price::from(expected_increment)
+            );
+        }
+
+        {
+            let mut response = state.instruments_payload.lock().await;
+            response["data"][0]["tickSz"] = json!("1");
+            response["data"][1]["tickSz"] = json!("0.5");
         }
 
         gate.add_permits(1);
         let summary = reconcile.await.expect("reconcile task").expect("reconcile");
-        assert_eq!(
-            summary.changed, 0,
-            "a pass whose snapshot went stale mid-fetch must skip publishing"
-        );
-        assert!(
-            instrument_events(&mut receiver).is_empty(),
-            "the stale pass must not republish the older definition"
-        );
+        let events = instrument_events(&mut receiver);
+        assert_eq!(summary.changed, 1);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].id(), InstrumentId::from("ETH-USD.OKX"));
+        assert_eq!(events[0].price_increment(), Price::from("0.5"));
         let cached = instruments_by_symbol
             .get_cloned(&Ustr::from("BTC-USD"))
             .expect("instrument cached");
+        assert_eq!(cached.ts_init(), v2.ts_init());
         assert_eq!(
             cached.price_increment(),
-            Price::from("0.5"),
+            Price::from(expected_increment),
             "the instrument cache keeps the fresher concurrent definition"
         );
         assert_eq!(
             http.get_instrument(&Ustr::from("BTC-USD"))
                 .map(|instrument| instrument.price_increment()),
-            Some(Price::from("0.5")),
+            Some(Price::from(expected_increment)),
             "the HTTP cache keeps the fresher concurrent definition"
         );
     }
 
+    #[rstest]
+    #[case::single(false)]
+    #[case::bulk(true)]
     #[tokio::test]
-    async fn spawn_instrument_refresh_skipped_when_interval_zero() {
-        let config = OKXDataClientConfig::builder()
-            .update_instruments_interval_mins(0)
-            .build();
-        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
-        replace_data_event_sender(sender);
-        let client = OKXDataClient::new(*OKX_CLIENT_ID, config).expect("data client");
+    async fn late_instrument_request_keeps_newer_stream_definition(#[case] bulk: bool) {
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
 
-        client.register_instrument_refresh().unwrap();
-        assert!(client.tasks.is_empty());
+        let state = RefreshServerState {
+            gate_instruments: Some(Arc::clone(&gate)),
+            ..spot_refresh_state()
+        };
+
+        let addr = start_refresh_server(state.clone()).await;
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        replace_data_event_sender(sender);
+
+        let client = OKXDataClient::new(
+            *OKX_CLIENT_ID,
+            OKXDataClientConfig {
+                base_url_http: Some(format!("http://{addr}")),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let id = InstrumentId::from("BTC-USD.OKX");
+        let request_id = UUID4::new();
+
+        if bulk {
+            client
+                .request_instruments(RequestInstruments::new(
+                    None,
+                    None,
+                    Some(*OKX_CLIENT_ID),
+                    None,
+                    request_id,
+                    UnixNanos::default(),
+                    None,
+                ))
+                .unwrap();
+        } else {
+            client
+                .request_instrument(RequestInstrument::new(
+                    id,
+                    None,
+                    None,
+                    Some(*OKX_CLIENT_ID),
+                    request_id,
+                    UnixNanos::default(),
+                    None,
+                ))
+                .unwrap();
+        }
+
+        wait_until_async(
+            || async { !state.instrument_queries.lock().await.is_empty() },
+            Duration::from_secs(2),
+        )
+        .await;
+
+        let mut update = test_payload("http_get_instruments_spot.json")["data"][0].clone();
+        update["tickSz"] = json!("0.5");
+        let update = serde_json::from_value::<OKXInstrument>(update).unwrap();
+        let ts_init = client.clock.get_time_ns();
+        let newer = parse_instrument_any(&update, None, None, ts_init)
+            .unwrap()
+            .unwrap();
+
+        {
+            let _guard = client.instrument_update_lock.lock();
+            apply_instrument_definitions(
+                std::slice::from_ref(&newer),
+                &client.instruments_by_symbol,
+                &client.http_client,
+                client.ws_public.as_ref(),
+                client.ws_business.as_ref(),
+                &client.data_sender,
+            );
+        }
+
+        gate.add_permits(1);
+
+        let Some(DataEvent::Data(Data::Instrument(published))) = receiver.try_recv().ok() else {
+            panic!("expected the stream definition before the response");
+        };
+
+        let (envelope, other_updates) = tokio::time::timeout(Duration::from_secs(2), async {
+            let mut other_updates = Vec::new();
+
+            loop {
+                match receiver.recv().await {
+                    Some(DataEvent::Data(Data::Instrument(instrument))) => {
+                        other_updates.push(instrument.id());
+                    }
+                    Some(DataEvent::ResponseEnvelope(envelope)) => break (envelope, other_updates),
+                    event => panic!("expected instrument publication or response, was {event:?}"),
+                }
+            }
+        })
+        .await
+        .expect("request timed out");
+
+        let expected_updates = if bulk {
+            ["ETH-USD.OKX", "SOL-USD.OKX", "XRP-USD.OKX", "USDT-USD.OKX"]
+                .into_iter()
+                .map(InstrumentId::from)
+                .collect()
+        } else {
+            vec![]
+        };
+
+        assert_eq!(other_updates, expected_updates);
+
+        let returned = match envelope.response() {
+            Some(DataResponse::Instrument(response)) => &response.data,
+            Some(DataResponse::Instruments(response)) => response
+                .data
+                .iter()
+                .find(|instrument| instrument.id() == id)
+                .unwrap(),
+            other => panic!("expected instrument request payload, was {other:?}"),
+        };
+
+        let symbol = id.symbol.inner();
+        let cached = client.instruments_by_symbol.get_cloned(&symbol).unwrap();
+        let http_cached = client.http_client.get_instrument(&symbol).unwrap();
+
+        assert_eq!(envelope.correlation_id(), &request_id);
+        assert!(envelope.completed());
+        assert_eq!(returned.id(), id);
+        assert_eq!(returned.price_increment(), Price::from("0.1"));
+        assert!(returned.ts_init() < ts_init);
+
+        for definition in [&*published, &cached, &http_cached] {
+            assert_eq!(definition.id(), id);
+            assert_eq!(definition.ts_init(), ts_init);
+            assert_eq!(definition.price_increment(), Price::from("0.5"));
+        }
+    }
+
+    #[tokio::test]
+    async fn late_http_lookup_returns_the_newer_definition() {
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+
+        let state = RefreshServerState {
+            gate_instruments: Some(Arc::clone(&gate)),
+            ..spot_refresh_state()
+        };
+
+        let addr = start_refresh_server(state.clone()).await;
+        let http = refresh_http_client(addr);
+        let id = InstrumentId::from("BTC-USD.OKX");
+        let lookup = http.request_instrument(id);
+
+        let stream_update = async {
+            wait_until_async(
+                || async { !state.instrument_queries.lock().await.is_empty() },
+                Duration::from_secs(2),
+            )
+            .await;
+            let mut update = test_payload("http_get_instruments_spot.json")["data"][0].clone();
+            update["tickSz"] = json!("0.5");
+            let raw = serde_json::from_value::<OKXInstrument>(update).unwrap();
+            let ts_init = get_atomic_clock_realtime().get_time_ns();
+            let instrument = parse_instrument_any(&raw, None, None, ts_init)
+                .unwrap()
+                .unwrap();
+            http.cache_instrument(instrument);
+            gate.add_permits(1);
+            ts_init
+        };
+
+        let (returned, ts_init) = tokio::join!(lookup, stream_update);
+        let returned = returned.unwrap();
+        let cached = http.get_instrument(&id.symbol.inner()).unwrap();
+        for instrument in [returned, cached] {
+            assert_eq!(instrument.id(), id);
+            assert_eq!(instrument.ts_init(), ts_init);
+            assert_eq!(instrument.price_increment(), Price::from("0.5"));
+        }
     }
 
     #[rstest]
@@ -5542,20 +5756,71 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn spawn_instrument_refresh_registers_task() {
-        let config = OKXDataClientConfig::builder()
-            .update_instruments_interval_mins(60)
-            .build();
-        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+    async fn public_market_data_delivers_typed_frames_from_socket() {
+        let state = spot_refresh_state();
+        let bbo_instruments = test_payload("http_get_instruments_spot_group_id.json");
+        state.instruments_payload.lock().await["data"]
+            .as_array_mut()
+            .unwrap()
+            .push(bbo_instruments["data"][0].clone());
+        let http_addr = start_refresh_server(state).await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let public_addr = listener.local_addr().unwrap();
+        let public_server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut socket = accept_async(stream).await.unwrap();
+            for fixture in ["ws_bbo_tbt.json", "ws_trades.json"] {
+                socket
+                    .send(Message::Text(load_test_json(fixture).into()))
+                    .await
+                    .unwrap();
+            }
+
+            while socket.next().await.is_some() {}
+        });
+
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
         replace_data_event_sender(sender);
-        let client = OKXDataClient::new(*OKX_CLIENT_ID, config).expect("data client");
 
-        client.register_instrument_refresh().unwrap();
-        assert_eq!(client.tasks.len(), 1);
+        let config = OKXDataClientConfig {
+            base_url_http: Some(format!("http://{http_addr}")),
+            base_url_ws_public: Some(format!("ws://{public_addr}")),
+            base_url_ws_business: Some(format!("ws://{http_addr}/ws/business")),
+            update_instruments_interval_mins: 0,
+            book_stale_check_interval_secs: 0,
+            ..OKXDataClientConfig::default()
+        };
 
-        terminate_tasks(&client.tasks, "test data client")
-            .await
-            .expect("refresh task joins after cancel");
+        let mut client = OKXDataClient::new(*OKX_CLIENT_ID, config).unwrap();
+        client.connect().await.unwrap();
+
+        let events = tokio::time::timeout(Duration::from_secs(2), async {
+            let mut events = Vec::with_capacity(2);
+            while events.len() < 2 {
+                if let DataEvent::Data(data @ (Data::Quote(_) | Data::Trade(_))) =
+                    receiver.recv().await.expect("open data stream")
+                {
+                    events.push(data);
+                }
+            }
+
+            events
+        })
+        .await;
+
+        client.disconnect().await.unwrap();
+        public_server.abort();
+
+        let events = events.expect("public socket must deliver both market data events");
+
+        let [Data::Quote(quote), Data::Trade(trade)] = events.as_slice() else {
+            panic!("Expected quote and trade in wire order, received {events:?}");
+        };
+
+        assert_eq!(quote.instrument_id, InstrumentId::from("BTC-USDT.OKX"));
+        assert_eq!(quote.ts_event, UnixNanos::from(1_597_026_383_085_000_000));
+        assert_eq!(trade.instrument_id, InstrumentId::from("BTC-USD.OKX"));
+        assert_eq!(trade.ts_event, UnixNanos::from(1_630_048_897_897_000_000));
     }
 
     #[tokio::test]
@@ -5745,6 +6010,37 @@ mod tests {
         );
 
         client.disconnect().await.expect("disconnect");
+    }
+
+    #[rstest]
+    #[case::complete(OKXHistoryCoverage::Complete)]
+    #[case::truncated(OKXHistoryCoverage::Truncated)]
+    #[case::unverified(OKXHistoryCoverage::Unverified)]
+    fn test_history_event_follows_coverage(#[case] coverage: OKXHistoryCoverage) {
+        let request_id = UUID4::new();
+        let response = DataResponse::Trades(TradesResponse::new(
+            request_id,
+            *OKX_CLIENT_ID,
+            InstrumentId::from("BTC-USD.OKX"),
+            Vec::new(),
+            None,
+            None,
+            UnixNanos::default(),
+            None,
+        ));
+
+        match (coverage, history_event(request_id, response, coverage)) {
+            (OKXHistoryCoverage::Complete, DataEvent::ResponseEnvelope(envelope)) => {
+                assert!(envelope.completed());
+                assert!(envelope.response().is_some());
+            }
+            (OKXHistoryCoverage::Truncated, DataEvent::RequestFailed(failure)) => {
+                assert_eq!(failure.request_id, request_id);
+                assert!(failure.response.is_some());
+            }
+            (OKXHistoryCoverage::Unverified, DataEvent::Response(_)) => {}
+            (coverage, event) => panic!("{coverage:?} gave {event:?}"),
+        }
     }
 }
 

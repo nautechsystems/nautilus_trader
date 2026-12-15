@@ -25,7 +25,7 @@ use crate::{
 };
 
 /// Represents a fee collection event in a decentralized exchange (DEX) pool.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(module = "nautilus_trader.model", from_py_object)

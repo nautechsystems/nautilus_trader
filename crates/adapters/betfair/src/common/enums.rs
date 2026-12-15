@@ -353,7 +353,7 @@ pub enum SortDir {
     LatestToEarliest,
 }
 
-/// Betfair time-in-force (only FILL_OR_KILL supported).
+/// Betfair time-in-force (only `FILL_OR_KILL` supported).
 #[derive(
     Clone,
     Copy,

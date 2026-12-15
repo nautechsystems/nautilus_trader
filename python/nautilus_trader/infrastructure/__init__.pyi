@@ -3,28 +3,16 @@
 
 import typing
 
-from nautilus_trader import core
-from nautilus_trader import model
-
 __all__ = [
     "PostgresCacheConfig",
     "PostgresConnectOptions",
     "RedisCacheConfig",
-    "RedisMessageBusBacking",
     "RedisMessageBusConfig",
     "RedisMessageBusFactory",
 ]
 
 @typing.final
 class PostgresCacheConfig:
-    def __init__(
-        self,
-        host: str | None = None,
-        port: int | None = None,
-        username: str | None = None,
-        password: str | None = None,
-        database: str | None = None,
-    ) -> None: ...
     @property
     def host(self) -> str | None: ...
     @property
@@ -35,10 +23,17 @@ class PostgresCacheConfig:
     def password(self) -> str | None: ...
     @property
     def database(self) -> str | None: ...
+    def __new__(
+        cls,
+        host: str | None = None,
+        port: int | None = None,
+        username: str | None = None,
+        password: str | None = None,
+        database: str | None = None,
+    ) -> PostgresCacheConfig: ...
 
 @typing.final
 class PostgresConnectOptions:
-    def __init__(self, host: str, port: int, user: str, password: str, database: str) -> None: ...
     @property
     def host(self) -> str: ...
     @property
@@ -49,37 +44,12 @@ class PostgresConnectOptions:
     def password(self) -> str: ...
     @property
     def database(self) -> str: ...
-
-@typing.final
-class RedisMessageBusBacking:
-    def __init__(
-        self, trader_id: model.TraderId, instance_id: core.UUID4, config_json: bytes
-    ) -> None: ...
-    def is_closed(self) -> bool: ...
-    def publish(self, topic: str, payload: bytes) -> None: ...
-    def stream(self, callback: typing.Any) -> typing.Any: ...
-    def close(self) -> None: ...
-
-@typing.final
-class RedisMessageBusFactory:
-    def __init__(self, config: RedisMessageBusConfig | None = None) -> None: ...
+    def __new__(
+        cls, host: str, port: int, user: str, password: str, database: str
+    ) -> PostgresConnectOptions: ...
 
 @typing.final
 class RedisCacheConfig:
-    def __init__(
-        self,
-        host: str | None = None,
-        port: int | None = None,
-        username: str | None = None,
-        password: str | None = None,
-        ssl: bool | None = None,
-        connection_timeout: int | None = None,
-        response_timeout: int | None = None,
-        number_of_retries: int | None = None,
-        exponent_base: int | None = None,
-        max_delay: int | None = None,
-        factor: int | None = None,
-    ) -> None: ...
     @property
     def host(self) -> str | None: ...
     @property
@@ -102,23 +72,23 @@ class RedisCacheConfig:
     def max_delay(self) -> int: ...
     @property
     def factor(self) -> int: ...
+    def __new__(
+        cls,
+        host: str | None = None,
+        port: int | None = None,
+        username: str | None = None,
+        password: str | None = None,
+        ssl: bool | None = None,
+        connection_timeout: int | None = None,
+        response_timeout: int | None = None,
+        number_of_retries: int | None = None,
+        exponent_base: int | None = None,
+        max_delay: int | None = None,
+        factor: int | None = None,
+    ) -> RedisCacheConfig: ...
 
 @typing.final
 class RedisMessageBusConfig:
-    def __init__(
-        self,
-        host: str | None = None,
-        port: int | None = None,
-        username: str | None = None,
-        password: str | None = None,
-        ssl: bool | None = None,
-        connection_timeout: int | None = None,
-        response_timeout: int | None = None,
-        number_of_retries: int | None = None,
-        exponent_base: int | None = None,
-        max_delay: int | None = None,
-        factor: int | None = None,
-    ) -> None: ...
     @property
     def host(self) -> str | None: ...
     @property
@@ -141,3 +111,21 @@ class RedisMessageBusConfig:
     def max_delay(self) -> int: ...
     @property
     def factor(self) -> int: ...
+    def __new__(
+        cls,
+        host: str | None = None,
+        port: int | None = None,
+        username: str | None = None,
+        password: str | None = None,
+        ssl: bool | None = None,
+        connection_timeout: int | None = None,
+        response_timeout: int | None = None,
+        number_of_retries: int | None = None,
+        exponent_base: int | None = None,
+        max_delay: int | None = None,
+        factor: int | None = None,
+    ) -> RedisMessageBusConfig: ...
+
+@typing.final
+class RedisMessageBusFactory:
+    def __new__(cls, config: RedisMessageBusConfig | None = None) -> RedisMessageBusFactory: ...

@@ -17,6 +17,7 @@
 
 use std::{
     collections::HashMap,
+    future::ready,
     str::FromStr,
     sync::{
         Arc,
@@ -25,6 +26,8 @@ use std::{
 };
 
 use ahash::{AHashMap, AHashSet};
+use anyhow::Context;
+use futures_util::{Stream, StreamExt, stream};
 use indexmap::IndexMap;
 use jiff::Timestamp;
 use nautilus_common::cache::InstrumentLookupError;
@@ -33,19 +36,23 @@ use nautilus_core::{
     time::get_atomic_clock_realtime,
 };
 use nautilus_model::{
-    data::{Bar, BarType, TradeTick},
-    enums::{AggregationSource, BarAggregation},
+    data::{Bar, BarType, InstrumentClose, TradeTick},
+    enums::{AggregationSource, BarAggregation, InstrumentCloseType, OptionKind},
     events::AccountState,
-    identifiers::{AccountId, InstrumentId, Symbol},
-    instruments::{Instrument, InstrumentAny},
+    identifiers::{AccountId, InstrumentId, Symbol, VenueOrderId},
+    instruments::{CryptoOption, Instrument, InstrumentAny},
     orderbook::OrderBook,
-    reports::{FillReport, OrderStatusReport, PositionStatusReport},
+    reports::{FillReport, OrderStatusReport, PositionStatusReport, mass_status::OptionDelivery},
+    types::Price,
 };
 use nautilus_network::{
-    http::{HttpClient, HttpRedirectPolicy, Method, create_standard_nautilus_headers},
+    http::{
+        HttpClient, HttpRedirectPolicy, Method, create_standard_nautilus_headers, parse_retry_after,
+    },
     ratelimiter::quota::Quota,
-    retry::{RetryConfig, RetryError, RetryManager},
+    retry::{RetryConfig, RetryManager},
 };
+use rust_decimal::Decimal;
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::json;
 use strum::IntoEnumIterator;
@@ -56,9 +63,10 @@ use super::{
     error::DeribitHttpError,
     models::{
         DeribitAccountSummariesResponse, DeribitBookSummaryRaw, DeribitCombo, DeribitCurrency,
-        DeribitExpirationsResponse, DeribitInstrument, DeribitJsonRpcRequest,
-        DeribitJsonRpcResponse, DeribitPosition, DeribitProductType, DeribitTicker,
-        DeribitUserTradesResponse,
+        DeribitDeliveryInstrument, DeribitDeliveryPrices, DeribitExpirationsResponse,
+        DeribitInstrument, DeribitJsonRpcRequest, DeribitJsonRpcResponse, DeribitOptionType,
+        DeribitPosition, DeribitProductType, DeribitTicker, DeribitTransaction,
+        DeribitTransactionLog, DeribitUserTradesResponse,
     },
     query::{
         DeribitExpirationKind, GetAccountSummariesParams, GetBookSummaryByCurrencyParams,
@@ -68,13 +76,19 @@ use super::{
         GetTickerParams, GetUserTradesByCurrencyAndTimeParams,
         GetUserTradesByInstrumentAndTimeParams,
     },
+    reconciliation::{
+        ReconciliationScope, ReportRead, instrument_id_from_name, is_historical_order_state,
+        millis_in_window, record_historical_miss, timestamp_in_window,
+    },
 };
 use crate::{
     common::{
+        capabilities,
         consts::{
             DERIBIT_ACCOUNT_RATE_KEY, DERIBIT_API_PATH, DERIBIT_GLOBAL_RATE_KEY,
             DERIBIT_HTTP_ACCOUNT_QUOTA, DERIBIT_HTTP_ORDER_QUOTA, DERIBIT_HTTP_REST_QUOTA,
-            DERIBIT_ORDER_RATE_KEY, DERIBIT_VENUE, JSONRPC_VERSION,
+            DERIBIT_HTTP_TRANSACTION_LOG_QUOTA, DERIBIT_ORDER_RATE_KEY, DERIBIT_VENUE,
+            JSONRPC_VERSION,
         },
         credential::{Credential, credential_env_vars},
         enums::DeribitEnvironment,
@@ -103,76 +117,11 @@ use crate::{
 /// The API maximum is 1000.
 pub const DERIBIT_HISTORICAL_TRADES_MAX_COUNT: u32 = 1000;
 
-// Dedup and cursor state for timestamp-based trade pagination.
-// Deribit provides no offset cursor, so when multiple trades share
-// one millisecond we use trade-ID dedup to avoid reprocessing.
-// If an entire page contains only seen IDs we advance past that
-// millisecond, which can skip trades when >1000 share one timestamp.
-struct TradePaginator {
-    seen_ids: AHashSet<String>,
-    cursor: i64,
-    end: i64,
-}
-
-impl TradePaginator {
-    fn new(start: i64, end: i64) -> Self {
-        Self {
-            seen_ids: AHashSet::new(),
-            cursor: start,
-            end,
-        }
-    }
-
-    // Returns indices of new (unseen) items and advances the cursor.
-    // Returns None when the page is empty (pagination should stop).
-    fn advance(
-        &mut self,
-        ids: &[String],
-        timestamps: &[i64],
-        has_more: bool,
-    ) -> Option<Vec<usize>> {
-        if ids.is_empty() {
-            return None;
-        }
-
-        let prev_seen = self.seen_ids.len();
-        let mut new_indices = Vec::new();
-        let mut last_ts = self.cursor;
-
-        for (i, id) in ids.iter().enumerate() {
-            last_ts = timestamps[i];
-
-            if self.seen_ids.insert(id.clone()) {
-                new_indices.push(i);
-            }
-        }
-
-        if !has_more {
-            return Some(new_indices);
-        }
-
-        let new_count = self.seen_ids.len() - prev_seen;
-
-        if new_count == 0 {
-            self.cursor = last_ts + 1;
-        } else {
-            self.cursor = last_ts;
-        }
-
-        Some(new_indices)
-    }
-
-    // Strict greater-than so pages at exactly end_ms are still
-    // fetched (Deribit treats start_timestamp as inclusive).
-    fn is_exhausted(&self) -> bool {
-        self.cursor > self.end
-    }
-
-    fn reset(&mut self, start: i64) {
-        self.seen_ids.clear();
-        self.cursor = start;
-    }
-}
+const ORDER_HISTORY_PAGE_SIZE: u32 = 100;
+const INSTRUMENT_METHOD: &str = "public/get_instrument";
+const INSTRUMENT_REQUEST_CONCURRENCY: usize = 4;
+const TRANSACTION_LOG_METHOD: &str = "private/get_transaction_log";
+const RETRY_AFTER_HEADER: &str = "Retry-After";
 
 /// Low-level Deribit HTTP client for raw API operations.
 ///
@@ -216,23 +165,7 @@ impl DeribitRawHttpClient {
             max_elapsed_ms: Some(180_000),
         };
 
-        let retry_manager = RetryManager::new(retry_config);
-
-        Ok(Self {
-            base_url,
-            client: HttpClient::builder()
-                .headers(create_standard_nautilus_headers().into_iter().collect())
-                .keyed_quotas(Self::rate_limiter_quotas())
-                .default_quota(*DERIBIT_HTTP_REST_QUOTA)
-                .timeout_secs(timeout_secs)
-                .maybe_proxy_url(proxy_url)
-                .build()
-                .map_err(|e| anyhow::anyhow!("Failed to create HTTP client: {e}"))?,
-            credential: None,
-            retry_manager,
-            cancellation_token: CancellationToken::new(),
-            request_id: AtomicU64::new(1),
-        })
+        Self::assemble(base_url, None, timeout_secs, retry_config, proxy_url, false)
     }
 
     /// Get the cancellation token for this client.
@@ -265,6 +198,10 @@ impl DeribitRawHttpClient {
             (
                 DERIBIT_ACCOUNT_RATE_KEY.to_string(),
                 *DERIBIT_HTTP_ACCOUNT_QUOTA,
+            ),
+            (
+                format!("deribit:{TRANSACTION_LOG_METHOD}"),
+                *DERIBIT_HTTP_TRANSACTION_LOG_QUOTA,
             ),
         ]
     }
@@ -350,25 +287,67 @@ impl DeribitRawHttpClient {
             max_elapsed_ms: Some(180_000),
         };
 
-        let retry_manager = RetryManager::new(retry_config);
         let credential = Credential::new(api_key, api_secret);
+        Self::assemble(
+            base_url,
+            Some(credential),
+            timeout_secs,
+            retry_config,
+            proxy_url,
+            true,
+        )
+    }
 
+    fn assemble(
+        base_url: String,
+        credential: Option<Credential>,
+        timeout_secs: u64,
+        retry_config: RetryConfig,
+        proxy_url: Option<String>,
+        reject_redirects: bool,
+    ) -> Result<Self, DeribitHttpError> {
         Ok(Self {
             base_url,
-            client: HttpClient::builder()
+            client: Self::build_http_client(timeout_secs, proxy_url, reject_redirects)?,
+            credential,
+            retry_manager: RetryManager::new(retry_config),
+            cancellation_token: CancellationToken::new(),
+            request_id: AtomicU64::new(1),
+        })
+    }
+
+    fn build_http_client(
+        timeout_secs: u64,
+        proxy_url: Option<String>,
+        reject_redirects: bool,
+    ) -> Result<HttpClient, DeribitHttpError> {
+        let headers = create_standard_nautilus_headers().into_iter().collect();
+        let header_keys = vec![RETRY_AFTER_HEADER.to_string()];
+        let quotas = Self::rate_limiter_quotas();
+        let build_error = |e| anyhow::anyhow!("Failed to create HTTP client: {e}").into();
+
+        if reject_redirects {
+            HttpClient::builder()
                 .redirect_policy(HttpRedirectPolicy::Reject)
-                .headers(create_standard_nautilus_headers().into_iter().collect())
-                .keyed_quotas(Self::rate_limiter_quotas())
+                .headers(headers)
+                .header_keys(header_keys)
+                .keyed_quotas(quotas)
                 .default_quota(*DERIBIT_HTTP_REST_QUOTA)
                 .timeout_secs(timeout_secs)
                 .maybe_proxy_url(proxy_url)
                 .build()
-                .map_err(|e| anyhow::anyhow!("Failed to create HTTP client: {e}"))?,
-            credential: Some(credential),
-            retry_manager,
-            cancellation_token: CancellationToken::new(),
-            request_id: AtomicU64::new(1),
-        })
+                .map_err(build_error)
+        } else {
+            HttpClient::builder()
+                .headers(headers)
+                .header_keys(header_keys)
+                .keyed_quotas(quotas)
+                .default_quota(*DERIBIT_HTTP_REST_QUOTA)
+                .timeout_secs(timeout_secs)
+                .maybe_proxy_url(proxy_url)
+                .build()
+                .map_err(build_error)
+        }
     }
 
     /// Creates a new [`DeribitRawHttpClient`] with credentials from environment variables.
@@ -487,10 +466,12 @@ impl DeribitRawHttpClient {
                     )
                     .await
                     .map_err(|e| DeribitHttpError::NetworkError(e.to_string()))?;
+                let header_delay = Self::header_retry_after(&resp.headers);
 
-                // Parse JSON-RPC response
-                // Note: Deribit may return JSON-RPC errors with non-2xx HTTP status (e.g., 400)
-                // Always try to parse as JSON-RPC first, then fall back to HTTP error handling
+                // Parse as JSON-RPC first, because Deribit can return an RPC error on a
+                // non-2xx status. A retryable status whose body is not an RPC envelope
+                // keeps that status and Retry-After, and other decode failures stay JSON
+                // errors.
 
                 // Decode the body directly so exact decimal fields read the raw numeric tokens
                 let json_rpc_response: DeribitJsonRpcResponse<T> = match serde_json::from_slice(
@@ -498,9 +479,16 @@ impl DeribitRawHttpClient {
                 ) {
                     Ok(response) => response,
                     Err(e) if e.is_data() => {
+                        let status = resp.status.as_u16();
+                        if DeribitHttpError::retryable_status(status) {
+                            log::warn!(
+                                "Non-RPC response on retryable status: method={method}, status={status}, error={e}"
+                            );
+                            return Err(Self::unexpected_status(status, &resp.body, header_delay));
+                        }
+
                         log::warn!(
-                            "Failed to deserialize Deribit JSON-RPC response: method={method}, status={}, error={e}",
-                            resp.status.as_u16()
+                            "Failed to deserialize Deribit JSON-RPC response: method={method}, status={status}, error={e}"
                         );
                         log::debug!(
                             "Response JSON (first 2000 chars): {}",
@@ -513,15 +501,12 @@ impl DeribitRawHttpClient {
                     }
                     Err(_) => {
                         // Not valid JSON - treat as HTTP error
-                        let error_body = String::from_utf8_lossy(&resp.body);
+                        let status = resp.status.as_u16();
                         log::warn!(
-                            "Non-JSON response: method={method}, status={}, body={error_body}",
-                            resp.status.as_u16()
+                            "Non-JSON response: method={method}, status={status}, body={}",
+                            String::from_utf8_lossy(&resp.body)
                         );
-                        return Err(DeribitHttpError::UnexpectedStatus {
-                            status: resp.status.as_u16(),
-                            body: error_body.to_string(),
-                        });
+                        return Err(Self::unexpected_status(status, &resp.body, header_delay));
                     }
                 };
 
@@ -543,42 +528,39 @@ impl DeribitRawHttpClient {
                         error.code,
                         error.message.clone(),
                         error.data.as_ref(),
-                    ))
+                    )
+                    .apply_retry_after(header_delay))
                 } else {
+                    let status = resp.status.as_u16();
                     log::warn!(
-                        "Response contains neither result nor error field: method={method}, status={}, request_id={:?}",
-                        resp.status.as_u16(),
+                        "Response contains neither result nor error field: method={method}, status={status}, request_id={:?}",
                         json_rpc_response.id
                     );
-                    Err(DeribitHttpError::JsonError(
-                        "Response contains neither result nor error".to_string(),
-                    ))
+
+                    if DeribitHttpError::retryable_status(status) {
+                        Err(Self::unexpected_status(status, &resp.body, header_delay))
+                    } else {
+                        Err(DeribitHttpError::JsonError(
+                            "Response contains neither result nor error".to_string(),
+                        ))
+                    }
                 }
             }
         };
 
-        // Retry strategy based on Deribit error responses and HTTP status codes:
-        //
-        // 1. Network errors: always retry (transient connection issues)
-        // 2. HTTP 5xx/429: server errors and rate limiting should be retried
-        // 3. Deribit-specific retryable error codes (defined in common::consts)
-        //
-        // Note: Deribit returns many permanent errors which should NOT be retried
-        // (e.g., "invalid_credentials", "not_enough_funds", "order_not_found")
-        let should_retry = |error: &DeribitHttpError| -> bool { error.is_retryable() };
-
-        let create_error = |error: RetryError| -> DeribitHttpError {
-            match error {
-                RetryError::Canceled => {
-                    DeribitHttpError::Canceled("Adapter disconnecting or shutting down".to_string())
-                }
-                error => DeribitHttpError::NetworkError(error.to_string()),
-            }
+        // Reads retry transient transport and venue failures. Order methods are not
+        // retried. Retry control errors keep their own variants so a timeout or
+        // exhausted budget is not relabeled as a network error.
+        let should_retry = |error: &DeribitHttpError| -> bool {
+            !Self::is_order_method(method) && error.is_retryable()
         };
+
+        let create_error = DeribitHttpError::from_retry_error;
 
         let result = self
             .retry_manager
             .invocation(&operation_id, operation, should_retry, create_error)
+            .retry_delay(&DeribitHttpError::retry_after)
             .cancellation_token(&self.cancellation_token)
             .execute()
             .await;
@@ -590,6 +572,28 @@ impl DeribitRawHttpClient {
         }
 
         result
+    }
+
+    fn header_retry_after(headers: &HashMap<String, String>) -> Option<std::time::Duration> {
+        let value = headers.get(RETRY_AFTER_HEADER)?;
+        let delay = parse_retry_after(value, Timestamp::now());
+        if delay.is_none() {
+            log::warn!("Invalid Deribit response header {RETRY_AFTER_HEADER}={value:?}");
+        }
+
+        delay
+    }
+
+    fn unexpected_status(
+        status: u16,
+        body: &[u8],
+        retry_after: Option<std::time::Duration>,
+    ) -> DeribitHttpError {
+        DeribitHttpError::UnexpectedStatus {
+            status,
+            body: String::from_utf8_lossy(body).to_string(),
+            retry_after,
+        }
     }
 
     /// Gets available trading instruments.
@@ -614,8 +618,7 @@ impl DeribitRawHttpClient {
         &self,
         params: GetInstrumentParams,
     ) -> Result<DeribitJsonRpcResponse<DeribitInstrument>, DeribitHttpError> {
-        self.send_request("public/get_instrument", params, false)
-            .await
+        self.send_request(INSTRUMENT_METHOD, params, false).await
     }
 
     /// Gets combo definitions for a currency.
@@ -677,7 +680,7 @@ impl DeribitRawHttpClient {
             .await
     }
 
-    /// Gets TradingView chart data (OHLCV) for an instrument.
+    /// Gets OHLCV chart data for an instrument.
     ///
     /// # Errors
     ///
@@ -1021,13 +1024,12 @@ impl DeribitHttpClient {
             GetInstrumentsParams::new(currency)
         };
 
-        // Call raw client
+        let ts_init = self.generate_ts_init();
         let full_response = self.inner.get_instruments(params).await?;
         let result = full_response
             .result
             .ok_or_else(|| anyhow::anyhow!("No result in response"))?;
         let ts_event = extract_server_timestamp(full_response.us_out)?;
-        let ts_init = self.generate_ts_init();
         let combo_by_id = self.combo_map_for_instruments(currency, &result).await;
 
         // Parse each instrument
@@ -1092,13 +1094,12 @@ impl DeribitHttpClient {
             instrument_name: instrument_id.symbol.to_string(),
         };
 
+        let ts_init = self.generate_ts_init();
         let full_response = self.inner.get_instrument(params).await?;
         let response = full_response
             .result
             .ok_or_else(|| anyhow::anyhow!("No result in response"))?;
         let ts_event = extract_server_timestamp(full_response.us_out)?;
-        let ts_init = self.generate_ts_init();
-
         match parse_deribit_instrument_any(&response, ts_init, ts_event)? {
             Some(mut instrument) => {
                 if Self::is_combo_kind(response.kind) {
@@ -1123,6 +1124,176 @@ impl DeribitHttpClient {
         }
     }
 
+    pub(crate) async fn request_option_delivery(
+        &self,
+        option: &CryptoOption,
+    ) -> anyhow::Result<Option<OptionDelivery>> {
+        let Some(close) = self.request_option_close(option).await? else {
+            return Ok(None);
+        };
+
+        let mut delivery_qty = None;
+        let mut continuations = AHashSet::new();
+        let mut continuation = None;
+        let start_ms = close.ts_event.as_millis();
+        let end = self.generate_ts_init();
+
+        loop {
+            let mut params = json!({
+                "currency": option.settlement_currency.code.as_str(),
+                "start_timestamp": start_ms,
+                "end_timestamp": end.as_millis(),
+                "count": 1000,
+            });
+
+            if let Some(continuation) = continuation {
+                params["continuation"] = json!(continuation);
+            }
+
+            let response: DeribitJsonRpcResponse<DeribitTransactionLog> = self
+                .inner
+                .send_request(TRANSACTION_LOG_METHOD, params, true)
+                .await?;
+            let page = response
+                .result
+                .context("missing account transaction log result")?;
+
+            for row in page.logs {
+                if row.instrument_name != Some(option.raw_symbol.inner())
+                    || row.timestamp < start_ms
+                {
+                    continue;
+                }
+
+                match row.kind.as_str() {
+                    "expiry" | "exercise" | "assignment" | "delivery" => {
+                        let signed_qty = signed_delivery_qty(&row)?;
+                        anyhow::ensure!(
+                            delivery_qty.replace(signed_qty).is_none(),
+                            "multiple account delivery records for the option",
+                        );
+                    }
+                    "position move"
+                    | "ADL transfer"
+                    | "LSP transfer"
+                    | "liquidation transfer"
+                    | "correction" => {
+                        anyhow::bail!("unreconciled option transaction: {}", row.kind)
+                    }
+                    _ => {}
+                }
+            }
+
+            let Some(next) = page.continuation else {
+                break;
+            };
+
+            anyhow::ensure!(
+                continuations.insert(next),
+                "repeated transaction log continuation"
+            );
+            continuation = Some(next);
+        }
+
+        Ok(delivery_qty.map(|signed_qty| OptionDelivery { close, signed_qty }))
+    }
+
+    async fn request_option_close(
+        &self,
+        option: &CryptoOption,
+    ) -> anyhow::Result<Option<InstrumentClose>> {
+        let expiration = option.expiration_ns;
+        if expiration > self.generate_ts_init() {
+            return Ok(None);
+        }
+
+        let params = GetInstrumentParams {
+            instrument_name: option.raw_symbol.to_string(),
+        };
+
+        let response: DeribitJsonRpcResponse<DeribitDeliveryInstrument> = self
+            .inner
+            .send_request(INSTRUMENT_METHOD, params, false)
+            .await?;
+        let definition = response.result.context("missing option definition")?;
+
+        if !matches!(
+            definition.state.as_deref(),
+            Some("delivered" | "archivized")
+        ) {
+            return Ok(None);
+        }
+
+        let expiry_ms = i64::try_from(expiration.as_millis())?;
+
+        let option_type = match option.option_kind {
+            OptionKind::Call => DeribitOptionType::Call,
+            OptionKind::Put => DeribitOptionType::Put,
+        };
+
+        let instrument_type = if option.is_inverse {
+            "reversed"
+        } else {
+            "linear"
+        };
+
+        anyhow::ensure!(
+            definition.instrument_name == option.raw_symbol.inner()
+                && definition.kind == DeribitProductType::Option
+                && definition.expiration_timestamp == Some(expiry_ms)
+                && definition.option_type == Some(option_type)
+                && definition.instrument_type.as_deref() == Some(instrument_type)
+                && definition.strike == Some(option.strike_price.as_decimal())
+                && definition
+                    .settlement_currency
+                    .unwrap_or(definition.base_currency)
+                    == option.settlement_currency.code
+                && option.cost_currency() == option.settlement_currency,
+            "delivery definition differs from cached option",
+        );
+
+        let index_name = definition
+            .price_index
+            .context("missing option delivery index")?;
+        let expiry_date = Timestamp::from_millisecond(expiry_ms)?
+            .to_zoned(jiff::tz::TimeZone::UTC)
+            .date()
+            .to_string();
+        let params = json!({
+            "index_name": index_name,
+            "start_timestamp": expiry_ms,
+            "end_timestamp": expiry_ms,
+            "count": 2,
+        });
+        let response: DeribitJsonRpcResponse<DeribitDeliveryPrices> = self
+            .inner
+            .send_request("public/get_delivery_prices", params, false)
+            .await?;
+        let result = response
+            .result
+            .context("missing option delivery price result")?;
+
+        let [delivery] = result.data.as_slice() else {
+            return Ok(None);
+        };
+
+        if delivery.date != expiry_date {
+            return Ok(None);
+        }
+
+        let close_price = option_payout(option, delivery.delivery_price)?;
+
+        let close = InstrumentClose::new(
+            option.id(),
+            close_price,
+            InstrumentCloseType::ContractExpired,
+            expiration,
+            self.generate_ts_init(),
+        );
+
+        Ok(Some(close))
+    }
+
     async fn combo_map_for_instruments(
         &self,
         requested_currency: DeribitCurrency,
@@ -1135,35 +1306,35 @@ impl DeribitHttpClient {
             return AHashMap::new();
         }
 
-        let mut currencies = AHashSet::new();
-
-        if requested_currency == DeribitCurrency::ANY {
-            for instrument in raw_instruments
+        let currencies = if requested_currency == DeribitCurrency::ANY {
+            raw_instruments
                 .iter()
                 .filter(|instrument| Self::is_combo_kind(instrument.kind))
-            {
-                if let Ok(currency) = DeribitCurrency::from_str(instrument.base_currency.as_str()) {
-                    currencies.insert(currency);
-                }
-            }
+                .filter_map(|instrument| {
+                    DeribitCurrency::from_str(instrument.base_currency.as_str()).ok()
+                })
+                .collect()
         } else {
-            currencies.insert(requested_currency);
-        }
+            AHashSet::from([requested_currency])
+        };
 
         let mut combo_by_id = AHashMap::new();
 
         for currency in currencies {
-            match self.inner.get_combos(GetCombosParams::new(currency)).await {
-                Ok(response) => {
-                    if let Some(combos) = response.result {
-                        for combo in combos {
-                            combo_by_id.insert(combo.id, combo);
-                        }
-                    }
-                }
+            let response = match self.inner.get_combos(GetCombosParams::new(currency)).await {
+                Ok(response) => response,
                 Err(e) => {
                     log::warn!("Failed to load Deribit combo definitions for {currency}: {e}");
+                    continue;
                 }
+            };
+
+            let Some(combos) = response.result else {
+                continue;
+            };
+
+            for combo in combos {
+                combo_by_id.insert(combo.id, combo);
             }
         }
 
@@ -1178,25 +1349,13 @@ impl DeribitHttpClient {
     }
 
     fn attach_combo_leg_info(instrument: &mut InstrumentAny, combo: &DeribitCombo) {
-        if let Some(info) = Self::combo_leg_info(instrument, combo) {
-            match instrument {
-                InstrumentAny::CryptoOptionSpread(spread) => spread.info = Some(info),
-                InstrumentAny::CryptoFuturesSpread(spread) => spread.info = Some(info),
-                _ => {}
-            }
-        }
-    }
-
-    fn combo_leg_info(instrument: &InstrumentAny, combo: &DeribitCombo) -> Option<Params> {
-        let existing_info = match instrument {
-            InstrumentAny::CryptoOptionSpread(spread) => spread.info.as_ref(),
-            InstrumentAny::CryptoFuturesSpread(spread) => spread.info.as_ref(),
-            _ => return None,
+        let info = match instrument {
+            InstrumentAny::CryptoOptionSpread(spread) => &mut spread.info,
+            InstrumentAny::CryptoFuturesSpread(spread) => &mut spread.info,
+            _ => return,
         };
 
-        let mut info = existing_info
-            .map(|info| IndexMap::clone(info))
-            .unwrap_or_default();
+        let mut merged = info.as_ref().map_or_default(|info| IndexMap::clone(info));
 
         let legs = combo
             .legs
@@ -1213,14 +1372,13 @@ impl DeribitHttpClient {
             })
             .collect::<Vec<_>>();
 
-        info.insert("deribit_combo_id".to_string(), json!(combo.id));
-        info.insert(
+        merged.insert("deribit_combo_id".to_string(), json!(combo.id));
+        merged.insert(
             "deribit_combo_state".to_string(),
             json!(combo.state.as_str()),
         );
-        info.insert("deribit_combo_legs".to_string(), json!(legs));
-
-        Some(Params::new(info))
+        merged.insert("deribit_combo_legs".to_string(), json!(legs));
+        *info = Some(Params::new(merged));
     }
 
     /// Requests historical trades for an instrument within a time range.
@@ -1256,6 +1414,7 @@ impl DeribitHttpClient {
         // Get instrument from cache to determine precisions
         let (price_precision, size_precision) =
             if let Some(instrument) = self.get_instrument(&instrument_id.symbol.inner()) {
+                capabilities::validate_public_trades(&instrument)?;
                 (instrument.price_precision(), instrument.size_precision())
             } else {
                 log::warn!("Instrument {instrument_id} not in cache, skipping trades request");
@@ -1413,8 +1572,10 @@ impl DeribitHttpClient {
         }
 
         let instrument_id = bar_type.instrument_id();
+
         let (price_precision, size_precision, use_cost_for_volume) =
             if let Some(instrument) = self.get_instrument(&instrument_id.symbol.inner()) {
+                capabilities::validate_public_trades(&instrument)?;
                 (
                     instrument.price_precision(),
                     instrument.size_precision(),
@@ -1569,6 +1730,11 @@ impl DeribitHttpClient {
         self.cache_initialized.store(true, Ordering::Release);
     }
 
+    pub(crate) fn clear_cached_instruments(&self) {
+        self.instruments_cache.store(AHashMap::new());
+        self.cache_initialized.store(false, Ordering::Release);
+    }
+
     /// Retrieves a cached instrument by symbol.
     #[must_use]
     pub fn get_instrument(&self, symbol: &Ustr) -> Option<InstrumentAny> {
@@ -1590,6 +1756,8 @@ impl DeribitHttpClient {
     /// Requests order status reports for reconciliation.
     ///
     /// Fetches order statuses from Deribit and converts them to Nautilus [`OrderStatusReport`].
+    /// Every instrument is in scope. An unresolved open order fails the request. An unresolved
+    /// closed order inside the request window also fails the request.
     ///
     /// # Strategy
     /// - Uses `/private/get_open_orders` for all open orders (single efficient API call)
@@ -1598,7 +1766,10 @@ impl DeribitHttpClient {
     ///
     /// # Errors
     ///
-    /// Returns an error if the request fails or parsing fails.
+    /// Returns an error if:
+    /// - The request fails.
+    /// - An in-scope open order cannot be resolved.
+    /// - An in-scope closed order inside the request window cannot be resolved.
     pub async fn request_order_status_reports(
         &self,
         account_id: AccountId,
@@ -1607,144 +1778,249 @@ impl DeribitHttpClient {
         end: Option<UnixNanos>,
         open_only: bool,
     ) -> anyhow::Result<Vec<OrderStatusReport>> {
+        let read = self
+            .request_order_status_reports_in_scope(
+                account_id,
+                instrument_id,
+                start,
+                end,
+                open_only,
+                ReconciliationScope::unrestricted(),
+            )
+            .await?;
+
+        read.into_reports()
+    }
+
+    /// Requests order status reports and reports in-window historical instrument misses.
+    ///
+    /// Records outside `scope` are omitted. An in-scope open order whose instrument is not cached
+    /// fails the read. An in-scope closed order inside the request window whose instrument is not
+    /// cached is omitted and recorded on [`ReportRead::historical_misses`]. This method does not
+    /// request the missing instrument from the venue.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the request fails or an in-scope open order cannot be resolved. No
+    /// reports are returned in that case. A cached order that cannot be parsed is omitted.
+    pub(crate) async fn request_order_status_reports_in_scope(
+        &self,
+        account_id: AccountId,
+        instrument_id: Option<InstrumentId>,
+        start: Option<UnixNanos>,
+        end: Option<UnixNanos>,
+        open_only: bool,
+        scope: ReconciliationScope,
+    ) -> anyhow::Result<ReportRead<OrderStatusReport>> {
         let ts_init = self.generate_ts_init();
         let mut reports = Vec::new();
         let mut seen_order_ids = AHashSet::new();
+        let mut historical_misses = Vec::new();
 
-        let mut parse_and_add = |order: &DeribitOrderMsg| {
-            let symbol = order.instrument_name;
-            if let Some(instrument) = self.get_instrument(&symbol) {
-                match parse_user_order_msg(order, &instrument, account_id, ts_init) {
-                    Ok(report) => {
-                        // Apply time range filter based on ts_last
-                        let ts_last = report.ts_last;
-                        let in_range = match (start, end) {
-                            (Some(s), Some(e)) => ts_last >= s && ts_last <= e,
-                            (Some(s), None) => ts_last >= s,
-                            (None, Some(e)) => ts_last <= e,
-                            (None, None) => true,
-                        };
-                        // Only deduplicate if in range (prevents dropping valid historical reports)
-                        if in_range && seen_order_ids.insert(order.order_id.clone()) {
-                            reports.push(report);
-                        }
-                    }
-                    Err(e) => {
-                        log::warn!(
-                            "Failed to parse order {} for {}: {}",
-                            order.order_id,
-                            order.instrument_name,
-                            e
-                        );
-                    }
-                }
-            } else {
-                log::debug!(
-                    "Skipping order {} - instrument {} not in cache",
-                    order.order_id,
-                    order.instrument_name
-                );
-            }
+        let mut parse_and_add = |order: &DeribitOrderMsg| -> anyhow::Result<()> {
+            self.accept_order_report(
+                order,
+                account_id,
+                instrument_id,
+                start,
+                end,
+                ts_init,
+                &scope,
+                &mut seen_order_ids,
+                &mut reports,
+                &mut historical_misses,
+            )
         };
 
         if let Some(instrument_id) = instrument_id {
-            // Use instrument-specific endpoint (efficient)
-            let instrument_name = instrument_id.symbol.to_string();
-
-            // Get open orders for this instrument
-            let open_params = GetOpenOrdersByInstrumentParams {
-                instrument_name: instrument_name.clone(),
-                r#type: None,
-            };
-
-            if let Some(orders) = self
-                .inner
-                .get_open_orders_by_instrument(open_params)
-                .await?
-                .result
-            {
-                for order in &orders {
-                    parse_and_add(order);
-                }
-            }
-
-            if !open_only {
-                const PAGE_SIZE: u32 = 100;
-                let mut offset: u32 = 0;
-
-                loop {
-                    let history_params = GetOrderHistoryByInstrumentParams {
-                        instrument_name: instrument_name.clone(),
-                        count: Some(PAGE_SIZE),
-                        offset: Some(offset),
-                        include_old: Some(true),
-                        include_unfilled: Some(true),
-                    };
-                    let orders = self
-                        .inner
-                        .get_order_history_by_instrument(history_params)
-                        .await?
-                        .result
-                        .unwrap_or_default();
-
-                    let count = orders.len() as u32;
-                    for order in &orders {
-                        parse_and_add(order);
-                    }
-
-                    if count < PAGE_SIZE {
-                        break;
-                    }
-                    offset += count;
-                }
-            }
+            self.collect_instrument_order_reports(instrument_id, open_only, &mut parse_and_add)
+                .await?;
         } else {
-            // Use get_open_orders for ALL open orders - single API call!
-            let open_params = GetOpenOrdersParams::default();
-            if let Some(orders) = self.inner.get_open_orders(open_params).await?.result {
-                for order in &orders {
-                    parse_and_add(order);
-                }
-            }
-
-            if !open_only {
-                const PAGE_SIZE: u32 = 100;
-
-                for currency in DeribitCurrency::iter().filter(|c| *c != DeribitCurrency::ANY) {
-                    let mut offset: u32 = 0;
-
-                    loop {
-                        let history_params = GetOrderHistoryByCurrencyParams {
-                            currency,
-                            kind: None,
-                            count: Some(PAGE_SIZE),
-                            offset: Some(offset),
-                            include_old: Some(true),
-                            include_unfilled: Some(true),
-                        };
-                        let orders = self
-                            .inner
-                            .get_order_history_by_currency(history_params)
-                            .await?
-                            .result
-                            .unwrap_or_default();
-
-                        let count = orders.len() as u32;
-                        for order in &orders {
-                            parse_and_add(order);
-                        }
-
-                        if count < PAGE_SIZE {
-                            break;
-                        }
-                        offset += count;
-                    }
-                }
-            }
+            self.collect_account_order_reports(open_only, &mut parse_and_add)
+                .await?;
         }
 
         log::debug!("Generated {} order status reports", reports.len());
-        Ok(reports)
+        Ok(ReportRead {
+            reports,
+            historical_misses,
+        })
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    fn accept_order_report(
+        &self,
+        order: &DeribitOrderMsg,
+        account_id: AccountId,
+        instrument_id: Option<InstrumentId>,
+        start: Option<UnixNanos>,
+        end: Option<UnixNanos>,
+        ts_init: UnixNanos,
+        scope: &ReconciliationScope,
+        seen_order_ids: &mut AHashSet<String>,
+        reports: &mut Vec<OrderStatusReport>,
+        historical_misses: &mut Vec<InstrumentId>,
+    ) -> anyhow::Result<()> {
+        let record_id = instrument_id_from_name(order.instrument_name);
+
+        if instrument_id.is_some_and(|id| id != record_id) {
+            return Ok(());
+        }
+
+        if !scope.includes(record_id) {
+            log::debug!("Skipping report for out-of-scope instrument {record_id}");
+            return Ok(());
+        }
+
+        let Some(instrument) = self.get_instrument(&order.instrument_name) else {
+            if !is_historical_order_state(order.order_state.as_str()) {
+                anyhow::bail!(
+                    "Open order {} has unresolved instrument {record_id}",
+                    order.order_id
+                );
+            }
+
+            if millis_in_window(order.last_update_timestamp, start, end) {
+                record_historical_miss(historical_misses, record_id);
+            }
+
+            return Ok(());
+        };
+
+        match parse_user_order_msg(order, &instrument, account_id, ts_init) {
+            Ok(report) if timestamp_in_window(report.ts_last, start, end) => {
+                if seen_order_ids.insert(order.order_id.clone()) {
+                    reports.push(report);
+                }
+            }
+            Ok(_) => {}
+            Err(e) => {
+                log::warn!(
+                    "Failed to parse order {} for {}: {}",
+                    order.order_id,
+                    order.instrument_name,
+                    e
+                );
+            }
+        }
+
+        Ok(())
+    }
+
+    async fn collect_instrument_order_reports(
+        &self,
+        instrument_id: InstrumentId,
+        open_only: bool,
+        parse_and_add: &mut impl FnMut(&DeribitOrderMsg) -> anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
+        let instrument_name = instrument_id.symbol.to_string();
+
+        let open_params = GetOpenOrdersByInstrumentParams {
+            instrument_name: instrument_name.clone(),
+            r#type: None,
+        };
+
+        if let Some(orders) = self
+            .inner
+            .get_open_orders_by_instrument(open_params)
+            .await?
+            .result
+        {
+            for order in &orders {
+                parse_and_add(order)?;
+            }
+        }
+
+        if open_only {
+            return Ok(());
+        }
+
+        let mut offset = 0;
+
+        loop {
+            let history_params = GetOrderHistoryByInstrumentParams {
+                instrument_name: instrument_name.clone(),
+                count: Some(ORDER_HISTORY_PAGE_SIZE),
+                offset: Some(offset),
+                include_old: Some(true),
+                include_unfilled: Some(true),
+            };
+
+            let orders = self
+                .inner
+                .get_order_history_by_instrument(history_params)
+                .await?
+                .result
+                .unwrap_or_default();
+            let count = orders.len() as u32;
+            for order in &orders {
+                parse_and_add(order)?;
+            }
+
+            if count < ORDER_HISTORY_PAGE_SIZE {
+                break;
+            }
+
+            offset += count;
+        }
+
+        Ok(())
+    }
+
+    async fn collect_account_order_reports(
+        &self,
+        open_only: bool,
+        parse_and_add: &mut impl FnMut(&DeribitOrderMsg) -> anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
+        if let Some(orders) = self
+            .inner
+            .get_open_orders(GetOpenOrdersParams::default())
+            .await?
+            .result
+        {
+            for order in &orders {
+                parse_and_add(order)?;
+            }
+        }
+
+        if open_only {
+            return Ok(());
+        }
+
+        for currency in DeribitCurrency::iter().filter(|currency| *currency != DeribitCurrency::ANY)
+        {
+            let mut offset = 0;
+
+            loop {
+                let history_params = GetOrderHistoryByCurrencyParams {
+                    currency,
+                    kind: None,
+                    count: Some(ORDER_HISTORY_PAGE_SIZE),
+                    offset: Some(offset),
+                    include_old: Some(true),
+                    include_unfilled: Some(true),
+                };
+
+                let orders = self
+                    .inner
+                    .get_order_history_by_currency(history_params)
+                    .await?
+                    .result
+                    .unwrap_or_default();
+                let count = orders.len() as u32;
+                for order in &orders {
+                    parse_and_add(order)?;
+                }
+
+                if count < ORDER_HISTORY_PAGE_SIZE {
+                    break;
+                }
+
+                offset += count;
+            }
+        }
+
+        Ok(())
     }
 
     /// Requests fill reports for reconciliation.
@@ -1752,13 +2028,21 @@ impl DeribitHttpClient {
     /// Fetches user trades from Deribit and converts them to Nautilus [`FillReport`].
     /// Automatically paginates through all results using time-cursor advancement.
     ///
+    /// Every instrument is in scope. A trade whose instrument is not cached is an unresolved
+    /// historical record and fails this request. A trade for a cached instrument that cannot be
+    /// parsed, including a commission outside the representable money range, also fails the
+    /// request. No fill reports are returned.
+    ///
     /// # Strategy
     /// - Uses `/private/get_user_trades_by_instrument_and_time` when instrument is provided
     /// - Otherwise iterates over currencies using `/private/get_user_trades_by_currency_and_time`
     ///
     /// # Errors
     ///
-    /// Returns an error if the request fails or parsing fails.
+    /// Returns an error if:
+    /// - The request fails.
+    /// - A trade for a cached instrument cannot be parsed.
+    /// - An in-scope trade inside the request window cannot be resolved.
     pub async fn request_fill_reports(
         &self,
         account_id: AccountId,
@@ -1766,6 +2050,45 @@ impl DeribitHttpClient {
         start: Option<UnixNanos>,
         end: Option<UnixNanos>,
     ) -> anyhow::Result<Vec<FillReport>> {
+        let read = self
+            .request_fill_reports_scoped(
+                account_id,
+                instrument_id,
+                start,
+                end,
+                None,
+                ReconciliationScope::unrestricted(),
+            )
+            .await?;
+
+        read.into_reports()
+    }
+
+    /// Requests fill reports, optionally limited to one venue order.
+    ///
+    /// When `venue_order_id` is set, trades for other orders are omitted before trade parsing.
+    /// A trade-parse failure for an omitted order does not fail the request. A response that
+    /// cannot be decoded still fails the request.
+    ///
+    /// Records outside `scope` are omitted. An in-scope trade inside the request window whose
+    /// instrument is not cached is omitted and recorded on [`ReportRead::historical_misses`]. A
+    /// commission conversion failure for a cached trade still fails the request and is not recorded
+    /// as incomplete history. This method does not request the missing instrument from the venue.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if:
+    /// - The request fails.
+    /// - A requested cached trade cannot be parsed.
+    pub(crate) async fn request_fill_reports_scoped(
+        &self,
+        account_id: AccountId,
+        instrument_id: Option<InstrumentId>,
+        start: Option<UnixNanos>,
+        end: Option<UnixNanos>,
+        venue_order_id: Option<&VenueOrderId>,
+        scope: ReconciliationScope,
+    ) -> anyhow::Result<ReportRead<FillReport>> {
         let ts_init = self.generate_ts_init();
         let now_ms = Timestamp::now().as_millisecond();
 
@@ -1773,105 +2096,191 @@ impl DeribitHttpClient {
         let start_ms = start.map_or(0, |ns| nanos_to_millis(ns.as_u64()) as i64);
         let end_ms = end.map_or(now_ms, |ns| nanos_to_millis(ns.as_u64()) as i64);
         let mut reports = Vec::new();
+        let mut historical_misses = Vec::new();
 
-        let mut parse_and_add = |trade: &DeribitUserTradeMsg| {
-            let symbol = trade.instrument_name;
-            if let Some(instrument) = self.get_instrument(&symbol) {
-                match parse_user_trade_msg(trade, &instrument, account_id, ts_init) {
-                    Ok(report) => reports.push(report),
-                    Err(e) => {
-                        log::warn!(
-                            "Failed to parse trade {} for {}: {}",
-                            trade.trade_id,
-                            trade.instrument_name,
-                            e
-                        );
-                    }
-                }
-            } else {
-                log::debug!(
-                    "Skipping trade {} - instrument {} not in cache",
-                    trade.trade_id,
-                    trade.instrument_name
-                );
-            }
+        let mut parse_and_add = |trade: &DeribitUserTradeMsg| -> anyhow::Result<()> {
+            self.accept_fill_report(
+                trade,
+                account_id,
+                instrument_id,
+                start,
+                end,
+                ts_init,
+                venue_order_id,
+                &scope,
+                &mut reports,
+                &mut historical_misses,
+            )
         };
 
         let mut paginator = TradePaginator::new(start_ms, end_ms);
 
         if let Some(instrument_id) = instrument_id {
+            self.collect_instrument_fill_reports(
+                instrument_id,
+                end_ms,
+                &mut paginator,
+                &mut parse_and_add,
+            )
+            .await?;
+        } else {
+            self.collect_account_fill_reports(start_ms, end_ms, &mut paginator, &mut parse_and_add)
+                .await?;
+        }
+
+        log::debug!("Generated {} fill reports", reports.len());
+        Ok(ReportRead {
+            reports,
+            historical_misses,
+        })
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    fn accept_fill_report(
+        &self,
+        trade: &DeribitUserTradeMsg,
+        account_id: AccountId,
+        instrument_id: Option<InstrumentId>,
+        start: Option<UnixNanos>,
+        end: Option<UnixNanos>,
+        ts_init: UnixNanos,
+        venue_order_id: Option<&VenueOrderId>,
+        scope: &ReconciliationScope,
+        reports: &mut Vec<FillReport>,
+        historical_misses: &mut Vec<InstrumentId>,
+    ) -> anyhow::Result<()> {
+        if venue_order_id.is_some_and(|order_id| trade.order_id != order_id.as_str()) {
+            return Ok(());
+        }
+
+        let record_id = instrument_id_from_name(trade.instrument_name);
+
+        if instrument_id.is_some_and(|id| id != record_id) {
+            return Ok(());
+        }
+
+        if !scope.includes(record_id) {
+            log::debug!("Skipping report for out-of-scope instrument {record_id}");
+            return Ok(());
+        }
+
+        let Some(instrument) = self.get_instrument(&trade.instrument_name) else {
+            if millis_in_window(trade.timestamp, start, end) {
+                record_historical_miss(historical_misses, record_id);
+            }
+
+            return Ok(());
+        };
+
+        let report =
+            parse_user_trade_msg(trade, &instrument, account_id, ts_init).with_context(|| {
+                format!(
+                    "failed to parse trade {} for {}",
+                    trade.trade_id, trade.instrument_name
+                )
+            })?;
+
+        reports.push(report);
+        Ok(())
+    }
+
+    async fn collect_instrument_fill_reports(
+        &self,
+        instrument_id: InstrumentId,
+        end_ms: i64,
+        paginator: &mut TradePaginator,
+        parse_and_add: &mut impl FnMut(&DeribitUserTradeMsg) -> anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
+        loop {
+            let params = GetUserTradesByInstrumentAndTimeParams {
+                instrument_name: instrument_id.symbol.to_string(),
+                start_timestamp: paginator.cursor,
+                end_timestamp: end_ms,
+                count: Some(DERIBIT_HISTORICAL_TRADES_MAX_COUNT),
+                sorting: Some("asc".to_string()),
+            };
+
+            let Some(data) = self
+                .inner
+                .get_user_trades_by_instrument_and_time(params)
+                .await?
+                .result
+            else {
+                break;
+            };
+
+            if !Self::consume_trade_page(&data, paginator, parse_and_add)? {
+                break;
+            }
+        }
+
+        Ok(())
+    }
+
+    async fn collect_account_fill_reports(
+        &self,
+        start_ms: i64,
+        end_ms: i64,
+        paginator: &mut TradePaginator,
+        parse_and_add: &mut impl FnMut(&DeribitUserTradeMsg) -> anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
+        for currency in DeribitCurrency::iter().filter(|currency| *currency != DeribitCurrency::ANY)
+        {
+            paginator.reset(start_ms);
+
             loop {
-                let params = GetUserTradesByInstrumentAndTimeParams {
-                    instrument_name: instrument_id.symbol.to_string(),
+                let params = GetUserTradesByCurrencyAndTimeParams {
+                    currency,
                     start_timestamp: paginator.cursor,
                     end_timestamp: end_ms,
+                    kind: None,
                     count: Some(DERIBIT_HISTORICAL_TRADES_MAX_COUNT),
                     sorting: Some("asc".to_string()),
                 };
-                let response = self
+
+                let Some(data) = self
                     .inner
-                    .get_user_trades_by_instrument_and_time(params)
-                    .await?;
-
-                let Some(data) = response.result else { break };
-
-                let ids: Vec<String> = data.trades.iter().map(|t| t.trade_id.clone()).collect();
-                let timestamps: Vec<i64> = data.trades.iter().map(|t| t.timestamp as i64).collect();
-
-                let Some(new_indices) = paginator.advance(&ids, &timestamps, data.has_more) else {
+                    .get_user_trades_by_currency_and_time(params)
+                    .await?
+                    .result
+                else {
                     break;
                 };
 
-                for i in &new_indices {
-                    parse_and_add(&data.trades[*i]);
-                }
-
-                if !data.has_more || paginator.is_exhausted() {
+                if !Self::consume_trade_page(&data, paginator, parse_and_add)? {
                     break;
-                }
-            }
-        } else {
-            for currency in DeribitCurrency::iter().filter(|c| *c != DeribitCurrency::ANY) {
-                paginator.reset(start_ms);
-
-                loop {
-                    let params = GetUserTradesByCurrencyAndTimeParams {
-                        currency,
-                        start_timestamp: paginator.cursor,
-                        end_timestamp: end_ms,
-                        kind: None,
-                        count: Some(DERIBIT_HISTORICAL_TRADES_MAX_COUNT),
-                        sorting: Some("asc".to_string()),
-                    };
-                    let response = self
-                        .inner
-                        .get_user_trades_by_currency_and_time(params)
-                        .await?;
-
-                    let Some(data) = response.result else { break };
-
-                    let ids: Vec<String> = data.trades.iter().map(|t| t.trade_id.clone()).collect();
-                    let timestamps: Vec<i64> =
-                        data.trades.iter().map(|t| t.timestamp as i64).collect();
-
-                    let Some(new_indices) = paginator.advance(&ids, &timestamps, data.has_more)
-                    else {
-                        break;
-                    };
-
-                    for i in &new_indices {
-                        parse_and_add(&data.trades[*i]);
-                    }
-
-                    if !data.has_more || paginator.is_exhausted() {
-                        break;
-                    }
                 }
             }
         }
 
-        log::debug!("Generated {} fill reports", reports.len());
-        Ok(reports)
+        Ok(())
+    }
+
+    fn consume_trade_page(
+        data: &DeribitUserTradesResponse,
+        paginator: &mut TradePaginator,
+        parse_and_add: &mut impl FnMut(&DeribitUserTradeMsg) -> anyhow::Result<()>,
+    ) -> anyhow::Result<bool> {
+        let ids: Vec<String> = data
+            .trades
+            .iter()
+            .map(|trade| trade.trade_id.clone())
+            .collect();
+        let timestamps: Vec<i64> = data
+            .trades
+            .iter()
+            .map(|trade| trade.timestamp as i64)
+            .collect();
+
+        let Some(new_indices) = paginator.advance(&ids, &timestamps, data.has_more) else {
+            return Ok(false);
+        };
+
+        for index in new_indices {
+            parse_and_add(&data.trades[index])?;
+        }
+
+        Ok(data.has_more && !paginator.is_exhausted())
     }
 
     /// Requests ticker data for a single instrument.
@@ -1965,28 +2374,54 @@ impl DeribitHttpClient {
     /// Requests position status reports for reconciliation.
     ///
     /// Fetches positions from Deribit and converts them to Nautilus [`PositionStatusReport`].
+    /// Every instrument is in scope. A non-flat position whose instrument is not cached, or whose
+    /// size or direction cannot be parsed, fails the request, and no reports are returned.
     ///
     /// # Strategy
     /// - Uses `currency=any` to fetch all positions in one call
-    /// - Filters by instrument_id if provided
+    /// - Filters by `instrument_id` if provided
     ///
     /// # Errors
     ///
-    /// Returns an error if the request fails or parsing fails.
+    /// Returns an error if the request fails, a non-flat position cannot be parsed, or an in-scope
+    /// non-flat position cannot be resolved.
     pub async fn request_position_status_reports(
         &self,
         account_id: AccountId,
         instrument_id: Option<InstrumentId>,
     ) -> anyhow::Result<Vec<PositionStatusReport>> {
+        Ok(self
+            .request_position_status_reports_in_scope(
+                account_id,
+                instrument_id,
+                ReconciliationScope::unrestricted(),
+            )
+            .await?
+            .reports)
+    }
+
+    /// Requests position status reports and classifies instrument misses by `scope`.
+    ///
+    /// A position outside `scope`, or outside `instrument_id` when that filter is set, is omitted.
+    /// An in-scope non-flat position whose instrument is not cached fails the read. Flat positions
+    /// are omitted before scope classification. This method does not request the missing instrument
+    /// from the venue.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the request fails, a non-flat position cannot be parsed, or an in-scope
+    /// non-flat position cannot be resolved. No reports are returned in that case.
+    pub(crate) async fn request_position_status_reports_in_scope(
+        &self,
+        account_id: AccountId,
+        instrument_id: Option<InstrumentId>,
+        scope: ReconciliationScope,
+    ) -> anyhow::Result<ReportRead<PositionStatusReport>> {
         let ts_init = self.generate_ts_init();
         let mut reports = Vec::new();
 
         // Use ANY to get all positions across all currencies in one call
-        let params = GetPositionsParams {
-            currency: DeribitCurrency::ANY,
-            kind: None,
-        };
-
+        let params = GetPositionsParams::new(DeribitCurrency::ANY);
         if let Some(positions) = self.inner.get_positions(params).await?.result {
             for position in &positions {
                 // Skip flat positions (size == 0)
@@ -1994,39 +2429,417 @@ impl DeribitHttpClient {
                     continue;
                 }
 
-                let symbol = position.instrument_name;
-                if let Some(instrument) = self.get_instrument(&symbol) {
-                    let report =
-                        parse_position_status_report(position, &instrument, account_id, ts_init);
-                    reports.push(report);
-                } else {
-                    log::debug!(
-                        "Skipping position - instrument {} not in cache",
-                        position.instrument_name
-                    );
+                let record_id = instrument_id_from_name(position.instrument_name);
+
+                if instrument_id.is_some_and(|id| id != record_id) {
+                    continue;
                 }
+
+                if !scope.includes(record_id) {
+                    log::debug!("Skipping report for out-of-scope instrument {record_id}");
+                    continue;
+                }
+
+                let symbol = position.instrument_name;
+
+                let Some(instrument) = self.get_instrument(&symbol) else {
+                    anyhow::bail!("Position has unresolved instrument {record_id}");
+                };
+
+                let report =
+                    parse_position_status_report(position, &instrument, account_id, ts_init)
+                        .with_context(|| format!("failed to parse position {record_id}"))?;
+                reports.push(report);
             }
         }
 
-        // Filter by instrument if provided
-        if let Some(instrument_id) = instrument_id {
-            reports.retain(|r| r.instrument_id == instrument_id);
+        log::debug!("Generated {} position status reports", reports.len());
+        Ok(ReportRead {
+            reports,
+            historical_misses: Vec::new(),
+        })
+    }
+
+    /// Loads configured instruments that are not already cached.
+    ///
+    /// Each returned instrument id matches the requested id. The caller caches the result. Report
+    /// generation does not call this method.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a request fails or the venue returns a different instrument.
+    pub(crate) async fn request_uncached_instruments(
+        &self,
+        instrument_ids: &[InstrumentId],
+    ) -> anyhow::Result<Vec<InstrumentAny>> {
+        let mut loaded = Vec::new();
+
+        for instrument_id in instrument_ids {
+            if self.get_instrument(&instrument_id.symbol.inner()).is_some() {
+                continue;
+            }
+
+            loaded.push(self.request_instrument_by_id(*instrument_id).await?);
         }
 
-        log::debug!("Generated {} position status reports", reports.len());
-        Ok(reports)
+        Ok(loaded)
     }
+
+    pub(crate) fn stream_account_instrument_ids(
+        &self,
+        scope: ReconciliationScope,
+    ) -> impl Stream<Item = InstrumentId> {
+        stream::select(
+            stream::once(self.request_open_order_instrument_ids()),
+            stream::once(self.request_position_instrument_ids()),
+        )
+        .flat_map(stream::iter)
+        .filter(move |id| ready(scope.includes(*id)))
+    }
+
+    async fn request_open_order_instrument_ids(&self) -> Vec<InstrumentId> {
+        match self
+            .inner
+            .get_open_orders(GetOpenOrdersParams::default())
+            .await
+        {
+            Ok(response) => response
+                .result
+                .into_iter()
+                .flatten()
+                .filter(|order| !is_historical_order_state(order.order_state.as_str()))
+                .map(|order| instrument_id_from_name(order.instrument_name))
+                .collect(),
+            Err(e) => {
+                log::warn!("Failed to read Deribit open orders during connect: {e}");
+                Vec::new()
+            }
+        }
+    }
+
+    async fn request_position_instrument_ids(&self) -> Vec<InstrumentId> {
+        match self
+            .inner
+            .get_positions(GetPositionsParams::new(DeribitCurrency::ANY))
+            .await
+        {
+            Ok(response) => response
+                .result
+                .into_iter()
+                .flatten()
+                .filter(|position| !position.size.is_zero())
+                .map(|position| instrument_id_from_name(position.instrument_name))
+                .collect(),
+            Err(e) => {
+                log::warn!("Failed to read Deribit positions during connect: {e}");
+                Vec::new()
+            }
+        }
+    }
+
+    pub(crate) fn request_instruments_by_id(
+        &self,
+        instrument_ids: impl Stream<Item = InstrumentId>,
+    ) -> impl Stream<Item = anyhow::Result<InstrumentAny>> {
+        instrument_ids
+            .map(|instrument_id| self.request_instrument_by_id(instrument_id))
+            .buffer_unordered(INSTRUMENT_REQUEST_CONCURRENCY)
+    }
+
+    async fn request_instrument_by_id(
+        &self,
+        instrument_id: InstrumentId,
+    ) -> anyhow::Result<InstrumentAny> {
+        let instrument = self
+            .request_instrument(instrument_id)
+            .await
+            .with_context(|| format!("failed to load reconciliation instrument {instrument_id}"))?;
+        anyhow::ensure!(
+            instrument.id() == instrument_id,
+            "loaded instrument {} does not match required {instrument_id}",
+            instrument.id(),
+        );
+        Ok(instrument)
+    }
+}
+
+// Dedup and cursor state for timestamp-based trade pagination.
+// Deribit provides no offset cursor, so when multiple trades share
+// one millisecond we use trade-ID dedup to avoid reprocessing.
+// If an entire page contains only seen IDs we advance past that
+// millisecond, which can skip trades when >1000 share one timestamp.
+struct TradePaginator {
+    seen_ids: AHashSet<String>,
+    cursor: i64,
+    end: i64,
+}
+
+impl TradePaginator {
+    fn new(start: i64, end: i64) -> Self {
+        Self {
+            seen_ids: AHashSet::new(),
+            cursor: start,
+            end,
+        }
+    }
+
+    // Returns indices of new (unseen) items and advances the cursor.
+    // Returns None when the page is empty (pagination should stop).
+    fn advance(
+        &mut self,
+        ids: &[String],
+        timestamps: &[i64],
+        has_more: bool,
+    ) -> Option<Vec<usize>> {
+        if ids.is_empty() {
+            return None;
+        }
+
+        let mut new_indices = Vec::new();
+        let mut last_ts = self.cursor;
+        for (i, id) in ids.iter().enumerate() {
+            last_ts = timestamps[i];
+            if self.seen_ids.insert(id.clone()) {
+                new_indices.push(i);
+            }
+        }
+
+        if !has_more {
+            return Some(new_indices);
+        }
+
+        if new_indices.is_empty() {
+            self.cursor = last_ts + 1;
+        } else {
+            self.cursor = last_ts;
+        }
+
+        Some(new_indices)
+    }
+
+    // Strict greater-than so pages at exactly end_ms are still
+    // fetched (Deribit treats start_timestamp as inclusive).
+    fn is_exhausted(&self) -> bool {
+        self.cursor > self.end
+    }
+
+    fn reset(&mut self, start: i64) {
+        self.seen_ids.clear();
+        self.cursor = start;
+    }
+}
+
+fn signed_delivery_qty(row: &DeribitTransaction) -> anyhow::Result<Decimal> {
+    let amount = row.amount.context("missing delivered option amount")?.abs();
+    anyhow::ensure!(
+        amount > Decimal::ZERO,
+        "nonpositive delivered option amount"
+    );
+
+    match row.side.as_deref() {
+        Some("close sell" | "long") => Ok(amount),
+        Some("close buy" | "short") => Ok(-amount),
+        _ => anyhow::bail!("unknown delivered option side: {:?}", row.side),
+    }
+}
+
+fn option_payout(option: &CryptoOption, delivery_price: Decimal) -> anyhow::Result<Price> {
+    anyhow::ensure!(
+        delivery_price > Decimal::ZERO,
+        "option delivery price must be positive",
+    );
+
+    let strike = option.strike_price.as_decimal();
+    let intrinsic = match option.option_kind {
+        OptionKind::Call => delivery_price.checked_sub(strike),
+        OptionKind::Put => strike.checked_sub(delivery_price),
+    }
+    .context("cannot calculate option intrinsic value")?
+    .max(Decimal::ZERO);
+
+    let payout = if option.is_inverse {
+        intrinsic
+            .checked_div(delivery_price)
+            .context("cannot convert inverse option payout to settlement currency")?
+    } else {
+        intrinsic
+    };
+
+    Ok(Price::from_decimal(payout)?)
 }
 
 #[cfg(test)]
 mod tests {
+    use nautilus_model::instruments::stubs::crypto_option_btc_deribit;
     use nautilus_testkit::http::assert_http_redirect_rejected;
     use rstest::rstest;
 
     use super::*;
-    use crate::common::consts::{
-        DERIBIT_ACCOUNT_RATE_KEY, DERIBIT_GLOBAL_RATE_KEY, DERIBIT_ORDER_RATE_KEY,
+    use crate::common::{
+        consts::{DERIBIT_ACCOUNT_RATE_KEY, DERIBIT_GLOBAL_RATE_KEY, DERIBIT_ORDER_RATE_KEY},
+        testing::routed_spot_instrument,
     };
+
+    #[rstest]
+    #[case::inverse_put(true, OptionKind::Put, "12500", "0.28")]
+    #[case::inverse_call(true, OptionKind::Call, "20000", "0.20")]
+    #[case::inverse_worthless(true, OptionKind::Call, "12500", "0")]
+    #[case::linear_put(false, OptionKind::Put, "12500.25", "3499.75")]
+    #[case::linear_call(false, OptionKind::Call, "20000.25", "4000.25")]
+    #[case::linear_worthless(false, OptionKind::Put, "20000", "0")]
+    fn option_delivery_payout(
+        mut crypto_option_btc_deribit: CryptoOption,
+        #[case] is_inverse: bool,
+        #[case] kind: OptionKind,
+        #[case] delivery_price: Decimal,
+        #[case] expected: Decimal,
+    ) {
+        crypto_option_btc_deribit.is_inverse = is_inverse;
+        crypto_option_btc_deribit.option_kind = kind;
+
+        let payout = option_payout(&crypto_option_btc_deribit, delivery_price).unwrap();
+
+        assert_eq!(payout.as_decimal(), expected);
+    }
+
+    #[rstest]
+    #[case::confirmed("archivized", "2024-12-27", true, true)]
+    #[case::not_delivered("settlement", "2024-12-27", true, false)]
+    #[case::wrong_date("delivered", "2024-12-26", true, false)]
+    #[case::no_account_evidence("delivered", "2024-12-27", false, false)]
+    #[tokio::test]
+    async fn option_delivery_requires_instrument_price_and_account_evidence(
+        #[case] state: &'static str,
+        #[case] date: &'static str,
+        #[case] account_evidence: bool,
+        #[case] delivered: bool,
+    ) {
+        let fixture = include_str!("../../test_data/http_get_instrument_option.json");
+        let mut definition: serde_json::Value = serde_json::from_str(fixture).unwrap();
+        let definition = definition["result"].as_object_mut().unwrap();
+        definition.insert("state".to_string(), json!(state));
+        let definition = serde_json::Value::Object(definition.clone());
+        let symbol = "BTC-27DEC24-100000-C";
+        let expiry_ms = 1_735_300_800_000_u64;
+        let expiry = UnixNanos::from_millis(expiry_ms);
+        let wire = serde_json::to_string(&definition).unwrap();
+        let model: DeribitInstrument = serde_json::from_str(&wire).unwrap();
+
+        let Some(InstrumentAny::CryptoOption(option)) =
+            parse_deribit_instrument_any(&model, expiry, expiry).unwrap()
+        else {
+            panic!("expected a crypto option");
+        };
+
+        let route =
+            axum::routing::post(move |axum::Json(request): axum::Json<serde_json::Value>| {
+                let definition = definition.clone();
+
+                async move {
+                    let result = match request["method"].as_str().unwrap() {
+                        "public/get_instrument" => {
+                            assert_eq!(request["params"]["instrument_name"], symbol);
+                            definition
+                        }
+                        "public/get_delivery_prices" => {
+                            assert_eq!(request["params"]["index_name"], "btc_usd");
+                            assert_eq!(request["params"]["start_timestamp"], expiry_ms);
+                            assert_eq!(request["params"]["end_timestamp"], expiry_ms);
+                            json!({"data": [{"date": date, "delivery_price": 125_000.01}]})
+                        }
+                        "private/get_transaction_log" => {
+                            assert_eq!(request["params"]["currency"], "BTC");
+                            assert_eq!(request["params"]["start_timestamp"], expiry_ms);
+                            let mut logs = Vec::new();
+                            if account_evidence {
+                                logs.push(json!({
+                                    "instrument_name": symbol,
+                                    "type": "exercise",
+                                    "side": "close sell",
+                                    "amount": 0.2,
+                                    "timestamp": expiry_ms,
+                                }));
+                            }
+
+                            json!({"logs": logs, "continuation": null})
+                        }
+                        method => panic!("unexpected method {method}"),
+                    };
+
+                    axum::Json(json!({"jsonrpc": "2.0", "id": request["id"], "result": result}))
+                }
+            });
+
+        let app = axum::Router::new().route("/api/v2", route);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = DeribitHttpClient::new_with_env(
+            Some("test-key".to_string()),
+            Some("test-secret".to_string()),
+            Some(format!("http://{addr}/api/v2")),
+            DeribitEnvironment::Testnet,
+            1,
+            0,
+            1,
+            1,
+            None,
+        )
+        .unwrap();
+        let delivery = client.request_option_delivery(&option).await.unwrap();
+        if delivered {
+            let delivery = delivery.unwrap();
+            let expected: Decimal = "0.20000006399999488".parse().unwrap();
+            assert_eq!(
+                delivery.close.close_price,
+                Price::from_decimal(expected).unwrap()
+            );
+            assert_eq!(delivery.close.ts_event, expiry);
+            assert_eq!(delivery.close.instrument_id, option.id());
+            assert_eq!(delivery.signed_qty, "0.2".parse::<Decimal>().unwrap());
+        } else {
+            assert!(delivery.is_none());
+        }
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn routed_spot_rejects_trade_and_bar_history_before_http() {
+        let client = DeribitHttpClient::new(
+            Some("http://127.0.0.1:1".into()),
+            DeribitEnvironment::Testnet,
+            1,
+            0,
+            1,
+            1,
+            None,
+        )
+        .unwrap();
+        let instrument = routed_spot_instrument();
+        let instrument_id = instrument.id();
+        client.cache_instruments(&[instrument]);
+
+        let trades_error = client
+            .request_trades(instrument_id, None, None, None)
+            .await
+            .unwrap_err();
+        let bars_error = client
+            .request_bars(
+                "BTC_USDC.DERIBIT-1-MINUTE-LAST-EXTERNAL".parse().unwrap(),
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap_err();
+
+        assert_eq!(
+            trades_error.to_string(),
+            "Deribit routed spot does not support public trades or charts for BTC_USDC.DERIBIT"
+        );
+        assert_eq!(bars_error.to_string(), trades_error.to_string());
+    }
 
     #[tokio::test]
     async fn test_authenticated_client_rejects_redirects() {
@@ -2166,5 +2979,334 @@ mod tests {
         // Same ID is now treated as new
         let r = p.advance(&ids, &ts, false);
         assert_eq!(r, Some(vec![0]));
+    }
+
+    fn probe_retry_config(
+        max_retries: u32,
+        max_elapsed_ms: u64,
+        operation_timeout_ms: u64,
+    ) -> RetryConfig {
+        RetryConfig {
+            max_retries,
+            initial_delay_ms: 1,
+            max_delay_ms: 5,
+            backoff_factor: 2.0,
+            jitter_ms: 0,
+            operation_timeout_ms: Some(operation_timeout_ms),
+            immediate_first: false,
+            max_elapsed_ms: Some(max_elapsed_ms),
+        }
+    }
+
+    #[derive(Clone)]
+    enum ProbeStep {
+        Hang,
+        Status {
+            code: u16,
+            retry_after: Option<&'static str>,
+            body: &'static str,
+        },
+        Json(serde_json::Value),
+    }
+
+    struct RetryProbe {
+        url: String,
+        attempts: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        requests: std::sync::Arc<tokio::sync::Mutex<Vec<serde_json::Value>>>,
+        started: std::sync::Arc<tokio::sync::Notify>,
+        server: tokio::task::JoinHandle<()>,
+    }
+
+    async fn spawn_retry_probe(steps: Vec<ProbeStep>) -> RetryProbe {
+        use axum::response::IntoResponse;
+
+        let attempts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let requests = std::sync::Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        let started = std::sync::Arc::new(tokio::sync::Notify::new());
+        let attempt_count = std::sync::Arc::clone(&attempts);
+        let captured = std::sync::Arc::clone(&requests);
+        let arrived = std::sync::Arc::clone(&started);
+        let steps = std::sync::Arc::new(steps);
+
+        let route = axum::routing::post(move |axum::Json(body): axum::Json<serde_json::Value>| {
+            let attempt_count = std::sync::Arc::clone(&attempt_count);
+            let captured = std::sync::Arc::clone(&captured);
+            let arrived = std::sync::Arc::clone(&arrived);
+            let steps = std::sync::Arc::clone(&steps);
+
+            async move {
+                let attempt = attempt_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                captured.lock().await.push(body);
+                arrived.notify_one();
+                let step = steps
+                    .get(attempt)
+                    .unwrap_or_else(|| steps.last().expect("probe script"));
+
+                match step {
+                    ProbeStep::Hang => {
+                        std::future::pending::<()>().await;
+                        axum::http::StatusCode::OK.into_response()
+                    }
+                    ProbeStep::Status {
+                        code,
+                        retry_after,
+                        body,
+                    } => {
+                        let mut response =
+                            (axum::http::StatusCode::from_u16(*code).unwrap(), *body)
+                                .into_response();
+
+                        if let Some(retry_after) = retry_after {
+                            response
+                                .headers_mut()
+                                .insert("Retry-After", retry_after.parse().expect("retry-after"));
+                        }
+
+                        response
+                    }
+                    ProbeStep::Json(value) => axum::Json(value.clone()).into_response(),
+                }
+            }
+        });
+
+        let app = axum::Router::new().route("/api/v2", route);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        RetryProbe {
+            url: format!("http://{addr}/api/v2"),
+            attempts,
+            requests,
+            started,
+            server,
+        }
+    }
+
+    fn probe_client(url: &str, config: RetryConfig) -> DeribitRawHttpClient {
+        DeribitRawHttpClient::assemble(url.to_string(), None, 5, config, None, false).unwrap()
+    }
+
+    fn empty_result() -> ProbeStep {
+        ProbeStep::Json(json!({"jsonrpc": "2.0", "id": 1, "result": []}))
+    }
+
+    fn too_many_requests(retry_after: Option<&'static str>) -> ProbeStep {
+        ProbeStep::Status {
+            code: 429,
+            retry_after,
+            body: "busy",
+        }
+    }
+
+    async fn read_instruments(
+        client: &DeribitRawHttpClient,
+    ) -> Result<DeribitJsonRpcResponse<Vec<crate::http::models::DeribitInstrument>>, DeribitHttpError>
+    {
+        client
+            .get_instruments(GetInstrumentsParams::new(
+                crate::common::enums::DeribitCurrency::BTC,
+            ))
+            .await
+    }
+
+    #[rstest]
+    #[tokio::test(start_paused = true)]
+    async fn read_retries_without_a_backoff_hint_and_keeps_request_params() {
+        let probe = spawn_retry_probe(vec![too_many_requests(None), empty_result()]).await;
+        let client = probe_client(&probe.url, probe_retry_config(1, 5_000, 5_000));
+        let started = tokio::time::Instant::now();
+
+        let response = read_instruments(&client).await.unwrap();
+        let requests = probe.requests.lock().await.clone();
+        probe.server.abort();
+
+        assert!(response.result.is_some());
+        assert_eq!(probe.attempts.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert!(started.elapsed() < tokio::time::Duration::from_millis(400));
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0]["method"], "public/get_instruments");
+        assert_eq!(requests[0]["params"]["currency"], "BTC");
+        assert_eq!(requests[1]["method"], requests[0]["method"]);
+        assert_eq!(requests[1]["params"], requests[0]["params"]);
+    }
+
+    #[rstest]
+    #[tokio::test(start_paused = true)]
+    async fn read_honors_retry_after_on_http_429() {
+        let probe = spawn_retry_probe(vec![too_many_requests(Some("1")), empty_result()]).await;
+        let client = probe_client(&probe.url, probe_retry_config(1, 5_000, 5_000));
+        let started = tokio::time::Instant::now();
+
+        read_instruments(&client).await.unwrap();
+        probe.server.abort();
+
+        assert_eq!(probe.attempts.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert!(started.elapsed() >= tokio::time::Duration::from_secs(1));
+    }
+
+    #[rstest]
+    #[tokio::test(start_paused = true)]
+    async fn read_honors_retry_after_on_non_rpc_json_429() {
+        let probe = spawn_retry_probe(vec![
+            ProbeStep::Status {
+                code: 429,
+                retry_after: Some("1"),
+                body: r#"{"error":"rate limited"}"#,
+            },
+            empty_result(),
+        ])
+        .await;
+        let client = probe_client(&probe.url, probe_retry_config(1, 5_000, 5_000));
+        let started = tokio::time::Instant::now();
+
+        read_instruments(&client).await.unwrap();
+        probe.server.abort();
+
+        assert_eq!(probe.attempts.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert!(started.elapsed() >= tokio::time::Duration::from_secs(1));
+    }
+
+    #[rstest]
+    #[tokio::test(start_paused = true)]
+    async fn read_honors_retry_after_on_an_empty_rpc_429() {
+        let probe = spawn_retry_probe(vec![
+            ProbeStep::Status {
+                code: 429,
+                retry_after: Some("1"),
+                body: r#"{"jsonrpc":"2.0","id":1}"#,
+            },
+            empty_result(),
+        ])
+        .await;
+        let client = probe_client(&probe.url, probe_retry_config(1, 5_000, 5_000));
+        let started = tokio::time::Instant::now();
+
+        read_instruments(&client).await.unwrap();
+        probe.server.abort();
+
+        assert_eq!(probe.attempts.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert!(started.elapsed() >= tokio::time::Duration::from_secs(1));
+    }
+
+    #[rstest]
+    #[tokio::test(start_paused = true)]
+    async fn read_uses_the_longer_header_on_a_jsonrpc_429() {
+        let probe = spawn_retry_probe(vec![
+            ProbeStep::Status {
+                code: 429,
+                retry_after: Some("2"),
+                body: r#"{"jsonrpc":"2.0","id":1,"error":{"code":10028,"message":"too_many_requests","data":{"wait":1}}}"#,
+            },
+            empty_result(),
+        ])
+        .await;
+        let client = probe_client(&probe.url, probe_retry_config(1, 5_000, 5_000));
+        let started = tokio::time::Instant::now();
+
+        read_instruments(&client).await.unwrap();
+        probe.server.abort();
+
+        assert_eq!(probe.attempts.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert!(started.elapsed() >= tokio::time::Duration::from_secs(2));
+    }
+
+    #[rstest]
+    #[tokio::test(start_paused = true)]
+    async fn read_stops_when_documented_wait_exceeds_the_budget() {
+        let probe = spawn_retry_probe(vec![ProbeStep::Json(json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "error": {"code": 10028, "message": "too_many_requests", "data": {"wait": 2}}
+        }))])
+        .await;
+        let client = probe_client(&probe.url, probe_retry_config(3, 40, 5_000));
+        let started = tokio::time::Instant::now();
+
+        let error = read_instruments(&client).await.unwrap_err();
+        probe.server.abort();
+
+        assert!(matches!(
+            error,
+            DeribitHttpError::DeribitError {
+                error_code: 10028,
+                ..
+            }
+        ));
+        assert_eq!(error.retry_after(), Some(std::time::Duration::from_secs(2)));
+        assert_eq!(probe.attempts.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(started.elapsed() < tokio::time::Duration::from_millis(500));
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn cancellation_stops_a_read_before_another_attempt() {
+        let probe = spawn_retry_probe(vec![ProbeStep::Hang]).await;
+        let client = probe_client(&probe.url, probe_retry_config(3, 5_000, 5_000));
+        let token = client.cancellation_token().clone();
+        let mut call = tokio::spawn(async move { read_instruments(&client).await });
+
+        let arrived = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            tokio::select! {
+                () = probe.started.notified() => Ok(()),
+                result = &mut call => Err(result),
+            }
+        })
+        .await
+        .expect("request arrival or failure");
+
+        arrived.expect("read finished before the probe saw it");
+        token.cancel();
+
+        let error = call.await.unwrap().unwrap_err();
+        probe.server.abort();
+
+        assert!(matches!(error, DeribitHttpError::Canceled(_)));
+        assert_eq!(probe.attempts.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn per_attempt_timeout_retries_a_read() {
+        let probe = spawn_retry_probe(vec![ProbeStep::Hang, empty_result()]).await;
+        let client = probe_client(&probe.url, probe_retry_config(1, 5_000, 80));
+
+        let response = read_instruments(&client).await.unwrap();
+        probe.server.abort();
+
+        assert!(response.result.is_some());
+        assert_eq!(probe.attempts.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn elapsed_budget_is_not_a_network_error() {
+        let probe = spawn_retry_probe(vec![too_many_requests(None)]).await;
+        let mut config = probe_retry_config(4, 30, 5_000);
+        config.initial_delay_ms = 100;
+        config.max_delay_ms = 100;
+        let client = probe_client(&probe.url, config);
+
+        let error = read_instruments(&client).await.unwrap_err();
+        probe.server.abort();
+
+        assert!(matches!(error, DeribitHttpError::RetryBudgetExceeded(_)));
+        assert_eq!(probe.attempts.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn order_method_is_not_retried_after_a_retryable_status() {
+        let probe = spawn_retry_probe(vec![too_many_requests(None)]).await;
+        let client = probe_client(&probe.url, probe_retry_config(3, 5_000, 5_000));
+
+        let error = client
+            .send_request::<serde_json::Value, _>("private/buy", json!({}), false)
+            .await
+            .unwrap_err();
+        probe.server.abort();
+
+        assert!(error.is_retryable());
+        assert_eq!(probe.attempts.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 }

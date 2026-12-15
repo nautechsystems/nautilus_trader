@@ -179,6 +179,7 @@ pub fn parse_millis_to_nanos(millis: u64) -> anyhow::Result<UnixNanos> {
         .ok_or_else(|| {
             anyhow::anyhow!("millisecond timestamp {millis} overflows when scaled to nanoseconds")
         })?;
+
     Ok(UnixNanos::from(nanos))
 }
 
@@ -191,6 +192,7 @@ pub fn parse_micros_to_nanos(micros: u64) -> anyhow::Result<UnixNanos> {
     let nanos = micros.checked_mul(1_000).ok_or_else(|| {
         anyhow::anyhow!("microsecond timestamp {micros} overflows when scaled to nanoseconds")
     })?;
+
     Ok(UnixNanos::from(nanos))
 }
 
@@ -203,6 +205,7 @@ pub fn parse_secs_to_nanos(secs: u64) -> anyhow::Result<UnixNanos> {
     let nanos = secs.checked_mul(NANOSECONDS_IN_SECOND).ok_or_else(|| {
         anyhow::anyhow!("second timestamp {secs} overflows when scaled to nanoseconds")
     })?;
+
     Ok(UnixNanos::from(nanos))
 }
 

@@ -22,8 +22,8 @@ use crate::{
     volatility::atr::AverageTrueRange,
 };
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl AverageTrueRange {
     /// An indicator which calculates an Average True Range (ATR) across a rolling window.
     #[new]

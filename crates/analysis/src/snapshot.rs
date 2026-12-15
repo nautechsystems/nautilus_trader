@@ -20,7 +20,7 @@ use crate::Returns;
 /// An owned snapshot of computed portfolio performance statistics.
 ///
 /// `pnls` is keyed by currency code, each value mapping statistic name to value.
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Debug, Default)]
 #[cfg_attr(feature = "python", pyo3::pyclass(module = "nautilus_trader.analysis"))]
 #[cfg_attr(
     feature = "python",

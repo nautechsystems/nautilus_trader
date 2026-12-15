@@ -132,6 +132,7 @@ def _load_contract_details_cache(
         "contract_details": [SPY_CACHE_ENTRY],
         "instruments": [],
     }
+
     path = tmp_path / "_contract_cache_test.json"
     path.write_text(json.dumps(cache), encoding="utf-8")
 
@@ -139,6 +140,13 @@ def _load_contract_details_cache(
         return await provider.load_cache(str(path))
 
     assert asyncio.run(load()) is True
+
+
+def test_provider_omits_legacy_contract_details_method() -> None:
+    """
+    Test provider omits the legacy contract details method.
+    """
+    assert not hasattr(InteractiveBrokersInstrumentProvider, "fetch_contract_details")
 
 
 def test_instrument_id_to_ib_contract_details_exposes_trading_hours(tmp_path: Path) -> None:

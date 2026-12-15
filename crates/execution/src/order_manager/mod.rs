@@ -23,7 +23,7 @@ use nautilus_model::{
 pub mod manager;
 
 /// Describes work decided by [`manager::OrderManager`] for its owner.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub enum OrderManagerAction {
     PublishInitialized(OrderEventAny),
     SubmitToEmulator(SubmitOrder),

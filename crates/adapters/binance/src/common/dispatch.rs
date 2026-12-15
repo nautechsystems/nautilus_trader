@@ -17,13 +17,19 @@
 //!
 //! Orders submitted through this client and active local orders restored from the cache have their
 //! identity registered in [`WsDispatchState`]. User data stream messages route by registered identity:
-//! - Tracked orders produce typed order events (OrderAccepted, OrderFilled, etc.).
+//! - Tracked orders produce typed order events (`OrderAccepted`, `OrderFilled`, etc.).
 //! - Untracked orders fall back to execution reports for reconciliation.
+//!
+//! Tracked terminal orders retain bounded replay evidence: order status reports are suppressed,
+//! and unseen late trades produce fill reports.
+
+use std::sync::Arc;
 
 use ahash::AHashSet;
 use dashmap::{DashMap, mapref::entry::Entry};
+use indexmap::IndexMap;
 use nautilus_common::cache::fifo::{FifoCache, FifoCacheMap};
-use nautilus_core::{UUID4, UnixNanos};
+use nautilus_core::{AtomicSet, UUID4, UnixNanos};
 use nautilus_live::ExecutionEventEmitter;
 use nautilus_model::{
     enums::{OrderSide, OrderType},
@@ -32,14 +38,16 @@ use nautilus_model::{
         AccountId, ClientOrderId, InstrumentId, PositionId, StrategyId, TradeId, VenueOrderId,
     },
     orders::{Order, OrderAny},
-    reports::OrderStatusReport,
+    reports::{FillReport, OrderStatusReport},
     types::{Price, Quantity},
 };
 use parking_lot::Mutex;
 use ustr::Ustr;
 
+pub(crate) const DEDUP_CAPACITY: usize = 10_000;
+
 /// The type of operation a pending WS API request represents.
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub enum PendingOperation {
     Place,
     Cancel,
@@ -51,8 +59,9 @@ pub enum PendingOperation {
 /// Stored in [`WsDispatchState::pending_requests`] after the WS client
 /// returns a request ID. When the venue responds (accepted or rejected),
 /// the pending request is removed and used to emit the correct order event.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct PendingRequest {
+    pub command_id: Option<UUID4>,
     pub client_order_id: ClientOrderId,
     pub venue_order_id: Option<VenueOrderId>,
     pub operation: PendingOperation,
@@ -62,7 +71,7 @@ pub struct PendingRequest {
 ///
 /// The cancel half's `CANCELED` report and the venue's response arrive in either
 /// order, so whichever comes second completes the picture.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 enum CancelReplaceOutcome {
     Pending,
     /// The cancel report arrived; withheld while the replacement is pending or succeeded.
@@ -79,7 +88,7 @@ enum CancelReplaceOutcome {
 /// Provides the strategy and instrument metadata needed to construct
 /// typed order events without accessing the cache from the async dispatch task.
 /// The quantity and quote-sizing flag retain the order's sizing intent.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct OrderIdentity {
     pub instrument_id: InstrumentId,
     pub strategy_id: StrategyId,
@@ -91,7 +100,7 @@ pub struct OrderIdentity {
     pub venue_position_id: Option<PositionId>,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 struct AlgoOrderIds {
     algo: VenueOrderId,
     current: VenueOrderId,
@@ -101,22 +110,25 @@ struct AlgoOrderIds {
 ///
 /// Orders with a registered identity produce typed order events. Untracked orders
 /// fall back to execution reports for reconciliation. For restored orders, accepted and filled
-/// state, plus the trade IDs known at restoration, remain available until terminal cleanup,
-/// independent of the bounded deduplication caches.
+/// state remains available until terminal cleanup, independent of the bounded deduplication caches.
+/// Restored trade IDs remain available in the bounded terminal replay evidence after cleanup.
 #[derive(Debug)]
 pub struct WsDispatchState {
     pub order_identities: DashMap<ClientOrderId, OrderIdentity>,
     pub pending_requests: DashMap<String, PendingRequest>,
+    pub(crate) cancels_unresolved: Arc<AtomicSet<ClientOrderId>>,
     pub(crate) order_lists: DashMap<ClientOrderId, OrderListIdentity>,
     algo_order_ids: DashMap<ClientOrderId, AlgoOrderIds>,
     order_updates: DashMap<ClientOrderId, OrderBinding>,
     orders_restored: DashMap<ClientOrderId, RestoredOrderState>,
+    orders_terminal: Mutex<FifoCacheMap<ClientOrderId, TerminalOrderState, DEDUP_CAPACITY>>,
     replacements: DashMap<ClientOrderId, PendingReplacement>,
-    emitted_accepted: Mutex<FifoCache<ClientOrderId, 10_000>>,
-    filled_orders: Mutex<FifoCache<ClientOrderId, 10_000>>,
+    seen_trade_ids: Arc<Mutex<FifoCache<(Ustr, i64), DEDUP_CAPACITY>>>,
+    emitted_accepted: Mutex<FifoCache<ClientOrderId, DEDUP_CAPACITY>>,
+    filled_orders: Mutex<FifoCache<ClientOrderId, DEDUP_CAPACITY>>,
     /// Cancel-replace request IDs mapped to their `cancelNewClientOrderId`.
     pub cancel_replace_request_ids: DashMap<String, String>,
-    cancel_replace_outcomes: Mutex<FifoCacheMap<String, CancelReplaceOutcome, 10_000>>,
+    cancel_replace_outcomes: Mutex<FifoCacheMap<String, CancelReplaceOutcome, DEDUP_CAPACITY>>,
 }
 
 impl Default for WsDispatchState {
@@ -124,11 +136,14 @@ impl Default for WsDispatchState {
         Self {
             order_identities: DashMap::new(),
             pending_requests: DashMap::new(),
+            cancels_unresolved: Arc::new(AtomicSet::new()),
             order_lists: DashMap::new(),
             algo_order_ids: DashMap::new(),
             order_updates: DashMap::new(),
             orders_restored: DashMap::new(),
+            orders_terminal: Mutex::new(FifoCacheMap::new()),
             replacements: DashMap::new(),
+            seen_trade_ids: Arc::new(Mutex::new(FifoCache::new())),
             emitted_accepted: Mutex::new(FifoCache::new()),
             filled_orders: Mutex::new(FifoCache::new()),
             cancel_replace_request_ids: DashMap::new(),
@@ -149,6 +164,10 @@ impl WsDispatchState {
         let Entry::Vacant(entry) = self.order_identities.entry(cid) else {
             return;
         };
+
+        if self.is_terminal(&cid) {
+            return;
+        }
 
         let accepted = order.ts_accepted().is_some();
         self.orders_restored.insert(
@@ -199,6 +218,56 @@ impl WsDispatchState {
         });
     }
 
+    pub(crate) fn restore_terminal_fills(
+        &self,
+        orders: &IndexMap<VenueOrderId, OrderStatusReport>,
+        fills: &[FillReport],
+    ) {
+        for report in orders.values() {
+            let Some(cid) = report
+                .client_order_id
+                .filter(|_| report.order_status.is_closed())
+            else {
+                continue;
+            };
+
+            if self
+                .order_updates
+                .get(&cid)
+                .is_some_and(|binding| binding.superseded.contains(&report.venue_order_id))
+            {
+                continue;
+            }
+
+            self.cleanup_terminal_with_venue_order(
+                cid,
+                report.instrument_id,
+                report.venue_order_id,
+            );
+            self.clear_terminal_status_pending(&cid);
+        }
+
+        let mut seen = self.seen_trade_ids.lock();
+
+        for fill in fills {
+            let Some(order) = orders.get(&fill.venue_order_id) else {
+                continue;
+            };
+
+            if !order.order_status.is_closed()
+                || order.instrument_id != fill.instrument_id
+                || fill.ts_event > order.ts_last
+            {
+                continue;
+            }
+
+            if let Ok(trade_id) = fill.trade_id.as_str().parse::<i64>() {
+                let symbol = super::symbol::format_binance_symbol(&fill.instrument_id);
+                seen.add((Ustr::from(symbol.as_str()), trade_id));
+            }
+        }
+    }
+
     pub fn has_emitted_accepted(&self, cid: &ClientOrderId) -> bool {
         self.orders_restored
             .get(cid)
@@ -207,7 +276,7 @@ impl WsDispatchState {
             || self.emitted_accepted.lock().contains(cid)
     }
 
-    /// Marks an order as having emitted an OrderAccepted event.
+    /// Marks an order as having emitted an `OrderAccepted` event.
     pub fn insert_accepted(&self, cid: ClientOrderId) {
         if let Some(mut order) = self.orders_restored.get_mut(&cid) {
             order.accepted = true;
@@ -235,13 +304,20 @@ impl WsDispatchState {
                 .is_none_or(|binding| binding.current.venue_order_id == venue_order_id)
     }
 
+    pub(crate) fn seen_trade_ids(&self) -> Arc<Mutex<FifoCache<(Ustr, i64), DEDUP_CAPACITY>>> {
+        self.seen_trade_ids.clone()
+    }
+
     pub(crate) fn has_trade(
         &self,
         cid: &ClientOrderId,
         key: &(Ustr, i64),
-        seen_trade_ids: &Mutex<FifoCache<(Ustr, i64), 10_000>>,
+        seen_trade_ids: &Mutex<FifoCache<(Ustr, i64), DEDUP_CAPACITY>>,
     ) -> bool {
         self.orders_restored.get(cid).is_some_and(|order| {
+            let trade_id = TradeId::new(key.1.to_string());
+            order.trade_ids.contains(&trade_id)
+        }) || self.orders_terminal.lock().get(cid).is_some_and(|order| {
             let trade_id = TradeId::new(key.1.to_string());
             order.trade_ids.contains(&trade_id)
         }) || seen_trade_ids.lock().contains(key)
@@ -337,6 +413,12 @@ impl WsDispatchState {
         self.algo_order_ids
             .get(cid)
             .and_then(|ids| (ids.current != ids.algo).then_some(ids.current))
+    }
+
+    pub(crate) fn current_venue_order_id(&self, cid: &ClientOrderId) -> Option<VenueOrderId> {
+        self.order_updates
+            .get(cid)
+            .map(|binding| binding.current.venue_order_id)
     }
 
     /// Returns `None` for a superseded venue order ID.
@@ -450,9 +532,140 @@ impl WsDispatchState {
             .and_then(|(_, pending)| pending.canceled)
     }
 
-    /// Removes all tracking state for a terminal order.
+    pub(crate) fn is_terminal(&self, cid: &ClientOrderId) -> bool {
+        self.orders_terminal.lock().contains_key(cid)
+    }
+
+    pub(crate) fn register_cancels(&self, targets: impl Iterator<Item = CancelTarget> + Clone) {
+        // Publish first so concurrent terminal cleanup can see the registrations
+        let mut inserted = AHashSet::new();
+        self.cancels_unresolved.rcu(|pending| {
+            inserted.clear();
+
+            for target in targets.clone() {
+                if pending.insert(target.client_order_id) {
+                    inserted.insert(target.client_order_id);
+                }
+            }
+        });
+
+        for target in targets {
+            if inserted.contains(&target.client_order_id) && !self.is_cancel_terminal(&target) {
+                inserted.remove(&target.client_order_id);
+            }
+        }
+
+        // The execution client registers commands synchronously, so these insertions cannot race another registration
+        if !inserted.is_empty() {
+            self.cancels_unresolved.rcu(|pending| {
+                for cid in &inserted {
+                    pending.remove(cid);
+                }
+            });
+        }
+    }
+
+    fn is_cancel_terminal(&self, target: &CancelTarget) -> bool {
+        !self.order_identities.contains_key(&target.client_order_id)
+            && self
+                .orders_terminal
+                .lock()
+                .get(&target.client_order_id)
+                .and_then(|order| order.cancel_binding)
+                .is_some_and(|binding| binding.matches(target))
+    }
+
+    /// Removes active order context, retaining bounded replay evidence for tracked orders.
     pub fn cleanup_terminal(&self, cid: ClientOrderId) {
-        self.order_identities.remove(&cid);
+        self.cleanup_terminal_bound(cid, None);
+    }
+
+    pub(crate) fn cleanup_terminal_with_venue_order(
+        &self,
+        cid: ClientOrderId,
+        instrument_id: InstrumentId,
+        venue_order_id: VenueOrderId,
+    ) {
+        let binding = TerminalCancelBinding {
+            instrument_id,
+            venue_order_id: Some(venue_order_id),
+            algo_order_ids: None,
+        };
+
+        self.cleanup_terminal_bound(cid, Some(binding));
+    }
+
+    pub(crate) fn cleanup_terminal_with_algo_order(
+        &self,
+        cid: ClientOrderId,
+        instrument_id: InstrumentId,
+        algo_order_id: VenueOrderId,
+        actual_order_id: Option<VenueOrderId>,
+    ) {
+        let current = actual_order_id
+            .or_else(|| {
+                self.algo_order_ids
+                    .get(&cid)
+                    .filter(|ids| ids.algo == algo_order_id)
+                    .map(|ids| ids.current)
+            })
+            .unwrap_or(algo_order_id);
+
+        let binding = TerminalCancelBinding {
+            instrument_id,
+            venue_order_id: None,
+            algo_order_ids: Some(AlgoOrderIds {
+                algo: algo_order_id,
+                current,
+            }),
+        };
+
+        self.cleanup_terminal_bound(cid, Some(binding));
+    }
+
+    pub(crate) fn record_terminal_algo_parent(
+        &self,
+        cid: ClientOrderId,
+        instrument_id: InstrumentId,
+        algo_order_id: VenueOrderId,
+        actual_order_id: VenueOrderId,
+    ) {
+        if let Some(binding) = self
+            .orders_terminal
+            .lock()
+            .get_mut(&cid)
+            .and_then(|order| order.cancel_binding.as_mut())
+            && binding.instrument_id == instrument_id
+            && binding.venue_order_id == Some(actual_order_id)
+            && binding.algo_order_ids.is_none()
+        {
+            binding.algo_order_ids = Some(AlgoOrderIds {
+                algo: algo_order_id,
+                current: actual_order_id,
+            });
+        }
+    }
+
+    fn cleanup_terminal_bound(&self, cid: ClientOrderId, binding: Option<TerminalCancelBinding>) {
+        if let Entry::Occupied(entry) = self.order_identities.entry(cid) {
+            let mut binding = binding.unwrap_or(TerminalCancelBinding {
+                instrument_id: entry.get().instrument_id,
+                venue_order_id: None,
+                algo_order_ids: None,
+            });
+
+            binding.algo_order_ids = binding
+                .algo_order_ids
+                .or_else(|| self.algo_order_ids.get(&cid).map(|ids| *ids));
+
+            self.mark_terminal_status(cid, Some(binding), None, None);
+            entry.remove();
+        }
+
+        if self.cancels_unresolved.contains(&cid) {
+            self.cancels_unresolved.remove(&cid);
+        }
+
         self.order_lists.remove(&cid);
         self.algo_order_ids.remove(&cid);
         self.order_updates.remove(&cid);
@@ -460,6 +673,125 @@ impl WsDispatchState {
         self.replacements.remove(&cid);
         self.emitted_accepted.lock().remove(&cid);
         self.filled_orders.lock().remove(&cid);
+    }
+
+    pub(crate) fn mark_terminal(&self, cid: ClientOrderId) {
+        self.mark_terminal_status(cid, None, None, None);
+    }
+
+    pub(crate) fn mark_terminal_status_pending(
+        &self,
+        cid: ClientOrderId,
+        strategy_id: StrategyId,
+        qty_pending: Option<Quantity>,
+    ) {
+        self.mark_terminal_status(cid, None, Some(strategy_id), qty_pending);
+    }
+
+    pub(crate) fn has_terminal_qty_pending(&self, cid: &ClientOrderId) -> bool {
+        self.orders_terminal
+            .lock()
+            .get(cid)
+            .is_some_and(|order| order.qty_pending.is_some())
+    }
+
+    pub(crate) fn resolve_terminal_qty(
+        &self,
+        cid: &ClientOrderId,
+        quantity: Quantity,
+    ) -> Option<StrategyId> {
+        let mut terminal = self.orders_terminal.lock();
+        let order = terminal.get_mut(cid)?;
+        let (strategy_id, previous) = order.qty_pending.take()?;
+        (previous != quantity).then_some(strategy_id)
+    }
+
+    pub(crate) fn take_terminal_status_pending(&self, cid: &ClientOrderId) -> Option<StrategyId> {
+        let mut terminal = self.orders_terminal.lock();
+        let order = terminal.get_mut(cid)?;
+        order.strategy_pending.take()
+    }
+
+    pub(crate) fn clear_terminal_status_pending(&self, cid: &ClientOrderId) {
+        if let Some(order) = self.orders_terminal.lock().get_mut(cid) {
+            order.strategy_pending = None;
+            order.qty_pending = None;
+        }
+    }
+
+    fn mark_terminal_status(
+        &self,
+        cid: ClientOrderId,
+        cancel_binding: Option<TerminalCancelBinding>,
+        strategy_pending: Option<StrategyId>,
+        qty_pending: Option<Quantity>,
+    ) {
+        let mut terminal = self.orders_terminal.lock();
+        if let Some(order) = terminal.get_mut(&cid) {
+            if cancel_binding.is_some() {
+                order.cancel_binding = cancel_binding;
+            }
+
+            return;
+        }
+
+        let trade_ids = self
+            .orders_restored
+            .remove(&cid)
+            .map_or_else(AHashSet::new, |(_, order)| order.trade_ids);
+        terminal.insert(
+            cid,
+            TerminalOrderState {
+                cancel_binding,
+                trade_ids,
+                strategy_pending,
+                qty_pending: strategy_pending.zip(qty_pending),
+            },
+        );
+    }
+}
+
+#[derive(Debug)]
+struct TerminalOrderState {
+    cancel_binding: Option<TerminalCancelBinding>,
+    trade_ids: AHashSet<TradeId>,
+    strategy_pending: Option<StrategyId>,
+    qty_pending: Option<(StrategyId, Quantity)>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct TerminalCancelBinding {
+    instrument_id: InstrumentId,
+    venue_order_id: Option<VenueOrderId>,
+    algo_order_ids: Option<AlgoOrderIds>,
+}
+
+impl TerminalCancelBinding {
+    fn matches(self, target: &CancelTarget) -> bool {
+        self.instrument_id == target.instrument_id
+            && target.venue_order_id.is_none_or(|venue_id| {
+                self.venue_order_id == Some(venue_id)
+                    || self
+                        .algo_order_ids
+                        .is_some_and(|ids| ids.algo == venue_id || ids.current == venue_id)
+            })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct CancelTarget {
+    pub(crate) client_order_id: ClientOrderId,
+    pub(crate) instrument_id: InstrumentId,
+    pub(crate) venue_order_id: Option<VenueOrderId>,
+}
+
+impl From<&OrderAny> for CancelTarget {
+    fn from(order: &OrderAny) -> Self {
+        Self {
+            client_order_id: order.client_order_id(),
+            instrument_id: order.instrument_id(),
+            venue_order_id: order.venue_order_id(),
+        }
     }
 }
 
@@ -470,7 +802,7 @@ struct RestoredOrderState {
     filled: bool,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub(crate) struct OrderListIdentity {
     pub order_list_id: i64,
     pub venue_order_id: VenueOrderId,
@@ -483,7 +815,7 @@ struct PendingReplacement {
     canceled: Option<OrderCanceled>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct OrderUpdate {
     venue_order_id: VenueOrderId,
     quantity: Quantity,
@@ -497,7 +829,7 @@ struct OrderBinding {
     superseded: Vec<VenueOrderId>,
 }
 
-/// Synthesizes and emits OrderAccepted if one has not yet been emitted.
+/// Synthesizes and emits `OrderAccepted` if one has not yet been emitted.
 ///
 /// Handles fast-filling orders that skip the New state on Binance.
 pub fn ensure_accepted_emitted(
@@ -530,8 +862,11 @@ pub fn ensure_accepted_emitted(
 
 #[cfg(test)]
 mod tests {
+    use std::{thread, time::Duration};
+
+    use nautilus_common::testing::wait_until;
     use nautilus_model::{
-        enums::OrderType,
+        enums::{OrderStatus, OrderType},
         events::order::spec::{OrderFilledSpec, OrderUpdatedSpec},
         identifiers::AccountId,
         orders::{OrderTestBuilder, stubs::TestOrderEventStubs},
@@ -539,6 +874,105 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
+
+    #[rstest]
+    #[case::reused_venue("SOLUSDC.BINANCE", Some("671208"), false, true)]
+    #[case::reused_instrument("ADAUSDC.BINANCE", Some("930584"), false, true)]
+    #[case::client_id_only("SOLUSDC.BINANCE", None, false, false)]
+    #[case::active_identity("SOLUSDC.BINANCE", Some("930584"), true, true)]
+    fn test_cancel_registration_retains_reused_and_unknown_ids(
+        #[case] instrument: &str,
+        #[case] venue_id: Option<&str>,
+        #[case] active: bool,
+        #[case] unresolved: bool,
+    ) {
+        let state = WsDispatchState::default();
+        let reused = ClientOrderId::from("reused");
+        let closed = ClientOrderId::from("closed");
+        let unknown = ClientOrderId::from("unknown");
+        let instrument_id = InstrumentId::from("SOLUSDC.BINANCE");
+        let venue_order_id = VenueOrderId::from("930584");
+        let mut builder = OrderTestBuilder::new(OrderType::Limit);
+        builder
+            .instrument_id(instrument_id)
+            .quantity(Quantity::from("3.75"))
+            .price(Price::from("142.37"));
+
+        let order = builder.client_order_id(reused).build();
+        state.restore_order(&order, None, 2);
+        let identity = state.order_identities.get(&reused).unwrap().clone();
+        let order = builder.client_order_id(closed).build();
+        state.restore_order(&order, None, 2);
+        state.cleanup_terminal_with_venue_order(reused, instrument_id, venue_order_id);
+        state.cleanup_terminal_with_venue_order(closed, instrument_id, venue_order_id);
+        if active {
+            state.order_identities.insert(reused, identity);
+        }
+
+        let reused = CancelTarget {
+            client_order_id: reused,
+            instrument_id: InstrumentId::from(instrument),
+            venue_order_id: venue_id.map(VenueOrderId::from),
+        };
+
+        let closed = CancelTarget {
+            client_order_id: closed,
+            instrument_id,
+            venue_order_id: Some(venue_order_id),
+        };
+
+        let unknown = CancelTarget {
+            client_order_id: unknown,
+            instrument_id,
+            venue_order_id: None,
+        };
+
+        let replayed = CancelTarget {
+            client_order_id: reused.client_order_id,
+            ..closed
+        };
+
+        state.register_cancels([replayed, reused, closed, unknown].into_iter());
+        state.register_cancels(std::iter::once(replayed));
+
+        let mut expected = AHashSet::from_iter([unknown.client_order_id]);
+        expected.extend(unresolved.then_some(reused.client_order_id));
+        assert_eq!(**state.cancels_unresolved.load(), expected);
+    }
+
+    #[rstest]
+    #[case::publication_only(false)]
+    #[case::registration(true)]
+    fn test_terminal_cleanup_clears_cancel_published_during_removal(#[case] register: bool) {
+        let state = WsDispatchState::default();
+        let order = OrderTestBuilder::new(OrderType::Market)
+            .client_order_id(ClientOrderId::from("cancel-in-terminal-window"))
+            .instrument_id(InstrumentId::from("AVAXUSDT.BINANCE"))
+            .quantity(Quantity::from("4.25"))
+            .build();
+        let cid = order.client_order_id();
+        let target = CancelTarget::from(&order);
+        state.restore_order(&order, None, 2);
+
+        thread::scope(|scope| {
+            let terminal = state.orders_terminal.lock();
+
+            scope.spawn(|| state.cleanup_terminal(cid));
+            let timeout = Duration::from_secs(2);
+            wait_until(|| state.order_identities.try_get(&cid).is_locked(), timeout);
+            if register {
+                scope.spawn(|| state.register_cancels(std::iter::once(target)));
+                wait_until(|| state.cancels_unresolved.contains(&cid), timeout);
+            } else {
+                // Isolate cleanup's ordering from the registration recheck
+                state.cancels_unresolved.insert(cid);
+            }
+
+            drop(terminal);
+        });
+
+        assert!(state.cancels_unresolved.is_empty());
+    }
 
     #[rstest]
     #[case::submitted(false)]
@@ -582,7 +1016,7 @@ mod tests {
         state.insert_accepted(cid);
         state.insert_filled(cid);
 
-        for index in 0..10_001 {
+        for index in 0..=DEDUP_CAPACITY {
             let other = ClientOrderId::from(format!("other-{index}"));
             state.insert_accepted(other);
             state.insert_filled(other);
@@ -605,7 +1039,9 @@ mod tests {
         assert!(state.has_emitted_accepted(&cid));
         assert!(state.has_filled(&cid));
 
+        state.cancels_unresolved.insert(cid);
         state.cleanup_terminal(cid);
+        assert!(!state.cancels_unresolved.contains(&cid));
         assert!(!state.order_identities.contains_key(&cid));
         assert!(!state.orders_restored.contains_key(&cid));
         assert!(!state.has_emitted_accepted(&cid));
@@ -643,6 +1079,77 @@ mod tests {
     }
 
     #[rstest]
+    fn test_terminal_eviction_preserves_active_context(
+        #[values(false, true)] status_pending: bool,
+    ) {
+        let state = WsDispatchState::default();
+        let mut order = OrderTestBuilder::new(OrderType::Limit)
+            .client_order_id(ClientOrderId::from("active-retained"))
+            .instrument_id(InstrumentId::from("BTCUSDT.BINANCE"))
+            .quantity(Quantity::from("3"))
+            .price(Price::from("50000.00"))
+            .build();
+        let accepted = TestOrderEventStubs::accepted(
+            &order,
+            AccountId::from("BINANCE-001"),
+            VenueOrderId::from("312"),
+        );
+        order.apply(accepted).unwrap();
+        state.restore_order(&order, None, 2);
+        let identity = state
+            .order_identities
+            .get(&order.client_order_id())
+            .unwrap()
+            .clone();
+
+        for index in 0..=DEDUP_CAPACITY {
+            let cid = ClientOrderId::from(format!("terminal-{index}"));
+            state.order_identities.insert(cid, identity.clone());
+            if status_pending {
+                state.mark_terminal_status_pending(
+                    cid,
+                    identity.strategy_id,
+                    Some(identity.quantity),
+                );
+            }
+
+            state.cleanup_terminal(cid);
+        }
+
+        state.cleanup_terminal(ClientOrderId::from("external"));
+        assert_eq!(state.orders_terminal.lock().len(), DEDUP_CAPACITY);
+        assert!(!state.is_terminal(&ClientOrderId::from("terminal-0")));
+        assert!(state.is_terminal(&ClientOrderId::from("terminal-1")));
+        assert_eq!(
+            state.take_terminal_status_pending(&ClientOrderId::from("terminal-0")),
+            None
+        );
+        assert_eq!(
+            state.take_terminal_status_pending(&ClientOrderId::from("terminal-1")),
+            status_pending.then_some(identity.strategy_id)
+        );
+        assert_eq!(
+            state.take_terminal_status_pending(&ClientOrderId::from("terminal-1")),
+            None
+        );
+        assert!(state.is_terminal(&ClientOrderId::from(format!("terminal-{DEDUP_CAPACITY}"))));
+        assert!(!state.is_terminal(&ClientOrderId::from("external")));
+        assert!(!state.is_terminal(&order.client_order_id()));
+        assert_eq!(state.order_identities.len(), 1);
+        assert!(state.has_emitted_accepted(&order.client_order_id()));
+        assert_eq!(
+            state.record_order_update(
+                order.client_order_id(),
+                VenueOrderId::from("312"),
+                Quantity::from("3"),
+                Price::from("50000.00"),
+                None
+            ),
+            Some(false)
+        );
+    }
+
+    #[rstest]
     fn test_restore_order_retains_partial_fills() {
         let mut order = OrderTestBuilder::new(OrderType::Limit)
             .instrument_id(InstrumentId::from("BTCUSDT.BINANCE"))
@@ -673,6 +1180,26 @@ mod tests {
         assert!(state.has_emitted_accepted(&order.client_order_id()));
         assert!(state.has_filled(&order.client_order_id()));
         let seen_trade_ids = Mutex::new(FifoCache::new());
+        assert!(state.has_trade(
+            &order.client_order_id(),
+            &(Ustr::from("BTCUSDT"), 9182),
+            &seen_trade_ids
+        ));
+        assert!(!state.has_trade(
+            &order.client_order_id(),
+            &(Ustr::from("BTCUSDT"), 9183),
+            &seen_trade_ids
+        ));
+        state.mark_terminal(order.client_order_id());
+        state.cleanup_terminal(order.client_order_id());
+        state.cleanup_terminal(order.client_order_id());
+        assert!(state.is_terminal(&order.client_order_id()));
+        state.restore_order(&order, None, 2);
+        assert!(
+            !state
+                .order_identities
+                .contains_key(&order.client_order_id())
+        );
         assert!(state.has_trade(
             &order.client_order_id(),
             &(Ustr::from("BTCUSDT"), 9182),
@@ -825,5 +1352,44 @@ mod tests {
             None
         );
         assert_eq!(state.reject_replace(order.client_order_id()), Some(pending));
+
+        let mut report = OrderStatusReport::new(
+            account_id,
+            order.instrument_id(),
+            Some(order.client_order_id()),
+            old_id,
+            Some(order.order_side()),
+            order.order_type(),
+            order.time_in_force(),
+            OrderStatus::Canceled,
+            order.quantity(),
+            Quantity::from("0"),
+            UnixNanos::default(),
+            UnixNanos::default(),
+            UnixNanos::default(),
+            None,
+        );
+
+        let cancel = CancelTarget::from(&order);
+        state.register_cancels(std::iter::once(cancel));
+        state.restore_terminal_fills(&IndexMap::from([(old_id, report.clone())]), &[]);
+        assert!(state.cancels_unresolved.contains(&order.client_order_id()));
+        assert!(!state.is_terminal(&order.client_order_id()));
+        assert!(
+            state
+                .order_identities
+                .contains_key(&order.client_order_id())
+        );
+        report.venue_order_id = current_id;
+        state.restore_terminal_fills(&IndexMap::from([(current_id, report)]), &[]);
+        assert!(state.is_terminal(&order.client_order_id()));
+        assert!(state.cancels_unresolved.is_empty());
+        state.register_cancels(std::iter::once(cancel));
+        assert!(state.cancels_unresolved.is_empty());
+        assert!(
+            !state
+                .order_identities
+                .contains_key(&order.client_order_id())
+        );
     }
 }

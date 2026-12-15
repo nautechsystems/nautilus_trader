@@ -66,23 +66,20 @@ sequenceDiagram
 
 ## Core components
 
-### Registry module
+### Custom data registries
 
-`crates/model/src/data/registry.rs` holds the process-wide JSON, Arrow, and
-Python extraction registries. Registration uses atomic `DashMap::entry()`
-operations so concurrent `register_*` and `ensure_*` calls do not race when
-claiming an entry.
+NautilusTrader stores registrations in process-wide registries keyed by `type_name`.
 
-The module initializes its registry state through `OnceLock` and stores:
+- `crates/model/src/data/custom.rs` stores JSON deserializers.
+- `crates/model/src/arrow.rs` stores Arrow schemas, encoders, and decoders.
+- `crates/model/src/python/data/custom.rs` stores Python extractors that convert Python objects
+  into `Arc<dyn CustomDataTrait>` and Rust factories that produce extractors for same-binary types.
 
-- JSON deserializers keyed by `type_name`.
-- Arrow schemas, encoders, and decoders keyed by `type_name`.
-- Python extractors that convert a Python object into
-  `Arc<dyn CustomDataTrait>`.
-- Rust extractor factories that produce Python extractors for same-binary types.
+Each registry initializes through `OnceLock`. Atomic `DashMap::entry()` operations let concurrent
+`register_*` and `ensure_*` calls claim entries safely.
 
-Instead of hardcoding each type into the main binary, NautilusTrader resolves handlers at runtime using the
-`type_name` stored in `DataType` and Parquet metadata.
+NautilusTrader resolves handlers at runtime using the `type_name` stored in `DataType` and Parquet
+metadata.
 
 ### `CustomData`
 
@@ -120,12 +117,12 @@ When serialized to JSON, such as for `to_json_bytes` / `from_json_bytes`, the SQ
 - `data_type`: An object with `type_name`, `metadata`, and optional
   `identifier`.
 - `payload`: The inner payload only (the result of `CustomDataTrait::to_json`
-  parsed as a value). Registered deserializers pass only this value to
-  `from_json`, so user structs can use any field names, including `value`,
-  without conflicting with wrapper metadata.
+  parsed as a value).
 
-This envelope is produced by Rust `CustomData` serialization and consumed by
-the registry module when deserializing custom data from JSON.
+Rust `CustomData` serialization writes this envelope.
+`deserialize_custom_from_json` in `crates/model/src/data/custom.rs` reads it and passes only
+`payload` to the registered deserializer for `from_json`. User structs can use any field names,
+including `value`, without conflicting with wrapper metadata.
 
 ### `DataType`
 
@@ -191,14 +188,24 @@ JSON and Arrow callbacks on this path run under the Python GIL.
 
 For Rust types compiled into the process:
 
-1. `#[custom_data]` or `#[custom_data(pyo3)]` generates the trait and JSON
-   implementations, plus Arrow implementations by default.
+1. `#[custom_data]` or `#[custom_data(pyo3)]` generates the model traits and JSON
+   implementations.
+1. `#[arrow_custom_data]`, applied above the model macro, generates Arrow schema,
+   encoding, and decoding implementations.
 1. `ensure_custom_data_registered::<T>()` inserts native schema/encoder/decoder
    handlers into the process-wide registries.
 1. `ensure_rust_extractor_registered::<T>()` registers an extractor factory for
    PyO3-exposed types. Once activated through Python class registration, the
    extractor can recover the concrete Rust type instead of using the Python
    wrapper.
+
+For internal integration with `nautilus_serialization`, use `#[custom_data(export_fields)]` in a separate
+model crate to export field definitions and their `#[custom_data_field(...)]` options. Invoke
+`arrow_custom_data_remote!(model_crate::module::Type)` inside `nautilus_serialization`, which owns
+the Arrow traits. This internal form generates the Arrow implementations without redefining the
+model or generating Python methods. Both Arrow macro forms use the same schema, encoding, and decoding generator.
+Use non-generic structs with public fields and no `#[non_exhaustive]` attribute. Exported struct names
+must be unique within their defining crate. The remote path must start with that defining crate's name.
 
 This path stays fully native in Rust for encode/decode.
 
@@ -383,11 +390,10 @@ The PostgreSQL and Redis cache database implementations support `CustomData`.
 - The stored record includes `data_type`, `metadata`, `identifier`, and full
   JSON payload.
 - Reads reconstruct `CustomData` using `CustomData::from_json_bytes(...)`.
-- Python SQL bindings expose `add_custom_data` and `load_custom_data`.
 - Redis cache stores custom data under keys
   `custom:<ts_init_020>:<uuid>` with full `CustomData` JSON as value.
 - Redis `add_custom_data` and `load_custom_data` filter by `DataType` (type_name, metadata, identifier) and
-  return results sorted by `ts_init`. This is exposed through the PyO3 `RedisCacheDatabase` API.
+  return results sorted by `ts_init`.
 
 ## Practical implications
 

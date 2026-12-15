@@ -25,7 +25,7 @@ use ustr::Ustr;
 use crate::common::{enums::TardisExchange, parse::deserialize_uppercase};
 
 /// Represents a single level in the order book (bid or ask).
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct BookLevel {
     /// The price at this level.
     pub price: Decimal,
@@ -34,7 +34,7 @@ pub struct BookLevel {
 }
 
 /// Represents a Tardis WebSocket message for book changes.
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BookChangeMsg {
     /// The symbol as provided by the exchange.
@@ -57,7 +57,7 @@ pub struct BookChangeMsg {
 }
 
 /// Represents a Tardis WebSocket message for book snapshots.
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BookSnapshotMsg {
     /// The symbol as provided by the exchange.
@@ -84,7 +84,7 @@ pub struct BookSnapshotMsg {
 }
 
 /// Represents a Tardis WebSocket message for trades.
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "type")]
 #[serde(rename_all = "camelCase")]
 pub struct TradeMsg {
@@ -110,7 +110,7 @@ pub struct TradeMsg {
 }
 
 /// Derivative instrument ticker info sourced from real-time ticker & instrument channels.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DerivativeTickerMsg {
     /// The symbol as provided by the exchange.
@@ -150,7 +150,7 @@ pub struct DerivativeTickerMsg {
 
 /// Option summary info sourced from the options instrument channel, carrying exchange-provided
 /// greeks, implied volatilities, mark and underlying prices, and best bid/ask for a single option.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OptionSummaryMsg {
     /// The symbol as provided by the exchange.
@@ -226,7 +226,7 @@ pub struct OptionSummaryMsg {
 /// Trades data in aggregated form, known as OHLC, candlesticks, klines etc. Not only most common
 /// time based aggregation is supported, but volume and tick count based as well. Bars are computed
 /// from tick-by-tick raw trade data, if in given interval no trades happened, there is no bar produced.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BarMsg {
     /// The symbol as provided by the exchange.
@@ -273,7 +273,7 @@ pub struct BarMsg {
 
 /// Message that marks events when real-time WebSocket connection that was used to collect the
 /// historical data got disconnected.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DisconnectMsg {
     /// The exchange ID.
@@ -288,7 +288,7 @@ pub struct DisconnectMsg {
 /// tokens, so deserializing one directly requires borrowed input such as `serde_json::from_str`
 /// or `serde_json::from_slice`.
 #[allow(missing_docs)]
-#[derive(Debug, Clone, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "snake_case", tag = "type")]
 pub enum WsMessage {
     BookChange(BookChangeMsg),
@@ -612,7 +612,7 @@ mod tests {
         assert_eq!(message.buy_volume, 24_244.0);
         assert_eq!(message.sell_volume, 12_790.0);
         assert_eq!(message.trades, 9);
-        assert_eq!(message.vwap, 7_623.327320840309);
+        assert_eq!(message.vwap, 7623.327320840309);
         assert_eq!(
             message.open_timestamp,
             "2019-10-25T13:11:31.574Z".parse::<Timestamp>().unwrap()

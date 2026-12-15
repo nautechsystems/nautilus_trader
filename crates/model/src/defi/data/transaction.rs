@@ -19,7 +19,7 @@ use serde::{Deserialize, Deserializer};
 use crate::defi::{chain::Chain, hex::deserialize_hex_number};
 
 /// Represents a transaction on an EVM based blockchain.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 #[cfg_attr(
     feature = "python",
@@ -179,6 +179,7 @@ mod tests {
             Ok(rpc_response) => rpc_response.result.unwrap(),
             Err(e) => panic!("Failed to deserialize transaction RPC response: {e}"),
         };
+
         assert_eq!(tx.chain.name, Blockchain::Ethereum);
         assert_eq!(
             tx.hash,
@@ -215,6 +216,7 @@ mod tests {
             Ok(rpc_response) => rpc_response.result.unwrap(),
             Err(e) => panic!("Failed to deserialize transaction RPC response: {e}"),
         };
+
         assert_eq!(tx.chain.name, Blockchain::Ethereum);
         assert_eq!(
             tx.hash,
@@ -269,8 +271,8 @@ mod tests {
 
         // Test that large values are handled correctly with U256
         assert_eq!(tx.gas, U256::from(u64::MAX));
-        assert_eq!(tx.gas_price, U256::from(1_000_000_000_000_000_000u64)); // 1 ETH in wei
-        assert_eq!(tx.value, U256::from(1_000_000_000_000_000_000u64)); // 1 ETH in wei
+        assert_eq!(tx.gas_price, U256::from(1_000_000_000_000_000_000_u64)); // 1 ETH in wei
+        assert_eq!(tx.value, U256::from(1_000_000_000_000_000_000_u64)); // 1 ETH in wei
         assert_eq!(tx.block_number, 16_777_216); // 0x1000000
     }
 
@@ -340,15 +342,15 @@ mod tests {
             from_addr,
             to_addr,
             U256::from(21_000),
-            U256::from(20_000_000_000u64), // 20 gwei
+            U256::from(20_000_000_000_u64), // 20 gwei
             0,
-            U256::from(1_000_000_000_000_000_000u64), // 1 ETH
+            U256::from(1_000_000_000_000_000_000_u64), // 1 ETH
         );
 
         assert_eq!(tx.from, from_addr);
         assert_eq!(tx.to, to_addr);
         assert_eq!(tx.gas, U256::from(21_000));
-        assert_eq!(tx.gas_price, U256::from(20_000_000_000u64));
-        assert_eq!(tx.value, U256::from(1_000_000_000_000_000_000u64));
+        assert_eq!(tx.gas_price, U256::from(20_000_000_000_u64));
+        assert_eq!(tx.value, U256::from(1_000_000_000_000_000_000_u64));
     }
 }

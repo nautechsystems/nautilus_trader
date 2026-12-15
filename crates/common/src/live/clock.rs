@@ -70,6 +70,7 @@ impl LiveClock {
     fn replace_existing_timer_if_needed(&mut self, name: &Ustr) {
         replace_existing_timer(&mut self.timers, name);
     }
+
     fn register_timer(
         &mut self,
         name: Ustr,
@@ -85,14 +86,14 @@ impl LiveClock {
         )?;
 
         self.replace_existing_timer_if_needed(&name);
-        let callback = if let Some(callback) = callback {
-            self.callbacks.register_callback(name, callback.clone());
-            callback
-        } else {
-            self.callbacks
-                .get_callback(&name)
-                .expect("Callback should exist")
-        };
+        if let Some(callback) = callback {
+            self.callbacks.register_callback(name, callback);
+        }
+
+        let callback = self
+            .callbacks
+            .get_callback(&name)
+            .expect("Callback should exist");
 
         let sender = self.resolve_time_event_sender();
 
@@ -105,6 +106,7 @@ impl LiveClock {
             fire_immediately,
             sender,
         );
+
         timer.start();
 
         self.clear_expired_timers();
@@ -200,15 +202,14 @@ impl Clock for LiveClock {
         )?;
 
         self.replace_existing_timer_if_needed(&name);
+        if let Some(callback) = callback {
+            self.callbacks.register_callback(name, callback);
+        }
 
-        let callback = if let Some(callback) = callback {
-            self.callbacks.register_callback(name, callback.clone());
-            callback
-        } else {
-            self.callbacks
-                .get_callback(&name)
-                .expect("Callback should exist")
-        };
+        let callback = self
+            .callbacks
+            .get_callback(&name)
+            .expect("Callback should exist");
 
         // Safe to calculate interval now that we've ensured alert_time_ns >= ts_now
         let interval_ns = create_valid_interval(alert_time_ns - ts_now);
@@ -337,7 +338,7 @@ mod tests {
     use std::{
         sync::{
             Arc,
-            atomic::{AtomicBool, Ordering},
+            atomic::{AtomicBool, AtomicUsize, Ordering},
             mpsc,
         },
         time::Duration,
@@ -378,6 +379,72 @@ mod tests {
     }
 
     #[derive(Debug)]
+    struct QueuedSender(mpsc::Sender<TimeEventMessage>);
+
+    impl TimeEventSender for QueuedSender {
+        fn send(&self, message: TimeEventMessage) {
+            self.0.send(message).unwrap();
+        }
+    }
+
+    #[rstest]
+    #[case::alert(false)]
+    #[case::timer(true)]
+    fn test_live_clock_revokes_queued_callbacks(
+        #[case] recurring: bool,
+        #[values(false, true)] named: bool,
+        #[values(false, true)] local: bool,
+    ) {
+        let (tx, rx) = mpsc::channel();
+        let sender = Arc::new(QueuedSender(tx));
+        let mut clock = LiveClock::new(Some(sender));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let callback_calls = calls.clone();
+        let callback = move |_: TimeEvent| {
+            callback_calls.fetch_add(1, Ordering::Relaxed);
+        };
+
+        let callback = if local {
+            TimeEventCallback::RustLocal(std::rc::Rc::new(callback))
+        } else {
+            TimeEventCallback::from(callback)
+        };
+
+        clock.register_default_handler(callback.clone());
+        for retire in [false, true] {
+            let explicit = named.then(|| callback.clone());
+
+            if recurring {
+                clock
+                    .set_timer_ns(
+                        "queued",
+                        DurationNanos::from_secs(60),
+                        None,
+                        None,
+                        explicit,
+                        None,
+                        Some(true),
+                    )
+                    .unwrap();
+            } else {
+                clock
+                    .set_time_alert_ns("queued", clock.timestamp_ns(), explicit, None)
+                    .unwrap();
+            }
+
+            let message = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            clock.cancel_timers();
+            if retire {
+                clock.cancel_default_handler();
+                clock.cancel_callbacks();
+            }
+
+            assert!(message.dispatch());
+            assert_eq!(calls.load(Ordering::Relaxed), 1);
+        }
+    }
+
+    #[derive(Debug)]
     struct PausingCollectingSender {
         collector: CollectingSender,
         paused_tx: mpsc::Sender<()>,
@@ -391,12 +458,14 @@ mod tests {
         ) -> (Arc<Self>, mpsc::Receiver<()>, mpsc::Sender<()>) {
             let (paused_tx, paused_rx) = mpsc::channel();
             let (release_tx, release_rx) = mpsc::channel();
+
             let sender = Arc::new(Self {
                 collector: CollectingSender::new(events),
                 paused_tx,
                 release_rx: Mutex::new(release_rx),
                 pause_once: AtomicBool::new(true),
             });
+
             (sender, paused_rx, release_tx)
         }
     }
@@ -456,6 +525,7 @@ mod tests {
             .collect();
 
         assert!(!diffs.is_empty());
+
         for diff in diffs {
             assert_eq!(diff, slow_interval);
         }
@@ -640,6 +710,7 @@ mod tests {
 
         clock.cancel_timers();
     }
+
     #[rstest]
     fn test_live_clock_registers_deadline_schedule_with_default_callback_and_inclusive_stop() {
         let events = Arc::new(Mutex::new(Vec::new()));
@@ -656,6 +727,7 @@ mod tests {
             )
             .unwrap(),
         );
+
         clock
             .set_timer_schedule("deadline", schedule, Some(first), None, None, None)
             .unwrap();

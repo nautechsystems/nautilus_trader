@@ -38,9 +38,10 @@ use std::{
 };
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{FutureExt, SinkExt, StreamExt};
 use nautilus_network::{
-    transport::Message,
+    mode::ConnectionMode,
+    transport::{Message, TransportError},
     websocket::{TransportBackend, WebSocketClient, WebSocketConfig, types::MessageHandler},
 };
 use rstest::rstest;
@@ -49,7 +50,16 @@ use tokio::{
     net::{TcpListener, TcpStream},
     sync::Mutex,
 };
-use tokio_tungstenite::{accept_async, tungstenite};
+use tokio_tungstenite::{
+    accept_async,
+    tungstenite::{
+        self,
+        protocol::frame::{
+            Frame,
+            coding::{Data, OpCode},
+        },
+    },
+};
 
 /// Captured state from the in-process CONNECT proxy: how many CONNECT
 /// requests it served and the headers seen on the most recent one.
@@ -130,7 +140,7 @@ async fn handle_connect(
 
     // Pipe both directions until either side closes
     let client_to_upstream = async {
-        let mut buf = vec![0u8; 8192];
+        let mut buf = vec![0_u8; 8192];
         loop {
             let n = client_read.read(&mut buf).await?;
             if n == 0 {
@@ -144,7 +154,7 @@ async fn handle_connect(
     };
 
     let upstream_to_client = async {
-        let mut buf = vec![0u8; 8192];
+        let mut buf = vec![0_u8; 8192];
         loop {
             let n = up_read.read(&mut buf).await?;
             if n == 0 {
@@ -162,6 +172,79 @@ async fn handle_connect(
         res = upstream_to_client => res?,
     }
     Ok(())
+}
+
+#[rstest]
+#[case(TransportBackend::Tungstenite, false)]
+#[case(TransportBackend::Tungstenite, true)]
+#[cfg_attr(feature = "transport-sockudo", case(TransportBackend::Sockudo, false))]
+#[cfg_attr(feature = "transport-sockudo", case(TransportBackend::Sockudo, true))]
+#[tokio::test]
+async fn websocket_fragmented_heartbeat_on_native_transport(
+    #[case] backend: TransportBackend,
+    #[case] proxied: bool,
+) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut ws_stream = accept_async(stream).await.unwrap();
+
+        for index in 0..8 {
+            let opcode = if index == 0 {
+                Data::Text
+            } else {
+                Data::Continue
+            };
+
+            let frame = Frame::message(vec![b'a' + index], OpCode::Data(opcode), index == 7);
+            ws_stream
+                .send(tungstenite::Message::Frame(frame))
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+
+        let close = ws_stream.next().await.unwrap().unwrap();
+        assert!(matches!(close, tungstenite::Message::Close(_)));
+    });
+
+    let proxy_url = if proxied {
+        let (proxy, _) = spawn_connect_proxy(address).await;
+        Some(format!("http://{proxy}"))
+    } else {
+        None
+    };
+
+    let config = WebSocketConfig::builder()
+        .url(format!("ws://{address}/"))
+        .backend(backend)
+        .maybe_proxy_url(proxy_url)
+        .heartbeat_timeout_secs(1)
+        .reconnect_max_attempts(0)
+        .build()
+        .unwrap();
+    let (handler, mut receiver) = nautilus_network::websocket::channel_message_handler();
+    let client = WebSocketClient::builder()
+        .config(config)
+        .message_handler(handler)
+        .connect()
+        .await
+        .unwrap();
+    let message = tokio::time::timeout(Duration::from_secs(4), receiver.recv())
+        .await
+        .unwrap();
+    let mode = client.connection_mode();
+    let epoch = client.connection_epoch();
+    client.disconnect().await;
+    tokio::time::timeout(Duration::from_secs(2), server)
+        .await
+        .unwrap()
+        .unwrap();
+
+    assert_eq!(message, Some(tungstenite::Message::Text("abcdefgh".into())));
+    assert_eq!(mode, ConnectionMode::Active);
+    assert_eq!(epoch, 0);
 }
 
 /// Spawn a one-shot WebSocket echo server. Returns the bound address and
@@ -439,17 +522,14 @@ async fn websocket_client_unreachable_proxy_error_redacts_credentials(
     case::sockudo(TransportBackend::Sockudo)
 )]
 #[tokio::test]
-async fn websocket_client_falls_back_to_direct_for_socks_proxy(#[case] backend: TransportBackend) {
-    // SOCKS proxies are not yet supported on the WS path. To preserve REST
-    // proxy configs that use SOCKS, the client should log a warning and fall
-    // back to a direct connection rather than failing the handshake. We verify
-    // the direct path works by spinning up an echo server and pointing the
-    // target URL at it while supplying a SOCKS proxy_url.
-    let received: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
-    let echo_addr = spawn_echo_server(Arc::clone(&received)).await;
+async fn websocket_client_rejects_socks_proxy_without_connecting(
+    #[case] backend: TransportBackend,
+) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
 
     let config = WebSocketConfig {
-        url: format!("ws://{echo_addr}/"),
+        url: format!("ws://{addr}/"),
         headers: vec![],
         heartbeat_interval_secs: None,
         heartbeat_payload: None,
@@ -469,25 +549,20 @@ async fn websocket_client_falls_back_to_direct_for_socks_proxy(#[case] backend: 
     };
 
     let handler: MessageHandler = Arc::new(|_| {});
-    let client = WebSocketClient::builder()
+    let result = WebSocketClient::builder()
         .config(config)
         .message_handler(handler)
         .connect()
-        .await
-        .expect("connect should succeed via direct fallback when SOCKS is requested");
-    client.send_text("ping".to_string(), None).await.unwrap();
+        .await;
+    // The connect has already failed, so a direct connection would be queued
+    let contacted = listener.accept().now_or_never().is_some();
 
-    for _ in 0..40 {
-        if !received.lock().await.is_empty() {
-            break;
-        }
-
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-
-    let msgs = received.lock().await.clone();
-    client.disconnect().await;
-    assert_eq!(msgs, vec!["ping".to_string()]);
+    assert!(
+        matches!(result, Err(TransportError::InvalidUrl(_))),
+        "{:?}",
+        result.err()
+    );
+    assert!(!contacted);
 }
 
 /// Spawn an echo server that drops the *first* incoming WebSocket
@@ -539,7 +614,7 @@ async fn spawn_one_drop_echo_server(received: Arc<Mutex<Vec<String>>>) -> Socket
     addr
 }
 
-/// The client must send `Proxy-Authorization` when proxy_url embeds basic
+/// The client must send `Proxy-Authorization` when `proxy_url` embeds basic
 /// auth credentials. Without this assertion, a regression that drops the
 /// header would only surface against a real authenticated proxy.
 #[rstest]

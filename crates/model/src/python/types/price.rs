@@ -34,8 +34,8 @@ use crate::types::{
     price::{Price, PriceRaw},
 };
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl Price {
     /// Represents a price in a market with a specified precision.
     ///
@@ -73,6 +73,7 @@ impl Price {
                 CompareOp::Le => self.le(&other_price),
                 CompareOp::Lt => self.lt(&other_price),
             };
+
             result.into_py_any(py)
         } else if let Ok(other_dec) = other.extract::<Decimal>() {
             let result = match op {
@@ -83,6 +84,7 @@ impl Price {
                 CompareOp::Le => self.as_decimal() <= other_dec,
                 CompareOp::Lt => self.as_decimal() < other_dec,
             };
+
             result.into_py_any(py)
         } else {
             Ok(py.NotImplemented())
@@ -458,15 +460,14 @@ impl Price {
         Self::from_str(value).map_err(to_pyvalue_err)
     }
 
-    /// Creates a new `Price` from a `Decimal` value with precision inferred from the decimal's scale.
+    /// Creates a `Price` from a `Decimal`, inferring precision up to the supported maximum.
     ///
-    /// The precision is determined by the scale of the decimal (number of decimal places).
-    /// The value is rounded to the inferred precision using banker's rounding (round half to even).
+    /// Preserves the decimal's scale up to `FIXED_PRECISION` (18 with `defi`).
+    /// Rounds excess fractional digits using round half to even.
     ///
     /// # Errors
     ///
     /// Returns an error if:
-    /// - The inferred precision exceeds `FIXED_PRECISION`.
     /// - The decimal value cannot be converted to the raw representation.
     /// - Overflow occurs during scaling.
     #[staticmethod]
@@ -588,6 +589,7 @@ mod tests {
         } else {
             9_223_372_036
         };
+
         let expected_min = -expected_max;
 
         assert_eq!(
@@ -625,6 +627,24 @@ mod tests {
     }
 
     #[rstest]
+    fn test_py_from_raw_rejects_spurious_digits() {
+        Python::initialize();
+        Python::attach(|_| {
+            let precision = FIXED_PRECISION - 1;
+            let error = Price::py_from_raw(1, precision).unwrap_err();
+
+            assert_eq!(
+                error.to_string(),
+                format!(
+                    "ValueError: Invalid fixed-point raw value 1 for precision {precision}: \
+                 remainder 1 when divided by scale 10. Raw value should be a multiple of 10. \
+                 This indicates data corruption or incorrect precision/scaling upstream"
+                )
+            );
+        });
+    }
+
+    #[rstest]
     fn test_py_from_mantissa_exponent_handles_precision_and_overflow() {
         Python::initialize();
         Python::attach(|_| {
@@ -639,6 +659,7 @@ mod tests {
             let precision_error =
                 Price::py_from_mantissa_exponent(1, 0, invalid_precision).unwrap_err();
             let overflow_error = Price::py_from_mantissa_exponent(i64::MAX, 100, 0).unwrap_err();
+
             let precision_name = if cfg!(feature = "defi") {
                 "WEI_PRECISION"
             } else {

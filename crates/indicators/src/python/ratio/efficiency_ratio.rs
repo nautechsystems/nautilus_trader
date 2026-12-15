@@ -25,8 +25,8 @@ use crate::{
     indicator::Indicator, python::float_precision, ratio::efficiency_ratio::EfficiencyRatio,
 };
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl EfficiencyRatio {
     /// Calculates Kaufman's Efficiency Ratio (ER) across a rolling window.
     ///

@@ -49,7 +49,7 @@ impl ClientConfig for DeriveExecutionClientConfig {
 }
 
 /// Factory for creating Derive data clients.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(module = "nautilus_trader.adapters.derive", from_py_object)
@@ -105,7 +105,7 @@ impl DataClientFactory for DeriveDataClientFactory {
 }
 
 /// Factory for creating Derive execution clients.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(module = "nautilus_trader.adapters.derive", from_py_object)

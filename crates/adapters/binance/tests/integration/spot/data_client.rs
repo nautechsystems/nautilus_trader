@@ -26,32 +26,17 @@ use std::{
     time::Duration,
 };
 
+use ahash::AHashSet;
 use axum::{
     Router,
     body::Body,
     extract::{
-        RawQuery, State,
+        Query, RawQuery, State,
         ws::{Message, WebSocket},
     },
     http::{StatusCode, header},
     response::{IntoResponse, Response},
-    routing::get,
-};
-use nautilus_binance::{
-    common::{
-        bar::BinanceBar,
-        consts::{BINANCE_CLIENT_ID, BINANCE_VENUE},
-    },
-    config::{BinanceDataClientConfig, BinanceSpotMarketDataMode},
-    data_types::BinanceSpotTicker,
-    spot::{
-        BinanceSpotDataClient,
-        sbe::{
-            generated::symbol_status::SymbolStatus,
-            spot::{SBE_SCHEMA_ID, SBE_SCHEMA_VERSION},
-            stream::{STREAM_SCHEMA_ID, template_id},
-        },
-    },
+    routing::{get, post},
 };
 use nautilus_common::{
     clients::DataClient,
@@ -59,12 +44,15 @@ use nautilus_common::{
     messages::{
         DataEvent, SystemEvent,
         data::{
-            DataResponse, RequestBars, RequestBookSnapshot, RequestCustomData, RequestTrades,
+            DataResponse, RequestBars, RequestBookSnapshot, RequestCustomData, RequestInstrument,
+            RequestInstruments, RequestTrades,
             subscribe::{
-                SubscribeBars, SubscribeBookDeltas, SubscribeCustomData, SubscribeQuotes,
-                SubscribeTrades,
+                SubscribeBars, SubscribeBookDeltas, SubscribeBookDepth, SubscribeCustomData,
+                SubscribeQuotes, SubscribeTrades,
             },
-            unsubscribe::{UnsubscribeBookDeltas, UnsubscribeQuotes, UnsubscribeTrades},
+            unsubscribe::{
+                UnsubscribeBookDeltas, UnsubscribeBookDepth, UnsubscribeQuotes, UnsubscribeTrades,
+            },
         },
         system::SocketState,
     },
@@ -86,6 +74,26 @@ use parking_lot::Mutex;
 use rstest::rstest;
 use rust_decimal_macros::dec;
 use serde_json::json;
+
+use crate::{
+    common::{
+        bar::BinanceBar,
+        consts::{BINANCE_CLIENT_ID, BINANCE_VENUE},
+        enums::BinanceEnvironment,
+        testing::{advance_instrument_clock, publish_instrument_snapshots, spawn_instrument_timer},
+    },
+    config::{BinanceDataClientConfig, BinanceSpotMarketDataMode},
+    data_types::BinanceSpotTicker,
+    spot::{
+        BinanceSpotDataClient,
+        http::client::BinanceRawSpotHttpClient,
+        sbe::{
+            generated::symbol_status::SymbolStatus,
+            spot::{SBE_SCHEMA_ID, SBE_SCHEMA_VERSION},
+            stream::{STREAM_SCHEMA_ID, template_id},
+        },
+    },
+};
 
 const TEST_API_KEY: &str = "test-api-key";
 const TEST_API_SECRET: &str = "MC4CAQAwBQYDK2VwBCIEIJ1hsZ3v/VpguoRK9JLsLMREScVpezJpGXA7rAMcrn9g";
@@ -109,6 +117,7 @@ struct DataTestServerConfig {
     depth_diff_delay: Duration,
     depth_snapshot_last_update_ids: Vec<i64>,
     depth_requests: Arc<AtomicUsize>,
+    depth_request_times: Arc<Mutex<Vec<tokio::time::Instant>>>,
     json_ws_streams: bool,
     reconnect_signals_remaining: Arc<AtomicUsize>,
     subscriptions: Arc<Mutex<Vec<Vec<String>>>>,
@@ -129,6 +138,7 @@ impl Default for DataTestServerConfig {
             depth_diff_delay: Duration::from_millis(50),
             depth_snapshot_last_update_ids: vec![100],
             depth_requests: Arc::new(AtomicUsize::new(0)),
+            depth_request_times: Arc::default(),
             json_ws_streams: false,
             reconnect_signals_remaining: Arc::new(AtomicUsize::new(0)),
             subscriptions: Arc::new(Mutex::new(Vec::new())),
@@ -141,7 +151,7 @@ impl Default for DataTestServerConfig {
 }
 
 fn create_sbe_header(block_length: u16, template_id: u16) -> [u8; 8] {
-    let mut header = [0u8; 8];
+    let mut header = [0_u8; 8];
     header[0..2].copy_from_slice(&block_length.to_le_bytes());
     header[2..4].copy_from_slice(&template_id.to_le_bytes());
     header[4..6].copy_from_slice(&SBE_SCHEMA_ID.to_le_bytes());
@@ -150,7 +160,7 @@ fn create_sbe_header(block_length: u16, template_id: u16) -> [u8; 8] {
 }
 
 fn create_group_header(block_length: u16, count: u32) -> [u8; 6] {
-    let mut header = [0u8; 6];
+    let mut header = [0_u8; 6];
     header[0..2].copy_from_slice(&block_length.to_le_bytes());
     header[2..6].copy_from_slice(&count.to_le_bytes());
     header
@@ -175,8 +185,8 @@ fn build_depth_response(last_update_id: i64, bids: &[(i64, i64)], asks: &[(i64, 
     let mut buf = Vec::new();
     buf.extend_from_slice(&header);
     buf.extend_from_slice(&last_update_id.to_le_bytes());
-    buf.push((-2i8) as u8);
-    buf.push((-5i8) as u8);
+    buf.push((-2_i8) as u8);
+    buf.push((-5_i8) as u8);
 
     buf.extend_from_slice(&create_group_header(16, bids.len() as u32));
     for (price, qty) in bids {
@@ -238,7 +248,7 @@ fn build_klines_response(close_time_us: i64, span_us: i64) -> Vec<u8> {
 
 fn build_sbe_price_filter(exponent: i8, min_price: i64, max_price: i64, tick_size: i64) -> Vec<u8> {
     let mut buf = Vec::new();
-    buf.extend_from_slice(&25u16.to_le_bytes());
+    buf.extend_from_slice(&25_u16.to_le_bytes());
     buf.extend_from_slice(&PRICE_FILTER_TEMPLATE_ID.to_le_bytes());
     buf.extend_from_slice(&SBE_SCHEMA_ID.to_le_bytes());
     buf.extend_from_slice(&SBE_SCHEMA_VERSION.to_le_bytes());
@@ -251,7 +261,7 @@ fn build_sbe_price_filter(exponent: i8, min_price: i64, max_price: i64, tick_siz
 
 fn build_sbe_lot_size_filter(exponent: i8, min_qty: i64, max_qty: i64, step_size: i64) -> Vec<u8> {
     let mut buf = Vec::new();
-    buf.extend_from_slice(&25u16.to_le_bytes());
+    buf.extend_from_slice(&25_u16.to_le_bytes());
     buf.extend_from_slice(&LOT_SIZE_FILTER_TEMPLATE_ID.to_le_bytes());
     buf.extend_from_slice(&SBE_SCHEMA_ID.to_le_bytes());
     buf.extend_from_slice(&SBE_SCHEMA_VERSION.to_le_bytes());
@@ -285,7 +295,7 @@ fn build_exchange_info_response(symbols: &[(&str, &str, &str, SymbolStatus)]) ->
         buf.push(8); // quote_asset_precision
         buf.push(8); // base_commission_precision
         buf.push(8); // quote_commission_precision
-        buf.extend_from_slice(&0b0000_0111u16.to_le_bytes()); // order_types
+        buf.extend_from_slice(&0b0000_0111_u16.to_le_bytes()); // order_types
         buf.push(1); // iceberg_allowed
         buf.push(1); // oco_allowed
         buf.push(0); // oto_allowed
@@ -326,23 +336,23 @@ fn sbe_response(body: Vec<u8>) -> impl IntoResponse {
 }
 
 fn build_sbe_trades_stream_event(symbol: &str) -> Vec<u8> {
-    let trade_block_len = 25u16;
-    let num_trades = 1usize;
+    let trade_block_len = 25_u16;
+    let num_trades = 1_usize;
     let body_size = 18 + 6 + (num_trades * trade_block_len as usize) + 1 + symbol.len();
-    let mut buf = vec![0u8; 8 + body_size];
+    let mut buf = vec![0_u8; 8 + body_size];
 
     // Header (stream schema)
-    buf[0..2].copy_from_slice(&18u16.to_le_bytes()); // block_length
+    buf[0..2].copy_from_slice(&18_u16.to_le_bytes()); // block_length
     buf[2..4].copy_from_slice(&template_id::TRADES_STREAM_EVENT.to_le_bytes());
     buf[4..6].copy_from_slice(&STREAM_SCHEMA_ID.to_le_bytes());
-    buf[6..8].copy_from_slice(&0u16.to_le_bytes()); // version
+    buf[6..8].copy_from_slice(&0_u16.to_le_bytes()); // version
 
     // Body
     let body = &mut buf[8..];
-    body[0..8].copy_from_slice(&1_000_000i64.to_le_bytes()); // event_time_us
-    body[8..16].copy_from_slice(&1_000_001i64.to_le_bytes()); // transact_time_us
-    body[16] = (-2i8) as u8; // price_exponent
-    body[17] = (-8i8) as u8; // qty_exponent
+    body[0..8].copy_from_slice(&1_000_000_i64.to_le_bytes()); // event_time_us
+    body[8..16].copy_from_slice(&1_000_001_i64.to_le_bytes()); // transact_time_us
+    body[16] = (-2_i8) as u8; // price_exponent
+    body[17] = (-8_i8) as u8; // qty_exponent
 
     // Group header (trades)
     body[18..20].copy_from_slice(&trade_block_len.to_le_bytes());
@@ -350,9 +360,9 @@ fn build_sbe_trades_stream_event(symbol: &str) -> Vec<u8> {
 
     // Trade entry
     let offset = 24;
-    body[offset..offset + 8].copy_from_slice(&1i64.to_le_bytes()); // id
-    body[offset + 8..offset + 16].copy_from_slice(&4_200_000i64.to_le_bytes()); // price
-    body[offset + 16..offset + 24].copy_from_slice(&100_000_000i64.to_le_bytes()); // qty
+    body[offset..offset + 8].copy_from_slice(&1_i64.to_le_bytes()); // id
+    body[offset + 8..offset + 16].copy_from_slice(&4_200_000_i64.to_le_bytes()); // price
+    body[offset + 16..offset + 24].copy_from_slice(&100_000_000_i64.to_le_bytes()); // qty
     body[offset + 24] = 1; // is_buyer_maker
 
     // Symbol varString8
@@ -364,9 +374,9 @@ fn build_sbe_trades_stream_event(symbol: &str) -> Vec<u8> {
 }
 
 fn build_sbe_depth_snapshot_stream_event(symbol: &str) -> Vec<u8> {
-    let level_block_len = 16u16; // price i64 + qty i64
-    let num_bids = 2u16;
-    let num_asks = 2u16;
+    let level_block_len = 16_u16; // price i64 + qty i64
+    let num_bids = 2_u16;
+    let num_asks = 2_u16;
 
     // Body: 18 fixed + 2 group headers (4 bytes each, u16+u16) + levels + symbol var
     let body_size = 18
@@ -376,20 +386,20 @@ fn build_sbe_depth_snapshot_stream_event(symbol: &str) -> Vec<u8> {
         + (num_asks as usize * level_block_len as usize)
         + 1
         + symbol.len();
-    let mut buf = vec![0u8; 8 + body_size];
+    let mut buf = vec![0_u8; 8 + body_size];
 
     // Header (stream schema)
-    buf[0..2].copy_from_slice(&18u16.to_le_bytes()); // block_length
+    buf[0..2].copy_from_slice(&18_u16.to_le_bytes()); // block_length
     buf[2..4].copy_from_slice(&template_id::DEPTH_SNAPSHOT_STREAM_EVENT.to_le_bytes());
     buf[4..6].copy_from_slice(&STREAM_SCHEMA_ID.to_le_bytes());
-    buf[6..8].copy_from_slice(&0u16.to_le_bytes()); // version
+    buf[6..8].copy_from_slice(&0_u16.to_le_bytes()); // version
 
     // Body
     let body = &mut buf[8..];
-    body[0..8].copy_from_slice(&1_000_000i64.to_le_bytes()); // event_time_us
-    body[8..16].copy_from_slice(&99999i64.to_le_bytes()); // book_update_id
-    body[16] = (-2i8) as u8; // price_exponent
-    body[17] = (-8i8) as u8; // qty_exponent
+    body[0..8].copy_from_slice(&1_000_000_i64.to_le_bytes()); // event_time_us
+    body[8..16].copy_from_slice(&99999_i64.to_le_bytes()); // book_update_id
+    body[16] = (-2_i8) as u8; // price_exponent
+    body[17] = (-8_i8) as u8; // qty_exponent
 
     // Bids group header (u16 block_length + u16 num_in_group)
     let mut off = 18;
@@ -398,13 +408,13 @@ fn build_sbe_depth_snapshot_stream_event(symbol: &str) -> Vec<u8> {
     off += 4;
 
     // Bid 1: price 42000.00, qty 1.00000000
-    body[off..off + 8].copy_from_slice(&4_200_000i64.to_le_bytes());
-    body[off + 8..off + 16].copy_from_slice(&100_000_000i64.to_le_bytes());
+    body[off..off + 8].copy_from_slice(&4_200_000_i64.to_le_bytes());
+    body[off + 8..off + 16].copy_from_slice(&100_000_000_i64.to_le_bytes());
     off += level_block_len as usize;
 
     // Bid 2: price 41999.00, qty 2.00000000
-    body[off..off + 8].copy_from_slice(&4_199_900i64.to_le_bytes());
-    body[off + 8..off + 16].copy_from_slice(&200_000_000i64.to_le_bytes());
+    body[off..off + 8].copy_from_slice(&4_199_900_i64.to_le_bytes());
+    body[off + 8..off + 16].copy_from_slice(&200_000_000_i64.to_le_bytes());
     off += level_block_len as usize;
 
     // Asks group header
@@ -413,13 +423,13 @@ fn build_sbe_depth_snapshot_stream_event(symbol: &str) -> Vec<u8> {
     off += 4;
 
     // Ask 1: price 42001.00, qty 0.50000000
-    body[off..off + 8].copy_from_slice(&4_200_100i64.to_le_bytes());
-    body[off + 8..off + 16].copy_from_slice(&50_000_000i64.to_le_bytes());
+    body[off..off + 8].copy_from_slice(&4_200_100_i64.to_le_bytes());
+    body[off + 8..off + 16].copy_from_slice(&50_000_000_i64.to_le_bytes());
     off += level_block_len as usize;
 
     // Ask 2: price 42002.00, qty 1.50000000
-    body[off..off + 8].copy_from_slice(&4_200_200i64.to_le_bytes());
-    body[off + 8..off + 16].copy_from_slice(&150_000_000i64.to_le_bytes());
+    body[off..off + 8].copy_from_slice(&4_200_200_i64.to_le_bytes());
+    body[off + 8..off + 16].copy_from_slice(&150_000_000_i64.to_le_bytes());
     off += level_block_len as usize;
 
     // Symbol varString8
@@ -434,31 +444,31 @@ fn build_sbe_depth_diff_stream_event(
     first_update_id: i64,
     last_update_id: i64,
 ) -> Vec<u8> {
-    let level_block_len = 16u16;
-    let num_bids = 1u16;
-    let num_asks = 0u16;
+    let level_block_len = 16_u16;
+    let num_bids = 1_u16;
+    let num_asks = 0_u16;
     let body_size = 26 + 4 + (num_bids as usize * level_block_len as usize) + 4 + 1 + symbol.len();
-    let mut buf = vec![0u8; 8 + body_size];
+    let mut buf = vec![0_u8; 8 + body_size];
 
-    buf[0..2].copy_from_slice(&26u16.to_le_bytes());
+    buf[0..2].copy_from_slice(&26_u16.to_le_bytes());
     buf[2..4].copy_from_slice(&template_id::DEPTH_DIFF_STREAM_EVENT.to_le_bytes());
     buf[4..6].copy_from_slice(&STREAM_SCHEMA_ID.to_le_bytes());
-    buf[6..8].copy_from_slice(&0u16.to_le_bytes());
+    buf[6..8].copy_from_slice(&0_u16.to_le_bytes());
 
     let body = &mut buf[8..];
-    body[0..8].copy_from_slice(&1_000_100i64.to_le_bytes());
+    body[0..8].copy_from_slice(&1_000_100_i64.to_le_bytes());
     body[8..16].copy_from_slice(&first_update_id.to_le_bytes());
     body[16..24].copy_from_slice(&last_update_id.to_le_bytes());
-    body[24] = (-2i8) as u8;
-    body[25] = (-5i8) as u8;
+    body[24] = (-2_i8) as u8;
+    body[25] = (-5_i8) as u8;
 
     let mut off = 26;
     body[off..off + 2].copy_from_slice(&level_block_len.to_le_bytes());
     body[off + 2..off + 4].copy_from_slice(&num_bids.to_le_bytes());
     off += 4;
 
-    body[off..off + 8].copy_from_slice(&4_199_900i64.to_le_bytes());
-    body[off + 8..off + 16].copy_from_slice(&125_000i64.to_le_bytes());
+    body[off..off + 8].copy_from_slice(&4_199_900_i64.to_le_bytes());
+    body[off + 8..off + 16].copy_from_slice(&125_000_i64.to_le_bytes());
     off += level_block_len as usize;
 
     body[off..off + 2].copy_from_slice(&level_block_len.to_le_bytes());
@@ -520,11 +530,11 @@ fn build_json_kline_stream_event(symbol: &str) -> String {
         "stream": format!("{}@kline_1s", symbol.to_lowercase()),
         "data": {
             "e": "kline",
-            "E": 1700000000999_i64,
+            "E": 1_700_000_000_999_i64,
             "s": symbol,
             "k": {
-                "t": 1700000000000_i64,
-                "T": 1700000000999_i64,
+                "t": 1_700_000_000_000_i64,
+                "T": 1_700_000_000_999_i64,
                 "s": symbol,
                 "i": "1s",
                 "f": 201,
@@ -550,7 +560,7 @@ fn build_json_ticker_stream_event(symbol: &str) -> String {
         "stream": format!("{}@ticker", symbol.to_lowercase()),
         "data": {
             "e": "24hrTicker",
-            "E": 1700000000999_i64,
+            "E": 1_700_000_000_999_i64,
             "s": symbol,
             "p": "100.01",
             "P": "0.25",
@@ -567,8 +577,8 @@ fn build_json_ticker_stream_event(symbol: &str) -> String {
             "l": "41500.00",
             "v": "1234.50000",
             "q": "51777172.50",
-            "O": 1699913600999_i64,
-            "C": 1700000000998_i64,
+            "O": 1_699_913_600_999_i64,
+            "C": 1_700_000_000_998_i64,
             "F": 301,
             "L": 399,
             "n": 99
@@ -579,24 +589,24 @@ fn build_json_ticker_stream_event(symbol: &str) -> String {
 
 fn build_sbe_best_bid_ask_stream_event(symbol: &str) -> Vec<u8> {
     let body_size = 50 + 1 + symbol.len();
-    let mut buf = vec![0u8; 8 + body_size];
+    let mut buf = vec![0_u8; 8 + body_size];
 
     // Header (stream schema)
-    buf[0..2].copy_from_slice(&50u16.to_le_bytes()); // block_length
+    buf[0..2].copy_from_slice(&50_u16.to_le_bytes()); // block_length
     buf[2..4].copy_from_slice(&template_id::BEST_BID_ASK_STREAM_EVENT.to_le_bytes());
     buf[4..6].copy_from_slice(&STREAM_SCHEMA_ID.to_le_bytes());
-    buf[6..8].copy_from_slice(&0u16.to_le_bytes()); // version
+    buf[6..8].copy_from_slice(&0_u16.to_le_bytes()); // version
 
     // Body
     let body = &mut buf[8..];
-    body[0..8].copy_from_slice(&1_000_000i64.to_le_bytes()); // event_time_us
-    body[8..16].copy_from_slice(&12345i64.to_le_bytes()); // book_update_id
-    body[16] = (-2i8) as u8; // price_exponent
-    body[17] = (-8i8) as u8; // qty_exponent
-    body[18..26].copy_from_slice(&4_200_000i64.to_le_bytes()); // bid_price
-    body[26..34].copy_from_slice(&100_000_000i64.to_le_bytes()); // bid_qty
-    body[34..42].copy_from_slice(&4_200_100i64.to_le_bytes()); // ask_price
-    body[42..50].copy_from_slice(&200_000_000i64.to_le_bytes()); // ask_qty
+    body[0..8].copy_from_slice(&1_000_000_i64.to_le_bytes()); // event_time_us
+    body[8..16].copy_from_slice(&12345_i64.to_le_bytes()); // book_update_id
+    body[16] = (-2_i8) as u8; // price_exponent
+    body[17] = (-8_i8) as u8; // qty_exponent
+    body[18..26].copy_from_slice(&4_200_000_i64.to_le_bytes()); // bid_price
+    body[26..34].copy_from_slice(&100_000_000_i64.to_le_bytes()); // bid_qty
+    body[34..42].copy_from_slice(&4_200_100_i64.to_le_bytes()); // ask_price
+    body[42..50].copy_from_slice(&200_000_000_i64.to_le_bytes()); // ask_qty
 
     // Symbol varString8
     body[50] = symbol.len() as u8;
@@ -635,13 +645,12 @@ async fn handle_ws_connection(mut socket: WebSocket, config: DataTestServerConfi
         let streams = parsed
             .get("params")
             .and_then(|p| p.as_array())
-            .map(|params| {
+            .map_or_default(|params| {
                 params
                     .iter()
                     .filter_map(|param| param.as_str().map(str::to_string))
                     .collect::<Vec<_>>()
-            })
-            .unwrap_or_default();
+            });
 
         if streams.is_empty() {
             continue;
@@ -736,6 +745,10 @@ async fn send_depth_diffs(socket: &mut WebSocket, config: &DataTestServerConfig,
 }
 
 async fn handle_depth(State(config): State<DataTestServerConfig>) -> Response {
+    config
+        .depth_request_times
+        .lock()
+        .push(tokio::time::Instant::now());
     let request = config.depth_requests.fetch_add(1, Ordering::Relaxed);
     let last_update_id = config
         .depth_snapshot_last_update_ids
@@ -813,6 +826,20 @@ fn create_data_test_router(config: DataTestServerConfig) -> Router {
             }),
         )
         .route("/api/v3/depth", get(handle_depth))
+        .route(
+            "/api/v3/cooldown",
+            post(|Query(query): Query<HashMap<String, String>>| async move {
+                if let Some(hold) = query.get("hold") {
+                    tokio::time::sleep(Duration::from_secs(hold.parse().unwrap())).await;
+                }
+
+                (
+                    StatusCode::TOO_MANY_REQUESTS,
+                    [("Retry-After", query["seconds"].clone())],
+                    json!({"code": -1003, "msg": "test cooldown"}).to_string(),
+                )
+            }),
+        )
         .route("/api/v3/aggTrades", get(handle_agg_trades))
         .route("/api/v3/klines", get(handle_klines))
         .route("/ws", get(handle_ws))
@@ -971,7 +998,7 @@ async fn test_client_creation() {
     let (client, _rx) = create_test_data_client(base_url_http, base_url_ws);
 
     assert_eq!(client.client_id(), *BINANCE_CLIENT_ID);
-    assert_eq!(client.venue(), Some(*BINANCE_VENUE));
+    assert_eq!(DataClient::venue(&client), Some(*BINANCE_VENUE));
     assert!(!client.is_connected());
 }
 
@@ -2065,9 +2092,9 @@ async fn test_request_book_snapshot_paces_requests_by_weight() {
     while rx.try_recv().is_ok() {}
     let instrument_id = InstrumentId::from("BTCUSDT.BINANCE");
 
-    // Each 5,000-level request weighs 250, so six spend the 1,500 burst and the seventh waits
-    // about 10s for weight to refill
-    for _ in 0..7 {
+    // The 600-weight burst admits two 250-weight snapshots; the next waits 15s for refill
+    let burst_requests = 2;
+    for _ in 0..=burst_requests {
         client
             .request_book_snapshot(RequestBookSnapshot::new(
                 instrument_id,
@@ -2082,7 +2109,95 @@ async fn test_request_book_snapshot_paces_requests_by_weight() {
 
     tokio::time::sleep(Duration::from_secs(1)).await;
 
-    assert_eq!(depth_requests.load(Ordering::Relaxed), 6);
+    assert_eq!(depth_requests.load(Ordering::Relaxed), burst_requests);
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_request_book_snapshot_waits_for_extended_cooldown() {
+    let config = DataTestServerConfig::default();
+    let times = config.depth_request_times.clone();
+    let addr = start_data_test_server_with_config(config).await;
+    let url = format!("http://{addr}");
+    let (mut client, mut rx) = create_test_data_client(url.clone(), format!("ws://{addr}/ws"));
+    client.connect().await.unwrap();
+
+    while rx.try_recv().is_ok() {}
+    let throttle = BinanceRawSpotHttpClient::new_with_json_responses(
+        BinanceEnvironment::Live,
+        Some("test-key".into()),
+        Some("test-secret".into()),
+        Some(url),
+        None,
+        None,
+        None,
+        true,
+    )
+    .unwrap();
+
+    let started = tokio::time::Instant::now();
+
+    // Exceed the initial burst; the pacing tests cover a full rolling minute with paused time
+    let request_count = 3;
+
+    let initial_and_queue = async {
+        let initial = throttle
+            .post_signed("cooldown", Some(&HashMap::from([("seconds", 11)])))
+            .await;
+
+        for _ in 0..request_count {
+            client
+                .request_book_snapshot(RequestBookSnapshot::new(
+                    InstrumentId::from("BTCUSDT.BINANCE"),
+                    Some(NonZeroUsize::new(5000).unwrap()),
+                    Some(*BINANCE_CLIENT_ID),
+                    UUID4::new(),
+                    UnixNanos::default(),
+                    None,
+                ))
+                .unwrap();
+        }
+
+        initial
+    };
+
+    let extension_params = HashMap::from([("seconds", 16), ("hold", 5)]);
+    let extension = throttle.post_signed("cooldown", Some(&extension_params));
+    let (initial, extension) = tokio::join!(initial_and_queue, extension);
+
+    let responses = tokio::time::timeout_at(started + Duration::from_secs(50), async {
+        let mut responses = 0;
+        while responses < request_count {
+            let event = rx.recv().await.expect("data channel closed");
+
+            if matches!(event, DataEvent::Response(DataResponse::Book(_))) {
+                responses += 1;
+            }
+        }
+
+        responses
+    })
+    .await
+    .expect("snapshots must complete after the extended cooldown");
+
+    let times = times.lock().clone();
+
+    assert!(initial.is_err());
+    assert!(extension.is_err());
+    assert_eq!(times.len(), request_count);
+    assert_eq!(responses, request_count);
+    assert!(
+        times
+            .iter()
+            .all(|time| *time >= started + Duration::from_secs(21))
+    );
+    assert_eq!(
+        times
+            .iter()
+            .filter(|time| **time < started + Duration::from_secs(30))
+            .count(),
+        2
+    );
 }
 
 #[rstest]
@@ -3063,6 +3178,305 @@ fn expected_l1_deltas(quote: QuoteTick, sequence: u64) -> OrderBookDeltas {
 }
 
 #[rstest]
+#[case::single(false, false)]
+#[case::bulk(true, false)]
+#[case::date_bounded(false, true)]
+#[tokio::test]
+async fn test_instrument_request_publication(#[case] bulk: bool, #[case] bounded: bool) {
+    let addr = start_data_test_server().await;
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    set_data_event_sender(tx);
+
+    let config = BinanceDataClientConfig {
+        base_url_http: Some(format!("http://{addr}")),
+        base_url_ws: Some(format!("ws://{addr}/ws")),
+        spot_market_data_mode: BinanceSpotMarketDataMode::Json,
+        instrument_status_poll_secs: 0,
+        update_instruments_interval_mins: 0,
+        ..Default::default()
+    };
+
+    let client = BinanceSpotDataClient::new(*BINANCE_CLIENT_ID, config).unwrap();
+    let id = InstrumentId::from("BTCUSDT.BINANCE");
+    let request_id = UUID4::new();
+    let end = bounded.then(|| "2025-01-01T00:00:00Z".parse().unwrap());
+
+    if bulk {
+        client
+            .request_instruments(RequestInstruments::new(
+                None,
+                end,
+                Some(*BINANCE_CLIENT_ID),
+                DataClient::venue(&client),
+                request_id,
+                UnixNanos::default(),
+                None,
+            ))
+            .unwrap();
+    } else {
+        client
+            .request_instrument(RequestInstrument::new(
+                id,
+                None,
+                end,
+                Some(*BINANCE_CLIENT_ID),
+                request_id,
+                UnixNanos::default(),
+                None,
+            ))
+            .unwrap();
+    }
+
+    let published = if bounded {
+        None
+    } else {
+        let Some(DataEvent::Data(Data::Instrument(instrument))) =
+            tokio::time::timeout(Duration::from_secs(2), rx.recv())
+                .await
+                .unwrap()
+        else {
+            panic!("expected instrument update before the response");
+        };
+
+        Some(instrument)
+    };
+
+    let returned = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+        .await
+        .unwrap();
+
+    let (correlation_id, returned) = match returned {
+        Some(DataEvent::Response(DataResponse::Instrument(response))) if !bulk => {
+            (response.correlation_id, response.data)
+        }
+        Some(DataEvent::Response(DataResponse::Instruments(response))) if bulk => (
+            response.correlation_id,
+            response
+                .data
+                .into_iter()
+                .find(|instrument| instrument.id() == id)
+                .unwrap(),
+        ),
+        other => panic!("expected instrument response, was {other:?}"),
+    };
+
+    assert_eq!(correlation_id, request_id);
+    assert_eq!(returned.id(), id);
+
+    if let Some(published) = published {
+        assert_eq!(published.id(), id);
+        assert_eq!(published.ts_init(), returned.ts_init());
+        assert_eq!(published.price_increment(), returned.price_increment());
+        assert_eq!(published.size_increment(), returned.size_increment());
+    }
+}
+
+#[rstest]
+#[case::single(false)]
+#[case::bulk(true)]
+#[tokio::test]
+async fn test_reset_cancels_in_flight_instrument_requests(#[case] bulk: bool) {
+    let (request_tx, mut requests) = tokio::sync::mpsc::unbounded_channel();
+
+    let addr = start_data_test_server_with_config(DataTestServerConfig {
+        exchange_info_requests: Some(request_tx),
+        ..Default::default()
+    })
+    .await;
+
+    let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
+    set_data_event_sender(sender);
+
+    let mut client = BinanceSpotDataClient::new(
+        *BINANCE_CLIENT_ID,
+        BinanceDataClientConfig {
+            base_url_http: Some(format!("http://{addr}")),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let request_id = UUID4::new();
+
+    if bulk {
+        client
+            .request_instruments(RequestInstruments::new(
+                None,
+                None,
+                Some(*BINANCE_CLIENT_ID),
+                DataClient::venue(&client),
+                request_id,
+                UnixNanos::default(),
+                None,
+            ))
+            .unwrap();
+    } else {
+        client
+            .request_instrument(RequestInstrument::new(
+                InstrumentId::from("BTCUSDT.BINANCE"),
+                None,
+                None,
+                Some(*BINANCE_CLIENT_ID),
+                request_id,
+                UnixNanos::default(),
+                None,
+            ))
+            .unwrap();
+    }
+
+    let blocked = tokio::time::timeout(Duration::from_secs(5), requests.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    client.reset().unwrap();
+    let _ = blocked.send(
+        sbe_response(build_exchange_info_response(&[(
+            "BTCUSDT",
+            "BTC",
+            "USDT",
+            SymbolStatus::Trading,
+        )]))
+        .into_response(),
+    );
+    client.disconnect().await.unwrap();
+
+    assert_eq!(
+        events.try_recv().unwrap_err(),
+        tokio::sync::mpsc::error::TryRecvError::Empty
+    );
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_refresh_retains_halted_symbol_after_explicit_instrument_request() {
+    let (request_tx, mut requests) = tokio::sync::mpsc::unbounded_channel();
+
+    let addr = start_data_test_server_with_config(DataTestServerConfig {
+        exchange_info_requests: Some(request_tx),
+        ..Default::default()
+    })
+    .await;
+
+    let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
+    set_data_event_sender(sender);
+
+    let mut client = BinanceSpotDataClient::new(
+        *BINANCE_CLIENT_ID,
+        BinanceDataClientConfig {
+            base_url_http: Some(format!("http://{addr}")),
+            base_url_ws: Some(format!("ws://{addr}/ws")),
+            spot_market_data_mode: BinanceSpotMarketDataMode::Json,
+            instrument_status_poll_secs: 0,
+            update_instruments_interval_mins: 0,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let response = |status| {
+        sbe_response(build_exchange_info_response(&[(
+            "BTCUSDT", "BTC", "USDT", status,
+        )]))
+        .into_response()
+    };
+
+    let serve_bootstrap = async {
+        let request = tokio::time::timeout(Duration::from_secs(5), requests.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        request.send(response(SymbolStatus::Trading)).unwrap();
+        requests
+    };
+
+    let (connected, mut requests) = tokio::join!(client.connect(), serve_bootstrap);
+    connected.unwrap();
+
+    let Some(DataEvent::Data(Data::Instrument(initial))) = events.recv().await else {
+        panic!("expected bootstrap instrument");
+    };
+
+    client.config.update_instruments_interval_mins = 1;
+    let mut timers = tokio::task::JoinSet::new();
+    spawn_instrument_timer(
+        &mut timers,
+        client.instrument_refresh(Some(AHashSet::new())).unwrap(),
+    )
+    .await;
+    advance_instrument_clock(Duration::from_secs(59)).await;
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), requests.recv())
+            .await
+            .is_err(),
+        "instrument refresh started before the configured minute elapsed",
+    );
+    advance_instrument_clock(Duration::from_secs(1)).await;
+
+    let first = tokio::time::timeout(Duration::from_secs(5), requests.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    first.send(response(SymbolStatus::Halt)).unwrap();
+    let event = tokio::time::timeout(Duration::from_secs(5), events.recv())
+        .await
+        .unwrap();
+
+    let Some(DataEvent::Data(Data::InstrumentStatus(halted))) = event else {
+        panic!("expected halt status, was {event:?}");
+    };
+
+    assert_eq!(halted.instrument_id, initial.id());
+    assert_eq!(halted.action, MarketStatusAction::Halt);
+
+    let request_id = UUID4::new();
+    client
+        .request_instruments(RequestInstruments::new(
+            None,
+            None,
+            Some(*BINANCE_CLIENT_ID),
+            DataClient::venue(&client),
+            request_id,
+            UnixNanos::default(),
+            None,
+        ))
+        .unwrap();
+    let explicit = tokio::time::timeout(Duration::from_secs(5), requests.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    explicit.send(response(SymbolStatus::Halt)).unwrap();
+    let event = tokio::time::timeout(Duration::from_secs(5), events.recv())
+        .await
+        .unwrap();
+
+    let Some(DataEvent::Response(DataResponse::Instruments(result))) = event else {
+        panic!("expected instruments response, was {event:?}");
+    };
+
+    assert_eq!(result.correlation_id, request_id);
+    assert!(result.data.is_empty());
+
+    advance_instrument_clock(Duration::from_secs(60)).await;
+    let next = tokio::time::timeout(Duration::from_secs(5), requests.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    next.send(response(SymbolStatus::Halt)).unwrap();
+    advance_instrument_clock(Duration::from_secs(60)).await;
+    let barrier = tokio::time::timeout(Duration::from_secs(5), requests.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        events.try_recv().unwrap_err(),
+        tokio::sync::mpsc::error::TryRecvError::Empty
+    );
+    client.reset().unwrap();
+    let _ = barrier.send(response(SymbolStatus::Halt));
+    client.disconnect().await.unwrap();
+}
+
+#[rstest]
 #[case::poll_first(true)]
 #[case::refresh_first(false)]
 #[tokio::test]
@@ -3082,8 +3496,8 @@ async fn test_instrument_status_updates_do_not_overlap(#[case] poll_first: bool)
         base_url_http: Some(format!("http://{addr}")),
         base_url_ws: Some(format!("ws://{addr}/ws")),
         spot_market_data_mode: BinanceSpotMarketDataMode::Json,
-        instrument_status_poll_secs: if poll_first { 1 } else { 2 },
-        instrument_refresh_interval_secs: if poll_first { 2 } else { 1 },
+        instrument_status_poll_secs: 0,
+        update_instruments_interval_mins: 0,
         ..Default::default()
     };
 
@@ -3103,63 +3517,88 @@ async fn test_instrument_status_updates_do_not_overlap(#[case] poll_first: bool)
     };
 
     let serve_initial = async {
-        for _ in 0..2 {
-            let request = tokio::time::timeout(Duration::from_secs(5), requests.recv())
-                .await
-                .unwrap()
-                .unwrap();
-            request.send(response("BTCUSDT", "BTC", false)).unwrap();
-        }
-    };
-
-    let (connected, ()) = tokio::join!(client.connect(), serve_initial);
-    connected.unwrap();
-
-    if !poll_first {
-        let catalog = tokio::time::timeout(Duration::from_secs(5), requests.recv())
+        let request = tokio::time::timeout(Duration::from_secs(5), requests.recv())
             .await
             .unwrap()
             .unwrap();
-        catalog.send(response("ETHUSDT", "ETH", false)).unwrap();
-    }
+        request.send(response("BTCUSDT", "BTC", false)).unwrap();
+    };
+
+    let mut previous_non_trading = None;
+    let refresh = BinanceSpotDataClient::refresh_instrument_cache(
+        &client.http_client,
+        &client.config.instrument_provider,
+        client.config.us,
+        &client.instruments,
+        &client.status_cache,
+        &client.instrument_update_lock,
+        (&client.instrument_publish_lock, &client.cancellation_token),
+        &client.ws_client,
+        &client.data_sender,
+        client.clock,
+        &mut previous_non_trading,
+    );
+    let (refreshed, ()) = tokio::join!(refresh, serve_initial);
+    refreshed.unwrap();
+
+    let poll_secs = if poll_first { 59 } else { 61 };
+    client.config.instrument_status_poll_secs = poll_secs;
+    client.config.update_instruments_interval_mins = 1;
+    let mut timers = tokio::task::JoinSet::new();
+    spawn_instrument_timer(&mut timers, client.instrument_status_poll().unwrap()).await;
+    spawn_instrument_timer(
+        &mut timers,
+        client.instrument_refresh(previous_non_trading).unwrap(),
+    )
+    .await;
+    advance_instrument_clock(Duration::from_secs(poll_secs.min(60))).await;
 
     let blocked = tokio::time::timeout(Duration::from_secs(5), requests.recv())
         .await
         .unwrap()
         .unwrap();
 
-    // Hold the older response through the other task's next scheduled update
-    let overlapping = tokio::time::timeout(Duration::from_millis(1500), requests.recv()).await;
-    assert!(overlapping.is_err(), "overlapping exchange info request");
+    let request_id = UUID4::new();
 
-    let (symbol, base) = if poll_first {
-        ("BTCUSDT", "BTC")
-    } else {
-        ("ETHUSDT", "ETH")
-    };
-
-    blocked.send(response(symbol, base, true)).unwrap();
-
-    if poll_first {
-        let catalog = tokio::time::timeout(Duration::from_secs(5), requests.recv())
-            .await
-            .unwrap()
+    if !poll_first {
+        client
+            .request_instruments(RequestInstruments::new(
+                None,
+                None,
+                Some(*BINANCE_CLIENT_ID),
+                DataClient::venue(&client),
+                request_id,
+                UnixNanos::default(),
+                None,
+            ))
             .unwrap();
-        catalog.send(response("ETHUSDT", "ETH", false)).unwrap();
     }
 
-    let status = tokio::time::timeout(Duration::from_secs(5), requests.recv())
-        .await
-        .unwrap()
-        .unwrap();
-    status.send(response("ETHUSDT", "ETH", false)).unwrap();
+    // Hold the older response through the other task's next scheduled update
+    advance_instrument_clock(Duration::from_secs(2)).await;
+    let overlapping = tokio::time::timeout(Duration::from_millis(100), requests.recv()).await;
+    assert!(overlapping.is_err(), "overlapping exchange info request");
 
-    // The next request proves that the preceding update has published its snapshot
-    let next = tokio::time::timeout(Duration::from_secs(5), requests.recv())
-        .await
-        .unwrap()
-        .unwrap();
-    next.send(response("ETHUSDT", "ETH", false)).unwrap();
+    blocked.send(response("BTCUSDT", "BTC", true)).unwrap();
+
+    let eth_snapshot = || response("ETHUSDT", "ETH", false);
+    publish_instrument_snapshots(
+        &mut requests,
+        &client.instrument_update_lock,
+        if poll_first { 1 } else { 2 },
+        eth_snapshot,
+    )
+    .await;
+
+    advance_instrument_clock(Duration::from_secs(62)).await;
+    publish_instrument_snapshots(
+        &mut requests,
+        &client.instrument_update_lock,
+        2,
+        eth_snapshot,
+    )
+    .await;
+
     tokio::select! {
         result = client.disconnect() => result.unwrap(),
         () = async {
@@ -3173,28 +3612,31 @@ async fn test_instrument_status_updates_do_not_overlap(#[case] poll_first: bool)
     let eth = InstrumentId::from("ETHUSDT.BINANCE");
     let mut statuses = Vec::new();
     let mut instruments = Vec::new();
+    let mut instrument_responses = Vec::new();
 
     while let Ok(event) = events.try_recv() {
         match event {
             DataEvent::Data(Data::InstrumentStatus(status)) => statuses.push(status),
             DataEvent::Data(Data::Instrument(instrument)) => instruments.push(instrument.id()),
+            DataEvent::Response(DataResponse::Instruments(response)) => {
+                instrument_responses.push((response.correlation_id, response.data[0].id()));
+            }
             _ => {}
         }
     }
 
-    let changes = if poll_first {
-        vec![
-            (btc, MarketStatusAction::Halt),
-            (eth, MarketStatusAction::Trading),
-            (btc, MarketStatusAction::NotAvailableForTrading),
-        ]
-    } else {
-        vec![
-            (eth, MarketStatusAction::Halt),
-            (btc, MarketStatusAction::NotAvailableForTrading),
-            (eth, MarketStatusAction::Trading),
-        ]
-    };
+    let mut changes = [
+        (btc, MarketStatusAction::Halt),
+        (eth, MarketStatusAction::Trading),
+        (btc, MarketStatusAction::NotAvailableForTrading),
+    ];
+
+    assert_eq!(statuses.len(), 3);
+
+    // The poll may remove BTC before the explicit request adds ETH to the instrument cache
+    if !poll_first && statuses[1].instrument_id == btc {
+        changes.swap(1, 2);
+    }
 
     let expected = changes
         .into_iter()
@@ -3214,11 +3656,18 @@ async fn test_instrument_status_updates_do_not_overlap(#[case] poll_first: bool)
         })
         .collect::<Vec<_>>();
 
-    assert_eq!(statuses.len(), 3);
     assert_eq!(statuses, expected);
     assert!(instruments.len() >= 2);
     assert_eq!(instruments[0], btc);
     assert!(instruments[1..].iter().all(|id| *id == eth));
+
+    let expected_responses = if poll_first {
+        vec![]
+    } else {
+        vec![(request_id, eth)]
+    };
+
+    assert_eq!(instrument_responses, expected_responses);
 }
 
 #[rstest]
@@ -3321,4 +3770,162 @@ async fn test_json_depth_update_speed_changes_after_unsubscribe() {
         vec![vec!["btcusdt@depth20@100ms"], vec!["btcusdt@depth20"]]
     );
     assert_eq!(*unsubscriptions.lock(), vec![vec!["btcusdt@depth20@100ms"]]);
+}
+
+#[rstest]
+#[case::depth_first(true)]
+#[case::deltas_first(false)]
+#[tokio::test]
+async fn test_subscribe_book_depth_shares_stream_with_deltas(
+    #[case] depth_first: bool,
+    #[values(false, true)] json: bool,
+) {
+    let config = DataTestServerConfig {
+        json_ws_streams: json,
+        ..Default::default()
+    };
+
+    let subscriptions = config.subscriptions.clone();
+    let unsubscriptions = config.unsubscriptions.clone();
+    let addr = start_data_test_server_with_config(config).await;
+
+    let (mut client, mut rx) = create_test_data_client_with_config(BinanceDataClientConfig {
+        base_url_http: Some(format!("http://{addr}")),
+        base_url_ws: Some(format!("ws://{addr}/ws")),
+        spot_market_data_mode: if json {
+            BinanceSpotMarketDataMode::Json
+        } else {
+            BinanceSpotMarketDataMode::Sbe
+        },
+        api_key: Some(TEST_API_KEY.into()),
+        api_secret: Some(TEST_API_SECRET.into()),
+        ..Default::default()
+    });
+
+    client.connect().await.unwrap();
+
+    while rx.try_recv().is_ok() {}
+    let instrument_id = InstrumentId::from("BTCUSDT.BINANCE");
+
+    let depth_cmd = SubscribeBookDepth::new(
+        instrument_id,
+        BookType::L2_MBP,
+        Some(*BINANCE_CLIENT_ID),
+        None,
+        UUID4::new(),
+        UnixNanos::default(),
+        NonZeroUsize::new(1),
+        false,
+        None,
+        None,
+    );
+    client.subscribe_book_depth(depth_cmd.clone()).unwrap();
+    client
+        .subscribe_book_deltas(SubscribeBookDeltas::new(
+            instrument_id,
+            BookType::L2_MBP,
+            Some(*BINANCE_CLIENT_ID),
+            None,
+            UUID4::new(),
+            UnixNanos::default(),
+            NonZeroUsize::new(20),
+            false,
+            None,
+            None,
+        ))
+        .unwrap();
+
+    if json {
+        let mut conflicting = depth_cmd;
+        conflicting.params = Some(Params::new([("update_speed".into(), json!(1000))].into()));
+        let error = client.subscribe_book_depth(conflicting).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "unsubscribe before changing Binance Spot book depth or update_speed"
+        );
+    }
+
+    let Data::BookDepth(depth) = recv_data(&mut rx, Duration::from_secs(5)).await.unwrap() else {
+        panic!("Expected native depth snapshot");
+    };
+
+    let Data::BookDeltas(deltas) = recv_data(&mut rx, Duration::from_secs(5)).await.unwrap() else {
+        panic!("Expected companion snapshot deltas");
+    };
+
+    let unsub_depth = UnsubscribeBookDepth::new(
+        instrument_id,
+        Some(*BINANCE_CLIENT_ID),
+        None,
+        UUID4::new(),
+        UnixNanos::default(),
+        None,
+        None,
+    );
+
+    let unsub_deltas = UnsubscribeBookDeltas::new(
+        instrument_id,
+        Some(*BINANCE_CLIENT_ID),
+        None,
+        UUID4::new(),
+        UnixNanos::default(),
+        None,
+        None,
+    );
+
+    let stream = if json {
+        "btcusdt@depth20@100ms"
+    } else {
+        "btcusdt@depth20"
+    };
+
+    if depth_first {
+        client.unsubscribe_book_depth(&unsub_depth).unwrap();
+    } else {
+        client.unsubscribe_book_deltas(&unsub_deltas).unwrap();
+    }
+
+    assert!(unsubscriptions.lock().is_empty());
+
+    if depth_first {
+        client.unsubscribe_book_deltas(&unsub_deltas).unwrap();
+    } else {
+        client.unsubscribe_book_depth(&unsub_depth).unwrap();
+    }
+
+    wait_until_async(
+        || async { !unsubscriptions.lock().is_empty() },
+        Duration::from_secs(5),
+    )
+    .await;
+
+    assert_eq!(depth.instrument_id, instrument_id);
+    assert_eq!(depth.bids.len(), 1);
+    assert_eq!(depth.asks.len(), 1);
+    assert_eq!(depth.bids[0].side, Some(OrderSide::Buy));
+    assert_eq!(depth.bids[0].price.as_decimal(), dec!(42000));
+    assert_eq!(depth.bids[0].size.as_decimal(), dec!(1));
+    assert_eq!(depth.bids[0].order_id, 0);
+    assert_eq!(depth.asks[0].side, Some(OrderSide::Sell));
+    assert_eq!(depth.asks[0].price.as_decimal(), dec!(42001));
+    assert_eq!(depth.asks[0].size.as_decimal(), dec!(0.5));
+    assert_eq!(depth.asks[0].order_id, 0);
+    assert_eq!(&depth.bid_counts[..], &[0]);
+    assert_eq!(&depth.ask_counts[..], &[0]);
+    assert_eq!(
+        depth.flags,
+        RecordFlag::F_SNAPSHOT as u8 | RecordFlag::F_LAST as u8
+    );
+    assert_eq!(depth.sequence, if json { 0 } else { 99999 });
+
+    if json {
+        assert_eq!(depth.ts_event, depth.ts_init);
+    } else {
+        assert_eq!(depth.ts_event, UnixNanos::from(1_000_000_000));
+    }
+
+    assert_eq!(depth.ts_init, deltas.ts_init);
+    assert_eq!(*subscriptions.lock(), vec![vec![stream.to_string()]]);
+    assert_eq!(*unsubscriptions.lock(), vec![vec![stream.to_string()]]);
+    client.disconnect().await.unwrap();
 }

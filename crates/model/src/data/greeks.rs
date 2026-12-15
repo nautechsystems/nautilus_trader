@@ -24,9 +24,9 @@ use std::{
 
 use implied_vol::{DefaultSpecialFn, ImpliedBlackVolatility, SpecialFn};
 use nautilus_core::{
-    UnixNanos,
+    DurationNanos, UnixNanos,
     correctness::{CorrectnessResult, check_equal_usize, check_predicate_true},
-    datetime::unix_nanos_to_iso8601,
+    datetime::{SECONDS_IN_DAY, unix_nanos_to_iso8601},
     math::{quadratic_interpolation, too_close_for_interpolation},
 };
 use serde::{Deserialize, Serialize};
@@ -41,9 +41,11 @@ use crate::{
     identifiers::InstrumentId,
 };
 
+/// Fixed 365-day year used for local option pricing and daily theta.
+pub const OPTION_PRICING_YEAR: DurationNanos = DurationNanos::from_days(365);
+
 const FRAC_SQRT_2_PI: f64 = f64::from_bits(0x3fd9_8845_33d4_3651);
-/// used to convert theta to per-calendar-day change when building `BlackScholesGreeksResult`.
-const THETA_DAILY_FACTOR: f64 = 1.0 / 365.25;
+const THETA_DAILY_FACTOR: f64 = SECONDS_IN_DAY as f64 / OPTION_PRICING_YEAR.as_secs_f64();
 /// Scale for vega to express as absolute percent change when building `BlackScholesGreeksResult`.
 const VEGA_PERCENT_FACTOR: f64 = 0.01;
 const RHO_PERCENT_FACTOR: f64 = 0.01;
@@ -62,12 +64,14 @@ pub enum OptionValuationError {
     Expired(InstrumentId),
     #[error("Local valuation of option spread {0} is unsupported")]
     UnsupportedSpread(InstrumentId),
+    #[error("Unsupported local option valuation convention for {0}: {1}")]
+    UnsupportedConvention(InstrumentId, &'static str),
 }
 
 /// Core option Greek sensitivity values (the 5 standard sensitivities).
 /// Designed as a composable building block embedded in all Greeks-carrying types.
 #[repr(C)]
-#[derive(Clone, Copy, Debug, PartialEq, PartialOrd, Default, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, PartialOrd, Serialize, Deserialize)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(module = "nautilus_trader.model", from_py_object)
@@ -398,6 +402,7 @@ pub fn imply_vol_and_greeks_checked(
     };
 
     let upper = if is_call { forward } else { k };
+
     if !forward.is_finite()
         || !forward_price.is_finite()
         || forward_price <= intrinsic
@@ -551,7 +556,7 @@ fn check_valuation_result(
 }
 
 #[repr(C)]
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(module = "nautilus_trader.model", from_py_object)
@@ -677,6 +682,7 @@ impl GreeksData {
 
 impl Deref for GreeksData {
     type Target = OptionGreekValues;
+
     fn deref(&self) -> &Self::Target {
         &self.greeks
     }
@@ -769,7 +775,7 @@ impl HasTsInit for GreeksData {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(module = "nautilus_trader.model", from_py_object)
@@ -817,6 +823,7 @@ impl PortfolioGreeks {
 
 impl Deref for PortfolioGreeks {
     type Target = OptionGreekValues;
+
     fn deref(&self) -> &Self::Target {
         &self.greeks
     }
@@ -909,7 +916,7 @@ impl HasGreeks for BlackScholesGreeksResult {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(module = "nautilus_trader.model", from_py_object)
@@ -1008,45 +1015,52 @@ impl HasTsInit for YieldCurve {
     }
 }
 
-impl CustomDataTrait for YieldCurve {
-    fn type_name(&self) -> &'static str {
-        Self::type_name_static()
-    }
+macro_rules! impl_greeks_custom_data {
+    ($($type:ident),+ $(,)?) => {
+        $(
+            impl CustomDataTrait for $type {
+                fn type_name(&self) -> &'static str {
+                    Self::type_name_static()
+                }
 
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
+                fn as_any(&self) -> &dyn Any {
+                    self
+                }
 
-    fn ts_event(&self) -> UnixNanos {
-        self.ts_event
-    }
+                fn ts_event(&self) -> UnixNanos {
+                    self.ts_event
+                }
 
-    fn to_json(&self) -> anyhow::Result<String> {
-        Ok(serde_json::to_string(self)?)
-    }
+                fn to_json(&self) -> anyhow::Result<String> {
+                    Ok(serde_json::to_string(self)?)
+                }
 
-    fn clone_arc(&self) -> Arc<dyn CustomDataTrait> {
-        Arc::new(self.clone())
-    }
+                fn clone_arc(&self) -> Arc<dyn CustomDataTrait> {
+                    Arc::new(self.clone())
+                }
 
-    fn eq_arc(&self, other: &dyn CustomDataTrait) -> bool {
-        other.as_any().downcast_ref::<Self>() == Some(self)
-    }
+                fn eq_arc(&self, other: &dyn CustomDataTrait) -> bool {
+                    other.as_any().downcast_ref::<Self>() == Some(self)
+                }
 
-    #[cfg(feature = "python")]
-    fn to_pyobject(&self, py: pyo3::Python<'_>) -> pyo3::PyResult<pyo3::Py<pyo3::PyAny>> {
-        crate::data::custom::clone_pyclass_to_pyobject(self, py)
-    }
+                #[cfg(feature = "python")]
+                fn to_pyobject(&self, py: pyo3::Python<'_>) -> pyo3::PyResult<pyo3::Py<pyo3::PyAny>> {
+                    crate::data::custom::clone_pyclass_to_pyobject(self, py)
+                }
 
-    fn type_name_static() -> &'static str {
-        "YieldCurve"
-    }
+                fn type_name_static() -> &'static str {
+                    stringify!($type)
+                }
 
-    fn from_json(value: serde_json::Value) -> anyhow::Result<Arc<dyn CustomDataTrait>> {
-        let parsed: Self = serde_json::from_value(value)?;
-        Ok(Arc::new(parsed))
-    }
+                fn from_json(value: serde_json::Value) -> anyhow::Result<Arc<dyn CustomDataTrait>> {
+                    let parsed: Self = serde_json::from_value(value)?;
+                    Ok(Arc::new(parsed))
+                }
+            }
+        )+
+    };
 }
+impl_greeks_custom_data!(GreeksData, PortfolioGreeks, YieldCurve);
 
 impl Default for YieldCurve {
     fn default() -> Self {
@@ -1065,7 +1079,12 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
-    use crate::identifiers::InstrumentId;
+    use crate::{
+        data::{CustomData, ensure_custom_data_json_registered},
+        identifiers::InstrumentId,
+    };
+
+    const JSON_ROUND_TRIP_VALUE: f64 = 51.248_178_375_505_404;
 
     fn create_test_greeks_data() -> GreeksData {
         GreeksData::new(
@@ -1152,6 +1171,7 @@ mod tests {
             itm_prob: 0.55,
             rho: 1.75,
         };
+
         let result2 = result1;
         let result3 = result1;
 
@@ -1171,6 +1191,7 @@ mod tests {
             itm_prob: 0.55,
             rho: 1.75,
         };
+
         let debug_str = format!("{result:?}");
 
         assert!(debug_str.contains("BlackScholesGreeksResult"));
@@ -1744,6 +1765,38 @@ mod tests {
     }
 
     #[rstest]
+    #[case::instrument(Arc::new(create_test_greeks_data()))]
+    #[case::portfolio(Arc::new(create_test_portfolio_greeks()))]
+    #[case::yield_curve(Arc::new(create_test_yield_curve()))]
+    #[case::instrument_precision(Arc::new(GreeksData {
+        price: JSON_ROUND_TRIP_VALUE,
+        ..create_test_greeks_data()
+    }))]
+    #[case::portfolio_precision(Arc::new(PortfolioGreeks {
+        pnl: JSON_ROUND_TRIP_VALUE,
+        ..create_test_portfolio_greeks()
+    }))]
+    #[case::yield_curve_precision(Arc::new(YieldCurve {
+        interest_rates: vec![JSON_ROUND_TRIP_VALUE],
+        tenors: vec![1.0],
+        ..create_test_yield_curve()
+    }))]
+    fn test_greeks_custom_data_envelope_round_trip(#[case] data: Arc<dyn CustomDataTrait>) {
+        ensure_custom_data_json_registered::<GreeksData>().unwrap();
+        ensure_custom_data_json_registered::<PortfolioGreeks>().unwrap();
+        ensure_custom_data_json_registered::<YieldCurve>().unwrap();
+        let original = CustomData::from_arc(data);
+        let encoded = serde_json::to_vec(&original).unwrap();
+        let restored = CustomData::from_json_bytes(&encoded).unwrap();
+
+        assert_eq!(restored, original);
+        assert_eq!(restored.data.ts_event(), original.data.ts_event());
+        assert_eq!(restored.ts_init(), original.ts_init());
+        assert!(restored.data.clone_arc().eq_arc(original.data.as_ref()));
+        assert!(!restored.data.eq_arc(&YieldCurve::default()));
+    }
+
+    #[rstest]
     fn test_black_scholes_greeks_extreme_values() {
         let s = 1000.0;
         let r = 0.1;
@@ -1818,6 +1871,30 @@ mod tests {
         assert_eq!(greeks.pnl, -150.0);
     }
 
+    #[rstest]
+    #[case(true, 10.450_583_572_185_565, -0.017_572_678_209_419_72)]
+    #[case(false, 5.573_526_022_256_971, -0.004_542_138_147_766_099)]
+    fn test_theta_per_calendar_day(
+        #[case] is_call: bool,
+        #[case] price: f64,
+        #[case] expected: f64,
+    ) {
+        let exact = black_scholes_greeks_exact(100.0, 0.05, 0.05, 0.2, is_call, 100.0, 1.0);
+        let fast = black_scholes_greeks(100.0, 0.05, 0.05, 0.2, is_call, 100.0, 1.0);
+        let implied = imply_vol_and_greeks(100.0, 0.05, 0.05, is_call, 100.0, 1.0, price);
+        let refined = refine_vol_and_greeks(100.0, 0.05, 0.05, is_call, 100.0, 1.0, price, 0.2);
+
+        assert!((exact.theta - expected).abs() < 1e-12);
+
+        for result in [fast, implied, refined] {
+            assert!(
+                (result.theta - expected).abs() < 5e-8,
+                "Expected daily theta {expected}, was {}",
+                result.theta
+            );
+        }
+    }
+
     // Original accuracy tests (keeping these as they are comprehensive)
     #[rstest]
     fn test_greeks_accuracy_call() {
@@ -1844,7 +1921,7 @@ mod tests {
         let theta_bnr = (black_scholes_greeks_exact(s, r, b, vol, is_call, k, t - eps).price
             - black_scholes_greeks_exact(s, r, b, vol, is_call, k, t + eps).price)
             / (2.0 * eps)
-            / 365.25;
+            / 365.0;
 
         // Tolerance relaxed due to differences between fast f32 implementation and exact finite difference approximations
         // Also accounts for differences in how b (cost of carry) is handled between implementations
@@ -1903,7 +1980,7 @@ mod tests {
         let theta_bnr = (black_scholes_greeks_exact(s, r, b, vol, is_call, k, t - eps).price
             - black_scholes_greeks_exact(s, r, b, vol, is_call, k, t + eps).price)
             / (2.0 * eps)
-            / 365.25;
+            / 365.0;
 
         // Tolerance relaxed due to differences between fast f32 implementation and exact finite difference approximations
         // Also accounts for differences in how b (cost of carry) is handled between implementations
@@ -2150,6 +2227,7 @@ mod tests {
         } else {
             8e-6 // Standard tolerance for normal/long expiry (~6.1 significant decimals)
         };
+
         let abs_tolerance = 1e-10; // Minimum absolute tolerance for near-zero values
 
         // Check relative error with seven significant decimal places
@@ -2170,6 +2248,7 @@ mod tests {
                 // Use relative tolerance
                 exact.abs().max(abs_tolerance) * rel_tolerance
             };
+
             let rel_diff = if exact.abs() > abs_tolerance {
                 abs_diff / exact.abs()
             } else {
@@ -2228,6 +2307,7 @@ mod tests {
         // Very short (0.01) or very long (2.0) expiry can make convergence more challenging
         // Deep ITM/OTM with very short expiry is especially problematic for imply_vol
         let vol_abs_tolerance = 1e-6;
+
         let vol_rel_tolerance = if is_deep_edge_case {
             // Deep ITM/OTM with very short expiry: imply_vol often fails, use very lenient tolerance
             2.0 // Very lenient to effectively skip when imply_vol fails for these edge cases
@@ -2342,6 +2422,7 @@ mod tests {
         let imply_vol_failed = implied_result.vol < 1e-6
             || (t < 0.1 && (implied_result.vol - target_vol).abs() / target_vol.max(1e-6) > 0.5)
             || is_deep_edge_case;
+
         let effective_greeks_tolerance = if imply_vol_failed || is_deep_edge_case {
             1.0 // Very lenient to effectively skip when imply_vol fails or for deep ITM/OTM edge cases
         } else {
@@ -2358,6 +2439,7 @@ mod tests {
             }
 
             let abs_diff = (refined - implied).abs();
+
             // If both values are very small, use absolute tolerance instead of relative
             // For deep ITM/OTM with short expiry, use more lenient absolute tolerance
             let small_value_threshold = if is_deep_edge_case { 1e-3 } else { 1e-6 };
@@ -2367,6 +2449,7 @@ mod tests {
                 } else {
                     abs_diff / implied.abs().max(greeks_abs_tolerance)
                 };
+
             // Gamma is more sensitive, use higher multiplier for it, especially for low vols and extreme expiry
             let gamma_multiplier = if (0.1..=1.5).contains(&t) {
                 // Normal expiry
@@ -2375,11 +2458,13 @@ mod tests {
                 // Extreme expiry: gamma is very sensitive
                 if target_vol <= 0.15 { 10.0 } else { 5.0 }
             };
+
             let tolerance = if is_gamma {
                 effective_greeks_tolerance * gamma_multiplier
             } else {
                 effective_greeks_tolerance
             };
+
             // For deep ITM/OTM with very short expiry and very small values, use absolute tolerance
             let max_allowed = if is_deep_edge_case && implied.abs() < 1e-3 {
                 2e-5 // Very lenient absolute tolerance for deep edge cases with small values

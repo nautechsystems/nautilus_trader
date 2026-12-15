@@ -19,7 +19,7 @@
 //! previously approved builder fee at zero so no fee can be charged.
 //!
 //! Prerequisites:
-//! - Set environment variable: HYPERLIQUID_PK (mainnet) or HYPERLIQUID_TESTNET_PK (testnet)
+//! - Set environment variable: `HYPERLIQUID_PK` (mainnet) or `HYPERLIQUID_TESTNET_PK` (testnet)
 //!
 //! Usage:
 //!     # Mainnet (interactive)

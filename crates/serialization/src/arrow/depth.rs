@@ -36,9 +36,9 @@ use nautilus_model::{
 use super::{
     DecodeDataFromRecordBatch, EMPTY_DEPTH_PRECISION, EncodingError, KEY_IDENTIFIER,
     decode_decimal_price, decode_decimal_quantity, decode_required_timestamp, decode_required_u8,
-    decode_required_u64, extract_column, fixed_decimal_data_type, identifier_array_from_display,
-    metadata_with_type_name, parse_metadata, price_decimal_array, price_raw_to_decimal,
-    quantity_decimal_array,
+    decode_required_u64, extract_column_by_name, fixed_decimal_data_type,
+    identifier_array_from_display, metadata_with_type_name, parse_metadata, price_decimal_array,
+    price_raw_to_decimal, quantity_decimal_array,
 };
 #[cfg(test)]
 use super::{KEY_INSTRUMENT_ID, KEY_PRICE_PRECISION, KEY_SIZE_PRECISION};
@@ -306,10 +306,13 @@ impl DecodeFromRecordBatch for OrderBookDepth {
         let (ask_list, ask_values, ask_prices, ask_sizes, ask_counts, ask_order_ids) =
             depth_side_values(&record_batch, "asks")?;
 
-        let flags = named_column::<UInt8Array>(&record_batch, "flags", DataType::UInt8)?;
-        let sequence = named_column::<UInt64Array>(&record_batch, "sequence", DataType::UInt64)?;
-        let ts_event = named_column::<UInt64Array>(&record_batch, "ts_event", DataType::UInt64)?;
-        let ts_init = named_column::<UInt64Array>(&record_batch, "ts_init", DataType::UInt64)?;
+        let flags = extract_column_by_name::<UInt8Array>(&record_batch, "flags", DataType::UInt8)?;
+        let sequence =
+            extract_column_by_name::<UInt64Array>(&record_batch, "sequence", DataType::UInt64)?;
+        let ts_event =
+            extract_column_by_name::<UInt64Array>(&record_batch, "ts_event", DataType::UInt64)?;
+        let ts_init =
+            extract_column_by_name::<UInt64Array>(&record_batch, "ts_init", DataType::UInt64)?;
 
         // Map record batch rows to vector of OrderBookDepth
         let result: Result<Vec<Self>, EncodingError> = (0..record_batch.num_rows())
@@ -404,15 +407,6 @@ impl DecodeFromRecordBatch for OrderBookDepth {
 
         result
     }
-}
-
-fn named_column<'a, T: Array + 'static>(
-    record_batch: &'a RecordBatch,
-    name: &'static str,
-    data_type: DataType,
-) -> Result<&'a T, EncodingError> {
-    let index = record_batch.schema().index_of(name)?;
-    extract_column::<T>(record_batch.columns(), name, index, data_type)
 }
 
 #[allow(clippy::type_complexity)]

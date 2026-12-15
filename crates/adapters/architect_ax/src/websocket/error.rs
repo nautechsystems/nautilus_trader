@@ -20,7 +20,7 @@ use thiserror::Error;
 use tokio_tungstenite::tungstenite;
 
 /// A typed error enumeration for the Ax WebSocket client.
-#[derive(Debug, Clone, Error)]
+#[derive(Clone, Debug, Error)]
 pub enum AxWsError {
     /// Failure to parse incoming message.
     #[error("Parsing error: {0}")]

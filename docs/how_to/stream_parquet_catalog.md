@@ -55,7 +55,7 @@ schedule. The default, `RotationConfig.no_rotation()`, seals files only for prom
 ```python
 from nautilus_trader.persistence import RotationConfig
 
-RotationConfig.size(1_073_741_824)
+RotationConfig.size(134_217_728)
 RotationConfig.interval(3_600_000_000_000)
 RotationConfig.scheduled_dates(
     86_400_000_000_000,
@@ -67,9 +67,36 @@ RotationConfig.scheduled_dates(
 `scheduled_dates` takes an interval duration in nanoseconds and a time of day in nanoseconds since
 midnight, in its IANA `timezone`, which defaults to `UTC`. Sizes and intervals must be positive.
 
-Rotation and interval-based promotion seal open Feather files and can split rows with the same `ts_init` across files.
-Unless the later rows are exact bar replays, promotion rejects the overlapping catalog interval and retains that source.
-Use no rotation and leave `promotion_interval_ms` unset when rows sharing a `ts_init` must stay in one file.
+Rotation follows the rows' `ts_init` rather than the wall clock. A file's first row sets its boundary:
+one interval after its `ts_init`, or the next scheduled time after it. The first row at or after the
+boundary opens the next file. Size rotation is deferred: a file that reaches its size limit stays open
+until a row with a later `ts_init` arrives, and that row opens the next file. A row whose `ts_init` is
+not later than the open file's latest row stays in that file whatever rotation is due, and rows
+written in one batch share one decision, so rotation never splits rows with the same `ts_init`.
+This holds only while each staged type's `ts_init` does not decrease, across all of its identifiers.
+Rotation compares a row with the open file alone, so a late row at or before a sealed file's last
+`ts_init` lands in a later file, which can then overlap the sealed file's interval and fail promotion.
+
+Feather replay, conversion, and promotion accept up to 256 MiB of stored data per file.
+The example rotates at 128 MiB to leave room for rows that extend the file past the rotation threshold.
+Use a smaller threshold if batches or groups sharing one `ts_init` can fill that headroom.
+
+Interval-based promotion follows `ts_init` as well. It seals each open file except the rows at the
+file's latest `ts_init`, which a later row can still share: they move to the next file and stay
+staged until a row with a later `ts_init` arrives or the writer closes, so rows sharing a `ts_init`
+reach the catalog together. If a file holds only the latest group, each promotion tick writes its
+buffered rows to disk and leaves the file open. The writer retains the latest rows that follow
+earlier rows in memory so promotion can move them. Once 10,000 such rows accumulate, they move
+to the next file at once and the file of earlier rows is sealed. This also holds only while
+each staged type's `ts_init` does not decrease: after a late row, promotion seals the whole file until
+a row with a later `ts_init` arrives. With `use_ts_event_for_ts_init=True`, the catalog orders rows
+by `ts_event`, which rows staged under different `ts_init` values can share, so promotion seals
+every open file whole.
+
+Close and explicit seals, such as the Rust `FeatherWriter::seal`, seal every open file, so a row
+written afterward with the same `ts_init` as a sealed file's last row starts the next file. Unless
+the later rows are exact bar replays, promotion rejects the overlapping catalog interval and sets
+that source aside.
 
 ## Understand query visibility
 
@@ -93,9 +120,10 @@ per instrument class. Rows of every identifier share their type's file and carry
 column, which promotion uses to write each identifier's catalog directory. Promotion then drops the
 column, so promoted files have the same schema as files written directly to the catalog.
 
-A flush appends the records buffered since the previous flush to the open file as one Arrow record
-batch, without starting a new file. Promotion first seals the open files, so each promotion takes the
-records written so far; it does not promise immediate catalog visibility. With no promotion interval,
+A flush appends the records buffered since the previous flush to the open file without starting a new
+file. Promotion first seals the open files, so each promotion takes the
+records written so far, apart from those interval promotion holds back; it does not promise immediate
+catalog visibility. With no promotion interval,
 records remain staged until close-time promotion or manual conversion. Queries see the records after
 promotion succeeds.
 
@@ -119,11 +147,30 @@ run staged for later conversion through `ParquetDataCatalog.convert_stream_to_da
 run's `environment`, such as `Environment.LIVE`, to convert a run outside the default backtest
 folder.
 
+Promotion sets aside a staged file whose rows overlap intervals already in the catalog: it renames
+the file to `.feather.refused`, numbering the name when an earlier refused file holds it, and later
+promotions skip it. The promotion that refuses a file fails and names it, and a writer starting on
+the run warns with every refused file. While a refused file remains, the run manifest records the
+run as `failed`, including when a writer reopens and closes the run. `read_live_run()` and
+`read_backtest()` still return the refused rows. When only the catalog's own files overlap, the
+staged file stays queued, so it promotes after the catalog is repaired. After resolving the overlap,
+remove the refused file's `.refused` suffix and restart the writer on the run, which promotes it. A
+running writer does not pick it up, and `ParquetDataCatalog.convert_stream_to_data()` stops at an
+earlier retained file the catalog already holds.
+
 A writer holds an exclusive lock on each `.feather.partial` file until it seals the file, so a
 crashed process leaves its open files unlocked. Recovery seals each unlocked regular partial file: it keeps
 the complete record batches, drops any bytes after them with a warning, and renames the file to
 `.feather`. It removes a partial file that has no complete record batch and leaves an empty one in
 place. A read error other than a write cut short leaves the file for a later recovery pass.
+
+To move a file's latest rows to the next file, promotion first copies them to a `.feather.held` file
+named after it, then cuts them off the file and makes the copy the next file before sealing the
+file. A crash in between leaves the copy, which recovery resolves together with its file: it removes
+the copy while the file still ends at the copied rows' `ts_init`, and otherwise recovers it as a
+`-held.feather` file of its own, so the rows reach the catalog once. A copy left empty, before any
+row reached it, stays in place and its file is sealed. Recovery leaves both files alone while
+another process holds either file.
 
 Recovery runs when a streaming writer starts on the run folder, and when
 `ParquetDataCatalog.read_backtest()`, `read_live_run()`, or `convert_stream_to_data()` reads the
@@ -150,6 +197,8 @@ Trailing CLEAR batches use the last preceding nonempty order batch's precision. 
 only CLEAR rows for an instrument, their zero precision stays unchanged. Raw price and size values
 stay unchanged; zero fields decode with the chosen precision, while an undefined price remains
 undefined at precision zero.
+
+Databento MBO CLEAR rows with an undefined price follow this rule, including CLEAR-only snapshots.
 
 The catalog requires disjoint closed `ts_init` intervals per identifier directory. For bars, promotion
 removes rows that exactly match all persisted rows at the same `ts_init`, including schema, precision

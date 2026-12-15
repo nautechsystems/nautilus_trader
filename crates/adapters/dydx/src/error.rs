@@ -219,7 +219,7 @@ impl DydxError {
     ///
     /// Benign cancel errors occur during overlapping cancel waves (common in grid MM):
     /// - code=19: Transaction already in mempool cache (duplicate tx bytes)
-    /// - code=9: Cancel already exists in memclob with >= GoodTilBlock
+    /// - code=9: Cancel already exists in memclob with >= `GoodTilBlock`
     /// - code=3006: Order to cancel does not exist (already filled/expired/cancelled)
     #[must_use]
     pub fn is_benign_cancel_error(&self) -> bool {
@@ -253,7 +253,7 @@ impl DydxError {
         }
     }
 
-    /// Returns true if this error is a definitive CheckTx rejection of the broadcast
+    /// Returns true if this error is a definitive `CheckTx` rejection of the broadcast
     /// transaction.
     ///
     /// `broadcast_tx` uses sync mode, so a `code=N` failure is the node's verdict:

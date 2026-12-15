@@ -212,10 +212,12 @@ impl Debug for OrderFilled {
             Some(position_id) => position_id.to_string(),
             None => "None".to_string(),
         };
+
         let commission_str = match self.commission {
             Some(commission) => commission.to_string(),
             None => "None".to_string(),
         };
+
         write!(
             f,
             "{}(\
@@ -470,6 +472,7 @@ impl OrderEvent for OrderFilled {
     fn ts_init(&self) -> UnixNanos {
         self.ts_init
     }
+
     fn causation_id(&self) -> Option<UUID4> {
         self.causation_id
     }
@@ -550,6 +553,7 @@ mod tests {
         let mut info = IndexMap::new();
         info.insert(Ustr::from("liquidation"), Ustr::from("true"));
         info.insert(Ustr::from("maker_order_id"), Ustr::from("ABC-123"));
+
         let original = OrderFilled {
             info: Some(info),
             ..order_filled
@@ -690,6 +694,7 @@ mod tests {
     #[rstest]
     fn test_order_filled_serialization_with_causation_id() {
         let causation_id = UUID4::new();
+
         let original = OrderFilled {
             causation_id: Some(causation_id),
             ..create_test_order_filled()

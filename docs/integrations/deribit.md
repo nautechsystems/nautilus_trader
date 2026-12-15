@@ -57,9 +57,12 @@ Read the Deribit documentation with this NautilusTrader integration guide.
 
 ## Product support
 
-Each client loads only the product families listed in its `product_types` configuration, once on connect.
-Neither client refreshes the instrument set afterwards, so restart the node to pick up newly listed
-instruments. On the data client, `auto_load_missing_instruments` instead fetches an uncached instrument on
+Each client loads the product families listed in its `product_types` configuration on connect, plus any
+`load_ids` those families did not already include. The data client then refreshes those product families
+every `update_instruments_interval_mins` and publishes the definitions, including new listings.
+A failed refresh keeps the cached definitions and retries at the next interval. The execution client
+applies published definitions for its `product_types`, `load_ids`, and instruments loaded from account
+activity. On the data client, `auto_load_missing_instruments` also fetches an uncached instrument on
 first subscribe. See [Lazy-load on subscribe](#lazy-load-on-subscribe).
 
 | Product type      | Data feed | Trading | Notes                                          |
@@ -131,6 +134,9 @@ Where:
 InstrumentId.from_str("BTC-25DEC26-100000-C.DERIBIT")
 ```
 
+The adapter sets `exercise_style` to `EUROPEAN` on every option, as the Deribit contract specification
+defines. `settlement_type` stays `None`; see [Options](../concepts/options.md).
+
 ### Spot
 
 Format: `{BaseCurrency}_{QuoteCurrency}`
@@ -143,6 +149,20 @@ Examples:
 ```python
 InstrumentId.from_str("BTC_USDC.DERIBIT")
 ```
+
+When present, Deribit's `is_cbe_routed` and `is_csr` flags are copied into instrument `info`.
+A spot pair is treated as routed to Coinbase Exchange if either key exists.
+The adapter rejects these features locally for routed pairs:
+
+- Order types other than `MARKET`, `LIMIT`, and `STOP_LIMIT`.
+- Time in force other than `GTC`, `IOC`, and `FOK`.
+- Stop-limit triggers other than `LAST_PRICE` or `DEFAULT`.
+- Reduce-only, iceberg, and contingent orders, including brackets.
+- Public trade and bar history requests and subscriptions.
+
+Post-only remains supported with `reject_post_only=true`. Order book data remains supported.
+Fills arrive through the user streams even when placement responses contain no trades.
+See the [Deribit JSON-RPC changelog](https://docs.deribit.com/changelogs/jsonrpc).
 
 ### Future combos
 
@@ -305,6 +325,9 @@ Live subscriptions are served from WebSocket channels. Historical requests go ov
 takes an `{interval}` resolves it through the `interval` subscription parameter and the default selection
 rules described under [Order book subscriptions](#order-book-subscriptions).
 
+The adapter rejects trade and bar subscriptions and history requests for [routed spot pairs](#spot).
+Order book data remains available.
+
 | Nautilus subscription | Deribit channel                                                           | Notes                                                                      |
 | --------------------- | ------------------------------------------------------------------------- | -------------------------------------------------------------------------- |
 | Instruments           | `instrument.state.{kind}.{currency}`                                      | `kind` and `currency` params both default to `any`.                        |
@@ -436,36 +459,82 @@ tick-by-tick book updates.
 
 ### Sequence gap recovery
 
-The adapter records the `change_id` of each non-grouped book message it applies and checks the
-`prev_change_id` of each incremental update against it. Grouped snapshots do not read or update this
-sequence state.
+The adapter tracks sequence by exact channel. For non-grouped channels, it checks each incremental
+update's `prev_change_id` against the last accepted `change_id` and drops deltas before the first
+snapshot. Grouped channels stream standalone snapshots that need no chain validation.
 
 When a gap is detected (a missed message), or a level in a book message fails conversion to `Price`
-or `Quantity` (for example, a value beyond their range), the adapter automatically:
+or `Quantity` (for example, a value beyond their range), the adapter drops that message and starts
+a bounded recovery. A valid snapshot can reseed the sequence and complete recovery before the first
+subscription replacement starts. When recovery replaces a subscription, the adapter:
 
-1. Drops that message, and every further delta for the affected instrument.
-2. Unsubscribes from that instrument's non-grouped book channels.
+1. Suppresses updates for the affected book until it accepts a fresh snapshot.
+2. Unsubscribes from the affected channel.
 3. Resubscribes once the unsubscribe is acknowledged, to obtain a fresh snapshot.
-4. Resumes normal processing once each resubscribed channel delivers a snapshot that converts,
+4. Resumes normal processing once the channel delivers a snapshot that converts,
    reseeding the sequence from it.
 
-During resync, the strategy will not receive stale or incomplete book updates. A user-initiated
-unsubscribe while a resync is pending cancels the resubscribe instead of reopening the channel.
+During recovery, the strategy will not receive stale or incomplete book updates. A user-initiated
+unsubscribe while a recovery runs cancels the recovery instead of reopening the channel. Recovery
+retries transient failures with backoff, then keeps retrying on a 1-15 minute ceiling until a fresh
+snapshot arrives. A rejected resubscribe retries within the budget for retryable venue codes
+and skips to the ceiling otherwise.
 
-A grouped book channel (`book.{instrument}.{group}.{depth}.{interval}`) sends a full snapshot every interval,
-so the adapter never resyncs it. It drops a snapshot that fails conversion. The next snapshot replaces the
-book.
+A replacement resubscribes only after the venue acknowledges the channel's unsubscribe. Until then,
+the attempt keeps the unsubscribe in flight and each retry re-sends it. Deribit echoes
+unsubscribed channels even when they were already gone, so a rejected resubscribe cannot stall
+later attempts waiting for an acknowledgement that never comes. Each replacement resubscribes at
+most once; a retrying attempt ignores late acknowledgements to earlier attempts.
 
-:::warning[Subscribe each instrument to one non-grouped book channel]
-`DeribitWebSocketClient::subscribe_book` can open non-grouped channels such as `book.{instrument}.raw`
-and `book.{instrument}.100ms`. These channels share one sequence and resync state per instrument.
-If a resync starts while one still awaits its initial snapshot, that channel can stay unsubscribed
-until the next reconnect. This warning does not apply to grouped depth subscriptions.
+The adapter polls book health every second. `book_snapshot_timeout_secs` (default 10) bounds each
+wait for an initial or post-reconnect snapshot, and each phase of a recovery replacement: the
+unsubscribe/resubscribe round trip, then the snapshot wait. One attempt can therefore take up to
+twice the timeout. `book_stale_threshold_secs` (default 120) recovers a book whose frames stop
+arriving, including a book still waiting for its subscribe acknowledgement. A zero value disables
+the corresponding timer; with both disabled, only sequence gaps and conversion failures start a
+recovery.
+
+A book on a quiet instrument legitimately goes minutes without frames, and each quiet spell longer
+than the stale threshold triggers an unsubscribe/resubscribe cycle. Set the threshold to zero to
+disable stale recovery when that churn is unwanted; gaps and snapshot timeouts still start a
+recovery.
+
+:::note[Non-grouped book intervals]
+`DeribitWebSocketClient::subscribe_book` and `subscribe` reject a second non-grouped interval for
+the same instrument on one connection. A conflicting call sends no subscription requests.
+
+To switch intervals, release all subscriptions to the old interval before subscribing to the new
+one. Once the release takes effect, the client drops frames from the old channel. The new channel
+starts with its own snapshot, which can have a lower sequence or an earlier timestamp than the last
+update from the old interval.
+
+Grouped channels, including depth subscriptions, are outside this limit and recover independently.
+The data client uses a non-grouped channel for `raw` deltas and grouped channels for other intervals.
 :::
 
 The adapter logs a warning and skips a malformed level, including a value that does not parse as a
 decimal. A level whose amount rounds to zero at the instrument's size precision is treated as
 absent: snapshots skip it, incremental updates delete it, and the adapter logs a warning.
+
+### Live recovery validation
+
+The `deribit-book-stress` harness replays Deribit's public mainnet grouped feeds
+(`book.BTC-PERPETUAL.none.10.100ms` and `book.ETH-PERPETUAL.none.10.100ms`) through a
+fault-injecting relay and compares every emitted snapshot batch with its raw venue frame. It reads
+mainnet because testnet books outside ETH-PERPETUAL sit silent for minutes, so absence faults are
+untestable there. The harness subscribes read-only public channels and places no orders.
+
+```bash
+bash scripts/strip-adapter-env.bash -- cargo test -p nautilus-deribit --features examples --test deribit-book-stress -- --scenario churn --timeout 10
+bash scripts/strip-adapter-env.bash -- cargo test -p nautilus-deribit --features examples --test deribit-book-stress -- --scenario initial --timeout 10
+bash scripts/strip-adapter-env.bash -- cargo test -p nautilus-deribit --features examples --test deribit-book-stress -- --scenario disabled --timeout 0
+bash scripts/strip-adapter-env.bash -- cargo test -p nautilus-deribit --features examples --test deribit-book-stress -- --scenario edges --timeout 2
+```
+
+Raw-channel sequencing and gap recovery are covered by the mock-based conformance test
+`test_book_gap_recovery_emits_valid_stream`, which drives a gap through the shared recovery runner
+and checks the emitted stream with `BookStreamChecker`. Authenticated raw legs need testnet
+credentials and continuous flow, so the live harness does not cover them.
 
 ## Funding rates
 
@@ -546,14 +615,23 @@ self.subscribe_data(
 
 ## Orders capability
 
+An order's instrument must be loaded by the execution client.
 The adapter validates order parameters and queues `OrderSubmitted` before sending an order.
-If validation or event queuing fails, the adapter returns an error without sending the order.
-The execution engine handles that error as `OrderDenied`.
+For an unsupported order type, the adapter queues `OrderDenied` with `UNSUPPORTED_ORDER_TYPE`
+and returns `Ok(())` without sending the order. If any other validation fails or the adapter
+cannot queue an event, it returns an error without sending the order. The execution engine
+handles that error as `OrderDenied`.
 
-For order lists, the adapter validates every member and queues all `OrderSubmitted` events
-before sending any member. A validation or queuing failure prevents all venue requests for that list.
+For order lists, the adapter skips closed members. It validates the remaining members and queues
+all `OrderSubmitted` events before sending any member. A validation or queuing failure prevents
+all venue requests for that list. If the first validation failure is an unsupported order type,
+the adapter queues `OrderDenied` for each remaining member and returns `Ok(())` once all denials
+are queued. The offending member receives `UNSUPPORTED_ORDER_TYPE` and the other members receive
+`ORDER_LIST_DENIED`.
 
 Below are the order types, execution instructions, and time-in-force options supported on Deribit.
+Option combos accept only `LIMIT` orders. Routed spot pairs have the additional restrictions listed
+under [Spot](#spot).
 
 ### Order types
 
@@ -578,12 +656,12 @@ Below are the order types, execution instructions, and time-in-force options sup
 
 ### Time in force
 
-| Time in force | Supported | Notes                                                |
-| ------------- | --------- | ---------------------------------------------------- |
-| `GTC`         | ✓         | Good till canceled (`good_til_cancelled`).           |
-| `GTD`         | ✓         | Good till day. Expires at 8:00 UTC (`good_til_day`). |
-| `IOC`         | ✓         | Immediate or cancel (`immediate_or_cancel`).         |
-| `FOK`         | ✓         | Fill or kill (`fill_or_kill`).                       |
+| Time in force | Supported | Notes                                                   |
+| ------------- | --------- | ------------------------------------------------------- |
+| `GTC`         | ✓         | Good till canceled (`good_til_cancelled`).              |
+| `GTD`         | ✓         | Derivatives only; expires at 8:00 UTC (`good_til_day`). |
+| `IOC`         | ✓         | Immediate or cancel (`immediate_or_cancel`).            |
+| `FOK`         | ✓         | Fill or kill (`fill_or_kill`).                          |
 
 Deribit applies time in force to limit-style orders. The adapter omits `time_in_force`
 for `MARKET`, `STOP_MARKET`, and `MARKET_IF_TOUCHED` orders because Deribit rejects that
@@ -640,8 +718,9 @@ Deribit offers two post-only modes:
 2. **Reject mode**: Order is immediately rejected if it would cross the spread.
 
 The Nautilus adapter uses **reject mode** (`reject_post_only=true`) for deterministic behavior.
-If a post-only order would take liquidity, it is rejected with error code `11054`, and an `OrderRejected`
-event is emitted with the `due_post_only` flag set to `true`.
+The adapter emits `OrderRejected` with `due_post_only=true` for error code `11054` or an order result
+with `order_state="rejected"` and `reject_reason="post_only_reject"`. Other rejections set this flag to
+`false`. These rules also apply to rejections forwarded from Coinbase Exchange.
 
 This allows strategies to differentiate between:
 
@@ -665,9 +744,20 @@ This provides several advantages:
 - **Same price**: Keeps queue position.
 - **Increasing quantity or changing price**: Loses queue position (treated as new order).
 
-A modify command must carry the venue order ID and a price. If either is missing, the adapter rejects the
-command locally without reaching Deribit. Quantity is optional and falls back to the cached order's current
+A modify command must carry the venue order ID and a price. If either is missing, the adapter emits
+`OrderModifyDenied` without reaching Deribit. Quantity is optional and falls back to the cached order's current
 quantity.
+
+#### Speed bumps
+
+On affected instruments, a speed bump briefly holds an order that would match immediately.
+
+- Under Deribit's [December 8, 2026 JSON-RPC release](https://docs.deribit.com/changelogs/jsonrpc#release-08-12-2026),
+  Deribit refuses a modify during the hold with error `11030` (`other_reject`). The adapter emits
+  `OrderModifyRejected`. The order can still trade at its existing terms, and a fresh modify can succeed
+  after the hold ends. Deribit also uses `11030` for other refusals.
+- An order canceled during the hold can still fill when Deribit releases it. Deribit cancels any unfilled
+  remainder. The adapter routes fills received after `OrderCanceled` through reconciliation.
 
 ### Position management
 
@@ -682,6 +772,22 @@ The execution client subscribes to `user.orders`, `user.trades`, and `user.portf
 margin), not to Deribit's combined `user.changes` channel, so no position push reaches the adapter.
 Live position state is maintained by Nautilus from the fills on `user.trades`, and
 `private/get_positions` supplies the venue snapshot that reconciliation compares against.
+
+#### Option expiry
+
+While connected, the execution client checks for confirmed delivery of expired options with open
+positions every 30 seconds, independently of startup reconciliation.
+
+- Nautilus **closes positions** at the intrinsic payout when the signed delivery quantity matches
+  cached account exposure. On a mismatch, it logs a discrepancy and leaves positions open.
+- Nautilus calculates **realized PnL** from trades and commissions recorded through normal
+  execution and reconciliation, using the payout as the exit price. Missing offsetting trades can
+  skew PnL. Deribit includes delivery fees in account balance updates.
+- **Delivery polling** follows `load_ids`. Match `reconciliation_instrument_ids` to that list to
+  align both scopes. Nautilus logs missing position reports for unexpired options with cached
+  open positions.
+- Nautilus blocks **late fills** from updating positions until the settled position is purged from
+  the cache.
 
 ### Order querying
 
@@ -735,8 +841,8 @@ server-side checks.
 
 ### HTTP limits
 
-Every HTTP request consumes the global bucket and a per-method bucket keyed `deribit:{method}` that uses the
-global quota. If the JSON-RPC method belongs to the order or account category, it also consumes that bucket.
+Every HTTP request consumes the global bucket and a `deribit:{method}` bucket. Per-method buckets
+default to the global quota. Order and account methods also consume their category bucket.
 
 | Bucket / key       | Adapter bucket        | Notes                                                          |
 | ------------------ | --------------------- | -------------------------------------------------------------- |
@@ -794,6 +900,7 @@ The Nautilus adapter implements broad token bucket rate limiters configured as:
 - `DERIBIT_HTTP_REST_QUOTA`: 20 req/sec with 100 burst (global and per-method HTTP)
 - `DERIBIT_HTTP_ORDER_QUOTA`: 5 req/sec with 20 burst (matching-engine HTTP)
 - `DERIBIT_HTTP_ACCOUNT_QUOTA`: 5 req/sec with 5 burst (account HTTP)
+- `DERIBIT_HTTP_TRANSACTION_LOG_QUOTA`: 1 req/sec (`private/get_transaction_log`)
 - `DERIBIT_WS_ORDER_QUOTA`: 5 req/sec with 20 burst (matching-engine WebSocket)
 - `DERIBIT_WS_SUBSCRIPTION_QUOTA`: 3 req/sec with 10 burst (subscribe, unsubscribe, and other non-order requests)
 
@@ -804,6 +911,10 @@ For more details, see the
 Deribit returns error code `10028` (too_many_requests) when you exceed the allowed quota.
 Repeated violations may result in temporary throttling.
 :::
+
+When a retryable HTTP read carries `data.wait` or `Retry-After`, the next attempt waits at least
+the longer of those hints and the configured backoff. If that delay does not fit the remaining
+retry budget, the read returns the error without waiting.
 
 ## Connection management
 
@@ -888,12 +999,12 @@ Each API key on Deribit is assigned a default access scope, which defines the ma
 Configure appropriate permissions when
 [creating your API key](https://docs.deribit.com/articles/creating-api-key):
 
-| Scope              | Required For                           |
-| ------------------ | -------------------------------------- |
-| `account:read`     | Account information, portfolio data.   |
-| `trade:read`       | View orders and positions.             |
-| `trade:read_write` | Place, modify, and cancel orders.      |
-| `wallet:read`      | View balances and transaction history. |
+| Scope              | Required For                                                  |
+| ------------------ | ------------------------------------------------------------- |
+| `account:read`     | Account information, portfolio data, and the transaction log. |
+| `trade:read`       | View orders and positions.                                    |
+| `trade:read_write` | Place, modify, and cancel orders.                             |
+| `wallet:read`      | View wallet balances and wallet transaction history.          |
 
 **Recommended minimum for trading**: `account:read`, `trade:read_write`, `wallet:read`
 
@@ -957,17 +1068,20 @@ for the testnet through the testnet interface at [test.deribit.com](https://test
 | `max_retries`                      | `3`        | Maximum retry attempts for recoverable errors.                     |
 | `retry_delay_initial_ms`           | `1,000`    | Initial delay in milliseconds before retrying.                     |
 | `retry_delay_max_ms`               | `10,000`   | Maximum delay in milliseconds between retries.                     |
-| `heartbeat_interval_secs`          | `30`       | WebSocket heartbeat interval.                                      |
+| `heartbeat_interval_secs`          | `30`       | Interval (seconds) between WebSocket heartbeats.                   |
 | `auth_timeout_secs`                | `None`     | Seconds to await the WebSocket auth result; unset means 30.        |
-| `update_instruments_interval_mins` | `60`       | Accepted but not yet acted on; instruments load once on connect.   |
+| `update_instruments_interval_mins` | `60`       | Interval (minutes) between instrument refreshes. `0` disables it.  |
+| `book_snapshot_timeout_secs`       | `10`       | Snapshot wait bound in seconds; `0` disables it.                   |
+| `book_stale_threshold_secs`        | `120`      | Stale-feed threshold in seconds; `0` disables it.                  |
 | `auto_load_missing_instruments`    | `False`    | Lazy-load uncached instruments on subscribe.                       |
+| `load_ids`                         | `None`     | Extra instruments to load on connect. Empty or unset adds none.    |
 | `transport_backend`                | `Sockudo`  | WebSocket transport backend.                                       |
 
 #### Lazy-load on subscribe
 
 `subscribe_*` commands look up the instrument in the local cache before sending the WebSocket subscribe so the
 handler can parse the inbound frames. With `auto_load_missing_instruments = False` (the default), a
-subscription returns an error if its instrument was not preloaded by the configured `product_types`. It does
+subscription returns an error if its instrument was not preloaded by `product_types` or `load_ids`. It does
 not silently succeed and then drop subsequent frames at the handler.
 
 To load missing instruments on first subscribe, set `auto_load_missing_instruments = True`. The client fetches
@@ -991,11 +1105,37 @@ are logged and the WebSocket subscribe is skipped.
 | `retry_delay_initial_ms` | `1,000`    | Initial delay in milliseconds before retrying.                     |
 | `retry_delay_max_ms`     | `10,000`   | Maximum delay in milliseconds between retries.                     |
 | `auth_timeout_secs`      | `None`     | Seconds to await the WebSocket auth result; unset means 30.        |
+| `load_ids`               | `None`     | Reconciliation scope. Empty or unset means every instrument.       |
 | `transport_backend`      | `Sockudo`  | WebSocket transport backend.                                       |
 
 `transport_backend` selects between the `Sockudo` and `Tungstenite` WebSocket transports. The default is
 `Sockudo` when the `transport-sockudo` Cargo feature is enabled, as in published Python wheels. A Rust build
 without that feature defaults to `Tungstenite`.
+
+Set the same `load_ids` on the data and execution clients. A non-empty set is the only reconciliation
+scope: records for other instruments are omitted, including instruments `product_types` already loaded.
+With `load_ids` unset or empty, an unresolved open order or non-flat position fails the report request.
+An unresolved closed order or fill inside the request window fails a direct report request. A bounded
+mass-status query keeps the other reports and marks that history incomplete. An unbounded query does not.
+See [Bounded history safety](../concepts/execution/reconciliation.md#bounded-history-safety). Also set
+`reconciliation_instrument_ids` to the same set, or a continuous position check can treat an omitted
+position as flat.
+
+The execution client waits up to 10 seconds after emitting the initial account snapshot for the
+account to appear in the engine cache. Connect fails if the account is still missing. If the private
+WebSocket reconnects, a repeated connect waits for the replacement session to authenticate and
+confirm its order, trade, and portfolio subscriptions.
+
+During startup the execution client spends up to five seconds trying to load missing definitions for
+in-scope open orders and non-flat positions. It publishes the definitions it loads before
+reconciliation and logs failed lookups. Report generation uses the adapter's HTTP cache and does
+not fetch missing definitions.
+
+After a stop or reset, the next connect refetches `load_ids` omitted from the `product_types` queries,
+even if they are cached. A new connection after stop also reloads the instruments needed by current
+account activity. Reset clears the adapter's HTTP and WebSocket instrument caches only when
+disconnected. A connected client keeps its definitions to decode order and fill updates and
+republishes retained account definitions missing from the engine cache on the next connect.
 
 ### Production configuration
 

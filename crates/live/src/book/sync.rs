@@ -46,7 +46,7 @@ use super::{
 };
 
 /// Synchronization phase of one book.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BookPhase<P> {
     /// Subscribed and waiting for the first snapshot.
     Waiting,
@@ -256,7 +256,6 @@ impl<E: Clone, P> BookSync<E, P> {
         }
 
         let elapsed = now.checked_duration_since(self.last_update)?;
-
         if elapsed <= threshold {
             return None;
         }
@@ -447,7 +446,7 @@ mod tests {
         assert_eq!(owned, None);
     }
 
-    #[derive(Debug, Clone)]
+    #[derive(Clone, Debug)]
     enum Op {
         Subscribe { sending: bool },
         ConfirmSend,
@@ -479,10 +478,10 @@ mod tests {
             Just(Op::Reject),
             Just(Op::CancelRecovery),
             Just(Op::Reconnect),
-            (1u8..30).prop_map(Op::Arm),
+            (1_u8..30).prop_map(Op::Arm),
             Just(Op::Expire),
-            (0u8..30).prop_map(Op::Tick),
-            (1u8..30).prop_map(Op::Stale),
+            (0_u8..30).prop_map(Op::Tick),
+            (1_u8..30).prop_map(Op::Stale),
         ]
     }
 
@@ -524,7 +523,7 @@ mod tests {
             let mut now = Instant::now();
             let mut book = Book::new(now);
             let mut model = Model::default();
-            let mut position = 0u64;
+            let mut position = 0_u64;
             let mut last_accepted = now;
 
             for op in ops {

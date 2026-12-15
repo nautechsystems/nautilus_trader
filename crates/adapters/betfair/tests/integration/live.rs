@@ -13,7 +13,7 @@
 //  limitations under the License.
 // -------------------------------------------------------------------------------------------------
 
-//! End-to-end seam tests: ExecTester -> RiskEngine -> ExecutionEngine ->
+//! End-to-end seam tests: `ExecTester` -> `RiskEngine` -> `ExecutionEngine` ->
 //! `BetfairExecutionClient` -> mock venue -> `AsyncRunner` routing fork -> `Cache`.
 
 use std::{
@@ -32,10 +32,17 @@ use nautilus_betfair::common::consts::{
 use nautilus_common::{
     actor::DataActor,
     cache::Cache,
-    messages::execution::{GenerateOrderStatusReports, QueryOrder, TradingCommand},
+    messages::{
+        ExecutionEvent,
+        execution::{
+            ExecutionReport, GenerateFillReportsBuilder, GenerateOrderStatusReports, QueryOrder,
+            TradingCommand,
+        },
+    },
     msgbus::{self, MessagingSwitchboard},
 };
 use nautilus_core::{UUID4, UnixNanos};
+use nautilus_live::runner::AsyncRunner;
 use nautilus_model::{
     enums::{OrderStatus, PositionSide},
     events::OrderEventAny,
@@ -853,6 +860,164 @@ async fn modify_price_replace_stream_duplicates_do_not_change_order() {
         true,
     );
     harness::invariants::assert_own_book_consistent(&cache, &h.instrument_id());
+}
+
+#[rstest]
+#[case::known_owner(true)]
+#[case::venue_only(false)]
+#[tokio::test]
+async fn late_fill_for_replaced_bet_restores_purged_order(#[case] include_client_order_id: bool) {
+    let mut h = harness::Harness::build().await;
+    let instrument_id = h.instrument_id();
+    let order = harness::sell_limit_order(&instrument_id, "O-1");
+    let client_order_id = order.client_order_id();
+    let original_bet_id = VenueOrderId::from("228302937743");
+    let replacement_bet_id = VenueOrderId::from("240808766933");
+
+    h.submit_via_risk(&order);
+    assert!(
+        h.pump_until(DEADLINE, |cache| order_reached(
+            cache,
+            &order,
+            OrderStatus::Accepted
+        ))
+        .await
+    );
+    h.feeder
+        .feed("stream/ocm_harness_replace_cancel_partial_fill.json");
+    assert!(
+        h.pump_until(DEADLINE, |cache| order_reached(
+            cache,
+            &order,
+            OrderStatus::PartiallyFilled
+        ))
+        .await
+    );
+    h.modify_via_risk(&order, Some(Price::from("5")), None);
+    assert!(
+        h.pump_until(DEADLINE, |cache| {
+            cache.order(&client_order_id).unwrap().venue_order_id() == Some(replacement_bet_id)
+        })
+        .await
+    );
+
+    let mut cancel = load_json_fixture("stream/ocm_harness_cancel.json");
+    let bet = &mut cancel["oc"][0]["orc"][0]["uo"][0];
+    bet["id"] = Value::from(replacement_bet_id.as_str());
+    bet["p"] = Value::from(5);
+    bet["s"] = Value::from(8);
+    bet["sc"] = Value::from(8);
+    h.feeder.feed_frame(cancel);
+    assert!(
+        h.pump_until(DEADLINE, |cache| order_reached(
+            cache,
+            &order,
+            OrderStatus::Canceled
+        ))
+        .await
+    );
+
+    let original_trade_id = {
+        let mut cache = h.cache().borrow_mut();
+        let order = cache.order_owned(&client_order_id).unwrap();
+        assert_eq!(order.filled_qty(), Quantity::from("2"));
+        let trade_id = *order.trade_ids()[0];
+        cache.purge_order(client_order_id, false).unwrap();
+        assert_eq!(cache.client_order_id(&original_bet_id), None);
+        assert_eq!(cache.client_order_id(&replacement_bet_id), None);
+        assert!(!cache.order_exists(&client_order_id));
+        trade_id
+    };
+
+    let mut response =
+        load_json_fixture("rest/list_current_orders_harness_open.json")["result"].clone();
+    let bet = &mut response["currentOrders"][0];
+    bet.as_object_mut().unwrap().remove("customerOrderRef");
+    bet["status"] = Value::from("EXECUTION_COMPLETE");
+    bet["sizeMatched"] = Value::from(3);
+    bet["sizeRemaining"] = Value::from(0);
+    bet["sizeCancelled"] = Value::from(7);
+    bet["averagePriceMatched"] = Value::from(3);
+    bet["matchedDate"] = Value::from("2021-04-01T00:21:33.000Z");
+    h.mock_state
+        .betting_overrides
+        .lock()
+        .insert(METHOD_LIST_CURRENT_ORDERS.to_string(), response);
+
+    let command = GenerateFillReportsBuilder::default()
+        .ts_init(UnixNanos::default())
+        .instrument_id(Some(instrument_id))
+        .venue_order_id(Some(original_bet_id))
+        .build()
+        .unwrap();
+    let task = h
+        .exec_engine()
+        .borrow()
+        .get_client(&h.client_id())
+        .unwrap()
+        .generate_fill_reports_task(&command)
+        .unwrap();
+
+    nautilus_common::live::get_runtime()
+        .spawn(task.collection)
+        .await
+        .unwrap();
+    let reports = (task.finish)().unwrap();
+
+    let [report] = reports.as_slice() else {
+        panic!("expected one incremental fill report, received {reports:?}");
+    };
+
+    assert_eq!(report.client_order_id, Some(client_order_id));
+    assert_eq!(report.venue_order_id, original_bet_id);
+    assert_eq!(report.order_side, order.order_side());
+    assert_eq!(report.last_qty, Quantity::from("1"));
+
+    let mut report = report.clone();
+    if !include_client_order_id {
+        report.client_order_id = None;
+    }
+
+    for _ in 0..2 {
+        AsyncRunner::handle_exec_event(ExecutionEvent::Report(ExecutionReport::Fill(Box::new(
+            report.clone(),
+        ))));
+    }
+
+    let cache = h.cache().borrow();
+    let restored = cache.order(&client_order_id).unwrap();
+    assert_eq!(restored.strategy_id(), order.strategy_id());
+    assert_eq!(restored.status(), OrderStatus::Canceled);
+    assert_eq!(restored.filled_qty(), Quantity::from("3"));
+    assert_eq!(
+        restored.trade_ids(),
+        vec![&original_trade_id, &report.trade_id]
+    );
+    assert_eq!(restored.venue_order_id(), Some(replacement_bet_id));
+
+    let OrderEventAny::Filled(fill) = restored.last_event() else {
+        panic!("expected the restored order to end with the late fill");
+    };
+
+    assert_eq!(fill.venue_order_id, original_bet_id);
+    assert_eq!(
+        cache.client_order_id(&original_bet_id),
+        Some(&client_order_id)
+    );
+    assert_eq!(
+        cache.client_order_id(&replacement_bet_id),
+        Some(&client_order_id)
+    );
+    assert_eq!(cache.orders_total_count(None, None, None, None, None), 1);
+    let positions = cache.positions_open(None, Some(&instrument_id), None, None, None);
+
+    let [position] = positions.as_slice() else {
+        panic!("expected one open position, found {positions:?}");
+    };
+
+    assert_eq!(position.side, PositionSide::Short);
+    assert_eq!(position.quantity, Quantity::from("3"));
+    assert_eq!(position.event_count(), 2);
 }
 
 #[rstest]
@@ -1908,7 +2073,7 @@ async fn reconcile_applies_canceled_while_pending_cancel() {
 
     // Stage the missed cancel: the order is locally PendingCancel, but the live cancel
     // event is withheld (no OCM frame is fed).
-    h.mark_pending_cancel(&order);
+    h.mark_pending_cancel(&order, None);
     harness::invariants::assert_order_status(
         &h.cache().borrow(),
         &order.client_order_id(),
@@ -2481,7 +2646,7 @@ async fn non_reopened_void_survives_modify_and_reconnect(#[case] reduce_before_r
     let report = &mut replacement["instructionReports"][0];
     report["cancelInstructionReport"]["instruction"]["betId"] = Value::from(original_id.as_str());
     report["cancelInstructionReport"]["sizeCancelled"] = Value::from(4);
-    report["placeInstructionReport"]["instruction"]["selectionId"] = Value::from(123456789);
+    report["placeInstructionReport"]["instruction"]["selectionId"] = Value::from(123_456_789);
     report["placeInstructionReport"]["instruction"]["limitOrder"]["size"] = Value::from(4);
     report["placeInstructionReport"]["instruction"]["limitOrder"]["price"] = Value::from(5);
     h.mock_state

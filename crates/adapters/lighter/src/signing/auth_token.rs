@@ -15,12 +15,12 @@
 
 //! Lighter REST/WebSocket auth-token builder.
 //!
-//! The Lighter venue authenticates long-running clients against a Schnorr
-//! signature over an ASCII message describing `(deadline, account_index,
-//! api_key_index)`. The signed string is sent verbatim in the `Authorization`
-//! header and on the WebSocket subscribe handshake.
+//! Lighter authenticates clients with a signature over an ASCII message containing
+//! the deadline, account index, and API key index. The client sends the token in the
+//! `Authorization` header and in WebSocket subscription requests.
 //!
-//! Pipeline (matching the Go reference `ConstructAuthToken`):
+//! ECDSA signs the raw ASCII token message with EIP-191 and appends a 64-byte compact
+//! signature in lowercase hex. Schnorr uses the following pipeline:
 //!
 //! 1. Render `message = "{deadline}:{account_index}:{api_key_index}"`.
 //! 2. Split the ASCII bytes into 8-byte little-endian chunks, zero-padding the
@@ -32,32 +32,31 @@
 //! 5. Concatenate `"{message}:{hex(sig)}"` where `sig` is the canonical
 //!    80-byte `s_le || e_le` Schnorr layout encoded as lowercase hex.
 //!
-//! The hash path here is not the body-element pipeline `tx::compute_tx_hash`
-//! uses; the auth token treats the message as opaque ASCII and packs it into
-//! limbs by raw little-endian bytes, while transactions encode each field as
-//! an `Fp`-domain integer.
+//! Schnorr packs the auth message into limbs as raw little-endian bytes.
+//! The transaction hash encodes each field as an `Fp`-domain integer.
 
 use std::{
     fmt::Write,
     time::{SystemTime, UNIX_EPOCH},
 };
 
+use anyhow::Context;
 use nautilus_core::string::secret::SecretString;
-use rand::RngExt;
+use rand::{TryRng, rngs::SysRng};
 use thiserror::Error;
 
 use crate::{
-    common::consts::LIGHTER_AUTH_TOKEN_MAX_TTL,
+    common::{consts::LIGHTER_AUTH_TOKEN_MAX_TTL, credential::Credential},
     signing::{
         curve::{SCALAR_BYTES, Scalar},
         field::Fp,
         hash::hash_to_quintic_extension,
-        schnorr::{PrivateKey, SIG_BYTES},
+        schnorr::{InvalidSigningNonce, PrivateKey, SIG_BYTES},
     },
 };
 
 /// Errors raised by [`build_auth_token`].
-#[derive(Debug, Error, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, Error)]
 pub enum AuthTokenError {
     /// The supplied deadline is at or before `now`.
     #[error("auth-token deadline {deadline} is not in the future of now {now}")]
@@ -92,6 +91,9 @@ pub enum AuthTokenError {
         /// Byte offset of the offending 8-byte chunk in the input.
         offset: usize,
     },
+    /// The supplied Schnorr signing nonce is zero or non-canonical.
+    #[error(transparent)]
+    InvalidSigningNonce(#[from] InvalidSigningNonce),
 }
 
 /// Default deadline applied by [`build_auth_token_for`] when the caller does
@@ -109,12 +111,9 @@ pub const DEFAULT_AUTH_TOKEN_TTL_SECS: i64 = 7 * 60 * 60;
 ///
 /// # Errors
 ///
-/// Returns an error if the secret cannot be decoded by
-/// [`crate::common::credential::Credential::private_key`], or if [`build_auth_token`] fails
-/// (clock-before-epoch or, hypothetically, a breach caused by its own deadline validation).
-pub fn build_auth_token_for(
-    credential: &crate::common::credential::Credential,
-) -> anyhow::Result<SecretString> {
+/// Returns an error if the system clock predates the Unix epoch, the deadline is invalid
+/// or overflows, or Schnorr nonce generation or signing fails.
+pub fn build_auth_token_for(credential: &Credential) -> anyhow::Result<SecretString> {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_err(|_| anyhow::anyhow!("system clock is before UNIX epoch"))?
@@ -124,40 +123,67 @@ pub fn build_auth_token_for(
     let deadline = now_i64
         .checked_add(DEFAULT_AUTH_TOKEN_TTL_SECS)
         .ok_or_else(|| anyhow::anyhow!("deadline computation overflowed"))?;
-    let sk = credential.private_key()?;
-    build_auth_token(
+    build_auth_token_for_at(credential, now_i64, deadline)
+        .context("failed to mint Lighter auth token")
+}
+
+fn build_auth_token_for_at(
+    credential: &Credential,
+    now: i64,
+    deadline: i64,
+) -> anyhow::Result<SecretString> {
+    validate_deadline(now, deadline)?;
+    let message = auth_token_message(
         deadline,
         credential.account_index(),
         credential.api_key_index(),
-        &sk,
-        fresh_k(),
-    )
-    .map_err(|e| anyhow::anyhow!("failed to mint Lighter auth token: {e}"))
+    );
+
+    if let Some(key) = credential.ecdsa_key() {
+        let signature = key.sign(message.as_bytes());
+        Ok(format_token(&message, &signature))
+    } else {
+        let signature = sign_message(&message, &credential.private_key()?, fresh_k()?)?;
+        Ok(format_token(&message, &signature))
+    }
 }
 
-/// Draws a fresh canonical [`Scalar`] from the thread-local CSPRNG suitable
-/// for the per-signature `k` nonce.
+/// Draws a fresh nonzero canonical [`Scalar`] from the operating system's
+/// cryptographic random number source for the per-signature `k` nonce.
 ///
-/// The Schnorr binding requires `k` to be drawn from a cryptographic RNG and
-/// used at most once per signature; see [`PrivateKey::sign`] for the full
-/// contract. The 40-byte draw is reduced modulo the curve order, so the
-/// returned scalar is always canonical.
-#[must_use]
-pub fn fresh_k() -> Scalar {
-    let mut bytes = [0u8; SCALAR_BYTES];
-    rand::rng().fill(&mut bytes[..]);
-    Scalar::from_le_bytes_reduce(bytes)
+/// See [`PrivateKey::sign`] for the nonce requirements. Rejection sampling
+/// gives a uniform scalar in `[1, n)`, where `n` is the curve order. Direct OS
+/// randomness avoids duplicating a userspace RNG's state across a process fork.
+///
+/// # Errors
+///
+/// Returns an error if the operating system's random number source fails.
+pub fn fresh_k() -> anyhow::Result<Scalar> {
+    let mut bytes = [0_u8; SCALAR_BYTES];
+
+    loop {
+        SysRng
+            .try_fill_bytes(&mut bytes)
+            .context("failed to draw Lighter signing nonce")?;
+        let k = Scalar::from_le_bytes_reduce(bytes);
+        if !k.is_zero() && k.to_le_bytes() == bytes {
+            return Ok(k);
+        }
+    }
 }
 
 /// Build a Lighter auth token using the system clock as the `now` reference.
 ///
 /// Validates the deadline against [`LIGHTER_AUTH_TOKEN_MAX_TTL`]. See
 /// [`build_auth_token_at`] for an injectable-`now` variant suitable for tests.
+/// See [`PrivateKey::sign`] for the nonce requirements.
 ///
 /// # Errors
 ///
-/// Returns an error if `deadline_unix_secs <= now`, if it exceeds the venue cap, or if the system
-/// clock predates the UNIX epoch.
+/// Returns an error if:
+/// - The deadline is at or before the current time or exceeds the venue cap.
+/// - The system clock predates the UNIX epoch.
+/// - The signing nonce is zero or non-canonical.
 pub fn build_auth_token(
     deadline_unix_secs: i64,
     account_index: i64,
@@ -197,6 +223,11 @@ pub fn build_auth_token_at(
     sk: &PrivateKey,
     k: Scalar,
 ) -> Result<SecretString, AuthTokenError> {
+    validate_deadline(now_unix_secs, deadline_unix_secs)?;
+    build_auth_token_unchecked(deadline_unix_secs, account_index, api_key_index, sk, k)
+}
+
+fn validate_deadline(now_unix_secs: i64, deadline_unix_secs: i64) -> Result<(), AuthTokenError> {
     if deadline_unix_secs <= now_unix_secs {
         return Err(AuthTokenError::DeadlineNotInFuture {
             deadline: deadline_unix_secs,
@@ -206,7 +237,6 @@ pub fn build_auth_token_at(
 
     let ttl_secs = deadline_unix_secs - now_unix_secs;
     let max_ttl_secs = i64::try_from(LIGHTER_AUTH_TOKEN_MAX_TTL.as_secs()).unwrap_or(i64::MAX);
-
     if ttl_secs > max_ttl_secs {
         return Err(AuthTokenError::TtlTooLarge {
             deadline: deadline_unix_secs,
@@ -215,20 +245,22 @@ pub fn build_auth_token_at(
         });
     }
 
-    build_auth_token_unchecked(deadline_unix_secs, account_index, api_key_index, sk, k)
+    Ok(())
 }
 
 /// Sign the auth-token message without TTL validation.
 ///
 /// Public so tests and oracle round-trips can produce tokens whose deadline
 /// would otherwise trip the venue cap. Production callers should use
-/// [`build_auth_token`] or [`build_auth_token_at`].
+/// [`build_auth_token`] or [`build_auth_token_at`]. See [`PrivateKey::sign`]
+/// for the nonce requirements.
 ///
 /// # Errors
 ///
-/// Returns an error if the rendered message contains an 8-byte chunk that does not decode as a
-/// canonical Goldilocks element. The auth-token format keeps every byte ASCII, so this case is
-/// unreachable for the production callers.
+/// Returns an error if:
+/// - The rendered message contains a non-canonical Goldilocks limb. The ASCII token format rules
+///   out this case.
+/// - The signing nonce is zero or non-canonical.
 pub fn build_auth_token_unchecked(
     deadline_unix_secs: i64,
     account_index: i64,
@@ -280,16 +312,15 @@ fn sign_message(
 ) -> Result<[u8; SIG_BYTES], AuthTokenError> {
     let elems = ascii_to_fp_limbs(message.as_bytes())?;
     let digest = hash_to_quintic_extension(&elems);
-    Ok(sk.sign(digest, k).to_le_bytes())
+    Ok(sk.sign(digest, k)?.to_le_bytes())
 }
 
 fn ascii_to_fp_limbs(bytes: &[u8]) -> Result<Vec<Fp>, AuthTokenError> {
     let mut out = Vec::with_capacity(bytes.len().div_ceil(8));
     let mut i = 0;
-
     while i < bytes.len() {
         let end = core::cmp::min(i + 8, bytes.len());
-        let mut limb = [0u8; 8];
+        let mut limb = [0_u8; 8];
         limb[..end - i].copy_from_slice(&bytes[i..end]);
         let fp =
             Fp::try_from_le_bytes(limb).ok_or(AuthTokenError::MessageEncoding { offset: i })?;
@@ -300,15 +331,17 @@ fn ascii_to_fp_limbs(bytes: &[u8]) -> Result<Vec<Fp>, AuthTokenError> {
     Ok(out)
 }
 
-fn format_token(message: &str, sig: &[u8; SIG_BYTES]) -> SecretString {
+fn format_token(message: &str, sig: &[u8]) -> SecretString {
     // Lowercase, no `0x` prefix: matches `ethCommon.Bytes2Hex` in the Go
     // reference, which is what the venue's REST/WS handshake expects.
-    let mut out = String::with_capacity(message.len() + 1 + SIG_BYTES * 2);
+    let mut out = String::with_capacity(message.len() + 1 + sig.len() * 2);
     out.push_str(message);
     out.push(':');
+
     for b in sig {
         write!(&mut out, "{b:02x}").expect("writing into String never fails");
     }
+
     out.into()
 }
 
@@ -319,7 +352,10 @@ mod tests {
 
     use super::*;
     use crate::signing::{
-        curve::SCALAR_BYTES, field::Fp5, fixtures::hex_to_array, schnorr::Signature,
+        curve::{ORDER, SCALAR_BYTES},
+        field::Fp5,
+        fixtures::{ECDSA_ORACLE_JSON, SYNTHETIC_ECDSA_SECRET, hex_to_array},
+        schnorr::Signature,
     };
 
     fn fixed_sk() -> PrivateKey {
@@ -330,14 +366,28 @@ mod tests {
             0x4b, 0x73, 0xc4, 0xa8, 0xd2, 0xbb, 0x8b, 0x16, 0xdc, 0x4f, 0xa9, 0xd7, 0xc2, 0xe1,
             0xd3, 0xa8, 0xb1, 0xf0, 0xe8, 0xd3, 0xa4, 0xc5, 0xb6, 0xe7, 0xf0, 0x01,
         ];
+
         PrivateKey::from_le_bytes_reduce(bytes)
     }
 
     fn nonzero_k() -> Scalar {
-        let mut bytes = [0u8; SCALAR_BYTES];
+        let mut bytes = [0_u8; SCALAR_BYTES];
         bytes[0] = 0x42;
         bytes[7] = 0x01;
         Scalar::from_le_bytes_reduce(bytes)
+    }
+
+    #[rstest]
+    fn ecdsa_auth_token_matches_sdk() {
+        let vector: serde_json::Value = serde_json::from_str(ECDSA_ORACLE_JSON).unwrap();
+        let credential = Credential::new(5, SYNTHETIC_ECDSA_SECRET, 12_345).unwrap();
+        let deadline = 1_800_000_000;
+        let token = build_auth_token_for_at(&credential, deadline - 60, deadline).unwrap();
+
+        assert_eq!(
+            token.expose_secret(),
+            vector["auth_token"].as_str().unwrap()
+        );
     }
 
     #[rstest]
@@ -358,8 +408,8 @@ mod tests {
             .as_secs();
         let now_i64 = i64::try_from(now).unwrap();
         let deadline = now_i64 + 600;
-        let account_index = 12345i64;
-        let api_key_index = 5u8;
+        let account_index = 12345_i64;
+        let api_key_index = 5_u8;
         let token = build_auth_token(
             deadline,
             account_index,
@@ -427,8 +477,34 @@ mod tests {
     }
 
     #[rstest]
-    fn deadline_in_past_errors() {
-        let err = build_auth_token_at(1_000, 999, 1, 0, &fixed_sk(), nonzero_k())
+    #[case::zero(Scalar::ZERO)]
+    #[case::order(ORDER)]
+    fn auth_token_builders_reject_invalid_signing_nonce(#[case] k: Scalar) {
+        let sk = fixed_sk();
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+        let now = i64::try_from(now.as_secs()).unwrap();
+        let deadline = now + 600;
+        let expected = AuthTokenError::InvalidSigningNonce(InvalidSigningNonce);
+
+        assert_eq!(
+            build_auth_token(deadline, 12345, 5, &sk, k).unwrap_err(),
+            expected,
+        );
+        assert_eq!(
+            build_auth_token_at(now, deadline, 12345, 5, &sk, k).unwrap_err(),
+            expected,
+        );
+        assert_eq!(
+            build_auth_token_unchecked(deadline, 12345, 5, &sk, k).unwrap_err(),
+            expected,
+        );
+    }
+
+    #[rstest]
+    #[case::valid_nonce(nonzero_k())]
+    #[case::invalid_nonce(Scalar::ZERO)]
+    fn deadline_in_past_errors(#[case] k: Scalar) {
+        let err = build_auth_token_at(1_000, 999, 1, 0, &fixed_sk(), k)
             .expect_err("must reject past deadline");
         assert_eq!(
             err,
@@ -500,8 +576,8 @@ mod tests {
     #[rstest]
     fn hash_input_rejects_non_canonical_limb() {
         // u64::MAX > MODULUS so the 8-byte chunk is non-canonical.
-        let mut bytes = [0xFFu8; 8];
-        bytes[7] = 0xFF;
+        let mut bytes = [0xff_u8; 8];
+        bytes[7] = 0xff;
         let err = super::ascii_to_fp_limbs(&bytes).expect_err("must reject non-canonical");
         assert_eq!(err, AuthTokenError::MessageEncoding { offset: 0 });
     }
@@ -515,10 +591,11 @@ mod tests {
 
     fn decode_sig(hex: &str) -> Signature {
         assert_eq!(hex.len(), SIG_BYTES * 2);
-        let mut buf = [0u8; SIG_BYTES];
+        let mut buf = [0_u8; SIG_BYTES];
         for (i, slot) in buf.iter_mut().enumerate() {
             *slot = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).unwrap();
         }
+
         Signature::from_le_bytes_reduce(buf)
     }
 
@@ -529,7 +606,7 @@ mod tests {
         /// below the Goldilocks modulus, so encoding never errors.
         #[rstest]
         fn prop_ascii_to_fp_limbs_round_trip(
-            input in proptest::collection::vec(0u8..=0x7F, 0..64),
+            input in proptest::collection::vec(0_u8..=0x7F, 0..64),
         ) {
             let limbs = super::ascii_to_fp_limbs(&input).expect("ASCII input must encode");
             prop_assert_eq!(limbs.len(), input.len().div_ceil(8));
@@ -558,17 +635,17 @@ mod tests {
         /// any non-zero `k` and any in-range deadline.
         #[rstest]
         fn prop_self_issued_token_verifies(
-            account_index in 0i64..1_000_000_000,
-            api_key_index in 0u8..=255,
-            ttl_secs in 1i64..(LIGHTER_AUTH_TOKEN_MAX_TTL.as_secs() as i64),
-            k_seed in 1u64..u64::MAX,
+            account_index in 0_i64..1_000_000_000,
+            api_key_index in 0_u8..=255,
+            ttl_secs in 1_i64..(LIGHTER_AUTH_TOKEN_MAX_TTL.as_secs() as i64),
+            k_seed in 1_u64..u64::MAX,
         ) {
             let sk = fixed_sk();
             let pk = sk.public_key();
             let now = 1_700_000_000;
             let deadline = now + ttl_secs;
 
-            let mut k_bytes = [0u8; SCALAR_BYTES];
+            let mut k_bytes = [0_u8; SCALAR_BYTES];
             k_bytes[..8].copy_from_slice(&k_seed.to_le_bytes());
             let k = Scalar::from_le_bytes_reduce(k_bytes);
             prop_assume!(!k.is_zero());
@@ -639,30 +716,27 @@ mod tests {
     }
 
     #[rstest]
-    fn fresh_k_returns_canonical_scalar() {
-        // The CSPRNG draw is reduced modulo the curve order, so every call
-        // returns a canonical scalar regardless of the raw byte values.
+    fn fresh_k_returns_canonical_nonzero_scalar() {
         for _ in 0..16 {
-            let k = fresh_k();
+            let k = fresh_k().unwrap();
             assert!(
                 k.is_canonical(),
                 "fresh_k must return a canonical scalar, was {k:?}",
             );
+            assert!(!k.is_zero(), "fresh_k must return a nonzero scalar");
         }
     }
 
     #[rstest]
     fn fresh_k_yields_distinct_scalars() {
-        // With 320 bits of entropy a collision in three draws is unreachable
-        // in any realistic execution; this guards against a hard-coded
-        // constant or a misconfigured RNG.
-        let a = fresh_k();
-        let b = fresh_k();
-        let c = fresh_k();
-        assert!(
-            !(a == b && b == c),
-            "fresh_k must vary across calls (a={a:?}, b={b:?}, c={c:?})",
-        );
+        // A collision in three draws from the 319-bit scalar field is negligible
+        let a = fresh_k().unwrap();
+        let b = fresh_k().unwrap();
+        let c = fresh_k().unwrap();
+
+        assert_ne!(a, b);
+        assert_ne!(a, c);
+        assert_ne!(b, c);
     }
 
     #[rstest]

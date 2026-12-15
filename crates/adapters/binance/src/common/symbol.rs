@@ -28,9 +28,9 @@ use super::{consts::BINANCE_VENUE, enums::BinanceProductType};
 ///
 /// # Examples
 ///
-/// - ("BTCUSDT", UsdM) -> "BTCUSDT-PERP.BINANCE"
-/// - ("BTCUSDT_260925", UsdM) -> "BTCUSDT_260925.BINANCE"
-/// - ("ETHUSD_PERP", CoinM) -> "ETHUSD_PERP.BINANCE"
+/// - `("BTCUSDT", UsdM)` -> `"BTCUSDT-PERP.BINANCE"`
+/// - `("BTCUSDT_260925", UsdM)` -> `"BTCUSDT_260925.BINANCE"`
+/// - `("ETHUSD_PERP", CoinM)` -> `"ETHUSD_PERP.BINANCE"`
 #[must_use]
 pub fn format_instrument_id(symbol: &Ustr, product_type: BinanceProductType) -> InstrumentId {
     let nautilus_symbol = match product_type {
@@ -58,7 +58,7 @@ pub fn format_instrument_id(symbol: &Ustr, product_type: BinanceProductType) -> 
 /// # Examples
 ///
 /// - "BTCUSDT-PERP" → "BTCUSDT"
-/// - "ETHUSD_PERP" → "ETHUSD_PERP" (COIN-M format, kept as-is)
+/// - `"ETHUSD_PERP"` → `"ETHUSD_PERP"` (COIN-M format, kept as-is)
 /// - "BTCUSDT" → "BTCUSDT"
 #[must_use]
 pub fn format_binance_symbol(instrument_id: &InstrumentId) -> String {

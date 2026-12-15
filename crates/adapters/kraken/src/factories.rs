@@ -46,7 +46,7 @@ impl ClientConfig for KrakenDataClientConfig {
 }
 
 /// Factory for creating Kraken data clients.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(module = "nautilus_trader.adapters.kraken", from_py_object)
@@ -121,7 +121,7 @@ impl ClientConfig for KrakenExecutionClientConfig {
 }
 
 /// Factory for creating Kraken execution clients.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(module = "nautilus_trader.adapters.kraken", from_py_object)

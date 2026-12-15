@@ -71,7 +71,7 @@ pub const DEX_SUPPORTED_CHAINS: [Blockchain; 4] = [
 ];
 
 /// The capability tiers a registered DEX reaches on a chain, derived from its parser presence.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DexCapability {
     /// The DEX type.
     pub dex_type: DexType,

@@ -32,12 +32,6 @@ pub mod bar;
 pub mod book;
 pub mod config;
 
-#[cfg(feature = "defi")]
-pub mod pool;
-
-#[cfg(feature = "streaming")]
-mod streaming;
-
 mod commands;
 mod dispatch;
 mod futures;
@@ -49,6 +43,12 @@ mod responses;
 mod spread_quote;
 mod synthetic;
 mod time_range;
+
+#[cfg(feature = "defi")]
+pub mod pool;
+
+#[cfg(feature = "streaming")]
+mod streaming;
 
 use std::{
     any::{Any, type_name},
@@ -65,10 +65,10 @@ use ::futures::future::join_all;
 use ahash::{AHashMap, AHashSet};
 use anyhow::Context;
 pub use bar::BarAggregatorSubscription;
-use bar::{BarAggregationSubscription, BarAggregatorKey, bar_aggregator_key};
+use bar::{BarAggregationSubscription, BarAggregatorKey, BarAggregatorWarmup, bar_aggregator_key};
 use book::{
     BookDeltasKey, BookSnapshotInfos, BookSnapshotKey, BookSnapshotSource, BookSnapshotter,
-    BookSubscription, BookSubscriptionOwner, BookUpdater,
+    BookSubscription, BookSubscriptionOwner, BookUpdater, RequestBookEvents,
 };
 pub(crate) use commands::{DeferredCommand, DeferredCommandQueue};
 use config::DataEngineConfig;
@@ -92,12 +92,13 @@ use nautilus_common::{
         RequestTrades, SubscribeBars, SubscribeBookDeltas, SubscribeBookDepth, SubscribeCommand,
         SubscribeOptionChain, SubscribeOptionGreeks, SubscribeQuotes, SubscribeTrades,
         UnsubscribeBars, UnsubscribeBookDeltas, UnsubscribeBookDepth, UnsubscribeBookSnapshots,
-        UnsubscribeCommand, UnsubscribeInstrumentStatus, UnsubscribeOptionChain,
-        UnsubscribeOptionGreeks, UnsubscribeQuotes, UnsubscribeTrades, ensure_routable_bar_types,
-        ensure_routable_instrument_ids, is_parent_subscription, quote_routing,
+        UnsubscribeCommand, UnsubscribeOptionChain, UnsubscribeOptionGreeks, UnsubscribeQuotes,
+        UnsubscribeTrades, ensure_routable_bar_types, ensure_routable_instrument_ids,
+        is_parent_subscription, quote_routing,
     },
     msgbus::{
         self, BusPayloadType, ShareableMessageHandler, TypedHandler, TypedIntoHandler,
+        get_message_bus,
         switchboard::{self, MessagingSwitchboard},
     },
     runner::get_data_cmd_sender,
@@ -139,13 +140,13 @@ use requests::{
     request_bar_aggregation_from_params, request_params, response_params,
 };
 use responses::{
-    log_if_empty_response, parent_request_window, rebind_response_correlation,
-    rebuild_pipeline_response, same_instrument,
+    append_failure, log_if_empty_response, parent_request_window, rebind_response_correlation,
+    rebuild_pipeline_response, same_instrument, sort_series,
 };
 use serde_json::Value;
 use spread_quote::SpreadQuoteState;
 #[cfg(feature = "streaming")]
-use streaming::CatalogMap;
+use streaming::{BacktestCatalogReads, CatalogMap};
 use time_range::{
     TimeRangePipelineState, has_time_range_pipeline_params, is_time_range_pipeline_variant,
 };
@@ -177,9 +178,11 @@ pub struct DataEngine {
     clock: Rc<RefCell<dyn Clock>>,
     cache: Rc<RefCell<Cache>>,
     config: DataEngineConfig,
+    is_stopped: bool,
     msgbus_priority: u32,
     subscriptions_external: SubscriptionRegistry<(ClientId, SubscriptionKey), SubscribeCommand>,
     clients: IndexMap<ClientId, DataClientAdapter>,
+    connection_failures: Vec<ClientId>,
     default_client_id: Option<ClientId>,
     routing_map: IndexMap<Venue, ClientId>,
     book_intervals: AHashMap<NonZeroUsize, BookSnapshotInfos>,
@@ -193,8 +196,11 @@ pub struct DataEngine {
     book_snapshotters: AHashMap<NonZeroUsize, Rc<BookSnapshotter>>,
     bar_aggregators: IndexMap<BarAggregatorKey, Rc<RefCell<Box<dyn BarAggregator>>>>,
     bar_aggregator_handlers: AHashMap<BarAggregatorKey, Vec<BarAggregatorSubscription>>,
+    bar_aggregator_warmups: AHashMap<BarAggregatorKey, BarAggregatorWarmup>,
+    bar_aggregators_pending_stop: AHashSet<BarAggregatorKey>,
     subscriptions_bar_aggregation: AHashMap<BarType, BarAggregationSubscription>,
     request_bar_aggregations: AHashMap<UUID4, RequestBarAggregation>,
+    request_book_events: AHashMap<(UUID4, InstrumentId), RequestBookEvents>,
     inflight_requests: AHashMap<UUID4, RequestCommand>,
     request_pipeline_parent_request: AHashMap<UUID4, RequestCommand>,
     request_pipeline_n_components: AHashMap<UUID4, usize>,
@@ -209,12 +215,14 @@ pub struct DataEngine {
     continuous_future_subscriptions: AHashMap<BarType, ContinuousFutureSubscriptionState>,
     continuous_future_roller: Option<Rc<ContinuousFutureRoller>>,
     spread_quote_states: AHashMap<InstrumentId, SpreadQuoteState>,
-    option_chain_managers: AHashMap<OptionSeriesId, Rc<RefCell<OptionChainManager>>>,
+    option_chain_managers:
+        AHashMap<OptionSeriesId, IndexMap<UUID4, Rc<RefCell<OptionChainManager>>>>,
     option_chain_instrument_index: AHashMap<InstrumentId, OptionSeriesId>,
+    option_chain_instruments_expired: AHashSet<InstrumentId>,
     deferred_cmd_queue: DeferredCommandQueue,
     option_chain_bootstrapper: Option<Rc<OptionChainBootstrapper>>,
-    pending_option_chain_requests: AHashMap<UUID4, PendingOptionChainRequest>,
-    option_chain_greeks_bootstraps: AHashMap<OptionSeriesId, OptionChainGreeksBootstrap>,
+    pending_option_chain_requests: IndexMap<UUID4, PendingOptionChainRequest>,
+    option_chain_greeks_bootstraps: AHashMap<(OptionSeriesId, UUID4), OptionChainGreeksBootstrap>,
     synthetic_quote_feeds: AHashMap<InstrumentId, Vec<SyntheticInstrument>>,
     synthetic_trade_feeds: AHashMap<InstrumentId, Vec<SyntheticInstrument>>,
     subscribed_synthetic_quotes: AHashMap<InstrumentId, usize>,
@@ -227,6 +235,8 @@ pub struct DataEngine {
     response_count: u64,
     #[cfg(feature = "streaming")]
     catalogs: CatalogMap,
+    #[cfg(feature = "streaming")]
+    backtest_catalog_reads: BacktestCatalogReads,
     #[cfg(feature = "defi")]
     pub(crate) pool_updaters: AHashMap<InstrumentId, Rc<PoolUpdater>>,
     #[cfg(feature = "defi")]
@@ -255,9 +265,11 @@ impl DataEngine {
             clock,
             cache,
             config,
+            is_stopped: false,
             msgbus_priority: 10, // High-priority for built-in component
             subscriptions_external: SubscriptionRegistry::default(),
             clients: IndexMap::new(),
+            connection_failures: Vec::new(),
             default_client_id: None,
             routing_map: IndexMap::new(),
             book_intervals: AHashMap::new(),
@@ -271,8 +283,11 @@ impl DataEngine {
             book_snapshotters: AHashMap::new(),
             bar_aggregators: IndexMap::new(),
             bar_aggregator_handlers: AHashMap::new(),
+            bar_aggregator_warmups: AHashMap::new(),
+            bar_aggregators_pending_stop: AHashSet::new(),
             subscriptions_bar_aggregation: AHashMap::new(),
             request_bar_aggregations: AHashMap::new(),
+            request_book_events: AHashMap::new(),
             inflight_requests: AHashMap::new(),
             request_pipeline_parent_request: AHashMap::new(),
             request_pipeline_n_components: AHashMap::new(),
@@ -289,9 +304,10 @@ impl DataEngine {
             spread_quote_states: AHashMap::new(),
             option_chain_managers: AHashMap::new(),
             option_chain_instrument_index: AHashMap::new(),
+            option_chain_instruments_expired: AHashSet::new(),
             deferred_cmd_queue: Rc::new(RefCell::new(VecDeque::new())),
             option_chain_bootstrapper: None,
-            pending_option_chain_requests: AHashMap::new(),
+            pending_option_chain_requests: IndexMap::new(),
             option_chain_greeks_bootstraps: AHashMap::new(),
             synthetic_quote_feeds: AHashMap::new(),
             synthetic_trade_feeds: AHashMap::new(),
@@ -305,6 +321,8 @@ impl DataEngine {
             response_count: 0,
             #[cfg(feature = "streaming")]
             catalogs: CatalogMap::new(),
+            #[cfg(feature = "streaming")]
+            backtest_catalog_reads: BacktestCatalogReads::default(),
             #[cfg(feature = "defi")]
             pool_updaters: AHashMap::new(),
             #[cfg(feature = "defi")]
@@ -339,6 +357,8 @@ impl DataEngine {
     }
 
     /// Registers all message bus handlers for the data engine.
+    ///
+    /// Sets external market-data ingress eligibility from the cache's external data-client registrations.
     pub fn register_msgbus_handlers(engine: &Rc<RefCell<Self>>) {
         let weak = WeakCell::from(Rc::downgrade(engine));
         engine.borrow_mut().continuous_future_roller =
@@ -384,6 +404,11 @@ impl DataEngine {
                 }
             }),
         );
+
+        let external_data_ingress = engine.borrow().cache.borrow().has_external_data_clients();
+        get_message_bus()
+            .borrow_mut()
+            .set_external_data_ingress(external_data_ingress);
 
         // Register process_defi_data handler (typed - takes ownership)
         #[cfg(feature = "defi")]
@@ -459,7 +484,10 @@ impl DataEngine {
 
     /// Starts all registered data clients and re-arms bar aggregator timers.
     pub fn start(&mut self) {
+        self.is_stopped = false;
+
         for client in self.get_clients_mut() {
+            client.is_stopped = false;
             if client.start().is_err() {
                 log::error!("Failed to start data client {}", client.client_id());
             }
@@ -485,8 +513,15 @@ impl DataEngine {
     }
 
     /// Stops all registered data clients and bar aggregator timers.
+    ///
+    /// Blocks new physical subscriptions until [`Self::start`] or [`Self::reset`].
+    /// Data processing, subscription ownership, and unsubscribes remain enabled.
+    /// Blocked subscriptions are not automatically replayed on start or connect.
     pub fn stop(&mut self) {
+        self.is_stopped = true;
+
         for client in self.get_clients_mut() {
+            client.is_stopped = true;
             if client.stop().is_err() {
                 log::error!("Failed to stop data client {}", client.client_id());
             }
@@ -503,33 +538,19 @@ impl DataEngine {
 
     /// Resets all registered data clients and clears engine state.
     pub fn reset(&mut self) {
+        self.unsubscribe_all_option_chains();
+        self.is_stopped = false;
+
         for client in self.get_clients_mut() {
+            client.is_stopped = false;
             match client.reset() {
                 Ok(()) => client.clear_subscription_state(),
                 Err(_) => log::error!("Failed to reset data client {}", client.client_id()),
             }
         }
 
-        let keys: Vec<BarAggregatorKey> = self.bar_aggregators.keys().copied().collect();
-        for (bar_type, request_id) in keys {
-            if let Err(e) = self.stop_bar_aggregator(bar_type, request_id) {
-                log::error!("Error stopping bar aggregator during reset for {bar_type}: {e}");
-            }
-        }
-        self.subscriptions_bar_aggregation.clear();
-
-        self.request_bar_aggregations.clear();
-        self.inflight_requests.clear();
-        self.request_pipeline_parent_request.clear();
-        self.request_pipeline_n_components.clear();
-        self.request_pipeline_parent_request_id.clear();
-        self.request_pipeline_responses.clear();
-        self.time_range_pipeline_requests.clear();
-        self.time_range_pipeline_parent_request_id.clear();
-        self.parent_join_request_id.clear();
-        self.pending_join_requests.clear();
-        self.continuous_future_requests.clear();
-        self.continuous_future_parent_request_id.clear();
+        self.clear_bar_aggregators();
+        self.clear_request_state();
 
         for state in self.continuous_future_subscriptions.values_mut() {
             if let Some(name) = state.timer_name.take() {
@@ -543,43 +564,9 @@ impl DataEngine {
             self.stop_spread_quote_aggregation(spread_id);
         }
 
-        // Tear down option chain managers to unregister their msgbus handlers
-        let managers: Vec<_> = self.option_chain_managers.drain().collect();
-        for (_, manager) in managers {
-            manager.borrow_mut().teardown(&self.clock);
-        }
+        self.clear_option_chain_managers();
 
-        self.option_chain_instrument_index.clear();
-        self.cancel_pending_option_chain_requests(None);
-        self.clear_option_chain_greeks_bootstraps();
-
-        // Unsubscribe BookUpdaters before dropping; otherwise the typed router
-        // keeps dispatching to abandoned updaters. `book_updaters` is keyed by
-        // per-underlying id, so the literal per-underlying topic is the same
-        // string the subscribe path used.
-        let book_updaters: Vec<(InstrumentId, Rc<BookUpdater>)> =
-            self.book_updaters.drain().collect();
-        for (instrument_id, updater) in book_updaters {
-            let deltas_topic = switchboard::get_book_deltas_topic(instrument_id);
-            let depth_topic = switchboard::get_book_depth_topic(instrument_id);
-            let deltas_handler: TypedHandler<OrderBookDeltas> =
-                TypedHandler::new(Rc::clone(&updater));
-            let depth_handler: TypedHandler<OrderBookDepth> = TypedHandler::new(updater);
-            msgbus::unsubscribe_book_deltas(deltas_topic.into(), &deltas_handler);
-            msgbus::unsubscribe_book_depth(depth_topic.into(), &depth_handler);
-        }
-
-        self.book_subscriptions.clear();
-        self.book_subscription_owners.clear();
-
-        self.book_deltas_counts.clear();
-        self.book_depth_counts.clear();
-        self.book_intervals.clear();
-        self.book_snapshot_counts.clear();
-        self.book_snapshot_sources.clear();
-        self.book_snapshotters.clear();
-        self.buffered_deltas_map.clear();
-        self.deltas_frame.clear();
+        self.clear_book_state();
 
         self.synthetic_quote_feeds.clear();
         self.synthetic_trade_feeds.clear();
@@ -600,15 +587,39 @@ impl DataEngine {
         self.response_count = 0;
     }
 
+    fn clear_request_state(&mut self) {
+        #[cfg(feature = "streaming")]
+        self.cancel_backtest_catalog_reads();
+
+        self.request_bar_aggregations.clear();
+        self.request_book_events.clear();
+        self.inflight_requests.clear();
+        self.request_pipeline_parent_request.clear();
+        self.request_pipeline_n_components.clear();
+        self.request_pipeline_parent_request_id.clear();
+        self.request_pipeline_responses.clear();
+        self.time_range_pipeline_requests.clear();
+        self.time_range_pipeline_parent_request_id.clear();
+        self.parent_join_request_id.clear();
+        self.pending_join_requests.clear();
+        self.continuous_future_requests.clear();
+        self.continuous_future_parent_request_id.clear();
+    }
+
     /// Disposes the engine, stopping all clients and canceling any timers.
     pub fn dispose(&mut self) {
+        #[cfg(feature = "streaming")]
+        self.cancel_backtest_catalog_reads();
+
+        self.unsubscribe_all_option_chains();
+
         for client in self.get_clients_mut() {
             if client.dispose().is_err() {
                 log::error!("Failed to dispose data client {}", client.client_id());
             }
         }
 
-        self.clear_option_chain_greeks_bootstraps();
+        self.clear_option_chain_managers();
 
         // Continuous-future source handlers live outside bar_aggregator_handlers,
         // so release them before dropping the aggregators
@@ -645,33 +656,61 @@ impl DataEngine {
 
     /// Connects all registered data clients concurrently.
     ///
-    /// Connection failures are logged but do not prevent the node from running.
-    /// Logs identify the client but omit provider error text, which can contain credentials.
-    pub async fn connect(&mut self) {
-        let futures: Vec<_> = self
-            .get_clients_mut()
-            .into_iter()
-            .map(|client| async move {
-                let client_id = client.client_id();
-                (client_id, client.connect().await)
-            })
-            .collect();
+    /// Successful clients remain connected if another client fails.
+    /// Logs identify failed clients without provider error text, which can contain credentials.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if any client fails to connect, listing failed client IDs without provider
+    /// error text.
+    pub async fn connect(&mut self) -> anyhow::Result<()> {
+        self.connection_failures.clear();
+        let failures = &RefCell::new(&mut self.connection_failures);
+
+        let futures = self.clients.values_mut().map(|client| async move {
+            let client_id = client.client_id();
+            let result = client
+                .connect()
+                .await
+                .inspect_err(|_| failures.borrow_mut().push(client_id));
+            (client_id, result)
+        });
 
         let results = join_all(futures).await;
+        let mut failed_clients = Vec::new();
 
         for (client_id, result) in results {
             if result.is_err() {
                 log::error!("Failed to connect data client {client_id}: connection failed");
+                failed_clients.push(client_id.to_string());
             }
+        }
+
+        if failed_clients.is_empty() {
+            Ok(())
+        } else {
+            anyhow::bail!(
+                "Failed to connect data clients: {}",
+                failed_clients.join(", ")
+            )
         }
     }
 
-    /// Disconnects all registered data clients concurrently.
+    /// Returns the failed client IDs from the most recent connection batch, including a batch
+    /// that was cancelled before all attempts finished.
+    #[must_use]
+    pub fn client_connection_failures(&self) -> &[ClientId] {
+        &self.connection_failures
+    }
+
+    /// Releases all option chains, then disconnects registered data clients concurrently.
     ///
     /// # Errors
     ///
     /// Returns an error if any client fails to disconnect.
     pub async fn disconnect(&mut self) -> anyhow::Result<()> {
+        self.unsubscribe_all_option_chains();
+
         let futures: Vec<_> = self
             .get_clients_mut()
             .into_iter()
@@ -750,7 +789,7 @@ impl DataEngine {
         subscribed.extend(
             self.bar_aggregators
                 .keys()
-                .filter(|(_, request_id)| request_id.is_none())
+                .filter(|key| key.1.is_none() && !self.bar_aggregators_pending_stop.contains(*key))
                 .map(|(bar_type, _)| *bar_type),
         );
         subscribed
@@ -882,8 +921,7 @@ impl DataEngine {
         if let Some(client_id) = cmd.client_id().copied()
             && self.is_external_client(client_id)
         {
-            self.subscribe_external(client_id, &cmd);
-            return Ok(());
+            return self.subscribe_external(client_id, &cmd);
         }
 
         self.retain_intent(&cmd)?;
@@ -1063,14 +1101,8 @@ impl DataEngine {
                     return Ok(None);
                 }
             }
-            SubscribeCommand::OptionChain(cmd) if cmd.snapshot_interval_ms == Some(0) => {
-                anyhow::bail!(
-                    "Cannot subscribe option chain {} with a zero `snapshot_interval_ms`; use `None` for raw mode",
-                    cmd.series_id,
-                );
-            }
             SubscribeCommand::OptionChain(cmd) => {
-                self.subscribe_option_chain(cmd);
+                self.subscribe_option_chain(cmd, cmd.greeks_convention()?);
                 return Ok(None);
             }
             SubscribeCommand::Quotes(cmd) if self.subscribe_quotes(cmd)? => {
@@ -1309,61 +1341,31 @@ impl DataEngine {
         Ok(true)
     }
 
-    fn subscribe_external(&mut self, client_id: ClientId, cmd: &SubscribeCommand) {
-        let dispatch = match cmd {
+    fn subscribe_external(
+        &mut self,
+        client_id: ClientId,
+        cmd: &SubscribeCommand,
+    ) -> anyhow::Result<()> {
+        let (dispatch, result) = match cmd {
             SubscribeCommand::OptionChain(command) => {
-                self.retain_external_option_chain(client_id, command, cmd);
-                cmd.clone()
+                command.greeks_convention()?;
+                let acquired = self.retain_external_option_chain(client_id, command, cmd);
+                (acquired.then(|| cmd.clone()), Ok(()))
             }
-            _ => {
-                let mut acquired = false;
-                let mut fresh_ids = Vec::new();
-                let mut fresh_bar_types = Vec::new();
-
-                for member in split_subscribe(cmd.clone()) {
-                    let key = SubscriptionKey::from_subscribe(&member);
-
-                    if !self.subscriptions_external.retain(
-                        (client_id, key.clone()),
-                        member.command_id(),
-                        member,
-                    ) {
-                        continue;
-                    }
-
-                    acquired = true;
-
-                    match key {
-                        SubscriptionKey::Bars(bar_type) => fresh_bar_types.push(bar_type),
-                        SubscriptionKey::Quotes(id)
-                        | SubscriptionKey::Trades(id)
-                        | SubscriptionKey::Instrument(id)
-                        | SubscriptionKey::BookDeltas(id)
-                        | SubscriptionKey::BookDepth(id)
-                        | SubscriptionKey::MarkPrices(id)
-                        | SubscriptionKey::IndexPrices(id)
-                        | SubscriptionKey::FundingRates(id)
-                        | SubscriptionKey::InstrumentStatus(id)
-                        | SubscriptionKey::InstrumentClose(id)
-                        | SubscriptionKey::OptionGreeks(id)
-                        | SubscriptionKey::BookSnapshots(id, _) => fresh_ids.push(id),
-                        _ => {}
-                    }
-                }
-
-                if !acquired {
-                    return;
-                }
-
-                if cmd.bar_types().is_some() {
-                    cmd.with_bar_types(fresh_bar_types)
-                        .expect("bar command has types")
-                } else {
-                    cmd.with_instrument_ids(fresh_ids)
-                        .unwrap_or_else(|| cmd.clone())
-                }
-            }
+            _ => self.prepare_external_subscribe(client_id, cmd),
         };
+
+        let Some(dispatch) = dispatch else {
+            return result;
+        };
+
+        if self.is_stopped {
+            log::debug!(
+                "Skipped external subscribe after stop: client_id={client_id}, command_id={}",
+                dispatch.command_id()
+            );
+            return result;
+        }
 
         register_external_streaming_type(&dispatch);
         publish_external_data_command(client_id, &dispatch);
@@ -1371,13 +1373,133 @@ impl DataEngine {
         if self.config.debug {
             log::debug!("Skipping subscribe command for external client {client_id}: {cmd:?}");
         }
+
+        result
+    }
+
+    fn prepare_external_subscribe(
+        &mut self,
+        client_id: ClientId,
+        cmd: &SubscribeCommand,
+    ) -> (Option<SubscribeCommand>, anyhow::Result<()>) {
+        let mut result = Ok(());
+        let mut acquired = false;
+        let mut fresh_ids = Vec::new();
+        let mut fresh_bar_types = Vec::new();
+
+        for member in split_subscribe(cmd.clone()) {
+            let key = SubscriptionKey::from_subscribe(&member);
+            let instrument_id = member.instrument_ids().and_then(|ids| ids.first()).copied();
+            let bar_type = member.bar_types().and_then(|types| types.first()).copied();
+
+            match self.retain_external_subscription(client_id, key.clone(), member) {
+                Ok(false) => continue,
+                Ok(true) => {}
+                Err(e) => {
+                    log::error!(
+                        "External subscribe preparation failed: command={}, client={client_id}, subscription={}: {e}",
+                        cmd.command_id(),
+                        key.log_context(),
+                    );
+
+                    if result.is_ok() {
+                        result = Err(e);
+                    }
+
+                    continue;
+                }
+            }
+
+            acquired = true;
+            fresh_ids.extend(instrument_id);
+            fresh_bar_types.extend(bar_type);
+        }
+
+        if !acquired {
+            return (None, result);
+        }
+
+        let dispatch = if cmd.bar_types().is_some() {
+            cmd.with_bar_types(fresh_bar_types)
+                .expect("bar command has types")
+        } else {
+            cmd.with_instrument_ids(fresh_ids)
+                .unwrap_or_else(|| cmd.clone())
+        };
+
+        (Some(dispatch), result)
+    }
+
+    fn retain_external_subscription(
+        &mut self,
+        client_id: ClientId,
+        key: SubscriptionKey,
+        command: SubscribeCommand,
+    ) -> anyhow::Result<bool> {
+        let key = (client_id, key);
+
+        if self
+            .subscriptions_external
+            .get_mut(&key)
+            .is_some_and(|active| active.acquisitions.contains(&command.command_id()))
+        {
+            return Ok(false);
+        }
+
+        // External owners share the first acquisition's source parameters
+        let params = self.subscriptions_external.get_mut(&key).map_or_else(
+            || command.params().cloned(),
+            |active| active.command.params().cloned(),
+        );
+
+        match &command {
+            SubscribeCommand::BookDeltas(command) => {
+                let mut command = command.clone();
+                command.params = params;
+                self.subscribe_book_deltas(&command)?;
+            }
+            SubscribeCommand::BookDepth(command) => {
+                let mut command = command.clone();
+                command.params = params;
+                self.subscribe_book_depth(&command)?;
+            }
+            _ => {}
+        }
+
+        Ok(self
+            .subscriptions_external
+            .retain(key, command.command_id(), command))
     }
 
     fn unsubscribe_external(&mut self, client_id: ClientId, cmd: &UnsubscribeCommand) {
+        if let UnsubscribeCommand::OptionChain(command) = cmd {
+            self.unsubscribe_external_option_chain(client_id, command);
+            return;
+        }
+
         let mut releases = IndexMap::new();
 
         for member in split_unsubscribe(cmd) {
             let key = (client_id, SubscriptionKey::from_unsubscribe(&member));
+            if matches!(
+                member,
+                UnsubscribeCommand::BookDeltas(_) | UnsubscribeCommand::BookDepth(_)
+            ) && self.subscriptions_external.contains(&key)
+            {
+                if !self.release_book_subscription(&member) {
+                    continue;
+                }
+
+                match &member {
+                    UnsubscribeCommand::BookDeltas(command) => {
+                        self.unsubscribe_book_deltas(command);
+                    }
+                    UnsubscribeCommand::BookDepth(command) => {
+                        self.unsubscribe_book_depth(command);
+                    }
+                    _ => unreachable!("only delta and depth subscriptions retain external books"),
+                }
+            }
 
             let (acquisition_id, command) = match self.subscriptions_external.release(&key) {
                 SubscriptionRelease::Retained => continue,
@@ -1505,6 +1627,8 @@ impl DataEngine {
 
     fn execute_request_inner(&mut self, req: RequestCommand) -> anyhow::Result<()> {
         Self::validate_request(&req)?;
+        #[cfg(feature = "streaming")]
+        self.validate_catalog_update(&req)?;
 
         // Skip requests for external clients
         if let Some(cid) = req.client_id()
@@ -1647,15 +1771,11 @@ impl DataEngine {
         self.data_count += 1;
 
         if let Some(instrument) = data.downcast_ref::<InstrumentAny>() {
-            self.handle_instrument(instrument);
+            self.handle_instrument_live(instrument);
         } else if let Some(funding_rate) = data.downcast_ref::<FundingRateUpdate>() {
             self.handle_funding_rate(*funding_rate);
         } else if let Some(option_greeks) = data.downcast_ref::<OptionGreeks>() {
-            self.cache.borrow_mut().add_option_greeks(*option_greeks);
-            self.feed_option_greeks_to_pre_bootstrap_chain(option_greeks);
-            let topic = switchboard::get_option_greeks_topic(option_greeks.instrument_id);
-            msgbus::publish_option_greeks(topic, option_greeks);
-            self.drain_deferred_commands();
+            self.handle_option_greeks(option_greeks);
         } else if let Some(status) = data.downcast_ref::<InstrumentStatus>() {
             self.handle_instrument_status(*status);
         } else if let Some(custom) = data.downcast_ref::<CustomData>() {
@@ -1669,6 +1789,21 @@ impl DataEngine {
 
             log::error!("Cannot process data {data:?}, type is unrecognized");
         }
+    }
+
+    fn handle_instrument_live(&mut self, instrument: &InstrumentAny) {
+        self.drain_deferred_commands();
+        self.handle_instrument(instrument, true);
+        self.drain_deferred_commands();
+    }
+
+    fn handle_option_greeks(&mut self, greeks: &OptionGreeks) {
+        self.drain_deferred_commands();
+        self.cache.borrow_mut().add_option_greeks(*greeks);
+        self.feed_option_greeks_to_pre_bootstrap_chain(greeks);
+        let topic = switchboard::get_option_greeks_topic(greeks.instrument_id);
+        msgbus::publish_option_greeks(topic, greeks);
+        self.drain_deferred_commands();
     }
 
     /// Processes a `Data` enum instance, dispatching to live handlers.
@@ -1706,11 +1841,12 @@ impl DataEngine {
         self.data_count += 1;
 
         match data {
-            DataRef::Instrument(instrument) => self.handle_instrument(instrument),
+            DataRef::Instrument(instrument) => self.handle_instrument_live(instrument),
             DataRef::BookDelta(delta) => self.handle_delta(*delta),
             DataRef::BookDeltas(deltas) => self.handle_deltas(deltas),
             DataRef::BookDepth(depth) => self.handle_depth(depth),
             DataRef::Quote(quote) => {
+                self.drain_deferred_commands();
                 self.handle_quote(*quote);
                 self.drain_deferred_commands();
             }
@@ -1729,11 +1865,7 @@ impl DataEngine {
                 self.drain_deferred_commands();
             }
             DataRef::OptionGreeks(greeks) => {
-                self.cache.borrow_mut().add_option_greeks(*greeks);
-                self.feed_option_greeks_to_pre_bootstrap_chain(greeks);
-                let topic = switchboard::get_option_greeks_topic(greeks.instrument_id);
-                msgbus::publish_option_greeks(topic, greeks);
-                self.drain_deferred_commands();
+                self.handle_option_greeks(greeks);
             }
             DataRef::InstrumentStatus(status) => {
                 self.handle_instrument_status(*status);
@@ -1771,7 +1903,7 @@ impl DataEngine {
         self.data_count += 1;
 
         match data {
-            Data::Instrument(instrument) => self.handle_instrument(&instrument),
+            Data::Instrument(instrument) => self.handle_instrument(&instrument, false),
             Data::BookDelta(delta) => self.handle_delta_pipeline(delta),
             Data::BookDeltas(deltas) => self.handle_deltas_pipeline(&deltas),
             Data::BookDepth(depth) => self.handle_depth_pipeline(&depth),
@@ -1804,23 +1936,8 @@ impl DataEngine {
     /// [`Self::response_envelope`] to report explicit source completion.
     pub fn response(&mut self, mut resp: DataResponse) {
         resp.trim_to_bounds();
-        let request = self.inflight_requests.remove(resp.correlation_id());
-        #[cfg(feature = "streaming")]
-        if request
-            .as_ref()
-            .and_then(request_params)
-            .is_some_and(|params| params.get_bool(streaming::PARAM_UPDATE_CATALOG) == Some(true))
-        {
-            log::warn!(
-                "Catalog write-back requires an explicit completed response envelope, request={}",
-                resp.correlation_id()
-            );
-        }
-
-        #[cfg(not(feature = "streaming"))]
-        let _ = request;
         let envelope = DataResponseEnvelope::new(resp, true, None);
-        self.process_response_envelope(envelope);
+        self.process_response(envelope, false);
     }
 
     /// Completes failed adapter work while preserving any returned rows.
@@ -1853,17 +1970,75 @@ impl DataEngine {
     }
 
     fn process_response_envelope(&mut self, envelope: DataResponseEnvelope) {
+        self.process_response(envelope, true);
+    }
+
+    fn process_response(&mut self, mut envelope: DataResponseEnvelope, catalog_writeback: bool) {
         let request = self.inflight_requests.remove(envelope.correlation_id());
+        let source_completed = envelope.completed();
+
         #[cfg(feature = "streaming")]
-        if envelope.completed()
-            && envelope.failure_reason().is_none()
-            && let (Some(request), Some(response)) = (&request, envelope.response())
+        if !catalog_writeback
+            && request
+                .as_ref()
+                .and_then(request_params)
+                .is_some_and(|params| {
+                    params.get_bool(streaming::PARAM_UPDATE_CATALOG) == Some(true)
+                })
+            && envelope
+                .response()
+                .and_then(DataResponse::params)
+                .and_then(|params| params.get_bool(streaming::PARAM_UPDATE_CATALOG))
+                != Some(false)
         {
-            self.update_catalog_from_response(response, request);
+            log::warn!(
+                "Catalog write-back requires an explicit completed response envelope, request={}",
+                envelope.correlation_id()
+            );
         }
 
         #[cfg(not(feature = "streaming"))]
-        let _ = request;
+        let _ = catalog_writeback;
+
+        let accepted = match envelope.response() {
+            Some(response @ DataResponse::Instrument(value)) => {
+                let is_bounded =
+                    self.response_is_bounded(response, envelope.correlation_id(), request.as_ref());
+                self.apply_instrument_response(std::slice::from_ref(&value.data), is_bounded)
+            }
+            Some(response @ DataResponse::Instruments(value)) => {
+                let is_bounded =
+                    self.response_is_bounded(response, envelope.correlation_id(), request.as_ref());
+                self.apply_instrument_response(&value.data, is_bounded)
+            }
+            _ => true,
+        };
+
+        if !accepted {
+            envelope = DataResponseEnvelope::terminal(
+                *envelope.correlation_id(),
+                Some("Instrument currency integrity check failed".into()),
+            );
+        }
+
+        #[cfg(feature = "streaming")]
+        let envelope = match (&request, envelope.response()) {
+            (Some(request), Some(response))
+                if catalog_writeback
+                    && envelope.completed()
+                    && envelope.failure_reason().is_none() =>
+            {
+                match self.update_catalog_from_response(response, request) {
+                    Ok(()) => envelope,
+                    Err(e) => envelope.with_failure(e.to_string()),
+                }
+            }
+            _ => envelope,
+        };
+
+        if !source_completed && let Some(request) = request {
+            self.retain_split_instrument_request(request);
+        }
 
         let Some(envelope) = self.handle_request_pipeline_response(envelope) else {
             return;
@@ -1888,7 +2063,41 @@ impl DataEngine {
             return;
         };
 
-        self.route_response_payload(resp, &envelope);
+        self.route_response_payload(resp, envelope);
+    }
+
+    fn retain_split_instrument_request(&mut self, mut request: RequestCommand) {
+        let params = match &mut request {
+            RequestCommand::Instrument(value) => &mut value.params,
+            RequestCommand::Instruments(value) => &mut value.params,
+            _ => return,
+        };
+
+        // Keep the request bounds, since split responses are ineligible for catalog write-back
+        *params = None;
+        self.inflight_requests
+            .insert(*request.request_id(), request);
+    }
+
+    fn response_is_bounded(
+        &self,
+        response: &DataResponse,
+        correlation_id: &UUID4,
+        request: Option<&RequestCommand>,
+    ) -> bool {
+        let request = request.or_else(|| {
+            let (parent_id, _) = self
+                .request_pipeline_parent_request_id
+                .get(correlation_id)?;
+            self.request_pipeline_parent_request.get(parent_id)
+        });
+
+        // Catalog replies can carry query bounds synthesized for an unbounded request
+        let (start, end) = request.map_or_else(
+            || (response.start(), response.end()),
+            |request| parent_request_window(Some(request)),
+        );
+        start.is_some() || end.is_some()
     }
 
     fn finish_empty_response(&mut self, envelope: &DataResponseEnvelope) {
@@ -1913,10 +2122,10 @@ impl DataEngine {
         }
 
         self.cleanup_request_bar_aggregators(envelope.correlation_id());
-        msgbus::send_response_envelope(envelope);
+        self.deliver_response_envelope(envelope);
     }
 
-    fn route_response_payload(&mut self, resp: DataResponse, envelope: &DataResponseEnvelope) {
+    fn route_response_payload(&mut self, resp: DataResponse, mut envelope: DataResponseEnvelope) {
         let resp = rebind_response_correlation(resp, *envelope.correlation_id());
         if log::log_enabled!(log::Level::Debug) {
             let correlation_id = resp.correlation_id();
@@ -1948,6 +2157,20 @@ impl DataEngine {
         }
 
         self.process_request_bar_aggregation_response(&resp, envelope.completed());
+        if self.handle_book_deltas_envelope(&mut envelope) {
+            self.deliver_response_envelope(&envelope);
+        }
+    }
+
+    // Completes the request's book events before its final envelope reaches the requester
+    fn deliver_response_envelope(&mut self, envelope: &DataResponseEnvelope) {
+        if envelope.completed()
+            && let Some(reason) = self.complete_request_book_events(envelope.correlation_id())
+        {
+            let failed = append_failure(envelope.clone(), reason);
+            msgbus::send_response_envelope(&failed);
+            return;
+        }
 
         msgbus::send_response_envelope(envelope);
     }
@@ -1956,12 +2179,7 @@ impl DataEngine {
         let correlation_id = *resp.correlation_id();
 
         match resp {
-            DataResponse::Instrument(r) => {
-                self.handle_instrument_response(r.data.clone());
-            }
-            DataResponse::Instruments(r) => {
-                self.handle_instruments(&r.data);
-            }
+            DataResponse::Instrument(_) | DataResponse::Instruments(_) => {}
             DataResponse::Quotes(r) => {
                 if !log_if_empty_response(
                     &r.data,
@@ -1991,11 +2209,6 @@ impl DataEngine {
                 }
             }
             DataResponse::Book(r) => self.handle_book_response(&r.data),
-            DataResponse::BookDeltas(r) => {
-                if !log_if_empty_response(&r.data, &r.instrument_id, &correlation_id) {
-                    self.handle_book_deltas_response(r);
-                }
-            }
             DataResponse::BookDepth(r) => {
                 if !log_if_empty_response(&r.data, &r.instrument_id, &correlation_id) {
                     self.handle_book_depth_response(r);
@@ -2006,7 +2219,8 @@ impl DataEngine {
                 self.handle_option_chain_reference_price_response(&correlation_id, r);
                 return false;
             }
-            DataResponse::Data(_) => {}
+            // Book deltas are handled with their envelope, which holds an open event back
+            DataResponse::BookDeltas(_) | DataResponse::Data(_) => {}
         }
 
         true
@@ -2041,7 +2255,7 @@ impl DataEngine {
 
     fn handle_request_pipeline_response(
         &mut self,
-        envelope: DataResponseEnvelope,
+        mut envelope: DataResponseEnvelope,
     ) -> Option<DataResponseEnvelope> {
         let leg_id = *envelope.correlation_id();
 
@@ -2050,6 +2264,10 @@ impl DataEngine {
         };
 
         let completed = envelope.completed();
+        if completed && let Some(reason) = self.complete_request_book_events(&leg_id) {
+            envelope = append_failure(envelope, reason);
+        }
+
         let slots = self.request_pipeline_responses.get_mut(&parent_id)?;
         slots[index].get_or_insert_with(Vec::new).push(envelope);
 
@@ -2092,8 +2310,12 @@ impl DataEngine {
         }
 
         let (parent_start, parent_end) = parent_request_window(parent.as_ref());
-        if self.emit_partitioned_book_responses(parent_id, parent.as_ref(), &legs) {
-            return Some(DataResponseEnvelope::terminal(parent_id, failure_reason));
+
+        if let Some(replay_failures) =
+            self.emit_partitioned_book_responses(parent_id, parent.as_ref(), &legs)
+        {
+            let terminal = DataResponseEnvelope::terminal(parent_id, failure_reason);
+            return Some(replay_failures.into_iter().fold(terminal, append_failure));
         }
 
         let rebuilt = rebuild_pipeline_response(parent_id, parent.as_ref(), legs);
@@ -2105,8 +2327,13 @@ impl DataEngine {
             return Some(DataResponseEnvelope::terminal(parent_id, Some(reason)));
         };
 
-        if let DataResponse::BookDeltas(r) = &mut rebuilt {
-            self.book_deltas_snapshot_replay(r);
+        // A book without its snapshot is unusable, so the request fails with no payload
+        if let DataResponse::BookDeltas(r) = &mut rebuilt
+            && !self.is_later_time_range_join_window(&parent_id)
+            && let Err(e) = self.book_deltas_snapshot_replay(r)
+        {
+            let terminal = DataResponseEnvelope::terminal(parent_id, failure_reason);
+            return Some(append_failure(terminal, e.to_string()));
         }
 
         // Client definitions can have a newer ts_init than the requested history
@@ -2124,14 +2351,16 @@ impl DataEngine {
         })
     }
 
+    // Returns the snapshot replay failures of the legs it withheld, or `None` when the legs
+    // share one instrument and so rebuild into a single response
     fn emit_partitioned_book_responses(
         &mut self,
         parent_id: UUID4,
         parent: Option<&RequestCommand>,
         legs: &[DataResponse],
-    ) -> bool {
+    ) -> Option<Vec<String>> {
         if !matches!(parent, Some(RequestCommand::BookDeltas(_))) {
-            return false;
+            return None;
         }
 
         let mut ids = legs.iter().filter_map(|r| match r {
@@ -2139,23 +2368,40 @@ impl DataEngine {
             _ => None,
         });
 
-        let Some(first) = ids.next() else {
-            return false;
-        };
-
+        let first = ids.next()?;
         if !ids.any(|id| !same_instrument(id, first)) {
-            return false;
+            return None;
         }
 
         let (start, end) = parent_request_window(parent);
-
+        let mut replay_failures = Vec::new();
+        let mut withheld: Vec<InstrumentId> = Vec::new();
+        let mut partitions = Vec::with_capacity(legs.len());
         for response in legs {
             let child_id = *response.correlation_id();
             let mut response = rebind_response_correlation(response.clone(), parent_id);
             if let DataResponse::BookDeltas(r) = &mut response {
                 r.start = start.or(r.start);
                 r.end = end.or(r.end);
-                self.book_deltas_snapshot_replay(r);
+                sort_series(&mut r.data, HasTsInit::ts_init);
+                if let Err(e) = self.book_deltas_snapshot_replay(r) {
+                    replay_failures.push(e.to_string());
+                    withheld.push(r.instrument_id);
+                    continue;
+                }
+            }
+
+            partitions.push((child_id, response));
+        }
+
+        for (child_id, mut response) in partitions {
+            // A book without its snapshot is unusable, so none of its instrument's deltas go out
+            if let DataResponse::BookDeltas(r) = &response
+                && withheld
+                    .iter()
+                    .any(|id| same_instrument(*id, r.instrument_id))
+            {
+                continue;
             }
 
             response.trim_to_bounds();
@@ -2166,7 +2412,7 @@ impl DataEngine {
             ));
         }
 
-        true
+        Some(replay_failures)
     }
 
     fn handle_request_join(&mut self, req: RequestJoin) -> anyhow::Result<()> {

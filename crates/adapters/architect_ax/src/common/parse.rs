@@ -15,13 +15,12 @@
 
 //! Conversion functions that translate AX API schemas into Nautilus types.
 
-use std::sync::LazyLock;
+use std::io::{Cursor, Write};
 
-use ahash::RandomState;
 use anyhow::Context;
 use nautilus_core::nanos::UnixNanos;
 pub use nautilus_core::serialization::{
-    deserialize_decimal_or_zero, deserialize_optional_decimal,
+    deserialize_decimal_from_str, deserialize_decimal_or_zero, deserialize_optional_decimal,
     deserialize_optional_decimal_from_str, deserialize_optional_decimal_or_zero,
     deserialize_optional_decimal_str, parse_decimal, parse_optional_decimal,
     serialize_decimal_as_str, serialize_optional_decimal_as_str,
@@ -117,8 +116,9 @@ const TRADE_ID_DOMAIN: &[u8] = b"nautilus-architect-ax/trade-id/v1";
 /// Both REST and WebSocket trade models require the aggressor side, preserving identity across
 /// transports for the same print.
 ///
-/// The result is exactly 36 characters, which is [`TradeId`]'s maximum, so a timestamp beyond
-/// 19 digits (year 2262) returns an error rather than silently truncating.
+/// The decimal timestamp and 16-digit hexadecimal digest are separated by a hyphen. A timestamp
+/// beyond 19 digits exceeds [`TradeId`]'s 36-character maximum and returns an error rather than
+/// silently truncating.
 ///
 /// # Errors
 ///
@@ -129,6 +129,8 @@ pub fn create_architect_trade_id(
     quantity: Quantity,
     aggressor_side: AggressorSide,
 ) -> anyhow::Result<TradeId> {
+    const FAILED: &str = "Failed to create TradeId";
+
     // Normalized decimals, not raw fixed-point, so the identity survives a precision change
     let price = price.as_decimal().normalize();
     let quantity = quantity.as_decimal().normalize();
@@ -139,32 +141,33 @@ pub fn create_architect_trade_id(
         AggressorSide::Sell => b'S',
     };
 
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(TRADE_ID_DOMAIN);
-    hasher.update(&ts_event.as_u64().to_be_bytes());
-    hasher.update(&price.mantissa().to_be_bytes());
-    hasher.update(&price.scale().to_be_bytes());
-    hasher.update(&quantity.mantissa().to_be_bytes());
-    hasher.update(&quantity.scale().to_be_bytes());
-    hasher.update(&[side]);
+    // One-shot hashing avoids streaming setup for this fixed-size trade identity
+    let mut input = [0_u8; TRADE_ID_DOMAIN.len() + 8 + 16 + 4 + 16 + 4 + 1];
+    let mut offset = 0;
+    for part in [
+        TRADE_ID_DOMAIN,
+        &ts_event.as_u64().to_be_bytes(),
+        &price.mantissa().to_be_bytes(),
+        &price.scale().to_be_bytes(),
+        &quantity.mantissa().to_be_bytes(),
+        &quantity.scale().to_be_bytes(),
+        &[side],
+    ] {
+        let end = offset + part.len();
+        input[offset..end].copy_from_slice(part);
+        offset = end;
+    }
 
-    let mut digest = [0u8; 8];
-    digest.copy_from_slice(&hasher.finalize().as_bytes()[..8]);
-    let suffix = u64::from_be_bytes(digest);
+    let suffix = blake3_prefix(&input);
 
-    TradeId::new_checked(format!("{}-{suffix:016x}", ts_event.as_u64()))
-        .context("Failed to create TradeId")
+    // Hold even a 20-digit timestamp so TradeId still rejects IDs beyond its capacity
+    let mut buffer = [0_u8; 37];
+    let mut cursor = Cursor::new(buffer.as_mut_slice());
+    write!(cursor, "{}-{suffix:016x}", ts_event.as_u64()).context(FAILED)?;
+    let len = cursor.position() as usize;
+
+    TradeId::from_bytes(&buffer[..len]).context(FAILED)
 }
-
-/// Cached hasher state for deterministic client order ID to cid conversion
-static CID_HASHER: LazyLock<RandomState> = LazyLock::new(|| {
-    RandomState::with_seeds(
-        0x517cc1b727220a95,
-        0x9b5c18c90c3c314d,
-        0x5851f42d4c957f2d,
-        0x14057b7ef767814f,
-    )
-});
 
 /// Maps a Nautilus [`BarSpecification`] to an [`AxCandleWidth`].
 ///
@@ -212,13 +215,20 @@ pub fn quantity_to_contracts(quantity: Quantity) -> anyhow::Result<u64> {
 /// Inbound WebSocket `cid` values remain `u64` because venue messages can exceed `int64`.
 #[must_use]
 pub fn client_order_id_to_cid(client_order_id: &ClientOrderId) -> u64 {
-    CID_HASHER.hash_one(client_order_id.inner()) & i64::MAX as u64
+    blake3_prefix(client_order_id.as_str().as_bytes()) & i64::MAX as u64
+}
+
+fn blake3_prefix(input: &[u8]) -> u64 {
+    let hash = blake3::hash(input);
+    let mut digest = [0_u8; 8];
+    digest.copy_from_slice(&hash.as_bytes()[..8]);
+    u64::from_be_bytes(digest)
 }
 
 /// Creates a [`ClientOrderId`] from a cid value.
 ///
 /// Used when we receive an order with a cid but cannot resolve it to the
-/// original ClientOrderId (e.g., after restart when in-memory mapping is lost).
+/// original `ClientOrderId` (e.g., after restart when in-memory mapping is lost).
 #[must_use]
 pub fn cid_to_client_order_id(cid: u64) -> ClientOrderId {
     ClientOrderId::new(format!("CID-{cid}"))
@@ -261,6 +271,47 @@ mod tests {
         assert_eq!(timestamp, CAPTURED_TS_EVENT.to_string());
         assert_eq!(digest.len(), 16);
         assert!(digest.chars().all(|c| c.is_ascii_hexdigit()));
+    }
+
+    #[rstest]
+    #[case(0, AggressorSide::Buy, "0-d66565de305e3202")]
+    #[case(9, AggressorSide::Buy, "9-234d0e8a3df3ae3a")]
+    #[case(10, AggressorSide::Buy, "10-530bf8286ba92b03")]
+    #[case(11, AggressorSide::Buy, "11-011253287c67070e")]
+    #[case(
+        CAPTURED_TS_EVENT,
+        AggressorSide::Buy,
+        "1766193240334589144-38b4fe5a94a253d0"
+    )]
+    #[case(
+        CAPTURED_TS_EVENT,
+        AggressorSide::Sell,
+        "1766193240334589144-5e683093e85c0d45"
+    )]
+    #[case(
+        CAPTURED_TS_EVENT,
+        AggressorSide::NoAggressor,
+        "1766193240334589144-925e31984d86a444"
+    )]
+    #[case(
+        9_999_999_999_999_999_999,
+        AggressorSide::Buy,
+        "9999999999999999999-9b3cb6ef2c9195a6"
+    )]
+    fn test_create_architect_trade_id_preserves_bytes(
+        #[case] timestamp: u64,
+        #[case] aggressor_side: AggressorSide,
+        #[case] expected: &str,
+    ) {
+        let trade_id = create_architect_trade_id(
+            UnixNanos::from(timestamp),
+            Price::from_decimal_dp(dec!(1.1719), 4).unwrap(),
+            Quantity::from_decimal_dp(dec!(400), 0).unwrap(),
+            aggressor_side,
+        )
+        .unwrap();
+
+        assert_eq!(trade_id.as_str(), expected);
     }
 
     #[rstest]
@@ -319,10 +370,12 @@ mod tests {
     }
 
     #[rstest]
-    fn test_create_architect_trade_id_rejects_timestamp_beyond_capacity() {
-        // `u64::MAX` is 20 digits, one past what the 36-character format allows
+    #[case(10_000_000_000_000_000_000)]
+    #[case(u64::MAX)]
+    fn test_create_architect_trade_id_rejects_timestamp_beyond_capacity(#[case] timestamp: u64) {
+        // Twenty-digit timestamps exceed the 36-character format
         let error = create_architect_trade_id(
-            UnixNanos::from(u64::MAX),
+            UnixNanos::from(timestamp),
             Price::from_decimal_dp(dec!(1.1719), 4).unwrap(),
             Quantity::from_decimal_dp(dec!(400), 0).unwrap(),
             AggressorSide::Buy,
@@ -333,16 +386,13 @@ mod tests {
     }
 
     #[rstest]
-    fn test_client_order_id_to_cid_deterministic() {
-        let coid = ClientOrderId::new("O-20240101-000001");
+    fn test_client_order_id_to_cid_stable_wire_value() {
+        let client_order_id = ClientOrderId::new("O-20240101-000001");
 
-        // Must produce same result across multiple calls
-        let cid1 = client_order_id_to_cid(&coid);
-        let cid2 = client_order_id_to_cid(&coid);
-        let cid3 = client_order_id_to_cid(&coid);
-
-        assert_eq!(cid1, cid2);
-        assert_eq!(cid2, cid3);
+        assert_eq!(
+            client_order_id_to_cid(&client_order_id),
+            8_319_973_616_005_520_571
+        );
     }
 
     #[rstest]
@@ -521,13 +571,13 @@ mod tests {
     #[rstest]
     fn test_ax_timestamp_s_to_unix_nanos_valid() {
         let result = ax_timestamp_s_to_unix_nanos(1_000).unwrap();
-        assert_eq!(result, UnixNanos::from(1_000_000_000_000u64));
+        assert_eq!(result, UnixNanos::from(1_000_000_000_000_u64));
     }
 
     #[rstest]
     fn test_ax_timestamp_s_to_unix_nanos_zero() {
         let result = ax_timestamp_s_to_unix_nanos(0).unwrap();
-        assert_eq!(result, UnixNanos::from(0u64));
+        assert_eq!(result, UnixNanos::from(0_u64));
     }
 
     #[rstest]
@@ -538,7 +588,7 @@ mod tests {
     #[rstest]
     fn test_ax_timestamp_ns_to_unix_nanos_valid() {
         let result = ax_timestamp_ns_to_unix_nanos(1_000_000_000).unwrap();
-        assert_eq!(result, UnixNanos::from(1_000_000_000u64));
+        assert_eq!(result, UnixNanos::from(1_000_000_000_u64));
     }
 
     #[rstest]
@@ -549,13 +599,13 @@ mod tests {
     #[rstest]
     fn test_ax_timestamp_stn_to_unix_nanos_combines_seconds_and_nanos() {
         let result = ax_timestamp_stn_to_unix_nanos(1_000, 500).unwrap();
-        assert_eq!(result, UnixNanos::from(1_000_000_000_500u64));
+        assert_eq!(result, UnixNanos::from(1_000_000_000_500_u64));
     }
 
     #[rstest]
     fn test_ax_timestamp_stn_to_unix_nanos_zero_nanos() {
         let result = ax_timestamp_stn_to_unix_nanos(1_000, 0).unwrap();
-        assert_eq!(result, UnixNanos::from(1_000_000_000_000u64));
+        assert_eq!(result, UnixNanos::from(1_000_000_000_000_u64));
     }
 
     #[rstest]
@@ -566,6 +616,6 @@ mod tests {
     #[rstest]
     fn test_ax_timestamp_stn_to_unix_nanos_negative_nanos_clamps_to_zero() {
         let result = ax_timestamp_stn_to_unix_nanos(1_000, -1).unwrap();
-        assert_eq!(result, UnixNanos::from(1_000_000_000_000u64));
+        assert_eq!(result, UnixNanos::from(1_000_000_000_000_u64));
     }
 }

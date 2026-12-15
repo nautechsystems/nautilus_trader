@@ -74,6 +74,7 @@ impl BacktestNode {
     ///
     /// Returns an error if:
     /// - This node has been disposed.
+    /// - The logging thread belongs to another process.
     /// - Building an engine from a config fails and
     ///   `BacktestRunConfig.raise_exception` is enabled for that config.
     #[pyo3(name = "build")]
@@ -97,6 +98,7 @@ impl BacktestNode {
     ///
     /// Returns an error if:
     /// - This node has been disposed.
+    /// - The logging thread belongs to another process when building an engine.
     /// - Building, data loading, or engine execution fails and
     ///   `BacktestRunConfig.raise_exception` is enabled for the run config.
     #[pyo3(name = "run")]
@@ -390,6 +392,7 @@ fn builtin_strategy_register(type_name: &str) -> Option<BuiltinStrategyRegister>
         "EmaCross" => Some(register_ema_cross),
         "GridMarketMaker" => Some(register_grid_market_maker),
         "HurstVpinDirectional" => Some(register_hurst_vpin_directional),
+        "OrderBookImbalance" => Some(super::engine::register_orderbook_imbalance),
         _ => None,
     }
 }
@@ -459,6 +462,7 @@ mod tests {
     #[case("EmaCross")]
     #[case("GridMarketMaker")]
     #[case("HurstVpinDirectional")]
+    #[case("OrderBookImbalance")]
     fn test_builtin_strategy_register_accepts_supported_names(#[case] type_name: &str) {
         assert!(super::builtin_strategy_register(type_name).is_some());
     }
@@ -571,6 +575,7 @@ pub(crate) fn create_config_instance<'py>(
             match config_class.call0() {
                 Ok(instance) => {
                     log::debug!("Created default config instance, setting attributes");
+
                     for (key, value) in config {
                         let py_value = config_value_to_py(py, key, value)?;
 

@@ -102,8 +102,8 @@ pub struct BybitTickersParams {
     pub exp_date: Option<String>,
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl BybitTickersParams {
     /// Query parameters for `GET /v5/market/tickers`.
     ///
@@ -143,7 +143,7 @@ impl From<BybitTickersParams> for crate::http::query::BybitTickersParams {
 /// Enum-typed fields are accepted as strings and parsed at the binding boundary.
 #[pyclass(from_py_object)]
 #[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.adapters.bybit")]
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct BybitNativeTpSlParams {
     #[pyo3(get, set)]
     pub take_profit: Option<String>,
@@ -171,8 +171,8 @@ pub struct BybitNativeTpSlParams {
     pub mmp: Option<bool>,
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl BybitNativeTpSlParams {
     /// Native TP/SL and option-specific fields that map onto the `POST /v5/order/create` entry.
     ///

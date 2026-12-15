@@ -28,8 +28,8 @@ use crate::config::DockerizedIBGatewayConfig;
 use crate::gateway::dockerized::DockerizedIBGateway;
 
 #[cfg(feature = "gateway")]
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl DockerizedIBGateway {
     #[new]
     fn py_new(config: DockerizedIBGatewayConfig) -> PyResult<Self> {

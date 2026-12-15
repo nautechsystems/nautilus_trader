@@ -38,7 +38,7 @@ use crate::{
 };
 
 /// Factory for creating Betfair data clients.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(module = "nautilus_trader.adapters.betfair", from_py_object)
@@ -126,7 +126,7 @@ impl DataClientFactory for BetfairDataClientFactory {
 }
 
 /// Factory for creating Betfair execution clients.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(module = "nautilus_trader.adapters.betfair", from_py_object)

@@ -119,17 +119,16 @@ pub fn parse_ws_order_book_deltas(
     );
 
     let mut deltas = Vec::with_capacity(total_levels + usize::from(is_snapshot));
-
     if is_snapshot {
         let mut clear = OrderBookDelta::clear(instrument.id(), sequence, ts_event, ts_init);
         if total_levels == 0 {
             clear.flags |= RecordFlag::F_LAST as u8;
         }
+
         deltas.push(clear);
     }
 
     let mut processed = 0_usize;
-
     for bid in &book.bids {
         processed += 1;
         deltas.push(parse_book_level_delta(
@@ -180,7 +179,6 @@ pub fn parse_ws_order_book_depth(
     let mut asks = [BookOrder::default(); DEPTH10_LEN];
     let mut bid_counts = [0_u32; DEPTH10_LEN];
     let mut ask_counts = [0_u32; DEPTH10_LEN];
-
     for (idx, level) in book.bids.iter().take(DEPTH10_LEN).enumerate() {
         bids[idx] = BookOrder::new(
             OrderSide::Buy,
@@ -188,6 +186,7 @@ pub fn parse_ws_order_book_depth(
             quantity_from_decimal(level.size, instrument.size_precision())?,
             0,
         );
+
         bid_counts[idx] = 1;
     }
 
@@ -207,6 +206,7 @@ pub fn parse_ws_order_book_depth(
             quantity_from_decimal(level.size, instrument.size_precision())?,
             0,
         );
+
         ask_counts[idx] = 1;
     }
 
@@ -430,6 +430,7 @@ fn parse_book_level_delta(
 ) -> anyhow::Result<OrderBookDelta> {
     let price = price_from_decimal(level.price, instrument.price_precision())?;
     let size = quantity_from_decimal(level.size, instrument.size_precision())?;
+
     let action = if flags & RecordFlag::F_SNAPSHOT as u8 != 0 {
         BookAction::Add
     } else if size.is_zero() {
@@ -437,6 +438,7 @@ fn parse_book_level_delta(
     } else {
         BookAction::Update
     };
+
     let order = BookOrder::new(side, price, size, 0);
 
     OrderBookDelta::new_checked(
@@ -476,7 +478,8 @@ fn book_flags(is_snapshot: bool, processed: usize, total_levels: usize) -> u8 {
 /// # Errors
 ///
 /// Returns an error if any quantity, price, or timestamp field cannot be
-/// converted, or if the venue order kind has no Nautilus equivalent.
+/// converted, or if the venue order kind, time-in-force, or status has no
+/// Nautilus equivalent.
 pub fn parse_ws_order_status_report(
     order: &LighterOrder,
     instrument: &InstrumentAny,
@@ -497,12 +500,12 @@ pub fn parse_ws_order_status_report(
     }
 
     let (time_in_force, expire_time) =
-        nautilus_time_in_force(order.time_in_force, order.order_expiry);
+        nautilus_time_in_force(order.time_in_force, order.order_expiry)?;
     let post_only = order.time_in_force == LighterOrderTimeInForce::PostOnly;
 
     let quantity = lighter_order_quantity(order, instrument.size_precision())?;
     let filled_qty = quantity_from_decimal(order.filled_base_amount, instrument.size_precision())?;
-    let mut order_status = nautilus_order_status(order.status, &filled_qty);
+    let mut order_status = nautilus_order_status(order.status, &filled_qty)?;
     if order_status == OrderStatus::Accepted
         && is_order_triggered(order)
         && TRIGGERABLE_ORDER_TYPES.contains(&order_type)
@@ -533,7 +536,6 @@ pub fn parse_ws_order_status_report(
     )
     .with_post_only(post_only)
     .with_reduce_only(order.reduce_only);
-
     if !order.client_order_id.is_empty() && order.client_order_id != "0" {
         report = report.with_client_order_id(ClientOrderId::new(order.client_order_id.as_str()));
     }
@@ -636,17 +638,12 @@ pub fn parse_ws_fill_report(
         LiquiditySide::Taker
     };
 
-    let venue_order_id = if user_is_bidder {
-        venue_order_id_from(trade.bid_id_str.as_deref(), trade.bid_id)
-    } else {
-        venue_order_id_from(trade.ask_id_str.as_deref(), trade.ask_id)
-    };
+    let venue_order_id = trade_venue_order_id(trade, user_is_bidder);
 
     let trade_id = parse_lighter_trade_id(trade)?;
 
     let last_qty = quantity_from_decimal(trade.size, instrument.size_precision())?;
     let last_px = price_from_decimal(trade.price, instrument.price_precision())?;
-
     let fee_value = if liquidity_side == LiquiditySide::Maker {
         trade.maker_fee
     } else {
@@ -697,7 +694,7 @@ pub(crate) fn parse_lighter_trade_id(trade: &LighterTrade) -> anyhow::Result<Tra
 /// consumption loop maps these into [`nautilus_model::events::OrderEventAny`]
 /// variants for tracked orders; untracked orders flow through the
 /// `OrderStatusReport` path instead.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 #[allow(clippy::large_enum_variant)]
 pub(crate) enum ParsedOrderEvent {
     Accepted(OrderAccepted),
@@ -714,20 +711,16 @@ pub(crate) enum ParsedOrderEvent {
 
 /// Inputs that the consumption-loop dispatcher hands to
 /// [`parse_lighter_order_event`] for an acknowledged `Pending` or `Open`
-/// frame. The dispatcher precomputes the accept/trigger gates and the
-/// modify-detection diff against
-/// [`crate::websocket::dispatch::WsDispatchState::order_snapshots`]. The parser
-/// uses the flags to pick the correct typed event without dispatch state
-/// lookups.
-#[derive(Debug, Clone, Copy)]
+/// frame. The dispatcher precomputes the acceptance and trigger flags and
+/// compares the frame with the stored order snapshot. The parser uses the
+/// flags to pick the event without reading dispatch state.
+///
+/// `shape_changed` compares quantity, price, and trigger price with the stored
+/// snapshot and is meaningful only after `OrderAccepted` has been emitted.
+#[derive(Clone, Copy, Debug)]
 pub(crate) struct OpenFrameContext {
-    /// `true` if an `OrderAccepted` has already been emitted for the cloid.
     pub(crate) accepted_already_emitted: bool,
-    /// `true` if an `OrderTriggered` has already been emitted for the cloid.
     pub(crate) triggered_already_emitted: bool,
-    /// `true` if (qty, price, trigger_price) differ from the last stored
-    /// snapshot. Computed by the caller; only meaningful when
-    /// `accepted_already_emitted` is `true`.
     pub(crate) shape_changed: bool,
 }
 
@@ -750,11 +743,13 @@ pub(crate) fn lighter_order_shape(
     } else {
         None
     };
+
     let trigger_price = if STOP_ORDER_TYPES.contains(&order_type) {
         parse_optional_price(order.trigger_price, instrument.price_precision())?
     } else {
         None
     };
+
     Ok(OrderShapeSnapshot {
         quantity,
         price,
@@ -806,7 +801,7 @@ fn lighter_order_quantity(order: &LighterOrder, precision: u8) -> anyhow::Result
 /// # Errors
 ///
 /// Returns an error if any price, quantity, or timestamp field cannot be
-/// converted.
+/// converted, or if the venue order status is unknown.
 #[expect(
     clippy::too_many_arguments,
     reason = "identity and the precomputed open-frame context are independent inputs threaded by the caller"
@@ -824,14 +819,12 @@ pub(crate) fn parse_lighter_order_event(
     let venue_order_id = VenueOrderId::new(order.order_id.as_str());
     let ts_event = parse_optional_order_timestamp(order.updated_at)?;
     let ts_accept = parse_optional_order_timestamp(order.created_at)?;
-
     match order.status {
         LighterOrderStatus::InProgress => Ok(None),
         LighterOrderStatus::Pending | LighterOrderStatus::Open => {
             let fresh_trigger = is_order_triggered(order)
                 && TRIGGERABLE_ORDER_TYPES.contains(&identity.order_type)
                 && !open_ctx.triggered_already_emitted;
-
             if fresh_trigger && open_ctx.accepted_already_emitted && open_ctx.shape_changed {
                 let updated = parse_lighter_order_updated(
                     order, instrument, identity, cloid, account_id, trader_id, ts_init,
@@ -849,6 +842,7 @@ pub(crate) fn parse_lighter_order_event(
                     Some(venue_order_id),
                     Some(account_id),
                 );
+
                 Ok(Some(ParsedOrderEvent::UpdatedThenTriggered {
                     updated,
                     triggered,
@@ -866,6 +860,7 @@ pub(crate) fn parse_lighter_order_event(
                     Some(venue_order_id),
                     Some(account_id),
                 );
+
                 Ok(Some(ParsedOrderEvent::Triggered(triggered)))
             } else if !open_ctx.accepted_already_emitted {
                 let accepted = OrderAccepted::new(
@@ -880,6 +875,7 @@ pub(crate) fn parse_lighter_order_event(
                     ts_init,
                     false,
                 );
+
                 Ok(Some(ParsedOrderEvent::Accepted(accepted)))
             } else if open_ctx.shape_changed {
                 let updated = parse_lighter_order_updated(
@@ -913,6 +909,7 @@ pub(crate) fn parse_lighter_order_event(
                 Some(venue_order_id),
                 Some(account_id),
             );
+
             Ok(Some(ParsedOrderEvent::Expired(expired)))
         }
         LighterOrderStatus::CanceledPostOnly
@@ -931,6 +928,7 @@ pub(crate) fn parse_lighter_order_event(
                 false,
                 true, // due_post_only
             );
+
             Ok(Some(ParsedOrderEvent::Rejected(rejected)))
         }
         LighterOrderStatus::CanceledPostOnly
@@ -958,8 +956,10 @@ pub(crate) fn parse_lighter_order_event(
                 Some(account_id),
                 order.status.as_cancel_reason().map(Ustr::from),
             );
+
             Ok(Some(ParsedOrderEvent::Canceled(canceled)))
         }
+        LighterOrderStatus::Unknown => Err(unmapped_order_status()),
     }
 }
 
@@ -972,8 +972,22 @@ pub(crate) fn parse_lighter_order_updated(
     trader_id: TraderId,
     ts_init: UnixNanos,
 ) -> anyhow::Result<OrderUpdated> {
-    let shape =
-        identity.normalize_shape(lighter_order_shape(order, instrument, identity.order_type)?);
+    let shape = lighter_order_shape(order, instrument, identity.order_type)?;
+    order_updated_from_shape(
+        order, shape, identity, cloid, account_id, trader_id, ts_init,
+    )
+}
+
+pub(crate) fn order_updated_from_shape(
+    order: &LighterOrder,
+    shape: OrderShapeSnapshot,
+    identity: &OrderIdentity,
+    cloid: ClientOrderId,
+    account_id: AccountId,
+    trader_id: TraderId,
+    ts_init: UnixNanos,
+) -> anyhow::Result<OrderUpdated> {
+    let shape = identity.normalize_shape(shape);
     let ts_event = parse_optional_order_timestamp(order.updated_at)?;
     let venue_order_id = VenueOrderId::new(order.order_id.as_str());
 
@@ -1003,8 +1017,8 @@ pub(crate) fn parse_lighter_order_updated(
 ///
 /// Returns `Ok(None)` if the trade does not involve `account_index` (the
 /// venue forwards crossed pairs the account is not part of on the same
-/// channel). The caller dedupes by `TradeId` against
-/// `WsDispatchState::seen_trade_ids` to drop repeats on reconnect.
+/// channel). The caller deduplicates by `TradeId` to drop repeats on
+/// reconnect.
 ///
 /// # Errors
 ///
@@ -1037,11 +1051,7 @@ pub(crate) fn parse_lighter_order_filled(
         LiquiditySide::Taker
     };
 
-    let venue_order_id = if user_is_bidder {
-        venue_order_id_from(trade.bid_id_str.as_deref(), trade.bid_id)
-    } else {
-        venue_order_id_from(trade.ask_id_str.as_deref(), trade.ask_id)
-    };
+    let venue_order_id = trade_venue_order_id(trade, user_is_bidder);
 
     let trade_id = match trade.trade_id_str.as_deref() {
         Some(s) => TradeId::new_checked(s),
@@ -1051,7 +1061,6 @@ pub(crate) fn parse_lighter_order_filled(
 
     let last_qty = quantity_from_decimal(trade.size, instrument.size_precision())?;
     let last_px = price_from_decimal(trade.price, instrument.price_precision())?;
-
     let fee_value = if liquidity_side == LiquiditySide::Maker {
         trade.maker_fee
     } else {
@@ -1090,8 +1099,8 @@ pub(crate) fn parse_lighter_order_filled(
 
 /// Parses a Lighter position payload into a [`PositionStatusReport`].
 ///
-/// The `account_all_positions` frame carries no top-level event timestamp;
-/// callers should pass the wall-clock arrival time captured by the handler.
+/// Callers pass the wall-clock arrival time captured by the handler;
+/// optional frame `transaction_time` values remain raw metadata.
 ///
 /// # Errors
 ///
@@ -1129,30 +1138,16 @@ pub fn parse_ws_position_status_report(
         None, // venue_position_id: NETTING, Nautilus identifies by instrument
         avg_px_open,
     );
+
     report.liquidation_price = Some(position.liquidation_price);
     Ok(report)
 }
 
-/// Builds the per-asset [`AccountBalance`] for one Lighter wallet entry.
+/// Builds the per-asset [`AccountBalance`] before applying `user_stats.available_balance`.
 ///
-/// Lighter is a unified-margin venue: spot-side `balance` and perp-side
-/// `margin_balance` are both deployable equity. The split shows where the
-/// money currently sits, not whether it's usable. The only true lock on
-/// the trading side is `locked_balance` (resting spot orders); perp
-/// margin currently in use is tracked separately via [`MarginBalance`],
-/// not via `AccountBalance.locked`.
-///
-/// We map:
-/// - `total  = balance + margin_balance`: every unit of that currency
-///   the account owns at the venue
-/// - `locked = locked_balance`: only spot-order reservations
-/// - `free   = total - locked` (derived by `from_total_and_locked`):
-///   all deployable equity, whether currently sitting on spot or perp
-///
-/// Perp-side margin currently allocated to positions is **not** folded
-/// into `locked`. It lives on [`MarginBalance`] and the portfolio's
-/// risk engine consumes it from there. See
-/// [`margin_balance_from_user_stats`].
+/// The total is `balance + margin_balance`, and `locked_balance` reserves resting spot orders.
+/// The account-state reconciler then caps settlement-currency free funds at
+/// `max(user_stats.available_balance, 0)`. [`MarginBalance`] reports account-wide margin separately.
 ///
 /// # Errors
 ///
@@ -1224,7 +1219,8 @@ pub fn build_unified_account_state(
     ts_event: UnixNanos,
     ts_init: UnixNanos,
 ) -> AccountState {
-    let margins = margin.map(|m| vec![m]).unwrap_or_default();
+    let margins = margin.map_or_default(|m| vec![m]);
+
     AccountState::new(
         account_id,
         AccountType::Margin,
@@ -1243,7 +1239,7 @@ pub fn build_unified_account_state(
 /// normalizes second-scale values before nanosecond conversion.
 const UNIX_TIMESTAMP_SECONDS_MAX: i64 = 9_999_999_999;
 
-fn parse_optional_order_timestamp(timestamp: i64) -> anyhow::Result<UnixNanos> {
+pub(crate) fn parse_optional_order_timestamp(timestamp: i64) -> anyhow::Result<UnixNanos> {
     if timestamp <= 0 {
         return Ok(UnixNanos::default());
     }
@@ -1261,6 +1257,7 @@ fn parse_optional_price(value: Decimal, precision: u8) -> anyhow::Result<Option<
     if value.is_zero() {
         return Ok(None);
     }
+
     Price::from_decimal_dp(value, precision)
         .map(Some)
         .map_err(|e| anyhow::anyhow!("invalid price `{value}` at precision {precision}: {e}"))
@@ -1295,36 +1292,44 @@ fn nautilus_order_type(kind: LighterOrderKind) -> anyhow::Result<OrderType> {
         LighterOrderKind::StopLossLimit => Ok(OrderType::StopLimit),
         LighterOrderKind::TakeProfit => Ok(OrderType::MarketIfTouched),
         LighterOrderKind::TakeProfitLimit => Ok(OrderType::LimitIfTouched),
-        LighterOrderKind::Twap | LighterOrderKind::TwapSub | LighterOrderKind::Liquidation => Err(
-            anyhow::anyhow!("Lighter `{kind:?}` has no Nautilus order-type equivalent",),
-        ),
+        LighterOrderKind::Twap
+        | LighterOrderKind::TwapSub
+        | LighterOrderKind::Liquidation
+        | LighterOrderKind::Other => Err(anyhow::anyhow!(
+            "Lighter `{kind:?}` has no Nautilus order-type equivalent",
+        )),
     }
 }
 
 fn nautilus_time_in_force(
     tif: LighterOrderTimeInForce,
     order_expiry: i64,
-) -> (TimeInForce, Option<UnixNanos>) {
+) -> anyhow::Result<(TimeInForce, Option<UnixNanos>)> {
     match tif {
-        LighterOrderTimeInForce::ImmediateOrCancel => (TimeInForce::Ioc, None),
+        LighterOrderTimeInForce::ImmediateOrCancel => Ok((TimeInForce::Ioc, None)),
         LighterOrderTimeInForce::PostOnly | LighterOrderTimeInForce::GoodTillTime => {
             // Lighter uses positive expiry for GTD and nonpositive expiry for GTC;
             // PostOnly uses the same expiry field plus an independent report flag.
             if order_expiry > 0 {
                 match parse_millis_to_nanos(order_expiry as u64) {
-                    Ok(expiry) => (TimeInForce::Gtd, Some(expiry)),
-                    Err(_) => (TimeInForce::Gtc, None),
+                    Ok(expiry) => Ok((TimeInForce::Gtd, Some(expiry))),
+                    Err(_) => Ok((TimeInForce::Gtc, None)),
                 }
             } else {
-                (TimeInForce::Gtc, None)
+                Ok((TimeInForce::Gtc, None))
             }
         }
-        LighterOrderTimeInForce::Unknown => (TimeInForce::Gtc, None),
+        LighterOrderTimeInForce::Unknown => Err(anyhow::anyhow!(
+            "Lighter unknown time-in-force has no Nautilus equivalent",
+        )),
     }
 }
 
-fn nautilus_order_status(status: LighterOrderStatus, filled_qty: &Quantity) -> OrderStatus {
-    match status {
+fn nautilus_order_status(
+    status: LighterOrderStatus,
+    filled_qty: &Quantity,
+) -> anyhow::Result<OrderStatus> {
+    Ok(match status {
         LighterOrderStatus::InProgress => OrderStatus::Submitted,
         LighterOrderStatus::Pending | LighterOrderStatus::Open => {
             if filled_qty.is_zero() {
@@ -1348,6 +1353,19 @@ fn nautilus_order_status(status: LighterOrderStatus, filled_qty: &Quantity) -> O
         | LighterOrderStatus::CanceledChild
         | LighterOrderStatus::CanceledLiquidation
         | LighterOrderStatus::CanceledInvalidBalance => OrderStatus::Canceled,
+        LighterOrderStatus::Unknown => return Err(unmapped_order_status()),
+    })
+}
+
+fn unmapped_order_status() -> anyhow::Error {
+    anyhow::anyhow!("Lighter unknown order status has no Nautilus equivalent")
+}
+
+pub(crate) fn trade_venue_order_id(trade: &LighterTrade, user_is_bidder: bool) -> VenueOrderId {
+    if user_is_bidder {
+        venue_order_id_from(trade.bid_id_str.as_deref(), trade.bid_id)
+    } else {
+        venue_order_id_from(trade.ask_id_str.as_deref(), trade.ask_id)
     }
 }
 
@@ -1429,10 +1447,10 @@ mod tests {
                 price: Decimal::from_str("2064.30").unwrap(),
                 size: Decimal::from_str("1.0392").unwrap(),
             }],
-            offset: 1558300,
-            nonce: 9182390020,
-            last_updated_at: 1774884082309144,
-            begin_nonce: 9182389998,
+            offset: 1_558_300,
+            nonce: 9_182_390_020,
+            last_updated_at: 1_774_884_082_309_144,
+            begin_nonce: 9_182_389_998,
         }
     }
 
@@ -1443,6 +1461,8 @@ mod tests {
             index_price: Decimal::from_str("2064.48").unwrap(),
             mark_price: Decimal::from_str("2064.47").unwrap(),
             mid_price: Decimal::from_str("2064.39").unwrap(),
+            best_ask_price: None,
+            best_bid_price: None,
             open_interest: Decimal::from_str("27250.8411").unwrap(),
             open_interest_limit: Decimal::from_str("50000.0000").unwrap(),
             funding_clamp_small: Decimal::from_str("0.0001").unwrap(),
@@ -1456,6 +1476,8 @@ mod tests {
             daily_price_low: Decimal::new(231_181, 2),
             daily_price_high: Decimal::new(2_398, 0),
             daily_price_change: Decimal::new(16_854_147_780_232_130, 17),
+            base_interest_rate: None,
+            premium: None,
         }
     }
 
@@ -1465,6 +1487,8 @@ mod tests {
             market_id: 2048,
             index_price: Decimal::from_str("1.000000").unwrap(),
             mid_price: Decimal::from_str("1.000001").unwrap(),
+            best_ask_price: None,
+            best_bid_price: None,
             last_trade_price: Decimal::from_str("1.000002").unwrap(),
             daily_base_token_volume: Decimal::from(1000),
             daily_quote_token_volume: Decimal::new(10_001, 1),
@@ -1480,7 +1504,7 @@ mod tests {
         let ts_init = UnixNanos::from(1);
 
         let deltas =
-            parse_ws_order_book_deltas(&stub_book(), &instrument, 1774884082326, true, ts_init)
+            parse_ws_order_book_deltas(&stub_book(), &instrument, 1_774_884_082_326, true, ts_init)
                 .unwrap();
 
         assert_eq!(deltas.deltas.len(), 3);
@@ -1511,7 +1535,7 @@ mod tests {
         let deltas = parse_ws_order_book_deltas(
             &book,
             &instrument,
-            1774884082326,
+            1_774_884_082_326,
             false,
             UnixNanos::from(1),
         )
@@ -1535,7 +1559,7 @@ mod tests {
         let err = parse_ws_order_book_deltas(
             &book,
             &instrument,
-            1774884082326,
+            1_774_884_082_326,
             false,
             UnixNanos::from(1),
         )
@@ -1554,7 +1578,7 @@ mod tests {
         let err = parse_ws_order_book_deltas(
             &book,
             &instrument,
-            1774884082326,
+            1_774_884_082_326,
             false,
             UnixNanos::from(1),
         )
@@ -1572,9 +1596,14 @@ mod tests {
         let mut book = stub_book();
         book.bids[0].size = Decimal::ZERO;
 
-        let err =
-            parse_ws_order_book_deltas(&book, &instrument, 1774884082326, true, UnixNanos::from(1))
-                .unwrap_err();
+        let err = parse_ws_order_book_deltas(
+            &book,
+            &instrument,
+            1_774_884_082_326,
+            true,
+            UnixNanos::from(1),
+        )
+        .unwrap_err();
 
         assert!(
             err.to_string()
@@ -1585,6 +1614,7 @@ mod tests {
     #[rstest]
     fn test_parse_ws_quote_tick() {
         let instrument = create_test_instrument();
+
         let ticker = LighterTicker {
             s: Ustr::from("ETH"),
             a: LighterPriceLevel {
@@ -1595,12 +1625,13 @@ mod tests {
                 price: Decimal::from_str("2064.30").unwrap(),
                 size: Decimal::from_str("1.0392").unwrap(),
             },
-            last_updated_at: 1774883844921166,
+            last_updated_at: 1_774_883_844_921_166,
         };
 
-        let quote = parse_ws_quote_tick(&ticker, &instrument, 1774883844933, UnixNanos::from(1))
-            .unwrap()
-            .expect("two-sided ticker yields a quote");
+        let quote =
+            parse_ws_quote_tick(&ticker, &instrument, 1_774_883_844_933, UnixNanos::from(1))
+                .unwrap()
+                .expect("two-sided ticker yields a quote");
 
         assert_eq!(quote.instrument_id, instrument.id());
         assert_eq!(quote.bid_price, Price::from("2064.30"));
@@ -1613,6 +1644,7 @@ mod tests {
     #[rstest]
     fn test_parse_ws_quote_tick_skips_one_sided_book() {
         let instrument = create_test_instrument();
+
         let ticker = LighterTicker {
             s: Ustr::from("ETH"),
             a: LighterPriceLevel {
@@ -1625,11 +1657,12 @@ mod tests {
                 price: Decimal::ZERO,
                 size: Decimal::ZERO,
             },
-            last_updated_at: 1774883844921166,
+            last_updated_at: 1_774_883_844_921_166,
         };
 
         let result =
-            parse_ws_quote_tick(&ticker, &instrument, 1774883844933, UnixNanos::from(1)).unwrap();
+            parse_ws_quote_tick(&ticker, &instrument, 1_774_883_844_933, UnixNanos::from(1))
+                .unwrap();
 
         assert!(result.is_none());
     }
@@ -1643,7 +1676,7 @@ mod tests {
             "s": "ETH",
             "a": {"price": "not-a-price", "size": "0.4950"},
             "b": {"price": "2064.30", "size": "1.0392"},
-            "last_updated_at": 1774883844921166u64,
+            "last_updated_at": 1_774_883_844_921_166_u64,
         });
 
         let err = serde_json::from_value::<LighterTicker>(payload).unwrap_err();
@@ -1809,9 +1842,13 @@ mod tests {
     #[rstest]
     fn test_parse_ws_order_book_depth_preserves_sparse_levels() {
         let instrument = create_test_instrument();
-        let depth =
-            parse_ws_order_book_depth(&stub_book(), &instrument, 1774884082326, UnixNanos::from(1))
-                .unwrap();
+        let depth = parse_ws_order_book_depth(
+            &stub_book(),
+            &instrument,
+            1_774_884_082_326,
+            UnixNanos::from(1),
+        )
+        .unwrap();
 
         assert_eq!(depth.instrument_id, instrument.id());
         assert_eq!(depth.bids.len(), 1);
@@ -1835,39 +1872,52 @@ mod tests {
     #[rstest]
     fn test_parse_ws_trade_tick_delegates_trade_parser() {
         let instrument = create_test_instrument();
+
         let trade = LighterTrade {
-            trade_id: 16164557907,
+            trade_id: 16_164_557_907,
             trade_id_str: Some("16164557907".to_string()),
             tx_hash: "019f2b9c".to_string(),
             trade_type: LighterTradeType::Trade,
             market_id: 0,
+            market_kind: None,
+            market_symbol: None,
             size: Decimal::from_str("0.1336").unwrap(),
             price: Decimal::from_str("2181.83").unwrap(),
             usd_amount: Decimal::from_str("291.492488").unwrap(),
-            ask_id: 281476612587355,
+            ask_id: 281_476_612_587_355,
             ask_id_str: Some("281476612587355".to_string()),
-            bid_id: 562948334068259,
+            ask_order_version: None,
+            bid_id: 562_948_334_068_259,
             bid_id_str: Some("562948334068259".to_string()),
-            ask_client_id: 363283,
+            bid_order_version: None,
+            ask_client_id: 363_283,
             ask_client_id_str: Some("363283".to_string()),
-            bid_client_id: 23004521241,
+            bid_client_id: 23_004_521_241,
             bid_client_id_str: Some("23004521241".to_string()),
             ask_account_id: 57890,
-            bid_account_id: 317068,
+            bid_account_id: 317_068,
             is_maker_ask: false,
-            block_height: 198321831,
-            timestamp: 1773854156654,
+            block_height: 198_321_831,
+            timestamp: 1_773_854_156_654,
             taker_fee: Some(196),
+            integrator_taker_fee: None,
+            integrator_taker_fee_collector_index: None,
             taker_position_size_before: None,
             taker_entry_quote_before: None,
             taker_initial_margin_fraction_before: None,
             taker_position_sign_changed: None,
+            taker_allocated_margin_usdc_before: None,
+            taker_allocated_margin_usdc_after: None,
             maker_fee: Some(28),
+            integrator_maker_fee: None,
+            integrator_maker_fee_collector_index: None,
             maker_position_size_before: None,
             maker_entry_quote_before: None,
             maker_initial_margin_fraction_before: None,
             maker_position_sign_changed: None,
-            transaction_time: 1773854156686065,
+            maker_allocated_margin_usdc_before: None,
+            maker_allocated_margin_usdc_after: None,
+            transaction_time: 1_773_854_156_686_065,
             ask_account_pnl: None,
             bid_account_pnl: None,
         };
@@ -1884,19 +1934,22 @@ mod tests {
 
     fn stub_order(status: LighterOrderStatus) -> LighterOrder {
         LighterOrder {
-            order_index: 281476929510110,
+            order_index: 281_476_929_510_110,
             client_order_index: 42,
             order_id: "281476929510110".to_string(),
+            order_version: None,
             client_order_id: "42".to_string(),
             market_index: 0,
+            market_kind: None,
+            market_symbol: None,
             owner_account_index: 1234,
             initial_base_amount: Decimal::from_str("0.0050").unwrap(),
             price: Decimal::from_str("2352.74").unwrap(),
-            nonce: 9182390020,
+            nonce: 9_182_390_020,
             remaining_base_amount: Decimal::from_str("0.0030").unwrap(),
             is_ask: true,
             base_size: 50,
-            base_price: 235274,
+            base_price: 235_274,
             filled_base_amount: Decimal::from_str("0.0020").unwrap(),
             filled_quote_amount: Decimal::from_str("4.705480").unwrap(),
             side: Some(LighterOrderSide::Sell),
@@ -1916,6 +1969,7 @@ mod tests {
             integrator_fee_collector_index: "0".to_string(),
             integrator_taker_fee: Decimal::ZERO,
             integrator_maker_fee: Decimal::ZERO,
+            order_flags: None,
             block_height: 227_535_532,
             timestamp: 1_777_941_383_576,
             created_at: 1_777_941_383_576,
@@ -1935,13 +1989,17 @@ mod tests {
             tx_hash: "000000128b1ee814".to_string(),
             trade_type: LighterTradeType::Trade,
             market_id: 0,
+            market_kind: None,
+            market_symbol: None,
             size: Decimal::from_str("0.1336").unwrap(),
             price: Decimal::from_str("2352.73").unwrap(),
             usd_amount: Decimal::from_str("314.324728").unwrap(),
             ask_id: 281_476_929_510_102,
             ask_id_str: Some("281476929510102".to_string()),
+            ask_order_version: None,
             bid_id: 562_947_905_631_053,
             bid_id_str: Some("562947905631053".to_string()),
+            bid_order_version: None,
             ask_client_id: 0,
             ask_client_id_str: Some("0".to_string()),
             bid_client_id: 7_001_011_966,
@@ -1960,15 +2018,23 @@ mod tests {
             block_height: 227_535_535,
             timestamp: 1_777_941_384_181,
             taker_fee: Some(196),
+            integrator_taker_fee: None,
+            integrator_taker_fee_collector_index: None,
             taker_position_size_before: None,
             taker_entry_quote_before: None,
             taker_initial_margin_fraction_before: None,
             taker_position_sign_changed: None,
+            taker_allocated_margin_usdc_before: None,
+            taker_allocated_margin_usdc_after: None,
             maker_fee: Some(28),
+            integrator_maker_fee: None,
+            integrator_maker_fee_collector_index: None,
             maker_position_size_before: None,
             maker_entry_quote_before: None,
             maker_initial_margin_fraction_before: None,
             maker_position_sign_changed: None,
+            maker_allocated_margin_usdc_before: None,
+            maker_allocated_margin_usdc_after: None,
             transaction_time: 1_777_941_384_181_586,
             ask_account_pnl: None,
             bid_account_pnl: None,
@@ -2240,7 +2306,6 @@ mod tests {
         Some(UnixNanos::from(1_780_000_000_000_000_000_u64)),
         false
     )]
-    #[case::unknown(LighterOrderTimeInForce::Unknown, 0, TimeInForce::Gtc, None, false)]
     fn test_parse_ws_order_status_report_time_in_force_matrix(
         #[case] tif: LighterOrderTimeInForce,
         #[case] order_expiry: i64,
@@ -2286,6 +2351,74 @@ mod tests {
             Some(UnixNanos::from(1_780_000_000_000_000_000_u64))
         );
         assert!(report.post_only);
+    }
+
+    #[rstest]
+    #[case::negative_expiry(-1)]
+    #[case::zero_expiry(0)]
+    #[case::positive_expiry(1_780_000_000_000)]
+    fn test_parse_ws_order_status_report_rejects_unknown_time_in_force(#[case] order_expiry: i64) {
+        let instrument = create_test_instrument();
+        let mut order = stub_order(LighterOrderStatus::Open);
+        order.time_in_force = LighterOrderTimeInForce::Unknown;
+        order.order_expiry = order_expiry;
+
+        let err =
+            parse_ws_order_status_report(&order, &instrument, account_id(), UnixNanos::from(1))
+                .unwrap_err();
+
+        assert_eq!(
+            err.to_string(),
+            "Lighter unknown time-in-force has no Nautilus equivalent",
+        );
+    }
+
+    #[rstest]
+    fn test_parse_ws_order_status_report_rejects_unknown_status() {
+        let instrument = create_test_instrument();
+        let order = stub_order(LighterOrderStatus::Unknown);
+
+        let err =
+            parse_ws_order_status_report(&order, &instrument, account_id(), UnixNanos::from(1))
+                .unwrap_err();
+
+        assert_eq!(
+            err.to_string(),
+            "Lighter unknown order status has no Nautilus equivalent",
+        );
+    }
+
+    #[rstest]
+    fn test_parse_ws_order_status_report_rejects_other_order_kind() {
+        let instrument = create_test_instrument();
+        let mut order = stub_order(LighterOrderStatus::Open);
+        order.order_type = LighterOrderKind::Other;
+
+        let err =
+            parse_ws_order_status_report(&order, &instrument, account_id(), UnixNanos::from(1))
+                .unwrap_err();
+
+        assert_eq!(
+            err.to_string(),
+            "Lighter `Other` has no Nautilus order-type equivalent",
+        );
+    }
+
+    #[rstest]
+    fn test_parse_ws_order_status_report_unknown_trigger_status_is_not_triggered() {
+        let instrument = create_test_instrument();
+        let mut order = stub_order(LighterOrderStatus::Open);
+        order.order_type = LighterOrderKind::StopLossLimit;
+        order.trigger_status = LighterTriggerStatus::Unknown;
+        order.trigger_price = Decimal::from_str("2300.00").unwrap();
+        order.filled_base_amount = Decimal::ZERO;
+
+        let report =
+            parse_ws_order_status_report(&order, &instrument, account_id(), UnixNanos::from(1))
+                .unwrap();
+
+        assert_eq!(report.order_type, OrderType::StopLimit);
+        assert_eq!(report.order_status, OrderStatus::Accepted);
     }
 
     #[rstest]
@@ -2357,11 +2490,13 @@ mod tests {
         assert_eq!(report.last_qty, Quantity::from("0.1336"));
         assert_eq!(report.last_px, Price::from("2352.73"));
         assert_eq!(report.commission, Money::from(expected_commission));
+
         let expected_voi = if user_is_bidder {
             "562947905631053"
         } else {
             "281476929510102"
         };
+
         assert_eq!(report.venue_order_id.to_string(), expected_voi);
     }
 
@@ -2532,6 +2667,7 @@ mod tests {
     #[rstest]
     fn test_parse_ws_position_status_report_long_position() {
         let instrument = create_test_instrument();
+
         let position = LighterPosition {
             market_id: 0,
             symbol: Ustr::from("ETH"),
@@ -2548,6 +2684,7 @@ mod tests {
             liquidation_price: Decimal::from_str("1900.123456789123456789").unwrap(),
             total_funding_paid_out: Some(Decimal::from_str("0.05").unwrap()),
             margin_mode: 0,
+            margin_set_flag: None,
             allocated_margin: Decimal::from_str("176.25").unwrap(),
             total_discount: Some(Decimal::ZERO),
         };
@@ -2564,7 +2701,7 @@ mod tests {
         assert_eq!(report.position_side, PositionSide::Long);
         assert_eq!(report.quantity, Quantity::from("1.5000"));
         assert_eq!(report.signed_decimal_qty, Decimal::new(15, 1));
-        assert_eq!(report.avg_px_open, Some(Decimal::new(235010, 2)));
+        assert_eq!(report.avg_px_open, Some(Decimal::new(235_010, 2)));
         assert_eq!(report.account_id, account_id());
         assert_eq!(report.instrument_id, instrument.id());
         assert_eq!(report.ts_last, UnixNanos::from(50));
@@ -2584,6 +2721,7 @@ mod tests {
     #[rstest]
     fn test_parse_ws_position_status_report_short_position() {
         let instrument = create_test_instrument();
+
         let position = LighterPosition {
             market_id: 0,
             symbol: Ustr::from("ETH"),
@@ -2600,6 +2738,7 @@ mod tests {
             liquidation_price: Decimal::from_str("3000.00").unwrap(),
             total_funding_paid_out: None,
             margin_mode: 0,
+            margin_set_flag: None,
             allocated_margin: Decimal::from_str("90.00").unwrap(),
             total_discount: None,
         };
@@ -2621,18 +2760,19 @@ mod tests {
         assert_eq!(report.ts_last, UnixNanos::default());
         assert_eq!(report.ts_init, UnixNanos::default());
         assert_eq!(report.venue_position_id, None);
-        assert_eq!(report.avg_px_open, Some(Decimal::new(240000, 2)));
+        assert_eq!(report.avg_px_open, Some(Decimal::new(240_000, 2)));
         assert_eq!(
             report.avg_px_open_reconciliation,
             AvgPxReconciliation::Match
         );
         assert_eq!(report.avg_px_open_precision, None);
-        assert_eq!(report.liquidation_price, Some(Decimal::new(300000, 2)));
+        assert_eq!(report.liquidation_price, Some(Decimal::new(300_000, 2)));
     }
 
     #[rstest]
     fn test_parse_ws_position_status_report_flat_position() {
         let instrument = create_test_instrument();
+
         let position = LighterPosition {
             market_id: 0,
             symbol: Ustr::from("ETH"),
@@ -2649,6 +2789,7 @@ mod tests {
             liquidation_price: Decimal::ZERO,
             total_funding_paid_out: None,
             margin_mode: 0,
+            margin_set_flag: None,
             allocated_margin: Decimal::ZERO,
             total_discount: None,
         };
@@ -2690,6 +2831,7 @@ mod tests {
             locked_balance: Decimal::from_str("1.000000").unwrap(),
             margin_balance: Decimal::ZERO,
             margin_mode: Ustr::default(),
+            multiplier: None,
         };
 
         let balance = account_balance_from_lighter_asset(&asset).unwrap();
@@ -2714,6 +2856,7 @@ mod tests {
             locked_balance: Decimal::ZERO,
             margin_balance: Decimal::from_str("40.000000").unwrap(),
             margin_mode: Ustr::from("disabled"),
+            multiplier: None,
         };
 
         let balance = account_balance_from_lighter_asset(&asset).unwrap();
@@ -2734,6 +2877,7 @@ mod tests {
             locked_balance: Decimal::from_str("1.000000").unwrap(),
             margin_balance: Decimal::from_str("40.000000").unwrap(),
             margin_mode: Ustr::from("disabled"),
+            multiplier: None,
         };
 
         let balance = account_balance_from_lighter_asset(&asset).unwrap();
@@ -2800,7 +2944,9 @@ mod tests {
             locked_balance: Decimal::ZERO,
             margin_balance: Decimal::from_str("40.000000").unwrap(),
             margin_mode: Ustr::from("disabled"),
+            multiplier: None,
         };
+
         let balances = vec![account_balance_from_lighter_asset(&asset).unwrap()];
 
         let stats = LighterUserStats {
@@ -2814,6 +2960,7 @@ mod tests {
             cross_stats: None,
             total_stats: None,
         };
+
         let margin = margin_balance_from_user_stats(&stats).unwrap();
 
         let state = build_unified_account_state(
@@ -2954,6 +3101,35 @@ mod tests {
             }
             other => panic!("expected Accepted, was {other:?}"),
         }
+    }
+
+    #[rstest]
+    #[case::not_accepted(false)]
+    #[case::accepted(true)]
+    fn parse_lighter_order_event_rejects_unknown_status(#[case] accepted_already_emitted: bool) {
+        let instrument = create_test_instrument();
+        let order = stub_order(LighterOrderStatus::Unknown);
+
+        let err = parse_lighter_order_event(
+            &order,
+            &instrument,
+            &test_identity(),
+            test_cloid(),
+            account_id(),
+            test_trader_id(),
+            OpenFrameContext {
+                accepted_already_emitted,
+                triggered_already_emitted: false,
+                shape_changed: true,
+            },
+            UnixNanos::from(7),
+        )
+        .unwrap_err();
+
+        assert_eq!(
+            err.to_string(),
+            "Lighter unknown order status has no Nautilus equivalent",
+        );
     }
 
     #[rstest]
@@ -3608,5 +3784,31 @@ mod tests {
         let error = lighter_order_quantity(&order, 4).unwrap_err();
 
         assert_eq!(error.to_string(), "Lighter order quantity overflow");
+    }
+
+    #[rstest]
+    fn test_parse_ws_fill_report_keeps_unfamiliar_trade_type() {
+        let instrument = create_test_instrument();
+        let mut trade = stub_account_trade(1234, true, true);
+        let expected =
+            parse_ws_fill_report(&trade, 1234, &instrument, account_id(), UnixNanos::from(1))
+                .unwrap()
+                .unwrap();
+        trade.trade_type = LighterTradeType::Other;
+
+        let report =
+            parse_ws_fill_report(&trade, 1234, &instrument, account_id(), UnixNanos::from(1))
+                .unwrap()
+                .unwrap();
+
+        assert_eq!(report.venue_order_id, expected.venue_order_id);
+        assert_eq!(report.trade_id, expected.trade_id);
+        assert_eq!(report.order_side, expected.order_side);
+        assert_eq!(report.last_qty, expected.last_qty);
+        assert_eq!(report.last_px, expected.last_px);
+        assert_eq!(report.commission, expected.commission);
+        assert_eq!(report.liquidity_side, expected.liquidity_side);
+        assert_eq!(report.client_order_id, expected.client_order_id);
+        assert_eq!(report.ts_event, expected.ts_event);
     }
 }

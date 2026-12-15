@@ -34,7 +34,7 @@ use crate::{
 /// All fields carry sensible defaults so callers only set what differs.
 /// `build()` constructs the event through [`OrderInitialized::new_checked`] so any future invariants
 /// added to the production constructor are exercised by tests built on this spec.
-#[derive(Debug, Clone, bon::Builder)]
+#[derive(Clone, Debug, bon::Builder)]
 #[builder(finish_fn = into_spec)]
 #[expect(
     clippy::struct_excessive_bools,
@@ -230,6 +230,7 @@ mod tests {
         else {
             panic!("expected a predicate violation, was {result:?}");
         };
+
         assert_eq!(
             message,
             "`linked_order_ids` is required for contingent orders"
@@ -246,6 +247,7 @@ mod tests {
         else {
             panic!("expected a predicate violation, was {result:?}");
         };
+
         assert_eq!(
             message,
             "`exec_spawn_id` is required when `exec_algorithm_id` is set"

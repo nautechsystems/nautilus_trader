@@ -28,7 +28,7 @@ use crate::{
 /// Emitted by `SetFeeProtocol`, this carries the new protocol-fee values for each token. Uniswap
 /// V3 uses 4-bit denominators, while PancakeSwap V3 uses `uint32` basis-point shares. Only the new
 /// values are kept; the previous values in the event are not needed to rebuild state.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(module = "nautilus_trader.model", from_py_object)

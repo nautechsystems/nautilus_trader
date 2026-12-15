@@ -19,7 +19,7 @@
 //! 1. Queries the cache for all `UNDERLYING` option instruments
 //! 2. Finds the nearest expiry
 //! 3. Filters for CALL options at that expiry
-//! 4. Subscribes to OptionGreeks for each one
+//! 4. Subscribes to `OptionGreeks` for each one
 //! 5. Logs received greeks in the `on_option_greeks` handler
 //!
 //! Edit the constants below to change the underlying and node name.

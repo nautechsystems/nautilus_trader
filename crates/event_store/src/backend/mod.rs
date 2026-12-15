@@ -38,7 +38,7 @@ use crate::{
 /// Indices are rebuildable projections from the canonical `seq -> entry` table, not
 /// authoritative storage. The verifier rebuilds them and cross-checks against the stored
 /// rows.
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum IndexKind {
     /// `client_order_id -> seq`. Looks up the first entry that mentions a client order id.
     ClientOrderId,
@@ -47,7 +47,7 @@ pub enum IndexKind {
 }
 
 /// Direction for a sequence-keyed scan.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ScanDirection {
     /// Forward scan: ascending `seq`.
     Forward,

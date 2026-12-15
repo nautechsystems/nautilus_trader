@@ -22,7 +22,11 @@ use crate::runner::SystemChannel;
 
 /// Represents a runner queue pressure condition.
 #[repr(C)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(
+    feature = "python",
+    pyo3_stub_gen::derive::gen_stub_pyclass_enum(module = "nautilus_trader.common")
+)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(
@@ -33,10 +37,6 @@ use crate::runner::SystemChannel;
         from_py_object,
         rename_all = "SCREAMING_SNAKE_CASE",
     )
-)]
-#[cfg_attr(
-    feature = "python",
-    pyo3_stub_gen::derive::gen_stub_pyclass_enum(module = "nautilus_trader.common")
 )]
 pub enum QueueCondition {
     /// The mean dispatch time crossed its configured threshold.
@@ -47,7 +47,11 @@ pub enum QueueCondition {
 
 /// Represents the state of a runner queue pressure condition.
 #[repr(C)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(
+    feature = "python",
+    pyo3_stub_gen::derive::gen_stub_pyclass_enum(module = "nautilus_trader.common")
+)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(
@@ -59,10 +63,6 @@ pub enum QueueCondition {
         rename_all = "SCREAMING_SNAKE_CASE",
     )
 )]
-#[cfg_attr(
-    feature = "python",
-    pyo3_stub_gen::derive::gen_stub_pyclass_enum(module = "nautilus_trader.common")
-)]
 pub enum QueueState {
     /// The condition crossed its trigger threshold.
     Triggered,
@@ -72,7 +72,7 @@ pub enum QueueState {
 
 /// Represents an event where a runner queue pressure condition has changed.
 #[repr(C)]
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(module = "nautilus_trader.common", from_py_object)

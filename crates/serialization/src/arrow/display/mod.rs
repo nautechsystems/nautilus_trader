@@ -16,9 +16,13 @@
 //! Display-mode Arrow encoders for Nautilus types.
 //!
 //! These encoders emit schemas suited to display pipelines rather than exact decimal analysis.
-//! Prices and quantities render as `Float64` via `.as_f64()`, `instrument_id` becomes a
-//! `Utf8` column rather than batch metadata (so mixed-instrument batches work), and
-//! timestamps render as `Timestamp(Nanosecond, Some("UTC"))` rather than `UInt64`.
+//! Prices and quantities render as `Float64`, `instrument_id` becomes a `Utf8` column rather
+//! than batch metadata (so mixed-instrument batches work), and timestamps render as
+//! `Timestamp(Nanosecond, Some("UTC"))` rather than `UInt64`.
+//!
+//! Price, quantity, and money conversions do not panic, including in `defi` builds. Undefined or
+//! error sentinels and precisions above 18 render as `NaN`. Undefined depth levels and amounts in
+//! JSON columns, such as account-state balances and position commissions, render as null instead.
 //!
 //! The conversion is lossy: precision metadata is discarded when values cast to `f64`.
 //! For catalog storage that must round-trip, use the `Decimal128` encoders in the parent

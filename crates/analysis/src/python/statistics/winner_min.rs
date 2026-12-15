@@ -22,8 +22,8 @@ use pyo3::prelude::*;
 
 use crate::{statistic::PortfolioStatistic, statistics::winner_min::MinWinner};
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl MinWinner {
     /// Calculates the smallest winning trade from realized PnLs.
     ///

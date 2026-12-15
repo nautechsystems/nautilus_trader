@@ -16,6 +16,7 @@
 use std::{cmp::max, collections::BTreeMap, sync::Arc};
 
 use ahash::AHashMap;
+use alloy::primitives::B256;
 use anyhow::Context;
 use futures_util::StreamExt;
 use nautilus_common::{live::sender::EventSender, messages::DataEvent};
@@ -45,7 +46,7 @@ use crate::{
         erc20::Erc20Contract,
         uniswap_v3_pool::{FeeProtocolEncoding, UniswapV3PoolContract},
     },
-    data::subscription::DefiDataSubscriptionManager,
+    data::{block_hash_matches, subscription::DefiDataSubscriptionManager},
     events::{
         burn::BurnEvent, collect::CollectEvent, fee_protocol_collect::FeeProtocolCollectEvent,
         fee_protocol_update::FeeProtocolUpdateEvent, flash::FlashEvent, mint::MintEvent,
@@ -76,14 +77,14 @@ const POOL_EVENT_SYNC_VERSION_PROTOCOL_FEE: u32 = 1;
 const POOL_EVENT_SYNC_VERSION: u32 = POOL_EVENT_SYNC_VERSION_PROTOCOL_FEE;
 // Block-scoped RPC snapshots include the whole block, so same-block replay must skip every log.
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct PoolEventFamily {
     name: &'static str,
     signature: String,
     introduced_version: u32,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct PoolEventSyncRange {
     from_block: u64,
     families: Vec<PoolEventFamily>,
@@ -103,7 +104,7 @@ pub struct BlockchainDataClientCore {
     pub cache: BlockchainCache,
     /// Interface for interacting with ERC20 token contracts.
     tokens: Erc20Contract,
-    /// Interface for interacting with UniswapV3 pool contracts.
+    /// Interface for interacting with `UniswapV3` pool contracts.
     univ3_pool: UniswapV3PoolContract,
     /// Client for the HyperSync data indexing service.
     pub hypersync_client: HyperSyncClient,
@@ -118,7 +119,7 @@ pub struct BlockchainDataClientCore {
 }
 
 /// Outcome of validating a pool snapshot against on-chain state.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SnapshotValidation {
     /// Hydrated from chain and matched the profiler state.
     OnChain,
@@ -395,7 +396,7 @@ impl BlockchainDataClientCore {
         let to_block = if let Some(block) = to_block {
             block
         } else {
-            self.hypersync_client.current_block().await
+            self.hypersync_client.current_block().await?
         };
         let total_blocks = to_block.saturating_sub(from_block) + 1;
         log::debug!(
@@ -405,15 +406,9 @@ impl BlockchainDataClientCore {
             total_blocks.separate_with_commas()
         );
 
-        // Enable performance settings for sync operations
-        if let Err(e) = self.cache.toggle_performance_settings(true).await {
-            log::warn!("Failed to enable performance settings: {e}");
-        }
-
         let blocks_stream = self
             .hypersync_client
-            .request_blocks_stream(from_block, Some(to_block))
-            .await;
+            .try_request_blocks_stream(from_block, Some(to_block));
 
         tokio::pin!(blocks_stream);
 
@@ -434,6 +429,7 @@ impl BlockchainDataClientCore {
             }
             result = async {
                 while let Some(block) = blocks_stream.next().await {
+                    let block = block?;
                     let block_number = block.number;
                     if self.cache.get_block_timestamp(block_number).is_some() {
                         continue;
@@ -471,11 +467,6 @@ impl BlockchainDataClientCore {
 
         sync_result?;
 
-        // Restore default safe settings after sync completion
-        if let Err(e) = self.cache.toggle_performance_settings(false).await {
-            log::warn!("Failed to restore default settings: {e}");
-        }
-
         Ok(())
     }
 
@@ -512,7 +503,7 @@ impl BlockchainDataClientCore {
 
         let to_block = match to_block {
             Some(block) => block,
-            None => self.hypersync_client.current_block().await,
+            None => self.hypersync_client.current_block().await?,
         };
 
         if from_block > to_block {
@@ -649,15 +640,12 @@ impl BlockchainDataClientCore {
             .map(|family| family.signature.as_str())
             .collect();
 
-        let pool_events_stream = self
-            .hypersync_client
-            .request_contract_events_stream(
-                effective_from_block,
-                Some(to_block),
-                pool_address,
-                event_signatures,
-            )
-            .await;
+        let pool_events_stream = self.hypersync_client.try_request_contract_events_stream(
+            effective_from_block,
+            Some(to_block),
+            pool_address,
+            event_signatures,
+        );
         tokio::pin!(pool_events_stream);
 
         let mut last_block_saved = effective_from_block;
@@ -685,13 +673,14 @@ impl BlockchainDataClientCore {
             }
             result = async {
                 while let Some(item) = pool_events_stream.next().await {
-                    let log = match item {
+                    let log = match item? {
                         PoolEventStreamItem::Block(block) => {
-                            self.record_pool_event_block(block, &mut block_batch).await?;
+                            Self::record_pool_event_block(&mut self.cache, block, &mut block_batch).await?;
                             continue;
                         }
                         PoolEventStreamItem::Log(log) => log,
                     };
+                    Self::flush_pool_event_blocks(&mut self.cache, &mut block_batch).await?;
                     let block_number = extract_block_number(&log)?;
                     blocks_processed += block_number - last_block_saved;
                     last_block_saved = block_number;
@@ -1053,7 +1042,6 @@ impl BlockchainDataClientCore {
             && !protocol_collect_batch.is_empty();
         let should_flush_flash =
             (force_flush_all || flash_batch.len() >= event_batch_size) && !flash_batch.is_empty();
-
         if force_flush_all
             || should_flush_swaps
             || should_flush_liquidity
@@ -1062,7 +1050,7 @@ impl BlockchainDataClientCore {
             || should_flush_protocol_collect
             || should_flush_flash
         {
-            self.flush_pool_event_blocks(block_batch).await?;
+            Self::flush_pool_event_blocks(&mut self.cache, block_batch).await?;
         }
 
         if should_flush_swaps {
@@ -1108,27 +1096,26 @@ impl BlockchainDataClientCore {
     }
 
     async fn record_pool_event_block(
-        &mut self,
+        cache: &mut BlockchainCache,
         block: Block,
         block_batch: &mut Vec<Block>,
     ) -> anyhow::Result<()> {
-        self.cache.cache_block_metadata(&block);
         block_batch.push(block);
         if block_batch.len() >= POOL_EVENT_BLOCK_BATCH_SIZE {
-            self.flush_pool_event_blocks(block_batch).await?;
+            Self::flush_pool_event_blocks(cache, block_batch).await?;
         }
         Ok(())
     }
 
     async fn flush_pool_event_blocks(
-        &mut self,
+        cache: &mut BlockchainCache,
         block_batch: &mut Vec<Block>,
     ) -> anyhow::Result<()> {
         if block_batch.is_empty() {
             return Ok(());
         }
 
-        self.cache
+        cache
             .add_pool_event_blocks_batch(std::mem::take(block_batch))
             .await
     }
@@ -1149,7 +1136,9 @@ impl BlockchainDataClientCore {
     ///
     /// # Errors
     ///
-    /// Returns an error if the swap event's block timestamp is missing from the cache.
+    /// Returns an error if the swap event's block timestamp or cached block hash
+    /// is missing from the cache, or if its observed block hash does not match
+    /// the cached hash.
     pub fn process_pool_swap_event(
         &self,
         swap_event: &SwapEvent,
@@ -1166,7 +1155,12 @@ impl BlockchainDataClientCore {
             pool.pool_identifier,
             timestamp,
         );
-        swap.block_hash = Some(self.observed_block_hash(swap_event.block_number, "swap")?);
+        swap.block_hash = Some(self.observed_block_hash(
+            swap_event.block_number,
+            swap_event.block_hash,
+            "swap",
+        )?);
+
         // Keep the swap and leave price metadata empty rather than aborting the pool sync
         if let Err(e) = swap.calculate_trade_info(&pool.token0, &pool.token1, None) {
             log::debug!(
@@ -1202,8 +1196,11 @@ impl BlockchainDataClientCore {
             pool.instrument_id,
             timestamp,
         );
-        liquidity_update.block_hash =
-            Some(self.observed_block_hash(mint_event.block_number, "mint")?);
+        liquidity_update.block_hash = Some(self.observed_block_hash(
+            mint_event.block_number,
+            mint_event.block_hash,
+            "mint",
+        )?);
 
         // self.cache.add_liquidity_update(&liquidity_update).await?;
 
@@ -1235,8 +1232,11 @@ impl BlockchainDataClientCore {
             pool.pool_identifier,
             timestamp,
         );
-        liquidity_update.block_hash =
-            Some(self.observed_block_hash(burn_event.block_number, "burn")?);
+        liquidity_update.block_hash = Some(self.observed_block_hash(
+            burn_event.block_number,
+            burn_event.block_hash,
+            "burn",
+        )?);
 
         // self.cache.add_liquidity_update(&liquidity_update).await?;
 
@@ -1266,8 +1266,11 @@ impl BlockchainDataClientCore {
             pool.instrument_id,
             timestamp,
         );
-        fee_collect.block_hash =
-            Some(self.observed_block_hash(collect_event.block_number, "collect")?);
+        fee_collect.block_hash = Some(self.observed_block_hash(
+            collect_event.block_number,
+            collect_event.block_hash,
+            "collect",
+        )?);
 
         Ok(fee_collect)
     }
@@ -1290,7 +1293,11 @@ impl BlockchainDataClientCore {
 
         let mut flash =
             flash_event.to_pool_flash(Arc::clone(&self.chain), pool.instrument_id, timestamp);
-        flash.block_hash = Some(self.observed_block_hash(flash_event.block_number, "flash")?);
+        flash.block_hash = Some(self.observed_block_hash(
+            flash_event.block_number,
+            flash_event.block_hash,
+            "flash",
+        )?);
 
         Ok(flash)
     }
@@ -1299,7 +1306,9 @@ impl BlockchainDataClientCore {
     ///
     /// # Errors
     ///
-    /// Returns an error if the event's block timestamp is missing from the cache.
+    /// Returns an error if the event's block timestamp or cached block hash
+    /// is missing from the cache, or if its observed block hash does not match
+    /// the cached hash.
     pub fn process_pool_fee_protocol_update_event(
         &self,
         fee_protocol_update_event: &FeeProtocolUpdateEvent,
@@ -1316,9 +1325,11 @@ impl BlockchainDataClientCore {
             pool.instrument_id,
             timestamp,
         );
-        update.block_hash = Some(
-            self.observed_block_hash(fee_protocol_update_event.block_number, "SetFeeProtocol")?,
-        );
+        update.block_hash = Some(self.observed_block_hash(
+            fee_protocol_update_event.block_number,
+            fee_protocol_update_event.block_hash,
+            "SetFeeProtocol",
+        )?);
 
         Ok(update)
     }
@@ -1327,7 +1338,9 @@ impl BlockchainDataClientCore {
     ///
     /// # Errors
     ///
-    /// Returns an error if the event's block timestamp is missing from the cache.
+    /// Returns an error if the event's block timestamp or cached block hash
+    /// is missing from the cache, or if its observed block hash does not match
+    /// the cached hash.
     pub fn process_pool_fee_protocol_collect_event(
         &self,
         fee_protocol_collect_event: &FeeProtocolCollectEvent,
@@ -1344,20 +1357,33 @@ impl BlockchainDataClientCore {
             pool.instrument_id,
             timestamp,
         );
-        collect.block_hash = Some(
-            self.observed_block_hash(fee_protocol_collect_event.block_number, "CollectProtocol")?,
-        );
+        collect.block_hash = Some(self.observed_block_hash(
+            fee_protocol_collect_event.block_number,
+            fee_protocol_collect_event.block_hash,
+            "CollectProtocol",
+        )?);
 
         Ok(collect)
     }
 
-    fn observed_block_hash(&self, block_number: u64, event: &str) -> anyhow::Result<String> {
-        self.cache
-            .get_block_hash(block_number)
-            .map(str::to_owned)
-            .with_context(|| {
-                format!("missing block hash for {event} event at block {block_number}")
-            })
+    fn observed_block_hash(
+        &self,
+        block_number: u64,
+        observed_hash: Option<B256>,
+        event: &str,
+    ) -> anyhow::Result<String> {
+        let cached_hash = self.cache.get_block_hash(block_number).with_context(|| {
+            format!("missing block hash for {event} event at block {block_number}")
+        })?;
+
+        if !block_hash_matches(observed_hash, cached_hash) {
+            anyhow::bail!(
+                "block hash mismatch for {event} event at block {block_number}: observed {}, cached {cached_hash}",
+                observed_hash.map_or_else(|| "none".to_string(), |hash| hash.to_string())
+            );
+        }
+
+        Ok(cached_hash.to_string())
     }
 
     /// Synchronizes all pools and their tokens for a specific DEX within the given block range.
@@ -1492,7 +1518,7 @@ impl BlockchainDataClientCore {
 
         let to_block = match to_block {
             Some(block) => block,
-            None => self.hypersync_client.current_block().await,
+            None => self.hypersync_client.current_block().await?,
         };
         let (mut profiler, from_position) = self
             .seed_pool_profiler_from_latest_snapshot(pool, to_block)
@@ -1775,27 +1801,25 @@ impl BlockchainDataClientCore {
             event_signatures.push(event);
         }
 
-        let pool_events_stream = self
-            .hypersync_client
-            .request_contract_events_stream(
-                from_block,
-                Some(to_block),
-                &profiler.pool.address,
-                event_signatures,
-            )
-            .await;
+        let pool_events_stream = self.hypersync_client.try_request_contract_events_stream(
+            from_block,
+            Some(to_block),
+            &profiler.pool.address,
+            event_signatures,
+        );
         tokio::pin!(pool_events_stream);
         let mut block_batch: Vec<Block> = Vec::with_capacity(POOL_EVENT_BLOCK_BATCH_SIZE);
 
         while let Some(item) = pool_events_stream.next().await {
-            let log = match item {
+            let log = match item? {
                 PoolEventStreamItem::Block(block) => {
-                    self.record_pool_event_block(block, &mut block_batch)
-                        .await?;
+                    Self::record_pool_event_block(&mut self.cache, block, &mut block_batch).await?;
                     continue;
                 }
                 PoolEventStreamItem::Log(log) => log,
             };
+
+            Self::flush_pool_event_blocks(&mut self.cache, &mut block_batch).await?;
             let event_sig_bytes = extract_event_signature_bytes(&log)?;
 
             if event_sig_bytes == initialize_sig_bytes {
@@ -1883,7 +1907,7 @@ impl BlockchainDataClientCore {
             }
         }
 
-        self.flush_pool_event_blocks(&mut block_batch).await?;
+        Self::flush_pool_event_blocks(&mut self.cache, &mut block_batch).await?;
         profiler.finalize_reporting();
 
         let snapshot_block_position = self.block_scoped_snapshot_position(to_block).await?;
@@ -1914,7 +1938,7 @@ impl BlockchainDataClientCore {
     /// Validates a pool profiler's state against on-chain data for accuracy verification.
     ///
     /// This method performs integrity checking by comparing the profiler's internal state
-    /// (positions, ticks, liquidity) with the actual on-chain smart contract state. For UniswapV3
+    /// (positions, ticks, liquidity) with the actual on-chain smart contract state. For `UniswapV3`
     /// pools, it fetches current on-chain data and verifies that the profiler's tracked state matches.
     /// Returns [`SnapshotValidation::OnChain`] when the profiler matches on-chain state,
     /// [`SnapshotValidation::Invalid`] when it does not, and [`SnapshotValidation::Replay`] when the
@@ -1929,7 +1953,7 @@ impl BlockchainDataClientCore {
     ///
     /// # Panics
     ///
-    /// Panics if the profiler does not have a last_processed_event when already_validated is true.
+    /// Panics if the profiler does not have a `last_processed_event` when `already_validated` is true.
     pub async fn check_snapshot_validity(
         &self,
         profiler: &PoolProfiler,
@@ -2282,13 +2306,13 @@ impl BlockchainDataClientCore {
     ) -> anyhow::Result<BlockPosition> {
         let blocks_stream = self
             .hypersync_client
-            .request_blocks_stream(block_number, Some(block_number))
-            .await;
+            .try_request_blocks_stream(block_number, Some(block_number));
         tokio::pin!(blocks_stream);
-        let block = blocks_stream
-            .next()
-            .await
-            .with_context(|| format!("failed to fetch block {block_number} for RPC snapshot"))?;
+
+        let block =
+            blocks_stream.next().await.transpose()?.with_context(|| {
+                format!("failed to fetch block {block_number} for RPC snapshot")
+            })?;
 
         let block_position =
             Self::block_scoped_snapshot_position_from_block(&mut self.cache, &block, block_number)?;
@@ -2310,7 +2334,7 @@ impl BlockchainDataClientCore {
             );
         }
 
-        cache.cache_block_metadata(block);
+        cache.cache_block_metadata(block)?;
 
         Ok(BlockPosition::new(
             block.number,
@@ -2446,7 +2470,9 @@ impl BlockchainDataClientCore {
 
 #[cfg(test)]
 mod tests {
-    use alloy::primitives::{Address, U160, U256, address};
+    use std::str::FromStr;
+
+    use alloy::primitives::{Address, B256, I256, U160, U256, address};
     use nautilus_core::UnixNanos;
     use nautilus_model::defi::{
         Chain, Token,
@@ -2456,6 +2482,7 @@ mod tests {
         },
     };
     use rstest::rstest;
+    use tokio_util::sync::CancellationToken;
     use ustr::Ustr;
 
     use super::*;
@@ -2787,6 +2814,104 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn unflushed_pool_event_block_is_invisible_to_retries() {
+        let chain = Arc::new(Chain::from_chain_id(1).unwrap().clone());
+        let mut cache = BlockchainCache::new(chain);
+        let mut batch = Vec::new();
+        let height = 42;
+        let hash = B256::repeat_byte(0x42);
+        let timestamp = UnixNanos::from(1_700_000_000_000_000_000);
+        let block = test_block_with_hash(height, &hash.to_string(), timestamp);
+
+        BlockchainDataClientCore::record_pool_event_block(&mut cache, block.clone(), &mut batch)
+            .await
+            .unwrap();
+        batch.clear();
+
+        assert_eq!(cache.get_block_hash(height), None);
+        assert_eq!(cache.get_block_timestamp(height), None);
+
+        BlockchainDataClientCore::record_pool_event_block(&mut cache, block, &mut batch)
+            .await
+            .unwrap();
+        BlockchainDataClientCore::flush_pool_event_blocks(&mut cache, &mut batch)
+            .await
+            .unwrap();
+
+        assert!(batch.is_empty());
+        assert_eq!(cache.get_block_hash(height), Some(hash));
+        assert_eq!(cache.get_block_timestamp(height), Some(&timestamp));
+    }
+
+    #[rstest]
+    fn process_pool_swap_event_rejects_mismatched_block_hash() {
+        let Some(mut core) = test_core().expect("test core builds") else {
+            return;
+        };
+
+        let pool = weth_usdt_pool();
+        let block = test_block_with_hash(
+            42,
+            "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            UnixNanos::from(1_700_000_000_000_000_000),
+        );
+        core.cache
+            .cache_block_metadata(&block)
+            .expect("test block hash must be valid");
+
+        let event = test_swap_event(
+            &pool,
+            42,
+            Some("0xBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"),
+        );
+        let error = core
+            .process_pool_swap_event(&event, &pool)
+            .expect_err("mismatched observed hash should not convert");
+
+        assert_eq!(
+            error.to_string(),
+            "block hash mismatch for swap event at block 42: observed \
+             0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb, cached \
+             0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        );
+    }
+
+    #[rstest]
+    fn process_pool_swap_event_attaches_matching_block_hash_and_timestamp() {
+        let Some(mut core) = test_core().expect("test core builds") else {
+            return;
+        };
+
+        let pool = weth_usdt_pool();
+        let timestamp = UnixNanos::from(1_700_000_000_000_000_001);
+        let block = test_block_with_hash(
+            42,
+            "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            timestamp,
+        );
+        core.cache
+            .cache_block_metadata(&block)
+            .expect("test block hash must be valid");
+
+        let event = test_swap_event(
+            &pool,
+            42,
+            Some("0xBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"),
+        );
+        let swap = core
+            .process_pool_swap_event(&event, &pool)
+            .expect("matching observed hash converts");
+
+        assert_eq!(swap.block, 42);
+        assert_eq!(
+            swap.block_hash,
+            Some("0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_string())
+        );
+        assert_eq!(swap.ts_event, timestamp);
+        assert_eq!(swap.ts_init, timestamp);
+    }
+
     fn weth_usdt_pool() -> SharedPool {
         let chain = Arc::new(
             Chain::from_chain_id(1)
@@ -2885,6 +3010,68 @@ mod tests {
             21_000,
             timestamp,
             Some(Blockchain::Arbitrum),
+        )
+    }
+
+    fn test_block_with_hash(number: u64, hash: &str, timestamp: UnixNanos) -> Block {
+        Block::new(
+            hash.to_string(),
+            String::from("0x0"),
+            number,
+            Ustr::from("0x0000000000000000000000000000000000000000"),
+            30_000_000,
+            21_000,
+            timestamp,
+            Some(Blockchain::Ethereum),
+        )
+    }
+
+    fn test_core() -> anyhow::Result<Option<BlockchainDataClientCore>> {
+        if std::env::var("ENVIO_API_TOKEN").is_err() {
+            return Ok(None);
+        }
+
+        let chain = Arc::new(
+            Chain::from_chain_id(1)
+                .expect("Ethereum chain should exist")
+                .clone(),
+        );
+        let config = BlockchainDataClientConfig::builder()
+            .chain(Arc::clone(&chain))
+            .dex_ids(vec![DexType::UniswapV3])
+            .http_rpc_url("http://127.0.0.1:9".into())
+            .build();
+        let core = BlockchainDataClientCore::new(config, None, None, CancellationToken::new())?;
+
+        Ok(Some(core))
+    }
+
+    fn fixture_hash(hash: &str) -> B256 {
+        B256::from_str(hash).expect("fixture block hash must be valid")
+    }
+
+    fn test_swap_event(
+        pool: &SharedPool,
+        block_number: u64,
+        block_hash: Option<&str>,
+    ) -> SwapEvent {
+        let address = address!("1111111111111111111111111111111111111111");
+
+        SwapEvent::new(
+            Arc::clone(&pool.dex),
+            pool.pool_identifier,
+            block_number,
+            block_hash.map(fixture_hash),
+            "0xdeadbeef".to_string(),
+            0,
+            7,
+            address,
+            address,
+            I256::ZERO,
+            I256::ZERO,
+            U160::ZERO,
+            0,
+            0,
         )
     }
 }

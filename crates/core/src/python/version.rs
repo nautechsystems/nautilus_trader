@@ -110,6 +110,7 @@ mod tests {
     #[rstest]
     fn test_get_python_version_handles_malformed_version_info() {
         Python::initialize();
+
         let version = Python::attach(|py| -> PyResult<String> {
             let sys = py.import("sys")?;
             let original = sys.getattr("version_info")?;
@@ -124,6 +125,30 @@ mod tests {
     }
 
     #[rstest]
+    #[case(c"(1, 2, 3)", "1.2.3")]
+    #[case(c"(3, 'x', 1)", "Unavailable (failed to extract version components)")]
+    #[case(c"(3, 14)", "Unavailable (failed to extract version components)")]
+    #[case(c"(3, -1, 2)", "Unavailable (failed to extract version components)")]
+    fn test_get_python_version_formats_version_info_components(
+        #[case] version_info: &std::ffi::CStr,
+        #[case] expected: &str,
+    ) {
+        Python::initialize();
+
+        let version = Python::attach(|py| -> PyResult<String> {
+            let sys = py.import("sys")?;
+            let original = sys.getattr("version_info")?;
+            sys.setattr("version_info", py.eval(version_info, None, None)?)?;
+            let version = get_python_version();
+            sys.setattr("version_info", original)?;
+            Ok(version)
+        })
+        .expect("test Python setup should succeed");
+
+        assert_eq!(version, expected);
+    }
+
+    #[rstest]
     fn test_get_python_package_version_opt_missing_returns_none() {
         Python::initialize();
         assert!(get_python_package_version_opt("nautilus_definitely_absent_pkg").is_none());
@@ -132,6 +157,7 @@ mod tests {
     #[rstest]
     fn test_get_python_package_version_opt_present_returns_some() {
         Python::initialize();
+
         let version = Python::attach(|py| {
             let types = py.import("types").expect("import types");
             let module = types

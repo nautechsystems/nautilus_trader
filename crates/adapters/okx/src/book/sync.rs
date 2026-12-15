@@ -50,7 +50,7 @@ use crate::{
 
 type Book = BookSync<OKXWsError, Option<u64>>;
 
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct BookSyncTracker {
     books: Arc<Mutex<AHashMap<InstrumentId, Book>>>,
 }
@@ -995,6 +995,24 @@ mod tests {
         tracker.clear();
 
         assert!(is_empty(&tracker));
+    }
+
+    #[rstest]
+    fn sequence_suppresses_unsubscribed_instrument_without_tracking() {
+        let book_channels = AtomicMap::new();
+        let tracker = BookSyncTracker::default();
+        let instrument_id = InstrumentId::from("BTC-USDT.OKX");
+
+        let outcome = tracker.validate_sequence_if_subscribed(
+            &book_channels,
+            instrument_id,
+            true,
+            &[(Some(-1), 100)],
+            Instant::now(),
+        );
+
+        assert_eq!(outcome, BookSequenceOutcome::Suppress);
+        assert!(!is_tracked(&tracker, instrument_id));
     }
 
     #[rstest]

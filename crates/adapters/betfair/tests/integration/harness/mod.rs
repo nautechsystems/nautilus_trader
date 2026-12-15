@@ -277,7 +277,10 @@ impl StreamFeeder {
     }
 
     pub(crate) fn feed(&self, fixture_rel_path: &str) {
-        let mut frame = load_json_fixture(fixture_rel_path);
+        self.feed_frame(load_json_fixture(fixture_rel_path));
+    }
+
+    pub(crate) fn feed_frame(&self, mut frame: serde_json::Value) {
         frame["id"] = 2.into();
         self.tx
             .send(StreamCommand::Frame(frame.to_string()))

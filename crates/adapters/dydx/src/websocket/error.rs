@@ -96,7 +96,7 @@ impl From<anyhow::Error> for DydxWsError {
 /// # References
 ///
 /// <https://docs.dydx.trade/developers/indexer/websockets>
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DydxWebSocketError {
     /// The type field (typically "error").
     #[serde(rename = "type")]

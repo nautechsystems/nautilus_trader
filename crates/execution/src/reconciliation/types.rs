@@ -24,7 +24,7 @@ use nautilus_model::{
 use rust_decimal::Decimal;
 
 /// Immutable snapshot of fill data for position simulation.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct FillSnapshot {
     /// The venue order ID.
     pub venue_order_id: VenueOrderId,
@@ -39,7 +39,7 @@ pub(super) struct FillSnapshot {
 }
 
 /// Represents a position snapshot from the venue.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct VenuePositionSnapshot {
     /// The position side (Long, Short, or Flat).
     pub side: PositionSide,
@@ -65,7 +65,7 @@ impl VenuePositionSnapshot {
 }
 
 /// Result of the fill adjustment process.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(super) enum FillAdjustmentResult {
     /// No adjustment needed - return fills unchanged.
     NoAdjustment,
@@ -120,7 +120,7 @@ impl FillSnapshot {
 }
 
 /// Result of processing fill reports for reconciliation.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct ReconciliationResult {
     /// Order status reports keyed by venue order ID.
     pub orders: IndexMap<VenueOrderId, OrderStatusReport>,
@@ -130,4 +130,6 @@ pub struct ReconciliationResult {
     pub order_only_ids: IndexSet<VenueOrderId>,
     /// Fills that recover order state only because they precede the current position lifecycle.
     pub order_only_fill_keys: IndexSet<(AccountId, InstrumentId, TradeId)>,
+    /// Synthetic opening orders that replace a reported lifecycle, keyed by instrument.
+    pub lifecycle_replacements: IndexMap<InstrumentId, VenueOrderId>,
 }

@@ -1,0 +1,12 @@
+The renderer, metadata, and derive code is based on Jij Inc.'s pyo3-stub-gen 0.23.3 at
+4c722f3c0e823c9eb3bb70d836ce07d034cbb55b.
+https://github.com/Jij-Inc/pyo3-stub-gen/tree/4c722f3c0e823c9eb3bb70d836ce07d034cbb55b
+
+Copyright (c) 2024 Jij Inc.
+Licensed under MIT OR Apache-2.0. See LICENSE-MIT and LICENSE-APACHE.
+
+The imported code lives in src/derive/, src/metadata/, src/generate/,
+src/generate.rs, src/pyproject.rs, and src/rule_name.rs.
+
+Nautech Systems separates the metadata from the renderer, adapts the
+Cargo manifests for local builds, and renders Nautilus package stubs.

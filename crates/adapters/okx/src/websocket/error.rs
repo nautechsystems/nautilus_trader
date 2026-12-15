@@ -20,7 +20,7 @@ use thiserror::Error;
 use tokio_tungstenite::tungstenite;
 
 /// A typed error enumeration for the OKX WebSocket client.
-#[derive(Debug, Clone, Error)]
+#[derive(Clone, Debug, Error)]
 pub enum OKXWsError {
     #[error("Parsing error: {0}")]
     ParsingError(String),

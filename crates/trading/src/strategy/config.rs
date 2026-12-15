@@ -34,16 +34,16 @@ const MAX_MARKET_EXIT_INTERVAL_MS: u64 = u64::MAX / 1_000_000;
         reason = "config deserializes plain fields; unsafe methods come from generated PyO3 integration"
     )
 )]
-#[derive(Clone, Debug, Deserialize, Serialize, bon::Builder)]
+#[derive(Clone, Debug, Serialize, Deserialize, bon::Builder)]
 #[builder(finish_fn(name = build_inner, vis = ""))]
 #[serde(deny_unknown_fields)]
 #[cfg_attr(
     feature = "python",
-    pyo3::pyclass(module = "nautilus_trader.trading", subclass, from_py_object)
+    pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.trading")
 )]
 #[cfg_attr(
     feature = "python",
-    pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.trading")
+    pyo3::pyclass(module = "nautilus_trader.trading", subclass, from_py_object)
 )]
 pub struct StrategyConfig {
     /// The unique ID for the strategy. Will become the strategy ID if not None.
@@ -206,7 +206,7 @@ impl StrategyConfig {
         reason = "config deserializes plain fields; unsafe methods come from generated PyO3 integration"
     )
 )]
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 #[cfg_attr(
     feature = "python",

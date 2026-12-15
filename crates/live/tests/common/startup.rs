@@ -20,6 +20,7 @@ use std::{
         Arc,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
+    time::Duration,
 };
 
 use async_trait::async_trait;
@@ -29,7 +30,18 @@ use nautilus_common::{
     clients::ExecutionClient,
     clock::Clock,
     factories::{ClientConfig, ExecutionClientFactory},
-    messages::execution::CancelOrder,
+    live::{
+        dst::time,
+        runner::{get_data_event_sender, get_exec_event_sender},
+    },
+    messages::{
+        DataEvent, ExecutionEvent,
+        execution::{CancelOrder, SubmitOrder},
+    },
+    msgbus::{
+        self, InstrumentSubscription, MessagingSwitchboard, TypedHandler,
+        switchboard::get_instruments_pattern,
+    },
     nautilus_actor,
 };
 use nautilus_core::{Params, UUID4, UnixNanos};
@@ -41,11 +53,12 @@ use nautilus_model::{
     identifiers::{
         AccountId, ClientId, ClientOrderId, InstrumentId, StrategyId, TraderId, Venue, VenueOrderId,
     },
-    instruments::{Instrument, stubs::crypto_perpetual_ethusdt},
+    instruments::{Instrument, InstrumentAny, stubs::crypto_perpetual_ethusdt},
     reports::ExecutionMassStatus,
     types::{AccountBalance, Currency, MarginBalance, Money},
 };
 use parking_lot::Mutex;
+use rust_decimal::Decimal;
 
 #[derive(Debug)]
 pub(crate) struct StartupActor {
@@ -65,12 +78,21 @@ nautilus_actor!(StartupActor);
 #[derive(Clone, Debug, Default)]
 pub(crate) struct StartupMassStatusClientState {
     pub(crate) connected: Arc<AtomicBool>,
+    pub(crate) bulk_position_coverage_unavailable: Arc<AtomicBool>,
     pub(crate) disconnect_attempted: Arc<AtomicBool>,
+    pub(crate) stops: Arc<AtomicUsize>,
     pub(crate) factory_trader_id: Arc<Mutex<Option<TraderId>>>,
     pub(crate) factory_clock_id: Arc<Mutex<Option<usize>>>,
     pub(crate) mass_status_requested: Arc<AtomicBool>,
+    pub(crate) mass_status_delay: Duration,
+    pub(crate) mass_status_gate: Arc<Mutex<Option<tokio::sync::oneshot::Receiver<()>>>>,
+    pub(crate) connect_account: Arc<Mutex<Option<AccountState>>>,
+    pub(crate) connect_instrument: Arc<Mutex<Option<InstrumentAny>>>,
+    pub(crate) recovered_instrument: Arc<Mutex<Option<InstrumentAny>>>,
+    pub(crate) instrument_updates: Arc<AtomicUsize>,
     pub(crate) mass_status: Arc<Mutex<Option<ExecutionMassStatus>>>,
     pub(crate) registered_external_orders: Arc<Mutex<Vec<ClientOrderId>>>,
+    pub(crate) submitted_orders: Arc<Mutex<Vec<(ClientOrderId, UUID4)>>>,
     pub(crate) cancel_orders_received: Arc<AtomicUsize>,
     pub(crate) cancel_orders_while_connected: Arc<AtomicBool>,
 }
@@ -79,7 +101,6 @@ pub(crate) struct StartupMassStatusClientState {
 pub(crate) enum StartupMassStatusBehavior {
     Available,
     Unavailable,
-    #[allow(dead_code, reason = "only the spec target constructs request errors")]
     Error,
     Pending,
 }
@@ -90,7 +111,10 @@ pub(crate) struct StartupMassStatusExecutionClient {
     client_id: ClientId,
     account_id: AccountId,
     venue: Venue,
+    oms_type: OmsType,
     handles_all_order_venues: bool,
+    cache: CacheView,
+    instrument_subscription: Option<InstrumentSubscription>,
 }
 
 #[derive(Debug)]
@@ -103,29 +127,12 @@ pub(crate) struct StartupMassStatusExecutionClientFactory {
     client_id: ClientId,
     account_id: AccountId,
     venue: Venue,
+    oms_type: OmsType,
     handles_all_order_venues: bool,
 }
 
 impl StartupMassStatusExecutionClient {
     pub(crate) const CLIENT_ID: &'static str = "STARTUP-MASS-STATUS";
-
-    fn new(
-        state: StartupMassStatusClientState,
-        behavior: StartupMassStatusBehavior,
-        client_id: ClientId,
-        account_id: AccountId,
-        venue: Venue,
-        handles_all_order_venues: bool,
-    ) -> Self {
-        Self {
-            state,
-            behavior,
-            client_id,
-            account_id,
-            venue,
-            handles_all_order_venues,
-        }
-    }
 }
 
 impl ClientConfig for StartupMassStatusExecutionClientConfig {
@@ -145,6 +152,7 @@ impl StartupMassStatusExecutionClientFactory {
             client_id: ClientId::from(StartupMassStatusExecutionClient::CLIENT_ID),
             account_id: AccountId::from("STARTUP-MASS-STATUS-001"),
             venue: crypto_perpetual_ethusdt().id().venue,
+            oms_type: OmsType::Hedging,
             handles_all_order_venues: false,
         }
     }
@@ -165,6 +173,11 @@ impl StartupMassStatusExecutionClientFactory {
         self.handles_all_order_venues = true;
         self
     }
+
+    pub(crate) fn with_oms_type(mut self, oms_type: OmsType) -> Self {
+        self.oms_type = oms_type;
+        self
+    }
 }
 
 impl ExecutionClientFactory for StartupMassStatusExecutionClientFactory {
@@ -173,19 +186,22 @@ impl ExecutionClientFactory for StartupMassStatusExecutionClientFactory {
         trader_id: TraderId,
         _name: &str,
         _config: &dyn ClientConfig,
-        _cache: CacheView,
+        cache: CacheView,
         clock: Rc<RefCell<dyn Clock>>,
     ) -> anyhow::Result<Box<dyn ExecutionClient>> {
         *self.state.factory_trader_id.lock() = Some(trader_id);
         *self.state.factory_clock_id.lock() = Some(Rc::as_ptr(&clock).cast::<()>() as usize);
-        Ok(Box::new(StartupMassStatusExecutionClient::new(
-            self.state.clone(),
-            self.behavior,
-            self.client_id,
-            self.account_id,
-            self.venue,
-            self.handles_all_order_venues,
-        )))
+        Ok(Box::new(StartupMassStatusExecutionClient {
+            state: self.state.clone(),
+            behavior: self.behavior,
+            client_id: self.client_id,
+            account_id: self.account_id,
+            venue: self.venue,
+            oms_type: self.oms_type,
+            handles_all_order_venues: self.handles_all_order_venues,
+            cache,
+            instrument_subscription: None,
+        }))
     }
 
     fn name(&self) -> &'static str {
@@ -220,7 +236,14 @@ impl ExecutionClient for StartupMassStatusExecutionClient {
     }
 
     fn oms_type(&self) -> OmsType {
-        OmsType::Hedging
+        self.oms_type
+    }
+
+    fn provides_bulk_position_coverage(&self, _instrument_id: InstrumentId) -> bool {
+        !self
+            .state
+            .bulk_position_coverage_unavailable
+            .load(Ordering::Relaxed)
     }
 
     fn get_account(&self) -> Option<AccountAny> {
@@ -239,10 +262,29 @@ impl ExecutionClient for StartupMassStatusExecutionClient {
     }
 
     fn start(&mut self) -> anyhow::Result<()> {
+        let state = self.state.clone();
+        let handler = TypedHandler::from(move |_: &InstrumentAny| {
+            state.instrument_updates.fetch_add(1, Ordering::Relaxed);
+        });
+
+        self.instrument_subscription = Some(InstrumentSubscription::new(
+            get_instruments_pattern(self.venue),
+            handler,
+        ));
         Ok(())
     }
 
     fn stop(&mut self) -> anyhow::Result<()> {
+        self.instrument_subscription.take();
+        self.state.stops.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+
+    fn submit_order(&self, cmd: SubmitOrder) -> anyhow::Result<()> {
+        self.state
+            .submitted_orders
+            .lock()
+            .push((cmd.client_order_id, cmd.command_id));
         Ok(())
     }
 
@@ -258,6 +300,22 @@ impl ExecutionClient for StartupMassStatusExecutionClient {
     }
 
     async fn connect(&mut self) -> anyhow::Result<()> {
+        let instrument = self.state.connect_instrument.lock().take();
+        if let Some(instrument) = instrument {
+            let event = DataEvent::Data(instrument.into());
+            get_data_event_sender().send(event)?;
+        }
+
+        let account = self.state.connect_account.lock().take();
+        if let Some(account) = account {
+            let account_id = account.account_id;
+            get_exec_event_sender().send(ExecutionEvent::Account(account))?;
+
+            while self.cache.borrow().account(&account_id).is_none() {
+                tokio::task::yield_now().await;
+            }
+        }
+
         self.state.connected.store(true, Ordering::Relaxed);
         Ok(())
     }
@@ -277,6 +335,21 @@ impl ExecutionClient for StartupMassStatusExecutionClient {
         self.state
             .mass_status_requested
             .store(true, Ordering::Relaxed);
+
+        let gate = self.state.mass_status_gate.lock().take();
+        if let Some(gate) = gate {
+            gate.await?;
+        }
+
+        if !self.state.mass_status_delay.is_zero() {
+            time::sleep(self.state.mass_status_delay).await;
+        }
+
+        let recovered = self.state.recovered_instrument.lock().take();
+        if let Some(instrument) = recovered {
+            let endpoint = MessagingSwitchboard::data_engine_process_data();
+            msgbus::send_data(endpoint, instrument.into());
+        }
 
         match self.behavior {
             StartupMassStatusBehavior::Available => Ok(self.state.mass_status.lock().clone()),
@@ -305,25 +378,32 @@ impl ExecutionClient for StartupMassStatusExecutionClient {
 
 pub(crate) fn add_reconciliation_test_account(node: &LiveNode) {
     let account_id = AccountId::from("BLOCKING-REPORT-001");
+    add_startup_margin_account(node, account_id, Currency::USDT());
+}
+
+pub(crate) fn add_startup_margin_account(
+    node: &LiveNode,
+    account_id: AccountId,
+    currency: Currency,
+) {
+    let total = Money::from_decimal(Decimal::from(1_000_000), currency).unwrap();
+    let zero = Money::zero(currency);
 
     let account = MarginAccount::new(
         AccountState::new(
             account_id,
             AccountType::Margin,
-            vec![AccountBalance::new(
-                Money::from("1000000 USDT"),
-                Money::from("0 USDT"),
-                Money::from("1000000 USDT"),
-            )],
+            vec![AccountBalance::new(total, zero, total)],
             Vec::new(),
             true,
             UUID4::new(),
             UnixNanos::default(),
             UnixNanos::default(),
-            Some(Currency::USDT()),
+            Some(currency),
         ),
         true,
     );
+
     node.kernel()
         .cache()
         .borrow_mut()

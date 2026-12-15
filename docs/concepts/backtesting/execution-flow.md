@@ -61,6 +61,10 @@ sequenceDiagram
 
 The three phases ensure resting orders see the incoming market before newly submitted orders do.
 
+Strategy callbacks run after the operation that published their events completes, not inside it.
+The callbacks for the events of one venue settling pass run after that pass, when the cache holds
+every event of the pass. See [Callback Queueing](../callback_queueing.md).
+
 Timer events use the same settle mechanism, batched by timestamp. All callbacks at timestamp T execute first.
 Then venues settle for T before the clock advances to T+1. A timestamp containing only portfolio snapshot
 timers does not release older latency-deferred commands.
@@ -110,6 +114,24 @@ the engine releases it:
 
 Market data for another instrument does not activate an older command against stale market state. Commands
 with a future arrival timestamp stay in the inflight queue.
+
+#### Market data latency
+
+At `ts_init`, the backtest engine applies each quote or book update to the simulated exchange, then delivers
+it to subscribed strategies. If you use feed receipt time for `ts_init`, the exchange book also waits
+until receipt time to reflect that update.
+
+To approximate a venue that sees quotes at event time and a strategy that sees them later, you can replay
+quotes at event time and add the feed delay to commands triggered by those quotes. Check whether a fill,
+timer, or update from another feed during the delay could change the strategy's decision. The approximation
+requires the same commands to reach the venue in the same order and at the same times as with delayed delivery.
+
+For example, a strategy buys on a quote only when flat. A quote occurs at 100 ms and the feed delay is
+50 ms. At 120 ms the strategy receives a fill on an earlier order and becomes long.
+
+- **Delayed delivery**: The strategy sees the quote at 150 ms, when it is already long, and skips the buy.
+- **Event-time replay**: The strategy sees the quote at 100 ms while flat and submits a buy. Command latency
+  delays that extra order after the strategy has submitted it.
 
 ### Sandbox inbound latency
 
@@ -174,9 +196,10 @@ In both backtest and sandbox, contingent actions respect venue receipt:
 
 Stopping the client discards anything still in flight:
 
-- A discarded submit, modify, or targeted cancel is rejected (`OrderRejected`, `OrderModifyRejected`,
-  `OrderCancelRejected`) so its order does not stay `SUBMITTED` or pending forever. The sandbox
-  generates no order status reports, so nothing else would resolve it.
+- A discarded submit produces `OrderRejected`. A discarded modify or targeted cancel produces
+  `OrderModifyDenied` or `OrderCancelDenied`, with its command ID. Each denial resolves only its
+  matching pending command and preserves later fills or terminal state. The sandbox generates no
+  order status reports, so nothing else would resolve a stranded command.
 - A discarded `CancelAllOrders` is dropped. The strategy marks no order `PENDING_CANCEL` for it,
   so no pending state needs releasing.
 

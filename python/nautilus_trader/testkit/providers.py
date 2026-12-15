@@ -33,6 +33,7 @@ from typing import TYPE_CHECKING
 from typing import Any
 
 from nautilus_trader import __version__
+from nautilus_trader.core import NAUTILUS_USER_AGENT
 from nautilus_trader.model import AggressorSide
 from nautilus_trader.model import Bar
 from nautilus_trader.model import BarType
@@ -126,7 +127,9 @@ def _read_test_data(path: str, branch: str | None = None) -> bytes:
 
 def _download_test_data(path: str, branch: str) -> bytes:
     url = _GITHUB_RAW_URL.format(branch=branch, path=path)
-    with urllib.request.urlopen(url) as response:  # noqa: S310  # Fixed https scheme
+    headers = {"User-Agent": NAUTILUS_USER_AGENT}
+    request = urllib.request.Request(url, headers=headers)  # noqa: S310  # Fixed https scheme
+    with urllib.request.urlopen(request) as response:  # noqa: S310
         return response.read()
 
 
@@ -277,6 +280,7 @@ class TestInstrumentProvider:
             size_increment=Quantity.from_str("0.001"),
             ts_event=0,
             ts_init=0,
+            lot_size=Quantity.from_str("0.001"),
             max_quantity=Quantity.from_str("1000.000"),
             min_quantity=Quantity.from_str("0.001"),
             min_notional=Money(10.00, Currency.from_str("USDT")),
@@ -417,7 +421,6 @@ class TestDataProvider:
 
         for bid_row, ask_row in zip(bid_rows, ask_rows, strict=True):
             ts_ns = _parse_iso_to_ns(bid_row[0])
-
             for column in (1, 2, 3, 4):  # open, high, low, close
                 bid_price = Price(float(bid_row[column]), precision=precision)
                 ask_price = Price(float(ask_row[column]), precision=precision)
@@ -497,7 +500,6 @@ class TestDataProvider:
         precision = instrument.price_precision
         size = Quantity.from_int(1_000_000)
         ticks: list[QuoteTick] = []
-
         for ts, bid, ask in zip(df.index, df["bid_price"], df["ask_price"], strict=True):
             ticks.append(
                 QuoteTick(

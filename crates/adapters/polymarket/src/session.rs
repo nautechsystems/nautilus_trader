@@ -43,7 +43,7 @@ const CONFIRMATION_TIMEOUT: Duration = Duration::from_secs(200);
 /// Explicit owner and Builder credentials for session administration.
 ///
 /// Keep this configuration outside the trading runtime. Credentials do not fall back to the environment.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct PolymarketSessionKeyClientConfig {
     pub private_key: SecretString,
     pub api_key: SecretString,
@@ -59,7 +59,7 @@ pub struct PolymarketSessionKeyClientConfig {
 }
 
 /// Active session authorization. Contains no private key or API credentials.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 pub struct PolymarketSessionKey {
     pub address: String,
     pub scopes: Vec<String>,
@@ -99,6 +99,7 @@ impl PolymarketSessionKeyClient {
             config.builder_api_secret,
             config.builder_passphrase,
         )?;
+
         let clob = PolymarketClobHttpClient::new_with_proxy(
             credential,
             format!("{:#x}", signer.address()),
@@ -182,7 +183,6 @@ impl PolymarketSessionKeyClient {
             }
         } else {
             let valid_until = authorize.then(|| unix_seconds() + SESSION_LIFETIME_SECS);
-
             let data = match valid_until {
                 Some(valid_until) => authorizeSessionSignerCall {
                     sessionSigner: address,
@@ -335,7 +335,6 @@ impl PolymarketSessionKeyClient {
         }
 
         let authorize = pending.valid_until.is_some();
-
         let path = if authorize {
             "/v1/session-signers/authorizations"
         } else {
@@ -494,6 +493,7 @@ fn parse_address(value: &str) -> Result<Address> {
     let address = value
         .parse::<Address>()
         .map_err(|_| Error::bad_request("Invalid EVM address"))?;
+
     if address.is_zero() {
         return Err(Error::bad_request("EVM address must not be zero"));
     }

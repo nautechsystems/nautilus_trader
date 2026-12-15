@@ -23,8 +23,8 @@ use pyo3::{
 
 use crate::ImportableControllerConfig;
 
-#[pyo3::pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pyo3::pymethods]
 impl ImportableControllerConfig {
     /// Configuration for creating controllers from importable paths.
     #[new]

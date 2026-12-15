@@ -23,7 +23,7 @@ use nautilus_model::{
 use crate::strategy::StrategyConfig;
 
 /// Configuration for the dual-EMA crossover strategy.
-#[derive(Debug, Clone, bon::Builder)]
+#[derive(Clone, Debug, bon::Builder)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(module = "nautilus_trader.trading", from_py_object)

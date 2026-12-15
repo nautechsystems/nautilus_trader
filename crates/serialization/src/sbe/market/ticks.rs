@@ -180,26 +180,35 @@ impl MarketSbeMessage for IndexPriceUpdate {
     }
 }
 
+const FUNDING_RATE_INTERVAL_NULL: u16 = u16::MAX;
+const FUNDING_RATE_NEXT_FUNDING_NS_NULL: u64 = u64::MAX;
+
 impl MarketSbeMessage for FundingRateUpdate {
     const TEMPLATE_ID: u16 = template_id::FUNDING_RATE_UPDATE;
     const BLOCK_LENGTH: u16 = DECIMAL_BLOCK_LENGTH + 26;
 
     fn encode_body(&self, writer: &mut SbeWriter<'_>) -> Result<(), SbeEncodeError> {
-        if self.interval == Some(u16::MAX) {
+        if self.interval == Some(FUNDING_RATE_INTERVAL_NULL) {
             return Err(SbeEncodeError::ReservedValue {
                 field: "FundingRateUpdate.interval",
             });
         }
 
-        if self.next_funding_ns.is_some_and(|value| *value == u64::MAX) {
+        if self
+            .next_funding_ns
+            .is_some_and(|value| *value == FUNDING_RATE_NEXT_FUNDING_NS_NULL)
+        {
             return Err(SbeEncodeError::ReservedValue {
                 field: "FundingRateUpdate.next_funding_ns",
             });
         }
 
         encode_decimal(writer, &self.rate);
-        writer.write_u16_le(self.interval.unwrap_or(u16::MAX));
-        writer.write_u64_le(self.next_funding_ns.map_or(u64::MAX, |value| *value));
+        writer.write_u16_le(self.interval.unwrap_or(FUNDING_RATE_INTERVAL_NULL));
+        writer.write_u64_le(
+            self.next_funding_ns
+                .map_or(FUNDING_RATE_NEXT_FUNDING_NS_NULL, |value| *value),
+        );
         encode_unix_nanos(writer, self.ts_event);
         encode_unix_nanos(writer, self.ts_init);
         encode_instrument_id(writer, &self.instrument_id)
@@ -216,8 +225,9 @@ impl MarketSbeMessage for FundingRateUpdate {
         Ok(Self {
             instrument_id,
             rate,
-            interval: (interval_raw != u16::MAX).then_some(interval_raw),
-            next_funding_ns: (next_funding_raw != u64::MAX).then_some(next_funding_raw.into()),
+            interval: (interval_raw != FUNDING_RATE_INTERVAL_NULL).then_some(interval_raw),
+            next_funding_ns: (next_funding_raw != FUNDING_RATE_NEXT_FUNDING_NS_NULL)
+                .then_some(next_funding_raw.into()),
             ts_event,
             ts_init,
         })

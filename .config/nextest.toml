@@ -1,5 +1,6 @@
 [test-groups]
 serial-tests = { max-threads = 1 }
+redis-tests = { max-threads = 1 }
 
 [profile.default]
 # Default settings
@@ -14,8 +15,13 @@ test-threads = 2
 slow-timeout = { period = "120s", terminate-after = 5 }
 
 [[profile.default.overrides]]
+# DeFi currency tests share Redis with tests that flush the whole database
+filter = 'package(=nautilus-infrastructure) & (test(/^(test_cache_redis|test_redis_queries|redis::msgbus)::serial_tests::/) | test(/^defi_currency::redis_tests::/))'
+test-group = 'redis-tests'
+
+[[profile.default.overrides]]
 # Blockchain execution client tests use per-test PostgreSQL pools that can exhaust connections.
-filter = 'test(serial_tests) | (package(nautilus-blockchain) & test(execution::client::tests))'
+filter = 'test(serial_tests) | test(redis_tests) | (package(nautilus-blockchain) & test(execution::client::tests))'
 test-group = 'serial-tests'
 
 [[profile.default.overrides]]
@@ -27,5 +33,5 @@ slow-timeout = { period = "300s" }
 # Under heavy parallelism the global runtime's worker threads can be starved,
 # causing internal wait-for-request timeouts (e.g. wait_for_command_requests).
 [[profile.default.overrides]]
-filter = '(binary(integration) & (test(/^data_client::/) | test(/^websocket::/) | test(/::.*exec_client/))) | (!binary(integration) & test(exec_client))'
+filter = '(binary(integration) & (test(/^data_client::/) | test(/^websocket::/) | test(/::.*exec_client/))) | (!binary(integration) & (test(exec_client) | test(data_client_tests)))'
 retries = 3

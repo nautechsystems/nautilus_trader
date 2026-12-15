@@ -24,7 +24,7 @@ use crate::defi::tick_map::liquidity_math::liquidity_math_add;
 /// This structure captures the state of a tick crossing event, including
 /// the tick value, crossing direction, and fee growth state at the moment
 /// of crossing.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct CrossedTick {
     /// The tick value that was crossed.
     pub tick: i32,
@@ -59,7 +59,7 @@ impl CrossedTick {
     pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.model")
 )]
 #[derive(
-    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
 )]
 pub struct PoolTick {
     /// The referenced tick,
@@ -126,6 +126,7 @@ impl PoolTick {
         } else {
             self.liquidity_net += liquidity_delta;
         }
+
         self.updates_count += 1;
 
         liquidity_gross_before
@@ -279,7 +280,6 @@ mod tests {
     fn test_tick_spacing_symmetry() {
         // Test that max and min ticks are symmetric for all common spacings
         let spacings = [1, 10, 60, 200];
-
         for spacing in spacings {
             let max_tick = PoolTick::get_max_tick(spacing);
             let min_tick = PoolTick::get_min_tick(spacing);

@@ -8,24 +8,31 @@
 
 [NautilusTrader](https://nautilustrader.io) blockchain adapter for DeFi data ingestion.
 
-The `nautilus-blockchain` crate provides a high-performance, universal, extensible adapter for ingesting
-DeFi data from decentralized exchanges (DEXs), liquidity pools, and on-chain events. It enables you to
-power analytics pipelines and trading strategies with real-time and historical on-chain data.
+The `nautilus-blockchain` crate loads DEX pools and token definitions and ingests real-time and
+historical on-chain data for analytics and trading strategies. It connects RPC and optional
+HyperSync sources to NautilusTrader for block, swap, and liquidity-event processing.
+
+Official API references: [Ethereum JSON-RPC](https://ethereum.org/en/developers/docs/apis/json-rpc/)
+and [Envio HyperSync](https://docs.envio.dev/docs/HyperSync/overview).
 
 ## NautilusTrader
 
-[NautilusTrader](https://nautilustrader.io) is an open-source, production-grade, Rust-native
-engine for multi-asset, multi-venue trading systems.
+[NautilusTrader](https://nautilustrader.io) is an open-source, production-grade, Rust-native trading engine
+with a deterministic, event-driven architecture for multi-asset, multi-venue systems.
 
-The system spans research, deterministic simulation, and live execution within a single
-event-driven architecture, providing research-to-live semantic parity.
+The system spans research, simulation, and live execution, providing research-to-live semantic parity.
+
+## Configuration
+
+See the [integration guide](../../../docs/integrations/blockchain.md) for client settings,
+credentials, and connection setup.
 
 ## Feature flags
 
-This crate provides feature flags to control source code inclusion during compilation:
+Feature flags control code inclusion for Rust builds and Python bindings:
 
 - `extension-module`: Builds as a Python extension module.
-- `hypersync`: Enables the [`hypersync-client`](https://crates.io/crates/hypersync-client) integration.
+- `hypersync`: Enables the HyperSync JSON integration and the `nautilus-blockchain` binary.
 - `python`: Enables Python bindings from [PyO3](https://pyo3.rs).
 - `turmoil`: Enables deterministic network simulation testing with [turmoil](https://crates.io/crates/turmoil).
 
@@ -62,14 +69,14 @@ cargo run -p nautilus-blockchain --example blockchain-data-tester --features hyp
 
 ### Discover Uniswap V3 pools and tokens on Ethereum
 
-The CLI reads pool-creation events from HyperSync, fetches ERC-20 metadata through HTTP RPC,
-and stores pools and tokens in Postgres. Set `ENVIO_API_TOKEN` and an Ethereum `RPC_HTTP_URL`,
+`nautilus-blockchain sync-dex` reads pool-creation events from HyperSync, fetches ERC-20 metadata
+through HTTP RPC, and stores pools and tokens in Postgres. Set `ENVIO_API_TOKEN` and an Ethereum `RPC_HTTP_URL`,
 and initialize the database as described in the
 [integration guide](../../../docs/integrations/blockchain.md#local-services).
 
 ```bash
-cargo run -p nautilus-cli --features defi --bin nautilus -- \
-    blockchain sync-dex --chain ethereum --dex UniswapV3
+cargo run -p nautilus-blockchain --features hypersync --bin nautilus-blockchain -- \
+    sync-dex --chain ethereum --dex UniswapV3
 ```
 
 ## Testing
@@ -92,11 +99,16 @@ The turmoil tests simulate various network conditions (reconnections, partitions
 
 ## Documentation
 
-See [the docs](https://docs.rs/nautilus-blockchain) for more detailed usage.
+- [Rust API reference](https://docs.rs/nautilus-blockchain)
+- [Integration guide](../../../docs/integrations/blockchain.md)
+- [Rust examples](examples/)
+- [Python examples](../../../examples/live/blockchain/)
 
 ## License
 
 The source code for NautilusTrader is available on GitHub under the [GNU Lesser General Public License v3.0](https://www.gnu.org/licenses/lgpl-3.0.en.html).
+
+The `hypersync` feature includes MPL-2.0 code. See the [third-party notices](licenses/THIRD_PARTY_LICENSES.md).
 
 ---
 

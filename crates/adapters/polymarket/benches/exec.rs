@@ -63,6 +63,7 @@ const CANCEL_ORDER_PATH: &str = "/order";
 fn order_builder() -> PolymarketOrderBuilder {
     let key = EvmPrivateKey::new(TEST_KEY).unwrap();
     let signer = OrderSigner::new(&key).unwrap();
+
     PolymarketOrderBuilder::new(
         signer,
         MAKER_ADDRESS.to_string(),
@@ -101,6 +102,7 @@ fn serialize_post_order(
         order_type,
         post_only,
     };
+
     serde_json::to_vec(&body).unwrap()
 }
 
@@ -124,7 +126,7 @@ fn bench_submit_limit(c: &mut Criterion) {
                     dec!(0.50),
                     dec!(100),
                     PolymarketOrderType::GTC,
-                    "0",
+                    None,
                     false,
                     TICK_DECIMALS,
                 )
@@ -134,6 +136,7 @@ fn bench_submit_limit(c: &mut Criterion) {
             black_box((bytes, sig));
         });
     });
+
     group.finish();
 }
 
@@ -176,6 +179,7 @@ fn bench_submit_market(c: &mut Criterion) {
             black_box((bytes, sig));
         });
     });
+
     group.finish();
 }
 
@@ -197,7 +201,7 @@ fn bench_submit_limit_neg_risk(c: &mut Criterion) {
                     dec!(0.50),
                     dec!(100),
                     PolymarketOrderType::GTC,
-                    "0",
+                    None,
                     true,
                     TICK_DECIMALS,
                 )
@@ -207,6 +211,7 @@ fn bench_submit_limit_neg_risk(c: &mut Criterion) {
             black_box((bytes, sig));
         });
     });
+
     group.finish();
 }
 
@@ -221,11 +226,13 @@ fn bench_cancel(c: &mut Criterion) {
             let body = CancelOrderBody {
                 order_id: black_box(order_id),
             };
+
             let bytes = serde_json::to_vec(&body).unwrap();
             let sig = hmac_sign(&credential, "DELETE", CANCEL_ORDER_PATH, &bytes);
             black_box((bytes, sig));
         });
     });
+
     group.finish();
 }
 

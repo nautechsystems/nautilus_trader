@@ -22,6 +22,9 @@ systems outside the process boundary.
   [Command outcomes](execution/policies.md#command-outcomes).
 - **Timing**: Independent inputs can interleave, and the runner does not define one global FIFO
   order. See [Dispatch priority](#dispatch-priority-and-overload-behavior).
+- **Callback delivery**: A backtest delivers every pending callback before simulated time advances.
+  A live node delivers up to 1,024 on each loop turn, so a backlog delays handlers. See
+  [Callback Queueing](callback_queueing.md#backtest-and-live-differences).
 - **Persistence**: Built-in cache backends process writes independently of venue transport, and
   event-store capture does not gate dispatch on durable commit. See
   [Persistence before transport](execution/policies.md#persistence-before-transport).
@@ -69,19 +72,27 @@ Alternatively, `register_default_client` registers a client and makes it the def
 
 ## Live node lifecycle
 
-Rust `LiveNode::run()` prepares cached and venue state before starting trader components, then owns
-the event loop and coordinated shutdown.
+In live trading mode, Rust `LiveNode::start()` and `LiveNode::run()` share the startup sequence.
+`start()` is a building block for tests and embedding. It returns control to the caller after
+startup and leaves subsequent runner traffic queued for `stop()` to process. `run()` enters the
+event loop to service live events and coordinate shutdown.
 
 ```mermaid
 flowchart TD
-    Build[Configure and build LiveNode] --> Cache[Restore cached state when configured]
+    Build[Configure and build LiveNode] --> StartCall["start()"]
+    Build --> RunCall["run()"]
+    StartCall --> Cache[Restore cached state when configured]
+    RunCall --> Cache
     Cache --> Data[Connect data clients and cache instruments]
-    Data --> Exec[Connect execution clients]
+    Data --> Exec[Connect execution clients and apply buffered order events and reports]
     Exec --> Recon{Startup reconciliation enabled?}
     Recon -->|Yes| Align[Fetch venue reports and align state]
-    Recon -->|No| Trader[Start trader components]
-    Align --> Trader
-    Trader --> Run[Run event loop and periodic checks]
+    Recon -->|No| Wallet[Rebuild Wallet order reservations]
+    Align --> Portfolio[Initialize portfolio orders and positions]
+    Portfolio --> Wallet
+    Wallet --> Trader[Start trader components]
+    Trader -->|"start()"| Return[Return to caller]
+    Trader -->|"run()"| Run[Run event loop and periodic checks]
     Run -->|Stop or shutdown request| Stop[Stop trader and process residual events]
     Stop --> Final[Disconnect clients and finalize]
 ```
@@ -93,32 +104,60 @@ reconciliation, or trader startup failures abort startup and follow the coordina
 
 ### Submission recovery at shutdown
 
-Rust `LiveNode::stop`, `run`, and `run_with_mode`, and Python `run_async()` use the same submission recovery
-boundary:
+During normal shutdown, Rust `LiveNode::stop`, `run`, and `run_with_mode`, and Python `run_async()`
+use the same submission recovery boundary:
 
-1. During `delay_post_stop`, the node continues processing venue evidence and native managed-exit timers
-   without starting new reconciliation queries.
-1. At the end of that window, any retained submission without a native outcome or venue confirmation makes
-   shutdown return an error. The error lists the unresolved client order IDs.
+1. During `delay_post_stop`, the node continues processing venue evidence and native managed-exit timers.
+   The run loop stops scheduling new reconciliation checks. Checks already in progress can still collect reports.
+1. Before disconnecting clients, the node records which retained submissions still lack a native outcome
+   or venue confirmation. If any remain unresolved, shutdown returns an error listing their client order IDs.
 1. Clients disconnect and the kernel stops even when recovery is incomplete.
 
-Evidence drained after this boundary cannot change the recorded shutdown result.
+`delay_post_stop` defaults to 10 seconds. In Python, set `delay_post_stop_secs` to configure it.
+A value of zero skips the grace period. A longer delay gives stream updates and reports from checks
+already in progress more time to reach the node. If the private stream misses a fill, the node can infer
+the filled quantity from an order status report when the adapter permits inference. Adapters that require
+authoritative fills need venue fill events or fill reports.
 
-This applies to `RetainUnresolved` and to clients which require submission retention, including submissions
-whose recovery budget has not yet exhausted. Polymarket requires retention automatically, so its callers can
-receive this error without selecting an opt-in policy. The default `ResolveLocally` policy stays unchanged for
-clients which do not require retention.
+The run loop can apply retained targeted order reports after the timer expires and before recording
+unresolved submissions. If the run loop already collected the completed result, it must have dispatched
+every execution event queued when it collected that result. If collection is still in progress, the
+execution queue must be empty when the node cancels the task. If the required events remain queued,
+the node discards the reports and logs `Skipping order reconciliation at shutdown`.
+Later drains can update the cache without changing the recorded shutdown result. See
+[Report application and shutdown](execution/reconciliation_runtime.md#report-application-and-shutdown).
+
+If the run loop exits on a [fatal callback failure](callback_queueing.md#limits-and-failures), it skips
+the remaining grace period, further managed-exit work, and the final drain. The node discards retained
+reports and disconnects clients. The shutdown error reports the callback failure and any unresolved
+client order IDs, even if venue evidence for those orders was still queued.
+
+This applies to the default `RetainUnresolved` policy and to clients which require submission retention when
+`ResolveLocally` is selected, including submissions whose recovery budget has not yet exhausted. Polymarket
+requires retention automatically, so its callers can receive this error even when local resolution is selected.
 
 Submission acknowledgement ends submission recovery. It does not prove that an accepted order's cancel or
-update completed, or that positions are flat. Managed exit keeps its existing attempt budget, and this result
-does not extend cleanup beyond `delay_post_stop` or implement recovery across restarts. See
+update completed, or that positions are flat. For example, a close rejected before transmission can leave a
+position open even when shutdown succeeds. If your workflow must finish flat, prevent new exposure,
+resolve outstanding orders, and verify positions at the venue after shutdown.
+
+The node waits for managed exit within the grace period and preserves its existing attempt budget.
+Client disconnection has its own timeout. On normal shutdown, the final drain follows disconnection.
+Submission recovery state belongs to the current session. Startup reconciliation on restart runs
+independently. See
 [submission recovery](execution/reconciliation.md#submission-recovery) for identity and query-budget rules.
 
 ## Hosted event loops
 
 Use `run_async()` from Python to run a node on an event loop you already own. For example, an ASGI server can
-serve a dashboard beside the node. Use `run()` when the node should own the calling thread and signal
-handling.
+serve a dashboard beside the node. Use `run()` when the node should own the calling thread. It installs
+Python signal handlers only on the main thread. Build, run, and dispose the node on the same thread.
+On a worker thread, `run()` leaves process signal handling to the host. Get the handle with
+`node.handle()` before `run()` and call `handle.stop()` from another thread to request shutdown.
+Dispose of the node and release its references on the owning thread, including after a failure.
+Catch worker errors on that thread and send only their text to the caller. A traceback can retain
+the node through internal frames even after `del node`. If references remain in a cycle, call
+`gc.collect()` on the owning thread before it exits.
 
 This lifecycle sketch leaves node configuration and request serving to the application:
 
@@ -207,11 +246,10 @@ host's own callbacks. Startup and shutdown drain their queues without yielding. 
 or a shutdown backlog can hold the loop for the length of that drain.
 
 :::warning[One LiveNode per process]
-Run one concurrent `LiveNode` per process. The runner binds its channel senders and message bus into
-thread-local storage, and other runtime state is process-wide. `run_async()` also rejects a second
-hosted node on the same event loop. Run additional nodes in separate processes.
+Only one `LiveNode` can exist in a process. Building another raises an error while the first node
+exists or is being built, including from a different thread. Nodes share the process logger and
+shutdown-on-error state. Run additional nodes in separate processes.
 
-Building another `LiveNode` on the same thread raises an error while the first node exists or is being built.
 In Python, `node.build(...)` is a static constructor and attempts to create another node.
 
 Calling `dispose()` alone does not release this construction guard. Before building a replacement, drop the
@@ -219,7 +257,7 @@ existing node or release all references to it in Python:
 
 - With a single Python reference, call `del node` first: `node = LiveNode.build(...)` attempts construction
   while the old node still exists.
-- Exceptions and unfinished coroutines can keep the node. Release those references too.
+- Exceptions and unfinished coroutines can keep the node. Release those references on the owning thread.
 - If an unreachable reference cycle keeps it, run `gc.collect()` before rebuilding.
 
 When an ASGI application lifespan constructs the node, run that application with one worker. Do not
@@ -250,9 +288,9 @@ At startup, reconciliation aligns cached order and position state with venue rep
 components start. Continuous checks can then monitor in-flight orders, open orders, positions, and
 own order books while the node runs.
 
-An adapter can declare bounded historical reports. Startup reconciliation applies their fill economics only
-when the report set and retained state prove a coherent position transition. Incomplete or ambiguous history
-can still recover exact order state without changing positions or portfolio economics.
+An adapter can declare bounded historical reports. Without an explicit position report, their fills update
+order state only, except for [retained closing recovery](execution/reconciliation.md#retained-closing-recovery).
+This exception lets eligible closing fills reduce a retained position and apply their economics independently.
 
 See [Execution reconciliation](execution/reconciliation.md) for configuration, recovery procedures,
 runtime checks, scenarios, and invariants.
@@ -262,8 +300,9 @@ see [Snapshot freshness and fill corrections](execution/reconciliation.md#snapsh
 ## Rust live runner metrics
 
 Rust `LiveNode` exposes primitive runner metrics through `LiveNodeHandle::metrics_snapshot()`.
-Get the handle from the node before calling `run()`, then poll snapshots from another task and
-derive rates or utilization from deltas.
+Get the handle from the node before calling `run()`. The example polls from a Tokio task and
+derives rates or utilization from deltas. The final drain runs synchronously, so poll from a
+separate thread to see intermediate samples on a current-thread Tokio runtime.
 
 ```rust
 use std::time::Duration;
@@ -276,15 +315,19 @@ let mut node = LiveNode::builder(trader_id, Environment::Live)?
     .build()?;
 
 let metrics_handle = node.handle();
+let mut prev = metrics_handle.metrics_snapshot();
 
-tokio::spawn(async move {
-    let mut prev = metrics_handle.metrics_snapshot();
+let monitor = tokio::spawn(async move {
     let mut interval = tokio::time::interval(Duration::from_secs(1));
 
     loop {
         interval.tick().await;
 
         let next = metrics_handle.metrics_snapshot();
+        if next.final_drain != prev.final_drain {
+            log::info!("Final drain: {:?}", next.final_drain);
+        }
+
         let delta = RunnerMetricsDelta::from_snapshots(prev, next);
         if delta.elapsed_ns == 0 {
             prev = next;
@@ -315,22 +358,69 @@ tokio::spawn(async move {
     }
 });
 
-node.run().await?;
+let result = node.run().await;
+monitor.abort();
+let _ = monitor.await;
+let final_drain = node.handle().metrics_snapshot().final_drain;
+log::info!("Final drain after run(): {final_drain:?}");
+result?;
 ```
 
 ### Snapshot scope and interpretation
 
-The snapshot covers `LiveNode::run` channel dispatch after startup, including residual dispatch
-during the shutdown grace period. It does **not** include startup buffering, startup flushes, or the
-final post-loop drain.
+Dispatch and loop metrics cover `LiveNode::run` after startup buffering and flushes, through
+the shutdown grace period.
 
 - `dispatch_busy_ns` covers the five dispatch branches. `maintenance_busy_ns` and
   `external_msgbus_busy_ns` cover non-dispatch loop work.
+- `callback_drains` and `callback_drain_busy_ns` count and time drains at the start of a runner-loop
+  iteration that deliver callbacks or return a dispatch error. Timing ends before any scheduler yield.
+- `dispatch_utilization()` and `loop_utilization()` include callback drain time. Mean dispatch time
+  uses channel dispatch time and message counts.
 - Queue depths are point samples from the maintenance tick while the node is running, and can be
   stale during shutdown grace.
 - Snapshots are lock-free and may not be a consistent cross-field view. Derive rates from successive
   snapshots with **saturating deltas**.
 - Counters reset when `LiveNode::run` enters steady state.
+
+The `final_drain` field starts at `None`. The final pass can run during shutdown or when startup
+aborts. The node publishes a sample at the start of the pass, after every 10,000 handled or
+discarded entries, and at completion. Each publication replaces the previous sample.
+
+`initial_backlog` sums the separately sampled depths of the seven internal runner channels and
+the number of deferred execution events. The count can miss entries queued after their channel
+was sampled, even before the first sample is published. During normal `LiveNode::run()` shutdown,
+the node drops the external message-bus receiver before the pass, so it can discard queued ingress
+with an `initial_backlog` of zero.
+
+The drain counts an entry toward `processed` once its handler returns or the drain discards it.
+A stalled handler can delay the next sample and completion even after its entry has left the queue.
+
+The shutdown grace period (`delay_post_stop`) and disconnect timeout (`timeout_disconnection`)
+apply before the final pass. `complete` marks the end of the pass.
+
+- `LiveNode::run()` drains each internal channel until it finds it empty before moving to the next.
+  A producer that keeps a channel nonempty can prevent the pass from reaching later channels and
+  leave `complete` false indefinitely. The pass discards the system events and system commands it
+  dequeues and counts them in `processed`. It can also drain arrivals missed by `initial_backlog`,
+  so `processed` can exceed that count. Entries queued after their channel's turn can still be
+  waiting when the pass finishes and be dropped when `run()` returns.
+- `LiveNode::stop()` limits each channel's drain to its sampled depth and dispatches the system
+  events and system commands it dequeues. Late arrivals can remain queued at completion.
+
+The runner loop stops updating `elapsed_ns` before the pass. Read `final_drain` before checking
+the elapsed delta, as in the example. The node sets `Stopped` before the pass, so a poller that
+exits on that state can miss the entire drain.
+
+Read a snapshot after `LiveNode::run()` or `LiveNode::stop()` returns. A completed sample can
+accompany a shutdown error. Event-store replay can return with `final_drain` at `None`. When the
+live loop detects a [callback delivery failure](callback_queueing.md#limits-and-failures), `run()`
+finalizes shutdown and returns before the final pass, leaving the node `Stopped` with `final_drain`
+at `None`.
+
+The node retains the sample until it enters `Starting` and clears it. A `run()` that returns
+before this transition, such as on a cache preparation error, can still expose a previous
+shutdown's sample.
 
 ## Dispatch priority and overload behavior
 

@@ -29,8 +29,8 @@ use crate::{
     types::{price::Price, quantity::QuantityRaw},
 };
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl BookLevel {
     fn __repr__(&self) -> String {
         format!("{self:?}")

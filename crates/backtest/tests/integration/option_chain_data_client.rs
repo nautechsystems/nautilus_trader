@@ -50,11 +50,12 @@ fn make_btc_option(strike: &str, kind: OptionKind) -> InstrumentAny {
             .raw_symbol(Symbol::from(raw_symbol_str))
             .underlying(Currency::from("BTC"))
             .quote_currency(Currency::USD())
+            .strike_currency(Currency::USD())
             .settlement_currency(Currency::from("BTC"))
             .is_inverse(false)
             .option_kind(kind)
             .strike_price(Price::from(strike))
-            .activation_ns(UnixNanos::from(1_671_696_000_000_000_000u64))
+            .activation_ns(UnixNanos::from(1_671_696_000_000_000_000_u64))
             .expiration_ns(UnixNanos::from(EXPIRATION_NS))
             .price_precision(3)
             .size_precision(1)
@@ -117,19 +118,22 @@ fn test_atm_relative_subscription_unblocks_via_backtest_client() {
         UnixNanos::from(EXPIRATION_NS),
     );
 
-    let cmd = DataCommand::Subscribe(SubscribeCommand::OptionChain(SubscribeOptionChain::new(
-        series_id,
-        StrikeRange::AtmRelative {
-            strikes_above: 2,
-            strikes_below: 2,
-        },
-        Some(1000),
-        UUID4::new(),
-        UnixNanos::default(),
-        Some(client_id),
-        Some(venue),
-        None,
-    )));
+    let cmd = DataCommand::Subscribe(SubscribeCommand::OptionChain(
+        SubscribeOptionChain::new(
+            series_id,
+            StrikeRange::AtmRelative {
+                strikes_above: 2,
+                strikes_below: 2,
+            },
+            Some(1000),
+            UUID4::new(),
+            UnixNanos::default(),
+            Some(client_id),
+            Some(venue),
+            None,
+        )
+        .unwrap(),
+    ));
 
     data_engine.borrow_mut().execute(cmd);
 

@@ -18,7 +18,7 @@
 use ahash::AHashMap;
 use nautilus_common::config::{ConfigResult, check_unique_values};
 use nautilus_execution::{
-    matching_engine::config::OrderMatchingEngineConfig,
+    matching_engine::config::{OrderMatchingEngineConfig, OrderPriorityResetPolicy},
     models::{fee::FeeModelAny, fill::FillModelAny, latency::LatencyModelAny},
 };
 use nautilus_model::{
@@ -34,7 +34,7 @@ use serde::{
 };
 
 /// Configuration for `SandboxExecutionClient` instances.
-#[derive(Debug, Clone, Serialize, Deserialize, bon::Builder)]
+#[derive(Clone, Debug, Serialize, Deserialize, bon::Builder)]
 #[serde(default, deny_unknown_fields)]
 #[cfg_attr(
     feature = "python",
@@ -135,7 +135,7 @@ pub struct SandboxExecutionClientConfig {
     /// If limit order queue position tracking is enabled during trade execution.
     #[builder(default)]
     pub queue_position: bool,
-    /// If order book liquidity consumption should be tracked per level.
+    /// If simulated fills should consume order book liquidity.
     #[builder(default)]
     pub liquidity_consumption: bool,
     /// If bar high/low processing order adapts to the bar's shape.
@@ -152,6 +152,9 @@ pub struct SandboxExecutionClientConfig {
     /// A value of `0` disables protection.
     #[builder(default)]
     pub price_protection_points: u32,
+    /// The queue-priority reset policy for successful modify commands.
+    #[builder(default)]
+    pub order_priority_reset_policy: OrderPriorityResetPolicy,
 }
 
 impl SandboxExecutionClientConfig {
@@ -191,6 +194,7 @@ impl SandboxExecutionClientConfig {
             .use_reduce_only(self.use_reduce_only)
             .use_market_order_acks(self.use_market_order_acks)
             .queue_position(self.queue_position)
+            .order_priority_reset_policy(self.order_priority_reset_policy)
             .oto_full_trigger(self.oto_full_trigger)
             .maybe_price_protection_points(price_protection)
             .build()
@@ -321,7 +325,7 @@ mod tests {
     use nautilus_core::DurationNanos;
     use nautilus_execution::models::{
         fee::{FeeModelAny, ProbabilityPriceFeeModel},
-        fill::FillModelAny,
+        fill::{DefaultFillModel, FillModelAny},
         latency::{LatencyModelAny, StaticLatencyModel},
     };
     use rstest::rstest;
@@ -347,6 +351,10 @@ mod tests {
         assert_eq!(config.trade_execution, expected.trade_execution);
         assert_eq!(config.use_position_ids, expected.use_position_ids);
         assert!(!config.queue_position);
+        assert_eq!(
+            config.order_priority_reset_policy,
+            OrderPriorityResetPolicy::PriceChange
+        );
         assert!(!config.liquidity_consumption);
         assert!(!config.bar_adaptive_high_low_ordering);
         assert!(!config.use_market_order_acks);
@@ -358,6 +366,7 @@ mod tests {
     fn test_to_matching_engine_config_forwards_matching_knobs() {
         let config = SandboxExecutionClientConfig {
             queue_position: true,
+            order_priority_reset_policy: OrderPriorityResetPolicy::AnyModify,
             liquidity_consumption: true,
             bar_adaptive_high_low_ordering: true,
             use_market_order_acks: true,
@@ -368,6 +377,10 @@ mod tests {
         let engine_config = config.to_matching_engine_config();
 
         assert!(engine_config.queue_position);
+        assert_eq!(
+            engine_config.order_priority_reset_policy,
+            OrderPriorityResetPolicy::AnyModify
+        );
         assert!(engine_config.liquidity_consumption);
         assert!(engine_config.bar_adaptive_high_low_ordering);
         assert!(engine_config.use_market_order_acks);
@@ -441,7 +454,7 @@ mod tests {
     #[rstest]
     fn test_exec_config_toml_rejects_serializing_runtime_fill_model() {
         let config = SandboxExecutionClientConfig {
-            fill_model: Some(FillModelAny::Default(Default::default())),
+            fill_model: Some(FillModelAny::Default(DefaultFillModel::default())),
             ..SandboxExecutionClientConfig::default()
         };
 

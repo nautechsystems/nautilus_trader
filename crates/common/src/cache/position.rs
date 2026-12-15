@@ -33,10 +33,10 @@ use nautilus_core::{UUID4, UnixNanos};
 use nautilus_model::{
     identifiers::{AccountId, InstrumentId, PositionId},
     position::Position,
-    types::Money,
+    types::{Currency, Money},
 };
 
-use super::Cache;
+use super::{Cache, handle_persistence_result, index::PositionPnlBound};
 
 /// Cache-owned reference to a snapshot blob.
 ///
@@ -51,6 +51,9 @@ pub struct CacheSnapshotRef {
 }
 
 impl CacheSnapshotRef {
+    /// Prefix for durable position snapshot locations.
+    pub const POSITION_PREFIX: &str = "cache://position-snapshots/";
+
     /// Creates a new [`CacheSnapshotRef`].
     #[must_use]
     pub fn new(blob_ref: impl Into<String>, blob: impl Into<Bytes>) -> Self {
@@ -58,6 +61,21 @@ impl CacheSnapshotRef {
             blob_ref: blob_ref.into(),
             blob: blob.into(),
         }
+    }
+
+    /// Reads the instrument ID without resolving the snapshot's currency definitions.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the JSON is malformed or the instrument ID is missing or invalid.
+    #[cfg(feature = "defi")]
+    pub fn position_instrument_id(blob: &[u8]) -> anyhow::Result<InstrumentId> {
+        #[derive(serde::Deserialize)]
+        struct Identity {
+            instrument_id: InstrumentId,
+        }
+
+        Ok(serde_json::from_slice::<Identity>(blob)?.instrument_id)
     }
 }
 
@@ -70,6 +88,7 @@ impl CacheSnapshotRef {
 pub(super) struct PositionSnapshotFrame {
     position: Position,
     encoded: OnceCell<Bytes>,
+    replayed_closes: Option<Vec<Position>>,
 }
 
 impl PositionSnapshotFrame {
@@ -77,6 +96,7 @@ impl PositionSnapshotFrame {
         Self {
             position,
             encoded: encoded.map_or_else(OnceCell::new, OnceCell::from),
+            replayed_closes: None,
         }
     }
 
@@ -93,6 +113,35 @@ impl PositionSnapshotFrame {
 }
 
 impl Cache {
+    #[cfg(feature = "defi")]
+    pub(crate) fn has_position_history(
+        &self,
+        instrument_id: &InstrumentId,
+    ) -> anyhow::Result<bool> {
+        if self
+            .positions
+            .values()
+            .any(|position| position.borrow().instrument_id == *instrument_id)
+            || self
+                .position_snapshots
+                .values()
+                .flatten()
+                .any(|frame| frame.position.instrument_id == *instrument_id)
+        {
+            return Ok(true);
+        }
+
+        for (key, blob) in &self.general {
+            if key.starts_with(CacheSnapshotRef::POSITION_PREFIX)
+                && CacheSnapshotRef::position_instrument_id(blob)? == *instrument_id
+            {
+                return Ok(true);
+            }
+        }
+
+        Ok(false)
+    }
+
     /// Creates a snapshot of the `position` by cloning it, assigning a new ID, and storing it
     /// in the position snapshots.
     ///
@@ -101,17 +150,20 @@ impl Cache {
     /// encodes only when a consumer asks for the bytes, so this call stays off the encode path
     /// unless a backing database has to persist the frame.
     ///
+    /// Persistence failures are logged without failing the operation.
+    ///
     /// # Errors
     ///
-    /// Returns an error if serializing or storing the position snapshot fails.
+    /// Returns an error if serializing the snapshot or validating its cache entry fails, or the
+    /// backing reports a DeFi currency integrity error.
     pub fn snapshot_position(&mut self, position: &Position) -> anyhow::Result<()> {
         let (blob_ref, snapshot) = self.build_position_snapshot(position);
-
         let encoded = if self.database.is_some() {
             Some(self.persist_position_snapshot(&blob_ref, &snapshot)?)
         } else {
             None
         };
+
         self.store_position_snapshot(position.id, snapshot, encoded);
 
         Ok(())
@@ -122,9 +174,15 @@ impl Cache {
     /// Behaves as [`Self::snapshot_position`] but encodes the frame eagerly, for callers that
     /// record the bytes or their content hash against a durable anchor.
     ///
+    /// Returning the reference does not confirm that its blob has been persisted. A durable
+    /// recovery anchor requires separate confirmation of blob storage.
+    ///
+    /// Persistence failures are logged without failing the operation.
+    ///
     /// # Errors
     ///
-    /// Returns an error if serializing or storing the position snapshot fails.
+    /// Returns an error if serializing the snapshot or validating its cache entry fails, or the
+    /// backing reports a DeFi currency integrity error.
     pub fn snapshot_position_encoded(
         &mut self,
         position: &Position,
@@ -142,9 +200,14 @@ impl Cache {
     ///
     /// A correction that reaches an earlier cycle moves the boundaries the existing frames
     /// describe, so they cannot be reconciled and are settled into one frame instead. Pass
-    /// `None` when the corrected history never goes flat, which leaves no archived cycle at all.
+    /// `None` when no closed cycle precedes the current one, which leaves no archived cycle.
     /// As with [`Self::purge_position`], the durable `cache://position-snapshots/...` entries
     /// stay in general cache state.
+    ///
+    /// The settled frame drops the fills it copies from `position`, which belong to the current
+    /// cycle rather than the settled ones, since consumers match frames to cycles by their fills.
+    /// It keeps the current cycle's `position.trade_ids`. Earlier cycles' trade history remains
+    /// in `position.replay_events`.
     ///
     /// Requires `closed_cycles_pnl` to account for every frame held, since this removes all of
     /// them. The position's replay log must therefore span every archived cycle for the ID. Any
@@ -162,13 +225,37 @@ impl Cache {
         position: &Position,
         closed_cycles_pnl: Option<Money>,
     ) {
-        self.position_snapshots.remove(&position.id);
+        let removed = self.position_snapshots.remove(&position.id).is_some();
         self.bump_position_snapshot_revision(position.id);
-
         if let Some(closed_cycles_pnl) = closed_cycles_pnl {
+            self.invalidate_position_pnl_bound(&position.id);
             let (_, mut settled) = self.build_position_snapshot(position);
             settled.realized_pnl = Some(closed_cycles_pnl);
-            self.store_position_snapshot(position.id, settled, None);
+            settled.events.clear();
+            settled.fee_only_fill_id = None;
+            let mut frame = PositionSnapshotFrame::new(settled, None);
+
+            match position.replay_closed_cycles() {
+                Ok(mut cycles) if !cycles.is_empty() => {
+                    for cycle in &mut cycles {
+                        cycle.id = snapshot_position_id(position.id);
+                    }
+
+                    frame.replayed_closes = Some(cycles);
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    log::warn!(
+                        "Cannot reconstruct archived trade closes for {}: {e}",
+                        position.id
+                    );
+                }
+            }
+
+            self.position_snapshots.insert(position.id, vec![frame]);
+        } else if removed && let Some(position) = self.positions.get(&position.id) {
+            let instrument_id = position.borrow().instrument_id;
+            self.index.position_pnl_bounds.remove(&instrument_id);
         }
     }
 
@@ -187,11 +274,11 @@ impl Cache {
         let position_id = position.id;
 
         let mut copied_position = position.clone_for_snapshot();
-        let new_id = format!("{}-{}", position_id.as_str(), UUID4::new());
-        copied_position.id = PositionId::new(new_id);
+        copied_position.id = snapshot_position_id(position_id);
 
         let blob_ref = format!(
-            "cache://position-snapshots/{}/{}",
+            "{}{}/{}",
+            CacheSnapshotRef::POSITION_PREFIX,
             position_id.as_str(),
             self.position_snapshot_count(&position_id),
         );
@@ -210,7 +297,7 @@ impl Cache {
         Ok(encoded)
     }
 
-    /// Stores the frame after any persist step, so a failed write does not advance the count.
+    // Stores the frame after encoding and any best-effort backing write
     fn store_position_snapshot(
         &mut self,
         position_id: PositionId,
@@ -219,6 +306,7 @@ impl Cache {
     ) {
         log::debug!("Snapshot {snapshot}");
 
+        self.invalidate_position_pnl_bound(&position_id);
         self.position_snapshots
             .entry(position_id)
             .or_default()
@@ -267,6 +355,7 @@ impl Cache {
         let (position_id, snapshot_index) = parse_position_snapshot_blob_ref(blob_ref)?;
         let restored = decode_position_snapshot_blob(&position_id, blob.as_ref())?;
 
+        self.invalidate_position_pnl_bound(&position_id);
         let frames = self.position_snapshots.entry(position_id).or_default();
         match frames.get(snapshot_index) {
             Some(existing) if existing.encoded()? == blob => {}
@@ -303,9 +392,11 @@ impl Cache {
 
     /// Creates a snapshot of the `position` state in the database.
     ///
+    /// Persistence failures are logged without failing the operation.
+    ///
     /// # Errors
     ///
-    /// Returns an error if snapshotting the position state fails.
+    /// Returns an error if the backing reports a DeFi currency integrity error.
     pub fn snapshot_position_state(
         &mut self,
         position: &Position,
@@ -314,21 +405,15 @@ impl Cache {
         open_only: Option<bool>,
     ) -> anyhow::Result<()> {
         let open_only = open_only.unwrap_or(true);
-
         if open_only && !position.is_open() {
             return Ok(());
         }
 
         if let Some(database) = &mut self.database {
-            database
-                .snapshot_position_state(position, ts_snapshot, unrealized_pnl)
-                .map_err(|e| {
-                    log::error!(
-                        "Failed to snapshot position state for {}: {e:?}",
-                        position.id
-                    );
-                    e
-                })?;
+            handle_persistence_result(
+                format_args!("snapshot position {}", position.id),
+                database.snapshot_position_state(position, ts_snapshot, unrealized_pnl),
+            )?;
         } else {
             log::warn!(
                 "Cannot snapshot position state for {} (no database configured)",
@@ -380,6 +465,21 @@ impl Cache {
             .unwrap_or(0)
     }
 
+    /// Returns the position snapshot at `index` for the original `position_id`.
+    ///
+    /// Index 0 is the first stored frame. Returns `None` when no frame exists at the index.
+    #[must_use]
+    pub fn position_snapshot_at_index(
+        &self,
+        position_id: &PositionId,
+        index: usize,
+    ) -> Option<&Position> {
+        self.position_snapshots
+            .get(position_id)?
+            .get(index)
+            .map(|frame| &frame.position)
+    }
+
     /// Returns all position snapshots with the given optional filters.
     ///
     /// When `position_id` is `Some`, only snapshots for that position are returned.
@@ -399,7 +499,6 @@ impl Cache {
         };
 
         let mut results: Vec<Position> = frames.map(|frame| frame.position.clone()).collect();
-
         if let Some(aid) = account_id {
             results.retain(|p| p.account_id == *aid);
         }
@@ -424,6 +523,26 @@ impl Cache {
             .collect()
     }
 
+    /// Returns position snapshots for `position_id` for trade analysis. Expands frames from
+    /// [`Self::settle_position_snapshots`] into their replayed closes when available.
+    ///
+    /// A settled frame without replayed closes contributes one snapshot holding the settled total.
+    #[must_use]
+    pub fn position_trade_snapshots(&self, position_id: &PositionId) -> Vec<Position> {
+        self.position_snapshots
+            .get(position_id)
+            .into_iter()
+            .flatten()
+            .flat_map(|frame| {
+                frame
+                    .replayed_closes
+                    .as_deref()
+                    .unwrap_or_else(|| std::slice::from_ref(&frame.position))
+            })
+            .cloned()
+            .collect()
+    }
+
     /// Gets position snapshot IDs for the `instrument_id`.
     #[must_use]
     pub fn position_snapshot_ids(&self, instrument_id: &InstrumentId) -> AHashSet<PositionId> {
@@ -437,10 +556,94 @@ impl Cache {
             .copied()
             .collect()
     }
+
+    /// Returns whether the realized PnL sum for `instrument_id` is known to fit in `Money`.
+    ///
+    /// A true result means none of the instrument's positions have snapshots and all use one
+    /// currency, matching `currency` when supplied. A false result requires a full calculation.
+    #[must_use]
+    pub fn position_realized_pnl_is_bounded(
+        &self,
+        instrument_id: &InstrumentId,
+        currency: Option<Currency>,
+    ) -> bool {
+        let Some(bound) = self
+            .index
+            .position_pnl_bounds
+            .get(instrument_id)
+            .and_then(Option::as_ref)
+        else {
+            return false;
+        };
+
+        self.index
+            .instrument_positions
+            .get(instrument_id)
+            .is_some_and(|positions| bound.covers(currency, positions.len()))
+    }
+
+    pub(super) fn refresh_position_pnl_bound(&mut self, position: &Position) {
+        let instrument_id = position.instrument_id;
+        if let Some(bound) = self.index.position_pnl_bounds.get_mut(&instrument_id) {
+            if self.position_snapshots.contains_key(&position.id)
+                || bound.as_mut().is_some_and(|bound| !bound.include(position))
+            {
+                *bound = None;
+            }
+        } else {
+            let bound = self.build_position_pnl_bound(&instrument_id);
+            self.index.position_pnl_bounds.insert(instrument_id, bound);
+        }
+    }
+
+    fn build_position_pnl_bound(&self, instrument_id: &InstrumentId) -> Option<PositionPnlBound> {
+        let position_ids = self.index.instrument_positions.get(instrument_id)?;
+        if !self.position_snapshot_ids(instrument_id).is_empty() {
+            return None;
+        }
+
+        let mut bound = None;
+
+        for position_id in position_ids {
+            let position = self.positions.get(position_id)?.borrow();
+            if position.instrument_id != *instrument_id || position.id != *position_id {
+                return None;
+            }
+
+            let bound =
+                bound.get_or_insert_with(|| PositionPnlBound::new(position.settlement_currency));
+            if !bound.include(&position) {
+                return None;
+            }
+        }
+
+        bound
+    }
+
+    fn invalidate_position_pnl_bound(&mut self, position_id: &PositionId) {
+        if let Some(position) = self.positions.get(position_id) {
+            let instrument_id = position.borrow().instrument_id;
+            self.index.position_pnl_bounds.insert(instrument_id, None);
+        }
+    }
+
+    /// Iterates over original position IDs with retained snapshots in arbitrary order.
+    ///
+    /// Includes IDs whose snapshots were restored without a corresponding current position.
+    pub fn position_snapshot_parent_ids(&self) -> impl Iterator<Item = &PositionId> {
+        self.position_snapshots
+            .iter()
+            .filter(|(_, frames)| !frames.is_empty())
+            .map(|(position_id, _)| position_id)
+    }
+}
+
+fn snapshot_position_id(position_id: PositionId) -> PositionId {
+    PositionId::new(format!("{}-{}", position_id.as_str(), UUID4::new()))
 }
 
 fn parse_position_snapshot_blob_ref(blob_ref: &str) -> anyhow::Result<(PositionId, usize)> {
-    let Some(rest) = blob_ref.strip_prefix("cache://position-snapshots/") else {
+    let Some(rest) = blob_ref.strip_prefix(CacheSnapshotRef::POSITION_PREFIX) else {
         anyhow::bail!("unsupported cache snapshot blob_ref {blob_ref}");
     };
 

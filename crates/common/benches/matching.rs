@@ -72,7 +72,6 @@ const PATTERNS: &[PatternCase] = &[
 
 fn bench_is_matching(c: &mut Criterion) {
     let mut group = c.benchmark_group("is_matching");
-
     for case in PATTERNS {
         group.bench_with_input(BenchmarkId::new("bytes", case.name), &case, |b, case| {
             b.iter(|| black_box(is_matching(TOPIC_BYTES, case.pattern_bytes)));
@@ -84,7 +83,6 @@ fn bench_is_matching(c: &mut Criterion) {
 
 fn bench_is_matching_backtracking(c: &mut Criterion) {
     let mut group = c.benchmark_group("is_matching_backtracking");
-
     for case in PATTERNS {
         group.bench_with_input(BenchmarkId::new("mstr", case.name), &case, |b, case| {
             b.iter(|| black_box(is_matching_backtracking(TOPIC.into(), case.pattern.into())));

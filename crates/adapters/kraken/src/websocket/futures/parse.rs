@@ -23,9 +23,9 @@ use nautilus_model::{
         TradeTick,
     },
     enums::{
-        AggressorSide, BookAction, OrderSide, OrderStatus, OrderType, TimeInForce, TriggerType,
+        AggressorSide, BookAction, OrderSide, OrderStatus, OrderType, RecordFlag, TriggerType,
     },
-    identifiers::{AccountId, ClientOrderId, TradeId, VenueOrderId},
+    identifiers::{AccountId, TradeId},
     instruments::{Instrument, any::InstrumentAny},
     reports::{FillReport, OrderStatusReport},
     types::{Money, Price, Quantity},
@@ -36,7 +36,13 @@ use super::messages::{
     KrakenFuturesBookDelta, KrakenFuturesBookSnapshot, KrakenFuturesFill, KrakenFuturesOpenOrder,
     KrakenFuturesTickerData, KrakenFuturesTradeData,
 };
-use crate::common::{enums::KrakenOrderSide, parse::fee_currency};
+use crate::common::{
+    enums::KrakenOrderSide,
+    parse::{
+        echoed_client_order_id, fee_currency, parse_futures_order_type_time_in_force,
+        parse_venue_order_id,
+    },
+};
 
 fn millis_to_nanos(millis: i64) -> UnixNanos {
     UnixNanos::from((millis as u64) * NANOSECONDS_IN_MILLISECOND)
@@ -95,10 +101,11 @@ pub fn parse_futures_ws_trade_tick(
         KrakenOrderSide::Sell => AggressorSide::Sell,
     };
 
-    let trade_id = trade
-        .uid
-        .as_deref()
-        .map_or_else(|| TradeId::new(trade.seq.to_string()), TradeId::new);
+    let trade_id = match trade.uid.as_deref() {
+        Some(uid) => TradeId::new_checked(uid)
+            .with_context(|| format!("Invalid uid '{uid}' in Kraken futures trade"))?,
+        None => TradeId::new(trade.seq.to_string()),
+    };
 
     let ts_event = millis_to_nanos(trade.time);
 
@@ -127,11 +134,14 @@ pub fn parse_futures_ws_book_snapshot_deltas(
 
     let capacity = snapshot.bids.len() + snapshot.asks.len() + 1;
     let mut deltas = Vec::with_capacity(capacity);
-    let mut seq = sequence;
 
     // Leading CLEAR delta to reset the book
-    deltas.push(OrderBookDelta::clear(instrument_id, seq, ts_event, ts_init));
-    seq += 1;
+    deltas.push(OrderBookDelta::clear(
+        instrument_id,
+        sequence,
+        ts_event,
+        ts_init,
+    ));
 
     for level in &snapshot.bids {
         if level.qty <= Decimal::ZERO {
@@ -146,12 +156,11 @@ pub fn parse_futures_ws_book_snapshot_deltas(
             instrument_id,
             BookAction::Add,
             order,
-            0,
-            seq,
+            RecordFlag::F_SNAPSHOT as u8,
+            sequence,
             ts_event,
             ts_init,
         ));
-        seq += 1;
     }
 
     for level in &snapshot.asks {
@@ -167,12 +176,15 @@ pub fn parse_futures_ws_book_snapshot_deltas(
             instrument_id,
             BookAction::Add,
             order,
-            0,
-            seq,
+            RecordFlag::F_SNAPSHOT as u8,
+            sequence,
             ts_event,
             ts_init,
         ));
-        seq += 1;
+    }
+
+    if let Some(last) = deltas.last_mut() {
+        last.flags |= RecordFlag::F_LAST as u8;
     }
 
     Ok(deltas)
@@ -210,7 +222,7 @@ pub fn parse_futures_ws_book_delta(
         instrument.id(),
         action,
         order,
-        0,
+        RecordFlag::F_LAST as u8,
         sequence,
         ts_event,
         ts_init,
@@ -226,10 +238,10 @@ fn parse_ws_direction(direction: i32) -> OrderSide {
 }
 
 fn infer_order_status(order: &KrakenFuturesOpenOrder, is_cancel: bool) -> OrderStatus {
-    if order.filled >= order.qty && order.qty > Decimal::ZERO {
-        OrderStatus::Filled
-    } else if is_cancel {
+    if is_cancel {
         OrderStatus::Canceled
+    } else if order.qty == Decimal::ZERO && order.filled > Decimal::ZERO {
+        OrderStatus::Filled
     } else if order.filled > Decimal::ZERO {
         OrderStatus::PartiallyFilled
     } else {
@@ -245,7 +257,7 @@ pub fn parse_futures_ws_order_status_report(
     account_id: AccountId,
     ts_init: UnixNanos,
 ) -> anyhow::Result<OrderStatusReport> {
-    let venue_order_id = VenueOrderId::new(&order.order_id);
+    let venue_order_id = parse_venue_order_id(&order.order_id, "futures order delta")?;
     let order_side = parse_ws_direction(order.direction);
     let order_type = OrderType::from(order.order_type);
     let order_type = if order_type == OrderType::MarketIfTouched && order.limit_price.is_some() {
@@ -254,12 +266,12 @@ pub fn parse_futures_ws_order_status_report(
         order_type
     };
     let order_status = infer_order_status(order, is_cancel);
+    let (time_in_force, post_only) = parse_futures_order_type_time_in_force(order.order_type);
 
     let price_precision = instrument.price_precision();
     let size_precision = instrument.size_precision();
 
-    let quantity = Quantity::from_decimal_dp(order.qty, size_precision)
-        .context("Failed to parse order qty")?;
+    let quantity = parse_futures_ws_order_quantity(order, size_precision)?;
     let filled_qty = Quantity::from_decimal_dp(order.filled, size_precision)
         .context("Failed to parse order filled")?;
 
@@ -269,11 +281,11 @@ pub fn parse_futures_ws_order_status_report(
     let mut report = OrderStatusReport {
         account_id,
         instrument_id: instrument.id(),
-        client_order_id: order.cli_ord_id.as_ref().map(ClientOrderId::new),
+        client_order_id: echoed_client_order_id(order.cli_ord_id.as_deref()),
         venue_order_id,
         order_side: order_side.into(),
         order_type,
-        time_in_force: TimeInForce::Gtc,
+        time_in_force,
         order_status,
         quantity,
         filled_qty,
@@ -296,7 +308,7 @@ pub fn parse_futures_ws_order_status_report(
         trailing_offset_type: None,
         display_qty: None,
         avg_px: None,
-        post_only: false,
+        post_only,
         reduce_only: order.reduce_only,
         cancel_reason: None,
         ts_triggered: None,
@@ -327,6 +339,25 @@ pub fn parse_futures_ws_order_status_report(
     Ok(report)
 }
 
+pub(crate) fn parse_futures_ws_order_quantity(
+    order: &KrakenFuturesOpenOrder,
+    size_precision: u8,
+) -> anyhow::Result<Quantity> {
+    anyhow::ensure!(
+        order.qty >= Decimal::ZERO && order.filled >= Decimal::ZERO,
+        "expected non-negative order quantities, was qty={}, filled={}",
+        order.qty,
+        order.filled
+    );
+
+    // The feed sends open quantity in `qty` and cumulative fills in `filled`
+    let total_qty = order
+        .qty
+        .checked_add(order.filled)
+        .context("total order quantity overflow")?;
+    Quantity::from_decimal_dp(total_qty, size_precision).context("invalid total order quantity")
+}
+
 pub fn parse_futures_ws_fill_report(
     fill: &KrakenFuturesFill,
     instrument: &InstrumentAny,
@@ -336,8 +367,12 @@ pub fn parse_futures_ws_fill_report(
     let price_precision = instrument.price_precision();
     let size_precision = instrument.size_precision();
 
-    let venue_order_id = VenueOrderId::new(&fill.order_id);
-    let trade_id = TradeId::new(&fill.fill_id);
+    let venue_order_id = parse_venue_order_id(
+        &fill.order_id,
+        format_args!("futures fill {}", fill.fill_id),
+    )?;
+    let trade_id = TradeId::new_checked(&fill.fill_id)
+        .with_context(|| format!("Invalid fill_id '{}' in Kraken futures fill", fill.fill_id))?;
     let order_side = if fill.buy {
         OrderSide::Buy
     } else {
@@ -361,11 +396,7 @@ pub fn parse_futures_ws_fill_report(
 
     let ts_event = millis_to_nanos(fill.time);
 
-    let client_order_id = fill
-        .cli_ord_id
-        .as_ref()
-        .filter(|s| !s.is_empty())
-        .map(ClientOrderId::new);
+    let client_order_id = echoed_client_order_id(fill.cli_ord_id.as_deref());
 
     Ok(FillReport::new(
         account_id,
@@ -440,7 +471,8 @@ pub fn parse_futures_ws_funding_rate(
 #[cfg(test)]
 mod tests {
     use nautilus_model::{
-        enums::{CurrencyType, LiquiditySide, OrderSide},
+        data::OrderBookDeltas,
+        enums::{CurrencyType, LiquiditySide, OrderSide, TimeInForce},
         identifiers::{InstrumentId, Symbol},
         instruments::crypto_perpetual::CryptoPerpetual,
         types::Currency,
@@ -506,6 +538,55 @@ mod tests {
         assert_eq!(tick.aggressor_side, AggressorSide::Sell);
     }
 
+    /// Kraken generates trade uids, so one that is not a valid trade id fails its tick with the
+    /// field named.
+    #[rstest]
+    #[case::empty("")]
+    #[case::blank("   ")]
+    #[case::non_ascii("fill-\u{e9}")]
+    #[case::interior_nul("fill\u{0}id")]
+    #[case::too_long("0123456789012345678901234567890123456")]
+    fn test_parse_futures_ws_trade_tick_fails_on_an_invalid_uid(#[case] uid: &str) {
+        let json = include_str!("../../../test_data/ws_futures_trade.json");
+        let mut trade: KrakenFuturesTradeData = serde_json::from_str(json).unwrap();
+        trade.uid = Some(uid.to_string());
+
+        let error = parse_futures_ws_trade_tick(&trade, &create_mock_perp(), TS).unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            format!("Invalid uid '{uid}' in Kraken futures trade")
+        );
+    }
+
+    /// A trade without a uid takes its sequence number as its trade id.
+    #[rstest]
+    fn test_parse_futures_ws_trade_tick_without_uid_takes_the_sequence_number() {
+        let json = include_str!("../../../test_data/ws_futures_trade.json");
+        let mut trade: KrakenFuturesTradeData = serde_json::from_str(json).unwrap();
+        trade.uid = None;
+
+        let tick = parse_futures_ws_trade_tick(&trade, &create_mock_perp(), TS).unwrap();
+
+        assert_eq!(tick.trade_id.as_str(), trade.seq.to_string());
+    }
+
+    fn assert_snapshot_delta_flags(instrument_id: InstrumentId, deltas: Vec<OrderBookDelta>) {
+        assert!(!deltas.is_empty());
+        assert!(
+            deltas
+                .iter()
+                .all(|d| RecordFlag::F_SNAPSHOT.matches(d.flags))
+        );
+        let (last, init) = deltas.split_last().unwrap();
+        assert!(init.iter().all(|d| !RecordFlag::F_LAST.matches(d.flags)));
+        assert!(RecordFlag::F_LAST.matches(last.flags));
+
+        let batch = OrderBookDeltas::new(instrument_id, deltas);
+        assert!(RecordFlag::F_SNAPSHOT.matches(batch.flags));
+        assert!(RecordFlag::F_LAST.matches(batch.flags));
+    }
+
     #[rstest]
     fn test_parse_futures_ws_book_snapshot() {
         let json = include_str!("../../../test_data/ws_futures_book_snapshot.json");
@@ -520,6 +601,7 @@ mod tests {
         assert_eq!(deltas[1].action, BookAction::Add);
         assert_eq!(deltas[1].order.side, OrderSide::Buy.into());
         assert_eq!(deltas[3].order.side, OrderSide::Sell.into());
+        assert_snapshot_delta_flags(instrument.id(), deltas);
     }
 
     #[rstest]
@@ -539,6 +621,27 @@ mod tests {
         assert_eq!(deltas[2].order.price, Price::from("34891.5"));
         assert_eq!(deltas[3].order.side, OrderSide::Sell.into());
         assert_eq!(deltas[3].order.price, Price::from("34912.0"));
+        assert_snapshot_delta_flags(instrument.id(), deltas);
+    }
+
+    #[rstest]
+    fn test_parse_futures_ws_book_snapshot_all_zero_qty_marks_clear_last() {
+        let json = include_str!("../../../test_data/ws_futures_book_snapshot.json");
+        let mut snapshot: KrakenFuturesBookSnapshot = serde_json::from_str(json).unwrap();
+        for level in snapshot.bids.iter_mut().chain(snapshot.asks.iter_mut()) {
+            level.qty = Decimal::ZERO;
+        }
+        let instrument = create_mock_perp();
+
+        let deltas = parse_futures_ws_book_snapshot_deltas(&snapshot, &instrument, 0, TS).unwrap();
+
+        assert_eq!(deltas.len(), 1);
+        assert_eq!(deltas[0].action, BookAction::Clear);
+        assert_eq!(
+            deltas[0].flags,
+            RecordFlag::F_SNAPSHOT as u8 | RecordFlag::F_LAST as u8
+        );
+        assert_snapshot_delta_flags(instrument.id(), deltas);
     }
 
     #[rstest]
@@ -553,14 +656,16 @@ mod tests {
         assert_eq!(delta.order.side, OrderSide::Sell.into());
         assert_eq!(delta.action, BookAction::Delete); // qty=0
         assert_eq!(delta.sequence, 10);
+        assert!(RecordFlag::F_LAST.matches(delta.flags));
+        assert!(!RecordFlag::F_SNAPSHOT.matches(delta.flags));
     }
 
     #[rstest]
     fn test_parse_futures_ws_order_status_report_new_order() {
         let order = KrakenFuturesOpenOrder {
             instrument: ustr::Ustr::from("PI_XBTUSD"),
-            time: 1700000000000,
-            last_update_time: 1700000000100,
+            time: 1_700_000_000_000,
+            last_update_time: 1_700_000_000_100,
             qty: dec!(1000),
             filled: Decimal::ZERO,
             limit_price: Some(dec!(35000)),
@@ -588,11 +693,163 @@ mod tests {
     }
 
     #[rstest]
+    fn test_parse_futures_ws_order_status_report_fails_on_an_invalid_order_id() {
+        let order = KrakenFuturesOpenOrder {
+            instrument: ustr::Ustr::from("PI_XBTUSD"),
+            time: 1_700_000_000_000,
+            last_update_time: 1_700_000_000_100,
+            qty: dec!(1000),
+            filled: Decimal::ZERO,
+            limit_price: Some(dec!(35000)),
+            stop_price: None,
+            order_type: KrakenFuturesOrderType::Limit,
+            order_id: String::new(),
+            cli_ord_id: None,
+            direction: 0,
+            reduce_only: false,
+            trigger_signal: None,
+        };
+
+        let error = parse_futures_ws_order_status_report(
+            &order,
+            false,
+            None,
+            &create_mock_perp(),
+            AccountId::from("KRAKEN-001"),
+            TS,
+        )
+        .unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            "Invalid order_id '' in Kraken futures order delta"
+        );
+    }
+
+    /// The dispatch logs only this message for the fill it drops, so the message names the fill.
+    #[rstest]
+    fn test_parse_futures_ws_fill_report_names_the_fill_of_an_invalid_order_id() {
+        let json = include_str!("../../../test_data/ws_futures_fills_delta.json");
+        let fills_delta: super::super::messages::KrakenFuturesFillsDelta =
+            serde_json::from_str(json).unwrap();
+        let mut fill = fills_delta.fills[0].clone();
+        fill.order_id = String::new();
+
+        let error = parse_futures_ws_fill_report(
+            &fill,
+            &create_mock_perp(),
+            AccountId::from("KRAKEN-001"),
+            TS,
+        )
+        .unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "Invalid order_id '' in Kraken futures fill {}",
+                fill.fill_id
+            )
+        );
+    }
+
+    /// A client order id echo that is not a valid id, which another tool on the account may send,
+    /// names no order: the report carries none instead of the read failing.
+    #[rstest]
+    #[case::empty("")]
+    #[case::blank("   ")]
+    #[case::non_ascii("ordre-\u{e9}t\u{e9}")]
+    fn test_parse_futures_ws_order_status_report_drops_an_invalid_client_order_id(
+        #[case] cli_ord_id: &str,
+    ) {
+        let order = KrakenFuturesOpenOrder {
+            instrument: ustr::Ustr::from("PI_XBTUSD"),
+            time: 1_700_000_000_000,
+            last_update_time: 1_700_000_000_100,
+            qty: dec!(1000),
+            filled: Decimal::ZERO,
+            limit_price: Some(dec!(35000)),
+            stop_price: None,
+            order_type: KrakenFuturesOrderType::Limit,
+            order_id: "abc-123".to_string(),
+            cli_ord_id: Some(cli_ord_id.to_string()),
+            direction: 0,
+            reduce_only: false,
+            trigger_signal: None,
+        };
+
+        let report = parse_futures_ws_order_status_report(
+            &order,
+            false,
+            None,
+            &create_mock_perp(),
+            AccountId::from("KRAKEN-001"),
+            TS,
+        )
+        .unwrap();
+
+        assert_eq!(report.client_order_id, None);
+        assert_eq!(report.venue_order_id.as_str(), "abc-123");
+    }
+
+    /// A fill's client order id echo that is not a valid id names no order.
+    #[rstest]
+    #[case::blank("   ")]
+    #[case::non_ascii("ordre-\u{e9}t\u{e9}")]
+    fn test_parse_futures_ws_fill_report_drops_an_invalid_client_order_id(
+        #[case] cli_ord_id: &str,
+    ) {
+        let json = include_str!("../../../test_data/ws_futures_fills_delta.json");
+        let fills_delta: super::super::messages::KrakenFuturesFillsDelta =
+            serde_json::from_str(json).unwrap();
+        let mut fill = fills_delta.fills[0].clone();
+        fill.cli_ord_id = Some(cli_ord_id.to_string());
+
+        let report = parse_futures_ws_fill_report(
+            &fill,
+            &create_mock_perp(),
+            AccountId::from("KRAKEN-001"),
+            TS,
+        )
+        .unwrap();
+
+        assert_eq!(report.client_order_id, None);
+    }
+
+    /// Kraken generates fill ids, so one that is not a valid trade id fails its fill with the
+    /// field named instead of ending the process.
+    #[rstest]
+    #[case::empty("")]
+    #[case::blank("   ")]
+    #[case::non_ascii("fill-\u{e9}")]
+    #[case::interior_nul("fill\u{0}id")]
+    #[case::too_long("0123456789012345678901234567890123456")]
+    fn test_parse_futures_ws_fill_report_fails_on_an_invalid_fill_id(#[case] fill_id: &str) {
+        let json = include_str!("../../../test_data/ws_futures_fills_delta.json");
+        let fills_delta: super::super::messages::KrakenFuturesFillsDelta =
+            serde_json::from_str(json).unwrap();
+        let mut fill = fills_delta.fills[0].clone();
+        fill.fill_id = fill_id.to_string();
+
+        let error = parse_futures_ws_fill_report(
+            &fill,
+            &create_mock_perp(),
+            AccountId::from("KRAKEN-001"),
+            TS,
+        )
+        .unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            format!("Invalid fill_id '{fill_id}' in Kraken futures fill")
+        );
+    }
+
+    #[rstest]
     fn test_parse_futures_ws_order_status_report_canceled() {
         let order = KrakenFuturesOpenOrder {
             instrument: ustr::Ustr::from("PI_XBTUSD"),
-            time: 1700000000000,
-            last_update_time: 1700000001000,
+            time: 1_700_000_000_000,
+            last_update_time: 1_700_000_001_000,
             qty: dec!(1000),
             filled: Decimal::ZERO,
             limit_price: Some(dec!(35000)),
@@ -622,12 +879,55 @@ mod tests {
         assert_eq!(report.cancel_reason.as_deref(), Some("cancelled_by_user"));
     }
 
+    /// The `ioc` and `post` types reach the report as `IOC` and post-only `GTC`, and any other type
+    /// stays `GTC` and not post-only.
+    #[rstest]
+    #[case::limit(KrakenFuturesOrderType::Limit, TimeInForce::Gtc, false)]
+    #[case::ioc(KrakenFuturesOrderType::Ioc, TimeInForce::Ioc, false)]
+    #[case::post(KrakenFuturesOrderType::Post, TimeInForce::Gtc, true)]
+    #[case::stop(KrakenFuturesOrderType::StopLower, TimeInForce::Gtc, false)]
+    #[case::take_profit(KrakenFuturesOrderType::TakeProfit, TimeInForce::Gtc, false)]
+    fn test_parse_futures_ws_order_status_report_time_in_force(
+        #[case] order_type: KrakenFuturesOrderType,
+        #[case] time_in_force: TimeInForce,
+        #[case] post_only: bool,
+    ) {
+        let order = KrakenFuturesOpenOrder {
+            instrument: ustr::Ustr::from("PI_XBTUSD"),
+            time: 1_700_000_000_000,
+            last_update_time: 1_700_000_000_100,
+            qty: dec!(1000),
+            filled: Decimal::ZERO,
+            limit_price: Some(dec!(35000)),
+            stop_price: None,
+            order_type,
+            order_id: "abc-123".to_string(),
+            cli_ord_id: None,
+            direction: 0,
+            reduce_only: false,
+            trigger_signal: None,
+        };
+
+        let report = parse_futures_ws_order_status_report(
+            &order,
+            false,
+            None,
+            &create_mock_perp(),
+            AccountId::from("KRAKEN-001"),
+            TS,
+        )
+        .unwrap();
+
+        assert_eq!(report.time_in_force, time_in_force);
+        assert_eq!(report.post_only, post_only);
+    }
+
     #[rstest]
     fn test_parse_futures_ws_order_status_report_market_if_touched() {
         let order = KrakenFuturesOpenOrder {
             instrument: ustr::Ustr::from("PI_XBTUSD"),
-            time: 1700000000000,
-            last_update_time: 1700000000100,
+            time: 1_700_000_000_000,
+            last_update_time: 1_700_000_000_100,
             qty: dec!(500),
             filled: Decimal::ZERO,
             limit_price: None,
@@ -656,8 +956,8 @@ mod tests {
     fn test_parse_futures_ws_order_status_report_limit_if_touched() {
         let order = KrakenFuturesOpenOrder {
             instrument: ustr::Ustr::from("PI_XBTUSD"),
-            time: 1700000000000,
-            last_update_time: 1700000000100,
+            time: 1_700_000_000_000,
+            last_update_time: 1_700_000_000_100,
             qty: dec!(500),
             filled: Decimal::ZERO,
             limit_price: Some(dec!(35500)),
@@ -686,8 +986,8 @@ mod tests {
     fn test_parse_futures_ws_order_status_report_spot_trigger_signal() {
         let order = KrakenFuturesOpenOrder {
             instrument: ustr::Ustr::from("PI_XBTUSD"),
-            time: 1700000000000,
-            last_update_time: 1700000000100,
+            time: 1_700_000_000_000,
+            last_update_time: 1_700_000_000_100,
             qty: dec!(500),
             filled: Decimal::ZERO,
             limit_price: None,
@@ -707,6 +1007,64 @@ mod tests {
                 .unwrap();
 
         assert_eq!(report.trigger_type, Some(TriggerType::IndexPrice));
+    }
+
+    #[rstest]
+    fn test_parse_futures_ws_order_status_report_partially_filled() {
+        let order = KrakenFuturesOpenOrder {
+            instrument: ustr::Ustr::from("PF_ETHUSD"),
+            time: 1_700_000_000_000,
+            last_update_time: 1_700_000_000_100,
+            qty: dec!(13),
+            filled: dec!(29),
+            limit_price: Some(dec!(3500)),
+            stop_price: None,
+            order_type: KrakenFuturesOrderType::Limit,
+            order_id: "order-part-fill-001".to_string(),
+            cli_ord_id: Some("client-part-fill-1".to_string()),
+            direction: 0,
+            reduce_only: false,
+            trigger_signal: None,
+        };
+        let instrument = create_mock_perp();
+        let account_id = AccountId::from("KRAKEN-001");
+
+        let report =
+            parse_futures_ws_order_status_report(&order, false, None, &instrument, account_id, TS)
+                .unwrap();
+
+        assert_eq!(report.order_status, OrderStatus::PartiallyFilled);
+        assert_eq!(report.quantity.as_decimal(), dec!(42));
+        assert_eq!(report.filled_qty.as_decimal(), dec!(29));
+    }
+
+    #[rstest]
+    fn test_parse_futures_ws_order_status_report_filled() {
+        let order = KrakenFuturesOpenOrder {
+            instrument: ustr::Ustr::from("PF_ETHUSD"),
+            time: 1_700_000_000_000,
+            last_update_time: 1_700_000_000_200,
+            qty: Decimal::ZERO,
+            filled: dec!(53),
+            limit_price: Some(dec!(3500)),
+            stop_price: None,
+            order_type: KrakenFuturesOrderType::Limit,
+            order_id: "order-fill-001".to_string(),
+            cli_ord_id: Some("client-fill-1".to_string()),
+            direction: 0,
+            reduce_only: false,
+            trigger_signal: None,
+        };
+        let instrument = create_mock_perp();
+        let account_id = AccountId::from("KRAKEN-001");
+
+        let report =
+            parse_futures_ws_order_status_report(&order, false, None, &instrument, account_id, TS)
+                .unwrap();
+
+        assert_eq!(report.order_status, OrderStatus::Filled);
+        assert_eq!(report.quantity.as_decimal(), dec!(53));
+        assert_eq!(report.filled_qty.as_decimal(), dec!(53));
     }
 
     #[rstest]

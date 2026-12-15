@@ -21,7 +21,7 @@ use super::{StateStore, clock, nanos::Nanos, quota::Quota};
 ///
 /// `t` is one cell's weight in time, `tau` is the burst capacity in time, and `tat` is the
 /// theoretical arrival time used to calculate the next admissible request.
-#[derive(Clone, PartialEq, Eq, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct StateSnapshot {
     t: Nanos,
     tau: Nanos,
@@ -63,8 +63,7 @@ impl<P: clock::Reference> NotUntil<P> {
     /// that are made in the meantime).
     #[inline]
     pub fn earliest_possible(&self) -> P {
-        let tat: Nanos = self.state.tat;
-        self.start + tat
+        self.start + self.state.tat
     }
 
     /// Returns the minimum amount of time from the time that the
@@ -87,7 +86,7 @@ impl<P: clock::Reference> NotUntil<P> {
 
 impl<P: clock::Reference> Display for NotUntil<P> {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> Result<(), std::fmt::Error> {
-        write!(f, "rate-limited until {:?}", self.start + self.state.tat)
+        write!(f, "rate-limited until {:?}", self.earliest_possible())
     }
 }
 
@@ -114,6 +113,12 @@ impl Gcra {
             .saturating_mul(u64::from(quota.max_burst.get()))
             .min(MAX_QUOTA_NANOS);
         Self { t, tau }
+    }
+
+    pub(super) fn burst_size(&self) -> u32 {
+        Quota::from_gcra_parameters(self.t, self.tau)
+            .burst_size()
+            .get()
     }
 
     /// Computes and returns a new ratelimiter state if none exists yet.

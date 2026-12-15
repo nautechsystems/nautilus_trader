@@ -300,6 +300,7 @@ impl OrderEvent for OrderDenied {
     fn ts_init(&self) -> UnixNanos {
         self.ts_init
     }
+
     fn causation_id(&self) -> Option<UUID4> {
         self.causation_id
     }
@@ -332,6 +333,7 @@ mod tests {
     #[rstest]
     fn test_order_denied_serialization_with_causation_id() {
         let causation_id = UUID4::new();
+
         let original = OrderDenied {
             causation_id: Some(causation_id),
             ..OrderDenied::default()

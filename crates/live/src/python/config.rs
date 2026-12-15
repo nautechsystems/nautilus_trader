@@ -70,6 +70,10 @@ fn coerce_bar_interval_type(value: &Py<PyAny>) -> PyResult<BarIntervalType> {
 
 /// Converts a Python value into a [`serde_json::Value`].
 fn py_to_json_value(bound: &pyo3::Bound<'_, PyAny>) -> PyResult<serde_json::Value> {
+    if bound.is_none() {
+        return Ok(serde_json::Value::Null);
+    }
+
     // Check bool before int since Python `bool` is a subclass of `int`
     if let Ok(b) = bound.extract::<bool>() {
         Ok(serde_json::Value::Bool(b))
@@ -132,7 +136,6 @@ pub fn json_value_to_py(py: Python<'_>, value: &serde_json::Value) -> PyResult<P
         }
         serde_json::Value::Object(obj) => {
             let dict = pyo3::types::PyDict::new(py);
-
             for (k, v) in obj {
                 dict.set_item(k, json_value_to_py(py, v)?)?;
             }
@@ -152,6 +155,7 @@ pub fn coerce_json_config<S: BuildHasher>(
 ) -> PyResult<HashMap<String, serde_json::Value>> {
     Python::attach(|py| -> PyResult<HashMap<String, serde_json::Value>> {
         let mut result = HashMap::with_capacity(raw.len());
+
         for (key, value) in raw {
             let json_value = py_to_json_value(value.bind(py))?;
             result.insert(key, json_value);
@@ -169,6 +173,7 @@ fn coerce_max_notional_per_order(
 ) -> PyResult<HashMap<String, String>> {
     Python::attach(|py| -> PyResult<HashMap<String, String>> {
         let mut result = HashMap::with_capacity(raw.len());
+
         for (instrument_id, value) in raw {
             let value_str: String = value.bind(py).str()?.extract()?;
             result.insert(instrument_id, value_str);
@@ -430,7 +435,7 @@ impl LiveExecutionEngineConfig {
     /// Configuration for live execution engines.
     #[new]
     #[expect(clippy::too_many_arguments)]
-    #[pyo3(signature = (load_cache=None, manage_own_order_books=None, snapshot_positions_interval_secs=None, external_clients=None, allow_overfills=None, reconciliation=None, reconciliation_startup_delay_secs=None, reconciliation_lookback_mins=None, reconciliation_instrument_ids=None, filter_unclaimed_external_orders=None, filter_position_reports=None, filtered_client_order_ids=None, generate_missing_orders=None, inflight_check_interval_ms=None, inflight_check_threshold_ms=None, inflight_check_retries=None, open_check_interval_secs=None, open_check_lookback_mins=None, open_check_threshold_ms=None, open_check_missing_retries=None, open_check_open_only=None, max_single_order_queries_per_cycle=None, single_order_query_delay_ms=None, position_check_interval_secs=None, position_check_lookback_mins=None, position_check_threshold_ms=None, position_check_retries=None, purge_closed_orders_interval_mins=None, purge_closed_orders_buffer_mins=None, purge_closed_positions_interval_mins=None, purge_closed_positions_buffer_mins=None, purge_account_events_interval_mins=None, purge_account_events_lookback_mins=None, own_books_audit_interval_secs=None, debug=None, snapshot_orders=None, snapshot_positions=None, submission_recovery_policy=None))]
+    #[pyo3(signature = (load_cache=None, manage_own_order_books=None, snapshot_positions_interval_secs=None, external_clients=None, allow_overfills=None, reconciliation=None, reconciliation_startup_delay_secs=None, reconciliation_lookback_mins=None, reconciliation_instrument_ids=None, filter_unclaimed_external_orders=None, filter_position_reports=None, filtered_client_order_ids=None, generate_missing_orders=None, inflight_check_interval_ms=None, inflight_check_threshold_ms=None, inflight_check_retries=None, open_check_interval_secs=None, open_check_lookback_mins=Some(60), open_check_threshold_ms=None, open_check_missing_retries=None, open_check_open_only=None, max_single_order_queries_per_cycle=None, single_order_query_delay_ms=None, position_check_interval_secs=None, position_check_lookback_mins=None, position_check_threshold_ms=None, position_check_retries=None, purge_closed_orders_interval_mins=None, purge_closed_orders_buffer_mins=None, purge_closed_positions_interval_mins=None, purge_closed_positions_buffer_mins=None, purge_account_events_interval_mins=None, purge_account_events_lookback_mins=None, own_books_audit_interval_secs=None, debug=None, snapshot_orders=None, snapshot_positions=None, submission_recovery_policy=None, purge_from_database=None))]
     fn py_new(
         load_cache: Option<bool>,
         manage_own_order_books: Option<bool>,
@@ -470,6 +475,7 @@ impl LiveExecutionEngineConfig {
         snapshot_orders: Option<bool>,
         snapshot_positions: Option<bool>,
         submission_recovery_policy: Option<SubmissionRecoveryPolicy>,
+        purge_from_database: Option<bool>,
     ) -> PyResult<Self> {
         let default = Self::default();
 
@@ -503,7 +509,7 @@ impl LiveExecutionEngineConfig {
             submission_recovery_policy: submission_recovery_policy
                 .unwrap_or(default.submission_recovery_policy),
             open_check_interval_secs,
-            open_check_lookback_mins: open_check_lookback_mins.or(default.open_check_lookback_mins),
+            open_check_lookback_mins,
             open_check_threshold_ms: open_check_threshold_ms
                 .unwrap_or(default.open_check_threshold_ms),
             open_check_missing_retries: open_check_missing_retries
@@ -526,7 +532,7 @@ impl LiveExecutionEngineConfig {
             purge_closed_positions_buffer_mins,
             purge_account_events_interval_mins,
             purge_account_events_lookback_mins,
-            purge_from_database: default.purge_from_database,
+            purge_from_database: purge_from_database.unwrap_or(default.purge_from_database),
             debug: debug.unwrap_or(default.debug),
             own_books_audit_interval_secs,
             qsize: default.qsize,
@@ -755,6 +761,12 @@ impl LiveExecutionEngineConfig {
     }
 
     #[getter]
+    #[pyo3(name = "purge_from_database")]
+    const fn py_purge_from_database(&self) -> bool {
+        self.purge_from_database
+    }
+
+    #[getter]
     #[pyo3(name = "own_books_audit_interval_secs")]
     const fn py_own_books_audit_interval_secs(&self) -> Option<f64> {
         self.own_books_audit_interval_secs
@@ -861,7 +873,6 @@ impl InstrumentProviderConfig {
     #[getter]
     fn filters(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         let dict = pyo3::types::PyDict::new(py);
-
         for (k, v) in &self.filters {
             let py_val = json_value_to_py(py, v)?;
             dict.set_item(k, py_val)?;
@@ -1068,7 +1079,6 @@ impl PluginConfig {
     #[getter]
     fn config(&self, py: Python<'_>) -> PyResult<Py<PyDict>> {
         let dict = PyDict::new(py);
-
         for (key, value) in &self.config {
             dict.set_item(key, json_value_to_py(py, value)?)?;
         }
@@ -1134,9 +1144,12 @@ impl QueueMonitorConfig {
 #[pymethods]
 impl LiveNodeConfig {
     /// Configuration for live Nautilus system nodes.
+    ///
+    /// Connection, reconciliation, disconnection, and post-stop durations must fit in an unsigned
+    /// 64-bit nanosecond count and in the platform's monotonic timer range.
     #[new]
     #[expect(clippy::too_many_arguments)]
-    #[pyo3(signature = (environment=None, trader_id=None, load_state=None, save_state=None, shutdown_on_error=None, logging=None, instance_id=None, timeout_connection_secs=None, timeout_reconciliation_secs=None, timeout_portfolio_secs=None, timeout_disconnection_secs=None, delay_post_stop_secs=None, timeout_shutdown_secs=None, cache=None, msgbus=None, portfolio=None, queue_monitor=None, loop_debug=None, data_engine=None, risk_engine=None, exec_engine=None, controller=None, plugins=None, streaming=None, catalogs=None, *, data_clients=None, exec_clients=None))]
+    #[pyo3(signature = (environment=None, trader_id=None, load_state=None, save_state=None, shutdown_on_error=None, logging=None, instance_id=None, timeout_connection_secs=None, timeout_reconciliation_secs=None, timeout_portfolio_secs=None, timeout_disconnection_secs=None, delay_post_stop_secs=None, cache=None, msgbus=None, portfolio=None, queue_monitor=None, loop_debug=None, data_engine=None, risk_engine=None, exec_engine=None, controller=None, plugins=None, streaming=None, catalogs=None, *, data_clients=None, exec_clients=None))]
     fn py_new(
         environment: Option<Environment>,
         trader_id: Option<TraderId>,
@@ -1150,7 +1163,6 @@ impl LiveNodeConfig {
         timeout_portfolio_secs: Option<f64>,
         timeout_disconnection_secs: Option<f64>,
         delay_post_stop_secs: Option<f64>,
-        timeout_shutdown_secs: Option<f64>,
         cache: Option<CacheConfig>,
         msgbus: Option<MessageBusConfig>,
         portfolio: Option<PortfolioConfig>,
@@ -1200,10 +1212,6 @@ impl LiveNodeConfig {
             delay_post_stop: to_duration(
                 delay_post_stop_secs.unwrap_or(default.delay_post_stop.as_secs_f64()),
                 "delay_post_stop_secs",
-            )?,
-            timeout_shutdown: to_duration(
-                timeout_shutdown_secs.unwrap_or(default.timeout_shutdown.as_secs_f64()),
-                "timeout_shutdown_secs",
             )?,
             cache,
             msgbus,
@@ -1349,11 +1357,6 @@ impl LiveNodeConfig {
     }
 
     #[getter]
-    fn timeout_shutdown_secs(&self) -> f64 {
-        self.timeout_shutdown.as_secs_f64()
-    }
-
-    #[getter]
     #[pyo3(name = "logging")]
     fn py_logging(&self) -> LoggerConfig {
         self.logging.clone()
@@ -1429,6 +1432,38 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
+
+    #[rstest]
+    fn plugin_config_round_trips_none_and_literal_none() {
+        Python::initialize();
+        Python::attach(|py| {
+            let input = py
+                .eval(
+                    c"{'null': None, 'literal': 'None', \
+                       'nested': {'null': None, 'values': [None, 'None']}}",
+                    None,
+                    None,
+                )
+                .unwrap();
+            let config = PluginConfig::py_new(
+                "plugin.so".to_string(),
+                "Actor".to_string(),
+                Some(input.extract().unwrap()),
+                None,
+            )
+            .unwrap();
+
+            assert_eq!(
+                serde_json::to_value(&config.config).unwrap(),
+                serde_json::json!({
+                    "null": null,
+                    "literal": "None",
+                    "nested": {"null": null, "values": [null, "None"]},
+                })
+            );
+            assert!(config.config(py).unwrap().bind(py).eq(input).unwrap());
+        });
+    }
 
     #[rstest]
     fn json_value_to_py_preserves_unsigned_integer() {

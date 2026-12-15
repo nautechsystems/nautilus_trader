@@ -134,7 +134,7 @@ impl LatencyModel for LatencyModelHandle {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub enum LatencyModelAny {
     Static(StaticLatencyModel),
     #[cfg(feature = "python")]
@@ -201,7 +201,7 @@ impl From<LatencyModelAny> for LatencyModelHandle {
 /// The base latency is automatically added to each operation latency, matching
 /// Python's behavior. For example, if `base_latency_nanos = 100ms` and
 /// `insert_latency_nanos = 200ms`, the effective insert latency will be 300ms.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(module = "nautilus_trader.execution", unsendable, from_py_object)

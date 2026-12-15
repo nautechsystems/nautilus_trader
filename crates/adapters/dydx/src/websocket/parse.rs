@@ -53,7 +53,7 @@ use crate::{
     },
 };
 
-/// Parses a WebSocket order update into an OrderStatusReport.
+/// Parses a WebSocket order update into an `OrderStatusReport`.
 ///
 /// Converts the WebSocket order format to the HTTP Order format, then delegates
 /// to the existing HTTP parser for consistency.
@@ -61,17 +61,17 @@ use crate::{
 /// # Arguments
 ///
 /// - `ws_order` - The WebSocket order message to parse
-/// - `instrument_cache` - Cache for looking up instruments by clob_pair_id
+/// - `instrument_cache` - Cache for looking up instruments by `clob_pair_id`
 /// - `order_contexts` - Map of dYdX u32 client IDs to order contexts
-/// - `encoder` - Bidirectional encoder for ClientOrderId ↔ u32 mapping
+/// - `encoder` - Bidirectional encoder for `ClientOrderId` ↔ u32 mapping
 /// - `account_id` - Account ID for the report
 /// - `ts_init` - Timestamp for initialization
 ///
 /// # Errors
 ///
 /// Returns an error if:
-/// - clob_pair_id cannot be parsed from string.
-/// - Instrument lookup fails for the clob_pair_id.
+/// - `clob_pair_id` cannot be parsed from string.
+/// - Instrument lookup fails for the `clob_pair_id`.
 /// - Field parsing fails (price, size, etc.).
 /// - HTTP parser fails.
 pub fn parse_ws_order_report(
@@ -263,7 +263,7 @@ fn convert_ws_order_to_http(
     })
 }
 
-/// Parses a WebSocket fill update into a FillReport.
+/// Parses a WebSocket fill update into a `FillReport`.
 ///
 /// Converts the WebSocket fill format to the HTTP Fill format, then delegates
 /// to the existing HTTP parser for consistency. Correlates the fill back to the
@@ -379,9 +379,9 @@ fn convert_ws_fill_to_http(ws_fill: &DydxWsFillSubaccountMessageContents) -> any
     })
 }
 
-/// Parses a WebSocket position into a PositionStatusReport.
+/// Parses a WebSocket position into a `PositionStatusReport`.
 ///
-/// Converts the WebSocket position format to the HTTP PerpetualPosition format,
+/// Converts the WebSocket position format to the HTTP `PerpetualPosition` format,
 /// then delegates to the existing HTTP parser for consistency.
 ///
 /// # Errors
@@ -415,7 +415,7 @@ pub fn parse_ws_position_report(
     parse_position_status_report(&http_position, &instrument, account_id, ts_init)
 }
 
-/// Converts a WebSocket position to HTTP PerpetualPosition format.
+/// Converts a WebSocket position to HTTP `PerpetualPosition` format.
 ///
 /// # Errors
 ///
@@ -501,10 +501,6 @@ fn convert_ws_position_to_http(
         closed_at,
     })
 }
-
-// ---------------------------------------------------------------------------
-//  Market data parsing functions
-// ---------------------------------------------------------------------------
 
 /// Parses an orderbook snapshot into [`OrderBookDeltas`].
 ///
@@ -746,7 +742,7 @@ pub fn parse_orderbook_deltas_with_flag(
 /// # Errors
 ///
 /// Returns an error if price/size/timestamp parsing fails.
-pub fn parse_trade_ticks(
+pub fn parse_trades(
     instrument_id: InstrumentId,
     instrument: &InstrumentAny,
     contents: &DydxTradeContents,
@@ -792,7 +788,7 @@ pub fn parse_trade_ticks(
 /// Parses a single candle into a [`Bar`].
 ///
 /// When `timestamp_on_close` is true, `ts_event` is set to bar close time
-/// (started_at + interval). When false, uses the venue-native open time.
+/// (`started_at` + interval). When false, uses the venue-native open time.
 ///
 /// # Errors
 ///
@@ -896,7 +892,7 @@ mod tests {
         websocket::messages::{DydxPerpetualPosition, DydxWsFillSubaccountMessageContents},
     };
 
-    /// Creates a test market with BTC-USD ticker and specified clob_pair_id.
+    /// Creates a test market with BTC-USD ticker and specified `clob_pair_id`.
     fn create_test_market(ticker: &str, clob_pair_id: u32) -> PerpetualMarket {
         PerpetualMarket {
             clob_pair_id,
@@ -922,13 +918,13 @@ mod tests {
             open_interest: dec!(1000),
             atomic_resolution: -10,
             quantum_conversion_exponent: -9,
-            subticks_per_tick: 1000000,
-            step_base_quantums: 1000000,
+            subticks_per_tick: 1_000_000,
+            step_base_quantums: 1_000_000,
             is_reduce_only: false,
         }
     }
 
-    /// Creates an InstrumentCache populated with the test instrument.
+    /// Creates an `InstrumentCache` populated with the test instrument.
     fn create_test_instrument_cache() -> InstrumentCache {
         let cache = InstrumentCache::new();
         let instrument = create_test_instrument();
@@ -954,9 +950,9 @@ mod tests {
                 .size_increment(Quantity::new(0.001, 8))
                 .multiplier(Quantity::new(1.0, 0))
                 .lot_size(Quantity::new(0.001, 8))
-                .max_quantity(Quantity::new(100000.0, 8))
+                .max_quantity(Quantity::new(100_000.0, 8))
                 .min_quantity(Quantity::new(0.001, 8))
-                .max_price(Price::new(1000000.0, 2))
+                .max_price(Price::new(1_000_000.0, 2))
                 .min_price(Price::new(0.01, 2))
                 .margin_init(rust_decimal_macros::dec!(0.05))
                 .margin_maint(rust_decimal_macros::dec!(0.03))
@@ -1798,7 +1794,7 @@ mod tests {
                 .expect("Failed to parse orderbook snapshot contents");
 
         let instrument_id = InstrumentId::from("BTC-USD-PERP.DYDX");
-        let ts_init = UnixNanos::from(1_000_000_000u64);
+        let ts_init = UnixNanos::from(1_000_000_000_u64);
 
         let deltas = parse_orderbook_snapshot(&instrument_id, &contents, 2, 8, ts_init)
             .expect("Failed to parse orderbook snapshot");
@@ -1875,7 +1871,7 @@ mod tests {
             },
         };
         let instrument_id = InstrumentId::from("BTC-USD-PERP.DYDX");
-        let ts_init = UnixNanos::from(1_000_000_000u64);
+        let ts_init = UnixNanos::from(1_000_000_000_u64);
 
         let deltas = parse_orderbook_snapshot(&instrument_id, &contents, 2, 8, ts_init)
             .expect("Failed to parse orderbook snapshot");
@@ -1905,7 +1901,7 @@ mod tests {
             .expect("Failed to parse orderbook update contents");
 
         let instrument_id = InstrumentId::from("BTC-USD-PERP.DYDX");
-        let ts_init = UnixNanos::from(1_000_000_000u64);
+        let ts_init = UnixNanos::from(1_000_000_000_u64);
 
         let deltas = parse_orderbook_deltas(&instrument_id, &contents, 2, 8, ts_init)
             .expect("Failed to parse orderbook deltas");
@@ -1927,16 +1923,16 @@ mod tests {
     }
 
     #[rstest]
-    fn test_parse_trade_ticks_ws() {
+    fn test_parse_trades_ws() {
         let json = load_json_fixture("ws_trades_subscribed.json");
         let contents: DydxTradeContents = serde_json::from_value(json["contents"].clone())
             .expect("Failed to parse trade contents");
 
         let instrument = create_test_instrument();
         let instrument_id = instrument.id();
-        let ts_init = UnixNanos::from(1_000_000_000u64);
+        let ts_init = UnixNanos::from(1_000_000_000_u64);
 
-        let ticks = parse_trade_ticks(instrument_id, &instrument, &contents, ts_init)
+        let ticks = parse_trades(instrument_id, &instrument, &contents, ts_init)
             .expect("Failed to parse trade ticks");
 
         assert_eq!(ticks.len(), 1);
@@ -1963,7 +1959,7 @@ mod tests {
         let instrument = create_test_instrument();
         let bar_type = BarType::from_str("BTC-USD-PERP.DYDX-1-MINUTE-LAST-EXTERNAL")
             .expect("Failed to parse bar type");
-        let ts_init = UnixNanos::from(1_000_000_000u64);
+        let ts_init = UnixNanos::from(1_000_000_000_u64);
 
         let bar = parse_candle_bar(
             bar_type,
@@ -1982,8 +1978,8 @@ mod tests {
         assert_eq!(bar.volume.to_string(), "12.34500000");
 
         // 2024-01-01T00:00:00.000Z = 1_704_067_200_000_000_000 ns
-        let started_at_ns = 1_704_067_200_000_000_000u64;
-        let one_min_ns = 60_000_000_000u64;
+        let started_at_ns = 1_704_067_200_000_000_000_u64;
+        let one_min_ns = 60_000_000_000_u64;
 
         if timestamp_on_close {
             assert_eq!(bar.ts_event.as_u64(), started_at_ns + one_min_ns);

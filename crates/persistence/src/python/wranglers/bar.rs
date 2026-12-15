@@ -30,8 +30,8 @@ pub struct BarDataWrangler {
     metadata: HashMap<String, String>,
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl BarDataWrangler {
     #[new]
     fn py_new(bar_type: &str, price_precision: u8, size_precision: u8) -> PyResult<Self> {

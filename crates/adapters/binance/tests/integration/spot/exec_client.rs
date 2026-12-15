@@ -39,6 +39,8 @@ use axum::{
     routing::{get, post},
 };
 use futures_util::{SinkExt, stream};
+#[cfg(feature = "python")]
+use nautilus_binance::common::enums::BinanceProductType;
 use nautilus_binance::{
     common::{
         consts::{
@@ -46,45 +48,54 @@ use nautilus_binance::{
             BINANCE_UNEXPECTED_RESPONSE_CODE, BINANCE_VENUE,
         },
         encoder::encode_broker_id,
+        enums::BinanceEnvironment,
     },
     config::{BinanceExecutionClientConfig, BinanceInstrumentProviderConfig},
     spot::{
         execution::BinanceSpotExecutionClient,
+        http::client::BinanceRawSpotHttpClient,
         sbe::spot::{SBE_SCHEMA_ID, SBE_SCHEMA_VERSION},
     },
 };
 use nautilus_common::{
     cache::Cache,
     clients::ExecutionClient,
+    clock::VirtualClock,
     live::runner::{replace_system_event_sender, set_exec_event_sender},
     messages::{
         ExecutionEvent, ExecutionReport, SystemEvent,
         execution::{
             BatchCancelOrders, CancelAllOrders, CancelOrder, GenerateFillReports,
-            GenerateOrderStatusReportBuilder, ModifyOrder, QueryAccount, QueryOrder, SubmitOrder,
-            SubmitOrderList,
+            GenerateOrderStatusReportBuilder, GenerateOrderStatusReports, ModifyOrder,
+            QueryAccount, QueryOrder, SubmitOrder, SubmitOrderList,
         },
         system::SocketState,
     },
     testing::wait_until_async,
 };
-use nautilus_core::UnixNanos;
-use nautilus_live::{ExecutionClientCore, SocketReconnectRegistry, SocketReconnectRequestOutcome};
+use nautilus_core::{DurationNanos, UnixNanos};
+use nautilus_live::{
+    ExecutionClientCore, SocketReconnectRegistry, SocketReconnectRequestOutcome,
+    manager::{ExecutionManager, ExecutionManagerConfig},
+};
 use nautilus_model::{
-    accounts::{AccountAny, CashAccount},
+    accounts::{Account, AccountAny, CashAccount},
     enums::{
         AccountType, ContingencyType, LiquiditySide, OmsType, OrderSide, OrderStatus, OrderType,
         TimeInForce, TriggerType,
     },
     events::{
         AccountState, OrderAccepted, OrderCanceled, OrderEventAny, OrderFilled, OrderUpdated,
-        order::spec::{OrderFilledSpec, OrderPendingUpdateSpec, OrderUpdatedSpec},
+        order::spec::{
+            OrderFilledSpec, OrderPendingCancelSpec, OrderPendingUpdateSpec, OrderUpdatedSpec,
+        },
     },
     identifiers::{
-        AccountId, ClientOrderId, InstrumentId, OrderListId, StrategyId, TradeId, TraderId,
-        VenueOrderId,
+        AccountId, ClientOrderId, InstrumentId, OrderListId, PositionId, StrategyId, TradeId,
+        TraderId, VenueOrderId,
     },
     instruments::{
+        Instrument,
         any::InstrumentAny,
         stubs::{crypto_perpetual_ethusdt, currency_pair_btcusdt},
     },
@@ -92,11 +103,18 @@ use nautilus_model::{
         LimitOrder, Order, OrderAny, OrderList, OrderTestBuilder, StopLimitOrder,
         stubs::TestOrderEventStubs,
     },
+    position::Position,
     types::{AccountBalance, Currency, Money, Price, Quantity},
 };
 use nautilus_network::http::HttpClient;
 use rstest::rstest;
 use serde_json::json;
+
+use super::http::build_single_order_response;
+use crate::run_report_task;
+
+const SEED_CLIENT_ORDER_ID: &str = "completed-seed";
+const ORDER_RATE_LIMIT_CODE: i64 = -1015;
 
 // SBE template IDs and block lengths from Binance schema
 const PING_TEMPLATE_ID: u16 = 101;
@@ -126,7 +144,7 @@ const LOT_SIZE_FILTER_TEMPLATE_ID: u16 = 4;
 const TEST_WS_SETUP_TIMEOUT_MS: u64 = 250;
 
 fn create_sbe_header(block_length: u16, template_id: u16) -> [u8; 8] {
-    let mut header = [0u8; 8];
+    let mut header = [0_u8; 8];
     header[0..2].copy_from_slice(&block_length.to_le_bytes());
     header[2..4].copy_from_slice(&template_id.to_le_bytes());
     header[4..6].copy_from_slice(&SBE_SCHEMA_ID.to_le_bytes());
@@ -135,7 +153,7 @@ fn create_sbe_header(block_length: u16, template_id: u16) -> [u8; 8] {
 }
 
 fn create_group_header(block_length: u16, count: u32) -> [u8; 6] {
-    let mut header = [0u8; 6];
+    let mut header = [0_u8; 6];
     header[0..2].copy_from_slice(&block_length.to_le_bytes());
     header[2..6].copy_from_slice(&count.to_le_bytes());
     header
@@ -157,7 +175,7 @@ fn build_ping_response() -> Vec<u8> {
 
 fn build_sbe_price_filter(exponent: i8, min_price: i64, max_price: i64, tick_size: i64) -> Vec<u8> {
     let mut buf = Vec::new();
-    buf.extend_from_slice(&25u16.to_le_bytes());
+    buf.extend_from_slice(&25_u16.to_le_bytes());
     buf.extend_from_slice(&PRICE_FILTER_TEMPLATE_ID.to_le_bytes());
     buf.extend_from_slice(&SBE_SCHEMA_ID.to_le_bytes());
     buf.extend_from_slice(&SBE_SCHEMA_VERSION.to_le_bytes());
@@ -170,7 +188,7 @@ fn build_sbe_price_filter(exponent: i8, min_price: i64, max_price: i64, tick_siz
 
 fn build_sbe_lot_size_filter(exponent: i8, min_qty: i64, max_qty: i64, step_size: i64) -> Vec<u8> {
     let mut buf = Vec::new();
-    buf.extend_from_slice(&25u16.to_le_bytes());
+    buf.extend_from_slice(&25_u16.to_le_bytes());
     buf.extend_from_slice(&LOT_SIZE_FILTER_TEMPLATE_ID.to_le_bytes());
     buf.extend_from_slice(&SBE_SCHEMA_ID.to_le_bytes());
     buf.extend_from_slice(&SBE_SCHEMA_VERSION.to_le_bytes());
@@ -204,7 +222,7 @@ fn build_exchange_info_response(symbols: &[(&str, &str, &str)]) -> Vec<u8> {
         buf.push(8); // quote_asset_precision
         buf.push(8); // base_commission_precision
         buf.push(8); // quote_commission_precision
-        buf.extend_from_slice(&0b0000_0111u16.to_le_bytes()); // order_types
+        buf.extend_from_slice(&0b0000_0111_u16.to_le_bytes()); // order_types
         buf.push(1); // iceberg_allowed
         buf.push(1); // oco_allowed
         buf.push(0); // oto_allowed
@@ -241,18 +259,18 @@ fn build_account_response(balances: &[(&str, i64, i64)]) -> Vec<u8> {
     let mut buf = Vec::new();
     buf.extend_from_slice(&header);
 
-    buf.push((-8i8) as u8); // commission_exponent
-    buf.extend_from_slice(&100i64.to_le_bytes()); // maker_commission
-    buf.extend_from_slice(&100i64.to_le_bytes()); // taker_commission
-    buf.extend_from_slice(&100i64.to_le_bytes()); // buyer_commission
-    buf.extend_from_slice(&100i64.to_le_bytes()); // seller_commission
+    buf.push((-8_i8) as u8); // commission_exponent
+    buf.extend_from_slice(&100_i64.to_le_bytes()); // maker_commission
+    buf.extend_from_slice(&100_i64.to_le_bytes()); // taker_commission
+    buf.extend_from_slice(&100_i64.to_le_bytes()); // buyer_commission
+    buf.extend_from_slice(&100_i64.to_le_bytes()); // seller_commission
     buf.push(1); // can_trade
     buf.push(1); // can_withdraw
     buf.push(1); // can_deposit
     buf.push(0); // brokered
     buf.push(0); // require_self_trade_prevention
     buf.push(0); // prevent_sor
-    buf.extend_from_slice(&1734300000000i64.to_le_bytes()); // update_time
+    buf.extend_from_slice(&1_734_300_000_000_i64.to_le_bytes()); // update_time
     buf.push(1); // account_type (SPOT)
 
     while buf.len() < 8 + ACCOUNT_BLOCK_LENGTH as usize {
@@ -265,7 +283,7 @@ fn build_account_response(balances: &[(&str, i64, i64)]) -> Vec<u8> {
     ));
 
     for (asset, free, locked) in balances {
-        buf.push((-8i8) as u8);
+        buf.push((-8_i8) as u8);
         buf.extend_from_slice(&free.to_le_bytes());
         buf.extend_from_slice(&locked.to_le_bytes());
         write_var_string(&mut buf, asset);
@@ -287,11 +305,11 @@ fn build_new_order_response(
     let mut buf = Vec::new();
     buf.extend_from_slice(&header);
 
-    buf.push((-8i8) as u8); // price_exponent
-    buf.push((-8i8) as u8); // qty_exponent
+    buf.push((-8_i8) as u8); // price_exponent
+    buf.push((-8_i8) as u8); // qty_exponent
     buf.extend_from_slice(&order_id.to_le_bytes());
     buf.extend_from_slice(&i64::MIN.to_le_bytes()); // order_list_id (None)
-    buf.extend_from_slice(&1734300000000i64.to_le_bytes()); // transact_time
+    buf.extend_from_slice(&1_734_300_000_000_i64.to_le_bytes()); // transact_time
     buf.extend_from_slice(&price.to_le_bytes());
     buf.extend_from_slice(&qty.to_le_bytes());
     buf.extend_from_slice(&executed_qty.to_le_bytes());
@@ -301,11 +319,11 @@ fn build_new_order_response(
     buf.push(1); // order_type (LIMIT)
     buf.push(1); // side (BUY)
     buf.extend_from_slice(&i64::MIN.to_le_bytes()); // stop_price (None)
-    buf.extend_from_slice(&[0u8; 16]); // trailing_delta + trailing_time
-    buf.extend_from_slice(&1734300000000i64.to_le_bytes()); // working_time
-    buf.extend_from_slice(&[0u8; 22]); // iceberg_qty to working_floor
+    buf.extend_from_slice(&[0_u8; 16]); // trailing_delta + trailing_time
+    buf.extend_from_slice(&1_734_300_000_000_i64.to_le_bytes()); // working_time
+    buf.extend_from_slice(&[0_u8; 22]); // iceberg_qty to working_floor
     buf.push(3); // self_trade_prevention_mode (EXPIRE_MAKER)
-    buf.extend_from_slice(&[0u8; 36]); // trade_group_id to pegged_price
+    buf.extend_from_slice(&[0_u8; 36]); // trade_group_id to pegged_price
     buf.push(0xff); // expiry_reason (null)
 
     // Empty fills group
@@ -333,11 +351,11 @@ fn build_cancel_order_response(
     let mut buf = Vec::new();
     buf.extend_from_slice(&header);
 
-    buf.push((-8i8) as u8); // price_exponent
-    buf.push((-8i8) as u8); // qty_exponent
+    buf.push((-8_i8) as u8); // price_exponent
+    buf.push((-8_i8) as u8); // qty_exponent
     buf.extend_from_slice(&order_id.to_le_bytes());
     buf.extend_from_slice(&i64::MIN.to_le_bytes()); // order_list_id (None)
-    buf.extend_from_slice(&1734300000000i64.to_le_bytes()); // transact_time
+    buf.extend_from_slice(&1_734_300_000_000_i64.to_le_bytes()); // transact_time
     buf.extend_from_slice(&price.to_le_bytes());
     buf.extend_from_slice(&qty.to_le_bytes());
     buf.extend_from_slice(&executed_qty.to_le_bytes());
@@ -347,9 +365,9 @@ fn build_cancel_order_response(
     buf.push(1); // order_type (LIMIT)
     buf.push(1); // side (BUY)
     buf.extend_from_slice(&i64::MIN.to_le_bytes()); // stop_price (None)
-    buf.extend_from_slice(&[0u8; 38]); // trailing_delta to working_floor
+    buf.extend_from_slice(&[0_u8; 38]); // trailing_delta to working_floor
     buf.push(3); // self_trade_prevention_mode (EXPIRE_MAKER)
-    buf.extend_from_slice(&[0u8; 28]); // prevented_quantity to pegged_price
+    buf.extend_from_slice(&[0_u8; 28]); // prevented_quantity to pegged_price
 
     write_var_string(&mut buf, symbol);
     write_var_string(&mut buf, orig_client_order_id);
@@ -395,11 +413,11 @@ fn build_cancel_order_list_response(
     buf.push(1); // contingency_type (OCO)
     buf.push(2); // list_status_type (ALL_DONE)
     buf.push(2); // list_order_status (ALL_DONE)
-    buf.extend_from_slice(&1_734_300_000_000_000i64.to_le_bytes());
-    buf.push((-8i8) as u8);
-    buf.push((-8i8) as u8);
+    buf.extend_from_slice(&1_734_300_000_000_000_i64.to_le_bytes());
+    buf.push((-8_i8) as u8);
+    buf.push((-8_i8) as u8);
 
-    buf.extend_from_slice(&8u16.to_le_bytes());
+    buf.extend_from_slice(&8_u16.to_le_bytes());
     buf.extend_from_slice(&(orders.len() as u16).to_le_bytes());
     for (order_id, client_order_id) in orders {
         buf.extend_from_slice(&order_id.to_le_bytes());
@@ -413,11 +431,11 @@ fn build_cancel_order_list_response(
         let report_start = buf.len();
         buf.extend_from_slice(&order_id.to_le_bytes());
         buf.extend_from_slice(&order_list_id.to_le_bytes());
-        buf.extend_from_slice(&1_734_300_000_000_000i64.to_le_bytes());
-        buf.extend_from_slice(&100_000_000_000i64.to_le_bytes());
-        buf.extend_from_slice(&10_000_000i64.to_le_bytes());
-        buf.extend_from_slice(&0i64.to_le_bytes());
-        buf.extend_from_slice(&0i64.to_le_bytes());
+        buf.extend_from_slice(&1_734_300_000_000_000_i64.to_le_bytes());
+        buf.extend_from_slice(&100_000_000_000_i64.to_le_bytes());
+        buf.extend_from_slice(&10_000_000_i64.to_le_bytes());
+        buf.extend_from_slice(&0_i64.to_le_bytes());
+        buf.extend_from_slice(&0_i64.to_le_bytes());
         buf.push(3); // status (CANCELED)
         buf.push(0); // time_in_force (GTC)
         buf.push(1); // order_type (LIMIT)
@@ -449,6 +467,17 @@ fn build_mixed_cancel_open_orders_response(
 }
 
 fn build_orders_response(orders: &[(i64, &str, &str, i64, i64)]) -> Vec<u8> {
+    build_orders_response_with_execution(orders, 1, 0, 1_734_300_000_000, 1, 1)
+}
+
+fn build_orders_response_with_execution(
+    orders: &[(i64, &str, &str, i64, i64)],
+    status: u8,
+    executed_qty: i64,
+    time_micros: i64,
+    side: u8,
+    time_in_force: u8,
+) -> Vec<u8> {
     let header = create_sbe_header(0, ORDERS_TEMPLATE_ID);
     let mut buf = Vec::new();
     buf.extend_from_slice(&header);
@@ -461,27 +490,27 @@ fn build_orders_response(orders: &[(i64, &str, &str, i64, i64)]) -> Vec<u8> {
     for (order_id, symbol, client_order_id, price, qty) in orders {
         let order_start = buf.len();
 
-        buf.push((-8i8) as u8); // price_exponent
-        buf.push((-8i8) as u8); // qty_exponent
+        buf.push((-8_i8) as u8); // price_exponent
+        buf.push((-8_i8) as u8); // qty_exponent
         buf.extend_from_slice(&order_id.to_le_bytes());
         buf.extend_from_slice(&i64::MIN.to_le_bytes()); // order_list_id (None)
         buf.extend_from_slice(&price.to_le_bytes());
         buf.extend_from_slice(&qty.to_le_bytes());
-        buf.extend_from_slice(&0i64.to_le_bytes()); // executed_qty
-        buf.extend_from_slice(&0i64.to_le_bytes()); // cummulative_quote_qty
-        buf.push(1); // status (NEW)
-        buf.push(1); // time_in_force (GTC)
+        buf.extend_from_slice(&executed_qty.to_le_bytes());
+        let quote_qty = price.checked_mul(executed_qty).unwrap();
+        buf.extend_from_slice(&quote_qty.to_le_bytes());
+        buf.push(status);
+        buf.push(time_in_force);
         buf.push(1); // order_type (LIMIT)
-        buf.push(1); // side (BUY)
+        buf.push(side);
         buf.extend_from_slice(&i64::MIN.to_le_bytes()); // stop_price (None)
-        buf.extend_from_slice(&[0u8; 16]); // trailing_delta + trailing_time
+        buf.extend_from_slice(&[0_u8; 16]); // trailing_delta + trailing_time
         buf.extend_from_slice(&i64::MIN.to_le_bytes()); // iceberg_qty (None)
-        buf.extend_from_slice(&1734300000000i64.to_le_bytes()); // time
-        buf.extend_from_slice(&1734300000000i64.to_le_bytes()); // update_time
+        buf.extend_from_slice(&time_micros.to_le_bytes());
+        buf.extend_from_slice(&time_micros.to_le_bytes());
         buf.push(1); // is_working
-        buf.extend_from_slice(&1734300000000i64.to_le_bytes()); // working_time
-        buf.extend_from_slice(&0i64.to_le_bytes()); // orig_quote_order_qty
-
+        buf.extend_from_slice(&1_734_300_000_000_i64.to_le_bytes()); // working_time
+        buf.extend_from_slice(&0_i64.to_le_bytes()); // orig_quote_order_qty
         while buf.len() - order_start < ORDERS_GROUP_BLOCK_LENGTH as usize {
             buf.push(0);
         }
@@ -547,8 +576,14 @@ fn ambiguous_failure_response() -> Response {
 }
 
 fn venue_reject_response(code: i64, msg: &str) -> Response {
+    let status = if code == ORDER_RATE_LIMIT_CODE {
+        StatusCode::TOO_MANY_REQUESTS
+    } else {
+        StatusCode::BAD_REQUEST
+    };
+
     (
-        StatusCode::BAD_REQUEST,
+        status,
         [(header::CONTENT_TYPE, "application/json")],
         json!({"code": code, "msg": msg}).to_string(),
     )
@@ -602,6 +637,9 @@ struct CommandResponseState {
 
 #[derive(Clone, Copy, Debug)]
 enum FillFixtureMode {
+    Completed,
+    CompletedPaged,
+    HistoryFailure,
     Empty,
     Invalid,
     Paginated,
@@ -614,10 +652,12 @@ enum FillFixtureMode {
 struct FillFixtureState {
     mode: FillFixtureMode,
     captured_queries: Option<CapturedQueries>,
+    trade_time_micros: i64,
 }
 
 #[derive(Clone)]
 struct CapturedQuery {
+    path: &'static str,
     query: HashMap<String, String>,
 }
 
@@ -676,12 +716,20 @@ fn create_exec_test_router_with_fill_fixture(
     captured_queries: Option<CapturedQueries>,
 ) -> Router {
     let order_query_received_for_order_route = order_query_received;
+    let trade_time_micros = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_micros() as i64
+        - 30_000_000;
+
     let state = FillFixtureState {
         mode,
         captured_queries,
+        trade_time_micros,
     };
 
     Router::new()
+        .route("/api/v3/allOrders", get(handle_all_orders))
         .route("/ws-api/v3", get(handle_ws_setup_complete))
         .route(
             "/api/v3/ping",
@@ -722,8 +770,8 @@ fn create_exec_test_router_with_fill_fixture(
                     return unauthorized_response().into_response();
                 }
                 let balances = vec![
-                    ("BTC", 100_000_000i64, 0i64),
-                    ("USDT", 10_000_000_000_000i64, 0i64),
+                    ("BTC", 100_000_000_i64, 0_i64),
+                    ("USDT", 10_000_000_000_000_i64, 0_i64),
                 ];
                 sbe_response(build_account_response(&balances)).into_response()
             }),
@@ -741,12 +789,12 @@ fn create_exec_test_router_with_fill_fixture(
                         .cloned()
                         .unwrap_or_else(|| "BTCUSDT".to_string());
                     let orders = vec![(
-                        12345i64,
+                        12345_i64,
                         symbol.as_str(),
                         "cancel-1",
                         "order-1",
-                        100_000_000_000i64,
-                        10_000_000i64,
+                        100_000_000_000_i64,
+                        10_000_000_i64,
                     )];
                     let take_profit_id = encode_broker_id(
                         &ClientOrderId::new("spot-oco-tp"),
@@ -785,6 +833,7 @@ fn create_exec_test_router_with_fill_fixture(
 
                     if let Some(captured_queries) = &state.captured_queries {
                         captured_queries.lock().push(CapturedQuery {
+                            path: "order",
                             query: params.clone(),
                         });
                     }
@@ -809,20 +858,38 @@ fn create_exec_test_router_with_fill_fixture(
                     .into_response()
                 },
             )
-            .get(move |headers: HeaderMap| {
-                let order_query_received = order_query_received_for_order_route.clone();
-                async move {
-                    if !has_auth_headers(&headers) {
-                        return unauthorized_response().into_response();
-                    }
+            .get(
+                move |State(state): State<FillFixtureState>,
+                      headers: HeaderMap,
+                      Query(query): Query<HashMap<String, String>>| {
+                    let order_query_received = order_query_received_for_order_route.clone();
 
-                    if let Some(received) = order_query_received {
-                        received.notify_one();
-                    }
+                    async move {
+                        if !has_auth_headers(&headers) {
+                            return unauthorized_response().into_response();
+                        }
 
-                    no_such_order_response().into_response()
-                }
-            })
+                        if let Some(received) = order_query_received {
+                            received.notify_one();
+                        }
+
+                        if matches!(state.mode, FillFixtureMode::StableWithOpenOrder)
+                            && query.get("orderId").map(String::as_str) == Some("12345")
+                        {
+                            let response = build_single_order_response(
+                                12345,
+                                "BTCUSDT",
+                                "venue-open-order",
+                                100_000_000_000,
+                                10_000_000,
+                            );
+                            return sbe_response(response).into_response();
+                        }
+
+                        no_such_order_response().into_response()
+                    }
+                },
+            )
             .delete(
                 |headers: HeaderMap, Query(params): Query<HashMap<String, String>>| async move {
                     if !has_auth_headers(&headers) {
@@ -861,7 +928,11 @@ async fn handle_open_orders(State(state): State<FillFixtureState>, headers: Head
     if !has_auth_headers(&headers) {
         return unauthorized_response().into_response();
     }
-    let orders = if matches!(state.mode, FillFixtureMode::StableWithOpenOrder) {
+
+    let orders = if matches!(
+        state.mode,
+        FillFixtureMode::StableWithOpenOrder | FillFixtureMode::HistoryFailure
+    ) {
         vec![(
             12345_i64,
             "BTCUSDT",
@@ -873,6 +944,77 @@ async fn handle_open_orders(State(state): State<FillFixtureState>, headers: Head
         Vec::new()
     };
     sbe_response(build_orders_response(&orders)).into_response()
+}
+
+async fn handle_all_orders(
+    State(state): State<FillFixtureState>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    if !has_auth_headers(&headers) {
+        return unauthorized_response().into_response();
+    }
+
+    if matches!(state.mode, FillFixtureMode::HistoryFailure) {
+        return sbe_response(vec![0_u8; 4]).into_response();
+    }
+
+    if !matches!(
+        state.mode,
+        FillFixtureMode::Completed | FillFixtureMode::CompletedPaged
+    ) {
+        return sbe_response(build_orders_response(&[])).into_response();
+    }
+
+    let time_micros = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_micros() as i64
+        - 30_000_000;
+    assert_eq!(query.get("symbol").map(String::as_str), Some("BTCUSDT"));
+
+    if matches!(state.mode, FillFixtureMode::CompletedPaged) {
+        let first_page = query.get("orderId").is_none_or(|id| id == "0");
+        assert!(!query.contains_key("orderId") || !query.contains_key("startTime"));
+        state
+            .captured_queries
+            .as_ref()
+            .unwrap()
+            .lock()
+            .push(CapturedQuery {
+                path: "allOrders",
+                query,
+            });
+
+        if first_page {
+            let orders: Vec<_> = (1..=1_000)
+                .map(|id| (id, "BTCUSDT", "canceled-order", 100_000_000_000, 10_000_000))
+                .collect();
+            return sbe_response(build_orders_response_with_execution(
+                &orders,
+                3,
+                0,
+                time_micros,
+                0,
+                0,
+            ))
+            .into_response();
+        }
+    }
+
+    let cid = encode_broker_id(
+        &ClientOrderId::from(SEED_CLIENT_ORDER_ID),
+        BINANCE_NAUTILUS_SPOT_BROKER_ID,
+    );
+    sbe_response(build_orders_response_with_execution(
+        &[(12345, "BTCUSDT", &cid, 100_000_000_000, 10_000_000)],
+        2,
+        10_000_000,
+        time_micros,
+        0,
+        0,
+    ))
+    .into_response()
 }
 
 async fn handle_account_trades(
@@ -888,13 +1030,13 @@ async fn handle_account_trades(
         .and_then(|value| value.parse::<i64>().ok());
 
     if let Some(captured_queries) = &state.captured_queries {
-        captured_queries.lock().push(CapturedQuery { query });
+        captured_queries.lock().push(CapturedQuery {
+            path: "myTrades",
+            query,
+        });
     }
-    let time_micros = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_micros() as i64
-        - 30_000_000;
+
+    let time_micros = state.trade_time_micros;
     let trades = match state.mode {
         FillFixtureMode::Empty => Vec::new(),
         FillFixtureMode::Invalid => {
@@ -913,7 +1055,11 @@ async fn handle_account_trades(
         }
         FillFixtureMode::Paginated => Vec::new(),
         FillFixtureMode::PaginatedWithWindowSpill => Vec::new(),
-        FillFixtureMode::Stable | FillFixtureMode::StableWithOpenOrder => {
+        FillFixtureMode::Completed
+        | FillFixtureMode::CompletedPaged
+        | FillFixtureMode::HistoryFailure
+        | FillFixtureMode::Stable
+        | FillFixtureMode::StableWithOpenOrder => {
             vec![(98_765_432, time_micros)]
         }
     };
@@ -929,9 +1075,9 @@ fn build_account_trade_response(trades: &[(i64, i64)]) -> Vec<u8> {
     ));
 
     for (id, time_micros) in trades {
-        buf.push((-8i8) as u8);
-        buf.push((-8i8) as u8);
-        buf.push((-8i8) as u8);
+        buf.push((-8_i8) as u8);
+        buf.push((-8_i8) as u8);
+        buf.push((-8_i8) as u8);
         buf.extend_from_slice(&id.to_le_bytes());
         buf.extend_from_slice(&12345_i64.to_le_bytes());
         buf.extend_from_slice(&i64::MIN.to_le_bytes());
@@ -951,6 +1097,7 @@ fn build_account_trade_response(trades: &[(i64, i64)]) -> Vec<u8> {
 
 fn create_exec_test_router_with_command_responses(state: CommandResponseState) -> Router {
     Router::new()
+        .route("/api/v3/cooldown", post(handle_cooldown))
         .route("/ws-api/v3", get(handle_ws_setup_complete))
         .route(
             "/api/v3/ping",
@@ -1004,8 +1151,8 @@ fn create_exec_test_router_with_command_responses(state: CommandResponseState) -
                         .into_response();
                 }
                 let balances = vec![
-                    ("BTC", 100_000_000i64, 0i64),
-                    ("USDT", 10_000_000_000_000i64, 0i64),
+                    ("BTC", 100_000_000_i64, 0_i64),
+                    ("USDT", 10_000_000_000_000_i64, 0_i64),
                 ];
                 sbe_response(build_account_response(&balances)).into_response()
             }),
@@ -1052,6 +1199,22 @@ fn create_exec_test_router_with_command_responses(state: CommandResponseState) -
         .with_state(state)
 }
 
+async fn handle_cooldown(Query(query): Query<HashMap<String, String>>) -> Response {
+    let status = query["status"].parse::<u16>().unwrap();
+    let mut headers = HeaderMap::new();
+    if !query.contains_key("unknown") {
+        headers.insert("Retry-After", "2".parse().unwrap());
+    }
+
+    (
+        StatusCode::from_u16(status).unwrap(),
+        headers,
+        json!({"code": if status == 429 { -1015 } else { -1003 }, "msg": "test cooldown"})
+            .to_string(),
+    )
+        .into_response()
+}
+
 async fn handle_order_submit(
     State(state): State<CommandResponseState>,
     headers: HeaderMap,
@@ -1075,7 +1238,7 @@ async fn handle_order_submit(
             "orderId": 99999,
             "orderListId": -1,
             "clientOrderId": client_order_id,
-            "transactTime": 1710485608839_i64,
+            "transactTime": 1_710_485_608_839_i64,
             "price": "50000.00",
             "origQty": "0.001",
             "executedQty": "0.000",
@@ -1085,7 +1248,7 @@ async fn handle_order_submit(
             "timeInForce": "GTC",
             "type": "LIMIT",
             "side": "BUY",
-            "workingTime": 1710485608839_i64,
+            "workingTime": 1_710_485_608_839_i64,
             "selfTradePreventionMode": "NONE",
             "fills": [],
         }))
@@ -1245,7 +1408,7 @@ async fn handle_oco_order_list_submit(
             "listStatusType": "EXEC_STARTED",
             "listOrderStatus": "EXECUTING",
             "listClientOrderId": list_client_order_id,
-            "transactionTime": 1710485608839_i64,
+            "transactionTime": 1_710_485_608_839_i64,
             "symbol": "BTCUSDT",
             "orders": [
                 {
@@ -1771,6 +1934,80 @@ fn add_test_account_to_cache(cache: &Rc<RefCell<Cache>>, account_id: AccountId) 
 }
 
 #[rstest]
+#[case::spot(false)]
+#[case::binance_us(true)]
+#[tokio::test]
+async fn test_position_check_preserves_spot_position_without_reports(#[case] us: bool) {
+    let config = BinanceExecutionClientConfig {
+        account_id: AccountId::from("BINANCE-001"),
+        us,
+        api_key: Some("test_api_key".into()),
+        api_secret: Some("test_api_secret".into()),
+        base_url_http: Some("http://127.0.0.1:1".to_string()),
+        base_url_ws: Some("ws://127.0.0.1:1".to_string()),
+        base_url_ws_trading: Some("ws://127.0.0.1:1".to_string()),
+        ..Default::default()
+    };
+    let (client, _rx, cache) = create_test_execution_client_from_config(config);
+    add_test_account_to_cache(&cache, client.account_id());
+    let instrument = InstrumentAny::CurrencyPair(currency_pair_btcusdt());
+    let position_id = PositionId::from("P-SPOT-RETAINED");
+    let order = OrderTestBuilder::new(OrderType::Market)
+        .instrument_id(instrument.id())
+        .side(OrderSide::Buy)
+        .quantity(Quantity::from("1.000000"))
+        .build();
+    let fill: OrderFilled = TestOrderEventStubs::filled(
+        &order,
+        &instrument,
+        Some(TradeId::from("T-SPOT-OPEN")),
+        Some(position_id),
+        Some(Price::from("50000.00")),
+        None,
+        None,
+        None,
+        None,
+        Some(client.account_id()),
+    )
+    .into();
+    let position = Position::new(&instrument, fill);
+    cache.borrow_mut().add_instrument(instrument).unwrap();
+    cache
+        .borrow_mut()
+        .add_position(&position, OmsType::Hedging)
+        .unwrap();
+
+    let clock = Rc::new(RefCell::new(VirtualClock::new()));
+    let config = ExecutionManagerConfig {
+        position_check_threshold_ns: DurationNanos::ZERO,
+        ..Default::default()
+    };
+    let mut manager = ExecutionManager::new(clock, cache.clone(), config).unwrap();
+
+    // Empty spot reports cannot establish that a retained position is flat
+    for _ in 0..2 {
+        let events = manager.check_positions_consistency(&[&client]).await;
+        assert!(
+            events.is_empty(),
+            "Unexpected reconciliation events: {events:?}"
+        );
+    }
+
+    let cache = cache.borrow();
+    assert!(cache.orders_refs(None, None, None, None, None).is_empty());
+    assert_eq!(cache.positions_open(None, None, None, None, None).len(), 1);
+    let cached_position = cache.position(&position_id).unwrap();
+    assert_eq!(cached_position.quantity, position.quantity);
+    assert_eq!(
+        cached_position.signed_decimal_qty(),
+        position.signed_decimal_qty()
+    );
+    assert_eq!(cached_position.side, position.side);
+    assert_eq!(cached_position.avg_px_open, position.avg_px_open);
+    assert_eq!(cached_position.event_count(), position.event_count());
+}
+
+#[rstest]
 #[tokio::test]
 async fn test_connect_restores_active_order_ownership(
     #[values(false, true)] partially_filled: bool,
@@ -1807,7 +2044,7 @@ async fn test_connect_restores_active_order_ownership(
     report["l"] = json!("0.00100000");
     report["z"] = json!("0.00100000");
     report["L"] = json!("51000.00000000");
-    report["t"] = json!(98765432);
+    report["t"] = json!(98_765_432);
     state.execution_reports.push(report.clone());
     report["x"] = json!("CANCELED");
     report["X"] = json!("CANCELED");
@@ -1855,7 +2092,7 @@ async fn test_connect_restores_active_order_ownership(
         let OrderEventAny::Accepted(mut accepted) = TestOrderEventStubs::accepted(
             &order,
             account_id,
-            VenueOrderId::from((12345678 + index).to_string()),
+            VenueOrderId::from((12_345_678 + index).to_string()),
         ) else {
             panic!("Expected acceptance stub")
         };
@@ -1917,7 +2154,7 @@ async fn test_connect_restores_active_order_ownership(
                     cid,
                     Quantity::from("0.00400000"),
                     event.event_id,
-                    UnixNanos::from_millis(1709654400000),
+                    UnixNanos::from_millis(1_709_654_400_000),
                     event.ts_init,
                     false,
                     Some(VenueOrderId::from("12345678")),
@@ -1945,7 +2182,7 @@ async fn test_connect_restores_active_order_ownership(
                     Currency::USDT(),
                     LiquiditySide::Taker,
                     event.event_id,
-                    UnixNanos::from_millis(1709654400000),
+                    UnixNanos::from_millis(1_709_654_400_000),
                     event.ts_init,
                     false,
                     None,
@@ -1961,7 +2198,7 @@ async fn test_connect_restores_active_order_ownership(
                     test_instrument_id(),
                     cid,
                     event.event_id,
-                    UnixNanos::from_millis(1709654400000),
+                    UnixNanos::from_millis(1_709_654_400_000),
                     event.ts_init,
                     false,
                     Some(VenueOrderId::from("12345678")),
@@ -2071,7 +2308,7 @@ async fn test_connect_restores_order_canceled_after_offline_replacement(
         test_instrument_id(),
         cid,
         event.event_id,
-        UnixNanos::from_millis(1709654402000),
+        UnixNanos::from_millis(1_709_654_402_000),
         event.ts_init,
         false,
         Some(current_id),
@@ -2106,7 +2343,7 @@ async fn test_connect_restores_replacement_history(
     report["q"] = json!("0.00300000");
     report["p"] = json!("50000.00000000");
     state.execution_reports.push(report.clone());
-    report["i"] = json!(12345677);
+    report["i"] = json!(12_345_677);
     report["q"] = json!("0.00400000");
     report["p"] = json!("49000.00000000");
     state.execution_reports.push(report.clone());
@@ -2115,13 +2352,13 @@ async fn test_connect_restores_replacement_history(
     report["l"] = json!("0.00100000");
     report["z"] = json!("0.00100000");
     report["L"] = json!("49000.00000000");
-    report["t"] = json!(98765432);
+    report["t"] = json!(98_765_432);
     state.execution_reports.push(report.clone());
     report["x"] = json!("CANCELED");
     report["X"] = json!("CANCELED");
     report["C"] = report["c"].clone();
     state.execution_reports.push(report.clone());
-    report["i"] = json!(12345678);
+    report["i"] = json!(12_345_678);
     state.execution_reports.push(report);
     let ws_addr = start_ws_setup_server(state).await;
     let (mut client, mut rx, cache) = create_test_execution_client_with_ws_trading(
@@ -2214,7 +2451,7 @@ async fn test_connect_restores_replacement_history(
                     cid,
                     quantity,
                     event.event_id,
-                    UnixNanos::from_millis(1709654400000),
+                    UnixNanos::from_millis(1_709_654_400_000),
                     event.ts_init,
                     false,
                     Some(current_id),
@@ -2240,7 +2477,7 @@ async fn test_connect_restores_replacement_history(
                 Currency::USDT(),
                 LiquiditySide::Taker,
                 event.event_id,
-                UnixNanos::from_millis(1709654400000),
+                UnixNanos::from_millis(1_709_654_400_000),
                 event.ts_init,
                 false,
                 None,
@@ -2254,7 +2491,7 @@ async fn test_connect_restores_replacement_history(
                     test_instrument_id(),
                     cid,
                     event.event_id,
-                    UnixNanos::from_millis(1709654400000),
+                    UnixNanos::from_millis(1_709_654_400_000),
                     event.ts_init,
                     false,
                     Some(current_id),
@@ -2332,7 +2569,7 @@ async fn test_connect_restores_replacement_from_trade(
     state
         .execution_reports
         .extend([report.clone(), report.clone()]);
-    report["i"] = json!(12345677);
+    report["i"] = json!(12_345_677);
     report["q"] = json!("0.00300000");
     report["p"] = json!("50000.00");
     report["x"] = json!("NEW");
@@ -2343,13 +2580,13 @@ async fn test_connect_restores_replacement_from_trade(
     report["l"] = json!("0.00010000");
     report["z"] = json!((retained_qty + historical_qty).to_string());
     report["L"] = json!("50000.00");
-    report["t"] = json!(98765433);
+    report["t"] = json!(98_765_433);
     state.execution_reports.push(report.clone());
     report["x"] = json!("CANCELED");
     report["X"] = json!("CANCELED");
     report["C"] = report["c"].clone();
     state.execution_reports.push(report.clone());
-    report["i"] = json!(12345678);
+    report["i"] = json!(12_345_678);
     report["q"] = json!(venue_qty);
     report["p"] = json!(venue_price);
     state.execution_reports.push(report);
@@ -2424,7 +2661,7 @@ async fn test_connect_restores_replacement_from_trade(
                     cid,
                     quantity,
                     event.event_id,
-                    UnixNanos::from_millis(1709654401000),
+                    UnixNanos::from_millis(1_709_654_401_000),
                     event.ts_init,
                     false,
                     Some(current_id),
@@ -2451,7 +2688,7 @@ async fn test_connect_restores_replacement_from_trade(
                     Currency::USDT(),
                     LiquiditySide::Taker,
                     event.event_id,
-                    UnixNanos::from_millis(1709654401000),
+                    UnixNanos::from_millis(1_709_654_401_000),
                     event.ts_init,
                     false,
                     None,
@@ -2475,7 +2712,7 @@ async fn test_connect_restores_replacement_from_trade(
                     Currency::USDT(),
                     LiquiditySide::Taker,
                     event.event_id,
-                    UnixNanos::from_millis(1709654401000),
+                    UnixNanos::from_millis(1_709_654_401_000),
                     event.ts_init,
                     false,
                     None,
@@ -2490,7 +2727,7 @@ async fn test_connect_restores_replacement_from_trade(
                     test_instrument_id(),
                     cid,
                     event.event_id,
-                    UnixNanos::from_millis(1709654401000),
+                    UnixNanos::from_millis(1_709_654_401_000),
                     event.ts_init,
                     false,
                     Some(current_id),
@@ -2592,7 +2829,7 @@ async fn test_connect_restores_quote_qty_normalization(#[case] quote_qty: &str) 
         cid,
         quantity,
         event.event_id,
-        UnixNanos::from_millis(1709654401000),
+        UnixNanos::from_millis(1_709_654_401_000),
         event.ts_init,
         false,
         Some(venue_order_id),
@@ -2634,7 +2871,7 @@ async fn test_connect_restores_quote_qty_normalization(#[case] quote_qty: &str) 
         Currency::USDT(),
         LiquiditySide::Taker,
         event.event_id,
-        UnixNanos::from_millis(1709654401000),
+        UnixNanos::from_millis(1_709_654_401_000),
         event.ts_init,
         false,
         None,
@@ -2807,12 +3044,442 @@ async fn test_single_order_probe_rejects_excluded_instrument() {
         .build()
         .unwrap();
 
-    let result = client.generate_order_status_report(&cmd).await;
+    let inline = client.generate_order_status_report(&cmd).await;
+    let task = client.generate_order_status_report_task(&cmd).unwrap();
+    let worker = run_report_task(task).await;
 
     assert_eq!(
-        result.unwrap_err().to_string(),
+        inline.unwrap_err().to_string(),
         "Cannot query Binance Spot order for excluded instrument BTCUSDT.BINANCE"
     );
+    assert_eq!(
+        worker.unwrap_err().to_string(),
+        "Cannot query Binance Spot order for excluded instrument BTCUSDT.BINANCE"
+    );
+}
+
+#[rstest]
+#[case::claim(0, false, Some(1))]
+#[case::provider_ids(1, false, Some(1))]
+#[case::provider_filter(2, false, Some(1))]
+#[case::paged(0, true, Some(1))]
+#[case::multiple_windows(0, true, Some(2 * 24 * 60 + 1))]
+#[case::unbounded(0, true, None)]
+#[tokio::test]
+async fn test_generate_mass_status_restores_completed_seed_from_claimed_instrument(
+    #[case] scope: u8,
+    #[case] paged: bool,
+    #[case] lookback: Option<u64>,
+) {
+    let mode = if paged {
+        FillFixtureMode::CompletedPaged
+    } else {
+        FillFixtureMode::Completed
+    };
+
+    let (addr, captured_queries) = start_exec_test_server_with_fill_fixture(mode).await;
+
+    let provider = match scope {
+        1 => BinanceInstrumentProviderConfig {
+            load_all: false,
+            load_ids: Some(vec!["BTCUSDT.BINANCE".to_string()]),
+            ..Default::default()
+        },
+        2 => BinanceInstrumentProviderConfig {
+            load_all: true,
+            filters: HashMap::from([("symbols".to_string(), json!(["BTCUSDT"]))]),
+            ..Default::default()
+        },
+        _ => BinanceInstrumentProviderConfig::default(),
+    };
+
+    let config = BinanceExecutionClientConfig {
+        account_id: AccountId::from("BINANCE-001"),
+        base_url_http: Some(format!("http://{addr}")),
+        base_url_ws_trading: Some(format!("ws://{addr}/ws-api/v3")),
+        api_key: Some("test_api_key".into()),
+        api_secret: Some("test_api_secret".into()),
+        instrument_provider: provider,
+        ..Default::default()
+    };
+
+    let (mut client, _rx, cache) = create_test_execution_client_from_config(config);
+    let account_id = AccountId::from("BINANCE-001");
+    let instrument_id = test_instrument_id();
+    add_test_account_to_cache(&cache, account_id);
+    if scope == 0 {
+        cache
+            .borrow_mut()
+            .register_external_order_claims(test_strategy_id(), &[instrument_id])
+            .unwrap();
+    }
+
+    client.start().unwrap();
+    client.connect().await.unwrap();
+
+    let mass_status = client
+        .generate_mass_status(lookback)
+        .await
+        .unwrap()
+        .unwrap();
+    let orders = mass_status.order_reports();
+    let fills = mass_status.fill_reports();
+    let order = &orders[&VenueOrderId::from("12345")];
+    let fill = &fills[&order.venue_order_id][0];
+
+    assert_eq!(orders.len(), if paged { 1_001 } else { 1 });
+    assert_eq!(order.account_id, account_id);
+    assert_eq!(order.instrument_id, instrument_id);
+    assert_eq!(
+        order.client_order_id,
+        Some(ClientOrderId::from(SEED_CLIENT_ORDER_ID))
+    );
+    assert_eq!(order.order_side, Some(OrderSide::Buy));
+    assert_eq!(order.order_type, OrderType::Limit);
+    assert_eq!(order.time_in_force, TimeInForce::Gtc);
+    assert_eq!(order.order_status, OrderStatus::Filled);
+    assert_eq!(order.quantity.as_decimal(), rust_decimal_macros::dec!(0.1));
+    assert_eq!(order.filled_qty, order.quantity);
+    assert_eq!(
+        order.price.unwrap().as_decimal(),
+        rust_decimal_macros::dec!(1000)
+    );
+    assert_eq!(order.avg_px, Some(rust_decimal_macros::dec!(1000)));
+    assert_eq!(fills.len(), 1);
+    assert_eq!(fills[&order.venue_order_id].len(), 1);
+    assert_eq!(fill.account_id, account_id);
+    assert_eq!(fill.instrument_id, instrument_id);
+    assert_eq!(fill.trade_id, TradeId::from("98765432"));
+    assert_eq!(fill.order_side, OrderSide::Buy);
+    assert_eq!(fill.last_qty, order.filled_qty);
+    assert_eq!(fill.last_px, order.price.unwrap());
+    assert_eq!(fill.commission, Money::from("0.00100000 BNB"));
+    assert_eq!(fill.liquidity_side, LiquiditySide::Taker);
+    assert!(mass_status.position_reports().is_empty());
+    assert!(mass_status.reports_complete());
+
+    if paged {
+        let queries = captured_queries.lock();
+        let history: Vec<_> = queries
+            .iter()
+            .filter(|query| query.path == "allOrders")
+            .collect();
+
+        let window_count = if lookback == Some(2 * 24 * 60 + 1) {
+            3
+        } else {
+            1
+        };
+
+        assert_eq!(history.len(), window_count + 1);
+        let page = history[window_count];
+        assert_eq!(
+            history[0].query.get("orderId").map(String::as_str),
+            lookback.is_none().then_some("0")
+        );
+        assert_eq!(page.query["orderId"], "1001");
+        assert_eq!(
+            history[0].query.contains_key("startTime"),
+            lookback.is_some()
+        );
+        assert_eq!(history[0].query.contains_key("endTime"), lookback.is_some());
+        assert!(!page.query.contains_key("startTime"));
+        assert!(!page.query.contains_key("endTime"));
+        assert_eq!(page.query["limit"], "1000");
+
+        for (index, window) in history[..window_count].iter().enumerate() {
+            assert_eq!(window.query["limit"], "1000");
+
+            if index + 1 < window_count {
+                let start: i64 = window.query["startTime"].parse().unwrap();
+                let end: i64 = window.query["endTime"].parse().unwrap();
+                assert_eq!(end - start, 86_400_000 - 1);
+                assert_eq!(history[index + 1].query["startTime"], (end + 1).to_string());
+            }
+        }
+    }
+
+    assert!(
+        cache
+            .borrow()
+            .orders(None, None, None, None, None)
+            .is_empty()
+    );
+}
+
+#[rstest]
+#[case::bounded(Some(1))]
+#[case::unbounded(None)]
+#[tokio::test]
+async fn test_startup_reconciliation_without_saved_spot_ownership(#[case] lookback: Option<u64>) {
+    let (addr, _) = start_exec_test_server_with_fill_fixture(FillFixtureMode::Completed).await;
+    let (mut client, _rx, cache) = create_test_execution_client(format!("http://{addr}"));
+    let account_id = AccountId::from("BINANCE-001");
+    add_test_account_to_cache(&cache, account_id);
+    cache
+        .borrow_mut()
+        .add_instrument(InstrumentAny::CurrencyPair(currency_pair_btcusdt()))
+        .unwrap();
+    cache
+        .borrow_mut()
+        .register_external_order_claims(test_strategy_id(), &[test_instrument_id()])
+        .unwrap();
+    client.start().unwrap();
+    client.connect().await.unwrap();
+    let status = client
+        .generate_mass_status(lookback)
+        .await
+        .unwrap()
+        .unwrap();
+    let (mut manager, engine) =
+        super::super::execution_reconciliation(cache.clone(), test_trader_id(), Box::new(client));
+
+    let first = manager.reconcile_execution_mass_status(&status, &engine);
+    let replay = manager.reconcile_execution_mass_status(&status, &engine);
+    let cache = cache.borrow();
+    let order = cache
+        .order(&ClientOrderId::from(SEED_CLIENT_ORDER_ID))
+        .unwrap();
+
+    assert_eq!(first.external_orders.len(), 1);
+    assert!(replay.events.is_empty());
+    assert_eq!(cache.orders(None, None, None, None, None).len(), 1);
+    assert_eq!(order.status(), OrderStatus::Filled);
+    assert_eq!(
+        order.filled_qty().as_decimal(),
+        rust_decimal_macros::dec!(0.1)
+    );
+    assert_eq!(order.trade_ids(), vec![&TradeId::from("98765432")]);
+    assert!(cache.positions(None, None, None, None, None).is_empty());
+    assert_eq!(
+        cache.account(&account_id).unwrap().balances_total()[&Currency::BTC()],
+        Money::from("1 BTC")
+    );
+}
+
+#[rstest]
+#[case("quotes", "USDT")]
+#[case("bases", "BTC")]
+#[tokio::test]
+async fn test_broad_provider_filters_do_not_scan_spot_history(
+    #[case] filter: &str,
+    #[case] value: &str,
+) {
+    let (addr, captured) =
+        start_exec_test_server_with_fill_fixture(FillFixtureMode::Completed).await;
+
+    let config = BinanceExecutionClientConfig {
+        account_id: AccountId::from("BINANCE-001"),
+        base_url_http: Some(format!("http://{addr}")),
+        base_url_ws_trading: Some(format!("ws://{addr}/ws-api/v3")),
+        api_key: Some("test_api_key".into()),
+        api_secret: Some("test_api_secret".into()),
+        instrument_provider: BinanceInstrumentProviderConfig {
+            filters: HashMap::from([(filter.to_string(), json!([value]))]),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+
+    let (mut client, _rx, cache) = create_test_execution_client_from_config(config);
+    add_test_account_to_cache(&cache, AccountId::from("BINANCE-001"));
+    client.start().unwrap();
+    client.connect().await.unwrap();
+
+    let status = client.generate_mass_status(Some(1)).await.unwrap().unwrap();
+
+    assert!(status.order_reports().is_empty());
+    assert!(status.fill_reports().is_empty());
+    assert!(status.reports_complete());
+    assert!(captured.lock().is_empty());
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_mass_status_history_failure_preserves_open_orders_and_fills() {
+    let (addr, _) = start_exec_test_server_with_fill_fixture(FillFixtureMode::HistoryFailure).await;
+    let (mut client, _rx, cache) = create_test_execution_client(format!("http://{addr}"));
+    add_test_account_to_cache(&cache, AccountId::from("BINANCE-001"));
+    client.start().unwrap();
+    client.connect().await.unwrap();
+
+    let status = client.generate_mass_status(Some(1)).await.unwrap().unwrap();
+    let orders = status.order_reports();
+    let fills = status.fill_reports();
+
+    assert!(!status.reports_complete());
+    assert_eq!(orders.len(), 1);
+    assert_eq!(
+        orders[&VenueOrderId::from("12345")].client_order_id,
+        Some(ClientOrderId::from("venue-open-order"))
+    );
+    assert_eq!(fills.len(), 1);
+    assert_eq!(
+        fills[&VenueOrderId::from("12345")][0].trade_id,
+        TradeId::from("98765432")
+    );
+}
+
+#[rstest]
+#[case::bounded(Some(1), false)]
+#[case::unbounded(None, false)]
+#[case::stale_bounded(Some(1), true)]
+#[case::stale_unbounded(None, true)]
+#[tokio::test]
+async fn test_startup_reconciliation_preserves_restored_spot_ownership(
+    #[case] lookback: Option<u64>,
+    #[case] stale: bool,
+) {
+    let (addr, _) = start_exec_test_server_with_fill_fixture(FillFixtureMode::Completed).await;
+    let (client, _rx, cache) = create_test_execution_client(format!("http://{addr}"));
+    let client: Box<dyn ExecutionClient> = Box::new(client);
+
+    #[cfg(feature = "python")]
+    let client = {
+        drop(client);
+        super::super::python::create_execution_client(
+            BinanceProductType::Spot,
+            &format!("http://{addr}"),
+            &format!("ws://{addr}/ws-api/v3"),
+            cache.clone(),
+        )
+    };
+
+    let mut client = client;
+    let account_id = AccountId::from("BINANCE-001");
+    let client_order_id = ClientOrderId::from(SEED_CLIENT_ORDER_ID);
+    let venue_order_id = VenueOrderId::from("12345");
+    let position_id = PositionId::from("SAVED-SPOT-POSITION");
+    let instrument = InstrumentAny::CurrencyPair(currency_pair_btcusdt());
+    let instrument_id = instrument.id();
+
+    let accepted_order = |client_order_id, venue_order_id, quantity| {
+        let mut order = OrderTestBuilder::new(OrderType::Limit)
+            .trader_id(test_trader_id())
+            .strategy_id(test_strategy_id())
+            .instrument_id(instrument_id)
+            .client_order_id(client_order_id)
+            .side(OrderSide::Buy)
+            .quantity(quantity)
+            .price(Price::from("1000.00"))
+            .build();
+        let accepted = TestOrderEventStubs::accepted(&order, account_id, venue_order_id);
+        order.apply(accepted).unwrap();
+        order
+    };
+
+    let saved_client_order_id = if stale {
+        ClientOrderId::from("prior-owned-order")
+    } else {
+        client_order_id
+    };
+
+    let saved_venue_order_id = if stale {
+        VenueOrderId::from("12344")
+    } else {
+        venue_order_id
+    };
+
+    let saved_qty = Quantity::from(if stale { "0.050000" } else { "0.100000" });
+    let mut order = accepted_order(saved_client_order_id, saved_venue_order_id, saved_qty);
+
+    let fill = OrderFilledSpec::builder()
+        .trader_id(test_trader_id())
+        .strategy_id(test_strategy_id())
+        .instrument_id(instrument_id)
+        .client_order_id(saved_client_order_id)
+        .venue_order_id(saved_venue_order_id)
+        .account_id(account_id)
+        .trade_id(TradeId::from(if stale { "98765431" } else { "98765432" }))
+        .order_type(OrderType::Limit)
+        .last_qty(saved_qty)
+        .last_px(Price::from("1000.00"))
+        .currency(Currency::USDT())
+        .position_id(position_id)
+        .commission(Money::from("0.001 BNB"))
+        .build();
+    order.apply(OrderEventAny::Filled(fill.clone())).unwrap();
+    let position = Position::new(&instrument, fill);
+    let saved_position = serde_json::to_vec(&position).unwrap();
+    let mut orders = vec![order];
+    if stale {
+        orders.push(accepted_order(
+            client_order_id,
+            venue_order_id,
+            Quantity::from("0.100000"),
+        ));
+    }
+
+    add_test_account_to_cache(&cache, account_id);
+    {
+        let mut cache = cache.borrow_mut();
+        cache.add_instrument(instrument).unwrap();
+
+        for order in orders {
+            let saved_order = serde_json::to_vec(&order).unwrap();
+            let restored_order = serde_json::from_slice(&saved_order).unwrap();
+            cache
+                .add_order(
+                    restored_order,
+                    Some(position_id),
+                    Some(*BINANCE_CLIENT_ID),
+                    false,
+                )
+                .unwrap();
+        }
+
+        let restored_position = serde_json::from_slice(&saved_position).unwrap();
+        cache
+            .add_position(&restored_position, OmsType::Hedging)
+            .unwrap();
+        cache
+            .register_external_order_claims(test_strategy_id(), &[instrument_id])
+            .unwrap();
+    }
+
+    let account_before = cache
+        .borrow()
+        .account(&account_id)
+        .unwrap()
+        .balances_total();
+    client.start().unwrap();
+    client.connect().await.unwrap();
+    let status = client
+        .generate_mass_status(lookback)
+        .await
+        .unwrap()
+        .unwrap();
+    let (mut manager, engine) =
+        super::super::execution_reconciliation(cache.clone(), test_trader_id(), client);
+
+    let result = manager.reconcile_execution_mass_status(&status, &engine);
+    let replay = manager.reconcile_execution_mass_status(&status, &engine);
+    let cache = cache.borrow();
+    let restored = cache.position(&position_id).unwrap();
+
+    assert!(result.unresolved_positions.is_empty());
+    assert!(replay.events.is_empty());
+    assert_eq!(
+        cache.orders(None, None, None, None, None).len(),
+        if stale { 2 } else { 1 }
+    );
+    assert_eq!(
+        cache.order(&client_order_id).unwrap().status(),
+        OrderStatus::Filled
+    );
+    assert_eq!(
+        cache.order(&client_order_id).unwrap().filled_qty(),
+        Quantity::from("0.100000")
+    );
+    assert_eq!(cache.positions_open(None, None, None, None, None).len(), 1);
+    assert_eq!(serde_json::to_vec(&*restored).unwrap(), saved_position);
+    assert_eq!(
+        cache.account(&account_id).unwrap().balances_total(),
+        account_before
+    );
+    assert_eq!(account_before[&Currency::BTC()], Money::from("1 BTC"));
+    assert_eq!(restored.strategy_id, test_strategy_id());
+    assert_eq!(restored.quantity, saved_qty);
 }
 
 #[rstest]
@@ -2888,6 +3555,61 @@ async fn test_generate_mass_status_rejects_overflowing_lookback() {
 
 #[rstest]
 #[tokio::test]
+async fn test_spot_order_report_tasks_match_inline() {
+    let (addr, _) =
+        start_exec_test_server_with_fill_fixture(FillFixtureMode::StableWithOpenOrder).await;
+    let (mut client, _rx, cache) = create_test_execution_client(format!("http://{addr}"));
+    add_test_account_to_cache(&cache, AccountId::from("BINANCE-001"));
+    client.start().unwrap();
+    client.connect().await.unwrap();
+
+    let single = GenerateOrderStatusReportBuilder::default()
+        .ts_init(UnixNanos::default())
+        .instrument_id(Some(test_instrument_id()))
+        .venue_order_id(Some(VenueOrderId::new("12345")))
+        .build()
+        .unwrap();
+    let inline = client
+        .generate_order_status_report(&single)
+        .await
+        .unwrap()
+        .unwrap();
+    let task = client.generate_order_status_report_task(&single).unwrap();
+    let mut worker = run_report_task(task).await.unwrap().unwrap();
+
+    assert_eq!(inline.venue_order_id, VenueOrderId::new("12345"));
+    worker.report_id = inline.report_id;
+    worker.ts_init = inline.ts_init;
+    assert_eq!(worker, inline);
+
+    let open = GenerateOrderStatusReports::new(
+        nautilus_core::UUID4::new(),
+        UnixNanos::default(),
+        true,
+        Some(test_instrument_id()),
+        None,
+        None,
+        None,
+        None,
+    );
+
+    let inline = client.generate_order_status_reports(&open).await.unwrap();
+    let task = client.generate_order_status_reports_task(&open).unwrap();
+    let mut worker = run_report_task(task).await.unwrap();
+
+    assert_eq!(inline.len(), 1);
+    assert_eq!(inline[0].venue_order_id, VenueOrderId::new("12345"));
+
+    for (actual, expected) in worker.iter_mut().zip(&inline) {
+        actual.report_id = expected.report_id;
+        actual.ts_init = expected.ts_init;
+    }
+
+    assert_eq!(worker, inline);
+}
+
+#[rstest]
+#[tokio::test]
 async fn test_generate_fill_reports_uses_supported_order_cursor_query() {
     let (addr, captured_queries) =
         start_exec_test_server_with_fill_fixture(FillFixtureMode::Paginated).await;
@@ -2913,7 +3635,9 @@ async fn test_generate_fill_reports_uses_supported_order_cursor_query() {
         None,
     );
 
-    let reports = client.generate_fill_reports(command).await.unwrap();
+    let reports = client.generate_fill_reports(command.clone()).await.unwrap();
+    let task = client.generate_fill_reports_task(&command).unwrap();
+    let mut worker = run_report_task(task).await.unwrap();
     let queries = captured_queries.lock();
 
     assert_eq!(reports.len(), 1_001);
@@ -2921,7 +3645,22 @@ async fn test_generate_fill_reports_uses_supported_order_cursor_query() {
     assert_eq!(reports[998].trade_id, TradeId::new("999"));
     assert_eq!(reports[999].trade_id, TradeId::new("1000"));
     assert_eq!(reports[1_000].trade_id, TradeId::new("1001"));
-    assert_eq!(queries.len(), 2);
+
+    for (actual, expected) in worker.iter_mut().zip(&reports) {
+        actual.report_id = expected.report_id;
+        actual.ts_init = expected.ts_init;
+    }
+
+    assert_eq!(worker, reports);
+    assert_eq!(queries.len(), 4);
+
+    for (inline, task) in queries[..2].iter().zip(&queries[2..]) {
+        assert_eq!(inline.query.get("orderId"), task.query.get("orderId"));
+        assert_eq!(inline.query.get("fromId"), task.query.get("fromId"));
+        assert_eq!(inline.query.get("startTime"), task.query.get("startTime"));
+        assert_eq!(inline.query.get("endTime"), task.query.get("endTime"));
+    }
+
     assert_eq!(
         queries[0].query.get("orderId").map(String::as_str),
         Some("12345")
@@ -2965,12 +3704,18 @@ async fn test_generate_fill_reports_rejects_reversed_time_range() {
         None,
     );
 
-    let error = client.generate_fill_reports(command).await.unwrap_err();
+    let inline = client
+        .generate_fill_reports(command.clone())
+        .await
+        .unwrap_err();
+    let task = client.generate_fill_reports_task(&command).unwrap();
+    let worker = run_report_task(task).await.unwrap_err();
 
     assert_eq!(
-        error.to_string(),
+        inline.to_string(),
         "fill report start time must not exceed end time"
     );
+    assert_eq!(worker.to_string(), inline.to_string());
     assert!(captured_queries.lock().is_empty());
 }
 
@@ -3015,8 +3760,9 @@ async fn test_generate_mass_status_paginates_fill_reports(
 
     assert_eq!(
         mass_status.lookback_start(),
-        lookback_mins
-            .map(|mins| UnixNanos::from(mass_status.ts_init.as_u64() - mins * 60_000_000_000)),
+        Some(lookback_mins.map_or_default(|mins| UnixNanos::from(
+            mass_status.ts_init.as_u64() - mins * 60_000_000_000
+        ))),
     );
     assert!(mass_status.reports_complete());
     assert_eq!(fill_reports.len(), expected_reports);
@@ -3243,6 +3989,291 @@ async fn test_disconnect_sets_state() {
 
     client.disconnect().await.unwrap();
     assert!(!client.is_connected());
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_unknown_ban_rejects_submit_without_transmission() {
+    let (addr, request_count) =
+        start_exec_test_server_with_command_responses(CommandResponses::default()).await;
+    let url = format!("http://{addr}");
+    let (mut client, mut rx, cache) = create_test_execution_client(url.clone());
+    add_test_account_to_cache(&cache, AccountId::from("BINANCE-001"));
+    client.start().unwrap();
+    client.connect().await.unwrap();
+
+    let throttle = BinanceRawSpotHttpClient::new_with_json_responses(
+        BinanceEnvironment::Live,
+        Some("test_api_key".into()),
+        Some("test_api_secret".into()),
+        Some(url.clone()),
+        None,
+        None,
+        None,
+        true,
+    )
+    .unwrap();
+
+    let blocked = throttle
+        .post_signed(
+            "cooldown",
+            Some(&HashMap::from([("status", 418), ("unknown", 1)])),
+        )
+        .await;
+    let client_order_id = ClientOrderId::from("unknown-ban-submit-001");
+    let order = add_limit_order_to_cache(&cache, client_order_id);
+    client.submit_order(submit_order_command(&order)).unwrap();
+    let event = recv_until(&mut rx, |event| matches!(event,
+        ExecutionEvent::Order(OrderEventAny::Rejected(event)) if event.client_order_id == client_order_id
+    )).await;
+    client.disconnect().await.unwrap();
+
+    assert!(blocked.is_err());
+    assert_eq!(request_count.load(Ordering::Relaxed), 0);
+
+    let ExecutionEvent::Order(OrderEventAny::Rejected(event)) = event else {
+        panic!("expected rejection")
+    };
+
+    assert_eq!(event.client_order_id, client_order_id);
+    assert_eq!(event.instrument_id, order.instrument_id());
+    assert_eq!(event.strategy_id, order.strategy_id());
+    assert_eq!(
+        event.reason,
+        "submit-order-error: Request not sent: Binance cooldown or local quota blocks admission; wait for capacity or expiry, or verify clearance and restart if expiry is unknown"
+    );
+}
+
+#[rstest]
+#[case::cancel(false)]
+#[case::modify(true)]
+#[tokio::test]
+async fn test_cooldown_denies_pending_command_without_closing_order(#[case] modify: bool) {
+    let (addr, request_count) =
+        start_exec_test_server_with_command_responses(CommandResponses::default()).await;
+    let url = format!("http://{addr}");
+    let (mut client, mut rx, cache) = create_test_execution_client(url.clone());
+    add_test_account_to_cache(&cache, AccountId::from("BINANCE-001"));
+    client.start().unwrap();
+    client.connect().await.unwrap();
+
+    let throttle = BinanceRawSpotHttpClient::new_with_json_responses(
+        BinanceEnvironment::Live,
+        Some("test_api_key".into()),
+        Some("test_api_secret".into()),
+        Some(url.clone()),
+        None,
+        None,
+        None,
+        true,
+    )
+    .unwrap();
+
+    let clock = Rc::new(RefCell::new(VirtualClock::new()));
+
+    let mut manager = ExecutionManager::new(
+        clock,
+        cache.clone(),
+        ExecutionManagerConfig {
+            inflight_threshold_ms: 500,
+            inflight_max_retries: 1,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    assert!(manager.check_open_orders(&[&client]).await.is_empty());
+    let blocked = throttle
+        .post_signed("cooldown", Some(&HashMap::from([("status", 418)])))
+        .await;
+    let expires = tokio::time::Instant::now() + Duration::from_millis(2100);
+    let client_order_id = ClientOrderId::from("cooldown-pending-001");
+    let order = add_limit_order_to_cache(&cache, client_order_id);
+    let account_id = AccountId::from("BINANCE-001");
+    let venue_order_id = VenueOrderId::from("12345");
+    cache
+        .borrow_mut()
+        .update_order(&TestOrderEventStubs::submitted(&order, account_id))
+        .unwrap();
+    cache
+        .borrow_mut()
+        .update_order(&TestOrderEventStubs::accepted(
+            &order,
+            account_id,
+            venue_order_id,
+        ))
+        .unwrap();
+
+    let command_id = nautilus_core::UUID4::new();
+
+    let pending = if modify {
+        let mut event = OrderPendingUpdateSpec::builder()
+            .trader_id(order.trader_id())
+            .strategy_id(order.strategy_id())
+            .instrument_id(order.instrument_id())
+            .client_order_id(client_order_id)
+            .account_id(account_id)
+            .venue_order_id(venue_order_id)
+            .build();
+        event.causation_id = Some(command_id);
+        OrderEventAny::PendingUpdate(event)
+    } else {
+        let mut event = OrderPendingCancelSpec::builder()
+            .trader_id(order.trader_id())
+            .strategy_id(order.strategy_id())
+            .instrument_id(order.instrument_id())
+            .client_order_id(client_order_id)
+            .account_id(account_id)
+            .venue_order_id(venue_order_id)
+            .build();
+        event.causation_id = Some(command_id);
+        OrderEventAny::PendingCancel(event)
+    };
+
+    cache.borrow_mut().update_order(&pending).unwrap();
+    manager.register_inflight(client_order_id, command_id);
+    if modify {
+        let mut command = modify_order_command(client_order_id);
+        command.command_id = command_id;
+        client.modify_order(command).unwrap();
+    } else {
+        let mut command = cancel_order_command(client_order_id);
+        command.command_id = command_id;
+        client.cancel_order(command).unwrap();
+    }
+
+    let denied = tokio::time::timeout(Duration::from_millis(250), recv_until(&mut rx, |event| matches!(event,
+        ExecutionEvent::Order(OrderEventAny::ModifyDenied(event)) if event.client_order_id == client_order_id
+    ) || matches!(event,
+        ExecutionEvent::Order(OrderEventAny::CancelDenied(event)) if event.client_order_id == client_order_id
+    ))).await.unwrap();
+
+    let ExecutionEvent::Order(denied) = denied else {
+        panic!("expected command denial")
+    };
+
+    cache.borrow_mut().update_order(&denied).unwrap();
+    manager.observe_order_event(&denied);
+    let before_expiry = request_count.load(Ordering::Relaxed);
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    let exhausted = manager.check_inflight_orders();
+    tokio::time::sleep_until(expires).await;
+    client.disconnect().await.unwrap();
+    let cached = cache.borrow().order_owned(&client_order_id).unwrap();
+
+    assert!(blocked.is_err());
+    assert!(!client.retain_unresolved_submissions());
+    assert_eq!(before_expiry, 0);
+    assert_eq!(request_count.load(Ordering::Relaxed), 0);
+    assert!(exhausted.events.is_empty());
+    assert!(exhausted.queries.is_empty());
+    assert_eq!(cached.status(), OrderStatus::Accepted);
+    assert_eq!(cached.venue_order_id(), Some(venue_order_id));
+    assert_eq!(cached.price(), Some(Price::from("50000.00")));
+    assert_eq!(cached.quantity(), Quantity::from("0.001"));
+
+    match denied {
+        OrderEventAny::ModifyDenied(event) if modify => {
+            assert_eq!(event.causation_id, Some(command_id));
+            assert_eq!(event.client_order_id, client_order_id);
+            assert_eq!(event.instrument_id, order.instrument_id());
+            assert_eq!(event.strategy_id, order.strategy_id());
+            assert_eq!(
+                event.reason,
+                "modify-order-error: Request not sent: Binance cooldown or local quota blocks admission; wait for capacity or expiry, or verify clearance and restart if expiry is unknown"
+            );
+        }
+        OrderEventAny::CancelDenied(event) if !modify => {
+            assert_eq!(event.causation_id, Some(command_id));
+            assert_eq!(event.client_order_id, client_order_id);
+            assert_eq!(event.instrument_id, order.instrument_id());
+            assert_eq!(event.strategy_id, order.strategy_id());
+            assert_eq!(
+                event.reason,
+                "cancel-order-error: Request not sent: Binance cooldown or local quota blocks admission; wait for capacity or expiry, or verify clearance and restart if expiry is unknown"
+            );
+        }
+        event => panic!("unexpected denial: {event:?}"),
+    }
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_cooldown_rejects_submit_without_late_send(#[values(429_u16, 418)] status: u16) {
+    let (addr, request_count) =
+        start_exec_test_server_with_command_responses(CommandResponses::default()).await;
+    let url = format!("http://{addr}");
+    let (mut client, mut rx, cache) = create_test_execution_client(url.clone());
+    add_test_account_to_cache(&cache, AccountId::from("BINANCE-001"));
+    client.start().unwrap();
+    client.connect().await.unwrap();
+
+    let throttle = BinanceRawSpotHttpClient::new_with_json_responses(
+        BinanceEnvironment::Live,
+        Some("test_api_key".into()),
+        Some("test_api_secret".into()),
+        Some(url.clone()),
+        None,
+        None,
+        None,
+        true,
+    )
+    .unwrap();
+
+    let blocked = throttle
+        .post_signed("cooldown", Some(&HashMap::from([("status", status)])))
+        .await;
+    let expires = tokio::time::Instant::now() + Duration::from_millis(2100);
+    let client_order_id = ClientOrderId::from("cooldown-submit-001");
+    let order = add_limit_order_to_cache(&cache, client_order_id);
+    client.submit_order(submit_order_command(&order)).unwrap();
+    let submitted = recv_until(&mut rx, |event| matches!(event,
+        ExecutionEvent::Order(OrderEventAny::Submitted(event)) if event.client_order_id == client_order_id
+    )).await;
+
+    let ExecutionEvent::Order(submitted) = submitted else {
+        panic!("expected submitted event")
+    };
+
+    cache.borrow_mut().update_order(&submitted).unwrap();
+    let rejected = tokio::time::timeout(Duration::from_millis(250), recv_until(&mut rx, |event| matches!(event,
+        ExecutionEvent::Order(OrderEventAny::Rejected(event)) if event.client_order_id == client_order_id
+    ))).await.unwrap();
+
+    let ExecutionEvent::Order(rejected @ OrderEventAny::Rejected(_)) = rejected else {
+        panic!("expected rejected event")
+    };
+
+    cache.borrow_mut().update_order(&rejected).unwrap();
+    let before_expiry = request_count.load(Ordering::Relaxed);
+    tokio::time::sleep_until(expires).await;
+    let after_expiry = request_count.load(Ordering::Relaxed);
+    let fresh = add_limit_order_to_cache(&cache, ClientOrderId::from("fresh-command-002"));
+    client.submit_order(submit_order_command(&fresh)).unwrap();
+    wait_for_command_requests(&request_count, 1).await;
+    client.disconnect().await.unwrap();
+
+    assert!(blocked.is_err());
+    assert!(!client.retain_unresolved_submissions());
+    assert_eq!(before_expiry, 0);
+    assert_eq!(after_expiry, 0);
+    assert_eq!(request_count.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        cache.borrow().order(&client_order_id).unwrap().status(),
+        OrderStatus::Rejected
+    );
+
+    let OrderEventAny::Rejected(rejected) = rejected else {
+        unreachable!()
+    };
+
+    assert_eq!(rejected.client_order_id, client_order_id);
+    assert_eq!(rejected.instrument_id, order.instrument_id());
+    assert_eq!(rejected.strategy_id, order.strategy_id());
+    assert_eq!(
+        rejected.reason,
+        "submit-order-error: Request not sent: Binance cooldown or local quota blocks admission; wait for capacity or expiry, or verify clearance and restart if expiry is unknown"
+    );
 }
 
 #[rstest]
@@ -3794,6 +4825,78 @@ async fn test_submit_order_list_denies_all_orders_when_reduce_only_is_present() 
 
 #[rstest]
 #[tokio::test]
+async fn test_cancel_all_orders_suppresses_terminal_response_replay() {
+    let addr = start_exec_test_server().await;
+    let (mut client, mut rx, cache) = create_test_execution_client(format!("http://{addr}"));
+    let account_id = AccountId::from("BINANCE-001");
+    add_test_account_to_cache(&cache, account_id);
+    let cid = ClientOrderId::from("order-1");
+    let order = OrderTestBuilder::new(OrderType::Limit)
+        .client_order_id(cid)
+        .strategy_id(test_strategy_id())
+        .instrument_id(test_instrument_id())
+        .quantity(Quantity::from("0.001"))
+        .price(Price::from("50000.00"))
+        .build();
+    let accepted = TestOrderEventStubs::accepted(&order, account_id, VenueOrderId::from("12345"));
+    cache
+        .borrow_mut()
+        .add_order(order, None, Some(*BINANCE_CLIENT_ID), false)
+        .unwrap();
+    cache.borrow_mut().update_order(&accepted).unwrap();
+    client.start().unwrap();
+    client.connect().await.unwrap();
+
+    let command = || {
+        CancelAllOrders::new(
+            test_trader_id(),
+            Some(*BINANCE_CLIENT_ID),
+            test_strategy_id(),
+            test_instrument_id(),
+            None,
+            nautilus_core::UUID4::new(),
+            UnixNanos::default(),
+            None,
+            None,
+        )
+    };
+
+    client.cancel_all_orders(command()).unwrap();
+    let event = recv_until(&mut rx, |event| matches!(event,
+        ExecutionEvent::Order(OrderEventAny::Canceled(canceled)) if canceled.client_order_id == cid
+    )).await;
+
+    let ExecutionEvent::Order(OrderEventAny::Canceled(canceled)) = event else {
+        unreachable!()
+    };
+
+    let expected = OrderCanceled::new(
+        test_trader_id(),
+        test_strategy_id(),
+        test_instrument_id(),
+        cid,
+        canceled.event_id,
+        UnixNanos::default(),
+        canceled.ts_init,
+        false,
+        Some(VenueOrderId::from("12345")),
+        Some(account_id),
+        None,
+    );
+    assert_eq!(canceled, expected);
+    client.cancel_all_orders(command()).unwrap();
+    assert_no_order_event_matching(&mut rx, |event| {
+        matches!(event,
+            OrderEventAny::Canceled(canceled) if canceled.client_order_id == cid
+        )
+    })
+    .await;
+
+    client.disconnect().await.unwrap();
+}
+
+#[rstest]
+#[tokio::test]
 async fn test_cancel_all_orders_generates_canceled_events() {
     let addr = start_exec_test_server().await;
     let base_url = format!("http://{addr}");
@@ -4097,6 +5200,89 @@ async fn test_ambiguous_submit_failure_does_not_emit_order_rejected() {
         )
     })
     .await;
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_order_rate_limit_rejection_emits_order_rejected() {
+    let (client, mut rx, cache, request_count) =
+        connected_client_with_command_responses(CommandResponses {
+            submit: CommandResponse::VenueReject {
+                code: ORDER_RATE_LIMIT_CODE,
+                msg: "Too many new orders; current limit is 100 orders per 10 SECOND.",
+            },
+            ..Default::default()
+        })
+        .await;
+
+    let client_order_id = ClientOrderId::new("order-rate-limit-test-001");
+    let order_any = add_limit_order_to_cache(&cache, client_order_id);
+
+    client
+        .submit_order(submit_order_command(&order_any))
+        .unwrap();
+
+    wait_for_command_requests(&request_count, 1).await;
+
+    let rejected = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(ExecutionEvent::Order(OrderEventAny::Rejected(event))) = rx.recv().await {
+                break event;
+            }
+        }
+    })
+    .await
+    .expect("Rate-limit rejection should emit OrderRejected immediately");
+
+    assert_eq!(rejected.client_order_id, client_order_id);
+    assert_eq!(rejected.account_id, AccountId::from("BINANCE-001"));
+    assert_eq!(
+        rejected.reason.as_str(),
+        "submit-order-error: Binance error -1015 (HTTP 429): Too many new orders; current limit is 100 orders per 10 SECOND."
+    );
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_order_list_rate_limit_rejection_emits_order_rejected_for_each_child() {
+    let (client, mut rx, cache, request_count) =
+        connected_client_with_command_responses(CommandResponses {
+            submit: CommandResponse::VenueReject {
+                code: ORDER_RATE_LIMIT_CODE,
+                msg: "Too many new orders; current limit is 100 orders per 10 SECOND.",
+            },
+            ..Default::default()
+        })
+        .await;
+
+    let orders = add_spot_oco_orders_to_cache(&cache);
+    client
+        .submit_order_list(submit_order_list_command(&orders))
+        .unwrap();
+
+    wait_for_command_requests(&request_count, 1).await;
+
+    let mut rejected = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while rejected.len() < 2 {
+            if let Some(ExecutionEvent::Order(OrderEventAny::Rejected(event))) = rx.recv().await {
+                rejected.push(event);
+            }
+        }
+    })
+    .await
+    .expect("OCO rate-limit rejection should emit OrderRejected for each child");
+
+    assert_eq!(rejected.len(), 2);
+    let ids: std::collections::BTreeSet<_> =
+        rejected.iter().map(|event| event.client_order_id).collect();
+    let expected: std::collections::BTreeSet<_> =
+        orders.iter().map(|order| order.client_order_id()).collect();
+    assert_eq!(ids, expected);
+    assert!(rejected.iter().all(|event| {
+        event.reason.as_str()
+            == "submit-order-list-error: Binance error -1015 (HTTP 429): Too many new orders; current limit is 100 orders per 10 SECOND."
+    }));
 }
 
 #[rstest]
@@ -4466,7 +5652,7 @@ async fn test_explicit_venue_modify_rejection_emits_modify_rejected() {
 
 #[rstest]
 #[tokio::test]
-async fn test_local_modify_failure_emits_modify_rejected() {
+async fn test_local_modify_failure_emits_modify_denied() {
     let (client, mut rx, cache, _request_count) =
         connected_client_with_command_responses(CommandResponses::default()).await;
 
@@ -4494,17 +5680,17 @@ async fn test_local_modify_failure_emits_modify_rejected() {
     match recv_until(&mut rx, |event| {
         matches!(
             event,
-            ExecutionEvent::Order(OrderEventAny::ModifyRejected(event))
+            ExecutionEvent::Order(OrderEventAny::ModifyDenied(event))
                 if event.client_order_id == client_order_id
         )
     })
     .await
     {
-        ExecutionEvent::Order(OrderEventAny::ModifyRejected(event)) => {
+        ExecutionEvent::Order(OrderEventAny::ModifyDenied(event)) => {
             assert_eq!(event.client_order_id, client_order_id);
             assert!(event.reason.contains("venue_order_id required"));
         }
-        other => panic!("Expected ModifyRejected event, was {other:?}"),
+        other => panic!("Expected ModifyDenied event, was {other:?}"),
     }
 }
 
@@ -5404,7 +6590,7 @@ fn test_instrument_id() -> InstrumentId {
 
 #[rstest]
 #[tokio::test]
-async fn test_tagged_lookup_failure_is_rejected_before_submission(
+async fn test_tagged_lookup_failure_is_denied_before_submission(
     #[values(false, true)] websocket: bool,
     #[values(false, true)] modify: bool,
     #[values(false, true)] invalid_response: bool,
@@ -5467,10 +6653,10 @@ async fn test_tagged_lookup_failure_is_rejected_before_submission(
     }
 
     let event = recv_until(&mut rx, |event| match event {
-        ExecutionEvent::Order(OrderEventAny::ModifyRejected(event)) => {
+        ExecutionEvent::Order(OrderEventAny::ModifyDenied(event)) => {
             modify && event.client_order_id == client_order_id
         }
-        ExecutionEvent::Order(OrderEventAny::CancelRejected(event)) => {
+        ExecutionEvent::Order(OrderEventAny::CancelDenied(event)) => {
             !modify && event.client_order_id == client_order_id
         }
         _ => false,
@@ -5481,13 +6667,13 @@ async fn test_tagged_lookup_failure_is_rejected_before_submission(
     server.abort();
 
     let (actual_id, reason) = match event {
-        ExecutionEvent::Order(OrderEventAny::ModifyRejected(event)) => {
+        ExecutionEvent::Order(OrderEventAny::ModifyDenied(event)) => {
             (event.client_order_id, event.reason)
         }
-        ExecutionEvent::Order(OrderEventAny::CancelRejected(event)) => {
+        ExecutionEvent::Order(OrderEventAny::CancelDenied(event)) => {
             (event.client_order_id, event.reason)
         }
-        _ => panic!("Expected rejection"),
+        _ => panic!("Expected denial"),
     };
 
     assert_eq!(actual_id, client_order_id);

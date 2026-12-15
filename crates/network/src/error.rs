@@ -20,7 +20,7 @@ use std::{fmt::Display, io};
 use thiserror::Error;
 
 /// Error type for send operations in network clients.
-#[derive(Clone, Error, Debug)]
+#[derive(Clone, Debug, Error)]
 pub enum SendError {
     /// The send input is invalid.
     #[error("send failed: invalid input ({0})")]
@@ -53,7 +53,7 @@ pub enum SendError {
 pub type NetworkConfigResult<T> = Result<T, NetworkConfigError>;
 
 /// A validation error for a network client configuration.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum NetworkConfigError {
     /// A field value is empty or outside its accepted range.
     Invalid { field: String, reason: String },

@@ -116,11 +116,13 @@ BENCHMARK_STATISTICS = [
 ]
 
 ALL_STATISTICS = NO_ARG_STATISTICS + PERIOD_STATISTICS + THRESHOLD_STATISTICS + BENCHMARK_STATISTICS
+
 STATISTIC_METHODS = (
     "calculate_from_positions",
     "calculate_from_realized_pnls",
     "calculate_from_returns",
 )
+
 # `PortfolioStatistic` shares the calculation surface but is the extension point for
 # user-defined statistics, not a built-in, so it stays out of the built-in inventory.
 EXPOSED_STATISTICS = sorted(
@@ -352,19 +354,20 @@ def test_portfolio_analyzer_deregister_all_statistics() -> None:
     assert analyzer.get_performance_stats_returns() == {}
 
 
-def test_portfolio_analyzer_add_return_and_stats() -> None:
+def test_portfolio_analyzer_add_position_return_and_stats() -> None:
     """
-    Test portfolio analyzer add return and stats.
+    Test portfolio statistics calculated from position returns.
     """
     analyzer = PortfolioAnalyzer()
     analyzer.register_statistic(ReturnsAverage())
 
-    analyzer.add_return(1_000_000_000, 0.01)
-    analyzer.add_return(2_000_000_000, -0.005)
+    analyzer.add_position_return(1_000_000_000, 0.01)
+    analyzer.add_position_return(2_000_000_000, -0.005)
 
     stats = analyzer.get_performance_stats_returns()
 
-    assert len(stats) > 0
+    assert stats == {"Average (Return)": pytest.approx(0.0025, abs=1e-12)}
+    assert not hasattr(analyzer, "add_return")
 
 
 def test_portfolio_analyzer_stats_are_ordered_by_name() -> None:
@@ -372,7 +375,6 @@ def test_portfolio_analyzer_stats_are_ordered_by_name() -> None:
     Test portfolio analyzer stats are ordered by name.
     """
     analyzer = PortfolioAnalyzer()
-
     for statistic in (
         ReturnsAverage(),
         ReturnsVolatility(),
@@ -385,8 +387,8 @@ def test_portfolio_analyzer_stats_are_ordered_by_name() -> None:
     ):
         analyzer.register_statistic(statistic)
 
-    analyzer.add_return(1_000_000_000, 0.01)
-    analyzer.add_return(2_000_000_000, -0.005)
+    analyzer.add_position_return(1_000_000_000, 0.01)
+    analyzer.add_position_return(2_000_000_000, -0.005)
 
     stats = analyzer.get_performance_stats_returns()
 
@@ -409,7 +411,7 @@ def test_portfolio_analyzer_reset() -> None:
     Test portfolio analyzer reset.
     """
     analyzer = PortfolioAnalyzer()
-    analyzer.add_return(1_000_000_000, 0.01)
+    analyzer.add_position_return(1_000_000_000, 0.01)
 
     analyzer.reset()
 
@@ -469,6 +471,7 @@ def test_portfolio_analyzer_trade_rejects_precision_above_float_precision(
         getattr(analyzer, method)(PositionId("P-1"), 1, pnl)
 
     assert str(exc_info.value) == (
+        f"Cannot analyze TST{precision} realized PnL for P-1: "
         f"Fixed-point precision {precision} exceeds maximum float precision 16"
     )
     assert analyzer.realized_pnls(currency) is None
@@ -592,8 +595,8 @@ def test_custom_statistic_calculates_from_returns() -> None:
     """
     analyzer = PortfolioAnalyzer()
     analyzer.register_statistic(ReturnsSum())
-    analyzer.add_return(1, 0.25)
-    analyzer.add_return(2, 0.75)
+    analyzer.add_position_return(1, 0.25)
+    analyzer.add_position_return(2, 0.75)
 
     assert analyzer.get_performance_stats_returns() == {"Returns Sum": 1.0}
 
@@ -692,7 +695,7 @@ def test_custom_statistic_calculates_from_returns_with_benchmark() -> None:
 
     analyzer = PortfolioAnalyzer()
     analyzer.register_statistic(ExcessReturn())
-    analyzer.add_return(1, 0.5)
+    analyzer.add_position_return(1, 0.5)
 
     stats = analyzer.get_performance_stats_returns_vs_benchmark({1: 0.2})
 
@@ -705,7 +708,7 @@ def test_custom_statistic_unsupported_category_contributes_no_value() -> None:
     """
     analyzer = PortfolioAnalyzer()
     analyzer.register_statistic(PositionCount())
-    analyzer.add_return(1, 0.25)
+    analyzer.add_position_return(1, 0.25)
 
     assert analyzer.get_performance_stats_returns() == {}
     assert analyzer.get_performance_stats_returns_vs_benchmark({1: 0.1}) == {}
@@ -735,7 +738,7 @@ def test_custom_statistic_replaces_statistic_with_matching_name() -> None:
     analyzer = PortfolioAnalyzer()
     analyzer.register_statistic(FirstImpl())
     analyzer.register_statistic(SecondImpl())
-    analyzer.add_return(1, 0.25)
+    analyzer.add_position_return(1, 0.25)
 
     assert analyzer.get_performance_stats_returns() == {"Shared Name": 99.0}
 
@@ -746,7 +749,7 @@ def test_custom_statistic_deregisters_by_name() -> None:
     """
     analyzer = PortfolioAnalyzer()
     analyzer.register_statistic(ReturnsSum())
-    analyzer.add_return(1, 0.25)
+    analyzer.add_position_return(1, 0.25)
 
     analyzer.deregister_statistic(ReturnsSum())
 
@@ -772,10 +775,10 @@ def test_custom_statistic_retained_across_reset() -> None:
     """
     analyzer = PortfolioAnalyzer()
     analyzer.register_statistic(ReturnsSum())
-    analyzer.add_return(1, 0.25)
+    analyzer.add_position_return(1, 0.25)
 
     analyzer.reset()
-    analyzer.add_return(2, 0.75)
+    analyzer.add_position_return(2, 0.75)
 
     assert analyzer.get_performance_stats_returns() == {"Returns Sum": 0.75}
 
@@ -792,7 +795,7 @@ def test_custom_statistic_error_does_not_block_other_statistics() -> None:
     analyzer = PortfolioAnalyzer()
     analyzer.register_statistic(Raises())
     analyzer.register_statistic(ReturnsSum())
-    analyzer.add_return(1, 0.25)
+    analyzer.add_position_return(1, 0.25)
 
     assert analyzer.get_performance_stats_returns() == {"Returns Sum": 0.25}
 
@@ -812,7 +815,7 @@ def test_custom_statistic_error_is_reported_as_unraisable() -> None:
     try:
         analyzer = PortfolioAnalyzer()
         analyzer.register_statistic(Raises())
-        analyzer.add_return(1, 0.25)
+        analyzer.add_position_return(1, 0.25)
         analyzer.get_performance_stats_returns()
     finally:
         sys.unraisablehook = original_hook
@@ -832,7 +835,7 @@ def test_custom_statistic_non_numeric_value_is_skipped() -> None:
     analyzer = PortfolioAnalyzer()
     analyzer.register_statistic(ReturnsText())
     analyzer.register_statistic(ReturnsSum())
-    analyzer.add_return(1, 0.25)
+    analyzer.add_position_return(1, 0.25)
 
     assert analyzer.get_performance_stats_returns() == {"Returns Sum": 0.25}
 
@@ -848,7 +851,7 @@ def test_custom_statistic_none_value_is_skipped() -> None:
 
     analyzer = PortfolioAnalyzer()
     analyzer.register_statistic(Undefined())
-    analyzer.add_return(1, 0.25)
+    analyzer.add_position_return(1, 0.25)
 
     assert analyzer.get_performance_stats_returns() == {}
 
@@ -865,7 +868,7 @@ def test_custom_statistic_may_reuse_a_built_in_class_name(name: str) -> None:
     cls = type(name, (PortfolioStatistic,), {"calculate_from_returns": calculate_from_returns})
     analyzer = PortfolioAnalyzer()
     analyzer.register_statistic(cls())
-    analyzer.add_return(1, 0.25)
+    analyzer.add_position_return(1, 0.25)
 
     assert analyzer.get_performance_stats_returns() == {cls().name: 7.0}
 
@@ -898,7 +901,7 @@ def test_duck_typed_statistic_without_base_class() -> None:
 
     analyzer = PortfolioAnalyzer()
     analyzer.register_statistic(Standalone())
-    analyzer.add_return(1, 0.25)
+    analyzer.add_position_return(1, 0.25)
 
     assert analyzer.get_performance_stats_returns() == {"Standalone": 0.5}
 
@@ -922,7 +925,7 @@ def test_custom_statistic_coerces_numeric_value(value: object, expected: float) 
 
     analyzer = PortfolioAnalyzer()
     analyzer.register_statistic(ReturnsValue())
-    analyzer.add_return(1, 0.25)
+    analyzer.add_position_return(1, 0.25)
 
     assert analyzer.get_performance_stats_returns() == {"Returns Value": expected}
 

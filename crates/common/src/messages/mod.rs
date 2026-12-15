@@ -20,7 +20,7 @@
 //! and system control messages.
 
 use nautilus_model::{
-    data::Data,
+    data::{CustomData, Data},
     events::{
         AccountState, OrderAcceptedBatch, OrderCanceledBatch, OrderEventAny, OrderSubmittedBatch,
     },
@@ -57,14 +57,14 @@ pub enum DataEvent {
 }
 
 /// System command variants routed to a live node.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Display)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Display)]
 pub enum SystemCommand {
     #[strum(transparent)]
     ReconnectSocket(system::ReconnectSocket),
 }
 
 /// System event variants routed to a live node.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Display)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Display)]
 pub enum SystemEvent {
     #[strum(transparent)]
     SocketState(system::SocketStateChange),
@@ -86,6 +86,8 @@ pub enum ExecutionEvent {
     Report(ExecutionReport),
     #[strum(transparent)]
     Account(AccountState),
+    /// Custom data published on the bus, such as venue account operations.
+    Data(CustomData),
 }
 
 #[cfg(test)]
@@ -111,12 +113,14 @@ mod tests {
             Ustr::from("orders"),
             UnixNanos::from(1),
         );
+
         let event = SocketStateChange::new(
             ClientId::from("BINANCE"),
             Some(Venue::from("BINANCE")),
             Ustr::from("orders"),
             SocketState::Connected,
         );
+
         let command_expected = command.to_string();
         let event_expected = event.to_string();
 
@@ -140,6 +144,7 @@ mod tests {
             UnixNanos::from(2),
             Some(UUID4::from("00000000-0000-4000-8000-000000000001")),
         )));
+
         let account = AccountState::new(
             AccountId::from("BINANCE-001"),
             AccountType::Cash,
@@ -151,6 +156,7 @@ mod tests {
             UnixNanos::from(4),
             None,
         );
+
         let cases = [
             (ExecutionEvent::Order(order.clone()), order.to_string()),
             (

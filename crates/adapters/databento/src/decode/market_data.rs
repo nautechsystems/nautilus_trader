@@ -17,7 +17,7 @@ use core::fmt::NumBuffer;
 use std::{collections::VecDeque, ffi::c_char, num::NonZeroUsize};
 
 use ahash::AHashMap;
-use databento::dbn;
+use databento::dbn::{self, MboRec};
 use nautilus_core::{DurationNanos, UnixNanos};
 use nautilus_model::{
     data::{
@@ -29,7 +29,7 @@ use nautilus_model::{
 };
 
 use super::primitives::{
-    decode_price_or_undef, decode_quantity, parse_aggressor_side, parse_book_action,
+    decode_price_field, decode_quantity, parse_aggressor_side, parse_book_action,
     parse_optional_bool, parse_order_side, parse_status_reason, parse_status_trading_event,
 };
 
@@ -104,14 +104,14 @@ pub(super) fn derive_cmbp_trade_id(
     fnv1a_mix(&mut hash, &ts_recv.to_le_bytes());
     fnv1a_mix(&mut hash, &price.to_le_bytes());
     fnv1a_mix(&mut hash, &size.to_le_bytes());
-    fnv1a_mix(&mut hash, &[side as u8]);
+    fnv1a_mix(&mut hash, &side.to_ne_bytes());
     trade_id_from_hash(hash)
 }
 
 fn trade_id_from_hash(hash: u64) -> TradeId {
     const HEX: &[u8; 16] = b"0123456789abcdef";
 
-    let mut bytes = [0u8; 16];
+    let mut bytes = [0_u8; 16];
     let mut value = hash;
     for byte in bytes.iter_mut().rev() {
         *byte = HEX[(value & 0x0f) as usize];
@@ -124,7 +124,7 @@ fn trade_id_from_hash(hash: u64) -> TradeId {
 #[inline(always)]
 #[must_use]
 pub(super) fn is_trade_msg(action: c_char) -> bool {
-    action as u8 as char == 'T'
+    action.to_ne_bytes()[0] == b'T'
 }
 
 /// Returns `true` if both bid and ask prices are defined (not `i64::MAX`).
@@ -155,7 +155,7 @@ pub fn decode_mbo_msg(
     let side = parse_order_side(msg.side);
     if is_trade_msg(msg.action) {
         if include_trades && msg.size > 0 {
-            let price = decode_price_or_undef(msg.price, price_precision);
+            let price = decode_price_field(msg.price, price_precision, instrument_id, "price")?;
             let size = decode_quantity(msg.size as u64);
             let aggressor_side = parse_aggressor_side(msg.side);
             let trade_id = TradeId::new(msg.sequence.format_into(&mut NumBuffer::new()));
@@ -189,7 +189,7 @@ pub fn decode_mbo_msg(
     }
 
     let action = parse_book_action(msg.action)?;
-    let price = decode_price_or_undef(msg.price, price_precision);
+    let price = decode_price_field(msg.price, price_precision, instrument_id, "price")?;
     let size = decode_quantity(msg.size as u64);
     let order = BookOrder::new(side, price, size, msg.order_id);
 
@@ -321,7 +321,7 @@ pub fn decode_trade_msg(
 
     let trade = TradeTick::new(
         instrument_id,
-        decode_price_or_undef(msg.price, price_precision),
+        decode_price_field(msg.price, price_precision, instrument_id, "price")?,
         decode_quantity(msg.size as u64),
         parse_aggressor_side(msg.side),
         TradeId::new(msg.sequence.format_into(&mut NumBuffer::new())),
@@ -353,8 +353,8 @@ pub fn decode_tbbo_msg(
     let maybe_quote = if has_valid_bid_ask(top_level.bid_px, top_level.ask_px) {
         Some(QuoteTick::new(
             instrument_id,
-            decode_price_or_undef(top_level.bid_px, price_precision),
-            decode_price_or_undef(top_level.ask_px, price_precision),
+            decode_price_field(top_level.bid_px, price_precision, instrument_id, "bid_px")?,
+            decode_price_field(top_level.ask_px, price_precision, instrument_id, "ask_px")?,
             decode_quantity(top_level.bid_sz as u64),
             decode_quantity(top_level.ask_sz as u64),
             ts_event,
@@ -366,7 +366,7 @@ pub fn decode_tbbo_msg(
 
     let trade = TradeTick::new(
         instrument_id,
-        decode_price_or_undef(msg.price, price_precision),
+        decode_price_field(msg.price, price_precision, instrument_id, "price")?,
         decode_quantity(msg.size as u64),
         parse_aggressor_side(msg.side),
         TradeId::new(msg.sequence.format_into(&mut NumBuffer::new())),
@@ -398,8 +398,8 @@ pub fn decode_mbp1_msg(
     let maybe_quote = if has_valid_bid_ask(top_level.bid_px, top_level.ask_px) {
         Some(QuoteTick::new(
             instrument_id,
-            decode_price_or_undef(top_level.bid_px, price_precision),
-            decode_price_or_undef(top_level.ask_px, price_precision),
+            decode_price_field(top_level.bid_px, price_precision, instrument_id, "bid_px")?,
+            decode_price_field(top_level.ask_px, price_precision, instrument_id, "ask_px")?,
             decode_quantity(top_level.bid_sz as u64),
             decode_quantity(top_level.ask_sz as u64),
             ts_event,
@@ -412,7 +412,7 @@ pub fn decode_mbp1_msg(
     let maybe_trade = if include_trades && is_trade_msg(msg.action) {
         Some(TradeTick::new(
             instrument_id,
-            decode_price_or_undef(msg.price, price_precision),
+            decode_price_field(msg.price, price_precision, instrument_id, "price")?,
             decode_quantity(msg.size as u64),
             parse_aggressor_side(msg.side),
             TradeId::new(msg.sequence.format_into(&mut NumBuffer::new())),
@@ -449,8 +449,8 @@ pub fn decode_bbo_msg(
 
     let quote = QuoteTick::new(
         instrument_id,
-        decode_price_or_undef(top_level.bid_px, price_precision),
-        decode_price_or_undef(top_level.ask_px, price_precision),
+        decode_price_field(top_level.bid_px, price_precision, instrument_id, "bid_px")?,
+        decode_price_field(top_level.ask_px, price_precision, instrument_id, "ask_px")?,
         decode_quantity(top_level.bid_sz as u64),
         decode_quantity(top_level.ask_sz as u64),
         ts_event,
@@ -475,8 +475,8 @@ pub fn decode_mbp10_msg(
 ) -> anyhow::Result<OrderBookDepth> {
     let mut bids = [BookOrder::default(); DEPTH10_LEN];
     let mut asks = [BookOrder::default(); DEPTH10_LEN];
-    let mut bid_counts = [0u32; DEPTH10_LEN];
-    let mut ask_counts = [0u32; DEPTH10_LEN];
+    let mut bid_counts = [0_u32; DEPTH10_LEN];
+    let mut ask_counts = [0_u32; DEPTH10_LEN];
 
     for (index, level) in msg.levels.iter().enumerate() {
         // Empty Databento levels carry the i64::MAX sentinel; leave NULL_ORDER
@@ -484,7 +484,12 @@ pub fn decode_mbp10_msg(
         if level.bid_px != i64::MAX {
             bids[index] = BookOrder::new(
                 OrderSide::Buy,
-                decode_price_or_undef(level.bid_px, price_precision),
+                decode_price_field(
+                    level.bid_px,
+                    price_precision,
+                    instrument_id,
+                    "levels.bid_px",
+                )?,
                 decode_quantity(level.bid_sz as u64),
                 0,
             );
@@ -493,7 +498,12 @@ pub fn decode_mbp10_msg(
         if level.ask_px != i64::MAX {
             asks[index] = BookOrder::new(
                 OrderSide::Sell,
-                decode_price_or_undef(level.ask_px, price_precision),
+                decode_price_field(
+                    level.ask_px,
+                    price_precision,
+                    instrument_id,
+                    "levels.ask_px",
+                )?,
                 decode_quantity(level.ask_sz as u64),
                 0,
             );
@@ -543,8 +553,8 @@ pub fn decode_cmbp1_msg(
     let maybe_quote = if has_valid_bid_ask(top_level.bid_px, top_level.ask_px) {
         Some(QuoteTick::new(
             instrument_id,
-            decode_price_or_undef(top_level.bid_px, price_precision),
-            decode_price_or_undef(top_level.ask_px, price_precision),
+            decode_price_field(top_level.bid_px, price_precision, instrument_id, "bid_px")?,
+            decode_price_field(top_level.ask_px, price_precision, instrument_id, "ask_px")?,
             decode_quantity(top_level.bid_sz as u64),
             decode_quantity(top_level.ask_sz as u64),
             ts_event,
@@ -566,7 +576,7 @@ pub fn decode_cmbp1_msg(
         );
         Some(TradeTick::new(
             instrument_id,
-            decode_price_or_undef(msg.price, price_precision),
+            decode_price_field(msg.price, price_precision, instrument_id, "price")?,
             decode_quantity(msg.size as u64),
             parse_aggressor_side(msg.side),
             trade_id,
@@ -603,8 +613,8 @@ pub fn decode_cbbo_msg(
 
     let quote = QuoteTick::new(
         instrument_id,
-        decode_price_or_undef(top_level.bid_px, price_precision),
-        decode_price_or_undef(top_level.ask_px, price_precision),
+        decode_price_field(top_level.bid_px, price_precision, instrument_id, "bid_px")?,
+        decode_price_field(top_level.ask_px, price_precision, instrument_id, "ask_px")?,
         decode_quantity(top_level.bid_sz as u64),
         decode_quantity(top_level.ask_sz as u64),
         ts_event,
@@ -633,7 +643,7 @@ pub fn decode_tcbbo_msg(
     let trade = maybe_trade.ok_or_else(|| {
         anyhow::anyhow!(
             "Invalid `TcbboMsg`: expected trade action, was {}",
-            msg.action as u8 as char
+            char::from(msg.action.to_ne_bytes()[0])
         )
     })?;
 
@@ -732,10 +742,10 @@ pub fn decode_ohlcv_msg(
 
     let bar = Bar::new(
         bar_type,
-        decode_price_or_undef(msg.open, price_precision),
-        decode_price_or_undef(msg.high, price_precision),
-        decode_price_or_undef(msg.low, price_precision),
-        decode_price_or_undef(msg.close, price_precision),
+        decode_price_field(msg.open, price_precision, instrument_id, "open")?,
+        decode_price_field(msg.high, price_precision, instrument_id, "high")?,
+        decode_price_field(msg.low, price_precision, instrument_id, "low")?,
+        decode_price_field(msg.close, price_precision, instrument_id, "close")?,
         decode_quantity(msg.volume),
         ts_event,
         ts_init,

@@ -19,7 +19,7 @@
 //! Arrow serialization implementation. Each concrete instrument type implements its own schema
 //! with all fields as columns (wide schema approach), matching the Python implementation.
 
-use std::{any::type_name, borrow::Borrow, collections::HashMap, fmt, str::FromStr};
+use std::{any::type_name, collections::HashMap, fmt, str::FromStr};
 
 use arrow::{
     array::{Array, StringArray},
@@ -27,6 +27,7 @@ use arrow::{
     error::ArrowError,
     record_batch::RecordBatch,
 };
+use nautilus_core::Params;
 use nautilus_model::{
     instruments::{
         Instrument, InstrumentAny, betting::BettingInstrument, binary_option::BinaryOption,
@@ -38,7 +39,7 @@ use nautilus_model::{
         option_contract::OptionContract, option_spread::OptionSpread,
         perpetual_contract::PerpetualContract, tokenized_asset::TokenizedAsset,
     },
-    types::{Currency, Price, Quantity},
+    types::{Currency, Money},
 };
 
 #[allow(unused)]
@@ -68,11 +69,14 @@ pub mod tokenized_asset;
 
 // Columns added after the original schemas are read by name and yield `None` when absent,
 // so fragments written before the column existed decode exactly as they did previously.
-pub(crate) fn optional_quantity_value(
-    values: Option<&StringArray>,
+pub(crate) fn optional_str_value<'a, A>(
+    values: Option<&'a A>,
     field: &'static str,
     row: usize,
-) -> Result<Option<Quantity>, EncodingError> {
+) -> Result<Option<&'a str>, EncodingError>
+where
+    A: Array + ?Sized,
+{
     let Some(column) = values else {
         return Ok(None);
     };
@@ -81,27 +85,45 @@ pub(crate) fn optional_quantity_value(
         return Ok(None);
     }
 
-    Quantity::from_str(column.value(row))
-        .map(Some)
-        .map_err(|e| EncodingError::ParseError(field, format!("row {row}: {e}")))
+    column
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .map(|column| Some(column.value(row)))
+        .ok_or_else(|| EncodingError::ParseError(field, format!("row {row}: invalid type")))
 }
 
-pub(crate) fn optional_price_value(
-    values: Option<&StringArray>,
+pub(crate) fn optional_parsed_value<T, A>(
+    values: Option<&A>,
     field: &'static str,
     row: usize,
-) -> Result<Option<Price>, EncodingError> {
-    let Some(column) = values else {
-        return Ok(None);
-    };
+) -> Result<Option<T>, EncodingError>
+where
+    T: FromStr,
+    T::Err: fmt::Display,
+    A: Array + ?Sized,
+{
+    optional_str_value(values, field, row)?
+        .map(|value| {
+            T::from_str(value)
+                .map_err(|e| EncodingError::ParseError(field, format!("row {row}: {e}")))
+        })
+        .transpose()
+}
 
-    if column.is_null(row) {
-        return Ok(None);
-    }
-
-    Price::from_str(column.value(row))
-        .map(Some)
-        .map_err(|e| EncodingError::ParseError(field, format!("row {row}: {e}")))
+pub(crate) fn optional_money_value<A>(
+    values: Option<&A>,
+    field: &'static str,
+    row: usize,
+) -> Result<Option<Money>, EncodingError>
+where
+    A: Array + ?Sized,
+{
+    optional_str_value(values, field, row)?
+        .map(|value| {
+            Money::from_str_exact(value)
+                .map_err(|e| EncodingError::ParseError(field, format!("row {row}: {e}")))
+        })
+        .transpose()
 }
 
 // Errors on empty/whitespace codes so corrupted rows surface as ParseError,
@@ -126,6 +148,33 @@ pub(crate) fn decode_currency(
         trimmed,
         Some(context),
     ))
+}
+
+pub(crate) fn encode_info(info: Option<&Params>) -> Result<Option<String>, ArrowError> {
+    info.map(|info| {
+        serde_json::to_string(info).map_err(|e| {
+            ArrowError::InvalidArgumentError(format!("Failed to serialize info dict to JSON: {e}"))
+        })
+    })
+    .transpose()
+}
+
+pub(crate) fn decode_info(
+    values: &StringArray,
+    row: usize,
+) -> Result<Option<Params>, EncodingError> {
+    if values.is_null(row) {
+        return Ok(None);
+    }
+
+    serde_json::from_str(values.value(row))
+        .map(Some)
+        .map_err(|e| {
+            EncodingError::ParseError(
+                "info",
+                format!("row {row}: failed to deserialize JSON: {e}"),
+            )
+        })
 }
 
 const INSTRUMENT_VALIDATION_FIELD: &str = "instrument";
@@ -211,305 +260,52 @@ impl EncodeToRecordBatch for InstrumentAny {
     where
         T: std::borrow::Borrow<Self>,
     {
-        if data.is_empty() {
+        let Some(first) = data.first() else {
             return Err(ArrowError::InvalidArgumentError(
                 "Cannot encode empty instrument batch".to_string(),
             ));
-        }
+        };
 
-        let mut by_type: HashMap<String, Vec<&Self>> = HashMap::new();
-
-        for instrument in data.iter().map(Borrow::borrow) {
-            let type_name = match instrument {
-                Self::Cfd(_) => "Cfd",
-                Self::Commodity(_) => "Commodity",
-                Self::CurrencyPair(_) => "CurrencyPair",
-                Self::Equity(_) => "Equity",
-                Self::CryptoFuture(_) => "CryptoFuture",
-                Self::CryptoFuturesSpread(_) => "CryptoFuturesSpread",
-                Self::CryptoPerpetual(_) => "CryptoPerpetual",
-                Self::CryptoOption(_) => "CryptoOption",
-                Self::CryptoOptionSpread(_) => "CryptoOptionSpread",
-                Self::FuturesContract(_) => "FuturesContract",
-                Self::FuturesSpread(_) => "FuturesSpread",
-                Self::IndexInstrument(_) => "IndexInstrument",
-                Self::OptionContract(_) => "OptionContract",
-                Self::OptionSpread(_) => "OptionSpread",
-                Self::BinaryOption(_) => "BinaryOption",
-                Self::Betting(_) => "BettingInstrument",
-                Self::PerpetualContract(_) => "PerpetualContract",
-                Self::TokenizedAsset(_) => "TokenizedAsset",
+        // Encodes the batch as the first row's variant, rejecting any row of another variant
+        macro_rules! encode_variants {
+            ($($variant:ident => $instrument:ty),+ $(,)?) => {
+                match first.borrow() {
+                    $(Self::$variant(_) => {
+                        let instruments = data
+                            .iter()
+                            .map(|instrument| match instrument.borrow() {
+                                Self::$variant(instrument) => Ok(instrument),
+                                _ => Err(ArrowError::InvalidArgumentError(
+                                    "Cannot encode mixed instrument types in a single batch. Use separate batches for each type.".to_string(),
+                                )),
+                            })
+                            .collect::<Result<Vec<_>, _>>()?;
+                        <$instrument>::encode_batch(metadata, &instruments)
+                    })+
+                }
             };
-            by_type
-                .entry(type_name.to_string())
-                .or_default()
-                .push(instrument);
         }
 
-        if by_type.len() > 1 {
-            return Err(ArrowError::InvalidArgumentError(
-                "Cannot encode mixed instrument types in a single batch. Use separate batches for each type.".to_string(),
-            ));
-        }
-
-        let (type_name, instruments) = by_type.iter().next().unwrap();
-        match type_name.as_str() {
-            "Cfd" => {
-                let cfds: Vec<_> = instruments
-                    .iter()
-                    .map(|i| {
-                        if let Self::Cfd(c) = i {
-                            c
-                        } else {
-                            unreachable!()
-                        }
-                    })
-                    .cloned()
-                    .collect();
-                Cfd::encode_batch(metadata, &cfds)
-            }
-            "Commodity" => {
-                let commodities: Vec<_> = instruments
-                    .iter()
-                    .map(|i| {
-                        if let Self::Commodity(c) = i {
-                            c
-                        } else {
-                            unreachable!()
-                        }
-                    })
-                    .cloned()
-                    .collect();
-                Commodity::encode_batch(metadata, &commodities)
-            }
-            "BettingInstrument" => {
-                let betting: Vec<_> = instruments
-                    .iter()
-                    .map(|i| {
-                        if let Self::Betting(b) = i {
-                            b
-                        } else {
-                            unreachable!()
-                        }
-                    })
-                    .cloned()
-                    .collect();
-                BettingInstrument::encode_batch(metadata, &betting)
-            }
-            "BinaryOption" => {
-                let binary_options: Vec<_> = instruments
-                    .iter()
-                    .map(|i| {
-                        if let Self::BinaryOption(bo) = i {
-                            bo
-                        } else {
-                            unreachable!()
-                        }
-                    })
-                    .cloned()
-                    .collect();
-                BinaryOption::encode_batch(metadata, &binary_options)
-            }
-            "CryptoFuture" => {
-                let crypto_futures: Vec<_> = instruments
-                    .iter()
-                    .map(|i| {
-                        if let Self::CryptoFuture(cf) = i {
-                            cf
-                        } else {
-                            unreachable!()
-                        }
-                    })
-                    .cloned()
-                    .collect();
-                CryptoFuture::encode_batch(metadata, &crypto_futures)
-            }
-            "CryptoFuturesSpread" => {
-                let spreads: Vec<_> = instruments
-                    .iter()
-                    .map(|i| {
-                        if let Self::CryptoFuturesSpread(cfs) = i {
-                            cfs
-                        } else {
-                            unreachable!()
-                        }
-                    })
-                    .cloned()
-                    .collect();
-                CryptoFuturesSpread::encode_batch(metadata, &spreads)
-            }
-            "CryptoOption" => {
-                let crypto_options: Vec<_> = instruments
-                    .iter()
-                    .map(|i| {
-                        if let Self::CryptoOption(co) = i {
-                            co
-                        } else {
-                            unreachable!()
-                        }
-                    })
-                    .cloned()
-                    .collect();
-                CryptoOption::encode_batch(metadata, &crypto_options)
-            }
-            "CryptoOptionSpread" => {
-                let spreads: Vec<_> = instruments
-                    .iter()
-                    .map(|i| {
-                        if let Self::CryptoOptionSpread(cos) = i {
-                            cos
-                        } else {
-                            unreachable!()
-                        }
-                    })
-                    .cloned()
-                    .collect();
-                CryptoOptionSpread::encode_batch(metadata, &spreads)
-            }
-            "CryptoPerpetual" => {
-                let crypto_perps: Vec<_> = instruments
-                    .iter()
-                    .map(|i| {
-                        if let Self::CryptoPerpetual(cp) = i {
-                            cp
-                        } else {
-                            unreachable!()
-                        }
-                    })
-                    .cloned()
-                    .collect();
-                CryptoPerpetual::encode_batch(metadata, &crypto_perps)
-            }
-            "CurrencyPair" => {
-                let currency_pairs: Vec<_> = instruments
-                    .iter()
-                    .map(|i| {
-                        if let Self::CurrencyPair(cp) = i {
-                            cp
-                        } else {
-                            unreachable!()
-                        }
-                    })
-                    .cloned()
-                    .collect();
-                CurrencyPair::encode_batch(metadata, &currency_pairs)
-            }
-            "Equity" => {
-                let equities: Vec<_> = instruments
-                    .iter()
-                    .map(|i| {
-                        if let Self::Equity(e) = i {
-                            e
-                        } else {
-                            unreachable!()
-                        }
-                    })
-                    .cloned()
-                    .collect();
-                Equity::encode_batch(metadata, &equities)
-            }
-            "FuturesContract" => {
-                let futures_contracts: Vec<_> = instruments
-                    .iter()
-                    .map(|i| {
-                        if let Self::FuturesContract(fc) = i {
-                            fc
-                        } else {
-                            unreachable!()
-                        }
-                    })
-                    .cloned()
-                    .collect();
-                FuturesContract::encode_batch(metadata, &futures_contracts)
-            }
-            "FuturesSpread" => {
-                let futures_spreads: Vec<_> = instruments
-                    .iter()
-                    .map(|i| {
-                        if let Self::FuturesSpread(fs) = i {
-                            fs
-                        } else {
-                            unreachable!()
-                        }
-                    })
-                    .cloned()
-                    .collect();
-                FuturesSpread::encode_batch(metadata, &futures_spreads)
-            }
-            "IndexInstrument" => {
-                let index_instruments: Vec<_> = instruments
-                    .iter()
-                    .map(|i| {
-                        if let Self::IndexInstrument(ii) = i {
-                            ii
-                        } else {
-                            unreachable!()
-                        }
-                    })
-                    .cloned()
-                    .collect();
-                IndexInstrument::encode_batch(metadata, &index_instruments)
-            }
-            "OptionContract" => {
-                let option_contracts: Vec<_> = instruments
-                    .iter()
-                    .map(|i| {
-                        if let Self::OptionContract(oc) = i {
-                            oc
-                        } else {
-                            unreachable!()
-                        }
-                    })
-                    .cloned()
-                    .collect();
-                OptionContract::encode_batch(metadata, &option_contracts)
-            }
-            "OptionSpread" => {
-                let option_spreads: Vec<_> = instruments
-                    .iter()
-                    .map(|i| {
-                        if let Self::OptionSpread(os) = i {
-                            os
-                        } else {
-                            unreachable!()
-                        }
-                    })
-                    .cloned()
-                    .collect();
-                OptionSpread::encode_batch(metadata, &option_spreads)
-            }
-            "PerpetualContract" => {
-                let perpetual_contracts: Vec<_> = instruments
-                    .iter()
-                    .map(|i| {
-                        if let Self::PerpetualContract(pc) = i {
-                            pc
-                        } else {
-                            unreachable!()
-                        }
-                    })
-                    .cloned()
-                    .collect();
-                PerpetualContract::encode_batch(metadata, &perpetual_contracts)
-            }
-            "TokenizedAsset" => {
-                let tokenized_assets: Vec<_> = instruments
-                    .iter()
-                    .map(|i| {
-                        if let Self::TokenizedAsset(ta) = i {
-                            ta
-                        } else {
-                            unreachable!()
-                        }
-                    })
-                    .cloned()
-                    .collect();
-                TokenizedAsset::encode_batch(metadata, &tokenized_assets)
-            }
-            _ => Err(ArrowError::InvalidArgumentError(format!(
-                "Instrument type {type_name} serialization not yet implemented"
-            ))),
-        }
+        encode_variants!(
+            Betting => BettingInstrument,
+            BinaryOption => BinaryOption,
+            Cfd => Cfd,
+            Commodity => Commodity,
+            CryptoFuture => CryptoFuture,
+            CryptoFuturesSpread => CryptoFuturesSpread,
+            CryptoOption => CryptoOption,
+            CryptoOptionSpread => CryptoOptionSpread,
+            CryptoPerpetual => CryptoPerpetual,
+            CurrencyPair => CurrencyPair,
+            Equity => Equity,
+            FuturesContract => FuturesContract,
+            FuturesSpread => FuturesSpread,
+            IndexInstrument => IndexInstrument,
+            OptionContract => OptionContract,
+            OptionSpread => OptionSpread,
+            PerpetualContract => PerpetualContract,
+            TokenizedAsset => TokenizedAsset,
+        )
     }
 
     fn metadata(&self) -> HashMap<String, String> {
@@ -518,30 +314,35 @@ impl EncodeToRecordBatch for InstrumentAny {
             KEY_INSTRUMENT_ID.to_string(),
             Instrument::id(self).to_string(),
         );
-
-        let type_name = match self {
-            Self::Cfd(_) => "Cfd",
-            Self::Commodity(_) => "Commodity",
-            Self::CurrencyPair(_) => "CurrencyPair",
-            Self::Equity(_) => "Equity",
-            Self::CryptoFuture(_) => "CryptoFuture",
-            Self::CryptoFuturesSpread(_) => "CryptoFuturesSpread",
-            Self::CryptoPerpetual(_) => "CryptoPerpetual",
-            Self::CryptoOption(_) => "CryptoOption",
-            Self::CryptoOptionSpread(_) => "CryptoOptionSpread",
-            Self::FuturesContract(_) => "FuturesContract",
-            Self::FuturesSpread(_) => "FuturesSpread",
-            Self::IndexInstrument(_) => "IndexInstrument",
-            Self::OptionContract(_) => "OptionContract",
-            Self::OptionSpread(_) => "OptionSpread",
-            Self::BinaryOption(_) => "BinaryOption",
-            Self::Betting(_) => "BettingInstrument",
-            Self::PerpetualContract(_) => "PerpetualContract",
-            Self::TokenizedAsset(_) => "TokenizedAsset",
-        };
-
-        metadata.insert(KEY_TYPE_NAME.to_string(), type_name.to_string());
+        metadata.insert(
+            KEY_TYPE_NAME.to_string(),
+            instrument_type_name(self).to_string(),
+        );
         metadata
+    }
+}
+
+// Persisted as the catalog `type_name` metadata, so each name must stay stable
+pub(crate) fn instrument_type_name(instrument: &InstrumentAny) -> &'static str {
+    match instrument {
+        InstrumentAny::Betting(_) => "BettingInstrument",
+        InstrumentAny::BinaryOption(_) => "BinaryOption",
+        InstrumentAny::Cfd(_) => "Cfd",
+        InstrumentAny::Commodity(_) => "Commodity",
+        InstrumentAny::CryptoFuture(_) => "CryptoFuture",
+        InstrumentAny::CryptoFuturesSpread(_) => "CryptoFuturesSpread",
+        InstrumentAny::CryptoOption(_) => "CryptoOption",
+        InstrumentAny::CryptoOptionSpread(_) => "CryptoOptionSpread",
+        InstrumentAny::CryptoPerpetual(_) => "CryptoPerpetual",
+        InstrumentAny::CurrencyPair(_) => "CurrencyPair",
+        InstrumentAny::Equity(_) => "Equity",
+        InstrumentAny::FuturesContract(_) => "FuturesContract",
+        InstrumentAny::FuturesSpread(_) => "FuturesSpread",
+        InstrumentAny::IndexInstrument(_) => "IndexInstrument",
+        InstrumentAny::OptionContract(_) => "OptionContract",
+        InstrumentAny::OptionSpread(_) => "OptionSpread",
+        InstrumentAny::PerpetualContract(_) => "PerpetualContract",
+        InstrumentAny::TokenizedAsset(_) => "TokenizedAsset",
     }
 }
 
@@ -700,7 +501,7 @@ mod tests {
 
     use arrow::{
         array::{Array, ArrayRef, StringArray, UInt8Array},
-        datatypes::DataType,
+        datatypes::{DataType, Field},
     };
     use nautilus_core::{Params, UnixNanos};
     use nautilus_model::{
@@ -714,6 +515,10 @@ mod tests {
                 crypto_futures_spread_btc_deribit, crypto_option_btc_deribit,
                 crypto_option_spread_btc_deribit, crypto_perpetual_ethusdt, currency_pair_ethusdt,
                 equity_aapl, perpetual_contract_eurusd, tokenized_asset_aaplx,
+            },
+            tick_scheme::{
+                FixedTickScheme, TickScheme, TieredTickScheme, get_tick_scheme,
+                register_tick_scheme,
             },
         },
         types::{Currency, Money, Price, Quantity},
@@ -731,6 +536,41 @@ mod tests {
         let schema = InstrumentAny::get_schema(Some(metadata));
         assert!(schema.fields().len() >= 20);
         assert_eq!(schema.field(0).name(), "id");
+    }
+
+    #[rstest]
+    fn test_encode_batch_rejects_empty_batch() {
+        let instruments: Vec<InstrumentAny> = Vec::new();
+
+        let error = InstrumentAny::encode_batch(&HashMap::new(), &instruments).unwrap_err();
+
+        assert!(matches!(
+            error,
+            ArrowError::InvalidArgumentError(ref message)
+                if message == "Cannot encode empty instrument batch"
+        ));
+    }
+
+    #[rstest]
+    #[case::second_row(vec![
+        InstrumentAny::CurrencyPair(currency_pair_ethusdt()),
+        InstrumentAny::Equity(equity_aapl()),
+    ])]
+    #[case::last_row(vec![
+        InstrumentAny::Equity(equity_aapl()),
+        InstrumentAny::Equity(equity_aapl()),
+        InstrumentAny::Cfd(cfd_gold()),
+    ])]
+    fn test_encode_batch_rejects_mixed_instrument_types(#[case] instruments: Vec<InstrumentAny>) {
+        let metadata = instruments[0].metadata();
+
+        let error = InstrumentAny::encode_batch(&metadata, &instruments).unwrap_err();
+
+        assert!(matches!(
+            error,
+            ArrowError::InvalidArgumentError(ref message)
+                if message == "Cannot encode mixed instrument types in a single batch. Use separate batches for each type."
+        ));
     }
 
     #[rstest]
@@ -877,6 +717,222 @@ mod tests {
         assert_eq!(decoded[0].id(), instrument.id());
         assert_eq!(decoded[0].max_notional(), Some(maximum));
         assert_eq!(decoded[0].min_notional(), Some(minimum));
+    }
+
+    // Distinct values in every optional field make a swapped or dropped decoder column fail
+    #[rstest]
+    #[case::betting(InstrumentAny::Betting(nautilus_model::instruments::stubs::betting()))]
+    #[case::binary_option(InstrumentAny::BinaryOption(
+        nautilus_model::instruments::stubs::binary_option()
+    ))]
+    #[case::cfd(InstrumentAny::Cfd(nautilus_model::instruments::stubs::cfd_gold()))]
+    #[case::commodity(InstrumentAny::Commodity(
+        nautilus_model::instruments::stubs::commodity_gold()
+    ))]
+    #[case::crypto_future(InstrumentAny::CryptoFuture(
+        nautilus_model::instruments::stubs::crypto_future_btcusdt(
+            2,
+            6,
+            Price::from("0.01"),
+            Quantity::from("0.000001"),
+        )
+    ))]
+    #[case::crypto_futures_spread(InstrumentAny::CryptoFuturesSpread(
+        nautilus_model::instruments::stubs::crypto_futures_spread_btc_deribit()
+    ))]
+    #[case::crypto_option(InstrumentAny::CryptoOption(
+        nautilus_model::instruments::stubs::crypto_option_btc_deribit(
+            3,
+            1,
+            Price::from("0.001"),
+            Quantity::from("0.1"),
+        )
+    ))]
+    #[case::crypto_option_spread(InstrumentAny::CryptoOptionSpread(
+        nautilus_model::instruments::stubs::crypto_option_spread_btc_deribit()
+    ))]
+    #[case::crypto_perpetual(InstrumentAny::CryptoPerpetual(
+        nautilus_model::instruments::stubs::crypto_perpetual_ethusdt()
+    ))]
+    #[case::currency_pair(InstrumentAny::CurrencyPair(
+        nautilus_model::instruments::stubs::currency_pair_btcusdt()
+    ))]
+    #[case::equity(InstrumentAny::Equity(nautilus_model::instruments::stubs::equity_aapl()))]
+    #[case::futures_contract(InstrumentAny::FuturesContract(
+        nautilus_model::instruments::stubs::futures_contract_es(None, None)
+    ))]
+    #[case::futures_spread(InstrumentAny::FuturesSpread(
+        nautilus_model::instruments::stubs::futures_spread_es()
+    ))]
+    #[case::index_instrument(InstrumentAny::IndexInstrument(
+        nautilus_model::instruments::stubs::index_instrument_spx()
+    ))]
+    #[case::option_contract(InstrumentAny::OptionContract(
+        nautilus_model::instruments::stubs::option_contract_appl()
+    ))]
+    #[case::option_spread(InstrumentAny::OptionSpread(
+        nautilus_model::instruments::stubs::option_spread()
+    ))]
+    #[case::perpetual_contract(InstrumentAny::PerpetualContract(
+        nautilus_model::instruments::stubs::perpetual_contract_eurusd()
+    ))]
+    #[case::tokenized_asset(InstrumentAny::TokenizedAsset(
+        nautilus_model::instruments::stubs::tokenized_asset_aaplx()
+    ))]
+    fn test_instrument_optional_fields_round_trip(#[case] instrument: InstrumentAny) {
+        let price_increment = instrument.price_increment();
+        let size_increment = instrument.size_increment();
+        let price =
+            |multiple| Price::from_raw(price_increment.raw() * multiple, price_increment.precision);
+
+        let quantity = |multiple| {
+            Quantity::from_raw(size_increment.raw() * multiple, size_increment.precision)
+        };
+
+        let values = [
+            ("lot_size", serde_json::to_value(quantity(5)).unwrap()),
+            (
+                "max_quantity",
+                serde_json::to_value(quantity(1_000)).unwrap(),
+            ),
+            ("min_quantity", serde_json::to_value(quantity(2)).unwrap()),
+            ("max_price", serde_json::to_value(price(1_000)).unwrap()),
+            ("min_price", serde_json::to_value(price(2)).unwrap()),
+            ("info", serde_json::json!({"source": "round-trip"})),
+        ];
+
+        let mut encoded = serde_json::to_value(instrument).unwrap();
+        let fields = encoded
+            .as_object_mut()
+            .unwrap()
+            .values_mut()
+            .next()
+            .unwrap();
+        let mut keys = Vec::new();
+
+        for (key, value) in values {
+            if fields.get(key).is_some() {
+                fields[key] = value;
+                keys.push(key);
+            }
+        }
+
+        if let Some(base_currency) = fields.get_mut("base_currency") {
+            if base_currency.is_null() {
+                *base_currency = serde_json::to_value(Currency::EUR()).unwrap();
+            }
+
+            keys.push("base_currency");
+        }
+
+        let instrument: InstrumentAny = serde_json::from_value(encoded).unwrap();
+        let metadata = instrument.metadata();
+        let batch =
+            InstrumentAny::encode_batch(&metadata, std::slice::from_ref(&instrument)).unwrap();
+        let decoded = decode_instrument_any_batch(&metadata, &batch).unwrap();
+        let expected = serde_json::to_value(&instrument).unwrap();
+        let actual = serde_json::to_value(&decoded[0]).unwrap();
+        let expected_fields = expected.as_object().unwrap().values().next().unwrap();
+        let actual_fields = actual.as_object().unwrap().values().next().unwrap();
+
+        for key in keys {
+            assert_eq!(actual_fields[key], expected_fields[key], "field {key}");
+        }
+    }
+
+    #[rstest]
+    #[case::info(
+        InstrumentAny::Cfd(cfd_gold()),
+        "info",
+        "INVALID",
+        format!(
+            "row 0: failed to deserialize JSON: {}",
+            serde_json::from_str::<Params>("INVALID").unwrap_err()
+        )
+    )]
+    #[case::max_notional(
+        InstrumentAny::Cfd(cfd_gold()),
+        "max_notional",
+        "INVALID",
+        format!("row 0: {}", Money::from_str_exact("INVALID").unwrap_err())
+    )]
+    #[case::max_quantity(
+        InstrumentAny::Cfd(cfd_gold()),
+        "max_quantity",
+        "INVALID",
+        format!("row 0: {}", Quantity::from_str("INVALID").unwrap_err())
+    )]
+    #[case::cfd_base_currency(
+        InstrumentAny::Cfd(cfd_gold()),
+        "base_currency",
+        " ",
+        "row 0: empty currency code".to_string()
+    )]
+    #[case::perpetual_contract_base_currency(
+        InstrumentAny::PerpetualContract(perpetual_contract_eurusd()),
+        "base_currency",
+        " ",
+        "row 0: empty currency code".to_string()
+    )]
+    fn test_decode_optional_value_parse_error(
+        #[case] instrument: InstrumentAny,
+        #[case] column: &'static str,
+        #[case] value: &str,
+        #[case] expected: String,
+    ) {
+        let metadata = instrument.metadata();
+        let batch =
+            InstrumentAny::encode_batch(&metadata, std::slice::from_ref(&instrument)).unwrap();
+        let batch = batch_with_column(&batch, column, Arc::new(StringArray::from(vec![value])));
+
+        let error = decode_instrument_any_batch(&metadata, &batch).unwrap_err();
+
+        assert!(
+            matches!(
+                &error,
+                EncodingError::ParseError(field, detail) if *field == column && *detail == expected
+            ),
+            "{error:?}",
+        );
+    }
+
+    // Each decoder reports the first bad field in its own per-row decode order
+    #[rstest]
+    #[case::cfd(
+        InstrumentAny::Cfd(cfd_gold()),
+        "max_notional",
+        format!("row 0: {}", Money::from_str_exact("INVALID").unwrap_err())
+    )]
+    #[case::betting(
+        InstrumentAny::Betting(betting()),
+        "info",
+        format!(
+            "row 0: failed to deserialize JSON: {}",
+            serde_json::from_str::<Params>("INVALID").unwrap_err()
+        )
+    )]
+    fn test_decode_reports_first_invalid_field_in_row(
+        #[case] instrument: InstrumentAny,
+        #[case] expected_field: &'static str,
+        #[case] expected_detail: String,
+    ) {
+        let metadata = instrument.metadata();
+        let batch =
+            InstrumentAny::encode_batch(&metadata, std::slice::from_ref(&instrument)).unwrap();
+        let invalid: ArrayRef = Arc::new(StringArray::from(vec!["INVALID"]));
+        let batch = batch_with_column(&batch, "max_notional", Arc::clone(&invalid));
+        let batch = batch_with_column(&batch, "info", invalid);
+
+        let error = decode_instrument_any_batch(&metadata, &batch).unwrap_err();
+
+        assert!(
+            matches!(
+                &error,
+                EncodingError::ParseError(field, detail)
+                    if *field == expected_field && *detail == expected_detail
+            ),
+            "{error:?}",
+        );
     }
 
     #[rstest]
@@ -1100,7 +1156,9 @@ mod tests {
             .underlying(Ustr::from("AAPL"))
             .option_kind(OptionKind::Call)
             .strike_price(Price::from("100.00"))
-            .currency(Currency::from("USD"))
+            .quote_currency(Currency::from("USD"))
+            .settlement_currency(Currency::from("USD"))
+            .strike_currency(Currency::from("USD"))
             .activation_ns(1.into())
             .expiration_ns(2.into())
             .price_precision(2)
@@ -1192,6 +1250,159 @@ mod tests {
         assert_eq!(decoded[0].event_id, None);
     }
 
+    #[rstest]
+    #[case::fixed("BINARY_CODEC_FIXED", TickScheme::Fixed(FixedTickScheme::new(Price::from("0.0020")).unwrap()))]
+    #[case::tiered("BINARY_CODEC_TIERED", TickScheme::Tiered(TieredTickScheme::from_ticks(vec![Price::from("0.000000001"), Price::from("0.123456789"), Price::from("0.999999999")], 9).unwrap()))]
+    #[case::betfair("BETFAIR", TickScheme::Betfair)]
+    #[case::crypto("CRYPTO_0_01", TickScheme::Crypto)]
+    #[case::significant_figures("SIGNIFICANT_FIGURES_5", TickScheme::SignificantFigures)]
+    fn test_binary_option_tick_scheme_definition_restores_missing_scheme(
+        #[case] name: &str,
+        #[case] scheme: TickScheme,
+    ) {
+        if get_tick_scheme(name).is_none() {
+            register_tick_scheme(name, scheme.clone()).unwrap();
+        }
+
+        let mut option = nautilus_model::instruments::stubs::binary_option();
+        option.tick_scheme = Some(Ustr::from(name));
+        let metadata = option.metadata();
+        let batch = BinaryOption::encode_batch(&metadata, &[option.clone()]).unwrap();
+        let restored_name = format!("{name}_RESTORED");
+        let mut columns = batch.columns().to_vec();
+        columns[batch.schema().index_of("tick_scheme").unwrap()] =
+            Arc::new(StringArray::from(vec![restored_name.as_str()]));
+        let batch = RecordBatch::try_new(batch.schema(), columns).unwrap();
+        assert_eq!(get_tick_scheme(&restored_name), None);
+
+        let decoded = binary_option::decode_binary_option_batch(&metadata, &batch).unwrap();
+        let repeated = binary_option::decode_binary_option_batch(&metadata, &batch).unwrap();
+        option.tick_scheme = Some(Ustr::from(restored_name.as_str()));
+
+        assert_eq!(
+            serde_json::to_value(&decoded).unwrap(),
+            serde_json::to_value([&option]).unwrap()
+        );
+        assert_eq!(
+            serde_json::to_value(&repeated).unwrap(),
+            serde_json::to_value([&option]).unwrap()
+        );
+        assert_eq!(get_tick_scheme(&restored_name), Some(scheme));
+    }
+
+    #[rstest]
+    #[case::missing_builtin(false, "BETFAIR")]
+    #[case::null_builtin(true, "BETFAIR")]
+    #[case::missing_custom(false, "BINARY_CODEC_LEGACY_REGISTERED_MISSING")]
+    #[case::null_custom(true, "BINARY_CODEC_LEGACY_REGISTERED_NULL")]
+    fn test_binary_option_tick_scheme_definition_legacy_default(
+        #[case] null: bool,
+        #[case] name: &str,
+    ) {
+        if get_tick_scheme(name).is_none() {
+            let scheme = FixedTickScheme::new(Price::from("0.0020")).unwrap();
+            register_tick_scheme(name, TickScheme::Fixed(scheme)).unwrap();
+        }
+
+        let mut option = nautilus_model::instruments::stubs::binary_option();
+        option.tick_scheme = Some(Ustr::from(name));
+        let metadata = option.metadata();
+        let batch = BinaryOption::encode_batch(&metadata, &[option.clone()]).unwrap();
+        let batch = if null {
+            batch_with_null_string_column(&batch, "tick_scheme_definition")
+        } else {
+            batch_without_column(&batch, "tick_scheme_definition")
+        };
+
+        let decoded = binary_option::decode_binary_option_batch(&metadata, &batch).unwrap();
+
+        assert_eq!(
+            serde_json::to_value(decoded).unwrap(),
+            serde_json::to_value([option]).unwrap()
+        );
+    }
+
+    #[rstest]
+    #[case::missing(false)]
+    #[case::null(true)]
+    fn test_binary_option_legacy_unregistered_tick_scheme_rejected(#[case] null: bool) {
+        let option = nautilus_model::instruments::stubs::binary_option();
+        let metadata = option.metadata();
+        let batch = BinaryOption::encode_batch(&metadata, &[option]).unwrap();
+        let batch = if null {
+            batch_with_null_string_column(&batch, "tick_scheme_definition")
+        } else {
+            batch_without_column(&batch, "tick_scheme_definition")
+        };
+
+        let name = "BINARY_CODEC_LEGACY_UNREGISTERED";
+        let mut columns = batch.columns().to_vec();
+        columns[batch.schema().index_of("tick_scheme").unwrap()] =
+            Arc::new(StringArray::from(vec![name]));
+        let batch = RecordBatch::try_new(batch.schema(), columns).unwrap();
+        assert_eq!(get_tick_scheme(name), None);
+
+        let error = binary_option::decode_binary_option_batch(&metadata, &batch).unwrap_err();
+
+        assert!(
+            matches!(&error, EncodingError::ParseError("instrument", detail) if detail == "row 0: invalid BinaryOption: tick_scheme not found in tick schemes"),
+            "{error}"
+        );
+    }
+
+    #[rstest]
+    fn test_binary_option_encoding_unregistered_tick_scheme_rejected() {
+        let name = "BINARY_CODEC_ENCODING_UNREGISTERED";
+        let mut option = nautilus_model::instruments::stubs::binary_option();
+        option.tick_scheme = Some(Ustr::from(name));
+        let metadata = option.metadata();
+        assert_eq!(get_tick_scheme(name), None);
+
+        let error = BinaryOption::encode_batch(&metadata, &[option]).unwrap_err();
+
+        assert!(
+            matches!(&error, ArrowError::InvalidArgumentError(detail) if detail == "Unknown tick scheme BINARY_CODEC_ENCODING_UNREGISTERED"),
+            "{error}"
+        );
+    }
+
+    #[rstest]
+    #[case::malformed(Some("BINARY_CODEC_BAD_JSON"), "{", "EOF while parsing")]
+    #[case::no_name(None, r#"{"type":"crypto"}"#, "no tick scheme name")]
+    #[case::conflict(Some("BETFAIR"), r#"{"type":"crypto"}"#, "conflicting definition")]
+    #[case::invalid_ticks(
+        Some("BINARY_CODEC_BAD_TICKS"),
+        r#"{"type":"tiered","ticks":["0.02","0.01"],"precision":2}"#,
+        "not greater"
+    )]
+    #[case::inexact(
+        Some("BINARY_CODEC_INEXACT"),
+        r#"{"type":"tiered","ticks":["0.001"],"precision":2}"#,
+        "cannot be represented"
+    )]
+    fn test_binary_option_tick_scheme_definition_rejects_invalid_data(
+        #[case] name: Option<&str>,
+        #[case] json: &str,
+        #[case] message: &str,
+    ) {
+        let option = nautilus_model::instruments::stubs::binary_option();
+        let metadata = option.metadata();
+        let batch = BinaryOption::encode_batch(&metadata, &[option]).unwrap();
+        let mut columns = batch.columns().to_vec();
+        columns[batch.schema().index_of("tick_scheme").unwrap()] =
+            Arc::new(StringArray::from(vec![name]));
+        columns[batch.schema().index_of("tick_scheme_definition").unwrap()] =
+            Arc::new(StringArray::from(vec![json]));
+        let batch = RecordBatch::try_new(batch.schema(), columns).unwrap();
+
+        let error = binary_option::decode_binary_option_batch(&metadata, &batch).unwrap_err();
+
+        assert!(
+            matches!(&error, EncodingError::ParseError("tick_scheme_definition", detail) if detail.starts_with("row 0:") && detail.contains(message)),
+            "{error}"
+        );
+    }
+
     // The `betting` stub populates every bound, margin, and fee, so this covers the whole struct
     #[rstest]
     fn test_encode_decode_round_trip_betting_all_fields() {
@@ -1279,6 +1490,20 @@ mod tests {
         RecordBatch::try_new(Arc::new(new_schema), columns).unwrap()
     }
 
+    fn string_column_value<'a>(
+        record_batch: &'a RecordBatch,
+        column_name: &str,
+    ) -> Option<&'a str> {
+        let values = record_batch
+            .column_by_name(column_name)
+            .unwrap()
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+
+        (!values.is_null(0)).then(|| values.value(0))
+    }
+
     fn batch_with_null_string_column(record_batch: &RecordBatch, column_name: &str) -> RecordBatch {
         let schema = record_batch.schema();
         let column_index = schema.index_of(column_name).unwrap();
@@ -1323,6 +1548,141 @@ mod tests {
         let schema = Schema::new_with_metadata(fields, schema.metadata().clone());
 
         RecordBatch::try_new(Arc::new(schema), columns).unwrap()
+    }
+
+    fn batch_with_column(
+        record_batch: &RecordBatch,
+        column_name: &str,
+        values: ArrayRef,
+    ) -> RecordBatch {
+        let schema = record_batch.schema();
+        let column_index = schema.index_of(column_name).unwrap();
+        let mut fields = schema
+            .fields()
+            .iter()
+            .map(|field| field.as_ref().clone())
+            .collect::<Vec<_>>();
+        fields[column_index] = Field::new(column_name, values.data_type().clone(), true);
+
+        let mut columns = record_batch.columns().to_vec();
+        columns[column_index] = values;
+        let schema = Schema::new_with_metadata(fields, schema.metadata().clone());
+
+        RecordBatch::try_new(Arc::new(schema), columns).unwrap()
+    }
+
+    // Positional optional columns are type-checked per non-null row, so a null value of any
+    // type decodes as absent while a non-null value of the wrong type is rejected.
+    #[rstest]
+    #[case::binary_option(
+        InstrumentAny::BinaryOption(nautilus_model::instruments::stubs::binary_option()),
+        &["outcome", "description", "max_quantity", "min_quantity"],
+    )]
+    #[case::cfd(
+        InstrumentAny::Cfd(nautilus_model::instruments::stubs::cfd_gold()),
+        &["base_currency", "lot_size", "max_quantity", "min_quantity", "max_notional", "min_notional", "max_price", "min_price"],
+    )]
+    #[case::commodity(
+        InstrumentAny::Commodity(nautilus_model::instruments::stubs::commodity_gold()),
+        &["lot_size", "max_quantity", "min_quantity", "max_notional", "min_notional", "max_price", "min_price"],
+    )]
+    #[case::crypto_future(
+        InstrumentAny::CryptoFuture(nautilus_model::instruments::stubs::crypto_future_btcusdt(
+            2,
+            6,
+            Price::from("0.01"),
+            Quantity::from("0.000001"),
+        )),
+        &["max_quantity", "min_quantity", "max_notional", "min_notional", "max_price", "min_price"],
+    )]
+    #[case::crypto_futures_spread(
+        InstrumentAny::CryptoFuturesSpread(
+            nautilus_model::instruments::stubs::crypto_futures_spread_btc_deribit(),
+        ),
+        &["max_quantity", "min_quantity", "max_notional", "min_notional", "max_price", "min_price"],
+    )]
+    #[case::crypto_option_spread(
+        InstrumentAny::CryptoOptionSpread(
+            nautilus_model::instruments::stubs::crypto_option_spread_btc_deribit(),
+        ),
+        &["max_quantity", "min_quantity", "max_notional", "min_notional", "max_price", "min_price"],
+    )]
+    #[case::crypto_perpetual(
+        InstrumentAny::CryptoPerpetual(
+            nautilus_model::instruments::stubs::crypto_perpetual_ethusdt(),
+        ),
+        &["max_quantity", "min_quantity", "max_notional", "min_notional", "max_price", "min_price"],
+    )]
+    #[case::currency_pair(
+        InstrumentAny::CurrencyPair(nautilus_model::instruments::stubs::currency_pair_btcusdt()),
+        &["lot_size", "max_quantity", "min_quantity", "max_notional", "min_notional", "max_price", "min_price"],
+    )]
+    #[case::equity(
+        InstrumentAny::Equity(nautilus_model::instruments::stubs::equity_aapl()),
+        &["lot_size", "isin", "max_quantity", "min_quantity", "max_price", "min_price"],
+    )]
+    #[case::futures_contract(
+        InstrumentAny::FuturesContract(
+            nautilus_model::instruments::stubs::futures_contract_es(None, None),
+        ),
+        &["exchange"],
+    )]
+    #[case::futures_spread(
+        InstrumentAny::FuturesSpread(nautilus_model::instruments::stubs::futures_spread_es()),
+        &["exchange", "max_quantity", "min_quantity", "max_price", "min_price"],
+    )]
+    #[case::option_spread(
+        InstrumentAny::OptionSpread(nautilus_model::instruments::stubs::option_spread()),
+        &["exchange", "max_quantity", "min_quantity", "max_price", "min_price"],
+    )]
+    #[case::perpetual_contract(
+        InstrumentAny::PerpetualContract(
+            nautilus_model::instruments::stubs::perpetual_contract_eurusd(),
+        ),
+        &["base_currency", "max_quantity", "min_quantity", "max_notional", "min_notional", "max_price", "min_price"],
+    )]
+    #[case::tokenized_asset(
+        InstrumentAny::TokenizedAsset(nautilus_model::instruments::stubs::tokenized_asset_aaplx()),
+        &["isin", "lot_size", "max_quantity", "min_quantity", "max_notional", "min_notional", "max_price", "min_price"],
+    )]
+    fn test_instrument_positional_optional_columns_check_type_per_row(
+        #[case] instrument: InstrumentAny,
+        #[case] columns: &[&'static str],
+    ) {
+        let metadata = instrument.metadata();
+        let record_batch =
+            InstrumentAny::encode_batch(&metadata, std::slice::from_ref(&instrument)).unwrap();
+
+        for &column in columns {
+            let null_batch = batch_with_column(
+                &record_batch,
+                column,
+                Arc::new(UInt8Array::from(vec![None::<u8>])),
+            );
+            let wrong_type_batch =
+                batch_with_column(&record_batch, column, Arc::new(UInt8Array::from(vec![1])));
+
+            let typed_null_batch = batch_with_null_string_column(&record_batch, column);
+
+            let decoded = decode_instrument_any_batch(&metadata, &null_batch).unwrap();
+            let typed_null_decoded =
+                decode_instrument_any_batch(&metadata, &typed_null_batch).unwrap();
+            let error = decode_instrument_any_batch(&metadata, &wrong_type_batch).unwrap_err();
+
+            assert_eq!(
+                serde_json::to_value(&decoded).unwrap(),
+                serde_json::to_value(&typed_null_decoded).unwrap(),
+                "column {column}",
+            );
+            assert!(
+                matches!(
+                    &error,
+                    EncodingError::ParseError(field, message)
+                        if *field == column && message == "row 0: invalid type"
+                ),
+                "column {column}: {error:?}",
+            );
+        }
     }
 
     #[rstest]
@@ -1735,6 +2095,160 @@ mod tests {
     fn test_roundtrip_index_instrument() {
         use nautilus_model::instruments::stubs::index_instrument_spx;
         roundtrip_case(&InstrumentAny::IndexInstrument(index_instrument_spx()));
+    }
+
+    #[rstest]
+    fn test_option_schemas_order_shared_fields_consistently() {
+        let listed = OptionContract::get_schema(None);
+        let crypto = CryptoOption::get_schema(None);
+        let listed_fields: Vec<_> = listed
+            .fields()
+            .iter()
+            .map(|field| field.name().as_str())
+            .filter(|name| !matches!(*name, "asset_class" | "exchange"))
+            .collect();
+        let crypto_fields: Vec<_> = crypto
+            .fields()
+            .iter()
+            .map(|field| field.name().as_str())
+            .filter(|name| !matches!(*name, "is_inverse" | "max_notional" | "min_notional"))
+            .collect();
+
+        assert_eq!(listed_fields, crypto_fields);
+    }
+
+    #[rstest]
+    #[case::option_contract(InstrumentAny::OptionContract(
+        nautilus_model::instruments::stubs::option_contract_appl()
+    ))]
+    #[case::crypto_option(InstrumentAny::CryptoOption(crypto_option_btc_deribit(
+        3,
+        1,
+        Price::from("0.001"),
+        Quantity::from("0.1")
+    )))]
+    fn test_option_requires_strike_currency_in_arrow(#[case] instrument: InstrumentAny) {
+        let metadata = instrument.metadata();
+        let batch = InstrumentAny::encode_batch(&metadata, &[instrument]).unwrap();
+        let missing = batch_without_column(&batch, "strike_currency");
+        let error = decode_instrument_any_batch(&metadata, &missing).unwrap_err();
+        assert!(error.to_string().contains("strike_currency"));
+    }
+
+    #[rstest]
+    #[case::option_contract(InstrumentAny::OptionContract(
+        nautilus_model::instruments::stubs::option_contract_appl()
+    ))]
+    #[case::crypto_option(InstrumentAny::CryptoOption(crypto_option_btc_deribit(
+        3,
+        1,
+        Price::from("0.001"),
+        Quantity::from("0.1")
+    )))]
+    fn test_option_terms_round_trip(#[case] instrument: InstrumentAny) {
+        let (underlying_id, kind) = match &instrument {
+            InstrumentAny::OptionContract(_) => ("AAPL.NASDAQ", "CALL"),
+            InstrumentAny::CryptoOption(_) => ("BTCUSDT.BINANCE", "PUT"),
+            _ => unreachable!("option fixtures only"),
+        };
+
+        for (known, style, settlement, premium) in [
+            (true, Some("AMERICAN"), Some("CASH"), Some("UPFRONT")),
+            (
+                true,
+                Some("EUROPEAN"),
+                Some("PHYSICAL"),
+                Some("FUTURES_STYLE"),
+            ),
+            (false, Some("BERMUDAN"), Some("CASH"), None),
+            (true, Some("EUROPEAN"), None, Some("FUTURES_STYLE")),
+            (true, None, Some("PHYSICAL"), None),
+            (false, None, None, None),
+        ] {
+            let mut encoded = serde_json::to_value(&instrument).unwrap();
+            let fields = encoded
+                .as_object_mut()
+                .unwrap()
+                .values_mut()
+                .next()
+                .unwrap();
+            fields["strike_currency"] = serde_json::json!("JPY");
+            fields["settlement_currency"] = serde_json::json!("EUR");
+            fields["underlying_instrument_id"] =
+                serde_json::to_value(known.then_some(underlying_id)).unwrap();
+            fields["premium_style"] = serde_json::to_value(premium).unwrap();
+            fields["exercise_style"] = serde_json::to_value(style).unwrap();
+            fields["settlement_type"] = serde_json::to_value(settlement).unwrap();
+            let instrument: InstrumentAny = serde_json::from_value(encoded.clone()).unwrap();
+            let metadata = instrument.metadata();
+            let batch =
+                InstrumentAny::encode_batch(&metadata, std::slice::from_ref(&instrument)).unwrap();
+            let schema = batch.schema();
+            let exercise_index = schema.index_of("exercise_style").unwrap();
+            assert_eq!(
+                schema.index_of("premium_style").unwrap() + 1,
+                exercise_index
+            );
+            assert_eq!(
+                schema.index_of("settlement_type").unwrap(),
+                exercise_index + 1
+            );
+            let restored = decode_instrument_any_batch(&metadata, &batch).unwrap();
+            assert_eq!(serde_json::to_value(&restored[0]).unwrap(), encoded);
+            assert_eq!(string_column_value(&batch, "option_kind"), Some(kind));
+            assert_eq!(string_column_value(&batch, "premium_style"), premium);
+            assert_eq!(string_column_value(&batch, "exercise_style"), style);
+            assert_eq!(string_column_value(&batch, "settlement_type"), settlement);
+
+            let legacy = batch_without_column(&batch, "underlying_instrument_id");
+            let legacy = batch_without_column(&legacy, "premium_style");
+            let legacy = batch_without_column(&legacy, "exercise_style");
+            let legacy = batch_without_column(&legacy, "settlement_type");
+            let decoded = decode_instrument_any_batch(&metadata, &legacy).unwrap();
+            let restored = serde_json::to_value(&decoded[0]).unwrap();
+            let fields = restored.as_object().unwrap().values().next().unwrap();
+            assert_eq!(fields["underlying_instrument_id"], serde_json::Value::Null);
+            assert_eq!(fields["premium_style"], serde_json::Value::Null);
+            assert_eq!(fields["exercise_style"], serde_json::Value::Null);
+            assert_eq!(fields["settlement_type"], serde_json::Value::Null);
+        }
+    }
+
+    #[rstest]
+    #[case::option_contract(InstrumentAny::OptionContract(
+        nautilus_model::instruments::stubs::option_contract_appl()
+    ))]
+    #[case::crypto_option(InstrumentAny::CryptoOption(crypto_option_btc_deribit(
+        3,
+        1,
+        Price::from("0.001"),
+        Quantity::from("0.1")
+    )))]
+    fn test_invalid_option_terms_return_field_error(
+        #[case] instrument: InstrumentAny,
+        #[values(
+            "underlying_instrument_id",
+            "exercise_style",
+            "settlement_type",
+            "premium_style"
+        )]
+        field: &'static str,
+    ) {
+        let metadata = instrument.metadata();
+        let batch = InstrumentAny::encode_batch(&metadata, &[instrument]).unwrap();
+        let schema = batch.schema();
+        let index = schema.index_of(field).unwrap();
+        let mut columns = batch.columns().to_vec();
+        columns[index] = Arc::new(StringArray::from(vec!["INVALID"]));
+        let invalid = RecordBatch::try_new(schema, columns).unwrap();
+        let error = decode_instrument_any_batch(&metadata, &invalid).unwrap_err();
+
+        let EncodingError::ParseError(actual_field, detail) = error else {
+            panic!("expected field parse error, was {error:?}");
+        };
+
+        assert_eq!(actual_field, field);
+        assert!(detail.starts_with("row 0: "));
     }
 
     #[rstest]

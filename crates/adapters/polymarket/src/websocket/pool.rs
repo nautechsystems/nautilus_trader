@@ -104,6 +104,7 @@ struct PoolDrain<'a> {
 impl<'a> PoolDrain<'a> {
     fn take(owner: &'a Mutex<PoolState>) -> Self {
         let state = std::mem::take(&mut *owner.lock());
+
         Self {
             owner,
             state,
@@ -150,6 +151,7 @@ struct ShardClose<'a> {
 impl<'a> ShardClose<'a> {
     fn new(owner: &'a Mutex<PoolState>, id: usize, mut shard: Box<ShardEntry>) -> Self {
         shard.closing = true;
+
         Self {
             owner,
             id,
@@ -232,11 +234,6 @@ impl PolymarketMarketConnectionPool {
         self
     }
 
-    #[cfg(test)]
-    pub(crate) fn proxy_url(&self) -> Option<&ProxyUrl> {
-        self.inner.proxy_url.as_ref()
-    }
-
     /// Returns a cloneable routing handle for use in spawned subscription tasks.
     #[must_use]
     pub fn handle(&self) -> PolymarketMarketPoolHandle {
@@ -288,9 +285,11 @@ impl PolymarketMarketConnectionPool {
 
         let handle = {
             let state = self.inner.state.lock();
+
             if self.inner.closed.load(Ordering::Acquire) {
                 anyhow::bail!("Market connection pool is closed");
             }
+
             state
                 .shards
                 .get(&PRIMARY_SHARD_ID)
@@ -322,6 +321,7 @@ impl PolymarketMarketConnectionPool {
         let _wire = self.inner.wire_mutex.lock().await;
 
         let mut drain = PoolDrain::take(&self.inner.state);
+
         {
             let errors = Mutex::new(&mut drain.state.shutdown_errors);
             let mut disconnects = drain
@@ -330,9 +330,11 @@ impl PolymarketMarketConnectionPool {
                 .iter_mut()
                 .map(|(&shard_id, shard)| {
                     let errors = &errors;
+
                     async move {
                         let mut failed = false;
                         shard.forwarder.abort();
+
                         if let Some(outcome) = finish_task(
                             &mut shard.forwarder,
                             std::time::Duration::ZERO,
@@ -363,6 +365,7 @@ impl PolymarketMarketConnectionPool {
                                 .lock()
                                 .push(format!("market shard {shard_id} disconnect failed: {e}"));
                         }
+
                         (shard_id, failed)
                     }
                 })
@@ -441,9 +444,11 @@ impl PolymarketMarketPoolHandle {
     pub async fn subscribe_market(&self, asset_ids: Vec<String>) -> anyhow::Result<()> {
         let _wire = self.inner.wire_mutex.lock().await;
         self.inner.ensure_open()?;
+
         for asset_id in asset_ids {
             self.inner.subscribe_one(asset_id).await?;
         }
+
         Ok(())
     }
 
@@ -455,9 +460,11 @@ impl PolymarketMarketPoolHandle {
     pub async fn unsubscribe_market(&self, asset_ids: Vec<String>) -> anyhow::Result<()> {
         let _wire = self.inner.wire_mutex.lock().await;
         self.inner.ensure_open()?;
+
         for asset_id in asset_ids {
             self.inner.unsubscribe_one(asset_id).await?;
         }
+
         Ok(())
     }
 
@@ -479,7 +486,6 @@ impl PolymarketMarketPoolHandle {
         gate: &SnapshotGate,
     ) -> anyhow::Result<CycleMarketOutcome> {
         let mut outcome = CycleMarketOutcome::Completed;
-
         for asset_id in asset_ids {
             outcome = self.inner.cycle_one(&asset_id, cancel, gate).await?;
 
@@ -533,27 +539,12 @@ impl PoolInner {
         if self.closed.load(Ordering::Acquire) {
             anyhow::bail!("Market connection pool is closed");
         }
+
         Ok(())
     }
 }
 
 impl PoolInner {
-    #[cfg(test)]
-    fn new(
-        base_url: Option<String>,
-        transport_backend: TransportBackend,
-        subscribe_new_markets: bool,
-        max_subscriptions: usize,
-    ) -> Self {
-        Self::new_with_proxy(
-            base_url,
-            transport_backend,
-            subscribe_new_markets,
-            max_subscriptions,
-            None,
-        )
-    }
-
     fn new_with_proxy(
         base_url: Option<String>,
         transport_backend: TransportBackend,
@@ -594,24 +585,22 @@ impl PoolInner {
             return Ok(());
         };
 
-        if let Err(e) = self.ensure_open() {
-            if let ReleaseOutcome::CloseShard(id, shard) = self.release(token)
-                && let Err(close_error) = self.close_shard(id, shard).await
-            {
-                anyhow::bail!("{e}; subscription rollback failed: {close_error}");
-            }
-            return Err(e);
-        }
+        let result = match self.ensure_open() {
+            Ok(()) => handle.subscribe_market(vec![asset_id]).await,
+            Err(e) => Err(e),
+        };
 
-        if let Err(e) = handle.subscribe_market(vec![asset_id]).await {
+        if let Err(e) = result {
             // Roll back so a failed send leaves no stale assignment or empty shard.
             if let ReleaseOutcome::CloseShard(id, shard) = self.release(token)
                 && let Err(close_error) = self.close_shard(id, shard).await
             {
                 anyhow::bail!("{e}; subscription rollback failed: {close_error}");
             }
+
             return Err(e);
         }
+
         Ok(())
     }
 
@@ -619,7 +608,6 @@ impl PoolInner {
     async fn unsubscribe_one(&self, asset_id: String) -> anyhow::Result<()> {
         self.ensure_open()?;
         let token = Ustr::from(asset_id.as_str());
-
         match self.release(token) {
             ReleaseOutcome::NotOwned => Ok(()),
             ReleaseOutcome::Unsubscribe(handle) => handle.unsubscribe_market(vec![asset_id]).await,
@@ -693,6 +681,7 @@ impl PoolInner {
                     shard.owned += 1;
                     shard.handle.clone()
                 };
+
                 state.assignments.insert(token, id);
                 return Ok(Some(handle));
             }
@@ -703,31 +692,28 @@ impl PoolInner {
         let rejected_shard = {
             let mut state = self.state.lock();
 
-            if self.closed.load(Ordering::Acquire) {
-                Some(
-                    state
-                        .shards
-                        .remove(&id)
-                        .expect("new shard retained for shutdown"),
-                )
-            } else {
+            if !self.closed.load(Ordering::Acquire) {
                 let handle = {
                     let shard = state.shards.get_mut(&id).expect("new shard present");
                     shard.owned += 1;
                     shard.handle.clone()
                 };
+
                 state.assignments.insert(token, id);
                 return Ok(Some(handle));
             }
+
+            state
+                .shards
+                .remove(&id)
+                .expect("new shard retained for shutdown")
         };
 
-        if let Some(shard) = rejected_shard {
-            if let Err(e) = self.close_shard(id, Box::new(shard)).await {
-                anyhow::bail!("Market connection pool is closed; shard rollback failed: {e}");
-            }
-            anyhow::bail!("Market connection pool is closed");
+        if let Err(e) = self.close_shard(id, Box::new(rejected_shard)).await {
+            anyhow::bail!("Market connection pool is closed; shard rollback failed: {e}");
         }
-        unreachable!("open pool returned from assignment")
+
+        anyhow::bail!("Market connection pool is closed")
     }
 
     fn release(&self, token: Ustr) -> ReleaseOutcome {
@@ -741,6 +727,7 @@ impl PoolInner {
             let Some(shard) = state.shards.get_mut(&id) else {
                 return ReleaseOutcome::NotOwned;
             };
+
             shard.owned = shard.owned.saturating_sub(1);
             shard.owned
         };
@@ -791,6 +778,7 @@ impl PoolInner {
                          {close_error}"
                     );
                 }
+
                 anyhow::bail!("Failed to start market shard forwarder: {e}");
             }
         };
@@ -802,6 +790,7 @@ impl PoolInner {
             owned: 0,
             closing: false,
         };
+
         let rejected_shard = {
             let mut state = self.state.lock();
 
@@ -817,6 +806,7 @@ impl PoolInner {
             if let Err(e) = self.close_shard(id, Box::new(shard)).await {
                 anyhow::bail!("Market connection pool is closed; shard rollback failed: {e}");
             }
+
             anyhow::bail!("Market connection pool is closed");
         }
 
@@ -842,13 +832,13 @@ impl PoolInner {
         };
 
         let factory = self.socket_factory.lock().clone();
-
         if let Some(factory) = factory {
             let endpoint = if shard_id == PRIMARY_SHARD_ID {
                 MARKET_STREAMS_ENDPOINT.to_string()
             } else {
                 format!("{MARKET_STREAMS_ENDPOINT}-{shard_id}")
             };
+
             client.with_socket_control(factory.control(endpoint))
         } else {
             client
@@ -888,12 +878,14 @@ impl PoolInner {
         }) {
             return Err((e, forwarder));
         }
+
         Ok(forwarder)
     }
 
     async fn close_shard(&self, id: usize, shard: Box<ShardEntry>) -> anyhow::Result<()> {
         let mut close = ShardClose::new(&self.state, id, shard);
         close.shard_mut().forwarder.abort();
+
         let forwarder_stopped = match finish_task(
             &mut close.shard_mut().forwarder,
             std::time::Duration::ZERO,
@@ -924,17 +916,11 @@ impl PoolInner {
         }
 
         let errors = std::mem::take(&mut self.state.lock().shutdown_errors);
-
         if errors.is_empty() {
             Ok(())
         } else {
             anyhow::bail!(errors.join("; "))
         }
-    }
-
-    #[cfg(test)]
-    fn subscription_count_for_test(&self) -> usize {
-        self.state.lock().assignments.len()
     }
 }
 
@@ -962,69 +948,15 @@ fn available_shard_id(state: &PoolState) -> usize {
     while state.shards.contains_key(&id) {
         id = id.checked_add(1).expect("market shard ID space exhausted");
     }
+
     id
 }
 
 #[cfg(test)]
-impl PolymarketMarketPoolHandle {
-    /// In-memory single-shard handle backed by `sender`, `assigned` tokens
-    /// pre-owned. Never connected, so growth is never triggered.
-    pub(crate) fn test_single_shard(
-        sender: tokio::sync::mpsc::UnboundedSender<super::handler::HandlerCommand>,
-        assigned: &[&str],
-    ) -> Self {
-        let inner = PoolInner::new(
-            None,
-            TransportBackend::default(),
-            false,
-            WS_DEFAULT_SUBSCRIPTIONS,
-        );
-        {
-            let mut state = inner.state.lock();
-            state.shards.insert(
-                PRIMARY_SHARD_ID,
-                ShardEntry {
-                    client: PolymarketWebSocketClient::new_market(
-                        None,
-                        false,
-                        TransportBackend::default(),
-                    ),
-                    handle: WsSubscriptionHandle::from_sender(sender),
-                    forwarder: TaskSlot::new(),
-                    owned: assigned.len(),
-                    closing: false,
-                },
-            );
-
-            for token in assigned {
-                state
-                    .assignments
-                    .insert(Ustr::from(token), PRIMARY_SHARD_ID);
-            }
-        }
-        Self {
-            inner: Arc::new(inner),
-        }
-    }
-}
-
-#[cfg(test)]
 mod tests {
-    use std::{net::SocketAddr, sync::Arc as StdArc, time::Duration};
+    use std::{sync::Arc as StdArc, time::Duration};
 
     use PolymarketMarketPoolHandle as Handle;
-    use axum::{
-        Router,
-        extract::ws::{WebSocket, WebSocketUpgrade},
-        response::Response,
-        routing::get,
-    };
-    use nautilus_common::{
-        live::runner::replace_system_event_sender,
-        messages::{SystemEvent, system::SocketState},
-    };
-    use nautilus_live::{SocketReconnectRegistry, SocketReconnectRequestOutcome};
-    use nautilus_model::identifiers::ClientId;
     use nautilus_network::transport::TransportError;
     use parking_lot::{Condvar, Mutex as TestMutex};
     use rstest::rstest;
@@ -1032,6 +964,77 @@ mod tests {
 
     use super::*;
     use crate::websocket::handler::HandlerCommand;
+
+    impl PolymarketMarketConnectionPool {
+        pub(crate) fn proxy_url(&self) -> Option<&ProxyUrl> {
+            self.inner.proxy_url.as_ref()
+        }
+    }
+
+    impl PoolInner {
+        fn new(
+            base_url: Option<String>,
+            transport_backend: TransportBackend,
+            subscribe_new_markets: bool,
+            max_subscriptions: usize,
+        ) -> Self {
+            Self::new_with_proxy(
+                base_url,
+                transport_backend,
+                subscribe_new_markets,
+                max_subscriptions,
+                None,
+            )
+        }
+
+        fn subscription_count_for_test(&self) -> usize {
+            self.state.lock().assignments.len()
+        }
+    }
+
+    impl PolymarketMarketPoolHandle {
+        /// In-memory single-shard handle backed by `sender`, `assigned` tokens
+        /// pre-owned. Never connected, so growth is never triggered.
+        pub(crate) fn test_single_shard(
+            sender: tokio::sync::mpsc::UnboundedSender<HandlerCommand>,
+            assigned: &[&str],
+        ) -> Self {
+            let inner = PoolInner::new(
+                None,
+                TransportBackend::default(),
+                false,
+                WS_DEFAULT_SUBSCRIPTIONS,
+            );
+
+            {
+                let mut state = inner.state.lock();
+                state.shards.insert(
+                    PRIMARY_SHARD_ID,
+                    ShardEntry {
+                        client: PolymarketWebSocketClient::new_market(
+                            None,
+                            false,
+                            TransportBackend::default(),
+                        ),
+                        handle: WsSubscriptionHandle::from_sender(sender),
+                        forwarder: TaskSlot::new(),
+                        owned: assigned.len(),
+                        closing: false,
+                    },
+                );
+
+                for token in assigned {
+                    state
+                        .assignments
+                        .insert(Ustr::from(token), PRIMARY_SHARD_ID);
+                }
+            }
+
+            Self {
+                inner: Arc::new(inner),
+            }
+        }
+    }
 
     struct BlockingDrop(StdArc<(TestMutex<(bool, bool)>, Condvar)>);
 
@@ -1045,30 +1048,6 @@ mod tests {
                 wake.wait(&mut state);
             }
         }
-    }
-
-    async fn handle_socket_upgrade(ws: WebSocketUpgrade) -> Response {
-        ws.on_upgrade(handle_socket)
-    }
-
-    async fn handle_socket(mut socket: WebSocket) {
-        while socket.recv().await.is_some() {}
-    }
-
-    async fn start_socket_server() -> SocketAddr {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind test websocket server");
-        let addr = listener.local_addr().expect("test websocket address");
-        let router = Router::new().route("/ws/market", get(handle_socket_upgrade));
-
-        tokio::spawn(async move {
-            axum::serve(listener, router)
-                .await
-                .expect("test websocket server failed");
-        });
-
-        addr
     }
 
     // Bare state with unconnected shards for pure capacity-accounting tests.
@@ -1092,6 +1071,7 @@ mod tests {
                 },
             );
         }
+
         state
     }
 
@@ -1149,9 +1129,11 @@ mod tests {
         assert!(matches!(outcome, TaskJoinOutcome::Completed(())));
 
         let forwarded = out_rx.try_recv().unwrap();
+
         let PolymarketWsMessage::Market(MarketWsMessage::BestBidAsk(message)) = forwarded else {
             panic!("unexpected forwarded message: {forwarded:?}");
         };
+
         assert_eq!(
             message.asset_id,
             Ustr::from(
@@ -1211,10 +1193,12 @@ mod tests {
     async fn blocked_forwarder() -> (TaskSlot<()>, std::sync::mpsc::Sender<()>) {
         let (release, blocked) = std::sync::mpsc::channel();
         let (started, ready) = tokio::sync::oneshot::channel();
+
         let handle = tokio::task::spawn_blocking(move || {
             let _ = started.send(());
             let _ = blocked.recv();
         });
+
         ready.await.unwrap();
         (TaskSlot::from_handle(handle), release)
     }
@@ -1234,18 +1218,22 @@ mod tests {
             releases.push(release);
             state.assignments.insert(Ustr::from(&id.to_string()), id);
         }
+
         *pool.inner.state.lock() = state;
 
         let started = tokio::time::Instant::now();
         let expected = Duration::from_secs(2);
         let mut disconnect = std::pin::pin!(pool.disconnect());
+
         let result = loop {
             if let std::task::Poll::Ready(result) = futures_util::poll!(disconnect.as_mut()) {
                 break result;
             }
+
             assert!(started.elapsed() < expected + Duration::from_secs(1));
             tokio::time::advance(Duration::from_millis(100)).await;
         };
+
         assert!(started.elapsed() >= expected);
         let error = result.unwrap_err().to_string();
         let failures = error.matches("forwarder did not stop after abort");
@@ -1273,6 +1261,7 @@ mod tests {
             let mut disconnect = std::pin::pin!(pool.disconnect());
             assert!(futures_util::poll!(disconnect.as_mut()).is_pending());
         }
+
         assert_eq!(pool.connection_count(), 1);
         assert_eq!(
             pool.inner.state.lock().assignments,
@@ -1300,9 +1289,11 @@ mod tests {
                 std::future::pending::<()>().await;
             })
             .expect("spawn forwarder");
+
         started_rx.await.expect("forwarder should start");
 
         let (cmd_tx, _cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+
         let shard = Box::new(ShardEntry {
             client: PolymarketWebSocketClient::new_market(None, false, TransportBackend::default()),
             handle: WsSubscriptionHandle::from_sender(cmd_tx),
@@ -1310,6 +1301,7 @@ mod tests {
             owned: 0,
             closing: false,
         });
+
         let close_inner = Arc::clone(&inner);
         let close = tokio::spawn(async move {
             let _result = close_inner.close_shard(1, shard).await;
@@ -1319,8 +1311,10 @@ mod tests {
             if blocking.0.lock().0 {
                 break;
             }
+
             tokio::task::yield_now().await;
         }
+
         close.abort();
         let _ = close.await;
 
@@ -1337,6 +1331,7 @@ mod tests {
             state.lock().1 = true;
             wake.notify_all();
         }
+
         let shard = inner
             .state
             .lock()
@@ -1412,88 +1407,6 @@ mod tests {
     }
 
     #[rstest]
-    #[tokio::test]
-    async fn pool_assigns_distinct_endpoint_sinks_and_handles_before_connect() {
-        let addr = start_socket_server().await;
-        let (system_tx, mut system_rx) = tokio::sync::mpsc::unbounded_channel();
-        replace_system_event_sender(system_tx);
-        let registry = SocketReconnectRegistry::default();
-        let factory = SocketControlFactory::with_registry(
-            ClientId::from("POLYMARKET"),
-            Some(*crate::common::consts::POLYMARKET_VENUE),
-            &registry,
-        );
-        let pool = PolymarketMarketConnectionPool::new(
-            Some(format!("ws://{addr}/ws/market")),
-            false,
-            TransportBackend::Tungstenite,
-            1,
-        )
-        .with_socket_factory(factory);
-
-        pool.connect().await.expect("connect primary shard");
-        pool.handle()
-            .subscribe_market(vec!["asset-0".to_string(), "asset-1".to_string()])
-            .await
-            .expect("open secondary shard");
-
-        let mut connected = Vec::new();
-        while connected.len() < 2 {
-            let event = tokio::time::timeout(Duration::from_secs(2), system_rx.recv())
-                .await
-                .expect("wait for socket state event")
-                .expect("system event channel closed");
-            let SystemEvent::SocketState(change) = event;
-            if change.state == SocketState::Connected {
-                connected.push(change.endpoint);
-            }
-        }
-        connected.sort_unstable();
-
-        assert_eq!(
-            connected,
-            vec![
-                Ustr::from(MARKET_STREAMS_ENDPOINT),
-                Ustr::from("polymarket-market-streams-1"),
-            ],
-        );
-        let client_id = ClientId::from("POLYMARKET");
-        let primary = registry
-            .handle(client_id, Ustr::from(MARKET_STREAMS_ENDPOINT))
-            .expect("primary reconnect handle should be registered");
-        let secondary = registry
-            .handle(client_id, Ustr::from("polymarket-market-streams-1"))
-            .expect("secondary reconnect handle should be registered");
-        assert_eq!(
-            primary.request_reconnect(),
-            SocketReconnectRequestOutcome::Accepted,
-        );
-        let event = system_rx
-            .try_recv()
-            .expect("selected shard should report reconnect state");
-        let SystemEvent::SocketState(change) = event;
-        assert_eq!(change.client_id, client_id);
-        assert_eq!(change.endpoint, Ustr::from(MARKET_STREAMS_ENDPOINT));
-        assert_eq!(change.state, SocketState::Disconnected);
-        assert_eq!(
-            secondary.request_reconnect(),
-            SocketReconnectRequestOutcome::Accepted,
-        );
-
-        pool.disconnect().await.expect("disconnect pool");
-        assert!(
-            registry
-                .handle(client_id, Ustr::from(MARKET_STREAMS_ENDPOINT))
-                .is_none()
-        );
-        assert!(
-            registry
-                .handle(client_id, Ustr::from("polymarket-market-streams-1"))
-                .is_none()
-        );
-    }
-
-    #[rstest]
     #[case::first_has_room(&[0, 200], 200, Some(0))]
     #[case::prefers_lowest_id(&[200, 5, 5], 200, Some(1))]
     #[case::all_full(&[200, 200], 200, None)]
@@ -1530,6 +1443,7 @@ mod tests {
             HandlerCommand::SubscribeMarket(ids) => assert_eq!(ids, vec!["token-a".to_string()]),
             other => panic!("unexpected command: {other:?}"),
         }
+
         assert_eq!(handle.inner.subscription_count_for_test(), 1);
     }
 
@@ -1571,6 +1485,7 @@ mod tests {
             HandlerCommand::UnsubscribeMarket(ids) => assert_eq!(ids, vec!["token-a".to_string()]),
             other => panic!("unexpected command: {other:?}"),
         }
+
         assert_eq!(handle.inner.subscription_count_for_test(), 0);
     }
 

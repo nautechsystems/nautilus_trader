@@ -194,14 +194,7 @@ impl AuthTracker {
     /// The state is always updated even if no receiver is waiting (e.g., after
     /// a timeout), since the server has confirmed authentication.
     pub fn succeed(&self) {
-        let mut guard = self.tx.lock();
-        self.state
-            .store(AuthState::Authenticated.as_u8(), Ordering::Release);
-        self.state_notify.notify_waiters();
-
-        if let Some(sender) = guard.take() {
-            let _ = sender.send(Ok(()));
-        }
+        self.complete(AuthState::Authenticated, Ok(()));
     }
 
     /// Marks the current authentication attempt as failed.
@@ -213,14 +206,16 @@ impl AuthTracker {
     /// The state is always updated even if no receiver is waiting, since the
     /// server has rejected authentication or future auth is impossible.
     pub fn fail(&self, error: impl Into<String>) {
-        let message = error.into();
+        self.complete(AuthState::Failed, Err(error.into()));
+    }
+
+    fn complete(&self, state: AuthState, result: Result<(), String>) {
         let mut guard = self.tx.lock();
-        self.state
-            .store(AuthState::Failed.as_u8(), Ordering::Release);
+        self.state.store(state.as_u8(), Ordering::Release);
         self.state_notify.notify_waiters();
 
         if let Some(sender) = guard.take() {
-            let _ = sender.send(Err(message));
+            let _ = sender.send(result);
         }
     }
 
@@ -1334,7 +1329,7 @@ mod proptest_tests {
     const AUTH_FAILED: &str = "model auth failed";
     const AUTH_SUPERSEDED: &str = "Authentication attempt superseded";
 
-    #[derive(Debug, Clone)]
+    #[derive(Clone, Debug)]
     enum AuthTraceOp {
         Begin,
         Succeed,
@@ -1343,7 +1338,7 @@ mod proptest_tests {
         WaitForAuthenticated,
     }
 
-    #[derive(Debug, Clone, PartialEq, Eq)]
+    #[derive(Clone, Debug, PartialEq, Eq)]
     enum ExpectedAuthResult {
         Success,
         Failed(&'static str),
@@ -1541,7 +1536,7 @@ mod proptest_tests {
         /// agrees with the last state-setting call.
         #[rstest]
         fn test_state_consistency_after_random_operations(
-            ops in proptest::collection::vec(0u8..4, 1..50)
+            ops in proptest::collection::vec(0_u8..4, 1..50)
         ) {
             let tracker = AuthTracker::new();
             let mut expected_auth = false;
@@ -1571,11 +1566,11 @@ mod proptest_tests {
             prop_assert_eq!(tracker.is_authenticated(), expected_auth);
         }
 
-        /// Verifies that begin() always clears the failed flag regardless of
+        /// Verifies that `begin()` always clears the failed flag regardless of
         /// prior state, so a new auth attempt starts clean.
         #[rstest]
         fn test_begin_always_clears_failed(
-            prior_ops in proptest::collection::vec(0u8..4, 0..20)
+            prior_ops in proptest::collection::vec(0_u8..4, 0..20)
         ) {
             let tracker = AuthTracker::new();
 
@@ -1594,11 +1589,11 @@ mod proptest_tests {
             prop_assert_eq!(tracker.auth_state(), AuthState::Unauthenticated);
         }
 
-        /// Verifies that succeed() always transitions to Authenticated,
+        /// Verifies that `succeed()` always transitions to `Authenticated`,
         /// regardless of prior state.
         #[rstest]
         fn test_succeed_always_sets_authenticated(
-            prior_ops in proptest::collection::vec(0u8..4, 0..20)
+            prior_ops in proptest::collection::vec(0_u8..4, 0..20)
         ) {
             let tracker = AuthTracker::new();
 

@@ -121,13 +121,14 @@ config = BacktestEngineConfig(
     logging=LoggerConfig(stdout_level=LogLevel.ERROR),
     risk_engine=RiskEngineConfig(bypass=True),
 )
+
 engine = BacktestEngine(config=config)
 
 # %% [markdown]
 # ## Simulation modules
 #
 # `FXRolloverInterestModule` charges or credits rollover interest on open
-# positions at a fixed 17:00 New York cutover, using the sample
+# positions at a fixed `17:00` New York cutover, using the sample
 # `short-term-interest.csv` rates from the OECD short-term interest series.
 # Without it a backtest spanning many sessions ignores carry.
 
@@ -212,6 +213,7 @@ strategy_config = EMACrossConfig(
     slow_ema_period=20,
     trade_size=Decimal(1_000_000),
 )
+
 strategy = EMACross(config=strategy_config)
 engine.add_strategy(strategy=strategy)
 

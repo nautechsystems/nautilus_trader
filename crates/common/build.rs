@@ -64,6 +64,7 @@ fn main() {
         emit_unavailable_lock_metadata();
         return;
     };
+
     println!("cargo:rerun-if-changed={}", lock_path.display());
 
     let lock_bytes = fs::read(&lock_path).expect("failed to read Cargo.lock");
@@ -74,7 +75,6 @@ fn main() {
 
     let current_package = env::var("CARGO_PKG_NAME").unwrap_or_default();
     let current_version = env::var("CARGO_PKG_VERSION").unwrap_or_default();
-
     for (package, variable) in DIRECT_VERSION_PACKAGES {
         let version = resolved_package_version(&lock, &current_package, &current_version, package)
             .unwrap_or_default();
@@ -115,19 +115,23 @@ fn git_commit() -> String {
         println!("cargo:rerun-if-changed={git_dir}/HEAD");
     }
 
-    if let Some(common_dir) = git_output(&manifest_dir, &["rev-parse", "--git-common-dir"])
-        .map(|path| resolve_path(&manifest_dir, &path))
+    if let Some(reference) = git_output(&manifest_dir, &["symbolic-ref", "-q", "HEAD"])
+        && let Some(common_dir) = git_output(&manifest_dir, &["rev-parse", "--git-common-dir"])
+            .map(|path| resolve_path(&manifest_dir, &path))
     {
-        println!(
-            "cargo:rerun-if-changed={}",
-            common_dir.join("packed-refs").display()
-        );
+        let loose_ref = common_dir.join(reference);
+        if loose_ref.is_file() {
+            println!("cargo:rerun-if-changed={}", loose_ref.display());
+        } else {
+            let packed_refs = common_dir.join("packed-refs");
+            if packed_refs.is_file() {
+                println!("cargo:rerun-if-changed={}", packed_refs.display());
+            }
 
-        if let Some(reference) = git_output(&manifest_dir, &["symbolic-ref", "-q", "HEAD"]) {
-            println!(
-                "cargo:rerun-if-changed={}",
-                common_dir.join(reference).display(),
-            );
+            // Updating a packed ref creates a loose ref without changing packed-refs
+            if let Some(directory) = loose_ref.ancestors().skip(1).find(|path| path.is_dir()) {
+                println!("cargo:rerun-if-changed={}", directory.display());
+            }
         }
     }
 
@@ -170,15 +174,17 @@ fn crc32_ieee(data: &[u8]) -> u32 {
             if crc & 1 == 0 {
                 crc >>= 1;
             } else {
-                crc = (crc >> 1) ^ 0xEDB8_8320;
+                crc = (crc >> 1) ^ 0xedb8_8320;
             }
         }
     }
+
     !crc
 }
 
 fn rustc_version() -> String {
     let rustc = env::var("RUSTC").unwrap_or_else(|_| "rustc".to_string());
+
     let Ok(output) = Command::new(rustc).arg("--version").output() else {
         return String::new();
     };
@@ -187,15 +193,13 @@ fn rustc_version() -> String {
         return String::new();
     }
 
-    String::from_utf8(output.stdout)
-        .map(|value| {
-            value
-                .trim()
-                .strip_prefix("rustc ")
-                .unwrap_or(value.trim())
-                .to_string()
-        })
-        .unwrap_or_default()
+    String::from_utf8(output.stdout).map_or_default(|value| {
+        value
+            .trim()
+            .strip_prefix("rustc ")
+            .unwrap_or(value.trim())
+            .to_string()
+    })
 }
 
 fn resolved_package_version(
@@ -205,10 +209,12 @@ fn resolved_package_version(
     package: &str,
 ) -> Option<String> {
     let packages = lock.get("package")?.as_array()?;
+
     let current = packages.iter().find(|entry| {
         entry.get("name").and_then(toml::Value::as_str) == Some(current_package)
             && entry.get("version").and_then(toml::Value::as_str) == Some(current_version)
     })?;
+
     let dependency = current
         .get("dependencies")?
         .as_array()?
@@ -220,8 +226,8 @@ fn resolved_package_version(
                     .strip_prefix(package)
                     .is_some_and(|suffix| suffix.starts_with(' '))
         })?;
-    let specified_version = dependency.strip_prefix(package)?.split_whitespace().next();
 
+    let specified_version = dependency.strip_prefix(package)?.split_whitespace().next();
     if let Some(version) = specified_version {
         return packages
             .iter()
@@ -237,11 +243,13 @@ fn resolved_package_version(
 
 fn resolved_unique_package_version(lock: &toml::Value, package: &str) -> Option<String> {
     let packages = lock.get("package")?.as_array()?;
+
     let mut versions = packages.iter().filter_map(|entry| {
         (entry.get("name").and_then(toml::Value::as_str) == Some(package))
             .then(|| entry.get("version").and_then(toml::Value::as_str))
             .flatten()
     });
+
     let version = versions.next()?;
     versions.next().is_none().then(|| version.to_string())
 }

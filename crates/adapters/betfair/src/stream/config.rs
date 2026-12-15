@@ -26,7 +26,7 @@ const DEAD_PEER_TIMEOUT_MIN_SECS: u64 = BETFAIR_STREAM_SERVER_HEARTBEAT_MS
     .div_ceil(1_000);
 
 /// Configuration for the Betfair Exchange Stream API client.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct BetfairStreamConfig {
     /// Stream host (default: `stream-api.betfair.com`).
     pub host: String,

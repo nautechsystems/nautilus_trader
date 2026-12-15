@@ -52,7 +52,7 @@ pub struct ExchangeContext<'a> {
     pub cache: &'a Cache,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub enum SimulationModuleAny {
     CfdSwap(CfdSwapModule),
     FXRolloverInterest(FXRolloverInterestModule),
@@ -176,7 +176,7 @@ impl From<SimulationModuleAny> for SimulationModuleHandle {
 }
 
 /// Result of processing a simulation module.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SimulationModuleResult {
     /// The module does not yet have a complete batch of adjustments.
     NotReady,
@@ -185,7 +185,7 @@ pub enum SimulationModuleResult {
 }
 
 /// Failure applying an account adjustment produced by a simulation module.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AccountAdjustmentError {
     /// The adjusted total balance would exceed [`Money`] bounds.
     TotalOverflow(Currency),
@@ -243,7 +243,7 @@ impl AccountAdjustmentError {
 }
 
 /// Outcome of applying an account adjustment produced by a simulation module.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AccountAdjustmentOutcome {
     /// The adjustment was applied successfully.
     Applied,

@@ -99,6 +99,8 @@ The sections below detail the controls at each layer of that lifecycle.
   community time to detect and quarantine compromised releases. Development tools are pinned to
   explicit versions across `.nautilus-engineering/tools.toml`, `tools.toml`, `Cargo.toml`, and
   related manifests, and version bumps are reviewed during security audits.
+- Adopt **GitHub Actions releases** at least 14 complete days after publication. Pin each external
+  action to the release tag's full commit SHA and record its source URL and tag.
 - **Container image cooldowns**: Require images to be at least 7 days old unless an exception is
   explicitly reviewed. Measure age from `created` in the image configuration for the exact
   pinned digest, not the bundled software release date or tag update time. For multi-architecture indexes,
@@ -147,8 +149,9 @@ The sections below detail the controls at each layer of that lifecycle.
   manifest as the anchor for downstream registry verification while staying compatible with GitHub
   release immutability.
 - **Deployment environments**: Release and package publishing jobs use scoped GitHub deployment
-  environments (`release`, `r2-develop`, and `r2-nightly`) so publishing credentials and OIDC
-  trusted-publisher identities stay isolated from test, lint, and build-only jobs.
+  environments (`release`, `r2-develop`, and `r2-nightly`). Security override checks share the R2
+  environments to read override variables but do not reference publishing credentials. Test, lint,
+  and build-only jobs do not use these environments.
 - **Publish authentication**: PyPI and crates.io uploads use Trusted Publishing (OIDC) bound to the
   `release` GitHub Environment, eliminating long-lived API tokens. Each publish mints a short-lived
   token scoped to the specific repo, workflow, and environment.
@@ -254,6 +257,11 @@ gh attestation verify nautilus_trader-*.tar.gz \
   --cert-identity-regex "$IDENTITY" \
   --cert-oidc-issuer "$ISSUER"
 ```
+
+If a release finishes publication using retained build artifacts, its release notes include an additional
+verification command with `--predicate-type` for the publication recovery attestation. Use that command
+for recovered artifacts. The signed predicate records the original build commit and run separately from
+the later publication commit and run; it does not claim the later commit built the package.
 
 ### Docker images
 

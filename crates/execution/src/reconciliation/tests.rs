@@ -25,11 +25,12 @@ use nautilus_model::{
         TimeInForce, TrailingOffsetType,
     },
     events::{
-        OrderAccepted, OrderEvent, OrderEventAny, OrderFilled, OrderPendingCancel,
-        OrderPendingUpdate, OrderSubmitted, OrderUpdated,
+        OrderAccepted, OrderEvent, OrderEventAny, OrderPendingCancel, OrderPendingUpdate,
+        OrderSubmitted, OrderUpdated,
         order::spec::{
-            OrderAcceptedSpec, OrderFilledSpec, OrderPendingCancelSpec, OrderPendingUpdateSpec,
-            OrderSubmittedSpec, OrderUpdatedSpec,
+            OrderAcceptedSpec, OrderCanceledSpec, OrderFilledSpec, OrderInitializedSpec,
+            OrderPendingCancelSpec, OrderPendingUpdateSpec, OrderRejectedSpec, OrderSubmittedSpec,
+            OrderUpdatedSpec,
         },
     },
     identifiers::{
@@ -39,20 +40,22 @@ use nautilus_model::{
     instruments::{
         Instrument, InstrumentAny,
         stubs::{
-            audusd_sim, binary_option, crypto_perpetual_ethusdt, currency_pair_btcusdt,
-            futures_spread_es,
+            audusd_sim, binary_option, btcusd_bybit, crypto_perpetual_ethusdt,
+            currency_pair_btcusdt, futures_spread_es,
         },
     },
     orders::{
-        Order, OrderAny, OrderTestBuilder,
-        stubs::{TestOrderEventStubs, TestOrderStubs},
+        Order, OrderAny, OrderTestBuilder, RECONCILIATION_PRICE_UNKNOWN_TAG,
+        stubs::{OrderFilledTestBuilder, TestOrderEventStubs, TestOrderStubs},
     },
+    position::Position,
     reports::{ExecutionMassStatus, FillReport, OrderStatusReport, PositionStatusReport},
     types::{Currency, Money, Price, Quantity, fixed::FIXED_PRECISION},
 };
 use rstest::{fixture, rstest};
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
+use ustr::Ustr;
 use uuid::Uuid;
 
 use super::{ids::*, orders::*, positions::*, types::*};
@@ -93,6 +96,251 @@ fn test_reconciliation_price_rounds_at_fixed_precision() {
 
     assert_eq!(price.as_decimal(), expected);
     assert_eq!(price.precision, FIXED_PRECISION);
+}
+
+#[rstest]
+#[case(OrderType::Limit, OrderStatus::Canceled, "0", false, true)]
+#[case(OrderType::Limit, OrderStatus::Rejected, "0", false, true)]
+#[case(OrderType::Limit, OrderStatus::Expired, "0", false, true)]
+#[case(OrderType::Limit, OrderStatus::Accepted, "0", false, false)]
+#[case(OrderType::Limit, OrderStatus::Filled, "0", false, false)]
+#[case(OrderType::Limit, OrderStatus::Denied, "0", false, false)]
+#[case(OrderType::Limit, OrderStatus::Voided, "0", false, false)]
+#[case(OrderType::Limit, OrderStatus::Canceled, "1", false, false)]
+#[case(OrderType::Limit, OrderStatus::Canceled, "0", true, false)]
+#[case(OrderType::Market, OrderStatus::Canceled, "0", false, false)]
+#[case(OrderType::StopLimit, OrderStatus::Canceled, "0", false, false)]
+fn test_initialize_external_order_price(
+    #[case] order_type: OrderType,
+    #[case] status: OrderStatus,
+    #[case] filled_qty: &str,
+    #[case] has_fills: bool,
+    #[case] expected_fallback: bool,
+) {
+    let mut initialized = OrderInitializedSpec::builder()
+        .order_type(order_type)
+        .reconciliation(true)
+        .tags(vec![Ustr::from("EXTERNAL")])
+        .build();
+    let mut report = make_test_report(initialized.instrument_id, order_type, status, "10", false);
+    report.price = None;
+    report.filled_qty = Quantity::from(filled_qty);
+
+    initialize_external_order_price(&mut initialized, &report, has_fills);
+
+    let expected_price = expected_fallback.then(|| Price::zero(0));
+    let mut expected_tags = vec![Ustr::from("EXTERNAL")];
+    if expected_fallback {
+        expected_tags.push(Ustr::from(RECONCILIATION_PRICE_UNKNOWN_TAG));
+    }
+
+    assert_eq!(initialized.price, expected_price);
+    assert_eq!(initialized.tags, Some(expected_tags));
+    assert_eq!(report.price, None);
+}
+
+#[rstest]
+fn test_initialize_external_order_price_preserves_supplied_price() {
+    let mut initialized = OrderInitializedSpec::builder()
+        .order_type(OrderType::Limit)
+        .price(Price::from("1.3"))
+        .reconciliation(true)
+        .build();
+    let mut report = make_test_report(
+        initialized.instrument_id,
+        OrderType::Limit,
+        OrderStatus::Canceled,
+        "10",
+        false,
+    );
+    report.price = None;
+    report.filled_qty = Quantity::zero(0);
+
+    initialize_external_order_price(&mut initialized, &report, false);
+
+    assert_eq!(initialized.price, Some(Price::from("1.3")));
+    assert_eq!(initialized.tags, None);
+}
+
+#[rstest]
+#[case(None, None, None)]
+#[case(None, Some(Price::zero(0)), None)]
+#[case(Some(dec!(0)), None, Some(Price::zero(2)))]
+#[case(Some(dec!(123.45)), None, Some(Price::from("123.45")))]
+#[case(None, Some(Price::from("111.11")), Some(Price::from("111.11")))]
+fn test_inferred_fill_price_excludes_placeholder(
+    #[case] avg_px: Option<Decimal>,
+    #[case] price: Option<Price>,
+    #[case] expected: Option<Price>,
+) {
+    let instrument = InstrumentAny::CryptoPerpetual(crypto_perpetual_ethusdt());
+    let order = OrderTestBuilder::new(OrderType::Limit)
+        .instrument_id(instrument.id())
+        .quantity(Quantity::from("10"))
+        .price(Price::zero(0))
+        .tags(vec![Ustr::from(RECONCILIATION_PRICE_UNKNOWN_TAG)])
+        .build();
+    let mut report = make_test_report(
+        instrument.id(),
+        OrderType::Limit,
+        OrderStatus::Filled,
+        "10",
+        false,
+    );
+    report.avg_px = avg_px;
+    report.price = price;
+
+    let actual = inferred_fill_price_and_liquidity(&order, &report, &instrument);
+    let incremental = incremental_inferred_fill_price_and_liquidity(&order, &report, &instrument);
+
+    assert_eq!(actual.map(|(price, _)| price), expected);
+    assert_eq!(incremental.map(|(price, _)| price), expected);
+}
+
+#[rstest]
+fn test_missing_terminal_report_price_preserves_cached_limit() {
+    let instrument = InstrumentAny::CryptoPerpetual(crypto_perpetual_ethusdt());
+    let order = OrderTestBuilder::new(OrderType::Limit)
+        .instrument_id(instrument.id())
+        .quantity(Quantity::from(10))
+        .price(Price::from("1.3"))
+        .build();
+    let order = TestOrderStubs::make_accepted_order(&order);
+    let mut report = make_test_report(
+        instrument.id(),
+        OrderType::Limit,
+        OrderStatus::Canceled,
+        "0",
+        false,
+    );
+    report.client_order_id = Some(order.client_order_id());
+    report.venue_order_id = order.venue_order_id().unwrap();
+    report.quantity = order.quantity();
+    report.price = None;
+    report.avg_px = None;
+
+    let events = generate_reconciliation_order_events(
+        &order,
+        &report,
+        Some(&instrument),
+        UnixNanos::default(),
+    );
+    let after = apply_events(&order, &events);
+
+    assert_eq!(after.status(), OrderStatus::Canceled);
+    assert_eq!(after.price(), Some(Price::from("1.3")));
+    assert_eq!(after.tags(), None);
+    assert_eq!(after.filled_qty(), Quantity::zero(0));
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, OrderEventAny::Updated(_)))
+    );
+}
+
+#[rstest]
+#[case(OrderStatus::Canceled)]
+#[case(OrderStatus::Rejected)]
+#[case(OrderStatus::Expired)]
+fn test_unknown_terminal_limit_ignores_reported_price(#[case] status: OrderStatus) {
+    let instrument = InstrumentAny::CryptoPerpetual(crypto_perpetual_ethusdt());
+    let order = OrderTestBuilder::new(OrderType::Limit)
+        .instrument_id(instrument.id())
+        .quantity(Quantity::from(10))
+        .price(Price::zero(0))
+        .tags(vec![Ustr::from(RECONCILIATION_PRICE_UNKNOWN_TAG)])
+        .build();
+    let mut report = make_test_report(instrument.id(), OrderType::Limit, status, "0", false);
+    report.client_order_id = Some(order.client_order_id());
+    report.quantity = order.quantity();
+    report.price = None;
+    let events = generate_external_order_status_events(
+        &order,
+        &report,
+        &report.account_id,
+        &instrument,
+        UnixNanos::default(),
+    );
+    let order = apply_events(&order, &events);
+    report.price = Some(Price::from("1.3"));
+
+    let events = generate_reconciliation_order_events(
+        &order,
+        &report,
+        Some(&instrument),
+        UnixNanos::default(),
+    );
+    assert!(events.is_empty());
+}
+
+#[rstest]
+#[case(Price::zero(0))]
+#[case(Price::from("1.3"))]
+fn test_quantity_update_preserves_unknown_price_evidence(#[case] reported_price: Price) {
+    let instrument = InstrumentAny::CryptoPerpetual(crypto_perpetual_ethusdt());
+    let order = OrderTestBuilder::new(OrderType::Limit)
+        .instrument_id(instrument.id())
+        .quantity(Quantity::from(10))
+        .price(Price::zero(0))
+        .tags(vec![Ustr::from(RECONCILIATION_PRICE_UNKNOWN_TAG)])
+        .build();
+    let mut order = TestOrderStubs::make_accepted_order(&order);
+    let canceled =
+        TestOrderEventStubs::canceled(&order, order.account_id().unwrap(), order.venue_order_id());
+    order.apply(canceled).unwrap();
+    let mut report = order.to_order_status_report(None).unwrap();
+    report.quantity = Quantity::from(20);
+    report.price = Some(reported_price);
+
+    let updated = generate_reconciliation_order_events(
+        &order,
+        &report,
+        Some(&instrument),
+        UnixNanos::default(),
+    );
+    let mut order = apply_events(&order, &updated);
+    let tags_after_update = order.tags().map(<[Ustr]>::to_vec);
+    report.price = None;
+    report.filled_qty = Quantity::from(1);
+    let inferred = generate_reconciliation_order_events(
+        &order,
+        &report,
+        Some(&instrument),
+        UnixNanos::default(),
+    );
+    let fill = OrderFilledTestBuilder::new(&order, &instrument)
+        .last_qty(Quantity::from(1))
+        .last_px(Price::from("1.5"))
+        .build();
+    order.apply(fill).unwrap();
+    let replayed = OrderAny::from_events(order.events().into_iter().cloned().collect()).unwrap();
+
+    assert_eq!(updated.len(), 1);
+
+    let OrderEventAny::Updated(event) = &updated[0] else {
+        panic!("expected quantity update")
+    };
+
+    assert_eq!(event.price, None);
+    assert_eq!(
+        tags_after_update,
+        Some(vec![Ustr::from(RECONCILIATION_PRICE_UNKNOWN_TAG)])
+    );
+    assert_eq!(
+        inferred
+            .iter()
+            .filter(|event| matches!(event, OrderEventAny::Filled(_)))
+            .count(),
+        0
+    );
+    assert_eq!(order.quantity(), Quantity::from(20));
+    assert_eq!(order.price(), Some(Price::zero(0)));
+    assert_eq!(order.filled_qty(), Quantity::from(1));
+    assert_eq!(order.avg_px(), Some(dec!(1.5)));
+    assert_eq!(order.slippage(), None);
+    assert_eq!(replayed.tags(), order.tags());
+    assert_eq!(replayed.avg_px(), order.avg_px());
+    assert_eq!(replayed.slippage(), None);
 }
 
 fn create_test_venue_order_id(value: &str) -> VenueOrderId {
@@ -196,50 +444,6 @@ fn build_order_pending_update(
         .ts_init(ts_init)
         .reconciliation(reconciliation)
         .maybe_venue_order_id(venue_order_id)
-        .build()
-}
-
-fn build_order_filled(
-    trader_id: TraderId,
-    strategy_id: StrategyId,
-    instrument_id: InstrumentId,
-    client_order_id: ClientOrderId,
-    venue_order_id: VenueOrderId,
-    account_id: AccountId,
-    trade_id: TradeId,
-    order_side: OrderSide,
-    order_type: OrderType,
-    last_qty: Quantity,
-    last_px: Price,
-    currency: Currency,
-    liquidity_side: LiquiditySide,
-    event_id: UUID4,
-    ts_event: UnixNanos,
-    ts_init: UnixNanos,
-    reconciliation: bool,
-    position_id: Option<PositionId>,
-    commission: Option<Money>,
-) -> OrderFilled {
-    OrderFilledSpec::builder()
-        .trader_id(trader_id)
-        .strategy_id(strategy_id)
-        .instrument_id(instrument_id)
-        .client_order_id(client_order_id)
-        .venue_order_id(venue_order_id)
-        .account_id(account_id)
-        .trade_id(trade_id)
-        .order_side(order_side)
-        .order_type(order_type)
-        .last_qty(last_qty)
-        .last_px(last_px)
-        .currency(currency)
-        .liquidity_side(liquidity_side)
-        .event_id(event_id)
-        .ts_event(ts_event)
-        .ts_init(ts_init)
-        .reconciliation(reconciliation)
-        .maybe_position_id(position_id)
-        .maybe_commission(commission)
         .build()
 }
 
@@ -386,9 +590,27 @@ fn test_simulate_position_accumulate_long() {
         FillSnapshot::new(venue_order_id, OrderSide::Buy, dec!(5), dec!(102), 2000),
     ];
 
-    let (qty, value) = simulate_position(&fills);
+    let (qty, value) = simulate_position(&fills, false);
     assert_eq!(qty, dec!(15));
     assert_eq!(value, dec!(1510)); // 10*100 + 5*102
+}
+
+#[rstest]
+#[case::long(OrderSide::Buy, dec!(2))]
+#[case::short(OrderSide::Sell, dec!(-2))]
+fn test_simulate_position_inverse_averages_by_base_value(
+    #[case] side: OrderSide,
+    #[case] expected_qty: Decimal,
+) {
+    let venue_order_id = create_test_venue_order_id("ORDER1");
+    let fills = vec![
+        FillSnapshot::new(venue_order_id, side, dec!(1), dec!(15000), 1000),
+        FillSnapshot::new(venue_order_id, side, dec!(1), dec!(10000), 2000),
+    ];
+
+    let (qty, value) = simulate_position(&fills, true);
+    assert_eq!(qty, expected_qty);
+    assert_eq!(value, dec!(24000)); // 2 at the harmonic mean 12000
 }
 
 #[rstest]
@@ -399,7 +621,7 @@ fn test_simulate_position_close_and_flip() {
         FillSnapshot::new(venue_order_id, OrderSide::Sell, dec!(15), dec!(102), 2000),
     ];
 
-    let (qty, value) = simulate_position(&fills);
+    let (qty, value) = simulate_position(&fills, false);
     assert_eq!(qty, dec!(-5)); // Flipped from +10 to -5
     assert_eq!(value, dec!(510)); // Remaining 5 @ 102
 }
@@ -412,7 +634,7 @@ fn test_simulate_position_partial_close() {
         FillSnapshot::new(venue_order_id, OrderSide::Sell, dec!(5), dec!(102), 2000),
     ];
 
-    let (qty, value) = simulate_position(&fills);
+    let (qty, value) = simulate_position(&fills, false);
     assert_eq!(qty, dec!(5));
     assert_eq!(value, dec!(500)); // Reduced proportionally: 1000 * (1 - 5/10) = 500
 
@@ -430,7 +652,7 @@ fn test_simulate_position_multiple_partial_closes() {
         FillSnapshot::new(venue_order_id, OrderSide::Sell, dec!(25), dec!(12.0), 3000), // Close another 25%
     ];
 
-    let (qty, value) = simulate_position(&fills);
+    let (qty, value) = simulate_position(&fills, false);
     assert_eq!(qty, dec!(50));
     // After first close: value = 1000 * (1 - 25/100) = 1000 * 0.75 = 750
     // After second close: value = 750 * (1 - 25/75) = 750 * (50/75) = 500
@@ -450,7 +672,7 @@ fn test_simulate_position_short_partial_close() {
         FillSnapshot::new(venue_order_id, OrderSide::Buy, dec!(5), dec!(98), 2000), // Partial close
     ];
 
-    let (qty, value) = simulate_position(&fills);
+    let (qty, value) = simulate_position(&fills, false);
     assert_eq!(qty, dec!(-5));
     assert_eq!(value, dec!(500)); // Reduced proportionally: 1000 * (1 - 5/10) = 500
 
@@ -621,6 +843,7 @@ fn test_reconciliation_price_opening_only_average(
         target_avg_px,
         AvgPxReconciliation::OpeningOnly,
         None,
+        false,
     );
 
     assert_eq!(result, expected);
@@ -643,6 +866,7 @@ fn test_reconciliation_price_increase_with_venue_precision(
         Some(target_avg_px),
         AvgPxReconciliation::Match,
         target_avg_px_precision,
+        false,
     );
 
     assert_eq!(result, Some(expected));
@@ -668,7 +892,8 @@ fn test_adjust_fills_price_only_mismatch_after_flat_crossing(
         ..venue_position_snapshot(dec!(1), dec!(60000))
     };
 
-    let result = adjust_fills_for_partial_window(&fills, &venue_position, dec!(0.0001));
+    let result =
+        adjust_fills_for_partial_window(&fills, &venue_position, dec!(0.0001), false, None);
 
     let expected = match avg_px_reconciliation {
         AvgPxReconciliation::Match => FillAdjustmentResult::ReplaceCurrentLifecycle {
@@ -710,7 +935,8 @@ fn test_adjust_fills_partial_window_synthetic_opening_with_venue_precision(
         ..venue_position_snapshot(dec!(100.02), dec!(0.5599))
     };
 
-    let result = adjust_fills_for_partial_window(&fills, &venue_position, dec!(0.0001));
+    let result =
+        adjust_fills_for_partial_window(&fills, &venue_position, dec!(0.0001), false, None);
 
     assert_eq!(
         result,
@@ -748,7 +974,8 @@ fn test_adjust_fills_partial_window_synthetic_opening_price(
         ..venue_position_snapshot(dec!(2), dec!(70000))
     };
 
-    let result = adjust_fills_for_partial_window(&fills, &venue_position, dec!(0.0001));
+    let result =
+        adjust_fills_for_partial_window(&fills, &venue_position, dec!(0.0001), false, None);
 
     assert_eq!(
         result,
@@ -766,6 +993,164 @@ fn test_adjust_fills_partial_window_synthetic_opening_price(
 }
 
 #[rstest]
+fn test_adjust_fills_partial_window_inverse_synthetic_opening_price() {
+    let venue_order_id = create_test_venue_order_id("ORDER1");
+    let fills = vec![FillSnapshot::new(
+        venue_order_id,
+        OrderSide::Buy,
+        dec!(1),
+        dec!(15000),
+        2000,
+    )];
+    let venue_position = venue_position_snapshot(dec!(2), dec!(12000));
+
+    let result = adjust_fills_for_partial_window(&fills, &venue_position, dec!(0.0001), true, None);
+
+    assert_eq!(
+        result,
+        FillAdjustmentResult::AddSyntheticOpening {
+            synthetic_fill: FillSnapshot::new(
+                venue_order_id,
+                OrderSide::Buy,
+                dec!(1),
+                dec!(10000),
+                1999,
+            ),
+            existing_fills: fills,
+        }
+    );
+}
+
+#[rstest]
+fn test_adjust_inverse_partial_window_keeps_precision_marked_average() {
+    let venue_order_id = create_test_venue_order_id("ORDER1");
+    let fills = vec![FillSnapshot::new(
+        venue_order_id,
+        OrderSide::Buy,
+        dec!(100),
+        dec!(50000.50),
+        2000,
+    )];
+
+    let venue = VenuePositionSnapshot {
+        avg_px_precision: Some(0),
+        ..venue_position_snapshot(dec!(101), dec!(50001))
+    };
+
+    let result = adjust_fills_for_partial_window(&fills, &venue, dec!(0.0001), true, None);
+
+    assert_eq!(
+        result,
+        FillAdjustmentResult::AddSyntheticOpening {
+            synthetic_fill: FillSnapshot::new(
+                venue_order_id,
+                OrderSide::Buy,
+                dec!(1),
+                dec!(50000.50),
+                1999,
+            ),
+            existing_fills: fills,
+        }
+    );
+}
+
+#[rstest]
+fn test_adjust_inverse_partial_window_reprices_when_window_average_misses() {
+    let venue_order_id = create_test_venue_order_id("ORDER1");
+
+    let fills = [
+        FillSnapshot::new(venue_order_id, OrderSide::Buy, dec!(100), dec!(50000), 2000),
+        FillSnapshot::new(venue_order_id, OrderSide::Sell, dec!(50), dec!(55000), 3000),
+        FillSnapshot::new(venue_order_id, OrderSide::Buy, dec!(50), dec!(60000), 4000),
+    ];
+
+    let venue = VenuePositionSnapshot {
+        avg_px_precision: Some(0),
+        ..venue_position_snapshot(dec!(150), dec!(54545))
+    };
+
+    let result = adjust_fills_for_partial_window(&fills, &venue, dec!(0.0001), true, None);
+
+    let FillAdjustmentResult::AddSyntheticOpening {
+        synthetic_fill,
+        existing_fills,
+    } = result
+    else {
+        panic!("expected a synthetic opening, was {result:?}");
+    };
+
+    assert_eq!(synthetic_fill.qty, dec!(50));
+    assert_eq!(synthetic_fill.px.round_dp(2), dec!(57140.61));
+    assert_eq!(existing_fills, fills);
+    let replay = std::iter::once(&synthetic_fill).chain(&fills);
+    let (qty, value) = simulate_position(replay, true);
+    assert!(check_position_match(qty, value, &venue, dec!(0.0001)));
+}
+
+#[rstest]
+#[case::reachable(dec!(12000), Some(dec!(20000)))]
+#[case::unreachable(dec!(18000), None)]
+fn test_adjust_fills_partial_window_inverse_opening_before_reduction(
+    #[case] venue_avg_px: Decimal,
+    #[case] expected_px: Option<Decimal>,
+) {
+    let venue_order_id = create_test_venue_order_id("ORDER1");
+
+    let fills = [
+        FillSnapshot::new(venue_order_id, OrderSide::Buy, dec!(10), dec!(10000), 2000),
+        FillSnapshot::new(venue_order_id, OrderSide::Sell, dec!(5), dec!(15000), 3000),
+    ];
+
+    let venue_position = venue_position_snapshot(dec!(10), venue_avg_px);
+
+    let result = adjust_fills_for_partial_window(&fills, &venue_position, dec!(0.0001), true, None);
+
+    if let Some(expected_px) = expected_px {
+        let FillAdjustmentResult::AddSyntheticOpening {
+            synthetic_fill,
+            existing_fills,
+        } = result
+        else {
+            panic!("expected a synthetic opening, was {result:?}");
+        };
+
+        assert_eq!(
+            synthetic_fill,
+            FillSnapshot::new(venue_order_id, OrderSide::Buy, dec!(5), expected_px, 1999)
+        );
+        assert_eq!(existing_fills, fills);
+        let replay = [synthetic_fill, fills[0].clone(), fills[1].clone()];
+        let (qty, value) = simulate_position(&replay, true);
+        assert_eq!(qty, dec!(10));
+        assert!(check_position_match(
+            qty,
+            value,
+            &venue_position,
+            dec!(0.0001)
+        ));
+    } else {
+        assert_eq!(result, FillAdjustmentResult::NoAdjustment);
+    }
+}
+
+#[rstest]
+fn test_adjust_fills_unpriceable_synthetic_opening_keeps_fills() {
+    let fills = vec![FillSnapshot::new(
+        create_test_venue_order_id("ORDER1"),
+        OrderSide::Buy,
+        dec!(1),
+        dec!(80000),
+        2000,
+    )];
+    let venue_position = venue_position_snapshot(dec!(2), dec!(10000));
+
+    let result =
+        adjust_fills_for_partial_window(&fills, &venue_position, dec!(0.0001), false, None);
+
+    assert_eq!(result, FillAdjustmentResult::NoAdjustment);
+}
+
+#[rstest]
 fn test_reconciliation_price_flat_to_long(_instrument: InstrumentAny) {
     let result = calculate_reconciliation_price(
         dec!(0),
@@ -774,6 +1159,7 @@ fn test_reconciliation_price_flat_to_long(_instrument: InstrumentAny) {
         Some(dec!(100)),
         AvgPxReconciliation::Match,
         None,
+        false,
     );
     assert!(result.is_some());
     assert_eq!(result.unwrap(), dec!(100));
@@ -788,6 +1174,7 @@ fn test_reconciliation_price_no_target_avg_px(_instrument: InstrumentAny) {
         None,
         AvgPxReconciliation::Match,
         None,
+        false,
     );
     assert!(result.is_none());
 }
@@ -801,6 +1188,7 @@ fn test_reconciliation_price_no_quantity_change(_instrument: InstrumentAny) {
         Some(dec!(105)),
         AvgPxReconciliation::Match,
         None,
+        false,
     );
     assert!(result.is_none());
 }
@@ -814,6 +1202,7 @@ fn test_reconciliation_price_long_position_increase(_instrument: InstrumentAny) 
         Some(dec!(102)),
         AvgPxReconciliation::Match,
         None,
+        false,
     );
     assert!(result.is_some());
     // Expected: (15 * 102 - 10 * 100) / 5 = (1530 - 1000) / 5 = 106
@@ -829,6 +1218,7 @@ fn test_reconciliation_price_flat_to_short(_instrument: InstrumentAny) {
         Some(dec!(100)),
         AvgPxReconciliation::Match,
         None,
+        false,
     );
     assert!(result.is_some());
     assert_eq!(result.unwrap(), dec!(100));
@@ -845,6 +1235,7 @@ fn test_reconciliation_price_long_to_flat(_instrument: InstrumentAny) {
         Some(dec!(0)),
         AvgPxReconciliation::Match,
         None,
+        false,
     );
     assert!(result.is_some());
     assert_eq!(result.unwrap(), dec!(1.20));
@@ -861,6 +1252,7 @@ fn test_reconciliation_price_short_to_flat(_instrument: InstrumentAny) {
         None,
         AvgPxReconciliation::Match,
         None,
+        false,
     );
     assert!(result.is_some());
     assert_eq!(result.unwrap(), dec!(2.50));
@@ -879,6 +1271,7 @@ fn test_reconciliation_price_short_position_increase(_instrument: InstrumentAny)
         Some(dec!(1.28)),
         AvgPxReconciliation::Match,
         None,
+        false,
     );
     assert!(result.is_some());
     assert_eq!(result.unwrap(), dec!(1.26));
@@ -894,6 +1287,7 @@ fn test_reconciliation_price_long_position_decrease(_instrument: InstrumentAny) 
         Some(dec!(1.20)),
         AvgPxReconciliation::Match,
         None,
+        false,
     );
     assert!(result.is_some());
     assert_eq!(result.unwrap(), dec!(1.20));
@@ -910,6 +1304,7 @@ fn test_reconciliation_price_long_to_short_flip(_instrument: InstrumentAny) {
         Some(dec!(1.25)),
         AvgPxReconciliation::Match,
         None,
+        false,
     );
     assert!(result.is_some());
     assert_eq!(result.unwrap(), dec!(1.25));
@@ -926,6 +1321,7 @@ fn test_reconciliation_price_short_to_long_flip(_instrument: InstrumentAny) {
         Some(dec!(1.25)),
         AvgPxReconciliation::Match,
         None,
+        false,
     );
     assert!(result.is_some());
     assert_eq!(result.unwrap(), dec!(1.25));
@@ -944,6 +1340,7 @@ fn test_reconciliation_price_complex_scenario(_instrument: InstrumentAny) {
         Some(dec!(1.24567)),
         AvgPxReconciliation::Match,
         None,
+        false,
     );
     assert!(result.is_some());
     assert_eq!(result.unwrap(), dec!(1.262335));
@@ -958,6 +1355,7 @@ fn test_reconciliation_price_zero_target_avg_px(_instrument: InstrumentAny) {
         Some(dec!(0)),
         AvgPxReconciliation::Match,
         None,
+        false,
     );
     assert!(result.is_none());
 }
@@ -975,6 +1373,7 @@ fn test_reconciliation_price_negative_price(_instrument: InstrumentAny) {
         Some(dec!(1.00)),
         AvgPxReconciliation::Match,
         None,
+        false,
     );
     assert!(result.is_none());
 }
@@ -992,6 +1391,7 @@ fn test_reconciliation_price_flip_simulation_compatibility() {
         Some(dec!(1.25)),
         AvgPxReconciliation::Match,
         None,
+        false,
     )
     .expect("reconciliation price");
 
@@ -1003,7 +1403,7 @@ fn test_reconciliation_price_flip_simulation_compatibility() {
         FillSnapshot::new(venue_order_id, OrderSide::Sell, dec!(200), recon_px, 2000),
     ];
 
-    let (final_qty, final_value) = simulate_position(&fills);
+    let (final_qty, final_value) = simulate_position(&fills, false);
     assert_eq!(final_qty, dec!(-100));
     let final_avg = final_value / final_qty.abs();
     assert_eq!(final_avg, dec!(1.25), "Final average should match target");
@@ -1021,6 +1421,7 @@ fn test_reconciliation_price_accumulation_simulation_compatibility() {
         Some(dec!(1.22)),
         AvgPxReconciliation::Match,
         None,
+        false,
     )
     .expect("reconciliation price");
 
@@ -1030,10 +1431,75 @@ fn test_reconciliation_price_accumulation_simulation_compatibility() {
         FillSnapshot::new(venue_order_id, OrderSide::Buy, dec!(100), recon_px, 2000),
     ];
 
-    let (final_qty, final_value) = simulate_position(&fills);
+    let (final_qty, final_value) = simulate_position(&fills, false);
     assert_eq!(final_qty, dec!(200));
     let final_avg = final_value / final_qty.abs();
     assert_eq!(final_avg, dec!(1.22), "Final average should match target");
+}
+
+#[rstest]
+#[case::long(OrderSide::Buy, dec!(1), dec!(2))]
+#[case::short(OrderSide::Sell, dec!(-1), dec!(-2))]
+fn test_reconciliation_price_inverse_accumulation_matches_position(
+    #[case] side: OrderSide,
+    #[case] current_qty: Decimal,
+    #[case] target_qty: Decimal,
+) {
+    let instrument = InstrumentAny::CryptoPerpetual(btcusd_bybit());
+    let recon_px = calculate_reconciliation_price(
+        current_qty,
+        Some(dec!(15000)),
+        target_qty,
+        Some(dec!(12000)),
+        AvgPxReconciliation::Match,
+        None,
+        true,
+    )
+    .expect("reconciliation price");
+
+    let fill = |trade_id: &str, px: Decimal| {
+        OrderFilledSpec::builder()
+            .instrument_id(instrument.id())
+            .position_id(PositionId::from("P-1"))
+            .trade_id(TradeId::from(trade_id))
+            .event_id(UUID4::new())
+            .order_side(side)
+            .last_qty(Quantity::from(1))
+            .last_px(Price::from_decimal_dp(px, instrument.price_precision()).unwrap())
+            .build()
+    };
+
+    let mut position = Position::new(&instrument, fill("T-1", dec!(15000)));
+    position.apply(&fill("T-2", recon_px));
+    let venue_order_id = create_test_venue_order_id("ORDER1");
+    let fills = vec![
+        FillSnapshot::new(venue_order_id, side, dec!(1), dec!(15000), 1000),
+        FillSnapshot::new(venue_order_id, side, dec!(1), recon_px, 2000),
+    ];
+    let (qty, value) = simulate_position(&fills, true);
+
+    assert_eq!(recon_px, dec!(10000));
+    assert_eq!(position.avg_px_open, dec!(12000));
+    assert_eq!(qty, target_qty);
+    assert_eq!(value / qty.abs(), dec!(12000));
+}
+
+#[rstest]
+fn test_reconciliation_price_inverse_accumulation_without_positive_price() {
+    let calculate = |divides_notional_by_price| {
+        calculate_reconciliation_price(
+            dec!(1),
+            Some(dec!(10000)),
+            dec!(2),
+            Some(dec!(25000)),
+            AvgPxReconciliation::Match,
+            None,
+            divides_notional_by_price,
+        )
+    };
+
+    assert_eq!(calculate(false), Some(dec!(40000)));
+    assert_eq!(calculate(true), None);
 }
 
 #[rstest]
@@ -1044,7 +1510,7 @@ fn test_simulate_position_accumulate_short() {
         FillSnapshot::new(venue_order_id, OrderSide::Sell, dec!(5), dec!(98), 2000),
     ];
 
-    let (qty, value) = simulate_position(&fills);
+    let (qty, value) = simulate_position(&fills, false);
     assert_eq!(qty, dec!(-15));
     assert_eq!(value, dec!(1490)); // 10*100 + 5*98
 }
@@ -1057,7 +1523,7 @@ fn test_simulate_position_short_to_long_flip() {
         FillSnapshot::new(venue_order_id, OrderSide::Buy, dec!(15), dec!(102), 2000),
     ];
 
-    let (qty, value) = simulate_position(&fills);
+    let (qty, value) = simulate_position(&fills, false);
     assert_eq!(qty, dec!(5)); // Flipped from -10 to +5
     assert_eq!(value, dec!(510)); // Remaining 5 @ 102
 }
@@ -1071,7 +1537,7 @@ fn test_simulate_position_multiple_flips() {
         FillSnapshot::new(venue_order_id, OrderSide::Buy, dec!(10), dec!(110), 3000),  // Flip to +5
     ];
 
-    let (qty, value) = simulate_position(&fills);
+    let (qty, value) = simulate_position(&fills, false);
     assert_eq!(qty, dec!(5)); // Final position: +5
     assert_eq!(value, dec!(550)); // 5 @ 110
 }
@@ -1079,7 +1545,7 @@ fn test_simulate_position_multiple_flips() {
 #[rstest]
 fn test_simulate_position_empty_fills() {
     let fills: Vec<FillSnapshot> = vec![];
-    let (qty, value) = simulate_position(&fills);
+    let (qty, value) = simulate_position(&fills, false);
     assert_eq!(qty, dec!(0));
     assert_eq!(value, dec!(0));
 }
@@ -1206,7 +1672,8 @@ fn test_adjust_fills_no_fills() {
         avg_px_reconciliation: AvgPxReconciliation::Match,
         avg_px_precision: None,
     };
-    let result = adjust_fills_for_partial_window(&[], &venue_position, dec!(0.0001));
+
+    let result = adjust_fills_for_partial_window(&[], &venue_position, dec!(0.0001), false, None);
     assert!(matches!(result, FillAdjustmentResult::NoAdjustment));
 }
 
@@ -1227,7 +1694,9 @@ fn test_adjust_fills_flat_position() {
         avg_px_reconciliation: AvgPxReconciliation::Match,
         avg_px_precision: None,
     };
-    let result = adjust_fills_for_partial_window(&fills, &venue_position, dec!(0.0001));
+
+    let result =
+        adjust_fills_for_partial_window(&fills, &venue_position, dec!(0.0001), false, None);
     assert!(matches!(result, FillAdjustmentResult::NoAdjustment));
 }
 
@@ -1258,7 +1727,9 @@ fn test_adjust_fills_complete_lifecycle_no_adjustment() {
         avg_px_reconciliation: AvgPxReconciliation::Match,
         avg_px_precision: None,
     };
-    let result = adjust_fills_for_partial_window(&fills, &venue_position, dec!(0.0001));
+
+    let result =
+        adjust_fills_for_partial_window(&fills, &venue_position, dec!(0.0001), false, None);
     assert!(matches!(result, FillAdjustmentResult::NoAdjustment));
 }
 
@@ -1280,7 +1751,9 @@ fn test_adjust_fills_incomplete_lifecycle_adds_synthetic() {
         avg_px_reconciliation: AvgPxReconciliation::Match,
         avg_px_precision: None,
     };
-    let result = adjust_fills_for_partial_window(&fills, &venue_position, dec!(0.0001));
+
+    let result =
+        adjust_fills_for_partial_window(&fills, &venue_position, dec!(0.0001), false, None);
 
     match result {
         FillAdjustmentResult::AddSyntheticOpening {
@@ -1335,7 +1808,8 @@ fn test_adjust_fills_with_zero_crossings() {
         avg_px_precision: None,
     };
 
-    let result = adjust_fills_for_partial_window(&fills, &venue_position, dec!(0.0001));
+    let result =
+        adjust_fills_for_partial_window(&fills, &venue_position, dec!(0.0001), false, None);
 
     // Should filter to current lifecycle only
     match result {
@@ -1400,7 +1874,8 @@ fn test_adjust_fills_multiple_zero_crossings_mismatch() {
         avg_px_precision: None,
     };
 
-    let result = adjust_fills_for_partial_window(&fills, &venue_position, dec!(0.0001));
+    let result =
+        adjust_fills_for_partial_window(&fills, &venue_position, dec!(0.0001), false, None);
 
     // Should replace current lifecycle with synthetic
     match result {
@@ -1492,6 +1967,166 @@ fn create_limit_order_report(
         UnixNanos::from(4_500),
         None,
     )
+}
+
+#[rstest]
+#[case::outside_tolerance("100", "101", dec!(50499), true, None)]
+#[case::within_tolerance("100", "101", dec!(50475), true, Some(Price::from("1000000.0")))]
+#[case::within_tolerance_without_exact_price("1000", "1001", dec!(50051), true, Some(Price::from("1000000.0")))]
+#[case::without_price_cap("1000000", "1000010", dec!(50001), false, Some(Price::max(1)))]
+#[case::unrepresentable_size("1000.4", "1001", dec!(50020), true, None)]
+fn test_process_mass_status_checks_capped_inverse_opening_price(
+    #[case] window_qty: &str,
+    #[case] venue_qty: &str,
+    #[case] venue_avg_px: Decimal,
+    #[case] has_price_cap: bool,
+    #[case] expected_px: Option<Price>,
+) {
+    let mut instrument = btcusd_bybit();
+    instrument.max_price = has_price_cap.then(|| Price::from("1000000.0"));
+    let instrument = InstrumentAny::CryptoPerpetual(instrument);
+    let instrument_id = instrument.id();
+    let venue_order_id = VenueOrderId::from("ORDER1");
+    let fill = create_test_fill_report(
+        instrument_id,
+        venue_order_id,
+        TradeId::from("TRADE1"),
+        Quantity::from(window_qty),
+        Price::from("50000.0"),
+    );
+
+    let position = PositionStatusReport::new(
+        fill.account_id,
+        instrument_id,
+        PositionSide::Long,
+        Quantity::from(venue_qty),
+        UnixNanos::from(2_000_000),
+        UnixNanos::from(2_000_000),
+        None,
+        None,
+        Some(venue_avg_px),
+    );
+
+    let mut mass_status = ExecutionMassStatus::new(
+        ClientId::from("BYBIT"),
+        fill.account_id,
+        instrument_id.venue,
+        UnixNanos::default(),
+        None,
+    );
+
+    mass_status.add_fill_reports(vec![fill]);
+    mass_status.add_position_reports(vec![position]);
+
+    let result = process_mass_status_for_reconciliation(&mass_status, &instrument, None).unwrap();
+
+    assert_eq!(
+        result.fills[&venue_order_id],
+        mass_status.fill_reports()[&venue_order_id]
+    );
+    let synthetic_fills: Vec<_> = result
+        .fills
+        .iter()
+        .filter(|(id, _)| **id != venue_order_id)
+        .flat_map(|(_, fills)| fills.iter().map(|fill| (fill.last_qty, fill.last_px)))
+        .collect();
+
+    let expected = expected_px.map(|px| {
+        let qty = Quantity::from(venue_qty).as_decimal() - Quantity::from(window_qty).as_decimal();
+
+        (
+            Quantity::from_decimal_dp(qty, instrument.size_precision()).unwrap(),
+            px,
+        )
+    });
+
+    assert_eq!(result.orders.len(), expected.as_slice().len());
+    assert_eq!(synthetic_fills, expected.as_slice());
+}
+
+#[rstest]
+#[case::accumulating(
+    &[
+        ("FIRST", OrderSide::Buy, "1000", "50000.0", 1_000_000),
+        ("ADD", OrderSide::Buy, "500", "60000.0", 2_000_000),
+        ("REDUCE", OrderSide::Sell, "500", "50000.0", 2_000_000),
+    ],
+    &[0, 2, 1],
+    "1001",
+    dec!(54540.50),
+)]
+#[case::reopening(
+    &[
+        ("FIRST", OrderSide::Buy, "100", "10000.0", 1_000_000),
+        ("CLOSE", OrderSide::Sell, "100", "12000.0", 2_000_000),
+        ("REOPEN", OrderSide::Buy, "50", "10000.0", 2_000_000),
+        ("ADD", OrderSide::Buy, "50", "15000.0", 3_000_000),
+    ],
+    &[0, 2, 1, 3],
+    "100",
+    dec!(12000),
+)]
+fn test_process_mass_status_inverse_fill_ties_follow_order_report_order(
+    #[case] fills: &[(&str, OrderSide, &str, &str, u64)],
+    #[case] fill_order: &[usize],
+    #[case] venue_qty: &str,
+    #[case] venue_avg_px: Decimal,
+) {
+    let instrument = InstrumentAny::CryptoPerpetual(btcusd_bybit());
+    let instrument_id = instrument.id();
+    let account = AccountId::from("TEST-001");
+
+    let mut mass_status = ExecutionMassStatus::new(
+        ClientId::from("BYBIT"),
+        account,
+        instrument_id.venue,
+        UnixNanos::default(),
+        None,
+    );
+
+    let reports: Vec<_> = fills
+        .iter()
+        .copied()
+        .map(|(id, side, qty, px, ts)| {
+            let mut fill = create_test_fill_report(
+                instrument_id,
+                VenueOrderId::from(id),
+                TradeId::from(id),
+                Quantity::from(qty),
+                Price::from(px),
+            );
+            fill.order_side = side;
+            fill.ts_event = UnixNanos::from(ts);
+            let mut order = create_limit_order_report(&instrument, id, OrderStatus::Filled, qty);
+            order.order_side = Some(side);
+            order.quantity = fill.last_qty;
+            (order, fill)
+        })
+        .collect();
+
+    mass_status.add_order_reports(reports.iter().map(|(order, _)| order.clone()).collect());
+    mass_status.add_fill_reports(
+        fill_order
+            .iter()
+            .map(|&index| reports[index].1.clone())
+            .collect(),
+    );
+    mass_status.add_position_reports(vec![PositionStatusReport::new(
+        account,
+        instrument_id,
+        PositionSide::Long,
+        Quantity::from(venue_qty),
+        UnixNanos::from(3_000_000),
+        UnixNanos::from(3_000_000),
+        None,
+        None,
+        Some(venue_avg_px),
+    )]);
+
+    let result = process_mass_status_for_reconciliation(&mass_status, &instrument, None).unwrap();
+
+    assert_eq!(result.orders, mass_status.order_reports());
+    assert_eq!(result.fills, mass_status.fill_reports());
 }
 
 #[rstest]
@@ -1597,6 +2232,194 @@ fn test_process_mass_status_keeps_working_order_for_either_lifecycle_outcome(
 }
 
 #[rstest]
+#[case::with_synthetic_reports(true)]
+#[case::without_synthetic_reports(false)]
+fn test_process_mass_status_filters_terminal_orders_by_current_fills(
+    instrument: InstrumentAny,
+    #[case] generate_synthetic_reports: bool,
+) {
+    let retained = create_limit_order_report(&instrument, "ORDER4", OrderStatus::Filled, "0.05");
+    let previous = create_limit_order_report(&instrument, "ORDER1", OrderStatus::Filled, "0.05");
+    let unfilled = create_limit_order_report(&instrument, "ORDER9", OrderStatus::Canceled, "0.00");
+    let mass_status = create_two_lifecycle_mass_status(
+        &instrument,
+        vec![previous, retained.clone(), unfilled],
+        Quantity::from("0.10"),
+        dec!(4050.00),
+    );
+
+    let result = if generate_synthetic_reports {
+        process_mass_status_for_reconciliation(&mass_status, &instrument, None).unwrap()
+    } else {
+        process_mass_status_for_reconciliation_without_synthetic_reports(
+            &mass_status,
+            &instrument,
+            None,
+        )
+        .unwrap()
+    };
+
+    let without_synthetic = process_mass_status_for_reconciliation_without_synthetic_reports(
+        &mass_status,
+        &instrument,
+        None,
+    )
+    .unwrap();
+    let mut expected_fills = mass_status.fill_reports();
+    expected_fills
+        .retain(|id, _| *id == VenueOrderId::from("ORDER4") || *id == VenueOrderId::from("ORDER5"));
+
+    assert_eq!(result.orders, without_synthetic.orders);
+    assert_eq!(result.fills, without_synthetic.fills);
+    assert_eq!(result.order_only_ids, without_synthetic.order_only_ids);
+    assert_eq!(
+        result.order_only_fill_keys,
+        without_synthetic.order_only_fill_keys
+    );
+    assert_eq!(
+        result.orders.into_values().collect::<Vec<_>>(),
+        vec![retained]
+    );
+    assert_eq!(result.fills, expected_fills);
+    assert!(result.order_only_ids.is_empty());
+    assert!(result.order_only_fill_keys.is_empty());
+}
+
+#[rstest]
+#[case::working_order_in_snapshot_account("TEST-001")]
+#[case::working_order_in_other_account("TEST-002")]
+fn test_process_mass_status_defers_prior_lifecycle_fills_for_pending_cancel(
+    instrument: InstrumentAny,
+    #[case] order_account: &str,
+) {
+    let mut order =
+        create_limit_order_report(&instrument, "ORDER1", OrderStatus::PendingCancel, "0.00");
+    order.account_id = AccountId::from(order_account);
+    let venue_order_id = order.venue_order_id;
+    let mut mass_status = create_two_lifecycle_mass_status(
+        &instrument,
+        vec![order.clone()],
+        Quantity::from("0.10"),
+        dec!(4050.00),
+    );
+    let original = mass_status.fill_reports();
+    let mut other_fills = vec![
+        original[&venue_order_id][0].clone(),
+        original[&VenueOrderId::from("ORDER2")][0].clone(),
+    ];
+
+    // Both accounts have a completed lifecycle with the same venue order and trade IDs
+    for fill in &mut other_fills {
+        fill.account_id = AccountId::from("TEST-002");
+    }
+
+    mass_status.add_fill_reports(other_fills);
+
+    let result = process_mass_status_for_reconciliation(&mass_status, &instrument, None).unwrap();
+
+    assert_eq!(result.orders.get(&venue_order_id), Some(&order));
+    assert!(!result.fills.contains_key(&venue_order_id));
+    assert!(result.order_only_fill_keys.is_empty());
+}
+
+#[rstest]
+#[case::filled(OrderStatus::Filled, false)]
+#[case::pending_cancel_shared_id(OrderStatus::PendingCancel, true)]
+fn test_process_mass_status_retains_order_spanning_position_lifecycles(
+    #[case] status: OrderStatus,
+    #[case] shared_venue_order_id: bool,
+) {
+    let instrument = InstrumentAny::CryptoPerpetual(crypto_perpetual_ethusdt());
+    let spanning_id = VenueOrderId::from("ORDER4");
+    let mut spanning_order = create_limit_order_report(&instrument, "ORDER4", status, "0.05");
+    // An absent order side preserves each fill's side for zero-crossing detection
+    spanning_order.order_side = None;
+    let original = create_two_lifecycle_mass_status(
+        &instrument,
+        vec![spanning_order.clone()],
+        Quantity::from("0.10"),
+        dec!(4050.00),
+    );
+
+    let fills = original
+        .fill_reports()
+        .into_values()
+        .flatten()
+        .map(|mut fill| {
+            if fill.ts_event <= UnixNanos::from(3_000) {
+                fill.venue_order_id = spanning_id;
+            }
+
+            fill
+        })
+        .collect();
+
+    let mut mass_status = ExecutionMassStatus::new(
+        original.client_id,
+        original.account_id,
+        original.venue,
+        original.ts_init,
+        None,
+    );
+
+    mass_status.add_order_reports(vec![spanning_order.clone()]);
+    mass_status.add_fill_reports(fills);
+    let expected_fills = mass_status.fill_reports();
+    if shared_venue_order_id {
+        let mut foreign_fill = expected_fills[&spanning_id][0].clone();
+        foreign_fill.account_id = AccountId::from("TEST-002");
+        mass_status.add_fill_reports(vec![foreign_fill]);
+    }
+
+    mass_status.add_position_reports(
+        original
+            .position_reports()
+            .into_values()
+            .flatten()
+            .collect(),
+    );
+
+    let result = process_mass_status_for_reconciliation(&mass_status, &instrument, None).unwrap();
+
+    assert_eq!(
+        result.orders.into_values().collect::<Vec<_>>(),
+        vec![spanning_order]
+    );
+    assert_eq!(result.fills, expected_fills);
+    assert_eq!(
+        result.fills[&spanning_id]
+            .iter()
+            .map(|fill| fill.trade_id)
+            .collect::<Vec<_>>(),
+        vec![
+            TradeId::from("TRADE1"),
+            TradeId::from("TRADE2"),
+            TradeId::from("TRADE4"),
+        ]
+    );
+    assert_eq!(
+        result
+            .order_only_fill_keys
+            .iter()
+            .copied()
+            .collect::<Vec<_>>(),
+        vec![
+            (
+                original.account_id,
+                instrument.id(),
+                TradeId::from("TRADE1")
+            ),
+            (
+                original.account_id,
+                instrument.id(),
+                TradeId::from("TRADE2")
+            ),
+        ]
+    );
+    assert!(result.order_only_ids.is_empty());
+}
+
+#[rstest]
 #[case::accepted(OrderStatus::Accepted, "0.00")]
 #[case::submitted(OrderStatus::Submitted, "0.00")]
 #[case::triggered(OrderStatus::Triggered, "0.00")]
@@ -1639,6 +2462,36 @@ fn test_replace_current_lifecycle_preserves_reported_orders(
         result.orders.keys().collect::<Vec<_>>()
     );
     assert_eq!(result.orders.len(), 2);
+}
+
+#[rstest]
+#[case::representable("1", dec!(4050), true)]
+#[case::unrepresentable_size("0.10", dec!(4050), false)]
+#[case::unreachable_price("1", dec!(5050), false)]
+fn test_inverse_lifecycle_replacement_validates_synthetic_opening(
+    #[case] qty: &str,
+    #[case] avg_px: Decimal,
+    #[case] expect_replacement: bool,
+) {
+    let mut instrument = btcusd_bybit();
+    instrument.max_price = Some(Price::from("5000.0"));
+    let instrument = InstrumentAny::CryptoPerpetual(instrument);
+    let quantity = Quantity::from(qty);
+    let mass_status = create_two_lifecycle_mass_status(&instrument, vec![], quantity, avg_px);
+
+    let result = process_mass_status_for_reconciliation(&mass_status, &instrument, None).unwrap();
+
+    if expect_replacement {
+        assert_eq!(result.orders.len(), 1);
+        assert_eq!(result.fills.len(), 1);
+        let fills = result.fills.first().unwrap().1;
+        assert_eq!(fills.len(), 1);
+        assert_eq!(fills[0].last_qty, quantity);
+        assert_eq!(fills[0].last_px.as_decimal(), avg_px);
+    } else {
+        assert_eq!(result.orders, mass_status.order_reports());
+        assert_eq!(result.fills, mass_status.fill_reports());
+    }
 }
 
 #[rstest]
@@ -1710,7 +2563,8 @@ fn test_adjust_fills_short_position() {
         avg_px_precision: None,
     };
 
-    let result = adjust_fills_for_partial_window(&fills, &venue_position, dec!(0.0001));
+    let result =
+        adjust_fills_for_partial_window(&fills, &venue_position, dec!(0.0001), false, None);
 
     // Should add synthetic opening SHORT fill
     match result {
@@ -1747,7 +2601,8 @@ fn test_adjust_fills_timestamp_underflow_protection() {
         avg_px_precision: None,
     };
 
-    let result = adjust_fills_for_partial_window(&fills, &venue_position, dec!(0.0001));
+    let result =
+        adjust_fills_for_partial_window(&fills, &venue_position, dec!(0.0001), false, None);
 
     // Should add synthetic fill with timestamp 0 (not u64::MAX)
     match result {
@@ -1777,13 +2632,14 @@ fn test_adjust_fills_with_flip_scenario() {
         avg_px_precision: None,
     };
 
-    let result = adjust_fills_for_partial_window(&fills, &venue_position, dec!(0.0001));
+    let result =
+        adjust_fills_for_partial_window(&fills, &venue_position, dec!(0.0001), false, None);
 
     // Should recognize the flip and match correctly
     match result {
         FillAdjustmentResult::NoAdjustment => {
             // Verify simulation matches
-            let (qty, value) = simulate_position(&fills);
+            let (qty, value) = simulate_position(&fills, false);
             assert_eq!(qty, dec!(-10));
             let avg = value / qty.abs();
             assert_eq!(avg, dec!(105));
@@ -1823,6 +2679,7 @@ fn test_reconciliation_price_partial_close() {
         Some(dec!(1.20)),
         AvgPxReconciliation::Match,
         None,
+        false,
     )
     .expect("reconciliation price");
 
@@ -1832,7 +2689,7 @@ fn test_reconciliation_price_partial_close() {
         FillSnapshot::new(venue_order_id, OrderSide::Sell, dec!(50), recon_px, 2000),
     ];
 
-    let (final_qty, final_value) = simulate_position(&fills);
+    let (final_qty, final_value) = simulate_position(&fills, false);
     assert_eq!(final_qty, dec!(50));
     let final_avg = final_value / final_qty.abs();
     assert_eq!(final_avg, dec!(1.20), "Average should be maintained");
@@ -1857,7 +2714,7 @@ fn test_detect_zero_crossings_identical_timestamps() {
     assert_eq!(crossings[0], 2000);
 
     // Verify final position is flat
-    let (qty, _) = simulate_position(&fills);
+    let (qty, _) = simulate_position(&fills, false);
     assert_eq!(qty, dec!(0));
 }
 
@@ -1893,7 +2750,7 @@ fn test_detect_zero_crossings_five_lifecycles() {
     assert_eq!(crossings[3], 8000);
 
     // Final position should be +30
-    let (qty, _) = simulate_position(&fills);
+    let (qty, _) = simulate_position(&fills, false);
     assert_eq!(qty, dec!(30));
 }
 
@@ -1924,7 +2781,8 @@ fn test_adjust_fills_five_zero_crossings() {
         avg_px_precision: None,
     };
 
-    let result = adjust_fills_for_partial_window(&fills, &venue_position, dec!(0.0001));
+    let result =
+        adjust_fills_for_partial_window(&fills, &venue_position, dec!(0.0001), false, None);
 
     // Should filter to current lifecycle only (after last zero-crossing at 8000)
     match result {
@@ -1964,7 +2822,8 @@ fn test_adjust_fills_alternating_long_short_positions() {
         avg_px_precision: None,
     };
 
-    let result = adjust_fills_for_partial_window(&fills, &venue_position, dec!(0.0001));
+    let result =
+        adjust_fills_for_partial_window(&fills, &venue_position, dec!(0.0001), false, None);
 
     // Position never went flat (0), just flipped sides. This is treated as one
     // continuous lifecycle since no explicit close occurred. The final position
@@ -1997,7 +2856,8 @@ fn test_adjust_fills_with_flat_crossings() {
         avg_px_precision: None,
     };
 
-    let result = adjust_fills_for_partial_window(&fills, &venue_position, dec!(0.0001));
+    let result =
+        adjust_fills_for_partial_window(&fills, &venue_position, dec!(0.0001), false, None);
 
     // Position went flat at ts=2000 and ts=4000
     // Current lifecycle starts after last flat (4000)
@@ -2039,7 +2899,8 @@ fn test_replace_current_lifecycle_seeds_synthetic_id_from_first_fill() {
         avg_px_precision: None,
     };
 
-    let result = adjust_fills_for_partial_window(&fills, &venue_position, dec!(0.0001));
+    let result =
+        adjust_fills_for_partial_window(&fills, &venue_position, dec!(0.0001), false, None);
 
     // Should replace with synthetic fill using first fill's venue_order_id (order_id_2)
     match result {
@@ -3182,74 +4043,26 @@ fn test_reconcile_fill_report_success(instrument: InstrumentAny) {
 
 #[rstest]
 fn test_reconcile_fill_report_duplicate_detected(instrument: InstrumentAny) {
-    // Create an order
     let mut order = OrderTestBuilder::new(OrderType::Market)
         .instrument_id(instrument.id())
         .side(OrderSide::Buy)
         .quantity(Quantity::from("100"))
         .build();
-
     let account_id = AccountId::from("TEST-001");
     let venue_order_id = VenueOrderId::from("V-001");
     let trade_id = TradeId::from("T-001");
-
-    // Submit the order first
-    let submitted = build_order_submitted(
-        order.trader_id(),
-        order.strategy_id(),
-        order.instrument_id(),
-        order.client_order_id(),
-        account_id,
-        UUID4::new(),
-        UnixNanos::from(500_000),
-        UnixNanos::from(500_000),
-    );
-    order.apply(OrderEventAny::Submitted(submitted)).unwrap();
-
-    // Accept the order
-    let accepted = build_order_accepted(
-        order.trader_id(),
-        order.strategy_id(),
-        order.instrument_id(),
-        order.client_order_id(),
-        venue_order_id,
-        account_id,
-        UUID4::new(),
-        UnixNanos::from(600_000),
-        UnixNanos::from(600_000),
-        false,
-    );
-    order.apply(OrderEventAny::Accepted(accepted)).unwrap();
-
-    // Now apply a fill to the order
-    let filled_event = build_order_filled(
-        order.trader_id(),
-        order.strategy_id(),
-        order.instrument_id(),
-        order.client_order_id(),
-        venue_order_id,
-        account_id,
+    submit_accept(&mut order, account_id, venue_order_id);
+    apply_fill(
+        &mut order,
+        &instrument,
         trade_id,
-        OrderSide::Buy,
-        order.order_type(),
         Quantity::from("50"),
         Price::from("1.00000"),
-        Currency::USD(),
-        LiquiditySide::Taker,
-        UUID4::new(),
-        UnixNanos::from(1_000_000),
-        UnixNanos::from(1_000_000),
-        false,
-        None,
-        None,
     );
-    order.apply(OrderEventAny::Filled(filled_event)).unwrap();
-
-    // Now try to reconcile the same fill - should be rejected as duplicate
     let fill_report = create_test_fill_report(
         instrument.id(),
         venue_order_id,
-        trade_id, // Same trade_id
+        trade_id,
         Quantity::from("50"),
         Price::from("1.00000"),
     );
@@ -3728,6 +4541,201 @@ fn test_reconcile_order_report_already_in_sync(instrument: InstrumentAny) {
 
     let result = reconcile_order_report(&order, &report, Some(&instrument), UnixNanos::default());
     assert!(result.is_none());
+}
+
+#[rstest]
+#[case::partially_filled(OrderStatus::PartiallyFilled, 50)]
+#[case::filled(OrderStatus::Filled, 100)]
+fn test_reconcile_order_report_ignores_accepted_after_fill(
+    instrument: InstrumentAny,
+    #[case] status: OrderStatus,
+    #[case] filled_qty: u64,
+) {
+    let account_id = AccountId::from("SIM-001");
+    let client_order_id = ClientOrderId::from("O-001");
+    let venue_order_id = VenueOrderId::from("V-001");
+    let mut order = OrderTestBuilder::new(OrderType::Limit)
+        .instrument_id(instrument.id())
+        .client_order_id(client_order_id)
+        .side(OrderSide::Buy)
+        .quantity(Quantity::from(100))
+        .price(Price::from("1.00000"))
+        .build();
+    submit_accept(&mut order, account_id, venue_order_id);
+
+    let fill = TestOrderEventStubs::filled(
+        &order,
+        &instrument,
+        Some(TradeId::from("T-001")),
+        None,
+        None,
+        Some(Quantity::from(filled_qty)),
+        None,
+        None,
+        None,
+        Some(account_id),
+    );
+    order.apply(fill).unwrap();
+
+    let report = create_test_order_report(
+        client_order_id,
+        venue_order_id,
+        instrument.id(),
+        OrderType::Limit,
+        OrderStatus::Accepted,
+        Quantity::from(100),
+        Quantity::from(filled_qty),
+    );
+
+    let result = reconcile_order_report(&order, &report, Some(&instrument), UnixNanos::default());
+
+    assert_eq!(order.status(), status);
+    assert!(result.is_none());
+}
+
+#[rstest]
+fn test_reconcile_order_report_ignores_accepted_after_fill_during_pending_command(
+    instrument: InstrumentAny,
+    #[values(OrderStatus::PendingUpdate, OrderStatus::PendingCancel)] status: OrderStatus,
+) {
+    let account_id = AccountId::from("SIM-001");
+    let client_order_id = ClientOrderId::from("O-001");
+    let venue_order_id = VenueOrderId::from("V-001");
+    let mut order = OrderTestBuilder::new(OrderType::Limit)
+        .instrument_id(instrument.id())
+        .client_order_id(client_order_id)
+        .side(OrderSide::Buy)
+        .quantity(Quantity::from(100))
+        .price(Price::from("1.00000"))
+        .build();
+    submit_accept(&mut order, account_id, venue_order_id);
+    let fill = TestOrderEventStubs::filled(
+        &order,
+        &instrument,
+        Some(TradeId::from("T-001")),
+        None,
+        None,
+        Some(Quantity::from(50)),
+        None,
+        None,
+        None,
+        Some(account_id),
+    );
+    order.apply(fill).unwrap();
+
+    let pending = match status {
+        OrderStatus::PendingUpdate => OrderEventAny::PendingUpdate(build_order_pending_update(
+            order.trader_id(),
+            order.strategy_id(),
+            order.instrument_id(),
+            order.client_order_id(),
+            account_id,
+            UUID4::new(),
+            UnixNanos::default(),
+            UnixNanos::default(),
+            false,
+            Some(venue_order_id),
+        )),
+        OrderStatus::PendingCancel => OrderEventAny::PendingCancel(build_order_pending_cancel(
+            order.trader_id(),
+            order.strategy_id(),
+            order.instrument_id(),
+            order.client_order_id(),
+            account_id,
+            UUID4::new(),
+            UnixNanos::default(),
+            UnixNanos::default(),
+            false,
+            Some(venue_order_id),
+        )),
+        other => panic!("unsupported pending status {other:?}"),
+    };
+
+    order.apply(pending).unwrap();
+
+    let report = create_test_order_report(
+        client_order_id,
+        venue_order_id,
+        instrument.id(),
+        OrderType::Limit,
+        OrderStatus::Accepted,
+        Quantity::from(100),
+        Quantity::from(0),
+    );
+    let result = reconcile_order_report(&order, &report, Some(&instrument), UnixNanos::default());
+
+    assert!(result.is_none());
+    assert_eq!(order.status(), status);
+    assert_eq!(order.filled_qty(), Quantity::from(50));
+}
+
+#[rstest]
+fn test_reconcile_order_report_ignores_accepted_after_terminal(
+    instrument: InstrumentAny,
+    #[values(OrderStatus::Rejected, OrderStatus::Canceled)] terminal_status: OrderStatus,
+) {
+    let account_id = AccountId::from("SIM-001");
+    let client_order_id = ClientOrderId::from("O-001");
+    let venue_order_id = VenueOrderId::from("V-001");
+    let mut order = OrderTestBuilder::new(OrderType::Limit)
+        .instrument_id(instrument.id())
+        .client_order_id(client_order_id)
+        .side(OrderSide::Buy)
+        .quantity(Quantity::from(100))
+        .price(Price::from("1.00000"))
+        .build();
+    submit_accept(&mut order, account_id, venue_order_id);
+
+    let terminal_event = match terminal_status {
+        OrderStatus::Rejected => OrderEventAny::Rejected(
+            OrderRejectedSpec::builder()
+                .trader_id(order.trader_id())
+                .strategy_id(order.strategy_id())
+                .instrument_id(order.instrument_id())
+                .client_order_id(order.client_order_id())
+                .account_id(account_id)
+                .reason(Ustr::from("INFLIGHT_TIMEOUT"))
+                .ts_event(UnixNanos::from(1_000_000))
+                .ts_init(UnixNanos::from(1_000_000))
+                .reconciliation(true)
+                .build(),
+        ),
+        OrderStatus::Canceled => OrderEventAny::Canceled(
+            OrderCanceledSpec::builder()
+                .trader_id(order.trader_id())
+                .strategy_id(order.strategy_id())
+                .instrument_id(order.instrument_id())
+                .client_order_id(order.client_order_id())
+                .ts_event(UnixNanos::from(1_000_000))
+                .ts_init(UnixNanos::from(1_000_000))
+                .reconciliation(true)
+                .maybe_venue_order_id(Some(venue_order_id))
+                .maybe_account_id(Some(account_id))
+                .reason(Ustr::from("INFLIGHT_TIMEOUT"))
+                .build(),
+        ),
+        other => panic!("unsupported terminal status {other:?}"),
+    };
+
+    order.apply(terminal_event).unwrap();
+
+    let mut report = create_test_order_report(
+        client_order_id,
+        venue_order_id,
+        instrument.id(),
+        OrderType::Limit,
+        OrderStatus::Accepted,
+        Quantity::from(100),
+        Quantity::from(0),
+    );
+    report.ts_last = UnixNanos::from(2_000_000);
+    report.ts_init = UnixNanos::from(2_000_000);
+
+    let result = reconcile_order_report(&order, &report, Some(&instrument), UnixNanos::default());
+
+    assert!(result.is_none());
+    assert_eq!(order.status(), terminal_status);
+    assert_eq!(order.ts_closed(), Some(UnixNanos::from(1_000_000)));
 }
 
 #[rstest]
@@ -4683,6 +5691,8 @@ fn test_create_synthetic_venue_order_id_format() {
     );
     let id = create_synthetic_venue_order_id(&fill, InstrumentId::from("AUD/USD.SIM"));
 
+    assert_eq!(id.as_str(), "S-f4240-e4b58780");
+
     // Format: S-{hex_timestamp}-{hash_suffix}
     assert!(id.as_str().starts_with("S-"));
     let parts: Vec<&str> = id.as_str().split('-').collect();
@@ -4702,6 +5712,8 @@ fn test_create_synthetic_trade_id_format() {
     );
 
     let id = create_synthetic_trade_id(&fill);
+
+    assert_eq!(id.as_str(), "S-f4240-4a2000b3");
 
     // Format: S-{hex_timestamp}-{hash_suffix}
     assert!(id.as_str().starts_with("S-"));
@@ -4821,6 +5833,90 @@ fn test_create_inferred_reconciliation_trade_id_differs_across_instruments() {
     );
 
     assert_ne!(first, second);
+}
+
+#[rstest]
+fn test_inferred_reconciliation_trade_ids_returns_only_verified_reconciliation_fills(
+    instrument: InstrumentAny,
+) {
+    let account_id = AccountId::from("TEST-001");
+    let venue_order_id = VenueOrderId::from("V-INFERRED-FILLS");
+    let position_id = PositionId::new(format!("{}-EXTERNAL", instrument.id()));
+    let first_qty = Quantity::from(40);
+    let second_qty = Quantity::from(60);
+    let cumulative_qty = Quantity::from(100);
+    let first_id = create_inferred_reconciliation_trade_id(
+        account_id,
+        instrument.id(),
+        ClientOrderId::from("O-INFERRED-FILLS"),
+        Some(venue_order_id),
+        OrderSide::Buy,
+        OrderType::Limit,
+        first_qty,
+        first_qty,
+        Price::from("1.00000"),
+        position_id,
+        UnixNanos::from(1_000),
+    );
+    let second_id = create_inferred_reconciliation_trade_id(
+        account_id,
+        instrument.id(),
+        ClientOrderId::from("O-INFERRED-FILLS"),
+        Some(venue_order_id),
+        OrderSide::Buy,
+        OrderType::Limit,
+        cumulative_qty,
+        second_qty,
+        Price::from("1.00000"),
+        position_id,
+        UnixNanos::from(2_000),
+    );
+    let decoy_id = TradeId::from("2d89666b-1a1e-5a75-b193-4eb3b454c757");
+    let mut order = OrderTestBuilder::new(OrderType::Limit)
+        .instrument_id(instrument.id())
+        .client_order_id(ClientOrderId::from("O-INFERRED-FILLS"))
+        .side(OrderSide::Buy)
+        .quantity(Quantity::from(200))
+        .price(Price::from("1.00000"))
+        .build();
+    submit_accept(&mut order, account_id, venue_order_id);
+
+    for (trade_id, last_qty, ts_event, reconciliation) in [
+        (first_id, first_qty, 1_000, true),
+        (second_id, second_qty, 2_000, true),
+        (decoy_id, Quantity::from(20), 3_000, false),
+    ] {
+        let fill = OrderFilledSpec::builder()
+            .trader_id(order.trader_id())
+            .strategy_id(order.strategy_id())
+            .instrument_id(order.instrument_id())
+            .client_order_id(order.client_order_id())
+            .venue_order_id(venue_order_id)
+            .account_id(account_id)
+            .trade_id(trade_id)
+            .order_side(OrderSide::Buy)
+            .order_type(OrderType::Limit)
+            .last_qty(last_qty)
+            .last_px(Price::from("1.00000"))
+            .currency(instrument.quote_currency())
+            .position_id(position_id)
+            .ts_event(UnixNanos::from(ts_event))
+            .ts_init(UnixNanos::from(ts_event))
+            .reconciliation(reconciliation)
+            .build();
+        order
+            .apply(OrderEventAny::Filled(fill))
+            .expect("test fill must apply");
+    }
+
+    let events = order.events().into_iter().cloned().collect();
+
+    let replayed = OrderAny::from_events(events).expect("order replay must succeed");
+    let inferred_ids = inferred_reconciliation_trade_ids(&replayed).unwrap();
+
+    assert!(is_inferred_reconciliation_trade_id_format(&decoy_id));
+    assert_eq!(replayed.filled_qty(), Quantity::from(120));
+    assert_eq!(inferred_ids, vec![first_id, second_id]);
 }
 
 #[rstest]
@@ -6762,6 +7858,87 @@ fn test_reconciliation_fill_decrease_carries_terminal_disposition(
     assert_eq!(after.filled_qty(), Quantity::from(50));
     assert_eq!(after.voided_qty(), Quantity::from(50));
     assert_eq!(after.status(), report_status);
+    assert!(second_pass.is_empty());
+}
+
+#[rstest]
+fn test_reconciliation_fill_decrease_voids_multiple_fills_in_reverse_order(
+    instrument: InstrumentAny,
+) {
+    let client_order_id = ClientOrderId::from("O-MULTI-FILL-VOID");
+    let venue_order_id = VenueOrderId::from("V-MULTI-FILL-VOID");
+    let account_id = AccountId::from("SIM-001");
+    let mut order = OrderTestBuilder::new(OrderType::Limit)
+        .instrument_id(instrument.id())
+        .client_order_id(client_order_id)
+        .side(OrderSide::Buy)
+        .quantity(Quantity::from(100))
+        .price(Price::from("1.00000"))
+        .build();
+    submit_accept(&mut order, account_id, venue_order_id);
+    for (trade_id, last_qty) in [("T-FIRST", 40), ("T-LAST", 60)] {
+        order
+            .apply(OrderEventAny::Filled(
+                OrderFilledSpec::builder()
+                    .trader_id(order.trader_id())
+                    .strategy_id(order.strategy_id())
+                    .instrument_id(order.instrument_id())
+                    .client_order_id(order.client_order_id())
+                    .venue_order_id(venue_order_id)
+                    .account_id(account_id)
+                    .trade_id(TradeId::from(trade_id))
+                    .order_side(OrderSide::Buy)
+                    .order_type(OrderType::Limit)
+                    .last_qty(Quantity::from(last_qty))
+                    .last_px(Price::from("1.00000"))
+                    .currency(instrument.quote_currency())
+                    .build(),
+            ))
+            .unwrap();
+    }
+
+    let mut report = create_test_order_report(
+        client_order_id,
+        venue_order_id,
+        instrument.id(),
+        OrderType::Limit,
+        OrderStatus::PartiallyFilled,
+        Quantity::from(100),
+        Quantity::from(10),
+    );
+    report.avg_px = Some(dec!(1.0));
+
+    let events = generate_reconciliation_order_snapshot_events(
+        &order,
+        &report,
+        Some(&instrument),
+        UnixNanos::from(10),
+    );
+    let after = apply_events(&order, &events);
+    let second_pass = generate_reconciliation_order_snapshot_events(
+        &after,
+        &report,
+        Some(&instrument),
+        UnixNanos::from(11),
+    );
+
+    let voids = events
+        .iter()
+        .map(|event| match event {
+            OrderEventAny::FillVoided(event) => (event.trade_id, event.voided_qty),
+            other => panic!("expected fill correction, was {other:?}"),
+        })
+        .collect::<Vec<_>>();
+
+    assert_eq!(
+        voids,
+        vec![
+            (TradeId::from("T-LAST"), Quantity::from(60)),
+            (TradeId::from("T-FIRST"), Quantity::from(30)),
+        ]
+    );
+    assert_eq!(after.filled_qty(), Quantity::from(10));
+    assert_eq!(after.voided_qty(), Quantity::from(90));
     assert!(second_pass.is_empty());
 }
 

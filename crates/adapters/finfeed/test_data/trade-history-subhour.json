@@ -1,0 +1,42 @@
+[
+  {
+    "id": "captured-trade-1",
+    "market_id": "TEST-OUTCOME_NO",
+    "price": 0.1,
+    "quantity": 55.1,
+    "timestamp": "2026-10-11T00:03:20.9180088Z",
+    "side": "Sell",
+    "time_coinapi": "2026-10-11T00:03:20.9180088Z",
+    "trade_id_exch_guid": "00000000-0000-4000-8000-000000000001"
+  },
+  {
+    "id": "captured-trade-2",
+    "market_id": "TEST-OUTCOME_NO",
+    "price": 0.1,
+    "quantity": 28.26,
+    "timestamp": "2026-10-11T00:06:58.5175898Z",
+    "side": "Sell",
+    "time_coinapi": "2026-10-11T00:06:58.5175898Z",
+    "trade_id_exch_guid": "00000000-0000-4000-8000-000000000002"
+  },
+  {
+    "id": "captured-trade-3",
+    "market_id": "TEST-OUTCOME_NO",
+    "price": 0.1,
+    "quantity": 67.72,
+    "timestamp": "2026-10-11T00:34:17.1503643Z",
+    "side": "Sell",
+    "time_coinapi": "2026-10-11T00:34:17.1503644Z",
+    "trade_id_exch_guid": "00000000-0000-4000-8000-000000000003"
+  },
+  {
+    "id": "captured-trade-4",
+    "market_id": "TEST-OUTCOME_NO",
+    "price": 0.1,
+    "quantity": 5.75,
+    "timestamp": "2026-10-11T00:42:20.3333889Z",
+    "side": "Sell",
+    "time_coinapi": "2026-10-11T00:42:20.3333889Z",
+    "trade_id_exch_guid": "00000000-0000-4000-8000-000000000004"
+  }
+]

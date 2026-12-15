@@ -22,7 +22,7 @@
 //! Edit the constants below to change the target event, market token, and order size.
 //!
 //! Run with: `cargo run --example polymarket-exec-tester --package nautilus-polymarket --features examples`
-//! The example opens a quote-denominated market BUY and closes its position on stop.
+//! Set `DRY_RUN` to `false` to open a quote-denominated market BUY and close its position on stop.
 //!
 //! Required credential environment variables:
 //! - `POLYMARKET_PK` (EOA signer private key)
@@ -49,9 +49,9 @@ use nautilus_testkit::testers::{ExecTester, ExecTesterConfig};
 use nautilus_trading::strategy::StrategyConfig;
 
 // WARNING: With `DRY_RUN = false`, this tester submits orders to the configured
-// environment and may use real funds. Set `DRY_RUN = true` to connect without
+// environment and may use real funds. Keep `DRY_RUN = true` to connect without
 // submitting orders or sending shutdown cancel/close commands.
-const DRY_RUN: bool = false;
+const DRY_RUN: bool = true;
 const TRADER_ID: &str = "TESTER-001";
 const ACCOUNT_ID: &str = "POLYMARKET-001";
 const NODE_NAME: &str = "POLYMARKET-EXEC-TESTER-001";
@@ -79,10 +79,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         load_ids: Some(vec![instrument_id]),
         ..Default::default()
     };
+
     let data_config = PolymarketDataClientConfig {
         instrument_config: Some(instrument_config.clone()),
         ..Default::default()
     };
+
     let data_factory = PolymarketDataClientFactory;
 
     // PolyGnosisSafe: POLYMARKET_PK is the EOA signer, POLYMARKET_FUNDER is the Gnosis Safe proxy
@@ -92,12 +94,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         instrument_config: Some(instrument_config),
         ..Default::default()
     };
+
     let exec_factory = PolymarketExecutionClientFactory;
 
     let log_config = LoggerConfig {
         stdout_level: LevelFilter::Info,
         ..Default::default()
     };
+
     let exec_engine_config = LiveExecutionEngineConfig {
         reconciliation_instrument_ids: Some(vec![instrument_id.to_string()]),
         open_check_interval_secs: Some(10.0),
@@ -113,7 +117,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .add_exec_client(None, Box::new(exec_factory), Box::new(exec_config))?
         .with_reconciliation(true)
         .with_reconciliation_lookback_mins(120)
-        .with_timeout_reconciliation(60)
+        .with_timeout_reconciliation_secs(60)
         .with_timeout_disconnection_secs(30)
         .with_delay_post_stop_secs(30)
         .build()?;

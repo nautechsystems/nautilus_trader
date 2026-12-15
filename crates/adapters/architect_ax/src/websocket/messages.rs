@@ -18,7 +18,7 @@
 //! This module contains request and response message structures for both
 //! market data and order management WebSocket streams.
 
-use nautilus_core::{UnixNanos, serialization::serialize_decimal_as_str};
+use nautilus_core::{UUID4, UnixNanos, serialization::serialize_decimal_as_str};
 use nautilus_model::{
     events::OrderInitialized,
     identifiers::{ClientOrderId, InstrumentId, StrategyId, TraderId, VenueOrderId},
@@ -34,7 +34,7 @@ use crate::{
         enums::{
             AxCancelReason, AxCancelRejectionReason, AxCandleWidth, AxInstrumentState,
             AxMarketDataLevel, AxMdRequestType, AxOrderRequestType, AxOrderSide, AxOrderStatus,
-            AxOrderWsMessageType, AxTimeInForce,
+            AxOrderWsMessageType, AxSelfTradeBehavior, AxTimeInForce,
         },
         parse::{deserialize_decimal_or_zero, deserialize_optional_decimal_from_str},
     },
@@ -45,19 +45,14 @@ use crate::{
 ///
 /// Contains raw venue types for downstream consumers to parse
 /// into Nautilus domain objects.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub enum AxDataWsMessage {
     /// Parsed market data message from the venue.
     MdMessage(AxMdMessage),
     /// WebSocket reconnected notification.
     Reconnected,
     /// A candle subscription was removed (clear cached state for this key).
-    CandleUnsubscribed {
-        /// Instrument symbol.
-        symbol: Ustr,
-        /// Candle width/interval.
-        width: AxCandleWidth,
-    },
+    CandleUnsubscribed { symbol: Ustr, width: AxCandleWidth },
 }
 
 /// Subscribe request for market data.
@@ -74,7 +69,7 @@ pub struct AxMdSubscribe {
     pub msg_type: AxMdRequestType,
     /// Instrument symbol.
     pub symbol: Ustr,
-    /// Market data level (LEVEL_1, LEVEL_2, LEVEL_3, TRADES).
+    /// Market data level (`LEVEL_1`, `LEVEL_2`, `LEVEL_3`, TRADES).
     pub level: AxMarketDataLevel,
     /// Whether book-level subscriptions should include trade prints.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -109,7 +104,7 @@ pub struct AxMdSubscribeCandles {
     /// Client request ID for correlation.
     #[serde(alias = "request_id")]
     pub rid: i64,
-    /// Request type (always "subscribe_candles").
+    /// Request type (always `"subscribe_candles"`).
     #[serde(rename = "type")]
     pub msg_type: AxMdRequestType,
     /// Instrument symbol.
@@ -127,7 +122,7 @@ pub struct AxMdUnsubscribeCandles {
     /// Client request ID for correlation.
     #[serde(alias = "request_id")]
     pub rid: i64,
-    /// Request type (always "unsubscribe_candles").
+    /// Request type (always `"unsubscribe_candles"`).
     #[serde(rename = "type")]
     pub msg_type: AxMdRequestType,
     /// Instrument symbol.
@@ -453,6 +448,9 @@ pub struct AxWsPlaceOrder {
     /// Optional client order ID.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cid: Option<u64>,
+    /// Optional self-trade prevention behavior.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub st: Option<AxSelfTradeBehavior>,
     /// Optional order tag (max 10 alphanumeric characters).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tag: Option<String>,
@@ -864,7 +862,7 @@ pub struct AxWsCancelRejected {
 ///
 /// This enum uses serde's tagged deserialization to automatically
 /// discriminate between different event types based on the "t" field.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(tag = "t")]
 pub enum AxWsOrderEvent {
     /// Heartbeat message.
@@ -902,11 +900,11 @@ pub enum AxWsOrderEvent {
 /// Internal raw response from the Ax orders WebSocket.
 ///
 /// Response messages have "rid" and "res" fields.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub(crate) enum AxWsOrderResponse {
     /// Place order response (res has "oid").
     PlaceOrder(AxWsPlaceOrderResponse),
-    /// Cancel order response (res has "cxl_rx").
+    /// Cancel order response (res has `"cxl_rx"`).
     CancelOrder(AxWsCancelOrderResponse),
     /// Open orders response (res has "orders").
     OpenOrders(AxWsOpenOrdersResponse),
@@ -915,7 +913,7 @@ pub(crate) enum AxWsOrderResponse {
 }
 
 /// Internal raw message from the Ax orders WebSocket.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub(crate) enum AxOrdersWsFrame {
     /// Error response message (has "rid" and "err").
     Error(AxWsOrderErrorResponse),
@@ -929,7 +927,7 @@ pub(crate) enum AxOrdersWsFrame {
 ///
 /// Contains venue-level events and responses for downstream consumers
 /// to parse into Nautilus domain objects.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub enum AxOrdersWsMessage {
     /// Venue-level order event.
     Event(Box<AxWsOrderEvent>),
@@ -939,6 +937,22 @@ pub enum AxOrdersWsMessage {
     CancelOrderResponse(AxWsCancelOrderResponse),
     /// Open orders response.
     OpenOrdersResponse(AxWsOpenOrdersResponse),
+    /// Known-unsent place-order failure.
+    PlaceOrderError {
+        /// Client order ID that was not submitted.
+        client_order_id: ClientOrderId,
+        /// Reason the order was not submitted.
+        reason: String,
+    },
+    /// Known-unsent cancel-order failure.
+    CancelOrderError {
+        /// Client order ID whose cancellation was not sent.
+        client_order_id: ClientOrderId,
+        /// Reason the cancellation was not sent.
+        reason: String,
+        /// Command ID that correlates the denial with its pending cancel.
+        command_id: Option<UUID4>,
+    },
     /// Error from venue or client.
     Error(AxWsError),
     /// WebSocket reconnected notification.
@@ -948,7 +962,7 @@ pub enum AxOrdersWsMessage {
 }
 
 /// Represents an error event surfaced by the WebSocket client.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct AxWsError {
     /// Error code from Ax.
     pub code: Option<String>,
@@ -1006,7 +1020,7 @@ impl From<AxWsErrorResponse> for AxWsError {
 /// Identity and event context for a tracked order.
 ///
 /// Retained through uncertain request outcomes until definitive terminal evidence.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct OrderMetadata {
     /// Trader ID for event generation.
     pub trader_id: TraderId,
@@ -1166,8 +1180,9 @@ mod tests {
             p: dec!(50000.50),
             tif: AxTimeInForce::Gtc,
             po: false,
+            st: None,
             tag: Some("Nautilus".to_string()),
-            cid: Some(1234567890),
+            cid: Some(1_234_567_890),
         };
 
         let json = serde_json::to_string(&msg).unwrap();
@@ -1182,9 +1197,34 @@ mod tests {
         assert_eq!(parsed["tif"], "GTC");
         assert_eq!(parsed["po"], false);
         assert_eq!(parsed["tag"], "Nautilus");
-        assert_eq!(parsed["cid"], 1234567890);
+        assert_eq!(parsed["cid"], 1_234_567_890);
         assert!(parsed.get("order_type").is_none());
         assert!(parsed.get("trigger_price").is_none());
+        assert!(parsed.get("st").is_none());
+    }
+
+    #[rstest]
+    fn test_ws_place_order_serialization_includes_self_trade_behavior() {
+        let msg = AxWsPlaceOrder {
+            rid: 2,
+            t: AxOrderRequestType::PlaceOrder,
+            s: Ustr::from("EURUSD-PERP"),
+            d: AxOrderSide::Sell,
+            q: 1,
+            p: dec!(1.12),
+            tif: AxTimeInForce::Gtc,
+            po: true,
+            st: Some(AxSelfTradeBehavior::CancelResting),
+            tag: Some("arb01".to_string()),
+            cid: None,
+        };
+
+        let json = serde_json::to_string(&msg).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
+
+        assert_eq!(parsed["st"], "CancelResting");
+        assert_eq!(parsed["tag"], "arb01");
+        assert!(parsed.get("cid").is_none());
     }
 
     #[rstest]
@@ -1358,7 +1398,7 @@ mod tests {
     fn test_load_order_heartbeat_from_file() {
         let json = include_str!("../../test_data/ws_order_heartbeat.json");
         let msg: AxWsHeartbeat = serde_json::from_str(json).unwrap();
-        assert_eq!(msg.ts, 1609459200);
+        assert_eq!(msg.ts, 1_609_459_200);
     }
 
     #[rstest]
@@ -1460,7 +1500,7 @@ mod tests {
         assert_eq!(orders[1].oid, "O-01KF4QM3K9FJZWYA02JF9Y1FJA");
     }
 
-    #[derive(Debug, Eq, PartialEq)]
+    #[derive(Debug, PartialEq, Eq)]
     enum FrameKind {
         Error,
         ListResponse,

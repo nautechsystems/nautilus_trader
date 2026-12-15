@@ -21,7 +21,7 @@ use std::{
     io::{self, Write as _},
     sync::{
         OnceLock,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU32, Ordering},
         mpsc::SendError,
     },
 };
@@ -102,12 +102,19 @@ static LOGGER_TX: OnceLock<std::sync::mpsc::Sender<LogEvent>> = OnceLock::new();
 /// Global handle to the logging thread - only one thread exists per process.
 static LOGGER_HANDLE: Mutex<Option<std::thread::JoinHandle<()>>> = Mutex::new(None);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+static LOGGER_WRITER_PID: AtomicU32 = AtomicU32::new(0);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum LoggerLifecycle {
     Uninitialized,
     Running,
     Terminated,
 }
+
+/// The logging thread belongs to the process that initialized it.
+#[derive(Debug, thiserror::Error)]
+#[error("Logging was initialized in another process. Use the 'spawn' multiprocessing start method")]
+pub struct InheritedLoggingThread;
 
 /// Process-global logger lifecycle serialization.
 static LOGGER_LIFECYCLE: Mutex<LoggerLifecycle> = Mutex::new(LoggerLifecycle::Uninitialized);
@@ -130,7 +137,7 @@ enum TestGuardAcquire {
 static SHUTDOWN_ON_ERROR: OnceLock<ShutdownOnError> = OnceLock::new();
 
 /// The first error log captured after shutdown-on-error is armed.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ShutdownOnErrorTrigger {
     /// The UNIX timestamp (ns) of the error log.
     pub timestamp: UnixNanos,
@@ -254,7 +261,7 @@ fn shutdown_on_error() -> &'static ShutdownOnError {
 }
 
 /// Producer-side filtering policy derived from [`LoggerConfig`].
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 struct FilterPolicy {
     /// Module filters pre-sorted by descending path length for longest-prefix lookup.
     modules_by_longest_prefix: Vec<(Ustr, LevelFilter)>,
@@ -344,9 +351,11 @@ pub struct LogLine {
 impl Display for LogLine {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "[{}] {}: {}", self.level, self.component, self.message)?;
+
         for (k, v) in &self.fields {
             write!(f, " {k}={v}")?;
         }
+
         Ok(())
     }
 }
@@ -407,6 +416,7 @@ impl LogLineWrapper {
                 s.push('=');
                 s.push_str(v);
             }
+
             s.push('\n');
             s
         })
@@ -446,6 +456,7 @@ impl LogLineWrapper {
                 s.push('=');
                 s.push_str(v);
             }
+
             s.push_str("\x1b[0m\n");
             s
         })
@@ -647,6 +658,7 @@ fn intern_repeated(value: &str) -> Ustr {
             len,
             value: interned,
         });
+
         cache_state.next = (insert_idx + 1) % REPEATED_USTR_CACHE_CAP;
         interned
     })
@@ -695,6 +707,7 @@ impl<'kvs> log::kv::VisitSource<'kvs> for ComponentProbe {
         if key.as_str() == KV_COMPONENT {
             self.component = Some(intern_component_value(&value));
         }
+
         Ok(())
     }
 }
@@ -721,6 +734,7 @@ impl<'kvs> log::kv::VisitSource<'kvs> for PayloadCollector {
                     .push((Ustr::from(key.as_str()), value.to_string()));
             }
         }
+
         Ok(())
     }
 }
@@ -750,6 +764,7 @@ impl<'kvs> log::kv::VisitSource<'kvs> for FieldCollector {
                     .push((Ustr::from(key.as_str()), value.to_string()));
             }
         }
+
         Ok(())
     }
 }
@@ -767,11 +782,11 @@ impl Log for Logger {
 
     fn log(&self, record: &log::Record) {
         let level = record.level();
-
         if LOGGING_BYPASSED.load(Ordering::Relaxed) {
             if level == Level::Error {
                 record_shutdown_on_error(record);
             }
+
             return;
         }
 
@@ -794,6 +809,7 @@ impl Log for Logger {
                             || format!("{}", record.args()),
                         );
                     }
+
                     return;
                 }
 
@@ -920,7 +936,9 @@ impl Logger {
     ///
     /// # Errors
     ///
-    /// Returns an error if the logger fails to register or initialize the background thread.
+    /// Returns an error if the logger cannot open the log file, start its thread, or register.
+    /// Returns an error after shutdown, when the logging thread belongs to another process,
+    /// or when the guard limit is reached.
     #[cfg_attr(
         not(all(feature = "simulation", madsim)),
         expect(clippy::needless_pass_by_value)
@@ -931,8 +949,9 @@ impl Logger {
         config: LoggerConfig,
         file_config: FileWriterConfig,
     ) -> anyhow::Result<LogGuard> {
-        let mut lifecycle = LOGGER_LIFECYCLE.lock();
+        anyhow::ensure!(!writer_is_inherited(), InheritedLoggingThread);
 
+        let mut lifecycle = LOGGER_LIFECYCLE.lock();
         match *lifecycle {
             LoggerLifecycle::Running => {
                 return LogGuard::new_locked().ok_or_else(|| {
@@ -949,7 +968,7 @@ impl Logger {
 
         // Open the log file before spawning the thread so an unusable path fails init
         #[cfg(not(all(feature = "simulation", madsim)))]
-        let file_writer_opt = if config.fileout_level == LevelFilter::Off {
+        let file_writer_opt = if config.bypass_logging || config.fileout_level == LevelFilter::Off {
             None
         } else {
             Some(FileWriter::new(
@@ -966,14 +985,23 @@ impl Logger {
         let filter_policy = FilterPolicy::from_config(&config);
 
         #[cfg(not(all(feature = "simulation", madsim)))]
-        let handle = std::thread::Builder::new()
-            .name(LOGGING.to_string())
-            .spawn({
-                let config = config.clone();
-                move || {
-                    Self::handle_messages(trader_id.to_string(), config, file_writer_opt, rx);
-                }
-            })?;
+        let handle = if config.bypass_logging {
+            None
+        } else {
+            LOGGER_WRITER_PID.store(std::process::id(), Ordering::Release);
+
+            let handle = std::thread::Builder::new()
+                .name(LOGGING.to_string())
+                .spawn({
+                    let config = config.clone();
+                    move || {
+                        Self::handle_messages(trader_id.to_string(), config, file_writer_opt, rx);
+                    }
+                })
+                .inspect_err(|_| LOGGER_WRITER_PID.store(0, Ordering::Release))?;
+
+            Some(handle)
+        };
 
         let logger = Self {
             config: config.clone(),
@@ -983,12 +1011,7 @@ impl Logger {
 
         if let Err(e) = set_boxed_logger(Box::new(logger)) {
             #[cfg(not(all(feature = "simulation", madsim)))]
-            {
-                let _ = tx.send(LogEvent::Close);
-                if handle.thread().id() != std::thread::current().id() {
-                    let _ = handle.join();
-                }
-            }
+            close_writer(Some(&tx), handle);
             *lifecycle = LoggerLifecycle::Terminated;
             return Err(e.into());
         }
@@ -1002,12 +1025,7 @@ impl Logger {
         // Store the sender globally so additional guards can be created
         if let Err(tx) = LOGGER_TX.set(tx) {
             #[cfg(not(all(feature = "simulation", madsim)))]
-            {
-                let _ = tx.send(LogEvent::Close);
-                if handle.thread().id() != std::thread::current().id() {
-                    let _ = handle.join();
-                }
-            }
+            close_writer(Some(&tx), handle);
             drop(tx);
             *lifecycle = LoggerLifecycle::Terminated;
             anyhow::bail!("Global logging sender was already published");
@@ -1033,7 +1051,7 @@ impl Logger {
                 handle_guard.is_none(),
                 "LOGGER_HANDLE already set - re-initialization not supported"
             );
-            *handle_guard = Some(handle);
+            *handle_guard = handle;
         }
 
         #[cfg(all(feature = "simulation", madsim))]
@@ -1098,7 +1116,6 @@ impl Logger {
             match event {
                 LogEvent::Log(line) => {
                     let mut wrapper = LogLineWrapper::new(line, trader_id_cache);
-
                     if stderr_writer.enabled(&wrapper.line) {
                         if is_colored {
                             stderr_writer.write(wrapper.get_colored());
@@ -1243,7 +1260,6 @@ impl Logger {
 
         *queued_since_check = 0;
         let now = Instant::now(); // dst-ok
-
         if now >= *file_flush_due {
             if let Err(e) = file_writer.flush_buffer() {
                 let _ = writeln!(io::stderr(), "Error flushing log file: {e:?}");
@@ -1300,7 +1316,6 @@ fn should_filter_log_inner(
         .map(|(_, level)| *level);
 
     let component_filter = component_level.get(component).copied();
-
     if log_components_only && module_filter.is_none() && component_filter.is_none() {
         return true;
     }
@@ -1320,8 +1335,11 @@ fn should_filter_log_inner(
 ///
 /// Safe to call multiple times. Thread join is skipped if called from the logging thread.
 pub(crate) fn shutdown_graceful() {
-    let mut lifecycle = LOGGER_LIFECYCLE.lock();
+    if writer_is_inherited() {
+        return;
+    }
 
+    let mut lifecycle = LOGGER_LIFECYCLE.lock();
     if *lifecycle == LoggerLifecycle::Terminated {
         return;
     }
@@ -1330,17 +1348,8 @@ pub(crate) fn shutdown_graceful() {
     LOGGING_BYPASSED.store(true, Ordering::SeqCst);
     log::set_max_level(log::LevelFilter::Off);
 
-    // Signal Close if the sender exists
-    #[cfg(not(all(feature = "simulation", madsim)))]
-    if let Some(tx) = LOGGER_TX.get() {
-        let _ = tx.send(LogEvent::Close);
-    }
-
-    if let Some(handle) = LOGGER_HANDLE.lock().take()
-        && handle.thread().id() != std::thread::current().id()
-    {
-        let _ = handle.join();
-    }
+    let handle = LOGGER_HANDLE.lock().take();
+    close_writer(LOGGER_TX.get(), handle);
 
     LOGGING_INITIALIZED.store(false, Ordering::SeqCst);
     *lifecycle = LoggerLifecycle::Terminated;
@@ -1353,11 +1362,12 @@ pub(crate) fn is_running() -> bool {
 
 /// Flushes and syncs file logs to disk through the logging thread.
 ///
-/// This is a no-op when logging is not initialized or file logging is disabled.
+/// This is a no-op before initialization, after shutdown, or when logging starts without a thread.
 ///
 /// # Errors
 ///
-/// Returns an error if the sync request cannot be delivered or acknowledged.
+/// Returns an error if the logging thread belongs to another process or the sync request cannot be
+/// delivered or acknowledged.
 pub fn sync_to_disk() -> anyhow::Result<()> {
     #[cfg(all(feature = "simulation", madsim))]
     {
@@ -1366,9 +1376,11 @@ pub fn sync_to_disk() -> anyhow::Result<()> {
 
     #[cfg(not(all(feature = "simulation", madsim)))]
     {
-        let lifecycle = LOGGER_LIFECYCLE.lock();
+        anyhow::ensure!(!writer_is_inherited(), InheritedLoggingThread);
 
-        if *lifecycle != LoggerLifecycle::Running {
+        let lifecycle = LOGGER_LIFECYCLE.lock();
+        if *lifecycle != LoggerLifecycle::Running || LOGGER_WRITER_PID.load(Ordering::Relaxed) == 0
+        {
             return Ok(());
         }
 
@@ -1455,10 +1467,14 @@ pub struct LogGuard {
 impl LogGuard {
     /// Creates a new [`LogGuard`] instance from the global logger.
     ///
-    /// Returns `None` if logging has not been initialized or the active `LogGuard`
+    /// Returns `None` if the logger is unavailable in this process or the active `LogGuard`
     /// count would exceed 255.
     #[must_use]
     pub fn new() -> Option<Self> {
+        if writer_is_inherited() {
+            return None;
+        }
+
         let lifecycle = LOGGER_LIFECYCLE.lock();
 
         Self::new_from_lifecycle(&lifecycle)
@@ -1508,7 +1524,12 @@ impl Drop for LogGuard {
     /// Sends `Flush` if other guards remain active. The last guard synchronously flushes and syncs
     /// file output while leaving the process-global logging thread running.
     fn drop(&mut self) {
+        if writer_is_inherited() {
+            return;
+        }
+
         let lifecycle = LOGGER_LIFECYCLE.lock();
+
         let previous_count = LOGGING_GUARDS_ACTIVE
             .try_update(Ordering::SeqCst, Ordering::SeqCst, |count| {
                 assert!(count != 0, "LogGuard reference count underflow");
@@ -1516,7 +1537,8 @@ impl Drop for LogGuard {
             })
             .expect("Failed to decrement LogGuard count");
 
-        if *lifecycle != LoggerLifecycle::Running {
+        if *lifecycle != LoggerLifecycle::Running || LOGGER_WRITER_PID.load(Ordering::Relaxed) == 0
+        {
             return;
         }
 
@@ -1536,6 +1558,30 @@ impl Drop for LogGuard {
             let _ = self.tx.send(LogEvent::Flush);
         }
     }
+}
+
+pub(super) fn writer_is_inherited() -> bool {
+    let pid = LOGGER_WRITER_PID.load(Ordering::Acquire);
+    pid != 0 && pid != std::process::id()
+}
+
+fn close_writer(
+    tx: Option<&std::sync::mpsc::Sender<LogEvent>>,
+    handle: Option<std::thread::JoinHandle<()>>,
+) {
+    let Some(handle) = handle else {
+        return;
+    };
+
+    if let Some(tx) = tx {
+        let _ = tx.send(LogEvent::Close);
+    }
+
+    if handle.thread().id() != std::thread::current().id() {
+        let _ = handle.join();
+    }
+
+    LOGGER_WRITER_PID.store(0, Ordering::Release);
 }
 
 #[cfg(test)]
@@ -2160,6 +2206,7 @@ mod tests {
             assert_eq!(third.message, "Third error");
 
             let (tx, rx) = std::sync::mpsc::channel();
+
             let logger = Logger::new_for_benchmark(
                 LoggerConfig {
                     log_components_only: true,
@@ -2248,6 +2295,7 @@ mod tests {
                 assert_eq!(trigger.message, "Pending error");
                 false
             });
+
             assert!(!drained);
 
             let trigger = take_shutdown_on_error_trigger().unwrap();
@@ -2264,6 +2312,7 @@ mod tests {
             };
 
             let temp_dir = tempdir().expect("Failed to create temporary directory");
+
             let file_config = FileWriterConfig {
                 directory: Some(temp_dir.path().to_str().unwrap().to_string()),
                 ..Default::default()
@@ -2328,6 +2377,7 @@ mod tests {
             };
 
             let temp_dir = tempdir().expect("Failed to create temporary directory");
+
             let file_config = FileWriterConfig {
                 directory: Some(temp_dir.path().to_str().unwrap().to_string()),
                 ..Default::default()
@@ -2457,10 +2507,12 @@ mod tests {
         #[rstest]
         fn test_recv_event_flushes_file_after_a_batch_of_queued_events() {
             let temp_dir = tempdir().expect("Failed to create temporary directory");
+
             let file_config = FileWriterConfig {
                 directory: Some(temp_dir.path().to_str().unwrap().to_string()),
                 ..Default::default()
             };
+
             let file_writer = FileWriter::new(
                 "TRADER-001".to_string(),
                 "instance-123".to_string(),
@@ -2477,12 +2529,14 @@ mod tests {
             for _ in 0..=FILE_FLUSH_CHECK_EVENTS {
                 tx.send(LogEvent::Flush).unwrap();
             }
+
             file_writer_opt
                 .as_mut()
                 .unwrap()
                 .write("pending file line\n");
             let mut file_flush_due = Instant::now();
             let mut queued_since_check = 0;
+
             let log_contents = || {
                 let entry = std::fs::read_dir(&temp_dir)
                     .unwrap()
@@ -2501,6 +2555,7 @@ mod tests {
                 )
                 .unwrap();
             }
+
             let contents_before_check = log_contents();
             Logger::recv_event(
                 &rx,
@@ -2531,6 +2586,7 @@ mod tests {
             };
 
             let temp_dir = tempdir().expect("Failed to create temporary directory");
+
             let file_config = FileWriterConfig {
                 directory: Some(temp_dir.path().to_str().unwrap().to_string()),
                 ..Default::default()
@@ -2557,7 +2613,7 @@ mod tests {
             drop(log_guard);
 
             // Wait until the file exists and contains at least N lines with our marker
-            let mut count = 0usize;
+            let mut count = 0_usize;
             wait_until(
                 || {
                     if let Some(log_file) = std::fs::read_dir(&temp_dir)
@@ -2591,6 +2647,7 @@ mod tests {
                 LoggerConfig::from_spec("stdout=Info;fileout=Debug;RiskEngine=Error").unwrap();
 
             let temp_dir = tempdir().expect("Failed to create temporary directory");
+
             let file_config = FileWriterConfig {
                 directory: Some(temp_dir.path().to_str().unwrap().to_string()),
                 ..Default::default()
@@ -2647,6 +2704,7 @@ mod tests {
                     .unwrap();
 
             let temp_dir = tempdir().expect("Failed to create temporary directory");
+
             let file_config = FileWriterConfig {
                 directory: Some(temp_dir.path().to_str().unwrap().to_string()),
                 file_format: Some("json".to_string()),
@@ -2769,10 +2827,12 @@ mod tests {
             assert!(LOGGING_BYPASSED.load(Ordering::Relaxed));
 
             let temp_dir = tempdir().expect("Failed to create temporary directory");
+
             let config = LoggerConfig {
                 fileout_level: LevelFilter::Debug,
                 ..Default::default()
             };
+
             let file_config = FileWriterConfig {
                 directory: Some(temp_dir.path().to_str().unwrap().to_string()),
                 ..Default::default()
@@ -2808,6 +2868,7 @@ mod tests {
             .unwrap();
 
             let temp_dir = tempdir().expect("Failed to create temporary directory");
+
             let file_config = FileWriterConfig {
                 directory: Some(temp_dir.path().to_str().unwrap().to_string()),
                 ..Default::default()
@@ -2906,6 +2967,7 @@ mod tests {
             };
 
             let temp_dir = tempdir().expect("Failed to create temporary directory");
+
             let file_config = FileWriterConfig {
                 directory: Some(temp_dir.path().to_str().unwrap().to_string()),
                 ..Default::default()
@@ -2969,6 +3031,7 @@ mod tests {
                 LoggerConfig::from_spec("stdout=Off;fileout=Debug;DataEngine=Debug").unwrap();
 
             let temp_dir = tempdir().expect("Failed to create temporary directory");
+
             let file_config = FileWriterConfig {
                 directory: Some(temp_dir.path().to_str().unwrap().to_string()),
                 file_format: Some("json".to_string()),
@@ -3030,6 +3093,8 @@ mod tests {
         };
 
         use super::*;
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        use crate::logging::ensure_logging_initialized;
         use crate::logging::{logging_is_initialized, logging_shutdown, logging_sync_to_disk};
 
         const LIFECYCLE_CHILD_ENV: &str = "NAUTILUS_LOGGER_LIFECYCLE_CHILD";
@@ -3059,6 +3124,7 @@ mod tests {
         #[rstest]
         fn test_init_publish_boundary_serializes_guard_acquisition() {
             const MARKER: &str = "init-publish-boundary";
+
             if !in_lifecycle_child(MARKER) {
                 run_lifecycle_child(
                     "test_init_publish_boundary_serializes_guard_acquisition",
@@ -3085,6 +3151,7 @@ mod tests {
                     FileWriterConfig::default(),
                 )
             });
+
             publish_reached_rx
                 .recv()
                 .expect("initializer must reach the install/publish boundary");
@@ -3106,10 +3173,12 @@ mod tests {
                 .join()
                 .expect("initializer thread must not panic")
                 .expect("initialization must succeed");
+
             let TestGuardAcquire::Acquired(Some(second_guard)) = LogGuard::try_new_for_test()
             else {
                 panic!("publication must release the lifecycle mutex and expose a valid guard");
             };
+
             drop((init_guard, second_guard));
             logging_shutdown();
         }
@@ -3151,6 +3220,7 @@ mod tests {
                         .expect("every concurrent initialization must return a guard")
                 })
                 .collect::<Vec<_>>();
+
             logging_sync_to_disk().expect("logging sync must succeed after concurrent init");
             drop(guards);
             logging_shutdown();
@@ -3159,6 +3229,7 @@ mod tests {
         #[rstest]
         fn test_sequential_init_reuses_live_worker_and_original_file() {
             const MARKER: &str = "sequential-init";
+
             if !in_lifecycle_child(MARKER) {
                 run_lifecycle_child(
                     "test_sequential_init_reuses_live_worker_and_original_file",
@@ -3168,11 +3239,13 @@ mod tests {
             }
 
             let temp_dir = tempdir().expect("temporary directory must be created");
+
             let config = LoggerConfig {
                 stdout_level: LevelFilter::Off,
                 fileout_level: LevelFilter::Info,
                 ..Default::default()
             };
+
             let file_config = FileWriterConfig {
                 directory: Some(temp_dir.path().to_str().unwrap().to_string()),
                 ..Default::default()
@@ -3225,6 +3298,122 @@ mod tests {
                 error.to_string(),
                 "Logging has been shut down and cannot be re-initialized"
             );
+        }
+
+        #[rstest]
+        fn test_bypassed_init_skips_writer() {
+            const MARKER: &str = "bypassed-init";
+
+            if !in_lifecycle_child(MARKER) {
+                run_lifecycle_child("test_bypassed_init_skips_writer", MARKER);
+                return;
+            }
+
+            let directory = tempdir().unwrap();
+
+            let config = LoggerConfig {
+                bypass_logging: true,
+                fileout_level: LevelFilter::Info,
+                ..Default::default()
+            };
+
+            let file_config = FileWriterConfig {
+                directory: Some(directory.path().to_str().unwrap().to_string()),
+                ..Default::default()
+            };
+
+            let guard = Logger::init_with_config(
+                TraderId::from("TRADER-BYPASS"),
+                UUID4::new(),
+                config,
+                file_config,
+            )
+            .unwrap();
+
+            assert!(LOGGER_HANDLE.lock().is_none());
+            assert!(
+                std::fs::read_dir(directory.path())
+                    .unwrap()
+                    .next()
+                    .is_none()
+            );
+            assert!(logging_is_initialized());
+            let second_guard = LogGuard::new().expect("bypassed logger must support guard reuse");
+            drop((guard, second_guard));
+            logging_sync_to_disk().unwrap();
+            logging_shutdown();
+            assert!(!logging_is_initialized());
+        }
+
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        #[allow(
+            unsafe_code,
+            reason = "exercise inherited logger state across a real fork"
+        )]
+        #[rstest]
+        fn test_inherited_writer_rejects_initialization_and_sync() {
+            const MARKER: &str = "inherited-writer";
+            const CHECKS_PASSED: i32 = 42;
+            const EXPECTED_ERROR: &str = "Logging was initialized in another process. Use the 'spawn' multiprocessing start method";
+
+            if !in_lifecycle_child(MARKER) {
+                run_lifecycle_child(
+                    "test_inherited_writer_rejects_initialization_and_sync",
+                    MARKER,
+                );
+                return;
+            }
+
+            let trader_id = TraderId::from("TRADER-FORK");
+            let instance_id = UUID4::new();
+
+            let init = || {
+                Logger::init_with_config(
+                    trader_id,
+                    instance_id,
+                    LoggerConfig::default(),
+                    FileWriterConfig::default(),
+                )
+            };
+
+            let guard = init().unwrap();
+            logging_sync_to_disk().unwrap();
+
+            // SAFETY: The isolated child checks logger lifecycle calls and exits without unwinding
+            let pid = unsafe { libc::fork() };
+            assert!(pid >= 0, "fork failed: {}", io::Error::last_os_error());
+
+            if pid == 0 {
+                // SAFETY: Caps the time the test child can wait on an inherited writer
+                unsafe { libc::alarm(5) };
+                drop(guard);
+                let error = init().expect_err("an inherited writer cannot accept a new guard");
+                assert!(error.is::<InheritedLoggingThread>());
+                assert_eq!(error.to_string(), EXPECTED_ERROR);
+                assert_eq!(
+                    logging_sync_to_disk().unwrap_err().to_string(),
+                    EXPECTED_ERROR,
+                );
+                assert!(LogGuard::new().is_none());
+                assert!(!ensure_logging_initialized());
+                logging_shutdown();
+                assert!(writer_is_inherited());
+                // SAFETY: End the child without running the inherited test harness or destructors
+                unsafe { libc::_exit(CHECKS_PASSED) };
+            }
+
+            let mut status = 0;
+            // SAFETY: The child PID is positive and status is valid writable storage
+            let waited = unsafe { libc::waitpid(pid, &raw mut status, 0) };
+            assert_eq!(waited, pid);
+            assert!(libc::WIFEXITED(status), "forked child wait status {status}");
+
+            // The inherited harness can exit with zero after a child panic
+            assert_eq!(libc::WEXITSTATUS(status), CHECKS_PASSED);
+
+            logging_sync_to_disk().unwrap();
+            drop(guard);
+            logging_shutdown();
         }
 
         #[cfg(unix)]
@@ -3319,7 +3508,9 @@ mod tests {
                 bypass_logging: false,
                 ..Default::default()
             };
+
             let temp_dir = tempdir().expect("Failed to create temporary directory");
+
             let file_config = FileWriterConfig {
                 directory: Some(temp_dir.path().to_str().unwrap().to_string()),
                 ..Default::default()

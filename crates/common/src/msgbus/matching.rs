@@ -191,7 +191,6 @@ mod tests {
     fn test_matching_backtracking() {
         let topic = "data.quotes.BINANCE.ETHUSDT";
         let mut rng = StdRng::seed_from_u64(42);
-
         for i in 0..1000 {
             let pattern = generate_pattern_from_topic(topic, &mut rng);
             let regex_pattern = convert_pattern_to_regex(&pattern);

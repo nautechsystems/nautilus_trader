@@ -81,7 +81,6 @@ where
     // We first deserialize the value into an `Option<String>` so that missing / null JSON keys
     // gracefully map to `None`.
     let opt = Option::<String>::deserialize(deserializer)?;
-
     match opt {
         None => Ok(None),
         Some(hex_string) => from_str_hex_to_u64(hex_string.as_str())
@@ -101,7 +100,6 @@ where
     D: Deserializer<'de>,
 {
     let opt = Option::<String>::deserialize(deserializer)?;
-
     match opt {
         None => Ok(None),
         Some(hex_string) => {
@@ -189,7 +187,7 @@ mod tests {
     fn test_deserialize_opt_hex_u256_present() {
         let json = "\"0x1a\"";
         let value: Option<U256> = serde_json::from_str(json).unwrap();
-        assert_eq!(value, Some(U256::from(26u8)));
+        assert_eq!(value, Some(U256::from(26_u8)));
     }
 
     #[rstest]

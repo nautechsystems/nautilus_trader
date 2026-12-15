@@ -65,7 +65,6 @@ fn main() {
             }
 
             let message: BusMessage = serde_json::from_value(fixture["message"].clone()).unwrap();
-
             if !message.payload_type.is_typed_message()
                 || format.as_ref().is_some_and(|format| {
                     serde_json::to_value(message.encoding).unwrap().as_str()
@@ -144,6 +143,7 @@ fn measure_processor(
     }
 
     let mut times = Vec::with_capacity(samples);
+
     for _ in 0..samples {
         let started = Instant::now();
         call_processor(black_box(message), callback);

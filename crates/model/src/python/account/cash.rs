@@ -32,8 +32,8 @@ use crate::{
     types::{AccountBalance, Currency, Money, Price, Quantity},
 };
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl CashAccount {
     /// Represents a cash account that cannot hold leveraged positions.
     #[new]
@@ -145,6 +145,7 @@ impl CashAccount {
         let currency = resolve_balance_currency(currency, self.base_currency)?;
         Ok(self.balance_locked(Some(currency)))
     }
+
     #[pyo3(name = "balances_locked")]
     fn py_balances_locked(&self) -> IndexMap<Currency, Money> {
         self.balances_locked()
@@ -225,6 +226,7 @@ impl CashAccount {
         if liquidity_side == LiquiditySide::NoLiquiditySide {
             return Err(to_pyvalue_err("Invalid liquidity side"));
         }
+
         let instrument = pyobject_to_instrument_any(py, instrument)?;
         let fee_rates = MakerTakerFeeRates::new(maker_rate, taker_rate);
         self.calculate_commission(

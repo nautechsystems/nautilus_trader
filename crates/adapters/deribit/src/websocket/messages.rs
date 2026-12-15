@@ -32,8 +32,9 @@ use nautilus_model::{
         option_chain::OptionGreeks,
     },
     events::{
-        AccountState, OrderAccepted, OrderCancelRejected, OrderCanceled, OrderExpired, OrderFilled,
-        OrderModifyRejected, OrderRejected, OrderUpdated,
+        AccountState, OrderAccepted, OrderCancelDenied, OrderCancelRejected, OrderCanceled,
+        OrderExpired, OrderFilled, OrderModifyDenied, OrderModifyRejected, OrderRejected,
+        OrderUpdated,
     },
     instruments::InstrumentAny,
     reports::{FillReport, OrderStatusReport},
@@ -55,7 +56,7 @@ use crate::{
 };
 
 /// JSON-RPC subscription notification from Deribit.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct DeribitSubscriptionNotification<T> {
     /// JSON-RPC version.
     pub jsonrpc: String,
@@ -66,7 +67,7 @@ pub struct DeribitSubscriptionNotification<T> {
 }
 
 /// Subscription notification parameters.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct DeribitSubscriptionParams<T> {
     /// Channel name (e.g., "trades.BTC-PERPETUAL.raw").
     pub channel: String,
@@ -74,10 +75,10 @@ pub struct DeribitSubscriptionParams<T> {
     pub data: T,
 }
 
-/// Authentication request parameters for client_signature grant.
-#[derive(Debug, Clone, Serialize, Zeroize)]
+/// Authentication request parameters for `client_signature` grant.
+#[derive(Clone, Debug, Serialize, Zeroize)]
 pub struct DeribitAuthParams {
-    /// Grant type (client_signature for HMAC auth).
+    /// Grant type (`client_signature` for HMAC auth).
     pub grant_type: String,
     /// Client ID (API key).
     pub client_id: SecretString,
@@ -90,23 +91,23 @@ pub struct DeribitAuthParams {
     /// Data string (empty for WebSocket auth).
     pub data: SecretString,
     /// Optional scope for session-based authentication.
-    /// Use "session:name" for persistent session auth (allows skipping access_token in private requests).
-    /// Use "connection" (default) for per-connection auth (requires access_token in each private request).
+    /// Use "session:name" for persistent session auth (allows skipping `access_token` in private requests).
+    /// Use "connection" (default) for per-connection auth (requires `access_token` in each private request).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub scope: Option<String>,
 }
 
 /// Token refresh request parameters.
-#[derive(Debug, Clone, Serialize, Zeroize)]
+#[derive(Clone, Debug, Serialize, Zeroize)]
 pub struct DeribitRefreshTokenParams {
-    /// Grant type (always "refresh_token").
+    /// Grant type (always `"refresh_token"`).
     pub grant_type: String,
     /// The refresh token obtained from authentication.
     pub refresh_token: SecretString,
 }
 
 /// Authentication response result.
-#[derive(Debug, Clone, Deserialize, Zeroize, ZeroizeOnDrop)]
+#[derive(Clone, Debug, Deserialize, Zeroize, ZeroizeOnDrop)]
 pub struct DeribitAuthResult {
     /// Access token.
     pub access_token: SecretString,
@@ -124,25 +125,25 @@ pub struct DeribitAuthResult {
 }
 
 /// Subscription request parameters.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct DeribitSubscribeParams {
     /// List of channels to subscribe to.
     pub channels: Vec<String>,
 }
 
 /// Subscription response result.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct DeribitSubscribeResult(pub Vec<String>);
 
 /// Heartbeat enable request parameters.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct DeribitHeartbeatParams {
     /// Heartbeat interval in seconds (minimum 10).
     pub interval: u64,
 }
 
 /// Heartbeat notification data.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct DeribitHeartbeatData {
     /// Heartbeat type.
     #[serde(rename = "type")]
@@ -150,7 +151,7 @@ pub struct DeribitHeartbeatData {
 }
 
 /// Trade data from trades.{instrument}.raw channel.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct DeribitTradeMsg {
     /// Trade ID.
     pub trade_id: String,
@@ -202,7 +203,7 @@ pub struct DeribitTradeMsg {
 ///
 /// Note: The grouped book channel (`book.{instrument}.{group}.{depth}.{interval}`) does not include
 /// a `type` field since it always sends complete snapshots. We default to `Snapshot` when not present.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct DeribitBookMsg<'a> {
     /// Message type (snapshot or change). Defaults to Snapshot for grouped channels.
     #[serde(rename = "type", default = "default_book_msg_type")]
@@ -229,7 +230,7 @@ fn default_book_msg_type() -> DeribitBookMsgType {
 }
 
 /// Parsed order book level.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct DeribitBookLevel {
     /// Price level.
     pub price: Decimal,
@@ -240,7 +241,7 @@ pub struct DeribitBookLevel {
 }
 
 /// Ticker data from ticker.{instrument}.raw channel.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct DeribitTickerMsg {
     /// Instrument name.
     pub instrument_name: Ustr,
@@ -367,7 +368,7 @@ pub struct DeribitTickerMsg {
 }
 
 /// Greeks for options.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct DeribitGreeks {
     #[serde(deserialize_with = "deserialize_decimal_token_or_zero_borrowed")]
     pub delta: Decimal,
@@ -395,7 +396,7 @@ impl DeribitGreeks {
 }
 
 /// Quote data from quote.{instrument} channel.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct DeribitQuoteMsg {
     /// Instrument name.
     pub instrument_name: Ustr,
@@ -419,7 +420,7 @@ pub struct DeribitQuoteMsg {
 ///
 /// Notifications are sent when an instrument's lifecycle state changes.
 /// Example: `{"instrument_name":"BTC-22MAR19","state":"created","timestamp":1553080940000}`
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct DeribitInstrumentStateMsg {
     /// Name of the instrument.
     pub instrument_name: Ustr,
@@ -434,7 +435,7 @@ pub struct DeribitInstrumentStateMsg {
 /// Sent via the `perpetual.{instrument_name}.{interval}` channel.
 /// Only available for perpetual instruments.
 /// Example: `{"index_price":7872.88,"interest":0.004999511380756577,"timestamp":1571386349530}`
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct DeribitPerpetualMsg {
     /// Current index price.
     #[serde(deserialize_with = "deserialize_decimal_token_or_zero_borrowed")]
@@ -447,7 +448,7 @@ pub struct DeribitPerpetualMsg {
 }
 
 /// Volatility index data from the `deribit_volatility_index.{index_name}` channel.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct DeribitVolatilityIndexMsg {
     /// Timestamp in milliseconds since Unix epoch.
     pub timestamp: u64,
@@ -461,7 +462,7 @@ pub struct DeribitVolatilityIndexMsg {
 ///
 /// Sent via the `chart.trades.{instrument_name}.{resolution}` channel.
 /// Status of a chart/candle bar from Deribit.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum DeribitChartStatus {
     /// Bar is closed/confirmed.
@@ -472,7 +473,7 @@ pub enum DeribitChartStatus {
 }
 
 /// Example: `{"tick":1767199200000,"open":87699.5,"high":87699.5,"low":87699.5,"close":87699.5,"volume":1.1403e-4,"cost":10.0,"status":"ok"}`
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct DeribitChartMsg {
     /// Bar timestamp in milliseconds since Unix epoch.
     pub tick: u64,
@@ -503,14 +504,14 @@ pub struct DeribitChartMsg {
 ///
 /// Decimal fields serialize as exact JSON numbers. Without `serde_json/arbitrary_precision`,
 /// serialization fails when the JSON number would change the decimal value.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct DeribitOrderParams {
     /// Instrument name (e.g., "BTC-PERPETUAL").
     pub instrument_name: String,
     /// Order amount in contracts.
     #[serde(serialize_with = "decimal::serialize")]
     pub amount: Decimal,
-    /// Order type: "limit", "market", "stop_limit", "stop_market", "take_limit", "take_market".
+    /// Order type: `"limit"`, `"market"`, `"stop_limit"`, `"stop_market"`, `"take_limit"`, `"take_market"`.
     #[serde(rename = "type")]
     pub order_type: String,
     /// User-defined label (client order ID), max 64 chars alphanumeric.
@@ -522,15 +523,15 @@ pub struct DeribitOrderParams {
         serialize_with = "decimal::serialize_optional"
     )]
     pub price: Option<Decimal>,
-    /// Time in force: "good_til_cancelled", "good_til_day", "fill_or_kill", "immediate_or_cancel".
+    /// Time in force: `"good_til_cancelled"`, `"good_til_day"`, `"fill_or_kill"`, `"immediate_or_cancel"`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub time_in_force: Option<String>,
     /// Post-only flag. If true and order would take liquidity, price is adjusted
-    /// to be just below the spread (unless reject_post_only is true).
+    /// to be just below the spread (unless `reject_post_only` is true).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub post_only: Option<bool>,
-    /// If true with post_only, order is rejected instead of price being adjusted.
-    /// Only valid when post_only is true.
+    /// If true with `post_only`, order is rejected instead of price being adjusted.
+    /// Only valid when `post_only` is true.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reject_post_only: Option<bool>,
     /// Reduce-only flag (only reduces position).
@@ -542,7 +543,7 @@ pub struct DeribitOrderParams {
         serialize_with = "decimal::serialize_optional"
     )]
     pub trigger_price: Option<Decimal>,
-    /// Trigger type: "last_price", "index_price", "mark_price".
+    /// Trigger type: `"last_price"`, `"index_price"`, `"mark_price"`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub trigger: Option<String>,
     /// Maximum display quantity for iceberg orders.
@@ -557,14 +558,14 @@ pub struct DeribitOrderParams {
 }
 
 /// Cancel order parameters for private/cancel request.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct DeribitCancelParams {
     /// Venue order ID to cancel.
     pub order_id: String,
 }
 
-/// Cancel all orders parameters for private/cancel_all_by_instrument request.
-#[derive(Debug, Clone, Serialize)]
+/// Cancel all orders parameters for `private/cancel_all_by_instrument` request.
+#[derive(Clone, Debug, Serialize)]
 pub struct DeribitCancelAllByInstrumentParams {
     /// Instrument name.
     pub instrument_name: String,
@@ -577,7 +578,7 @@ pub struct DeribitCancelAllByInstrumentParams {
 ///
 /// Decimal fields serialize as exact JSON numbers. Without `serde_json/arbitrary_precision`,
 /// serialization fails when the JSON number would change the decimal value.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct DeribitEditParams {
     /// Venue order ID to modify.
     pub order_id: String,
@@ -597,11 +598,11 @@ pub struct DeribitEditParams {
     )]
     pub trigger_price: Option<Decimal>,
     /// Post-only flag. If true and order would take liquidity, price is adjusted
-    /// to be just below the spread (unless reject_post_only is true).
+    /// to be just below the spread (unless `reject_post_only` is true).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub post_only: Option<bool>,
-    /// If true with post_only, order is rejected instead of price being adjusted.
-    /// Only valid when post_only is true.
+    /// If true with `post_only`, order is rejected instead of price being adjusted.
+    /// Only valid when `post_only` is true.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reject_post_only: Option<bool>,
     /// Reduce-only flag.
@@ -609,8 +610,8 @@ pub struct DeribitEditParams {
     pub reduce_only: Option<bool>,
 }
 
-/// Get order state parameters for private/get_order_state request.
-#[derive(Debug, Clone, Serialize)]
+/// Get order state parameters for `private/get_order_state` request.
+#[derive(Clone, Debug, Serialize)]
 pub struct DeribitGetOrderStateParams {
     /// Venue order ID.
     pub order_id: String,
@@ -637,7 +638,7 @@ where
 /// Order response from buy/sell/edit operations.
 ///
 /// Contains the order details and any trades that resulted from the order.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct DeribitOrderResponse {
     /// The order details.
     pub order: DeribitOrderMsg,
@@ -649,7 +650,7 @@ pub struct DeribitOrderResponse {
 /// Order message structure from Deribit.
 ///
 /// Received from order responses and user.orders subscription.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct DeribitOrderMsg {
     /// Unique order ID assigned by Deribit.
     pub order_id: String,
@@ -659,7 +660,7 @@ pub struct DeribitOrderMsg {
     pub instrument_name: Ustr,
     /// Order direction: "buy" or "sell".
     pub direction: String,
-    /// Order type: "limit", "market", "stop_limit", "stop_market", "take_limit", "take_market".
+    /// Order type: `"limit"`, `"market"`, `"stop_limit"`, `"stop_market"`, `"take_limit"`, `"take_market"`.
     pub order_type: String,
     /// Order state: "open", "filled", "rejected", "cancelled", "untriggered".
     pub order_state: String,
@@ -710,7 +711,7 @@ pub struct DeribitOrderMsg {
         deserialize_with = "deserialize_optional_decimal_token_borrowed"
     )]
     pub trigger_price: Option<Decimal>,
-    /// Trigger type: "last_price", "index_price", "mark_price".
+    /// Trigger type: `"last_price"`, `"index_price"`, `"mark_price"`.
     pub trigger: Option<String>,
     /// Max show quantity for iceberg orders.
     #[serde(
@@ -730,7 +731,7 @@ pub struct DeribitOrderMsg {
 /// User trade message from Deribit.
 ///
 /// Received from order responses and user.trades subscription.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DeribitUserTradeMsg {
     /// Unique trade ID.
     pub trade_id: String,
@@ -805,7 +806,7 @@ pub struct DeribitUserTradeMsg {
 }
 
 /// Portfolio/margin message from user.portfolio subscription.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct DeribitPortfolioMsg {
     /// Currency code (e.g., "BTC", "ETH", "USDC", "USDT").
     pub currency: String,
@@ -827,7 +828,7 @@ pub struct DeribitPortfolioMsg {
     /// Maintenance margin requirement. Maps to MarginBalance.maintenance.
     #[serde(deserialize_with = "deserialize_decimal_token_borrowed")]
     pub maintenance_margin: Decimal,
-    /// Margin model (e.g., "segregated_sm", "cross_sm", "cross_pm")
+    /// Margin model (e.g., `"segregated_sm"`, `"cross_sm"`, `"cross_pm"`)
     #[serde(default)]
     pub margin_model: Option<String>,
     /// Whether cross-collateral is enabled for this currency
@@ -883,7 +884,7 @@ impl Debug for DeribitWsMessage {
 }
 
 /// Deribit WebSocket error for external consumers.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DeribitWebSocketError {
     /// Error code from Deribit.
     pub code: i64,
@@ -904,7 +905,7 @@ impl From<DeribitJsonRpcError> for DeribitWebSocketError {
 }
 
 /// Normalized Nautilus domain message after parsing.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub enum NautilusWsMessage {
     /// Market data (trades, bars, quotes).
     Data(Vec<Data>),
@@ -930,8 +931,12 @@ pub enum NautilusWsMessage {
     OrderExpired(OrderExpired),
     /// Order rejected by venue.
     OrderRejected(OrderRejected),
+    /// A cancel command fails before transmission.
+    OrderCancelDenied(OrderCancelDenied),
     /// Cancel request rejected by venue.
     OrderCancelRejected(OrderCancelRejected),
+    /// A modify command fails before transmission.
+    OrderModifyDenied(OrderModifyDenied),
     /// Modify request rejected by venue.
     OrderModifyRejected(OrderModifyRejected),
     /// Order updated (price/quantity amended).
@@ -952,7 +957,7 @@ pub enum NautilusWsMessage {
     AuthenticationFailed(String),
 }
 
-/// Parses a raw JSON message into a DeribitWsMessage.
+/// Parses a raw JSON message into a `DeribitWsMessage`.
 ///
 /// # Errors
 ///
@@ -1036,7 +1041,7 @@ mod tests {
     #[case(serde_json::json!(""), None)]
     #[case(serde_json::Value::Null, None)]
     #[case(serde_json::json!("0.1234567890123456789012345678"), Some(Decimal::from_str_exact("0.1234567890123456789012345678").unwrap()))]
-    #[case(serde_json::json!(9007199254740993u64), Some(Decimal::from(9_007_199_254_740_993u64)))]
+    #[case(serde_json::json!(9_007_199_254_740_993_u64), Some(Decimal::from(9_007_199_254_740_993_u64)))]
     fn test_order_price_routes(
         #[case] price: serde_json::Value,
         #[case] expected: Option<Decimal>,
@@ -1090,16 +1095,16 @@ mod tests {
         let portfolio: DeribitPortfolioMsg = serde_json::from_str(&data.to_string()).unwrap();
         assert_eq!(portfolio.currency, "USDT");
         assert_eq!(portfolio.equity, Decimal::from_str_exact(expected).unwrap());
-        assert_eq!(portfolio.balance, Decimal::new(5500055, 5));
-        assert_eq!(portfolio.available_funds, Decimal::new(53868247, 6));
-        assert_eq!(portfolio.margin_balance, Decimal::new(54968258, 6));
-        assert_eq!(portfolio.initial_margin, Decimal::new(1100011, 6));
+        assert_eq!(portfolio.balance, Decimal::new(5_500_055, 5));
+        assert_eq!(portfolio.available_funds, Decimal::new(53_868_247, 6));
+        assert_eq!(portfolio.margin_balance, Decimal::new(54_968_258, 6));
+        assert_eq!(portfolio.initial_margin, Decimal::new(1_100_011, 6));
         assert_eq!(portfolio.maintenance_margin, Decimal::ZERO);
         assert_eq!(portfolio.margin_model.as_deref(), Some("cross_sm"));
         assert_eq!(portfolio.cross_collateral_enabled, Some(true));
         assert_eq!(
             portfolio.available_withdrawal_funds,
-            Some(Decimal::new(54968257, 6))
+            Some(Decimal::new(54_968_257, 6))
         );
 
         for invalid in [
@@ -1276,7 +1281,7 @@ mod tests {
     #[rstest]
     fn test_parse_volatility_index_payload() {
         let value = serde_json::json!({
-            "timestamp": 1619777946007_u64,
+            "timestamp": 1_619_777_946_007_u64,
             "volatility": 129.36_f64,
             "index_name": "btc_usd",
         });
@@ -1284,6 +1289,6 @@ mod tests {
         let payload: DeribitVolatilityIndexMsg = serde_json::from_value(value).unwrap();
         assert_eq!(payload.index_name, "btc_usd");
         assert_eq!(payload.volatility, 129.36);
-        assert_eq!(payload.timestamp, 1619777946007_u64);
+        assert_eq!(payload.timestamp, 1_619_777_946_007_u64);
     }
 }

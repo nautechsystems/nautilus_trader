@@ -15,11 +15,14 @@
 
 //! Deribit WebSocket client error types.
 
+use nautilus_network::{error::SendError, retry::RetryError};
 use thiserror::Error;
 use tokio_tungstenite::tungstenite;
 
+use crate::common::consts::should_retry_error_code;
+
 /// Error types for the Deribit WebSocket client.
-#[derive(Debug, Clone, Error)]
+#[derive(Clone, Debug, Error)]
 pub enum DeribitWsError {
     /// Client is not connected.
     #[error("Not connected")]
@@ -30,6 +33,19 @@ pub enum DeribitWsError {
     /// Failed to send message over WebSocket.
     #[error("Send error: {0}")]
     Send(String),
+    /// The handler command channel was closed before the order command was queued.
+    #[error("Order command channel closed")]
+    AdmissionClosed,
+    /// The handler was stopping, so the order command was not written.
+    #[error("Order command canceled before transmission")]
+    CanceledBeforeSend,
+    /// Order-command encoding failed before a write started.
+    #[error("Failed to encode order command: {0}")]
+    Encode(String),
+    /// Order-command send failure. `WriteTimeout` and `BrokenPipe` can follow a started write;
+    /// other variants fail before the write.
+    #[error(transparent)]
+    TransportSend(SendError),
     /// JSON serialization/deserialization error.
     #[error("JSON error: {0}")]
     Json(String),
@@ -44,12 +60,7 @@ pub enum DeribitWsError {
     ParsingError(String),
     /// Error returned by Deribit API (JSON-RPC error response).
     #[error("Deribit error {code}: {message}")]
-    DeribitError {
-        /// The error code from Deribit.
-        code: i64,
-        /// The error message from Deribit.
-        message: String,
-    },
+    DeribitError { code: i64, message: String },
     /// WebSocket transport error from tungstenite.
     #[error("Tungstenite error: {0}")]
     TungsteniteError(String),
@@ -91,18 +102,27 @@ pub fn should_retry_deribit_ws_error(error: &DeribitWsError) -> bool {
         | DeribitWsError::Send(_)
         | DeribitWsError::NotConnected
         | DeribitWsError::Timeout(_) => true,
-        DeribitWsError::DeribitError { code, .. } => {
-            // Deribit retriable error codes
-            matches!(
-                code,
-                10028 | 10040 | 10041 | 10047 | 10066 | 11051 | 11094 | 13028 | 13888
-            )
-        }
+        DeribitWsError::DeribitError { code, .. } => should_retry_error_code(*code),
         DeribitWsError::Json(_)
+        | DeribitWsError::Encode(_)
         | DeribitWsError::Authentication(_)
+        | DeribitWsError::AdmissionClosed
+        | DeribitWsError::CanceledBeforeSend
+        | DeribitWsError::TransportSend(_)
         | DeribitWsError::ClientError(_)
         | DeribitWsError::ParsingError(_)
         | DeribitWsError::TungsteniteError(_)
         | DeribitWsError::Subscribe(_) => false,
+    }
+}
+
+pub(crate) fn map_ws_retry_error(error: RetryError) -> DeribitWsError {
+    match error {
+        RetryError::OperationTimeout { .. } => DeribitWsError::Timeout(error.to_string()),
+        RetryError::InvalidConfiguration { message } => DeribitWsError::ClientError(message),
+        RetryError::Canceled => DeribitWsError::ClientError("canceled".to_string()),
+        error @ RetryError::ElapsedBudgetExceeded { .. } => {
+            DeribitWsError::ClientError(error.to_string())
+        }
     }
 }

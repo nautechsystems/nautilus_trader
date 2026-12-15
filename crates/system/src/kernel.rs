@@ -261,8 +261,7 @@ impl NautilusKernel {
         let mut filter = config
             .record_types
             .clone()
-            .map(WriterRecordFilter::from_record_types)
-            .unwrap_or_default();
+            .map_or_default(WriterRecordFilter::from_record_types);
 
         if let Some(data_types) = &config.data_types {
             for data_type in data_types {
@@ -535,7 +534,8 @@ impl NautilusKernel {
     }
 
     fn determine_machine_id() -> anyhow::Result<String> {
-        sysinfo::System::host_name().ok_or_else(|| anyhow::anyhow!("Failed to determine hostname"))
+        sysinfo::System::host_name()
+            .map_err(|e| anyhow::anyhow!("Failed to determine hostname: {e}"))
     }
 
     fn initialize_logging(
@@ -897,23 +897,35 @@ impl NautilusKernel {
         Ok(())
     }
 
-    /// Stops the trader and its registered components.
+    /// Stops the trader and its registered components, logging any failure.
     ///
     /// This method initiates a graceful shutdown of trading components (strategies, actors)
     /// which may trigger residual events such as order cancellations. The caller should
     /// continue processing events after calling this method to handle these residual events.
     pub fn stop_trader(&mut self) {
+        let _ = self.try_stop_trader();
+    }
+
+    /// Starts graceful trader shutdown and returns the outcome of the initial stop.
+    ///
+    /// The caller must process residual events before stopping the engines.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the trader or a registered component fails to stop during this call.
+    pub fn try_stop_trader(&mut self) -> anyhow::Result<()> {
         disarm_shutdown_on_error();
 
         if !self.trader.borrow().is_running() {
-            return;
+            return Ok(());
         }
 
         log::info!("Stopping trader...");
 
-        if let Err(e) = self.trader.borrow_mut().stop() {
-            log::error!("Error stopping trader: {e}");
-        }
+        self.trader
+            .borrow_mut()
+            .stop()
+            .inspect_err(|e| log::error!("Error stopping trader: {e}"))
     }
 
     /// Stops a partially started trader without deferring managed strategy shutdown.
@@ -940,9 +952,13 @@ impl NautilusKernel {
     /// This method should be called after the residual events grace period has elapsed
     /// and all remaining events have been processed. It disconnects clients and stops engines.
     ///
+    /// Component-state persistence is best effort. State collection and DeFi integrity errors are
+    /// returned after cleanup, while persistence write failures are logged.
+    ///
     /// # Errors
     ///
-    /// Returns an error if actor or strategy state cannot be saved.
+    /// Returns an error if collecting component state fails, the backing reports a DeFi currency
+    /// integrity error, or flushing the streaming writer fails.
     #[allow(unknown_lints)]
     #[expect(
         clippy::unused_async,
@@ -971,11 +987,13 @@ impl NautilusKernel {
         self.flush_streaming_writer()
     }
 
-    /// Saves actor and strategy state at most once for the current trader run.
+    /// Collects actor and strategy state at most once for the current trader run and attempts
+    /// persistence. Persistence failures are logged without failing the save.
     ///
     /// # Errors
     ///
-    /// Returns an error if a component callback or cache persistence operation fails.
+    /// Returns an error if collecting component state fails or the backing reports a DeFi
+    /// currency integrity error.
     pub fn save_trader_state(&mut self) -> anyhow::Result<()> {
         if !std::mem::take(&mut self.state_save_armed) {
             return Ok(());
@@ -1023,11 +1041,18 @@ impl NautilusKernel {
         self.order_emulator.reset();
         self.portfolio.borrow_mut().reset();
 
+        self.reset_run_state();
+
+        log::info!("Reset");
+    }
+
+    /// Clears kernel metadata and shutdown state from the previous run.
+    pub fn reset_run_state(&mut self) {
         self.ts_started = None;
         self.ts_shutdown = None;
         self.state_save_armed = false;
-
-        log::info!("Reset");
+        self.event_store_replay = false;
+        self.reset_shutdown_flag();
     }
 
     /// Disposes of the Nautilus system kernel, releasing resources.
@@ -1186,20 +1211,28 @@ impl NautilusKernel {
     ///
     /// Data clients are connected first so that instruments are published
     /// and can be drained into the cache before execution clients connect.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if any data client fails to connect.
     #[expect(clippy::await_holding_refcell_ref)] // Single-threaded runtime, intentional design
-    pub async fn connect_data_clients(&mut self) {
+    pub async fn connect_data_clients(&mut self) -> anyhow::Result<()> {
         log::info!("Connecting data clients...");
-        self.data_engine.borrow_mut().connect().await;
+        self.data_engine.borrow_mut().connect().await
     }
 
     /// Connects execution engine clients.
     ///
     /// Must be called after data clients are connected and instrument events
     /// have been drained into the cache, so execution clients can load instruments.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if any execution client fails to connect.
     #[expect(clippy::await_holding_refcell_ref)] // Single-threaded runtime, intentional design
-    pub async fn connect_exec_clients(&mut self) {
+    pub async fn connect_exec_clients(&mut self) -> anyhow::Result<()> {
         log::info!("Connecting execution clients...");
-        self.exec_engine.borrow_mut().connect().await;
+        self.exec_engine.borrow_mut().connect().await
     }
 
     /// Disconnects all engine clients.
@@ -1388,7 +1421,10 @@ mod streaming_tests {
                 UnixNanos::from(2),
             ),
         ];
-        let catalog = ParquetDataCatalog::new(directory.path(), None, None, None, None);
+        let catalog = ParquetDataCatalog::builder()
+            .uri(directory.path())
+            .build()
+            .unwrap();
         catalog.write_to_parquet(&quotes, None, None, None).unwrap();
         let config = KernelConfig {
             catalogs: vec![
@@ -1655,10 +1691,11 @@ mod streaming_tests {
         msgbus::publish_quote(MStr::from("data.quotes.SIM.AUD/USD"), &quote);
         kernel.close_streaming_writer().unwrap();
 
-        let mut catalog = ParquetDataCatalog::new(&catalog_path, None, None, None, None);
-        let promoted = catalog
-            .query::<QuoteTick>(None, None, None, None, None, true)
+        let mut catalog = ParquetDataCatalog::builder()
+            .uri(&catalog_path)
+            .build()
             .unwrap();
+        let promoted = catalog.query::<QuoteTick>().execute().unwrap();
         let run_directory = writer_directory
             .path()
             .join("backtest")
@@ -2027,7 +2064,7 @@ mod lifecycle_tests {
     }
 
     #[rstest]
-    fn test_state_save_reports_all_persistence_errors() {
+    fn test_state_save_persistence_errors_do_not_fail_finalization() {
         let actor_id = ActorId::from("FAIL-UPDATE-ACTOR");
         let strategy_id = StrategyId::from("FAIL-UPDATE-STRATEGY-001");
         let (database, control) = TestCacheDatabaseControl::create();
@@ -2044,15 +2081,9 @@ mod lifecycle_tests {
         kernel.start();
         kernel.start_trader().unwrap();
         kernel.stop_trader();
-        let error = finalize(&mut kernel).unwrap_err();
+        finalize(&mut kernel).unwrap();
         kernel.dispose();
 
-        assert_eq!(
-            error.to_string(),
-            "Failed to save component state: actor FAIL-UPDATE-ACTOR persistence: test actor \
-             update failure; strategy FAIL-UPDATE-STRATEGY-001 persistence: test strategy update \
-             failure"
-        );
         assert_eq!(
             control.events(),
             vec![

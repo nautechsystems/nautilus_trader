@@ -15,7 +15,8 @@
 
 use std::{
     any::Any,
-    cell::{RefCell, UnsafeCell},
+    cell::{Cell, RefCell, UnsafeCell},
+    collections::BTreeMap,
     num::NonZeroUsize,
     rc::Rc,
     str::FromStr,
@@ -69,13 +70,21 @@ use {
     },
 };
 
-use super::{Actor, DataActor, DataActorCore, DataActorNative, data_actor::DataActorConfig};
+#[cfg(feature = "defi")]
+use super::storage::Payload;
+use super::{
+    Actor, DataActor, DataActorCore, DataActorNative, data_actor::DataActorConfig,
+    indicators::ActorIndicator,
+};
 use crate::{
-    actor::registry::{get_actor, get_actor_unchecked, register_actor},
+    actor::registry::{deregister_actor, get_actor, get_actor_unchecked, register_actor},
     cache::Cache,
     clock::{Clock, VirtualClock},
     component::{Component, ComponentAccessError},
-    logging::{logger::LogGuard, logging_is_initialized},
+    logging::{
+        arm_shutdown_on_error, disarm_shutdown_on_error, logger::LogGuard, logging_is_initialized,
+        take_shutdown_on_error_trigger,
+    },
     messages::{
         data::{
             BarsResponse, BookDeltasResponse, BookDepthResponse, BookResponse, CustomDataResponse,
@@ -92,8 +101,8 @@ use crate::{
             MessagingSwitchboard, get_bars_topic, get_book_deltas_topic, get_book_depth_topic,
             get_book_snapshots_topic, get_custom_topic, get_funding_rate_topic,
             get_index_price_topic, get_instrument_close_topic, get_instrument_status_topic,
-            get_instrument_topic, get_mark_price_topic, get_option_chain_topic,
-            get_option_greeks_topic, get_quotes_topic, get_trades_topic,
+            get_instrument_topic, get_mark_price_topic, get_option_greeks_topic, get_quotes_topic,
+            get_trades_topic,
         },
     },
     nautilus_actor,
@@ -134,18 +143,23 @@ impl CustomDataTrait for TestActorCustomData {
     fn type_name(&self) -> &'static str {
         "TestActorCustomData"
     }
+
     fn as_any(&self) -> &dyn Any {
         self
     }
+
     fn ts_event(&self) -> UnixNanos {
         self.ts_event
     }
+
     fn to_json(&self) -> anyhow::Result<String> {
         Ok(serde_json::to_string(self)?)
     }
+
     fn clone_arc(&self) -> Arc<dyn CustomDataTrait> {
         Arc::new(self.clone())
     }
+
     fn eq_arc(&self, other: &dyn CustomDataTrait) -> bool {
         if let Some(other) = other.as_any().downcast_ref::<Self>() {
             self == other
@@ -193,6 +207,7 @@ fn make_socket_state_changed(state: SocketState) -> SocketStateChanged {
 #[cfg(feature = "defi")]
 fn defi_event_context() -> (SharedChain, SharedDex, InstrumentId, PoolIdentifier) {
     let chain = Arc::new(chains::ARBITRUM.clone());
+
     let dex = Arc::new(Dex::new(
         chains::ARBITRUM.clone(),
         DexType::UniswapV3,
@@ -205,6 +220,7 @@ fn defi_event_context() -> (SharedChain, SharedDex, InstrumentId, PoolIdentifier
         "Burn",
         "Collect",
     ));
+
     let pool_address = Address::from([0x12; 20]);
     let pool_identifier = PoolIdentifier::from_address(pool_address);
     let instrument_id = Pool::create_instrument_id(chain.name, &dex, pool_identifier.as_ref());
@@ -214,6 +230,7 @@ fn defi_event_context() -> (SharedChain, SharedDex, InstrumentId, PoolIdentifier
 #[cfg(feature = "defi")]
 fn make_pool_event_set(block: u64) -> (PoolLiquidityUpdate, PoolFeeCollect, PoolFlash) {
     let (chain, dex, instrument_id, pool_identifier) = defi_event_context();
+
     let liquidity = PoolLiquidityUpdate::new(
         chain.clone(),
         dex.clone(),
@@ -234,6 +251,7 @@ fn make_pool_event_set(block: u64) -> (PoolLiquidityUpdate, PoolFeeCollect, Pool
         UnixNanos::from(127),
         UnixNanos::from(131),
     );
+
     let collect = PoolFeeCollect::new(
         chain.clone(),
         dex.clone(),
@@ -251,6 +269,7 @@ fn make_pool_event_set(block: u64) -> (PoolLiquidityUpdate, PoolFeeCollect, Pool
         UnixNanos::from(157),
         UnixNanos::from(163),
     );
+
     let flash = PoolFlash::new(
         chain,
         dex,
@@ -269,7 +288,60 @@ fn make_pool_event_set(block: u64) -> (PoolLiquidityUpdate, PoolFeeCollect, Pool
         U256::from(191_u64),
         U256::from(193_u64),
     );
+
     (liquidity, collect, flash)
+}
+
+#[cfg(feature = "defi")]
+#[rstest]
+fn test_pool_event_payloads_charge_owned_hashes() {
+    fn hash(capacity: usize) -> String {
+        let mut hash = String::with_capacity(capacity);
+        hash.push_str("0x");
+        hash
+    }
+
+    let (chain, dex, instrument_id, pool_identifier) = defi_event_context();
+    let (mut liquidity, mut collect, mut flash) = make_pool_event_set(7);
+
+    let mut swap = PoolSwap::new(
+        chain,
+        dex,
+        instrument_id,
+        pool_identifier,
+        7,
+        String::new(),
+        0,
+        0,
+        UnixNanos::default(),
+        UnixNanos::default(),
+        Address::from([0x12; 20]),
+        Address::from([0x12; 20]),
+        I256::from_str("1000000000000000000").unwrap(),
+        I256::from_str("400000000000000").unwrap(),
+        U160::from(59000000000000_u128),
+        1000000,
+        100,
+    );
+
+    liquidity.transaction_hash = hash(71);
+    liquidity.block_hash = Some(hash(67));
+    collect.transaction_hash = hash(73);
+    collect.block_hash = Some(hash(67));
+    flash.transaction_hash = hash(79);
+    flash.block_hash = Some(hash(67));
+    swap.transaction_hash = hash(83);
+    swap.block_hash = None;
+
+    assert_eq!(
+        [
+            liquidity.heap_bytes(),
+            collect.heap_bytes(),
+            flash.heap_bytes(),
+            swap.heap_bytes(),
+        ],
+        [138, 140, 146, 83]
+    );
 }
 
 #[derive(Debug)]
@@ -669,6 +741,7 @@ struct DummyActor {
     id_str: Ustr,
     count: usize,
 }
+
 impl DummyActor {
     fn new<S: AsRef<str>>(s: S) -> Self {
         Self {
@@ -677,11 +750,14 @@ impl DummyActor {
         }
     }
 }
+
 impl Actor for DummyActor {
     fn id(&self) -> Ustr {
         self.id_str
     }
+
     fn handle(&mut self, _msg: &dyn std::any::Any) {}
+
     fn as_any(&self) -> &dyn std::any::Any {
         self
     }
@@ -726,6 +802,7 @@ fn test_data_actor_facade_behavior_does_not_require_native_core_access() {
 #[rstest]
 fn test_nautilus_actor_macro_custom_field_generates_native_core_access() {
     let actor_id = ActorId::from("MACRO-ACTOR-001");
+
     let mut actor = MacroTestCustomFieldActor {
         inner: DataActorCore::new(DataActorConfig {
             actor_id: Some(actor_id),
@@ -763,6 +840,7 @@ fn test_registered_clock_dispatches_time_events_only_while_actor_is_running(
     trader_id: TraderId,
 ) {
     let actor_id = register_data_actor(clock.clone(), cache, trader_id);
+
     let dispatch_alert = |name, time| {
         clock
             .borrow_mut()
@@ -773,8 +851,10 @@ fn test_registered_clock_dispatches_time_events_only_while_actor_is_running(
         for handler in handlers {
             handler.callback.call(handler.event);
         }
+
         events
     };
+
     let mut actor = get_actor_unchecked::<TestDataActor>(&actor_id);
     actor.start().unwrap();
     drop(actor);
@@ -799,10 +879,12 @@ fn test_data_actor_rejects_second_registration_without_replacing_dependencies(
     trader_id: TraderId,
 ) {
     let actor_id = ActorId::from("REGISTER-ONCE-ACTOR");
+
     let mut actor = TestDataActor::new(DataActorConfig {
         actor_id: Some(actor_id),
         ..Default::default()
     });
+
     let initial_clock: Rc<RefCell<dyn Clock>> = clock;
     let replacement_clock: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(VirtualClock::new()));
     let replacement_cache = Rc::new(RefCell::new(Cache::new(None, None)));
@@ -911,6 +993,7 @@ fn test_data_actor_cache_api_returns_owned_point_reads(
     let order_strategy_id = order.strategy_id();
     let order_list_id = OrderListId::from("OL-001");
     let order_list_ts_init = UnixNanos::default();
+
     let order_list = OrderList::new(
         order_list_id,
         instrument_id,
@@ -918,6 +1001,7 @@ fn test_data_actor_cache_api_returns_owned_point_reads(
         vec![client_order_id],
         order_list_ts_init,
     );
+
     let account = AccountAny::default();
     let account_id = account.id();
     let account_venue = account_id.get_issuer();
@@ -994,29 +1078,35 @@ fn test_data_actor_cache_api_returns_owned_market_data_point_reads(
 
     let instrument_id = audusd_sim.id;
     let venue = instrument_id.venue;
+
     let quote = QuoteTick {
         instrument_id,
         ..quote_audusd
     };
+
     let trade = TradeTick {
         instrument_id,
         price: Price::from("1.00020"),
         ..TradeTick::default()
     };
+
     let bar = stub_bar;
     let bar_type = bar.bar_type;
+
     let mark_price = MarkPriceUpdate::new(
         instrument_id,
         Price::from("1.00030"),
         UnixNanos::from(1),
         UnixNanos::from(2),
     );
+
     let index_price = IndexPriceUpdate::new(
         instrument_id,
         Price::from("1.00040"),
         UnixNanos::from(3),
         UnixNanos::from(4),
     );
+
     let funding_rate = FundingRateUpdate::new(
         instrument_id,
         dec!(0.0001),
@@ -1025,10 +1115,12 @@ fn test_data_actor_cache_api_returns_owned_market_data_point_reads(
         UnixNanos::from(5),
         UnixNanos::from(6),
     );
+
     let status = InstrumentStatus {
         instrument_id,
         ..stub_instrument_status
     };
+
     let greeks = GreeksData::new(
         instrument_id,
         true,
@@ -1055,6 +1147,7 @@ fn test_data_actor_cache_api_returns_owned_market_data_point_reads(
         UnixNanos::from(8),
         UnixNanos::from(7),
     );
+
     let option_greeks = OptionGreeks {
         instrument_id,
         convention: GreeksConvention::BlackScholes,
@@ -1073,6 +1166,7 @@ fn test_data_actor_cache_api_returns_owned_market_data_point_reads(
         ts_event: UnixNanos::from(9),
         ts_init: UnixNanos::from(10),
     };
+
     let synthetic_formula = format!("{instrument_id} * 1.0");
     let synthetic = SyntheticInstrument::builder()
         .symbol(Symbol::from("SYN"))
@@ -1120,16 +1214,19 @@ fn test_data_actor_cache_api_returns_owned_market_data_point_reads(
     let latest_bar = cache_api.bar(&bar_type);
     let indexed_bar = cache_api.bar_at_index(&bar_type, 0);
     let latest_mark_price = cache_api.mark_price(&instrument_id);
+    let indexed_mark_price = cache_api.mark_price_at_index(&instrument_id, 0);
     let latest_index_price = cache_api.index_price(&instrument_id);
+    let indexed_index_price = cache_api.index_price_at_index(&instrument_id, 0);
     let latest_funding_rate = cache_api.funding_rate(&instrument_id);
+    let indexed_funding_rate = cache_api.funding_rate_at_index(&instrument_id, 0);
     let latest_status = cache_api.instrument_status(&instrument_id);
     let book_update_count = cache_api.book_update_count(&instrument_id);
     let quote_count = cache_api.quote_count(&instrument_id);
     let trade_count = cache_api.trade_count(&instrument_id);
     let bar_count = cache_api.bar_count(&bar_type);
     let has_order_book = cache_api.has_order_book(&instrument_id);
-    let has_quote_ticks = cache_api.has_quote_ticks(&instrument_id);
-    let has_trade_ticks = cache_api.has_trade_ticks(&instrument_id);
+    let has_quotes = cache_api.has_quotes(&instrument_id);
+    let has_trades = cache_api.has_trades(&instrument_id);
     let has_bars = cache_api.has_bars(&bar_type);
     let cached_currency = cache_api.currency(&usd.code);
     let required_currency = cache_api.try_currency(&usd.code).unwrap();
@@ -1140,6 +1237,9 @@ fn test_data_actor_cache_api_returns_owned_market_data_point_reads(
     let quote_out_of_range = cache_api.quote_at_index(&instrument_id, 1);
     let trade_out_of_range = cache_api.trade_at_index(&instrument_id, 1);
     let bar_out_of_range = cache_api.bar_at_index(&bar_type, 1);
+    let mark_price_out_of_range = cache_api.mark_price_at_index(&instrument_id, 1);
+    let index_price_out_of_range = cache_api.index_price_at_index(&instrument_id, 1);
+    let funding_rate_out_of_range = cache_api.funding_rate_at_index(&instrument_id, 1);
     let missing_currency_code = Ustr::from("ZZZ");
     let missing_currency = cache_api.currency(&missing_currency_code);
     let missing_currency_error = cache_api.try_currency(&missing_currency_code).unwrap_err();
@@ -1155,16 +1255,19 @@ fn test_data_actor_cache_api_returns_owned_market_data_point_reads(
     assert_eq!(latest_bar, Some(bar));
     assert_eq!(indexed_bar, Some(bar));
     assert_eq!(latest_mark_price, Some(mark_price));
+    assert_eq!(indexed_mark_price, Some(mark_price));
     assert_eq!(latest_index_price, Some(index_price));
+    assert_eq!(indexed_index_price, Some(index_price));
     assert_eq!(latest_funding_rate, Some(funding_rate));
+    assert_eq!(indexed_funding_rate, Some(funding_rate));
     assert_eq!(latest_status, Some(status));
     assert_eq!(book_update_count, 1);
     assert_eq!(quote_count, 1);
     assert_eq!(trade_count, 1);
     assert_eq!(bar_count, 1);
     assert!(has_order_book);
-    assert!(has_quote_ticks);
-    assert!(has_trade_ticks);
+    assert!(has_quotes);
+    assert!(has_trades);
     assert!(has_bars);
     assert_eq!(cached_currency, Some(usd));
     assert_eq!(required_currency, usd);
@@ -1175,6 +1278,9 @@ fn test_data_actor_cache_api_returns_owned_market_data_point_reads(
     assert_eq!(cached_option_greeks, Some(option_greeks));
     assert_eq!(quote_out_of_range, None);
     assert_eq!(trade_out_of_range, None);
+    assert_eq!(mark_price_out_of_range, None);
+    assert_eq!(index_price_out_of_range, None);
+    assert_eq!(funding_rate_out_of_range, None);
     assert_eq!(bar_out_of_range, None);
     assert_eq!(missing_currency, None);
     assert_eq!(
@@ -1197,12 +1303,14 @@ fn test_data_actor_cache_api_returns_owned_market_data_collection_reads(
     actor.register(trader_id, clock, cache.clone()).unwrap();
 
     let instrument_id = audusd_sim.id;
+
     let quote_earlier = QuoteTick {
         instrument_id,
         ts_event: UnixNanos::from(1),
         ts_init: UnixNanos::from(2),
         ..quote_audusd
     };
+
     let quote_latest = QuoteTick {
         instrument_id,
         bid_price: Price::from("1.00010"),
@@ -1211,6 +1319,7 @@ fn test_data_actor_cache_api_returns_owned_market_data_collection_reads(
         ts_init: UnixNanos::from(4),
         ..quote_audusd
     };
+
     let trade_earlier = TradeTick {
         instrument_id,
         price: Price::from("1.00030"),
@@ -1218,6 +1327,7 @@ fn test_data_actor_cache_api_returns_owned_market_data_collection_reads(
         ts_init: UnixNanos::from(6),
         ..TradeTick::default()
     };
+
     let trade_latest = TradeTick {
         instrument_id,
         price: Price::from("1.00040"),
@@ -1225,13 +1335,16 @@ fn test_data_actor_cache_api_returns_owned_market_data_collection_reads(
         ts_init: UnixNanos::from(8),
         ..TradeTick::default()
     };
+
     let bar_type = BarType::from(format!("{instrument_id}-1-MINUTE-BID-EXTERNAL").as_str());
+
     let bar_earlier = Bar {
         bar_type,
         ts_event: UnixNanos::from(9),
         ts_init: UnixNanos::from(10),
         ..stub_bar
     };
+
     let bar_latest = Bar {
         bar_type,
         close: Price::from("1.00010"),
@@ -1239,30 +1352,35 @@ fn test_data_actor_cache_api_returns_owned_market_data_collection_reads(
         ts_init: UnixNanos::from(12),
         ..stub_bar
     };
+
     let mark_price_earlier = MarkPriceUpdate::new(
         instrument_id,
         Price::from("1.00050"),
         UnixNanos::from(13),
         UnixNanos::from(14),
     );
+
     let mark_price_latest = MarkPriceUpdate::new(
         instrument_id,
         Price::from("1.00060"),
         UnixNanos::from(15),
         UnixNanos::from(16),
     );
+
     let index_price_earlier = IndexPriceUpdate::new(
         instrument_id,
         Price::from("1.00070"),
         UnixNanos::from(17),
         UnixNanos::from(18),
     );
+
     let index_price_latest = IndexPriceUpdate::new(
         instrument_id,
         Price::from("1.00080"),
         UnixNanos::from(19),
         UnixNanos::from(20),
     );
+
     let funding_rate_earlier = FundingRateUpdate::new(
         instrument_id,
         dec!(0.0001),
@@ -1271,6 +1389,7 @@ fn test_data_actor_cache_api_returns_owned_market_data_collection_reads(
         UnixNanos::from(21),
         UnixNanos::from(22),
     );
+
     let funding_rate_latest = FundingRateUpdate::new(
         instrument_id,
         dec!(0.0002),
@@ -1279,18 +1398,21 @@ fn test_data_actor_cache_api_returns_owned_market_data_collection_reads(
         UnixNanos::from(23),
         UnixNanos::from(24),
     );
+
     let status_earlier = InstrumentStatus {
         instrument_id,
         ts_event: UnixNanos::from(25),
         ts_init: UnixNanos::from(26),
         ..stub_instrument_status
     };
+
     let status_latest = InstrumentStatus {
         instrument_id,
         ts_event: UnixNanos::from(27),
         ts_init: UnixNanos::from(28),
         ..stub_instrument_status
     };
+
     let synthetic_one_formula = format!("{instrument_id} * 1.0");
     let synthetic_one = SyntheticInstrument::builder()
         .symbol(Symbol::from("SYN"))
@@ -1313,6 +1435,7 @@ fn test_data_actor_cache_api_returns_owned_market_data_collection_reads(
         .unwrap();
     let synthetic_one_id = synthetic_one.id;
     let synthetic_two_id = synthetic_two.id;
+
     let expected_order_book = {
         let mut book = OrderBook::new(instrument_id, BookType::L1_MBP);
         book.update_quote_tick(&quote_latest).unwrap();
@@ -1414,6 +1537,7 @@ fn test_data_actor_cache_api_returns_owned_pool(
     actor.register(trader_id, clock, cache.clone()).unwrap();
 
     let chain = Arc::new(chains::ETHEREUM.clone());
+
     let dex = Dex::new(
         chains::ETHEREUM.clone(),
         DexType::UniswapV3,
@@ -1426,6 +1550,7 @@ fn test_data_actor_cache_api_returns_owned_pool(
         "Burn",
         "Collect",
     );
+
     let token0 = Token::new(
         chain.clone(),
         Address::from([0x11; 20]),
@@ -1433,6 +1558,7 @@ fn test_data_actor_cache_api_returns_owned_pool(
         "USDC".to_string(),
         6,
     );
+
     let token1 = Token::new(
         chain.clone(),
         Address::from([0x12; 20]),
@@ -1440,7 +1566,9 @@ fn test_data_actor_cache_api_returns_owned_pool(
         "WETH".to_string(),
         18,
     );
+
     let pool_address = Address::from([0x12; 20]);
+
     let pool = Pool::new(
         chain,
         Arc::new(dex),
@@ -1453,6 +1581,7 @@ fn test_data_actor_cache_api_returns_owned_pool(
         Some(60),
         UnixNanos::from(1),
     );
+
     let instrument_id = pool.instrument_id;
     let pool_profiler = PoolProfiler::new(Arc::new(pool.clone()));
 
@@ -1520,8 +1649,11 @@ fn test_data_actor_cache_api_surface_returns_owned_values(
     let _: Option<Bar> = cache_api.bar(&bar_type);
     let _: Option<Bar> = cache_api.bar_at_index(&bar_type, 0);
     let _: Option<MarkPriceUpdate> = cache_api.mark_price(&instrument_id);
+    let _: Option<MarkPriceUpdate> = cache_api.mark_price_at_index(&instrument_id, 0);
     let _: Option<IndexPriceUpdate> = cache_api.index_price(&instrument_id);
+    let _: Option<IndexPriceUpdate> = cache_api.index_price_at_index(&instrument_id, 0);
     let _: Option<FundingRateUpdate> = cache_api.funding_rate(&instrument_id);
+    let _: Option<FundingRateUpdate> = cache_api.funding_rate_at_index(&instrument_id, 0);
     let _: Option<InstrumentStatus> = cache_api.instrument_status(&instrument_id);
     let _: Option<Vec<QuoteTick>> = cache_api.quotes(&instrument_id);
     let _: Option<Vec<TradeTick>> = cache_api.trades(&instrument_id);
@@ -1536,8 +1668,8 @@ fn test_data_actor_cache_api_surface_returns_owned_values(
     let _: usize = cache_api.trade_count(&instrument_id);
     let _: usize = cache_api.bar_count(&bar_type);
     let _: bool = cache_api.has_order_book(&instrument_id);
-    let _: bool = cache_api.has_quote_ticks(&instrument_id);
-    let _: bool = cache_api.has_trade_ticks(&instrument_id);
+    let _: bool = cache_api.has_quotes(&instrument_id);
+    let _: bool = cache_api.has_trades(&instrument_id);
     let _: bool = cache_api.has_bars(&bar_type);
     let _: Option<Currency> = cache_api.currency(&currency_code);
     let _: Result<Currency, crate::cache::CurrencyLookupError> =
@@ -1810,10 +1942,12 @@ fn test_subscription_facade_sends_exact_command_matrix(
         Ustr::from("USD"),
         UnixNanos::from(1_711_036_800_000_000_000),
     );
+
     let strike_range = StrikeRange::AtmRelative {
         strikes_above: 7,
         strikes_below: 11,
     };
+
     let snapshot_interval_ms = Some(1_003);
     let params = Params::new([("matrix".to_string(), serde_json::json!(23))].into());
     let caller_client_id = ClientId::from("CALLER-MATRIX-CLIENT");
@@ -1858,15 +1992,18 @@ fn test_subscription_facade_sends_exact_command_matrix(
         actor.subscribe_funding_rates(instrument_id, Some(client_id), Some(params.clone()));
         actor.subscribe_instrument_status(instrument_id, Some(client_id), Some(params.clone()));
         actor.subscribe_instrument_close(instrument_id, Some(client_id), Some(params.clone()));
-        actor.subscribe_option_greeks(instrument_id, Some(client_id), Some(params.clone()));
+        actor.subscribe_option_greeks(instrument_id, Some(client_id), Some(params));
     }
-    actor.subscribe_option_chain(
-        series_id,
-        strike_range.clone(),
-        snapshot_interval_ms,
-        Some(client_id),
-        Some(params.clone()),
-    );
+
+    actor
+        .subscribe_option_chain(
+            series_id,
+            strike_range.clone(),
+            snapshot_interval_ms,
+            Some(client_id),
+            Some(params.clone()),
+        )
+        .unwrap();
 
     actor.unsubscribe_data(
         data_type.clone(),
@@ -1940,6 +2077,7 @@ fn test_subscription_facade_sends_exact_command_matrix(
 
     let commands = saver.get_messages();
     let (subscribe_commands, unsubscribe_commands) = commands.split_at(16);
+
     let [
         DataCommand::Subscribe(SubscribeCommand::Data(data)),
         DataCommand::Subscribe(SubscribeCommand::Instrument(instrument)),
@@ -1961,6 +2099,7 @@ fn test_subscription_facade_sends_exact_command_matrix(
     else {
         panic!("expected exact subscribe command matrix, was {subscribe_commands:?}");
     };
+
     let [
         DataCommand::Unsubscribe(UnsubscribeCommand::Data(unsub_data)),
         DataCommand::Unsubscribe(UnsubscribeCommand::Instrument(unsub_instrument)),
@@ -1990,6 +2129,7 @@ fn test_subscription_facade_sends_exact_command_matrix(
             _ => unreachable!(),
         })
         .collect::<Vec<_>>();
+
     let unsubscriptions = unsubscribe_commands
         .iter()
         .map(|command| match command {
@@ -1997,6 +2137,7 @@ fn test_subscription_facade_sends_exact_command_matrix(
             _ => unreachable!(),
         })
         .collect::<Vec<_>>();
+
     let expected_venues = [None]
         .into_iter()
         .chain(std::iter::repeat_n(Some(venue), 14))
@@ -2042,6 +2183,7 @@ fn test_subscription_facade_sends_exact_command_matrix(
             SubscribeCommand::BookDeltas(_)
                 | SubscribeCommand::BookDepth(_)
                 | SubscribeCommand::BookSnapshots(_)
+                | SubscribeCommand::OptionChain(_)
         )
         .then(|| subscribe.command_id());
         assert_eq!(unsubscribe.correlation_id(), expected);
@@ -2184,6 +2326,7 @@ fn test_trade_lists_preserve_explicit_client_and_synthetic_routes(
     let third = InstrumentId::from("SOL/USD.SIM");
     let client_id = Some(ClientId::from("ORIGINAL"));
     let params: Params = serde_json::from_value(serde_json::json!({"route": 59})).unwrap();
+
     {
         let mut actor = get_actor_unchecked::<TestDataActor>(&actor_id);
         actor.subscribe_trades(
@@ -2275,6 +2418,7 @@ fn test_quote_list_release_preserves_acquisition_boundaries(
     let second = InstrumentId::from("ESM4.GLBX");
     let params: Params =
         serde_json::from_value(serde_json::json!({"aggregate_spread_quotes": true})).unwrap();
+
     {
         let mut actor = get_actor_unchecked::<TestDataActor>(&actor_id);
         actor.subscribe_quotes(first, None, Some(params.clone()));
@@ -2476,6 +2620,7 @@ fn test_identifier_list_subscription_delivers_and_releases_each_topic(
     );
     let first = InstrumentId::from("BTC/USD.SIM");
     let second = InstrumentId::from("ETH/USD.SIM");
+
     {
         let mut actor = get_actor_unchecked::<TestDataActor>(&actor_id);
         actor.start().unwrap();
@@ -2704,16 +2849,19 @@ fn test_release_subscriptions_emits_retained_unsubscribe_commands(
         Some(book_params.clone()),
     );
     actor.subscribe_bars(bar_type, Some(bar_client_id), Some(bar_params.clone()));
-    actor.subscribe_option_chain(
-        series_id,
-        StrikeRange::AtmRelative {
-            strikes_above: 13,
-            strikes_below: 17,
-        },
-        Some(1_009),
-        Some(chain_client_id),
-        Some(chain_params),
-    );
+    actor
+        .subscribe_option_chain(
+            series_id,
+            StrikeRange::AtmRelative {
+                strikes_above: 13,
+                strikes_below: 17,
+            },
+            Some(1_009),
+            Some(chain_client_id),
+            Some(chain_params),
+        )
+        .unwrap();
+
     actor.subscribe_instrument(
         instrument_id,
         Some(remaining_client_id),
@@ -2789,6 +2937,7 @@ fn test_release_subscriptions_emits_retained_unsubscribe_commands(
             _ => None,
         })
         .collect::<AHashSet<_>>();
+
     assert_eq!(subscribe_ids.len(), 16);
 
     let snapshot_subscription_id = saver
@@ -2810,6 +2959,7 @@ fn test_release_subscriptions_emits_retained_unsubscribe_commands(
 
     let commands = saver.get_messages();
     assert_eq!(commands.len(), 16);
+
     let command_ids = commands
         .iter()
         .map(|command| match command {
@@ -2817,6 +2967,7 @@ fn test_release_subscriptions_emits_retained_unsubscribe_commands(
             other => panic!("expected unsubscribe command, was {other:?}"),
         })
         .collect::<AHashSet<_>>();
+
     assert_eq!(command_ids.len(), 16);
     assert!(command_ids.is_disjoint(&subscribe_ids));
 
@@ -2824,6 +2975,7 @@ fn test_release_subscriptions_emits_retained_unsubscribe_commands(
         assert_eq!(client_id, Some(remaining_client_id));
         assert_eq!(params, Some(&remaining_params));
     };
+
     let mut released = commands
         .iter()
         .map(|command| match command {
@@ -2882,6 +3034,7 @@ fn test_release_subscriptions_emits_retained_unsubscribe_commands(
             other => panic!("expected standard unsubscribe command, was {other:?}"),
         })
         .collect::<Vec<_>>();
+
     released.sort_unstable();
     assert_eq!(
         released,
@@ -2909,14 +3062,17 @@ fn test_release_subscriptions_emits_retained_unsubscribe_commands(
         DataCommand::Unsubscribe(UnsubscribeCommand::Data(command)) => Some(command),
         _ => None,
     });
+
     let snapshots = commands.iter().find_map(|command| match command {
         DataCommand::Unsubscribe(UnsubscribeCommand::BookSnapshots(command)) => Some(command),
         _ => None,
     });
+
     let bars = commands.iter().find_map(|command| match command {
         DataCommand::Unsubscribe(UnsubscribeCommand::Bars(command)) => Some(command),
         _ => None,
     });
+
     let chain = commands.iter().find_map(|command| match command {
         DataCommand::Unsubscribe(UnsubscribeCommand::OptionChain(command)) => Some(command),
         _ => None,
@@ -3007,6 +3163,7 @@ fn test_release_subscriptions_emits_commands_in_topic_order(
         MessagingSwitchboard::data_engine_queue_execute(),
         handler,
     );
+
     let instrument_ids = [
         InstrumentId::from("AUD/USD.SIM"),
         InstrumentId::from("CAD/USD.SIM"),
@@ -3021,6 +3178,7 @@ fn test_release_subscriptions_emits_commands_in_topic_order(
     for instrument_id in instrument_ids.iter().rev() {
         actor.subscribe_quotes(*instrument_id, None, None);
     }
+
     saver.clear();
 
     actor.release_subscriptions();
@@ -3035,6 +3193,7 @@ fn test_release_subscriptions_emits_commands_in_topic_order(
             other => panic!("expected quotes unsubscribe command, was {other:?}"),
         })
         .collect::<Vec<_>>();
+
     let mut expected = instrument_ids;
     expected.sort_unstable_by(|left, right| {
         get_quotes_topic(*left)
@@ -3080,6 +3239,7 @@ fn test_duplicate_subscription_keeps_first_identity(
     actor.unsubscribe_quotes(audusd_sim.id, Some(second_client_id), Some(second_params));
 
     let commands = saver.get_messages();
+
     let [DataCommand::Unsubscribe(UnsubscribeCommand::Quotes(command))] = commands.as_slice()
     else {
         panic!("expected one retained quotes unsubscribe, was {commands:?}");
@@ -3114,6 +3274,7 @@ fn test_repeated_unsubscribe_does_not_emit_fallback_command(
     actor.unsubscribe_quotes(audusd_sim.id, Some(client_id), None);
 
     let commands = saver.get_messages();
+
     let [DataCommand::Unsubscribe(UnsubscribeCommand::Quotes(command))] = commands.as_slice()
     else {
         panic!("expected one retained quotes unsubscribe, was {commands:?}");
@@ -3148,6 +3309,7 @@ fn test_reset_releases_subscription_before_restart(
     actor.reset().unwrap();
 
     let commands = saver.get_messages();
+
     let [DataCommand::Unsubscribe(UnsubscribeCommand::Bars(command))] = commands.as_slice() else {
         panic!("expected one bars unsubscribe on reset, was {commands:?}");
     };
@@ -3160,6 +3322,7 @@ fn test_reset_releases_subscription_before_restart(
     actor.subscribe_bars(bar_type, None, None);
 
     let commands = saver.get_messages();
+
     let [DataCommand::Subscribe(SubscribeCommand::Bars(command))] = commands.as_slice() else {
         panic!("expected one bars subscribe after restart, was {commands:?}");
     };
@@ -3169,7 +3332,7 @@ fn test_reset_releases_subscription_before_restart(
 }
 
 #[rstest]
-fn test_option_chain_resubscription_sends_edit_and_retains_latest_identity(
+fn test_option_chain_duplicate_subscription_keeps_first_identity(
     clock: Rc<RefCell<VirtualClock>>,
     cache: Rc<RefCell<Cache>>,
     trader_id: TraderId,
@@ -3190,75 +3353,65 @@ fn test_option_chain_resubscription_sends_edit_and_retains_latest_identity(
     let first_client_id = ClientId::from("FIRST-CHAIN-CLIENT");
     let second_client_id = ClientId::from("SECOND-CHAIN-CLIENT");
     let fallback_client_id = ClientId::from("FALLBACK-CHAIN-CLIENT");
+
     let first_range = StrikeRange::AtmRelative {
         strikes_above: 3,
         strikes_below: 5,
     };
+
     let second_range = StrikeRange::AtmRelative {
         strikes_above: 7,
         strikes_below: 11,
     };
 
-    actor.subscribe_option_chain(
-        series_id,
-        first_range.clone(),
-        Some(1_000),
-        Some(first_client_id),
-        None,
-    );
-    actor.subscribe_option_chain(
-        series_id,
-        second_range.clone(),
-        Some(2_000),
-        Some(second_client_id),
-        None,
-    );
+    actor
+        .subscribe_option_chain(
+            series_id,
+            first_range.clone(),
+            Some(1_000),
+            Some(first_client_id),
+            None,
+        )
+        .unwrap();
+    actor
+        .subscribe_option_chain(
+            series_id,
+            second_range,
+            Some(2_000),
+            Some(second_client_id),
+            None,
+        )
+        .unwrap();
 
-    assert_eq!(
-        get_message_bus()
-            .borrow()
-            .router_option_chain
-            .subscription_count(),
-        1,
-    );
+    assert_eq!(get_message_bus().borrow().option_chain_owners.len(), 1,);
 
     let commands = saver.get_messages();
-    let [
-        DataCommand::Subscribe(SubscribeCommand::OptionChain(first)),
-        DataCommand::Subscribe(SubscribeCommand::OptionChain(second)),
-    ] = commands.as_slice()
-    else {
-        panic!("expected two option chain subscribe commands, was {commands:?}");
+
+    let [DataCommand::Subscribe(SubscribeCommand::OptionChain(first))] = commands.as_slice() else {
+        panic!("expected one option chain subscribe command, was {commands:?}");
     };
+
     assert_eq!(first.series_id, series_id);
     assert_eq!(first.strike_range, first_range);
     assert_eq!(first.snapshot_interval_ms, Some(1_000));
     assert_eq!(first.client_id, Some(first_client_id));
     assert_eq!(first.correlation_id, None);
-    assert_eq!(second.series_id, series_id);
-    assert_eq!(second.strike_range, second_range);
-    assert_eq!(second.snapshot_interval_ms, Some(2_000));
-    assert_eq!(second.client_id, Some(second_client_id));
-    assert_ne!(second.command_id, first.command_id);
-    assert_eq!(second.correlation_id, Some(first.command_id));
+    let owner_id = first.command_id;
 
     saver.clear();
     actor.unsubscribe_option_chain(series_id, Some(fallback_client_id));
 
     let commands = saver.get_messages();
+
     let [DataCommand::Unsubscribe(UnsubscribeCommand::OptionChain(command))] = commands.as_slice()
     else {
         panic!("expected one option chain unsubscribe command, was {commands:?}");
     };
+
     assert_eq!(command.series_id, series_id);
-    assert_eq!(command.client_id, Some(second_client_id));
-    assert_eq!(
-        get_message_bus()
-            .borrow()
-            .router_option_chain
-            .subscription_count(),
-        0,
-    );
+    assert_eq!(command.client_id, Some(first_client_id));
+    assert_eq!(command.correlation_id, Some(owner_id));
+    assert_eq!(get_message_bus().borrow().option_chain_owners.len(), 0,);
 }
 
 #[rstest]
@@ -3308,9 +3461,11 @@ fn test_local_custom_subscription_upgrades_to_client_backed(
     actor.subscribe_data(data_type.clone(), Some(client_id), Some(params.clone()));
 
     let commands = saver.get_messages();
+
     let [DataCommand::Subscribe(SubscribeCommand::Data(subscribe))] = commands.as_slice() else {
         panic!("expected one custom-data subscribe, was {commands:?}");
     };
+
     assert_eq!(subscribe.data_type, data_type);
     assert_eq!(subscribe.client_id, Some(client_id));
     assert_eq!(subscribe.params.as_ref(), Some(&params));
@@ -3320,10 +3475,12 @@ fn test_local_custom_subscription_upgrades_to_client_backed(
     actor.unsubscribe_data(data_type.clone(), None, None);
 
     let commands = saver.get_messages();
+
     let [DataCommand::Unsubscribe(UnsubscribeCommand::Data(unsubscribe))] = commands.as_slice()
     else {
         panic!("expected one custom-data unsubscribe, was {commands:?}");
     };
+
     assert_eq!(unsubscribe.data_type, data_type);
     assert_eq!(unsubscribe.client_id, Some(client_id));
     assert_eq!(unsubscribe.params.as_ref(), Some(&params));
@@ -3382,6 +3539,7 @@ fn test_subscribe_and_receive_book_deltas(
         Quantity::from("100000"),
         123456,
     );
+
     let delta = OrderBookDelta::new(
         audusd_sim.id,
         BookAction::Add,
@@ -3391,6 +3549,7 @@ fn test_subscribe_and_receive_book_deltas(
         UnixNanos::from(1),
         UnixNanos::from(2),
     );
+
     let deltas = OrderBookDeltas::new(audusd_sim.id, vec![delta]);
 
     msgbus::publish_deltas(topic, &deltas);
@@ -3511,6 +3670,7 @@ fn test_book_depth_facade_sends_subscribe_and_unsubscribe_commands(
     actor.unsubscribe_book_depth(audusd_sim.id, client_id, None);
 
     let commands = saver.get_messages();
+
     let [
         DataCommand::Subscribe(SubscribeCommand::BookDepth(subscribe)),
         DataCommand::Unsubscribe(UnsubscribeCommand::BookDepth(unsubscribe)),
@@ -3601,6 +3761,7 @@ fn test_parent_book_deltas_subscription_receives_per_underlying(
         Quantity::from("1"),
         123456,
     );
+
     let delta = OrderBookDelta::new(
         underlying_id,
         BookAction::Add,
@@ -3610,6 +3771,7 @@ fn test_parent_book_deltas_subscription_receives_per_underlying(
         UnixNanos::from(1),
         UnixNanos::from(2),
     );
+
     let deltas = OrderBookDeltas::new(underlying_id, vec![delta]);
 
     msgbus::publish_deltas(underlying_topic, &deltas);
@@ -3644,12 +3806,14 @@ fn test_parent_book_deltas_unsubscribe_removes_per_underlying_handler(
     assert_eq!(actor.core.deltas_handler_count(), 0);
 
     let underlying_topic = get_book_deltas_topic(underlying_id);
+
     let order = BookOrder::new(
         OrderSide::Buy,
         Price::from("4000.00"),
         Quantity::from("1"),
         123456,
     );
+
     let delta = OrderBookDelta::new(
         underlying_id,
         BookAction::Add,
@@ -3659,6 +3823,7 @@ fn test_parent_book_deltas_unsubscribe_removes_per_underlying_handler(
         UnixNanos::from(1),
         UnixNanos::from(2),
     );
+
     let deltas = OrderBookDeltas::new(underlying_id, vec![delta]);
 
     msgbus::publish_deltas(underlying_topic, &deltas);
@@ -3682,12 +3847,14 @@ fn test_betfair_runner_subscription_does_not_cross_leak(
     actor.subscribe_book_deltas(runner_a, BookType::L2_MBP, None, None, false, None);
 
     let runner_b_topic = get_book_deltas_topic(runner_b);
+
     let order = BookOrder::new(
         OrderSide::Buy,
         Price::from("2.00"),
         Quantity::from("100"),
         1,
     );
+
     let delta = OrderBookDelta::new(
         runner_b,
         BookAction::Add,
@@ -3697,6 +3864,7 @@ fn test_betfair_runner_subscription_does_not_cross_leak(
         UnixNanos::from(1),
         UnixNanos::from(2),
     );
+
     let deltas = OrderBookDeltas::new(runner_b, vec![delta]);
 
     msgbus::publish_deltas(runner_b_topic, &deltas);
@@ -3709,6 +3877,7 @@ fn test_betfair_runner_subscription_does_not_cross_leak(
     );
 
     let runner_a_topic = get_book_deltas_topic(runner_a);
+
     let runner_a_delta = OrderBookDelta::new(
         runner_a,
         BookAction::Add,
@@ -3718,6 +3887,7 @@ fn test_betfair_runner_subscription_does_not_cross_leak(
         UnixNanos::from(3),
         UnixNanos::from(4),
     );
+
     let runner_a_deltas = OrderBookDeltas::new(runner_a, vec![runner_a_delta]);
 
     msgbus::publish_deltas(runner_a_topic, &runner_a_deltas);
@@ -3751,6 +3921,7 @@ fn test_unsubscribe_book_deltas(
         Quantity::from("100000"),
         123456,
     );
+
     let delta = OrderBookDelta::new(
         audusd_sim.id,
         BookAction::Add,
@@ -3760,6 +3931,7 @@ fn test_unsubscribe_book_deltas(
         UnixNanos::from(1),
         UnixNanos::from(2),
     );
+
     let deltas = OrderBookDeltas::new(audusd_sim.id, vec![delta]);
 
     msgbus::publish_deltas(topic, &deltas);
@@ -3776,6 +3948,7 @@ fn test_unsubscribe_book_deltas(
         UnixNanos::from(3),
         UnixNanos::from(4),
     );
+
     let deltas2 = OrderBookDeltas::new(audusd_sim.id, vec![delta2]);
 
     // Publish again
@@ -4044,6 +4217,7 @@ fn test_request_instrument(
     let instrument = InstrumentAny::CurrencyPair(audusd_sim.clone());
     let data = instrument.clone();
     let ts_init = UnixNanos::default();
+
     let response = InstrumentResponse::new(
         request_id,
         client_id,
@@ -4084,6 +4258,7 @@ fn test_request_instruments(
     let instrument2 = InstrumentAny::CurrencyPair(gbpusd_sim);
     let data = vec![instrument1.clone(), instrument2.clone()];
     let ts_init = UnixNanos::default();
+
     let response = InstrumentsResponse::new(
         request_id,
         client_id,
@@ -4122,6 +4297,7 @@ fn test_request_quotes(
     let quote = QuoteTick::default();
     let data = vec![quote];
     let ts_init = UnixNanos::default();
+
     let response = QuotesResponse::new(
         request_id,
         client_id,
@@ -4174,6 +4350,7 @@ fn test_request_quotes_accepts_equal_start_and_end(
         .unwrap();
 
     let commands = saver.get_messages();
+
     let [DataCommand::Request(RequestCommand::Quotes(request))] = commands.as_slice() else {
         panic!("expected one quotes request command, was {commands:?}");
     };
@@ -4366,6 +4543,7 @@ fn test_request_facade_sends_exact_command_matrix(
         .unwrap();
 
     let commands = saver.get_messages();
+
     let [
         DataCommand::Request(RequestCommand::Data(data)),
         DataCommand::Request(RequestCommand::Instrument(instrument)),
@@ -4595,6 +4773,7 @@ fn test_request_trades(
     let trade = TradeTick::default();
     let data = vec![trade];
     let ts_init = UnixNanos::default();
+
     let response = TradesResponse::new(
         request_id,
         client_id,
@@ -4630,6 +4809,7 @@ fn test_request_book_deltas(
 
     let client_id = ClientId::new("TestClient");
     let delta = stub_delta();
+
     let response = BookDeltasResponse::new(
         request_id,
         client_id,
@@ -4665,6 +4845,7 @@ fn test_request_book_depth(
     let client_id = ClientId::new("TestClient");
     let mut depth = stub_depth10();
     depth.instrument_id = audusd_sim.id;
+
     let response = BookDepthResponse::new(
         request_id,
         client_id,
@@ -4698,6 +4879,7 @@ fn test_request_funding_rates(
         .unwrap();
 
     let client_id = ClientId::new("TestClient");
+
     let funding_rate = FundingRateUpdate::new(
         audusd_sim.id,
         dec!(0.0001),
@@ -4706,8 +4888,10 @@ fn test_request_funding_rates(
         UnixNanos::default(),
         UnixNanos::default(),
     );
+
     let data = vec![funding_rate];
     let ts_init = UnixNanos::default();
+
     let response = FundingRatesResponse::new(
         request_id,
         client_id,
@@ -4747,6 +4931,7 @@ fn test_request_bars(
     let bar = Bar::default();
     let data = vec![bar];
     let ts_init = UnixNanos::default();
+
     let response = BarsResponse::new(
         request_id,
         client_id,
@@ -4831,19 +5016,23 @@ fn test_subscribe_and_receive_mark_prices(
     actor.subscribe_mark_prices(audusd_sim.id, None, None);
 
     let topic = get_mark_price_topic(audusd_sim.id);
+
     let mp1 = MarkPriceUpdate::new(
         audusd_sim.id,
         Price::from("1.00000"),
         UnixNanos::from(1),
         UnixNanos::from(2),
     );
+
     msgbus::publish_mark_price(topic, &mp1);
+
     let mp2 = MarkPriceUpdate::new(
         audusd_sim.id,
         Price::from("1.00010"),
         UnixNanos::from(3),
         UnixNanos::from(4),
     );
+
     msgbus::publish_mark_price(topic, &mp2);
 
     assert_eq!(actor.received_mark_prices.len(), 2);
@@ -4865,12 +5054,14 @@ fn test_subscribe_and_receive_index_prices(
     actor.subscribe_index_prices(audusd_sim.id, None, None);
 
     let topic = get_index_price_topic(audusd_sim.id);
+
     let ip = IndexPriceUpdate::new(
         audusd_sim.id,
         Price::from("1.00000"),
         UnixNanos::from(1),
         UnixNanos::from(2),
     );
+
     msgbus::publish_index_price(topic, &ip);
 
     assert_eq!(actor.received_index_prices.len(), 1);
@@ -4891,6 +5082,7 @@ fn test_subscribe_and_receive_funding_rates(
     actor.subscribe_funding_rates(audusd_sim.id, None, None);
 
     let topic = get_funding_rate_topic(audusd_sim.id);
+
     let fr1 = FundingRateUpdate::new(
         audusd_sim.id,
         "0.0001".parse().unwrap(),
@@ -4899,7 +5091,9 @@ fn test_subscribe_and_receive_funding_rates(
         UnixNanos::from(1),
         UnixNanos::from(2),
     );
+
     msgbus::publish_funding_rate(topic, &fr1);
+
     let fr2 = FundingRateUpdate::new(
         audusd_sim.id,
         "0.0002".parse().unwrap(),
@@ -4908,6 +5102,7 @@ fn test_subscribe_and_receive_funding_rates(
         UnixNanos::from(3),
         UnixNanos::from(4),
     );
+
     msgbus::publish_funding_rate(topic, &fr2);
 
     assert_eq!(actor.received_funding_rates.len(), 2);
@@ -5005,6 +5200,11 @@ fn test_subscribe_and_receive_option_chain(
     let actor_id = register_data_actor(clock, cache, trader_id);
     let mut actor = get_actor_unchecked::<TestDataActor>(&actor_id);
     actor.start().unwrap();
+    let (handler, saver) = get_typed_into_message_saving_handler::<DataCommand>(None);
+    msgbus::register_data_command_endpoint(
+        MessagingSwitchboard::data_engine_queue_execute(),
+        handler,
+    );
 
     let series_id = OptionSeriesId::new_derived(
         Venue::from("OPRA"),
@@ -5012,23 +5212,34 @@ fn test_subscribe_and_receive_option_chain(
         Ustr::from("USD"),
         UnixNanos::from(1_711_036_800_000_000_000),
     );
+
     let strike_range = StrikeRange::AtmRelative {
         strikes_above: 5,
         strikes_below: 5,
     };
-    actor.subscribe_option_chain(series_id, strike_range, None, None, None);
+
+    actor
+        .subscribe_option_chain(series_id, strike_range, None, None, None)
+        .unwrap();
 
     let slice = OptionChainSlice {
         series_id,
         atm_strike: Some(Price::from("200.00")),
-        calls: Default::default(),
-        puts: Default::default(),
+        calls: BTreeMap::new(),
+        puts: BTreeMap::new(),
         ts_event: UnixNanos::default(),
         ts_init: UnixNanos::default(),
     };
 
-    let topic = get_option_chain_topic(series_id);
-    msgbus::publish_option_chain(topic, &slice);
+    let commands = saver.get_messages();
+
+    let [DataCommand::Subscribe(SubscribeCommand::OptionChain(command))] = commands.as_slice()
+    else {
+        panic!("expected one option chain subscribe");
+    };
+
+    let owner_id = command.owner_id();
+    msgbus::publish_option_chain_owner(owner_id, &slice);
 
     assert_eq!(actor.received_chain_slices.len(), 1);
     assert_eq!(actor.received_chain_slices[0].series_id, series_id);
@@ -5113,19 +5324,23 @@ fn test_unsubscribe_mark_prices(
     actor.subscribe_mark_prices(audusd_sim.id, None, None);
 
     let topic = get_mark_price_topic(audusd_sim.id);
+
     let mp1 = MarkPriceUpdate::new(
         audusd_sim.id,
         Price::from("1.00000"),
         UnixNanos::from(1),
         UnixNanos::from(2),
     );
+
     msgbus::publish_mark_price(topic, &mp1);
+
     let mp2 = MarkPriceUpdate::new(
         audusd_sim.id,
         Price::from("1.00010"),
         UnixNanos::from(3),
         UnixNanos::from(4),
     );
+
     msgbus::publish_mark_price(topic, &mp2);
 
     assert_eq!(actor.received_mark_prices.len(), 2);
@@ -5138,13 +5353,16 @@ fn test_unsubscribe_mark_prices(
         UnixNanos::from(5),
         UnixNanos::from(6),
     );
+
     msgbus::publish_mark_price(topic, &mp3);
+
     let mp4 = MarkPriceUpdate::new(
         audusd_sim.id,
         Price::from("1.00030"),
         UnixNanos::from(7),
         UnixNanos::from(8),
     );
+
     msgbus::publish_mark_price(topic, &mp4);
 
     assert_eq!(actor.received_mark_prices.len(), 2);
@@ -5164,12 +5382,14 @@ fn test_unsubscribe_index_prices(
     actor.subscribe_index_prices(audusd_sim.id, None, None);
 
     let topic = get_index_price_topic(audusd_sim.id);
+
     let ip1 = IndexPriceUpdate::new(
         audusd_sim.id,
         Price::from("1.00000"),
         UnixNanos::from(1),
         UnixNanos::from(2),
     );
+
     msgbus::publish_index_price(topic, &ip1);
 
     assert_eq!(actor.received_index_prices.len(), 1);
@@ -5182,6 +5402,7 @@ fn test_unsubscribe_index_prices(
         UnixNanos::from(3),
         UnixNanos::from(4),
     );
+
     msgbus::publish_index_price(topic, &ip2);
 
     assert_eq!(actor.received_index_prices.len(), 1);
@@ -5201,6 +5422,7 @@ fn test_unsubscribe_funding_rates(
     actor.subscribe_funding_rates(audusd_sim.id, None, None);
 
     let topic = get_funding_rate_topic(audusd_sim.id);
+
     let fr1 = FundingRateUpdate::new(
         audusd_sim.id,
         "0.0001".parse().unwrap(),
@@ -5209,6 +5431,7 @@ fn test_unsubscribe_funding_rates(
         UnixNanos::from(1),
         UnixNanos::from(2),
     );
+
     msgbus::publish_funding_rate(topic, &fr1);
 
     assert_eq!(actor.received_funding_rates.len(), 1);
@@ -5223,6 +5446,7 @@ fn test_unsubscribe_funding_rates(
         UnixNanos::from(3),
         UnixNanos::from(4),
     );
+
     msgbus::publish_funding_rate(topic, &fr2);
 
     assert_eq!(actor.received_funding_rates.len(), 1);
@@ -5335,6 +5559,11 @@ fn test_unsubscribe_option_chain(
     let actor_id = register_data_actor(clock, cache, trader_id);
     let mut actor = get_actor_unchecked::<TestDataActor>(&actor_id);
     actor.start().unwrap();
+    let (handler, saver) = get_typed_into_message_saving_handler::<DataCommand>(None);
+    msgbus::register_data_command_endpoint(
+        MessagingSwitchboard::data_engine_queue_execute(),
+        handler,
+    );
 
     let series_id = OptionSeriesId::new_derived(
         Venue::from("OPRA"),
@@ -5342,29 +5571,40 @@ fn test_unsubscribe_option_chain(
         Ustr::from("USD"),
         UnixNanos::from(1_711_036_800_000_000_000),
     );
+
     let strike_range = StrikeRange::AtmRelative {
         strikes_above: 5,
         strikes_below: 5,
     };
-    actor.subscribe_option_chain(series_id, strike_range, None, None, None);
+
+    actor
+        .subscribe_option_chain(series_id, strike_range, None, None, None)
+        .unwrap();
 
     let slice = OptionChainSlice {
         series_id,
         atm_strike: None,
-        calls: Default::default(),
-        puts: Default::default(),
+        calls: BTreeMap::new(),
+        puts: BTreeMap::new(),
         ts_event: UnixNanos::default(),
         ts_init: UnixNanos::default(),
     };
 
-    let topic = get_option_chain_topic(series_id);
-    msgbus::publish_option_chain(topic, &slice);
+    let commands = saver.get_messages();
+
+    let [DataCommand::Subscribe(SubscribeCommand::OptionChain(command))] = commands.as_slice()
+    else {
+        panic!("expected one option chain subscribe");
+    };
+
+    let owner_id = command.owner_id();
+    msgbus::publish_option_chain_owner(owner_id, &slice);
 
     assert_eq!(actor.received_chain_slices.len(), 1);
 
     actor.unsubscribe_option_chain(series_id, None);
 
-    msgbus::publish_option_chain(topic, &slice);
+    msgbus::publish_option_chain_owner(owner_id, &slice);
 
     assert_eq!(actor.received_chain_slices.len(), 1);
 }
@@ -5391,6 +5631,7 @@ fn test_request_book_snapshot(
 
     // Provide ts_init and no params
     let ts_init = UnixNanos::default();
+
     let response = BookResponse::new(
         request_id,
         client_id,
@@ -5401,6 +5642,7 @@ fn test_request_book_snapshot(
         ts_init,
         None,
     );
+
     let data_response = DataResponse::Book(response);
     msgbus::send_response(&request_id, &data_response);
 
@@ -5471,6 +5713,7 @@ fn test_handle_data_response_preserves_custom_data_payload_shape(
     ];
     let scalar = make_test_custom_data("CustomData-scalar");
     let data_type = data[0].data_type.clone();
+
     let scalar_response = CustomDataResponse::new(
         UUID4::new(),
         ClientId::new("TestClient"),
@@ -5506,6 +5749,7 @@ fn test_handle_data_response_preserves_custom_data_payload_shape(
     assert_eq!(actor.received_custom_data, vec![scalar.clone()]);
 
     let client_id = ClientId::new("TestClient");
+
     let response = CustomDataResponse::new(
         UUID4::new(),
         client_id,
@@ -5563,8 +5807,9 @@ fn test_defi_subscription_facade_sends_exact_command_matrix(
             Some(params.clone()),
         );
         actor.subscribe_pool_fee_collects(instrument_id, Some(client_id), Some(params.clone()));
-        actor.subscribe_pool_flash_events(instrument_id, Some(client_id), Some(params.clone()));
+        actor.subscribe_pool_flash_events(instrument_id, Some(client_id), Some(params));
     }
+
     actor.unsubscribe_blocks(chain, Some(client_id), Some(params.clone()));
     actor.unsubscribe_pool(instrument_id, Some(client_id), Some(params.clone()));
     actor.unsubscribe_pool_swaps(instrument_id, Some(client_id), Some(params.clone()));
@@ -5573,6 +5818,7 @@ fn test_defi_subscription_facade_sends_exact_command_matrix(
     actor.unsubscribe_pool_flash_events(instrument_id, Some(client_id), Some(params.clone()));
 
     let commands = saver.get_messages();
+
     let [
         DataCommand::DefiSubscribe(DefiSubscribeCommand::Blocks(blocks)),
         DataCommand::DefiSubscribe(DefiSubscribeCommand::Pool(pool)),
@@ -5598,6 +5844,7 @@ fn test_defi_subscription_facade_sends_exact_command_matrix(
             _ => unreachable!(),
         })
         .collect::<Vec<_>>();
+
     let unsubscribe_commands = commands[6..]
         .iter()
         .map(|command| match command {
@@ -5605,6 +5852,7 @@ fn test_defi_subscription_facade_sends_exact_command_matrix(
             _ => unreachable!(),
         })
         .collect::<Vec<_>>();
+
     assert_eq!(
         subscribe_commands
             .iter()
@@ -5784,6 +6032,7 @@ fn test_release_subscriptions_emits_every_defi_unsubscribe_shape(
             other => panic!("expected DeFi unsubscribe command, was {other:?}"),
         })
         .collect::<Vec<_>>();
+
     released.sort_unstable();
 
     assert_eq!(
@@ -5814,16 +6063,18 @@ fn test_subscribe_and_receive_blocks(
     actor.subscribe_blocks(blockchain, None, None);
 
     let topic = get_defi_blocks_topic(blockchain);
+
     let block = Block::new(
         "0x123".to_string(),
         "0x456".to_string(),
-        1u64,
+        1_u64,
         "miner".into(),
-        1000000u64,
-        500000u64,
+        1000000_u64,
+        500000_u64,
         UnixNanos::from(1),
         Some(blockchain),
     );
+
     msgbus::publish_defi_block(topic, &block);
 
     assert_eq!(actor.received_blocks.len(), 1);
@@ -5845,16 +6096,18 @@ fn test_unsubscribe_blocks(
     actor.subscribe_blocks(blockchain, None, None);
 
     let topic = get_defi_blocks_topic(blockchain);
+
     let block1 = Block::new(
         "0x123".to_string(),
         "0x456".to_string(),
-        1u64,
+        1_u64,
         "miner".into(),
-        1000000u64,
-        500000u64,
+        1000000_u64,
+        500000_u64,
         UnixNanos::from(1),
         Some(blockchain),
     );
+
     msgbus::publish_defi_block(topic, &block1);
 
     // Unsubscribe
@@ -5863,13 +6116,14 @@ fn test_unsubscribe_blocks(
     let block2 = Block::new(
         "0x789".to_string(),
         "0xabc".to_string(),
-        2u64,
+        2_u64,
         "miner2".into(),
-        1000001u64,
-        500001u64,
+        1000001_u64,
+        500001_u64,
         UnixNanos::from(2),
         Some(blockchain),
     );
+
     msgbus::publish_defi_block(topic, &block2);
 
     // Should still only have one block
@@ -5889,6 +6143,7 @@ fn test_subscribe_and_receive_pools(
     actor.start().unwrap();
 
     let chain = Arc::new(chains::ETHEREUM.clone());
+
     let dex = Dex::new(
         chains::ETHEREUM.clone(),
         DexType::UniswapV3,
@@ -5901,6 +6156,7 @@ fn test_subscribe_and_receive_pools(
         "Burn",
         "Collect",
     );
+
     let token0 = Token::new(
         chain.clone(),
         Address::from([0x11; 20]),
@@ -5908,6 +6164,7 @@ fn test_subscribe_and_receive_pools(
         "USDC".to_string(),
         6,
     );
+
     let token1 = Token::new(
         chain.clone(),
         Address::from([0x12; 20]),
@@ -5915,6 +6172,7 @@ fn test_subscribe_and_receive_pools(
         "WETH".to_string(),
         18,
     );
+
     let pool_address = Address::from([0x12; 20]);
 
     let pool = Pool::new(
@@ -5958,6 +6216,7 @@ fn test_subscribe_and_receive_pool_swaps(
     actor.start().unwrap();
 
     let chain = Arc::new(chains::ETHEREUM.clone());
+
     let dex = Dex::new(
         chains::ETHEREUM.clone(),
         DexType::UniswapV3,
@@ -5980,7 +6239,7 @@ fn test_subscribe_and_receive_pool_swaps(
         Arc::new(dex),
         instrument_id,
         PoolIdentifier::from_address(pool_address),
-        1000u64,
+        1000_u64,
         "0x123".to_string(),
         0,
         0,
@@ -5990,7 +6249,7 @@ fn test_subscribe_and_receive_pool_swaps(
         Address::from([0x12; 20]),
         I256::from_str("1000000000000000000").unwrap(),
         I256::from_str("400000000000000").unwrap(),
-        U160::from(59000000000000u128),
+        U160::from(59000000000000_u128),
         1000000,
         100,
     );
@@ -6017,6 +6276,7 @@ fn test_unsubscribe_pool_swaps(
     actor.start().unwrap();
 
     let chain = Arc::new(chains::ETHEREUM.clone());
+
     let dex = Dex::new(
         chains::ETHEREUM.clone(),
         DexType::UniswapV3,
@@ -6029,6 +6289,7 @@ fn test_unsubscribe_pool_swaps(
         "Burn",
         "Collect",
     );
+
     let pool_address = Address::from_str("0xC31E54c7A869B9fCbECC14363CF510d1C41Fa443").unwrap();
     let pool_identifier = pool_address.to_string();
     let instrument_id = Pool::create_instrument_id(chain.name, &dex, &pool_identifier);
@@ -6042,7 +6303,7 @@ fn test_unsubscribe_pool_swaps(
         Arc::new(dex.clone()),
         instrument_id,
         PoolIdentifier::from_address(pool_address),
-        1000u64,
+        1000_u64,
         "0x123".to_string(),
         0,
         0,
@@ -6052,10 +6313,11 @@ fn test_unsubscribe_pool_swaps(
         Address::from([0x12; 20]),
         I256::from_str("1000000000000000000").unwrap(),
         I256::from_str("400000000000000").unwrap(),
-        U160::from(59000000000000u128),
+        U160::from(59000000000000_u128),
         1000000,
         100,
     );
+
     msgbus::publish_defi_swap(topic, &swap1);
 
     // Unsubscribe
@@ -6066,7 +6328,7 @@ fn test_unsubscribe_pool_swaps(
         Arc::new(dex),
         instrument_id,
         PoolIdentifier::from_address(pool_address),
-        2000u64,
+        2000_u64,
         "0x456".to_string(),
         0,
         0,
@@ -6076,10 +6338,11 @@ fn test_unsubscribe_pool_swaps(
         Address::from([0x12; 20]),
         I256::from_str("1000000000000000000").unwrap(),
         I256::from_str("400000000000000").unwrap(),
-        U160::from(59000000000000u128),
+        U160::from(59000000000000_u128),
         1000000,
         100,
     );
+
     msgbus::publish_defi_swap(topic, &swap2);
 
     // Should still only have one swap
@@ -6202,9 +6465,11 @@ fn test_failed_reset_retains_subscriptions(
 ) {
     set_data_cmd_sender(Arc::new(SyncDataCommandSender));
     *get_message_bus().borrow_mut() = MessageBus::default();
+
     let mut actor = FailingRetirementActor {
         core: DataActorCore::new(DataActorConfig::default()),
     };
+
     actor.register(trader_id, clock, cache).unwrap();
     let actor_id = actor.actor_id().inner();
     register_actor(actor);
@@ -6243,9 +6508,11 @@ fn test_failed_retirement_subscription_release(
 ) {
     set_data_cmd_sender(Arc::new(SyncDataCommandSender));
     *get_message_bus().borrow_mut() = MessageBus::default();
+
     let mut actor = FailingRetirementActor {
         core: DataActorCore::new(DataActorConfig::default()),
     };
+
     actor.register(trader_id, clock, cache).unwrap();
     let actor_id = actor.actor_id().inner();
     register_actor(actor);
@@ -6254,6 +6521,7 @@ fn test_failed_retirement_subscription_release(
     if matches!(retirement, Retirement::Fault) {
         actor.start().unwrap();
     }
+
     actor.subscribe_quotes(audusd_sim.id, None, None);
     assert_eq!(
         get_message_bus()
@@ -6327,6 +6595,7 @@ fn test_shutdown_system_publishes_command(
     let handler = ShareableMessageHandler::from_typed(move |cmd: &ShutdownSystem| {
         received_clone.borrow_mut().push(cmd.clone());
     });
+
     let topic = MessagingSwitchboard::shutdown_system_topic();
     msgbus::subscribe_any(topic.into(), handler, None);
 
@@ -6578,6 +6847,7 @@ fn test_release_subscriptions_removes_every_handler_family_and_is_idempotent(
         Ustr::from("USD"),
         UnixNanos::from(1_711_036_800_000_000_000),
     );
+
     let strike_range = StrikeRange::AtmRelative {
         strikes_above: 5,
         strikes_below: 3,
@@ -6602,7 +6872,9 @@ fn test_release_subscriptions_removes_every_handler_family_and_is_idempotent(
     actor.subscribe_index_prices(instrument_id, None, None);
     actor.subscribe_funding_rates(instrument_id, None, None);
     actor.subscribe_option_greeks(instrument_id, None, None);
-    actor.subscribe_option_chain(series_id, strike_range, Some(250), None, None);
+    actor
+        .subscribe_option_chain(series_id, strike_range, Some(250), None, None)
+        .unwrap();
 
     #[cfg(feature = "defi")]
     {
@@ -6618,6 +6890,7 @@ fn test_release_subscriptions_removes_every_handler_family_and_is_idempotent(
     let standard_counts = || {
         let message_bus = get_message_bus();
         let bus = message_bus.borrow();
+
         [
             bus.subscriptions.len(),
             bus.router_instruments.subscription_count(),
@@ -6631,13 +6904,15 @@ fn test_release_subscriptions_removes_every_handler_family_and_is_idempotent(
             bus.router_index_prices.subscription_count(),
             bus.router_funding_rates.subscription_count(),
             bus.router_option_greeks.subscription_count(),
-            bus.router_option_chain.subscription_count(),
+            bus.option_chain_owners.len(),
         ]
     };
+
     #[cfg(feature = "defi")]
     let defi_counts = || {
         let message_bus = get_message_bus();
         let bus = message_bus.borrow();
+
         [
             bus.router_defi_blocks.subscription_count(),
             bus.router_defi_pools.subscription_count(),
@@ -6843,6 +7118,7 @@ fn test_publish_signal_reaches_subscriber(
     let signal = &actor.received_signals[0];
     assert_eq!(signal.name, name);
     assert_eq!(signal.value, value);
+
     if ts_event != 0 {
         assert_eq!(signal.ts_event, UnixNanos::from(ts_event));
     }
@@ -7153,6 +7429,7 @@ fn test_subscribe_socket_state_dispatches_in_priority_order(
         actor_id: Some(ActorId::new("ACTOR-HIGH")),
         ..DataActorConfig::default()
     });
+
     actor_high
         .register(trader_id, clock.clone(), cache.clone())
         .unwrap();
@@ -7163,6 +7440,7 @@ fn test_subscribe_socket_state_dispatches_in_priority_order(
         actor_id: Some(ActorId::new("ACTOR-LOW")),
         ..DataActorConfig::default()
     });
+
     actor_low.register(trader_id, clock, cache).unwrap();
     let low_id = actor_low.actor_id().inner();
     register_actor(actor_low);
@@ -7283,6 +7561,7 @@ fn test_subscribe_queue_state_dispatches_in_priority_order(
         actor_id: Some(ActorId::new("ACTOR-HIGH")),
         ..DataActorConfig::default()
     });
+
     actor_high
         .register(trader_id, clock.clone(), cache.clone())
         .unwrap();
@@ -7293,6 +7572,7 @@ fn test_subscribe_queue_state_dispatches_in_priority_order(
         actor_id: Some(ActorId::new("ACTOR-LOW")),
         ..DataActorConfig::default()
     });
+
     actor_low.register(trader_id, clock, cache).unwrap();
     let low_id = actor_low.actor_id().inner();
     register_actor(actor_low);
@@ -7417,6 +7697,7 @@ fn test_subscribe_signal_dispatches_in_priority_order(
         actor_id: Some(ActorId::new("ACTOR-HIGH")),
         ..DataActorConfig::default()
     });
+
     actor_high
         .register(trader_id, clock.clone(), cache.clone())
         .unwrap();
@@ -7427,6 +7708,7 @@ fn test_subscribe_signal_dispatches_in_priority_order(
         actor_id: Some(ActorId::new("ACTOR-LOW")),
         ..DataActorConfig::default()
     });
+
     actor_low.register(trader_id, clock, cache).unwrap();
     let low_id = actor_low.actor_id().inner();
     register_actor(actor_low);
@@ -7652,13 +7934,13 @@ fn test_signal_publication_orders_reserved_deliveries_after_raw_republication(
 #[rstest]
 #[case::self_publication(false)]
 #[case::nested_fanout(true)]
-#[ignore = "canonical signal callbacks reenter before the current publication completes"]
 fn test_reentrant_signal_publication_preserves_callback_order(
     clock: Rc<RefCell<VirtualClock>>,
     cache: Rc<RefCell<Cache>>,
     trader_id: TraderId,
     #[case] fanout: bool,
 ) {
+    let _queued_delivery = super::QueuedCallbackScope::enter();
     set_data_cmd_sender(Arc::new(SyncDataCommandSender));
     *get_message_bus().borrow_mut() = MessageBus::default();
     let trace = Rc::new(RefCell::new(Vec::new()));
@@ -7702,6 +7984,383 @@ fn test_reentrant_signal_publication_preserves_callback_order(
     }
 
     assert_eq!(*trace.borrow(), expected);
+}
+
+#[rstest]
+fn test_queued_delivery_runs_route_handlers_at_the_drain(
+    clock: Rc<RefCell<VirtualClock>>,
+    cache: Rc<RefCell<Cache>>,
+    trader_id: TraderId,
+    audusd_sim: CurrencyPair,
+) {
+    let actor_id = register_data_actor(clock.clone(), cache, trader_id);
+    let mut actor = get_actor_unchecked::<TestDataActor>(&actor_id);
+    actor.start().unwrap();
+    actor.subscribe_quotes(audusd_sim.id, None, None);
+    actor.subscribe_signal("level", None);
+    let _queued_delivery = super::QueuedCallbackScope::enter();
+    let quote = QuoteTick::default();
+
+    msgbus::publish_quote(get_quotes_topic(audusd_sim.id), &quote);
+    actor.publish_signal("level", "high".to_string(), UnixNanos::from(3));
+    clock
+        .borrow_mut()
+        .set_time_alert_ns("alert", UnixNanos::from(101), None, None)
+        .unwrap();
+    let events = clock.borrow_mut().advance_time(UnixNanos::from(101), true);
+    let handlers = clock.borrow().match_handlers(events.clone());
+    for handler in handlers {
+        handler.run();
+    }
+
+    let received_before = (
+        actor.received_quotes.len(),
+        actor.received_signals.len(),
+        actor.received_time_events.len(),
+    );
+
+    drop(actor);
+    let pending = super::drain_callbacks(8);
+
+    let actor = get_actor_unchecked::<TestDataActor>(&actor_id);
+    let signals: Vec<&str> = actor
+        .received_signals
+        .iter()
+        .map(|signal| signal.value.as_str())
+        .collect();
+    assert_eq!(received_before, (0, 0, 0));
+    assert_eq!(pending, Ok(false));
+    assert_eq!(super::callback_failure(), None);
+    assert_eq!(actor.received_quotes, [quote]);
+    assert_eq!(signals, ["high"]);
+    assert_eq!(actor.received_time_events, events);
+}
+
+#[rstest]
+fn test_queued_delivery_reserves_nothing_for_a_missing_actor(
+    #[from(test_logging)] _logging: Option<LogGuard>,
+    clock: Rc<RefCell<VirtualClock>>,
+    cache: Rc<RefCell<Cache>>,
+    trader_id: TraderId,
+    audusd_sim: CurrencyPair,
+) {
+    let actor_id = register_data_actor(clock, cache, trader_id);
+    let mut actor = get_actor_unchecked::<TestDataActor>(&actor_id);
+    actor.start().unwrap();
+    actor.subscribe_quotes(audusd_sim.id, None, None);
+    let _queued_delivery = super::QueuedCallbackScope::enter();
+    deregister_actor(&actor_id);
+    arm_shutdown_on_error(true);
+
+    msgbus::publish_quote(get_quotes_topic(audusd_sim.id), &QuoteTick::default());
+
+    let trigger = take_shutdown_on_error_trigger();
+    disarm_shutdown_on_error();
+    assert_eq!(
+        trigger.unwrap().message,
+        format!("Actor {actor_id} not found for quote handling")
+    );
+    assert!(!super::dispatch::has_pending());
+    assert_eq!(super::callback_failure(), None);
+    assert_eq!(actor.received_quotes, []);
+}
+
+#[rstest]
+fn test_queued_delivery_charges_the_payload_heap(
+    clock: Rc<RefCell<VirtualClock>>,
+    cache: Rc<RefCell<Cache>>,
+    trader_id: TraderId,
+) {
+    let actor_id = register_data_actor(clock, cache, trader_id);
+    let mut actor = get_actor_unchecked::<TestDataActor>(&actor_id);
+    actor.start().unwrap();
+    actor.subscribe_signal("level", None);
+    let _queued_delivery = super::QueuedCallbackScope::enter();
+    let mut value = String::with_capacity(128 * 1024 * 1024);
+    value.push_str("high");
+
+    actor.publish_signal("level", value, UnixNanos::from(3));
+
+    assert_eq!(
+        super::callback_failure(),
+        Some(super::CallbackDispatchError::Overflow)
+    );
+    assert_eq!(actor.received_signals, []);
+}
+
+#[rstest]
+#[case::admitted_while_stopped(true)]
+#[case::stopped_and_resumed_after_admission(false)]
+fn test_queued_delivery_skips_the_hook_after_a_lifecycle_change(
+    clock: Rc<RefCell<VirtualClock>>,
+    cache: Rc<RefCell<Cache>>,
+    trader_id: TraderId,
+    audusd_sim: CurrencyPair,
+    #[case] admitted_while_stopped: bool,
+) {
+    let actor_id = register_data_actor(clock, cache, trader_id);
+    let mut actor = get_actor_unchecked::<TestDataActor>(&actor_id);
+    let indicator = Rc::new(QuoteCountingIndicator::default());
+    let stale = QuoteTick::default();
+    actor.start().unwrap();
+    actor.subscribe_quotes(audusd_sim.id, None, None);
+    actor
+        .core_mut()
+        .register_indicator_for_quotes(stale.instrument_id, indicator.clone());
+    let _queued_delivery = super::QueuedCallbackScope::enter();
+    let topic = get_quotes_topic(audusd_sim.id);
+
+    let current = QuoteTick {
+        ts_event: UnixNanos::from(7),
+        ..stale
+    };
+
+    if admitted_while_stopped {
+        actor.stop().unwrap();
+        msgbus::publish_quote(topic, &stale);
+    } else {
+        msgbus::publish_quote(topic, &stale);
+        actor.stop().unwrap();
+    }
+
+    actor.resume().unwrap();
+    drop(actor);
+    let pending_stale = super::drain_callbacks(8);
+    let actor = get_actor_unchecked::<TestDataActor>(&actor_id);
+    let received_stale = actor.received_quotes.clone();
+    let updates_stale = indicator.quotes.get();
+    let not_running_stale = actor.not_running();
+    drop(actor);
+    msgbus::publish_quote(topic, &current);
+    let pending_current = super::drain_callbacks(8);
+
+    let actor = get_actor_unchecked::<TestDataActor>(&actor_id);
+    assert_eq!(pending_stale, Ok(false));
+    assert_eq!(received_stale, []);
+    assert_eq!(updates_stale, 1);
+    assert!(!not_running_stale);
+    assert_eq!(pending_current, Ok(false));
+    assert_eq!(actor.received_quotes, [current]);
+    assert_eq!(indicator.quotes.get(), 2);
+}
+
+#[rstest]
+fn test_queued_delivery_restores_running_state_when_a_stale_delivery_unwinds(
+    clock: Rc<RefCell<VirtualClock>>,
+    cache: Rc<RefCell<Cache>>,
+    trader_id: TraderId,
+    audusd_sim: CurrencyPair,
+) {
+    let actor_id = register_data_actor(clock, cache, trader_id);
+    let mut actor = get_actor_unchecked::<TestDataActor>(&actor_id);
+    let quote = QuoteTick::default();
+
+    let indicator = Rc::new(QuoteCountingIndicator {
+        panics: true,
+        ..Default::default()
+    });
+
+    actor.start().unwrap();
+    actor.subscribe_quotes(audusd_sim.id, None, None);
+    actor
+        .core_mut()
+        .register_indicator_for_quotes(quote.instrument_id, indicator);
+    let _queued_delivery = super::QueuedCallbackScope::enter();
+
+    msgbus::publish_quote(get_quotes_topic(audusd_sim.id), &quote);
+    actor.stop().unwrap();
+    actor.resume().unwrap();
+    drop(actor);
+    let unwound =
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| super::drain_callbacks(8)));
+
+    let actor = get_actor_unchecked::<TestDataActor>(&actor_id);
+    assert!(unwound.is_err());
+    assert!(actor.is_running());
+}
+
+#[rstest]
+fn test_queued_delivery_runs_a_response_in_publication_order(
+    clock: Rc<RefCell<VirtualClock>>,
+    cache: Rc<RefCell<Cache>>,
+    trader_id: TraderId,
+    audusd_sim: CurrencyPair,
+) {
+    let actor_id = register_data_actor(clock, cache, trader_id);
+    let mut actor = get_actor_unchecked::<TestDataActor>(&actor_id);
+    actor.start().unwrap();
+    actor.subscribe_quotes(audusd_sim.id, None, None);
+    let (handler, _saver) = get_typed_into_message_saving_handler::<DataCommand>(None);
+    msgbus::register_data_command_endpoint(
+        MessagingSwitchboard::data_engine_queue_execute(),
+        handler,
+    );
+    let root = actor
+        .request_quotes(audusd_sim.id, None, None, None, None, None)
+        .unwrap();
+
+    let [first, historical, second] = [1, 2, 3].map(|ts| QuoteTick {
+        ts_event: UnixNanos::from(ts),
+        ..QuoteTick::default()
+    });
+
+    let payload = QuotesResponse::new(
+        root,
+        ClientId::new("SOURCE"),
+        audusd_sim.id,
+        vec![historical],
+        None,
+        None,
+        UnixNanos::from(47),
+        None,
+    );
+
+    let partial = DataResponseEnvelope::new(DataResponse::Quotes(payload), false, None);
+    let _queued_delivery = super::QueuedCallbackScope::enter();
+
+    msgbus::publish_quote(get_quotes_topic(audusd_sim.id), &first);
+    msgbus::send_response_envelope(&partial);
+    msgbus::publish_quote(get_quotes_topic(audusd_sim.id), &second);
+    msgbus::send_response_envelope(&DataResponseEnvelope::terminal(root, None));
+
+    let received_before = (actor.received_quotes.len(), actor.responses.len());
+    let pending_before = actor.core.is_pending_request(&root);
+    drop(actor);
+    let pending = super::drain_callbacks(8);
+
+    let actor = get_actor_unchecked::<TestDataActor>(&actor_id);
+    assert_eq!(received_before, (0, 0));
+    assert!(pending_before);
+    assert_eq!(pending, Ok(false));
+    assert_eq!(super::callback_failure(), None);
+    assert_eq!(actor.received_quotes, [first, historical, second]);
+    assert_eq!(
+        actor.responses,
+        [(root, false, None, 2, true), (root, true, None, 3, false)]
+    );
+    assert!(!actor.core.is_pending_request(&root));
+}
+
+#[rstest]
+fn test_queued_delivery_drops_a_response_for_a_cleared_request(
+    clock: Rc<RefCell<VirtualClock>>,
+    cache: Rc<RefCell<Cache>>,
+    trader_id: TraderId,
+    audusd_sim: CurrencyPair,
+) {
+    let actor_id = register_data_actor(clock, cache, trader_id);
+    let mut actor = get_actor_unchecked::<TestDataActor>(&actor_id);
+    actor.start().unwrap();
+    let (handler, _saver) = get_typed_into_message_saving_handler::<DataCommand>(None);
+    msgbus::register_data_command_endpoint(
+        MessagingSwitchboard::data_engine_queue_execute(),
+        handler,
+    );
+    let root = actor
+        .request_quotes(audusd_sim.id, None, None, None, None, None)
+        .unwrap();
+
+    let payload = QuotesResponse::new(
+        root,
+        ClientId::new("SOURCE"),
+        audusd_sim.id,
+        vec![QuoteTick::default()],
+        None,
+        None,
+        UnixNanos::from(47),
+        None,
+    );
+
+    let _queued_delivery = super::QueuedCallbackScope::enter();
+
+    msgbus::send_response(&root, &DataResponse::Quotes(payload));
+    actor.stop().unwrap();
+    actor.reset().unwrap();
+    drop(actor);
+    let pending = super::drain_callbacks(8);
+
+    let actor = get_actor_unchecked::<TestDataActor>(&actor_id);
+    assert_eq!(pending, Ok(false));
+    assert_eq!(super::callback_failure(), None);
+    assert_eq!(actor.received_quotes, []);
+    assert_eq!(actor.responses, []);
+}
+
+#[rstest]
+#[case::synchronous(false)]
+#[case::queued(true)]
+fn test_response_for_a_missing_actor_logs_its_route(
+    #[case] queued: bool,
+    #[from(test_logging)] _logging: Option<LogGuard>,
+    clock: Rc<RefCell<VirtualClock>>,
+    cache: Rc<RefCell<Cache>>,
+    trader_id: TraderId,
+    audusd_sim: CurrencyPair,
+) {
+    let actor_id = register_data_actor(clock, cache, trader_id);
+    let mut actor = get_actor_unchecked::<TestDataActor>(&actor_id);
+    actor.start().unwrap();
+    let (handler, _saver) = get_typed_into_message_saving_handler::<DataCommand>(None);
+    msgbus::register_data_command_endpoint(
+        MessagingSwitchboard::data_engine_queue_execute(),
+        handler,
+    );
+    let root = actor
+        .request_quotes(audusd_sim.id, None, None, None, None, None)
+        .unwrap();
+    let _queued_delivery = queued.then(super::QueuedCallbackScope::enter);
+    deregister_actor(&actor_id);
+    arm_shutdown_on_error(true);
+
+    msgbus::send_response_envelope(&DataResponseEnvelope::terminal(root, None));
+
+    let trigger = take_shutdown_on_error_trigger();
+    disarm_shutdown_on_error();
+    assert_eq!(
+        trigger.unwrap().message,
+        format!("Actor {actor_id} not found for response handling")
+    );
+    assert!(!super::dispatch::has_pending());
+    assert_eq!(super::callback_failure(), None);
+    assert_eq!(actor.responses, []);
+}
+
+#[derive(Default)]
+struct QuoteCountingIndicator {
+    quotes: Cell<usize>,
+    panics: bool,
+}
+
+impl ActorIndicator for QuoteCountingIndicator {
+    fn key(&self) -> usize {
+        std::ptr::from_ref(self).addr()
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn initialized(&self) -> anyhow::Result<bool> {
+        Ok(true)
+    }
+
+    #[expect(
+        clippy::panic_in_result_fn,
+        reason = "the unwind test needs a maintenance step that panics"
+    )]
+    fn handle_quote(&self, _quote: &QuoteTick) -> anyhow::Result<()> {
+        assert!(!self.panics, "indicator failure");
+        self.quotes.set(self.quotes.get() + 1);
+        Ok(())
+    }
+
+    fn handle_trade(&self, _trade: &TradeTick) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    fn handle_bar(&self, _bar: &Bar) -> anyhow::Result<()> {
+        Ok(())
+    }
 }
 
 #[derive(Debug)]
@@ -7824,6 +8483,7 @@ fn test_instrument_lists_acquire_and_release_original_routes(
     let client_id = Some(ClientId::from("ORIGINAL"));
     let params: Params = serde_json::from_value(serde_json::json!({"route": 59})).unwrap();
     let interval = NonZeroUsize::new(13).unwrap();
+
     {
         let mut actor = get_actor_unchecked::<TestDataActor>(&actor_id);
         match family {
@@ -8032,7 +8692,6 @@ fn test_bar_lists_preserve_standard_ownership_and_original_routes(
             .position(|bar_types| *bar_types == command.bar_types)
             .expect("each retained subscription releases once");
         let bar_types = expected.remove(index);
-
         let retained = if bar_types == vec![other] {
             second
         } else {
@@ -8121,7 +8780,7 @@ fn test_actor_lists_validate_routes_before_retaining_members(
 
     cache.borrow_mut().add_external_exec_client(client_id);
     cache.borrow_mut().reset();
-    let mut actor = DataActorCore::new(Default::default());
+    let mut actor = DataActorCore::new(DataActorConfig::default());
     actor.register(trader_id, clock, cache).unwrap();
     let (handler, saver) = get_typed_into_message_saving_handler::<DataCommand>(None);
     msgbus::register_data_command_endpoint(
@@ -8297,7 +8956,7 @@ fn test_actor_quote_lists_validate_cached_spread_routes(
         cache.borrow_mut().add_external_data_client(client_id);
     }
 
-    let mut actor = DataActorCore::new(Default::default());
+    let mut actor = DataActorCore::new(DataActorConfig::default());
     actor.register(trader_id, clock, cache).unwrap();
     let (handler, saver) = get_typed_into_message_saving_handler::<DataCommand>(None);
     msgbus::register_data_command_endpoint(
@@ -8393,6 +9052,7 @@ fn test_request_envelopes_preserve_handler_and_allow_completion_chaining(
         UnixNanos::from(47),
         None,
     );
+
     msgbus::send_response_envelope(&crate::messages::data::DataResponseEnvelope::new(
         DataResponse::Quotes(payload),
         false,
@@ -8484,6 +9144,7 @@ fn test_request_group_preserves_payload_and_terminal_order(
         UnixNanos::from(47),
         None,
     );
+
     let intermediate =
         DataResponseEnvelope::new(DataResponse::Quotes(payload), false, Some(UUID4::new()));
     msgbus::send_response_envelope(&intermediate);
@@ -8599,6 +9260,7 @@ fn test_request_group_cleanup_during_delivery(
         UnixNanos::from(47),
         None,
     );
+
     let response = DataResponseEnvelope::new(DataResponse::Quotes(payload), true, None);
     msgbus::send_response_envelope(&response);
     let mut actor = get_actor_unchecked::<TestDataActor>(&actor_id);
@@ -8791,4 +9453,76 @@ fn test_failed_retirement_request_cleanup(
     drop(actor);
     crate::component::deregister_component(&actor_id);
     crate::actor::registry::deregister_actor(&actor_id);
+}
+
+#[rstest]
+fn test_option_chain_zero_interval_has_no_side_effects(
+    clock: Rc<RefCell<VirtualClock>>,
+    cache: Rc<RefCell<Cache>>,
+    trader_id: TraderId,
+    #[values(false, true)] subscribed: bool,
+) {
+    let actor_id = register_data_actor(clock, cache, trader_id);
+    let mut actor = get_actor_unchecked::<TestDataActor>(&actor_id);
+    let (handler, saver) = get_typed_into_message_saving_handler::<DataCommand>(None);
+    msgbus::register_data_command_endpoint(
+        MessagingSwitchboard::data_engine_queue_execute(),
+        handler,
+    );
+    let series_id = OptionSeriesId::new_derived(
+        Venue::from("DERIBIT"),
+        Ustr::from("BTC"),
+        Ustr::from("USD"),
+        UnixNanos::from(37),
+    );
+    let client_id = ClientId::from("RETAINED-CHAIN-CLIENT");
+    let params = Params::new([("owner".to_string(), serde_json::json!(37))].into());
+
+    if subscribed {
+        actor
+            .subscribe_option_chain(
+                series_id,
+                StrikeRange::AtmRelative {
+                    strikes_above: 2,
+                    strikes_below: 3,
+                },
+                Some(750),
+                Some(client_id),
+                Some(params.clone()),
+            )
+            .unwrap();
+
+        saver.clear();
+    }
+
+    let error = actor
+        .subscribe_option_chain(series_id, StrikeRange::Fixed(vec![]), Some(0), None, None)
+        .unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "invalid u64 for 'snapshot_interval_ms' not positive, was 0"
+    );
+    assert_eq!(
+        get_message_bus().borrow().option_chain_owners.len(),
+        usize::from(subscribed)
+    );
+    assert!(saver.get_messages().is_empty());
+
+    if subscribed {
+        actor.unsubscribe_option_chain(series_id, Some(ClientId::from("FALLBACK-CLIENT")));
+
+        let commands = saver.get_messages();
+
+        let [DataCommand::Unsubscribe(UnsubscribeCommand::OptionChain(command))] =
+            commands.as_slice()
+        else {
+            panic!("expected the retained chain unsubscribe, was {commands:?}");
+        };
+
+        assert_eq!(command.series_id, series_id);
+        assert_eq!(command.client_id, Some(client_id));
+        assert_eq!(command.venue, Some(series_id.venue));
+        assert_eq!(command.params, Some(params));
+        assert_eq!(get_message_bus().borrow().option_chain_owners.len(), 0);
+    }
 }

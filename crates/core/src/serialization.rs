@@ -35,6 +35,7 @@ use serde_json::value::RawValue;
 use ustr::Ustr;
 
 pub mod decimal;
+pub mod timestamps;
 
 /// Sorted serialization for `AHashSet<T>` where element order must be deterministic.
 ///
@@ -68,8 +69,7 @@ pub mod sorted_hashset {
         T: Deserialize<'de> + Eq + std::hash::Hash,
         D: Deserializer<'de>,
     {
-        let vec = Vec::<T>::deserialize(d)?;
-        Ok(vec.into_iter().collect())
+        AHashSet::<T>::deserialize(d)
     }
 }
 
@@ -91,7 +91,8 @@ impl<'de> Visitor<'de> for DecimalVisitor {
         if v.is_empty() {
             return Ok(Decimal::ZERO);
         }
-        parse_decimal_str(v).map_err(E::custom)
+
+        parse_decimal_str(v)
     }
 
     // Owned string (rare case, delegates to visit_str)
@@ -122,6 +123,7 @@ impl<'de> Visitor<'de> for DecimalVisitor {
         if !v.is_finite() {
             return Err(E::invalid_value(Unexpected::Float(v), &self));
         }
+
         Decimal::try_from(v).map_err(E::custom)
     }
 
@@ -159,6 +161,7 @@ impl<'de> Visitor<'de> for OptionalDecimalVisitor {
         if v.is_empty() {
             return Ok(None);
         }
+
         DecimalVisitor.visit_str(v).map(Some)
     }
 
@@ -202,24 +205,23 @@ impl<'de> Visitor<'de> for OptionalDecimalVisitor {
 
 fn json_token_text(raw: &RawValue) -> serde_json::Result<Cow<'_, str>> {
     let text = raw.get();
-    if text.starts_with('"') {
-        // Generic deserializers can supply RawValue text without lexical validation.
-        if let Some(contents) = text
-            .strip_prefix('"')
-            .and_then(|text| text.strip_suffix('"'))
-            && !contents
-                .bytes()
-                .any(|byte| byte < 0x20 || byte == b'"' || byte == b'\\')
-        {
-            return Ok(Cow::Borrowed(contents));
-        }
-        serde_json::from_str::<String>(text).map(Cow::Owned)
-    } else {
-        Ok(Cow::Borrowed(text))
+
+    let Some(quoted) = text.strip_prefix('"') else {
+        return Ok(Cow::Borrowed(text));
+    };
+
+    if let Some(contents) = quoted.strip_suffix('"')
+        && !contents
+            .bytes()
+            .any(|byte| byte < 0x20 || byte == b'"' || byte == b'\\')
+    {
+        return Ok(Cow::Borrowed(contents));
     }
+
+    serde_json::from_str::<String>(text).map(Cow::Owned)
 }
 
-fn parse_decimal_str(value: &str) -> Result<Decimal, String> {
+fn parse_decimal_str<E: Error>(value: &str) -> Result<Decimal, E> {
     let parsed = if value.contains('e') || value.contains('E') {
         if value.len() <= Decimal::MAX_SCALE as usize {
             Decimal::from_scientific(value)
@@ -232,7 +234,7 @@ fn parse_decimal_str(value: &str) -> Result<Decimal, String> {
 
     match parsed {
         Ok(decimal) => Ok(decimal),
-        Err(e) => decimal_str_rounded(value).ok_or_else(|| e.to_string()),
+        Err(e) => decimal_str_rounded(value).ok_or_else(|| E::custom(e)),
     }
 }
 
@@ -241,7 +243,6 @@ fn parse_decimal_str(value: &str) -> Result<Decimal, String> {
 fn decimal_str_rounded(value: &str) -> Option<Decimal> {
     for scale in (0..=Decimal::MAX_SCALE as usize).rev() {
         let clamped = decimal_string_clamped_to_scale(value, scale)?;
-
         if let Ok(decimal) = Decimal::from_str(&clamped) {
             return Some(decimal);
         }
@@ -264,6 +265,7 @@ fn decimal_string_clamped_to_scale(value: &str, max_scale: usize) -> Option<Stri
         b'-' => ("-", &coefficient[1..]),
         _ => ("", coefficient),
     };
+
     let (integer, fractional) = decimal_components(unsigned)?;
     let digits = format!("{integer}{fractional}");
     if decimal_digits_are_zero(&digits, "") {
@@ -286,6 +288,7 @@ fn decimal_string_clamped_to_scale(value: &str, max_scale: usize) -> Option<Stri
         let zero_count = usize::try_from(point.checked_neg()?)
             .ok()?
             .min(max_scale + 1);
+
         (
             "0".to_string(),
             format!("{}{digits}", "0".repeat(zero_count)),
@@ -320,6 +323,7 @@ fn decimal_components(value: &str) -> Option<(&str, &str)> {
     let mut split = value.split('.');
     let integer = split.next()?;
     let fractional = split.next().unwrap_or("");
+
     if split.next().is_some()
         || (integer.is_empty() && fractional.is_empty())
         || !integer.chars().all(|c| c.is_ascii_digit())
@@ -327,6 +331,7 @@ fn decimal_components(value: &str) -> Option<(&str, &str)> {
     {
         return None;
     }
+
     Some((integer, fractional))
 }
 
@@ -340,6 +345,7 @@ fn decimal_integer_digits_exceed_max(digits: &str, point: i32) -> bool {
     let Some(first_non_zero) = digits.bytes().position(|digit| digit != b'0') else {
         return false;
     };
+
     let Ok(first_non_zero) = i32::try_from(first_non_zero) else {
         return true;
     };
@@ -373,6 +379,7 @@ fn increment_decimal_digits(integer: &mut String, fractional: &mut [u8]) {
             *digit += 1;
             return;
         }
+
         *digit = b'0';
     }
 
@@ -383,8 +390,10 @@ fn increment_decimal_digits(integer: &mut String, fractional: &mut [u8]) {
             *integer = String::from_utf8(integer_digits).expect("decimal digits are ASCII");
             return;
         }
+
         *digit = b'0';
     }
+
     integer_digits.insert(0, b'1');
     *integer = String::from_utf8(integer_digits).expect("decimal digits are ASCII");
 }
@@ -666,7 +675,6 @@ const DECIMAL_TOKEN_MISSING: &str = "expected a decimal, was null or an empty st
 
 fn parse_decimal_token<E: Error>(raw: &RawValue) -> Result<Option<Decimal>, E> {
     let text = json_token_text(raw).map_err(E::custom)?;
-
     if let Ok(value) = decimal::parse(&text) {
         return Ok(Some(value));
     }
@@ -693,8 +701,7 @@ pub fn deserialize_decimal_from_str<'de, D>(deserializer: D) -> Result<Decimal, 
 where
     D: Deserializer<'de>,
 {
-    let s: std::borrow::Cow<'de, str> = Deserialize::deserialize(deserializer)?;
-    Decimal::from_str(s.as_ref()).map_err(D::Error::custom)
+    deserializer.deserialize_str(DecimalStringVisitor::<false>)
 }
 
 /// Deserializes a `Decimal` from a string field that might be empty.
@@ -708,11 +715,31 @@ pub fn deserialize_decimal_or_zero<'de, D>(deserializer: D) -> Result<Decimal, D
 where
     D: Deserializer<'de>,
 {
-    let s: std::borrow::Cow<'de, str> = Deserialize::deserialize(deserializer)?;
-    if s.is_empty() || s == "0" {
-        Ok(Decimal::ZERO)
-    } else {
-        Decimal::from_str(s.as_ref()).map_err(D::Error::custom)
+    deserializer.deserialize_str(DecimalStringVisitor::<true>)
+}
+
+// Cow::deserialize always constructs Cow::Owned
+struct DecimalStringVisitor<const EMPTY_AS_ZERO: bool>;
+
+impl<const EMPTY_AS_ZERO: bool> Visitor<'_> for DecimalStringVisitor<EMPTY_AS_ZERO> {
+    type Value = Decimal;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+        formatter.write_str("a string")
+    }
+
+    fn visit_str<E: Error>(self, value: &str) -> Result<Self::Value, E> {
+        if EMPTY_AS_ZERO && (value.is_empty() || value == "0") {
+            return Ok(Decimal::ZERO);
+        }
+
+        Decimal::from_str(value).map_err(E::custom)
+    }
+
+    fn visit_bytes<E: Error>(self, value: &[u8]) -> Result<Self::Value, E> {
+        let text = std::str::from_utf8(value)
+            .map_err(|_| E::invalid_value(Unexpected::Bytes(value), &self))?;
+        self.visit_str(text)
     }
 }
 
@@ -731,13 +758,11 @@ pub fn deserialize_optional_decimal_str<'de, D>(
 where
     D: Deserializer<'de>,
 {
-    let s: std::borrow::Cow<'de, str> = Deserialize::deserialize(deserializer)?;
+    let s = String::deserialize(deserializer)?;
     if s.is_empty() || s == "0" {
         Ok(None)
     } else {
-        Decimal::from_str(s.as_ref())
-            .map(Some)
-            .map_err(D::Error::custom)
+        Decimal::from_str(&s).map(Some).map_err(D::Error::custom)
     }
 }
 
@@ -774,11 +799,9 @@ where
     D: Deserializer<'de>,
 {
     let opt: Option<String> = Deserialize::deserialize(deserializer)?;
-    match opt {
-        None => Ok(Decimal::ZERO),
-        Some(s) if s.is_empty() || s == "0" => Ok(Decimal::ZERO),
-        Some(s) => Decimal::from_str(&s).map_err(D::Error::custom),
-    }
+    opt.map_or(Ok(Decimal::ZERO), |s| {
+        DecimalStringVisitor::<true>.visit_str(&s)
+    })
 }
 
 /// Deserializes a `Vec<Decimal>` from a JSON array of strings.
@@ -822,7 +845,7 @@ where
     S: Serializer,
 {
     match decimal {
-        Some(d) => serializer.serialize_str(&d.to_string()),
+        Some(d) => serialize_decimal_as_str(d, serializer),
         None => serializer.serialize_none(),
     }
 }
@@ -843,6 +866,7 @@ where
     for decimal in decimals {
         seq.serialize_element(&decimal.to_string())?;
     }
+
     seq.end()
 }
 
@@ -911,11 +935,12 @@ pub fn deserialize_string_to_u8<'de, D>(deserializer: D) -> Result<u8, D::Error>
 where
     D: Deserializer<'de>,
 {
-    let s: std::borrow::Cow<'de, str> = Deserialize::deserialize(deserializer)?;
+    let s = String::deserialize(deserializer)?;
     if s.is_empty() {
         return Ok(0);
     }
-    s.as_ref().parse::<u8>().map_err(D::Error::custom)
+
+    s.parse::<u8>().map_err(D::Error::custom)
 }
 
 /// Deserializes a `u64` from a string field.
@@ -929,11 +954,11 @@ pub fn deserialize_string_to_u64<'de, D>(deserializer: D) -> Result<u64, D::Erro
 where
     D: Deserializer<'de>,
 {
-    let s: std::borrow::Cow<'de, str> = Deserialize::deserialize(deserializer)?;
+    let s = String::deserialize(deserializer)?;
     if s.is_empty() {
         Ok(0)
     } else {
-        s.as_ref().parse::<u64>().map_err(D::Error::custom)
+        s.parse::<u64>().map_err(D::Error::custom)
     }
 }
 
@@ -966,7 +991,7 @@ mod tests {
         Deserialize, Serialize,
         de::{Visitor, value::Error as ValueError},
     };
-    use serde_json::json;
+    use serde_json::{json, value::RawValue};
     use ustr::Ustr;
 
     use super::{
@@ -989,7 +1014,7 @@ mod tests {
         values: AHashSet<i32>,
     }
 
-    #[derive(Serialize, Deserialize, PartialEq, Debug)]
+    #[derive(Debug, PartialEq, Serialize, Deserialize)]
     struct SerializableTestStruct {
         id: u32,
         name: String,
@@ -1008,13 +1033,14 @@ mod tests {
     #[case("\"1\0\"")]
     #[case("\"1\n\"")]
     fn test_json_decimal_rejects_malformed_raw_strings(#[case] raw: &str) {
-        // A generic deserializer can supply RawValue text without serde_json's lexical validation.
-        let expected = serde_json::from_str::<String>(raw).unwrap_err().to_string();
         let deserializer = serde::de::value::MapDeserializer::<_, ValueError>::new(
             [("$serde_json::private::RawValue", raw)].into_iter(),
         );
+
+        let expected = Box::<RawValue>::deserialize(deserializer.clone()).unwrap_err();
+
         let error = decimal::deserialize_json(deserializer).unwrap_err();
-        assert_eq!(error.to_string(), expected);
+        assert_eq!(error, expected);
     }
 
     #[rstest]
@@ -1085,6 +1111,7 @@ mod tests {
         let fallback = (is_arbitrary_precision() && value.is_number())
             .then(|| serde_json::from_value::<Decimal>(serde_json::json!(token)).ok())
             .flatten();
+
         let routes = [
             (
                 serde_json::from_str::<Decimal>(token).ok(),
@@ -1117,7 +1144,6 @@ mod tests {
         #[case] buffered_token_scale: u32,
     ) {
         let arbitrary_precision = is_arbitrary_precision();
-
         let scale = if arbitrary_precision {
             token_scale
         } else {
@@ -1251,7 +1277,7 @@ mod tests {
         value: Decimal,
     }
 
-    #[derive(Serialize, Deserialize, PartialEq, Debug)]
+    #[derive(Debug, PartialEq, Serialize, Deserialize)]
     struct TestDecimalRoundtrip {
         #[serde(
             serialize_with = "serialize_decimal_as_str",
@@ -1289,8 +1315,111 @@ mod tests {
     #[case(r#"{"value":"0"}"#, Decimal::ZERO)]
     #[case(r#"{"value":""}"#, Decimal::ZERO)]
     fn test_deserialize_decimal_or_zero(#[case] json: &str, #[case] expected: Decimal) {
-        let result: TestDecimalOrZero = serde_json::from_str(json).unwrap();
-        assert_eq!(result.value, expected);
+        let results: [TestDecimalOrZero; 3] = [
+            serde_json::from_str(json).unwrap(),
+            serde_json::from_reader(json.as_bytes()).unwrap(),
+            serde_json::from_value(serde_json::from_str(json).unwrap()).unwrap(),
+        ];
+
+        for result in results {
+            assert_eq!(result.value.serialize(), expected.serialize());
+        }
+    }
+
+    #[rstest]
+    #[case(r#""-12345.067800""#, dec!(-12345.067800))]
+    #[case(r#""0.0000000000000000000000000001""#, dec!(0.0000000000000000000000000001))]
+    #[case(r#""\u0031\u0032.3400""#, dec!(12.3400))]
+    #[case(r#""0.0000""#, dec!(0.0000))]
+    #[case(r#""79228162514264337593543950335""#, Decimal::MAX)]
+    fn test_deserialize_decimal_strings_preserve_representation(
+        #[case] token: &str,
+        #[case] expected: Decimal,
+    ) {
+        let json = format!(r#"{{"value":{token},"optional_value":null}}"#);
+
+        let strict: [TestDecimalRoundtrip; 3] = [
+            serde_json::from_str(&json).unwrap(),
+            serde_json::from_reader(json.as_bytes()).unwrap(),
+            serde_json::from_value(serde_json::from_str(&json).unwrap()).unwrap(),
+        ];
+
+        let or_zero: [TestDecimalOrZero; 3] = [
+            serde_json::from_str(&json).unwrap(),
+            serde_json::from_reader(json.as_bytes()).unwrap(),
+            serde_json::from_value(serde_json::from_str(&json).unwrap()).unwrap(),
+        ];
+
+        for result in strict {
+            assert_eq!(result.value.serialize(), expected.serialize());
+            assert_eq!(result.optional_value, None);
+        }
+
+        for result in or_zero {
+            assert_eq!(result.value.serialize(), expected.serialize());
+        }
+    }
+
+    #[rstest]
+    #[case("123")]
+    #[case("123.45")]
+    #[case("null")]
+    #[case("true")]
+    #[case("[]")]
+    #[case("{}")]
+    #[case(r#""invalid""#)]
+    #[case(r#""79228162514264337593543950336""#)]
+    fn test_deserialize_decimal_strings_reject_invalid_values(#[case] token: &str) {
+        let json = format!(r#"{{"value":{token},"optional_value":null}}"#);
+        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+
+        assert!(serde_json::from_str::<TestDecimalRoundtrip>(&json).is_err());
+        assert!(serde_json::from_reader::<_, TestDecimalRoundtrip>(json.as_bytes()).is_err());
+        assert!(serde_json::from_value::<TestDecimalRoundtrip>(value.clone()).is_err());
+        assert!(serde_json::from_str::<TestDecimalOrZero>(&json).is_err());
+        assert!(serde_json::from_reader::<_, TestDecimalOrZero>(json.as_bytes()).is_err());
+        assert!(serde_json::from_value::<TestDecimalOrZero>(value).is_err());
+    }
+
+    #[rstest]
+    fn test_deserialize_decimal_from_str_rejects_empty_string() {
+        let json = r#"{"value":"","optional_value":null}"#;
+
+        assert!(serde_json::from_str::<TestDecimalRoundtrip>(json).is_err());
+        assert!(serde_json::from_reader::<_, TestDecimalRoundtrip>(json.as_bytes()).is_err());
+        assert!(
+            serde_json::from_value::<TestDecimalRoundtrip>(serde_json::from_str(json).unwrap())
+                .is_err()
+        );
+    }
+
+    #[rstest]
+    fn test_deserialize_decimal_strings_accept_utf8_bytes() {
+        let strict = deserialize_decimal_from_str(
+            serde::de::value::BytesDeserializer::<ValueError>::new(b"-12.3400"),
+        )
+        .unwrap();
+        let or_zero = deserialize_decimal_or_zero(
+            serde::de::value::BytesDeserializer::<ValueError>::new(b"-12.3400"),
+        )
+        .unwrap();
+
+        assert_eq!(strict.serialize(), dec!(-12.3400).serialize());
+        assert_eq!(or_zero.serialize(), dec!(-12.3400).serialize());
+    }
+
+    #[rstest]
+    fn test_deserialize_decimal_strings_reject_invalid_utf8() {
+        let strict = deserialize_decimal_from_str(
+            serde::de::value::BytesDeserializer::<ValueError>::new(&[0xff]),
+        );
+        let or_zero =
+            deserialize_decimal_or_zero(serde::de::value::BytesDeserializer::<ValueError>::new(&[
+                0xff,
+            ]));
+
+        assert!(strict.is_err());
+        assert!(or_zero.is_err());
     }
 
     #[rstest]
@@ -1366,7 +1495,7 @@ mod tests {
         assert_eq!(result.value, expected);
     }
 
-    #[derive(Serialize, Deserialize, PartialEq, Debug)]
+    #[derive(Debug, PartialEq, Serialize, Deserialize)]
     struct TestVecDecimal {
         #[serde(
             serialize_with = "serialize_vec_decimal_as_str",
@@ -1493,7 +1622,7 @@ mod tests {
 
     // Tests for flexible decimal deserializers (handles both string and number JSON values)
 
-    #[derive(Debug, Serialize, Deserialize, PartialEq)]
+    #[derive(Debug, PartialEq, Serialize, Deserialize)]
     struct TestFlexibleDecimal {
         #[serde(
             serialize_with = "decimal::serialize",
@@ -1739,7 +1868,6 @@ mod tests {
         #[values(false, true)] optional: bool,
     ) {
         let json = serde_json::to_string(&json!({"value": value})).unwrap();
-
         let actual = if optional {
             serde_json::from_str::<TestOptionalDecimalOnly>(&json)
                 .unwrap()
@@ -1868,7 +1996,6 @@ mod tests {
     }
 
     #[rstest]
-    #[rstest]
     fn test_deserialize_decimal_negative_rounding_to_zero_loses_sign() {
         let json = r#"{"value": "-1.5e-999999"}"#;
         let result: TestDecimalOnly = serde_json::from_str(json).unwrap();
@@ -1938,11 +2065,11 @@ mod tests {
         );
         assert_eq!(
             DecimalVisitor.visit_i128::<ValueError>(5).unwrap(),
-            Decimal::from(5i128)
+            Decimal::from(5_i128)
         );
         assert_eq!(
             DecimalVisitor.visit_u128::<ValueError>(5).unwrap(),
-            Decimal::from(5u128)
+            Decimal::from(5_u128)
         );
         assert_eq!(
             DecimalVisitor.visit_none::<ValueError>().unwrap(),
@@ -1979,11 +2106,11 @@ mod tests {
         );
         assert_eq!(
             OptionalDecimalVisitor.visit_i128::<ValueError>(5).unwrap(),
-            Some(Decimal::from(5i128))
+            Some(Decimal::from(5_i128))
         );
         assert_eq!(
             OptionalDecimalVisitor.visit_u128::<ValueError>(5).unwrap(),
-            Some(Decimal::from(5u128))
+            Some(Decimal::from(5_u128))
         );
         assert_eq!(
             OptionalDecimalVisitor.visit_none::<ValueError>().unwrap(),
@@ -2016,9 +2143,9 @@ mod tests {
         // Mantissa spans Decimal's full 96-bit range; every generated value is
         // exactly representable.
         (
-            -79_228_162_514_264_337_593_543_950_335i128
-                ..=79_228_162_514_264_337_593_543_950_335i128,
-            0u32..=28u32,
+            -79_228_162_514_264_337_593_543_950_335_i128
+                ..=79_228_162_514_264_337_593_543_950_335_i128,
+            0_u32..=28_u32,
         )
             .prop_map(|(mantissa, scale)| Decimal::from_i128_with_scale(mantissa, scale))
     }
@@ -2030,13 +2157,14 @@ mod tests {
             proptest::bool::ANY,
             "[0-9]{1,30}",
             proptest::option::of("[0-9]{1,40}"),
-            proptest::option::of(-40i32..=40),
+            proptest::option::of(-40_i32..=40),
         )
             .prop_map(|(negative, integer, fraction, exponent)| {
                 let mut value = String::new();
                 if negative {
                     value.push('-');
                 }
+
                 value.push_str(&integer);
                 if let Some(fraction) = fraction {
                     value.push('.');
@@ -2047,6 +2175,7 @@ mod tests {
                     value.push('e');
                     value.push_str(&exponent.to_string());
                 }
+
                 value
             })
     }
@@ -2055,7 +2184,7 @@ mod tests {
         #[rstest]
         fn prop_deserialize_decimal_scientific_roundtrips_representable_values(
             expected in representable_decimal_strategy(),
-            zeros in 0usize..=35,
+            zeros in 0_usize..=35,
         ) {
             let scientific = format!(
                 "{}{}e-{}",

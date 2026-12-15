@@ -19,8 +19,8 @@ use pyo3::prelude::*;
 
 use crate::{indicator::Indicator, momentum::swings::Swings, python::float_precision};
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl Swings {
     /// Creates a new `Swings` instance.
     #[new]

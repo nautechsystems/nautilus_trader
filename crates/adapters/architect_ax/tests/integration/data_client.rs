@@ -19,11 +19,17 @@
 //! to parsed Nautilus data types. Handler-level tests use the WebSocket stream directly,
 //! while full client tests use the event sender channel.
 
+#[path = "../stress/initial_replacements.rs"]
+mod initial_replacements;
+
 use std::{net::SocketAddr, sync::atomic::Ordering, time::Duration};
 
 use futures_util::StreamExt;
 use nautilus_architect_ax::{
-    common::enums::{AxCandleWidth, AxMarketDataLevel},
+    common::{
+        credential::Credential,
+        enums::{AxCandleWidth, AxEnvironment, AxMarketDataLevel},
+    },
     config::AxDataClientConfig,
     data::AxDataClient,
     http::client::AxHttpClient,
@@ -38,8 +44,10 @@ use nautilus_common::{
     messages::{
         DataEvent, DataResponse, SystemEvent,
         data::{
-            RequestInstrument, SubscribeBars, SubscribeBookDeltas, SubscribeQuotes,
-            SubscribeTrades, UnsubscribeBookDeltas,
+            RequestInstrument, RequestInstruments, SubscribeBars, SubscribeBookDeltas,
+            SubscribeFundingRates, SubscribeIndexPrices, SubscribeInstrumentStatus,
+            SubscribeQuotes, SubscribeTrades, UnsubscribeBookDeltas, UnsubscribeIndexPrices,
+            UnsubscribeQuotes,
         },
         system::SocketState,
     },
@@ -48,22 +56,131 @@ use nautilus_common::{
 use nautilus_core::UUID4;
 use nautilus_live::{SocketReconnectRegistry, SocketReconnectRequestOutcome};
 use nautilus_model::{
-    data::{BarType, Data, OrderBookDeltas},
+    data::{BarType, Data, IndexPriceUpdate, InstrumentStatus, OrderBookDeltas, QuoteTick},
     enums::{BookAction, BookType, RecordFlag},
     identifiers::{ClientId, InstrumentId},
     instruments::Instrument,
+    types::Price,
 };
 use nautilus_network::websocket::TransportBackend;
 use rstest::rstest;
+use rust_decimal_macros::dec;
 use serde_json::Value;
 use ustr::Ustr;
 
-use crate::common::server::{TestServerState, start_test_server, wait_for_connection};
+use crate::common::server::{
+    TestServerState, load_test_data, start_test_server, wait_for_connection,
+};
 
 fn setup_data_channel() -> tokio::sync::mpsc::UnboundedReceiver<DataEvent> {
     let (sender, receiver) = tokio::sync::mpsc::unbounded_channel::<DataEvent>();
     set_data_event_sender(sender);
     receiver
+}
+
+fn test_data_config() -> AxDataClientConfig {
+    AxDataClientConfig {
+        api_key: Some("test_api_key".into()),
+        api_secret: Some("test_api_secret".into()),
+        ..Default::default()
+    }
+}
+
+#[rstest]
+fn test_data_client_new_rejects_socks_proxy() {
+    let config = AxDataClientConfig {
+        proxy_url: Some("socks5://127.0.0.1:1080".into()),
+        ..test_data_config()
+    };
+
+    let http_client = AxHttpClient::new(
+        Some("http://127.0.0.1:9".to_string()),
+        None,
+        60,
+        0,
+        1_000,
+        10_000,
+        None,
+    )
+    .unwrap();
+    let ws_client = AxMdWebSocketClient::without_auth(
+        "ws://127.0.0.1:9".to_string(),
+        30,
+        TransportBackend::default(),
+        None,
+    );
+
+    let Err(e) = AxDataClient::new(ClientId::from("AX-TEST"), config, http_client, ws_client)
+    else {
+        panic!("Expected direct data client construction to reject SOCKS proxy");
+    };
+
+    assert!(e.to_string().contains("Invalid AX proxy URL"));
+}
+
+#[rstest]
+#[case::missing(None, None)]
+#[case::key_only(Some("test_api_key"), None)]
+#[case::secret_only(None, Some("test_api_secret"))]
+#[tokio::test]
+async fn test_data_client_connect_requires_complete_credentials(
+    #[case] api_key: Option<&str>,
+    #[case] api_secret: Option<&str>,
+) {
+    if std::env::var("AX_API_KEY").is_ok() || std::env::var("AX_API_SECRET").is_ok() {
+        let case = match (api_key, api_secret) {
+            (None, None) => "case_1_missing",
+            (Some(_), None) => "case_2_key_only",
+            (None, Some(_)) => "case_3_secret_only",
+            (Some(_), Some(_)) => unreachable!(),
+        };
+
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg(format!(
+                "data_client::test_data_client_connect_requires_complete_credentials::{case}"
+            ))
+            .arg("--exact")
+            .env_remove("AX_API_KEY")
+            .env_remove("AX_API_SECRET")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+
+    let _rx = setup_data_channel();
+
+    let config = AxDataClientConfig {
+        api_key: api_key.map(Into::into),
+        api_secret: api_secret.map(Into::into),
+        ..Default::default()
+    };
+
+    let http_client = AxHttpClient::new(
+        Some("http://127.0.0.1:9".to_string()),
+        None,
+        60,
+        0,
+        1_000,
+        10_000,
+        None,
+    )
+    .unwrap();
+    let ws_client = AxMdWebSocketClient::without_auth(
+        "ws://127.0.0.1:9".to_string(),
+        30,
+        TransportBackend::default(),
+        None,
+    );
+    let mut client =
+        AxDataClient::new(ClientId::from("AX-TEST"), config, http_client, ws_client).unwrap();
+
+    let error = client.connect().await.unwrap_err();
+
+    assert!(
+        error.to_string().contains("API credentials not configured"),
+        "unexpected error: {error:#}"
+    );
 }
 
 #[rstest]
@@ -285,7 +402,7 @@ async fn test_data_client_emits_quote_tick_via_channel() {
         None,
     );
 
-    let config = AxDataClientConfig::default();
+    let config = test_data_config();
     let client_id = ClientId::from("AX-TEST");
     let mut client = AxDataClient::new(client_id, config, http_client, ws_client)
         .expect("Failed to create data client");
@@ -333,6 +450,209 @@ async fn test_data_client_emits_quote_tick_via_channel() {
 
 #[rstest]
 #[tokio::test]
+async fn test_l2_book_emits_quote_when_quotes_subscribed() {
+    let mut rx = setup_data_channel();
+    let (addr, state) = start_test_server().await.unwrap();
+    let client_id = ClientId::from("AX-TEST");
+    let mut client = create_data_client(addr, client_id, test_data_config());
+    client.connect().await.expect("Failed to connect");
+    wait_for_connection(&state).await;
+
+    let instrument_id = InstrumentId::from("EURUSD-PERP.AX");
+
+    let subscribe_cmd = SubscribeQuotes {
+        instrument_ids: vec![instrument_id],
+        client_id: Some(client_id),
+        venue: None,
+        command_id: UUID4::new(),
+        ts_init: 0.into(),
+        correlation_id: None,
+        params: None,
+    };
+
+    client
+        .subscribe_quotes(subscribe_cmd)
+        .expect("Subscribe quotes failed");
+    let first_quote = wait_for_quote(&mut rx).await;
+    assert_eq!(first_quote.ts_event.as_u64(), 1_609_459_200_123_456_789);
+    state
+        .l2_book_timestamp_nanos
+        .store(123_456_790, std::sync::atomic::Ordering::Relaxed);
+    client
+        .subscribe_book_deltas(book_deltas_subscription(instrument_id, client_id))
+        .expect("Subscribe book deltas failed");
+    let quote = wait_for_quote(&mut rx).await;
+
+    assert_eq!(quote.instrument_id, instrument_id);
+    assert_eq!(quote.ts_event.as_u64(), 1_609_459_200_123_456_790);
+    assert_eq!(quote.bid_price.as_decimal(), dec!(49999.50));
+    assert_eq!(quote.ask_price.as_decimal(), dec!(50000.50));
+    assert_eq!(quote.bid_size.as_decimal(), dec!(500));
+    assert_eq!(quote.ask_size.as_decimal(), dec!(300));
+
+    client.disconnect().await.expect("Failed to disconnect");
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_quotes_reset_deduplication_after_resubscribe_and_reconnect() {
+    let mut rx = setup_data_channel();
+    let (addr, state) = start_test_server().await.unwrap();
+    let client_id = ClientId::from("AX-TEST");
+    let registry = SocketReconnectRegistry::default();
+    let mut client = registry.scope(|| create_data_client(addr, client_id, test_data_config()));
+    client.connect().await.unwrap();
+    wait_for_connection(&state).await;
+
+    let instrument_id = InstrumentId::from("EURUSD-PERP.AX");
+
+    let subscribe = SubscribeQuotes {
+        instrument_ids: vec![instrument_id],
+        client_id: Some(client_id),
+        venue: None,
+        command_id: UUID4::new(),
+        ts_init: 0.into(),
+        correlation_id: None,
+        params: None,
+    };
+
+    client.subscribe_quotes(subscribe.clone()).unwrap();
+    let first = wait_for_quote(&mut rx).await;
+
+    client
+        .subscribe_book_deltas(book_deltas_subscription(instrument_id, client_id))
+        .unwrap();
+    wait_for_book_deltas(&mut rx).await;
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), wait_for_quote(&mut rx))
+            .await
+            .is_err()
+    );
+
+    client
+        .unsubscribe_book_deltas(&UnsubscribeBookDeltas::new(
+            instrument_id,
+            Some(client_id),
+            None,
+            UUID4::new(),
+            0.into(),
+            None,
+            None,
+        ))
+        .unwrap();
+    client
+        .unsubscribe_quotes(&UnsubscribeQuotes {
+            instrument_ids: vec![instrument_id],
+            client_id: Some(client_id),
+            venue: None,
+            command_id: UUID4::new(),
+            ts_init: 0.into(),
+            correlation_id: None,
+            params: None,
+        })
+        .unwrap();
+
+    client.subscribe_quotes(subscribe).unwrap();
+    let resubscribed = wait_for_quote(&mut rx).await;
+    assert_eq!(resubscribed.ts_event, first.ts_event);
+    assert!(resubscribed.has_same_bid_ask(&first));
+
+    let handle = registry
+        .handle(client_id, Ustr::from("architect-ax-data-streams"))
+        .unwrap();
+    assert_eq!(
+        handle.request_reconnect(),
+        SocketReconnectRequestOutcome::Accepted
+    );
+    let reconnected = wait_for_quote(&mut rx).await;
+    assert_eq!(reconnected.ts_event, first.ts_event);
+    assert!(reconnected.has_same_bid_ask(&first));
+    client.disconnect().await.unwrap();
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_ticker_instrument_status_emitted_once_when_state_unchanged() {
+    let mut rx = setup_data_channel();
+    let (addr, state) = start_test_server().await.unwrap();
+    *state.md_ticker_states.lock().await = vec!["OPEN".to_string(), "OPEN".to_string()];
+    let client_id = ClientId::from("AX-TEST");
+    let mut client = create_data_client(addr, client_id, test_data_config());
+    client.connect().await.expect("Failed to connect");
+    wait_for_connection(&state).await;
+
+    let instrument_id = InstrumentId::from("EURUSD-PERP.AX");
+    client
+        .subscribe_instrument_status(instrument_status_subscription(instrument_id, client_id))
+        .expect("Subscribe instrument status failed");
+    let statuses = collect_instrument_statuses(&mut client, &state, &mut rx, client_id).await;
+
+    assert_eq!(statuses.len(), 1);
+    assert_eq!(statuses[0].instrument_id, instrument_id);
+    assert_eq!(statuses[0].is_trading, Some(true));
+
+    client.disconnect().await.expect("Failed to disconnect");
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_ticker_instrument_status_emitted_on_transition() {
+    let mut rx = setup_data_channel();
+    let (addr, state) = start_test_server().await.unwrap();
+    *state.md_ticker_states.lock().await = vec!["OPEN".to_string(), "CLOSED".to_string()];
+    let client_id = ClientId::from("AX-TEST");
+    let mut client = create_data_client(addr, client_id, test_data_config());
+    client.connect().await.expect("Failed to connect");
+    wait_for_connection(&state).await;
+
+    let instrument_id = InstrumentId::from("EURUSD-PERP.AX");
+    client
+        .subscribe_instrument_status(instrument_status_subscription(instrument_id, client_id))
+        .expect("Subscribe instrument status failed");
+    let statuses = collect_instrument_statuses(&mut client, &state, &mut rx, client_id).await;
+
+    assert_eq!(statuses.len(), 2);
+    assert_eq!(statuses[0].instrument_id, instrument_id);
+    assert_eq!(statuses[0].is_trading, Some(true));
+    assert_eq!(statuses[1].instrument_id, instrument_id);
+    assert_eq!(statuses[1].is_trading, Some(false));
+
+    client.disconnect().await.expect("Failed to disconnect");
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_ticker_instrument_status_skipped_when_not_subscribed() {
+    let mut rx = setup_data_channel();
+    let (addr, state) = start_test_server().await.unwrap();
+    *state.md_ticker_states.lock().await = vec!["OPEN".to_string()];
+    let client_id = ClientId::from("AX-TEST");
+    let mut client = create_data_client(addr, client_id, test_data_config());
+    client.connect().await.expect("Failed to connect");
+    wait_for_connection(&state).await;
+
+    let subscribe_cmd = SubscribeTrades {
+        instrument_ids: vec![InstrumentId::from("EURUSD-PERP.AX")],
+        client_id: Some(client_id),
+        venue: None,
+        command_id: UUID4::new(),
+        ts_init: 0.into(),
+        correlation_id: None,
+        params: None,
+    };
+
+    client
+        .subscribe_trades(subscribe_cmd)
+        .expect("Subscribe trades failed");
+    let statuses = collect_instrument_statuses(&mut client, &state, &mut rx, client_id).await;
+
+    assert!(statuses.is_empty());
+
+    client.disconnect().await.expect("Failed to disconnect");
+}
+
+#[rstest]
+#[tokio::test]
 async fn test_data_client_emits_trade_tick_via_channel() {
     let mut rx = setup_data_channel();
 
@@ -349,7 +669,7 @@ async fn test_data_client_emits_trade_tick_via_channel() {
         None,
     );
 
-    let config = AxDataClientConfig::default();
+    let config = test_data_config();
     let client_id = ClientId::from("AX-TEST");
     let mut client = AxDataClient::new(client_id, config, http_client, ws_client)
         .expect("Failed to create data client");
@@ -372,25 +692,20 @@ async fn test_data_client_emits_trade_tick_via_channel() {
         .subscribe_trades(subscribe_cmd)
         .expect("Subscribe failed");
 
-    // Collect events - mock server sends book then trade
-    let mut found_trade = false;
-
-    for _ in 0..5 {
-        let result = tokio::time::timeout(Duration::from_millis(500), rx.recv()).await;
-        match result {
-            Ok(Some(DataEvent::Data(Data::Trade(trade)))) => {
-                assert_eq!(trade.instrument_id.symbol.as_str(), "EURUSD-PERP");
-                assert!(trade.price.as_f64() > 0.0);
-                assert!(trade.size.as_f64() > 0.0);
-                found_trade = true;
-                break;
+    let trade = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let event = rx.recv().await.expect("Data event channel open");
+            if let DataEvent::Data(Data::Trade(trade)) = event {
+                break trade;
             }
-            Ok(Some(_)) => {}
-            Ok(None) | Err(_) => break,
         }
-    }
+    })
+    .await
+    .expect("Expected to receive a trade tick event");
 
-    assert!(found_trade, "Expected to receive a trade tick event");
+    assert_eq!(trade.instrument_id, instrument_id);
+    assert_eq!(trade.price.as_decimal(), dec!(50000.00));
+    assert_eq!(trade.size.as_decimal(), dec!(100));
     client.disconnect().await.expect("Failed to disconnect");
 }
 
@@ -414,7 +729,7 @@ async fn test_data_client_connect_disconnect() {
         None,
     );
 
-    let config = AxDataClientConfig::default();
+    let config = test_data_config();
     let client_id = ClientId::from("AX-TEST");
     let registry = SocketReconnectRegistry::default();
     let mut client = registry
@@ -456,6 +771,72 @@ async fn test_data_client_connect_disconnect() {
 
 #[rstest]
 #[tokio::test]
+#[ignore = "requires AX sandbox credentials and network access; streams live market data"]
+async fn test_live_data_client_connect_sandbox() {
+    let credential = Credential::resolve(None, None).expect("AX sandbox credentials");
+    let environment = AxEnvironment::Sandbox;
+    let http_client = AxHttpClient::with_credentials(
+        credential.api_key().to_owned(),
+        credential.api_secret().to_owned(),
+        Some(environment.http_url().to_string()),
+        None,
+        30,
+        0,
+        1,
+        1,
+        None,
+    )
+    .unwrap();
+    let ws_client = AxMdWebSocketClient::without_auth(
+        environment.ws_md_url().to_string(),
+        20,
+        TransportBackend::default(),
+        None,
+    );
+
+    let config = AxDataClientConfig {
+        api_key: Some(credential.api_key().to_owned().into()),
+        api_secret: Some(credential.api_secret().to_owned().into()),
+        environment,
+        ..Default::default()
+    };
+
+    let mut rx = setup_data_channel();
+    let mut client =
+        AxDataClient::new(ClientId::from("AX-LIVE"), config, http_client, ws_client).unwrap();
+
+    client.connect().await.unwrap();
+    let instrument_id = InstrumentId::from("XAG-PERP.AX");
+    client
+        .subscribe_quotes(SubscribeQuotes {
+            instrument_ids: vec![instrument_id],
+            client_id: Some(ClientId::from("AX-LIVE")),
+            venue: None,
+            command_id: UUID4::new(),
+            ts_init: 0.into(),
+            correlation_id: None,
+            params: None,
+        })
+        .unwrap();
+
+    let quote = tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            match rx.recv().await {
+                Some(DataEvent::Data(Data::Quote(quote))) => break quote,
+                Some(_) => {}
+                None => panic!("Data event channel closed"),
+            }
+        }
+    })
+    .await
+    .expect("Timed out waiting for sandbox quote");
+
+    assert_eq!(quote.instrument_id, instrument_id);
+    client.disconnect().await.unwrap();
+}
+
+#[rstest]
+#[tokio::test]
 async fn test_data_client_emits_instruments_on_connect() {
     let mut rx = setup_data_channel();
 
@@ -472,7 +853,7 @@ async fn test_data_client_emits_instruments_on_connect() {
         None,
     );
 
-    let config = AxDataClientConfig::default();
+    let config = test_data_config();
     let client_id = ClientId::from("AX-TEST");
     let mut client = AxDataClient::new(client_id, config, http_client, ws_client)
         .expect("Failed to create data client");
@@ -514,7 +895,7 @@ async fn test_data_client_subscribe_book_deltas_via_channel() {
         None,
     );
 
-    let config = AxDataClientConfig::default();
+    let config = test_data_config();
     let client_id = ClientId::from("AX-TEST");
     let mut client = AxDataClient::new(client_id, config, http_client, ws_client)
         .expect("Failed to create data client");
@@ -578,7 +959,7 @@ async fn test_data_client_subscribe_bars_via_channel() {
         None,
     );
 
-    let config = AxDataClientConfig::default();
+    let config = test_data_config();
     let client_id = ClientId::from("AX-TEST");
     let mut client = AxDataClient::new(client_id, config, http_client, ws_client)
         .expect("Failed to create data client");
@@ -640,7 +1021,7 @@ async fn test_data_client_reset_clears_state() {
         None,
     );
 
-    let config = AxDataClientConfig::default();
+    let config = test_data_config();
     let client_id = ClientId::from("AX-TEST");
     let mut client = AxDataClient::new(client_id, config, http_client, ws_client)
         .expect("Failed to create data client");
@@ -659,12 +1040,12 @@ async fn test_data_client_reset_clears_state() {
 
 #[rstest]
 #[tokio::test]
-async fn test_data_client_request_instrument_emits_response() {
+async fn test_data_client_request_instrument_publishes_before_response() {
     let mut rx = setup_data_channel();
 
     let (addr, state) = start_test_server().await.unwrap();
     let client_id = ClientId::from("AX-TEST");
-    let mut client = create_data_client(addr, client_id, AxDataClientConfig::default());
+    let mut client = create_data_client(addr, client_id, test_data_config());
 
     client.connect().await.expect("Failed to connect");
     wait_for_connection(&state).await;
@@ -685,6 +1066,14 @@ async fn test_data_client_request_instrument_emits_response() {
         ))
         .expect("Instrument request failed");
 
+    let Some(DataEvent::Data(Data::Instrument(published))) =
+        tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .unwrap()
+    else {
+        panic!("Expected instrument update before the response");
+    };
+
     let event = tokio::time::timeout(Duration::from_secs(5), rx.recv())
         .await
         .expect("Timeout waiting for instrument response")
@@ -697,8 +1086,307 @@ async fn test_data_client_request_instrument_emits_response() {
     assert_eq!(response.client_id, client_id);
     assert_eq!(response.instrument_id, instrument_id);
     assert_eq!(response.data.id(), instrument_id);
+    assert_eq!(published.id(), instrument_id);
+    assert_eq!(published.ts_init(), response.data.ts_init());
+    assert_eq!(published.price_increment(), response.data.price_increment());
+    assert_eq!(published.size_increment(), response.data.size_increment());
 
     client.disconnect().await.expect("Failed to disconnect");
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_data_client_late_instrument_response_keeps_newer_definition() {
+    let mut rx = setup_data_channel();
+    let (addr, state) = start_test_server().await.unwrap();
+    let client_id = ClientId::from("AX-TEST");
+    let mut client = create_data_client(addr, client_id, test_data_config());
+    client.connect().await.unwrap();
+
+    while rx.try_recv().is_ok() {}
+
+    let id = InstrumentId::from("EURUSD-PERP.AX");
+    let older_request = UUID4::new();
+    let newer_request = UUID4::new();
+    let mut older = load_test_data("http_get_instruments.json")["instruments"][0].clone();
+    older["tick_size"] = serde_json::json!("0.01");
+    *state.instrument_payload.lock().await = Some(older);
+    state
+        .instrument_response_delay
+        .store(true, Ordering::Relaxed);
+
+    client
+        .request_instrument(RequestInstrument::new(
+            id,
+            None,
+            None,
+            Some(client_id),
+            older_request,
+            0.into(),
+            None,
+        ))
+        .unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        state.instrument_response_entered.notified(),
+    )
+    .await
+    .expect("older request reached the server");
+
+    client
+        .request_instruments(RequestInstruments::new(
+            None,
+            None,
+            Some(client_id),
+            Some(client.venue()),
+            newer_request,
+            0.into(),
+            None,
+        ))
+        .unwrap();
+    let events = nautilus_testkit::events::collect_data_events_until_response(
+        &mut rx,
+        newer_request,
+        Duration::from_secs(5),
+    )
+    .await;
+
+    let published = events
+        .iter()
+        .find_map(|event| match event {
+            DataEvent::Data(Data::Instrument(instrument)) if instrument.id() == id => {
+                Some(instrument)
+            }
+            _ => None,
+        })
+        .expect("newer definition published while the older request is held");
+
+    state.instrument_response_release.notify_one();
+    let event = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+
+    let DataEvent::Response(DataResponse::Instrument(response)) = event else {
+        panic!("expected the older response without a live update, was {event:?}");
+    };
+
+    let cached = client.instruments().get_cloned(&id.symbol.inner()).unwrap();
+
+    assert_eq!(response.correlation_id, older_request);
+    assert_eq!(response.data.price_increment(), Price::from("0.01"));
+    assert!(response.data.ts_init() < published.ts_init());
+    assert_eq!(published.price_increment(), Price::from("0.0001"));
+    assert_eq!(cached.ts_init(), published.ts_init());
+    assert_eq!(cached.price_increment(), published.price_increment());
+    client.disconnect().await.unwrap();
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_data_client_publishes_latest_index_price() {
+    let mut rx = setup_data_channel();
+    let (addr, _) = start_test_server().await.unwrap();
+    let client_id = ClientId::from("AX-TEST");
+    let mut client = create_data_client(addr, client_id, test_data_config());
+    client.connect().await.unwrap();
+
+    let instrument_id = InstrumentId::from("EURUSD-PERP.AX");
+    client
+        .subscribe_index_prices(SubscribeIndexPrices::new(
+            instrument_id,
+            Some(client_id),
+            None,
+            UUID4::new(),
+            0.into(),
+            None,
+            None,
+        ))
+        .unwrap();
+
+    let update = wait_for_index_price(&mut rx).await;
+
+    client.disconnect().await.unwrap();
+
+    assert_eq!(update.instrument_id, instrument_id);
+    assert_eq!(update.value, Price::from("739.1600"));
+    assert_eq!(update.ts_event.as_u64(), 1_796_160_840_000_000_000);
+}
+
+#[rstest]
+#[case::unsubscribe(false)]
+#[case::reconnect(true)]
+#[tokio::test]
+async fn test_data_client_index_price_resubscribe_emits_again(#[case] reconnect: bool) {
+    let mut rx = setup_data_channel();
+    let (addr, _) = start_test_server().await.unwrap();
+    let client_id = ClientId::from("AX-TEST");
+    let mut client = create_data_client(addr, client_id, test_data_config());
+    client.connect().await.unwrap();
+
+    let instrument_id = InstrumentId::from("EURUSD-PERP.AX");
+
+    let subscribe = || {
+        SubscribeIndexPrices::new(
+            instrument_id,
+            Some(client_id),
+            None,
+            UUID4::new(),
+            0.into(),
+            None,
+            None,
+        )
+    };
+
+    client.subscribe_index_prices(subscribe()).unwrap();
+    let first = wait_for_index_price(&mut rx).await;
+
+    if reconnect {
+        client.disconnect().await.unwrap();
+        client.connect().await.unwrap();
+    } else {
+        client
+            .unsubscribe_index_prices(&UnsubscribeIndexPrices::new(
+                instrument_id,
+                Some(client_id),
+                None,
+                UUID4::new(),
+                0.into(),
+                None,
+                None,
+            ))
+            .unwrap();
+    }
+
+    client.subscribe_index_prices(subscribe()).unwrap();
+    let second = wait_for_index_price(&mut rx).await;
+
+    client.disconnect().await.unwrap();
+
+    assert_eq!(
+        (second.instrument_id, second.value, second.ts_event),
+        (first.instrument_id, first.value, first.ts_event)
+    );
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_data_client_index_price_disconnect_aborts_inflight_poll() {
+    let _rx = setup_data_channel();
+    let (addr, state) = start_test_server().await.unwrap();
+    let client_id = ClientId::from("AX-TEST");
+    let mut client = create_data_client(addr, client_id, test_data_config());
+    client.connect().await.unwrap();
+
+    state
+        .underlying_prices_response_delay
+        .store(true, Ordering::Relaxed);
+    let entered = state.underlying_prices_response_entered.notified();
+    client
+        .subscribe_index_prices(subscribe_index_prices_cmd("EURUSD-PERP.AX", client_id))
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), entered)
+        .await
+        .expect("Index price poll did not enter the server");
+
+    let dropped = state.underlying_prices_response_dropped.notified();
+    client.disconnect().await.unwrap();
+    let request_aborted = tokio::time::timeout(Duration::from_secs(5), dropped)
+        .await
+        .is_ok();
+    state.underlying_prices_response_release.notify_one();
+
+    assert!(
+        request_aborted,
+        "Index price poll remained active after disconnect"
+    );
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_data_client_index_price_unsubscribe_drops_inflight_result() {
+    let mut rx = setup_data_channel();
+    let (addr, state) = start_test_server().await.unwrap();
+    let client_id = ClientId::from("AX-TEST");
+    let mut client = create_data_client(addr, client_id, test_data_config());
+    client.connect().await.unwrap();
+
+    let unsubscribed = InstrumentId::from("EURUSD-PERP.AX");
+    let subscribed = InstrumentId::from("NVDA-PERP.AX");
+    state
+        .underlying_prices_response_delay
+        .store(true, Ordering::Relaxed);
+    let entered = state.underlying_prices_response_entered.notified();
+    client
+        .subscribe_index_prices(subscribe_index_prices_cmd("EURUSD-PERP.AX", client_id))
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), entered)
+        .await
+        .expect("Index price poll did not enter the server");
+
+    client
+        .unsubscribe_index_prices(&UnsubscribeIndexPrices::new(
+            unsubscribed,
+            Some(client_id),
+            None,
+            UUID4::new(),
+            0.into(),
+            None,
+            None,
+        ))
+        .unwrap();
+    client
+        .subscribe_index_prices(subscribe_index_prices_cmd("NVDA-PERP.AX", client_id))
+        .unwrap();
+    state
+        .underlying_prices_response_delay
+        .store(false, Ordering::Relaxed);
+    state.underlying_prices_response_release.notify_one();
+
+    // One task polls in turn, so the held result is handled before the next subscription
+    let update = wait_for_index_price(&mut rx).await;
+    client.disconnect().await.unwrap();
+
+    assert_eq!(update.instrument_id, subscribed);
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_data_client_publishes_latest_settled_funding_rate() {
+    let mut rx = setup_data_channel();
+    let (addr, _) = start_test_server().await.unwrap();
+    let client_id = ClientId::from("AX-TEST");
+    let mut client = create_data_client(addr, client_id, test_data_config());
+    client.connect().await.unwrap();
+
+    let instrument_id = InstrumentId::from("JPYUSD-PERP.AX");
+    client
+        .subscribe_funding_rates(SubscribeFundingRates::new(
+            instrument_id,
+            Some(client_id),
+            None,
+            UUID4::new(),
+            0.into(),
+            None,
+            None,
+        ))
+        .unwrap();
+
+    let update = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let DataEvent::Data(Data::FundingRate(update)) = rx.recv().await.unwrap() {
+                break update;
+            }
+        }
+    })
+    .await
+    .expect("Funding rate subscription did not emit");
+
+    client.disconnect().await.unwrap();
+
+    assert_eq!(update.instrument_id, instrument_id);
+    assert_eq!(update.ts_event.as_u64(), 1_770_393_600_000_000_000);
+    assert_eq!(update.rate, dec!(0.003558290026));
 }
 
 #[rstest]
@@ -708,7 +1396,7 @@ async fn test_data_client_disconnect_aborts_instrument_request() {
 
     let (addr, state) = start_test_server().await.unwrap();
     let client_id = ClientId::from("AX-TEST");
-    let mut client = create_data_client(addr, client_id, AxDataClientConfig::default());
+    let mut client = create_data_client(addr, client_id, test_data_config());
 
     client.connect().await.expect("Failed to connect");
     wait_for_connection(&state).await;
@@ -777,6 +1465,15 @@ async fn test_data_client_disconnect_aborts_instrument_request() {
             None,
         ))
         .expect("Instrument request after reconnect failed");
+
+    let Some(DataEvent::Data(Data::Instrument(published))) =
+        tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .unwrap()
+    else {
+        panic!("Expected instrument update before the response");
+    };
+
     let event = tokio::time::timeout(Duration::from_secs(5), rx.recv())
         .await
         .expect("Timeout waiting for instrument response after reconnect")
@@ -789,6 +1486,10 @@ async fn test_data_client_disconnect_aborts_instrument_request() {
     assert_eq!(response.client_id, client_id);
     assert_eq!(response.instrument_id, instrument_id);
     assert_eq!(response.data.id(), instrument_id);
+    assert_eq!(published.id(), instrument_id);
+    assert_eq!(published.ts_init(), response.data.ts_init());
+    assert_eq!(published.price_increment(), response.data.price_increment());
+    assert_eq!(published.size_increment(), response.data.size_increment());
 
     client.disconnect().await.expect("Failed to disconnect");
 }
@@ -1002,16 +1703,33 @@ async fn test_data_client_suppresses_book_frames_after_unsubscribe() {
         .expect("Unsubscribe failed");
     wait_for_requests(&state, "unsubscribe", 1, Duration::from_secs(5)).await;
 
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
-    let mut late_deltas = 0;
+    // A later trade subscription fences the trailing book frame on the same socket
+    let marker = InstrumentId::from("XAU-PERP.AX");
+    client
+        .subscribe_trades(SubscribeTrades {
+            instrument_ids: vec![marker],
+            client_id: Some(client_id),
+            venue: None,
+            command_id: UUID4::new(),
+            ts_init: 0.into(),
+            correlation_id: None,
+            params: None,
+        })
+        .unwrap();
 
-    while let Ok(Some(event)) = tokio::time::timeout_at(deadline, rx.recv()).await {
-        if matches!(event, DataEvent::Data(Data::BookDeltas(_))) {
-            late_deltas += 1;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match rx.recv().await.expect("Data event channel open") {
+                DataEvent::Data(Data::BookDeltas(deltas)) => panic!("late book deltas: {deltas:?}"),
+                DataEvent::Data(Data::Trade(trade)) if trade.instrument_id == marker => {
+                    break;
+                }
+                _ => {}
+            }
         }
-    }
-
-    assert_eq!(late_deltas, 0);
+    })
+    .await
+    .expect("Trade marker should arrive");
 
     client.disconnect().await.expect("Failed to disconnect");
 }
@@ -1118,10 +1836,25 @@ fn create_data_client(
         .expect("Failed to create data client")
 }
 
+fn instrument_status_subscription(
+    instrument_id: InstrumentId,
+    client_id: ClientId,
+) -> SubscribeInstrumentStatus {
+    SubscribeInstrumentStatus::new(
+        instrument_id,
+        Some(client_id),
+        None,
+        UUID4::new(),
+        0.into(),
+        None,
+        None,
+    )
+}
+
 fn book_config(book_snapshot_timeout_secs: u64) -> AxDataClientConfig {
     AxDataClientConfig {
         book_snapshot_timeout_secs,
-        ..AxDataClientConfig::default()
+        ..test_data_config()
     }
 }
 
@@ -1164,6 +1897,79 @@ async fn wait_for_requests(
         timeout,
     )
     .await;
+}
+
+async fn collect_instrument_statuses(
+    client: &mut AxDataClient,
+    state: &TestServerState,
+    rx: &mut tokio::sync::mpsc::UnboundedReceiver<DataEvent>,
+    client_id: ClientId,
+) -> Vec<InstrumentStatus> {
+    wait_for_requests(state, "subscribe", 1, Duration::from_secs(5)).await;
+    let marker = InstrumentId::from("XAU-PERP.AX");
+    client
+        .subscribe_instrument_status(instrument_status_subscription(marker, client_id))
+        .unwrap();
+
+    // The second symbol's status follows all frames for the first subscription
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let mut statuses = Vec::new();
+
+        loop {
+            let event = rx.recv().await.expect("Data event channel open");
+            if let DataEvent::Data(Data::InstrumentStatus(status)) = event {
+                if status.instrument_id == marker {
+                    return statuses;
+                }
+
+                statuses.push(status);
+            }
+        }
+    })
+    .await
+    .expect("Instrument status marker should arrive")
+}
+
+async fn wait_for_quote(rx: &mut tokio::sync::mpsc::UnboundedReceiver<DataEvent>) -> QuoteTick {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let event = tokio::time::timeout_at(deadline, rx.recv())
+            .await
+            .expect("Timeout waiting for quote")
+            .expect("Data event channel closed");
+
+        if let DataEvent::Data(Data::Quote(quote)) = event {
+            return quote;
+        }
+    }
+}
+
+fn subscribe_index_prices_cmd(instrument_id: &str, client_id: ClientId) -> SubscribeIndexPrices {
+    SubscribeIndexPrices::new(
+        InstrumentId::from(instrument_id),
+        Some(client_id),
+        None,
+        UUID4::new(),
+        0.into(),
+        None,
+        None,
+    )
+}
+
+async fn wait_for_index_price(
+    rx: &mut tokio::sync::mpsc::UnboundedReceiver<DataEvent>,
+) -> IndexPriceUpdate {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let event = tokio::time::timeout_at(deadline, rx.recv())
+            .await
+            .expect("Timeout waiting for index price")
+            .expect("Data event channel closed");
+
+        if let DataEvent::Data(Data::IndexPrice(update)) = event {
+            return update;
+        }
+    }
 }
 
 async fn wait_for_book_deltas(

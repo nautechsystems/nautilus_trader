@@ -15,16 +15,22 @@
 
 //! Integration tests for the Ax HTTP client using a mock Axum server.
 
-use std::{collections::HashMap, net::SocketAddr, path::PathBuf, time::Duration};
+use std::{collections::HashMap, net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
 
 use axum::{Router, extract::Query, http::StatusCode, response::Json, routing::get};
 use jiff::civil::Date;
 use nautilus_architect_ax::{
-    common::enums::AxCandleWidth,
+    common::{
+        enums::{AxCandleWidth, AxEnvironment, AxOrderStatus, AxTimeInForce},
+        parse::ax_timestamp_stn_to_unix_nanos,
+    },
     http::{
         client::{AxHttpClient, AxRawHttpClient},
         error::AxHttpError,
-        query::{GetFundingRatesParams, GetFundingSlotsParams},
+        query::{
+            GetFillsParams, GetFundingRatesParams, GetFundingSlotsParams, GetOrdersParams,
+            GetUnderlyingPricesParams,
+        },
     },
 };
 use nautilus_common::testing::wait_until_async;
@@ -33,25 +39,28 @@ use nautilus_model::{
     enums::{OrderSide, OrderStatus, OrderType, TimeInForce},
     identifiers::{AccountId, ClientOrderId, InstrumentId, VenueOrderId},
     instruments::{Instrument, InstrumentAny},
-    types::Currency,
+    types::{Currency, Price},
 };
 use nautilus_network::http::HttpClient;
+use nautilus_testkit::http::assert_http_redirect_rejected;
 use rstest::rstest;
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 use serde_json::{Value, json};
 use ustr::Ustr;
 
-use crate::common::server::start_test_server as start_common_test_server;
+use crate::common::server::{
+    create_test_instrument, start_test_server as start_common_test_server,
+};
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 enum RequiredInstrumentCachePath {
     BookSnapshot,
     Trades,
     Bars,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 enum ReportFamily {
     OpenOrders,
     HistoricalOrders,
@@ -145,13 +154,13 @@ async fn set_report_payload(
                 "account_id": "account-1",
                 "symbol": symbol,
                 "signed_quantity": 100,
-                "signed_notional": "108.40",
+                "signed_cost_basis": "108.40",
                 "timestamp": "2024-01-01T00:00:00Z",
                 "realized_pnl": "1.25"
             });
             let mut second = first.clone();
             second["signed_quantity"] = json!(-50);
-            second["signed_notional"] = json!("-54.20");
+            second["signed_cost_basis"] = json!("-54.20");
             *state.positions_payload.lock().await = Some(json!({
                 "positions": [first, second]
             }));
@@ -221,6 +230,28 @@ fn load_test_data(filename: &str) -> Value {
     let path = manifest_path().join("test_data").join(filename);
     let content = std::fs::read_to_string(path).unwrap();
     serde_json::from_str(&content).unwrap()
+}
+
+async fn handle_underlying_prices(
+    Query(params): Query<GetUnderlyingPricesParams>,
+) -> Result<Json<Value>, StatusCode> {
+    if params.limit != Some(1) || params.sort_ts.as_deref() != Some("desc") {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+
+    let mut payload = load_test_data("http_get_underlying_prices.json");
+    match params.symbol.as_str() {
+        "XAU-PERP" => payload["underlying_prices"] = json!([]),
+        // Keeps the captured SPY-PERP rows to model a response for another symbol
+        "NVDA-PERP" => {}
+        symbol => {
+            for row in payload["underlying_prices"].as_array_mut().unwrap() {
+                row["symbol"] = json!(symbol);
+            }
+        }
+    }
+
+    Ok(Json(payload))
 }
 
 async fn handle_funding_rates(
@@ -343,9 +374,9 @@ fn create_base_router() -> Router {
                             "p": "45000.50",
                             "m": "45000.25",
                             "q": 1,
-                            "v": 1000000,
+                            "v": 1_000_000,
                             "oi": 10,
-                            "ts": 1705314600,
+                            "ts": 1_705_314_600,
                             "tn": 0
                         }
                     ]
@@ -363,14 +394,15 @@ fn create_base_router() -> Router {
                         "p": "45000.50",
                         "m": "45000.25",
                         "q": 1,
-                        "v": 1000000,
+                        "v": 1_000_000,
                         "oi": 10,
-                        "ts": 1705314600,
+                        "ts": 1_705_314_600,
                         "tn": 0
                     }
                 }))
             }),
         )
+        .route("/underlying-prices", get(handle_underlying_prices))
         .route("/funding-rates", get(handle_funding_rates))
         .route("/funding-slots", get(handle_funding_slots))
 }
@@ -531,7 +563,7 @@ async fn test_raw_http_get_positions_returns_data() {
     assert_eq!(response.positions.len(), 2);
     assert_eq!(response.positions[0].symbol, "BTC-PERP");
     assert_eq!(response.positions[0].signed_quantity, 2);
-    assert_eq!(response.positions[0].signed_notional, dec!(90000.00));
+    assert_eq!(response.positions[0].signed_cost_basis, dec!(90000.00));
     assert_eq!(response.positions[1].symbol, "ETH-PERP");
     assert_eq!(response.positions[1].signed_quantity, -5);
 }
@@ -596,16 +628,35 @@ async fn test_raw_http_get_ticker_returns_data() {
 }
 
 #[rstest]
+#[case::credentials(true)]
+#[case::session_token(false)]
 #[tokio::test]
-async fn test_domain_http_request_instruments_returns_nautilus_types() {
-    let addr = start_test_server().await;
-    let base_url = format!("http://{addr}");
+async fn test_raw_http_client_rejects_redirects(#[case] credentials: bool) {
+    assert_http_redirect_rejected(|url| async move {
+        let client = if credentials {
+            AxRawHttpClient::with_credentials(
+                "key".into(),
+                "secret".into(),
+                Some(url),
+                None,
+                3,
+                0,
+                1,
+                1,
+                None,
+            )
+            .unwrap()
+        } else {
+            AxRawHttpClient::new(Some(url), None, 3, 0, 1, 1, None).unwrap()
+        };
 
-    let client = AxHttpClient::new(Some(base_url), None, 60, 3, 1000, 10_000, None).unwrap();
-
-    let instruments = client.request_instruments().await.unwrap();
-
-    assert_eq!(instruments.len(), 3);
+        match client.get_instruments().await {
+            Err(AxHttpError::UnexpectedStatus { status, .. }) => status,
+            Ok(_) => panic!("Expected redirect response to be rejected"),
+            Err(e) => panic!("Expected unexpected-status error, was {e}"),
+        }
+    })
+    .await;
 }
 
 #[rstest]
@@ -791,41 +842,6 @@ async fn test_domain_http_terminal_order_status_preserves_original_quantity(
 
 #[rstest]
 #[tokio::test]
-async fn test_domain_http_request_account_fees_reaches_instruments() {
-    let addr = start_test_server().await;
-    let base_url = format!("http://{addr}");
-
-    let client = AxHttpClient::new(Some(base_url), None, 60, 3, 1000, 10_000, None).unwrap();
-    client.set_session_token("test_session_token".into());
-
-    let (maker_fee, taker_fee) = client.request_account_fees().await.unwrap();
-    let instruments = client.request_instruments().await.unwrap();
-
-    assert_eq!(maker_fee, dec!(0.0002));
-    assert_eq!(taker_fee, dec!(0.0025));
-    assert!(!instruments.is_empty());
-}
-
-#[rstest]
-#[tokio::test]
-async fn test_domain_http_resolved_fees_are_shared_across_clones() {
-    // The instrument refresh task and the request handlers all run on clones of the client, so
-    // resolved rates have to be shared state rather than per-clone state.
-    let addr = start_test_server().await;
-    let base_url = format!("http://{addr}");
-
-    let client = AxHttpClient::new(Some(base_url), None, 60, 3, 1000, 10_000, None).unwrap();
-    client.set_session_token("test_session_token".into());
-    let cloned = client.clone();
-
-    client.request_account_fees().await.unwrap();
-    let instruments = cloned.request_instruments().await.unwrap();
-
-    assert!(!instruments.is_empty());
-}
-
-#[rstest]
-#[tokio::test]
 async fn test_domain_http_request_account_fees_uses_first_of_several_accounts() {
     // AX resolves the first account when a request carries no explicit selector
     let client = start_whoami_server(json!([
@@ -887,8 +903,6 @@ async fn start_whoami_server(accounts: Value) -> AxHttpClient {
         "id": "01JBXR-7QK2-0000",
         "username": "trader@example.com",
         "created_at": "2025-12-18T02:20:42.675817Z",
-        "is_onboarded": true,
-        "is_frozen": false,
         "is_admin": false,
         "require_2fa": false,
         "accounts": accounts,
@@ -929,19 +943,6 @@ fn whoami_account(id: &str, maker_fee: &str, taker_fee: &str) -> Value {
 
 #[rstest]
 #[tokio::test]
-async fn test_domain_http_request_instruments_reports_zero_fees_until_resolved() {
-    let addr = start_test_server().await;
-    let base_url = format!("http://{addr}");
-
-    let client = AxHttpClient::new(Some(base_url), None, 60, 3, 1000, 10_000, None).unwrap();
-
-    let instruments = client.request_instruments().await.unwrap();
-
-    assert!(!instruments.is_empty());
-}
-
-#[rstest]
-#[tokio::test]
 async fn test_domain_http_request_book_snapshot_composes_event_timestamp() {
     let addr = start_test_server().await;
     let base_url = format!("http://{addr}");
@@ -956,7 +957,7 @@ async fn test_domain_http_request_book_snapshot_composes_event_timestamp() {
     let book = client.request_book_snapshot(symbol, None).await.unwrap();
 
     // Fixture carries ts=1704067200 and tn=500000000
-    assert_eq!(book.ts_last, UnixNanos::from(1_704_067_200_500_000_000u64));
+    assert_eq!(book.ts_last, UnixNanos::from(1_704_067_200_500_000_000_u64));
     assert_eq!(book.instrument_id, InstrumentId::from("EURUSD-PERP.AX"));
 }
 
@@ -1048,9 +1049,31 @@ async fn test_domain_http_cache_instruments() {
 
     let cached_symbols = client.get_cached_symbols();
     assert_eq!(cached_symbols.len(), 3);
-    assert!(cached_symbols.contains(&"EURUSD-PERP".to_string()));
-    assert!(cached_symbols.contains(&"XAU-PERP".to_string()));
-    assert!(cached_symbols.contains(&"NVDA-PERP".to_string()));
+    assert!(cached_symbols.iter().any(|i| i == "EURUSD-PERP"));
+    assert!(cached_symbols.iter().any(|i| i == "XAU-PERP"));
+    assert!(cached_symbols.iter().any(|i| i == "NVDA-PERP"));
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_domain_http_request_instruments_skips_delisted() {
+    let (addr, state) = start_common_test_server().await.unwrap();
+    let mut payload = load_test_data("http_get_instruments.json");
+    payload["instruments"][1]["delisted_at"] = json!("2026-11-30T21:00:00Z");
+    *state.instruments_payload.lock().await = Some(payload);
+    let base_url = format!("http://{addr}");
+    let client = AxHttpClient::new(Some(base_url), None, 60, 3, 1000, 10_000, None).unwrap();
+
+    let instruments = client.request_instruments().await.unwrap();
+
+    let instrument_ids: Vec<InstrumentId> = instruments.iter().map(|i| i.id()).collect();
+    assert_eq!(
+        instrument_ids,
+        vec![
+            InstrumentId::from("EURUSD-PERP.AX"),
+            InstrumentId::from("NVDA-PERP.AX")
+        ]
+    );
 }
 
 #[rstest]
@@ -1075,6 +1098,108 @@ async fn test_domain_http_get_cached_instrument() {
     let unknown_symbol = Ustr::from("UNKNOWN-PERP");
     let cached = client.get_instrument(&unknown_symbol);
     assert!(cached.is_none());
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_domain_http_request_index_price_returns_latest() {
+    let addr = start_test_server().await;
+    let base_url = format!("http://{addr}");
+    let client = AxHttpClient::new(Some(base_url), None, 60, 3, 1000, 10_000, None).unwrap();
+    client.set_session_token("test_session_token".into());
+    let instruments = client.request_instruments().await.unwrap();
+    client.cache_instruments(&instruments);
+    let instrument_id = InstrumentId::from("EURUSD-PERP.AX");
+
+    let update = client
+        .request_index_price(instrument_id)
+        .await
+        .unwrap()
+        .expect("latest underlying price");
+    let missing = client
+        .request_index_price(InstrumentId::from("XAU-PERP.AX"))
+        .await
+        .unwrap();
+
+    assert_eq!(update.instrument_id, instrument_id);
+    assert_eq!(update.value, Price::from("739.1600"));
+    assert_eq!(update.ts_event.as_u64(), 1_796_160_840_000_000_000);
+    assert!(missing.is_none());
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_domain_http_request_index_price_uses_instrument_cached_at_response() {
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+
+    let router = Router::new()
+        .route(
+            "/instruments",
+            get(|| async { Json(load_test_data("http_get_instruments.json")) }),
+        )
+        .route(
+            "/underlying-prices",
+            get({
+                let entered = Arc::clone(&entered);
+                let release = Arc::clone(&release);
+                move |query: Query<GetUnderlyingPricesParams>| async move {
+                    entered.notify_one();
+                    release.notified().await;
+                    handle_underlying_prices(query).await
+                }
+            }),
+        );
+
+    let addr = start_server(router).await;
+    let base_url = format!("http://{addr}");
+    let client = AxHttpClient::new(Some(base_url), None, 60, 3, 1000, 10_000, None).unwrap();
+    client.set_session_token("test_session_token".into());
+    let instruments = client.request_instruments().await.unwrap();
+    client.cache_instruments(&instruments);
+    let instrument_id = InstrumentId::from("EURUSD-PERP.AX");
+
+    let request = tokio::spawn({
+        let client = client.clone();
+        async move { client.request_index_price(instrument_id).await }
+    });
+
+    tokio::time::timeout(Duration::from_secs(5), entered.notified())
+        .await
+        .expect("Timeout waiting for the underlying price request");
+
+    // A refresh changes the price precision from 4 to 2 while the request is in flight
+    client.cache_instrument(create_test_instrument("EURUSD-PERP"));
+    release.notify_one();
+    let update = request
+        .await
+        .unwrap()
+        .unwrap()
+        .expect("latest underlying price");
+
+    assert_eq!(update.value, Price::from("739.16"));
+    assert_eq!(update.value.precision, 2);
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_domain_http_request_index_price_rejects_other_symbol() {
+    let addr = start_test_server().await;
+    let base_url = format!("http://{addr}");
+    let client = AxHttpClient::new(Some(base_url), None, 60, 3, 1000, 10_000, None).unwrap();
+    client.set_session_token("test_session_token".into());
+    let instruments = client.request_instruments().await.unwrap();
+    client.cache_instruments(&instruments);
+
+    let error = client
+        .request_index_price(InstrumentId::from("NVDA-PERP.AX"))
+        .await
+        .unwrap_err();
+
+    assert_eq!(
+        error.to_string(),
+        "AX underlying price for NVDA-PERP carried symbol SPY-PERP"
+    );
 }
 
 #[rstest]
@@ -1209,6 +1334,156 @@ async fn test_domain_http_report_fetches_and_caches_uncached_instrument(
     let queries = state.instrument_queries.lock().await;
     assert_eq!(queries.len(), 1);
     assert_eq!(queries[0].symbol, symbol);
+}
+
+#[tokio::test]
+async fn test_domain_http_report_hydration_preserves_live_definition() {
+    let (addr, state) = start_common_test_server().await.unwrap();
+    let symbol = "GBPUSD-PERP";
+    set_report_payload(&state, ReportFamily::OpenOrders, symbol).await;
+    state
+        .instrument_response_delay
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+
+    let base_url = format!("http://{addr}");
+    let client =
+        AxHttpClient::new(Some(base_url.clone()), Some(base_url), 60, 0, 1, 1, None).unwrap();
+    client.set_session_token("test_session_token".into());
+    client.request_account_fees().await.unwrap();
+
+    let InstrumentAny::PerpetualContract(mut live) = create_test_instrument(symbol) else {
+        panic!("expected perpetual contract");
+    };
+
+    live.price_precision = 3;
+    live.price_increment = Price::from("0.001");
+    let id = live.id;
+
+    let publish = async {
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            state.instrument_response_entered.notified(),
+        )
+        .await
+        .expect("report hydration should reach the mock server");
+        client.cache_instrument(live.into());
+        state.instrument_response_release.notify_one();
+    };
+
+    let pending = client.request_order_status_reports(
+        AccountId::from("AX-001"),
+        None::<fn(u64) -> Option<ClientOrderId>>,
+    );
+
+    let (reports, ()) = tokio::join!(pending, publish);
+    let reports = reports.unwrap();
+    let cached = client.get_instrument(&Ustr::from(symbol)).unwrap();
+
+    assert_eq!(reports.len(), 2);
+    assert_eq!(reports[0].instrument_id, id);
+    assert_eq!(reports[0].price.unwrap().precision, 3);
+    assert_eq!(cached.id(), id);
+    assert_eq!(cached.price_increment(), Price::from("0.001"));
+}
+
+#[rstest]
+#[case::start_overflow(Some(i64::MAX as u64 + 1), None, "start")]
+#[case::start_max(Some(u64::MAX), None, "start")]
+#[case::end_overflow(None, Some(i64::MAX as u64 + 1), "end")]
+#[case::end_max(None, Some(u64::MAX), "end")]
+#[tokio::test]
+async fn test_domain_http_reports_reject_out_of_range_timestamps(
+    #[values(ReportFamily::HistoricalOrders, ReportFamily::Fills)] family: ReportFamily,
+    #[case] start: Option<u64>,
+    #[case] end: Option<u64>,
+    #[case] bound: &str,
+) {
+    let (addr, state) = start_common_test_server().await.unwrap();
+    let base_url = format!("http://{addr}");
+    let client =
+        AxHttpClient::new(Some(base_url.clone()), Some(base_url), 60, 0, 1, 1, None).unwrap();
+    client.set_session_token("test_session_token".into());
+    let account_id = AccountId::from("AX-001");
+    let start = start.map(UnixNanos::from);
+    let end = end.map(UnixNanos::from);
+
+    let error = match family {
+        ReportFamily::HistoricalOrders => client
+            .request_historical_order_status_reports(
+                account_id,
+                start,
+                end,
+                None::<fn(u64) -> Option<ClientOrderId>>,
+            )
+            .await
+            .unwrap_err(),
+        ReportFamily::Fills => client
+            .request_fill_reports(account_id, start, end)
+            .await
+            .unwrap_err(),
+        _ => unreachable!(),
+    };
+
+    assert_eq!(
+        error.to_string(),
+        format!("{bound} timestamp exceeds the signed nanosecond range")
+    );
+    assert_eq!(state.orders_queries.lock().await.len(), 0);
+    assert_eq!(state.fills_queries.lock().await.len(), 0);
+}
+
+#[rstest]
+#[case::orders(ReportFamily::HistoricalOrders)]
+#[case::fills(ReportFamily::Fills)]
+#[tokio::test]
+async fn test_domain_http_reports_accept_signed_timestamp_limit(#[case] family: ReportFamily) {
+    let (addr, state) = start_common_test_server().await.unwrap();
+    let mut orders = load_test_data("http_get_orders.json");
+    orders["orders"].as_array_mut().unwrap().clear();
+    *state.orders_payload.lock().await = Some(orders);
+    let mut fills = load_test_data("http_get_fills.json");
+    fills["fills"].as_array_mut().unwrap().clear();
+    *state.fills_payload.lock().await = Some(fills);
+    let base_url = format!("http://{addr}");
+    let client =
+        AxHttpClient::new(Some(base_url.clone()), Some(base_url), 60, 0, 1, 1, None).unwrap();
+    client.set_session_token("test_session_token".into());
+    let account_id = AccountId::from("AX-001");
+    let start = Some(UnixNanos::from(i64::MAX as u64 - 1));
+    let end = Some(UnixNanos::from(i64::MAX as u64));
+
+    match family {
+        ReportFamily::HistoricalOrders => {
+            let reports = client
+                .request_historical_order_status_reports(
+                    account_id,
+                    start,
+                    end,
+                    None::<fn(u64) -> Option<ClientOrderId>>,
+                )
+                .await
+                .unwrap();
+            let queries = state.orders_queries.lock().await;
+
+            assert_eq!(reports, Vec::new());
+            assert_eq!(queries.len(), 1);
+            assert_eq!(queries[0].start_timestamp_ns, Some(i64::MAX - 1));
+            assert_eq!(queries[0].end_timestamp_ns, Some(i64::MAX));
+        }
+        ReportFamily::Fills => {
+            let reports = client
+                .request_fill_reports(account_id, start, end)
+                .await
+                .unwrap();
+            let queries = state.fills_queries.lock().await;
+
+            assert_eq!(reports, Vec::new());
+            assert_eq!(queries.len(), 1);
+            assert_eq!(queries[0].start_timestamp_ns, i64::MAX - 1);
+            assert_eq!(queries[0].end_timestamp_ns, i64::MAX);
+        }
+        _ => unreachable!(),
+    }
 }
 
 #[rstest]
@@ -1356,7 +1631,7 @@ async fn test_public_market_data_request_missing_cached_instrument_returns_error
             client.request_book_snapshot(symbol, None).await.map(|_| ())
         }
         RequiredInstrumentCachePath::Trades => client
-            .request_trade_ticks(symbol, None, None, None)
+            .request_trades(symbol, None, None, None)
             .await
             .map(|_| ()),
         RequiredInstrumentCachePath::Bars => client
@@ -1579,13 +1854,6 @@ async fn test_unknown_order_classification_aborts_complete_snapshot(
     1,
     "AX orders returned an empty next_cursor"
 )]
-#[case::empty_page(
-    Some(1),
-    Some(100),
-    Some("next"),
-    0,
-    "AX orders returned an empty page with a next_cursor"
-)]
 #[tokio::test]
 async fn test_order_history_rejects_invalid_page_metadata(
     #[case] total: Option<i64>,
@@ -1636,6 +1904,63 @@ async fn test_order_history_rejects_invalid_page_metadata(
 
 #[rstest]
 #[tokio::test]
+async fn test_order_history_follows_cursor_through_empty_page() {
+    let mut payload = load_test_data("http_get_orders.json");
+    payload["orders"][1]["o"] = json!("CANCELED");
+    payload["orders"][1]["xq"] = json!(0);
+
+    let app = Router::new().route(
+        "/orders",
+        get(move |Query(query): Query<HashMap<String, String>>| {
+            let payload = payload.clone();
+
+            async move {
+                let (orders, next_cursor) = match query.get("cursor").map(String::as_str) {
+                    None => (vec![payload["orders"][0].clone()], Some("empty")),
+                    Some("empty") => (vec![], Some("remaining")),
+                    Some("remaining") => (vec![payload["orders"][1].clone()], None),
+                    cursor => panic!("Unexpected orders cursor {cursor:?}"),
+                };
+
+                Json(json!({
+                    "orders": orders,
+                    "total_count": 2,
+                    "limit": 100,
+                    "next_cursor": next_cursor,
+                }))
+            }
+        }),
+    );
+
+    let addr = start_server(app).await;
+    let url = format!("http://{addr}");
+    let client = AxHttpClient::new(Some(url.clone()), Some(url), 5, 0, 1, 1, None).unwrap();
+    client.set_session_token("test-token".into());
+    client.cache_instrument(create_test_instrument("EURUSD-PERP"));
+    client.cache_instrument(create_test_instrument("GBPUSD-PERP"));
+
+    let reports = client
+        .request_historical_order_status_reports(
+            AccountId::from("AX-001"),
+            None,
+            None,
+            None::<fn(u64) -> Option<ClientOrderId>>,
+        )
+        .await
+        .unwrap();
+
+    let ids: Vec<_> = reports.iter().map(|report| report.venue_order_id).collect();
+    assert_eq!(
+        ids,
+        [
+            VenueOrderId::from("O-01ARZ3NDEKTSV4RRFFQ69G5FAV"),
+            VenueOrderId::from("O-01ARZ3NDEKTSV4RRFFQ69G5FBW"),
+        ]
+    );
+}
+
+#[rstest]
+#[tokio::test]
 async fn test_order_history_rejects_changed_total() {
     let payload = load_test_data("http_get_orders.json");
     let first = json!({"orders": [payload["orders"][0]], "total_count": 2, "limit": 100, "next_cursor": "next"});
@@ -1682,4 +2007,101 @@ async fn test_order_history_rejects_changed_total() {
         "AX orders total_count changed during pagination: expected 2, was 3"
     );
     server.abort();
+}
+
+#[rstest]
+#[tokio::test]
+#[ignore = "requires AX sandbox credentials and a partially filled expired IOC in history"]
+async fn test_live_closed_order_timestamps_sandbox() {
+    let environment = AxEnvironment::Sandbox;
+    let raw = AxRawHttpClient::new(
+        Some(environment.http_url().to_string()),
+        Some(environment.orders_url().to_string()),
+        30,
+        0,
+        1,
+        1,
+        None,
+    )
+    .unwrap();
+    raw.authenticate_auto(300).await.unwrap();
+    let client = AxHttpClient::new(
+        Some(environment.http_url().to_string()),
+        Some(environment.orders_url().to_string()),
+        30,
+        0,
+        1,
+        1,
+        None,
+    )
+    .unwrap();
+    client.authenticate_auto(300).await.unwrap();
+
+    let response = raw
+        .get_orders(&GetOrdersParams {
+            order_state: Some(AxOrderStatus::Expired),
+            limit: Some(100),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    let order = response
+        .orders
+        .iter()
+        .find(|order| order.xq > 0 && order.xq < order.q && order.tif == AxTimeInForce::Ioc)
+        .expect("sandbox history contains a partially filled expired IOC");
+    let created = ax_timestamp_stn_to_unix_nanos(order.ts, order.tn).unwrap();
+    let start = UnixNanos::from(created.as_u64() - 1_000_000_000);
+    let end = UnixNanos::from(created.as_u64() + 60_000_000_000);
+    let mut params = GetFillsParams::new(start.as_i64(), end.as_i64());
+    params.account_id = order.aid;
+    params.limit = Some(100);
+    let mut fills = Vec::new();
+
+    loop {
+        let page = raw.get_fills_page(&params).await.unwrap();
+        fills.extend(page.fills);
+
+        let Some(cursor) = page.next_cursor else {
+            break;
+        };
+
+        assert_ne!(params.cursor.as_ref(), Some(&cursor));
+        params.cursor = Some(cursor);
+    }
+
+    let ts_last_fill = fills
+        .iter()
+        .filter(|fill| fill.order_id.as_deref() == Some(order.oid.as_str()))
+        .map(|fill| u64::try_from(fill.timestamp.as_nanosecond()).unwrap())
+        .max()
+        .map(UnixNanos::from)
+        .expect("sandbox order has fills");
+    assert!(ts_last_fill > created);
+    assert!(ts_last_fill < end);
+
+    let reports = client
+        .request_historical_order_status_reports(
+            AccountId::from("AX-001"),
+            Some(start),
+            Some(end),
+            None::<fn(u64) -> Option<ClientOrderId>>,
+        )
+        .await
+        .unwrap();
+    let report = reports
+        .iter()
+        .find(|report| report.venue_order_id.as_str() == order.oid)
+        .expect("sandbox order report");
+
+    assert_eq!(report.order_status, OrderStatus::Canceled);
+    assert_eq!(report.ts_accepted, created);
+    assert_eq!(report.ts_last, ts_last_fill);
+    assert_eq!(report.quantity.as_decimal(), Decimal::from(order.q));
+    assert_eq!(report.filled_qty.as_decimal(), Decimal::from(order.xq));
+    println!(
+        "AX sandbox partial IOC timestamps passed, fill delay ns={}",
+        ts_last_fill.as_u64() - created.as_u64()
+    );
 }

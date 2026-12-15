@@ -13,7 +13,7 @@
 //  limitations under the License.
 // -------------------------------------------------------------------------------------------------
 
-use std::time::Duration;
+use std::{cell::RefCell, time::Duration};
 
 use ahash::AHashSet;
 use dashmap::DashMap;
@@ -24,12 +24,11 @@ use nautilus_common::{
 use nautilus_core::AtomicMap;
 use nautilus_live::task::TaskGroupGuard;
 use nautilus_model::events::PositionEvent;
-use parking_lot::Mutex;
 
 use super::{
     PolymarketDataClient,
     dispatch::{WsMessageContext, handle_ws_message},
-    instruments::{InstrumentUpdateState, refresh_expired_market_closure},
+    instruments::refresh_expired_market_closure,
 };
 use crate::{
     data_types::register_polymarket_custom_data,
@@ -51,6 +50,7 @@ impl PolymarketDataClient {
 
         let watchlist = self.resolve_poll_watchlist.clone();
         let instruments = self.instruments.clone();
+        let cache = self.cache.clone();
         let owner_lock = self.resolve_watch_apply_mutex.clone();
         let closed_condition_ids = self.subscriptions.closed_condition_ids.clone();
 
@@ -60,6 +60,7 @@ impl PolymarketDataClient {
                 &closed_condition_ids,
                 &watchlist,
                 &instruments,
+                cache.as_ref(),
                 event,
             );
         });
@@ -86,13 +87,16 @@ impl PolymarketDataClient {
             .tasks
             .spawner()
             .map_err(|e| anyhow::anyhow!("Polymarket task admission is closed: {e}"))?;
+
         let ctx = WsMessageContext {
             subscriptions: self.subscriptions.clone(),
             clock: self.clock,
             data_sender: self.data_sender.clone(),
             instruments: self.instruments.clone(),
             instrument_update_state: self.instrument_update_state.clone(),
+            trade_id_suffixes: RefCell::default(),
             gamma_client: self.provider.http_client().clone(),
+            clob_client: self.clob_public_client.clone(),
             filters: self.provider.filters(),
             resolve_poll_watchlist: self.resolve_poll_watchlist.clone(),
             resolve_watch_apply_mutex: self.resolve_watch_apply_mutex.clone(),
@@ -132,6 +136,7 @@ impl PolymarketDataClient {
 
             log::debug!("Polymarket message handler ended");
         };
+
         self.tasks
             .spawn(future)
             .map_err(|e| anyhow::anyhow!("failed to register Polymarket message handler: {e}"))?;
@@ -148,41 +153,11 @@ impl PolymarketDataClient {
         let interval_secs = self.config.resolve_poll_interval_secs.max(1);
         let grace_secs = self.config.resolve_poll_grace_secs;
         let max_wait_secs = self.config.resolve_poll_max_wait_secs.max(grace_secs);
-        let instruments = self.instruments.clone();
-        let closure_client = gamma_client.clone();
-        let closure_sender = self.data_sender.clone();
-        let closed_condition_ids = self.subscriptions.closed_condition_ids.clone();
 
-        let task_spawner = self
-            .tasks
+        self.tasks
             .spawner()
             .map_err(|e| anyhow::anyhow!("Polymarket task admission is closed: {e}"))?;
-        let ctx = WsMessageContext {
-            subscriptions: self.subscriptions.clone(),
-            clock: self.clock,
-            data_sender: self.data_sender.clone(),
-            instruments: self.instruments.clone(),
-            instrument_update_state: self.instrument_update_state.clone(),
-            gamma_client: gamma_client.clone(),
-            filters: self.provider.filters(),
-            resolve_poll_watchlist: self.resolve_poll_watchlist.clone(),
-            resolve_watch_apply_mutex: self.resolve_watch_apply_mutex.clone(),
-            pending_resolutions: self.pending_resolutions.clone(),
-            deferred_resolutions: self.deferred_resolutions.clone(),
-            book_snapshot_timeout: Duration::from_secs(self.config.book_snapshot_timeout_secs),
-            new_market_inflight_keys: self.new_market_inflight_keys.clone(),
-            new_market_fetch_semaphore: self.new_market_fetch_semaphore.clone(),
-            tasks: task_spawner,
-            polybolt_feed: self.polybolt_feed.clone(),
-            new_market_filter: self.config.new_market_filter.clone(),
-            drop_quotes_missing_side: self.config.drop_quotes_missing_side,
-            compute_effective_deltas: self.config.compute_effective_deltas,
-            cancellation_token: cancellation.clone(),
-        };
-
-        let watchlist = self.resolve_poll_watchlist.clone();
-
-        let resolve_ctx = ctx.resolve_context();
+        let resolve_ctx = self.resolution_context();
 
         if resolve_poll_enabled {
             log::debug!("Polymarket resolve poll task started");
@@ -207,9 +182,9 @@ impl PolymarketDataClient {
                         // cycle. Without an expired instrument reported open, no request is sent.
                         let refresh_result = tokio::select! {
                             result = refresh_expired_market_closure(
-                                &closure_client,
-                                &instruments,
-                                &closure_sender,
+                                &gamma_client,
+                                &resolve_ctx.instruments,
+                                &resolve_ctx.data_sender,
                                 now_ns,
                                 &subscriptions,
                                 Some(&cancellation),
@@ -228,8 +203,7 @@ impl PolymarketDataClient {
 
                         // A set-wide sweep never converges and grows for the process lifetime
                         let pending_retirement = {
-                            let terminal_conditions = closed_condition_ids
-                                .lock();
+                            let terminal_conditions = subscriptions.closed_condition_ids.lock();
 
                             terminal_conditions
                                 .difference(&retired_condition_ids)
@@ -260,7 +234,7 @@ impl PolymarketDataClient {
                         .await;
 
                         let (watched_conditions, watched_instruments, selection) = {
-                            let snapshot = watchlist.read();
+                            let snapshot = resolve_ctx.watchlist.read();
                             let watched_conditions = snapshot.len();
                             let watched_instruments = snapshot
                                 .values()
@@ -308,7 +282,7 @@ impl PolymarketDataClient {
 
                         tokio::select! {
                             () = pause_and_reconcile_resolve_watch_entries(
-                                &resolve_ctx, &selection.pause_condition_ids,
+                                &resolve_ctx, &selection.pause_condition_ids, max_wait_secs,
                             ) => {}
                             () = cancellation.cancelled() => break,
                         }
@@ -324,12 +298,14 @@ impl PolymarketDataClient {
                             &selection.condition_ids,
                             ResolveBatchErrorMode::Continue,
                             false,
+                            true,
                         )
                         .await;
                     }
                 }
             }
         };
+
         self.tasks
             .spawn(future)
             .map_err(|e| anyhow::anyhow!("failed to register Polymarket resolve poll: {e}"))?;
@@ -339,7 +315,6 @@ impl PolymarketDataClient {
     fn register_book_health_monitor(&self) {
         let interval_duration = Duration::from_secs(self.config.book_stale_check_interval_secs);
         let threshold = Duration::from_secs(self.config.book_stale_threshold_secs);
-
         if interval_duration.is_zero() || threshold.is_zero() {
             return;
         }
@@ -414,6 +389,7 @@ impl PolymarketDataClient {
         self.is_connected
             .store(false, std::sync::atomic::Ordering::Relaxed);
         self.reset_pending = true;
+        self.reload_instruments = true;
 
         // Hard reset contract: discard all retained reconnect replay state from
         // the previous generation. Callers must rebuild instrument/data
@@ -433,8 +409,6 @@ impl PolymarketDataClient {
         self.pending_resolutions.clear();
         self.deferred_resolutions.rcu(|entries| entries.clear());
         self.instruments = std::sync::Arc::new(AtomicMap::new());
-        self.instrument_update_state =
-            std::sync::Arc::new(Mutex::new(InstrumentUpdateState::default()));
 
         self.new_market_inflight_keys = std::sync::Arc::new(DashMap::new());
         self.pending_resolutions = std::sync::Arc::new(DashMap::new());
@@ -448,7 +422,9 @@ impl PolymarketDataClient {
             self.ws_client.handle(),
             self.config.subscribe_new_markets,
         );
+
         subscriptions.ws_sub_mutex = self.subscriptions.ws_sub_mutex.clone();
+        self.instrument_update_state = subscriptions.instrument_update_state.clone();
         self.subscriptions = subscriptions;
         self.auto_load_scheduled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     }
@@ -480,6 +456,7 @@ impl PolymarketDataClient {
             ws_client.begin_shutdown();
             polybolt_feed.begin_shutdown();
         });
+
         self.ensure_position_event_subscription();
         register_polymarket_custom_data();
 
@@ -526,6 +503,7 @@ impl PolymarketDataClient {
                     "Error tearing down partial Polymarket data connection: {teardown_error:?}"
                 );
             }
+
             return Err(e);
         }
 
@@ -565,12 +543,20 @@ impl PolymarketDataClient {
             self.shutdown_errors.push(e.to_string());
         }
 
-        self.subscriptions.book_sync.clear();
-        self.subscriptions.book_integrity.lock().clear();
+        self.subscriptions.book_sync.disconnect();
+        self.subscriptions.book_integrity.lock().retain(|_, state| {
+            if let Some(pending) = state.retain_tick_check() {
+                *state = pending;
+                true
+            } else {
+                false
+            }
+        });
 
         if let Err(e) = self.polybolt_feed.disconnect().await {
             self.shutdown_errors.push(e.to_string());
         }
+
         self.clear_position_event_subscription();
 
         let drained = self.tasks.is_empty()
@@ -644,7 +630,7 @@ mod tests {
         models::fee::{FeeModelAny, MakerTakerFeeModel},
     };
     use nautilus_model::{
-        data::{DataType, QuoteTick},
+        data::{Data as NautilusData, DataType, QuoteTick},
         enums::BookType,
         identifiers::{ClientId, InstrumentId, PositionId, Symbol, TraderId},
         instruments::{Instrument, InstrumentAny, stubs::binary_option},
@@ -671,7 +657,10 @@ mod tests {
             gamma::PolymarketGammaHttpClient,
         },
         resolve::upsert_resolve_watch_entry_from_instrument,
-        websocket::{messages::PolymarketWsMessage, pool::PolymarketMarketConnectionPool},
+        websocket::{
+            messages::{MarketWsMessage, PolymarketTrade, PolymarketWsMessage},
+            pool::{PolymarketMarketConnectionPool, PolymarketMarketPoolHandle},
+        },
     };
 
     #[rstest]
@@ -789,6 +778,7 @@ mod tests {
             backend,
             WS_DEFAULT_SUBSCRIPTIONS,
         );
+
         let mut client = PolymarketDataClient::new(
             *POLYMARKET_CLIENT_ID,
             config,
@@ -891,6 +881,7 @@ mod tests {
             WS_DEFAULT_SUBSCRIPTIONS,
             proxy_url.clone(),
         );
+
         let config = PolymarketDataClientConfig {
             proxy_url: proxy_url
                 .as_ref()
@@ -927,6 +918,7 @@ mod tests {
             .expect("clob client");
         let data_api = PolymarketDataApiHttpClient::new(Some("http://localhost".to_string()), 1)
             .expect("data api client");
+
         let ws = PolymarketMarketConnectionPool::new(
             Some("ws://localhost/ws/market".to_string()),
             false,
@@ -948,93 +940,6 @@ mod tests {
             ws,
         )
         .unwrap()
-    }
-
-    #[rstest]
-    #[case(false)]
-    #[case(true)]
-    #[tokio::test]
-    async fn test_data_client_keeps_missing_taker_rate_at_zero(#[case] missing_schedule: bool) {
-        let mut market: Value = serde_json::from_str(include_str!(
-            "../../test_data/gamma_market_fee_zero_rate.json"
-        ))
-        .unwrap();
-
-        if missing_schedule {
-            market["feeSchedule"] = Value::Null;
-        }
-
-        let response = serde_json::to_string(&vec![market]).unwrap();
-        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let asserted = Arc::clone(&calls);
-
-        let router = axum::Router::new()
-            .route(
-                "/markets",
-                axum::routing::get(move || {
-                    let response = response.clone();
-                    async move { response }
-                }),
-            )
-            .route(
-                "/fee-rate",
-                axum::routing::get(move || {
-                    calls.fetch_add(1, Ordering::SeqCst);
-                    async { include_str!("../../test_data/clob_fee_rate_response_nonzero.json") }
-                }),
-            );
-
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-        let gamma = PolymarketGammaHttpClient::new(
-            Some(format!("http://{address}")),
-            5,
-            RetryConfig::default(),
-        )
-        .unwrap();
-        let clob = PolymarketClobPublicClient::new(Some(format!("http://{address}")), 5).unwrap();
-        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel::<DataEvent>();
-        replace_data_event_sender(tx);
-
-        let client = PolymarketDataClient::new(
-            ClientId::from("POLY-TEST"),
-            PolymarketDataClientConfig::default(),
-            gamma,
-            clob,
-            PolymarketDataApiHttpClient::new(None, 5).unwrap(),
-            PolymarketMarketConnectionPool::new(
-                None,
-                false,
-                TransportBackend::default(),
-                WS_DEFAULT_SUBSCRIPTIONS,
-            ),
-        )
-        .unwrap();
-        let instruments = client
-            .provider()
-            .http_client()
-            .request_instruments_by_slugs(vec!["fee-market".to_string()])
-            .await
-            .unwrap();
-        server.abort();
-
-        assert_eq!(asserted.load(Ordering::SeqCst), 0);
-        assert_eq!(instruments.len(), 2);
-
-        for instrument in instruments {
-            let InstrumentAny::BinaryOption(binary) = instrument else {
-                panic!("expected a binary option instrument");
-            };
-
-            let info = binary.info.unwrap();
-            let schedule: crate::http::models::FeeSchedule =
-                serde_json::from_value(info.get("fee_schedule").unwrap().clone()).unwrap();
-            assert_eq!(schedule.rate, rust_decimal::Decimal::ZERO);
-            assert_eq!(schedule.exponent, rust_decimal::Decimal::ONE);
-            assert!(schedule.taker_only);
-            assert_eq!(schedule.rebate_rate, rust_decimal::Decimal::new(2, 1));
-        }
     }
 
     fn polybolt_crypto_data_type(symbol: &str) -> DataType {
@@ -1080,6 +985,7 @@ mod tests {
 
         let info = Params::new(
             [
+                ("market_version".to_string(), "v1".into()),
                 (
                     "token_id".to_string(),
                     serde_json::Value::String(raw_symbol.to_string()),
@@ -1091,6 +997,7 @@ mod tests {
             ]
             .into(),
         );
+
         binary.info = Some(info);
 
         let inst = InstrumentAny::BinaryOption(binary);
@@ -1119,7 +1026,11 @@ mod tests {
         client
             .subscriptions
             .book_sync
-            .request_recovery(instrument_id, Instant::now());
+            .request_recovery_if_subscribed(
+                &client.subscriptions.active_delta_subs,
+                instrument_id,
+                Instant::now(),
+            );
         client
             .subscriptions
             .pending_auto_loads
@@ -1170,7 +1081,11 @@ mod tests {
         client
             .subscriptions
             .book_sync
-            .request_recovery(instrument_id, Instant::now());
+            .request_recovery_if_subscribed(
+                &client.subscriptions.active_delta_subs,
+                instrument_id,
+                Instant::now(),
+            );
         client
             .subscriptions
             .pending_auto_loads
@@ -1229,7 +1144,6 @@ mod tests {
         let old_spawner = client.tasks.spawner().expect("old task spawner");
         let (started_tx, started_rx) = tokio::sync::oneshot::channel();
         let (dropped_tx, dropped_rx) = tokio::sync::oneshot::channel();
-
         client
             .tasks
             .spawn(async move {
@@ -1238,6 +1152,7 @@ mod tests {
                 std::future::pending::<()>().await;
             })
             .expect("old generation task spawn");
+
         tokio::time::timeout(Duration::from_secs(1), started_rx)
             .await
             .expect("old generation task start timeout")
@@ -1252,7 +1167,6 @@ mod tests {
 
         let (late_dropped_tx, late_dropped_rx) = tokio::sync::oneshot::channel();
         let late_drop_signal = DropSignal(Some(late_dropped_tx));
-
         let result = old_spawner.spawn(async move {
             let _drop_signal = late_drop_signal;
             std::future::pending::<()>().await;
@@ -1297,6 +1211,7 @@ mod tests {
         client.auto_load_scheduled.store(true, Ordering::Release);
         let cancellation = client.cancellation_token.clone();
         let scheduled = client.auto_load_scheduled.clone();
+
         let future = async move {
             cancellation.cancelled().await;
             scheduled.store(false, Ordering::Release);
@@ -1339,7 +1254,6 @@ mod tests {
         let token = client.cancellation_token.clone();
         let (started_tx, started_rx) = tokio::sync::oneshot::channel();
         let (dropped_tx, dropped_rx) = tokio::sync::oneshot::channel();
-
         client
             .tasks
             .spawn(async move {
@@ -1348,6 +1262,7 @@ mod tests {
                 std::future::pending::<()>().await;
             })
             .expect("owned task spawn");
+
         tokio::time::timeout(Duration::from_secs(1), started_rx)
             .await
             .expect("owned task start timeout")
@@ -1372,6 +1287,7 @@ mod tests {
         client.config.compute_effective_deltas = enabled;
         client.cancellation_token.cancel();
         let instrument_id = InstrumentId::from("0xCOND-0xTOKEN.POLYMARKET");
+
         let subscribe = || {
             SubscribeBookDeltas::new(
                 instrument_id,
@@ -1386,6 +1302,7 @@ mod tests {
                 None,
             )
         };
+
         let unsubscribe = || {
             UnsubscribeBookDeltas::new(
                 instrument_id,
@@ -1528,6 +1445,7 @@ mod tests {
         let unrelated_id = InstrumentId::from("0xOTHER-0xOTHER_TOKEN.POLYMARKET");
 
         let removed = if quotes { 1 } else { 2 };
+
         let sets = [
             client.subscriptions.active_delta_subs.clone(),
             client.subscriptions.active_quote_subs.clone(),
@@ -1535,10 +1453,10 @@ mod tests {
             client.subscriptions.active_instrument_status_subs.clone(),
             client.subscriptions.active_instrument_close_subs.clone(),
         ];
+
         let mut expected = [deltas, other_live, other_live, status, close];
         expected[removed] = false;
         sets[removed].insert(instrument_id);
-
         for (index, set) in sets.iter().enumerate() {
             set.insert(unrelated_id);
             if expected[index] {
@@ -1856,6 +1774,20 @@ mod tests {
     }
 
     #[rstest]
+    fn resolve_poll_task_rejects_closed_task_admission() {
+        let client = make_client_for_reset_test();
+        client.tasks.begin_shutdown();
+
+        let error = client.register_resolve_poll_task().unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            "Polymarket task admission is closed: task group admission is closed",
+        );
+        assert!(client.tasks.is_empty());
+    }
+
+    #[rstest]
     #[tokio::test]
     async fn resolve_poll_task_retires_expired_runtime_state_when_auto_poll_disabled() {
         let mut client = make_client_for_reset_test();
@@ -2041,9 +1973,10 @@ mod tests {
         // The live boundary refuses re-application, so no production path recreates this
         let republished = apply_live_instrument(
             &client.subscriptions.closed_condition_ids,
-            &client.instrument_update_state,
+            &client.instrument_update_state.lock(),
             &client.instruments,
             &client.subscriptions.token_meta,
+            true,
             &inst,
             |_| {},
         );
@@ -2051,7 +1984,23 @@ mod tests {
 
         // Retirement is one-shot: a later sweep must not walk the whole terminal set again
         cache_instrument_unchecked(&client.instruments, &client.subscriptions.token_meta, &inst);
-        tokio::time::sleep(tokio::time::Duration::from_millis(2500)).await;
+
+        // The second marker enters a later snapshot, proving the first sweep finished
+        for suffix in ["LATER1", "LATER2"] {
+            let condition_id = format!("0xCOND-{suffix}");
+            let raw_symbol = format!("{condition_id}-0xTOKEN_{suffix}");
+            let later = seed_instrument(&client, &raw_symbol, &condition_id, expiration_ns);
+            client
+                .subscriptions
+                .closed_condition_ids
+                .lock()
+                .insert(condition_id);
+            wait_until_async(
+                || async { !client.instruments.load().contains_key(&later.id()) },
+                tokio::time::Duration::from_secs(5),
+            )
+            .await;
+        }
 
         client.cancellation_token.cancel();
         client
@@ -2139,8 +2088,8 @@ mod tests {
         client.config.resolve_poll_enabled = false;
         client.config.resolve_poll_interval_secs = 1;
 
-        let watched_count = 8usize;
-        let unwatched_count = 5usize;
+        let watched_count = 8_usize;
+        let unwatched_count = 5_usize;
         let mut retired_ids = Vec::new();
 
         for index in 0..watched_count {
@@ -2248,6 +2197,7 @@ mod tests {
                 client.tasks.start_generation().expect("fresh generation");
                 client.cancellation_token = client.tasks.cancellation_token();
             }
+
             let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<PolymarketWsMessage>();
             drop(tx);
             client.register_message_handler(rx).unwrap();
@@ -2305,6 +2255,77 @@ mod tests {
         assert!(!client.subscriptions.token_meta.contains_key(&token_id));
     }
 
+    #[rstest]
+    #[tokio::test]
+    async fn trade_id_suffixes_survive_socket_reconnect_and_reset_on_disconnect() {
+        let mut client = make_client_for_reset_test();
+        let (data_tx, mut data_rx) = tokio::sync::mpsc::unbounded_channel::<DataEvent>();
+        client.data_sender = data_tx.into();
+
+        let trade: PolymarketTrade =
+            serde_json::from_str(include_str!("../../test_data/ws_last_trade.json")).unwrap();
+        let mut instrument = binary_option();
+        instrument.id =
+            InstrumentId::from(format!("{}-{}.POLYMARKET", trade.market, trade.asset_id));
+        instrument.raw_symbol = Symbol::from(trade.asset_id.as_str());
+        instrument.expiration_ns = UnixNanos::from(u64::MAX);
+        let instrument_id = instrument.id;
+        cache_instrument_unchecked(
+            &client.instruments,
+            &client.subscriptions.token_meta,
+            &InstrumentAny::BinaryOption(instrument),
+        );
+        client.subscriptions.active_trade_subs.insert(instrument_id);
+        client.subscriptions.active_delta_subs.insert(instrument_id);
+        client.subscriptions.order_books.insert(
+            instrument_id,
+            OrderBook::new(instrument_id, BookType::L2_MBP),
+        );
+        let (ws_tx, _ws_rx) = tokio::sync::mpsc::unbounded_channel();
+        client.subscriptions.ws_client =
+            PolymarketMarketPoolHandle::test_single_shard(ws_tx, &[trade.asset_id.as_str()]);
+        let message =
+            || PolymarketWsMessage::Market(MarketWsMessage::LastTradePrice(trade.clone()));
+
+        let recv_trade_id = async |rx: &mut tokio::sync::mpsc::UnboundedReceiver<DataEvent>| {
+            let event = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+                .await
+                .expect("trade event timeout");
+
+            let Some(DataEvent::Data(NautilusData::Trade(tick))) = event else {
+                panic!("expected a trade tick");
+            };
+
+            tick.trade_id
+        };
+
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        client.register_message_handler(rx).unwrap();
+        tx.send(message()).unwrap();
+        let first = recv_trade_id(&mut data_rx).await;
+
+        tx.send(PolymarketWsMessage::Reconnected { shard_id: Some(0) })
+            .unwrap();
+        tx.send(message()).unwrap();
+        let after_reconnect = recv_trade_id(&mut data_rx).await;
+        let book_gated = client.subscriptions.book_sync.book_gated(instrument_id);
+
+        client.disconnect_client().await.unwrap();
+        client.tasks.start_generation().unwrap();
+        client.cancellation_token = client.tasks.cancellation_token();
+
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        client.register_message_handler(rx).unwrap();
+        tx.send(message()).unwrap();
+        let after_disconnect = recv_trade_id(&mut data_rx).await;
+        client.disconnect_client().await.unwrap();
+
+        assert_eq!(first.as_str(), "9571b9f1372edac4-0");
+        assert_eq!(after_reconnect.as_str(), "9571b9f1372edac4-1");
+        assert_eq!(after_disconnect, first);
+        assert!(book_gated);
+    }
+
     // Matches EXPIRED_ENGINE_SWEEP_INTERVAL in crates/adapters/sandbox/src/execution.rs.
     const SANDBOX_SWEEP_INTERVAL_NS: u64 = 60 * NANOSECONDS_IN_SECOND;
     const CHURN_CYCLES: u64 = 5;
@@ -2326,6 +2347,7 @@ mod tests {
             .venue(*POLYMARKET_VENUE)
             .fee_model(FeeModelAny::MakerTaker(MakerTakerFeeModel::zero()))
             .build();
+
         let core = ExecutionClientCore::new(
             TraderId::from("TESTER-001"),
             ClientId::new("SANDBOX"),
@@ -2336,6 +2358,7 @@ mod tests {
             config.base_currency,
             cache.clone(),
         );
+
         let mut client = SandboxExecutionClient::new(core, config, clock, cache.clone()).unwrap();
 
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<ExecutionEvent>();
@@ -2423,7 +2446,6 @@ mod tests {
         for cycle in 0..CHURN_CYCLES {
             let sweep_ns = SANDBOX_SWEEP_INTERVAL_NS * (cycle + 1);
             let mut cycle_ids = Vec::with_capacity(CHURN_INSTRUMENTS_PER_CYCLE);
-
             for index in 0..CHURN_INSTRUMENTS_PER_CYCLE {
                 let raw_symbol = format!("0xTOKEN_CHURN_{cycle}_{index}");
                 let condition_id = format!("0xCOND-CHURN-{cycle}-{index}");

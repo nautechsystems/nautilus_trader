@@ -19,7 +19,7 @@ use std::fmt::Display;
 
 use nautilus_model::enums::{MarketStatusAction, TimeInForce, TriggerType};
 use serde::{Deserialize, Serialize};
-use strum::{AsRefStr, Display as StrumDisplay, EnumIter, EnumString};
+use strum::{AsRefStr, EnumIter, EnumString};
 
 /// Deribit product type.
 #[derive(
@@ -30,7 +30,7 @@ use strum::{AsRefStr, Display as StrumDisplay, EnumIter, EnumString};
     Eq,
     Hash,
     AsRefStr,
-    StrumDisplay,
+    strum::Display,
     EnumIter,
     EnumString,
     Serialize,
@@ -40,6 +40,10 @@ use strum::{AsRefStr, Display as StrumDisplay, EnumIter, EnumString};
 #[strum(serialize_all = "snake_case")]
 #[cfg_attr(
     feature = "python",
+    pyo3_stub_gen::derive::gen_stub_pyclass_enum(module = "nautilus_trader.adapters.deribit")
+)]
+#[cfg_attr(
+    feature = "python",
     pyo3::pyclass(
         eq,
         eq_int,
@@ -47,10 +51,6 @@ use strum::{AsRefStr, Display as StrumDisplay, EnumIter, EnumString};
         from_py_object,
         rename_all = "SCREAMING_SNAKE_CASE",
     )
-)]
-#[cfg_attr(
-    feature = "python",
-    pyo3_stub_gen::derive::gen_stub_pyclass_enum(module = "nautilus_trader.adapters.deribit")
 )]
 pub enum DeribitProductType {
     /// Future contract
@@ -75,6 +75,10 @@ pub enum DeribitProductType {
 #[strum(serialize_all = "UPPERCASE")]
 #[cfg_attr(
     feature = "python",
+    pyo3_stub_gen::derive::gen_stub_pyclass_enum(module = "nautilus_trader.adapters.deribit")
+)]
+#[cfg_attr(
+    feature = "python",
     pyo3::pyclass(
         eq,
         eq_int,
@@ -82,10 +86,6 @@ pub enum DeribitProductType {
         from_py_object,
         rename_all = "SCREAMING_SNAKE_CASE",
     )
-)]
-#[cfg_attr(
-    feature = "python",
-    pyo3_stub_gen::derive::gen_stub_pyclass_enum(module = "nautilus_trader.adapters.deribit")
 )]
 pub enum DeribitCurrency {
     /// Bitcoin
@@ -133,7 +133,7 @@ impl Display for DeribitCurrency {
     Eq,
     Hash,
     AsRefStr,
-    StrumDisplay,
+    strum::Display,
     EnumIter,
     EnumString,
     Serialize,
@@ -150,7 +150,18 @@ pub enum DeribitOptionType {
 
 /// Deribit instrument lifecycle state.
 #[derive(
-    Clone, Copy, Debug, PartialEq, Eq, Hash, AsRefStr, EnumIter, EnumString, Serialize, Deserialize,
+    Clone,
+    Copy,
+    Debug,
+    PartialEq,
+    Eq,
+    Hash,
+    AsRefStr,
+    strum::Display,
+    EnumIter,
+    EnumString,
+    Serialize,
+    Deserialize,
 )]
 #[serde(rename_all = "snake_case")]
 #[strum(serialize_all = "snake_case")]
@@ -165,18 +176,6 @@ pub enum DeribitInstrumentState {
     Closed,
     /// Instrument has been terminated.
     Terminated,
-}
-
-impl Display for DeribitInstrumentState {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Created => write!(f, "created"),
-            Self::Started => write!(f, "started"),
-            Self::Settled => write!(f, "settled"),
-            Self::Closed => write!(f, "closed"),
-            Self::Terminated => write!(f, "terminated"),
-        }
-    }
 }
 
 impl From<DeribitInstrumentState> for MarketStatusAction {
@@ -240,15 +239,15 @@ impl TryFrom<TimeInForce> for DeribitTimeInForce {
 
 /// Deribit API environment.
 #[derive(
-    Copy,
     Clone,
+    Copy,
     Debug,
     Default,
-    StrumDisplay,
     PartialEq,
     Eq,
     Hash,
     AsRefStr,
+    strum::Display,
     EnumIter,
     EnumString,
     Serialize,
@@ -258,6 +257,10 @@ impl TryFrom<TimeInForce> for DeribitTimeInForce {
 #[strum(ascii_case_insensitive, serialize_all = "lowercase")]
 #[cfg_attr(
     feature = "python",
+    pyo3_stub_gen::derive::gen_stub_pyclass_enum(module = "nautilus_trader.adapters.deribit")
+)]
+#[cfg_attr(
+    feature = "python",
     pyo3::pyclass(
         eq,
         eq_int,
@@ -265,10 +268,6 @@ impl TryFrom<TimeInForce> for DeribitTimeInForce {
         from_py_object,
         rename_all = "SCREAMING_SNAKE_CASE",
     )
-)]
-#[cfg_attr(
-    feature = "python",
-    pyo3_stub_gen::derive::gen_stub_pyclass_enum(module = "nautilus_trader.adapters.deribit")
 )]
 pub enum DeribitEnvironment {
     /// Live trading environment.
@@ -293,6 +292,19 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
+
+    #[rstest]
+    #[case(DeribitInstrumentState::Created, "created")]
+    #[case(DeribitInstrumentState::Started, "started")]
+    #[case(DeribitInstrumentState::Settled, "settled")]
+    #[case(DeribitInstrumentState::Closed, "closed")]
+    #[case(DeribitInstrumentState::Terminated, "terminated")]
+    fn test_deribit_instrument_state_display(
+        #[case] state: DeribitInstrumentState,
+        #[case] expected: &str,
+    ) {
+        assert_eq!(state.to_string(), expected);
+    }
 
     #[rstest]
     #[case(DeribitInstrumentState::Created, MarketStatusAction::PreOpen)]

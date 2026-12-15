@@ -55,6 +55,7 @@
     clippy::manual_let_else,
     clippy::option_if_let_else,
     clippy::or_fun_call,
+    clippy::redundant_closure_for_method_calls,
     clippy::redundant_else,
     clippy::similar_names,
     clippy::single_match_else,
@@ -82,15 +83,16 @@
     )
 )]
 
+pub mod connection;
+pub mod events;
+pub mod http;
+
 #[cfg(feature = "testers")]
 pub mod cache;
 #[cfg(feature = "datasets")]
 pub mod common;
 #[cfg(feature = "testers")]
 pub mod components;
-pub mod connection;
-pub mod events;
-pub mod http;
 
 #[cfg(feature = "datasets")]
 pub mod files;

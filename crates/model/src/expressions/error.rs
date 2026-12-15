@@ -19,7 +19,7 @@ use super::ValueType;
 
 pub(crate) type Result<T> = std::result::Result<T, ExpressionError>;
 
-#[derive(Clone, Debug, Error, Eq, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq, Error)]
 pub(crate) enum ExpressionError {
     #[error("Expression is empty")]
     EmptyExpression,

@@ -200,10 +200,10 @@ pub(crate) fn parse_cached_block_timestamp(value: &str) -> Result<UnixNanos, Par
     Ok(UnixNanos::from(timestamp))
 }
 
-/// Transforms a database row from the pool events UNION query into a DexPoolData enum variant.
+/// Transforms a database row from the pool events UNION query into a `DexPoolData` enum variant.
 ///
-/// This function directly processes a PostgreSQL row and creates the appropriate DexPoolData
-/// variant based on the event_type discriminator field, using the provided context.
+/// This function directly processes a PostgreSQL row and creates the appropriate `DexPoolData`
+/// variant based on the `event_type` discriminator field, using the provided context.
 ///
 /// # Errors
 ///
@@ -585,7 +585,7 @@ pub fn transform_row_to_dex_pool_data(
 }
 
 /// A data transfer object that maps database rows to persisted execution transaction records.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExecutionTransactionRow {
     pub wallet_address: Option<String>,
     pub nonce: u64,
@@ -596,7 +596,7 @@ pub struct ExecutionTransactionRow {
 }
 
 /// Values persisted when reserving durable ownership of an execution intent.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExecutionIntentInsert {
     pub chain_id: u32,
     pub wallet_address: String,
@@ -615,7 +615,7 @@ pub struct ExecutionIntentInsert {
 }
 
 /// A durable execution intent which owns the active signer slot and optional client order.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExecutionIntentRow {
     pub id: i64,
     pub schema_version: i16,

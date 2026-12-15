@@ -33,6 +33,7 @@ pub mod sort;
 use nautilus_common::factories::{ClientConfig, DataClientFactory, ExecutionClientFactory};
 use nautilus_core::{
     python::{to_pyruntime_err, to_pytype_err, to_pyvalue_err},
+    register_pyo3_constants,
     string::secret::SecretString,
 };
 use nautilus_execution::{models::fee::FeeModel, python::fee::PyFeeModel};
@@ -58,7 +59,6 @@ use crate::{
     },
     factories::{PolymarketDataClientFactory, PolymarketExecutionClientFactory},
     models::PolymarketFeeModel,
-    providers::build_gamma_params_from_hashmap,
 };
 
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
@@ -87,6 +87,7 @@ impl PolymarketFeeModel {
         instrument: &Bound<'_, PyAny>,
     ) -> PyResult<Money> {
         let py = order.py();
+
         let instrument =
             pyobject_to_instrument_any(py, instrument.clone().unbind()).map_err(|_| {
                 let type_name = instrument
@@ -97,6 +98,7 @@ impl PolymarketFeeModel {
                     "`instrument` must be an `Instrument`, was `{type_name}`"
                 ))
             })?;
+
         let order = pyobject_to_order_any(py, order.clone().unbind()).map_err(|_| {
             let type_name = order
                 .get_type()
@@ -160,6 +162,7 @@ fn py_scalar_to_string(value: &Bound<'_, PyAny>) -> PyResult<String> {
         if !v.is_finite() {
             return Err(to_pyvalue_err("Gamma filter values must be finite"));
         }
+
         return Ok(v.to_string());
     }
 
@@ -193,6 +196,7 @@ fn py_filter_value_to_string(value: &Bound<'_, PyAny>) -> PyResult<String> {
         if values.is_empty() {
             return Err(to_pyvalue_err("Gamma filter lists cannot be empty"));
         }
+
         return Ok(values.join(","));
     }
 
@@ -210,23 +214,20 @@ pub(super) fn extract_string_map(
         if value.is_none() {
             continue;
         }
+
         map.insert(key.extract::<String>()?, py_filter_value_to_string(&value)?);
     }
+
     Ok(map)
 }
 
 fn validate_provider_config(config: &PolymarketInstrumentProviderConfig) -> PyResult<()> {
-    if let Some(filters) = config.filters.as_ref() {
-        build_gamma_params_from_hashmap(filters)
-            .map_err(|e| to_pyvalue_err(format!("Invalid Polymarket Gamma filters: {e}")))?;
-    }
+    config.validate().map_err(to_pyvalue_err)?;
     Ok(())
 }
 
 fn validate_data_config(config: &PolymarketDataClientConfig) -> PyResult<()> {
-    if let Some(instrument_config) = config.instrument_config.as_ref() {
-        validate_provider_config(instrument_config)?;
-    }
+    config.validate().map_err(to_pyvalue_err)?;
     config
         .validated_proxy_url()
         .map_err(|e| to_pyvalue_err(format!("Invalid Polymarket proxy URL: {e}")))?;
@@ -303,6 +304,7 @@ fn extract_provider_config_from_pyobject(
         log_warnings,
         use_gamma_markets,
     };
+
     validate_provider_config(&config)?;
     Ok(config)
 }
@@ -356,6 +358,10 @@ fn extract_data_config_from_pyobject(
         .map(|value| value.extract::<u64>())
         .transpose()?
         .unwrap_or(default.http_timeout_secs);
+    let gamma_http_max_retries = getattr_optional(obj, "gamma_http_max_retries")?
+        .map(|value| value.extract::<u32>())
+        .transpose()?
+        .unwrap_or(default.gamma_http_max_retries);
     let ws_timeout_secs = getattr_optional(obj, "ws_timeout_secs")?
         .map(|value| value.extract::<u64>())
         .transpose()?
@@ -423,6 +429,7 @@ fn extract_data_config_from_pyobject(
         .map(|value| value.extract::<u64>())
         .transpose()?
         .unwrap_or(default.resolve_poll_max_wait_secs);
+
     let transport_backend = match getattr_optional(obj, "transport_backend")? {
         Some(value) => value.extract::<TransportBackend>()?,
         None => default.transport_backend,
@@ -454,6 +461,7 @@ fn extract_data_config_from_pyobject(
         passphrase,
         proxy_url,
         http_timeout_secs,
+        gamma_http_max_retries,
         ws_timeout_secs,
         ws_max_subscriptions,
         update_instruments_interval_mins,
@@ -476,6 +484,7 @@ fn extract_data_config_from_pyobject(
         book_stale_check_interval_secs,
         book_stale_threshold_secs,
     };
+
     validate_data_config(&config)?;
     Ok(config)
 }
@@ -539,9 +548,13 @@ fn extract_polymarket_exec_config(
 /// Exposed through `nautilus_trader.adapters.polymarket`.
 #[pymodule]
 pub fn polymarket(_: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add(stringify!(POLYMARKET), POLYMARKET)?;
-    m.add(stringify!(POLYMARKET_CLIENT_ID), *POLYMARKET_CLIENT_ID)?;
-    m.add(stringify!(POLYMARKET_VENUE), *POLYMARKET_VENUE)?;
+    register_pyo3_constants!(
+        "nautilus_trader.adapters.polymarket",
+        m,
+        POLYMARKET,
+        POLYMARKET_CLIENT_ID = *POLYMARKET_CLIENT_ID,
+        POLYMARKET_VENUE = *POLYMARKET_VENUE,
+    );
     m.add_class::<crate::common::enums::PolymarketSignatureType>()?;
     m.add_class::<crate::common::enums::PolymarketSignerType>()?;
     m.add_class::<PolymarketUpDownEventSlugConfig>()?;
@@ -640,6 +653,7 @@ mod tests {
         Python::attach(|py| {
             let types = py.import("types").expect("types");
             let namespace = types.getattr("SimpleNamespace").expect("SimpleNamespace");
+
             let event_slug_builder = Py::new(
                 py,
                 PolymarketUpDownEventSlugConfig {
@@ -704,6 +718,7 @@ mod tests {
             config_kwargs
                 .set_item("proxy_url", "http://proxy.example:18085")
                 .unwrap();
+            config_kwargs.set_item("gamma_http_max_retries", 0).unwrap();
             config_kwargs.set_item("ws_timeout_secs", 41).unwrap();
             config_kwargs.set_item("ws_max_subscriptions", 512).unwrap();
             config_kwargs
@@ -790,6 +805,7 @@ mod tests {
                 rust_config.base_url_data_api.as_deref(),
                 Some("https://data.example")
             );
+            assert_eq!(rust_config.gamma_http_max_retries, 0);
             assert_eq!(rust_config.ws_timeout_secs, 41);
             assert_eq!(rust_config.ws_max_subscriptions, 512);
             assert_eq!(
@@ -1061,6 +1077,7 @@ mod tests {
                 nautilus_core::UnixNanos::from_millis(1_753_314_088_395),
                 nautilus_core::UnixNanos::from_millis(1_753_314_088_421),
             ));
+
             let custom = CustomData::new(
                 payload,
                 DataType::new(

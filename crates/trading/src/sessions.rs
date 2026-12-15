@@ -44,9 +44,13 @@ static NEW_YORK_TIMEZONE: LazyLock<TimeZone> =
     LazyLock::new(|| get_timezone("America/New_York").expect("bundled America/New_York timezone"));
 
 /// Represents a major Forex market session based on trading hours.
-#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq, FromRepr, EnumIter, EnumString, Display)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Display, EnumIter, EnumString, FromRepr)]
 #[strum(ascii_case_insensitive)]
 #[strum(serialize_all = "SCREAMING_SNAKE_CASE")]
+#[cfg_attr(
+    feature = "python",
+    pyo3_stub_gen::derive::gen_stub_pyclass_enum(module = "nautilus_trader.trading")
+)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(
@@ -56,10 +60,6 @@ static NEW_YORK_TIMEZONE: LazyLock<TimeZone> =
         from_py_object,
         rename_all = "SCREAMING_SNAKE_CASE"
     )
-)]
-#[cfg_attr(
-    feature = "python",
-    pyo3_stub_gen::derive::gen_stub_pyclass_enum(module = "nautilus_trader.trading")
 )]
 pub enum ForexSession {
     Sydney,

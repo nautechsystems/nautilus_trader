@@ -34,7 +34,7 @@ pub(crate) use self::{
 };
 
 /// The type produced by a compiled expression: numeric, boolean, or empty.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ValueType {
     Number,
     Bool,
@@ -120,6 +120,7 @@ impl Bindings {
                         slot,
                     });
                 }
+
                 return Ok(());
             }
 
@@ -140,6 +141,7 @@ impl Bindings {
                     slot,
                 });
             }
+
             return Ok(());
         }
 
@@ -147,6 +149,7 @@ impl Bindings {
             name: name.into(),
             slot,
         });
+
         entries.sort_unstable_by(|left, right| {
             right
                 .name
@@ -192,6 +195,7 @@ pub(super) fn is_ident_continue(ch: char) -> bool {
 
 fn is_plain_identifier(name: &str) -> bool {
     let mut chars = name.chars();
+
     let Some(first) = chars.next() else {
         return false;
     };
@@ -264,7 +268,7 @@ mod prop_tests {
 
     fn finite_f64() -> impl Strategy<Value = f64> {
         prop_oneof![
-            -1e12f64..1e12,
+            -1e12_f64..1e12,
             prop::num::f64::NORMAL,
             Just(0.0),
             Just(-0.0),

@@ -36,16 +36,18 @@ use pyo3::{
     types::{PyCFunction, PyDict, PyTuple},
 };
 
+use super::INSTRUMENT_HANDLER_NAME;
+
 const COMMAND_CAPACITY: usize = 1024;
 
 /// Supervises a Python client's operations until their terminal results are retrieved.
+#[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.live")]
 #[pyclass(
     module = "nautilus_trader.live",
     name = "_ClientRuntime",
     frozen,
     weakref
 )]
-#[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.live")]
 #[derive(Debug)]
 pub struct ClientRuntime {
     owner: ThreadId,
@@ -61,13 +63,21 @@ pub struct ClientRuntime {
 struct RuntimeState {
     event_loop: Option<Py<PyAny>>,
     capacity: usize,
-    queue: VecDeque<(String, Py<PyTuple>)>,
+    queue: VecDeque<QueuedCommand>,
+    occupied_slots: usize,
     tasks: AHashMap<usize, TaskEntry>,
     worker: Option<Py<PyAny>>,
     client_active: Option<Py<PyAny>>,
     accepting: bool,
     connected: bool,
     disposed: bool,
+}
+
+#[derive(Debug)]
+struct QueuedCommand {
+    operation: String,
+    args: Py<PyTuple>,
+    slots: usize,
 }
 
 #[derive(Debug)]
@@ -130,6 +140,7 @@ impl ClientRuntime {
 
     fn bind(&self, py: Python<'_>, event_loop: Py<PyAny>) -> PyResult<()> {
         self.check_thread()?;
+
         {
             let state = self.state.lock();
             if state.event_loop.is_some() || state.disposed {
@@ -178,6 +189,8 @@ impl ClientRuntime {
         let py = slf.py();
         slf.get().check_bound(py)?;
         let args = args.unwrap_or_else(|| PyTuple::empty(py).unbind());
+        // Startup can publish a complete instrument list before the dispatcher gets to run
+        let slots = usize::from(operation != INSTRUMENT_HANDLER_NAME);
 
         let needs_worker = {
             let mut state = slf.get().state.lock();
@@ -185,14 +198,21 @@ impl ClientRuntime {
                 return Err(slf.get().shutting_down());
             }
 
-            if state.queue.len() >= state.capacity {
+            let occupied_slots = state.occupied_slots + slots;
+            if occupied_slots > state.capacity {
                 return Err(to_pyruntime_err(format!(
                     "Client {} command queue is full",
                     slf.get().name
                 )));
             }
 
-            state.queue.push_back((operation, args));
+            state.occupied_slots = occupied_slots;
+            state.queue.push_back(QueuedCommand {
+                operation,
+                args,
+                slots,
+            });
+
             state.worker.is_none()
         };
 
@@ -200,7 +220,16 @@ impl ClientRuntime {
             match Self::schedule(slf, OperationKind::Dispatch, "commands".into(), false) {
                 Ok(task) => slf.get().state.lock().worker = Some(task),
                 Err(e) => {
-                    let rejected = slf.get().state.lock().queue.pop_back();
+                    let rejected = {
+                        let mut state = slf.get().state.lock();
+                        let rejected = state.queue.pop_back();
+                        if let Some(command) = &rejected {
+                            state.occupied_slots -= command.slots;
+                        }
+
+                        rejected
+                    };
+
                     drop(rejected);
                     return Err(e);
                 }
@@ -277,6 +306,7 @@ impl ClientRuntime {
             let disposed = state.disposed;
             state.disposed = true;
             state.accepting = false;
+
             (
                 disposed,
                 state
@@ -288,7 +318,6 @@ impl ClientRuntime {
         };
 
         self.discard_commands(py)?;
-
         for task in tasks {
             if task.call_method0(py, "done")?.extract::<bool>(py)? {
                 self.completed(py, task.bind(py))?;
@@ -328,7 +357,6 @@ impl ClientRuntime {
         awaited: bool,
     ) -> PyResult<Py<PyAny>> {
         let py = slf.py();
-
         let validation = (|| {
             slf.get().check_bound(py)?;
             if !slf.get().state.lock().accepting {
@@ -368,7 +396,6 @@ impl ClientRuntime {
         let kwargs = PyDict::new(py);
         kwargs.set_item("name", format!("{}:{operation}", slf.get().name))?;
         let event_loop = slf.get().event_loop(py).expect("validated event loop");
-
         let task = match event_loop.call_method(py, "create_task", (&wrapper,), Some(&kwargs)) {
             Ok(task) => task,
             Err(e) => {
@@ -398,7 +425,6 @@ impl ClientRuntime {
 
         // Release ownership while attached, before the callback capsule is destroyed
         let runtime = Mutex::new(Some(slf.clone().unbind()));
-
         let callback = pyo3::types::PyCFunction::new_closure(
             py,
             None,
@@ -511,7 +537,6 @@ impl ClientRuntime {
 
         // Inspect without re-raising: repeated Task.result() calls can replace the traceback
         let exception = task.call_method0("exception")?;
-
         if log_failure && !exception.is_none() {
             self.log_error(py, operation, &PyErr::from_value(exception))?;
         }
@@ -543,8 +568,13 @@ impl ClientRuntime {
     }
 
     fn discard_commands(&self, py: Python<'_>) -> PyResult<()> {
-        let queue = std::mem::take(&mut self.state.lock().queue);
-        for (operation, _) in queue {
+        let queue = {
+            let mut state = self.state.lock();
+            state.occupied_slots = 0;
+            std::mem::take(&mut state.queue)
+        };
+
+        for QueuedCommand { operation, .. } in queue {
             self.log(
                 py,
                 &format!(
@@ -691,7 +721,6 @@ impl RuntimeOperation {
                     };
 
                     runtime.discard_commands(py)?;
-
                     if let Some(worker) = worker {
                         runtime.cancel_task(worker.bind(py))?;
                     }
@@ -852,14 +881,20 @@ impl RuntimeOperation {
                 entry.cancellation_requested = false;
             }
 
-            let entry = self.runtime.get().state.lock().queue.pop_front();
+            let (name, args) = {
+                let mut state = self.runtime.get().state.lock();
 
-            let Some((name, args)) = entry else {
-                self.phase = Phase::Done;
-                return Ok((true, py.None()));
+                let Some(command) = state.queue.pop_front() else {
+                    self.phase = Phase::Done;
+                    return Ok((true, py.None()));
+                };
+
+                state.occupied_slots -= command.slots;
+                (command.operation, command.args)
             };
 
             self.command = Some(name.clone());
+
             match self.runtime.get().invoke(py, &name, args.bind(py)) {
                 Ok(coroutine) => return Ok(self.suspend(py, coroutine)),
                 Err(e) => {
@@ -900,7 +935,6 @@ impl PythonOperation {
     pub(crate) fn new(py: Python<'_>, task: Py<PyAny>, runtime: Py<PyAny>) -> PyResult<Self> {
         let waker: Arc<Mutex<Option<Waker>>> = Arc::default();
         let callback_waker = waker.clone();
-
         let callback = PyCFunction::new_closure(
             py,
             None,
@@ -926,6 +960,7 @@ impl PythonOperation {
 
 impl Future for PythonOperation {
     type Output = PyResult<Py<PyAny>>;
+
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         *self.waker.lock() = Some(cx.waker().clone());
         Python::attach(|py| {

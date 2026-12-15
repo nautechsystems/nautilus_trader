@@ -41,6 +41,7 @@ fn bench_same_second_rotating_strategies(c: &mut Criterion) {
         StrategyId::from("STRATEGY-003"),
         StrategyId::from("STRATEGY-004"),
     ];
+
     c.bench_function("position_id/same_second_rotating_strategies", |b| {
         let mut generator = make_generator(Rc::new(RefCell::new(VirtualClock::new())));
         let mut idx = 0_usize;

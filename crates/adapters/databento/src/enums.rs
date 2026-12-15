@@ -21,22 +21,26 @@ use strum::{AsRefStr, Display, EnumIter, EnumString, FromRepr};
 /// Represents a Databento statistic type.
 #[repr(C)]
 #[derive(
-    Copy,
     Clone,
+    Copy,
     Debug,
-    Display,
-    Hash,
     PartialEq,
     Eq,
     PartialOrd,
     Ord,
+    Hash,
     AsRefStr,
-    FromRepr,
+    Display,
     EnumIter,
     EnumString,
+    FromRepr,
 )]
 #[strum(ascii_case_insensitive)]
 #[strum(serialize_all = "SCREAMING_SNAKE_CASE")]
+#[cfg_attr(
+    feature = "python",
+    pyo3_stub_gen::derive::gen_stub_pyclass_enum(module = "nautilus_trader.adapters.databento")
+)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(
@@ -46,10 +50,6 @@ use strum::{AsRefStr, Display, EnumIter, EnumString, FromRepr};
         module = "nautilus_trader.adapters.databento",
         from_py_object
     )
-)]
-#[cfg_attr(
-    feature = "python",
-    pyo3_stub_gen::derive::gen_stub_pyclass_enum(module = "nautilus_trader.adapters.databento")
 )]
 pub enum DatabentoStatisticType {
     OpeningPrice = 1,
@@ -105,22 +105,26 @@ impl FromU8 for DatabentoStatisticType {
 /// Represents a Databento statistic update action.
 #[repr(C)]
 #[derive(
-    Copy,
     Clone,
+    Copy,
     Debug,
-    Display,
-    Hash,
     PartialEq,
     Eq,
     PartialOrd,
     Ord,
+    Hash,
     AsRefStr,
-    FromRepr,
+    Display,
     EnumIter,
     EnumString,
+    FromRepr,
 )]
 #[strum(ascii_case_insensitive)]
 #[strum(serialize_all = "SCREAMING_SNAKE_CASE")]
+#[cfg_attr(
+    feature = "python",
+    pyo3_stub_gen::derive::gen_stub_pyclass_enum(module = "nautilus_trader.adapters.databento")
+)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(
@@ -130,10 +134,6 @@ impl FromU8 for DatabentoStatisticType {
         module = "nautilus_trader.adapters.databento",
         from_py_object
     )
-)]
-#[cfg_attr(
-    feature = "python",
-    pyo3_stub_gen::derive::gen_stub_pyclass_enum(module = "nautilus_trader.adapters.databento")
 )]
 pub enum DatabentoStatisticUpdateAction {
     Added = 1,

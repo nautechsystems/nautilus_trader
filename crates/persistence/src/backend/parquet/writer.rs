@@ -11,15 +11,19 @@
 
 use std::{
     fmt::Debug,
+    fs::{self, OpenOptions, canonicalize},
+    io::ErrorKind,
+    path::Path,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
 };
 
 use nautilus_common::live::block_on_nautilus_with;
 use object_store::{
-    Error as ObjectStoreError, ObjectStoreExt, PutMode, PutOptions, path::Path as ObjectPath,
+    Error as ObjectStoreError, ObjectStoreExt, PutMode, PutOptions, local::LocalFileSystem,
+    path::Path as ObjectPath,
 };
 use serde::{Deserialize, Serialize};
 
@@ -31,17 +35,17 @@ use crate::{
         datafusion::identifiers_from_record_batches,
         paths::{
             catalog_data_type_from_session_feather_path, create_local_directory,
-            identifier_from_session_feather_path,
+            environment_directory, identifier_from_session_feather_path, local_writer_directory,
         },
-        storage::create_storage_backend_from_path,
+        storage::{StorageBackend, create_storage_backend_from_path},
     },
     writer::{
         factory::{PARQUET_WRITER_FACTORY_NAME, WriterConnectConfig, WriterFactoryRegistry},
-        feather::WriterClock,
+        feather::{FEATHER_EXTENSION, FEATHER_REFUSED_EXTENSION, WriterClock},
         materializer::read_feather_record_batches_with_identity,
         promotion::{
             PromotionBackend, PromotionResult, PromotionSession, PromotionWork,
-            StagedPromotionBackend,
+            StagedPromotionBackend, join_results, list_session_files,
         },
         run::{FeatherSessionSource, RunStatus},
         staged::{StagedFeatherWriter, StagedWriter},
@@ -69,7 +73,6 @@ fn parquet_writer_factory(
 )]
 struct ParquetWriter {
     core: StagedFeatherWriter<ParquetPromotionBackend>,
-    session: PromotionSession,
     source: FeatherSessionSource,
     catalog: CatalogConnectConfig,
     interval_ms: Option<u64>,
@@ -77,8 +80,8 @@ struct ParquetWriter {
     delete_feather_after_commit: bool,
     use_ts_event_for_ts_init: bool,
     legacy_manifest_missing: Arc<AtomicBool>,
-    has_data: bool,
-    run_status: RunStatus,
+    run_state: Arc<Mutex<ParquetRunState>>,
+    first_write_recorded: bool,
 }
 
 impl Debug for ParquetWriter {
@@ -101,13 +104,10 @@ impl ParquetWriter {
             &storage.original_uri,
             "Parquet writer URI",
         )?;
-        let source_storage = create_storage_backend_from_path(&session.root_uri, None)?;
-
-        let source = FeatherSessionSource::new(
-            source_storage,
-            session.environment,
-            session.instance_id.clone(),
-        );
+        let source_root = Self::promotion_root(&storage.original_uri, &session)?;
+        let source_storage = create_storage_backend_from_path(&source_root, None)?;
+        let source =
+            FeatherSessionSource::new(source_storage, session.environment, session.instance_id);
 
         // A Parquet catalog opens only an existing local directory, so the writer creates the one
         // it promotes into, then opens it now rather than failing at the first promotion
@@ -115,7 +115,15 @@ impl ParquetWriter {
 
         let legacy_manifest_missing = Arc::new(AtomicBool::new(false));
 
-        ParquetPromotionBackend::new(&catalog, Arc::clone(&legacy_manifest_missing))?;
+        super::open_catalog(&catalog)?;
+
+        // Only interval promotion seals files that later rows can still share a `ts_init` with,
+        // and with `use_ts_event_for_ts_init` the catalog orders rows by `ts_event`, which rows
+        // staged under different `ts_init` values can share, so holding them back would split them.
+        let hold_newest = config
+            .promotion_interval_ms
+            .is_some_and(|interval_ms| interval_ms > 0)
+            && !config.use_ts_event_for_ts_init;
 
         let mut core = StagedFeatherWriter::new(
             storage.clone(),
@@ -125,17 +133,29 @@ impl ParquetWriter {
             None,
             config.flush_interval_ms,
             config.record_filter.clone(),
+            hold_newest,
         )?;
 
-        block_on_nautilus_with(|| {
-            storage.write_current_run_manifest(
-                session.environment,
-                &session.instance_id,
-                RunStatus::InProgress,
-                true,
-            )
-        })?;
+        let refused = list_session_files(
+            &source.storage,
+            source.environment,
+            &source.instance_id,
+            FEATHER_REFUSED_EXTENSION,
+        )?;
+        let has_refused_files = !refused.is_empty();
 
+        if has_refused_files {
+            log::warn!(
+                "Parquet found refused Feather file(s) under run session '{}', which promotion \
+                 skips until restored: {refused:?}",
+                storage.original_uri
+            );
+        }
+
+        let mut run_state = ParquetRunState::new(storage, has_refused_files);
+        run_state.publish(&source, RunStatus::InProgress, has_refused_files)?;
+        let run_state = Arc::new(Mutex::new(run_state));
+        let timer_run_state = Arc::clone(&run_state);
         let timer_catalog = catalog.clone();
         core.warn_if_orphan_feather_present("Parquet");
         let timer_legacy_manifest_missing = Arc::clone(&legacy_manifest_missing);
@@ -147,6 +167,7 @@ impl ParquetWriter {
                 ParquetPromotionBackend::new(
                     &timer_catalog,
                     Arc::clone(&timer_legacy_manifest_missing),
+                    Arc::clone(&timer_run_state),
                 )
             },
             config.use_ts_event_for_ts_init,
@@ -156,51 +177,57 @@ impl ParquetWriter {
         Ok(Self {
             core,
             catalog,
-            session,
             source,
             interval_ms: config.promotion_interval_ms,
             promote_on_close: config.promote_on_close,
             delete_feather_after_commit: config.delete_feather_after_promotion,
             use_ts_event_for_ts_init: config.use_ts_event_for_ts_init,
             legacy_manifest_missing,
-            has_data: false,
-            run_status: RunStatus::InProgress,
+            run_state,
+            first_write_recorded: has_refused_files,
         })
     }
 
-    fn record_status(&mut self, status: RunStatus) -> anyhow::Result<()> {
-        if self.run_status == status {
-            return Ok(());
+    fn promotion_root(uri: &str, session: &PromotionSession) -> anyhow::Result<String> {
+        let run = local_writer_directory(uri)?;
+        let resolved_run = canonicalize(&run)?;
+        let environment = environment_directory(session.environment);
+        let parsed_root = local_writer_directory(&session.root_uri)?;
+        let parsed_run = parsed_root.join(environment).join(&session.instance_id);
+
+        // Keep the replay identity when the parsed and native run paths point to the same directory
+        if canonicalize(parsed_run).is_ok_and(|path| path == resolved_run) {
+            return Ok(session.root_uri.clone());
         }
 
-        block_on_nautilus_with(|| {
-            self.core.storage.write_current_run_manifest(
-                self.session.environment,
-                &self.session.instance_id,
-                status,
-                !self.has_data,
-            )
-        })?;
+        for run in [&run, &resolved_run] {
+            if let Some(root) = run.parent().and_then(Path::parent) {
+                let candidate = root.join(environment).join(&session.instance_id);
+                if canonicalize(candidate).is_ok_and(|path| path == resolved_run) {
+                    return Ok(root.to_string_lossy().into_owned());
+                }
+            }
+        }
 
-        self.run_status = status;
-        Ok(())
+        anyhow::bail!("Cannot locate the Parquet staging root for '{uri}'")
     }
 
     fn mark_non_empty(&mut self) -> anyhow::Result<()> {
-        if self.has_data {
+        if self.first_write_recorded {
             return Ok(());
         }
 
-        block_on_nautilus_with(|| {
-            self.core.storage.write_current_run_manifest(
-                self.session.environment,
-                &self.session.instance_id,
-                RunStatus::InProgress,
-                false,
-            )
-        })?;
+        let mut state = self
+            .run_state
+            .lock()
+            .expect("Parquet run state lock poisoned");
 
-        self.has_data = true;
+        if !state.has_data || state.needs_publication {
+            let status = state.status;
+            state.publish(&self.source, status, true)?;
+        }
+
+        self.first_write_recorded = true;
         Ok(())
     }
 
@@ -211,55 +238,75 @@ impl ParquetWriter {
     }
 
     fn prepare_promotion(&self) -> anyhow::Result<Option<PromotionWork<ParquetPromotionBackend>>> {
-        let backend =
-            ParquetPromotionBackend::new(&self.catalog, Arc::clone(&self.legacy_manifest_missing))?;
         self.core.prepare_promotion(
-            backend,
+            || {
+                ParquetPromotionBackend::new(
+                    &self.catalog,
+                    Arc::clone(&self.legacy_manifest_missing),
+                    Arc::clone(&self.run_state),
+                )
+            },
             self.source.clone(),
             self.use_ts_event_for_ts_init,
             self.delete_feather_after_commit,
         )
     }
 
-    fn finalize(
+    // Finalizes every result, so one failed promotion does not hide the files another refused
+    fn finalize_all(
         &mut self,
-        result: PromotionResult,
+        results: impl IntoIterator<Item = PromotionResult>,
     ) -> anyhow::Result<Vec<FeatherConversionSummary>> {
-        if result.converted.is_err() {
-            if result.run_state_recorded {
-                self.run_status = RunStatus::Failed;
-            } else if let Err(e) = self.record_status(RunStatus::Failed) {
-                log::warn!("Failed to record Parquet run Failed state: {e}");
-            }
-        } else if result.run_state_recorded {
-            self.run_status = RunStatus::Promoted;
+        let mut converted = Vec::new();
+        let mut retry_manifest = false;
+        let outcomes = results
+            .into_iter()
+            .map(|result| {
+                retry_manifest |= result.converted.is_err() && !result.run_state_recorded;
+                self.core
+                    .finalize_promotion(result)
+                    .map(|summaries| converted.extend(summaries))
+            })
+            .collect::<Vec<_>>();
+
+        if retry_manifest {
+            self.retry_manifest();
         }
 
-        self.core.finalize_promotion(result)
+        join_results(outcomes)?;
+        Ok(converted)
     }
 
     fn drain_completed(&mut self) -> anyhow::Result<Vec<FeatherConversionSummary>> {
-        let mut converted = Vec::new();
-        for result in self.core.promotion_driver.drain_completed()? {
-            converted.extend(self.finalize(result)?);
-        }
-
-        Ok(converted)
+        let results = self.core.promotion_driver.drain_completed()?;
+        self.finalize_all(results)
     }
 
     fn wait(&mut self) -> anyhow::Result<Vec<FeatherConversionSummary>> {
-        let mut converted = Vec::new();
-        for result in self.core.promotion_driver.wait()? {
-            converted.extend(self.finalize(result)?);
-        }
+        let results = self.core.promotion_driver.wait()?;
+        let outcome = self.finalize_all(results);
+        self.retry_manifest();
+        outcome
+    }
 
-        Ok(converted)
+    fn retry_manifest(&self) {
+        let mut state = self
+            .run_state
+            .lock()
+            .expect("Parquet run state lock poisoned");
+
+        if let Err(e) = state.publish_pending(&self.source) {
+            log::warn!(
+                "Failed to record Parquet run {} state: {e}",
+                state.status.as_str()
+            );
+        }
     }
 
     fn promote_now(&mut self) -> anyhow::Result<Vec<FeatherConversionSummary>> {
         let mut converted = self.wait()?;
         if let Some(work) = self.prepare_promotion()? {
-            converted.extend(self.finalize(work.execute())?);
+            converted.extend(self.finalize_all([work.execute()])?);
         }
 
         Ok(converted)
@@ -284,18 +331,19 @@ impl StagedWriter for ParquetWriter {
             return Ok(());
         };
 
-        if self
-            .core
-            .promotion_driver
-            .is_due(self.core.clock.timestamp_ns(), interval_ns)
-            && let Some(work) = self.prepare_promotion()?
-        {
+        let now = self.core.clock.timestamp_ns();
+        if !self.core.promotion_driver.is_due(now, interval_ns) {
+            return Ok(());
+        }
+
+        // A due check starts the next interval even when it finds nothing or fails,
+        // otherwise every later message would seal and open the catalog again
+        self.core.promotion_driver.mark_committed_at(now);
+
+        if let Some(work) = self.prepare_promotion()? {
             self.core
                 .promotion_driver
                 .submit(work, "parquet-promotion")?;
-            self.core
-                .promotion_driver
-                .mark_committed_at(self.core.clock.timestamp_ns());
         }
 
         Ok(())
@@ -322,8 +370,14 @@ impl StagedWriter for ParquetWriter {
     }
 
     fn record_completed(&mut self) {
-        if self.run_status == RunStatus::InProgress
-            && let Err(e) = self.record_status(RunStatus::Completed)
+        let mut state = self
+            .run_state
+            .lock()
+            .expect("Parquet run state lock poisoned");
+        let has_data = state.has_data;
+
+        if state.status == RunStatus::InProgress
+            && let Err(e) = state.publish(&self.source, RunStatus::Completed, has_data)
         {
             log::warn!("Failed to complete Parquet run manifest: {e}");
         }
@@ -341,14 +395,20 @@ impl Drop for ParquetWriter {
             false
         };
 
-        if self.run_status == RunStatus::InProgress {
+        let mut state = self
+            .run_state
+            .lock()
+            .expect("Parquet run state lock poisoned");
+        let has_data = state.has_data;
+
+        if state.status == RunStatus::InProgress {
             let status = if promotion_failed || !self.core.is_closed().unwrap_or(false) {
                 RunStatus::Failed
             } else {
                 RunStatus::Completed
             };
 
-            if let Err(e) = self.record_status(status) {
+            if let Err(e) = state.publish(&self.source, status, has_data) {
                 log::warn!(
                     "Failed to record Parquet run {} state during drop: {e}",
                     status.as_str()
@@ -358,22 +418,79 @@ impl Drop for ParquetWriter {
     }
 }
 
+struct ParquetRunState {
+    storage: StorageBackend,
+    status: RunStatus,
+    has_data: bool,
+    has_refused_files: bool,
+    needs_publication: bool,
+}
+
+impl ParquetRunState {
+    fn new(storage: StorageBackend, has_refused_files: bool) -> Self {
+        Self {
+            storage,
+            status: RunStatus::InProgress,
+            has_data: has_refused_files,
+            has_refused_files,
+            needs_publication: false,
+        }
+    }
+
+    fn publish(
+        &mut self,
+        source: &FeatherSessionSource,
+        status: RunStatus,
+        has_data: bool,
+    ) -> anyhow::Result<()> {
+        self.status = if self.has_refused_files {
+            RunStatus::Failed
+        } else {
+            status
+        };
+        self.has_data = has_data;
+        self.needs_publication = true;
+        self.publish_pending(source)
+    }
+
+    fn publish_pending(&mut self, source: &FeatherSessionSource) -> anyhow::Result<()> {
+        if !self.needs_publication {
+            return Ok(());
+        }
+
+        // The writer and promotion workers hold this run's state lock through publication
+        block_on_nautilus_with(|| {
+            self.storage.write_current_run_manifest(
+                source.environment,
+                &source.instance_id,
+                self.status,
+                !self.has_data,
+            )
+        })?;
+        self.needs_publication = false;
+        Ok(())
+    }
+}
+
 const PROMOTION_MANIFEST: &str = "_nautilus_promotions.json";
 const PROMOTION_MARKERS: &str = "_nautilus_promotions";
 
 struct ParquetPromotionBackend {
     catalog: ParquetDataCatalog,
     legacy_manifest_missing: Arc<AtomicBool>,
+    run_state: Arc<Mutex<ParquetRunState>>,
 }
 
 impl ParquetPromotionBackend {
     fn new(
         catalog: &CatalogConnectConfig,
         legacy_manifest_missing: Arc<AtomicBool>,
+        run_state: Arc<Mutex<ParquetRunState>>,
     ) -> anyhow::Result<Self> {
         Ok(Self {
             catalog: super::open_catalog(catalog)?,
             legacy_manifest_missing,
+            run_state,
         })
     }
 
@@ -468,7 +585,7 @@ impl PromotionBackend for ParquetPromotionBackend {
         source: &Self::Source,
         file: &str,
         use_ts_event_for_ts_init: bool,
-        record_promoted: bool,
+        _record_promoted: bool,
     ) -> anyhow::Result<Option<FeatherConversionSummary>> {
         let object_path = ObjectPath::parse(file)?;
 
@@ -521,7 +638,8 @@ impl PromotionBackend for ParquetPromotionBackend {
             &identity,
         )?;
 
-        if summary.is_some() && record_promoted {
+        // Consolidation can replace each source's original Parquet output
+        if summary.is_some() {
             self.record_identity(&identity)?;
         }
 
@@ -534,6 +652,55 @@ impl PromotionBackend for ParquetPromotionBackend {
             source.storage.object_store.delete(&object_path).await?;
             Ok::<(), anyhow::Error>(())
         })
+    }
+
+    fn set_aside_file(&mut self, source: &Self::Source, file: &str) -> anyhow::Result<String> {
+        let stem = file
+            .strip_suffix(FEATHER_EXTENSION)
+            .ok_or_else(|| anyhow::anyhow!("Staged file '{file}' is not a Feather file"))?;
+        let root = local_writer_directory(&source.storage.original_uri)?;
+        let staging = LocalFileSystem::new_with_prefix(&root)?;
+        let from = staging.path_to_filesystem(&ObjectPath::parse(file)?)?;
+        let run = root
+            .join(environment_directory(source.environment))
+            .join(&source.instance_id);
+        let lock = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(run.join("_nautilus_feather_refusal.lock"))?;
+
+        // Separate writers can choose the same numbered name for a run
+        lock.lock()?;
+        let mut state = self
+            .run_state
+            .lock()
+            .expect("Parquet run state lock poisoned");
+        let mut attempt = 0_u64;
+        let refused = loop {
+            let refused = if attempt == 0 {
+                format!("{stem}{FEATHER_REFUSED_EXTENSION}")
+            } else {
+                format!("{stem}{attempt}.{FEATHER_REFUSED_EXTENSION}")
+            };
+            let to = staging.path_to_filesystem(&ObjectPath::parse(&refused)?)?;
+
+            match fs::symlink_metadata(&to) {
+                Ok(_) => attempt += 1,
+                Err(e) if e.kind() == ErrorKind::NotFound => {
+                    fs::rename(&from, &to)?;
+                    break refused;
+                }
+                Err(e) => return Err(e.into()),
+            }
+        };
+
+        state.has_refused_files = true;
+        state.status = RunStatus::Failed;
+        state.has_data = true;
+        state.needs_publication = true;
+        Ok(refused)
     }
 }
 
@@ -548,18 +715,15 @@ impl StagedPromotionBackend for ParquetPromotionBackend {
         empty: bool,
         _error: Option<&str>,
     ) -> anyhow::Result<()> {
-        block_on_nautilus_with(|| {
-            source.storage.write_run_manifest(
-                source.environment,
-                &source.instance_id,
-                status,
-                empty,
-            )
-        })
+        let mut state = self
+            .run_state
+            .lock()
+            .expect("Parquet run state lock poisoned");
+        state.publish(source, status, !empty)
     }
 }
 
-#[derive(Debug, Default, Deserialize, Serialize)]
+#[derive(Debug, Default, Serialize, Deserialize)]
 struct ParquetPromotionManifest {
     identities: Vec<String>,
 }
@@ -622,14 +786,17 @@ mod tests {
 
     use super::*;
     use crate::{
-        backend::parquet::io::read_parquet_from_object_store,
+        backend::parquet::{io::read_parquet_from_object_store, paths::timestamps_to_filename},
         catalog::traits::{CatalogQuery, CatalogReader},
         common::{paths::normalize_path_to_uri, storage::RUN_MANIFEST_FILENAME},
         config::{CatalogCompression, DataCatalogConfig},
         test_data::RustTestHashMapCustomData,
         writer::{
             feather::{FEATHER_PARTIAL_EXTENSION, FeatherWriter, RotationConfig},
-            promotion::{list_session_feather_files, tests::assert_scheduled_count},
+            promotion::{
+                list_session_feather_files, schedule_new_paths, tests::assert_scheduled_count,
+            },
+            traits::StreamingSink,
         },
     };
 
@@ -651,14 +818,10 @@ mod tests {
         second.bid_price = Price::from("100.1234");
         second.ask_price = Price::from("100.5678");
         second.ts_init = UnixNanos::from(24);
-        let mut catalog = ParquetDataCatalog::from_uri(
-            directory.path().to_str().unwrap(),
-            None,
-            None,
-            None,
-            None,
-        )
-        .unwrap();
+        let mut catalog = ParquetDataCatalog::builder()
+            .uri(directory.path())
+            .build()
+            .unwrap();
         sink.write_data(Data::Quote(quote)).unwrap();
         sink.write_data(Data::Quote(second)).unwrap();
         sink.flush().unwrap();
@@ -711,14 +874,10 @@ mod tests {
                 .unwrap();
         sink.close().unwrap();
 
-        let mut catalog = ParquetDataCatalog::from_uri(
-            directory.path().to_str().unwrap(),
-            None,
-            None,
-            None,
-            None,
-        )
-        .unwrap();
+        let mut catalog = ParquetDataCatalog::builder()
+            .uri(directory.path())
+            .build()
+            .unwrap();
         let rows = catalog
             .query_batch(&CatalogQuery::new(NautilusDataType::QuoteTick))
             .unwrap();
@@ -746,14 +905,10 @@ mod tests {
 
         sink.close().unwrap();
 
-        let mut catalog = ParquetDataCatalog::from_uri(
-            directory.path().to_str().unwrap(),
-            None,
-            None,
-            None,
-            None,
-        )
-        .unwrap();
+        let mut catalog = ParquetDataCatalog::builder()
+            .uri(directory.path())
+            .build()
+            .unwrap();
 
         let DataBatch::Quote(rows) = catalog
             .query_batch(&CatalogQuery::new(NautilusDataType::QuoteTick))
@@ -771,14 +926,10 @@ mod tests {
         let directory = TempDir::new().unwrap();
         let staging = directory.path().join("backtest").join("run-1");
         let (quote, _) = stage_per_identifier_quote(&staging);
-        let mut catalog = ParquetDataCatalog::from_uri(
-            directory.path().to_str().unwrap(),
-            None,
-            None,
-            None,
-            None,
-        )
-        .unwrap();
+        let mut catalog = ParquetDataCatalog::builder()
+            .uri(directory.path())
+            .build()
+            .unwrap();
 
         catalog
             .convert_stream_to_data(
@@ -811,7 +962,11 @@ mod tests {
             Environment::Backtest,
             "run-1",
         );
-        let mut catalog = ParquetDataCatalog::new(directory.path(), None, None, None, None);
+
+        let mut catalog = ParquetDataCatalog::builder()
+            .uri(directory.path())
+            .build()
+            .unwrap();
         catalog.base_path = "catalog".to_string();
         catalog.original_uri = "s3://test-bucket/catalog".to_string();
         catalog.object_store = Arc::new(InMemory::new());
@@ -819,6 +974,7 @@ mod tests {
         let mut backend = ParquetPromotionBackend {
             catalog,
             legacy_manifest_missing: Arc::default(),
+            run_state: test_run_state(&directory),
         };
 
         let files =
@@ -870,9 +1026,10 @@ mod tests {
         sink.write_data(Data::Quote(quote)).unwrap();
         sink.close().unwrap();
 
-        let mut catalog =
-            ParquetDataCatalog::from_uri(catalog_path.to_str().unwrap(), None, None, None, None)
-                .unwrap();
+        let mut catalog = ParquetDataCatalog::builder()
+            .uri(&catalog_path)
+            .build()
+            .unwrap();
 
         let DataBatch::Quote(rows) = catalog
             .query_batch(&CatalogQuery::new(NautilusDataType::QuoteTick))
@@ -1001,23 +1158,15 @@ mod tests {
         sink.write_data(Data::Quote(quote)).unwrap();
         sink.close().unwrap();
 
-        let promoted = ParquetDataCatalog::from_uri(
-            directory.path().to_str().unwrap(),
-            None,
-            None,
-            None,
-            None,
-        )
-        .unwrap();
+        let promoted = ParquetDataCatalog::builder()
+            .uri(directory.path())
+            .build()
+            .unwrap();
         let direct_directory = TempDir::new().unwrap();
-        let direct = ParquetDataCatalog::from_uri(
-            direct_directory.path().to_str().unwrap(),
-            None,
-            None,
-            None,
-            None,
-        )
-        .unwrap();
+        let direct = ParquetDataCatalog::builder()
+            .uri(direct_directory.path())
+            .build()
+            .unwrap();
         direct.write_to_parquet(&[quote], None, None, None).unwrap();
 
         assert_eq!(
@@ -1039,7 +1188,8 @@ mod tests {
             .unwrap()
             .connect_config();
         let backend =
-            ParquetPromotionBackend::new(&catalog, Arc::new(AtomicBool::new(false))).unwrap();
+            ParquetPromotionBackend::new(&catalog, Arc::default(), test_run_state(&directory))
+                .unwrap();
 
         let config = WriterConnectConfig::new(staging.to_string_lossy(), Some(catalog));
         let mut sink =
@@ -1056,7 +1206,10 @@ mod tests {
 
         sink.close().unwrap();
 
-        let files = ParquetDataCatalog::new(directory.path(), None, None, None, None)
+        let files = ParquetDataCatalog::builder()
+            .uri(directory.path())
+            .build()
+            .unwrap()
             .query_files(&NautilusDataType::QuoteTick.into(), None, None, None)
             .unwrap();
         let reader = SerializedFileReader::new(
@@ -1128,18 +1281,19 @@ mod tests {
         let mut sink =
             parquet_writer_factory(&config, WriterClock::Test(Arc::clone(&clock))).unwrap();
         let quote = sample_quote();
+        let later = QuoteTick {
+            ts_init: UnixNanos::from(29),
+            ..quote
+        };
         sink.write_data(Data::Quote(quote)).unwrap();
+        sink.write_data(Data::Quote(later)).unwrap();
         clock.store(1_000_000, Ordering::Relaxed);
         sink.flush().unwrap();
         sink.close().unwrap();
-        let mut catalog = ParquetDataCatalog::from_uri(
-            directory.path().to_str().unwrap(),
-            None,
-            None,
-            None,
-            None,
-        )
-        .unwrap();
+        let mut catalog = ParquetDataCatalog::builder()
+            .uri(directory.path())
+            .build()
+            .unwrap();
         let before_manual = catalog
             .query_batch(&CatalogQuery::new(NautilusDataType::QuoteTick))
             .unwrap();
@@ -1165,7 +1319,370 @@ mod tests {
             panic!("expected quotes")
         };
 
-        assert_eq!(rows.as_ref(), &[quote]);
+        // The interval promotion leaves the newest quote staged, and close leaves it there
+        if interval == Some(1) {
+            assert_eq!(rows.as_ref(), &[quote]);
+        } else {
+            assert_eq!(rows.as_ref(), &[quote, later]);
+        }
+    }
+
+    #[rstest]
+    fn due_promotion_without_staged_files_skips_catalog_and_waits_for_next_interval() {
+        let directory = TempDir::new().unwrap();
+        let staging = directory.path().join("backtest").join("run-idle");
+        let mut config =
+            WriterConnectConfig::new(staging.to_string_lossy(), Some(local_catalog(&directory)));
+        config.promotion_interval_ms = Some(1);
+        let clock = Arc::new(AtomicU64::new(0));
+        let mut writer =
+            ParquetWriter::new(&config, WriterClock::Test(Arc::clone(&clock))).unwrap();
+
+        // Any catalog open fails from here, so an empty promotion must not open one
+        writer.catalog.params = Some(Params::new(
+            [("compression".to_string(), serde_json::json!(0))].into(),
+        ));
+
+        clock.store(1_000_000, Ordering::Relaxed);
+        writer.maybe_promote().unwrap();
+
+        // Data staged during the idle interval promotes once the next interval is due, except the
+        // newest row.
+        writer.catalog.params = None;
+        writer.core.write_data(Data::Quote(sample_quote())).unwrap();
+        writer.core.write_data(Data::Quote(quote_at(29))).unwrap();
+        writer.maybe_promote().unwrap();
+        assert!(writer.wait().unwrap().is_empty());
+
+        clock.store(2_000_000, Ordering::Relaxed);
+        writer.maybe_promote().unwrap();
+        assert_eq!(writer.wait().unwrap().len(), 1);
+    }
+
+    #[rstest]
+    fn failed_catalog_open_seals_once_per_interval_and_keeps_files_retryable() {
+        let directory = TempDir::new().unwrap();
+        let staging = directory.path().join("backtest").join("run-failing");
+        let mut config =
+            WriterConnectConfig::new(staging.to_string_lossy(), Some(local_catalog(&directory)));
+        config.promotion_interval_ms = Some(1);
+        let clock = Arc::new(AtomicU64::new(0));
+        let mut writer =
+            ParquetWriter::new(&config, WriterClock::Test(Arc::clone(&clock))).unwrap();
+
+        let quotes = (1..=5)
+            .map(|timestamp| QuoteTick {
+                ts_event: UnixNanos::from(timestamp),
+                ts_init: UnixNanos::from(timestamp),
+                ..sample_quote()
+            })
+            .collect::<Vec<_>>();
+
+        let sealed_count = |writer: &ParquetWriter| {
+            list_session_feather_files(&writer.source.storage, Environment::Backtest, "run-failing")
+                .unwrap()
+                .len()
+        };
+
+        // Any catalog open fails from here
+        writer.catalog.params = Some(Params::new(
+            [("compression".to_string(), serde_json::json!(0))].into(),
+        ));
+
+        writer.write_data(Data::Quote(quotes[0])).unwrap();
+        clock.store(1_000_000, Ordering::Relaxed);
+        let first_error = writer.write_data(Data::Quote(quotes[1])).unwrap_err();
+        writer.write_data(Data::Quote(quotes[2])).unwrap();
+        let sealed_first_interval = sealed_count(&writer);
+
+        clock.store(2_000_000, Ordering::Relaxed);
+        let second_error = writer.write_data(Data::Quote(quotes[3])).unwrap_err();
+        writer.write_data(Data::Quote(quotes[4])).unwrap();
+        let sealed_second_interval = sealed_count(&writer);
+
+        writer.catalog.params = None;
+        clock.store(3_000_000, Ordering::Relaxed);
+        writer.maybe_promote().unwrap();
+        writer.wait().unwrap();
+
+        let mut catalog = ParquetDataCatalog::builder()
+            .uri(directory.path())
+            .build()
+            .unwrap();
+
+        let DataBatch::Quote(rows) = catalog
+            .query_batch(&CatalogQuery::new(NautilusDataType::QuoteTick))
+            .unwrap()
+        else {
+            panic!("expected quotes")
+        };
+
+        let open_error =
+            "Unknown Parquet catalog param 'compression': this catalog takes no params";
+        assert_eq!(first_error.to_string(), open_error);
+        assert_eq!(second_error.to_string(), open_error);
+        assert_eq!(sealed_first_interval, 1);
+        assert_eq!(sealed_second_interval, 2);
+        assert_eq!(rows.as_ref(), &quotes[..4]);
+    }
+
+    // Adapters stamp every row decoded from one venue message with one `ts_init` and stage each
+    // row on its own, so a promotion can fall between two rows sharing it.
+    fn interval_writer(root: &Path) -> (ParquetWriter, Arc<AtomicU64>) {
+        interval_writer_with(root, |_| {})
+    }
+
+    fn interval_writer_with(
+        root: &Path,
+        configure: impl FnOnce(&mut WriterConnectConfig),
+    ) -> (ParquetWriter, Arc<AtomicU64>) {
+        let staging = root.join("live").join("run-shared");
+        let catalog = CatalogConnectConfig::new(root.to_string_lossy(), None);
+        let mut config = WriterConnectConfig::new(staging.to_string_lossy(), Some(catalog));
+        config.promotion_interval_ms = Some(1);
+        configure(&mut config);
+        let clock = Arc::new(AtomicU64::new(0));
+        let writer = ParquetWriter::new(&config, WriterClock::Test(Arc::clone(&clock))).unwrap();
+        (writer, clock)
+    }
+
+    // Each tick is the next due interval, promoted by a flush
+    fn promotion_tick(writer: &mut ParquetWriter, clock: &AtomicU64) {
+        clock.fetch_add(1_000_000, Ordering::Relaxed);
+        writer.flush().unwrap();
+    }
+
+    fn promoted_quotes(root: &Path) -> Vec<QuoteTick> {
+        let mut catalog = ParquetDataCatalog::builder().uri(root).build().unwrap();
+
+        let DataBatch::Quote(rows) = catalog
+            .query_batch(&CatalogQuery::new(NautilusDataType::QuoteTick))
+            .unwrap()
+        else {
+            panic!("expected quotes")
+        };
+
+        rows.to_vec()
+    }
+
+    fn quote_at(ts_init: u64) -> QuoteTick {
+        QuoteTick {
+            ts_event: UnixNanos::from(ts_init - 4),
+            ts_init: UnixNanos::from(ts_init),
+            ..sample_quote()
+        }
+    }
+
+    fn quote_sharing_ts_init(quote: QuoteTick) -> QuoteTick {
+        QuoteTick {
+            bid_price: Price::from("0.66"),
+            ask_size: Quantity::from("13"),
+            ..quote
+        }
+    }
+
+    #[rstest]
+    fn interval_promotion_keeps_rows_sharing_a_ts_init_together() {
+        let directory = TempDir::new().unwrap();
+        let (mut writer, clock) = interval_writer(directory.path());
+        let earlier = quote_at(11);
+        let first = quote_at(23);
+        let second = quote_sharing_ts_init(first);
+        let later = quote_at(29);
+
+        writer.write_data(Data::Quote(earlier)).unwrap();
+        writer.write_data(Data::Quote(first)).unwrap();
+        promotion_tick(&mut writer, &clock);
+        let promoted_at_first_tick = promoted_quotes(directory.path());
+        writer.write_data(Data::Quote(second)).unwrap();
+        promotion_tick(&mut writer, &clock);
+        writer.write_data(Data::Quote(later)).unwrap();
+        promotion_tick(&mut writer, &clock);
+        let promoted_after_a_later_row = promoted_quotes(directory.path());
+        writer.close().unwrap();
+
+        assert_eq!(promoted_at_first_tick, [earlier]);
+        assert_eq!(promoted_after_a_later_row, [earlier, first, second]);
+        assert_eq!(
+            promoted_quotes(directory.path()),
+            [earlier, first, second, later]
+        );
+    }
+
+    #[rstest]
+    fn interval_promotion_holds_the_newest_ts_init_until_a_later_row() {
+        let directory = TempDir::new().unwrap();
+        let (mut writer, clock) = interval_writer(directory.path());
+        let newest = quote_at(23);
+
+        writer.write_data(Data::Quote(newest)).unwrap();
+        promotion_tick(&mut writer, &clock);
+        promotion_tick(&mut writer, &clock);
+        let promoted_without_a_later_row = promoted_quotes(directory.path());
+        writer.write_data(Data::Quote(quote_at(29))).unwrap();
+        promotion_tick(&mut writer, &clock);
+        let promoted_after_a_later_row = promoted_quotes(directory.path());
+        drop(writer);
+
+        assert_eq!(promoted_without_a_later_row, []);
+        assert_eq!(promoted_after_a_later_row, [newest]);
+    }
+
+    // With `use_ts_event_for_ts_init` the catalog orders rows by `ts_event`, which rows staged
+    // under different `ts_init` values can share.
+    #[rstest]
+    fn ts_event_promotion_keeps_rows_sharing_a_ts_event_together() {
+        let directory = TempDir::new().unwrap();
+
+        let (mut writer, clock) = interval_writer_with(directory.path(), |config| {
+            config.use_ts_event_for_ts_init = true;
+        });
+
+        let first = quote_at(23);
+
+        let second = QuoteTick {
+            bid_price: Price::from("0.66"),
+            ts_init: UnixNanos::from(24),
+            ..first
+        };
+
+        writer.write_data(Data::Quote(first)).unwrap();
+        writer.write_data(Data::Quote(second)).unwrap();
+        promotion_tick(&mut writer, &clock);
+        let promoted_at_the_tick = promoted_quotes(directory.path());
+        let closed = writer.close().map_err(|e| e.to_string());
+
+        let at_ts_event = |quote: QuoteTick| QuoteTick {
+            ts_init: quote.ts_event,
+            ..quote
+        };
+
+        assert_eq!(
+            promoted_at_the_tick,
+            [at_ts_event(first), at_ts_event(second)]
+        );
+        assert_eq!(closed, Ok(()));
+    }
+
+    // Without interval promotion only close seals files, so no rows are held back before it
+    #[rstest]
+    #[case::unset(None)]
+    #[case::zero(Some(0))]
+    fn promotion_without_an_interval_seals_nothing_before_close(
+        #[case] promotion_interval_ms: Option<u64>,
+    ) {
+        let cap = crate::catalog::session::DEFAULT_DATA_BATCH_CHUNK_SIZE;
+        let directory = TempDir::new().unwrap();
+
+        let (mut writer, _) = interval_writer_with(directory.path(), |config| {
+            config.promotion_interval_ms = promotion_interval_ms;
+        });
+
+        let staged_quotes = directory
+            .path()
+            .join("live")
+            .join("run-shared")
+            .join("quotes");
+
+        writer.write_data(Data::Quote(quote_at(11))).unwrap();
+        writer
+            .write_batch(vec![Data::Quote(quote_at(23)); cap])
+            .unwrap();
+        let sealed_before_close = fs::read_dir(&staged_quotes)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.ends_with(".feather"))
+            .collect::<Vec<_>>();
+        writer.close().unwrap();
+
+        assert_eq!(sealed_before_close, Vec::<String>::new());
+        assert_eq!(promoted_quotes(directory.path()).len(), cap + 1);
+    }
+
+    // Copies the staging and catalog files as a crash leaves them, with open files unsealed
+    #[cfg(unix)]
+    fn copy_directory(from: &Path, to: &Path) {
+        fs::create_dir_all(to).unwrap();
+
+        for entry in fs::read_dir(from).unwrap().flatten() {
+            let target = to.join(entry.file_name());
+
+            if entry.file_type().unwrap().is_dir() {
+                copy_directory(&entry.path(), &target);
+            } else {
+                fs::copy(entry.path(), target).unwrap();
+            }
+        }
+    }
+
+    #[rstest]
+    #[cfg(unix)]
+    fn interval_tick_persists_a_quiet_streams_latest_group() {
+        let directory = TempDir::new().unwrap();
+        let snapshot = TempDir::new().unwrap();
+
+        let (mut writer, clock) = interval_writer_with(directory.path(), |config| {
+            config.flush_interval_ms = Some(0);
+        });
+
+        let newest = quote_at(23);
+        writer.write_data(Data::Quote(newest)).unwrap();
+
+        clock.fetch_add(1_000_000, Ordering::Relaxed);
+        writer.maybe_promote().unwrap();
+        let completed = writer.wait().unwrap();
+        copy_directory(directory.path(), snapshot.path());
+        drop(writer);
+
+        let (mut restarted, _) = interval_writer(snapshot.path());
+        restarted.close().unwrap();
+
+        assert!(completed.is_empty());
+        assert_eq!(promoted_quotes(snapshot.path()), [newest]);
+    }
+
+    // Windows locks block reads of the open files, so only Unix copies them
+    #[rstest]
+    #[cfg(unix)]
+    #[case::after_promotion(None)]
+    #[case::during_promotion(Some(
+        "Unknown Parquet catalog param 'compression': this catalog takes no params"
+    ))]
+    fn crash_with_the_newest_ts_init_staged_keeps_every_row_once(
+        #[case] promotion_error: Option<&str>,
+    ) {
+        let directory = TempDir::new().unwrap();
+        let snapshot = TempDir::new().unwrap();
+        let (mut writer, clock) = interval_writer(directory.path());
+        let earlier = quote_at(11);
+        let newest = quote_at(23);
+
+        writer.write_data(Data::Quote(earlier)).unwrap();
+        writer.write_data(Data::Quote(newest)).unwrap();
+
+        // Any catalog open fails from here, after the promotion sealed its files
+        if promotion_error.is_some() {
+            writer.catalog.params = Some(Params::new(
+                [("compression".to_string(), serde_json::json!(0))].into(),
+            ));
+        }
+
+        clock.fetch_add(1_000_000, Ordering::Relaxed);
+        let promotion = writer.flush();
+        copy_directory(directory.path(), snapshot.path());
+        drop(writer);
+
+        // Replay identities name the run path, so the writer restarts on the crashed files in place
+        fs::remove_dir_all(directory.path()).unwrap();
+        copy_directory(snapshot.path(), directory.path());
+        let (mut restarted, _) = interval_writer(directory.path());
+        restarted.close().unwrap();
+
+        assert_eq!(
+            promotion.err().map(|e| e.to_string()).as_deref(),
+            promotion_error
+        );
+        assert_eq!(promoted_quotes(directory.path()), [earlier, newest]);
     }
 
     #[rstest]
@@ -1194,14 +1711,10 @@ mod tests {
         );
         assert!(sink.write_any(&funding).unwrap());
         sink.close().unwrap();
-        let mut catalog = ParquetDataCatalog::from_uri(
-            directory.path().to_str().unwrap(),
-            None,
-            None,
-            None,
-            None,
-        )
-        .unwrap();
+        let mut catalog = ParquetDataCatalog::builder()
+            .uri(directory.path())
+            .build()
+            .unwrap();
         let rows = catalog
             .query_batch(&CatalogQuery::new(NautilusDataType::FundingRateUpdate))
             .unwrap();
@@ -1252,14 +1765,10 @@ mod tests {
         let instrument = InstrumentAny::CurrencyPair(audusd_sim());
         assert!(sink.write_any(&instrument).unwrap());
         sink.close().unwrap();
-        let mut catalog = ParquetDataCatalog::from_uri(
-            directory.path().to_str().unwrap(),
-            None,
-            None,
-            None,
-            None,
-        )
-        .unwrap();
+        let mut catalog = ParquetDataCatalog::builder()
+            .uri(directory.path())
+            .build()
+            .unwrap();
         let rows = catalog
             .query_batch(&CatalogQuery::new(NautilusDataType::Instrument))
             .unwrap();
@@ -1275,17 +1784,17 @@ mod tests {
     fn parquet_promotion_preserves_every_record_family(#[values(false, true)] automatic: bool) {
         use nautilus_core::UUID4;
         use nautilus_model::{
-            data::greeks::{GreeksData, OptionGreekValues, PortfolioGreeks},
             enums::{
                 LiquiditySide, OrderSide, OrderStatus, OrderType, PositionAdjustmentType,
                 PositionSide, TimeInForce,
             },
             events::{
-                OrderAccepted, OrderCancelRejected, OrderCanceled, OrderDenied, OrderEmulated,
-                OrderExpired, OrderInitialized, OrderModifyRejected, OrderPendingCancel,
-                OrderPendingUpdate, OrderRejected, OrderReleased, OrderSnapshot, OrderSubmitted,
-                OrderTriggered, OrderUpdated, PositionAdjusted, PositionChanged, PositionClosed,
-                PositionOpened, PositionSnapshot,
+                OrderAccepted, OrderCancelDenied, OrderCancelRejected, OrderCanceled, OrderDenied,
+                OrderEmulated, OrderExpired, OrderInitialized, OrderModifyDenied,
+                OrderModifyRejected, OrderPendingCancel, OrderPendingUpdate, OrderRejected,
+                OrderReleased, OrderSnapshot, OrderSubmitted, OrderTriggered, OrderUpdated,
+                PositionAdjusted, PositionChanged, PositionClosed, PositionOpened,
+                PositionSnapshot,
                 account::stubs::cash_account_state,
                 order::spec::{OrderFillVoidedSpec, OrderFilledSpec},
             },
@@ -1307,59 +1816,6 @@ mod tests {
             };
         }
 
-        let greeks = GreeksData::new(
-            "ESZ26 C7000.XCME".parse().unwrap(),
-            false,
-            7000.5,
-            20_261_218,
-            68,
-            0.186,
-            50.0,
-            -3.0,
-            6950.25,
-            0.0425,
-            0.0125,
-            0.175,
-            12.5,
-            98.75,
-            OptionGreekValues {
-                delta: 0.41,
-                gamma: 0.0012,
-                vega: 11.2,
-                theta: -2.3,
-                rho: 1.7,
-            },
-            0.62,
-            11.into(),
-            13.into(),
-        );
-
-        let mut second = greeks.clone();
-        second.ts_init = 113.into();
-        second.instrument_id = "ESZ26 P6900.XCME".parse().unwrap();
-        families.insert(assert_native_record_promotion(&[greeks, second], automatic));
-
-        let portfolio = PortfolioGreeks {
-            pnl: -125.5,
-            price: 4310.25,
-            greeks: OptionGreekValues {
-                delta: 0.83,
-                gamma: 0.004,
-                vega: 45.5,
-                theta: -12.25,
-                rho: 3.75,
-            },
-            ts_event: 19.into(),
-            ts_init: 17.into(),
-        };
-
-        let mut second = portfolio.clone();
-        second.ts_init = 117.into();
-        families.insert(assert_native_record_promotion(
-            &[portfolio, second],
-            automatic,
-        ));
-
         promote!(cash_account_state());
         promote!(OrderInitialized::test_default());
         promote!(OrderDenied::test_default());
@@ -1369,11 +1825,17 @@ mod tests {
         promote!(OrderRejected::test_default());
         promote!(OrderPendingCancel::test_default());
         promote!(OrderCanceled::test_default());
+        let mut cancel_denied = OrderCancelDenied::test_default();
+        cancel_denied.causation_id = Some(UUID4::new());
+        promote!(cancel_denied);
         promote!(OrderCancelRejected::test_default());
         promote!(OrderExpired::test_default());
         promote!(OrderTriggered::test_default());
         promote!(OrderPendingUpdate::test_default());
         promote!(OrderReleased::test_default());
+        let mut modify_denied = OrderModifyDenied::test_default();
+        modify_denied.causation_id = Some(UUID4::new());
+        promote!(modify_denied);
         promote!(OrderModifyRejected::test_default());
         promote!(OrderUpdated::test_default());
         promote!(OrderFillVoidedSpec::builder().is_reopened(true).build());
@@ -1519,12 +1981,81 @@ mod tests {
         assert_eq!(families, expected);
     }
 
-    fn assert_native_record_promotion<T>(records: &[T], automatic: bool) -> NautilusRecordType
-    where
-        T: std::any::Any + EncodeToRecordBatch + DecodeTypedFromRecordBatch,
-    {
+    #[rstest]
+    fn parquet_promotion_preserves_calculated_greeks_as_custom_data(
+        #[values(false, true)] automatic: bool,
+        #[values(false, true)] portfolio: bool,
+    ) {
+        use nautilus_model::data::{
+            CustomData, DataType,
+            greeks::{GreeksData, OptionGreekValues, PortfolioGreeks},
+        };
+
+        let greeks = GreeksData::new(
+            "ESZ26 C7000.XCME".parse().unwrap(),
+            false,
+            7000.5,
+            20_261_218,
+            68,
+            0.186,
+            50.0,
+            -3.0,
+            6950.25,
+            0.0425,
+            0.0125,
+            0.175,
+            12.5,
+            98.75,
+            OptionGreekValues {
+                delta: 0.41,
+                gamma: 0.0012,
+                vega: 11.2,
+                theta: -2.3,
+                rho: 1.7,
+            },
+            0.62,
+            11.into(),
+            13.into(),
+        );
+
+        let mut second = greeks.clone();
+        second.ts_init = 113.into();
+        second.instrument_id = "ESZ26 P6900.XCME".parse().unwrap();
+
+        let greeks = vec![greeks, second]
+            .into_iter()
+            .map(|value| {
+                let data_type =
+                    DataType::new("GreeksData", None, Some(value.instrument_id.to_string()));
+                CustomData::new(Arc::new(value), data_type)
+            })
+            .collect::<Vec<_>>();
+
+        let portfolio_value = PortfolioGreeks {
+            pnl: -125.5,
+            price: 4310.25,
+            greeks: OptionGreekValues {
+                delta: 0.83,
+                gamma: 0.004,
+                vega: 45.5,
+                theta: -12.25,
+                rho: 3.75,
+            },
+            ts_event: 19.into(),
+            ts_init: 17.into(),
+        };
+
+        let mut second = portfolio_value.clone();
+        second.ts_init = 117.into();
+        let portfolios = vec![portfolio_value, second]
+            .into_iter()
+            .map(|value| CustomData::from_arc(Arc::new(value)))
+            .collect::<Vec<_>>();
+
+        let expected = if portfolio { portfolios } else { greeks };
+
         let directory = TempDir::new().unwrap();
-        let staging = directory.path().join("backtest/run-native-record");
+        let staging = directory.path().join("backtest/run-greeks-custom");
         let mut config =
             WriterConnectConfig::new(staging.to_string_lossy(), Some(local_catalog(&directory)));
         config.promote_on_close = automatic;
@@ -1532,20 +2063,26 @@ mod tests {
             parquet_writer_factory(&config, WriterClock::Test(Arc::new(AtomicU64::new(0))))
                 .unwrap();
 
-        for record in records {
-            assert!(sink.write_any(record).unwrap());
+        for custom in &expected {
+            assert!(sink.write_any(custom.data.as_any()).unwrap());
         }
 
         sink.close().unwrap();
-        let record_type = T::get_schema(None).metadata()["type_name"]
-            .parse::<NautilusRecordType>()
+
+        let data_type = NautilusDataType::Custom {
+            type_name: expected[0].data_type.type_name().to_string(),
+        };
+
+        let mut catalog = ParquetDataCatalog::builder()
+            .uri(directory.path())
+            .build()
             .unwrap();
-        let mut catalog = ParquetDataCatalog::new(directory.path(), None, None, None, None);
+
         if !automatic {
             catalog
                 .convert_stream_to_data(
-                    "run-native-record",
-                    &record_type.into(),
+                    "run-greeks-custom",
+                    &data_type.clone().into(),
                     Environment::Backtest,
                     None,
                     false,
@@ -1553,22 +2090,12 @@ mod tests {
                 .unwrap();
         }
 
-        let batches = catalog
-            .query_record_batches(&record_type.into(), None, None, None, None, true)
-            .unwrap();
+        let DataBatch::Custom(actual) = catalog.query_batch(&CatalogQuery::new(data_type)).unwrap()
+        else {
+            panic!("expected custom data")
+        };
 
-        let decoded = batches
-            .into_iter()
-            .flat_map(|batch| {
-                let schema = batch.schema();
-                T::decode_typed_batch(schema.metadata(), batch).unwrap()
-            })
-            .collect::<Vec<_>>();
-
-        let expected = T::encode_batch(&records[0].metadata(), records).unwrap();
-        let actual = T::encode_batch(&records[0].metadata(), &decoded).unwrap();
-        assert_eq!(actual.columns(), expected.columns());
-        record_type
+        assert_eq!(actual.as_ref(), expected.as_slice());
     }
 
     fn assert_record_promotion<T>(record: T, automatic: bool) -> NautilusRecordType
@@ -1596,7 +2123,11 @@ mod tests {
         let record_type = T::get_schema(None).metadata()["type_name"]
             .parse::<NautilusRecordType>()
             .unwrap();
-        let mut catalog = ParquetDataCatalog::new(directory.path(), None, None, None, None);
+        let mut catalog = ParquetDataCatalog::builder()
+            .uri(directory.path())
+            .build()
+            .unwrap();
+
         if !automatic {
             catalog
                 .convert_stream_to_data(
@@ -1617,7 +2148,7 @@ mod tests {
             .into_iter()
             .flat_map(|batch| {
                 let schema = batch.schema();
-                T::decode_typed_batch(schema.metadata(), batch).unwrap()
+                T::decode_typed_batch(&schema.metadata().into(), batch).unwrap()
             })
             .map(|record| serde_json::to_value(record).unwrap())
             .collect::<Vec<_>>();
@@ -1648,14 +2179,10 @@ mod tests {
         let event = OrderFillVoidedSpec::builder().is_reopened(true).build();
         assert!(sink.write_any(&event).unwrap());
         sink.close().unwrap();
-        let mut catalog = ParquetDataCatalog::from_uri(
-            directory.path().to_str().unwrap(),
-            None,
-            None,
-            None,
-            None,
-        )
-        .unwrap();
+        let mut catalog = ParquetDataCatalog::builder()
+            .uri(directory.path())
+            .build()
+            .unwrap();
         let batches = catalog
             .query_record_batches(
                 &NautilusRecordType::OrderFillVoided.into(),
@@ -1669,7 +2196,7 @@ mod tests {
         let mut rows = Vec::new();
         for batch in batches {
             rows.extend(
-                OrderFillVoided::decode_typed_batch(batch.schema().metadata(), batch.clone())
+                OrderFillVoided::decode_typed_batch(&batch.schema().metadata().into(), batch)
                     .unwrap(),
             );
         }
@@ -1732,7 +2259,10 @@ mod tests {
         }
 
         sink.close().unwrap();
-        let mut catalog = ParquetDataCatalog::new(directory.path(), None, None, None, None);
+        let mut catalog = ParquetDataCatalog::builder()
+            .uri(directory.path())
+            .build()
+            .unwrap();
         let storage = create_storage_backend_from_path(staging.to_str().unwrap(), None).unwrap();
         let staged = block_on_nautilus_with(|| storage.list_files("", Some(".feather"))).unwrap();
         let mut originals = Vec::new();
@@ -1764,9 +2294,7 @@ mod tests {
                 .unwrap();
         }
 
-        let actual = catalog
-            .query::<OrderBookDelta>(None, None, None, None, None, true)
-            .unwrap();
+        let actual = catalog.query::<OrderBookDelta>().execute().unwrap();
         assert_eq!(actual.len(), rows.len());
 
         for (actual, expected) in actual.iter().zip(&rows) {
@@ -1866,7 +2394,10 @@ mod tests {
         writer.close().unwrap();
         let source = staging.join("order_book_deltas/order_book_deltas_0.feather");
         let original = fs::read(&source).unwrap();
-        let mut catalog = ParquetDataCatalog::new(directory.path(), None, None, None, None);
+        let mut catalog = ParquetDataCatalog::builder()
+            .uri(directory.path())
+            .build()
+            .unwrap();
 
         let failure = if automatic {
             let mut config = WriterConnectConfig::new(
@@ -1944,14 +2475,10 @@ mod tests {
         sink.write_any(&populated).unwrap();
         sink.close().unwrap();
 
-        let mut catalog = ParquetDataCatalog::from_uri(
-            directory.path().to_str().unwrap(),
-            None,
-            None,
-            None,
-            None,
-        )
-        .unwrap();
+        let mut catalog = ParquetDataCatalog::builder()
+            .uri(directory.path())
+            .build()
+            .unwrap();
 
         if !automatic {
             catalog
@@ -2038,14 +2565,10 @@ mod tests {
         }
 
         sink.close().unwrap();
-        let mut catalog = ParquetDataCatalog::from_uri(
-            directory.path().to_str().unwrap(),
-            None,
-            None,
-            None,
-            None,
-        )
-        .unwrap();
+        let mut catalog = ParquetDataCatalog::builder()
+            .uri(directory.path())
+            .build()
+            .unwrap();
 
         if !automatic {
             catalog
@@ -2147,14 +2670,10 @@ mod tests {
         ];
         sink.write_batch(deltas.into_iter().map(Data::from).collect())
             .unwrap();
-        let mut catalog = ParquetDataCatalog::from_uri(
-            directory.path().to_str().unwrap(),
-            None,
-            None,
-            None,
-            None,
-        )
-        .unwrap();
+        let mut catalog = ParquetDataCatalog::builder()
+            .uri(directory.path())
+            .build()
+            .unwrap();
 
         let error = if automatic {
             sink.close().unwrap_err()
@@ -2214,14 +2733,10 @@ mod tests {
 
         sink.close().unwrap();
 
-        let mut catalog = ParquetDataCatalog::from_uri(
-            directory.path().to_str().unwrap(),
-            None,
-            None,
-            None,
-            None,
-        )
-        .unwrap();
+        let mut catalog = ParquetDataCatalog::builder()
+            .uri(directory.path())
+            .build()
+            .unwrap();
 
         for _ in 0..2 {
             catalog
@@ -2287,14 +2802,10 @@ mod tests {
 
         sink.close().unwrap();
 
-        let mut catalog = ParquetDataCatalog::from_uri(
-            directory.path().to_str().unwrap(),
-            None,
-            None,
-            None,
-            None,
-        )
-        .unwrap();
+        let mut catalog = ParquetDataCatalog::builder()
+            .uri(directory.path())
+            .build()
+            .unwrap();
         catalog
             .convert_stream_to_data(
                 "run-custom-ids",
@@ -2505,7 +3016,10 @@ mod tests {
         }
 
         let promoted = writer.promote_now().unwrap();
-        let mut catalog = ParquetDataCatalog::new(directory.path(), None, None, None, None);
+        let mut catalog = ParquetDataCatalog::builder()
+            .uri(directory.path())
+            .build()
+            .unwrap();
 
         let DataBatch::Bar(rows) = catalog
             .query_batch(&CatalogQuery::new(NautilusDataType::Bar))
@@ -2605,8 +3119,11 @@ mod tests {
         writer.core.write_data(Data::Bar(next)).unwrap();
         let work = writer.prepare_promotion().unwrap().unwrap();
         let files = work.files().to_vec();
-        let error = writer.finalize(work.execute()).unwrap_err();
-        let mut catalog = ParquetDataCatalog::new(directory.path(), None, None, None, None);
+        let error = writer.core.finalize_promotion(work.execute()).unwrap_err();
+        let mut catalog = ParquetDataCatalog::builder()
+            .uri(directory.path())
+            .build()
+            .unwrap();
 
         let DataBatch::Bar(rows) = catalog
             .query_batch(&CatalogQuery::new(NautilusDataType::Bar))
@@ -2634,13 +3151,519 @@ mod tests {
             1
         );
         assert_eq!(files.len(), 1);
+        assert!(!directory.path().join(&files[0]).exists());
+        assert!(
+            directory
+                .path()
+                .join(format!("{}.refused", files[0]))
+                .exists()
+        );
+    }
+
+    #[rstest]
+    fn promotion_sets_aside_file_overlapping_catalog_and_does_not_retry_it() {
+        let directory = TempDir::new().unwrap();
+        let config = WriterConnectConfig::new(
+            directory.path().join("live/run-overlap").to_string_lossy(),
+            Some(local_catalog(&directory)),
+        );
+        let mut writer =
+            ParquetWriter::new(&config, WriterClock::Test(Arc::new(AtomicU64::new(1)))).unwrap();
+
+        let quote_at = |timestamp: u64| QuoteTick {
+            ts_event: UnixNanos::from(timestamp),
+            ts_init: UnixNanos::from(timestamp),
+            ..sample_quote()
+        };
+
+        writer.core.write_data(Data::Quote(quote_at(10))).unwrap();
+        writer.core.write_data(Data::Quote(quote_at(30))).unwrap();
+        writer.promote_now().unwrap();
+
+        writer.core.write_data(Data::Quote(quote_at(20))).unwrap();
+        let work = writer.prepare_promotion().unwrap().unwrap();
+        let files = work.files().to_vec();
+        let error = writer.core.finalize_promotion(work.execute()).unwrap_err();
+        let retry = writer.prepare_promotion().unwrap();
+        writer.core.write_data(Data::Quote(quote_at(40))).unwrap();
+        writer.promote_now().unwrap();
+        writer.core.close().unwrap();
+
+        let catalog = ParquetDataCatalog::new(directory.path(), None, None, None, None);
+        let run = catalog.read_live_run("run-overlap").unwrap();
+        let manifest: serde_json::Value = serde_json::from_slice(
+            &fs::read(
+                directory
+                    .path()
+                    .join("live/run-overlap")
+                    .join(RUN_MANIFEST_FILENAME),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+
+        let refused = "live/run-overlap/quotes/quotes_1-1.feather.refused";
+        assert_eq!(files, ["live/run-overlap/quotes/quotes_1-1.feather"]);
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "Parquet promotion failed for Feather file '{}', set aside as '{refused}': \
+                 Writing promoted groups for data/quotes/AUDUSD.SIM would create non-disjoint \
+                 intervals. Existing intervals: [(10, 30)]",
+                files[0],
+            ),
+        );
+        assert!(!directory.path().join(&files[0]).exists());
+        assert!(directory.path().join(refused).exists());
+        assert!(retry.is_none());
+        assert_eq!(
+            run,
+            [10, 20, 30, 40].map(|timestamp| Data::Quote(quote_at(timestamp)))
+        );
+        assert_eq!(manifest["status"], "failed");
+        assert_eq!(writer.run_state.lock().unwrap().status, RunStatus::Failed);
+    }
+
+    #[rstest]
+    fn reopened_run_with_refused_file_closes_failed(
+        #[values(false, true)] promote_on_close: bool,
+        #[values(false, true)] write_new_data: bool,
+    ) {
+        let directory = TempDir::new().unwrap();
+        let run = directory.path().join("live/run-reopen");
+        fs::create_dir_all(run.join("quotes")).unwrap();
+        fs::write(run.join("quotes/quotes_1.feather.refused"), b"refused").unwrap();
+        let mut config =
+            WriterConnectConfig::new(run.to_string_lossy(), Some(local_catalog(&directory)));
+        config.promote_on_close = promote_on_close;
+
+        let manifest_fields = || {
+            let manifest: serde_json::Value =
+                serde_json::from_slice(&fs::read(run.join(RUN_MANIFEST_FILENAME)).unwrap())
+                    .unwrap();
+            (manifest["status"].clone(), manifest["empty"].clone())
+        };
+
+        let mut writer =
+            ParquetWriter::new(&config, WriterClock::Test(Arc::new(AtomicU64::new(1)))).unwrap();
+        let opened = manifest_fields();
+
+        if write_new_data {
+            StreamingSink::write_data(&mut writer, Data::Quote(sample_quote())).unwrap();
+        }
+
+        let before_close = manifest_fields();
+        StreamingSink::close(&mut writer).unwrap();
+        drop(writer);
+
+        let expected = (serde_json::json!("failed"), serde_json::json!(false));
+        assert_eq!(
+            [opened, before_close, manifest_fields()],
+            [expected.clone(), expected.clone(), expected]
+        );
+    }
+
+    #[rstest]
+    #[case::promoted(&[], "promoted")]
+    #[case::refused(&[10, 30], "failed")]
+    fn promotion_status_wins_in_either_order_with_first_write(
+        #[case] catalog: &[u64],
+        #[case] expected: &str,
+        #[values(false, true)] first_write_before_promotion: bool,
+    ) {
+        let directory = TempDir::new().unwrap();
+        let run = directory.path().join("live/run-race");
+        let mut config =
+            WriterConnectConfig::new(run.to_string_lossy(), Some(local_catalog(&directory)));
+        config.delete_feather_after_promotion = true;
+
+        let quote_at = |timestamp: u64| QuoteTick {
+            ts_event: UnixNanos::from(timestamp),
+            ts_init: UnixNanos::from(timestamp),
+            ..sample_quote()
+        };
+
+        let clock = WriterClock::Test(Arc::new(AtomicU64::new(1)));
+        let mut seed = ParquetWriter::new(&config, clock.clone()).unwrap();
+        for &timestamp in catalog {
+            StreamingSink::write_data(&mut seed, Data::Quote(quote_at(timestamp))).unwrap();
+        }
+        StreamingSink::close(&mut seed).unwrap();
+        drop(seed);
+
+        let mut writer = ParquetWriter::new(&config, clock).unwrap();
+        writer.core.write_data(Data::Quote(quote_at(20))).unwrap();
+        let work = writer.prepare_promotion().unwrap().unwrap();
+
+        if first_write_before_promotion {
+            writer.mark_non_empty().unwrap();
+        }
+
+        let result = work.execute();
+
+        if !first_write_before_promotion {
+            writer.mark_non_empty().unwrap();
+        }
+
+        let manifest: serde_json::Value =
+            serde_json::from_slice(&fs::read(run.join(RUN_MANIFEST_FILENAME)).unwrap()).unwrap();
+        let finalized = writer.core.finalize_promotion(result);
+        StreamingSink::close(&mut writer).unwrap();
+
+        assert_eq!(finalized.is_err(), expected == "failed");
+        assert_eq!(manifest["status"], expected);
+        assert_eq!(manifest["empty"], false);
+    }
+
+    #[rstest]
+    fn finalizing_older_promotion_does_not_republish_manifest() {
+        let directory = TempDir::new().unwrap();
+        let run = directory.path().join("live/run-overlap");
+        let config =
+            WriterConnectConfig::new(run.to_string_lossy(), Some(local_catalog(&directory)));
+        let mut writer =
+            ParquetWriter::new(&config, WriterClock::Test(Arc::new(AtomicU64::new(1)))).unwrap();
+
+        let quote_at = |timestamp: u64| QuoteTick {
+            ts_event: UnixNanos::from(timestamp),
+            ts_init: UnixNanos::from(timestamp),
+            ..sample_quote()
+        };
+
+        StreamingSink::write_data(&mut writer, Data::Quote(quote_at(10))).unwrap();
+        StreamingSink::write_data(&mut writer, Data::Quote(quote_at(30))).unwrap();
+        writer.promote_now().unwrap();
+        StreamingSink::write_data(&mut writer, Data::Quote(quote_at(40))).unwrap();
+        let promoted = writer.prepare_promotion().unwrap().unwrap().execute();
+        StreamingSink::write_data(&mut writer, Data::Quote(quote_at(20))).unwrap();
+        let refused = writer.prepare_promotion().unwrap().unwrap().execute();
+        let path = run.join(RUN_MANIFEST_FILENAME);
+        let failed_manifest = fs::read(&path).unwrap();
+
+        writer.core.finalize_promotion(promoted).unwrap();
+        let after = fs::read(&path).unwrap();
+        writer.core.finalize_promotion(refused).unwrap_err();
+        StreamingSink::close(&mut writer).unwrap();
+
+        assert_eq!(after, failed_manifest);
+        let manifest: serde_json::Value = serde_json::from_slice(&after).unwrap();
+        assert_eq!(manifest["status"], "failed");
+    }
+
+    #[rstest]
+    fn refused_manifest_is_republished_after_storage_recovers() {
+        let directory = TempDir::new().unwrap();
+        let run = directory.path().join("live/run-retry-manifest");
+        let config =
+            WriterConnectConfig::new(run.to_string_lossy(), Some(local_catalog(&directory)));
+        let mut writer =
+            ParquetWriter::new(&config, WriterClock::Test(Arc::new(AtomicU64::new(1)))).unwrap();
+        let quote = sample_quote();
+        StreamingSink::write_data(&mut writer, Data::Quote(quote)).unwrap();
+        writer.promote_now().unwrap();
+        StreamingSink::write_data(&mut writer, Data::Quote(quote)).unwrap();
+        let work = writer.prepare_promotion().unwrap().unwrap();
+
+        let path = run.join(RUN_MANIFEST_FILENAME);
+        let promoted_manifest = fs::read(&path).unwrap();
+        fs::remove_file(&path).unwrap();
+        fs::create_dir(&path).unwrap();
+        let result = work.execute();
+        fs::remove_dir(&path).unwrap();
+        fs::write(&path, promoted_manifest).unwrap();
+
+        let error = writer.finalize_all(vec![result]).unwrap_err();
+        StreamingSink::close(&mut writer).unwrap();
+        let manifest: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+
+        assert!(
+            error
+                .to_string()
+                .contains("failed to record failed run state")
+        );
+        assert_eq!(manifest["status"], "failed");
+        assert_eq!(manifest["empty"], false);
+    }
+
+    #[cfg(unix)]
+    #[rstest]
+    #[case::symlink(true)]
+    #[case::parent_inside_environment(false)]
+    fn promotion_and_manifest_use_resolved_run_directory(#[case] symlink: bool) {
+        let directory = TempDir::new().unwrap();
+        let base = directory.path().join("base");
+        let (run, physical_run, unrelated_run) = if symlink {
+            let other = directory.path().join("other");
+            let target = other.join("subdir");
+            fs::create_dir(&base).unwrap();
+            fs::create_dir_all(&target).unwrap();
+            std::os::unix::fs::symlink(target, base.join("link")).unwrap();
+            (
+                base.join("link/../live/run-resolved"),
+                other.join("live/run-resolved"),
+                base.join("live/run-resolved"),
+            )
+        } else {
+            fs::create_dir_all(base.join("live/extra")).unwrap();
+            (
+                base.join("live/extra/../run-resolved"),
+                base.join("live/run-resolved"),
+                base.join("live/extra/live/run-resolved"),
+            )
+        };
+        let config =
+            WriterConnectConfig::new(run.to_string_lossy(), Some(local_catalog(&directory)));
+        let mut writer =
+            ParquetWriter::new(&config, WriterClock::Test(Arc::new(AtomicU64::new(1)))).unwrap();
+        let quote = sample_quote();
+        StreamingSink::write_data(&mut writer, Data::Quote(quote)).unwrap();
+        StreamingSink::close(&mut writer).unwrap();
+        drop(writer);
+
+        let path = physical_run.join(RUN_MANIFEST_FILENAME);
+        let manifest: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+
+        let mut catalog = ParquetDataCatalog::builder()
+            .uri(directory.path())
+            .build()
+            .unwrap();
+        let quotes = catalog.query::<QuoteTick>().execute().unwrap();
+
+        assert_eq!(quotes, vec![quote]);
+        assert_eq!(manifest["status"], "promoted");
+        assert_eq!(manifest["empty"], false);
+        assert!(!unrelated_run.join(RUN_MANIFEST_FILENAME).exists());
+    }
+
+    #[rstest]
+    fn reopened_run_promotion_records_run_non_empty() {
+        let directory = TempDir::new().unwrap();
+        let run = directory.path().join("live/run-retained");
+        let config =
+            WriterConnectConfig::new(run.to_string_lossy(), Some(local_catalog(&directory)));
+        let mut retained =
+            ParquetWriter::new(&config, WriterClock::Test(Arc::new(AtomicU64::new(1)))).unwrap();
+        StreamingSink::write_data(&mut retained, Data::Quote(sample_quote())).unwrap();
+        retained.core.close().unwrap();
+        drop(retained);
+
+        let mut writer =
+            ParquetWriter::new(&config, WriterClock::Test(Arc::new(AtomicU64::new(1)))).unwrap();
+        writer.promote_now().unwrap();
+        let manifest: serde_json::Value =
+            serde_json::from_slice(&fs::read(run.join(RUN_MANIFEST_FILENAME)).unwrap()).unwrap();
+        writer.core.close().unwrap();
+
+        assert_eq!(manifest["status"], "promoted");
+        assert_eq!(manifest["empty"], false);
+    }
+
+    #[rstest]
+    fn promotion_keeps_source_queued_when_catalog_overlaps_itself() {
+        let directory = TempDir::new().unwrap();
+        let config = WriterConnectConfig::new(
+            directory.path().join("live/run-repair").to_string_lossy(),
+            Some(local_catalog(&directory)),
+        );
+        let mut writer =
+            ParquetWriter::new(&config, WriterClock::Test(Arc::new(AtomicU64::new(1)))).unwrap();
+
+        let quote_at = |timestamp: u64| QuoteTick {
+            ts_event: UnixNanos::from(timestamp),
+            ts_init: UnixNanos::from(timestamp),
+            ..sample_quote()
+        };
+
+        writer.core.write_data(Data::Quote(quote_at(10))).unwrap();
+        writer.core.write_data(Data::Quote(quote_at(30))).unwrap();
+        writer.promote_now().unwrap();
+
+        let quotes = directory.path().join("data/quotes/AUDUSD.SIM");
+        let promoted = fs::read_dir(&quotes)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let overlapping = timestamps_to_filename(UnixNanos::from(20), UnixNanos::from(25));
+        fs::copy(promoted, quotes.join(overlapping)).unwrap();
+
+        writer.core.write_data(Data::Quote(quote_at(40))).unwrap();
+        let work = writer.prepare_promotion().unwrap().unwrap();
+        let files = work.files().to_vec();
+        let error = writer.core.finalize_promotion(work.execute()).unwrap_err();
+        let retry = writer.prepare_promotion().unwrap();
+        writer.core.close().unwrap();
+
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "Parquet promotion failed for Feather file '{}': Writing promoted groups for \
+                 data/quotes/AUDUSD.SIM would create non-disjoint intervals. Existing \
+                 intervals: [(10, 30), (20, 25)]",
+                files[0],
+            ),
+        );
         assert!(directory.path().join(&files[0]).exists());
+        assert_eq!(retry.unwrap().files(), files);
+    }
+
+    #[rstest]
+    fn finalize_all_reports_and_releases_every_failed_promotion() {
+        let directory = TempDir::new().unwrap();
+        let config = WriterConnectConfig::new(
+            directory.path().join("live/run-both").to_string_lossy(),
+            Some(local_catalog(&directory)),
+        );
+        let mut writer =
+            ParquetWriter::new(&config, WriterClock::Test(Arc::new(AtomicU64::new(1)))).unwrap();
+        let schedule = writer.core.promotion_driver.schedule();
+        let failed = |file: &str| PromotionResult {
+            files: vec![file.to_string()],
+            committed_paths: Vec::new(),
+            deleted_paths: Vec::new(),
+            refused_paths: Vec::new(),
+            partial_converted: Vec::new(),
+            run_state_recorded: true,
+            converted: Err(anyhow::anyhow!("{file} refused")),
+        };
+        schedule_new_paths(&schedule, vec!["a.feather".into(), "b.feather".into()]).unwrap();
+
+        let error = writer
+            .finalize_all(vec![failed("a.feather"), failed("b.feather")])
+            .unwrap_err();
+
+        assert_eq!(error.to_string(), "a.feather refused; b.feather refused");
+        assert_scheduled_count(&schedule, 0);
+    }
+
+    #[rstest]
+    fn set_aside_keeps_earlier_refused_file_with_same_name() {
+        let directory = TempDir::new().unwrap();
+        let mut backend = ParquetPromotionBackend::new(
+            &local_catalog(&directory),
+            Arc::default(),
+            test_run_state(&directory),
+        )
+        .unwrap();
+        let source = FeatherSessionSource::new(
+            create_storage_backend_from_path(directory.path().to_str().unwrap(), None).unwrap(),
+            Environment::Live,
+            "run-1",
+        );
+        let quotes = directory.path().join("live/run-1/quotes");
+        fs::create_dir_all(&quotes).unwrap();
+        fs::write(quotes.join("quotes_1.feather.refused"), b"earlier").unwrap();
+        fs::write(quotes.join("quotes_1.feather"), b"revised").unwrap();
+
+        let refused = backend
+            .set_aside_file(&source, "live/run-1/quotes/quotes_1.feather")
+            .unwrap();
+
+        assert_eq!(refused, "live/run-1/quotes/quotes_1.1.feather.refused");
+        assert!(!quotes.join("quotes_1.feather").exists());
+        assert_eq!(
+            fs::read(quotes.join("quotes_1.feather.refused")).unwrap(),
+            b"earlier"
+        );
+        assert_eq!(
+            fs::read(quotes.join("quotes_1.1.feather.refused")).unwrap(),
+            b"revised"
+        );
+    }
+
+    #[cfg(unix)]
+    #[rstest]
+    fn set_aside_keeps_occupied_name_when_its_target_is_missing() {
+        let directory = TempDir::new().unwrap();
+        let mut backend = ParquetPromotionBackend::new(
+            &local_catalog(&directory),
+            Arc::default(),
+            test_run_state(&directory),
+        )
+        .unwrap();
+        let source = FeatherSessionSource::new(
+            create_storage_backend_from_path(directory.path().to_str().unwrap(), None).unwrap(),
+            Environment::Live,
+            "run-1",
+        );
+        let quotes = directory.path().join("live/run-1/quotes");
+        fs::create_dir_all(&quotes).unwrap();
+        let occupied = quotes.join("quotes_1.feather.refused");
+        std::os::unix::fs::symlink("missing.feather", &occupied).unwrap();
+        fs::write(quotes.join("quotes_1.feather"), b"revised").unwrap();
+
+        let refused = backend
+            .set_aside_file(&source, "live/run-1/quotes/quotes_1.feather")
+            .unwrap();
+
+        assert_eq!(refused, "live/run-1/quotes/quotes_1.1.feather.refused");
+        assert_eq!(
+            fs::read_link(occupied).unwrap(),
+            Path::new("missing.feather")
+        );
+        assert_eq!(
+            fs::read(directory.path().join(refused)).unwrap(),
+            b"revised"
+        );
+    }
+
+    #[rstest]
+    fn concurrent_writers_keep_refusals_with_colliding_numbered_names() {
+        let directory = TempDir::new().unwrap();
+        let catalog = local_catalog(&directory);
+        let source = FeatherSessionSource::new(
+            create_storage_backend_from_path(directory.path().to_str().unwrap(), None).unwrap(),
+            Environment::Live,
+            "run-1",
+        );
+        let quotes = directory.path().join("live/run-1/quotes");
+        fs::create_dir_all(&quotes).unwrap();
+        fs::write(quotes.join("quotes_1.feather.refused"), b"earlier").unwrap();
+        fs::write(quotes.join("quotes_1.feather"), b"first").unwrap();
+        fs::write(quotes.join("quotes_1.1.feather"), b"second").unwrap();
+
+        let start = std::sync::Barrier::new(2);
+        let [first, second] = std::thread::scope(|scope| {
+            [
+                "live/run-1/quotes/quotes_1.feather",
+                "live/run-1/quotes/quotes_1.1.feather",
+            ]
+            .map(|file| {
+                let mut backend = ParquetPromotionBackend::new(
+                    &catalog,
+                    Arc::default(),
+                    test_run_state(&directory),
+                )
+                .unwrap();
+                let source = &source;
+                let start = &start;
+                scope.spawn(move || {
+                    start.wait();
+                    backend.set_aside_file(source, file).unwrap()
+                })
+            })
+            .map(|thread| thread.join().unwrap())
+        });
+
+        assert_ne!(first, second);
+        assert_eq!(fs::read(directory.path().join(first)).unwrap(), b"first");
+        assert_eq!(fs::read(directory.path().join(second)).unwrap(), b"second");
+        assert_eq!(
+            fs::read(quotes.join("quotes_1.feather.refused")).unwrap(),
+            b"earlier"
+        );
     }
 
     #[rstest]
     fn bar_replay_manual_conversion_is_idempotent() {
         let directory = TempDir::new().unwrap();
-        let mut catalog = ParquetDataCatalog::new(directory.path(), None, None, None, None);
+        let mut catalog = ParquetDataCatalog::builder()
+            .uri(directory.path())
+            .build()
+            .unwrap();
         let first = sample_bar();
 
         let next = Bar {
@@ -2736,7 +3759,7 @@ mod tests {
                 .unwrap();
             let work = writer.prepare_promotion().unwrap().unwrap();
             assert_eq!(work.files().len(), 1);
-            writer.finalize(work.execute()).unwrap();
+            writer.core.finalize_promotion(work.execute()).unwrap();
             assert_scheduled_count(&writer.core.promotion_driver.schedule(), 0);
             assert!(writer.prepare_promotion().unwrap().is_none());
         }
@@ -2750,13 +3773,14 @@ mod tests {
     }
 
     #[rstest]
-    #[case::timer_seal(RotationConfig::NoRotation, false, 1)]
-    #[case::close(RotationConfig::NoRotation, true, 1)]
-    #[case::rotation(RotationConfig::Size { max_size: 1 }, false, 2)]
+    #[case::timer_seal(RotationConfig::NoRotation, false, 1, 2)]
+    #[case::close(RotationConfig::NoRotation, true, 1, 3)]
+    #[case::rotation(RotationConfig::Size { max_size: 1 }, false, 2, 2)]
     fn sealed_paths_promote_once_and_do_not_resubmit_in_flight(
         #[case] rotation: RotationConfig,
         #[case] close: bool,
         #[case] expected_files: usize,
+        #[case] expected_rows: usize,
     ) {
         let directory = TempDir::new().unwrap();
         let mut config = WriterConnectConfig::new(
@@ -2764,6 +3788,8 @@ mod tests {
             Some(local_catalog(&directory)),
         );
         config.rotation_config = rotation;
+        // Only interval promotion holds the newest rows back, and the hour never elapses here
+        config.promotion_interval_ms = Some(3_600_000);
         let mut writer = ParquetWriter::new(&config, WriterClock::Live).unwrap();
         let first = sample_quote();
         let second = QuoteTick {
@@ -2771,8 +3797,14 @@ mod tests {
             ts_init: UnixNanos::from(31),
             ..first
         };
+        let newest = QuoteTick {
+            ts_event: UnixNanos::from(37),
+            ts_init: UnixNanos::from(41),
+            ..first
+        };
         writer.core.write_data(Data::Quote(first)).unwrap();
         writer.core.write_data(Data::Quote(second)).unwrap();
+        writer.core.write_data(Data::Quote(newest)).unwrap();
 
         if close {
             writer.core.close().unwrap();
@@ -2786,17 +3818,24 @@ mod tests {
         let result = work.execute();
         assert_scheduled_count(&writer.core.promotion_driver.schedule(), 0);
         assert_eq!(result.committed_paths, files);
-        assert_eq!(writer.finalize(result).unwrap().len(), expected_files);
+        assert_eq!(
+            writer.core.finalize_promotion(result).unwrap().len(),
+            expected_files
+        );
         assert!(writer.prepare_promotion().unwrap().is_none());
 
-        let mut catalog = ParquetDataCatalog::new(directory.path(), None, None, None, None);
+        let mut catalog = ParquetDataCatalog::builder()
+            .uri(directory.path())
+            .build()
+            .unwrap();
+
         let DataBatch::Quote(rows) = catalog
             .query_batch(&CatalogQuery::new(NautilusDataType::QuoteTick))
             .unwrap()
         else {
             panic!("expected quotes")
         };
-        assert_eq!(rows.as_ref(), &[first, second]);
+        assert_eq!(rows.as_ref(), &[first, second, newest][..expected_rows]);
     }
 
     #[rstest]
@@ -2823,7 +3862,7 @@ mod tests {
         writer.core.write_data(Data::Quote(quote)).unwrap();
         let work = writer.prepare_promotion().unwrap().unwrap();
         assert_eq!(work.files(), &["live/run-root/quotes/quotes_0.feather"]);
-        let promoted = writer.finalize(work.execute()).unwrap();
+        let promoted = writer.core.finalize_promotion(work.execute()).unwrap();
         assert_eq!(promoted.len(), 1);
         assert!(writer.prepare_promotion().unwrap().is_none());
         drop(writer);
@@ -2831,10 +3870,17 @@ mod tests {
         let mut restarted = ParquetWriter::new(&config, clock).unwrap();
         let work = restarted.prepare_promotion().unwrap().unwrap();
         assert_eq!(work.files(), &["live/run-root/quotes/quotes_0.feather"]);
-        assert_eq!(restarted.finalize(work.execute()).unwrap(), promoted);
+        assert_eq!(
+            restarted.core.finalize_promotion(work.execute()).unwrap(),
+            promoted
+        );
         assert!(restarted.prepare_promotion().unwrap().is_none());
 
-        let mut catalog = ParquetDataCatalog::new(directory.path(), None, None, None, None);
+        let mut catalog = ParquetDataCatalog::builder()
+            .uri(directory.path())
+            .build()
+            .unwrap();
+
         let DataBatch::Quote(rows) = catalog
             .query_batch(&CatalogQuery::new(NautilusDataType::QuoteTick))
             .unwrap()
@@ -2860,7 +3906,7 @@ mod tests {
         writer.core.write_data(Data::Quote(quote)).unwrap();
         let work = writer.prepare_promotion().unwrap().unwrap();
         assert_eq!(work.files(), &["live/run-relative/quotes/quotes_0.feather"]);
-        let promoted = writer.finalize(work.execute()).unwrap();
+        let promoted = writer.core.finalize_promotion(work.execute()).unwrap();
         assert_eq!(promoted.len(), 1);
         assert!(writer.prepare_promotion().unwrap().is_none());
         drop(writer);
@@ -2868,10 +3914,17 @@ mod tests {
         let mut restarted = ParquetWriter::new(&config, clock).unwrap();
         let work = restarted.prepare_promotion().unwrap().unwrap();
         assert_eq!(work.files(), &["live/run-relative/quotes/quotes_0.feather"]);
-        assert_eq!(restarted.finalize(work.execute()).unwrap(), promoted);
+        assert_eq!(
+            restarted.core.finalize_promotion(work.execute()).unwrap(),
+            promoted
+        );
         assert!(restarted.prepare_promotion().unwrap().is_none());
 
-        let mut catalog = ParquetDataCatalog::new(directory.path(), None, None, None, None);
+        let mut catalog = ParquetDataCatalog::builder()
+            .uri(directory.path())
+            .build()
+            .unwrap();
+
         let DataBatch::Quote(rows) = catalog
             .query_batch(&CatalogQuery::new(NautilusDataType::QuoteTick))
             .unwrap()
@@ -2919,7 +3972,7 @@ mod tests {
             work.files(),
             &["backtest/run-restart/quotes/quotes_0.feather".to_string()]
         );
-        let promoted = writer.finalize(work.execute()).unwrap();
+        let promoted = writer.core.finalize_promotion(work.execute()).unwrap();
         assert_eq!(promoted.len(), 1);
         assert!(writer.prepare_promotion().unwrap().is_none());
         drop(writer);
@@ -2940,12 +3993,16 @@ mod tests {
             result.deleted_paths,
             if delete_source { files } else { Vec::new() }
         );
-        assert_eq!(restarted.finalize(result).unwrap(), promoted);
+        assert_eq!(restarted.core.finalize_promotion(result).unwrap(), promoted);
         assert!(restarted.prepare_promotion().unwrap().is_none());
         assert_scheduled_count(&restarted.core.promotion_driver.schedule(), 0);
         assert_eq!(sealed.exists(), !delete_source);
 
-        let mut catalog = ParquetDataCatalog::new(directory.path(), None, None, None, None);
+        let mut catalog = ParquetDataCatalog::builder()
+            .uri(directory.path())
+            .build()
+            .unwrap();
+
         let DataBatch::Quote(rows) = catalog
             .query_batch(&CatalogQuery::new(NautilusDataType::QuoteTick))
             .unwrap()
@@ -2956,6 +4013,64 @@ mod tests {
     }
 
     #[rstest]
+    fn restart_recognizes_retained_sources_after_consolidation() {
+        let directory = TempDir::new().unwrap();
+        let staging = directory.path().join("live/run-consolidated");
+        let config =
+            WriterConnectConfig::new(staging.to_string_lossy(), Some(local_catalog(&directory)));
+        let clock = WriterClock::Test(Arc::new(AtomicU64::new(0)));
+
+        let [first, second] = [10, 11].map(|timestamp| {
+            let timestamp = UnixNanos::from(timestamp);
+
+            QuoteTick {
+                ts_event: timestamp,
+                ts_init: timestamp,
+                ..sample_quote()
+            }
+        });
+
+        let mut staged = FeatherWriter::new(
+            staging,
+            clock.clone(),
+            RotationConfig::NoRotation,
+            None,
+            None,
+        );
+
+        staged.write(first).unwrap();
+        staged.seal().unwrap();
+        staged.write(second).unwrap();
+        staged.close().unwrap();
+        drop(staged);
+
+        let mut writer = ParquetWriter::new(&config, clock.clone()).unwrap();
+        StreamingSink::close(&mut writer).unwrap();
+        drop(writer);
+
+        let mut catalog = ParquetDataCatalog::builder()
+            .uri(directory.path())
+            .build()
+            .unwrap();
+        let data_type = NautilusDataType::QuoteTick.into();
+        let before = catalog.get_file_list_from_data_cls(&data_type).unwrap();
+        catalog
+            .consolidate_data(&data_type, None, None, None, None, None)
+            .unwrap();
+        let consolidated = catalog.get_file_list_from_data_cls(&data_type).unwrap();
+
+        let mut restarted = ParquetWriter::new(&config, clock).unwrap();
+        StreamingSink::close(&mut restarted).unwrap();
+        let after = catalog.get_file_list_from_data_cls(&data_type).unwrap();
+        let quotes = catalog.query::<QuoteTick>().execute().unwrap();
+
+        assert_eq!(before.len(), 2);
+        assert_eq!(consolidated.len(), 1);
+        assert_eq!(after, consolidated);
+        assert_eq!(quotes, [first, second]);
+    }
+
+    #[rstest]
     #[case::nested_base("/prefix/catalog/", "prefix/catalog/")]
     #[case::root_base("", "")]
     fn promotion_paths_live_under_the_catalog_base_path(
@@ -2963,12 +4078,16 @@ mod tests {
         #[case] expected_prefix: &str,
     ) {
         let directory = TempDir::new().unwrap();
-        let mut catalog = ParquetDataCatalog::new(directory.path(), None, None, None, None);
+        let mut catalog = ParquetDataCatalog::builder()
+            .uri(directory.path())
+            .build()
+            .unwrap();
         catalog.base_path = base_path.to_string();
 
         let backend = ParquetPromotionBackend {
             catalog,
             legacy_manifest_missing: Arc::default(),
+            run_state: test_run_state(&directory),
         };
 
         assert_eq!(
@@ -3004,5 +4123,10 @@ mod tests {
         assert_eq!(identity(Some(&unordered)), expected);
         assert_eq!(identity(Some(&ordered)), expected);
         assert_ne!(identity(None), expected);
+    }
+    fn test_run_state(directory: &TempDir) -> Arc<Mutex<ParquetRunState>> {
+        let storage =
+            create_storage_backend_from_path(directory.path().to_str().unwrap(), None).unwrap();
+        Arc::new(Mutex::new(ParquetRunState::new(storage, false)))
     }
 }

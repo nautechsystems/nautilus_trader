@@ -67,13 +67,13 @@ pub(super) enum Expr {
     },
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum UnaryOp {
     Neg,
     Not,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum BinaryOp {
     Add,
     Sub,
@@ -167,14 +167,17 @@ impl<'a> Parser<'a> {
             }
 
             self.advance();
+
             let next_min_precedence = if right_associative {
                 precedence
             } else {
                 precedence + 1
             };
+
             let child_syntax_depth = Self::next_syntax_depth(syntax_depth)?;
             let right = self.parse_expression(next_min_precedence, child_syntax_depth)?;
             let depth = Self::parent_depth(parsed.depth.max(right.depth))?;
+
             parsed = ParsedExpr {
                 expr: Expr::Binary {
                     left: Box::new(parsed.expr),

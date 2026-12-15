@@ -20,10 +20,11 @@ row values or prove the destination is writable. Resolve reported schema errors 
 nautilus catalog migrate-parquet /data/catalog-old /data/catalog-new
 ```
 
-When running from a source checkout, use:
+From a source checkout, enable `high-precision` to use the same precision as the published binary.
 
 ```bash
-cargo run -p nautilus-cli -- catalog migrate-parquet /data/catalog-old /data/catalog-new
+cargo run -p nautilus-cli --features high-precision -- \
+  catalog migrate-parquet /data/catalog-old /data/catalog-new
 ```
 
 For remote storage, pass native object-store settings with repeated `--source-option key=value` and
@@ -76,7 +77,8 @@ Physical decimals always use scale 16, while each file's schema metadata carries
 `size_precision` used to interpret them. Standard-precision builds rescale their raw integers on encode, and readers
 reject values their numeric configuration cannot represent exactly rather than rounding them. Precision metadata above
 16 and `Money` currencies with precision above 16 are rejected, so DeFi precisions such as wei fall outside the
-catalog representation.
+catalog representation. The published `nautilus` binary accepts up to 16 decimal places in UTF-8
+price and quantity fields.
 
 ### Schema identification and compatibility
 
@@ -101,6 +103,19 @@ prices. Quotes, trades, and bars declare their price and size columns non-nullab
 encoding, and reject nulls when decoding, naming the field and row. Depth level fields are non-nullable: encoding
 omits absent levels, and decoding rejects null levels and null values. Invalid values and values outside the
 representable range produce errors.
+
+#### Precision errors
+
+Prices and quantities must be exactly representable at their declared precision. Raw constructors and decoders
+reject extra digits without rounding.
+
+- **Legacy rows**: Built-in rows with extra raw digits fail migration without rounding or repair. Regenerate
+  affected data with correct precision or scaling first.
+- **Dry runs and retries**: The schema-only dry run does not detect these rows. After conversion fails, retry
+  into a new empty destination.
+- **Rust arithmetic**: Quantity multiplication retains the maximum operand precision and can leave finer raw
+  digits. Arrow can write these results, but strict decoding rejects them. Explicitly rescale or round before
+  persistence.
 
 ### Identity and file layout
 
@@ -179,6 +194,9 @@ This matrix does not establish support for every 1.x release, instrument class, 
 families require their own source fixtures and cutover comparisons. Unknown fingerprints and unsupported custom
 timestamp types remain preflight errors.
 
+No released-source fixture covers record types such as `account_state` or order and position events.
+The develop-source fixture below includes account-state records; it does not extend this matrix.
+
 Additional end-to-end coverage comes from develop commit `1602043deb`, built with the `high-precision` feature
 enabled. It covers quotes, trades, bars, fixed-depth order books, `CurrencyPair` instruments, account-state records,
 and a generic custom data type. The tests compare decoded destination values against the original values and check
@@ -204,7 +222,8 @@ against the source. File and row counts alone are not sufficient.
 
 ## Recover from a failed migration
 
-Each source file is read fully into memory before conversion, one file at a time. Files are written sequentially with
+Migration loads one source file into memory at a time. It accepts up to 256 MiB of stored data
+and 512 MiB of decoded Arrow array data per file. Migration writes files sequentially with
 create-only writes, so a failure can leave a partial destination behind.
 
 :::warning[Retry into a new empty destination]

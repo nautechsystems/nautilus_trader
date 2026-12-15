@@ -26,25 +26,41 @@ use nautilus_core::correctness::{
     CorrectnessError, CorrectnessResult, check_in_range_inclusive_u8, check_predicate_true,
     check_valid_string_ascii, check_valid_string_ascii_optional,
 };
+use rust_decimal::{Decimal, RoundingStrategy, prelude::ToPrimitive};
 use thiserror::Error;
 
 #[cfg(not(feature = "high-precision"))]
 use crate::types::fixed::{check_fixed_raw_i64 as check_fixed_raw, f64_to_fixed_i64};
 #[cfg(feature = "high-precision")]
 use crate::types::fixed::{check_fixed_raw_i128 as check_fixed_raw, f64_to_fixed_i128};
-use crate::types::{
-    Price,
-    fixed::{FIXED_PRECISION, FIXED_SCALAR},
-    price::{PRICE_MAX, PRICE_MIN, PRICE_RAW_MAX, PRICE_RAW_MIN, PriceRaw},
+use crate::{
+    enums::OrderSide,
+    types::{
+        Price,
+        fixed::{FIXED_PRECISION, FIXED_SCALAR, check_fixed_precision},
+        price::{PRICE_MAX, PRICE_MIN, PRICE_RAW_MAX, PRICE_RAW_MIN, PriceRaw},
+    },
 };
 
 pub trait TickSchemeRule: Display {
     fn next_bid_price(&self, value: f64, n: i32, precision: u8) -> Option<Price>;
+
     fn next_ask_price(&self, value: f64, n: i32, precision: u8) -> Option<Price>;
+
+    /// Navigates the tick grid from a decimal limit price.
+    fn next_price_from_decimal(
+        &self,
+        _side: OrderSide,
+        _value: Decimal,
+        _n: i32,
+        _precision: u8,
+    ) -> Option<Price> {
+        None
+    }
 }
 
 /// Error returned when tick scheme construction or parsing fails.
-#[derive(Clone, Debug, Error, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Error)]
 pub enum TickSchemeError {
     /// A fixed tick size was not positive.
     #[error("tick must be positive")]
@@ -168,6 +184,12 @@ pub enum TickSchemeError {
         /// The requested tick scheme name.
         name: String,
     },
+    /// Expanded ticks were not strictly increasing.
+    #[error("tick at index {index} is not greater than the previous tick")]
+    TicksNotIncreasing {
+        /// The invalid tick index.
+        index: usize,
+    },
 }
 
 pub const BETFAIR_TICK_SCHEME_NAME: &str = "BETFAIR";
@@ -177,6 +199,10 @@ pub const FOREX_3DECIMAL_TICK_SCHEME_NAME: &str = "FOREX_3DECIMAL";
 pub const FOREX_5DECIMAL_TICK_SCHEME_NAME: &str = "FOREX_5DECIMAL";
 pub const FIXED_TICK_SCHEME_NAME: &str = "FIXED";
 pub const FIXED_PRECISION_TICK_SCHEME_PREFIX: &str = "FIXED_PRECISION_";
+pub const SIGNIFICANT_FIGURES_TICK_SCHEME_NAME: &str = "SIGNIFICANT_FIGURES_5";
+pub const SIGNIFICANT_FIGURES_TICK_SCHEME_DIGITS: u32 = 5;
+
+static SIGNIFICANT_FIGURES_TICK_SCHEME: TickScheme = TickScheme::SignificantFigures;
 
 const BETFAIR_PRICE_TIERS: [(f64, f64, f64); 10] = [
     (1.01, 2.0, 0.01),
@@ -240,7 +266,7 @@ static TICK_SCHEMES: LazyLock<RwLock<AHashMap<String, &'static TickScheme>>> =
 /// Fixed price grid with an exact, positive tick size.
 ///
 /// Navigation returns `None` if the requested output precision cannot represent the tick exactly.
-#[derive(Debug, Clone, Copy, Eq)]
+#[derive(Clone, Copy, Debug, Eq)]
 pub struct FixedTickScheme {
     tick: Price,
 }
@@ -322,6 +348,16 @@ impl TickSchemeRule for FixedTickScheme {
     fn next_ask_price(&self, value: f64, n: i32, precision: u8) -> Option<Price> {
         fixed_next_ask_price(self.tick, value, n, precision)
     }
+
+    fn next_price_from_decimal(
+        &self,
+        side: OrderSide,
+        value: Decimal,
+        n: i32,
+        precision: u8,
+    ) -> Option<Price> {
+        next_price_on_increment(side, value, n, self.tick, precision)
+    }
 }
 
 impl Display for FixedTickScheme {
@@ -335,7 +371,7 @@ impl Display for FixedTickScheme {
 /// Stores expanded ticks as raw fixed-point integers for exact comparison
 /// and fast binary search. Each tier defines a (start, stop, step) range
 /// that is expanded at construction.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TieredTickScheme {
     ticks: Vec<PriceRaw>,
     precision: u8,
@@ -389,7 +425,6 @@ impl TieredTickScheme {
 
             if index > 0 {
                 let prev_stop = tiers[index - 1].1;
-
                 if start < prev_stop {
                     return Err(TickSchemeError::TierOverlapsPrevious {
                         index,
@@ -412,12 +447,55 @@ impl TieredTickScheme {
             .map_err(|source| TickSchemeError::InvalidPrecision { source })?;
 
         let ticks = Self::build_ticks(tiers, price_precision, max_ticks_per_tier)?;
+        if ticks.is_empty() {
+            return Err(TickSchemeError::EmptyTickExpansion);
+        }
+
+        Ok(Self {
+            ticks,
+            precision: price_precision,
+        })
+    }
+
+    /// Reconstructs a tiered scheme from exact expanded prices.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if ticks are empty, are not strictly increasing, or cannot
+    /// be represented exactly at the requested price precision.
+    pub fn from_ticks(ticks: Vec<Price>, price_precision: u8) -> Result<Self, TickSchemeError> {
+        check_in_range_inclusive_u8(price_precision, 0, FIXED_PRECISION, "precision")
+            .map_err(|source| TickSchemeError::InvalidPrecision { source })?;
 
         if ticks.is_empty() {
             return Err(TickSchemeError::EmptyTickExpansion);
         }
+
+        let mut raw_ticks = Vec::with_capacity(ticks.len());
+
+        for (index, tick) in ticks.into_iter().enumerate() {
+            if !(PRICE_RAW_MIN..=PRICE_RAW_MAX).contains(&tick.raw())
+                || fixed_tick_raw(tick, tick.precision).is_none()
+                || fixed_tick_raw(tick, price_precision).is_none()
+            {
+                return Err(TickSchemeError::TickNotRepresentable {
+                    tick,
+                    precision: price_precision,
+                });
+            }
+
+            if raw_ticks
+                .last()
+                .is_some_and(|previous| *previous >= tick.raw())
+            {
+                return Err(TickSchemeError::TicksNotIncreasing { index });
+            }
+
+            raw_ticks.push(tick.raw());
+        }
+
         Ok(Self {
-            ticks,
+            ticks: raw_ticks,
             precision: price_precision,
         })
     }
@@ -435,10 +513,10 @@ impl TieredTickScheme {
             } else {
                 stop
             };
+
             let mut i = 0;
             while i < max_ticks_per_tier {
                 let value = start + (i as f64) * step;
-
                 if value >= effective_stop {
                     break;
                 }
@@ -446,14 +524,16 @@ impl TieredTickScheme {
                 if !value.is_finite() || !(PRICE_MIN..=PRICE_MAX).contains(&value) {
                     return Err(TickSchemeError::ExpandedTickOutsidePriceRange { value });
                 }
-                let raw = f64_to_raw(value, precision);
 
+                let raw = f64_to_raw(value, precision);
                 if all_ticks.last() != Some(&raw) {
                     all_ticks.push(raw);
                 }
+
                 i += 1;
             }
         }
+
         Ok(all_ticks)
     }
 
@@ -524,8 +604,6 @@ impl TieredTickScheme {
 
 impl TickSchemeRule for TieredTickScheme {
     fn next_bid_price(&self, value: f64, n: i32, _precision: u8) -> Option<Price> {
-        let n = usize::try_from(n).ok()?;
-
         if value.is_nan() {
             return None;
         }
@@ -533,28 +611,10 @@ impl TickSchemeRule for TieredTickScheme {
         // Floor to get a raw value guaranteed <= true value, infinite values
         // saturate at the integer bounds during the float-to-integer cast.
         let raw_floor = (value * FIXED_SCALAR).floor() as PriceRaw;
-
-        if raw_floor < self.ticks[0] {
-            return None;
-        }
-
-        // First index where tick >= raw_floor
-        let idx = self.ticks.partition_point(|&t| t < raw_floor);
-
-        if idx < self.ticks.len() && self.ticks[idx] == raw_floor {
-            // Value converts exactly to a tick
-            let target = idx.checked_sub(n)?;
-            return Some(self.price_at(target));
-        }
-
-        // Value is beyond or between ticks; bid is the tick below
-        let target = idx.checked_sub(1)?.checked_sub(n)?;
-        Some(self.price_at(target))
+        self.next_price_from_raw(OrderSide::Buy, raw_floor, n)
     }
 
     fn next_ask_price(&self, value: f64, n: i32, _precision: u8) -> Option<Price> {
-        let n = usize::try_from(n).ok()?;
-
         if value.is_nan() {
             return None;
         }
@@ -562,19 +622,49 @@ impl TickSchemeRule for TieredTickScheme {
         // Ceil to get a raw value guaranteed >= true value, infinite values
         // saturate at the integer bounds during the float-to-integer cast.
         let raw_ceil = (value * FIXED_SCALAR).ceil() as PriceRaw;
+        self.next_price_from_raw(OrderSide::Sell, raw_ceil, n)
+    }
 
-        if raw_ceil > *self.ticks.last()? {
-            return None;
-        }
+    fn next_price_from_decimal(
+        &self,
+        side: OrderSide,
+        value: Decimal,
+        n: i32,
+        precision: u8,
+    ) -> Option<Price> {
+        let raw = decimal_limit_raw(side, value, FIXED_PRECISION).unwrap_or(
+            if value.is_sign_negative() {
+                i128::MIN
+            } else {
+                i128::MAX
+            },
+        );
 
-        // First index where tick >= raw_ceil
-        let idx = self.ticks.partition_point(|&t| t < raw_ceil);
-        let target = idx.checked_add(n)?;
+        #[cfg(not(feature = "high-precision"))]
+        let raw = raw.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64;
 
-        if target >= self.ticks.len() {
-            return None;
-        }
-        Some(self.price_at(target))
+        let tick = self.next_price_from_raw(side, raw, n)?;
+        Price::from_raw_checked(tick_raw_at_precision(tick, precision)?, precision).ok()
+    }
+}
+
+impl TieredTickScheme {
+    fn next_price_from_raw(&self, side: OrderSide, raw: PriceRaw, n: i32) -> Option<Price> {
+        let n = usize::try_from(n).ok()?;
+
+        let target = match side {
+            OrderSide::Buy => self
+                .ticks
+                .partition_point(|&tick| tick <= raw)
+                .checked_sub(1)?
+                .checked_sub(n)?,
+            OrderSide::Sell => self
+                .ticks
+                .partition_point(|&tick| tick < raw)
+                .checked_add(n)?,
+        };
+
+        self.ticks.get(target).map(|_| self.price_at(target))
     }
 }
 
@@ -590,6 +680,9 @@ pub enum TickScheme {
     Tiered(TieredTickScheme),
     Betfair,
     Crypto,
+    /// A price grid with a decimal cap and up to five significant figures for fractional prices.
+    /// Integer prices are valid at any magnitude within the price range.
+    SignificantFigures,
 }
 
 impl TickSchemeRule for TickScheme {
@@ -600,6 +693,12 @@ impl TickSchemeRule for TickScheme {
             Self::Tiered(scheme) => scheme.next_bid_price(value, n, precision),
             Self::Betfair => BETFAIR_TICK_SCHEME.next_bid_price(value, n, precision),
             Self::Crypto => CRYPTO_0_01_TICK_SCHEME.next_bid_price(value, n, precision),
+            Self::SignificantFigures => self.next_price_from_decimal(
+                OrderSide::Buy,
+                Decimal::try_from(value).ok()?,
+                n,
+                precision,
+            ),
         }
     }
 
@@ -610,6 +709,30 @@ impl TickSchemeRule for TickScheme {
             Self::Tiered(scheme) => scheme.next_ask_price(value, n, precision),
             Self::Betfair => BETFAIR_TICK_SCHEME.next_ask_price(value, n, precision),
             Self::Crypto => CRYPTO_0_01_TICK_SCHEME.next_ask_price(value, n, precision),
+            Self::SignificantFigures => self.next_price_from_decimal(
+                OrderSide::Sell,
+                Decimal::try_from(value).ok()?,
+                n,
+                precision,
+            ),
+        }
+    }
+
+    fn next_price_from_decimal(
+        &self,
+        side: OrderSide,
+        value: Decimal,
+        n: i32,
+        precision: u8,
+    ) -> Option<Price> {
+        match self {
+            Self::Fixed(scheme) => scheme.next_price_from_decimal(side, value, n, precision),
+            Self::Tiered(scheme) => scheme.next_price_from_decimal(side, value, n, precision),
+            Self::Betfair => BETFAIR_TICK_SCHEME.next_price_from_decimal(side, value, n, precision),
+            Self::Crypto => {
+                CRYPTO_0_01_TICK_SCHEME.next_price_from_decimal(side, value, n, precision)
+            }
+            Self::SignificantFigures => next_significant_figures_price(side, value, n, precision),
         }
     }
 }
@@ -621,6 +744,7 @@ impl Display for TickScheme {
             Self::Tiered(scheme) => write!(f, "{scheme}"),
             Self::Betfair => write!(f, "{BETFAIR_TICK_SCHEME_NAME}"),
             Self::Crypto => write!(f, "{CRYPTO_0_01_TICK_SCHEME_NAME}"),
+            Self::SignificantFigures => write!(f, "{SIGNIFICANT_FIGURES_TICK_SCHEME_NAME}"),
         }
     }
 }
@@ -636,6 +760,7 @@ impl FromStr for TickScheme {
             TOPIX100_TICK_SCHEME_NAME => Ok(Self::Tiered(TieredTickScheme::topix100())),
             BETFAIR_TICK_SCHEME_NAME => Ok(Self::Betfair),
             CRYPTO_0_01_TICK_SCHEME_NAME => Ok(Self::Crypto),
+            SIGNIFICANT_FIGURES_TICK_SCHEME_NAME => Ok(Self::SignificantFigures),
             name => {
                 if let Some(precision) = parse_fixed_precision_name(name)
                     && precision <= FIXED_PRECISION
@@ -677,6 +802,8 @@ pub fn tick_scheme_rule_from_name(name: &str) -> Option<&'static dyn TickSchemeR
         Some(&*BETFAIR_TICK_SCHEME)
     } else if name.eq_ignore_ascii_case(CRYPTO_0_01_TICK_SCHEME_NAME) {
         Some(&*CRYPTO_0_01_TICK_SCHEME)
+    } else if name.eq_ignore_ascii_case(SIGNIFICANT_FIGURES_TICK_SCHEME_NAME) {
+        Some(&SIGNIFICANT_FIGURES_TICK_SCHEME)
     } else {
         parse_fixed_precision_name_ignore_ascii_case(name)
             .and_then(|precision| {
@@ -737,6 +864,7 @@ pub fn list_tick_schemes() -> Vec<String> {
         TOPIX100_TICK_SCHEME_NAME,
         BETFAIR_TICK_SCHEME_NAME,
         CRYPTO_0_01_TICK_SCHEME_NAME,
+        SIGNIFICANT_FIGURES_TICK_SCHEME_NAME,
     ]
     .into_iter()
     .map(String::from)
@@ -763,12 +891,14 @@ pub fn list_tick_schemes() -> Vec<String> {
 /// Returns an error if the name is not valid ASCII or does not identify a registered scheme.
 pub fn check_tick_scheme<T: AsRef<str> + Copy>(tick_scheme: Option<T>) -> CorrectnessResult<()> {
     check_valid_string_ascii_optional(tick_scheme, "tick_scheme")?;
+
     if let Some(name) = tick_scheme {
         check_predicate_true(
             tick_scheme_rule_from_name(name.as_ref()).is_some(),
             "tick_scheme not found in tick schemes",
         )?;
     }
+
     Ok(())
 }
 
@@ -779,6 +909,7 @@ fn f64_to_raw(value: f64, precision: u8) -> PriceRaw {
     {
         f64_to_fixed_i128(value, precision)
     }
+
     #[cfg(not(feature = "high-precision"))]
     {
         f64_to_fixed_i64(value, precision)
@@ -800,28 +931,147 @@ fn parse_fixed_precision_name_ignore_ascii_case(name: &str) -> Option<u8> {
     name.get(prefix_len..)?.parse::<u8>().ok()
 }
 
+fn next_significant_figures_price(
+    side: OrderSide,
+    value: Decimal,
+    n: i32,
+    precision: u8,
+) -> Option<Price> {
+    const FIRST_TICK_IN_DECADE: i64 = 10_i64.pow(SIGNIFICANT_FIGURES_TICK_SCHEME_DIGITS - 1);
+    const TICKS_PER_DECADE: i64 = 9 * FIRST_TICK_IN_DECADE;
+
+    let n = i64::from(u32::try_from(n).ok()?);
+    let precision = i64::from(precision);
+    let value = value.max(Decimal::ZERO);
+    let band = if value.is_zero() {
+        0
+    } else {
+        let magnitude =
+            i64::from(value.mantissa().unsigned_abs().ilog10()) - i64::from(value.scale());
+        (magnitude + precision + 1 - i64::from(SIGNIFICANT_FIGURES_TICK_SCHEME_DIGITS))
+            .clamp(0, precision)
+    };
+
+    let units = value.checked_div(decimal_power_of_ten(band - precision)?)?;
+    let indexed_band = band * TICKS_PER_DECADE;
+
+    // Each band adds the same number of ticks until the step reaches one.
+    let index = match side {
+        OrderSide::Buy => indexed_band.checked_add(units.floor().to_i64()?)? - n,
+        OrderSide::Sell => indexed_band
+            .checked_add(units.ceil().to_i64()?)?
+            .max(1)
+            .checked_add(n)?,
+    };
+
+    if index < 1 {
+        return None;
+    }
+
+    let band = ((index - FIRST_TICK_IN_DECADE) / TICKS_PER_DECADE).clamp(0, precision);
+    let units = Decimal::from(index - band * TICKS_PER_DECADE);
+    let price = units.checked_mul(decimal_power_of_ten(band - precision)?)?;
+    Price::from_decimal_dp(price, u8::try_from(precision).ok()?).ok()
+}
+
+fn decimal_power_of_ten(exponent: i64) -> Option<Decimal> {
+    if exponent < 0 {
+        Decimal::try_from_i128_with_scale(1, u32::try_from(-exponent).ok()?).ok()
+    } else {
+        let mantissa = 10_i128.checked_pow(u32::try_from(exponent).ok()?)?;
+        Decimal::try_from_i128_with_scale(mantissa, 0).ok()
+    }
+}
+
+pub(super) fn next_price_on_increment(
+    side: OrderSide,
+    value: Decimal,
+    n: i32,
+    increment: Price,
+    precision: u8,
+) -> Option<Price> {
+    let tick = tick_raw_at_precision(increment, precision)?;
+    #[allow(clippy::useless_conversion, reason = "PriceRaw can be i64 or i128")]
+    let value = PriceRaw::try_from(decimal_limit_raw(
+        side,
+        value,
+        precision.max(FIXED_PRECISION),
+    )?)
+    .ok()?;
+    let raw = next_price_on_raw_grid(side, value, tick, n)?;
+
+    price_from_raw_checked(raw, precision)
+}
+
 fn fixed_next_bid_price(tick: Price, value: f64, n: i32, precision: u8) -> Option<Price> {
-    let n = PriceRaw::from(u32::try_from(n).ok()?);
     let tick_raw = fixed_tick_raw(tick, precision)?;
     let value_raw = value_to_raw(value)?;
-    let base = value_raw
-        .checked_div_euclid(tick_raw)?
-        .checked_mul(tick_raw)?;
-    let offset = tick_raw.checked_mul(n)?;
-    price_from_raw_checked(base.checked_sub(offset)?, precision)
+    let raw = next_price_on_raw_grid(OrderSide::Buy, value_raw, tick_raw, n)?;
+    price_from_raw_checked(raw, precision)
 }
 
 fn fixed_next_ask_price(tick: Price, value: f64, n: i32, precision: u8) -> Option<Price> {
-    let n = PriceRaw::from(u32::try_from(n).ok()?);
     let tick_raw = fixed_tick_raw(tick, precision)?;
     let value_raw = value_to_raw(value)?;
-    let base = value_raw
-        .checked_neg()?
-        .checked_div_euclid(tick_raw)?
-        .checked_neg()?
-        .checked_mul(tick_raw)?;
-    let offset = tick_raw.checked_mul(n)?;
-    price_from_raw_checked(base.checked_add(offset)?, precision)
+    let raw = next_price_on_raw_grid(OrderSide::Sell, value_raw, tick_raw, n)?;
+    price_from_raw_checked(raw, precision)
+}
+
+fn next_price_on_raw_grid(
+    side: OrderSide,
+    value: PriceRaw,
+    tick: PriceRaw,
+    n: i32,
+) -> Option<PriceRaw> {
+    if tick <= 0 {
+        return None;
+    }
+
+    let offset = PriceRaw::from(u32::try_from(n).ok()?);
+    let floor = value.div_euclid(tick);
+    let index = match side {
+        OrderSide::Buy => floor.checked_sub(offset)?,
+        OrderSide::Sell => floor
+            .checked_add(PriceRaw::from(u8::from(value.rem_euclid(tick) != 0)))?
+            .checked_add(offset)?,
+    };
+
+    index.checked_mul(tick)
+}
+
+fn decimal_limit_raw(side: OrderSide, value: Decimal, scale: u8) -> Option<i128> {
+    let rounding = match side {
+        OrderSide::Buy => RoundingStrategy::ToNegativeInfinity,
+        OrderSide::Sell => RoundingStrategy::ToPositiveInfinity,
+    };
+
+    let scale = u32::from(scale);
+    let value = value.round_dp_with_strategy(scale, rounding);
+
+    value
+        .mantissa()
+        .checked_mul(10_i128.pow(scale - value.scale()))
+}
+
+fn tick_raw_at_precision(tick: Price, precision: u8) -> Option<PriceRaw> {
+    check_fixed_precision(tick.precision).ok()?;
+    check_fixed_precision(precision).ok()?;
+    let source = tick.precision.max(FIXED_PRECISION);
+    let target = precision.max(FIXED_PRECISION);
+    let factor = PriceRaw::pow(10, u32::from(source.abs_diff(target)));
+    let raw = if target >= source {
+        tick.raw().checked_mul(factor)?
+    } else {
+        if tick.raw() % factor != 0 {
+            return None;
+        }
+
+        tick.raw() / factor
+    };
+
+    check_fixed_raw(raw, precision).ok()?;
+
+    Some(raw)
 }
 
 fn fixed_tick_raw(tick: Price, precision: u8) -> Option<PriceRaw> {
@@ -837,6 +1087,7 @@ fn value_to_raw(value: f64) -> Option<PriceRaw> {
     if !value.is_finite() || !(PRICE_MIN..=PRICE_MAX).contains(&value) {
         return None;
     }
+
     Some(f64_to_raw(value, FIXED_PRECISION))
 }
 
@@ -844,6 +1095,7 @@ fn price_from_raw_checked(raw: PriceRaw, precision: u8) -> Option<Price> {
     if !(PRICE_RAW_MIN..=PRICE_RAW_MAX).contains(&raw) {
         return None;
     }
+
     Some(Price { raw, precision })
 }
 
@@ -860,6 +1112,156 @@ mod tests {
 
     use super::*;
     use crate::instruments::{CurrencyPair, Instrument, stubs::currency_pair_btcusdt};
+
+    #[rstest]
+    #[case::round_buy(OrderSide::Buy, "2600.09", 0, 2, Some("2600.00"))]
+    #[case::round_sell(OrderSide::Sell, "2600.01", 0, 2, Some("2600.10"))]
+    #[case::buy_below_band(OrderSide::Buy, "1000", 1, 2, Some("999.99"))]
+    #[case::sell_above_band(OrderSide::Sell, "999.99", 2, 2, Some("1000.10"))]
+    #[case::sell_across_bands(OrderSide::Sell, "1000", 90_001, 2, Some("10001.00"))]
+    #[case::buy_integer(OrderSide::Buy, "123456", 0, 2, Some("123456.00"))]
+    #[case::sell_to_integer(OrderSide::Sell, "123456.1", 1, 2, Some("123458.00"))]
+    #[case::buy_across_integer_band(OrderSide::Buy, "100001", 90_002, 2, Some("9999.90"))]
+    #[case::sell_across_integer_band(OrderSide::Sell, "99999", 2, 2, Some("100001.00"))]
+    #[case::index_overflow(OrderSide::Sell, "9223372036854775807", 1, 0, None)]
+    #[case::decimal_cap(OrderSide::Sell, "999.99", 0, 1, Some("1000.0"))]
+    #[case::below_grid(OrderSide::Buy, "0.01", 1, 2, None)]
+    #[case::first_price(OrderSide::Sell, "0", 0, 2, Some("0.01"))]
+    fn test_significant_figures_tick_scheme(
+        #[case] side: OrderSide,
+        #[case] value: &str,
+        #[case] ticks: i32,
+        #[case] precision: u8,
+        #[case] expected: Option<&str>,
+    ) {
+        let scheme = tick_scheme_rule_from_name(SIGNIFICANT_FIGURES_TICK_SCHEME_NAME).unwrap();
+
+        assert_eq!(
+            scheme.next_price_from_decimal(
+                side,
+                Decimal::from_str(value).unwrap(),
+                ticks,
+                precision
+            ),
+            expected.map(Price::from),
+        );
+    }
+
+    #[rstest]
+    fn tiered_from_ticks_preserves_exact_prices_and_precision() {
+        let ticks = vec![
+            Price::from("-0.000000001"),
+            Price::from("0.000000002"),
+            Price::from("0.123456789"),
+        ];
+        let scheme = TieredTickScheme::from_ticks(ticks.clone(), 9).unwrap();
+
+        assert_eq!(scheme.ticks(), ticks);
+        assert_eq!(scheme.precision(), 9);
+        assert_eq!(scheme.tick_count(), 3);
+        assert_eq!(scheme.min_price(), ticks[0]);
+        assert_eq!(scheme.max_price(), ticks[2]);
+    }
+
+    #[rstest]
+    fn decimal_tick_navigation_at_tier_boundary() {
+        let grid = TieredTickScheme::betfair();
+        let value = Decimal::new(2_000_000_000_000_000_001, 18);
+
+        assert_eq!(
+            grid.next_price_from_decimal(OrderSide::Buy, value, 0, 2),
+            Some(Price::from("2.00")),
+        );
+        assert_eq!(
+            grid.next_price_from_decimal(OrderSide::Sell, value, 0, 2),
+            Some(Price::from("2.02")),
+        );
+    }
+
+    #[cfg(not(feature = "high-precision"))]
+    #[rstest]
+    fn decimal_tick_navigation_rejects_error_sentinel() {
+        let price = next_price_on_increment(
+            OrderSide::Buy,
+            Decimal::new(i64::MIN, 9),
+            0,
+            Price::from("0.000000001"),
+            9,
+        );
+
+        assert_eq!(price, None);
+    }
+
+    #[cfg(feature = "high-precision")]
+    #[rstest]
+    #[case(OrderSide::Buy, -1)]
+    #[case(OrderSide::Sell, 2)]
+    fn decimal_tick_navigation_preserves_a_wide_raw_price(
+        #[case] side: OrderSide,
+        #[case] adjustment: PriceRaw,
+    ) {
+        let grid = FixedTickScheme::new(Price::from("0.0000000000000003")).unwrap();
+        let decimal = Decimal::from(10_000_000_000_000_i64);
+        let expected = 100_000_000_000_000_000_000_000_000_000_i128 + adjustment;
+
+        let price = grid.next_price_from_decimal(side, decimal, 0, 16).unwrap();
+
+        assert_eq!(price.raw(), expected);
+        assert_eq!(price.precision, 16);
+    }
+
+    #[cfg(feature = "defi")]
+    #[rstest]
+    #[case(TickScheme::Crypto, "2.010000000000000000")]
+    #[case(TickScheme::Betfair, "2.020000000000000000")]
+    fn decimal_tick_navigation_returns_named_tick_at_native_precision(
+        #[case] grid: TickScheme,
+        #[case] expected: &str,
+    ) {
+        let value = Decimal::new(2_000_000_000_000_000_001, 18);
+        let price = grid
+            .next_price_from_decimal(OrderSide::Sell, value, 0, 18)
+            .unwrap();
+        let expected = Price::from(expected);
+
+        assert_eq!(price.raw(), expected.raw());
+        assert_eq!(price.precision, 18);
+    }
+
+    #[rstest]
+    #[case::empty(vec![], TickSchemeError::EmptyTickExpansion)]
+    #[case::duplicate(vec![Price::from("0.01"), Price::from("0.01")], TickSchemeError::TicksNotIncreasing { index: 1 })]
+    #[case::descending(vec![Price::from("0.03"), Price::from("0.01")], TickSchemeError::TicksNotIncreasing { index: 1 })]
+    #[case::inexact(vec![Price::from("0.001")], TickSchemeError::TickNotRepresentable { tick: Price::from("0.001"), precision: 2 })]
+    fn tiered_from_ticks_rejects_invalid_prices(
+        #[case] ticks: Vec<Price>,
+        #[case] expected_error: TickSchemeError,
+    ) {
+        assert_eq!(TieredTickScheme::from_ticks(ticks, 2), Err(expected_error));
+    }
+
+    #[rstest]
+    fn tiered_from_ticks_rejects_invalid_precision() {
+        let precision = FIXED_PRECISION + 1;
+        let source =
+            check_in_range_inclusive_u8(precision, 0, FIXED_PRECISION, "precision").unwrap_err();
+
+        assert_eq!(
+            TieredTickScheme::from_ticks(vec![Price::from("0.01")], precision),
+            Err(TickSchemeError::InvalidPrecision { source })
+        );
+    }
+
+    #[rstest]
+    #[case::raw_fraction(Price { raw: 1, precision: 2 })]
+    #[case::out_of_range(Price { raw: PRICE_RAW_MAX + 1, precision: FIXED_PRECISION })]
+    #[case::invalid_precision(Price { raw: 0, precision: FIXED_PRECISION + 1 })]
+    fn tiered_from_ticks_rejects_invalid_raw_price(#[case] tick: Price) {
+        assert_eq!(
+            TieredTickScheme::from_ticks(vec![tick], 2),
+            Err(TickSchemeError::TickNotRepresentable { tick, precision: 2 })
+        );
+    }
 
     #[rstest]
     #[case(" test_builder_registered_scheme ", true)]
@@ -947,7 +1349,7 @@ mod tests {
         assert_eq!(get_tick_scheme(name), Some(TickScheme::Fixed(scheme)));
         let names = list_tick_schemes();
         assert!(names.windows(2).all(|pair| pair[0] < pair[1]));
-        assert!(names.contains(&name.to_string()));
+        assert!(names.iter().any(|i| i == name));
     }
 
     #[rstest]
@@ -1224,7 +1626,10 @@ mod tests {
 
     #[rstest]
     fn fixed_tick_rejects_fractional_digits_beyond_precision() {
-        let tick = Price::from_raw(1, 2);
+        let tick = Price {
+            raw: 1,
+            precision: 2,
+        };
 
         assert_eq!(
             FixedTickScheme::new(tick),
@@ -1560,7 +1965,6 @@ mod tests {
     #[case(vec![(1.0, 10.0, f64::NAN)])]
     fn tiered_tick_scheme_nan_tiers_return_typed_error(#[case] tiers: Vec<(f64, f64, f64)>) {
         let error = TieredTickScheme::new(&tiers, 2, 100).unwrap_err();
-
         match &error {
             TickSchemeError::TierValuesNaN {
                 index,
@@ -1576,6 +1980,7 @@ mod tests {
             }
             _ => panic!("unexpected error variant: {error:?}"),
         }
+
         assert_eq!(error.to_string(), "tier 0: values must not be NaN");
     }
 
@@ -1789,6 +2194,7 @@ mod tests {
                 cumulative = result.as_f64();
             }
         }
+
         let direct = scheme.next_ask_price(price, 5, 4).unwrap();
         assert!((cumulative - direct.as_f64()).abs() < 1e-10);
     }
@@ -1827,7 +2233,7 @@ mod tests {
     // Property: bid(value, 0) <= value for any value in range
     proptest! {
         #[rstest]
-        fn prop_tiered_bid_at_or_below_value(value in 0.1f64..100_000.0) {
+        fn prop_tiered_bid_at_or_below_value(value in 0.1_f64..100_000.0) {
             let scheme = TieredTickScheme::topix100();
             if let Some(bid) = scheme.next_bid_price(value, 0, 4) {
                 prop_assert!(bid.as_f64() <= value + 1e-9);
@@ -1838,7 +2244,7 @@ mod tests {
     // Property: ask(value, 0) >= value for any value in range
     proptest! {
         #[rstest]
-        fn prop_tiered_ask_at_or_above_value(value in 0.1f64..100_000.0) {
+        fn prop_tiered_ask_at_or_above_value(value in 0.1_f64..100_000.0) {
             let scheme = TieredTickScheme::topix100();
             if let Some(ask) = scheme.next_ask_price(value, 0, 4) {
                 prop_assert!(ask.as_f64() >= value - 1e-9);
@@ -1850,7 +2256,7 @@ mod tests {
         #[rstest]
         fn prop_tiered_bid_ask_match_adjacent_ticks(
             raw_index in any::<usize>(),
-            offset in 0usize..=4,
+            offset in 0_usize..=4,
         ) {
             let scheme = TieredTickScheme::topix100();
             let ticks = scheme.ticks();
@@ -1876,7 +2282,7 @@ mod tests {
     // Property: ask(value, n) is monotonically increasing in n
     proptest! {
         #[rstest]
-        fn prop_tiered_ask_monotonic_in_n(value in 1.0f64..10_000.0) {
+        fn prop_tiered_ask_monotonic_in_n(value in 1.0_f64..10_000.0) {
             let scheme = TieredTickScheme::topix100();
             let mut prev: Option<Price> = None;
 
@@ -1895,8 +2301,8 @@ mod tests {
     proptest! {
         #[rstest]
         fn prop_tiered_ticks_sorted(
-            start in 1.0f64..100.0,
-            step in 0.01f64..10.0,
+            start in 1.0_f64..100.0,
+            step in 0.01_f64..10.0,
         ) {
             let stop = start + step * 10.0;
             if let Ok(scheme) = TieredTickScheme::new(&[(start, stop, step)], 2, 100) {

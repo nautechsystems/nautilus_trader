@@ -13,6 +13,9 @@
 //  limitations under the License.
 // -------------------------------------------------------------------------------------------------
 
+#[cfg(feature = "defi")]
+use nautilus_common::defi::cache::IntegrityError;
+
 use super::{
     Bar, Cache, CustomData, DataEngine, Display, FundingRateUpdate, IndexPriceUpdate, Instrument,
     InstrumentAny, InstrumentClose, InstrumentStatus, MarkPriceUpdate, MarketStatusAction,
@@ -26,7 +29,17 @@ impl DataEngine {
         !self.config.disable_historical_cache
     }
 
-    pub(crate) fn handle_instrument(&mut self, instrument: &InstrumentAny) {
+    pub(crate) fn handle_instrument(&mut self, instrument: &InstrumentAny, is_live: bool) {
+        if is_live && Self::newer_instrument(&self.cache.borrow(), instrument).is_some() {
+            return;
+        }
+
+        if self.cache_instrument(instrument) {
+            self.publish_instrument(instrument, is_live);
+        }
+    }
+
+    pub(crate) fn cache_instrument(&mut self, instrument: &InstrumentAny) -> bool {
         log::debug!("Handling instrument: {}", instrument.id());
 
         if let Err(e) = self
@@ -36,13 +49,68 @@ impl DataEngine {
             .add_instrument(instrument.clone())
         {
             log_error_on_cache_insert(&e);
+
+            #[cfg(feature = "defi")]
+            if e.is::<IntegrityError>()
+                || nautilus_model::defi::currency::instrument_codes(instrument)
+                    .map_or(true, |codes| !codes.is_empty())
+            {
+                return false;
+            }
         }
 
+        if instrument.option_kind().is_none() {
+            self.option_chain_instruments_expired
+                .remove(&instrument.id());
+        }
+
+        true
+    }
+
+    pub(crate) fn apply_instrument_response(
+        &mut self,
+        instruments: &[InstrumentAny],
+        is_bounded: bool,
+    ) -> bool {
+        if is_bounded {
+            #[cfg(feature = "defi")]
+            if let Err(e) = self
+                .cache
+                .borrow()
+                .validate_instrument_currency_integrity(instruments)
+            {
+                log_error_on_cache_insert(&e);
+                return false;
+            }
+
+            return true;
+        }
+
+        let mut accepted = true;
+
+        for instrument in instruments {
+            let has_newer = Self::newer_instrument(&self.cache.borrow(), instrument).is_some();
+            accepted &= has_newer || self.cache_instrument(instrument);
+        }
+
+        accepted
+    }
+
+    fn newer_instrument<'a>(
+        cache: &'a Cache,
+        instrument: &InstrumentAny,
+    ) -> Option<&'a InstrumentAny> {
+        cache
+            .instrument(&instrument.id())
+            .filter(|current| current.ts_init() > instrument.ts_init())
+    }
+
+    pub(crate) fn publish_instrument(&mut self, instrument: &InstrumentAny, is_live: bool) {
         let topic = switchboard::get_instrument_topic(instrument.id());
         log::debug!("Publishing instrument to topic: {topic}");
         msgbus::publish_instrument(topic, instrument);
 
-        self.update_option_chains(instrument);
+        self.update_option_chains(instrument, is_live);
     }
 
     pub(super) fn handle_delta(&mut self, delta: OrderBookDelta) {
@@ -182,16 +250,15 @@ impl DataEngine {
 
         let topic = switchboard::get_instrument_status_topic(status.instrument_id);
         msgbus::publish_any(topic, &status);
-
-        if self
-            .option_chain_instrument_index
-            .contains_key(&status.instrument_id)
-            && matches!(
-                status.action,
-                MarketStatusAction::Close | MarketStatusAction::NotAvailableForTrading
-            )
-        {
+        if matches!(
+            status.action,
+            MarketStatusAction::Close | MarketStatusAction::NotAvailableForTrading
+        ) {
             self.expire_option_chain_instrument(status.instrument_id);
+            self.drain_deferred_commands();
+        } else if status.action == MarketStatusAction::Trading {
+            self.option_chain_instruments_expired
+                .remove(&status.instrument_id);
         }
     }
 
@@ -202,6 +269,7 @@ impl DataEngine {
 
     pub(super) fn handle_custom_data(&self, custom: &CustomData) {
         log::debug!("Processing custom data: {}", custom.data.type_name());
+        self.cache.borrow_mut().add_custom_data(custom.clone());
         let topic = switchboard::get_custom_topic(&custom.data_type);
         msgbus::publish_any(topic, custom);
     }
@@ -362,26 +430,13 @@ impl DataEngine {
 
     pub(super) fn handle_custom_data_pipeline(&self, custom: &CustomData) {
         log::debug!("Pipeline custom data: {}", custom.data.type_name());
+
+        if self.pipeline_cache_writes_allowed() {
+            self.cache.borrow_mut().add_custom_data(custom.clone());
+        }
+
         let topic = switchboard::get_pipeline_custom_topic(&custom.data_type);
         msgbus::publish_any(topic, custom);
-    }
-
-    pub(super) fn handle_instrument_response(&self, instrument: InstrumentAny) {
-        let mut cache = self.cache.as_ref().borrow_mut();
-        if let Err(e) = cache.add_instrument(instrument) {
-            log_error_on_cache_insert(&e);
-        }
-    }
-
-    pub(super) fn handle_instruments(&self, instruments: &[InstrumentAny]) {
-        // TODO: Improve by adding bulk update methods to cache and database
-        let mut cache = self.cache.as_ref().borrow_mut();
-
-        for instrument in instruments {
-            if let Err(e) = cache.add_instrument(instrument.clone()) {
-                log_error_on_cache_insert(&e);
-            }
-        }
     }
 
     pub(super) fn handle_quotes(&self, quotes: &[QuoteTick]) {

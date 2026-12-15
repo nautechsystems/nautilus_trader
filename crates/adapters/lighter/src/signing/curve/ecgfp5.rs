@@ -259,6 +259,7 @@ impl Point {
         let two_inv = Fp5::from_u64s_reduce([2, 0, 0, 0, 0]).invert();
         let x1 = (e + r) * two_inv;
         let x2 = (e - r) * two_inv;
+
         // Pick the candidate whose Legendre symbol is `-1` (non-square): that
         // is the unique pre-image under the encoding.
         let x = if x1.legendre() == Fp::ONE { x2 } else { x1 };
@@ -401,7 +402,6 @@ impl Point {
         let mut x_state = t5.square() * B_MUL16;
         let mut w_state = x1.double() - (t5 * FOUR_FP5 + t4);
         let mut z_state = (w1 + z1).square() - t4 - t5;
-
         for _ in 2..n {
             mdouble_inner_round(&mut x_state, &mut w_state, &mut z_state);
         }
@@ -434,6 +434,7 @@ impl Point {
                 tmp.push(half.double());
             }
         }
+
         batch_to_affine(&tmp)
     }
 
@@ -448,7 +449,7 @@ impl Point {
     #[must_use]
     pub fn scalar_mul(self, s: Scalar) -> Self {
         let win = self.make_window_affine();
-        let mut digits = [0i32; NUM_DIGITS];
+        let mut digits = [0_i32; NUM_DIGITS];
         s.recode_signed(&mut digits, WINDOW);
         scalar_mul_with_window_var_time(&win, &digits)
     }
@@ -465,7 +466,7 @@ impl Point {
     #[must_use]
     pub fn scalar_mul_ct(self, s: Scalar) -> Self {
         let win = self.make_window_affine();
-        let mut digits = [0i32; NUM_DIGITS];
+        let mut digits = [0_i32; NUM_DIGITS];
         s.recode_signed(&mut digits, WINDOW);
         scalar_mul_with_window_ct(&win, &digits)
     }
@@ -480,7 +481,7 @@ impl Point {
     #[must_use]
     pub fn mulgen_ct(s: Scalar) -> Self {
         let win = generator_window();
-        let mut digits = [0i32; NUM_DIGITS];
+        let mut digits = [0_i32; NUM_DIGITS];
         s.recode_signed(&mut digits, WINDOW);
         scalar_mul_with_window_ct(win, &digits)
     }
@@ -492,7 +493,7 @@ impl Point {
     #[must_use]
     pub fn mulgen(s: Scalar) -> Self {
         let win = generator_window();
-        let mut digits = [0i32; NUM_DIGITS];
+        let mut digits = [0_i32; NUM_DIGITS];
         s.recode_signed(&mut digits, WINDOW);
         scalar_mul_with_window_var_time(win, &digits)
     }
@@ -507,6 +508,7 @@ fn scalar_mul_with_window_var_time(win: &[AffinePoint], digits: &[i32; NUM_DIGIT
         let entry = lookup(win, digits[i]);
         p = p.add_affine(entry);
     }
+
     p
 }
 
@@ -519,6 +521,7 @@ fn scalar_mul_with_window_ct(win: &[AffinePoint], digits: &[i32; NUM_DIGITS]) ->
         let entry = lookup_ct(win, digits[i]);
         p = p.add_affine(entry);
     }
+
     p
 }
 
@@ -532,6 +535,7 @@ fn generator_window() -> &'static [AffinePoint; WIN_SIZE] {
         for (slot, entry) in out.iter_mut().zip(v.iter()) {
             *slot = *entry;
         }
+
         out
     })
 }
@@ -576,7 +580,6 @@ pub fn batch_to_affine(src: &[Point]) -> Vec<AffinePoint> {
         n
     ];
     let mut m = src[0].z * src[0].t;
-
     for i in 1..n {
         let x_partial = m;
         m *= src[i].z;
@@ -590,13 +593,13 @@ pub fn batch_to_affine(src: &[Point]) -> Vec<AffinePoint> {
     }
 
     m = m.invert();
-
     for i in (1..n).rev() {
         res[i].u = src[i].u * res[i].u * m;
         m *= src[i].t;
         res[i].x = src[i].x * res[i].x * m;
         m *= src[i].z;
     }
+
     res[0].u = src[0].u * src[0].z * m;
     m *= src[0].t;
     res[0].x = src[0].x * m;
@@ -636,6 +639,7 @@ pub fn lookup(win: &[AffinePoint], k: i32) -> AffinePoint {
     if neg_mask != 0 {
         u = -u;
     }
+
     AffinePoint { x, u }
 }
 
@@ -776,7 +780,7 @@ mod tests {
 
     fn decode_scalar(hex: &str) -> Scalar {
         let bytes = hex_to_bytes(hex);
-        let mut buf = [0u8; super::super::scalar::SCALAR_BYTES];
+        let mut buf = [0_u8; super::super::scalar::SCALAR_BYTES];
         buf.copy_from_slice(&bytes);
         Scalar::from_le_bytes_reduce(buf)
     }
@@ -824,12 +828,12 @@ mod tests {
     #[rstest]
     fn mdouble_matches_iterated_double() {
         let g = Point::GENERATOR;
-
-        for n in 0..10u32 {
+        for n in 0..10_u32 {
             let mut iter = g;
             for _ in 0..n {
                 iter = iter.double();
             }
+
             let bulk = g.mdouble(n);
             assert!(
                 iter.eq_point(bulk),
@@ -842,10 +846,12 @@ mod tests {
     fn add_affine_matches_general_add() {
         let g = Point::GENERATOR;
         let g2 = g.double();
+
         let g2_affine = AffinePoint {
             x: g2.x * g2.z.invert(),
             u: g2.u * g2.t.invert(),
         };
+
         let sum_affine = g.add_affine(g2_affine);
         let sum_point = g.add_point(g2);
         assert!(sum_affine.eq_point(sum_point));
@@ -870,10 +876,10 @@ mod tests {
             Scalar::ZERO,
             Scalar::ONE,
             Scalar::from_limbs([2, 0, 0, 0, 0]),
-            Scalar::from_limbs([0xDEAD_BEEF, 0, 0, 0, 0]),
+            Scalar::from_limbs([0xdead_beef, 0, 0, 0, 0]),
             Scalar::from_limbs([
-                0x0123_4567_89AB_CDEF,
-                0xFEDC_BA98_7654_3210,
+                0x0123_4567_89ab_cdef,
+                0xfedc_ba98_7654_3210,
                 0x1111_2222_3333_4444,
                 0x5555_6666_7777_8888,
                 0x0000_0001_0000_0001,
@@ -926,11 +932,13 @@ mod tests {
         let g2 = Point::GENERATOR.double();
         let out = batch_to_affine(&[g2]);
         assert_eq!(out.len(), 1);
+
         // Compare against the naive (x * z.invert(), u * t.invert()).
         let expected = AffinePoint {
             x: g2.x * g2.z.invert(),
             u: g2.u * g2.t.invert(),
         };
+
         assert_eq!(out[0].x, expected.x, "single-batch x diverged");
         assert_eq!(out[0].u, expected.u, "single-batch u diverged");
     }
@@ -980,7 +988,7 @@ mod tests {
         /// `lookup` and `lookup_ct` agree on every signed digit in the
         /// window range `[-WIN_SIZE, WIN_SIZE]` (`WIN_SIZE = 16`).
         #[rstest]
-        fn prop_lookup_ct_matches_lookup(k in -16i32..=16) {
+        fn prop_lookup_ct_matches_lookup(k in -16_i32..=16) {
             let win = Point::GENERATOR.make_window_affine();
             let var = lookup(&win, k);
             let ct = lookup_ct(&win, k);
@@ -1119,7 +1127,7 @@ mod tests {
 
         /// `mdouble(n)` matches `n` iterated `double` calls for small `n`.
         #[rstest]
-        fn prop_mdouble_via_double(p in arb_point(), n in 0u32..6) {
+        fn prop_mdouble_via_double(p in arb_point(), n in 0_u32..6) {
             let mut iter = p;
             for _ in 0..n {
                 iter = iter.double();

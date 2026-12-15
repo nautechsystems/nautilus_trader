@@ -34,7 +34,10 @@ use nautilus_core::string::secret::REDACTED;
 use tokio_tungstenite::tungstenite::stream::Mode;
 
 use super::types::TcpMessageHandler;
-use crate::error::{NetworkConfigError, NetworkConfigResult};
+use crate::{
+    backoff::BACKOFF_FACTOR_RANGE,
+    error::{NetworkConfigError, NetworkConfigResult},
+};
 
 /// Application keepalive for a raw TCP socket.
 ///
@@ -78,7 +81,7 @@ pub struct SocketConfig {
     ///
     /// Bounds the initial connection attempt, each reconnect attempt, and how long a send waits for
     /// the client to become active again. Keep it above the reconnect backoff so a send does not
-    /// give up part-way through a normal reconnect.
+    /// give up part-way through a normal reconnect. The client has no separate send-wait timeout.
     pub connect_timeout_ms: Option<u64>,
     /// The initial reconnection delay (milliseconds) for reconnects.
     pub reconnect_delay_initial_ms: Option<u64>,
@@ -88,13 +91,17 @@ pub struct SocketConfig {
     pub reconnect_backoff_factor: Option<f64>,
     /// The maximum jitter (milliseconds) added to reconnection delays.
     pub reconnect_jitter_ms: Option<u64>,
-    /// The maximum number of initial connection attempts. Defaults to 5.
+    /// The maximum number of initial connection attempts, including the first. Defaults to 5.
+    ///
+    /// The field name is retained for compatibility: this bounds total attempts, not retries after
+    /// the first. `Some(0)` and `Some(1)` both make one attempt.
     pub connection_max_retries: Option<u32>,
     /// The maximum number of reconnection attempts before closing the client.
     ///
     /// - `None`: Unlimited reconnection attempts (default, recommended for production).
-    /// - `Some(n)`: Transitions to CLOSED once `n` consecutive reconnect attempts have either
-    ///   failed or established connections active for less than 10 seconds.
+    /// - `Some(0)`: Disables reconnection; any reconnect trigger closes the client.
+    /// - `Some(n)` for `n > 0`: Transitions to CLOSED once `n` consecutive reconnect attempts have
+    ///   either failed or established connections active for less than 10 seconds.
     pub reconnect_max_attempts: Option<u32>,
     /// The dead-peer timeout (seconds) for the read task.
     ///
@@ -146,10 +153,15 @@ impl SocketConfig {
     ///
     /// # Errors
     ///
-    /// Returns an error if `url` is empty, the heartbeat interval or a reconnection timing field is
-    /// not positive, `reconnect_backoff_factor` is outside `[1.0, 100.0]`,
-    /// `reconnect_delay_initial_ms` exceeds `reconnect_delay_max_ms`, or `writer_capacity` is
-    /// outside `[1, Semaphore::MAX_PERMITS]`.
+    /// Returns an error if:
+    /// - The URL is empty or whitespace.
+    /// - The `writer_capacity` is outside `[1, Semaphore::MAX_PERMITS]`.
+    /// - Any of the heartbeat interval, `connect_timeout_ms`, `heartbeat_timeout_secs`,
+    ///   `reconnect_delay_initial_ms`, or `reconnect_delay_max_ms` is zero.
+    /// - Both heartbeat settings are set and `heartbeat_timeout_secs` does not exceed the
+    ///   heartbeat interval.
+    /// - The `reconnect_backoff_factor` is outside `[1.0, 100.0]`.
+    /// - The `reconnect_delay_initial_ms` exceeds `reconnect_delay_max_ms`.
     pub fn validate(&self) -> NetworkConfigResult<()> {
         let mut errors = Vec::new();
         if let Err(e) = crate::writer::validate_capacity(self.writer_capacity) {
@@ -206,11 +218,15 @@ impl SocketConfig {
         }
 
         if let Some(factor) = self.reconnect_backoff_factor
-            && !(1.0..=100.0).contains(&factor)
+            && !BACKOFF_FACTOR_RANGE.contains(&factor)
         {
             errors.push(NetworkConfigError::invalid(
                 "reconnect_backoff_factor",
-                format!("must be in range [1.0, 100.0], was {factor}"),
+                format!(
+                    "must be in range [{:?}, {:?}], was {factor}",
+                    BACKOFF_FACTOR_RANGE.start(),
+                    BACKOFF_FACTOR_RANGE.end()
+                ),
             ));
         }
 
@@ -369,9 +385,12 @@ mod tests {
             .validate()
             .expect_err("invalid backoff factor should be rejected");
 
-        assert!(
-            matches!(err, NetworkConfigError::Invalid { field, .. } if field == "reconnect_backoff_factor")
-        );
+        assert!(matches!(
+            err,
+            NetworkConfigError::Invalid { field, reason }
+                if field == "reconnect_backoff_factor"
+                    && reason == format!("must be in range [1.0, 100.0], was {factor}")
+        ));
     }
 
     #[rstest]

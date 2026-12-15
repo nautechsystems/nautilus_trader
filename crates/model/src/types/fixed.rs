@@ -20,16 +20,14 @@
 //!
 //! # Raw Value Requirements
 //!
-//! When constructing value types like [`Price`] or [`Quantity`] using `from_raw`, the raw value
-//! **must** be a valid multiple of the scale factor for the given precision. Valid raw values
-//! should ideally come from:
+//! For [`Price`] and [`Quantity`], non-sentinel raw constructor inputs at precision `p` below
+//! [`FIXED_PRECISION`] must be multiples of `10^(FIXED_PRECISION - p)`. The checked constructors
+//! return an error for extra fractional digits; `from_raw` panics in both debug and release builds.
+//! Arrow and SBE decoders use the checked constructors and reject these inputs without rounding.
 //!
-//! - Calling the `raw()` accessor of an existing value (e.g., `price.raw()`)
-//! - Using the fixed-point conversion functions in this module
-//! - Values from Nautilus-produced Arrow data
-//!
-//! Raw values that are not valid multiples will cause a panic on construction in debug builds,
-//! and may result in incorrect values in release builds.
+//! Arithmetic does not implicitly increase precision. In particular, [`Quantity`] multiplication
+//! can retain finer raw digits than its declared precision. Such a result requires an explicit
+//! precision choice or rounding before reconstruction through a raw constructor.
 //!
 //! # Legacy Catalog Data and Floating-Point Errors
 //!
@@ -48,12 +46,11 @@
 //!
 //! # Raw Value Correction
 //!
-//! To handle legacy data with floating-point errors, the Arrow decode path uses correction
-//! functions ([`correct_raw_i64`], [`correct_raw_i128`], etc.) to round raw values to the
-//! nearest valid multiple. This ensures backward compatibility with existing catalogs.
-//!
-//! **Note:** This correction adds a small amount of overhead during decoding. In a future
-//! version, once catalogs have been repaired or migrated, this correction will become opt-in.
+//! Correction functions ([`correct_raw_i64`], [`correct_raw_i128`], etc.) explicitly round raw
+//! values to the nearest valid multiple. Arrow decoding does not apply this correction.
+//! Legacy catalog migration does not round raw digits. Built-in rows with extra digits fail
+//! migration, including arithmetic results with finer digits than their declared precision.
+//! Regenerate affected data or explicitly correct its precision or scaling before migration.
 //!
 //! [`Price`]: crate::types::Price
 //! [`Quantity`]: crate::types::Quantity
@@ -65,6 +62,8 @@ use nautilus_core::correctness::{
 };
 use rust_decimal::Decimal;
 
+#[cfg(feature = "defi")]
+use crate::defi::WEI_PRECISION;
 use crate::types::{price::PriceRaw, quantity::QuantityRaw};
 
 /// Indicates if high-precision mode is enabled.
@@ -78,10 +77,6 @@ use crate::types::{price::PriceRaw, quantity::QuantityRaw};
 #[allow(unsafe_code)]
 pub static HIGH_PRECISION_MODE: u8 = cfg!(feature = "high-precision") as u8;
 
-// -----------------------------------------------------------------------------
-// FIXED_PRECISION
-// -----------------------------------------------------------------------------
-
 #[cfg(feature = "high-precision")]
 /// The maximum fixed-point precision.
 pub const FIXED_PRECISION: u8 = 16;
@@ -93,9 +88,11 @@ pub const FIXED_PRECISION_STANDARD: u8 = 9;
 /// The maximum fixed-point precision.
 pub const FIXED_PRECISION: u8 = FIXED_PRECISION_STANDARD;
 
-// -----------------------------------------------------------------------------
-// PRECISION_BYTES (size of integer backing the fixed-point values)
-// -----------------------------------------------------------------------------
+#[cfg(feature = "defi")]
+pub(crate) const MAX_PRECISION: u8 = WEI_PRECISION;
+
+#[cfg(not(feature = "defi"))]
+pub(crate) const MAX_PRECISION: u8 = FIXED_PRECISION;
 
 #[cfg(feature = "high-precision")]
 /// The width in bytes for fixed-point value types in high-precision mode (128-bit).
@@ -107,10 +104,6 @@ pub const PRECISION_BYTES: i32 = 8;
 
 /// The Arrow data type name for fixed-point value types.
 pub const FIXED_DECIMAL: &str = "Decimal128(38, 16)";
-
-// -----------------------------------------------------------------------------
-// FIXED_SCALAR
-// -----------------------------------------------------------------------------
 
 #[cfg(feature = "high-precision")]
 pub(crate) const FIXED_SCALAR_RAW: QuantityRaw = 10_000_000_000_000_000;
@@ -126,10 +119,6 @@ pub const FIXED_SCALAR: f64 = 10_000_000_000_000_000.0;
 /// The scalar value corresponding to the maximum precision (10^9).
 pub const FIXED_SCALAR: f64 = 1_000_000_000.0;
 
-// -----------------------------------------------------------------------------
-// PRECISION_DIFF_SCALAR
-// -----------------------------------------------------------------------------
-
 #[cfg(feature = "high-precision")]
 /// The scalar representing the difference between high-precision and standard-precision modes.
 pub const PRECISION_DIFF_SCALAR: f64 = 10_000_000.0; // 10^(16-9)
@@ -137,10 +126,6 @@ pub const PRECISION_DIFF_SCALAR: f64 = 10_000_000.0; // 10^(16-9)
 #[cfg(not(feature = "high-precision"))]
 /// The scalar representing the difference between high-precision and standard-precision modes.
 pub const PRECISION_DIFF_SCALAR: f64 = 1.0;
-
-// -----------------------------------------------------------------------------
-// POWERS_OF_10 (lookup table for fast validation)
-// -----------------------------------------------------------------------------
 
 /// Precomputed powers of 10 for fast scale lookup.
 ///
@@ -173,8 +158,6 @@ const _: () = assert!(
     "FIXED_PRECISION exceeds POWERS_OF_10 table size"
 );
 
-// -----------------------------------------------------------------------------
-
 /// The maximum precision that can be safely used with f64-based constructors.
 ///
 /// This is a hard limit imposed by IEEE 754 double-precision floating-point representation,
@@ -193,18 +176,16 @@ pub const MAX_FLOAT_PRECISION: u8 = 16;
 /// - The `defi` feature is enabled and `precision` exceeds `WEI_PRECISION` (18).
 /// - The `defi` feature is disabled and `precision` exceeds [`FIXED_PRECISION`].
 pub fn check_fixed_precision(precision: u8) -> CorrectnessResult<()> {
-    #[cfg(feature = "defi")]
-    if precision > crate::defi::WEI_PRECISION {
-        return Err(CorrectnessError::PredicateViolation {
-            message: format!("`precision` exceeded maximum `WEI_PRECISION` (18), was {precision}"),
-        });
-    }
+    if precision > MAX_PRECISION {
+        let limit_name = if cfg!(feature = "defi") {
+            "WEI_PRECISION"
+        } else {
+            "FIXED_PRECISION"
+        };
 
-    #[cfg(not(feature = "defi"))]
-    if precision > FIXED_PRECISION {
         return Err(CorrectnessError::PredicateViolation {
             message: format!(
-                "`precision` exceeded maximum `FIXED_PRECISION` ({FIXED_PRECISION}), was {precision}"
+                "`precision` exceeded maximum `{limit_name}` ({MAX_PRECISION}), was {precision}"
             ),
         });
     }
@@ -337,7 +318,6 @@ pub(crate) fn compare_raw(
 #[must_use]
 pub(crate) fn scaled_raw_to_decimal(scaled_raw: i128, precision: u8) -> Decimal {
     let scale = u32::from(precision);
-
     Decimal::try_from_i128_with_scale(scaled_raw, scale).unwrap_or_else(|_| {
         let divisor = 10_i128.pow(scale);
 
@@ -359,22 +339,26 @@ pub(crate) fn parse_decimal_mantissa(value: &str) -> Result<(i128, u8), String> 
     let (negative, unsigned) = value
         .strip_prefix('-')
         .map_or((false, value), |value| (true, value));
+
     let unsigned = if negative {
         unsigned
     } else {
         unsigned.strip_prefix('+').unwrap_or(unsigned)
     };
+
     let (whole, fraction) = unsigned.split_once('.').unwrap_or((unsigned, ""));
     if fraction.contains('.') {
         return Err(format!("Invalid decimal value '{value}'"));
     }
 
     let digits = whole.bytes().chain(fraction.bytes());
+
     if (whole.is_empty() && fraction.is_empty())
         || !digits.clone().all(|byte| byte.is_ascii_digit())
     {
         return Err(format!("Invalid decimal value '{value}'"));
     }
+
     let precision = u8::try_from(fraction.len())
         .map_err(|_| format!("Decimal value '{value}' has too many fractional digits"))?;
     let mut mantissa = 0_i128;
@@ -390,6 +374,7 @@ pub(crate) fn parse_decimal_mantissa(value: &str) -> Result<(i128, u8), String> 
         }
         .ok_or_else(|| format!("Decimal value '{value}' exceeds i128 range"))?;
     }
+
     Ok((mantissa, precision))
 }
 
@@ -457,10 +442,6 @@ const _: () = {
     let max_remainder = FIXED_SCALAR_RAW - 1;
     assert!(max_remainder.checked_mul(max_remainder).is_some());
 };
-
-// -----------------------------------------------------------------------------
-// Raw value validation
-// -----------------------------------------------------------------------------
 
 /// Returns `true` if validation should be skipped, `false` to proceed.
 ///
@@ -533,7 +514,6 @@ pub fn check_fixed_raw_u128(raw: u128, precision: u8) -> anyhow::Result<()> {
     let exp = usize::from(FIXED_PRECISION - precision);
     let scale = u128::from(POWERS_OF_10[exp]);
     let remainder = raw % scale;
-
     if remainder != 0 {
         return Err(invalid_raw_error(raw, precision, remainder, scale));
     }
@@ -558,7 +538,6 @@ pub fn check_fixed_raw_u64(raw: u64, precision: u8) -> anyhow::Result<()> {
     let exp = usize::from(FIXED_PRECISION - precision);
     let scale = POWERS_OF_10[exp];
     let remainder = raw % scale;
-
     if remainder != 0 {
         return Err(invalid_raw_error(raw, precision, remainder, scale));
     }
@@ -604,7 +583,6 @@ pub fn check_fixed_raw_i128(raw: i128, precision: u8) -> anyhow::Result<()> {
     let exp = usize::from(FIXED_PRECISION - precision);
     let scale = i128::from(POWERS_OF_10[exp]);
     let remainder = raw % scale;
-
     if remainder != 0 {
         return Err(invalid_raw_error(raw, precision, remainder, scale));
     }
@@ -629,7 +607,6 @@ pub fn check_fixed_raw_i64(raw: i64, precision: u8) -> anyhow::Result<()> {
     let exp = usize::from(FIXED_PRECISION - precision);
     let scale = POWERS_OF_10[exp].cast_signed();
     let remainder = raw % scale;
-
     if remainder != 0 {
         return Err(invalid_raw_error(raw, precision, remainder, scale));
     }
@@ -637,9 +614,6 @@ pub fn check_fixed_raw_i64(raw: i64, precision: u8) -> anyhow::Result<()> {
     Ok(())
 }
 
-// -----------------------------------------------------------------------------
-// Raw value correction functions
-// -----------------------------------------------------------------------------
 // These functions round raw values to the nearest valid multiple of the scale
 // factor for a given precision. This is needed when reading data from catalogs
 // or other sources that may have been created with floating-point precision
@@ -658,6 +632,7 @@ pub fn correct_raw_u128(raw: u128, precision: u8) -> u128 {
     if precision >= FIXED_PRECISION {
         return raw;
     }
+
     let exp = usize::from(FIXED_PRECISION - precision);
     let scale = u128::from(POWERS_OF_10[exp]);
     let half_scale = scale / 2;
@@ -684,6 +659,7 @@ pub fn correct_raw_u64(raw: u64, precision: u8) -> u64 {
     if precision >= FIXED_PRECISION {
         return raw;
     }
+
     let exp = usize::from(FIXED_PRECISION - precision);
     let scale = POWERS_OF_10[exp];
     let half_scale = scale / 2;
@@ -710,6 +686,7 @@ pub fn correct_raw_i128(raw: i128, precision: u8) -> i128 {
     if precision >= FIXED_PRECISION {
         return raw;
     }
+
     let exp = usize::from(FIXED_PRECISION - precision);
     let scale = i128::from(POWERS_OF_10[exp]);
     let half_scale = scale / 2;
@@ -746,6 +723,7 @@ pub fn correct_raw_i64(raw: i64, precision: u8) -> i64 {
     if precision >= FIXED_PRECISION {
         return raw;
     }
+
     let exp = usize::from(FIXED_PRECISION - precision);
     let scale = POWERS_OF_10[exp].cast_signed();
     let half_scale = scale / 2;
@@ -782,6 +760,7 @@ pub fn correct_price_raw(raw: PriceRaw, precision: u8) -> PriceRaw {
     {
         correct_raw_i128(raw, precision)
     }
+
     #[cfg(not(feature = "high-precision"))]
     {
         correct_raw_i64(raw, precision)
@@ -800,6 +779,7 @@ pub fn correct_quantity_raw(raw: QuantityRaw, precision: u8) -> QuantityRaw {
     {
         correct_raw_u128(raw, precision)
     }
+
     #[cfg(not(feature = "high-precision"))]
     {
         correct_raw_u64(raw, precision)
@@ -822,11 +802,10 @@ pub fn bankers_round(mantissa: i128, excess: u32) -> i128 {
         return 0;
     }
 
-    let divisor = 10i128.pow(excess);
+    let divisor = 10_i128.pow(excess);
     let quotient = mantissa / divisor;
     let remainder = mantissa % divisor;
     let half = divisor / 2;
-
     if remainder.abs() > half || (remainder.abs() == half && quotient % 2 != 0) {
         quotient + mantissa.signum()
     } else {
@@ -858,7 +837,6 @@ pub fn mantissa_exponent_to_fixed_i128(
     let precision_i16 = i16::from(precision);
     let target_scale = i16::from(FIXED_PRECISION).max(precision_i16);
     let frac_digits = -i16::from(exponent);
-
     let mantissa = if frac_digits > precision_i16 {
         let excess = u32::from((frac_digits - precision_i16).cast_unsigned());
         bankers_round(mantissa, excess)
@@ -877,9 +855,9 @@ pub fn mantissa_exponent_to_fixed_i128(
     }
 
     if scale_exp >= 0 {
-        mantissa.checked_mul(10i128.pow(u32::from(scale_exp.cast_unsigned())))
+        mantissa.checked_mul(10_i128.pow(u32::from(scale_exp.cast_unsigned())))
     } else {
-        Some(mantissa / 10i128.pow(u32::from((-scale_exp).cast_unsigned())))
+        Some(mantissa / 10_i128.pow(u32::from((-scale_exp).cast_unsigned())))
     }
     .ok_or_else(|| CorrectnessError::PredicateViolation {
         message: "Overflow when scaling mantissa to fixed precision".to_string(),
@@ -1711,10 +1689,6 @@ mod tests {
         assert_eq!(result, (value as f64) / FIXED_SCALAR);
     }
 
-    // -------------------------------------------------------------------------
-    // Raw value validation tests (high-precision: FIXED_PRECISION = 16)
-    // -------------------------------------------------------------------------
-
     #[rstest]
     #[case(0, 0)] // Zero is always valid
     #[case(0, 10_000_000_000_000_000)] // 1 * 10^16 at precision 0
@@ -2330,7 +2304,7 @@ mod bankers_round_tests {
             let expected_mantissa = expected_dec.mantissa();
             let expected_scale = expected_dec.scale() as u8;
             let scale_diff = u32::from(target_precision.saturating_sub(expected_scale));
-            let normalized_expected = expected_mantissa * 10i128.pow(scale_diff);
+            let normalized_expected = expected_mantissa * 10_i128.pow(scale_diff);
 
             assert_eq!(
                 rounded, normalized_expected,
@@ -2575,7 +2549,6 @@ mod checked_mul_div_tests {
     fn standard_phantom_overflow_strategy()
     -> impl Strategy<Value = (QuantityRaw, QuantityRaw, QuantityRaw)> {
         let scalar = FIXED_SCALAR_RAW;
-
         (8_000_000_000_u64..=9_000_000_000, 0_u64..scalar).prop_map(
             move |(lhs_whole, rhs_remainder)| {
                 let lhs = lhs_whole * scalar;
@@ -2609,7 +2582,6 @@ mod checked_mul_div_tests {
     fn high_precision_phantom_overflow_strategy()
     -> impl Strategy<Value = (QuantityRaw, QuantityRaw, QuantityRaw)> {
         let scalar = FIXED_SCALAR_RAW;
-
         (10_000_u128..=1_000_000, 1_000_u128..=10_000, 0_u128..scalar).prop_map(
             move |(lhs_whole, rhs_whole, rhs_remainder)| {
                 let lhs = lhs_whole * scalar;
@@ -2627,5 +2599,136 @@ mod checked_mul_div_tests {
         (min..=QuantityRaw::MAX / 2).prop_filter("rhs remainder is nonzero", |rhs| {
             rhs % FIXED_SCALAR_RAW != 0
         })
+    }
+}
+
+#[cfg(all(test, feature = "defi"))]
+pub(super) mod scale_tests {
+    use std::{
+        cmp::Ordering,
+        fmt::Debug,
+        hash::{DefaultHasher, Hash, Hasher},
+    };
+
+    use alloy_primitives::U256;
+    use proptest::{prelude::*, test_runner::Config as ProptestConfig};
+    use rstest::rstest;
+
+    use crate::{
+        enums::CurrencyType,
+        types::{Currency, Money, Price, Quantity, price::PRICE_RAW_MAX},
+    };
+
+    #[rstest]
+    #[case(1, 1, Ordering::Equal)]
+    #[case(100, 1, Ordering::Greater)]
+    #[case(1, 100, Ordering::Less)]
+    #[case(-1, -1, Ordering::Equal)]
+    #[case(-100, -1, Ordering::Less)]
+    #[case(-1, -100, Ordering::Greater)]
+    #[case(-1, 1, Ordering::Less)]
+    #[case(0, 0, Ordering::Equal)]
+    fn test_scale_ordering(
+        #[case] lhs: i128,
+        #[case] rhs: i128,
+        #[case] expected: Ordering,
+        #[values(16, 17, 18)] lhs_precision: u8,
+        #[values(16, 17, 18)] rhs_precision: u8,
+    ) {
+        let lhs_raw = lhs * 10_i128.pow(u32::from(lhs_precision));
+        let rhs_raw = rhs * 10_i128.pow(u32::from(rhs_precision));
+        assert_scale_ordering(
+            &Price::from_raw(lhs_raw, lhs_precision),
+            &Price::from_raw(rhs_raw, rhs_precision),
+            expected,
+        );
+        let lhs_currency = Currency::new("SCALE", lhs_precision, 0, "Scale", CurrencyType::Crypto);
+        let rhs_currency = Currency::new("SCALE", rhs_precision, 0, "Scale", CurrencyType::Crypto);
+        assert_scale_ordering(
+            &Money::from_raw(lhs_raw, lhs_currency),
+            &Money::from_raw(rhs_raw, rhs_currency),
+            expected,
+        );
+
+        if lhs >= 0 && rhs >= 0 {
+            assert_scale_ordering(
+                &Quantity::from_raw(lhs_raw as u128, lhs_precision),
+                &Quantity::from_raw(rhs_raw as u128, rhs_precision),
+                expected,
+            );
+        }
+    }
+
+    #[rstest]
+    fn test_scale_ordering_preserves_low_digits() {
+        let raw = 10_i128.pow(28);
+        assert_scale_ordering(
+            &Price::from_raw(raw, 17),
+            &Price::from_raw(raw * 10 + 1, 18),
+            Ordering::Less,
+        );
+        assert_scale_ordering(
+            &Price::from_raw(-raw, 17),
+            &Price::from_raw(-raw * 10 - 1, 18),
+            Ordering::Greater,
+        );
+        assert_scale_ordering(
+            &Quantity::from_raw(raw as u128, 17),
+            &Quantity::from_raw((raw * 10 + 1) as u128, 18),
+            Ordering::Less,
+        );
+        let currency17 = Currency::new("SCALE", 17, 0, "Scale", CurrencyType::Crypto);
+        let currency18 = Currency::new("SCALE", 18, 0, "Scale", CurrencyType::Crypto);
+        assert_scale_ordering(
+            &Money::from_raw(raw, currency17),
+            &Money::from_raw(raw * 10 + 1, currency18),
+            Ordering::Less,
+        );
+        assert_scale_ordering(
+            &Money::from_raw(-raw, currency17),
+            &Money::from_raw(-raw * 10 - 1, currency18),
+            Ordering::Greater,
+        );
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(4_096))]
+
+        #[rstest]
+        fn prop_scale_ordering_matches_wide_integer_products(
+            lhs_raw in 0_i128..=PRICE_RAW_MAX,
+            rhs_raw in 0_i128..=PRICE_RAW_MAX,
+            lhs_precision in 16_u8..=18,
+            rhs_precision in 16_u8..=18,
+        ) {
+            let lhs_scaled = U256::from(lhs_raw as u128) * U256::from(10_u128.pow(u32::from(rhs_precision)));
+            let rhs_scaled = U256::from(rhs_raw as u128) * U256::from(10_u128.pow(u32::from(lhs_precision)));
+            let expected = lhs_scaled.cmp(&rhs_scaled);
+            assert_scale_ordering(&Price::from_raw(lhs_raw, lhs_precision), &Price::from_raw(rhs_raw, rhs_precision), expected);
+            assert_scale_ordering(&Price::from_raw(-lhs_raw, lhs_precision), &Price::from_raw(-rhs_raw, rhs_precision), expected.reverse());
+            assert_scale_ordering(&Quantity::from_raw(lhs_raw as u128, lhs_precision), &Quantity::from_raw(rhs_raw as u128, rhs_precision), expected);
+        }
+    }
+
+    pub(in crate::types) fn assert_scale_ordering<T: Debug + Ord + Hash>(
+        lhs: &T,
+        rhs: &T,
+        expected: Ordering,
+    ) {
+        assert_eq!(lhs.cmp(rhs), expected);
+        assert_eq!(lhs.partial_cmp(rhs), Some(expected));
+        assert_eq!(*lhs == *rhs, expected == Ordering::Equal);
+        assert_eq!(*lhs < *rhs, expected == Ordering::Less);
+        assert_eq!(*lhs <= *rhs, expected != Ordering::Greater);
+        assert_eq!(*lhs > *rhs, expected == Ordering::Greater);
+        assert_eq!(*lhs >= *rhs, expected != Ordering::Less);
+
+        if expected == Ordering::Equal {
+            let mut lhs_hash = DefaultHasher::new();
+            let mut rhs_hash = DefaultHasher::new();
+            lhs.hash(&mut lhs_hash);
+            rhs.hash(&mut rhs_hash);
+            assert_eq!(lhs_hash.finish(), rhs_hash.finish());
+        }
     }
 }

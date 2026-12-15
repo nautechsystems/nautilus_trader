@@ -19,19 +19,19 @@ use strum::{AsRefStr, Display, EnumIter, EnumString, FromRepr};
 use ustr::Ustr;
 
 #[derive(
-    Copy,
     Clone,
+    Copy,
     Debug,
     PartialEq,
     Eq,
     Hash,
-    Serialize,
-    Deserialize,
-    Display,
     AsRefStr,
+    Display,
     EnumIter,
     EnumString,
     FromRepr,
+    Serialize,
+    Deserialize,
 )]
 #[strum(ascii_case_insensitive)]
 #[strum(serialize_all = "lowercase")]
@@ -46,19 +46,19 @@ pub enum TardisInstrumentType {
 }
 
 #[derive(
-    Copy,
     Clone,
+    Copy,
     Debug,
     PartialEq,
     Eq,
     Hash,
-    Serialize,
-    Deserialize,
-    Display,
     AsRefStr,
+    Display,
     EnumIter,
     EnumString,
     FromRepr,
+    Serialize,
+    Deserialize,
 )]
 #[serde(rename_all = "lowercase")]
 /// The type of option.
@@ -69,19 +69,19 @@ pub enum TardisOptionType {
 
 /// The aggressor side of the trade.
 #[derive(
-    Copy,
     Clone,
+    Copy,
     Debug,
     PartialEq,
     Eq,
     Hash,
-    Serialize,
-    Deserialize,
-    Display,
     AsRefStr,
+    Display,
     EnumIter,
     EnumString,
     FromRepr,
+    Serialize,
+    Deserialize,
 )]
 #[serde(rename_all = "lowercase")]
 pub enum TardisTradeSide {
@@ -93,19 +93,19 @@ pub enum TardisTradeSide {
 /// The bar kind.
 #[allow(missing_docs)]
 #[derive(
-    Copy,
     Clone,
+    Copy,
     Debug,
     PartialEq,
     Eq,
     Hash,
-    Serialize,
-    Deserialize,
-    Display,
     AsRefStr,
+    Display,
     EnumIter,
     EnumString,
     FromRepr,
+    Serialize,
+    Deserialize,
 )]
 #[serde(rename_all = "lowercase")]
 pub enum TardisBarKind {
@@ -117,19 +117,19 @@ pub enum TardisBarKind {
 /// Normalized data type identifiers used in Tardis Machine Server requests.
 /// See <https://docs.tardis.dev/api/tardis-machine#normalized-data-types>.
 #[derive(
-    Copy,
     Clone,
+    Copy,
     Debug,
     PartialEq,
     Eq,
     Hash,
-    Serialize,
-    Deserialize,
-    Display,
     AsRefStr,
+    Display,
     EnumIter,
     EnumString,
     FromRepr,
+    Serialize,
+    Deserialize,
 )]
 #[strum(serialize_all = "snake_case")]
 #[serde(rename_all = "snake_case")]
@@ -158,19 +158,19 @@ impl TardisDataType {
 }
 
 #[derive(
-    Copy,
     Clone,
+    Copy,
     Debug,
     PartialEq,
     Eq,
     Hash,
-    Serialize,
-    Deserialize,
-    Display,
     AsRefStr,
+    Display,
     EnumIter,
     EnumString,
     FromRepr,
+    Serialize,
+    Deserialize,
 )]
 #[strum(ascii_case_insensitive)]
 #[strum(serialize_all = "kebab-case")]

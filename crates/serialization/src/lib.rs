@@ -58,6 +58,7 @@
     clippy::manual_let_else,
     clippy::option_if_let_else,
     clippy::or_fun_call,
+    clippy::redundant_closure_for_method_calls,
     clippy::redundant_else,
     clippy::similar_names,
     clippy::single_match_else,
@@ -103,6 +104,9 @@
     )
 )]
 
+// Generated custom data code uses the crate's public name
+extern crate self as nautilus_serialization;
+
 #[cfg(feature = "arrow")]
 pub mod arrow;
 
@@ -112,15 +116,19 @@ pub use arrow::custom::ensure_custom_data_registered;
 /// Re-exports MsgPack codecs for consumers configuring serialization through this crate.
 pub use nautilus_core::serialization::msgpack;
 
+#[cfg(feature = "python")]
+pub mod python;
+
 #[cfg(feature = "sbe")]
 pub mod sbe;
 
 #[cfg(feature = "sbe")]
 mod numeric;
 
-#[cfg(feature = "python")]
-pub mod python;
-
 /// Generates typed Arrow encoding for custom data.
 #[cfg(feature = "arrow")]
 pub use nautilus_macros::arrow_custom_data;
+/// Generates Arrow implementations from fields exported by another crate.
+#[doc(hidden)]
+#[cfg(feature = "arrow")]
+pub use nautilus_macros::arrow_custom_data_remote;

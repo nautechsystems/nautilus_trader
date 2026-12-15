@@ -24,7 +24,7 @@ use serde_repr::{Deserialize_repr, Serialize_repr};
 use strum::{AsRefStr, EnumIter, EnumString};
 
 /// Unified margin account status values.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize_repr, Deserialize_repr)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize_repr, Deserialize_repr)]
 #[repr(i32)]
 pub enum BybitUnifiedMarginStatus {
     /// Classic account.
@@ -44,11 +44,11 @@ pub enum BybitUnifiedMarginStatus {
     Clone,
     Copy,
     Debug,
-    strum::Display,
-    Eq,
     PartialEq,
+    Eq,
     Hash,
     AsRefStr,
+    strum::Display,
     EnumIter,
     EnumString,
     Serialize,
@@ -58,6 +58,10 @@ pub enum BybitUnifiedMarginStatus {
 #[strum(serialize_all = "SCREAMING_SNAKE_CASE")]
 #[cfg_attr(
     feature = "python",
+    pyo3_stub_gen::derive::gen_stub_pyclass_enum(module = "nautilus_trader.adapters.bybit")
+)]
+#[cfg_attr(
+    feature = "python",
     pyo3::pyclass(
         eq,
         eq_int,
@@ -65,10 +69,6 @@ pub enum BybitUnifiedMarginStatus {
         module = "nautilus_trader.adapters.bybit",
         from_py_object
     )
-)]
-#[cfg_attr(
-    feature = "python",
-    pyo3_stub_gen::derive::gen_stub_pyclass_enum(module = "nautilus_trader.adapters.bybit")
 )]
 pub enum BybitMarginMode {
     IsolatedMargin,
@@ -81,11 +81,11 @@ pub enum BybitMarginMode {
     Clone,
     Copy,
     Debug,
-    strum::Display,
-    Eq,
     PartialEq,
+    Eq,
     Hash,
     AsRefStr,
+    strum::Display,
     EnumIter,
     EnumString,
     Serialize_repr,
@@ -95,6 +95,10 @@ pub enum BybitMarginMode {
 #[strum(serialize_all = "SCREAMING_SNAKE_CASE")]
 #[cfg_attr(
     feature = "python",
+    pyo3_stub_gen::derive::gen_stub_pyclass_enum(module = "nautilus_trader.adapters.bybit")
+)]
+#[cfg_attr(
+    feature = "python",
     pyo3::pyclass(
         eq,
         eq_int,
@@ -102,10 +106,6 @@ pub enum BybitMarginMode {
         module = "nautilus_trader.adapters.bybit",
         from_py_object
     )
-)]
-#[cfg_attr(
-    feature = "python",
-    pyo3_stub_gen::derive::gen_stub_pyclass_enum(module = "nautilus_trader.adapters.bybit")
 )]
 pub enum BybitPositionMode {
     /// Merged single position mode.
@@ -119,11 +119,11 @@ pub enum BybitPositionMode {
     Clone,
     Copy,
     Debug,
-    strum::Display,
-    Eq,
     PartialEq,
+    Eq,
     Hash,
     AsRefStr,
+    strum::Display,
     EnumIter,
     EnumString,
     Serialize_repr,
@@ -133,6 +133,10 @@ pub enum BybitPositionMode {
 #[strum(serialize_all = "SCREAMING_SNAKE_CASE")]
 #[cfg_attr(
     feature = "python",
+    pyo3_stub_gen::derive::gen_stub_pyclass_enum(module = "nautilus_trader.adapters.bybit")
+)]
+#[cfg_attr(
+    feature = "python",
     pyo3::pyclass(
         eq,
         eq_int,
@@ -140,10 +144,6 @@ pub enum BybitPositionMode {
         module = "nautilus_trader.adapters.bybit",
         from_py_object
     )
-)]
-#[cfg_attr(
-    feature = "python",
-    pyo3_stub_gen::derive::gen_stub_pyclass_enum(module = "nautilus_trader.adapters.bybit")
 )]
 pub enum BybitPositionIdx {
     /// One-way mode position identifier.
@@ -156,20 +156,24 @@ pub enum BybitPositionIdx {
 
 /// Account type enumeration.
 #[derive(
-    Copy,
     Clone,
+    Copy,
     Debug,
-    strum::Display,
     PartialEq,
     Eq,
     Hash,
     AsRefStr,
+    strum::Display,
     EnumIter,
     EnumString,
     Serialize,
     Deserialize,
 )]
 #[serde(rename_all = "UPPERCASE")]
+#[cfg_attr(
+    feature = "python",
+    pyo3_stub_gen::derive::gen_stub_pyclass_enum(module = "nautilus_trader.adapters.bybit")
+)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(
@@ -180,17 +184,13 @@ pub enum BybitPositionIdx {
         from_py_object
     )
 )]
-#[cfg_attr(
-    feature = "python",
-    pyo3_stub_gen::derive::gen_stub_pyclass_enum(module = "nautilus_trader.adapters.bybit")
-)]
 pub enum BybitAccountType {
     Unified,
     Fund,
 }
 
 /// API key authentication type returned by `/v5/user/list-sub-apikeys`.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize_repr, Deserialize_repr)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize_repr, Deserialize_repr)]
 #[repr(u8)]
 pub enum BybitApiKeyType {
     /// HMAC-SHA256 signed keys (the default).
@@ -201,20 +201,24 @@ pub enum BybitApiKeyType {
 
 /// Environments supported by the Bybit API stack.
 #[derive(
-    Copy,
     Clone,
+    Copy,
     Debug,
-    strum::Display,
     PartialEq,
     Eq,
     Hash,
     AsRefStr,
+    strum::Display,
     EnumIter,
     EnumString,
     Serialize,
     Deserialize,
 )]
 #[serde(rename_all = "lowercase")]
+#[cfg_attr(
+    feature = "python",
+    pyo3_stub_gen::derive::gen_stub_pyclass_enum(module = "nautilus_trader.adapters.bybit")
+)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(
@@ -224,10 +228,6 @@ pub enum BybitApiKeyType {
         module = "nautilus_trader.adapters.bybit",
         from_py_object
     )
-)]
-#[cfg_attr(
-    feature = "python",
-    pyo3_stub_gen::derive::gen_stub_pyclass_enum(module = "nautilus_trader.adapters.bybit")
 )]
 pub enum BybitEnvironment {
     /// Live trading environment.
@@ -240,21 +240,25 @@ pub enum BybitEnvironment {
 
 /// Product categories supported by the v5 API.
 #[derive(
-    Copy,
     Clone,
+    Copy,
     Debug,
-    strum::Display,
     Default,
     PartialEq,
     Eq,
     Hash,
     AsRefStr,
+    strum::Display,
     EnumIter,
     EnumString,
     Serialize,
     Deserialize,
 )]
 #[serde(rename_all = "lowercase")]
+#[cfg_attr(
+    feature = "python",
+    pyo3_stub_gen::derive::gen_stub_pyclass_enum(module = "nautilus_trader.adapters.bybit")
+)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(
@@ -265,10 +269,6 @@ pub enum BybitEnvironment {
         from_py_object
     )
 )]
-#[cfg_attr(
-    feature = "python",
-    pyo3_stub_gen::derive::gen_stub_pyclass_enum(module = "nautilus_trader.adapters.bybit")
-)]
 pub enum BybitProductType {
     #[default]
     Spot,
@@ -278,7 +278,7 @@ pub enum BybitProductType {
 }
 
 /// Spot margin trading enablement states.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum BybitMarginTrading {
     #[serde(rename = "none")]
     None,
@@ -293,7 +293,7 @@ pub enum BybitMarginTrading {
 }
 
 /// Innovation market flag for spot instruments.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum BybitInnovationFlag {
     #[serde(rename = "0")]
     Standard,
@@ -304,7 +304,7 @@ pub enum BybitInnovationFlag {
 }
 
 /// Instrument lifecycle status values.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 pub enum BybitInstrumentStatus {
     PreLaunch,
@@ -381,7 +381,7 @@ impl BybitProductType {
 }
 
 /// Contract type enumeration for linear and inverse derivatives.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 pub enum BybitContractType {
     LinearPerpetual,
@@ -391,7 +391,7 @@ pub enum BybitContractType {
 }
 
 /// Option flavor values.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 pub enum BybitOptionType {
     Call,
@@ -405,7 +405,7 @@ pub enum BybitOptionType {
 ///
 /// # References
 /// - <https://bybit-exchange.github.io/docs/v5/enum#symboltype>
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum BybitSymbolType {
     /// Innovation-zone derivatives.
@@ -464,7 +464,7 @@ impl From<BybitSymbolType> for AssetClass {
 }
 
 /// Position side as represented in REST/WebSocket payloads.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum BybitPositionSide {
     #[serde(rename = "")]
     Flat,
@@ -475,7 +475,7 @@ pub enum BybitPositionSide {
 }
 
 /// WebSocket order request operations.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum BybitWsOrderRequestOp {
     #[serde(rename = "order.create")]
     Create,
@@ -492,7 +492,7 @@ pub enum BybitWsOrderRequestOp {
 }
 
 /// Available kline intervals.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum BybitKlineInterval {
     #[serde(rename = "1")]
     Minute1,
@@ -594,7 +594,7 @@ impl Display for BybitKlineInterval {
 }
 
 /// Order status values returned by Bybit.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(module = "nautilus_trader.adapters.bybit", eq, eq_int, from_py_object)
@@ -627,7 +627,7 @@ pub enum BybitOrderStatus {
 }
 
 /// Order side enumeration.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(module = "nautilus_trader.adapters.bybit", eq, eq_int, from_py_object)
@@ -715,7 +715,7 @@ pub fn resolve_trigger_type(trigger_type: Option<TriggerType>) -> BybitTriggerTy
 }
 
 /// Order cancel reason values as returned by Bybit.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 #[cfg_attr(
     feature = "python",
@@ -771,7 +771,7 @@ pub enum BybitCancelType {
 }
 
 /// Order creation origin values.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 pub enum BybitCreateType {
     CreateByUser,
@@ -821,7 +821,7 @@ pub enum BybitCreateType {
 }
 
 /// BBO side type values for Bybit order placement.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 pub enum BybitBboSideType {
     Queue,
@@ -829,7 +829,7 @@ pub enum BybitBboSideType {
 }
 
 /// Venue order type enumeration.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(module = "nautilus_trader.adapters.bybit", eq, eq_int, from_py_object)
@@ -848,7 +848,7 @@ pub enum BybitOrderType {
 }
 
 /// Stop order type classification.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(module = "nautilus_trader.adapters.bybit", eq, eq_int, from_py_object)
@@ -885,7 +885,7 @@ pub enum BybitStopOrderType {
 }
 
 /// Trigger type configuration.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(module = "nautilus_trader.adapters.bybit", eq, eq_int, from_py_object)
@@ -906,7 +906,7 @@ pub enum BybitTriggerType {
 }
 
 /// Trigger direction integers used by the API.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize_repr, Deserialize_repr)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize_repr, Deserialize_repr)]
 #[repr(i32)]
 #[cfg_attr(
     feature = "python",
@@ -923,7 +923,7 @@ pub enum BybitTriggerDirection {
 }
 
 /// Take-profit/stop-loss mode for derivatives orders.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 #[cfg_attr(
     feature = "python",
@@ -941,7 +941,7 @@ pub enum BybitTpSlMode {
 }
 
 /// Time-in-force enumeration.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(module = "nautilus_trader.adapters.bybit", eq, eq_int, from_py_object)
@@ -966,7 +966,7 @@ pub enum BybitTimeInForce {
 /// Execution type values used in execution reports.
 ///
 /// Reference: <https://bybit-exchange.github.io/docs/v5/enum#exectype>.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum BybitExecType {
     #[serde(rename = "Trade")]
     Trade,
@@ -1025,7 +1025,7 @@ impl BybitExecType {
 }
 
 /// Transaction types for wallet funding records.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum BybitTransactionType {
     #[serde(rename = "TRANSFER_IN")]
     TransferIn,
@@ -1054,7 +1054,7 @@ pub enum BybitTransactionType {
 }
 
 /// Endpoint classifications used by the Bybit API.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "UPPERCASE")]
 pub enum BybitEndpointType {
     None,
@@ -1069,7 +1069,7 @@ pub enum BybitEndpointType {
 /// Filter for open orders query.
 ///
 /// Used with `GET /v5/order/realtime` to filter order status.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash, Serialize_repr, Deserialize_repr)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize_repr, Deserialize_repr)]
 #[repr(i32)]
 #[cfg_attr(
     feature = "python",
@@ -1080,7 +1080,7 @@ pub enum BybitEndpointType {
     pyo3_stub_gen::derive::gen_stub_pyclass_enum(module = "nautilus_trader.adapters.bybit")
 )]
 pub enum BybitOpenOnly {
-    /// Query open status orders only (New, PartiallyFilled).
+    /// Query open status orders only (New, `PartiallyFilled`).
     #[default]
     OpenOnly = 0,
     /// Query up to 500 recent closed orders (cancelled, rejected, filled).
@@ -1090,7 +1090,7 @@ pub enum BybitOpenOnly {
 /// Order filter for querying specific order types.
 ///
 /// Used with `GET /v5/order/realtime` to filter by order category.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(module = "nautilus_trader.adapters.bybit", eq, eq_int, from_py_object)
@@ -1119,11 +1119,11 @@ pub enum BybitOrderFilter {
     Clone,
     Copy,
     Debug,
-    strum::Display,
-    Eq,
     PartialEq,
+    Eq,
     Hash,
     AsRefStr,
+    strum::Display,
     EnumIter,
     EnumString,
     Serialize,
@@ -1131,6 +1131,10 @@ pub enum BybitOrderFilter {
 )]
 #[serde(rename_all = "snake_case")]
 #[strum(serialize_all = "snake_case")]
+#[cfg_attr(
+    feature = "python",
+    pyo3_stub_gen::derive::gen_stub_pyclass_enum(module = "nautilus_trader.adapters.bybit")
+)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(
@@ -1143,10 +1147,6 @@ pub enum BybitOrderFilter {
         from_py_object,
     )
 )]
-#[cfg_attr(
-    feature = "python",
-    pyo3_stub_gen::derive::gen_stub_pyclass_enum(module = "nautilus_trader.adapters.bybit")
-)]
 pub enum BybitMarginAction {
     /// Borrow funds for margin trading.
     Borrow,
@@ -1157,7 +1157,7 @@ pub enum BybitMarginAction {
 }
 
 /// Result status returned by Bybit repayment endpoints.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, strum::Display, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, strum::Display, Serialize, Deserialize)]
 pub enum BybitRepayStatus {
     /// The repayment is processing.
     #[serde(rename = "P")]
@@ -1173,8 +1173,87 @@ pub enum BybitRepayStatus {
     Failed,
 }
 
+/// Wallet a withdrawal is drawn from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "UPPERCASE")]
+pub enum BybitWithdrawAccountType {
+    /// Funding wallet.
+    Fund,
+    /// Unified trading account, moved to the funding wallet by the venue before withdrawal.
+    Uta,
+    /// Earn account, which some coins cannot be withdrawn from.
+    Earn,
+    /// Funding wallet first, then the unified trading account and Earn account.
+    #[serde(rename = "FUND,UTA,EARN")]
+    All,
+}
+
+/// How the withdrawal fee is applied to the requested amount.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize_repr, Deserialize_repr)]
+#[repr(i32)]
+pub enum BybitWithdrawFeeType {
+    /// The amount is what the recipient receives; the fee is charged on top.
+    #[default]
+    Net = 0,
+    /// The fee is deducted from the amount.
+    Gross = 1,
+}
+
+/// Routing for a withdrawal.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize_repr, Deserialize_repr)]
+#[repr(i32)]
+pub enum BybitWithdrawForceChain {
+    /// Internal transfer when the address belongs to a Bybit main account, otherwise on-chain.
+    #[default]
+    Auto = 0,
+    /// Always on-chain.
+    OnChain = 1,
+    /// Internal transfer to a Bybit main account UID given as the address.
+    Uid = 2,
+}
+
+/// Withdrawal type reported on a withdrawal record, or filtered by when querying records.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize_repr, Deserialize_repr)]
+#[repr(i32)]
+pub enum BybitWithdrawType {
+    /// On-chain withdrawal.
+    #[default]
+    OnChain = 0,
+    /// Internal transfer between Bybit accounts (off-chain).
+    Internal = 1,
+    /// Both types; query filter only.
+    All = 2,
+}
+
+/// Withdrawal status reported on a withdrawal record.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum BybitWithdrawStatus {
+    SecurityCheck,
+    Pending,
+    #[serde(rename = "success")]
+    Success,
+    CancelByUser,
+    Reject,
+    Fail,
+    BlockchainConfirmed,
+    MoreInformationRequired,
+    Unknown,
+
+    // Bybit Turkey only
+    HighValueReviewPending,
+    #[serde(rename = "HighValueReviewEDDSubmission")]
+    HighValueReviewEddSubmission,
+    HighValueReviewRejected,
+    // Spelling as documented by Bybit
+    #[serde(rename = "HighValueReviewRejectedRfunding")]
+    HighValueReviewRejectedRefunding,
+    HighValueReviewRejectedRefunded,
+    #[serde(other)]
+    Other,
+}
+
 /// Position status enumeration.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 pub enum BybitPositionStatus {
     Normal,
@@ -1187,7 +1266,7 @@ pub enum BybitPositionStatus {
 }
 
 /// Market unit for spot market orders.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum BybitMarketUnit {
     #[serde(rename = "baseCoin")]
     BaseCoin,
@@ -1199,7 +1278,7 @@ pub enum BybitMarketUnit {
 ///
 /// `Other` is a catch-all for values Bybit adds after this enum was written. Requests use
 /// [`BybitOrderSmpType`], which has no catch-all, so an unknown value cannot reach the venue.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum BybitSmpType {
     None,
     CancelMaker,
@@ -1213,7 +1292,7 @@ pub enum BybitSmpType {
 ///
 /// Mirrors [`BybitSmpType`] without its inbound catch-all, so every value this type can hold is one
 /// Bybit accepts on an order.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, AsRefStr, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, AsRefStr, Serialize, Deserialize)]
 pub enum BybitOrderSmpType {
     None,
     CancelMaker,
@@ -1251,15 +1330,15 @@ mod tests {
     #[rstest]
     fn test_bar_end_time_ms_non_monthly_adds_duration() {
         let interval = BybitKlineInterval::Minute1;
-        let start_ms = 1704067200000i64;
+        let start_ms = 1_704_067_200_000_i64;
         assert_eq!(interval.bar_end_time_ms(start_ms), start_ms + 60_000);
     }
 
     #[rstest]
-    #[case::jan_31_days(1704067200000i64, 1706745600000i64)]
-    #[case::feb_leap_year_29_days(1706745600000i64, 1709251200000i64)]
-    #[case::apr_30_days(1711929600000i64, 1714521600000i64)]
-    #[case::dec_to_next_year(1733011200000i64, 1735689600000i64)]
+    #[case::jan_31_days(1_704_067_200_000_i64, 1_706_745_600_000_i64)]
+    #[case::feb_leap_year_29_days(1_706_745_600_000_i64, 1_709_251_200_000_i64)]
+    #[case::apr_30_days(1_711_929_600_000_i64, 1_714_521_600_000_i64)]
+    #[case::dec_to_next_year(1_733_011_200_000_i64, 1_735_689_600_000_i64)]
     fn test_bar_end_time_ms_monthly_variable_lengths(
         #[case] start_ms: i64,
         #[case] expected_end_ms: i64,
@@ -1485,5 +1564,70 @@ mod tests {
             status
         );
         assert_eq!(serde_json::to_value(status).unwrap(), value);
+    }
+
+    #[rstest]
+    #[case(BybitWithdrawAccountType::Fund, "FUND")]
+    #[case(BybitWithdrawAccountType::Uta, "UTA")]
+    #[case(BybitWithdrawAccountType::Earn, "EARN")]
+    #[case(BybitWithdrawAccountType::All, "FUND,UTA,EARN")]
+    fn test_withdraw_account_type_wire_values(
+        #[case] account_type: BybitWithdrawAccountType,
+        #[case] wire_value: &str,
+    ) {
+        let value = serde_json::Value::String(wire_value.to_string());
+
+        assert_eq!(serde_json::to_value(account_type).unwrap(), value);
+    }
+
+    #[rstest]
+    #[case(serde_json::to_value(BybitWithdrawFeeType::Net).unwrap(), 0)]
+    #[case(serde_json::to_value(BybitWithdrawFeeType::Gross).unwrap(), 1)]
+    #[case(serde_json::to_value(BybitWithdrawForceChain::Auto).unwrap(), 0)]
+    #[case(serde_json::to_value(BybitWithdrawForceChain::OnChain).unwrap(), 1)]
+    #[case(serde_json::to_value(BybitWithdrawForceChain::Uid).unwrap(), 2)]
+    #[case(serde_json::to_value(BybitWithdrawType::OnChain).unwrap(), 0)]
+    #[case(serde_json::to_value(BybitWithdrawType::Internal).unwrap(), 1)]
+    #[case(serde_json::to_value(BybitWithdrawType::All).unwrap(), 2)]
+    fn test_withdraw_int_enum_wire_values(
+        #[case] serialized: serde_json::Value,
+        #[case] expected: i32,
+    ) {
+        assert_eq!(serialized, serde_json::json!(expected));
+    }
+
+    #[rstest]
+    #[case("SecurityCheck", BybitWithdrawStatus::SecurityCheck)]
+    #[case("success", BybitWithdrawStatus::Success)]
+    #[case("CancelByUser", BybitWithdrawStatus::CancelByUser)]
+    #[case(
+        "HighValueReviewEDDSubmission",
+        BybitWithdrawStatus::HighValueReviewEddSubmission
+    )]
+    #[case(
+        "HighValueReviewRejectedRfunding",
+        BybitWithdrawStatus::HighValueReviewRejectedRefunding
+    )]
+    fn test_withdraw_status_wire_values(
+        #[case] wire_value: &str,
+        #[case] expected: BybitWithdrawStatus,
+    ) {
+        let value = serde_json::Value::String(wire_value.to_string());
+
+        assert_eq!(
+            serde_json::from_value::<BybitWithdrawStatus>(value.clone()).unwrap(),
+            expected
+        );
+        assert_eq!(serde_json::to_value(expected).unwrap(), value);
+    }
+
+    #[rstest]
+    fn test_unknown_withdraw_status_deserializes_to_other() {
+        let value = serde_json::Value::String("SomeFutureStatus".to_string());
+
+        assert_eq!(
+            serde_json::from_value::<BybitWithdrawStatus>(value).unwrap(),
+            BybitWithdrawStatus::Other
+        );
     }
 }

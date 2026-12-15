@@ -61,18 +61,22 @@ rust_decimal = { workspace = true }
 rust_decimal_macros = { workspace = true }
 serde = { workspace = true }
 smallvec = { workspace = true }
+thiserror = { workspace = true }
 ustr = { workspace = true }
 uuid = { workspace = true }
 
-madsim = { workspace = true, optional = true }
 pyo3 = { workspace = true, optional = true }
 pyo3-stub-gen = { workspace = true, optional = true }
+
+[target.'cfg(madsim)'.dependencies]
+madsim = { workspace = true, optional = true }
 
 [dev-dependencies]
 nautilus-model = { workspace = true, features = ["test-support"] }
 
 bytes = { workspace = true }
 criterion = { workspace = true }
+futures = { workspace = true, features = ["executor"] }
 parking_lot = { workspace = true }
 proptest = { workspace = true }
 rstest = { workspace = true }

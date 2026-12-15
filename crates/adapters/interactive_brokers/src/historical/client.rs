@@ -43,9 +43,9 @@ use crate::{
     config::{InteractiveBrokersDataClientConfig, MarketDataType},
     data::{
         convert::{
-            IbPriceConverter, bar_request_segments, bar_type_to_ib_bar_size,
-            calculate_duration_segments, extend_historical_tick_batch, ib_bar_to_nautilus_bar,
-            ib_timestamp_to_unix_nanos, jiff_to_ib_datetime,
+            IbPriceConverter, TickPageOutcome, bar_request_range, bar_type_to_ib_bar_size,
+            extend_historical_tick_batch, historical_tick_request_end,
+            historical_timestamp_to_unix_nanos, ib_bar_to_nautilus_bar, jiff_to_ib_datetime,
             price_type_to_ib_what_to_show_for_security, retain_historical_ticks_in_range,
         },
         parse::parse_trade_tick,
@@ -61,16 +61,16 @@ const HISTORICAL_TICK_DEFAULT_LIMIT: usize = 10_000;
 /// for backtesting and research purposes.
 #[cfg_attr(
     feature = "python",
-    pyo3::pyclass(
-        module = "nautilus_trader.adapters.interactive_brokers",
-        subclass,
-        from_py_object
+    pyo3_stub_gen::derive::gen_stub_pyclass(
+        module = "nautilus_trader.adapters.interactive_brokers"
     )
 )]
 #[cfg_attr(
     feature = "python",
-    pyo3_stub_gen::derive::gen_stub_pyclass(
-        module = "nautilus_trader.adapters.interactive_brokers"
+    pyo3::pyclass(
+        module = "nautilus_trader.adapters.interactive_brokers",
+        subclass,
+        from_py_object
     )
 )]
 pub struct HistoricalInteractiveBrokersClient {
@@ -362,38 +362,14 @@ impl HistoricalInteractiveBrokersClient {
 
                 // Omit the end date for continuous futures (IB error 10339).
                 let is_continuous_future = contract.security_type == SecurityType::ContinuousFuture;
-                let segments = bar_request_segments(
-                    calculate_duration_segments(start_date_time, Some(end_date_time), duration),
+                let range = bar_request_range(
+                    start_date_time,
+                    Some(end_date_time),
+                    duration,
                     is_continuous_future,
                 );
 
-                for (segment_end, segment_duration) in segments {
-                    tracing::debug!(
-                        "Requesting historical bars ending on {:?} with duration {}",
-                        segment_end,
-                        segment_duration
-                    );
-
-                    let mut request = self
-                        .ib_client
-                        .historical_data(&contract, ib_bar_size)
-                        .duration(segment_duration)
-                        .what_to_show(ib_what_to_show)
-                        .trading_hours(trading_hours);
-
-                    if let Some(end) = segment_end {
-                        request = request.ending(jiff_to_ib_datetime(&end));
-                    }
-
-                    let historical_data = tokio::time::timeout(
-                        std::time::Duration::from_secs(timeout),
-                        request.fetch(),
-                    )
-                    .await
-                    .context(format!(
-                        "Historical data request timed out after {timeout} seconds"
-                    ))??;
-
+                if let Some(range) = range {
                     let instrument =
                         self.instrument_provider
                             .find(&instrument_id)
@@ -407,18 +383,42 @@ impl HistoricalInteractiveBrokersClient {
                     );
                     let size_precision = instrument.size_precision();
 
-                    // Create new bar_type with correct instrument_id
-                    for ib_bar in &historical_data.bars {
-                        let nautilus_bar = ib_bar_to_nautilus_bar(
-                            ib_bar,
-                            bar_type_with_id,
-                            prices,
-                            size_precision,
-                        )?;
-                        all_bars.push(nautilus_bar);
-                    }
+                    for bar_request in range.requests(&bar_spec) {
+                        tracing::debug!("Requesting historical bars over {bar_request:?}");
 
-                    tracing::debug!("Retrieved {} bars in batch", historical_data.bars.len());
+                        let request = bar_request
+                            .apply(self.ib_client.historical_data(&contract, ib_bar_size))
+                            .what_to_show(ib_what_to_show)
+                            .trading_hours(trading_hours);
+
+                        let historical_data = tokio::time::timeout(
+                            std::time::Duration::from_secs(timeout),
+                            request.fetch(),
+                        )
+                        .await
+                        .context(format!(
+                            "Historical data request timed out after {timeout} seconds"
+                        ))??;
+
+                        for ib_bar in &historical_data.bars {
+                            if !bar_request.keeps(ib_bar)? {
+                                continue;
+                            }
+
+                            let nautilus_bar = ib_bar_to_nautilus_bar(
+                                ib_bar,
+                                bar_type_with_id,
+                                prices,
+                                size_precision,
+                            )?;
+
+                            if range.contains(nautilus_bar.ts_event) {
+                                all_bars.push(nautilus_bar);
+                            }
+                        }
+
+                        tracing::debug!("Retrieved {} bars in batch", historical_data.bars.len());
+                    }
                 }
             }
         }
@@ -550,7 +550,7 @@ impl HistoricalInteractiveBrokersClient {
             let mut contract_ticks = Vec::new();
 
             // Pagination loop for ticks (similar to Python _handle_timestamp_iteration)
-            let mut current_end_date = Some(end_date_time);
+            let mut current_end_date = Some(historical_tick_request_end(end_date_time));
             let current_start_date = Some(start_date_time);
             let start_date_time_ns = UnixNanos::from(
                 u64::try_from(start_date_time.as_nanosecond())
@@ -590,7 +590,8 @@ impl HistoricalInteractiveBrokersClient {
                                 }
                             };
 
-                            let ts_event = ib_timestamp_to_unix_nanos(&tick.timestamp);
+                            let ts_event =
+                                historical_timestamp_to_unix_nanos(tick.timestamp.into())?;
 
                             if ts_event < start_date_time_ns || ts_event > end_date_time_ns {
                                 continue;
@@ -630,7 +631,7 @@ impl HistoricalInteractiveBrokersClient {
                             batch_ticks.push(Data::Trade(trade_tick));
                         }
 
-                        if !extend_historical_tick_batch(
+                        if extend_historical_tick_batch(
                             &mut contract_ticks,
                             batch_ticks,
                             current_start_date,
@@ -639,7 +640,8 @@ impl HistoricalInteractiveBrokersClient {
                             Some(end_date_time_ns),
                             limit,
                             data_ts_event,
-                        ) {
+                        ) != TickPageOutcome::Continue
+                        {
                             break;
                         }
                     }
@@ -672,7 +674,8 @@ impl HistoricalInteractiveBrokersClient {
                                 }
                             };
 
-                            let ts_event = ib_timestamp_to_unix_nanos(&tick.timestamp);
+                            let ts_event =
+                                historical_timestamp_to_unix_nanos(tick.timestamp.into())?;
 
                             if ts_event < start_date_time_ns || ts_event > end_date_time_ns {
                                 continue;
@@ -737,7 +740,7 @@ impl HistoricalInteractiveBrokersClient {
                             batch_ticks.push(Data::Quote(quote_tick));
                         }
 
-                        if !extend_historical_tick_batch(
+                        if extend_historical_tick_batch(
                             &mut contract_ticks,
                             batch_ticks,
                             current_start_date,
@@ -746,7 +749,8 @@ impl HistoricalInteractiveBrokersClient {
                             Some(end_date_time_ns),
                             limit,
                             data_ts_event,
-                        ) {
+                        ) != TickPageOutcome::Continue
+                        {
                             break;
                         }
                     }
@@ -934,10 +938,62 @@ fn data_ts_event(data: &Data) -> UnixNanos {
 #[cfg(test)]
 mod tests {
     use nautilus_common::config::ConfigError;
+    use nautilus_model::instruments::stubs::equity_aapl;
     use rstest::rstest;
 
     use super::*;
-    use crate::config::InteractiveBrokersInstrumentProviderConfig;
+    use crate::{config::InteractiveBrokersInstrumentProviderConfig, stubs::with_ib_replay};
+
+    #[rstest]
+    #[tokio::test]
+    async fn test_request_bars_clips_overlapping_pages_before_merging() {
+        let mut exchanges: Vec<_> = serde_json::from_str(include_str!(
+            "../../test_data/historical_bar_responses.json"
+        ))
+        .unwrap();
+        crate::stubs::check_ib_request_bodies(&mut exchanges, "historical_bars");
+        let bars = with_ib_replay(exchanges, async |ib| {
+            let provider = Arc::new(
+                InteractiveBrokersInstrumentProvider::new(
+                    InteractiveBrokersInstrumentProviderConfig::default(),
+                )
+                .unwrap(),
+            );
+            provider.insert_test_instrument(equity_aapl().into(), 265_598, 1);
+            let client = HistoricalInteractiveBrokersClient::new(ib, provider);
+            let contract = Contract {
+                contract_id: 265_598,
+                ..Contract::stock("AAPL").build()
+            };
+            client
+                .request_bars(
+                    vec!["1-SECOND-LAST"],
+                    "2026-09-24T12:40:00Z".parse().unwrap(),
+                    Some("2026-09-24T12:00:01Z".parse().unwrap()),
+                    None,
+                    Some(vec![contract]),
+                    None,
+                    false,
+                    3,
+                )
+                .await
+        })
+        .await
+        .unwrap();
+        let closes: Vec<_> = bars
+            .into_iter()
+            .map(|bar| Timestamp::from(bar.ts_event))
+            .collect();
+        assert_eq!(
+            closes,
+            [
+                "2026-09-24T12:05:01Z",
+                "2026-09-24T12:15:01Z",
+                "2026-09-24T12:35:01Z",
+            ]
+            .map(|time| time.parse::<Timestamp>().unwrap())
+        );
+    }
 
     #[rstest]
     #[case::config(false)]
@@ -946,7 +1002,7 @@ mod tests {
     async fn test_historical_connect_rejects_duplicates_before_connection(#[case] supplied: bool) {
         let duplicate_provider: InteractiveBrokersInstrumentProviderConfig =
             serde_json::from_value(serde_json::json!({
-                "load_contracts": [{"conId": 265598}, {"conId": 265598}]
+                "load_contracts": [{"conId": 265_598}, {"conId": 265_598}]
             }))
             .unwrap();
 
@@ -959,7 +1015,10 @@ mod tests {
         };
 
         let result = if supplied {
-            let provider = InteractiveBrokersInstrumentProvider::new(Default::default()).unwrap();
+            let provider = InteractiveBrokersInstrumentProvider::new(
+                InteractiveBrokersInstrumentProviderConfig::default(),
+            )
+            .unwrap();
 
             HistoricalInteractiveBrokersClient::connect_with_provider(provider, config).await
         } else {

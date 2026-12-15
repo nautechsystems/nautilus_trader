@@ -33,7 +33,7 @@
 use std::{collections::HashSet, fmt::Display, str::FromStr, sync::Arc, time::Duration};
 
 use anyhow::Context;
-use nautilus_common::logging::{init_logging, logger::LoggerConfig};
+use nautilus_common::logging::{init_logging, logger::LoggerConfig, writer::FileWriterConfig};
 use nautilus_core::UUID4;
 use nautilus_lighter::{
     common::{
@@ -50,11 +50,11 @@ use nautilus_lighter::{
         query::LighterOrderBookDetailsQuery,
     },
     signing::{
-        auth_token::{build_auth_token_for, fresh_k},
+        auth_token::build_auth_token_for,
         nonce::NonceManager,
         tx::{
             CancelAllOrdersTxInfo, CreateOrderTxInfo, L2TxAttributes, OrderInfo, TxContext,
-            TxInfoJson, sign_tx,
+            TxInfoJson,
         },
     },
     websocket::{LighterWebSocketClient, LighterWsChannel, NautilusWsMessage},
@@ -83,7 +83,7 @@ async fn main() -> anyhow::Result<()> {
             stdout_level: log::LevelFilter::Info,
             ..Default::default()
         },
-        Default::default(),
+        FileWriterConfig::default(),
     )?;
 
     let deployment: LighterDeployment = read_selection("LIGHTER_DEPLOYMENT")?;
@@ -116,6 +116,7 @@ async fn main() -> anyhow::Result<()> {
 
     let raw_http = LighterRawHttpClient::new(environment, Some(target.http_url()), 30, None)?;
     let http = LighterHttpClient::from_raw_with_registry(raw_http, Arc::clone(&registry));
+    http.verify_ecdsa_api_key(Some(&credential)).await?;
 
     let mut ws = LighterWebSocketClient::new(
         Some(target.ws_url()),
@@ -131,6 +132,7 @@ async fn main() -> anyhow::Result<()> {
         .request_instruments()
         .await
         .context("failed to bootstrap Lighter instruments")?;
+
     let ws_cache: Vec<_> = instruments
         .iter()
         .filter_map(|i| {
@@ -138,6 +140,7 @@ async fn main() -> anyhow::Result<()> {
             registry.market_index(&id).map(|idx| (idx, i.clone()))
         })
         .collect();
+
     ws.cache_instruments(ws_cache);
     log::info!("Bootstrapped {} markets", registry.len());
 
@@ -178,11 +181,13 @@ async fn main() -> anyhow::Result<()> {
     if !matches!(&snapshot, PositionSnapshotOutcome::Complete(_)) {
         record_failure(&mut summary, snapshot.description());
     }
+
     let positions = snapshot.reports();
     if positions.is_empty() {
         log::info!("No open positions in the account snapshot");
     } else {
         log::info!("Closing {} position(s)", positions.len());
+
         let command = FlattenCommand {
             http: &http,
             ws: &mut ws,
@@ -309,6 +314,7 @@ impl FlattenCommand<'_> {
             .ok_or_else(|| {
                 anyhow::anyhow!("no market_index for position {}", position.instrument_id)
             })?;
+
         let instrument = self
             .instruments
             .iter()
@@ -316,6 +322,7 @@ impl FlattenCommand<'_> {
             .ok_or_else(|| {
                 anyhow::anyhow!("no instrument for position {}", position.instrument_id)
             })?;
+
         let quantity = position.quantity.as_decimal();
         if quantity.is_zero() {
             return Ok(());
@@ -328,6 +335,7 @@ impl FlattenCommand<'_> {
                 quantity
             )
         })?;
+
         let is_ask = matches!(position.position_side, PositionSide::Long);
         let crossing_price =
             fetch_crossing_price(self.http, market_id, instrument.price_precision(), is_ask)
@@ -410,6 +418,7 @@ async fn fetch_crossing_price(
         market_id: Some(market_id),
         filter: None,
     };
+
     let details = http
         .get_order_book_details(&query)
         .await
@@ -419,11 +428,13 @@ async fn fetch_crossing_price(
         .first()
         .ok_or_else(|| anyhow::anyhow!("order book was empty for market_id={market_id}"))?;
     let last = ob.last_trade_price;
+
     let slip = if is_ask {
         Decimal::new(99, 2) // 0.99 (SELL 1% below)
     } else {
         Decimal::new(101, 2) // 1.01 (BUY 1% above)
     };
+
     let crossing = last * slip;
     let scaled = crossing * Decimal::from(10_i64.pow(u32::from(price_decimals)));
     let int_str = scaled.trunc().to_string();
@@ -476,6 +487,7 @@ async fn cancel_all_orders(
     nonce_mgr: &NonceManager,
     chain_id: u32,
 ) -> anyhow::Result<()> {
+    let signer = credential.tx_signer()?;
     let context = build_context(credential, nonce_mgr)?;
 
     let tx = CancelAllOrdersTxInfo {
@@ -483,11 +495,12 @@ async fn cancel_all_orders(
         time_in_force: LighterCancelAllTimeInForce::Immediate as u8,
         scheduled_time_ms: 0,
         skip_nonce: 0,
+        cancel_all_market_index: None,
     };
 
-    let signed = sign_tx(&tx, chain_id, &credential.private_key()?, fresh_k())?;
+    let signed = signer.sign(&tx, chain_id)?;
     let tx_info =
-        serde_json::value::RawValue::from_string(TxInfoJson::cancel_all_orders(&tx, &signed))?;
+        serde_json::value::RawValue::from_string(TxInfoJson::cancel_all_orders(&tx, &signed)?)?;
     ws.send_tx(LighterTxType::CancelAllOrders as u8, tx_info)
         .await?;
     Ok(())
@@ -504,6 +517,7 @@ async fn close_one_position(
     is_ask: bool,
     crossing_price: u32,
 ) -> anyhow::Result<()> {
+    let signer = credential.tx_signer()?;
     let context = build_context(credential, nonce_mgr)?;
 
     let order = OrderInfo {
@@ -525,8 +539,9 @@ async fn close_one_position(
         attributes: L2TxAttributes::default(),
     };
 
-    let signed = sign_tx(&tx, chain_id, &credential.private_key()?, fresh_k())?;
-    let tx_info = serde_json::value::RawValue::from_string(TxInfoJson::create_order(&tx, &signed))?;
+    let signed = signer.sign(&tx, chain_id)?;
+    let tx_info =
+        serde_json::value::RawValue::from_string(TxInfoJson::create_order(&tx, &signed)?)?;
     ws.send_tx(LighterTxType::CreateOrder as u8, tx_info)
         .await?;
     Ok(())
@@ -557,7 +572,7 @@ fn fresh_client_order_index() -> i64 {
     // Lighter rejects client_order_index above 2^31-1 with `21727
     // invalid client order index`; mask to 31 positive bits so the
     // close-position IOC frames the venue accepts.
-    i64::from((seed.wrapping_add(bump)) as u32 & 0x7FFF_FFFF)
+    i64::from((seed.wrapping_add(bump)) as u32 & 0x7fff_ffff)
 }
 
 async fn wait_for_authoritative_positions(

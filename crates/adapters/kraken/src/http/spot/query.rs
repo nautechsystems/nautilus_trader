@@ -82,7 +82,7 @@ pub struct KrakenSpotAddOrderParams {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub displayvol: Option<String>,
 
-    /// Partner/broker attribution ID.
+    /// Integration ID.
     #[builder(default)]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub broker: Option<Ustr>,
@@ -111,6 +111,7 @@ impl KrakenSpotAddOrderParamsBuilder {
         // Validate price is present for limit-type orders
         if let Some(
             KrakenOrderType::Limit
+            | KrakenOrderType::Iceberg
             | KrakenOrderType::StopLossLimit
             | KrakenOrderType::TakeProfitLimit,
         ) = self.order_type
@@ -136,7 +137,7 @@ impl KrakenSpotAddOrderParamsBuilder {
 /// A single order payload for `POST /0/private/AddOrderBatch`.
 ///
 /// This mirrors `KrakenSpotAddOrderParams` without the shared top-level `pair`
-/// and broker fields.
+/// and `broker` fields.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct KrakenSpotBatchOrderParams {
     /// Order side: "buy" or "sell".
@@ -282,7 +283,7 @@ pub struct KrakenSpotEditOrderParams {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub txid: Option<String>,
 
-    /// Client order ID of the order to edit. Note: Not supported by Kraken EditOrder.
+    /// Client order ID of the order to edit. Note: Not supported by Kraken `EditOrder`.
     #[builder(default)]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cl_ord_id: Option<String>,
@@ -414,11 +415,13 @@ mod tests {
     }
 
     #[rstest]
-    fn test_add_order_params_limit_requires_price() {
+    #[case::limit(KrakenOrderType::Limit)]
+    #[case::iceberg(KrakenOrderType::Iceberg)]
+    fn test_add_order_params_limit_requires_price(#[case] order_type: KrakenOrderType) {
         let result = KrakenSpotAddOrderParamsBuilder::default()
             .pair("XXBTZUSD")
             .side(KrakenOrderSide::Buy)
-            .order_type(KrakenOrderType::Limit)
+            .order_type(order_type)
             .volume("0.01")
             .build();
 

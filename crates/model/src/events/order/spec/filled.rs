@@ -33,7 +33,7 @@ use crate::{
 /// All fields carry sensible defaults so callers only set what differs.
 /// `build()` constructs the event through [`OrderFilled::new`] so any future invariants
 /// added to the production constructor are exercised by tests built on this spec.
-#[derive(Debug, Clone, bon::Builder)]
+#[derive(Clone, Debug, bon::Builder)]
 #[builder(finish_fn = into_spec)]
 pub struct OrderFilledSpec {
     #[builder(default = TraderId::test_default())]
@@ -80,6 +80,7 @@ impl<S: order_filled_spec_builder::IsComplete> OrderFilledSpecBuilder<S> {
     #[must_use]
     pub fn build(self) -> OrderFilled {
         let spec = self.into_spec();
+
         OrderFilled::new(
             spec.trader_id,
             spec.strategy_id,

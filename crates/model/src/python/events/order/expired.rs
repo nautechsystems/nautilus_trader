@@ -24,8 +24,8 @@ use crate::{
     identifiers::{AccountId, ClientOrderId, InstrumentId, StrategyId, TraderId, VenueOrderId},
 };
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl OrderExpired {
     /// Represents an event where an order has expired at the trading venue.
     #[expect(clippy::too_many_arguments)]
@@ -171,6 +171,7 @@ impl OrderExpired {
             Some(causation_id) => dict.set_item("causation_id", causation_id.to_string())?,
             None => dict.set_item("causation_id", py.None())?,
         }
+
         Ok(dict.into())
     }
 }

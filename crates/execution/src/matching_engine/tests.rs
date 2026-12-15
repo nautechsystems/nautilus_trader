@@ -21,27 +21,26 @@ use std::{
 
 use nautilus_common::{cache::Cache, clock::VirtualClock, messages::execution::ModifyOrder};
 use nautilus_core::{UUID4, UnixNanos, correctness::CorrectnessError};
-#[cfg(feature = "high-precision")]
-use nautilus_model::orderbook::BookLevel;
 use nautilus_model::{
     data::{
-        Bar, BarType, DEPTH10_LEN, MarkPriceUpdate, OrderBookDelta, OrderBookDeltas,
-        OrderBookDepth, QuoteTick, TradeTick,
+        Bar, BarType, DEPTH10_LEN, IndexPriceUpdate, MarkPriceUpdate, OrderBookDelta,
+        OrderBookDeltas, OrderBookDepth, QuoteTick, TradeTick,
         option_chain::OptionGreeks,
         order::{BookOrder, OrderId},
     },
     enums::{
         AccountType, AggressorSide, BookAction, BookType, ContingencyType, LiquiditySide,
-        MarketStatus, MarketStatusAction, OmsType, OrderSide, OrderStatus, OrderType, PositionSide,
-        RecordFlag, TimeInForce, TrailingOffsetType, TriggerType,
+        MarketStatus, MarketStatusAction, OmsType, OptionKind, OrderSide, OrderStatus, OrderType,
+        PositionSide, RecordFlag, SettlementType, TimeInForce, TrailingOffsetType, TriggerType,
     },
     events::{OrderEventAny, OrderEventType, OrderReleased},
-    identifiers::{AccountId, ClientOrderId, TradeId, VenueOrderId},
+    identifiers::{AccountId, ClientOrderId, InstrumentId, TradeId, VenueOrderId},
     instruments::{
         Instrument, InstrumentAny,
         stubs::{
             crypto_option_btc_deribit, crypto_perpetual_ethusdt, currency_pair_ethusdt,
-            futures_contract_es, tokenized_asset_aaplx,
+            equity_aapl, futures_contract_es, futures_spread_es, index_instrument_spx,
+            option_contract_appl, tokenized_asset_aaplx,
         },
     },
     orderbook::OrderBook,
@@ -58,7 +57,7 @@ use super::{
     order_precision_valid, post_match_order_action,
 };
 use crate::{
-    matching_engine::config::OrderMatchingEngineConfig,
+    matching_engine::config::{OrderMatchingEngineConfig, OrderPriorityResetPolicy},
     models::{
         fee::{FeeModel, FeeModelAny, FeeModelHandle, MakerTakerFeeModel},
         fill::{DefaultFillModel, FillModel, FillModelAny, FillModelHandle},
@@ -66,7 +65,7 @@ use crate::{
 };
 
 // Caches the order before processing, as the execution engine does
-fn process_cached_order(
+pub(super) fn process_cached_order(
     engine: &mut OrderMatchingEngine,
     order: &mut OrderAny,
     account_id: AccountId,
@@ -140,7 +139,7 @@ fn test_bar_high_first_preserves_stored_distances(
         AccountType::Margin,
         Rc::new(RefCell::new(VirtualClock::new())),
         Rc::new(RefCell::new(Cache::default())),
-        Default::default(),
+        OrderMatchingEngineConfig::default(),
     );
     engine.config.bar_adaptive_high_low_ordering = true;
     let mut prices = [Price::from(open), Price::from(high), Price::from(low)];
@@ -159,32 +158,6 @@ fn test_bar_high_first_preserves_stored_distances(
         1.into(),
     );
     assert_eq!(engine.bar_high_first(&bar), expected);
-}
-
-#[cfg(feature = "high-precision")]
-#[rstest]
-fn test_consume_trade_level_preserves_native_raw_units() {
-    let precision = if Quantity::from_raw_checked(0, 18).is_ok() {
-        18
-    } else {
-        FIXED_PRECISION
-    };
-
-    let size = Quantity::from_raw(2_000_000_000_000_000_000, precision);
-    let level = BookLevel::from_order(BookOrder::new(
-        OrderSide::Sell,
-        Price::from("1.00"),
-        size,
-        1,
-    ));
-    let mut consumption = indexmap::IndexMap::default();
-    let mut remaining = size.raw();
-    OrderMatchingEngine::consume_trade_level(&mut consumption, &mut remaining, &level);
-    assert_eq!(remaining, 0);
-    assert_eq!(
-        consumption[&level.price.value.raw()],
-        (size.raw(), size.raw())
-    );
 }
 
 #[rstest]
@@ -222,7 +195,7 @@ fn test_pending_fills_exclude_instruments_without_positions(
         AccountType::Margin,
         Rc::new(RefCell::new(VirtualClock::new())),
         cache.clone(),
-        Default::default(),
+        OrderMatchingEngineConfig::default(),
     );
     let (order, fill) = pending_position_fill(
         &instrument,
@@ -262,7 +235,7 @@ fn test_pending_fills_wait_for_position_acknowledgement(
         AccountType::Margin,
         Rc::new(RefCell::new(VirtualClock::new())),
         cache.clone(),
-        Default::default(),
+        OrderMatchingEngineConfig::default(),
     );
     let position_id = PositionId::from("POSITION-001");
 
@@ -397,7 +370,7 @@ fn test_pending_spot_fills_include_base_currency_commission(
         AccountType::Cash,
         Rc::new(RefCell::new(VirtualClock::new())),
         cache.clone(),
-        Default::default(),
+        OrderMatchingEngineConfig::default(),
     );
     let position_id = PositionId::from("POSITION-001");
     let (opening, opening_fill) = pending_position_fill(
@@ -466,7 +439,7 @@ fn test_pending_fills_survive_position_flip_and_archive_acknowledgement() {
         AccountType::Margin,
         Rc::new(RefCell::new(VirtualClock::new())),
         cache.clone(),
-        Default::default(),
+        OrderMatchingEngineConfig::default(),
     );
     let position_id = PositionId::from("POSITION-001");
     let (opening, opening_fill) =
@@ -744,6 +717,7 @@ fn test_position_sync_resizes_mixed_ouo_sibling(
                 Some(position_id),
                 Some(&position),
                 None,
+                None,
                 false,
             )
             .unwrap();
@@ -916,7 +890,7 @@ fn test_position_sync_handles_unacknowledged_sibling_acceptance(
         AccountType::Margin,
         Rc::new(RefCell::new(VirtualClock::new())),
         cache.clone(),
-        Default::default(),
+        OrderMatchingEngineConfig::default(),
     );
     let (opening, opening_fill) = pending_position_fill(
         &instrument,
@@ -1015,6 +989,7 @@ fn test_position_sync_handles_unacknowledged_sibling_acceptance(
             LiquiditySide::Taker,
             Some(position_id),
             Some(&position),
+            None,
             None,
             false,
         )
@@ -1125,7 +1100,7 @@ fn test_position_sync_mixed_ouo_does_not_match_recursively(#[values(0, 1, 2)] de
         AccountType::Margin,
         Rc::new(RefCell::new(VirtualClock::new())),
         cache.clone(),
-        Default::default(),
+        OrderMatchingEngineConfig::default(),
     );
     let (opening, opening_fill) = pending_position_fill(
         &instrument,
@@ -1411,7 +1386,7 @@ fn test_position_sync_includes_newly_activated_oto_child(#[values(false, true)] 
         AccountType::Margin,
         Rc::new(RefCell::new(VirtualClock::new())),
         cache.clone(),
-        Default::default(),
+        OrderMatchingEngineConfig::default(),
     );
     let (opening, opening_fill) = pending_position_fill(
         &instrument,
@@ -1492,6 +1467,7 @@ fn test_position_sync_includes_newly_activated_oto_child(#[values(false, true)] 
             Some(position_id),
             Some(&position),
             None,
+            None,
             false,
         )
         .unwrap();
@@ -1547,7 +1523,7 @@ fn test_position_sync_includes_newly_activated_oto_child(#[values(false, true)] 
     assert_eq!(child.leaves_qty(), Quantity::from("2.000"));
 }
 
-fn pending_position_fill(
+pub(super) fn pending_position_fill(
     instrument: &InstrumentAny,
     position_id: PositionId,
     id: &str,
@@ -2058,7 +2034,7 @@ fn test_fill_order_calculates_commission_from_fill_liquidity_side() {
         AccountType::Margin,
         clock,
         cache,
-        Default::default(),
+        OrderMatchingEngineConfig::default(),
     );
     let events = Rc::new(RefCell::new(Vec::new()));
     let events_handler = Rc::clone(&events);
@@ -2080,9 +2056,9 @@ fn test_fill_order_calculates_commission_from_fill_liquidity_side() {
     engine
         .fill_order(
             &order,
-            Price::from("1500.00"),
-            Quantity::from("1.000"),
+            (Price::from("1500.00"), Quantity::from("1.000")),
             LiquiditySide::Taker,
+            None,
             None,
             None,
         )
@@ -2120,7 +2096,7 @@ fn test_fill_order_does_not_cache_filled_qty_when_fee_model_fails() {
         AccountType::Margin,
         clock,
         cache,
-        Default::default(),
+        OrderMatchingEngineConfig::default(),
     );
     let events = Rc::new(RefCell::new(Vec::new()));
     let events_handler = Rc::clone(&events);
@@ -2140,9 +2116,9 @@ fn test_fill_order_does_not_cache_filled_qty_when_fee_model_fails() {
 
     let result = engine.fill_order(
         &order,
-        Price::from("1500.00"),
-        Quantity::from("1.000"),
+        (Price::from("1500.00"), Quantity::from("1.000")),
         LiquiditySide::Taker,
+        None,
         None,
         None,
     );
@@ -2182,7 +2158,7 @@ fn test_l1_depth_skips_padding_for_last_quote_tracking() {
         AccountType::Margin,
         clock,
         cache,
-        Default::default(),
+        OrderMatchingEngineConfig::default(),
     );
     let mut bids = [BookOrder::default(); DEPTH10_LEN];
     let mut asks = [BookOrder::default(); DEPTH10_LEN];
@@ -2238,6 +2214,25 @@ fn test_l1_depth_skips_padding_for_last_quote_tracking() {
 #[case::historical_gtc((None, TimeInForce::Gtc, "3.000", OrderStatus::Filled))]
 #[case::historical_ioc((None, TimeInForce::Ioc, "3.000", OrderStatus::Filled))]
 #[case::historical_fok((None, TimeInForce::Fok, "3.000", OrderStatus::Filled))]
+fn test_l2_historical_book_order_lifecycle(
+    #[case] scenario: (Option<&str>, TimeInForce, &str, OrderStatus),
+    #[values(OrderType::Market, OrderType::Limit)] order_type: OrderType,
+    #[values(OrderSide::Buy, OrderSide::Sell)] side: OrderSide,
+    #[values(false, true)] liquidity_consumption: bool,
+    #[values(false, true)] use_market_order_acks: bool,
+    #[values(false, true)] one_sided: bool,
+) {
+    assert_l2_book_order_lifecycle(
+        scenario,
+        order_type,
+        side,
+        liquidity_consumption,
+        use_market_order_acks,
+        one_sided,
+    );
+}
+
+#[rstest]
 #[case::custom_fok((Some("3.000"), TimeInForce::Fok, "3.000", OrderStatus::Filled))]
 #[case::empty_gtc((Some("0.000"), TimeInForce::Gtc, "0.000", OrderStatus::Accepted))]
 #[case::empty_ioc((Some("0.000"), TimeInForce::Ioc, "0.000", OrderStatus::Canceled))]
@@ -2252,6 +2247,24 @@ fn test_l2_custom_book_order_lifecycle(
     #[values(false, true)] liquidity_consumption: bool,
     #[values(false, true)] use_market_order_acks: bool,
     #[values(false, true)] one_sided: bool,
+) {
+    assert_l2_book_order_lifecycle(
+        scenario,
+        order_type,
+        side,
+        liquidity_consumption,
+        use_market_order_acks,
+        one_sided,
+    );
+}
+
+fn assert_l2_book_order_lifecycle(
+    scenario: (Option<&str>, TimeInForce, &str, OrderStatus),
+    order_type: OrderType,
+    side: OrderSide,
+    liquidity_consumption: bool,
+    use_market_order_acks: bool,
+    one_sided: bool,
 ) {
     let (custom_size, time_in_force, expected_qty, expected_status) = scenario;
     let (mut engine, events) = custom_book_engine(
@@ -2542,7 +2555,7 @@ fn set_custom_fill_book(engine: &mut OrderMatchingEngine, size: &str, outside_li
     engine.set_fill_model(FillModelHandle::new(TestBookFillModel { book }));
 }
 
-fn custom_book_engine(
+pub(super) fn custom_book_engine(
     book_type: BookType,
     liquidity_consumption: bool,
     use_market_order_acks: bool,
@@ -2603,8 +2616,8 @@ fn custom_book_engine(
     (engine, events)
 }
 
-struct TestBookFillModel {
-    book: OrderBook,
+pub(super) struct TestBookFillModel {
+    pub(super) book: OrderBook,
 }
 
 impl FillModel for TestBookFillModel {
@@ -2628,107 +2641,297 @@ impl FillModel for TestBookFillModel {
 }
 
 #[rstest]
-fn test_canceled_fok_reverts_only_crossed_consumption_levels(
-    #[values(OrderType::Market, OrderType::Limit)] order_type: OrderType,
-    #[values(false, true)] reduce_only: bool,
+#[case::strike_currency("EUR", "USD", "USD", "has a EUR strike")]
+#[case::settlement_currency("USD", "USD", "EUR", "Currency conversion is required")]
+#[case::intrinsic_currency("USD", "EUR", "EUR", "without converting its strike currency")]
+fn test_option_cash_settlement_rejects_incompatible_currencies(
+    #[case] strike_currency: &str,
+    #[case] quote_currency: &str,
+    #[case] settlement_currency: &str,
+    #[case] expected_error: &str,
 ) {
-    let (mut engine, events) = custom_book_engine(BookType::L2_MBP, true, false);
-    engine
-        .process_order_book_delta(&OrderBookDelta::new(
-            engine.instrument.id(),
-            BookAction::Add,
-            BookOrder::new(
-                OrderSide::Sell,
-                Price::from("1502.00"),
-                Quantity::from("5.000"),
-                0,
-            ),
-            RecordFlag::F_LAST as u8,
-            2,
-            UnixNanos::from(2),
-            UnixNanos::from(2),
-        ))
-        .unwrap();
+    let underlying = InstrumentAny::Equity(equity_aapl());
+    let mut option = option_contract_appl();
+    option.underlying_instrument_id = Some(underlying.id());
+    option.option_kind = OptionKind::Call;
+    option.strike_price = Price::from("149.00");
+    option.strike_currency = Currency::from(strike_currency);
+    option.quote_currency = Currency::from(quote_currency);
+    option.settlement_currency = Currency::from(settlement_currency);
+    option.settlement_type = Some(SettlementType::Cash);
+    let mut engine =
+        option_settlement_engine(InstrumentAny::OptionContract(option), underlying, "2");
 
-    // Prior consumption leaves 6 of 10 at 1501, and 1600 is never crossed
-    let size = |qty: &str| Quantity::from(qty).raw();
-    engine
-        .ask_consumption
-        .insert(Price::from("1600.00").raw(), (size("7.000"), size("3.000")));
-    engine.ask_consumption.insert(
-        Price::from("1501.00").raw(),
-        (size("10.000"), size("4.000")),
-    );
-    let levels_before: Vec<_> = engine.ask_consumption.clone().into_iter().collect();
+    assert_option_settlement_error(&mut engine, expected_error, "2");
+}
 
-    // Crossed size is 11, below both the 15 ordered and the 12 reducible
-    let position_id = reduce_only.then_some(PositionId::from("FOK-CONSUMPTION-POS"));
-    if let Some(position_id) = position_id {
-        let (opening, fill) = pending_position_fill(
-            &engine.instrument,
-            position_id,
-            "FOK-CONSUMPTION-OPEN",
-            OrderSide::Sell,
-            "12.000",
-        );
-        let position = Position::new(&engine.instrument, fill.clone());
-        engine
-            .cache
-            .borrow_mut()
-            .add_order(opening, Some(position_id), None, false)
-            .unwrap();
-        engine
-            .cache
-            .borrow_mut()
-            .update_order(&OrderEventAny::Filled(fill))
-            .unwrap();
-        engine
-            .cache
-            .borrow_mut()
-            .add_position(&position, OmsType::Netting)
-            .unwrap();
-    }
+#[rstest]
+#[case::another_currency(
+    InstrumentAny::CurrencyPair(currency_pair_ethusdt()),
+    "underlying base currency ETH"
+)]
+#[case::equity(
+    InstrumentAny::Equity(equity_aapl()),
+    "has no base currency for inverse settlement"
+)]
+fn test_inverse_option_cash_settlement_rejects_incompatible_reference(
+    #[case] underlying: InstrumentAny,
+    #[case] expected_error: &str,
+) {
+    let mut option = crypto_option_btc_deribit(2, 0, Price::from("0.01"), Quantity::from(1));
+    option.underlying_instrument_id = Some(underlying.id());
+    option.option_kind = OptionKind::Call;
+    option.strike_price = Price::from("149.00");
+    option.strike_currency = underlying.quote_currency();
+    option.quote_currency = Currency::BTC();
+    option.settlement_currency = Currency::BTC();
+    option.settlement_type = Some(SettlementType::Cash);
+    option.is_inverse = true;
+    let mut engine = option_settlement_engine(InstrumentAny::CryptoOption(option), underlying, "2");
 
-    let mut builder = OrderTestBuilder::new(order_type);
-    builder
-        .instrument_id(engine.instrument.id())
-        .side(OrderSide::Buy)
-        .quantity(Quantity::from("15.000"))
-        .time_in_force(TimeInForce::Fok)
-        .reduce_only(reduce_only)
-        .submit(true);
+    assert_option_settlement_error(&mut engine, expected_error, "2");
+}
 
-    if order_type == OrderType::Limit {
-        builder.price(Price::from("1502.00"));
-    }
+#[rstest]
+fn test_option_expiry_rejects_its_own_instrument_as_underlying() {
+    let mut option = option_contract_appl();
+    option.underlying_instrument_id = Some(option.id);
+    option.option_kind = OptionKind::Put;
+    option.strike_price = Price::from("170.00");
+    option.settlement_type = Some(SettlementType::Physical);
+    let instrument = InstrumentAny::OptionContract(option);
+    let mut engine = option_settlement_engine(instrument.clone(), instrument, "2");
 
-    let mut order = builder.build();
-    engine
-        .cache
-        .borrow_mut()
-        .add_order(order.clone(), position_id, None, false)
-        .unwrap();
-    engine.process_order(&mut order, AccountId::from("ACCOUNT-001"));
-
-    assert!(
-        !events
-            .borrow()
-            .iter()
-            .any(|event| matches!(event, OrderEventAny::Filled(_)))
-    );
+    assert_option_settlement_error(&mut engine, "cannot be its own underlying", "2");
     assert_eq!(
+        engine.fee_underlying_price(&engine.instrument).unwrap(),
+        None
+    );
+}
+
+#[rstest]
+#[case::reference_index(
+    InstrumentAny::IndexInstrument(index_instrument_spx()),
+    "149.00",
+    None,
+    "reference index"
+)]
+#[case::reference_index_otm(
+    InstrumentAny::IndexInstrument(index_instrument_spx()),
+    "170.00",
+    None,
+    "reference index"
+)]
+#[case::spread(
+    InstrumentAny::FuturesSpread(futures_spread_es()),
+    "149.00",
+    None,
+    "spread underlying"
+)]
+#[case::spread_otm(
+    InstrumentAny::FuturesSpread(futures_spread_es()),
+    "170.00",
+    None,
+    "spread underlying"
+)]
+#[case::expired_underlying(
+    InstrumentAny::FuturesContract(futures_contract_es(Some(0.into()), Some(1.into()))),
+    "149.00", None, "underlying expired at 1"
+)]
+#[case::other_account(
+    InstrumentAny::Equity(equity_aapl()),
+    "149.00",
+    Some(AccountId::from("IB-001")),
+    "belongs to account IB-001"
+)]
+fn test_option_physical_settlement_rejects_invalid_delivery(
+    #[case] underlying: InstrumentAny,
+    #[case] strike: &str,
+    #[case] other_account: Option<AccountId>,
+    #[case] expected_error: &str,
+) {
+    let mut option = option_contract_appl();
+    option.id = InstrumentId::from("AAPL-C149.OPRA");
+    option.underlying_instrument_id = Some(underlying.id());
+    option.option_kind = OptionKind::Call;
+    option.strike_price = Price::from(strike);
+    option.settlement_type = Some(SettlementType::Physical);
+    let mut engine = option_settlement_engine(
+        InstrumentAny::OptionContract(option),
+        underlying.clone(),
+        "2",
+    );
+    let mut cache = engine.cache.borrow_mut();
+    let option_position = cache
+        .position_ref(&PositionId::from("OPTION-POSITION"))
+        .unwrap();
+
+    let other_position_id = PositionId::new(format!(
+        "{}-{}",
+        underlying.id(),
+        option_position.strategy_id
+    ));
+
+    let strategy_id = option_position.strategy_id;
+    drop(option_position);
+
+    if let Some(account_id) = other_account {
+        let (_, mut fill) = pending_position_fill(
+            &underlying,
+            other_position_id,
+            "EXISTING",
+            OrderSide::Buy,
+            "7",
+        );
+        fill.account_id = account_id;
+        fill.strategy_id = strategy_id;
+        cache
+            .add_position(&Position::new(&underlying, fill), OmsType::Netting)
+            .unwrap();
+    }
+
+    drop(cache);
+
+    assert_option_settlement_error(&mut engine, expected_error, "2");
+    if let Some(account_id) = other_account {
+        let cache = engine.cache.borrow();
+        let existing = cache.position_ref(&other_position_id).unwrap();
+        assert_eq!(existing.account_id, account_id);
+        assert_eq!(existing.quantity, Quantity::from(7));
+    }
+}
+
+#[cfg(feature = "high-precision")]
+#[rstest]
+fn test_option_physical_settlement_rejects_rounding_before_quantity_validation() {
+    let underlying = InstrumentAny::CurrencyPair(currency_pair_ethusdt());
+    let mut option = crypto_option_btc_deribit(
+        2,
+        16,
+        Price::from("0.01"),
+        Quantity::from("0.0000000000000001"),
+    );
+    option.underlying = Currency::ETH();
+    option.underlying_instrument_id = Some(underlying.id());
+    option.option_kind = OptionKind::Call;
+    option.strike_price = Price::from("149.00");
+    option.strike_currency = underlying.quote_currency();
+    option.quote_currency = underlying.quote_currency();
+    option.settlement_currency = underlying.quote_currency();
+    option.settlement_type = Some(SettlementType::Physical);
+    option.multiplier = Quantity::from("0.9999999999999999");
+    option.is_inverse = false;
+    let quantity = "1.0000000000000001";
+    let mut engine =
+        option_settlement_engine(InstrumentAny::CryptoOption(option), underlying, quantity);
+
+    assert_option_settlement_error(&mut engine, "cannot deliver", quantity);
+}
+
+fn option_settlement_engine(
+    instrument: InstrumentAny,
+    underlying: InstrumentAny,
+    quantity: &str,
+) -> OrderMatchingEngine {
+    let position_id = PositionId::from("OPTION-POSITION");
+    let (_, fill) =
+        pending_position_fill(&instrument, position_id, "OPEN", OrderSide::Buy, quantity);
+    let position = Position::new(&instrument, fill);
+    let underlying_id = underlying.id();
+    let mut cache = Cache::default();
+    cache.add_instrument(instrument.clone()).unwrap();
+    cache.add_position(&position, OmsType::Netting).unwrap();
+    let spot = Price::from("160.00");
+
+    if matches!(underlying, InstrumentAny::IndexInstrument(_)) {
+        cache
+            .add_index_price(IndexPriceUpdate::new(
+                underlying_id,
+                spot,
+                1.into(),
+                1.into(),
+            ))
+            .unwrap();
+    } else {
+        cache
+            .add_trade(TradeTick::new(
+                underlying_id,
+                spot,
+                Quantity::from(1),
+                AggressorSide::NoAggressor,
+                TradeId::from("UNDERLYING"),
+                1.into(),
+                1.into(),
+            ))
+            .unwrap();
+    }
+
+    cache.add_instrument(underlying).unwrap();
+
+    OrderMatchingEngine::new(
+        instrument,
+        1,
+        FillModelHandle::default(),
+        FeeModelAny::MakerTaker(MakerTakerFeeModel::zero()).into(),
+        BookType::L1_MBP,
+        OmsType::Netting,
+        AccountType::Margin,
+        Rc::new(RefCell::new(VirtualClock::new())),
+        Rc::new(RefCell::new(cache)),
+        OrderMatchingEngineConfig::default(),
+    )
+}
+
+fn assert_option_settlement_error(
+    engine: &mut OrderMatchingEngine,
+    expected_error: &str,
+    quantity: &str,
+) {
+    let result = engine.process_option_expiry(2.into());
+
+    let error = result.expect_err("Invalid option settlement inputs must fail");
+    assert!(
+        error.to_string().contains(expected_error),
+        "Unexpected error: {error}"
+    );
+    let cache = engine.cache.borrow();
+    assert!(cache.orders(None, None, None, None, None).is_empty());
+    assert_eq!(
+        cache
+            .position_ref(&PositionId::from("OPTION-POSITION"))
+            .unwrap()
+            .quantity,
+        Quantity::from(quantity),
+    );
+}
+
+#[rstest]
+fn test_option_fee_rejects_an_underlying_price_in_another_currency(
+    #[values(false, true)] underlying_cached: bool,
+) {
+    let mut underlying = equity_aapl();
+    underlying.id = InstrumentId::from("AAPL.XETR");
+    underlying.currency = Currency::EUR();
+    let mut option = option_contract_appl();
+    option.underlying_instrument_id = Some(underlying.id);
+    option.strike_currency = underlying.currency;
+    let engine = option_settlement_engine(option.into(), underlying.into(), "2");
+    if !underlying_cached {
         engine
             .cache
-            .borrow()
-            .order(&order.client_order_id())
-            .unwrap()
-            .status(),
-        OrderStatus::Canceled
-    );
-    let levels_after: Vec<_> = engine.ask_consumption.clone().into_iter().collect();
-    assert_eq!(levels_after, levels_before);
-    assert!(engine.bid_consumption.is_empty());
-    assert_eq!(engine.trade_consumption, 0);
+            .borrow_mut()
+            .purge_instrument(InstrumentId::from("AAPL.XETR"));
+    }
+
+    engine.cache.borrow_mut().add_option_greeks(OptionGreeks {
+        instrument_id: engine.instrument.id(),
+        underlying_price: Some(160.0),
+        ..Default::default()
+    });
+
+    let price = engine.fee_underlying_price(&engine.instrument).unwrap();
+
+    assert_eq!(price, None);
 }
 
 #[rstest]
@@ -2758,11 +2961,11 @@ fn test_fee_underlying_price_uses_valid_cached_greeks_price() {
         AccountType::Margin,
         clock,
         cache,
-        Default::default(),
+        OrderMatchingEngineConfig::default(),
     );
 
     let price = engine
-        .fee_underlying_price()
+        .fee_underlying_price(&engine.instrument)
         .unwrap()
         .expect("expected underlying price");
 
@@ -2797,10 +3000,10 @@ fn test_fee_underlying_price_rejects_invalid_cached_greeks_price() {
         AccountType::Margin,
         clock,
         cache,
-        Default::default(),
+        OrderMatchingEngineConfig::default(),
     );
 
-    let error = engine.fee_underlying_price().unwrap_err();
+    let error = engine.fee_underlying_price(&engine.instrument).unwrap_err();
 
     assert_eq!(
         error,
@@ -3049,9 +3252,17 @@ fn test_cancel_removes_queue_position() {
 }
 
 #[rstest]
-fn test_modify_reindexes_queue_position() {
+fn test_modify_reindexes_queue_position(
+    #[values(
+        OrderPriorityResetPolicy::PriceChange,
+        OrderPriorityResetPolicy::PriceOrQuantityIncrease,
+        OrderPriorityResetPolicy::AnyModify
+    )]
+    policy: OrderPriorityResetPolicy,
+) {
     let instrument = InstrumentAny::CryptoPerpetual(crypto_perpetual_ethusdt());
     let (mut engine, _cache) = get_l3_queue_engine(instrument);
+    engine.config.order_priority_reset_policy = policy;
     let old_price = Price::from("100.00");
     let new_price = Price::from("101.00");
     let client_order_id = ClientOrderId::from("O-MODIFY-QUEUE");
@@ -3104,6 +3315,843 @@ fn test_modify_reindexes_queue_position() {
             .map(|orders| orders.keys().copied().collect::<Vec<_>>()),
         Some(vec![2]),
     );
+}
+
+#[rstest]
+#[case::price_decrease(OrderPriorityResetPolicy::PriceChange, "3.000", "4.000", [0, 1])]
+#[case::price_same(OrderPriorityResetPolicy::PriceChange, "5.000", "4.000", [0, 1])]
+#[case::price_increase(OrderPriorityResetPolicy::PriceChange, "7.000", "4.000", [0, 1])]
+#[case::increase_decrease(OrderPriorityResetPolicy::PriceOrQuantityIncrease, "3.000", "4.000", [0, 1])]
+#[case::increase_same(OrderPriorityResetPolicy::PriceOrQuantityIncrease, "5.000", "4.000", [0, 1])]
+#[case::increase_increase(OrderPriorityResetPolicy::PriceOrQuantityIncrease, "7.000", "17.000", [1, 0])]
+#[case::any_decrease(OrderPriorityResetPolicy::AnyModify, "3.000", "17.000", [1, 0])]
+#[case::any_same(OrderPriorityResetPolicy::AnyModify, "5.000", "17.000", [1, 0])]
+#[case::any_increase(OrderPriorityResetPolicy::AnyModify, "7.000", "17.000", [1, 0])]
+fn test_modify_order_priority_reset(
+    #[values(BookType::L1_MBP, BookType::L2_MBP, BookType::L3_MBO)] book_type: BookType,
+    #[case] policy: OrderPriorityResetPolicy,
+    #[case] qty: &str,
+    #[case] expected_ahead: &str,
+    #[case] expected_indices: [usize; 2],
+    #[values(
+        (OrderSide::Buy, "100.00", AggressorSide::Sell),
+        (OrderSide::Sell, "101.00", AggressorSide::Buy),
+    )]
+    market: (OrderSide, &str, AggressorSide),
+) {
+    let reset_priority = expected_indices[0] == 1;
+    let (side, price, aggressor) = market;
+    let price = Price::from(price);
+    let instrument = InstrumentAny::CryptoPerpetual(crypto_perpetual_ethusdt());
+    let (mut engine, cache) = get_queue_engine(instrument, book_type);
+    engine.config.order_priority_reset_policy = policy;
+    let events = Rc::new(RefCell::new(Vec::new()));
+    let saved_events = events.clone();
+    engine.set_event_handler(Rc::new(move |event| {
+        cache.borrow_mut().update_order(&event).unwrap();
+        saved_events.borrow_mut().push(event);
+    }));
+
+    let quote = QuoteTick::new(
+        engine.instrument.id(),
+        Price::from("100.00"),
+        Price::from("101.00"),
+        Quantity::from("10.000"),
+        Quantity::from("10.000"),
+        1.into(),
+        1.into(),
+    );
+
+    if book_type == BookType::L1_MBP {
+        engine.process_quote_tick(&quote);
+    } else {
+        engine
+            .process_order_book_delta(&OrderBookDelta::new(
+                engine.instrument.id(),
+                BookAction::Add,
+                BookOrder::new(side, price, Quantity::from("10.000"), 1),
+                0,
+                1,
+                1.into(),
+                1.into(),
+            ))
+            .unwrap();
+    }
+
+    let ids = [
+        ClientOrderId::from("MODIFY-FIRST"),
+        ClientOrderId::from("MODIFY-SECOND"),
+    ];
+
+    for id in ids {
+        let mut order = OrderTestBuilder::new(OrderType::Limit)
+            .instrument_id(engine.instrument.id())
+            .client_order_id(id)
+            .side(side)
+            .price(price)
+            .quantity(Quantity::from("5.000"))
+            .post_only(true)
+            .submit(true)
+            .build();
+        process_cached_order(&mut engine, &mut order, AccountId::from("SIM-001"));
+    }
+
+    engine.process_trade_tick(&TradeTick::new(
+        engine.instrument.id(),
+        price,
+        Quantity::from("6.000"),
+        aggressor,
+        TradeId::from("PROGRESS"),
+        2.into(),
+        2.into(),
+    ));
+    assert_eq!(
+        engine.queue_ahead_total[&ids[0]],
+        (price.raw(), Quantity::from("4.000").raw())
+    );
+
+    if book_type == BookType::L1_MBP {
+        engine.process_quote_tick(&QuoteTick::new(
+            quote.instrument_id,
+            quote.bid_price,
+            quote.ask_price,
+            Quantity::from("17.000"),
+            Quantity::from("17.000"),
+            3.into(),
+            3.into(),
+        ));
+    } else {
+        let (action, size, id) = if book_type == BookType::L3_MBO {
+            (BookAction::Add, "7.000", 2)
+        } else {
+            (BookAction::Update, "17.000", 1)
+        };
+
+        engine
+            .process_order_book_delta(&OrderBookDelta::new(
+                engine.instrument.id(),
+                action,
+                BookOrder::new(side, price, Quantity::from(size), id),
+                0,
+                3,
+                3.into(),
+                3.into(),
+            ))
+            .unwrap();
+    }
+
+    let order = engine.order_snapshot(ids[0]).unwrap();
+    let quantity = Quantity::from(qty);
+    engine.process_modify(
+        &ModifyOrder::new(
+            order.trader_id(),
+            None,
+            order.strategy_id(),
+            order.instrument_id(),
+            ids[0],
+            order.venue_order_id(),
+            Some(quantity),
+            None,
+            None,
+            UUID4::new(),
+            4.into(),
+            None,
+            None,
+        ),
+        AccountId::from("SIM-001"),
+    );
+    let expected_ahead = Quantity::from(expected_ahead);
+    let expected_ids = expected_indices.map(|index| ids[index]);
+    let orders = engine.core.get_orders();
+
+    assert_eq!(
+        orders.iter().map(|o| o.client_order_id).collect::<Vec<_>>(),
+        expected_ids
+    );
+    assert_eq!(
+        engine.queue_ahead_total[&ids[0]],
+        (price.raw(), expected_ahead.raw())
+    );
+    assert_eq!(engine.order_snapshot(ids[0]).unwrap().quantity(), quantity);
+
+    if book_type == BookType::L3_MBO {
+        let expected = if reset_priority {
+            vec![
+                (1, Quantity::from("10.000").raw()),
+                (2, Quantity::from("7.000").raw()),
+            ]
+        } else {
+            vec![(1, Quantity::from("4.000").raw())]
+        };
+
+        assert_eq!(
+            engine.queue_ahead_orders[&ids[0]]
+                .iter()
+                .map(|(id, qty)| (*id, *qty))
+                .collect::<Vec<_>>(),
+            expected
+        );
+        assert_l3_queue_synced(&engine);
+    }
+
+    events.borrow_mut().clear();
+    engine.process_trade_tick(&TradeTick::new(
+        engine.instrument.id(),
+        price,
+        Quantity::from("5.000"),
+        aggressor,
+        TradeId::from("FILL"),
+        5.into(),
+        5.into(),
+    ));
+
+    let fills: Vec<_> = events
+        .borrow()
+        .iter()
+        .filter_map(|event| match event {
+            OrderEventAny::Filled(fill) => {
+                Some((fill.client_order_id, fill.last_px, fill.last_qty))
+            }
+            _ => None,
+        })
+        .collect();
+
+    let expected_fills = vec![(expected_ids[0], price, Quantity::from("1.000"))];
+
+    assert_eq!(fills, expected_fills);
+}
+
+#[rstest]
+fn test_modify_order_priority_without_queue_tracking(
+    #[values(
+        OrderPriorityResetPolicy::PriceChange,
+        OrderPriorityResetPolicy::PriceOrQuantityIncrease,
+        OrderPriorityResetPolicy::AnyModify
+    )]
+    policy: OrderPriorityResetPolicy,
+    #[values(false, true)] rejected: bool,
+    #[values(false, true)] internal: bool,
+) {
+    let reset_priority = policy == OrderPriorityResetPolicy::AnyModify;
+    let (mut engine, events) = custom_book_engine(BookType::L2_MBP, false, false);
+    engine.config.order_priority_reset_policy = policy;
+    let ids = [
+        ClientOrderId::from("MODIFY-FIRST"),
+        ClientOrderId::from("MODIFY-SECOND"),
+    ];
+
+    for id in ids {
+        let mut order = OrderTestBuilder::new(OrderType::Limit)
+            .instrument_id(engine.instrument.id())
+            .client_order_id(id)
+            .side(OrderSide::Buy)
+            .price(Price::from("1499.00"))
+            .quantity(Quantity::from("5.000"))
+            .post_only(true)
+            .submit(true)
+            .build();
+        process_cached_order(&mut engine, &mut order, AccountId::from("SIM-001"));
+    }
+
+    events.borrow_mut().clear();
+    let order = engine.order_snapshot(ids[0]).unwrap();
+    let price = rejected.then_some(Price::from("1501.00"));
+
+    if internal {
+        assert_eq!(
+            engine.update_order(
+                &order,
+                Some(Quantity::from("3.000")),
+                price,
+                None,
+                Some(false),
+                None
+            ),
+            !rejected
+        );
+        engine.resync_core_entry(ids[0]);
+    } else {
+        engine.process_modify(
+            &ModifyOrder::new(
+                order.trader_id(),
+                None,
+                order.strategy_id(),
+                order.instrument_id(),
+                ids[0],
+                order.venue_order_id(),
+                Some(Quantity::from("3.000")),
+                price,
+                None,
+                UUID4::new(),
+                2.into(),
+                None,
+                None,
+            ),
+            AccountId::from("SIM-001"),
+        );
+    }
+
+    let expected = if reset_priority && !rejected && !internal {
+        vec![ids[1], ids[0]]
+    } else {
+        ids.to_vec()
+    };
+
+    assert_eq!(
+        engine
+            .core
+            .get_orders_bid()
+            .iter()
+            .map(|o| o.client_order_id)
+            .collect::<Vec<_>>(),
+        expected
+    );
+    assert_eq!(
+        engine.order_snapshot(ids[0]).unwrap().quantity(),
+        Quantity::from(if rejected { "5.000" } else { "3.000" })
+    );
+    assert_eq!(
+        events
+            .borrow()
+            .iter()
+            .filter(|e| matches!(e, OrderEventAny::ModifyRejected(_)))
+            .count(),
+        usize::from(rejected)
+    );
+}
+
+#[rstest]
+fn test_modify_order_priority_preserves_rejected_and_internal_queue(
+    #[values(
+        OrderPriorityResetPolicy::PriceChange,
+        OrderPriorityResetPolicy::PriceOrQuantityIncrease,
+        OrderPriorityResetPolicy::AnyModify
+    )]
+    policy: OrderPriorityResetPolicy,
+    #[values(false, true)] internal: bool,
+) {
+    let instrument = InstrumentAny::CryptoPerpetual(crypto_perpetual_ethusdt());
+    let (mut engine, _cache) = get_l3_queue_engine(instrument);
+    engine.config.order_priority_reset_policy = policy;
+    let price = Price::from("100.00");
+    let order = rest_l3_queue_order(&mut engine, price, 1, ClientOrderId::from("MODIFY-QUEUE"));
+    let id = order.client_order_id();
+    engine.process_trade_tick(&TradeTick::new(
+        engine.instrument.id(),
+        price,
+        Quantity::from("6.000"),
+        AggressorSide::Buy,
+        TradeId::from("PROGRESS"),
+        2.into(),
+        2.into(),
+    ));
+
+    if internal {
+        assert!(engine.update_order(
+            &order,
+            Some(Quantity::from("3.000")),
+            None,
+            None,
+            Some(false),
+            None
+        ));
+        engine.resync_core_entry(id);
+    } else {
+        engine.process_modify(
+            &ModifyOrder::new(
+                order.trader_id(),
+                None,
+                order.strategy_id(),
+                order.instrument_id(),
+                id,
+                order.venue_order_id(),
+                Some(Quantity::from("3.000")),
+                Some(Price::from("100.001")),
+                None,
+                UUID4::new(),
+                3.into(),
+                None,
+                None,
+            ),
+            AccountId::from("SIM-001"),
+        );
+    }
+
+    assert_eq!(
+        engine.queue_ahead_total[&id],
+        (price.raw(), Quantity::from("4.000").raw())
+    );
+    assert_eq!(
+        engine.queue_ahead_orders[&id]
+            .iter()
+            .map(|(id, qty)| (*id, *qty))
+            .collect::<Vec<_>>(),
+        vec![(1, Quantity::from("4.000").raw())]
+    );
+    assert_eq!(
+        engine.order_snapshot(id).unwrap().quantity(),
+        Quantity::from(if internal { "3.000" } else { "5.000" })
+    );
+    assert_l3_queue_synced(&engine);
+}
+
+#[rstest]
+#[case::legacy(OrderPriorityResetPolicy::PriceChange, "7.000", "100.00", "4.000")]
+#[case::increase(
+    OrderPriorityResetPolicy::PriceOrQuantityIncrease,
+    "7.000",
+    "100.00",
+    "10.000"
+)]
+#[case::price(
+    OrderPriorityResetPolicy::PriceOrQuantityIncrease,
+    "5.000",
+    "101.00",
+    "7.000"
+)]
+#[case::any(OrderPriorityResetPolicy::AnyModify, "3.000", "100.00", "10.000")]
+fn test_modify_order_priority_with_deferred_acceptance(
+    #[case] policy: OrderPriorityResetPolicy,
+    #[case] qty: &str,
+    #[case] limit: &str,
+    #[case] expected_ahead: &str,
+) {
+    let instrument = InstrumentAny::CryptoPerpetual(crypto_perpetual_ethusdt());
+    let (mut engine, _cache) = get_l3_queue_engine(instrument);
+    engine.config.order_priority_reset_policy = policy;
+    engine.set_event_handler(Rc::new(|_| {}));
+    let price = Price::from("100.00");
+    let order = rest_l3_queue_order(
+        &mut engine,
+        price,
+        1,
+        ClientOrderId::from("MODIFY-DEFERRED"),
+    );
+    let id = order.client_order_id();
+    engine.process_trade_tick(&TradeTick::new(
+        engine.instrument.id(),
+        price,
+        Quantity::from("6.000"),
+        AggressorSide::Buy,
+        TradeId::from("PROGRESS"),
+        2.into(),
+        2.into(),
+    ));
+    assert_eq!(
+        engine.queue_ahead_total[&id],
+        (price.raw(), Quantity::from("4.000").raw())
+    );
+    let new_price = Price::from(limit);
+    engine
+        .process_order_book_delta(&OrderBookDelta::new(
+            engine.instrument.id(),
+            BookAction::Add,
+            BookOrder::new(
+                OrderSide::Sell,
+                Price::from("101.00"),
+                Quantity::from("7.000"),
+                2,
+            ),
+            0,
+            3,
+            3.into(),
+            3.into(),
+        ))
+        .unwrap();
+    engine.process_modify(
+        &ModifyOrder::new(
+            order.trader_id(),
+            None,
+            order.strategy_id(),
+            order.instrument_id(),
+            id,
+            order.venue_order_id(),
+            Some(Quantity::from(qty)),
+            Some(new_price),
+            None,
+            UUID4::new(),
+            3.into(),
+            None,
+            None,
+        ),
+        AccountId::from("SIM-001"),
+    );
+    let refreshed = engine.order_snapshot(id).unwrap();
+    assert_eq!(refreshed.status(), OrderStatus::Submitted);
+    assert_eq!(refreshed.quantity(), Quantity::from(qty));
+    assert_eq!(refreshed.price(), Some(new_price));
+    assert_eq!(
+        engine.queue_ahead_total[&id],
+        (new_price.raw(), Quantity::from(expected_ahead).raw())
+    );
+    assert_eq!(
+        engine
+            .core
+            .get_orders_ask()
+            .iter()
+            .map(|o| o.client_order_id)
+            .collect::<Vec<_>>(),
+        vec![id]
+    );
+    assert_l3_queue_synced(&engine);
+}
+
+#[rstest]
+#[case::legacy(OrderPriorityResetPolicy::PriceChange, "0.000", Some(0))]
+#[case::increase(OrderPriorityResetPolicy::PriceOrQuantityIncrease, "0.000", Some(0))]
+#[case::any(OrderPriorityResetPolicy::AnyModify, "10.000", None)]
+fn test_modify_order_priority_resets_partially_filled_remainder(
+    #[case] policy: OrderPriorityResetPolicy,
+    #[case] expected_ahead: &str,
+    #[case] expected_excess: Option<QuantityRaw>,
+    #[values("4.000", "2.000")] qty: &str,
+) {
+    let (mut engine, events) = custom_book_engine(BookType::L2_MBP, false, false);
+    engine.config.queue_position = true;
+    engine.config.order_priority_reset_policy = policy;
+    let price = Price::from("1499.00");
+    let mut order = OrderTestBuilder::new(OrderType::Limit)
+        .instrument_id(engine.instrument.id())
+        .side(OrderSide::Buy)
+        .price(price)
+        .quantity(Quantity::from("5.000"))
+        .post_only(true)
+        .submit(true)
+        .build();
+    process_cached_order(&mut engine, &mut order, AccountId::from("SIM-001"));
+    let id = order.client_order_id();
+    engine.process_trade_tick(&TradeTick::new(
+        engine.instrument.id(),
+        price,
+        Quantity::from("12.000"),
+        AggressorSide::Sell,
+        TradeId::from("PARTIAL"),
+        2.into(),
+        2.into(),
+    ));
+    assert_eq!(
+        engine.order_snapshot(id).unwrap().filled_qty(),
+        Quantity::from("2.000")
+    );
+    events.borrow_mut().clear();
+    engine.process_modify(
+        &ModifyOrder::new(
+            order.trader_id(),
+            None,
+            order.strategy_id(),
+            order.instrument_id(),
+            id,
+            order.venue_order_id(),
+            Some(Quantity::from(qty)),
+            None,
+            None,
+            UUID4::new(),
+            3.into(),
+            None,
+            None,
+        ),
+        AccountId::from("SIM-001"),
+    );
+    let refreshed = engine.order_snapshot(id).unwrap();
+    assert_eq!(refreshed.quantity(), Quantity::from(qty));
+    assert_eq!(refreshed.filled_qty(), Quantity::from("2.000"));
+
+    if qty == "2.000" {
+        assert_eq!(refreshed.status(), OrderStatus::Canceled);
+        assert!(!engine.core.order_exists(id));
+        assert!(!engine.queue_ahead_total.contains_key(&id));
+    } else {
+        assert_eq!(refreshed.status(), OrderStatus::PartiallyFilled);
+        assert_eq!(refreshed.leaves_qty(), Quantity::from("2.000"));
+        assert_eq!(
+            engine.queue_ahead_total[&id],
+            (price.raw(), Quantity::from(expected_ahead).raw())
+        );
+        assert_eq!(engine.queue_excess.get(&id).copied(), expected_excess);
+    }
+
+    assert_eq!(
+        events
+            .borrow()
+            .iter()
+            .filter(|e| matches!(e, OrderEventAny::Filled(_)))
+            .count(),
+        0
+    );
+}
+
+#[rstest]
+#[case::legacy(OrderPriorityResetPolicy::PriceChange, [0, 1])]
+#[case::increase(OrderPriorityResetPolicy::PriceOrQuantityIncrease, [1, 0])]
+#[case::any(OrderPriorityResetPolicy::AnyModify, [1, 0])]
+fn test_modify_order_priority_triggered_limit_trigger_change(
+    #[case] policy: OrderPriorityResetPolicy,
+    #[case] expected_indices: [usize; 2],
+) {
+    let (mut engine, _events) = custom_book_engine(BookType::L2_MBP, false, false);
+    engine.config.order_priority_reset_policy = policy;
+    engine.config.trade_execution = false;
+    let ids = [
+        ClientOrderId::from("MODIFY-TRIGGERED"),
+        ClientOrderId::from("MODIFY-PEER"),
+    ];
+    let mut stop = OrderTestBuilder::new(OrderType::StopLimit)
+        .instrument_id(engine.instrument.id())
+        .client_order_id(ids[0])
+        .side(OrderSide::Buy)
+        .price(Price::from("1499.00"))
+        .trigger_price(Price::from("1502.00"))
+        .trigger_type(TriggerType::LastPrice)
+        .quantity(Quantity::from("5.000"))
+        .submit(true)
+        .build();
+    process_cached_order(&mut engine, &mut stop, AccountId::from("SIM-001"));
+    engine.process_trade_tick(&TradeTick::new(
+        engine.instrument.id(),
+        Price::from("1502.00"),
+        Quantity::from("1.000"),
+        AggressorSide::Buy,
+        TradeId::from("TRIGGER"),
+        2.into(),
+        2.into(),
+    ));
+    assert_eq!(
+        engine.order_snapshot(ids[0]).unwrap().status(),
+        OrderStatus::Triggered
+    );
+    let mut peer = OrderTestBuilder::new(OrderType::Limit)
+        .instrument_id(engine.instrument.id())
+        .client_order_id(ids[1])
+        .side(OrderSide::Buy)
+        .price(Price::from("1499.00"))
+        .quantity(Quantity::from("5.000"))
+        .submit(true)
+        .build();
+    process_cached_order(&mut engine, &mut peer, AccountId::from("SIM-001"));
+    engine.process_modify(
+        &ModifyOrder::new(
+            stop.trader_id(),
+            None,
+            stop.strategy_id(),
+            stop.instrument_id(),
+            ids[0],
+            stop.venue_order_id(),
+            None,
+            None,
+            Some(Price::from("1503.00")),
+            UUID4::new(),
+            3.into(),
+            None,
+            None,
+        ),
+        AccountId::from("SIM-001"),
+    );
+    let refreshed = engine.order_snapshot(ids[0]).unwrap();
+    assert_eq!(refreshed.status(), OrderStatus::Triggered);
+    assert_eq!(refreshed.quantity(), Quantity::from("5.000"));
+    assert_eq!(refreshed.trigger_price(), Some(Price::from("1503.00")));
+    assert_eq!(
+        engine
+            .core
+            .get_orders_bid()
+            .iter()
+            .map(|order| order.client_order_id)
+            .collect::<Vec<_>>(),
+        expected_indices.map(|i| ids[i])
+    );
+}
+
+#[rstest]
+#[case::legacy(OrderPriorityResetPolicy::PriceChange, [0, 1])]
+#[case::increase(OrderPriorityResetPolicy::PriceOrQuantityIncrease, [0, 1])]
+#[case::any(OrderPriorityResetPolicy::AnyModify, [1, 0])]
+fn test_modify_order_priority_uses_effective_qty(
+    #[case] policy: OrderPriorityResetPolicy,
+    #[case] expected_indices: [usize; 2],
+) {
+    let (mut engine, events) = custom_book_engine(BookType::L2_MBP, false, false);
+    engine.config.order_priority_reset_policy = policy;
+    engine.config.oto_full_trigger = true;
+    let book = OrderBook::new(engine.instrument.id(), BookType::L2_MBP);
+    engine.set_fill_model(FillModelHandle::new(TestBookFillModel { book }));
+    let ids = [
+        ClientOrderId::from("MODIFY-CHILD"),
+        ClientOrderId::from("MODIFY-PEER"),
+    ];
+    let parent_id = ClientOrderId::from("MODIFY-PARENT");
+    let parent_instrument = InstrumentAny::CurrencyPair(currency_pair_ethusdt());
+    assert_ne!(parent_instrument.id(), engine.instrument.id());
+    let parent = OrderTestBuilder::new(OrderType::Market)
+        .instrument_id(parent_instrument.id())
+        .client_order_id(parent_id)
+        .side(OrderSide::Buy)
+        .quantity(Quantity::from("5.000"))
+        .contingency_type(ContingencyType::Oto)
+        .linked_order_ids(vec![ids[0]])
+        .submit(true)
+        .build();
+    let fill = TestOrderEventStubs::filled(
+        &parent,
+        &parent_instrument,
+        None,
+        None,
+        Some(Price::from("1500.00")),
+        None,
+        None,
+        Some(Money::zero(parent_instrument.quote_currency())),
+        None,
+        None,
+    );
+    engine
+        .cache
+        .borrow_mut()
+        .add_order(parent, None, None, false)
+        .unwrap();
+    engine.cache.borrow_mut().update_order(&fill).unwrap();
+    let mut child = OrderTestBuilder::new(OrderType::Limit)
+        .instrument_id(engine.instrument.id())
+        .client_order_id(ids[0])
+        .side(OrderSide::Buy)
+        .price(Price::from("1499.00"))
+        .quantity(Quantity::from("5.000"))
+        .parent_order_id(parent_id)
+        .submit(true)
+        .build();
+    process_cached_order(&mut engine, &mut child, AccountId::from("SIM-001"));
+    let mut peer = OrderTestBuilder::new(OrderType::Limit)
+        .instrument_id(engine.instrument.id())
+        .client_order_id(ids[1])
+        .side(OrderSide::Buy)
+        .price(Price::from("1499.00"))
+        .quantity(Quantity::from("5.000"))
+        .submit(true)
+        .build();
+    process_cached_order(&mut engine, &mut peer, AccountId::from("SIM-001"));
+    engine
+        .process_order_book_delta(&OrderBookDelta::new(
+            engine.instrument.id(),
+            BookAction::Add,
+            BookOrder::new(
+                OrderSide::Sell,
+                Price::from("1499.00"),
+                Quantity::from("10.000"),
+                2,
+            ),
+            RecordFlag::F_LAST as u8,
+            2,
+            2.into(),
+            2.into(),
+        ))
+        .unwrap();
+    events.borrow_mut().clear();
+    engine.process_modify(
+        &ModifyOrder::new(
+            child.trader_id(),
+            None,
+            child.strategy_id(),
+            child.instrument_id(),
+            ids[0],
+            child.venue_order_id(),
+            Some(Quantity::from("7.000")),
+            None,
+            None,
+            UUID4::new(),
+            3.into(),
+            None,
+            None,
+        ),
+        AccountId::from("SIM-001"),
+    );
+    let refreshed = engine.order_snapshot(ids[0]).unwrap();
+
+    let updates: Vec<_> = events
+        .borrow()
+        .iter()
+        .filter_map(|event| match event {
+            OrderEventAny::Updated(update) => Some((update.client_order_id, update.quantity)),
+            _ => None,
+        })
+        .collect();
+
+    assert_eq!(
+        updates,
+        vec![
+            (ids[0], Quantity::from("7.000")),
+            (ids[0], Quantity::from("5.000"))
+        ]
+    );
+    assert_eq!(refreshed.quantity(), Quantity::from("5.000"));
+    assert_eq!(refreshed.filled_qty(), Quantity::from("0.000"));
+    assert_eq!(refreshed.status(), OrderStatus::Accepted);
+    assert_eq!(
+        engine
+            .core
+            .get_orders_bid()
+            .iter()
+            .map(|order| order.client_order_id)
+            .collect::<Vec<_>>(),
+        expected_indices.map(|i| ids[i])
+    );
+}
+
+#[rstest]
+#[case::snapshot("snapshot", false)]
+#[case::size_cap("size_cap", false)]
+#[case::price_move_tracked("price_move", false)]
+#[case::price_move_pending("price_move", true)]
+#[case::quote("quote", true)]
+#[case::trade("trade", true)]
+fn test_queue_refresh_removes_missing_or_closed_orders(
+    #[case] refresh: &str,
+    #[case] pending: bool,
+    #[values(false, true)] missing: bool,
+) {
+    let instrument = InstrumentAny::CryptoPerpetual(crypto_perpetual_ethusdt());
+    let (mut engine, cache) = get_queue_engine(instrument, BookType::L1_MBP);
+    let order = post_match_closed_limit_order();
+    let id = order.client_order_id();
+    let price = order.price().unwrap();
+    let price_raw = price.raw();
+    let ahead_raw = Quantity::from("3.000").raw();
+
+    if !missing {
+        cache
+            .borrow_mut()
+            .add_order(order, None, None, false)
+            .unwrap();
+    }
+
+    engine
+        .queue_ids_by_price
+        .entry(price_raw)
+        .or_default()
+        .insert(id);
+    if pending {
+        engine.queue_pending.insert(id, price_raw);
+    } else {
+        engine.queue_ahead_total.insert(id, (price_raw, ahead_raw));
+    }
+
+    match refresh {
+        "snapshot" => engine.rebase_queue_positions(),
+        "size_cap" => engine.cap_queue_ahead(price_raw, 0, Some(OrderSide::Buy)),
+        "price_move" => engine.adjust_l1_queue_on_price_move(price_raw, 0, OrderSide::Buy),
+        "quote" => engine.resolve_pending_l1_snapshots(price_raw, 0, price_raw, 0),
+        "trade" => engine.process_trade_tick(&TradeTick::new(
+            engine.instrument.id(),
+            price,
+            Quantity::from("1.000"),
+            AggressorSide::Sell,
+            TradeId::from("REFRESH"),
+            1.into(),
+            1.into(),
+        )),
+        _ => unreachable!("Unknown queue refresh"),
+    }
+
+    assert!(engine.queue_pending.is_empty());
+    assert!(engine.queue_ahead_total.is_empty());
+    assert!(engine.queue_ids_by_price.is_empty());
 }
 
 #[rstest]
@@ -3478,7 +4526,7 @@ fn rest_l3_queue_order(
     order
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 enum QueueEvent {
     Add { id: OrderId, size: u64 },
     Update { id: OrderId, size: u64 },
@@ -3492,10 +4540,10 @@ enum QueueEvent {
 
 fn granular_queue_event() -> impl Strategy<Value = QueueEvent> {
     prop_oneof![
-        3 => (1u64..=6, 1u64..=9).prop_map(|(id, size)| QueueEvent::Add { id, size }),
-        3 => (1u64..=6, 1u64..=9).prop_map(|(id, size)| QueueEvent::Update { id, size }),
-        1 => (1u64..=6).prop_map(|id| QueueEvent::MoveAway { id }),
-        2 => (1u64..=6).prop_map(|id| QueueEvent::Delete { id }),
+        3 => (1_u64..=6, 1_u64..=9).prop_map(|(id, size)| QueueEvent::Add { id, size }),
+        3 => (1_u64..=6, 1_u64..=9).prop_map(|(id, size)| QueueEvent::Update { id, size }),
+        1 => (1_u64..=6).prop_map(|id| QueueEvent::MoveAway { id }),
+        2 => (1_u64..=6).prop_map(|id| QueueEvent::Delete { id }),
         2 => Just(QueueEvent::RestOrder),
     ]
 }
@@ -3503,11 +4551,11 @@ fn granular_queue_event() -> impl Strategy<Value = QueueEvent> {
 fn any_queue_event() -> impl Strategy<Value = QueueEvent> {
     prop_oneof![
         5 => granular_queue_event(),
-        3 => (1u64..=9, 0u8..3).prop_map(|(size, aggressor)| QueueEvent::Trade {
+        3 => (1_u64..=9, 0_u8..3).prop_map(|(size, aggressor)| QueueEvent::Trade {
             size,
             aggressor,
         }),
-        1 => (1u64..=9).prop_map(|size| QueueEvent::AggregateCap { size }),
+        1 => (1_u64..=9).prop_map(|size| QueueEvent::AggregateCap { size }),
         1 => Just(QueueEvent::AggregateDelete),
     ]
 }
@@ -3762,8 +4810,8 @@ fn test_l3_queue_position_replay_databento_mbo_stays_synced() {
     let (mut engine, cache) = get_l3_queue_engine(instrument);
     let account_id = AccountId::from("SIM-001");
 
-    let mut rested = 0usize;
-    let mut trades = 0usize;
+    let mut rested = 0_usize;
+    let mut trades = 0_usize;
 
     for (index, record) in records.iter().enumerate() {
         match record.get("type").and_then(serde_json::Value::as_str) {
@@ -3906,6 +4954,61 @@ fn test_l1_partial_queue_trades_preserve_remaining_ahead(
 }
 
 #[rstest]
+#[case::buy(OrderSide::Buy, AggressorSide::Sell)]
+#[case::sell(OrderSide::Sell, AggressorSide::Buy)]
+fn test_queue_fill_preserves_fractional_trade_qty_for_coarse_order(
+    #[case] side: OrderSide,
+    #[case] aggressor: AggressorSide,
+    #[values(false, true)] liquidity_consumption: bool,
+) {
+    let instrument = InstrumentAny::CryptoPerpetual(crypto_perpetual_ethusdt());
+    let instrument_id = instrument.id();
+    let size_precision = instrument.size_precision();
+    let (mut engine, cache) = get_queue_engine(instrument, BookType::L1_MBP);
+    engine.config.liquidity_consumption = liquidity_consumption;
+    engine.process_quote_tick(&QuoteTick::new(
+        instrument_id,
+        Price::from("100.00"),
+        Price::from("101.00"),
+        Quantity::from("5.000"),
+        Quantity::from("5.000"),
+        1.into(),
+        1.into(),
+    ));
+    let price = Price::from("100.50");
+    let client_order_id = ClientOrderId::from("QUEUE-COARSE");
+    let mut order = OrderTestBuilder::new(OrderType::Limit)
+        .instrument_id(instrument_id)
+        .client_order_id(client_order_id)
+        .side(side)
+        .price(price)
+        .quantity(Quantity::from(1))
+        .submit(true)
+        .build();
+    process_cached_order(&mut engine, &mut order, AccountId::from("SIM-001"));
+
+    engine.process_trade_tick(&TradeTick::new(
+        instrument_id,
+        price,
+        Quantity::from("0.370"),
+        aggressor,
+        TradeId::from("QUEUE-FRACTIONAL"),
+        2.into(),
+        2.into(),
+    ));
+
+    let cache = cache.borrow();
+    let order = cache.order(&client_order_id).unwrap();
+    assert_eq!(order.status(), OrderStatus::PartiallyFilled);
+    assert_eq!(order.quantity(), Quantity::from(1));
+    assert_eq!(order.quantity().precision, 0);
+    assert_eq!(order.filled_qty(), Quantity::from("0.370"));
+    assert_eq!(order.filled_qty().precision, size_precision);
+    assert_eq!(order.leaves_qty(), Quantity::from("0.630"));
+    assert_eq!(order.leaves_qty().precision, size_precision);
+}
+
+#[rstest]
 #[case::at_bid(OrderSide::Buy, "100.00", "5.000", "8.000", "1.000")]
 #[case::at_ask(OrderSide::Sell, "101.00", "5.000", "8.000", "1.000")]
 #[case::inside_buy(OrderSide::Buy, "100.50", "0.000", "3.000", "1.000")]
@@ -3990,47 +5093,6 @@ fn test_l1_queue_orders_share_exact_trade_budget(
     );
     assert_eq!(second.filled_qty(), second_filled);
     assert_eq!(second.leaves_qty(), Quantity::from("2.000") - second_filled);
-}
-
-#[rstest]
-fn test_seller_trade_seeds_every_crossed_bid_level() {
-    let (mut engine, _) = custom_book_engine(BookType::L2_MBP, true, false);
-    engine.book.clear(1, 1.into());
-    for (price, size, id) in [("100.00", "2.000", 1), ("99.00", "3.000", 2)] {
-        engine.book.add(
-            BookOrder::new(OrderSide::Buy, Price::from(price), Quantity::from(size), id),
-            0,
-            1,
-            1.into(),
-        );
-    }
-
-    engine.seed_trade_consumption(
-        Price::from("99.00").raw(),
-        Quantity::from("4.000").raw(),
-        2.into(),
-        AggressorSide::Sell,
-    );
-    assert_eq!(engine.bid_consumption.len(), 2);
-    assert_eq!(
-        engine.bid_consumption[&Price::from("100.00").raw()],
-        (Quantity::from("2.000").raw(), Quantity::from("2.000").raw())
-    );
-    assert_eq!(
-        engine.bid_consumption[&Price::from("99.00").raw()],
-        (Quantity::from("3.000").raw(), Quantity::from("2.000").raw())
-    );
-    let mut order = OrderTestBuilder::new(OrderType::Market)
-        .instrument_id(engine.instrument.id())
-        .side(OrderSide::Sell)
-        .quantity(Quantity::from("3.000"))
-        .submit(true)
-        .build();
-    process_cached_order(&mut engine, &mut order, AccountId::from("SIM-001"));
-    let cache = engine.cache.borrow();
-    let cached = cache.order(&order.client_order_id()).unwrap();
-    assert_eq!(cached.filled_qty(), Quantity::from("1.000"));
-    assert_eq!(cached.avg_px(), Some(dec!(99)));
 }
 
 #[rstest]
@@ -4646,13 +5708,17 @@ fn test_flat_bar_processes_allocated_volume(
         2.into(),
     ));
 
+    let events = events.borrow();
+
     let fills: Vec<_> = events
-        .borrow()
         .iter()
         .filter_map(|event| match event {
-            OrderEventAny::Filled(fill) => {
-                Some((fill.client_order_id, fill.last_px, fill.last_qty))
-            }
+            OrderEventAny::Filled(fill) => Some((
+                fill.client_order_id,
+                fill.last_px,
+                fill.last_qty,
+                fill.trade_id.as_str().rsplit_once('-').unwrap().1,
+            )),
             _ => None,
         })
         .collect();
@@ -4676,6 +5742,12 @@ fn test_flat_bar_processes_allocated_volume(
         volume
     };
 
+    let leg_qty = Quantity::from("0.001");
+    let expected_fills: Vec<_> = ["002", "004", "006", "008"][..fill_count]
+        .iter()
+        .map(|&counter| (id, price, leg_qty, counter))
+        .collect();
+
     assert_eq!(engine.instrument.size_increment(), Quantity::from("0.001"));
     assert_eq!(engine.core.last, Some(price));
     assert_eq!(engine.core.bid, market_price);
@@ -4684,10 +5756,7 @@ fn test_flat_bar_processes_allocated_volume(
     assert_eq!(engine.book.best_ask_price(), market_price);
     assert_eq!(engine.book.best_bid_size(), market_size);
     assert_eq!(engine.book.best_ask_size(), market_size);
-    assert_eq!(
-        fills,
-        vec![(id, price, Quantity::from("0.001")); fill_count]
-    );
+    assert_eq!(fills, expected_fills);
     assert_eq!(cached.filled_qty(), filled_qty);
     assert_eq!(cached.leaves_qty(), order_qty - filled_qty);
     assert_eq!(
@@ -4908,14 +5977,15 @@ fn test_bar_gap_stop_fills_at_open() {
 }
 
 #[rstest]
-#[case::zero("0.000")]
-#[case::one("0.001")]
-#[case::two("0.002")]
-#[case::three("0.003")]
-#[case::four("0.004")]
-#[case::many("10.000")]
-fn test_bar_trade_ticks_without_orders_match_per_tick_processing(
+#[case::zero("0.000", None)]
+#[case::one("0.001", Some("006"))]
+#[case::two("0.002", Some("011"))]
+#[case::three("0.003", Some("016"))]
+#[case::four("0.004", Some("021"))]
+#[case::many("10.000", Some("021"))]
+fn test_bar_trades_without_orders_match_per_tick_processing(
     #[case] volume: &str,
+    #[case] fill_counter: Option<&str>,
     #[values(false, true)] adaptive_ordering: bool,
     #[values(false, true)] liquidity_consumption: bool,
 ) {
@@ -5005,9 +6075,285 @@ fn test_bar_trade_ticks_without_orders_match_per_tick_processing(
             .collect::<Vec<_>>()
     });
 
-    // Zero volume bars apply no trades, which leaves no market to fill against
-    assert_eq!(idle_fill.is_empty(), volume == "0.000");
+    assert_eq!(idle_fill.len(), usize::from(fill_counter.is_some()));
+    assert_eq!(
+        idle_fill
+            .first()
+            .map(|(_, _, trade_id)| trade_id.as_str().rsplit_once('-').unwrap().1),
+        fill_counter,
+    );
     assert_eq!(idle_fill, busy_fill);
+}
+
+#[rstest]
+#[case::tick("TICK")]
+#[case::tick_imbalance("TICK_IMBALANCE")]
+#[case::tick_runs("TICK_RUNS")]
+#[case::volume("VOLUME")]
+#[case::volume_imbalance("VOLUME_IMBALANCE")]
+#[case::volume_runs("VOLUME_RUNS")]
+#[case::value("VALUE")]
+#[case::value_imbalance("VALUE_IMBALANCE")]
+#[case::value_runs("VALUE_RUNS")]
+#[case::renko("RENKO")]
+fn test_non_time_bars_preserve_execution_state(
+    #[case] aggregation: &str,
+    #[values("LAST", "MID", "BID", "ASK")] price_type: &str,
+) {
+    let (mut engine, events) = custom_book_engine(BookType::L1_MBP, false, false);
+    engine.config.bar_execution = true;
+    engine.book.reset();
+    engine.core.reset();
+    let bar_type = BarType::from(format!(
+        "ETHUSDT-PERP.BINANCE-200-{aggregation}-{price_type}-EXTERNAL"
+    ));
+
+    let mut bar = Bar::new(
+        bar_type,
+        Price::from("1500.00"),
+        Price::from("1505.00"),
+        Price::from("1490.00"),
+        Price::from("1494.00"),
+        Quantity::from("100.000"),
+        2.into(),
+        2.into(),
+    );
+
+    engine.process_bar(&bar);
+
+    assert!(engine.execution_bar_types.is_empty());
+    assert!(engine.execution_bar_deltas.is_empty());
+    assert_eq!(
+        (engine.core.last, engine.core.bid, engine.core.ask),
+        (None, None, None)
+    );
+    assert_eq!((engine.last_bar_bid, engine.last_bar_ask), (None, None));
+    assert_eq!(
+        (engine.book.best_bid_price(), engine.book.best_ask_price()),
+        (None, None)
+    );
+    assert!(events.borrow().is_empty());
+
+    let time_bar_type = BarType::from("ETHUSDT-PERP.BINANCE-1-MINUTE-LAST-EXTERNAL");
+
+    let mut time_bar = Bar::new(
+        time_bar_type,
+        Price::from("1500.00"),
+        Price::from("1505.00"),
+        Price::from("1499.00"),
+        Price::from("1502.00"),
+        Quantity::from("100.000"),
+        3.into(),
+        3.into(),
+    );
+    engine.process_bar(&time_bar);
+    let sequence = engine.book.sequence;
+    let id = ClientOrderId::from("NON-TIME-BAR");
+    let mut order = OrderTestBuilder::new(OrderType::Limit)
+        .instrument_id(engine.instrument.id())
+        .client_order_id(id)
+        .side(OrderSide::Buy)
+        .price(Price::from("1495.00"))
+        .quantity(Quantity::from("1.000"))
+        .submit(true)
+        .build();
+    process_cached_order(&mut engine, &mut order, AccountId::from("SIM-001"));
+    events.borrow_mut().clear();
+    bar.ts_event = 4.into();
+    bar.ts_init = 4.into();
+
+    engine.process_bar(&bar);
+
+    assert_eq!(engine.execution_bar_types.len(), 1);
+    assert_eq!(
+        engine.execution_bar_types[&engine.instrument.id()],
+        time_bar_type
+    );
+    assert_eq!(engine.execution_bar_deltas.len(), 1);
+    assert_eq!(
+        engine.execution_bar_deltas[&time_bar_type],
+        time_bar_type.spec().timedelta()
+    );
+    assert_eq!(engine.core.last, Some(Price::from("1502.00")));
+    assert_eq!(engine.book.best_bid_price(), Some(Price::from("1502.00")));
+    assert_eq!(engine.book.best_ask_price(), Some(Price::from("1502.00")));
+    assert_eq!(engine.book.sequence, sequence);
+    assert_eq!((engine.last_bar_bid, engine.last_bar_ask), (None, None));
+    assert_eq!(
+        engine.cache.borrow().order(&id).unwrap().status(),
+        OrderStatus::Accepted
+    );
+    assert!(events.borrow().is_empty());
+
+    time_bar.low = Price::from("1490.00");
+    time_bar.ts_event = 5.into();
+    time_bar.ts_init = 5.into();
+    engine.process_bar(&time_bar);
+
+    let fills: Vec<_> = events
+        .borrow()
+        .iter()
+        .filter_map(|event| match event {
+            OrderEventAny::Filled(fill) => {
+                Some((fill.client_order_id, fill.last_px, fill.last_qty))
+            }
+            _ => None,
+        })
+        .collect();
+
+    assert_eq!(
+        fills,
+        vec![(id, Price::from("1495.00"), Quantity::from("1.000"))]
+    );
+    assert_eq!(
+        engine.cache.borrow().order(&id).unwrap().status(),
+        OrderStatus::Filled
+    );
+    assert_eq!(engine.core.last, Some(time_bar.close));
+}
+
+#[rstest]
+#[case::finer("1-HOUR-LAST", "1-MINUTE-LAST", true)]
+#[case::coarser("1-MINUTE-LAST", "1-HOUR-LAST", false)]
+#[case::equal_duration("1-MINUTE-LAST", "1-MINUTE-MID", true)]
+fn test_bar_execution_selects_shortest_timeframe(
+    #[case] first_spec: &str,
+    #[case] next_spec: &str,
+    #[case] replaces: bool,
+) {
+    let (mut engine, _) = custom_book_engine(BookType::L1_MBP, false, false);
+    engine.config.bar_execution = true;
+    let first_type = BarType::from(format!("ETHUSDT-PERP.BINANCE-{first_spec}-EXTERNAL"));
+    let next_type = BarType::from(format!("ETHUSDT-PERP.BINANCE-{next_spec}-EXTERNAL"));
+
+    let mut bar = Bar::new(
+        first_type,
+        Price::from("1500.00"),
+        Price::from("1505.00"),
+        Price::from("1499.00"),
+        Price::from("1502.00"),
+        Quantity::from("100.000"),
+        2.into(),
+        2.into(),
+    );
+    engine.process_bar(&bar);
+    bar.bar_type = next_type;
+    bar.close = Price::from("1504.00");
+    bar.ts_event = 3.into();
+    bar.ts_init = 3.into();
+    engine.process_bar(&bar);
+
+    assert_eq!(
+        engine.execution_bar_types[&engine.instrument.id()],
+        if replaces { next_type } else { first_type }
+    );
+    assert_eq!(
+        engine.core.last,
+        Some(Price::from(if replaces { "1504.00" } else { "1502.00" }))
+    );
+}
+
+#[rstest]
+fn test_non_time_bar_preserves_pending_quote() {
+    let (mut engine, _) = custom_book_engine(BookType::L1_MBP, false, false);
+    engine.config.bar_execution = true;
+    engine.book.reset();
+    engine.core.reset();
+
+    let bid = Bar::new(
+        BarType::from("ETHUSDT-PERP.BINANCE-1-MINUTE-BID-EXTERNAL"),
+        Price::from("1500.00"),
+        Price::from("1505.00"),
+        Price::from("1499.00"),
+        Price::from("1502.00"),
+        Quantity::from("100.000"),
+        2.into(),
+        2.into(),
+    );
+
+    let ask = Bar::new(
+        BarType::from("ETHUSDT-PERP.BINANCE-1-MINUTE-ASK-EXTERNAL"),
+        Price::from("1501.00"),
+        Price::from("1506.00"),
+        Price::from("1500.00"),
+        Price::from("1503.00"),
+        Quantity::from("200.000"),
+        2.into(),
+        2.into(),
+    );
+
+    let non_time_ask = Bar::new(
+        BarType::from("ETHUSDT-PERP.BINANCE-200-TICK-ASK-EXTERNAL"),
+        Price::from("1000.00"),
+        Price::from("1005.00"),
+        Price::from("999.00"),
+        Price::from("1002.00"),
+        Quantity::from("60.000"),
+        2.into(),
+        2.into(),
+    );
+    engine.process_bar(&bid);
+    engine.process_bar(&non_time_ask);
+
+    assert_eq!(engine.last_bar_bid, Some(bid));
+    assert_eq!(engine.last_bar_ask, None);
+    assert_eq!((engine.core.bid, engine.core.ask), (None, None));
+    assert_eq!(
+        engine.execution_bar_types[&engine.instrument.id()],
+        bid.bar_type
+    );
+
+    engine.process_bar(&ask);
+
+    assert_eq!((engine.last_bar_bid, engine.last_bar_ask), (None, None));
+    assert_eq!(
+        (engine.core.bid, engine.core.ask),
+        (Some(bid.close), Some(ask.close))
+    );
+    assert_eq!(engine.book.best_bid_price(), Some(bid.close));
+    assert_eq!(engine.book.best_ask_price(), Some(ask.close));
+    assert_eq!(engine.book.best_bid_size(), Some(Quantity::from("25.000")));
+    assert_eq!(engine.book.best_ask_size(), Some(Quantity::from("50.000")));
+}
+
+#[rstest]
+#[case::neither(None, None)]
+#[case::bid_only(Some(1), None)]
+#[case::ask_only(None, Some(1))]
+#[case::different_timestamps(Some(1), Some(2))]
+fn test_quote_bar_waits_for_matching_pair(
+    #[case] bid_ts: Option<u64>,
+    #[case] ask_ts: Option<u64>,
+) {
+    let (mut engine, events) = custom_book_engine(BookType::L1_MBP, false, false);
+
+    let bar = |price_type, ts: u64| {
+        Bar::new(
+            BarType::from(format!("ETHUSDT-PERP.BINANCE-1-MINUTE-{price_type}-EXTERNAL").as_str()),
+            Price::from("100.00"),
+            Price::from("102.00"),
+            Price::from("98.00"),
+            Price::from("101.00"),
+            Quantity::from("4.000"),
+            ts.into(),
+            ts.into(),
+        )
+    };
+
+    let bid_bar = bid_ts.map(|ts| bar("BID", ts));
+    let ask_bar = ask_ts.map(|ts| bar("ASK", ts));
+    engine.last_bar_bid = bid_bar;
+    engine.last_bar_ask = ask_bar;
+    engine.fill_at_market = false;
+
+    engine.process_quotes_from_bar();
+
+    assert_eq!(engine.last_bar_bid, bid_bar);
+    assert_eq!(engine.last_bar_ask, ask_bar);
+    assert_eq!(engine.best_bid_price(), None);
+    assert_eq!(engine.best_ask_price(), None);
+    assert!(!engine.fill_at_market);
+    assert!(events.borrow().is_empty());
 }
 
 #[rstest]
@@ -5286,7 +6632,9 @@ fn test_last_triggered_stop_limit_inside_book_fills_as_maker(
 }
 
 #[rstest]
-fn test_equal_trigger_and_limit_keeps_taker_price_after_resting() {
+#[case::resting(false)]
+#[case::restored(true)]
+fn test_equal_trigger_and_limit_keeps_taker_price_after_resting(#[case] restored: bool) {
     let (mut engine, events) = custom_book_engine(BookType::L2_MBP, false, false);
     engine.config.trade_execution = false;
     engine.fee_model =
@@ -5327,14 +6675,21 @@ fn test_equal_trigger_and_limit_keeps_taker_price_after_resting() {
         3.into(),
         3.into(),
     ));
+
+    if restored {
+        let cached = engine.cache.borrow().order_owned(&id).unwrap();
+        engine.reset();
+        engine.restore_open_order(&cached, AccountId::from("SIM-001"));
+    }
+
+    let cached = engine.cache.borrow().order_owned(&id).unwrap();
+    let replayed = OrderAny::from_events(cached.events_ref().to_vec()).unwrap();
+    assert_eq!(cached.status(), OrderStatus::Triggered);
     assert_eq!(
-        engine.cache.borrow().order(&id).unwrap().status(),
-        OrderStatus::Triggered
+        cached.liquidity_side(),
+        Some(LiquiditySide::NoLiquiditySide)
     );
-    assert_eq!(
-        engine.cache.borrow().order(&id).unwrap().liquidity_side(),
-        Some(LiquiditySide::Taker)
-    );
+    assert_eq!(cached.liquidity_side(), replayed.liquidity_side());
     events.borrow_mut().clear();
     engine
         .process_order_book_delta(&OrderBookDelta::new(
@@ -5431,6 +6786,104 @@ fn test_quote_touch_fills_inside_limit_without_own_side_probability_gate(
         OrderStatus::Filled
     );
     assert_eq!(engine.cached_filled_qty_len(), 0);
+}
+
+#[rstest]
+#[case::buy_limit_resting(
+    OrderType::Limit,
+    OrderSide::Buy,
+    Some("99.00"),
+    None,
+    "99.00",
+    "99.00"
+)]
+#[case::sell_limit_resting(
+    OrderType::Limit,
+    OrderSide::Sell,
+    Some("101.00"),
+    None,
+    "101.00",
+    "101.00"
+)]
+#[case::buy_limit_marketable(
+    OrderType::Limit,
+    OrderSide::Buy,
+    Some("101.00"),
+    None,
+    "100.00",
+    "100.01"
+)]
+#[case::buy_market(OrderType::Market, OrderSide::Buy, None, None, "100.00", "100.01")]
+#[case::sell_market(OrderType::Market, OrderSide::Sell, None, None, "100.00", "99.99")]
+#[case::buy_market_protected(OrderType::Market, OrderSide::Buy, None, Some(0), "100.00", "100.00")]
+fn test_l1_bar_slippage_never_crosses_limit_or_protection_price(
+    #[case] order_type: OrderType,
+    #[case] side: OrderSide,
+    #[case] price: Option<&str>,
+    #[case] protection_points: Option<u32>,
+    #[case] unslipped_px: &str,
+    #[case] slipped_px: &str,
+    #[values(0.0, 1.0)] prob_slippage: f64,
+) {
+    let (mut engine, events) = custom_book_engine(BookType::L1_MBP, false, false);
+    engine.config.bar_execution = true;
+    engine.config.price_protection_points = protection_points;
+    engine.set_fill_model(
+        FillModelAny::Default(DefaultFillModel::new(1.0, prob_slippage, Some(42)).unwrap()).into(),
+    );
+    let bar_type = BarType::from("ETHUSDT-PERP.BINANCE-1-MINUTE-LAST-EXTERNAL");
+    let bar = |open: &str, high: &str, low: &str, close: &str, ts: u64| {
+        Bar::new(
+            bar_type,
+            Price::from(open),
+            Price::from(high),
+            Price::from(low),
+            Price::from(close),
+            Quantity::from("10.000"),
+            ts.into(),
+            ts.into(),
+        )
+    };
+    engine.process_bar(&bar("100.00", "100.00", "100.00", "100.00", 1));
+
+    let id = ClientOrderId::from("L1-SLIP");
+    let mut builder = OrderTestBuilder::new(order_type);
+    builder
+        .instrument_id(engine.instrument.id())
+        .client_order_id(id)
+        .side(side)
+        .quantity(Quantity::from("0.001"))
+        .submit(true);
+
+    if let Some(price) = price {
+        builder.price(Price::from(price));
+    }
+
+    let mut order = builder.build();
+    process_cached_order(&mut engine, &mut order, AccountId::from("SIM-001"));
+
+    // A resting limit fills when the next bar trades through it
+    engine.process_bar(&bar("100.00", "101.50", "98.50", "100.00", 2));
+
+    let fills: Vec<_> = events
+        .borrow()
+        .iter()
+        .filter_map(|event| match event {
+            OrderEventAny::Filled(fill) => Some(fill.last_px),
+            _ => None,
+        })
+        .collect();
+
+    let expected_px = if prob_slippage == 1.0 {
+        slipped_px
+    } else {
+        unslipped_px
+    };
+    assert_eq!(fills, vec![Price::from(expected_px)]);
+    assert_eq!(
+        engine.cache.borrow().order(&id).unwrap().status(),
+        OrderStatus::Filled
+    );
 }
 
 #[rstest]
@@ -5647,7 +7100,7 @@ fn test_triggered_sell_maker_modified_below_trigger_keeps_trigger_fill_price() {
     );
     assert_eq!(
         engine.cache.borrow().order(&id).unwrap().liquidity_side(),
-        Some(LiquiditySide::Maker)
+        Some(LiquiditySide::NoLiquiditySide)
     );
     engine.process_modify(
         &ModifyOrder::new(
@@ -5898,133 +7351,6 @@ fn test_reduce_only_consumes_executable_qty(
 }
 
 #[rstest]
-#[case::buy(OrderSide::Buy, ["100.00", "101.00", "102.00"])]
-#[case::sell(OrderSide::Sell, ["102.00", "101.00", "100.00"])]
-fn test_market_consumes_only_executed_levels(
-    #[case] side: OrderSide,
-    #[case] prices: [&str; 3],
-    #[values(OrderType::MarketToLimit, OrderType::Market)] order_type: OrderType,
-    #[values(false, true)] consumed_top: bool,
-) {
-    let (mut engine, events) = custom_book_engine(BookType::L2_MBP, true, false);
-    engine.book.clear(1, 1.into());
-    for (idx, price) in prices.iter().enumerate() {
-        engine
-            .process_order_book_delta(&OrderBookDelta::new(
-                engine.instrument.id(),
-                BookAction::Add,
-                BookOrder::new(
-                    side.opposite(),
-                    Price::from(*price),
-                    Quantity::from("1.000"),
-                    idx as u64,
-                ),
-                RecordFlag::F_LAST as u8,
-                1,
-                1.into(),
-                1.into(),
-            ))
-            .unwrap();
-    }
-
-    if consumed_top {
-        let consumption = if side == OrderSide::Buy {
-            &mut engine.ask_consumption
-        } else {
-            &mut engine.bid_consumption
-        };
-
-        consumption.insert(
-            Price::from(prices[0]).raw(),
-            (Quantity::from("1.000").raw(), Quantity::from("1.000").raw()),
-        );
-    }
-
-    let mut order = OrderTestBuilder::new(order_type)
-        .instrument_id(engine.instrument.id())
-        .client_order_id(ClientOrderId::from("LEVELS-FIRST"))
-        .side(side)
-        .quantity(Quantity::from("3.000"))
-        .submit(true)
-        .build();
-    process_cached_order(&mut engine, &mut order, AccountId::from("SIM-001"));
-    let start = usize::from(consumed_top);
-    let end = if order_type == OrderType::MarketToLimit {
-        start + 1
-    } else {
-        prices.len()
-    };
-
-    let expected: Vec<_> = prices[start..end]
-        .iter()
-        .map(|price| (Price::from(*price), Quantity::from("1.000")))
-        .collect();
-
-    let fills: Vec<_> = events
-        .borrow()
-        .iter()
-        .filter_map(|event| {
-            if let OrderEventAny::Filled(fill) = event {
-                Some((fill.last_px, fill.last_qty))
-            } else {
-                None
-            }
-        })
-        .collect();
-
-    assert_eq!(fills, expected);
-
-    let consumption = if side == OrderSide::Buy {
-        &engine.ask_consumption
-    } else {
-        &engine.bid_consumption
-    };
-
-    let expected_consumption: Vec<_> = prices[..end]
-        .iter()
-        .map(|price| {
-            (
-                Price::from(*price).raw(),
-                (Quantity::from("1.000").raw(), Quantity::from("1.000").raw()),
-            )
-        })
-        .collect();
-
-    assert_eq!(
-        consumption.clone().into_iter().collect::<Vec<_>>(),
-        expected_consumption
-    );
-    events.borrow_mut().clear();
-    let mut next = OrderTestBuilder::new(OrderType::Limit)
-        .instrument_id(engine.instrument.id())
-        .client_order_id(ClientOrderId::from("LEVELS-NEXT"))
-        .side(side)
-        .price(Price::from(prices[2]))
-        .quantity(Quantity::from("2.000"))
-        .submit(true)
-        .build();
-    process_cached_order(&mut engine, &mut next, AccountId::from("SIM-001"));
-
-    let fills: Vec<_> = events
-        .borrow()
-        .iter()
-        .filter_map(|event| {
-            if let OrderEventAny::Filled(fill) = event {
-                Some((fill.last_px, fill.last_qty))
-            } else {
-                None
-            }
-        })
-        .collect();
-
-    let expected: Vec<_> = prices[end..]
-        .iter()
-        .map(|price| (Price::from(*price), Quantity::from("1.000")))
-        .collect();
-    assert_eq!(fills, expected);
-}
-
-#[rstest]
 fn test_reduce_only_trade_budget_uses_executable_qty(
     #[values(OrderSide::Buy, OrderSide::Sell)] side: OrderSide,
     #[values("2.000", "10.000")] order_qty: &str,
@@ -6261,260 +7587,6 @@ fn test_queue_cap_consumes_only_fills_and_reverts_fok(
 }
 
 #[rstest]
-#[case::buy(OrderSide::Buy, ["100.00", "101.00", "102.00"])]
-#[case::sell(OrderSide::Sell, ["102.00", "101.00", "100.00"])]
-fn test_market_to_limit_fok_reverts_unexecuted_levels(
-    #[case] side: OrderSide,
-    #[case] prices: [&str; 3],
-    #[values(false, true)] liquidity_consumption: bool,
-    #[values(false, true)] synthetic: bool,
-    #[values(false, true)] deferred: bool,
-) {
-    let (mut engine, events) = custom_book_engine(BookType::L2_MBP, liquidity_consumption, false);
-    if deferred {
-        let captured = events.clone();
-        engine.set_event_handler(Rc::new(move |event| captured.borrow_mut().push(event)));
-    }
-
-    engine.book.clear(1, 1.into());
-    for (idx, price) in prices.iter().enumerate() {
-        engine
-            .process_order_book_delta(&OrderBookDelta::new(
-                engine.instrument.id(),
-                BookAction::Add,
-                BookOrder::new(
-                    side.opposite(),
-                    Price::from(*price),
-                    Quantity::from("1.000"),
-                    idx as u64,
-                ),
-                RecordFlag::F_LAST as u8,
-                1,
-                1.into(),
-                1.into(),
-            ))
-            .unwrap();
-    }
-
-    if synthetic {
-        engine.set_fill_model(FillModelHandle::new(TestBookFillModel {
-            book: engine.book.clone(),
-        }));
-    }
-
-    let mut order = OrderTestBuilder::new(OrderType::MarketToLimit)
-        .instrument_id(engine.instrument.id())
-        .client_order_id(ClientOrderId::from("MTL-FOK"))
-        .side(side)
-        .quantity(Quantity::from("3.000"))
-        .time_in_force(TimeInForce::Fok)
-        .submit(true)
-        .build();
-    process_cached_order(&mut engine, &mut order, AccountId::from("SIM-001"));
-
-    assert_eq!(
-        events
-            .borrow()
-            .iter()
-            .map(OrderEventAny::event_type)
-            .collect::<Vec<_>>(),
-        vec![OrderEventType::Canceled]
-    );
-    assert!(engine.ask_consumption.is_empty());
-    assert!(engine.bid_consumption.is_empty());
-    assert_eq!(engine.trade_consumption, 0);
-    assert!(!engine.core.order_exists(order.client_order_id()));
-
-    if deferred {
-        for event in events.borrow().iter() {
-            engine.cache.borrow_mut().update_order(event).unwrap();
-        }
-    }
-
-    assert_eq!(
-        engine
-            .cache
-            .borrow()
-            .order(&order.client_order_id())
-            .unwrap()
-            .status(),
-        OrderStatus::Canceled
-    );
-    events.borrow_mut().clear();
-    let mut next = OrderTestBuilder::new(OrderType::Limit)
-        .instrument_id(engine.instrument.id())
-        .client_order_id(ClientOrderId::from("MTL-FOK-NEXT"))
-        .side(side)
-        .price(Price::from(prices[2]))
-        .quantity(Quantity::from("3.000"))
-        .time_in_force(TimeInForce::Fok)
-        .submit(true)
-        .build();
-    process_cached_order(&mut engine, &mut next, AccountId::from("SIM-001"));
-
-    let fills: Vec<_> = events
-        .borrow()
-        .iter()
-        .filter_map(|event| match event {
-            OrderEventAny::Filled(fill) => Some((fill.last_px, fill.last_qty)),
-            _ => None,
-        })
-        .collect();
-
-    let expected: Vec<_> = prices
-        .iter()
-        .map(|price| (Price::from(*price), Quantity::from("1.000")))
-        .collect();
-    assert_eq!(fills, expected);
-}
-
-#[rstest]
-#[case::l2_real(BookType::L2_MBP, false, false, false, OrderSide::Buy)]
-#[case::l2_consumption(BookType::L2_MBP, true, false, true, OrderSide::Sell)]
-#[case::l2_synthetic(BookType::L2_MBP, false, true, true, OrderSide::Sell)]
-#[case::l2_synthetic_consumption(BookType::L2_MBP, true, true, false, OrderSide::Buy)]
-#[case::l3_real(BookType::L3_MBO, false, false, true, OrderSide::Sell)]
-#[case::l3_consumption(BookType::L3_MBO, true, false, false, OrderSide::Buy)]
-#[case::l3_synthetic(BookType::L3_MBO, false, true, false, OrderSide::Buy)]
-#[case::l3_synthetic_consumption(BookType::L3_MBO, true, true, true, OrderSide::Sell)]
-fn test_market_to_limit_first_price_level(
-    #[case] book_type: BookType,
-    #[case] liquidity_consumption: bool,
-    #[case] synthetic: bool,
-    #[case] deferred: bool,
-    #[case] side: OrderSide,
-    #[values(
-        (TimeInForce::Fok, "2.000"),
-        (TimeInForce::Fok, "3.000"),
-        (TimeInForce::Gtc, "3.000"),
-        (TimeInForce::Ioc, "2.000")
-    )]
-    scenario: (TimeInForce, &str),
-) {
-    let (mut engine, events) = custom_book_engine(book_type, liquidity_consumption, false);
-    engine.book.clear(1, 1.into());
-    let (first, deeper) = if side == OrderSide::Buy {
-        (Price::from("100.00"), Price::from("101.00"))
-    } else {
-        (Price::from("101.00"), Price::from("100.00"))
-    };
-    let levels = if book_type == BookType::L3_MBO {
-        vec![(first, "1.000"), (first, "1.000"), (deeper, "1.000")]
-    } else {
-        vec![(first, "2.000"), (deeper, "1.000")]
-    };
-
-    for (idx, (price, size)) in levels.into_iter().enumerate() {
-        engine
-            .process_order_book_delta(&OrderBookDelta::new(
-                engine.instrument.id(),
-                BookAction::Add,
-                BookOrder::new(side.opposite(), price, Quantity::from(size), idx as u64 + 1),
-                RecordFlag::F_LAST as u8,
-                1,
-                1.into(),
-                1.into(),
-            ))
-            .unwrap();
-    }
-
-    if synthetic {
-        engine.set_fill_model(FillModelHandle::new(TestBookFillModel {
-            book: engine.book.clone(),
-        }));
-    }
-
-    if deferred {
-        let captured = events.clone();
-        engine.set_event_handler(Rc::new(move |event| captured.borrow_mut().push(event)));
-    }
-
-    let (time_in_force, quantity) = scenario;
-    let quantity = Quantity::from(quantity);
-    let mut order = OrderTestBuilder::new(OrderType::MarketToLimit)
-        .instrument_id(engine.instrument.id())
-        .side(side)
-        .quantity(quantity)
-        .time_in_force(time_in_force)
-        .submit(true)
-        .build();
-    process_cached_order(&mut engine, &mut order, AccountId::from("SIM-001"));
-
-    let canceled = time_in_force == TimeInForce::Fok && quantity > Quantity::from("2.000");
-    let rests = time_in_force != TimeInForce::Fok && quantity > Quantity::from("2.000");
-    assert_eq!(engine.core.order_exists(order.client_order_id()), rests);
-
-    if deferred {
-        for event in events.borrow().iter() {
-            engine.cache.borrow_mut().update_order(event).unwrap();
-        }
-    }
-
-    let saved = events.borrow();
-    let fills: Vec<_> = saved
-        .iter()
-        .filter_map(|event| match event {
-            OrderEventAny::Filled(fill) => Some((fill.last_px, fill.last_qty)),
-            _ => None,
-        })
-        .collect();
-    let expected = if canceled {
-        vec![]
-    } else if book_type == BookType::L3_MBO && (!liquidity_consumption || synthetic) {
-        vec![(first, Quantity::from("1.000")); 2]
-    } else {
-        vec![(first, Quantity::from("2.000"))]
-    };
-    assert_eq!(fills, expected);
-    assert_eq!(
-        saved
-            .iter()
-            .filter(|event| matches!(event, OrderEventAny::Updated(_)))
-            .count(),
-        usize::from(!canceled)
-    );
-    let cached = engine
-        .cache
-        .borrow()
-        .try_order_owned(&order.client_order_id())
-        .unwrap();
-    assert_eq!(
-        cached.status(),
-        if canceled {
-            OrderStatus::Canceled
-        } else if rests {
-            OrderStatus::Accepted
-        } else {
-            OrderStatus::Filled
-        }
-    );
-    assert_eq!(
-        cached.filled_qty(),
-        Quantity::from(if canceled { "0.000" } else { "2.000" })
-    );
-
-    if !canceled {
-        assert_eq!(cached.price(), Some(first));
-    }
-
-    let consumption = if side == OrderSide::Buy {
-        &engine.ask_consumption
-    } else {
-        &engine.bid_consumption
-    };
-
-    if liquidity_consumption && !synthetic && !canceled {
-        assert_eq!(consumption.len(), 1);
-        assert_eq!(
-            consumption[&first.raw()],
-            (Quantity::from("2.000").raw(), Quantity::from("2.000").raw())
-        );
-    } else {
-        assert!(consumption.is_empty());
-    }
-}
-
-#[rstest]
 #[case::filled("1.000", OrderStatus::Filled)]
 #[case::canceled("0.500", OrderStatus::Canceled)]
 fn test_market_to_limit_fok_caps_same_price_reduce_only_fills(
@@ -6669,7 +7741,16 @@ fn test_market_to_limit_fok_ignores_nonexecutable_fills(
         (Price::from("1502.00"), Quantity::from("10.000")),
     ];
     engine
-        .apply_fills(&order, &fills, LiquiditySide::Taker, None, None, None, true)
+        .apply_fills(
+            &order,
+            &fills,
+            LiquiditySide::Taker,
+            None,
+            None,
+            None,
+            None,
+            true,
+        )
         .unwrap();
     let cached = engine
         .cache
@@ -6763,7 +7844,9 @@ fn test_market_to_limit_normalized_fill_outcome(
     for (index, (price, size)) in levels.into_iter().enumerate() {
         let size = if scenario == "invalid_quantity" {
             // Valid precision metadata with raw bits that cannot be normalized to it.
-            Quantity::from_raw(Quantity::from("0.0001").raw(), 3)
+            let mut quantity = Quantity::from("0.0001");
+            quantity.precision = 3;
+            quantity
         } else {
             Quantity::from(size)
         };
@@ -6913,7 +7996,16 @@ fn test_market_to_limit_ioc_zero_fill_candidates(#[case] has_valid_fill: bool) {
     }
 
     engine
-        .apply_fills(&order, &fills, LiquiditySide::Taker, None, None, None, true)
+        .apply_fills(
+            &order,
+            &fills,
+            LiquiditySide::Taker,
+            None,
+            None,
+            None,
+            None,
+            true,
+        )
         .unwrap();
     let expected_events = if has_valid_fill {
         vec![OrderEventType::Updated, OrderEventType::Filled]
@@ -6947,6 +8039,141 @@ fn test_market_to_limit_ioc_zero_fill_candidates(#[case] has_valid_fill: bool) {
         has_valid_fill.then_some(Price::from("1501.00"))
     );
     assert!(!engine.core.order_exists(order.client_order_id()));
+}
+
+#[rstest]
+fn test_unfilled_order_liquidity_matches_replay(
+    #[values(OrderType::Limit, OrderType::StopMarket, OrderType::TrailingStopLimit)]
+    order_type: OrderType,
+    #[values(false, true)] restored: bool,
+) {
+    let (mut engine, _) = custom_book_engine(BookType::L2_MBP, false, false);
+    let account_id = AccountId::from("SIM-001");
+    let mut order = OrderTestBuilder::new(order_type)
+        .instrument_id(engine.instrument.id())
+        .side(OrderSide::Buy)
+        .price(Price::from("1490.00"))
+        .trigger_price(Price::from("1510.00"))
+        .trailing_offset(dec!(10))
+        .limit_offset(dec!(20))
+        .trailing_offset_type(TrailingOffsetType::Price)
+        .quantity(Quantity::from("1.000"))
+        .submit(true)
+        .build();
+    let id = order.client_order_id();
+    if restored {
+        let accepted = TestOrderEventStubs::accepted(&order, account_id, VenueOrderId::from("V-1"));
+        order.apply(accepted).unwrap();
+        engine
+            .cache
+            .borrow_mut()
+            .add_order(order.clone(), None, None, false)
+            .unwrap();
+        engine.restore_open_order(&order, account_id);
+    } else {
+        process_cached_order(&mut engine, &mut order, account_id);
+    }
+
+    let working = engine.cache.borrow().order_owned(&id).unwrap();
+    assert!(engine.order_exists(id));
+    engine.cancel_order(&working, None);
+    let canceled = engine.cache.borrow().order_owned(&id).unwrap();
+    assert!(!engine.order_exists(id));
+
+    for (order, status) in [
+        (working, OrderStatus::Accepted),
+        (canceled, OrderStatus::Canceled),
+    ] {
+        let replayed = OrderAny::from_events(order.events_ref().to_vec()).unwrap();
+        assert_eq!(order.status(), status);
+        assert_eq!(order.filled_qty(), Quantity::from("0.000"));
+        assert_eq!(order.liquidity_side(), Some(LiquiditySide::NoLiquiditySide));
+        assert_eq!(order.liquidity_side(), replayed.liquidity_side());
+    }
+}
+
+#[rstest]
+fn test_marketable_limit_keeps_taker_fill_side_while_remainder_rests() {
+    let (mut engine, events) = custom_book_engine(BookType::L2_MBP, true, false);
+    engine.fee_model =
+        FeeModelAny::MakerTaker(MakerTakerFeeModel::new(dec!(0.001), dec!(0.002))).into();
+    let mut order = OrderTestBuilder::new(OrderType::Limit)
+        .instrument_id(engine.instrument.id())
+        .side(OrderSide::Buy)
+        .price(Price::from("1502.00"))
+        .quantity(Quantity::from("12.000"))
+        .submit(true)
+        .build();
+    let id = order.client_order_id();
+    process_cached_order(&mut engine, &mut order, AccountId::from("SIM-001"));
+    let partial = engine.cache.borrow().order_owned(&id).unwrap();
+
+    engine
+        .process_order_book_delta(&OrderBookDelta::new(
+            engine.instrument.id(),
+            BookAction::Add,
+            BookOrder::new(
+                OrderSide::Sell,
+                Price::from("1500.00"),
+                Quantity::from("2.000"),
+                1,
+            ),
+            RecordFlag::F_LAST as u8,
+            2,
+            2.into(),
+            2.into(),
+        ))
+        .unwrap();
+
+    let filled = engine.cache.borrow().order_owned(&id).unwrap();
+
+    for (order, status, qty, side) in [
+        (
+            partial,
+            OrderStatus::PartiallyFilled,
+            "10.000",
+            LiquiditySide::Taker,
+        ),
+        (filled, OrderStatus::Filled, "12.000", LiquiditySide::Maker),
+    ] {
+        let replayed = OrderAny::from_events(order.events_ref().to_vec()).unwrap();
+        assert_eq!(order.status(), status);
+        assert_eq!(order.filled_qty(), Quantity::from(qty));
+        assert_eq!(order.liquidity_side(), Some(side));
+        assert_eq!(order.liquidity_side(), replayed.liquidity_side());
+    }
+
+    let fills: Vec<_> = events
+        .borrow()
+        .iter()
+        .filter_map(|event| match event {
+            OrderEventAny::Filled(fill) => Some((
+                fill.liquidity_side,
+                fill.last_px,
+                fill.last_qty,
+                fill.commission.unwrap().as_decimal(),
+            )),
+            _ => None,
+        })
+        .collect();
+
+    assert_eq!(
+        fills,
+        [
+            (
+                LiquiditySide::Taker,
+                Price::from("1501.00"),
+                Quantity::from("10.000"),
+                dec!(30.02)
+            ),
+            (
+                LiquiditySide::Maker,
+                Price::from("1502.00"),
+                Quantity::from("2.000"),
+                dec!(3.004)
+            ),
+        ]
+    );
 }
 
 #[rstest]
@@ -7456,7 +8683,7 @@ fn test_mark_price_limit_if_touched_rests_as_maker(
         let cache = cache.borrow();
         let order = cache.order(&id).unwrap();
         assert_eq!(order.status(), OrderStatus::Triggered);
-        assert_eq!(order.liquidity_side(), Some(LiquiditySide::Maker));
+        assert_eq!(order.liquidity_side(), Some(LiquiditySide::NoLiquiditySide));
         assert_eq!(order.filled_qty(), Quantity::from("0.000"));
     }
 
@@ -7475,4 +8702,805 @@ fn test_mark_price_limit_if_touched_rests_as_maker(
     assert_eq!(order.liquidity_side(), Some(LiquiditySide::Maker));
     assert_eq!(order.filled_qty(), Quantity::from("1.000"));
     assert_eq!(order.avg_px(), Some(Price::from(limit).as_decimal()));
+}
+
+#[rstest]
+fn test_spread_consumption_rejection_preserves_reservations(
+    #[values(BookType::L1_MBP, BookType::L2_MBP, BookType::L3_MBO)] book_type: BookType,
+    #[values(false, true)] restored: bool,
+) {
+    let instrument = InstrumentAny::FuturesSpread(futures_spread_es());
+    let cache = Rc::new(RefCell::new(Cache::default()));
+
+    let mut engine = OrderMatchingEngine::new(
+        instrument.clone(),
+        1,
+        FillModelHandle::default(),
+        FeeModelAny::MakerTaker(MakerTakerFeeModel::zero()).into(),
+        book_type,
+        OmsType::Netting,
+        AccountType::Margin,
+        Rc::new(RefCell::new(VirtualClock::new())),
+        cache,
+        OrderMatchingEngineConfig {
+            liquidity_consumption: true,
+            ..Default::default()
+        },
+    );
+
+    engine.bid_consumption.insert(
+        Price::from("1.00").raw(),
+        (Quantity::from(10).raw(), Quantity::from(3).raw()),
+    );
+    engine.ask_consumption.insert(
+        Price::from("2.00").raw(),
+        (Quantity::from(12).raw(), Quantity::from(4).raw()),
+    );
+    engine.trade_consumption = Quantity::from(2).raw();
+    let bids = engine.bid_consumption.clone();
+    let asks = engine.ask_consumption.clone();
+    let trade = engine.trade_consumption;
+    let events = Rc::new(RefCell::new(Vec::new()));
+    let saved = events.clone();
+    engine.set_event_handler(Rc::new(move |event| saved.borrow_mut().push(event)));
+
+    let mut builder = OrderTestBuilder::new(if restored {
+        OrderType::Limit
+    } else {
+        OrderType::Market
+    });
+
+    builder
+        .instrument_id(instrument.id())
+        .side(OrderSide::Buy)
+        .quantity(Quantity::from(5))
+        .submit(true);
+
+    if restored {
+        builder.price(Price::from("2.00"));
+    }
+
+    let mut order = builder.build();
+    let account_id = AccountId::from("ACCOUNT-001");
+
+    if restored {
+        let accepted =
+            TestOrderEventStubs::accepted(&order, account_id, VenueOrderId::from("V-SPREAD"));
+        order.apply(accepted).unwrap();
+        engine
+            .cache
+            .borrow_mut()
+            .add_order(order.clone(), None, None, false)
+            .unwrap();
+        engine.restore_open_order(&order, account_id);
+    } else {
+        process_cached_order(&mut engine, &mut order, account_id);
+    }
+
+    let events = events.borrow();
+    assert_eq!(events.len(), 1);
+
+    let expected_event = if restored {
+        OrderEventType::Canceled
+    } else {
+        OrderEventType::Rejected
+    };
+
+    assert_eq!(events[0].event_type(), expected_event);
+    assert_eq!(events[0].client_order_id(), order.client_order_id());
+    order.apply(events[0].clone()).unwrap();
+    assert_eq!(
+        order.status(),
+        if restored {
+            OrderStatus::Canceled
+        } else {
+            OrderStatus::Rejected
+        }
+    );
+
+    if let OrderEventAny::Rejected(rejected) = &events[0] {
+        assert_eq!(
+            rejected.reason.as_str(),
+            "Simulated spread orders do not support liquidity_consumption=true"
+        );
+    }
+
+    assert!(!engine.core.order_exists(order.client_order_id()));
+    assert_eq!(engine.bid_consumption, bids);
+    assert_eq!(engine.ask_consumption, asks);
+    assert_eq!(engine.trade_consumption, trade);
+    assert_eq!(engine.orders.cached_filled_qty.borrow().len(), 0);
+}
+
+mod spread_price_allocator {
+    use nautilus_model::{
+        accounts::MarginAccount,
+        events::account::stubs::margin_account_state,
+        identifiers::{InstrumentId, Symbol},
+        instruments::{
+            CryptoFuture, CryptoFuturesSpread, TickScheme, TieredTickScheme, register_tick_scheme,
+            stubs::futures_spread_es, tick_scheme::SIGNIFICANT_FIGURES_TICK_SCHEME_NAME,
+        },
+    };
+    use ustr::Ustr;
+
+    use super::*;
+    use crate::models::fee::FixedFeeModel;
+
+    #[derive(Clone)]
+    struct Leg {
+        ratio: i64,
+        bid: Price,
+        ask: Price,
+        tick: Price,
+        scheme: Option<&'static str>,
+        min: Option<Price>,
+        max: Option<Price>,
+    }
+
+    impl Leg {
+        fn new(ratio: i64, bid: &str, ask: &str, tick: &str) -> Self {
+            Self {
+                ratio,
+                bid: Price::from(bid),
+                ask: Price::from(ask),
+                tick: Price::from(tick),
+                scheme: None,
+                min: None,
+                max: None,
+            }
+        }
+    }
+
+    #[rstest]
+    #[case::named(Some("FIXED_PRECISION_2"), ["1.01", "0.51"])]
+    #[case::unnamed(None, ["1.02", "0.52"])]
+    fn test_spread_price_allocator_fixed_midpoint(
+        #[case] scheme: Option<&'static str>,
+        #[case] expected: [&str; 2],
+    ) {
+        let mut legs = [
+            Leg::new(1, "1.01", "1.02", "0.01"),
+            Leg::new(-1, "0.51", "0.52", "0.01"),
+        ];
+
+        for leg in &mut legs {
+            leg.scheme = scheme;
+        }
+
+        assert_eq!(execute(&legs, "0.50").unwrap(), expected.map(Price::from));
+    }
+
+    #[rstest]
+    #[case::precision_nine(
+        "FIXED_PRECISION_9", "0.000000001",
+        ["1000000000.000000001", "1000000000.000000002", "1.000000001", "1.000000002"],
+        "999999999.000000000", ["1000000000.000000001", "1.000000001"]
+    )]
+    #[case::negative(
+        "FIXED_PRECISION_2", "0.01", ["-1.01", "-1.00", "-1.51", "-1.50"],
+        "0.50", ["-1.01", "-1.51"]
+    )]
+    fn test_spread_price_allocator_named_decimal_rounding(
+        #[case] scheme: &'static str,
+        #[case] tick: &str,
+        #[case] quotes: [&str; 4],
+        #[case] target: &str,
+        #[case] expected: [&str; 2],
+    ) {
+        let mut legs = [
+            Leg::new(1, quotes[0], quotes[1], tick),
+            Leg::new(-1, quotes[2], quotes[3], tick),
+        ];
+
+        for leg in &mut legs {
+            leg.scheme = Some(scheme);
+        }
+
+        assert_eq!(execute(&legs, target).unwrap(), expected.map(Price::from));
+    }
+
+    #[rstest]
+    fn test_spread_price_allocator_respects_maximum() {
+        let mut legs = [
+            Leg::new(1, "0.99", "1.00", "0.01"),
+            Leg::new(-1, "0.50", "0.51", "0.01"),
+        ];
+
+        legs[0].max = Some(Price::from("1.00"));
+        assert_eq!(
+            execute(&legs, "0.51").unwrap(),
+            [Price::from("1.00"), Price::from("0.49")]
+        );
+    }
+
+    #[rstest]
+    fn test_spread_price_allocator_selects_best_fixed_pair() {
+        let legs = [
+            Leg::new(2, "100.00", "100.00", "0.01"),
+            Leg::new(5, "50.00", "50.00", "0.01"),
+            Leg::new(-3, "80.00", "80.00", "0.01"),
+        ];
+
+        assert_eq!(
+            execute(&legs, "210.01").unwrap(),
+            [
+                Price::from("99.99"),
+                Price::from("50.00"),
+                Price::from("79.99")
+            ]
+        );
+    }
+
+    #[rstest]
+    fn test_spread_price_allocator_large_quadratic_intermediates() {
+        let legs = [
+            Leg::new(18_000_000_000, "1.00", "1.00", "1.00"),
+            Leg::new(-17_999_999_999, "1.00", "1.00", "1.00"),
+        ];
+
+        let step = 18_000_000_000_i128;
+        let tick = 1_000_000_000_i128;
+        assert_eq!((step * step).checked_mul(tick * tick), None);
+        assert_eq!(
+            execute(&legs, "2.000000000").unwrap(),
+            [Price::from("2.00"), Price::from("2.00")]
+        );
+    }
+
+    #[rstest]
+    fn test_spread_price_allocator_rejects_grid_intermediate_overflow() {
+        let ratios = [i64::MAX, -(i64::MAX - 1)];
+        let prices = [Price::from("0.999999999"); 2];
+        let quantity = Quantity::from("0.000000001");
+        let cache = Rc::new(RefCell::new(Cache::default()));
+        cache_fractional_legs(&cache, &ratios, &prices, quantity);
+        let mut leg = cache
+            .borrow()
+            .instrument(&InstrumentId::from("L1.SIM"))
+            .unwrap()
+            .clone();
+
+        let InstrumentAny::CryptoFuture(instrument) = &mut leg else {
+            panic!("Expected a crypto future");
+        };
+
+        instrument.price_increment = Price::from("0.000000003");
+        cache.borrow_mut().add_instrument(leg).unwrap();
+
+        let error = execute_prepared(cache, &fractional_spread(&ratios), quantity, "1.999999998")
+            .unwrap_err();
+
+        assert_eq!(
+            exact_weighted_units(&[Price::from("1.999999998"); 2], &ratios),
+            1_999_999_998
+        );
+        assert_eq!(
+            error.to_string(),
+            "Spread execution price 1.999999998 cannot be allocated exactly on leg price grids"
+        );
+    }
+
+    #[rstest]
+    #[case::within_tier("ALLOC_GAP", &[(0.01, 3.0, 0.01), (3.0, 10.0, 0.05)], ["3.45", "3.55", "1.19", "1.21"], "1.11", ["3.55", "1.22"], 2)]
+    #[case::cross_tier("ALLOC_CROSS", &[(0.05, 3.0, 0.05), (3.0, 10.0, 0.10)], ["3.20", "3.20", "1.00", "1.00"], "1.05", ["2.95", "0.95"], 2)]
+    #[case::native_precision("ALLOC_PRECISION", &[(0.01, 3.0, 0.01), (3.0, 10.0, 0.05)], ["3.45", "3.55", "1.19", "1.21"], "1.11", ["3.55", "1.22"], 4)]
+    fn test_spread_price_allocator_variable_pair(
+        #[case] name: &'static str,
+        #[case] tiers: &[(f64, f64, f64)],
+        #[case] quotes: [&str; 4],
+        #[case] target: &str,
+        #[case] expected: [&str; 2],
+        #[case] precision: u8,
+    ) {
+        register_tick_scheme(
+            name,
+            TickScheme::Tiered(TieredTickScheme::new(tiers, precision, 1000).unwrap()),
+        )
+        .unwrap();
+
+        let mut legs = [
+            Leg::new(1, quotes[0], quotes[1], "0.01"),
+            Leg::new(-2, quotes[2], quotes[3], "0.01"),
+        ];
+
+        for leg in &mut legs {
+            leg.scheme = Some(name);
+        }
+
+        let prices = execute(&legs, target).unwrap();
+        assert_eq!(prices, expected.map(Price::from));
+        assert_eq!([prices[0].precision, prices[1].precision], [2, 2]);
+    }
+
+    #[rstest]
+    #[case::fractional_target(1, -1, "0.05", "0.1", Some(SIGNIFICANT_FIGURES_TICK_SCHEME_NAME))]
+    #[case::ratio(2, -2, "0.10", "0.1", Some(SIGNIFICANT_FIGURES_TICK_SCHEME_NAME))]
+    #[case::mixed(1, -1, "0.05", "0.50", None)]
+    fn test_spread_price_allocator_rejects_target_outside_variable_grid(
+        #[case] left_ratio: i64,
+        #[case] right_ratio: i64,
+        #[case] target: &str,
+        #[case] right_tick: &str,
+        #[case] right_scheme: Option<&'static str>,
+    ) {
+        let mut legs = [
+            Leg::new(left_ratio, "3000.0", "3000.0", "0.1"),
+            Leg::new(right_ratio, "3000.0", "3000.0", right_tick),
+        ];
+
+        legs[0].scheme = Some(SIGNIFICANT_FIGURES_TICK_SCHEME_NAME);
+        legs[1].scheme = right_scheme;
+
+        assert_eq!(
+            execute(&legs, target).unwrap_err().to_string(),
+            format!(
+                "Spread execution price {target} cannot be allocated exactly on leg price grids"
+            )
+        );
+    }
+
+    #[rstest]
+    #[case::integer_band("10000.10", "0.50", None)]
+    #[case::mixed_bands("9999.60", "0.25", None)]
+    #[case::nearby("10000.50", "0.30", Some(["11001.0", "1000.50"]))]
+    fn test_spread_price_allocator_with_significant_figures_and_fixed_tick(
+        #[case] target: &str,
+        #[case] fixed_tick: &str,
+        #[case] expected: Option<[&str; 2]>,
+    ) {
+        let mut legs = [
+            Leg::new(1, "11000.0", "11000.0", "0.1"),
+            Leg::new(-1, "1000.00", "1000.00", fixed_tick),
+        ];
+
+        legs[0].scheme = Some(SIGNIFICANT_FIGURES_TICK_SCHEME_NAME);
+        legs[1].min = Some(Price::from(fixed_tick));
+
+        let result = execute(&legs, target);
+
+        if let Some(expected) = expected {
+            assert_eq!(result.unwrap(), expected.map(Price::from));
+        } else {
+            assert_eq!(
+                result.unwrap_err().to_string(),
+                format!(
+                    "Spread execution price {target} cannot be allocated exactly on leg price grids"
+                )
+            );
+        }
+    }
+
+    #[rstest]
+    #[case::impossible("20000.37")]
+    #[case::distant("-20.50")]
+    fn test_spread_price_allocator_limits_significant_figures_search(#[case] target: &str) {
+        let mut legs = [
+            Leg::new(1, "110000.00", "110000.00", "0.01"),
+            Leg::new(-1, "110000.0", "110000.0", "0.1"),
+        ];
+
+        for leg in &mut legs {
+            leg.scheme = Some(SIGNIFICANT_FIGURES_TICK_SCHEME_NAME);
+        }
+
+        assert_eq!(
+            execute(&legs, target).unwrap_err().to_string(),
+            format!(
+                "Spread execution price {target} cannot be allocated exactly on leg price grids"
+            )
+        );
+    }
+
+    #[rstest]
+    fn test_spread_price_allocator_finite_ladder_without_solution() {
+        register_tick_scheme(
+            "ALLOC_NO_SOLUTION",
+            TickScheme::Tiered(TieredTickScheme::new(&[(0.02, 0.66, 0.02)], 2, 32).unwrap()),
+        )
+        .unwrap();
+
+        let mut legs = [
+            Leg::new(1, "0.32", "0.32", "0.02"),
+            Leg::new(-1, "0.32", "0.32", "0.02"),
+        ];
+
+        for leg in &mut legs {
+            leg.scheme = Some("ALLOC_NO_SOLUTION");
+        }
+
+        assert_eq!(
+            execute(&legs, "0.01").unwrap_err().to_string(),
+            "Spread execution price 0.01 cannot be allocated exactly on leg price grids"
+        );
+    }
+
+    #[rstest]
+    #[case::fixed(None)]
+    #[case::variable(Some("ALLOC_ORACLE"))]
+    fn test_spread_price_allocator_matches_tiny_grid_oracle(#[case] scheme: Option<&'static str>) {
+        if let Some(name) = scheme {
+            register_tick_scheme(
+                name,
+                TickScheme::Tiered(TieredTickScheme::new(&[(0.02, 0.62, 0.02)], 2, 30).unwrap()),
+            )
+            .unwrap();
+        }
+
+        let mut legs = [
+            Leg::new(2, "0.30", "0.30", "0.02"),
+            Leg::new(-3, "0.20", "0.20", "0.02"),
+        ];
+
+        for leg in &mut legs {
+            leg.scheme = scheme;
+            leg.min = Some(Price::from("0.02"));
+            leg.max = Some(Price::from("0.60"));
+        }
+
+        for target in ["0.02", "0.10", "0.14", "0.22", "0.26", "0.34"] {
+            assert_tiny_grid_objective(&legs, target);
+        }
+    }
+
+    #[rstest]
+    #[case::upper(1)]
+    #[case::lower(-1)]
+    fn test_spread_price_allocator_implicit_domain_bounds(#[case] sign: i64) {
+        let sign = Decimal::from(sign);
+        let boundary = Price::max(0).as_decimal() * sign;
+        let reference = (dec!(999999) * sign).to_string();
+
+        let legs = [
+            Leg::new(1, &boundary.to_string(), &boundary.to_string(), "2"),
+            Leg::new(-1, &reference, &reference, "3"),
+        ];
+
+        let target = boundary - dec!(499996) * sign;
+
+        let expected = [
+            Price::from_decimal_dp(boundary - dec!(4) * sign, 0).unwrap(),
+            Price::from_decimal_dp(dec!(499992) * sign, 0).unwrap(),
+        ];
+
+        assert_eq!(execute(&legs, &target.to_string()).unwrap(), expected);
+    }
+
+    #[rstest]
+    fn test_spread_price_allocator_checks_exact_large_ratio_sum() {
+        let ratios = [7_540_113_804_746_346_429, -4_660_046_610_375_530_309, 1];
+
+        let prices = [
+            Price::from("2880067194.370816120"),
+            Price::from("4660046610.375530309"),
+            Price::from("1.000000000"),
+        ];
+
+        let quantity = Quantity::from("0.000000001");
+        let cache = Rc::new(RefCell::new(Cache::default()));
+        cache_fractional_legs(&cache, &ratios, &prices, quantity);
+        let spread = fractional_spread(&ratios);
+        assert_eq!(spread.try_normalize_qty(quantity).unwrap(), quantity);
+        let allocated = execute_prepared(cache, &spread, quantity, "1.000000000").unwrap();
+
+        assert_eq!(exact_weighted_units(&prices, &ratios), 999_999_999);
+        assert_eq!(
+            allocated,
+            [prices[0], prices[1], Price::from("1.000000001")]
+        );
+        assert_eq!(exact_weighted_units(&allocated, &ratios), 1_000_000_000);
+    }
+
+    #[rstest]
+    fn test_spread_price_allocator_preserves_highest_anchor_with_large_ratios() {
+        let ratios = [7_540_113_804_746_346_429, -4_660_046_610_375_530_309, 1, 2];
+
+        let prices = [
+            Price::from("2880067194.370816120"),
+            Price::from("4660046610.375530309"),
+            Price::from("5000000000.000000000"),
+            Price::from("100.000000000"),
+        ];
+
+        let quantity = Quantity::from("0.000000001");
+        let cache = Rc::new(RefCell::new(Cache::default()));
+        cache_fractional_legs(&cache, &ratios, &prices, quantity);
+        let allocated = execute_prepared(
+            cache,
+            &fractional_spread(&ratios),
+            quantity,
+            "5000000200.000000009",
+        )
+        .unwrap();
+        assert_eq!(
+            allocated,
+            [
+                prices[0],
+                prices[1],
+                Price::from("5000000000.000000010"),
+                prices[3]
+            ]
+        );
+    }
+
+    #[rstest]
+    fn test_spread_price_allocator_mixed_precision() {
+        let legs = [
+            Leg::new(1, "1.0", "1.0", "0.1"),
+            Leg::new(-1, "0.50", "0.50", "0.01"),
+        ];
+
+        let prices = execute(&legs, "0.50").unwrap();
+        assert_eq!(prices, [Price::from("1.0"), Price::from("0.50")]);
+        assert_eq!(
+            prices
+                .iter()
+                .map(|price| price.precision)
+                .collect::<Vec<_>>(),
+            [1, 2]
+        );
+    }
+
+    #[cfg(feature = "high-precision")]
+    #[rstest]
+    fn test_spread_price_allocator_rejects_inexact_decimal_target() {
+        let legs = [
+            Leg::new(1, "8000000000001.0", "8000000000001.0", "1.0"),
+            Leg::new(-1, "1.0", "1.0", "1.0"),
+        ];
+
+        let target = "8000000000000.0000000000000001";
+        assert_eq!(
+            execute(&legs, target).unwrap_err().to_string(),
+            format!("Spread execution price {target} cannot use exact Decimal arithmetic")
+        );
+    }
+
+    fn assert_tiny_grid_objective(legs: &[Leg], target: &str) {
+        let target = Price::from(target).as_decimal();
+        let prices = execute(legs, &target.to_string()).unwrap();
+        let actual = prices[0].as_decimal() * dec!(2) - prices[1].as_decimal() * dec!(3);
+        let objective = square(prices[0].as_decimal() - dec!(0.30))
+            + square(prices[1].as_decimal() - dec!(0.20));
+
+        let minimum = (1..=30)
+            .flat_map(|left| {
+                (1..=30).map(move |right| (Decimal::new(left * 2, 2), Decimal::new(right * 2, 2)))
+            })
+            .filter(|(left, right)| *left * dec!(2) - *right * dec!(3) == target)
+            .map(|(left, right)| square(left - dec!(0.30)) + square(right - dec!(0.20)))
+            .min()
+            .unwrap();
+
+        assert_eq!(actual, target);
+        assert_eq!(objective, minimum);
+    }
+
+    fn execute(legs: &[Leg], target: &str) -> anyhow::Result<Vec<Price>> {
+        let cache = Rc::new(RefCell::new(Cache::default()));
+
+        let mut spread = futures_spread_es();
+        spread.id = spread_id(legs.iter().map(|leg| leg.ratio));
+        spread.raw_symbol = Symbol::from("SPREAD");
+        let target_price = Price::from(target);
+        spread.price_precision = target_price.precision;
+        spread.price_increment = Price::from_decimal_dp(
+            Decimal::new(1, u32::from(target_price.precision)),
+            target_price.precision,
+        )?;
+        cache_legs(&cache, legs)?;
+        let instrument = InstrumentAny::FuturesSpread(spread);
+
+        execute_prepared(cache, &instrument, Quantity::from(1), target)
+    }
+
+    #[expect(
+        clippy::panic_in_result_fn,
+        reason = "Fixture validity and unexpected events must fail independently of expected execution errors"
+    )]
+    fn execute_prepared(
+        cache: Rc<RefCell<Cache>>,
+        instrument: &InstrumentAny,
+        quantity: Quantity,
+        target: &str,
+    ) -> anyhow::Result<Vec<Price>> {
+        assert_eq!(instrument.try_normalize_qty(quantity).unwrap(), quantity);
+        assert_eq!(
+            instrument.try_normalize_price(Price::from(target)).unwrap(),
+            Price::from(target)
+        );
+        let mut state = margin_account_state();
+        state.account_id = AccountId::from("ACCOUNT-001");
+        cache
+            .borrow_mut()
+            .add_account(MarginAccount::new(state, false).into())?;
+
+        let mut engine = OrderMatchingEngine::new(
+            instrument.clone(),
+            1,
+            FillModelHandle::default(),
+            FeeModelAny::Fixed(FixedFeeModel::new(Money::from("0 USD"), Some(false))?).into(),
+            BookType::L1_MBP,
+            OmsType::Netting,
+            AccountType::Margin,
+            Rc::new(RefCell::new(VirtualClock::new())),
+            cache,
+            OrderMatchingEngineConfig::default(),
+        );
+
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let saved = events.clone();
+        engine.set_event_handler(Rc::new(move |event| saved.borrow_mut().push(event)));
+        let order = OrderTestBuilder::new(OrderType::Market)
+            .instrument_id(instrument.id())
+            .side(OrderSide::Buy)
+            .quantity(quantity)
+            .submit(true)
+            .build();
+        let prepared = engine.prepare_spread_leg_fills(
+            &order,
+            quantity,
+            Price::from(target),
+            LiquiditySide::Taker,
+            Quantity::from(0),
+        )?;
+        engine.dispatch_spread_leg_fills(
+            &order,
+            VenueOrderId::from("ALLOC"),
+            prepared,
+            LiquiditySide::Taker,
+        );
+
+        let prices = events
+            .borrow()
+            .iter()
+            .map(|event| match event {
+                OrderEventAny::Filled(fill) => fill.last_px,
+                other => panic!("Unexpected allocator event {other:?}"),
+            })
+            .collect();
+
+        Ok(prices)
+    }
+
+    fn cache_legs(cache: &Rc<RefCell<Cache>>, legs: &[Leg]) -> anyhow::Result<()> {
+        for (index, leg) in legs.iter().enumerate() {
+            let mut instrument = futures_contract_es(None, None);
+            instrument.id = InstrumentId::from(format!("L{index}.SIM"));
+            instrument.raw_symbol = Symbol::from(format!("L{index}"));
+            instrument.price_precision = leg.tick.precision;
+            instrument.price_increment = leg.tick;
+            instrument.min_price = leg.min;
+            instrument.max_price = leg.max;
+            instrument.tick_scheme = leg.scheme.map(Ustr::from);
+            let id = instrument.id;
+            cache
+                .borrow_mut()
+                .add_instrument(InstrumentAny::FuturesContract(instrument))?;
+            cache.borrow_mut().add_quote(QuoteTick::new(
+                id,
+                leg.bid,
+                leg.ask,
+                Quantity::from(100),
+                Quantity::from(100),
+                UnixNanos::default(),
+                UnixNanos::default(),
+            ))?;
+        }
+
+        Ok(())
+    }
+
+    fn cache_fractional_legs(
+        cache: &Rc<RefCell<Cache>>,
+        ratios: &[i64],
+        prices: &[Price],
+        quantity: Quantity,
+    ) {
+        for index in 0..ratios.len() {
+            let id = InstrumentId::from(format!("L{index}.SIM"));
+            let instrument = CryptoFuture::builder()
+                .instrument_id(id)
+                .raw_symbol(Symbol::from(format!("L{index}")))
+                .underlying(Currency::BTC())
+                .quote_currency(Currency::USDT())
+                .settlement_currency(Currency::USDT())
+                .is_inverse(false)
+                .activation_ns(0.into())
+                .expiration_ns(100000000000.into())
+                .price_precision(9)
+                .size_precision(9)
+                .price_increment(Price::from("0.000000001"))
+                .size_increment(quantity)
+                .ts_event(0.into())
+                .ts_init(0.into())
+                .build()
+                .unwrap();
+            let leg_quantity = Quantity::from_decimal_dp(
+                quantity.as_decimal() * Decimal::from(ratios[index].unsigned_abs()),
+                9,
+            )
+            .unwrap();
+            assert_eq!(
+                instrument.try_normalize_qty(leg_quantity).unwrap(),
+                leg_quantity
+            );
+            assert_eq!(
+                instrument.try_normalize_price(prices[index]).unwrap(),
+                prices[index]
+            );
+            cache
+                .borrow_mut()
+                .add_instrument(InstrumentAny::CryptoFuture(instrument))
+                .unwrap();
+            cache
+                .borrow_mut()
+                .add_quote(QuoteTick::new(
+                    id,
+                    prices[index],
+                    prices[index],
+                    leg_quantity,
+                    leg_quantity,
+                    0.into(),
+                    0.into(),
+                ))
+                .unwrap();
+        }
+    }
+
+    fn fractional_spread(ratios: &[i64]) -> InstrumentAny {
+        InstrumentAny::CryptoFuturesSpread(
+            CryptoFuturesSpread::builder()
+                .instrument_id(spread_id(ratios.iter().copied()))
+                .raw_symbol(Symbol::from("SPREAD"))
+                .underlying(Currency::BTC())
+                .quote_currency(Currency::USDT())
+                .settlement_currency(Currency::USDT())
+                .is_inverse(false)
+                .strategy_type(Ustr::from("SPREAD"))
+                .activation_ns(0.into())
+                .expiration_ns(100000000000.into())
+                .price_precision(9)
+                .size_precision(9)
+                .price_increment(Price::from("0.000000001"))
+                .size_increment(Quantity::from("0.000000001"))
+                .ts_event(0.into())
+                .ts_init(0.into())
+                .build()
+                .unwrap(),
+        )
+    }
+
+    fn spread_id(ratios: impl IntoIterator<Item = i64>) -> InstrumentId {
+        let symbols = ratios
+            .into_iter()
+            .enumerate()
+            .map(|(index, ratio)| {
+                if ratio > 0 {
+                    format!("({ratio})L{index}")
+                } else {
+                    format!("(({}))L{index}", ratio.unsigned_abs())
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("___");
+
+        InstrumentId::from(format!("{symbols}.SIM"))
+    }
+
+    fn exact_weighted_units(prices: &[Price], ratios: &[i64]) -> i128 {
+        prices
+            .iter()
+            .zip(ratios)
+            .fold(0_i128, |sum, (price, ratio)| {
+                let value = price.as_decimal();
+                assert_eq!(value.scale(), 9);
+                sum.checked_add(value.mantissa().checked_mul(i128::from(*ratio)).unwrap())
+                    .unwrap()
+            })
+    }
+
+    fn square(value: Decimal) -> Decimal {
+        value * value
+    }
 }

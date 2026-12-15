@@ -22,7 +22,7 @@ use crate::{indicator::Indicator, support::MAX_PERIOD};
 
 /// Output convention for [`RateOfChange`].
 #[repr(C)]
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(

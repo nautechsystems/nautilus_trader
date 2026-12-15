@@ -23,17 +23,26 @@ use arrow::{
     error::ArrowError,
     record_batch::RecordBatch,
 };
-use nautilus_core::Params;
 use nautilus_model::{
     enums::AssetClass,
     identifiers::{InstrumentId, Symbol},
-    instruments::binary_option::BinaryOption,
-    types::{money::Money, price::Price, quantity::Quantity},
+    instruments::{
+        binary_option::BinaryOption,
+        tick_scheme::{
+            FixedTickScheme, TickScheme, TickSchemeError, TieredTickScheme, get_tick_scheme,
+            register_tick_scheme,
+        },
+    },
+    types::{price::Price, quantity::Quantity},
 };
 use rust_decimal::Decimal;
+use serde::{Deserialize, Serialize};
 use ustr::Ustr;
 
-use super::validate_required_instrument_columns;
+use super::{
+    decode_info, encode_info, optional_money_value, optional_parsed_value, optional_str_value,
+    validate_required_instrument_columns,
+};
 use crate::arrow::{
     ArrowSchemaProvider, EncodeToRecordBatch, EncodingError, KEY_INSTRUMENT_ID,
     KEY_PRICE_PRECISION, KEY_SIZE_PRECISION, extract_column, extract_column_by_name,
@@ -70,6 +79,7 @@ impl ArrowSchemaProvider for BinaryOption {
             Field::new("ts_event", timestamp_data_type(), false),
             Field::new("ts_init", timestamp_data_type(), false),
             Field::new("event_id", DataType::Utf8, true),
+            json_string_field("tick_scheme_definition", true),
         ];
 
         Schema::new_with_metadata(fields, metadata_with_type_name("BinaryOption", metadata))
@@ -109,6 +119,7 @@ impl EncodeToRecordBatch for BinaryOption {
         let mut info_builder = StringBuilder::new();
         let mut ts_event_builder = UInt64Array::builder(data.len());
         let mut ts_init_builder = UInt64Array::builder(data.len());
+        let mut tick_scheme_definition_builder = StringBuilder::new();
 
         for bo in data.iter().map(Borrow::borrow) {
             id_builder.append_value(bo.id.to_string());
@@ -122,79 +133,46 @@ impl EncodeToRecordBatch for BinaryOption {
             activation_ns_builder.append_value(bo.activation_ns.as_u64());
             expiration_ns_builder.append_value(bo.expiration_ns.as_u64());
 
-            if let Some(outcome) = bo.outcome {
-                outcome_builder.append_value(outcome);
-            } else {
-                outcome_builder.append_null();
-            }
+            outcome_builder.append_option(bo.outcome);
 
-            if let Some(desc) = bo.description {
-                description_builder.append_value(desc);
-            } else {
-                description_builder.append_null();
-            }
+            description_builder.append_option(bo.description);
 
-            if let Some(max_qty) = bo.max_quantity {
-                max_quantity_builder.append_value(max_qty.to_string());
-            } else {
-                max_quantity_builder.append_null();
-            }
+            max_quantity_builder.append_option(bo.max_quantity.map(|max_qty| max_qty.to_string()));
 
-            if let Some(min_qty) = bo.min_quantity {
-                min_quantity_builder.append_value(min_qty.to_string());
-            } else {
-                min_quantity_builder.append_null();
-            }
+            min_quantity_builder.append_option(bo.min_quantity.map(|min_qty| min_qty.to_string()));
 
-            if let Some(max_notional) = bo.max_notional {
-                max_notional_builder.append_value(max_notional.to_string());
-            } else {
-                max_notional_builder.append_null();
-            }
+            max_notional_builder
+                .append_option(bo.max_notional.map(|max_notional| max_notional.to_string()));
 
-            if let Some(min_notional) = bo.min_notional {
-                min_notional_builder.append_value(min_notional.to_string());
-            } else {
-                min_notional_builder.append_null();
-            }
+            min_notional_builder
+                .append_option(bo.min_notional.map(|min_notional| min_notional.to_string()));
 
-            if let Some(max_price) = bo.max_price {
-                max_price_builder.append_value(max_price.to_string());
-            } else {
-                max_price_builder.append_null();
-            }
+            max_price_builder.append_option(bo.max_price.map(|max_price| max_price.to_string()));
 
-            if let Some(min_price) = bo.min_price {
-                min_price_builder.append_value(min_price.to_string());
-            } else {
-                min_price_builder.append_null();
-            }
+            min_price_builder.append_option(bo.min_price.map(|min_price| min_price.to_string()));
 
             margin_init_builder.append_value(bo.margin_init.to_string());
             margin_maint_builder.append_value(bo.margin_maint.to_string());
 
             if let Some(tick_scheme) = bo.tick_scheme {
                 tick_scheme_builder.append_value(tick_scheme);
+
+                let scheme = get_tick_scheme(tick_scheme.as_str()).ok_or_else(|| {
+                    ArrowError::InvalidArgumentError(format!("Unknown tick scheme {tick_scheme}"))
+                })?;
+
+                let definition = TickSchemeDefinition::from(scheme);
+                let json = serde_json::to_string(&definition)
+                    .map_err(|e| ArrowError::InvalidArgumentError(e.to_string()))?;
+                tick_scheme_definition_builder.append_value(json);
             } else {
                 tick_scheme_builder.append_null();
+                tick_scheme_definition_builder.append_null();
             }
 
             event_id_builder.append_option(bo.event_id.as_ref().map(Ustr::as_str));
 
-            if let Some(ref info) = bo.info {
-                match serde_json::to_string(info) {
-                    Ok(json) => {
-                        info_builder.append_value(json);
-                    }
-                    Err(e) => {
-                        return Err(ArrowError::InvalidArgumentError(format!(
-                            "Failed to serialize info dict to JSON: {e}"
-                        )));
-                    }
-                }
-            } else {
-                info_builder.append_null();
-            }
+            info_builder.append_option(encode_info(bo.info.as_ref())?);
 
             ts_event_builder.append_value(bo.ts_event.as_u64());
             ts_init_builder.append_value(bo.ts_init.as_u64());
@@ -228,6 +206,7 @@ impl EncodeToRecordBatch for BinaryOption {
                 Arc::new(ts_event_builder.finish()),
                 Arc::new(ts_init_builder.finish()),
                 Arc::new(event_id_builder.finish()),
+                Arc::new(tick_scheme_definition_builder.finish()),
             ],
         )
     }
@@ -264,6 +243,8 @@ pub fn decode_binary_option_batch(
     let record_batch = record_batch_with_u64_timestamps(record_batch)?;
     let record_batch = &record_batch;
     let event_id_values = extract_optional_string_column_by_name(record_batch, "event_id")?;
+    let tick_scheme_definition_values =
+        extract_optional_string_column_by_name(record_batch, "tick_scheme_definition")?;
     let cols = record_batch.columns();
     let num_rows = record_batch.num_rows();
 
@@ -340,106 +321,32 @@ pub fn decode_binary_option_batch(
         let margin_maint = Decimal::from_str(margin_maint_values.value(i))
             .map_err(|e| EncodingError::ParseError("margin_maint", format!("row {i}: {e}")))?;
 
-        let max_quantity =
-            if max_quantity_values.is_null(i) {
-                None
-            } else {
-                let max_qty_str = max_quantity_values
-                    .as_any()
-                    .downcast_ref::<StringArray>()
-                    .ok_or_else(|| {
-                        EncodingError::ParseError("max_quantity", format!("row {i}: invalid type"))
-                    })?
-                    .value(i);
-                Some(Quantity::from_str(max_qty_str).map_err(|e| {
-                    EncodingError::ParseError("max_quantity", format!("row {i}: {e}"))
-                })?)
-            };
+        let max_quantity = optional_parsed_value(Some(max_quantity_values), "max_quantity", i)?;
 
-        let min_quantity =
-            if min_quantity_values.is_null(i) {
-                None
-            } else {
-                let min_qty_str = min_quantity_values
-                    .as_any()
-                    .downcast_ref::<StringArray>()
-                    .ok_or_else(|| {
-                        EncodingError::ParseError("min_quantity", format!("row {i}: invalid type"))
-                    })?
-                    .value(i);
-                Some(Quantity::from_str(min_qty_str).map_err(|e| {
-                    EncodingError::ParseError("min_quantity", format!("row {i}: {e}"))
-                })?)
-            };
+        let min_quantity = optional_parsed_value(Some(min_quantity_values), "min_quantity", i)?;
 
-        let outcome = if outcome_values.is_null(i) {
-            None
-        } else {
-            let outcome_str = outcome_values
-                .as_any()
-                .downcast_ref::<StringArray>()
-                .ok_or_else(|| {
-                    EncodingError::ParseError("outcome", format!("row {i}: invalid type"))
-                })?
-                .value(i);
-            Some(Ustr::from(outcome_str))
-        };
+        let outcome = optional_str_value(Some(outcome_values), "outcome", i)?.map(Ustr::from);
 
-        let description = if description_values.is_null(i) {
-            None
-        } else {
-            let desc_str = description_values
-                .as_any()
-                .downcast_ref::<StringArray>()
-                .ok_or_else(|| {
-                    EncodingError::ParseError("description", format!("row {i}: invalid type"))
-                })?
-                .value(i);
-            Some(Ustr::from(desc_str))
-        };
+        let description =
+            optional_str_value(Some(description_values), "description", i)?.map(Ustr::from);
 
-        let info = if info_values.is_null(i) {
-            None
-        } else {
-            let info_json = info_values
-                .as_any()
-                .downcast_ref::<StringArray>()
-                .ok_or_else(|| EncodingError::ParseError("info", format!("row {i}: invalid type")))?
-                .value(i);
-
-            match serde_json::from_str::<Params>(info_json) {
-                Ok(info_dict) => Some(info_dict),
-                Err(e) => {
-                    return Err(EncodingError::ParseError(
-                        "info",
-                        format!("row {i}: failed to deserialize JSON: {e}"),
-                    ));
-                }
-            }
-        };
+        let info = decode_info(info_values, i)?;
 
         let ts_event = nautilus_core::UnixNanos::from(ts_event_values.value(i));
         let ts_init = nautilus_core::UnixNanos::from(ts_init_values.value(i));
 
         let tick_scheme = optional_ustr_value(tick_scheme_values, i);
+        tick_scheme_definition_values
+            .filter(|column| !column.is_null(i))
+            .map(|column| restore_tick_scheme(tick_scheme, column.value(i)))
+            .transpose()
+            .map_err(|e| {
+                EncodingError::ParseError("tick_scheme_definition", format!("row {i}: {e}"))
+            })?;
 
-        let max_notional = match max_notional_values {
-            Some(column) if !column.is_null(i) => {
-                Some(Money::from_str_exact(column.value(i)).map_err(|e| {
-                    EncodingError::ParseError("max_notional", format!("row {i}: {e}"))
-                })?)
-            }
-            _ => None,
-        };
+        let max_notional = optional_money_value(max_notional_values, "max_notional", i)?;
 
-        let min_notional = match min_notional_values {
-            Some(column) if !column.is_null(i) => {
-                Some(Money::from_str_exact(column.value(i)).map_err(|e| {
-                    EncodingError::ParseError("min_notional", format!("row {i}: {e}"))
-                })?)
-            }
-            _ => None,
-        };
+        let min_notional = optional_money_value(min_notional_values, "min_notional", i)?;
 
         let binary_option = BinaryOption::builder()
             .instrument_id(id)
@@ -458,16 +365,8 @@ pub fn decode_binary_option_batch(
             .maybe_min_quantity(min_quantity)
             .maybe_max_notional(max_notional)
             .maybe_min_notional(min_notional)
-            .maybe_max_price(super::optional_price_value(
-                max_price_values,
-                "max_price",
-                i,
-            )?)
-            .maybe_min_price(super::optional_price_value(
-                min_price_values,
-                "min_price",
-                i,
-            )?)
+            .maybe_max_price(optional_parsed_value(max_price_values, "max_price", i)?)
+            .maybe_min_price(optional_parsed_value(min_price_values, "min_price", i)?)
             .margin_init(margin_init)
             .margin_maint(margin_maint)
             .maybe_tick_scheme(tick_scheme)
@@ -482,4 +381,73 @@ pub fn decode_binary_option_batch(
     }
 
     Ok(result)
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+enum TickSchemeDefinition {
+    Fixed { tick: Price },
+    Tiered { ticks: Vec<Price>, precision: u8 },
+    Betfair,
+    Crypto,
+    SignificantFigures,
+}
+
+impl From<TickScheme> for TickSchemeDefinition {
+    fn from(scheme: TickScheme) -> Self {
+        match scheme {
+            TickScheme::Fixed(scheme) => Self::Fixed {
+                tick: scheme.tick(),
+            },
+            TickScheme::Tiered(scheme) => Self::Tiered {
+                ticks: scheme.ticks(),
+                precision: scheme.precision(),
+            },
+            TickScheme::Betfair => Self::Betfair,
+            TickScheme::Crypto => Self::Crypto,
+            TickScheme::SignificantFigures => Self::SignificantFigures,
+        }
+    }
+}
+
+impl TryFrom<TickSchemeDefinition> for TickScheme {
+    type Error = TickSchemeError;
+
+    fn try_from(definition: TickSchemeDefinition) -> Result<Self, Self::Error> {
+        match definition {
+            TickSchemeDefinition::Fixed { tick } => FixedTickScheme::new(tick).map(Self::Fixed),
+            TickSchemeDefinition::Tiered { ticks, precision } => {
+                TieredTickScheme::from_ticks(ticks, precision).map(Self::Tiered)
+            }
+            TickSchemeDefinition::Betfair => Ok(Self::Betfair),
+            TickSchemeDefinition::Crypto => Ok(Self::Crypto),
+            TickSchemeDefinition::SignificantFigures => Ok(Self::SignificantFigures),
+        }
+    }
+}
+
+fn restore_tick_scheme(name: Option<Ustr>, json: &str) -> anyhow::Result<()> {
+    let name = name.ok_or_else(|| anyhow::anyhow!("definition has no tick scheme name"))?;
+    let definition: TickSchemeDefinition = serde_json::from_str(json)?;
+    let scheme = TickScheme::try_from(definition)?;
+
+    if let Some(existing) = get_tick_scheme(name.as_str()) {
+        anyhow::ensure!(
+            existing == scheme,
+            "conflicting definition for tick scheme {name}"
+        );
+        return Ok(());
+    }
+
+    match register_tick_scheme(name.as_str(), scheme.clone()) {
+        Ok(()) => Ok(()),
+        Err(TickSchemeError::DuplicateName { .. }) => {
+            anyhow::ensure!(
+                get_tick_scheme(name.as_str()).as_ref() == Some(&scheme),
+                "conflicting definition for tick scheme {name}"
+            );
+            Ok(())
+        }
+        Err(e) => Err(e.into()),
+    }
 }

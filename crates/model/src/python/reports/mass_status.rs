@@ -16,7 +16,10 @@
 use indexmap::IndexMap;
 use nautilus_core::{
     UUID4,
-    python::{IntoPyObjectNautilusExt, serialization::from_dict_pyo3},
+    python::{
+        IntoPyObjectNautilusExt,
+        serialization::{from_dict_pyo3, to_pyobject_pyo3},
+    },
 };
 use pyo3::{basic::CompareOp, prelude::*, types::PyDict};
 
@@ -28,8 +31,8 @@ use crate::{
     },
 };
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl ExecutionMassStatus {
     /// Represents an execution mass status report for an execution client - including
     /// status of all orders, trades for those orders and open positions.
@@ -112,7 +115,9 @@ impl ExecutionMassStatus {
         self.order_reports()
     }
 
-    /// Get a copy of the fill reports map.
+    /// Returns a copy of the order fills grouped by venue order ID.
+    ///
+    /// Use `Self.position_settlements` for account settlements.
     #[getter]
     #[pyo3(name = "fill_reports")]
     fn py_fill_reports(&self) -> IndexMap<VenueOrderId, Vec<FillReport>> {
@@ -132,7 +137,7 @@ impl ExecutionMassStatus {
         self.add_order_reports(reports);
     }
 
-    /// Add fill reports to the mass status.
+    /// Adds fill reports, keeping position settlements separate from order fills.
     #[pyo3(name = "add_fill_reports")]
     fn py_add_fill_reports(&mut self, reports: Vec<FillReport>) {
         self.add_fill_reports(reports);
@@ -174,6 +179,7 @@ impl ExecutionMassStatus {
         for (key, value) in &self.order_reports() {
             order_reports_dict.set_item(key.to_string(), value.py_to_dict(py)?)?;
         }
+
         dict.set_item("order_reports", order_reports_dict)?;
 
         let fill_reports_dict = PyDict::new(py);
@@ -181,6 +187,7 @@ impl ExecutionMassStatus {
             let reports: PyResult<Vec<_>> = value.iter().map(|r| r.py_to_dict(py)).collect();
             fill_reports_dict.set_item(key.to_string(), reports?)?;
         }
+
         dict.set_item("fill_reports", fill_reports_dict)?;
 
         let position_reports_dict = PyDict::new(py);
@@ -188,8 +195,67 @@ impl ExecutionMassStatus {
             let reports: PyResult<Vec<_>> = value.iter().map(|r| r.py_to_dict(py)).collect();
             position_reports_dict.set_item(key.to_string(), reports?)?;
         }
+
         dict.set_item("position_reports", position_reports_dict)?;
 
+        if !self.option_deliveries().is_empty() {
+            let deliveries = to_pyobject_pyo3(py, &self.option_deliveries())?;
+            dict.set_item("option_deliveries", deliveries)?;
+        }
+
+        if !self.position_settlements().is_empty() {
+            let settlements: PyResult<Vec<_>> = self
+                .position_settlements()
+                .iter()
+                .map(|report| report.py_to_dict(py))
+                .collect();
+            dict.set_item("position_settlements", settlements?)?;
+        }
+
         Ok(dict.into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rstest::rstest;
+    use rust_decimal_macros::dec;
+
+    use super::*;
+    use crate::{
+        data::InstrumentClose, enums::InstrumentCloseType, reports::mass_status::OptionDelivery,
+        types::Price,
+    };
+
+    #[rstest]
+    fn test_execution_mass_status_python_dict_round_trip_preserves_option_delivery() {
+        let mut status = ExecutionMassStatus::new(
+            ClientId::from("DERIBIT"),
+            AccountId::from("DERIBIT-001"),
+            Venue::from("DERIBIT"),
+            120.into(),
+            None,
+        );
+
+        let close = InstrumentClose::new(
+            InstrumentId::from("BTC-27DEC24-100000-C.DERIBIT"),
+            Price::from("0.02"),
+            InstrumentCloseType::ContractExpired,
+            100.into(),
+            110.into(),
+        );
+
+        status.set_option_deliveries(vec![OptionDelivery {
+            close,
+            signed_qty: dec!(-0.1),
+        }]);
+
+        Python::initialize();
+        Python::attach(|py| {
+            let values = status.py_to_dict(py).unwrap();
+            let restored =
+                ExecutionMassStatus::py_from_dict(py, values.extract(py).unwrap()).unwrap();
+            assert_eq!(restored, status);
+        });
     }
 }

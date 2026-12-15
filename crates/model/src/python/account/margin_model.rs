@@ -249,13 +249,13 @@ pub fn margin_model_any_to_pyobject(py: Python<'_>, model: &MarginModelAny) -> P
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl StandardMarginModel {
     /// Uses fixed margin percentages without leverage division.
     ///
     /// Margin is calculated as `notional_value * margin_rate`, ignoring the
-    /// account leverage. Appropriate for traditional brokers where margin
+    /// account leverage. Appropriate for execution providers where margin
     /// requirements are fixed percentages of notional value.
     #[new]
     fn py_new() -> Self {
@@ -267,8 +267,8 @@ impl StandardMarginModel {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl LeveragedMarginModel {
     /// Divides notional value by leverage before applying margin rates.
     ///

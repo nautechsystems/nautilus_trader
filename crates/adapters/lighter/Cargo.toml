@@ -55,7 +55,6 @@ cargo-fuzz = true
 
 [package.metadata.cargo-machete]
 ignored = [
-  "nautilus-system", # Optional dep activated only via the python feature
   "rust_decimal_macros", # Used by the shared book stress tests the harness includes by path
 ]
 
@@ -87,9 +86,11 @@ log = { workspace = true }
 parking_lot = { workspace = true }
 rand = { workspace = true }
 rust_decimal = { workspace = true }
+secp256k1 = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 serde_repr = { workspace = true }
+sha3 = { workspace = true }
 strum = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
@@ -118,6 +119,7 @@ iai = { workspace = true }
 proptest = { workspace = true }
 rstest = { workspace = true }
 rust_decimal_macros = { workspace = true }
+tokio = { workspace = true, features = ["test-util"] }
 toml = { workspace = true }
 
 [[bench]]

@@ -34,8 +34,8 @@ use ustr::Ustr;
 use crate::{
     common::{
         enums::{
-            BybitMarginMode, BybitOpenOnly, BybitOrderFilter, BybitPositionIdx, BybitPositionMode,
-            BybitProductType,
+            BybitAccountType, BybitMarginMode, BybitOpenOnly, BybitOrderFilter, BybitPositionIdx,
+            BybitPositionMode, BybitProductType,
         },
         parse::{parse_bbo_level, parse_bbo_side_type, parse_smp_type},
     },
@@ -43,13 +43,13 @@ use crate::{
         client::{BybitHttpClient, BybitRawHttpClient},
         error::BybitHttpError,
         models::BybitOrderCursorList,
-        query::BybitNativeTpSlParams as RustNativeTpSlParams,
+        query::{BybitNativeTpSlParams as RustNativeTpSlParams, BybitTransactionLogParams},
     },
     python::params::BybitNativeTpSlParams,
 };
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl BybitRawHttpClient {
     /// Raw HTTP client for low-level Bybit API operations.
     ///
@@ -96,10 +96,10 @@ impl BybitRawHttpClient {
     }
 
     #[getter]
-    #[pyo3(name = "api_key")]
+    #[pyo3(name = "api_key_masked")]
     #[must_use]
-    pub fn py_api_key(&self) -> Option<String> {
-        self.credential().map(|c| c.api_key().to_string())
+    pub fn py_api_key_masked(&self) -> Option<String> {
+        self.credential().map(|c| c.api_key_masked())
     }
 
     /// Returns the configured receive window in milliseconds.
@@ -193,8 +193,8 @@ impl BybitRawHttpClient {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl BybitHttpClient {
     /// Provides a HTTP client for connecting to the [Bybit](https://bybit.com) REST API.
     /// High-level HTTP client that wraps the raw client and provides Nautilus domain types.
@@ -238,13 +238,6 @@ impl BybitHttpClient {
     #[must_use]
     pub fn py_base_url(&self) -> &str {
         self.base_url()
-    }
-
-    #[getter]
-    #[pyo3(name = "api_key")]
-    #[must_use]
-    pub fn py_api_key(&self) -> Option<&str> {
-        self.credential().map(|c| c.api_key())
     }
 
     #[getter]
@@ -538,8 +531,8 @@ impl BybitHttpClient {
     /// Request instruments for a given product type.
     ///
     /// When `base_coin` is provided, the request is narrowed to that base coin.
-    /// This is required for `Option`: Bybit's API returns only `BTC` options when
-    /// `baseCoin` is omitted.
+    /// `Option` requests with neither `symbol` nor `base_coin` load all listed
+    /// base coins.
     ///
     /// # Errors
     ///
@@ -775,7 +768,8 @@ impl BybitHttpClient {
         client_order_id=None,
         venue_order_id=None,
         quantity=None,
-        price=None
+        price=None,
+        trigger_price=None
     ))]
     #[expect(clippy::too_many_arguments)]
     fn py_modify_order<'py>(
@@ -788,6 +782,7 @@ impl BybitHttpClient {
         venue_order_id: Option<VenueOrderId>,
         quantity: Option<Quantity>,
         price: Option<Price>,
+        trigger_price: Option<Price>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let client = self.clone();
 
@@ -801,6 +796,7 @@ impl BybitHttpClient {
                     venue_order_id,
                     quantity,
                     price,
+                    trigger_price,
                 )
                 .await
                 .map_err(to_pyvalue_err)?;
@@ -809,7 +805,9 @@ impl BybitHttpClient {
         })
     }
 
-    /// Cancel an order.
+    /// Cancels an order and returns its confirmed terminal status.
+    ///
+    /// Polls until the order closes, bounded by the configured HTTP timeout.
     ///
     /// # Errors
     ///
@@ -818,6 +816,7 @@ impl BybitHttpClient {
     /// - The request fails.
     /// - The order doesn't exist.
     /// - The API returns an error.
+    /// - Terminal status confirmation times out.
     #[pyo3(name = "cancel_order")]
     #[pyo3(signature = (account_id, product_type, instrument_id, client_order_id=None, venue_order_id=None))]
     fn py_cancel_order<'py>(
@@ -955,7 +954,7 @@ impl BybitHttpClient {
             let trades = client
                 .request_trades(product_type, instrument_id, limit)
                 .await
-                .map_err(to_pyvalue_err)?;
+                .map_err(|e| to_pyvalue_err(format_args!("{e:#}")))?;
 
             Python::attach(|py| {
                 let py_trades: PyResult<Vec<_>> = trades
@@ -1136,6 +1135,70 @@ impl BybitHttpClient {
         })
     }
 
+    /// Requests every entry of the unified account transaction log matching `params`, across all
+    /// pages.
+    ///
+    /// The log records wallet movements that fills do not carry, such as funding settlements and
+    /// transfers. Times are UNIX milliseconds. Without a start and end Bybit returns the last 24
+    /// hours; with one of them, the 24 hours from the start or up to the end; with both, the window
+    /// must not exceed 7 days. The limit is the page size (1 to 50), and every page is fetched.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if:
+    /// - The request fails.
+    /// - Parsing fails.
+    /// - The pagination cursor stops advancing or repeats.
+    ///
+    /// # References
+    ///
+    /// <https://bybit-exchange.github.io/docs/v5/account/transaction-log>
+    #[pyo3(name = "request_transaction_log")]
+    #[pyo3(signature = (account_type=None, product_type=None, currency=None, base_coin=None, transaction_type=None, start=None, end=None, limit=None))]
+    #[expect(clippy::too_many_arguments)]
+    fn py_request_transaction_log<'py>(
+        &self,
+        py: Python<'py>,
+        account_type: Option<BybitAccountType>,
+        product_type: Option<BybitProductType>,
+        currency: Option<String>,
+        base_coin: Option<String>,
+        transaction_type: Option<String>,
+        start: Option<i64>,
+        end: Option<i64>,
+        limit: Option<u32>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let client = self.clone();
+        let params = BybitTransactionLogParams {
+            account_type,
+            category: product_type,
+            currency,
+            base_coin,
+            transaction_type,
+            trans_sub_type: None,
+            start_time: start,
+            end_time: end,
+            limit,
+            cursor: None,
+        };
+
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let entries = client
+                .request_transaction_log(&params)
+                .await
+                .map_err(to_pyvalue_err)?;
+
+            Python::attach(|py| {
+                let py_entries: PyResult<Vec<_>> = entries
+                    .into_iter()
+                    .map(|entry| Py::new(py, entry))
+                    .collect();
+                let pylist = PyList::new(py, py_entries?)?.into_any().unbind();
+                Ok(pylist)
+            })
+        })
+    }
+
     /// Requests the current account state for the specified account type.
     ///
     /// # Errors
@@ -1166,14 +1229,14 @@ impl BybitHttpClient {
         })
     }
 
-    /// Request multiple order status reports.
-    ///
-    /// Orders for instruments not currently loaded in cache will be skipped.
+    /// Requests multiple order status reports.
     ///
     /// When `open_only` is true the realtime endpoint is queried for currently
     /// open orders and again for recently closed orders, so terminal reports
-    /// are included. The closed pass fetches the most recent page only and is
-    /// not constrained by `start` or `end`.
+    /// are included. The closed pass fetches the most recent page only.
+    ///
+    /// Terminal orders are filtered by `updatedTime` against `start` and `end`.
+    /// Open orders are returned regardless of age.
     ///
     /// # Errors
     ///
@@ -1181,6 +1244,7 @@ impl BybitHttpClient {
     /// - Credentials are missing.
     /// - The request fails.
     /// - The API returns an error.
+    /// - A returned order has no symbol, has no cached instrument, or cannot be parsed.
     #[pyo3(name = "request_order_status_reports")]
     #[pyo3(signature = (account_id, product_type, instrument_id=None, open_only=false, start=None, end=None, limit=None))]
     #[expect(clippy::too_many_arguments)]
@@ -1224,7 +1288,7 @@ impl BybitHttpClient {
 
     /// Fetches execution history (fills) for the account and returns a list of `FillReport`s.
     ///
-    /// Funding executions and executions for instruments not currently loaded in cache are skipped.
+    /// Funding executions are skipped.
     ///
     /// # Errors
     ///
@@ -1232,7 +1296,7 @@ impl BybitHttpClient {
     /// - The request fails.
     /// - The instrument ID is invalid.
     /// - Pagination cannot advance.
-    /// - A fill for a cached instrument cannot be parsed.
+    /// - A returned fill has no symbol, has no cached instrument, or cannot be parsed.
     ///
     /// # References
     ///
@@ -1272,7 +1336,7 @@ impl BybitHttpClient {
     /// Fetches position information for the account and returns a list of `PositionStatusReport`s.
     ///
     /// Derivative position reports fail as a set if any row cannot be resolved or parsed.
-    /// When SPOT position reports are enabled, an uncached instrument yields no report.
+    /// When SPOT position reports are enabled, the requested instrument must be cached.
     ///
     /// # Errors
     ///
@@ -1281,7 +1345,7 @@ impl BybitHttpClient {
     /// - The instrument ID is invalid.
     /// - Pagination cannot advance.
     /// - A derivative position row has no symbol.
-    /// - A derivative position's instrument is not cached.
+    /// - A derivative position's instrument, or the requested SPOT instrument, is not cached.
     /// - A derivative position row cannot be parsed.
     /// - SPOT position reports are enabled and no instrument is specified, because wallet balances
     ///   carry no pair identity.

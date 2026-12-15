@@ -35,8 +35,8 @@ use crate::{
     http::KrakenFuturesHttpClient,
 };
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl KrakenFuturesHttpClient {
     /// High-level HTTP client for the Kraken Futures REST API.
     ///
@@ -475,6 +475,7 @@ impl KrakenFuturesHttpClient {
     /// - The instrument is not found in cache.
     /// - The request fails.
     /// - The edit fails on the exchange.
+    /// - The response carries an invalid order ID.
     #[pyo3(name = "modify_order")]
     #[pyo3(signature = (instrument_id, client_order_id=None, venue_order_id=None, quantity=None, price=None, trigger_price=None))]
     #[expect(clippy::too_many_arguments)]
@@ -513,7 +514,7 @@ impl KrakenFuturesHttpClient {
     ///
     /// Returns an error if:
     /// - Credentials are missing.
-    /// - Neither client_order_id nor venue_order_id is provided.
+    /// - Neither `client_order_id` nor `venue_order_id` is provided.
     /// - The request fails.
     /// - The order cancellation is rejected.
     #[pyo3(name = "cancel_order")]

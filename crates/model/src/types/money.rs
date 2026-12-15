@@ -23,6 +23,8 @@
 //!
 //! Adding or subtracting two `Money` values requires matching effective fixed-point scales.
 //! These operations panic on a scale mismatch.
+//! An intermediate result can exceed the domain bounds if it fits the backing integer.
+//! Use [`Money::from_raw_checked`] to validate a completed result.
 //! Comparisons and hashes account for scale differences without rounding.
 //!
 //! | Operation         | Result    | Notes                             |
@@ -92,17 +94,11 @@ use crate::{
     },
 };
 
-// -----------------------------------------------------------------------------
-// MoneyRaw
-// -----------------------------------------------------------------------------
-
 #[cfg(feature = "high-precision")]
 pub type MoneyRaw = i128;
 
 #[cfg(not(feature = "high-precision"))]
 pub type MoneyRaw = i64;
-
-// -----------------------------------------------------------------------------
 
 /// The maximum raw money integer value.
 ///
@@ -128,10 +124,6 @@ pub static MONEY_RAW_MAX: MoneyRaw = (MONEY_MAX as MoneyRaw) * (FIXED_SCALAR as 
 #[allow(unsafe_code)]
 pub static MONEY_RAW_MIN: MoneyRaw = (MONEY_MIN as MoneyRaw) * (FIXED_SCALAR as MoneyRaw);
 
-// -----------------------------------------------------------------------------
-// MONEY_MAX
-// -----------------------------------------------------------------------------
-
 #[cfg(feature = "high-precision")]
 /// The maximum valid money amount that can be represented.
 pub const MONEY_MAX: f64 = 17_014_118_346_046.0;
@@ -140,10 +132,6 @@ pub const MONEY_MAX: f64 = 17_014_118_346_046.0;
 /// The maximum valid money amount that can be represented.
 pub const MONEY_MAX: f64 = 9_223_372_036.0;
 
-// -----------------------------------------------------------------------------
-// MONEY_MIN
-// -----------------------------------------------------------------------------
-
 #[cfg(feature = "high-precision")]
 /// The minimum valid money amount that can be represented.
 pub const MONEY_MIN: f64 = -17_014_118_346_046.0;
@@ -151,8 +139,6 @@ pub const MONEY_MIN: f64 = -17_014_118_346_046.0;
 #[cfg(not(feature = "high-precision"))]
 /// The minimum valid money amount that can be represented.
 pub const MONEY_MIN: f64 = -9_223_372_036.0;
-
-// -----------------------------------------------------------------------------
 
 /// Represents an amount of money in a specified currency denomination.
 ///
@@ -269,7 +255,6 @@ impl Money {
     #[must_use]
     pub fn from_mantissa_exponent(mantissa: i64, exponent: i8, currency: Currency) -> Self {
         check_fixed_precision(currency.precision).expect_display(FAILED);
-
         if mantissa == 0 {
             return Self { raw: 0, currency };
         }
@@ -709,7 +694,6 @@ impl Money {
         check_fixed_precision(currency.precision)?;
         let source_precision = source_precision.max(FIXED_PRECISION);
         let target_precision = currency.precision.max(FIXED_PRECISION);
-
         let raw = match source_precision.cmp(&target_precision) {
             Ordering::Less => {
                 let scale = 10_i128.pow(u32::from(target_precision - source_precision));
@@ -846,6 +830,7 @@ impl Ord for Money {
 
 impl Neg for Money {
     type Output = Self;
+
     fn neg(self) -> Self::Output {
         Self {
             raw: -self.raw,
@@ -856,6 +841,7 @@ impl Neg for Money {
 
 impl Add for Money {
     type Output = Self;
+
     fn add(self, rhs: Self) -> Self::Output {
         assert_eq!(
             self.currency, rhs.currency,
@@ -866,6 +852,7 @@ impl Add for Money {
             raw_scales_match(self.currency.precision, rhs.currency.precision),
             "Cannot add `Money` values with mismatched decimal scales"
         );
+
         Self {
             raw: self
                 .raw
@@ -878,6 +865,7 @@ impl Add for Money {
 
 impl Sub for Money {
     type Output = Self;
+
     fn sub(self, rhs: Self) -> Self::Output {
         assert_eq!(
             self.currency, rhs.currency,
@@ -888,6 +876,7 @@ impl Sub for Money {
             raw_scales_match(self.currency.precision, rhs.currency.precision),
             "Cannot subtract `Money` values with mismatched decimal scales"
         );
+
         Self {
             raw: self
                 .raw
@@ -900,6 +889,7 @@ impl Sub for Money {
 
 impl Add<Decimal> for Money {
     type Output = Decimal;
+
     fn add(self, rhs: Decimal) -> Self::Output {
         self.as_decimal() + rhs
     }
@@ -907,6 +897,7 @@ impl Add<Decimal> for Money {
 
 impl Sub<Decimal> for Money {
     type Output = Decimal;
+
     fn sub(self, rhs: Decimal) -> Self::Output {
         self.as_decimal() - rhs
     }
@@ -914,6 +905,7 @@ impl Sub<Decimal> for Money {
 
 impl Mul<Decimal> for Money {
     type Output = Decimal;
+
     fn mul(self, rhs: Decimal) -> Self::Output {
         self.as_decimal() * rhs
     }
@@ -921,6 +913,7 @@ impl Mul<Decimal> for Money {
 
 impl Div<Decimal> for Money {
     type Output = Decimal;
+
     fn div(self, rhs: Decimal) -> Self::Output {
         self.as_decimal() / rhs
     }
@@ -928,6 +921,7 @@ impl Div<Decimal> for Money {
 
 impl Add<f64> for Money {
     type Output = f64;
+
     fn add(self, rhs: f64) -> Self::Output {
         self.as_f64() + rhs
     }
@@ -935,6 +929,7 @@ impl Add<f64> for Money {
 
 impl Sub<f64> for Money {
     type Output = f64;
+
     fn sub(self, rhs: f64) -> Self::Output {
         self.as_f64() - rhs
     }
@@ -942,6 +937,7 @@ impl Sub<f64> for Money {
 
 impl Mul<f64> for Money {
     type Output = f64;
+
     fn mul(self, rhs: f64) -> Self::Output {
         self.as_f64() * rhs
     }
@@ -949,6 +945,7 @@ impl Mul<f64> for Money {
 
 impl Div<f64> for Money {
     type Output = f64;
+
     fn div(self, rhs: f64) -> Self::Output {
         self.as_f64() / rhs
     }
@@ -1001,17 +998,63 @@ pub fn check_positive_money(value: Money, param: &str) -> CorrectnessResult<()> 
             type_name: "`Money`",
         });
     }
+
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
+    use std::mem::{align_of, offset_of, size_of};
+
     use nautilus_core::{approx_eq, correctness::CorrectnessError};
     use rstest::rstest;
     use rust_decimal_macros::dec;
+    use ustr::Ustr;
 
     use super::*;
     use crate::enums::CurrencyType;
+
+    #[repr(C)]
+    struct LegacyCurrency {
+        code: Ustr,
+        precision: u8,
+        iso4217: u16,
+        name: Ustr,
+        currency_type: CurrencyType,
+    }
+
+    #[repr(C)]
+    struct LegacyMoney {
+        raw: MoneyRaw,
+        currency: LegacyCurrency,
+    }
+
+    #[rstest]
+    fn test_native_layout_matches_legacy() {
+        assert_eq!(size_of::<Currency>(), size_of::<LegacyCurrency>());
+        assert_eq!(align_of::<Currency>(), align_of::<LegacyCurrency>());
+        assert_eq!(offset_of!(Currency, code), offset_of!(LegacyCurrency, code));
+        assert_eq!(
+            offset_of!(Currency, precision),
+            offset_of!(LegacyCurrency, precision)
+        );
+        assert_eq!(
+            offset_of!(Currency, iso4217),
+            offset_of!(LegacyCurrency, iso4217)
+        );
+        assert_eq!(offset_of!(Currency, name), offset_of!(LegacyCurrency, name));
+        assert_eq!(
+            offset_of!(Currency, currency_type),
+            offset_of!(LegacyCurrency, currency_type)
+        );
+        assert_eq!(size_of::<Money>(), size_of::<LegacyMoney>());
+        assert_eq!(align_of::<Money>(), align_of::<LegacyMoney>());
+        assert_eq!(offset_of!(Money, raw), offset_of!(LegacyMoney, raw));
+        assert_eq!(
+            offset_of!(Money, currency),
+            offset_of!(LegacyMoney, currency)
+        );
+    }
 
     #[rstest]
     #[case(dec!(1.0001), "1.0001 USD")]
@@ -1033,6 +1076,7 @@ mod tests {
         assert_eq!(money.currency.precision, 2);
         assert_eq!(money.as_decimal(), amount);
         assert_eq!(text, expected);
+        assert_eq!(json, serde_json::to_vec(expected).unwrap());
         assert_eq!(
             format!("{money:?}"),
             format!(
@@ -1042,6 +1086,8 @@ mod tests {
         );
         assert_eq!(from_text, money);
         assert_eq!(from_json, money);
+        assert_eq!(from_json.currency.precision, 2);
+        assert_eq!(from_json.currency.name, money.currency.name);
         assert_eq!(from_msgpack, money);
     }
 
@@ -1049,8 +1095,13 @@ mod tests {
     fn test_exact_money_arithmetic() {
         let balance = Money::from_decimal_exact(dec!(1.0001), Currency::USD()).unwrap();
         let fee = Money::from_decimal_exact(dec!(0.000001), Currency::USD()).unwrap();
+        let sum = balance + fee;
+        let json = serde_json::to_string(&sum).unwrap();
+        let restored: Money = serde_json::from_str(&json).unwrap();
 
-        assert_eq!((balance + fee).as_decimal(), dec!(1.000101));
+        assert_eq!(sum.as_decimal(), dec!(1.000101));
+        assert_eq!(json, "\"1.000101 USD\"");
+        assert_eq!(restored, sum);
         assert_eq!((balance - fee).as_decimal(), dec!(1.000099));
         assert_eq!((-fee).as_decimal(), dec!(-0.000001));
         assert_eq!((fee * dec!(3)), dec!(0.000003));
@@ -1249,6 +1300,7 @@ mod tests {
         let same_code = Currency::new("TST", 8, 2, "Test crypto", CurrencyType::Crypto);
         let other_code = Currency::new("TSU", 2, 1, "Other fiat", CurrencyType::Fiat);
         let money = Money::from_raw(1, currency);
+
         let cases = [
             (Money::from_raw(1, same_code), true),
             (Money::from_raw(2, same_code), false),
@@ -1264,7 +1316,7 @@ mod tests {
     #[rstest]
     fn test_from_quantity_rejects_noncanonical_raw() {
         let precision = FIXED_PRECISION - 1;
-        let quantity = Quantity::from_raw(1, precision);
+        let quantity = Quantity { raw: 1, precision };
         let currency = Currency::new("TOKEN", FIXED_PRECISION, 0, "Token", CurrencyType::Crypto);
         let result = Money::from_quantity(quantity, currency);
 
@@ -1317,6 +1369,7 @@ mod tests {
             "Exact token",
             CurrencyType::Crypto,
         );
+
         Currency::register(currency, true).unwrap();
         let amount = dec!(0.000000000000000001);
         let text = "0.000000000000000001 EXACT18";
@@ -1356,6 +1409,7 @@ mod tests {
             "Wei exact",
             crate::enums::CurrencyType::Crypto,
         );
+
         Currency::register(currency, true).unwrap();
         let money = Money::from_raw(80_000_000_000_000_000_250_000_000_000_i128, currency);
 
@@ -1397,7 +1451,9 @@ mod tests {
             "Test fixed precision",
             CurrencyType::Crypto,
         );
+
         let money = Money::from_raw(MONEY_RAW_MAX, currency);
+
         let expected = if cfg!(feature = "high-precision") {
             "Money(17014118346046.0000000000000000, TST)"
         } else {
@@ -1429,6 +1485,7 @@ mod tests {
         #[case] expected_display: &str,
     ) {
         use crate::enums::CurrencyType;
+
         let currency = Currency::new(
             currency_code,
             precision,
@@ -1436,6 +1493,7 @@ mod tests {
             currency_code,
             CurrencyType::Fiat,
         );
+
         let money = Money::new(value, currency);
 
         assert_eq!(format!("{money:?}"), expected_debug);
@@ -1466,6 +1524,7 @@ mod tests {
         #[case] expected_display: &str,
     ) {
         use crate::enums::CurrencyType;
+
         let currency = Currency::new(
             currency_code,
             precision,
@@ -1473,6 +1532,7 @@ mod tests {
             currency_code,
             CurrencyType::Crypto,
         );
+
         let money = Money::from_raw(raw_value, currency);
 
         assert_eq!(format!("{money:?}"), expected_debug);
@@ -1613,6 +1673,21 @@ mod tests {
         let result = money1 - money2;
         assert!(approx_eq!(f64, result.as_f64(), 750.0, epsilon = 1e-9));
         assert_eq!(result.currency, usd);
+    }
+
+    #[rstest]
+    fn test_arithmetic_allows_raw_intermediates() {
+        let usd = Currency::USD();
+        let one_unit = Money::from_raw(1, usd);
+        let max = Money::from_raw(MONEY_RAW_MAX, usd);
+        let min = Money::from_raw(MONEY_RAW_MIN, usd);
+        let above_max = max + one_unit;
+        let below_min = min - one_unit;
+
+        assert_eq!(above_max.raw(), MONEY_RAW_MAX + 1);
+        assert_eq!(below_min.raw(), MONEY_RAW_MIN - 1);
+        assert_eq!(above_max - one_unit, max);
+        assert_eq!(below_min + one_unit, min);
     }
 
     #[rstest]
@@ -2003,10 +2078,17 @@ mod tests {
     }
 
     #[rstest]
-    fn test_money_from_raw_checked_valid() {
+    #[case(0)]
+    #[case(1)]
+    #[case(-1)]
+    #[case(MONEY_RAW_MAX)]
+    #[case(MONEY_RAW_MIN)]
+    #[case(123_450_000_000)]
+    fn test_money_from_raw_checked(#[case] raw: MoneyRaw) {
         let usd = Currency::USD();
-        let money = Money::from_raw_checked(123_450_000_000, usd).unwrap();
-        assert_eq!(money.currency, usd);
+        let money = Money::from_raw_checked(raw, usd).unwrap();
+
+        assert_eq!((money.raw(), money.currency), (raw, usd));
     }
 
     #[rstest]
@@ -2120,10 +2202,6 @@ mod tests {
     #[case(42.0, true, "positive value")]
     #[case(0.0, false, "zero value")]
     #[case( -13.5,  false, "negative value")]
-    #[expect(
-        clippy::used_underscore_binding,
-        reason = "rstest case name documents the parameterized input"
-    )]
     fn test_check_positive_money(
         #[case] amount: f64,
         #[case] should_succeed: bool,
@@ -2161,6 +2239,89 @@ mod tests {
             error.to_string(),
             "invalid `Money` for 'money' not positive, was 0.00 USD"
         );
+    }
+
+    #[rstest]
+    #[case(-1, true)]
+    #[case(0, false)]
+    #[case(1, false)]
+    fn test_money_sign_and_abs_for_raw_units(#[case] raw: MoneyRaw, #[case] negative: bool) {
+        let usd = Currency::USD();
+        let money = Money::from_raw(raw, usd);
+        let absolute = money.abs();
+
+        assert_eq!(money.is_negative(), negative);
+        assert_eq!((absolute.raw(), absolute.currency), (raw.abs(), usd));
+    }
+
+    #[cfg(feature = "defi")]
+    #[rstest]
+    #[case(0, 16, 18, 0)]
+    #[case(11_000_000_000_000_000, 16, 18, 1_100_000_000_000_000_000)]
+    #[case(1_100_000_000_000_000_000, 18, 16, 11_000_000_000_000_000)]
+    #[case(1_100_000_000_000_000_001, 18, 18, 1_100_000_000_000_000_001)]
+    #[case(
+        100_000_000_000_000_000_000_000_000_001,
+        18,
+        18,
+        100_000_000_000_000_000_000_000_000_001
+    )]
+    fn test_scale_money_from_quantity_exact(
+        #[case] raw: u128,
+        #[case] source_precision: u8,
+        #[case] target_precision: u8,
+        #[case] expected: i128,
+    ) {
+        let currency = Currency::new("TOKEN", target_precision, 0, "Token", CurrencyType::Crypto);
+        let quantity = Quantity::from_raw(raw, source_precision);
+        let money = Money::from_quantity(quantity, currency).unwrap();
+
+        assert_eq!((money.raw(), money.currency), (expected, currency));
+        assert_eq!(money.currency.precision, target_precision);
+    }
+
+    #[cfg(feature = "defi")]
+    #[rstest]
+    #[case(1, 18, 16, "quantity for TOKEN loses precision when decreasing raw scale".to_string())]
+    #[case(crate::types::quantity::QUANTITY_UNDEF, 0, 18, "quantity was undefined".to_string())]
+    #[case((MONEY_RAW_MAX / 100 + 1) as u128, 16, 18, format!(
+        "`raw` value {} exceeded bounds [{}, {MONEY_RAW_MAX}] for Money",
+        (MONEY_RAW_MAX / 100 + 1) * 100, -MONEY_RAW_MAX
+    ))]
+    fn test_scale_money_from_quantity_rejects_invalid_conversion(
+        #[case] raw: u128,
+        #[case] source_precision: u8,
+        #[case] target_precision: u8,
+        #[case] expected: String,
+    ) {
+        let currency = Currency::new("TOKEN", target_precision, 0, "Token", CurrencyType::Crypto);
+        let quantity = Quantity::from_raw(raw, source_precision);
+        let error = Money::from_quantity(quantity, currency).unwrap_err();
+
+        assert_eq!(error.to_string(), expected);
+    }
+
+    #[cfg(feature = "defi")]
+    #[rstest]
+    #[case(16, 17)]
+    #[case(16, 18)]
+    #[case(17, 16)]
+    #[case(17, 18)]
+    #[case(18, 16)]
+    #[case(18, 17)]
+    #[should_panic(expected = "mismatched decimal scales")]
+    fn test_scale_money_arithmetic_rejects_mismatch(
+        #[case] lhs_precision: u8,
+        #[case] rhs_precision: u8,
+        #[values(false, true)] subtract: bool,
+    ) {
+        let lhs_raw = 10_i128.pow(u32::from(lhs_precision));
+        let rhs_raw = 10_i128.pow(u32::from(rhs_precision));
+        let lhs_currency = Currency::new("SCALE", lhs_precision, 0, "Scale", CurrencyType::Crypto);
+        let rhs_currency = Currency::new("SCALE", rhs_precision, 0, "Scale", CurrencyType::Crypto);
+        let lhs = Money::from_raw(lhs_raw, lhs_currency);
+        let rhs = Money::from_raw(rhs_raw, rhs_currency);
+        let _ = if subtract { lhs - rhs } else { lhs + rhs };
     }
 }
 
@@ -2288,8 +2449,8 @@ mod property_tests {
             }
         }
 
-        /// Property: checked_add agrees with raw checked_add when result is in bounds and
-        /// currencies match; returns None when out of bounds.
+        /// Property: `checked_add` agrees with raw `checked_add` when the result is in bounds
+        /// and currencies match. It returns `None` when the result is out of bounds.
         #[rstest]
         fn prop_money_checked_add_matches_spec(
             raw1 in MONEY_RAW_MIN..=MONEY_RAW_MAX,
@@ -2305,8 +2466,8 @@ mod property_tests {
             prop_assert_eq!(m1.checked_add(m2), expected);
         }
 
-        /// Property: checked_sub agrees with raw checked_sub when result is in bounds and
-        /// currencies match; returns None when out of bounds.
+        /// Property: `checked_sub` agrees with raw `checked_sub` when the result is in bounds
+        /// and currencies match. It returns `None` when the result is out of bounds.
         #[rstest]
         fn prop_money_checked_sub_matches_spec(
             raw1 in MONEY_RAW_MIN..=MONEY_RAW_MAX,

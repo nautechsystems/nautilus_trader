@@ -33,7 +33,10 @@ use std::{fmt::Debug, num::NonZeroU32, time::Duration};
 use nautilus_core::string::secret::REDACTED;
 use serde::{Deserialize, Serialize};
 
-use crate::error::{NetworkConfigError, NetworkConfigResult};
+use crate::{
+    backoff::BACKOFF_FACTOR_RANGE,
+    error::{NetworkConfigError, NetworkConfigResult},
+};
 
 /// WebSocket transport backend selection.
 ///
@@ -50,16 +53,16 @@ use crate::error::{NetworkConfigError, NetworkConfigResult};
 #[serde(rename_all = "snake_case")]
 #[cfg_attr(
     feature = "python",
+    pyo3_stub_gen::derive::gen_stub_pyclass_enum(module = "nautilus_trader.network")
+)]
+#[cfg_attr(
+    feature = "python",
     pyo3::pyclass(
         module = "nautilus_trader.network",
         eq,
         from_py_object,
         rename_all = "SCREAMING_SNAKE_CASE"
     )
-)]
-#[cfg_attr(
-    feature = "python",
-    pyo3_stub_gen::derive::gen_stub_pyclass_enum(module = "nautilus_trader.network")
 )]
 #[allow(
     clippy::unsafe_derive_deserialize,
@@ -129,7 +132,7 @@ pub struct WebSocketConfig {
     /// Bounds three things: the initial connection attempt, each reconnect attempt, and how long a
     /// send waits for the client to become active again. A short value therefore makes sends give
     /// up early during a reconnect as well as failing a connection attempt faster; keep it above
-    /// the reconnect backoff.
+    /// the reconnect backoff. The client has no separate send-wait timeout.
     ///
     /// Only applies to handler mode and must be non-zero when set. Stream mode ignores this field
     /// and bounds its connection attempt at 10 seconds.
@@ -160,8 +163,9 @@ pub struct WebSocketConfig {
     /// Only applies to handler mode. Stream mode ignores this field.
     ///
     /// - `None`: Unlimited reconnection attempts (default, recommended for production).
-    /// - `Some(n)`: Transitions to CLOSED once `n` consecutive reconnect attempts have either
-    ///   failed or established connections active for less than 10 seconds.
+    /// - `Some(0)`: Disables reconnection; any reconnect trigger closes the client.
+    /// - `Some(n)` for `n > 0`: Transitions to CLOSED once `n` consecutive reconnect attempts have
+    ///   either failed or established connections active for less than 10 seconds.
     #[serde(default)]
     pub reconnect_max_attempts: Option<u32>,
     /// The dead-peer timeout (seconds) for the read task.
@@ -171,7 +175,8 @@ pub struct WebSocketConfig {
     ///
     /// When set, the read task stops and triggers reconnection if no inbound frame of any kind
     /// arrives within this duration. Ping and Pong both refresh it, so this detects a peer that has
-    /// gone silent rather than one whose feed is merely quiet. Set it above
+    /// gone silent rather than one whose feed is merely quiet. Continuation frames refresh it
+    /// before their message is complete. Set it above
     /// [`Self::heartbeat_interval_secs`] so a healthy connection cannot trip it; three intervals is
     /// the usual choice, tolerating two lost replies.
     ///
@@ -294,10 +299,16 @@ impl WebSocketConfig {
     ///
     /// # Errors
     ///
-    /// Returns an error if `url` is empty, the heartbeat interval, a reconnection timing field, or
-    /// an inbound size limit is not positive, `reconnect_backoff_factor` is outside `[1.0, 100.0]`,
-    /// `reconnect_delay_initial_ms` exceeds `reconnect_delay_max_ms`, or `writer_capacity` is
-    /// outside `[1, Semaphore::MAX_PERMITS]`.
+    /// Returns an error if:
+    /// - The URL is empty or whitespace.
+    /// - The `writer_capacity` is outside `[1, Semaphore::MAX_PERMITS]`.
+    /// - Any of `heartbeat_interval_secs`, `connect_timeout_ms`, `heartbeat_timeout_secs`,
+    ///   `idle_timeout_ms`, `reconnect_delay_initial_ms`, `reconnect_delay_max_ms`,
+    ///   `max_message_size_bytes`, or `max_frame_size_bytes` is zero.
+    /// - Both heartbeat values are set and `heartbeat_timeout_secs` does not exceed
+    ///   `heartbeat_interval_secs`.
+    /// - The `reconnect_backoff_factor` is outside `[1.0, 100.0]`.
+    /// - The `reconnect_delay_initial_ms` exceeds `reconnect_delay_max_ms`.
     pub fn validate(&self) -> NetworkConfigResult<()> {
         let mut errors = Vec::new();
         if let Err(e) = crate::writer::validate_capacity(self.writer_capacity) {
@@ -368,11 +379,15 @@ impl WebSocketConfig {
         }
 
         if let Some(factor) = self.reconnect_backoff_factor
-            && !(1.0..=100.0).contains(&factor)
+            && !BACKOFF_FACTOR_RANGE.contains(&factor)
         {
             errors.push(NetworkConfigError::invalid(
                 "reconnect_backoff_factor",
-                format!("must be in range [1.0, 100.0], was {factor}"),
+                format!(
+                    "must be in range [{:?}, {:?}], was {factor}",
+                    BACKOFF_FACTOR_RANGE.start(),
+                    BACKOFF_FACTOR_RANGE.end()
+                ),
             ));
         }
 
@@ -420,8 +435,8 @@ impl WebSocketConfig {
 pub struct InitialConnectRetryPolicy {
     /// Maximum number of connection attempts, including the first attempt.
     ///
-    /// This is an upper bound rather than a promise: a failure classified as permanent returns
-    /// before the bound is reached.
+    /// A value of 1 disables retries. This is an upper bound rather than a promise: a failure
+    /// classified as permanent returns before the bound is reached.
     pub max_attempts: NonZeroU32,
     /// Delay before the second connection attempt.
     pub delay_initial: Duration,
@@ -539,9 +554,12 @@ mod tests {
             .validate()
             .expect_err("invalid backoff factor should be rejected");
 
-        assert!(
-            matches!(err, NetworkConfigError::Invalid { field, .. } if field == "reconnect_backoff_factor")
-        );
+        assert!(matches!(
+            err,
+            NetworkConfigError::Invalid { field, reason }
+                if field == "reconnect_backoff_factor"
+                    && reason == format!("must be in range [1.0, 100.0], was {factor}")
+        ));
     }
 
     #[rstest]

@@ -228,7 +228,7 @@ fn run_staging_worker(
             }
             StagingMessage::Seal(reply) => {
                 let result = writer
-                    .seal()
+                    .seal_for_promotion()
                     .map(|()| sealed_rx.try_iter().collect())
                     .map_err(|e| e.to_string());
                 let _ = reply.send(StagingReply::SealedPaths(result));
@@ -348,6 +348,10 @@ impl<B> StagedFeatherWriter<B>
 where
     B: StagedPromotionBackend,
 {
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the arguments configure one run's staging writer"
+    )]
     pub(crate) fn new(
         storage: StorageBackend,
         source: &FeatherSessionSource,
@@ -356,6 +360,7 @@ where
         included_types: Option<HashSet<CatalogDataType>>,
         flush_interval_ms: Option<u64>,
         record_filter: Option<WriterRecordFilter>,
+        hold_newest: bool,
     ) -> anyhow::Result<Self> {
         let directory = local_writer_directory(&storage.original_uri)?;
         recover_partial_feather_files(&directory);
@@ -369,7 +374,8 @@ where
             included_types,
             flush_interval_ms,
         )
-        .with_record_filter(record_filter);
+        .with_record_filter(record_filter)
+        .with_hold_newest(hold_newest);
         let last_promotion_ns = clock.timestamp_ns();
 
         let (error_tx, pending_errors) = mpsc::channel();
@@ -455,13 +461,16 @@ where
         Ok(())
     }
 
-    pub(crate) fn prepare_promotion(
+    pub(crate) fn prepare_promotion<F>(
         &self,
-        backend: B,
+        backend: F,
         source: FeatherSessionSource,
         use_ts_event_for_ts_init: bool,
         delete_feather_after_commit: bool,
-    ) -> anyhow::Result<Option<PromotionWork<B>>> {
+    ) -> anyhow::Result<Option<PromotionWork<B>>>
+    where
+        F: FnOnce() -> anyhow::Result<B>,
+    {
         let schedule = self.promotion_driver.schedule();
         let files = prepare_promotion_paths(
             &self.staging.client,
@@ -473,6 +482,9 @@ where
         if files.is_empty() {
             return Ok(None);
         }
+
+        // Built only for files to promote, so an empty promotion never opens the catalog
+        let backend = backend().inspect_err(|_| self.promotion_driver.unschedule(&files))?;
 
         Ok(Some(
             backend
@@ -747,6 +759,14 @@ mod tests {
         fn delete_file(&mut self, _source: &Self::Source, _file: &str) -> anyhow::Result<()> {
             unreachable!("tests keep promoted files")
         }
+
+        fn set_aside_file(
+            &mut self,
+            _source: &Self::Source,
+            _file: &str,
+        ) -> anyhow::Result<String> {
+            unreachable!("tests refuse no files")
+        }
     }
 
     impl StagedPromotionBackend for RecordingBackend {}
@@ -772,6 +792,7 @@ mod tests {
             None,
             Some(0),
             None,
+            true,
         )
         .unwrap();
         let listing_source = source.clone();
@@ -801,6 +822,9 @@ mod tests {
             )
             .unwrap();
         let mut promoted = Vec::new();
+
+        // Each write rotates the previous quote's file, the newest staying staged
+        writer.write_data(Data::Quote(quote_at(0))).unwrap();
 
         for timestamp in 1..=32 {
             writer.write_data(Data::Quote(quote_at(timestamp))).unwrap();
@@ -909,17 +933,20 @@ mod tests {
             None,
             Some(0),
             None,
+            true,
         )
         .unwrap();
         let (files_tx, files_rx) = mpsc::channel();
         writer.write_data(Data::Quote(quote_at(1))).unwrap();
         writer.write_data(Data::Quote(quote_at(2))).unwrap();
+        writer.write_data(Data::Quote(quote_at(3))).unwrap();
         let backend = RecordingBackend {
             files: files_tx,
             fail: true,
         };
+
         let work = writer
-            .prepare_promotion(backend.clone(), source.clone(), false, false)
+            .prepare_promotion(|| Ok(backend.clone()), source.clone(), false, false)
             .unwrap()
             .unwrap();
         let files = work.files().to_vec();
@@ -932,7 +959,7 @@ mod tests {
         for _ in 0..32 {
             assert!(
                 writer
-                    .prepare_promotion(backend.clone(), source.clone(), false, false)
+                    .prepare_promotion(|| Ok(backend.clone()), source.clone(), false, false)
                     .unwrap()
                     .is_none()
             );
@@ -943,15 +970,16 @@ mod tests {
             fail: false,
             ..backend
         };
+
         let work = writer
-            .prepare_promotion(backend.clone(), source.clone(), false, false)
+            .prepare_promotion(|| Ok(backend.clone()), source.clone(), false, false)
             .unwrap()
             .unwrap();
         assert_eq!(work.files(), &files[..1]);
         assert_eq!(writer.finalize_promotion(work.execute()).unwrap().len(), 1);
         assert!(
             writer
-                .prepare_promotion(backend, source, false, false)
+                .prepare_promotion(|| Ok(backend), source, false, false)
                 .unwrap()
                 .is_none()
         );
@@ -959,6 +987,100 @@ mod tests {
             files_rx.try_iter().collect::<Vec<_>>(),
             vec![files[0].clone(), files[1].clone(), files[0].clone()]
         );
+    }
+
+    #[rstest]
+    fn empty_promotion_does_not_build_backend() {
+        let directory = TempDir::new().unwrap();
+        let root =
+            create_storage_backend_from_path(directory.path().to_str().unwrap(), None).unwrap();
+        let source = FeatherSessionSource::new(root, Environment::Backtest, "run-empty");
+        let storage = create_storage_backend_from_path(
+            directory
+                .path()
+                .join("backtest/run-empty")
+                .to_str()
+                .unwrap(),
+            None,
+        )
+        .unwrap();
+        let writer = StagedFeatherWriter::<RecordingBackend>::new(
+            storage,
+            &source,
+            WriterClock::Test(Arc::new(AtomicU64::new(0))),
+            RotationConfig::NoRotation,
+            None,
+            None,
+            None,
+            true,
+        )
+        .unwrap();
+
+        let work = writer
+            .prepare_promotion(
+                || anyhow::bail!("backend built without files"),
+                source,
+                false,
+                false,
+            )
+            .unwrap();
+
+        assert!(work.is_none());
+    }
+
+    #[rstest]
+    fn failed_backend_build_releases_scheduled_paths() {
+        let directory = TempDir::new().unwrap();
+        let root =
+            create_storage_backend_from_path(directory.path().to_str().unwrap(), None).unwrap();
+        let source = FeatherSessionSource::new(root, Environment::Backtest, "run-factory");
+        let storage = create_storage_backend_from_path(
+            directory
+                .path()
+                .join("backtest/run-factory")
+                .to_str()
+                .unwrap(),
+            None,
+        )
+        .unwrap();
+        let writer = StagedFeatherWriter::<RecordingBackend>::new(
+            storage,
+            &source,
+            WriterClock::Test(Arc::new(AtomicU64::new(0))),
+            RotationConfig::NoRotation,
+            None,
+            Some(0),
+            None,
+            true,
+        )
+        .unwrap();
+        writer.write_data(Data::Quote(quote_at(1))).unwrap();
+        writer.write_data(Data::Quote(quote_at(2))).unwrap();
+
+        let error = writer
+            .prepare_promotion(
+                || anyhow::bail!("backend factory failed"),
+                source.clone(),
+                false,
+                false,
+            )
+            .err()
+            .unwrap();
+
+        let (files_tx, _files_rx) = mpsc::channel();
+
+        let backend = RecordingBackend {
+            files: files_tx,
+            fail: false,
+        };
+
+        let work = writer
+            .prepare_promotion(|| Ok(backend), source, false, false)
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(error.to_string(), "backend factory failed");
+        assert_eq!(work.files().len(), 1);
     }
 
     #[rstest]
@@ -980,6 +1102,7 @@ mod tests {
             .write_any(Box::new(FeatherWriter::seal))
             .unwrap();
         worker.client.write_data(Data::Quote(quote_at(2))).unwrap();
+        worker.client.write_data(Data::Quote(quote_at(3))).unwrap();
         std::fs::remove_file(directory.path().join("quotes/quotes_0-1.feather.partial")).unwrap();
 
         assert_eq!(

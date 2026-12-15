@@ -269,7 +269,7 @@ impl TxBroadcaster {
     ///
     /// Benign cancel errors are treated as success (the cancel is already handled):
     /// - code=19: Transaction already in mempool cache (duplicate tx)
-    /// - code=9: Cancel already exists in memclob with >= GoodTilBlock
+    /// - code=9: Cancel already exists in memclob with >= `GoodTilBlock`
     /// - code=3006: Order to cancel does not exist (already filled/expired/cancelled)
     ///
     /// # Errors

@@ -32,6 +32,7 @@ use futures_util::{SinkExt, StreamExt};
 use nautilus_network::{
     Message as NetworkMessage, RECONNECTED,
     error::SendError,
+    mode::ConnectionMode,
     ratelimiter::RateLimiter,
     websocket::{
         AuthTracker, MessageHandler, TransportBackend, WebSocketClient, WebSocketConfig,
@@ -40,7 +41,16 @@ use nautilus_network::{
 };
 use parking_lot::Mutex;
 use rstest::{fixture, rstest};
-use tokio_tungstenite::{accept_async, tungstenite::Message};
+use tokio_tungstenite::{
+    accept_async,
+    tungstenite::{
+        Message,
+        protocol::frame::{
+            Frame,
+            coding::{Data, OpCode},
+        },
+    },
+};
 use turmoil::net;
 
 use crate::common::turmoil::{
@@ -51,39 +61,39 @@ use crate::common::turmoil::{
 // 2-second budget in simulated time, covering reconnect timings across these tests.
 const POLL_ITERS: u32 = 200;
 const POLL_STEP: Duration = Duration::from_millis(10);
-const BASIC_CONNECT_SEED: u64 = 0x57EB_0001;
-const RECONNECTION_SEED: u64 = 0x57EB_0002;
-const NETWORK_PARTITION_SEED: u64 = 0x57EB_0003;
-const DISCONNECT_DURING_RECONNECT_SEED: u64 = 0x57EB_0004;
-const DISCONNECT_DURING_BACKOFF_SEED: u64 = 0x57EB_0005;
-const PROXY_REJECTION_SEED: u64 = 0x57EB_0006;
-const CONNECTION_EPOCH_RECONNECTION_SEED: u64 = 0x57EB_0007;
-const QUEUED_WRITE_DROP_SEED: u64 = 0x57EB_2001;
-const RECONNECT_ACTIVE_DROP_SEED: u64 = 0x57EB_2002;
-const ALTERNATING_TEXT_BINARY_SEED: u64 = 0x57EB_2003;
-const HANDSHAKE_DROP_SEED: u64 = 0x57EB_3001;
-const FIRST_READ_TASK_DROP_SEED: u64 = 0x57EB_3002;
-const PARTITION_DURING_RECONNECT_SEED: u64 = 0x57EB_3003;
-const PARTITION_DURING_BACKOFF_SEED: u64 = 0x57EB_3004;
-const SILENT_UNTIL_IDLE_TIMEOUT_SEED: u64 = 0x57EB_3005;
-const NO_READ_BACKPRESSURE_SEED: u64 = 0x57EB_3006;
-const DISCONNECT_WHILE_SEND_WAITS_FOR_RECONNECT_SEED: u64 = 0x57EB_3007;
-const DISCONNECT_WHILE_WAITING_FOR_AUTH_SEED: u64 = 0x57EB_3008;
-const MAX_RECONNECT_ATTEMPTS_WHILE_WAITING_FOR_AUTH_SEED: u64 = 0x57EB_3009;
-const STREAM_NOTIFY_CLOSED_WHILE_WAITING_FOR_AUTH_SEED: u64 = 0x57EB_300A;
-const STREAM_DEAD_WRITE_WHILE_WAITING_FOR_AUTH_SEED: u64 = 0x57EB_300B;
-const RECONNECTABLE_DROP_WHILE_WAITING_FOR_AUTH_SEED: u64 = 0x57EB_300C;
-const UNSTABLE_RECONNECT_SEED: u64 = 0x57EB_300D;
-const STABLE_RECONNECT_SEED: u64 = 0x57EB_300E;
+const BASIC_CONNECT_SEED: u64 = 0x57eb_0001;
+const RECONNECTION_SEED: u64 = 0x57eb_0002;
+const NETWORK_PARTITION_SEED: u64 = 0x57eb_0003;
+const DISCONNECT_DURING_RECONNECT_SEED: u64 = 0x57eb_0004;
+const DISCONNECT_DURING_BACKOFF_SEED: u64 = 0x57eb_0005;
+const PROXY_REJECTION_SEED: u64 = 0x57eb_0006;
+const CONNECTION_EPOCH_RECONNECTION_SEED: u64 = 0x57eb_0007;
+const QUEUED_WRITE_DROP_SEED: u64 = 0x57eb_2001;
+const RECONNECT_ACTIVE_DROP_SEED: u64 = 0x57eb_2002;
+const ALTERNATING_TEXT_BINARY_SEED: u64 = 0x57eb_2003;
+const HANDSHAKE_DROP_SEED: u64 = 0x57eb_3001;
+const FIRST_READ_TASK_DROP_SEED: u64 = 0x57eb_3002;
+const PARTITION_DURING_RECONNECT_SEED: u64 = 0x57eb_3003;
+const PARTITION_DURING_BACKOFF_SEED: u64 = 0x57eb_3004;
+const SILENT_UNTIL_IDLE_TIMEOUT_SEED: u64 = 0x57eb_3005;
+const NO_READ_BACKPRESSURE_SEED: u64 = 0x57eb_3006;
+const DISCONNECT_WHILE_SEND_WAITS_FOR_RECONNECT_SEED: u64 = 0x57eb_3007;
+const DISCONNECT_WHILE_WAITING_FOR_AUTH_SEED: u64 = 0x57eb_3008;
+const MAX_RECONNECT_ATTEMPTS_WHILE_WAITING_FOR_AUTH_SEED: u64 = 0x57eb_3009;
+const STREAM_NOTIFY_CLOSED_WHILE_WAITING_FOR_AUTH_SEED: u64 = 0x57eb_300a;
+const STREAM_DEAD_WRITE_WHILE_WAITING_FOR_AUTH_SEED: u64 = 0x57eb_300b;
+const RECONNECTABLE_DROP_WHILE_WAITING_FOR_AUTH_SEED: u64 = 0x57eb_300c;
+const UNSTABLE_RECONNECT_SEED: u64 = 0x57eb_300d;
+const STABLE_RECONNECT_SEED: u64 = 0x57eb_300e;
 const UNSTABLE_RECONNECT_DELAY_MS: u64 = 750;
-const HEARTBEAT_PING_SEED: u64 = 0x57EB_3010;
-const SERVER_PING_PONG_SEED: u64 = 0x57EB_3011;
-const SERVER_CLOSE_FRAME_SEED: u64 = 0x57EB_3012;
-const MISSING_PONG_SEED: u64 = 0x57EB_3013;
-const HEARTBEAT_TEXT_NO_RESPONSE_SEED: u64 = 0x57EB_3014;
-const HEARTBEAT_NON_PONG_TRAFFIC_SEED: u64 = 0x57EB_3015;
-const HEARTBEAT_PROTOCOL_NO_TIMEOUT_SEED: u64 = 0x57EB_3016;
-const RECONNECT_STORM_SEED: u64 = 0x57EB_3017;
+const HEARTBEAT_PING_SEED: u64 = 0x57eb_3010;
+const SERVER_PING_PONG_SEED: u64 = 0x57eb_3011;
+const SERVER_CLOSE_FRAME_SEED: u64 = 0x57eb_3012;
+const MISSING_PONG_SEED: u64 = 0x57eb_3013;
+const HEARTBEAT_TEXT_NO_RESPONSE_SEED: u64 = 0x57eb_3014;
+const HEARTBEAT_NON_PONG_TRAFFIC_SEED: u64 = 0x57eb_3015;
+const HEARTBEAT_PROTOCOL_NO_TIMEOUT_SEED: u64 = 0x57eb_3016;
+const RECONNECT_STORM_SEED: u64 = 0x57eb_3017;
 const TEXT_HEARTBEAT: &str = "heartbeat";
 const NON_PONG_FRAME: &str = "server-activity";
 const NON_PONG_FRAME_COUNT: usize = 6;
@@ -899,9 +909,9 @@ fn test_turmoil_websocket_rejects_proxy_url(mut websocket_config: WebSocketConfi
 }
 
 #[rstest]
-#[case::seed_a(0x57EB_1001)]
-#[case::seed_b(0x57EB_1002)]
-#[case::seed_c(0x57EB_1003)]
+#[case::seed_a(0x57eb_1001)]
+#[case::seed_b(0x57eb_1002)]
+#[case::seed_c(0x57eb_1003)]
 fn test_turmoil_websocket_repeated_drops_preserve_message_order(
     websocket_config: WebSocketConfig,
     #[case] seed: u64,
@@ -1307,6 +1317,160 @@ fn test_turmoil_websocket_sockudo_non_pong_frames_prevent_heartbeat_timeout() {
         HEARTBEAT_NON_PONG_TRAFFIC_SEED,
         "websocket/sockudo",
     );
+}
+
+#[rstest]
+#[case(TransportBackend::Tungstenite, false, false)]
+#[case(TransportBackend::Tungstenite, true, false)]
+#[case(TransportBackend::Tungstenite, false, true)]
+#[case(TransportBackend::Tungstenite, true, true)]
+#[cfg_attr(
+    feature = "transport-sockudo",
+    case(TransportBackend::Sockudo, false, false)
+)]
+#[cfg_attr(
+    feature = "transport-sockudo",
+    case(TransportBackend::Sockudo, true, false)
+)]
+#[cfg_attr(
+    feature = "transport-sockudo",
+    case(TransportBackend::Sockudo, false, true)
+)]
+#[cfg_attr(
+    feature = "transport-sockudo",
+    case(TransportBackend::Sockudo, true, true)
+)]
+fn test_turmoil_websocket_fragmented_message_refreshes_heartbeat(
+    #[case] backend: TransportBackend,
+    #[case] binary: bool,
+    #[case] reconnect: bool,
+) {
+    let mut sim =
+        seeded_builder_with_duration(HEARTBEAT_NON_PONG_TRAFFIC_SEED, Duration::from_secs(10))
+            .build();
+    sim.host("server", move || {
+        ws_fragmented_message_server(binary, reconnect)
+    });
+
+    sim.client("client", async move {
+        let mut config = websocket_config_for_backend(backend);
+        config.heartbeat_timeout_secs = Some(1);
+        config.reconnect_max_attempts = Some(u32::from(reconnect));
+        let (handler, mut rx) = channel_message_handler();
+        let client = WebSocketClient::builder()
+            .config(config)
+            .message_handler(handler)
+            .connect()
+            .await?;
+
+        if reconnect {
+            let control = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+                .await
+                .unwrap();
+            assert_eq!(control, Some(Message::Text(RECONNECTED.into())));
+        }
+
+        let message = tokio::time::timeout(Duration::from_secs(4), rx.recv()).await;
+        let mode = client.connection_mode();
+        let epoch = client.connection_epoch();
+        client.disconnect().await;
+
+        let expected = if binary {
+            Message::Binary(b"abcdefgh".as_slice().into())
+        } else {
+            Message::Text("abcdefgh".into())
+        };
+
+        assert_eq!(message.unwrap(), Some(expected));
+        assert_eq!(mode, ConnectionMode::Active);
+        assert_eq!(epoch, u64::from(reconnect));
+        Ok(())
+    });
+
+    sim.run().unwrap();
+}
+
+async fn ws_fragmented_message_server(
+    binary: bool,
+    reconnect: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let listener = net::TcpListener::bind("0.0.0.0:8080").await?;
+    if reconnect {
+        let (stream, _) = listener.accept().await?;
+        let mut ws_stream = accept_async(stream).await?;
+        ws_stream.send(Message::Close(None)).await?;
+    }
+
+    let (stream, _) = listener.accept().await?;
+    let mut ws_stream = accept_async(stream).await?;
+
+    for index in 0..8 {
+        let opcode = if index != 0 {
+            Data::Continue
+        } else if binary {
+            Data::Binary
+        } else {
+            Data::Text
+        };
+
+        let frame = Frame::message(vec![b'a' + index], OpCode::Data(opcode), index == 7);
+        ws_stream.send(Message::Frame(frame)).await?;
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+
+    while let Some(message) = ws_stream.next().await {
+        if matches!(message?, Message::Close(_)) {
+            break;
+        }
+    }
+
+    Ok(())
+}
+
+#[rstest]
+#[case(TransportBackend::Tungstenite)]
+#[cfg_attr(feature = "transport-sockudo", case(TransportBackend::Sockudo))]
+fn test_turmoil_websocket_fragmented_message_silence_times_out(#[case] backend: TransportBackend) {
+    let mut sim =
+        seeded_builder_with_duration(HEARTBEAT_NON_PONG_TRAFFIC_SEED, Duration::from_secs(10))
+            .build();
+    sim.host("server", || async {
+        let listener = net::TcpListener::bind("0.0.0.0:8080").await?;
+        let (stream, _) = listener.accept().await?;
+        let mut ws_stream = accept_async(stream).await?;
+        let frame = Frame::message(b"unfinished".as_slice(), OpCode::Data(Data::Text), false);
+        ws_stream.send(Message::Frame(frame)).await?;
+        std::future::pending::<()>().await;
+        Ok(())
+    });
+
+    sim.client("client", async move {
+        let mut config = websocket_config_for_backend(backend);
+        config.heartbeat_timeout_secs = Some(1);
+        config.reconnect_max_attempts = Some(0);
+        let (handler, mut rx) = channel_message_handler();
+        let client = WebSocketClient::builder()
+            .config(config)
+            .message_handler(handler)
+            .connect()
+            .await?;
+        let start = tokio::time::Instant::now();
+        let closed = wait_for(|| client.is_closed()).await;
+        let elapsed = start.elapsed();
+        let message = rx.try_recv();
+        client.disconnect().await;
+
+        assert!(closed);
+        assert!(elapsed >= Duration::from_secs(1));
+        assert!(elapsed < Duration::from_secs(2));
+        assert_eq!(
+            message,
+            Err(tokio::sync::mpsc::error::TryRecvError::Disconnected)
+        );
+        Ok(())
+    });
+
+    sim.run().unwrap();
 }
 
 #[rstest]
@@ -3081,7 +3245,7 @@ fn run_websocket_alternating_text_binary_preserves_message_order(
         .unwrap_or_else(|e| panic!("{label} seed {seed:#018x} simulation failed: {e:?}"));
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum ApplicationMessage {
     Text(String),
     Binary(Vec<u8>),

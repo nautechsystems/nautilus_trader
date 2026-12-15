@@ -34,7 +34,7 @@ impl ClientConfig for CoinApiDataClientConfig {
 }
 
 /// Factory for creating CoinAPI data clients.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(module = "nautilus_trader.adapters.coinapi", from_py_object)

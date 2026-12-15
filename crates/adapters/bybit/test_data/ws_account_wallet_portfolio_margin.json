@@ -1,0 +1,48 @@
+{
+  "id": "100000001_wallet_1796208271100",
+  "topic": "wallet",
+  "creationTime": 1796208271100,
+  "data": [
+    {
+      "accountIMRate": "0",
+      "accountMMRate": "0",
+      "accountIMRateByMp": "0",
+      "accountMMRateByMp": "0",
+      "totalEquity": "161026.312102",
+      "totalWalletBalance": "99839.63425942",
+      "totalMarginBalance": "99839.794972",
+      "totalAvailableBalance": "99829.92183174",
+      "totalPerpUPL": "0.0037955",
+      "totalInitialMargin": "4.37964126",
+      "totalMaintenanceMargin": "3.64970105",
+      "totalInitialMarginByMp": "4.37964126",
+      "totalMaintenanceMarginByMp": "3.64970105",
+      "coin": [
+        {
+          "coin": "USDT",
+          "equity": "49908.53686257",
+          "usdValue": "49849.544972",
+          "walletBalance": "49908.37595981",
+          "availableToWithdraw": "",
+          "availableToBorrow": "",
+          "borrowAmount": "0",
+          "accruedInterest": "0",
+          "totalOrderIM": "",
+          "totalPositionIM": "",
+          "totalPositionMM": "",
+          "unrealisedPnl": "-0.13909723",
+          "cumRealisedPnl": "-91.32404019",
+          "bonus": "0",
+          "collateralSwitch": true,
+          "marginCollateral": true,
+          "locked": "5.5",
+          "spotHedgingQty": "0",
+          "spotBorrow": "0",
+          "colRes": "-1"
+        }
+      ],
+      "accountLTV": "0",
+      "accountType": "UNIFIED"
+    }
+  ]
+}

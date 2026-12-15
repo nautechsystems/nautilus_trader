@@ -18,7 +18,7 @@ use std::fmt::Display;
 use serde::{Deserialize, Serialize};
 
 /// Unique identifier for a signer (API wallet or user address).
-#[derive(Debug, Clone, Hash, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct SignerId(pub String);
 
 impl Display for SignerId {
@@ -40,7 +40,7 @@ impl From<&str> for SignerId {
 }
 
 /// Hyperliquid action types for different signing schemes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum HyperliquidActionType {
     /// L1 actions (agent deposits, withdrawals) - signed with L1 scheme.
     L1,

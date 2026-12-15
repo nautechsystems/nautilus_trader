@@ -42,7 +42,7 @@ pub(crate) const NONCE_FUTURE_NS: u64 = 60 * 60 * 1_000_000_000;
 const NONCE_UNINITIALIZED: u64 = u64::MAX;
 
 /// Errors raised by [`NonceManager`].
-#[derive(Debug, Error, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, Error)]
 pub enum NonceError {
     /// The system clock is before the UNIX epoch.
     #[error("system clock is before UNIX epoch")]
@@ -111,7 +111,6 @@ impl NonceManager {
         let state = self.state_for(wallet, subaccount_id);
         loop {
             let last = state.load(Ordering::Acquire);
-
             let candidate = if last == NONCE_UNINITIALIZED || now_ns > last {
                 now_ns
             } else {
@@ -215,6 +214,7 @@ mod tests {
     #[rstest]
     fn test_sequential_calls_within_same_ns_are_monotonic() {
         let mgr = NonceManager::new();
+
         let nonces = [
             mgr.next_nonce_at(WALLET_A, 2, NOW_NS).unwrap(),
             mgr.next_nonce_at(WALLET_A, 2, NOW_NS).unwrap(),

@@ -48,7 +48,7 @@ use crate::{common::enums::BybitProductType, websocket::error::BybitWsError};
 
 type Book = BookSync<BybitWsError, u64>;
 
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct BookSyncTracker {
     books: Arc<Mutex<AHashMap<InstrumentId, Book>>>,
 }

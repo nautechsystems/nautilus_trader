@@ -470,16 +470,30 @@ async fn price_precision_override_loads_finer_instrument_and_admits_its_prices()
 
         subscribe_bars(&mut client);
         assert_eq!(next_text(&mut socket).await, HELLO_OHLCV_TRADE);
-        send(&mut socket, &ohlcv(1, "84523.685")).await;
-        send(&mut socket, &ohlcv(2, "84523.686")).await;
 
-        let data = next_data(&mut rx).await;
-        assert_bar(&data, 1, "84523.685");
+        for frame in include_str!("../../test_data/ws_ohlcv_coinbase_capture.jsonl").lines() {
+            send(&mut socket, frame).await;
+        }
 
-        let Data::Bar(bar) = data else {
+        let Data::Bar(bar) = next_data(&mut rx).await else {
             panic!("expected bar");
         };
 
+        let ts_event = nanos("2026-12-04T23:55:03Z");
+
+        assert_eq!(
+            bar,
+            Bar::new(
+                bar_type(),
+                Price::from("45179.025"),
+                Price::from("45182.280"),
+                Price::from("45169.935"),
+                Price::from("45178.345"),
+                Quantity::from("1.61740258"),
+                ts_event,
+                bar.ts_init,
+            )
+        );
         assert_eq!(
             [
                 bar.open.precision,
@@ -489,6 +503,7 @@ async fn price_precision_override_loads_finer_instrument_and_admits_its_prices()
             ],
             [3; 4]
         );
+        assert!(bar.ts_init >= ts_event);
 
         client.disconnect().await.unwrap();
     })
@@ -599,12 +614,6 @@ async fn check_next(
     checker.apply(&deltas).unwrap();
     let is_snapshot = deltas.deltas[0].action == BookAction::Clear;
     (is_snapshot, deltas.deltas[0].sequence)
-}
-
-// The client opens a book's snapshot gate just after its write returns, before a fast local peer
-// could answer
-async fn settle() {
-    tokio::time::sleep(Duration::from_millis(100)).await;
 }
 
 fn levels(pairs: &[(&str, &str)]) -> BTreeMap<Decimal, Decimal> {
@@ -750,9 +759,6 @@ async fn terminal_error_preserves_queued_book_depth() {
             include_str!("../../test_data/ws_error_credential.json"),
         )
         .await;
-        // Queue within the transport's graceful-disconnect interval, before retirement completes
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        subscribe_book_depth(&mut client, BookType::L2_MBP, Some(10)).unwrap();
 
         loop {
             if matches!(socket.next().await.unwrap().unwrap(), Message::Close(_)) {
@@ -760,6 +766,8 @@ async fn terminal_error_preserves_queued_book_depth() {
             }
         }
 
+        subscribe_book_depth(&mut client, BookType::L2_MBP, Some(10)).unwrap();
+        socket.flush().await.unwrap();
         drop(socket);
         let mut replacement = accept(&ws_listener).await;
         assert_eq!(next_text(&mut replacement).await, HELLO_BOOK20);
@@ -847,7 +855,6 @@ async fn book_deltas_recover_from_gap_and_reconnect() {
         assert_eq!(next_text(&mut socket).await, HELLO_TRADE);
         subscribe_book_deltas(&mut client, BookType::L2_MBP).unwrap();
         assert_eq!(next_text(&mut socket).await, HELLO_BOOK_TRADE);
-        settle().await;
 
         let bid = [("84000.00", "1"), ("83999.99", "2")];
         let ask = [("84000.01", "3")];
@@ -873,7 +880,6 @@ async fn book_deltas_recover_from_gap_and_reconnect() {
         .await;
         assert_eq!(next_text(&mut socket).await, HELLO_TRADE);
         assert_eq!(next_text(&mut socket).await, HELLO_BOOK_TRADE);
-        settle().await;
 
         // The old stream's frames still in flight end before the restarted pair's snapshot
         send(
@@ -900,7 +906,6 @@ async fn book_deltas_recover_from_gap_and_reconnect() {
         drop(socket);
         let mut socket = accept(&ws_listener).await;
         assert_eq!(next_text(&mut socket).await, HELLO_BOOK_TRADE);
-        settle().await;
 
         send(
             &mut socket,
@@ -943,6 +948,95 @@ async fn book_deltas_recover_from_gap_and_reconnect() {
     .await;
 }
 
+// The reduced V1 captures keep both sequence-2 snapshots and the orders relevant to their
+// first updates, including an untouched ask at the same price as a matched order.
+#[tokio::test]
+async fn book_l3_replays_captured_first_updates_across_reconnect() {
+    bounded(async {
+        let mut rx = data_channel();
+        let (_http, http_address) = http_peer(vec![SYMBOLS.into()]).await;
+        let (ws_listener, ws_address) = listener().await;
+        let mut client = connected(&http_address, &ws_address, &mut rx).await;
+        let mut checker = BookStreamChecker::new(BookType::L3_MBO, true);
+        checker.open(instrument_id());
+
+        let capture = include_str!("../../test_data/ws_book_l3_coinbase_capture.jsonl");
+        let mut frames = capture.lines();
+
+        let episodes = [
+            (
+                2,
+                [
+                    (1, OrderSide::Buy, "45194.90", "0.00022237"),
+                    (2, OrderSide::Buy, "45181.24", "0.44768033"),
+                    (3, OrderSide::Sell, "45203.74", "0.00022237"),
+                    (4, OrderSide::Sell, "45205.60", "0.00500000"),
+                ],
+                [
+                    (1, OrderSide::Buy, "45194.90", "0.00022237"),
+                    (4, OrderSide::Sell, "45205.60", "0.00500000"),
+                    (5, OrderSide::Sell, "45225.08", "0.09904708"),
+                ],
+            ),
+            (
+                4,
+                [
+                    (1, OrderSide::Buy, "45165.10", "0.00022237"),
+                    (2, OrderSide::Buy, "45132.82", "0.88233399"),
+                    (3, OrderSide::Sell, "45165.23", "0.01437076"),
+                    (4, OrderSide::Sell, "45165.23", "0.07548853"),
+                ],
+                [
+                    (1, OrderSide::Buy, "45165.10", "0.00022237"),
+                    (4, OrderSide::Sell, "45165.23", "0.07548853"),
+                    (5, OrderSide::Sell, "45198.25", "2.21052337"),
+                ],
+            ),
+        ];
+
+        subscribe_book_deltas(&mut client, BookType::L3_MBO).unwrap();
+
+        for (sequence, snapshot, update) in episodes {
+            let mut socket = accept(&ws_listener).await;
+            assert_eq!(next_text(&mut socket).await, HELLO_BOOK_L3);
+
+            for (is_snapshot, sequence, expected) in [
+                (true, sequence, snapshot.as_slice()),
+                (false, sequence + 1, update.as_slice()),
+            ] {
+                send(&mut socket, frames.next().unwrap()).await;
+                assert_eq!(
+                    check_next(&mut rx, &mut checker).await,
+                    (is_snapshot, sequence)
+                );
+
+                let book = checker.book(instrument_id()).unwrap();
+                let orders: Vec<_> = book
+                    .bids(None)
+                    .chain(book.asks(None))
+                    .flat_map(|level| level.iter())
+                    .map(|order| (order.order_id, order.side.unwrap(), order.price, order.size))
+                    .collect();
+
+                let expected: Vec<_> = expected
+                    .iter()
+                    .map(|&(id, side, price, size)| {
+                        (id, side, Price::from(price), Quantity::from(size))
+                    })
+                    .collect();
+
+                assert_eq!(orders, expected);
+            }
+
+            socket.close(None).await.unwrap();
+        }
+
+        assert_eq!(frames.next(), None);
+        client.disconnect().await.unwrap();
+    })
+    .await;
+}
+
 // With the book as the whole scope, recovery lists only its trades for the removal scope and keeps
 // the connection, which a one-connection tier could not replace
 #[tokio::test]
@@ -958,7 +1052,6 @@ async fn book_l3_deltas_recover_on_same_connection_when_pair_is_whole_scope() {
         subscribe_book_deltas(&mut client, BookType::L3_MBO).unwrap();
         let mut socket = accept(&ws_listener).await;
         assert_eq!(next_text(&mut socket).await, HELLO_BOOK_L3);
-        settle().await;
 
         send(
             &mut socket,
@@ -1002,7 +1095,6 @@ async fn book_l3_deltas_recover_on_same_connection_when_pair_is_whole_scope() {
         .await;
         assert_eq!(next_text(&mut socket).await, HELLO_TRADE);
         assert_eq!(next_text(&mut socket).await, HELLO_BOOK_L3);
-        settle().await;
 
         // The removal scope's trades are not subscribed, so the client drops them
         send(&mut socket, TRADE).await;
@@ -1218,7 +1310,6 @@ async fn book_unsubscribe_removes_pair_from_scope() {
         assert_eq!(next_text(&mut socket).await, HELLO_TRADE);
         subscribe_book_deltas(&mut client, BookType::L2_MBP).unwrap();
         assert_eq!(next_text(&mut socket).await, HELLO_BOOK_TRADE);
-        settle().await;
 
         send(
             &mut socket,
@@ -1319,20 +1410,19 @@ async fn book_restart_discards_paused_symbol_retained_period() {
         next_text(&mut socket).await;
         subscribe_book_deltas(&mut client, BookType::L2_MBP).unwrap();
         next_text(&mut socket).await;
-        settle().await;
 
+        let mut checker = BookStreamChecker::new(BookType::L2_MBP, true);
+        checker.open(instrument_id());
         send(&mut socket, &ohlcv(1, "84523.69")).await;
         send(&mut socket, &book("book", 1, Some(true), &[("84000.00", "1")], &[])).await;
-        next_deltas(&mut rx).await;
+        assert_eq!(check_next(&mut rx, &mut checker).await, (true, 1));
         send(&mut socket, &book("book", 3, Some(false), &[("84000.00", "2")], &[])).await;
         let removal = next_text(&mut socket).await;
 
-        // An update sent before CoinAPI applied the removal restores the period during the pause,
-        // after the client discarded it at the removal
-        tokio::time::sleep(Duration::from_millis(300)).await;
         send(&mut socket, &ohlcv(1, "84523.68")).await;
         next_text(&mut socket).await;
-        settle().await;
+        send(&mut socket, &book("book", 1, Some(true), &[("84000.00", "3")], &[])).await;
+        assert_eq!(check_next(&mut rx, &mut checker).await, (true, 2));
 
         send(&mut socket, &ohlcv(2, "84523.68")).await;
         send(&mut socket, &ohlcv(3, "84523.69")).await;
@@ -1380,7 +1470,6 @@ async fn missing_initial_snapshot_restarts_pair_after_deadline() {
         send(&mut socket, HEARTBEAT).await;
         assert_eq!(next_text(&mut socket).await, HELLO_BOOK_TRADE);
         let waited = started.elapsed();
-        settle().await;
 
         send(
             &mut socket,
@@ -1469,7 +1558,6 @@ async fn missing_replayed_snapshot_restarts_pair_after_reconnect() {
         assert_eq!(next_text(&mut socket).await, HELLO_TRADE);
         subscribe_book_deltas(&mut client, BookType::L2_MBP).unwrap();
         assert_eq!(next_text(&mut socket).await, HELLO_BOOK_TRADE);
-        settle().await;
         send(
             &mut socket,
             &book("book", 1, Some(true), &[("84000.00", "1")], &[]),
@@ -1489,7 +1577,6 @@ async fn missing_replayed_snapshot_restarts_pair_after_reconnect() {
         ));
         send(&mut socket, HEARTBEAT).await;
         assert_eq!(next_text(&mut socket).await, HELLO_BOOK_TRADE);
-        settle().await;
         send(
             &mut socket,
             &book(
@@ -1555,7 +1642,6 @@ async fn shutdown_closes_socket_and_reconnects_with_fresh_book_scope(
         subscribe_book_deltas(&mut client, BookType::L2_MBP).unwrap();
         let mut socket = accept(&ws_listener).await;
         let replay = next_text(&mut socket).await;
-        settle().await;
         send(&mut socket, &book("book", 1, Some(true), &[("84000.00", "1")], &[])).await;
         let mut checker = BookStreamChecker::new(BookType::L2_MBP, true);
         checker.open(instrument_id());
@@ -2412,6 +2498,58 @@ async fn request_bars_returns_only_closed_periods_at_instrument_precision() {
         assert_eq!(
             targets[2],
             "/v1/ohlcv/COINBASE_SPOT_BTC_USD/history?period_id=1MIN&time_start=2026-09-23T09%3A00%3A00.0000000Z&time_end=2026-09-23T09%3A59%3A30.0000000Z&limit=9800"
+        );
+
+        client.disconnect().await.unwrap();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn request_bars_filters_captured_volume_tails_and_period_bounds() {
+    bounded(async {
+        let mut rx = data_channel();
+        let start = at("2026-12-03T12:00:00Z");
+        let end = at("2026-12-03T12:04:30Z");
+        let earlier = period(start - SignedDuration::from_mins(1), "0.97075568");
+        let capture = include_str!("../../test_data/ohlcv_coinbase_capture.json");
+
+        // Add a prior period and give the second captured row a tail within both rounding bounds
+        let capture = capture.replace("37.72657141,", "37.72657141000001,");
+        let history = format!("[{earlier},{}", capture.strip_prefix('[').unwrap());
+        let (_http, http_address) = http_peer(vec![SYMBOLS.into(), history]).await;
+        let mut client = connected(&http_address, "127.0.0.1:9", &mut rx).await;
+
+        client
+            .request_bars(RequestBars::new(
+                minute_bar_type(),
+                Some(start),
+                Some(end),
+                None,
+                Some(client_id()),
+                UUID4::new(),
+                UnixNanos::default(),
+                None,
+            ))
+            .unwrap();
+
+        let DataEvent::Response(DataResponse::Bars(response)) = next_event(&mut rx).await else {
+            panic!("expected bars response");
+        };
+
+        let close = nanos("2026-12-03T12:02:00Z");
+        assert_eq!(
+            response.data.as_ref(),
+            &[Bar::new(
+                minute_bar_type(),
+                Price::from("52353.70"),
+                Price::from("52427.69"),
+                Price::from("52250.00"),
+                Price::from("52259.73"),
+                Quantity::from("37.72657141"),
+                close,
+                close,
+            )],
         );
 
         client.disconnect().await.unwrap();

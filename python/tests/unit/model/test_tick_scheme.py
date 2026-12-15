@@ -62,12 +62,14 @@ def test_register_tiered_tick_scheme() -> None:
     Tier boundaries preserve exact outward rounding after registration.
     """
     name = f"TEST_PY_TIERS_{uuid4().hex}"
+
     scheme = TieredTickScheme(
         name,
         tiers=[(0.05, 10.00, 0.05), (10.00, float("inf"), 0.25)],
         price_precision=2,
         max_ticks_per_tier=1000,
     )
+
     register_tick_scheme(scheme)
     registered = get_tick_scheme(name.lower())
 
@@ -203,6 +205,27 @@ def test_negative_offsets_return_value_error(name) -> None:
         scheme.next_bid_price(2.0, -1)
     with pytest.raises(ValueError, match="n must be >= 0"):
         scheme.next_ask_price(2.0, -1)
+
+
+@pytest.mark.parametrize(
+    ("method_name", "expected"),
+    [("next_bid_price", "2599.90"), ("next_ask_price", "2600.10")],
+)
+def test_significant_figures_scheme_requires_keyword_precision(
+    method_name: str,
+    expected: str,
+) -> None:
+    """
+    Require asset precision while keeping the tick count positional.
+    """
+    scheme = get_tick_scheme("SIGNIFICANT_FIGURES_5")
+    next_price = getattr(scheme, method_name)
+
+    with pytest.raises(TypeError, match="price_precision"):
+        next_price(2600.0, 1)
+
+    assert next_price(2600.0, price_precision=2) == Price.from_str("2600.00")
+    assert next_price(2600.0, 1, price_precision=2) == Price.from_str(expected)
 
 
 def test_fixed_precision_builtin_at_max_precision() -> None:

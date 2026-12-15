@@ -28,52 +28,54 @@ use crate::{
     },
 };
 
-/// Converts seconds to nanoseconds (ns).
+/// Converts seconds to nanoseconds (ns), rounding to the nearest nanosecond.
+///
+/// Returns 0 for a negative input.
 ///
 /// # Errors
 ///
 /// Returns an error if `secs` is non-finite or cannot be represented as `u64` nanoseconds.
-#[pyfunction(name = "secs_to_nanos")]
 #[gen_stub_pyfunction(module = "nautilus_trader.core")]
+#[pyfunction(name = "secs_to_nanos")]
 pub fn py_secs_to_nanos(secs: f64) -> PyResult<u64> {
     secs_to_nanos(secs).map_err(to_pyvalue_err)
 }
 
-/// Converts seconds to milliseconds (ms).
+/// Converts seconds to milliseconds (ms), rounding to the nearest millisecond.
+///
+/// Returns 0 for a negative input.
 ///
 /// # Errors
 ///
 /// Returns an error if `secs` is non-finite or cannot be represented as `u64` milliseconds.
-#[pyfunction(name = "secs_to_millis")]
 #[gen_stub_pyfunction(module = "nautilus_trader.core")]
+#[pyfunction(name = "secs_to_millis")]
 pub fn py_secs_to_millis(secs: f64) -> PyResult<u64> {
     secs_to_millis(secs).map_err(to_pyvalue_err)
 }
 
-/// Converts milliseconds (ms) to nanoseconds (ns).
+/// Converts milliseconds (ms) to nanoseconds (ns), rounding to the nearest nanosecond.
 ///
-/// Casting f64 to u64 by truncating the fractional part is intentional for unit conversion,
-/// which may lose precision and drop negative values after clamping.
+/// Returns 0 for a negative input.
 ///
 /// # Errors
 ///
 /// Returns an error if `millis` is non-finite or cannot be represented as `u64` nanoseconds.
-#[pyfunction(name = "millis_to_nanos")]
 #[gen_stub_pyfunction(module = "nautilus_trader.core")]
+#[pyfunction(name = "millis_to_nanos")]
 pub fn py_millis_to_nanos(millis: f64) -> PyResult<u64> {
     millis_to_nanos(millis).map_err(to_pyvalue_err)
 }
 
-/// Converts microseconds (μs) to nanoseconds (ns).
+/// Converts microseconds (μs) to nanoseconds (ns), rounding to the nearest nanosecond.
 ///
-/// Casting f64 to u64 by truncating the fractional part is intentional for unit conversion,
-/// which may lose precision and drop negative values after clamping.
+/// Returns 0 for a negative input.
 ///
 /// # Errors
 ///
 /// Returns an error if `micros` is non-finite or cannot be represented as `u64` nanoseconds.
-#[pyfunction(name = "micros_to_nanos")]
 #[gen_stub_pyfunction(module = "nautilus_trader.core")]
+#[pyfunction(name = "micros_to_nanos")]
 pub fn py_micros_to_nanos(micros: f64) -> PyResult<u64> {
     micros_to_nanos(micros).map_err(to_pyvalue_err)
 }
@@ -83,24 +85,24 @@ pub fn py_micros_to_nanos(micros: f64) -> PyResult<u64> {
 /// Casting u64 to f64 may lose precision for large values,
 /// but is acceptable when computing fractional seconds.
 #[must_use]
-#[pyfunction(name = "nanos_to_secs")]
 #[gen_stub_pyfunction(module = "nautilus_trader.core")]
+#[pyfunction(name = "nanos_to_secs")]
 pub fn py_nanos_to_secs(nanos: u64) -> f64 {
     nanos_to_secs(nanos)
 }
 
 /// Converts nanoseconds (ns) to milliseconds (ms).
 #[must_use]
-#[pyfunction(name = "nanos_to_millis")]
 #[gen_stub_pyfunction(module = "nautilus_trader.core")]
+#[pyfunction(name = "nanos_to_millis")]
 pub const fn py_nanos_to_millis(nanos: u64) -> u64 {
     nanos_to_millis(nanos)
 }
 
 /// Converts nanoseconds (ns) to microseconds (μs).
 #[must_use]
-#[pyfunction(name = "nanos_to_micros")]
 #[gen_stub_pyfunction(module = "nautilus_trader.core")]
+#[pyfunction(name = "nanos_to_micros")]
 pub const fn py_nanos_to_micros(nanos: u64) -> u64 {
     nanos_to_micros(nanos)
 }
@@ -108,11 +110,11 @@ pub const fn py_nanos_to_micros(nanos: u64) -> u64 {
 /// Converts a UNIX nanoseconds timestamp to an ISO 8601 (RFC 3339) format string.
 ///
 /// All `UnixNanos` values are representable by this formatter.
+#[gen_stub_pyfunction(module = "nautilus_trader.core")]
 #[pyfunction(
     name = "unix_nanos_to_iso8601",
     signature = (timestamp_ns, nanos_precision=Some(true))
 )]
-#[gen_stub_pyfunction(module = "nautilus_trader.core")]
 pub fn py_unix_nanos_to_iso8601(
     timestamp_ns: u64,
     nanos_precision: Option<bool>,
@@ -131,9 +133,11 @@ pub fn py_unix_nanos_to_iso8601(
 ///
 /// # Errors
 ///
-/// Returns an error if the date is invalid.
-#[pyfunction(name = "last_weekday_nanos")]
+/// Returns an error if:
+/// - The date is invalid.
+/// - The weekday falls before the UNIX epoch or past the `UnixNanos` range.
 #[gen_stub_pyfunction(module = "nautilus_trader.core")]
+#[pyfunction(name = "last_weekday_nanos")]
 pub fn py_last_weekday_nanos(year: i32, month: u32, day: u32) -> PyResult<u64> {
     Ok(last_weekday_nanos(year, month, day)
         .map_err(to_pyvalue_err)?
@@ -145,8 +149,8 @@ pub fn py_last_weekday_nanos(year: i32, month: u32, day: u32) -> PyResult<u64> {
 /// # Errors
 ///
 /// Returns an error if the timestamp is invalid.
-#[pyfunction(name = "is_within_last_24_hours")]
 #[gen_stub_pyfunction(module = "nautilus_trader.core")]
+#[pyfunction(name = "is_within_last_24_hours")]
 pub fn py_is_within_last_24_hours(timestamp_ns: u64) -> PyResult<bool> {
     is_within_last_24_hours(UnixNanos::from(timestamp_ns)).map_err(to_pyvalue_err)
 }

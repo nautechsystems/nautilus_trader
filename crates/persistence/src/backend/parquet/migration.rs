@@ -34,7 +34,10 @@ use crate::{
         ensure_planned_file_unchanged, prepare_migration_parts, read_planned_migration_file,
     },
     catalog::types::instrument_path_prefix,
-    common::{metadata::record_batch_ts_init_range, storage::normalize_storage_location},
+    common::{
+        metadata::record_batch_ts_init_range, paths::escape_local_file_uri,
+        storage::normalize_storage_location,
+    },
 };
 
 /// Settings for converting a legacy Parquet catalog into a separate native catalog.
@@ -62,34 +65,27 @@ pub fn migrate_parquet_catalog(
     let source_uri = normalize_storage_location(&config.source_uri)?;
     let target_uri = normalize_storage_location(&config.target_uri)?;
     ensure_distinct_migration_locations(&source_uri, &target_uri)?;
-    let source = ParquetDataCatalog::from_uri(
-        &source_uri,
-        Some(config.source_options.into_iter().collect()),
-        None,
-        None,
-        None,
-    )?;
+    let source = ParquetDataCatalog::builder()
+        .uri(&source_uri)
+        .storage_options(config.source_options.into_iter().collect())
+        .build()?;
     let plan = build_catalog_migration_plan(&source)?;
     plan.ensure_ready()?;
     if config.dry_run {
         return Ok(CatalogMigrationReport::from_plan(&plan, true));
     }
 
-    let url = url::Url::parse(&target_uri)?;
-    if url.scheme() == "file" {
-        let path = url
+    if target_uri.starts_with("file://") {
+        let path = url::Url::parse(&escape_local_file_uri(&target_uri))?
             .to_file_path()
             .map_err(|()| anyhow::anyhow!("Invalid destination file URI"))?;
         std::fs::create_dir_all(path)?;
     }
 
-    let target = ParquetDataCatalog::from_uri(
-        &target_uri,
-        Some(config.target_options.into_iter().collect()),
-        None,
-        None,
-        None,
-    )?;
+    let target = ParquetDataCatalog::builder()
+        .uri(&target_uri)
+        .storage_options(config.target_options.into_iter().collect())
+        .build()?;
     target.migrate_from_legacy_parquet_catalog_plan(&source, &plan)
 }
 

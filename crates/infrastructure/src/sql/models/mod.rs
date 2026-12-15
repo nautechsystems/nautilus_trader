@@ -15,7 +15,7 @@
 
 //! SQL database row and value mappings.
 
-use std::fmt::Display;
+use std::{fmt::Display, str::FromStr};
 
 use nautilus_model::types::Money;
 use sqlx::{Row, postgres::PgRow};
@@ -44,17 +44,47 @@ pub(crate) fn read_usize(row: &PgRow, column: &str) -> Result<usize, sqlx::Error
     i32_to_usize(value, column)
 }
 
-pub(crate) fn read_u64(row: &PgRow, column: &str) -> Result<u64, sqlx::Error> {
-    let value = row.try_get::<i64, _>(column)?;
-    i64_to_u64(value, column)
-}
-
-pub(crate) fn i64_to_u64(value: i64, label: &str) -> Result<u64, sqlx::Error> {
-    u64::try_from(value).map_err(|e| decode_error(label, value, e))
-}
-
 pub(crate) fn decode_money(value: &str, label: &str) -> Result<Money, sqlx::Error> {
     Money::from_str_exact(value).map_err(|e| decode_error(label, value, e))
+}
+
+pub(crate) fn read_parsed<T>(row: &PgRow, column: &str) -> Result<T, sqlx::Error>
+where
+    T: FromStr,
+    T::Err: Display,
+{
+    read_parsed_with(row, column, T::from_str)
+}
+
+pub(crate) fn read_parsed_with<'r, T, E: Display>(
+    row: &'r PgRow,
+    column: &str,
+    parse: impl FnOnce(&'r str) -> Result<T, E>,
+) -> Result<T, sqlx::Error> {
+    parse(row.try_get(column)?).map_err(|e| decode_column_error(column, e))
+}
+
+pub(crate) fn read_optional_parsed<T>(row: &PgRow, column: &str) -> Result<Option<T>, sqlx::Error>
+where
+    T: FromStr,
+    T::Err: Display,
+{
+    read_optional_parsed_with(row, column, T::from_str)
+}
+
+pub(crate) fn read_optional_parsed_with<'r, T, E: Display>(
+    row: &'r PgRow,
+    column: &str,
+    parse: impl FnOnce(&'r str) -> Result<T, E>,
+) -> Result<Option<T>, sqlx::Error> {
+    row.try_get::<Option<&str>, _>(column)?
+        .map(parse)
+        .transpose()
+        .map_err(|e| decode_column_error(column, e))
+}
+
+pub(crate) fn decode_column_error(column: &str, error: impl Display) -> sqlx::Error {
+    sqlx::Error::Decode(format!("Invalid {column}: {error}").into())
 }
 
 fn i32_to_u8(value: i32, label: &str) -> Result<u8, sqlx::Error> {
@@ -77,7 +107,7 @@ fn decode_error(label: &str, value: impl Display, error: impl Display) -> sqlx::
 mod tests {
     use rstest::rstest;
 
-    use super::{i32_to_u8, i32_to_u16, i32_to_usize, i64_to_u64};
+    use super::{i32_to_u8, i32_to_u16, i32_to_usize};
 
     #[rstest]
     #[case::negative(-1, "Invalid price_precision value -1")]
@@ -102,13 +132,6 @@ mod tests {
         let error = i32_to_usize(-1, "step").unwrap_err();
 
         assert_decode_error_contains(&error, "Invalid step value -1");
-    }
-
-    #[rstest]
-    fn i64_to_u64_rejects_negative_values() {
-        let error = i64_to_u64(-1, "duration_ns").unwrap_err();
-
-        assert_decode_error_contains(&error, "Invalid duration_ns value -1");
     }
 
     fn assert_decode_error_contains(error: &sqlx::Error, expected: &str) {

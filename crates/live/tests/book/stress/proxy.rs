@@ -120,7 +120,6 @@ impl FaultProxy {
 
             for (index, route) in state.routes.iter().enumerate() {
                 let state = Arc::clone(&state);
-
                 let handler = move |ws: WebSocketUpgrade, headers: HeaderMap| {
                     let state = Arc::clone(&state);
                     async move { ws.on_upgrade(move |socket| relay(socket, state, index, headers)) }
@@ -280,7 +279,7 @@ impl FaultProxy {
 }
 
 /// A proxied endpoint.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Route {
     /// Name used in counters and report fields.
     pub(crate) name: &'static str,
@@ -302,7 +301,7 @@ impl Route {
 }
 
 /// The kind of book frame a fault rule applies to.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum FrameKind {
     /// A frame that replaces the book.
     Snapshot,
@@ -311,7 +310,7 @@ pub(crate) enum FrameKind {
 }
 
 /// A venue message as the venue's wire handling classifies it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Upstream {
     /// A book frame for the book with this fault key.
     Book { key: String, kind: FrameKind },
@@ -375,7 +374,7 @@ pub(crate) trait LineStream: AsyncRead + AsyncWrite + Send + Unpin {}
 impl<T: AsyncRead + AsyncWrite + Send + Unpin> LineStream for T {}
 
 /// Fault rules and counters for one book.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 #[allow(
     clippy::struct_excessive_bools,
     reason = "each flag is an independent rule a scenario sets"
@@ -391,6 +390,8 @@ pub(crate) struct Fault {
     pub(crate) hold: bool,
     /// Sets `hold` at the next snapshot frame.
     pub(crate) hold_snapshot: bool,
+    // Arms `hold_snapshot` only after the corrupted frame is forwarded
+    pub(crate) hold_snapshot_after_corrupt: bool,
     /// Drops every frame until the adapter unsubscribes the book or a frame arrives on a later
     /// connection of its route.
     pub(crate) silence: bool,
@@ -447,7 +448,6 @@ async fn relay(mut socket: WebSocket, state: Arc<ProxyState>, index: usize, head
     let mut wire = state.codec.open(route, number);
     let mut held = VecDeque::<(String, Message)>::new();
     let mut release = state.release.subscribe();
-
     'relay: loop {
         state.thaw().await;
 
@@ -513,7 +513,6 @@ async fn relay(mut socket: WebSocket, state: Arc<ProxyState>, index: usize, head
 async fn relay_lines(adapter: TcpStream, state: Arc<ProxyState>, index: usize) {
     let route_state = &state.routes[index];
     let route = &route_state.route;
-
     let upstream = match state.codec.connect(route).await {
         Ok(upstream) => upstream,
         Err(e) => {
@@ -653,7 +652,8 @@ impl ProxyState {
         let mut faults = self.faults.lock();
         let fault = faults.entry(key.clone()).or_default();
 
-        if fault.corrupt > 0 && wire.corrupt(message, &key, kind) {
+        let corrupted = fault.corrupt > 0 && wire.corrupt(message, &key, kind);
+        if corrupted {
             fault.corrupt -= 1;
             fault.corrupted += 1;
         }
@@ -686,6 +686,11 @@ impl ProxyState {
         if fault.hold || held.iter().any(|(held_key, _)| *held_key == key) {
             fault.held += 1;
             return Action::Hold(key);
+        }
+
+        if corrupted && fault.hold_snapshot_after_corrupt {
+            fault.hold_snapshot_after_corrupt = false;
+            fault.hold_snapshot = true;
         }
 
         fault.forwarded += 1;
@@ -745,11 +750,9 @@ impl ProxyState {
 
     async fn thaw(&self) {
         let until = *self.freeze_until.lock();
-
         if let Some(until) = until {
             dst::time::sleep_until(until).await;
             let mut freeze_until = self.freeze_until.lock();
-
             if *freeze_until == Some(until) {
                 *freeze_until = None;
             }
@@ -814,7 +817,6 @@ mod tests {
     impl WireConnection for TestConnection {
         fn upstream(&mut self, message: &Message) -> Upstream {
             let frame = parse(message);
-
             if let Some(key) = frame["unsubscribed"].as_str() {
                 return Upstream::Unsubscribed(key.to_string());
             }
@@ -835,8 +837,7 @@ mod tests {
         fn client(&mut self, message: &Message) -> Vec<String> {
             parse(message)["unsubscribe"]
                 .as_str()
-                .map(|key| vec![key.to_string()])
-                .unwrap_or_default()
+                .map_or_default(|key| vec![key.to_string()])
         }
 
         fn corrupt(&mut self, message: &mut Message, _key: &str, kind: FrameKind) -> bool {
@@ -872,7 +873,6 @@ mod tests {
         let (frames, _) = tokio::sync::broadcast::channel::<String>(64);
         let (command_tx, commands) = tokio::sync::mpsc::unbounded_channel();
         let venue_frames = frames.clone();
-
         let handler = move |ws: WebSocketUpgrade, headers: HeaderMap| {
             let mut frames = venue_frames.subscribe();
             let commands = command_tx.clone();
@@ -907,7 +907,6 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let app = Router::new().route("/venue", get(handler));
-
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
 
         TestVenue {
@@ -958,7 +957,6 @@ mod tests {
 
     async fn receive_all(client: &mut Client) -> Vec<String> {
         let mut received = Vec::new();
-
         while let Some(text) = receive(client).await {
             received.push(text);
         }
@@ -983,6 +981,7 @@ mod tests {
         let venue = start_venue().await;
         let proxy = start_proxy(&venue.url).await;
         let mut client = connect(&proxy).await;
+
         let frames = [
             frame("A", "snapshot", 1),
             frame("A", "update", 2),
@@ -1006,6 +1005,7 @@ mod tests {
         let venue = start_venue().await;
         let proxy = start_proxy(&venue.url).await;
         let mut client = connect(&proxy).await;
+
         {
             let mut fault = proxy.fault("A");
             fault.drop_snapshots = 1;
@@ -1130,6 +1130,170 @@ mod tests {
         assert!(fault.hold);
         assert!(!fault.hold_snapshot);
         assert_eq!(fault.held, 2);
+    }
+
+    #[rstest]
+    #[case::gap_first(false)]
+    #[case::snapshot_first(true)]
+    #[tokio::test]
+    async fn corrupted_update_precedes_snapshot_hold(#[case] snapshot_first: bool) {
+        let venue = start_venue().await;
+        let proxy = start_proxy(&venue.url).await;
+        let mut client = connect(&proxy).await;
+
+        {
+            let mut fault = proxy.fault("A");
+            fault.corrupt = 1;
+            fault.hold_snapshot_after_corrupt = true;
+        }
+
+        let mut frames = Vec::new();
+        let mut expected = Vec::new();
+
+        if snapshot_first {
+            frames.push(frame("A", "snapshot", 1));
+            frames.push(frame("A", "snapshot", 2));
+            expected.push(frame("A", "snapshot", 1));
+            expected.push(frame("A", "snapshot", 2));
+        }
+
+        frames.extend([
+            frame("A", "update", 3),
+            frame("A", "snapshot", 4),
+            frame("A", "update", 5),
+        ]);
+        let mut corrupted: Value = serde_json::from_str(&frame("A", "update", 3)).unwrap();
+        corrupted["corrupt"] = json!(true);
+        expected.push(corrupted.to_string());
+        send(&venue, &frames);
+        let received = receive_all(&mut client).await;
+        let fault = proxy.fault("A").clone();
+        proxy.fault("A").hold = false;
+        proxy.release();
+        let released = receive_all(&mut client).await;
+        proxy.fault("A").corrupt = 1;
+        send(
+            &venue,
+            &[frame("A", "update", 6), frame("A", "snapshot", 7)],
+        );
+        let later = receive_all(&mut client).await;
+        let mut later_corrupted: Value = serde_json::from_str(&frame("A", "update", 6)).unwrap();
+        later_corrupted["corrupt"] = json!(true);
+        let final_fault = proxy.fault("A").clone();
+
+        assert_eq!(received, expected);
+        assert_eq!(
+            released,
+            [frame("A", "snapshot", 4), frame("A", "update", 5)]
+        );
+        assert_eq!(
+            later,
+            [later_corrupted.to_string(), frame("A", "snapshot", 7)]
+        );
+        assert_eq!(fault.corrupt, 0);
+        assert_eq!(fault.corrupted, 1);
+        assert_eq!(fault.forwarded, 1 + 2 * usize::from(snapshot_first));
+        assert_eq!(fault.held, 2);
+        assert!(fault.hold);
+        assert!(!fault.hold_snapshot);
+        assert!(!fault.hold_snapshot_after_corrupt);
+        assert_eq!(final_fault.corrupted, 2);
+        assert_eq!(final_fault.forwarded, 3 + 2 * usize::from(snapshot_first));
+        assert_eq!(final_fault.held, 2);
+        assert!(!final_fault.hold);
+        assert!(!final_fault.hold_snapshot);
+        assert!(!final_fault.hold_snapshot_after_corrupt);
+    }
+
+    #[rstest]
+    #[case::dropped(1, false, false, false)]
+    #[case::silenced(0, true, false, false)]
+    #[case::held(0, false, true, false)]
+    #[case::queued(0, false, false, true)]
+    #[tokio::test]
+    async fn unforwarded_corruption_does_not_arm_snapshot_hold(
+        #[case] drop_updates: usize,
+        #[case] silence: bool,
+        #[case] hold: bool,
+        #[case] queued: bool,
+    ) {
+        let venue = start_venue().await;
+        let proxy = start_proxy(&venue.url).await;
+        let mut client = connect(&proxy).await;
+        if queued {
+            proxy.fault("A").hold = true;
+            send(&venue, &[frame("A", "update", 1)]);
+            wait_for(|| proxy.fault("A").held == 1).await;
+        }
+
+        {
+            let mut fault = proxy.fault("A");
+            fault.corrupt = 1;
+            fault.hold_snapshot_after_corrupt = true;
+            fault.drop_updates = drop_updates;
+            fault.silence = silence;
+            fault.hold = hold;
+        }
+
+        send(&venue, &[frame("A", "update", 2)]);
+        wait_for(|| proxy.fault("A").corrupted == 1).await;
+        let before = proxy.fault("A").clone();
+
+        {
+            let mut fault = proxy.fault("A");
+            fault.silence = false;
+            fault.hold = false;
+        }
+
+        proxy.release();
+        let released = receive_all(&mut client).await;
+        send(&venue, &[frame("A", "snapshot", 3)]);
+        let snapshot = receive_all(&mut client).await;
+        let after_snapshot = proxy.fault("A").clone();
+        proxy.fault("A").corrupt = 1;
+        send(
+            &venue,
+            &[
+                frame("A", "update", 4),
+                frame("A", "snapshot", 5),
+                frame("A", "update", 6),
+            ],
+        );
+        let received = receive_all(&mut client).await;
+        let after = proxy.fault("A").clone();
+        let mut expected_release = Vec::new();
+        if queued {
+            expected_release.push(frame("A", "update", 1));
+        }
+
+        if hold || queued {
+            let mut corrupted: Value = serde_json::from_str(&frame("A", "update", 2)).unwrap();
+            corrupted["corrupt"] = json!(true);
+            expected_release.push(corrupted.to_string());
+        }
+
+        let mut corrupted: Value = serde_json::from_str(&frame("A", "update", 4)).unwrap();
+        corrupted["corrupt"] = json!(true);
+
+        assert_eq!(released, expected_release);
+        assert_eq!(snapshot, [frame("A", "snapshot", 3)]);
+        assert_eq!(received, [corrupted.to_string()]);
+        assert_eq!(before.corrupt, 0);
+        assert_eq!(before.corrupted, 1);
+        assert_eq!(before.forwarded, 0);
+        assert_eq!(before.dropped, drop_updates);
+        assert_eq!(before.held, usize::from(hold) + 2 * usize::from(queued));
+        assert!(!before.hold_snapshot);
+        assert!(before.hold_snapshot_after_corrupt);
+        assert!(!after_snapshot.hold_snapshot);
+        assert!(after_snapshot.hold_snapshot_after_corrupt);
+        assert_eq!(after.corrupt, 0);
+        assert_eq!(after.corrupted, 2);
+        assert_eq!(after.forwarded, 2);
+        assert_eq!(after.held, before.held + 2);
+        assert!(after.hold);
+        assert!(!after.hold_snapshot);
+        assert!(!after.hold_snapshot_after_corrupt);
     }
 
     #[tokio::test]
@@ -1369,6 +1533,7 @@ mod tests {
         let venue = start_venue().await;
         let proxy = start_proxy(&venue.url).await;
         let mut client = connect(&proxy).await;
+
         {
             let mut fault = proxy.fault("A");
             fault.drop_updates = 1;
@@ -1471,7 +1636,6 @@ mod tests {
 
     async fn receive_lines(reader: &mut LineReader) -> Vec<String> {
         let mut received = Vec::new();
-
         while let Ok(Ok(Some(line))) =
             tokio::time::timeout(std::time::Duration::from_millis(500), reader.next_line()).await
         {
@@ -1486,6 +1650,7 @@ mod tests {
         let mut venue = start_line_venue().await;
         let proxy = start_line_proxy(&venue.url).await;
         let (mut reader, mut write) = connect_lines(&proxy).await;
+
         {
             let mut fault = proxy.fault("A");
             fault.drop_updates = 1;

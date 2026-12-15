@@ -36,14 +36,14 @@ use crate::common::{
 };
 
 /// Response wrapper for listing products.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct ProductsResponse {
     pub products: Vec<Product>,
     pub num_products: Option<i64>,
 }
 
 /// Coinbase product (trading pair).
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct Product {
     pub product_id: Ustr,
     pub price: String,
@@ -98,7 +98,7 @@ pub struct Product {
 }
 
 /// FCM trading session details for futures products.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct FcmTradingSessionDetails {
     pub is_session_open: bool,
     pub open_time: String,
@@ -112,14 +112,14 @@ pub struct FcmTradingSessionDetails {
 }
 
 /// Maintenance window for FCM sessions.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct MaintenanceWindow {
     pub start_time: String,
     pub end_time: String,
 }
 
 /// Future product details.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct FutureProductDetails {
     pub venue: Ustr,
     pub contract_code: Ustr,
@@ -159,7 +159,7 @@ pub struct FutureProductDetails {
 }
 
 /// Perpetual contract details.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct PerpetualDetails {
     #[serde(default)]
     pub open_interest: String,
@@ -170,13 +170,13 @@ pub struct PerpetualDetails {
 }
 
 /// Response wrapper for candles.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct CandlesResponse {
     pub candles: Vec<Candle>,
 }
 
 /// OHLCV candle data.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct Candle {
     pub start: String,
     pub low: String,
@@ -187,7 +187,7 @@ pub struct Candle {
 }
 
 /// Response wrapper for ticker/market trades.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct TickerResponse {
     pub trades: Vec<Trade>,
     pub best_bid: String,
@@ -195,7 +195,7 @@ pub struct TickerResponse {
 }
 
 /// A single trade execution.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct Trade {
     pub trade_id: String,
     pub product_id: Ustr,
@@ -212,7 +212,7 @@ pub struct Trade {
 }
 
 /// Response wrapper for the product order book.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct ProductBookResponse {
     pub pricebook: PriceBook,
     #[serde(default)]
@@ -226,7 +226,7 @@ pub struct ProductBookResponse {
 }
 
 /// Order book price levels.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct PriceBook {
     pub product_id: Ustr,
     pub bids: Vec<BookLevel>,
@@ -235,20 +235,20 @@ pub struct PriceBook {
 }
 
 /// A single price level in the order book.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct BookLevel {
     pub price: String,
     pub size: String,
 }
 
 /// Response wrapper for best bid/ask.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct BestBidAskResponse {
     pub pricebooks: Vec<BestBidAsk>,
 }
 
 /// Best bid/ask for a single product.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct BestBidAsk {
     pub product_id: Ustr,
     pub bids: Vec<BookLevel>,
@@ -258,7 +258,7 @@ pub struct BestBidAsk {
 }
 
 /// Response wrapper for listing accounts.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct AccountsResponse {
     pub accounts: Vec<Account>,
     #[serde(default)]
@@ -270,7 +270,7 @@ pub struct AccountsResponse {
 }
 
 /// Coinbase account.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct Account {
     pub uuid: String,
     pub name: String,
@@ -297,7 +297,7 @@ pub struct Account {
 }
 
 /// Balance amount.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct Balance {
     #[serde(deserialize_with = "deserialize_decimal_from_str")]
     pub value: Decimal,
@@ -305,7 +305,7 @@ pub struct Balance {
 }
 
 /// Response for creating an order.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct CreateOrderResponse {
     pub success: bool,
     #[serde(default)]
@@ -319,7 +319,7 @@ pub struct CreateOrderResponse {
 }
 
 /// Successful order creation details.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct OrderSuccessResponse {
     pub order_id: String,
     pub product_id: Ustr,
@@ -328,7 +328,7 @@ pub struct OrderSuccessResponse {
 }
 
 /// Order creation error details.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct OrderErrorResponse {
     pub error: String,
     pub message: String,
@@ -340,13 +340,13 @@ pub struct OrderErrorResponse {
 }
 
 /// Response for batch cancel.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct CancelOrdersResponse {
     pub results: Vec<CancelResult>,
 }
 
 /// Response for editing an order via `/orders/edit`.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct EditOrderResponse {
     pub success: bool,
     #[serde(default)]
@@ -354,7 +354,7 @@ pub struct EditOrderResponse {
 }
 
 /// A single edit error entry returned by `/orders/edit`.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct EditOrderError {
     #[serde(default)]
     pub edit_failure_reason: String,
@@ -363,7 +363,7 @@ pub struct EditOrderError {
 }
 
 /// Result for a single order cancellation.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct CancelResult {
     pub success: bool,
     #[serde(default)]
@@ -372,13 +372,13 @@ pub struct CancelResult {
 }
 
 /// Response wrapper for a single order lookup.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct OrderResponse {
     pub order: Order,
 }
 
 /// Response wrapper for an orders list query.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct OrdersListResponse {
     pub orders: Vec<Order>,
     #[serde(default)]
@@ -399,7 +399,7 @@ pub struct OrdersListResponse {
 /// [`crate::http::query::OrderConfiguration`] and tolerate failures. Keeping
 /// the wire shape permissive prevents a single unknown variant from failing
 /// the entire batch response.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct Order {
     pub order_id: String,
     pub product_id: Ustr,
@@ -473,13 +473,13 @@ pub struct Order {
 }
 
 /// Response for `GET /api/v3/brokerage/cfm/balance_summary`.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct CfmBalanceSummaryResponse {
     pub balance_summary: CfmBalanceSummary,
 }
 
 /// Coinbase FCM (futures) balance summary.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct CfmBalanceSummary {
     pub futures_buying_power: CfmAmount,
     pub total_usd_balance: CfmAmount,
@@ -505,7 +505,7 @@ pub struct CfmBalanceSummary {
 /// REST returns FCM money fields as `{value: "...", currency: "USD"}`; the
 /// scalar-only WebSocket form is covered by
 /// [`crate::websocket::messages::WsFcmBalanceSummary`].
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct CfmAmount {
     #[serde(deserialize_with = "deserialize_decimal_from_str")]
     pub value: Decimal,
@@ -513,7 +513,7 @@ pub struct CfmAmount {
 }
 
 /// Margin window breakdown inside an FCM balance summary.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct CfmMarginWindowMeasure {
     pub margin_window_type: crate::common::enums::CoinbaseMarginWindowType,
     pub margin_level: crate::common::enums::CoinbaseMarginLevel,
@@ -526,19 +526,19 @@ pub struct CfmMarginWindowMeasure {
 }
 
 /// Response for `GET /api/v3/brokerage/cfm/positions`.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct CfmPositionsResponse {
     pub positions: Vec<CfmPosition>,
 }
 
 /// Response for `GET /api/v3/brokerage/cfm/positions/{product_id}`.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct CfmPositionResponse {
     pub position: CfmPosition,
 }
 
 /// Position on the Coinbase FCM venue.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct CfmPosition {
     pub product_id: Ustr,
     #[serde(default)]
@@ -569,7 +569,7 @@ pub struct CfmPosition {
 }
 
 /// Response for listing fills.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct FillsResponse {
     pub fills: Vec<Fill>,
     #[serde(default)]
@@ -577,7 +577,7 @@ pub struct FillsResponse {
 }
 
 /// A single fill (trade execution).
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct Fill {
     pub entry_id: String,
     pub trade_id: String,

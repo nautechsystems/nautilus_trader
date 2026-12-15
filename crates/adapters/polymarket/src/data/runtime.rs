@@ -23,7 +23,6 @@ use nautilus_model::{
     identifiers::InstrumentId,
     instruments::{Instrument, InstrumentAny},
 };
-use parking_lot::Mutex;
 use tokio_util::sync::CancellationToken;
 use ustr::Ustr;
 
@@ -70,7 +69,6 @@ impl DataSubscriptions {
 
     pub(super) fn seed_token_meta(&self, now_ns: UnixNanos) {
         let loaded = self.instruments.load();
-
         for instrument in loaded.values() {
             if is_instrument_expired_and_not_reported_open(instrument, now_ns) {
                 continue;
@@ -110,8 +108,7 @@ impl DataSubscriptions {
         };
 
         let token_id = Ustr::from(token_id);
-        let resolution_owned = self.active_instrument_status_subs.contains(&instrument_id)
-            || self.active_instrument_close_subs.contains(&instrument_id);
+        let resolution_owned = self.has_resolution_intent(instrument_id);
         self.token_meta.contains_key(&token_id)
             || (self.ws_open_tokens.contains(&token_id) && !resolution_owned)
     }
@@ -168,8 +165,12 @@ impl DataSubscriptions {
         self.order_books.remove(&instrument_id);
         self.last_quotes.remove(&instrument_id);
 
+        let mut state = self.instrument_update_state.lock();
+
         if let Some(token_id) = token_id {
-            self.token_meta.remove(&Ustr::from(token_id.as_str()));
+            let token_id = Ustr::from(token_id.as_str());
+            state.disagreements.remove(&token_id);
+            self.token_meta.remove(&token_id);
         } else {
             // Without a cache entry the token id is unresolvable, so match on the routing value
             self.token_meta
@@ -261,7 +262,6 @@ impl DataSubscriptions {
             .collect::<AHashSet<_>>();
 
         retiring_ids.extend(collect_live_ids());
-
         for instrument_id in retiring_ids {
             let retirement = self.retire_instrument(instrument_id);
 
@@ -326,13 +326,6 @@ impl DataSubscriptions {
             self.retire_instrument(instrument_id).await;
         }
     }
-}
-
-pub(crate) fn is_condition_closed(
-    closed_condition_ids: &Arc<Mutex<AHashSet<String>>>,
-    condition_id: &str,
-) -> bool {
-    closed_condition_ids.lock().contains(condition_id)
 }
 
 pub(crate) fn is_instrument_expired_and_not_reported_open(
@@ -438,6 +431,7 @@ mod tests {
 
         let info = nautilus_core::Params::new(
             [
+                ("market_version".to_string(), "v1".into()),
                 (
                     "token_id".to_string(),
                     serde_json::Value::String(raw_symbol.to_string()),
@@ -449,6 +443,7 @@ mod tests {
             ]
             .into(),
         );
+
         binary.info = Some(info);
 
         InstrumentAny::BinaryOption(binary)
@@ -483,7 +478,7 @@ mod tests {
         active_quote_subs.insert(instrument_id);
         active_delta_subs.insert(instrument_id);
         active_trade_subs.insert(instrument_id);
-        book_sync.request_recovery(instrument_id, Instant::now());
+        book_sync.request_recovery_if_subscribed(active_delta_subs, instrument_id, Instant::now());
         pending_auto_loads.lock().insert(instrument_id);
         ws_open_tokens.insert(Ustr::from(instrument.raw_symbol().as_str()));
         order_books.insert(
@@ -625,6 +620,7 @@ mod tests {
             }
             other => panic!("unexpected WS command: {other:?}"),
         }
+
         assert!(rx.try_recv().is_err());
         assert!(
             subscriptions
@@ -680,6 +676,7 @@ mod tests {
             ws_client,
             false,
         );
+
         subscriptions.subscribe_new_markets = true;
         let instrument = seed_expired_instrument("0xTOKEN_WATCHED", "0xCOND-WATCHED");
         let instrument_id = instrument.id();

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Runs a command with every adapter environment variable unset, so tests cannot
-# silently depend on locally configured venue credentials. `make pre-flight`
-# runs through this wrapper.
+# silently depend on locally configured venue credentials. Rust and Python test
+# targets and `make pre-flight` run through this wrapper.
 #
 # When a new adapter environment variable is introduced (API key, secret,
 # passphrase, private key, vault, account address or index, URL override, or
@@ -14,6 +14,7 @@
 set -euo pipefail
 
 ADAPTER_ENV_VARS=(
+  APERIODIC_API_KEY
   AX_API_KEY
   AX_API_SECRET
   BETFAIR_APP_KEY
@@ -23,16 +24,10 @@ ADAPTER_ENV_VARS=(
   BINANCE_API_SECRET
   BINANCE_DEMO_API_KEY
   BINANCE_DEMO_API_SECRET
-  BINANCE_ED25519_API_KEY
-  BINANCE_ED25519_API_SECRET
   BINANCE_FUTURES_TESTNET_API_KEY
   BINANCE_FUTURES_TESTNET_API_SECRET
-  BINANCE_FUTURES_TESTNET_ED25519_API_KEY
-  BINANCE_FUTURES_TESTNET_ED25519_API_SECRET
   BINANCE_TESTNET_API_KEY
   BINANCE_TESTNET_API_SECRET
-  BINANCE_TESTNET_ED25519_API_KEY
-  BINANCE_TESTNET_ED25519_API_SECRET
   BLOCKCHAIN_PRIVATE_KEY
   BYBIT_API_KEY
   BYBIT_API_SECRET
@@ -59,6 +54,7 @@ ADAPTER_ENV_VARS=(
   DYDX_TESTNET_WALLET_ADDRESS
   DYDX_WALLET_ADDRESS
   ENVIO_API_TOKEN
+  FINFEED_API_KEY
   HYPERLIQUID_ACCOUNT_ADDRESS
   HYPERLIQUID_PK
   HYPERLIQUID_TESTNET
@@ -66,6 +62,10 @@ ADAPTER_ENV_VARS=(
   HYPERLIQUID_TESTNET_VAULT
   HYPERLIQUID_VAULT
   INFURA_API_KEY
+  KALSHI_API_KEY_ID
+  KALSHI_DEMO_API_KEY_ID
+  KALSHI_DEMO_PRIVATE_KEY
+  KALSHI_PRIVATE_KEY
   KRAKEN_FUTURES_API_KEY
   KRAKEN_FUTURES_API_SECRET
   KRAKEN_FUTURES_DEMO_API_KEY

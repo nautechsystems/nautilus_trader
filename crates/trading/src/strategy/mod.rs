@@ -19,15 +19,26 @@ pub mod binding;
 pub mod config;
 pub mod core;
 
+#[cfg(test)]
+pub(crate) mod stubs;
+
 pub use core::{StrategyCore, StrategyNative};
-use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::{
+    cell::RefCell,
+    marker::PhantomData,
+    panic::{AssertUnwindSafe, catch_unwind},
+    rc::Rc,
+};
 
 use ahash::AHashSet;
 pub use api::{OrderApi, PortfolioApi};
 use binding::StrategyBinding;
 pub use config::{ImportableStrategyConfig, StrategyConfig};
 use nautilus_common::{
-    actor::DataActor,
+    actor::{
+        Actor, DataActor,
+        registry::{ActorAccessError, ActorEntry},
+    },
     component::Component,
     enums::ComponentState,
     logging::{CMD, EVT, RECV, SEND},
@@ -43,15 +54,16 @@ use nautilus_execution::order_manager::OrderManagerAction;
 use nautilus_model::{
     enums::{OrderSide, OrderStatus, OrderType, PositionSide, TimeInForce},
     events::{
-        OrderAccepted, OrderCancelRejected, OrderCanceled, OrderDenied, OrderEmulated,
-        OrderEventAny, OrderExpired, OrderFillVoided, OrderFilled, OrderInitialized,
-        OrderModifyRejected, OrderPendingCancel, OrderPendingUpdate, OrderRejected, OrderReleased,
-        OrderSubmitted, OrderTriggered, OrderUpdated, PositionChanged, PositionClosed,
-        PositionEvent, PositionOpened,
+        OrderAccepted, OrderCancelDenied, OrderCancelRejected, OrderCanceled, OrderDenied,
+        OrderDeniedCode, OrderDeniedReason, OrderEmulated, OrderEventAny, OrderExpired,
+        OrderFillVoided, OrderFilled, OrderInitialized, OrderModifyDenied, OrderModifyRejected,
+        OrderPendingCancel, OrderPendingUpdate, OrderRejected, OrderReleased, OrderSubmitted,
+        OrderTriggered, OrderUpdated, PositionChanged, PositionClosed, PositionEvent,
+        PositionOpened,
     },
     identifiers::{
-        AccountId, ClientId, ClientOrderId, ExecAlgorithmId, InstrumentId, PositionId, StrategyId,
-        TraderId,
+        AccountId, ActorId, ClientId, ClientOrderId, ExecAlgorithmId, InstrumentId, PositionId,
+        StrategyId, TraderId,
     },
     instruments::Instrument,
     orders::{
@@ -172,7 +184,12 @@ pub trait Strategy: DataActor {
     ///
     /// # Errors
     ///
-    /// Returns an error if the strategy is not registered or order submission fails.
+    /// Returns an error if:
+    /// - The strategy is not registered.
+    /// - The supplied order is not `INITIALIZED`.
+    /// - A cached order with the same client order ID is not `INITIALIZED`, `EMULATED`,
+    ///   or `RELEASED`.
+    /// - Order submission fails.
     fn submit_order(
         &mut self,
         order: OrderAny,
@@ -237,7 +254,8 @@ pub trait Strategy: DataActor {
         };
 
         if should_deny {
-            self.deny_order_list(&orders, Ustr::from("MARKET_EXIT_IN_PROGRESS"));
+            let code = OrderDeniedCode::from(&OrderDeniedReason::MarketExitInProgress);
+            self.deny_order_list(&orders, Ustr::from(code.as_ref()));
             return Ok(());
         }
 
@@ -407,7 +425,9 @@ pub trait Strategy: DataActor {
             return Ok(());
         }
 
-        if !self.mark_order_pending_update(&order)? {
+        let command_id = UUID4::new();
+
+        if !self.mark_order_pending_update(&order, command_id)? {
             return Ok(());
         }
 
@@ -421,7 +441,7 @@ pub trait Strategy: DataActor {
             quantity,
             price,
             trigger_price,
-            UUID4::new(),
+            command_id,
             StrategyNative::strategy_core_mut(self)
                 .clock_mut()
                 .timestamp_ns(),
@@ -550,7 +570,8 @@ pub trait Strategy: DataActor {
         let mut modifies = Vec::with_capacity(orders.len());
 
         for (order, (_, quantity, price, trigger_price)) in orders.into_iter().zip(updates) {
-            if !self.mark_order_pending_update(&order)? {
+            let command_id = UUID4::new();
+            if !self.mark_order_pending_update(&order, command_id)? {
                 continue;
             }
 
@@ -564,7 +585,7 @@ pub trait Strategy: DataActor {
                 quantity,
                 price,
                 trigger_price,
-                UUID4::new(),
+                command_id,
                 ts_init,
                 params.clone(),
                 None, // correlation_id
@@ -626,7 +647,9 @@ pub trait Strategy: DataActor {
             .try_order_owned(&client_order_id)
             .map_err(|e| anyhow::anyhow!("Cannot cancel order: {e}"))?;
 
-        if !self.mark_order_pending_cancel(&order)? {
+        let command_id = UUID4::new();
+
+        if !self.mark_order_pending_cancel(&order, command_id)? {
             return Ok(());
         }
 
@@ -637,7 +660,7 @@ pub trait Strategy: DataActor {
             order.instrument_id(),
             order.client_order_id(),
             order.venue_order_id(),
-            UUID4::new(),
+            command_id,
             ts_init,
             params,
             None, // correlation_id
@@ -657,6 +680,9 @@ pub trait Strategy: DataActor {
 
         if StrategyNative::strategy_core(self).config.manage_gtd_expiry
             && order.time_in_force() == TimeInForce::Gtd
+            && StrategyNative::strategy_core(self)
+                .cache_ref()
+                .is_order_pending_cancel_local(&order.client_order_id())
             && self.has_gtd_expiry_timer(&order.client_order_id())
         {
             self.cancel_gtd_expiry(&order.client_order_id());
@@ -726,7 +752,8 @@ pub trait Strategy: DataActor {
         let mut cancels = Vec::with_capacity(orders.len());
 
         for order in orders {
-            if !self.mark_order_pending_cancel(&order)? {
+            let command_id = UUID4::new();
+            if !self.mark_order_pending_cancel(&order, command_id)? {
                 continue;
             }
 
@@ -737,7 +764,7 @@ pub trait Strategy: DataActor {
                 instrument_id,
                 order.client_order_id(),
                 order.venue_order_id(),
-                UUID4::new(),
+                command_id,
                 ts_init,
                 params.clone(),
                 None, // correlation_id
@@ -770,17 +797,22 @@ pub trait Strategy: DataActor {
     /// # Errors
     ///
     /// Returns an error if applying the pending update event to the cache fails.
-    fn mark_order_pending_update(&mut self, order: &OrderAny) -> anyhow::Result<bool>
+    fn mark_order_pending_update(
+        &mut self,
+        order: &OrderAny,
+        command_id: UUID4,
+    ) -> anyhow::Result<bool>
     where
         Self: StrategyNative,
     {
-        if order.is_active_local() || order.is_pending_update() {
+        if order.is_active_local() {
             return Ok(true);
         }
 
         let strategy_id = order.strategy_id();
         required_account_id(order, "pending update")?;
-        let event = OrderEventAny::PendingUpdate(self.generate_order_pending_update(order));
+        let event =
+            OrderEventAny::PendingUpdate(self.generate_order_pending_update(order, command_id));
 
         {
             let cache_rc = StrategyNative::strategy_core_mut(self).cache_rc();
@@ -815,7 +847,11 @@ pub trait Strategy: DataActor {
     /// # Errors
     ///
     /// Returns an error if applying the pending cancel event to the cache fails.
-    fn mark_order_pending_cancel(&mut self, order: &OrderAny) -> anyhow::Result<bool>
+    fn mark_order_pending_cancel(
+        &mut self,
+        order: &OrderAny,
+        command_id: UUID4,
+    ) -> anyhow::Result<bool>
     where
         Self: StrategyNative,
     {
@@ -833,7 +869,8 @@ pub trait Strategy: DataActor {
 
         let strategy_id = order.strategy_id();
         required_account_id(order, "pending cancel")?;
-        let event = OrderEventAny::PendingCancel(self.generate_order_pending_cancel(order));
+        let event =
+            OrderEventAny::PendingCancel(self.generate_order_pending_cancel(order, command_id));
 
         {
             let cache_rc = StrategyNative::strategy_core_mut(self).cache_rc();
@@ -865,7 +902,11 @@ pub trait Strategy: DataActor {
     }
 
     /// Generates an `OrderPendingUpdate` event for an order.
-    fn generate_order_pending_update(&mut self, order: &OrderAny) -> OrderPendingUpdate
+    fn generate_order_pending_update(
+        &mut self,
+        order: &OrderAny,
+        command_id: UUID4,
+    ) -> OrderPendingUpdate
     where
         Self: StrategyNative,
     {
@@ -873,7 +914,7 @@ pub trait Strategy: DataActor {
             .clock_mut()
             .timestamp_ns();
 
-        OrderPendingUpdate::new(
+        let mut event = OrderPendingUpdate::new(
             order.trader_id(),
             order.strategy_id(),
             order.instrument_id(),
@@ -884,11 +925,17 @@ pub trait Strategy: DataActor {
             ts_now,
             false,
             order.venue_order_id(),
-        )
+        );
+        event.causation_id = Some(command_id);
+        event
     }
 
     /// Generates an `OrderPendingCancel` event for an order.
-    fn generate_order_pending_cancel(&mut self, order: &OrderAny) -> OrderPendingCancel
+    fn generate_order_pending_cancel(
+        &mut self,
+        order: &OrderAny,
+        command_id: UUID4,
+    ) -> OrderPendingCancel
     where
         Self: StrategyNative,
     {
@@ -896,7 +943,7 @@ pub trait Strategy: DataActor {
             .clock_mut()
             .timestamp_ns();
 
-        OrderPendingCancel::new(
+        let mut event = OrderPendingCancel::new(
             order.trader_id(),
             order.strategy_id(),
             order.instrument_id(),
@@ -907,7 +954,9 @@ pub trait Strategy: DataActor {
             ts_now,
             false,
             order.venue_order_id(),
-        )
+        );
+        event.causation_id = Some(command_id);
+        event
     }
 
     /// Cancels all open orders for the given instrument.
@@ -1076,12 +1125,12 @@ pub trait Strategy: DataActor {
             && local_count == 0
             && algo_count == 0
         {
-            let side_str = order_side.map(|s| format!(" {s}")).unwrap_or_default();
+            let side_str = order_side.map_or_default(|s| format!(" {s}"));
             log::info!("No {instrument_id} open, emulated, or inflight{side_str} orders to cancel");
             return Ok(());
         }
 
-        let side_str = order_side.map(|s| format!(" {s}")).unwrap_or_default();
+        let side_str = order_side.map_or_default(|s| format!(" {s}"));
 
         if open_count > 0 {
             log::info!(
@@ -1125,8 +1174,13 @@ pub trait Strategy: DataActor {
     ///
     /// # Errors
     ///
-    /// Returns an error if the strategy is not registered, a required instrument is not cached,
-    /// or position closing fails.
+    /// Returns an error if:
+    /// - The strategy is not registered.
+    /// - A required instrument is not cached.
+    /// - The closing quantity cannot be aligned to the instrument size increment.
+    /// - Market order validation fails for a position that requires a close order.
+    ///   [`TimeInForce::Gtd`] fails before any close order is submitted.
+    /// - A closing order cannot be submitted.
     #[expect(clippy::too_many_arguments)]
     fn close_position(
         &mut self,
@@ -1157,7 +1211,7 @@ pub trait Strategy: DataActor {
             return Ok(());
         };
 
-        let order = core.order_factory().market(
+        let order = core.order_factory().try_market(
             position.instrument_id,
             closing_side,
             quantity,
@@ -1168,7 +1222,7 @@ pub trait Strategy: DataActor {
             None,
             tags,
             None,
-        );
+        )?;
 
         self.submit_order(order, Some(position.id), client_id, params)
     }
@@ -1180,8 +1234,13 @@ pub trait Strategy: DataActor {
     ///
     /// # Errors
     ///
-    /// Returns an error if the strategy is not registered, a required instrument is not cached,
-    /// or position closing fails.
+    /// Returns an error if:
+    /// - The strategy is not registered.
+    /// - A required instrument is not cached.
+    /// - The closing quantity cannot be aligned to the instrument size increment.
+    /// - Market order validation fails for a position that requires a close order.
+    ///   [`TimeInForce::Gtd`] fails before any close order is submitted.
+    /// - A closing order cannot be submitted.
     #[expect(clippy::too_many_arguments)]
     fn close_all_positions(
         &mut self,
@@ -1209,7 +1268,7 @@ pub trait Strategy: DataActor {
             position_side,
         );
 
-        let side_str = position_side.map(|s| format!(" {s}")).unwrap_or_default();
+        let side_str = position_side.map_or_default(|s| format!(" {s}"));
 
         if positions_open.is_empty() {
             log::info!("No {instrument_id} open{side_str} positions to close");
@@ -1244,7 +1303,7 @@ pub trait Strategy: DataActor {
                 continue;
             };
 
-            let order = core.order_factory().market(
+            let order = core.order_factory().try_market(
                 pos_instrument_id,
                 closing_side,
                 quantity,
@@ -1255,7 +1314,7 @@ pub trait Strategy: DataActor {
                 None,
                 tags.clone(),
                 None,
-            );
+            )?;
 
             self.submit_order(order, Some(pos_id), client_id, params.clone())?;
         }
@@ -1344,103 +1403,9 @@ pub trait Strategy: DataActor {
     where
         Self: StrategyNative,
     {
-        let state = {
-            let core = StrategyNative::strategy_core_mut(self);
-            let id = &core.actor.actor_id;
-
-            let is_warning = match &event {
-                OrderEventAny::Rejected(event) => {
-                    !event.due_post_only || core.config.log_rejected_due_post_only_as_warning
-                }
-                OrderEventAny::Denied(_)
-                | OrderEventAny::CancelRejected(_)
-                | OrderEventAny::ModifyRejected(_) => true,
-                _ => false,
-            };
-
-            if is_warning {
-                log::warn!("{id} {RECV}{EVT} {event}");
-            } else if core.actor.config.log_events {
-                log::info!("{id} {RECV}{EVT} {event}");
-            }
-
-            core.actor.state()
-        };
-
-        let client_order_id = event.client_order_id();
-        let cached_order_is_closed = {
-            let core = StrategyNative::strategy_core_mut(self);
-            core.cache_ref()
-                .order(&client_order_id)
-                .map(|order| order.is_closed())
-        };
-        let is_terminal = match &event {
-            OrderEventAny::FillVoided(event) => {
-                cached_order_is_closed.unwrap_or(!event.is_reopened)
-            }
-            OrderEventAny::Filled(_) => cached_order_is_closed.unwrap_or(true),
-            OrderEventAny::Canceled(_)
-            | OrderEventAny::Rejected(_)
-            | OrderEventAny::Expired(_)
-            | OrderEventAny::Denied(_) => true,
-            _ => false,
-        };
-
-        // GTD timer cleanup runs regardless of state so timers do not leak when
-        // terminal events arrive during the post-stop delay.
-        if is_terminal {
-            self.cancel_gtd_expiry(&client_order_id);
-        }
-
-        // Events are logged unconditionally so residual events received after stop
-        // remain observable, but dispatch is gated on the running state.
-        if state != ComponentState::Running {
+        if !maintain_order_event(self, &event, true) {
             return;
         }
-
-        if matches!(&event, OrderEventAny::CancelRejected(_)) {
-            let order = StrategyNative::strategy_core_mut(self)
-                .cache_ref()
-                .order(&client_order_id)
-                .map(|order| order.clone());
-            if let Some(order) = order
-                && (order.is_open() || order.is_inflight())
-                && !self.has_gtd_expiry_timer(&client_order_id)
-                && let Err(e) = self.set_gtd_expiry(&order)
-            {
-                log::error!(
-                    "Failed to restore GTD expiry for cancel-rejected order {client_order_id}: {e}"
-                );
-            }
-        }
-
-        if matches!(&event, OrderEventAny::FillVoided(event) if event.is_reopened) {
-            let order = StrategyNative::strategy_core_mut(self)
-                .cache_ref()
-                .order(&client_order_id)
-                .map(|order| order.clone());
-            if let Some(order) = order
-                && order.is_open()
-                && !self.has_gtd_expiry_timer(&client_order_id)
-                && let Err(e) = self.set_gtd_expiry(&order)
-            {
-                log::error!(
-                    "Failed to restore GTD expiry for reopened order {client_order_id}: {e}"
-                );
-            }
-        }
-
-        let manager_actions = {
-            let core = StrategyNative::strategy_core_mut(self);
-            if core.config.manage_contingent_orders {
-                core.order_manager
-                    .as_mut()
-                    .map_or_else(Vec::new, |manager| manager.handle_event(&event))
-            } else {
-                Vec::new()
-            }
-        };
-        self.dispatch_manager_actions(manager_actions);
 
         match &event {
             OrderEventAny::Initialized(e) => self.on_order_initialized(e.clone()),
@@ -1455,7 +1420,9 @@ pub trait Strategy: DataActor {
             OrderEventAny::Triggered(e) => self.on_order_triggered(*e),
             OrderEventAny::PendingUpdate(e) => self.on_order_pending_update(*e),
             OrderEventAny::PendingCancel(e) => self.on_order_pending_cancel(*e),
+            OrderEventAny::ModifyDenied(e) => self.on_order_modify_denied(*e),
             OrderEventAny::ModifyRejected(e) => self.on_order_modify_rejected(*e),
+            OrderEventAny::CancelDenied(e) => self.on_order_cancel_denied(*e),
             OrderEventAny::CancelRejected(e) => self.on_order_cancel_rejected(*e),
             OrderEventAny::Updated(e) => self.on_order_updated(*e),
             OrderEventAny::Filled(e) => self.on_order_filled(e),
@@ -1494,6 +1461,7 @@ pub trait Strategy: DataActor {
                 }
                 OrderManagerAction::ModifyLocalQuantity { order, quantity } => {
                     let client_order_id = order.client_order_id();
+
                     if let Err(e) =
                         self.modify_order(client_order_id, Some(quantity), None, None, None, None)
                     {
@@ -1511,18 +1479,7 @@ pub trait Strategy: DataActor {
     where
         Self: StrategyNative,
     {
-        let state = {
-            let core = StrategyNative::strategy_core_mut(self);
-
-            if core.actor.config.log_events {
-                let id = &core.actor.actor_id;
-                log::info!("{id} {RECV}{EVT} {event:?}");
-            }
-
-            core.actor.state()
-        };
-
-        if state != ComponentState::Running {
+        if !maintain_position_event(self, &event, true) {
             return;
         }
 
@@ -1530,9 +1487,8 @@ pub trait Strategy: DataActor {
             PositionEvent::PositionOpened(e) => self.on_position_opened(e.clone()),
             PositionEvent::PositionChanged(e) => self.on_position_changed(e.clone()),
             PositionEvent::PositionClosed(e) => self.on_position_closed(e.clone()),
-            PositionEvent::PositionAdjusted(_) => {
-                return;
-            }
+            // `maintain_position_event` admits no adjustment
+            PositionEvent::PositionAdjusted(_) => return,
         }
         self.on_position_event(event);
     }
@@ -1653,11 +1609,19 @@ pub trait Strategy: DataActor {
     #[allow(unused_variables)]
     fn on_order_pending_cancel(&mut self, event: OrderPendingCancel) {}
 
+    /// Called when a modify command is proven not sent; the order remains otherwise unchanged.
+    #[allow(unused_variables)]
+    fn on_order_modify_denied(&mut self, event: OrderModifyDenied) {}
+
     /// Called when an order modification is rejected.
     ///
     /// Override this method to implement custom logic when an order modification is rejected.
     #[allow(unused_variables)]
     fn on_order_modify_rejected(&mut self, event: OrderModifyRejected) {}
+
+    /// Called when a cancel command is proven not sent; the order remains otherwise unchanged.
+    #[allow(unused_variables)]
+    fn on_order_cancel_denied(&mut self, event: OrderCancelDenied) {}
 
     /// Called when an order cancellation is rejected.
     ///
@@ -1733,9 +1697,9 @@ pub trait Strategy: DataActor {
 
     /// Initiates an iterative market exit for the strategy.
     ///
-    /// Will cancel all open orders and close all open positions, and wait for
-    /// all in-flight orders to resolve and positions to close. The strategy
-    /// remains running after the exit completes.
+    /// Cancels open, in-flight, emulated, and active-local orders and closes open positions.
+    /// Waits for orders to resolve and positions to close, up to `market_exit_max_attempts`.
+    /// The strategy remains running after the exit completes.
     ///
     /// The `on_market_exit` hook is called when the exit process begins.
     /// The `post_market_exit` hook is called when the exit process completes.
@@ -1750,111 +1714,29 @@ pub trait Strategy: DataActor {
     where
         Self: StrategyNative,
     {
-        let core = StrategyNative::strategy_core_mut(self);
-        let strategy_id = registered_strategy_id(core)?;
-
-        if core.actor.state() != ComponentState::Running {
-            log::warn!("{strategy_id} Cannot market exit: strategy is not running");
+        let Some(orders) = begin_market_exit(self)? else {
             return Ok(());
-        }
-
-        if core.is_exiting {
-            log::warn!("{strategy_id} Market exit called when already in progress");
-            return Ok(());
-        }
-
-        core.is_exiting = true;
-        core.market_exit_attempts = 0;
-        let time_in_force = core.config.market_exit_time_in_force;
-        let reduce_only = core.config.market_exit_reduce_only;
-
-        log::info!("{strategy_id} Initiating market exit...");
+        };
 
         self.on_market_exit();
+        complete_market_exit(self, orders)
+    }
 
-        let core = StrategyNative::strategy_core_mut(self);
-        let cache = core.cache_ref();
-
-        let mut instruments: AHashSet<InstrumentId> = AHashSet::new();
-
-        for client_order_id in
-            cache.iter_client_order_ids_open(None, None, Some(&strategy_id), None)
-        {
-            if let Some(order) = cache.order(&client_order_id) {
-                instruments.insert(order.instrument_id());
-            }
-        }
-
-        for client_order_id in
-            cache.iter_client_order_ids_inflight(None, None, Some(&strategy_id), None)
-        {
-            if let Some(order) = cache.order(&client_order_id) {
-                instruments.insert(order.instrument_id());
-            }
-        }
-
-        for position_id in cache.iter_position_open_ids(None, None, Some(&strategy_id), None) {
-            if let Some(position) = cache.position(&position_id) {
-                instruments.insert(position.instrument_id);
-            }
-        }
-
-        let market_exit_tag = core.market_exit_tag;
-        // Sort so the per-instrument cancel_all_orders/close_all_positions
-        // cascade fires msgbus commands in a deterministic sequence; the
-        // upstream dedup is AHash-backed.
-        let mut instruments: Vec<_> = instruments.into_iter().collect();
-        instruments.sort();
-        drop(cache);
-
-        for instrument_id in instruments {
-            if let Err(e) = self.cancel_all_orders(instrument_id, None, None, true, None) {
-                log::error!("Error canceling orders for {instrument_id}: {e}");
-            }
-
-            if let Err(e) = self.close_all_positions(
-                instrument_id,
-                None,
-                None,
-                Some(vec![market_exit_tag]),
-                Some(time_in_force),
-                Some(reduce_only),
-                None,
-                None,
-            ) {
-                log::error!("Error closing positions for {instrument_id}: {e}");
-            }
-        }
-
-        let core = StrategyNative::strategy_core_mut(self);
-        let interval_ms = core.config.market_exit_interval_ms;
-        let timer_name = core.market_exit_timer_name;
-
-        log::info!("{strategy_id} Setting market exit timer at {interval_ms}ms intervals");
-
-        let Ok(interval_ns) = DurationNanos::try_from_millis(interval_ms) else {
-            core.is_exiting = false;
-            core.market_exit_attempts = 0;
-            anyhow::bail!("Market exit timer interval exceeds the nanosecond range");
-        };
-        let result = core.clock_mut().set_timer_ns(
-            timer_name.as_str(),
-            interval_ns,
-            None,
-            None,
-            None,
-            None,
-            None,
-        );
-
-        if let Err(e) = result {
-            // Reset exit state on timer failure (caller handles pending_stop)
-            core.is_exiting = false;
-            core.market_exit_attempts = 0;
-            return Err(e);
-        }
-
-        Ok(())
+    /// Calls [`market_exit`](Self::market_exit) for a synchronous entry.
+    ///
+    /// The provided implementation holds access to the strategy for the whole call. A strategy
+    /// whose hooks run Python must override this to call `on_market_exit` after releasing that
+    /// access.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the strategy cannot be accessed or the market exit cannot be initiated.
+    #[doc(hidden)]
+    fn run_market_exit(entry: &ActorEntry<Self>) -> anyhow::Result<()>
+    where
+        Self: StrategyNative + Actor + Sized,
+    {
+        entry.step(Self::market_exit)?
     }
 
     /// Checks if the market exit is complete and finalizes if so.
@@ -1864,97 +1746,8 @@ pub trait Strategy: DataActor {
     where
         Self: StrategyNative + Component,
     {
-        // Guard against stale timer events after cancel_market_exit
-        if !self.is_exiting() {
-            return;
-        }
-
-        let core = StrategyNative::strategy_core_mut(self);
-        let Some(strategy_id) = core.strategy_id() else {
-            log::error!("Cannot check market exit: strategy_id is not set");
-            return;
-        };
-
-        core.market_exit_attempts += 1;
-        let attempts = core.market_exit_attempts;
-        let max_attempts = core.config.market_exit_max_attempts;
-
-        log::debug!(
-            "{strategy_id} Market exit check triggered (attempt {attempts}/{max_attempts})"
-        );
-
-        if attempts >= max_attempts {
-            let cache = core.cache_ref();
-            let open_orders_count =
-                cache.orders_open_count(None, None, Some(&strategy_id), None, None);
-            let inflight_orders_count =
-                cache.orders_inflight_count(None, None, Some(&strategy_id), None, None);
-            let open_positions_count =
-                cache.positions_open_count(None, None, Some(&strategy_id), None, None);
-
-            drop(cache);
-
-            log::warn!(
-                "{strategy_id} Market exit max attempts ({max_attempts}) reached, \
-                completing with open orders: {open_orders_count}, \
-                inflight orders: {inflight_orders_count}, \
-                open positions: {open_positions_count}"
-            );
-
+        if market_exit_finished(self) {
             self.finalize_market_exit();
-            return;
-        }
-
-        let cache = core.cache_ref();
-        let has_open_orders = !cache
-            .orders_open(None, None, Some(&strategy_id), None, None)
-            .is_empty();
-        let has_inflight_orders = !cache
-            .orders_inflight(None, None, Some(&strategy_id), None, None)
-            .is_empty();
-
-        if has_open_orders || has_inflight_orders {
-            return;
-        }
-
-        let mut instrument_ids: Vec<_> = cache
-            .positions_open(None, None, Some(&strategy_id), None, None)
-            .iter()
-            .filter_map(|position| {
-                // Keep failed conversions pending so close_all_positions reports the error
-                match closing_qty(core, position.instrument_id, position.quantity) {
-                    Ok(None) => None,
-                    Ok(Some(_)) | Err(_) => Some(position.instrument_id),
-                }
-            })
-            .collect();
-
-        instrument_ids.sort();
-        instrument_ids.dedup();
-
-        let time_in_force = core.config.market_exit_time_in_force;
-        let reduce_only = core.config.market_exit_reduce_only;
-        let market_exit_tag = core.market_exit_tag;
-        drop(cache);
-
-        if instrument_ids.is_empty() {
-            self.finalize_market_exit();
-            return;
-        }
-
-        for instrument_id in instrument_ids {
-            if let Err(e) = self.close_all_positions(
-                instrument_id,
-                None,
-                None,
-                Some(vec![market_exit_tag]),
-                Some(time_in_force),
-                Some(reduce_only),
-                None,
-                None,
-            ) {
-                log::error!("Error re-submitting close orders for {instrument_id}: {e}");
-            }
         }
     }
 
@@ -1966,14 +1759,8 @@ pub trait Strategy: DataActor {
     where
         Self: StrategyNative + Component,
     {
-        let (actor_id, should_stop) = {
-            let core = StrategyNative::strategy_core_mut(self);
-            let actor_id = core.actor_id();
-            let should_stop = core.pending_stop;
-            (actor_id, should_stop)
-        };
-
-        self.cancel_market_exit();
+        let actor_id = StrategyNative::strategy_core(self).actor_id();
+        let should_stop = begin_market_exit_finalize(self);
 
         let hook_result = catch_unwind(AssertUnwindSafe(|| {
             self.post_market_exit();
@@ -1984,10 +1771,9 @@ pub trait Strategy: DataActor {
         }
 
         if should_stop {
-            log::info!("{actor_id} Market exit complete, stopping strategy");
-
+            log_market_exit_stop(actor_id);
             if let Err(e) = Component::stop(self) {
-                log::error!("{actor_id} Failed to stop: {e}");
+                report_market_exit_stop_failure(actor_id, &e);
             }
         }
 
@@ -2038,55 +1824,31 @@ pub trait Strategy: DataActor {
     where
         Self: StrategyNative,
     {
-        let (manage_stop, is_exiting, should_initiate_exit) = {
-            let core = StrategyNative::strategy_core_mut(self);
-            let actor_id = core.actor_id();
-            let manage_stop = core.config.manage_stop;
-            let state = core.actor.state();
-            let pending_stop = core.pending_stop;
-            let is_exiting = core.is_exiting;
-
-            if manage_stop {
-                if state != ComponentState::Running {
-                    return true; // Proceed with stop
-                }
-
-                if pending_stop {
-                    return false; // Already waiting for market exit
-                }
-
-                core.pending_stop = true;
-                let should_initiate_exit = !is_exiting;
-
-                if should_initiate_exit {
-                    log::info!("{actor_id} Initiating market exit before stop");
-                }
-
-                (manage_stop, is_exiting, should_initiate_exit)
-            } else {
-                (manage_stop, is_exiting, false)
+        match begin_stop(self) {
+            StopStep::Proceed => true,
+            StopStep::Defer => false,
+            StopStep::ExitMarket => {
+                let result = self.market_exit();
+                complete_stop(self, result)
             }
-        };
-
-        if manage_stop {
-            if should_initiate_exit && let Err(e) = self.market_exit() {
-                log::warn!("Market exit failed during stop: {e}, proceeding with stop");
-                StrategyNative::strategy_core_mut(self).pending_stop = false;
-                return true;
-            }
-            debug_assert!(
-                self.is_exiting(),
-                "INVARIANT: deferring stop but not exiting"
-            );
-            return false; // Defer stop until market exit completes
         }
+    }
 
-        // manage_stop is false - clean up any active market exit
-        if is_exiting {
-            self.cancel_market_exit();
-        }
-
-        true // Proceed with stop
+    /// Calls [`stop`](Self::stop) for a synchronous entry.
+    ///
+    /// The provided implementation holds access to the strategy for the whole call. A strategy
+    /// whose hooks run Python must override this to call `on_market_exit` after releasing that
+    /// access.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the strategy cannot be accessed.
+    #[doc(hidden)]
+    fn run_stop(entry: &ActorEntry<Self>) -> Result<bool, ActorAccessError>
+    where
+        Self: StrategyNative + Actor + Sized,
+    {
+        entry.step(|strategy| Strategy::stop(strategy))
     }
 
     /// Denies an order by generating an `OrderDenied` event.
@@ -2339,6 +2101,23 @@ pub fn route_time_event<T>(strategy: &mut T, event: &TimeEvent)
 where
     T: Strategy + StrategyNative + Component + ?Sized,
 {
+    match managed_timer(strategy, event) {
+        Some(ManagedTimer::GtdExpiry) => strategy.expire_gtd_order(event.clone()),
+        Some(ManagedTimer::MarketExit) => strategy.check_market_exit(event.clone()),
+        None => {}
+    }
+}
+
+pub(crate) enum ManagedTimer {
+    GtdExpiry,
+    MarketExit,
+}
+
+// Claims `event` when it fires a managed timer and no handler has claimed it
+pub(crate) fn managed_timer<T>(strategy: &mut T, event: &TimeEvent) -> Option<ManagedTimer>
+where
+    T: Strategy + StrategyNative + ?Sized,
+{
     let (gtd_order_id, is_market_exit) = {
         let core = StrategyNative::strategy_core(strategy);
         let gtd_order_id = event
@@ -2351,19 +2130,387 @@ where
     };
 
     if gtd_order_id.is_none() && !is_market_exit {
-        return;
+        return None;
     }
 
     let core = StrategyNative::strategy_core_mut(strategy);
     if core.managed_time_event_last_id == Some(event.event_id) {
-        return;
+        return None;
     }
+
     core.managed_time_event_last_id = Some(event.event_id);
 
     if gtd_order_id.is_some() {
-        strategy.expire_gtd_order(event.clone());
+        Some(ManagedTimer::GtdExpiry)
     } else {
-        strategy.check_market_exit(event.clone());
+        Some(ManagedTimer::MarketExit)
+    }
+}
+
+// The time in force and reduce-only flag of the orders that close positions in a market exit
+pub(crate) type ExitOrders = (TimeInForce, bool);
+
+// Returns the exit orders when the exit started, which the hook cannot change;
+// `on_market_exit` and `complete_market_exit` then follow
+pub(crate) fn begin_market_exit<T: Strategy + StrategyNative + ?Sized>(
+    strategy: &mut T,
+) -> anyhow::Result<Option<ExitOrders>> {
+    let core = StrategyNative::strategy_core_mut(strategy);
+    let strategy_id = registered_strategy_id(core)?;
+    if core.actor.state() != ComponentState::Running {
+        log::warn!("{strategy_id} Cannot market exit: strategy is not running");
+        return Ok(None);
+    }
+
+    if core.is_exiting {
+        log::warn!("{strategy_id} Market exit called when already in progress");
+        return Ok(None);
+    }
+
+    core.is_exiting = true;
+    core.market_exit_attempts = 0;
+    let time_in_force = core.config.market_exit_time_in_force;
+    let reduce_only = core.config.market_exit_reduce_only;
+
+    log::info!("{strategy_id} Initiating market exit...");
+
+    Ok(Some((time_in_force, reduce_only)))
+}
+
+pub(crate) fn complete_market_exit<T: Strategy + StrategyNative + ?Sized>(
+    strategy: &mut T,
+    (time_in_force, reduce_only): ExitOrders,
+) -> anyhow::Result<()> {
+    let core = StrategyNative::strategy_core_mut(strategy);
+
+    // The hook can end the exit or stop the strategy
+    if !core.is_exiting {
+        return Ok(());
+    }
+
+    // A stop that the hook deferred has no exit left to complete it
+    if core.actor.state() != ComponentState::Running {
+        strategy.cancel_market_exit();
+        return Ok(());
+    }
+
+    let strategy_id = registered_strategy_id(core)?;
+    let cache = core.cache_ref();
+
+    let mut instruments: AHashSet<InstrumentId> = AHashSet::new();
+
+    for client_order_id in cache
+        .iter_client_order_ids_open(None, None, Some(&strategy_id), None)
+        .chain(cache.iter_client_order_ids_inflight(None, None, Some(&strategy_id), None))
+        .chain(cache.iter_client_order_ids_emulated(None, None, Some(&strategy_id), None))
+        .chain(cache.iter_client_order_ids_active_local(None, None, Some(&strategy_id), None))
+    {
+        if let Some(order) = cache.order(&client_order_id) {
+            instruments.insert(order.instrument_id());
+        }
+    }
+
+    for position_id in cache.iter_position_open_ids(None, None, Some(&strategy_id), None) {
+        if let Some(position) = cache.position(&position_id) {
+            instruments.insert(position.instrument_id);
+        }
+    }
+
+    let market_exit_tag = core.market_exit_tag;
+    // Sort so the per-instrument cancel_all_orders/close_all_positions
+    // cascade fires msgbus commands in a deterministic sequence; the
+    // upstream dedup is AHash-backed.
+    let mut instruments: Vec<_> = instruments.into_iter().collect();
+    instruments.sort();
+    drop(cache);
+
+    for instrument_id in instruments {
+        if let Err(e) = strategy.cancel_all_orders(instrument_id, None, None, true, None) {
+            log::error!("Error canceling orders for {instrument_id}: {e}");
+        }
+
+        if let Err(e) = strategy.close_all_positions(
+            instrument_id,
+            None,
+            None,
+            Some(vec![market_exit_tag]),
+            Some(time_in_force),
+            Some(reduce_only),
+            None,
+            None,
+        ) {
+            log::error!("Error closing positions for {instrument_id}: {e}");
+        }
+    }
+
+    let core = StrategyNative::strategy_core_mut(strategy);
+    let interval_ms = core.config.market_exit_interval_ms;
+    let timer_name = core.market_exit_timer_name;
+
+    log::info!("{strategy_id} Setting market exit timer at {interval_ms}ms intervals");
+
+    // A stop deferred behind the exit has no timer to complete it
+    let Ok(interval_ns) = DurationNanos::try_from_millis(interval_ms) else {
+        strategy.cancel_market_exit();
+        anyhow::bail!("Market exit timer interval exceeds the nanosecond range");
+    };
+
+    let result = core.clock_mut().set_timer_ns(
+        timer_name.as_str(),
+        interval_ns,
+        None,
+        None,
+        None,
+        None,
+        None,
+    );
+
+    if let Err(e) = result {
+        strategy.cancel_market_exit();
+        return Err(e);
+    }
+
+    Ok(())
+}
+
+// Returns whether the exit is complete; otherwise closes the positions that remain
+pub(crate) fn market_exit_finished<T: Strategy + StrategyNative + ?Sized>(
+    strategy: &mut T,
+) -> bool {
+    // Guard against stale timer events after cancel_market_exit
+    if !strategy.is_exiting() {
+        return false;
+    }
+
+    let core = StrategyNative::strategy_core_mut(strategy);
+
+    let Some(strategy_id) = core.strategy_id() else {
+        log::error!("Cannot check market exit: strategy_id is not set");
+        return false;
+    };
+
+    core.market_exit_attempts += 1;
+    let attempts = core.market_exit_attempts;
+    let max_attempts = core.config.market_exit_max_attempts;
+
+    log::debug!("{strategy_id} Market exit check triggered (attempt {attempts}/{max_attempts})");
+
+    if attempts >= max_attempts {
+        let cache = core.cache_ref();
+        let open_orders_count = cache.orders_open_count(None, None, Some(&strategy_id), None, None);
+        let inflight_orders_count =
+            cache.orders_inflight_count(None, None, Some(&strategy_id), None, None);
+        let emulated_orders_count =
+            cache.orders_emulated_count(None, None, Some(&strategy_id), None, None);
+        let local_orders_count =
+            cache.orders_active_local_count(None, None, Some(&strategy_id), None, None);
+        let open_positions_count =
+            cache.positions_open_count(None, None, Some(&strategy_id), None, None);
+
+        drop(cache);
+
+        log::warn!(
+            "{strategy_id} Market exit max attempts ({max_attempts}) reached, \
+            completing with open orders: {open_orders_count}, \
+            inflight orders: {inflight_orders_count}, \
+            emulated orders: {emulated_orders_count}, \
+            active-local orders: {local_orders_count}, \
+            open positions: {open_positions_count}"
+        );
+
+        return true;
+    }
+
+    let cache = core.cache_ref();
+    let has_open_orders = cache.has_orders_open(None, None, Some(&strategy_id), None, None);
+    let has_inflight_orders = cache.has_orders_inflight(None, None, Some(&strategy_id), None, None);
+    let has_emulated_orders = cache.has_orders_emulated(None, None, Some(&strategy_id), None, None);
+    let has_local_orders =
+        cache.has_orders_active_local(None, None, Some(&strategy_id), None, None);
+
+    if has_open_orders || has_inflight_orders || has_emulated_orders || has_local_orders {
+        return false;
+    }
+
+    let mut instrument_ids: Vec<_> = cache
+        .positions_open(None, None, Some(&strategy_id), None, None)
+        .iter()
+        .filter_map(|position| {
+            // Keep failed conversions pending so close_all_positions reports the error
+            match closing_qty(core, position.instrument_id, position.quantity) {
+                Ok(None) => None,
+                Ok(Some(_)) | Err(_) => Some(position.instrument_id),
+            }
+        })
+        .collect();
+
+    instrument_ids.sort();
+    instrument_ids.dedup();
+
+    let time_in_force = core.config.market_exit_time_in_force;
+    let reduce_only = core.config.market_exit_reduce_only;
+    let market_exit_tag = core.market_exit_tag;
+    drop(cache);
+
+    if instrument_ids.is_empty() {
+        return true;
+    }
+
+    for instrument_id in instrument_ids {
+        if let Err(e) = strategy.close_all_positions(
+            instrument_id,
+            None,
+            None,
+            Some(vec![market_exit_tag]),
+            Some(time_in_force),
+            Some(reduce_only),
+            None,
+            None,
+        ) {
+            log::error!("Error re-submitting close orders for {instrument_id}: {e}");
+        }
+    }
+
+    false
+}
+
+pub(crate) enum StopStep {
+    Proceed,
+    Defer,
+    ExitMarket,
+}
+
+// `ExitMarket` asks for a market exit, whose result goes to `complete_stop`
+pub(crate) fn begin_stop<T: Strategy + StrategyNative + ?Sized>(strategy: &mut T) -> StopStep {
+    let core = StrategyNative::strategy_core_mut(strategy);
+    let actor_id = core.actor_id();
+    if !core.config.manage_stop {
+        // manage_stop is false - clean up any active market exit
+        if core.is_exiting {
+            strategy.cancel_market_exit();
+        }
+
+        return StopStep::Proceed;
+    }
+
+    if core.actor.state() != ComponentState::Running {
+        return StopStep::Proceed;
+    }
+
+    if core.pending_stop {
+        return StopStep::Defer; // Already waiting for market exit
+    }
+
+    core.pending_stop = true;
+    if core.is_exiting {
+        return StopStep::Defer;
+    }
+
+    log::info!("{actor_id} Initiating market exit before stop");
+    StopStep::ExitMarket
+}
+
+// Returns whether to proceed with the stop, or defer it until the market exit completes
+pub(crate) fn complete_stop<T: Strategy + StrategyNative + ?Sized>(
+    strategy: &mut T,
+    result: anyhow::Result<()>,
+) -> bool {
+    let core = StrategyNative::strategy_core_mut(strategy);
+
+    if let Err(e) = result {
+        log::warn!("Market exit failed during stop: {e}, proceeding with stop");
+        core.pending_stop = false;
+        return true;
+    }
+
+    // The exit hook can end the exit, which leaves no exit to wait for, and can complete the stop
+    if !core.is_exiting {
+        core.pending_stop = false;
+        return core.actor.state() != ComponentState::Stopped;
+    }
+
+    false
+}
+
+// Returns whether a stop is pending; the caller runs `post_market_exit`, then that stop
+pub(crate) fn begin_market_exit_finalize<T: Strategy + StrategyNative + ?Sized>(
+    strategy: &mut T,
+) -> bool {
+    let should_stop = StrategyNative::strategy_core(strategy).pending_stop;
+    strategy.cancel_market_exit();
+    should_stop
+}
+
+pub(crate) fn log_market_exit_stop(actor_id: ActorId) {
+    log::info!("{actor_id} Market exit complete, stopping strategy");
+}
+
+pub(crate) fn report_market_exit_stop_failure(actor_id: ActorId, e: &anyhow::Error) {
+    log::error!("{actor_id} Failed to stop: {e}");
+    MARKET_EXIT_STOP_ERRORS.with_borrow_mut(|errors| {
+        if let Some(errors) = errors {
+            errors.push(format!(
+                "{actor_id} Failed to stop after market exit: {e:#}"
+            ));
+        }
+    });
+}
+
+thread_local! {
+    static MARKET_EXIT_STOP_ERRORS: RefCell<Option<Vec<String>>> = const { RefCell::new(None) };
+}
+
+/// Collects failures from stops that complete after market exit on the current thread.
+#[doc(hidden)]
+#[derive(Debug)]
+#[must_use]
+pub struct MarketExitStopErrors {
+    previous: Option<Vec<String>>,
+    owning_thread: PhantomData<Rc<()>>,
+}
+
+impl MarketExitStopErrors {
+    /// Starts collecting errors until the scope is dropped.
+    pub fn enter() -> Self {
+        Self {
+            previous: MARKET_EXIT_STOP_ERRORS.replace(Some(Vec::new())),
+            owning_thread: PhantomData,
+        }
+    }
+
+    /// Returns whether a deferred stop has failed in this scope.
+    #[must_use]
+    pub fn has_errors(&self) -> bool {
+        MARKET_EXIT_STOP_ERRORS
+            .with_borrow(|errors| errors.as_ref().is_some_and(|errors| !errors.is_empty()))
+    }
+
+    /// Adds the collected errors to the result of the operation.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation or a deferred stop failed.
+    pub fn finish(self, result: anyhow::Result<()>) -> anyhow::Result<()> {
+        let errors = MARKET_EXIT_STOP_ERRORS.take().unwrap_or_default();
+        if errors.is_empty() {
+            return result;
+        }
+
+        let errors = errors.join("\n");
+
+        match result {
+            Ok(()) => anyhow::bail!("{errors}"),
+            Err(e) => {
+                let message = format!("{e:#}\n{errors}");
+                Err(e.context(message))
+            }
+        }
+    }
+}
+
+impl Drop for MarketExitStopErrors {
+    fn drop(&mut self) {
+        MARKET_EXIT_STOP_ERRORS.replace(self.previous.take());
     }
 }
 
@@ -2397,12 +2544,6 @@ where
     let should_deny_for_market_exit =
         core.is_exiting && !order.is_reduce_only() && !is_market_exit_order;
 
-    if should_deny_for_market_exit {
-        strategy.deny_order(order, Ustr::from("MARKET_EXIT_IN_PROGRESS"));
-        return Ok(());
-    }
-
-    let core = StrategyNative::strategy_core_mut(strategy);
     let params = params.filter(|params| !params.is_empty());
 
     {
@@ -2413,7 +2554,23 @@ where
                 order.client_order_id()
             )
         })?;
-        cache.add_order(order.clone(), position_id, client_id, true)?;
+
+        if cache
+            .order(&order.client_order_id())
+            .is_some_and(|cached_order| !cached_order.is_active_local())
+        {
+            anyhow::bail!("Order denied: duplicate {}", order.client_order_id());
+        }
+
+        if !should_deny_for_market_exit {
+            cache.add_order(order.clone(), position_id, client_id, true)?;
+        }
+    }
+
+    if should_deny_for_market_exit {
+        let code = OrderDeniedCode::from(&OrderDeniedReason::MarketExitInProgress);
+        strategy.deny_order(order, Ustr::from(code.as_ref()));
+        return Ok(());
     }
 
     publish_order_initialized(order);
@@ -2443,6 +2600,156 @@ where
 
     strategy.set_gtd_expiry(order)?;
     Ok(())
+}
+
+// Returns whether author hooks can run; `current` is false after a lifecycle change since admission
+pub(crate) fn maintain_order_event<T: Strategy + StrategyNative + ?Sized>(
+    strategy: &mut T,
+    event: &OrderEventAny,
+    current: bool,
+) -> bool {
+    let running = {
+        let core = StrategyNative::strategy_core_mut(strategy);
+        let id = &core.actor.actor_id;
+
+        let is_warning = match event {
+            OrderEventAny::Rejected(event) => {
+                !event.due_post_only || core.config.log_rejected_due_post_only_as_warning
+            }
+            OrderEventAny::Denied(_)
+            | OrderEventAny::ModifyDenied(_)
+            | OrderEventAny::CancelDenied(_)
+            | OrderEventAny::CancelRejected(_)
+            | OrderEventAny::ModifyRejected(_) => true,
+            _ => false,
+        };
+
+        if is_warning {
+            log::warn!("{id} {RECV}{EVT} {event}");
+        } else if core.actor.config.log_events {
+            log::info!("{id} {RECV}{EVT} {event}");
+        }
+
+        core.actor.is_running()
+    };
+
+    let client_order_id = event.client_order_id();
+
+    let cached_order_is_closed = {
+        let core = StrategyNative::strategy_core_mut(strategy);
+        core.cache_ref()
+            .order(&client_order_id)
+            .map(|order| order.is_closed())
+    };
+
+    let is_terminal = match event {
+        OrderEventAny::FillVoided(event) => cached_order_is_closed.unwrap_or(!event.is_reopened),
+        OrderEventAny::Filled(_) => cached_order_is_closed.unwrap_or(true),
+        OrderEventAny::Canceled(_)
+        | OrderEventAny::Rejected(_)
+        | OrderEventAny::Expired(_)
+        | OrderEventAny::Denied(_) => true,
+        _ => false,
+    };
+
+    // GTD timer cleanup runs regardless of state so timers do not leak when
+    // terminal events arrive during the post-stop delay.
+    if is_terminal {
+        strategy.cancel_gtd_expiry(&client_order_id);
+    }
+
+    // Events are logged unconditionally so residual events received after stop
+    // remain observable, but dispatch is gated on the running state.
+    if !running || !current {
+        return false;
+    }
+
+    restore_gtd_timer(strategy, event);
+
+    let manager_actions = {
+        let core = StrategyNative::strategy_core_mut(strategy);
+        if core.config.manage_contingent_orders {
+            core.order_manager
+                .as_mut()
+                .map_or_else(Vec::new, |manager| manager.handle_event(event))
+        } else {
+            Vec::new()
+        }
+    };
+
+    strategy.dispatch_manager_actions(manager_actions);
+
+    true
+}
+
+// Returns whether author hooks can run; `current` is false after a lifecycle change since admission
+pub(crate) fn maintain_position_event<T: Strategy + StrategyNative + ?Sized>(
+    strategy: &T,
+    event: &PositionEvent,
+    current: bool,
+) -> bool {
+    let core = StrategyNative::strategy_core(strategy);
+    if core.actor.config.log_events {
+        let id = &core.actor.actor_id;
+        log::info!("{id} {RECV}{EVT} {event:?}");
+    }
+
+    // An adjustment has no author hook
+    current && core.actor.is_running() && !matches!(event, PositionEvent::PositionAdjusted(_))
+}
+
+fn restore_gtd_timer<T: Strategy + StrategyNative + ?Sized>(
+    strategy: &mut T,
+    event: &OrderEventAny,
+) {
+    match event {
+        OrderEventAny::CancelDenied(_) | OrderEventAny::CancelRejected(_) => {}
+        OrderEventAny::FillVoided(event) if event.is_reopened => {}
+        _ => return,
+    }
+
+    let client_order_id = event.client_order_id();
+    let order = StrategyNative::strategy_core_mut(strategy)
+        .cache_ref()
+        .order(&client_order_id)
+        .map(|order| order.clone());
+
+    let Some(order) = order else {
+        return;
+    };
+
+    match event {
+        OrderEventAny::CancelDenied(_) | OrderEventAny::CancelRejected(_) => {
+            if !(order.is_open() || order.is_inflight()) || order.has_pending_cancel_command() {
+                return;
+            }
+        }
+        OrderEventAny::FillVoided(event) if event.is_reopened => {
+            if !order.is_open() {
+                return;
+            }
+        }
+        _ => return,
+    }
+
+    if strategy.has_gtd_expiry_timer(&client_order_id) {
+        return;
+    }
+
+    let now = StrategyNative::strategy_core_mut(strategy)
+        .clock_mut()
+        .timestamp_ns();
+
+    if matches!(event, OrderEventAny::CancelDenied(_))
+        && order.expire_time().is_some_and(|expiry| expiry <= now)
+    {
+        log::warn!("GTD cancel denied for expired order {client_order_id}; order remains open");
+        return;
+    }
+
+    if let Err(e) = strategy.set_gtd_expiry(&order) {
+        log::error!("Failed to restore GTD expiry for {client_order_id}: {e}");
+    }
 }
 
 fn publish_order_initialized(order: &OrderAny) {
@@ -2545,7 +2852,7 @@ mod tests {
 
     use nautilus_common::{
         actor::{
-            DataActor,
+            DataActor, drain_callbacks,
             registry::{deregister_actor, try_get_actor_unchecked},
         },
         cache::{Cache, ORDER_NOT_FOUND},
@@ -2553,8 +2860,8 @@ mod tests {
         component::{Component, deregister_component, register_component_actor},
         enums::ComponentState,
         logging::{
-            arm_shutdown_on_error, disarm_shutdown_on_error, init_logging,
-            take_shutdown_on_error_trigger,
+            arm_shutdown_on_error, disarm_shutdown_on_error, init_logging, logger::LoggerConfig,
+            take_shutdown_on_error_trigger, writer::FileWriterConfig,
         },
         msgbus::{
             self, MessagingSwitchboard, TypedHandler, TypedIntoHandler,
@@ -2566,8 +2873,9 @@ mod tests {
         timer::{TimeEvent, TimeEventCallback},
     };
     use nautilus_core::{DurationNanos, UnixNanos};
-    use nautilus_execution::engine::ExecutionEngine;
+    use nautilus_execution::{engine::ExecutionEngine, order_emulator::emulator::OrderEmulator};
     use nautilus_model::{
+        data::QuoteTick,
         enums::{
             ContingencyType, LiquiditySide, OmsType, OrderSide, OrderStatus, OrderType,
             PositionAdjustmentType, PositionSide, TrailingOffsetType, TriggerType,
@@ -2575,9 +2883,10 @@ mod tests {
         events::{
             OrderAccepted, OrderCanceled, OrderFilled, OrderRejected, PositionAdjusted,
             order::spec::{
-                OrderAcceptedSpec, OrderCancelRejectedSpec, OrderCanceledSpec, OrderEmulatedSpec,
-                OrderExpiredSpec, OrderFillVoidedSpec, OrderFilledSpec, OrderModifyRejectedSpec,
-                OrderRejectedSpec, OrderUpdatedSpec,
+                OrderAcceptedSpec, OrderCancelDeniedSpec, OrderCancelRejectedSpec,
+                OrderCanceledSpec, OrderEmulatedSpec, OrderExpiredSpec, OrderFillVoidedSpec,
+                OrderFilledSpec, OrderModifyRejectedSpec, OrderRejectedSpec, OrderReleasedSpec,
+                OrderUpdatedSpec,
             },
         },
         identifiers::{
@@ -2595,12 +2904,13 @@ mod tests {
     use rust_decimal::Decimal;
     use serde_json::Value;
 
-    use super::*;
-    use crate::nautilus_strategy;
+    use super::{stubs::run_with_queued_order_events, *};
+    use crate::{cache_database::FailNthAddOrderDatabase, nautilus_strategy};
 
     #[derive(Debug)]
     struct TestStrategy {
         core: StrategyCore,
+        start_calls: usize,
         on_order_rejected_called: bool,
         on_order_event_called: bool,
         on_order_accepted_called: bool,
@@ -2693,6 +3003,7 @@ mod tests {
         fn new(config: StrategyConfig) -> Self {
             Self {
                 core: StrategyCore::new(config),
+                start_calls: 0,
                 on_order_rejected_called: false,
                 on_order_event_called: false,
                 on_order_accepted_called: false,
@@ -2709,7 +3020,12 @@ mod tests {
         }
     }
 
-    impl DataActor for TestStrategy {}
+    impl DataActor for TestStrategy {
+        fn on_start(&mut self) -> anyhow::Result<()> {
+            self.start_calls += 1;
+            Ok(())
+        }
+    }
 
     nautilus_strategy!(TestStrategy, {
         fn on_order_canceled(&mut self, _event: &OrderCanceled) {
@@ -2875,6 +3191,20 @@ mod tests {
                 .account_id(AccountId::from("ACC-001"))
                 .reason("Test rejection".into())
                 .event_id(UUID4::default())
+                .build(),
+        )
+    }
+
+    fn make_cancel_denied(client_order_id: ClientOrderId) -> OrderEventAny {
+        OrderEventAny::CancelDenied(
+            OrderCancelDeniedSpec::builder()
+                .trader_id(TraderId::from("TRADER-001"))
+                .strategy_id(StrategyId::from("TEST-001"))
+                .instrument_id(InstrumentId::from("BTCUSDT.BINANCE"))
+                .client_order_id(client_order_id)
+                .reason("Test denial".into())
+                .venue_order_id(VenueOrderId::from(client_order_id.as_str()))
+                .account_id(AccountId::from("ACC-001"))
                 .build(),
         )
     }
@@ -3520,7 +3850,7 @@ mod tests {
         msgbus::unsubscribe_order_events(order_topic.into(), &order_handler);
 
         let order_events = order_events.get_messages();
-        assert_eq!(order_events.len(), 3);
+        assert_eq!(order_events.len(), 4);
         assert!(matches!(
             &order_events[0],
             OrderEventAny::Initialized(event)
@@ -3536,6 +3866,30 @@ mod tests {
             OrderEventAny::PendingUpdate(event)
                 if event.client_order_id == modify_order.client_order_id()
         ));
+        assert!(matches!(
+            &order_events[3],
+            OrderEventAny::PendingUpdate(event)
+                if event.client_order_id == modify_order.client_order_id()
+        ));
+
+        let pending_ids: Vec<_> = order_events
+            .iter()
+            .filter_map(|event| match event {
+                OrderEventAny::PendingUpdate(event) => event.causation_id,
+                _ => None,
+            })
+            .collect();
+
+        let dispatched_ids: Vec<_> = risk_messages
+            .get_messages()
+            .iter()
+            .filter_map(|command| match command {
+                TradingCommand::ModifyOrder(command) => Some(command.command_id),
+                _ => None,
+            })
+            .collect();
+
+        assert_eq!(pending_ids, dispatched_ids);
         assert!(matches!(
             emulator_messages.get_messages().as_slice(),
             [TradingCommand::SubmitOrder(command)]
@@ -3668,6 +4022,136 @@ mod tests {
     }
 
     #[rstest]
+    fn test_queued_amendment_leaves_contingencies_to_later_closing_update() {
+        let mut strategy = TestStrategy::new(StrategyConfig {
+            strategy_id: Some(StrategyId::from("TEST-001")),
+            order_id_tag: Some("001".to_string()),
+            manage_contingent_orders: true,
+            ..Default::default()
+        });
+
+        let trader_id = TraderId::from("TRADER-001");
+        let clock = Rc::new(RefCell::new(VirtualClock::new()));
+        let cache = Rc::new(RefCell::new(Cache::default()));
+
+        let portfolio = Rc::new(RefCell::new(Portfolio::new(
+            clock.clone(),
+            cache.clone(),
+            None,
+        )));
+
+        strategy
+            .core
+            .register(trader_id, clock, cache.clone(), portfolio)
+            .unwrap();
+        let timeline = strategy.order_event_timeline.clone();
+        let endpoint_timeline = timeline.clone();
+
+        let exec_handler = TypedIntoHandler::from(move |command: TradingCommand| {
+            assert!(matches!(command, TradingCommand::CancelOrder(_)));
+            endpoint_timeline.borrow_mut().push("endpoint");
+        });
+
+        msgbus::register_trading_command_endpoint(
+            MessagingSwitchboard::exec_engine_queue_execute(),
+            exec_handler,
+        );
+        let strategy_id = strategy.strategy_id().unwrap();
+        let (_, _queued_delivery) = run_with_queued_order_events(strategy);
+        let instrument_id = InstrumentId::from("BTCUSDT.BINANCE");
+        let account_id = AccountId::from("ACCOUNT-001");
+        let parent_id = ClientOrderId::from("O-CONTINGENT-PARENT");
+        let sibling_id = ClientOrderId::from("O-CONTINGENT-SIBLING");
+        let parent = OrderTestBuilder::new(OrderType::Limit)
+            .trader_id(trader_id)
+            .strategy_id(strategy_id)
+            .instrument_id(instrument_id)
+            .client_order_id(parent_id)
+            .side(OrderSide::Buy)
+            .price(Price::from("50000.0"))
+            .quantity(Quantity::from(100_000))
+            .contingency_type(ContingencyType::Ouo)
+            .linked_order_ids(vec![parent_id, sibling_id])
+            .submit(true)
+            .build();
+        let sibling = OrderTestBuilder::new(OrderType::Limit)
+            .trader_id(trader_id)
+            .strategy_id(strategy_id)
+            .instrument_id(instrument_id)
+            .client_order_id(sibling_id)
+            .side(OrderSide::Sell)
+            .price(Price::from("51000.0"))
+            .quantity(Quantity::from(100_000))
+            .submit(true)
+            .build();
+
+        for (order, venue_order_id, filled_qty) in [
+            (&sibling, VenueOrderId::from("V-SIBLING"), 50_000),
+            (&parent, VenueOrderId::from("V-PARENT"), 40_000),
+        ] {
+            let accepted = TestOrderEventStubs::accepted(order, account_id, venue_order_id);
+            let filled = OrderEventAny::Filled(
+                OrderFilledSpec::builder()
+                    .trader_id(trader_id)
+                    .strategy_id(strategy_id)
+                    .instrument_id(instrument_id)
+                    .client_order_id(order.client_order_id())
+                    .venue_order_id(venue_order_id)
+                    .account_id(account_id)
+                    .trade_id(TradeId::from(venue_order_id.as_str()))
+                    .order_side(order.order_side())
+                    .order_type(order.order_type())
+                    .last_qty(Quantity::from(filled_qty))
+                    .last_px(order.price().unwrap())
+                    .liquidity_side(LiquiditySide::Maker)
+                    .build(),
+            );
+            let mut cache = cache.borrow_mut();
+            cache.add_order(order.clone(), None, None, true).unwrap();
+            cache.update_order(&accepted).unwrap();
+            cache.update_order(&filled).unwrap();
+        }
+
+        // The cache holds the amendment and the closing reconciliation update before delivery
+        for (quantity, reconciliation) in [(80_000, false), (40_000, true)] {
+            let updated = OrderEventAny::Updated(
+                OrderUpdatedSpec::builder()
+                    .trader_id(trader_id)
+                    .strategy_id(strategy_id)
+                    .instrument_id(instrument_id)
+                    .client_order_id(parent_id)
+                    .quantity(Quantity::from(quantity))
+                    .event_id(UUID4::new())
+                    .venue_order_id(VenueOrderId::from("V-PARENT"))
+                    .account_id(account_id)
+                    .reconciliation(reconciliation)
+                    .build(),
+            );
+            cache.borrow_mut().update_order(&updated).unwrap();
+            let topic = msgbus::switchboard::get_event_order_topic(strategy_id);
+            msgbus::publish_order_event(topic, &updated);
+        }
+
+        let pending = drain_callbacks(8);
+
+        let cache = cache.borrow();
+        assert_eq!(pending, Ok(false));
+        assert_eq!(
+            cache.order(&parent_id).unwrap().status(),
+            OrderStatus::Filled
+        );
+        assert_eq!(
+            cache.order(&sibling_id).unwrap().status(),
+            OrderStatus::PendingCancel
+        );
+        // The sibling's pending cancel is the last delivery
+        assert_eq!(
+            timeline.borrow().as_slice(),
+            ["aggregate", "endpoint", "aggregate", "aggregate"]
+        );
+    }
+
+    #[rstest]
     fn test_handle_order_fill_voided_dispatches_to_specific_handler() {
         let mut strategy = create_test_strategy();
         register_strategy(&mut strategy);
@@ -3753,6 +4237,152 @@ mod tests {
     }
 
     #[rstest]
+    #[case::submitted(OrderStatus::Submitted, false)]
+    #[case::accepted(OrderStatus::Accepted, false)]
+    #[case::accepted_exiting(OrderStatus::Accepted, true)]
+    #[case::canceled(OrderStatus::Canceled, false)]
+    fn test_submit_order_rejects_retained_initialized_order_with_non_local_cached_order(
+        #[case] status: OrderStatus,
+        #[case] exiting: bool,
+    ) {
+        let mut strategy = create_test_strategy();
+        register_strategy(&mut strategy);
+        let order = make_initialized_market_order("O-RETAINED-ACCEPTED");
+        let client_order_id = order.client_order_id();
+        let (risk_handler, risk_messages): (_, TypedIntoMessageSavingHandler<TradingCommand>) =
+            get_typed_into_message_saving_handler(Some(Ustr::from("RiskEngine.queue_execute")));
+        msgbus::register_trading_command_endpoint(
+            MessagingSwitchboard::risk_engine_queue_execute(),
+            risk_handler,
+        );
+        let topic = format!("events.order.{}", order.strategy_id());
+        let (event_handler, event_messages): (_, TypedMessageSavingHandler<OrderEventAny>) =
+            get_typed_message_saving_handler(Some(Ustr::from("events.order.retained")));
+        msgbus::subscribe_order_events(topic.clone().into(), event_handler.clone(), None);
+
+        strategy
+            .submit_order(order.clone(), None, None, None)
+            .unwrap();
+        let cache_rc = strategy.core.cache_rc();
+        let submitted = TestOrderEventStubs::submitted(&order, AccountId::from("ACC-001"));
+        cache_rc.borrow_mut().update_order(&submitted).unwrap();
+        if status != OrderStatus::Submitted {
+            cache_rc
+                .borrow_mut()
+                .update_order(&make_accepted(client_order_id))
+                .unwrap();
+        }
+
+        if status == OrderStatus::Canceled {
+            cache_rc
+                .borrow_mut()
+                .update_order(&make_canceled(client_order_id))
+                .unwrap();
+        }
+
+        let before = cache_rc.borrow().order(&client_order_id).unwrap().clone();
+        let snapshot = serde_json::to_value(&before).unwrap();
+
+        strategy.core.is_exiting = exiting;
+        let result = strategy.submit_order(order.clone(), None, None, None);
+
+        msgbus::unsubscribe_order_events(topic.into(), &event_handler);
+        let cache = cache_rc.borrow();
+        let cached = cache.order(&client_order_id).unwrap();
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            format!("Order denied: duplicate {client_order_id}")
+        );
+        assert_eq!(risk_messages.get_messages().len(), 1);
+        assert_eq!(
+            event_messages.get_messages(),
+            vec![OrderEventAny::Initialized(order.init_event().clone())]
+        );
+        assert_eq!(cached.status(), status);
+        assert_eq!(cached.events(), before.events());
+        assert_eq!(serde_json::to_value(&*cached).unwrap(), snapshot);
+    }
+
+    #[rstest]
+    #[case::initialized(OrderStatus::Initialized)]
+    #[case::emulated(OrderStatus::Emulated)]
+    #[case::released(OrderStatus::Released)]
+    fn test_submit_order_replaces_active_local_cached_order(#[case] status: OrderStatus) {
+        let mut strategy = create_test_strategy();
+        register_strategy(&mut strategy);
+        let client_order_id = ClientOrderId::from("O-LOCAL-REPLACE");
+        let mut local = OrderTestBuilder::new(OrderType::StopMarket)
+            .instrument_id(InstrumentId::from("BTCUSDT.BINANCE"))
+            .strategy_id(StrategyId::from("TEST-001"))
+            .client_order_id(client_order_id)
+            .side(OrderSide::Sell)
+            .quantity(Quantity::from("1.25"))
+            .trigger_price(Price::from("51000.0"))
+            .emulation_trigger(TriggerType::BidAsk)
+            .build();
+
+        if status == OrderStatus::Emulated {
+            let event = OrderEmulatedSpec::builder()
+                .trader_id(local.trader_id())
+                .strategy_id(local.strategy_id())
+                .instrument_id(local.instrument_id())
+                .client_order_id(client_order_id)
+                .build();
+            local.apply(OrderEventAny::Emulated(event)).unwrap();
+        } else if status == OrderStatus::Released {
+            let event = OrderReleasedSpec::builder()
+                .trader_id(local.trader_id())
+                .strategy_id(local.strategy_id())
+                .instrument_id(local.instrument_id())
+                .client_order_id(client_order_id)
+                .released_price(Price::from("51001.0"))
+                .build();
+            local.apply(OrderEventAny::Released(event)).unwrap();
+        }
+
+        let cache_rc = strategy.core.cache_rc();
+        cache_rc
+            .borrow_mut()
+            .add_order(local.clone(), None, None, false)
+            .unwrap();
+        let order = OrderTestBuilder::new(OrderType::Market)
+            .instrument_id(local.instrument_id())
+            .strategy_id(local.strategy_id())
+            .client_order_id(client_order_id)
+            .side(OrderSide::Buy)
+            .quantity(Quantity::from("2.50"))
+            .build();
+        let (risk_handler, risk_messages): (_, TypedIntoMessageSavingHandler<TradingCommand>) =
+            get_typed_into_message_saving_handler(Some(Ustr::from("RiskEngine.queue_execute")));
+        msgbus::register_trading_command_endpoint(
+            MessagingSwitchboard::risk_engine_queue_execute(),
+            risk_handler,
+        );
+
+        strategy
+            .submit_order(order.clone(), None, None, None)
+            .unwrap();
+
+        let cache = cache_rc.borrow();
+        let cached = cache.order(&client_order_id).unwrap();
+        assert_eq!(local.status(), status);
+        assert_eq!(cached.status(), OrderStatus::Initialized);
+        assert_eq!(cached.events(), order.events());
+        assert_eq!(
+            serde_json::to_value(&*cached).unwrap(),
+            serde_json::to_value(&order).unwrap()
+        );
+        let messages = risk_messages.get_messages();
+        assert_eq!(messages.len(), 1);
+
+        let TradingCommand::SubmitOrder(command) = &messages[0] else {
+            panic!("Expected SubmitOrder");
+        };
+
+        assert_eq!(command.order_init, *order.init_event());
+    }
+
+    #[rstest]
     fn test_submit_order_publishes_order_initialized_after_cache_insert_before_send() {
         let mut strategy = create_test_strategy();
         register_strategy(&mut strategy);
@@ -3760,6 +4390,19 @@ mod tests {
         let order = make_initialized_market_order("O-20250208-INIT-001");
         let client_order_id = order.client_order_id();
         let cache_rc = strategy.core.cache_rc();
+        let old_instrument_id = InstrumentId::from("ETHUSDT.KRAKEN");
+        let old_order = OrderTestBuilder::new(OrderType::Market)
+            .instrument_id(old_instrument_id)
+            .client_order_id(client_order_id)
+            .strategy_id(order.strategy_id())
+            .side(OrderSide::Buy)
+            .quantity(Quantity::from(1))
+            .build();
+        cache_rc
+            .borrow_mut()
+            .add_order(old_order, None, None, false)
+            .unwrap();
+        let new_instrument_id = order.instrument_id();
         let timeline = Rc::new(RefCell::new(Vec::new()));
         let event_messages = Rc::new(RefCell::new(Vec::new()));
 
@@ -3768,6 +4411,19 @@ mod tests {
             let timeline = timeline.clone();
             TypedHandler::from_with_id("events.order.initialized", move |event: &OrderEventAny| {
                 assert!(cache_rc.borrow().order_exists(&client_order_id));
+                assert!(
+                    cache_rc
+                        .borrow()
+                        .orders(None, Some(&old_instrument_id), None, None, None)
+                        .is_empty()
+                );
+                assert_eq!(
+                    cache_rc
+                        .borrow()
+                        .orders(None, Some(&new_instrument_id), None, None, None)
+                        .len(),
+                    1,
+                );
                 assert!(matches!(event, OrderEventAny::Initialized(_)));
                 event_messages.borrow_mut().push(event.clone());
                 timeline.borrow_mut().push("init");
@@ -4229,6 +4885,125 @@ mod tests {
             OrderEventAny::Initialized(orders[1].init_event().clone())
         );
         assert_eq!(timeline.borrow().as_slice(), &["init1", "init2", "command"]);
+    }
+
+    #[rstest]
+    fn test_submission_persistence_failure_does_not_block_dispatch(
+        #[values(false, true)] fail_position_index: bool,
+        #[values(false, true)] list: bool,
+    ) {
+        let mut strategy = create_test_strategy();
+        register_strategy(&mut strategy);
+        let (database, control) = FailNthAddOrderDatabase::create();
+        let cache_rc = strategy.core.cache_rc();
+        cache_rc.borrow_mut().set_database(Box::new(database));
+
+        let order_count = if list { 2 } else { 1 };
+        if fail_position_index {
+            control.set_fail_index_order_position_on(Some(order_count));
+        } else {
+            control.set_fail_add_order_on(Some(order_count));
+        }
+
+        let position_id = PositionId::from("P-LIST-RETRY");
+        let client_id = ClientId::from("EXEC-LIST-RETRY");
+        let order_list_id = OrderListId::from("OL-LIST-RETRY");
+        let mut orders = vec![
+            make_initialized_market_order("O-LIST-RETRY-001"),
+            make_initialized_market_order("O-LIST-RETRY-002"),
+        ];
+
+        orders.truncate(order_count);
+        if list {
+            for order in &mut orders {
+                order.set_order_list_id(order_list_id);
+            }
+        }
+
+        let topic = format!("events.order.{}", orders[0].strategy_id());
+        let (event_handler, event_messages): (_, TypedMessageSavingHandler<OrderEventAny>) =
+            get_typed_message_saving_handler(Some(Ustr::from("events.order.list_retry")));
+        let (risk_handler, risk_messages): (_, TypedIntoMessageSavingHandler<TradingCommand>) =
+            get_typed_into_message_saving_handler(Some(Ustr::from("risk.list_retry")));
+        msgbus::subscribe_order_events(topic.clone().into(), event_handler.clone(), None);
+        msgbus::register_trading_command_endpoint(
+            MessagingSwitchboard::risk_engine_queue_execute(),
+            risk_handler,
+        );
+
+        if list {
+            strategy
+                .submit_order_list(orders.clone(), Some(position_id), Some(client_id), None)
+                .unwrap();
+        } else {
+            strategy
+                .submit_order(orders[0].clone(), Some(position_id), Some(client_id), None)
+                .unwrap();
+        }
+
+        msgbus::unsubscribe_order_events(topic.into(), &event_handler);
+
+        let cache = cache_rc.borrow();
+        assert_eq!(control.calls(), (order_count, order_count));
+        assert_eq!(
+            cache.order_lists(None, None, None, None).len(),
+            usize::from(list)
+        );
+
+        if list {
+            assert_eq!(
+                cache.order_list(&order_list_id).unwrap().client_order_ids,
+                orders
+                    .iter()
+                    .map(Order::client_order_id)
+                    .collect::<Vec<_>>()
+            );
+        }
+
+        for order in &orders {
+            let cached = cache.order(&order.client_order_id()).unwrap();
+            assert_eq!(
+                serde_json::to_value(&*cached).unwrap(),
+                serde_json::to_value(order).unwrap()
+            );
+            assert_eq!(
+                cache.position_id(&order.client_order_id()),
+                Some(&position_id)
+            );
+            assert_eq!(cache.client_id(&order.client_order_id()), Some(&client_id));
+        }
+
+        assert_eq!(cache.orders_for_position(&position_id).len(), order_count);
+        assert_eq!(
+            event_messages.get_messages(),
+            orders
+                .iter()
+                .map(|order| OrderEventAny::Initialized(order.init_event().clone()))
+                .collect::<Vec<_>>()
+        );
+        let commands = risk_messages.get_messages();
+        assert_eq!(commands.len(), 1);
+
+        match (&commands[0], list) {
+            (TradingCommand::SubmitOrderList(command), true) => {
+                assert_eq!(command.order_list.id, order_list_id);
+                assert_eq!(command.position_id, Some(position_id));
+                assert_eq!(command.client_id, Some(client_id));
+                assert_eq!(
+                    command.order_inits,
+                    orders
+                        .iter()
+                        .map(|order| order.init_event().clone())
+                        .collect::<Vec<_>>()
+                );
+            }
+            (TradingCommand::SubmitOrder(command), false) => {
+                assert_eq!(command.position_id, Some(position_id));
+                assert_eq!(command.client_id, Some(client_id));
+                assert_eq!(command.order_init, orders[0].init_event().clone());
+            }
+            _ => panic!("unexpected submission command"),
+        }
     }
 
     #[rstest]
@@ -5100,6 +5875,17 @@ mod tests {
         let commands = risk_messages.get_messages();
         assert_eq!(commands.len(), 2);
 
+        let causes: Vec<_> = commands
+            .iter()
+            .map(|command| {
+                let TradingCommand::ModifyOrder(command) = command else {
+                    panic!("expected modify command");
+                };
+
+                command.command_id
+            })
+            .collect();
+
         for (command, quantity, price) in [
             (&commands[0], 30, "52000.00"),
             (&commands[1], 20, "51000.00"),
@@ -5131,27 +5917,27 @@ mod tests {
 
         let topic = msgbus::switchboard::get_event_order_topic(order.strategy_id());
         msgbus::subscribe_order_events(topic.into(), handler.clone(), None);
-        engine.process(&OrderEventAny::Updated(
-            OrderUpdatedSpec::builder()
-                .trader_id(order.trader_id())
-                .strategy_id(order.strategy_id())
-                .instrument_id(order.instrument_id())
-                .client_order_id(order.client_order_id())
-                .venue_order_id(VenueOrderId::from("V-AMENDED-001"))
-                .account_id(account_id)
-                .quantity(Quantity::from(20))
-                .price(Price::from("51000.00"))
-                .build(),
-        ));
+        let mut updated = OrderUpdatedSpec::builder()
+            .trader_id(order.trader_id())
+            .strategy_id(order.strategy_id())
+            .instrument_id(order.instrument_id())
+            .client_order_id(order.client_order_id())
+            .venue_order_id(VenueOrderId::from("V-AMENDED-001"))
+            .account_id(account_id)
+            .quantity(Quantity::from(20))
+            .price(Price::from("51000.00"))
+            .build();
+        updated.causation_id = Some(causes[1]);
+        engine.process(&OrderEventAny::Updated(updated));
         assert_eq!(
             cache
                 .borrow()
                 .order(&order.client_order_id())
                 .unwrap()
                 .status(),
-            OrderStatus::Submitted
+            OrderStatus::PendingUpdate
         );
-        let rejection = OrderModifyRejectedSpec::builder()
+        let mut rejection = OrderModifyRejectedSpec::builder()
             .trader_id(order.trader_id())
             .strategy_id(order.strategy_id())
             .instrument_id(order.instrument_id())
@@ -5162,6 +5948,7 @@ mod tests {
             .ts_event(UnixNanos::from(123))
             .ts_init(UnixNanos::from(456))
             .build();
+        rejection.causation_id = Some(causes[0]);
         engine.process(&OrderEventAny::ModifyRejected(rejection));
         msgbus::unsubscribe_order_events(topic.into(), &handler);
 
@@ -5180,7 +5967,16 @@ mod tests {
             cached.venue_order_id(),
             Some(VenueOrderId::from("V-AMENDED-001"))
         );
-        assert_eq!(cached.events().len(), 5);
+        assert_eq!(cached.events().len(), 6);
+
+        for (event, cause) in cached.events()[2..4].iter().zip(causes) {
+            let OrderEventAny::PendingUpdate(event) = event else {
+                panic!("expected command marker");
+            };
+
+            assert_eq!(event.causation_id, Some(cause));
+        }
+
         assert_eq!(
             cached.last_event(),
             &OrderEventAny::ModifyRejected(rejection)
@@ -6167,7 +6963,38 @@ mod tests {
     }
 
     #[rstest]
-    fn test_handle_cancel_rejected_restores_future_gtd_timer() {
+    fn test_cancel_denied_after_expiry_does_not_resubmit_cancel() {
+        let mut strategy = create_gtd_managed_strategy();
+        let clock = register_gtd_strategy(&mut strategy);
+        start_strategy(&mut strategy);
+        clock.borrow_mut().set_time(UnixNanos::from(1_000_000_000));
+        let (exec_handler, exec_messages): (_, TypedIntoMessageSavingHandler<TradingCommand>) =
+            get_typed_into_message_saving_handler(Some(Ustr::from("ExecEngine.queue_execute")));
+        msgbus::register_trading_command_endpoint(
+            MessagingSwitchboard::exec_engine_queue_execute(),
+            exec_handler,
+        );
+        let order = make_accepted_gtd_limit_order("O-001", UnixNanos::from(1));
+        let client_order_id = order.client_order_id();
+        add_order_to_cache(&strategy, &order);
+        strategy.handle_order_event(make_cancel_denied(client_order_id));
+        assert!(exec_messages.get_messages().is_empty());
+        assert!(!strategy.has_gtd_expiry_timer(&client_order_id));
+        assert_eq!(
+            strategy
+                .core
+                .cache_ref()
+                .order(&client_order_id)
+                .unwrap()
+                .status(),
+            OrderStatus::Accepted
+        );
+    }
+
+    #[rstest]
+    #[case(false)]
+    #[case(true)]
+    fn test_handle_cancel_refusal_restores_future_gtd_timer(#[case] denied: bool) {
         let mut strategy = create_gtd_managed_strategy();
         let clock = register_gtd_strategy(&mut strategy);
         start_strategy(&mut strategy);
@@ -6177,7 +7004,11 @@ mod tests {
         let client_order_id = order.client_order_id();
         add_order_to_cache(&strategy, &order);
 
-        strategy.handle_order_event(make_cancel_rejected(client_order_id));
+        strategy.handle_order_event(if denied {
+            make_cancel_denied(client_order_id)
+        } else {
+            make_cancel_rejected(client_order_id)
+        });
 
         assert_eq!(
             strategy.core.gtd_timers.get(&client_order_id),
@@ -6644,6 +7475,29 @@ mod tests {
     }
 
     #[rstest]
+    #[case(true)]
+    #[case(false)]
+    fn test_maintain_order_event_restores_gtd_timer_only_in_the_current_lifecycle(
+        #[case] current: bool,
+    ) {
+        let mut strategy = create_gtd_managed_strategy();
+        let _clock = register_gtd_strategy(&mut strategy);
+        start_strategy(&mut strategy);
+        let client_order_id = ClientOrderId::from("O-001");
+        let order = make_accepted_gtd_limit_order(
+            client_order_id.as_str(),
+            UnixNanos::from(2_000_000_000_000_000_000),
+        );
+        add_order_to_cache(&strategy, &order);
+        let event = make_cancel_rejected(client_order_id);
+
+        let eligible = maintain_order_event(&mut strategy, &event, current);
+
+        assert_eq!(eligible, current);
+        assert_eq!(strategy.has_gtd_expiry_timer(&client_order_id), current);
+    }
+
+    #[rstest]
     fn test_handle_cancel_rejected_does_not_restore_missing_order() {
         assert_cancel_rejected_does_not_restore(&IneligibleRestoreCase::MissingOrder);
     }
@@ -6685,6 +7539,73 @@ mod tests {
 
         assert!(!strategy.on_order_event_called);
         assert!(!strategy.on_order_rejected_called);
+    }
+
+    #[rstest]
+    #[case::enabled(true)]
+    #[case::disabled(false)]
+    fn test_component_start_reactivates_cached_gtd_orders(#[case] enabled: bool) {
+        let mut strategy = create_gtd_managed_strategy();
+        strategy.core.config.manage_gtd_expiry = enabled;
+        let clock = register_gtd_strategy(&mut strategy);
+        clock.borrow_mut().set_time(UnixNanos::from(2_000_000_000));
+        let future = make_accepted_gtd_limit_order("O-FUTURE", UnixNanos::from(3_000_000_000));
+        let expired = make_accepted_gtd_limit_order("O-EXPIRED", UnixNanos::from(1_000_000_000));
+        add_order_to_cache(&strategy, &future);
+        add_order_to_cache(&strategy, &expired);
+        strategy.core.cache_rc().borrow_mut().build_index();
+        let (exec_handler, exec_messages): (_, TypedIntoMessageSavingHandler<TradingCommand>) =
+            get_typed_into_message_saving_handler(Some(Ustr::from("ExecEngine.queue_execute")));
+        msgbus::register_trading_command_endpoint(
+            MessagingSwitchboard::exec_engine_queue_execute(),
+            exec_handler,
+        );
+
+        Component::start(&mut strategy).unwrap();
+
+        assert_eq!(strategy.state(), ComponentState::Running);
+        assert_eq!(strategy.start_calls, 1);
+        assert_eq!(
+            strategy.has_gtd_expiry_timer(&future.client_order_id()),
+            enabled
+        );
+        assert!(!strategy.has_gtd_expiry_timer(&expired.client_order_id()));
+        assert_eq!(
+            clock.borrow().timer_names(),
+            if enabled {
+                vec!["GTD-EXPIRY:O-FUTURE"]
+            } else {
+                vec![]
+            }
+        );
+        let commands = exec_messages.get_messages();
+
+        if enabled {
+            assert!(
+                matches!(commands.as_slice(), [TradingCommand::CancelOrder(command)]
+                if command.client_order_id == expired.client_order_id())
+            );
+            assert_eq!(
+                strategy
+                    .core
+                    .cache_ref()
+                    .order(&expired.client_order_id())
+                    .unwrap()
+                    .status(),
+                OrderStatus::PendingCancel
+            );
+        } else {
+            assert!(commands.is_empty());
+            assert_eq!(
+                strategy
+                    .core
+                    .cache_ref()
+                    .order(&expired.client_order_id())
+                    .unwrap()
+                    .status(),
+                OrderStatus::Accepted
+            );
+        }
     }
 
     #[rstest]
@@ -6904,6 +7825,8 @@ mod tests {
         core: StrategyCore,
         on_market_exit_called: bool,
         post_market_exit_called: bool,
+        cancels_exit: bool,
+        flips_reduce_only: bool,
     }
 
     impl MarketExitHookTrackingStrategy {
@@ -6912,6 +7835,8 @@ mod tests {
                 core: StrategyCore::new(config),
                 on_market_exit_called: false,
                 post_market_exit_called: false,
+                cancels_exit: false,
+                flips_reduce_only: false,
             }
         }
     }
@@ -6921,6 +7846,15 @@ mod tests {
     nautilus_strategy!(MarketExitHookTrackingStrategy, {
         fn on_market_exit(&mut self) {
             self.on_market_exit_called = true;
+
+            if self.cancels_exit {
+                self.cancel_market_exit();
+            }
+
+            if self.flips_reduce_only {
+                let config = &mut self.core.config;
+                config.market_exit_reduce_only = !config.market_exit_reduce_only;
+            }
         }
 
         fn post_market_exit(&mut self) {
@@ -6955,6 +7889,132 @@ mod tests {
         let _ = strategy.market_exit();
 
         assert!(strategy.on_market_exit_called);
+    }
+
+    #[rstest]
+    #[case::market_exit(false)]
+    #[case::managed_stop(true)]
+    fn test_exit_ends_when_its_hook_cancels_it(#[case] manage_stop: bool) {
+        let config = StrategyConfig {
+            strategy_id: Some(StrategyId::from("TEST-001")),
+            order_id_tag: Some("001".to_string()),
+            manage_stop,
+            ..Default::default()
+        };
+
+        let mut strategy = MarketExitHookTrackingStrategy::new(config);
+        strategy.cancels_exit = true;
+
+        let trader_id = TraderId::from("TRADER-001");
+        let clock = Rc::new(RefCell::new(VirtualClock::new()));
+        clock
+            .borrow_mut()
+            .register_default_handler(TimeEventCallback::from(|_event: TimeEvent| {}));
+        let cache = Rc::new(RefCell::new(Cache::default()));
+
+        let portfolio = Rc::new(RefCell::new(Portfolio::new(
+            clock.clone(),
+            cache.clone(),
+            None,
+        )));
+
+        strategy
+            .core
+            .register(trader_id, clock.clone(), cache, portfolio)
+            .unwrap();
+        strategy.initialize().unwrap();
+        strategy.start().unwrap();
+
+        // A managed stop starts the exit, then proceeds because no exit remains to wait for
+        let proceeds = if manage_stop {
+            Strategy::stop(&mut strategy)
+        } else {
+            strategy.market_exit().unwrap();
+            true
+        };
+
+        let timer_name = strategy.core.market_exit_timer_name;
+        let has_exit_timer = clock.borrow().timer_names().contains(&timer_name.as_str());
+        assert!(strategy.on_market_exit_called);
+        assert!(proceeds);
+        assert!(!strategy.core.is_exiting);
+        assert!(!strategy.core.pending_stop);
+        assert!(!has_exit_timer);
+    }
+
+    #[rstest]
+    fn test_market_exit_orders_use_the_config_from_before_the_hook() {
+        let config = StrategyConfig {
+            strategy_id: Some(StrategyId::from("TEST-001")),
+            order_id_tag: Some("001".to_string()),
+            ..Default::default()
+        };
+
+        let reduce_only = config.market_exit_reduce_only;
+
+        let mut strategy = MarketExitHookTrackingStrategy::new(config);
+        strategy.flips_reduce_only = true;
+
+        let trader_id = TraderId::from("TRADER-001");
+        let clock = Rc::new(RefCell::new(VirtualClock::new()));
+        clock
+            .borrow_mut()
+            .register_default_handler(TimeEventCallback::from(|_event: TimeEvent| {}));
+        let cache = Rc::new(RefCell::new(Cache::default()));
+
+        let portfolio = Rc::new(RefCell::new(Portfolio::new(
+            clock.clone(),
+            cache.clone(),
+            None,
+        )));
+
+        strategy
+            .core
+            .register(trader_id, clock, cache.clone(), portfolio)
+            .unwrap();
+        strategy.initialize().unwrap();
+        strategy.start().unwrap();
+
+        let instrument = InstrumentAny::CurrencyPair(currency_pair_btcusdt());
+        cache
+            .borrow_mut()
+            .add_instrument(instrument.clone())
+            .unwrap();
+        let fill = OrderFilledSpec::builder()
+            .strategy_id(strategy.core.strategy_id().unwrap())
+            .instrument_id(instrument.id())
+            .client_order_id(ClientOrderId::from("O-EXIT-001"))
+            .position_id(PositionId::from("P-EXIT-001"))
+            .last_qty(Quantity::from(1))
+            .last_px(Price::from("10000.00"))
+            .currency(instrument.quote_currency())
+            .commission(Money::zero(instrument.quote_currency()))
+            .build();
+        let position = Position::new(&instrument, fill);
+        cache
+            .borrow_mut()
+            .add_position(&position, OmsType::Hedging)
+            .unwrap();
+        let (handler, messages): (_, TypedIntoMessageSavingHandler<TradingCommand>) =
+            get_typed_into_message_saving_handler(Some(Ustr::from("RiskEngine.queue_execute")));
+        msgbus::register_trading_command_endpoint(
+            MessagingSwitchboard::risk_engine_queue_execute(),
+            handler,
+        );
+
+        strategy.market_exit().unwrap();
+
+        let close_orders: Vec<_> = messages
+            .get_messages()
+            .iter()
+            .filter_map(|message| match message {
+                TradingCommand::SubmitOrder(command) => Some(command.order_init.reduce_only),
+                _ => None,
+            })
+            .collect();
+
+        assert_ne!(strategy.core.config.market_exit_reduce_only, reduce_only);
+        assert_eq!(close_orders, [reduce_only]);
     }
 
     #[rstest]
@@ -7164,7 +8224,84 @@ mod tests {
     }
 
     #[rstest]
-    fn test_check_market_exit_finalizes_when_max_attempts_reached() {
+    #[case(OrderStatus::Accepted)]
+    #[case(OrderStatus::Submitted)]
+    fn test_check_market_exit_waits_for_open_or_inflight_order(#[case] status: OrderStatus) {
+        let mut strategy = create_test_strategy();
+        register_strategy(&mut strategy);
+        start_strategy(&mut strategy);
+        let mut order = OrderTestBuilder::new(OrderType::Limit)
+            .trader_id(TraderId::from("TRADER-001"))
+            .strategy_id(StrategyId::from("TEST-001"))
+            .instrument_id(InstrumentId::from("BTCUSDT.BINANCE"))
+            .client_order_id(ClientOrderId::from("O-EXIT-WORKING"))
+            .side(OrderSide::Buy)
+            .quantity(Quantity::from(3))
+            .price(Price::from("50002.00"))
+            .build();
+        let account_id = AccountId::from("ACC-001");
+        order
+            .apply(TestOrderEventStubs::submitted(&order, account_id))
+            .unwrap();
+
+        if status == OrderStatus::Accepted {
+            order
+                .apply(TestOrderEventStubs::accepted(
+                    &order,
+                    account_id,
+                    VenueOrderId::from("V-EXIT-WORKING"),
+                ))
+                .unwrap();
+        }
+
+        add_order_to_cache(&strategy, &order);
+        strategy.core.cache_rc().borrow_mut().build_index();
+        strategy.core.is_exiting = true;
+
+        let event = TimeEvent::new(
+            strategy.core.market_exit_timer_name,
+            UUID4::new(),
+            0.into(),
+            0.into(),
+        );
+
+        strategy.check_market_exit(event);
+
+        assert!(strategy.is_exiting());
+        assert_eq!(strategy.core.market_exit_attempts, 1);
+        assert_eq!(strategy.state(), ComponentState::Running);
+        assert_eq!(
+            strategy
+                .cache()
+                .order(&order.client_order_id())
+                .unwrap()
+                .status(),
+            status
+        );
+
+        strategy
+            .core
+            .cache_rc()
+            .borrow_mut()
+            .update_order(&make_canceled(order.client_order_id()))
+            .unwrap();
+
+        let event = TimeEvent::new(
+            strategy.core.market_exit_timer_name,
+            UUID4::new(),
+            0.into(),
+            0.into(),
+        );
+        strategy.check_market_exit(event);
+
+        assert!(!strategy.is_exiting());
+        assert_eq!(strategy.core.market_exit_attempts, 0);
+    }
+
+    #[rstest]
+    #[case(false)]
+    #[case(true)]
+    fn test_check_market_exit_finalizes_when_max_attempts_reached(#[case] pending_stop: bool) {
         let config = StrategyConfig {
             strategy_id: Some(StrategyId::from("TEST-001")),
             order_id_tag: Some("001".to_string()),
@@ -7173,8 +8310,20 @@ mod tests {
         };
         let mut strategy = TestStrategy::new(config);
         register_strategy(&mut strategy);
+        start_strategy(&mut strategy);
+
+        let order = OrderTestBuilder::new(OrderType::Market)
+            .trader_id(TraderId::from("TRADER-001"))
+            .strategy_id(StrategyId::from("TEST-001"))
+            .client_order_id(ClientOrderId::from("O-EXIT-MAX-LOCAL"))
+            .instrument_id(InstrumentId::from("BTCUSDT.BINANCE"))
+            .side(OrderSide::Buy)
+            .quantity(Quantity::from(3))
+            .build();
+        add_order_to_cache(&strategy, &order);
 
         strategy.core.is_exiting = true;
+        strategy.core.pending_stop = pending_stop;
         strategy.core.market_exit_attempts = 2; // One below max
 
         let event = TimeEvent::new(
@@ -7187,7 +8336,323 @@ mod tests {
 
         // Should have finalized since attempts >= max_attempts
         assert!(!strategy.core.is_exiting);
+        assert!(!strategy.core.pending_stop);
         assert_eq!(strategy.core.market_exit_attempts, 0);
+        assert_eq!(
+            strategy.state(),
+            if pending_stop {
+                ComponentState::Stopped
+            } else {
+                ComponentState::Running
+            }
+        );
+        assert_eq!(
+            strategy
+                .cache()
+                .order(&order.client_order_id())
+                .unwrap()
+                .status(),
+            OrderStatus::Initialized
+        );
+    }
+
+    #[rstest]
+    #[case(OrderStatus::Initialized, false)]
+    #[case(OrderStatus::Emulated, false)]
+    #[case(OrderStatus::Released, false)]
+    #[case(OrderStatus::Initialized, true)]
+    #[case(OrderStatus::Emulated, true)]
+    #[case(OrderStatus::Released, true)]
+    fn test_market_exit_cancels_active_local_orders_before_finalizing(
+        #[case] status: OrderStatus,
+        #[case] manage_stop: bool,
+    ) {
+        let mut strategy = TestStrategy::new(StrategyConfig {
+            strategy_id: Some(StrategyId::from("TEST-001")),
+            order_id_tag: Some("001".to_string()),
+            manage_stop,
+            ..Default::default()
+        });
+
+        let clock = register_strategy_with_clock(&mut strategy);
+        clock
+            .borrow_mut()
+            .register_default_handler(TimeEventCallback::from(|_event: TimeEvent| {}));
+        start_strategy(&mut strategy);
+        let (emulator_handler, emulator_messages): (
+            _,
+            TypedIntoMessageSavingHandler<TradingCommand>,
+        ) = get_typed_into_message_saving_handler(Some(Ustr::from("OrderEmulator.execute")));
+        msgbus::register_trading_command_endpoint(
+            MessagingSwitchboard::order_emulator_execute(),
+            emulator_handler,
+        );
+        let (exec_handler, exec_messages): (_, TypedIntoMessageSavingHandler<TradingCommand>) =
+            get_typed_into_message_saving_handler(Some(Ustr::from("ExecEngine.queue_execute")));
+        msgbus::register_trading_command_endpoint(
+            MessagingSwitchboard::exec_engine_queue_execute(),
+            exec_handler,
+        );
+        let (risk_handler, risk_messages): (_, TypedIntoMessageSavingHandler<TradingCommand>) =
+            get_typed_into_message_saving_handler(Some(Ustr::from("RiskEngine.queue_execute")));
+        msgbus::register_trading_command_endpoint(
+            MessagingSwitchboard::risk_engine_queue_execute(),
+            risk_handler,
+        );
+        let mut order = OrderTestBuilder::new(OrderType::StopMarket)
+            .trader_id(TraderId::from("TRADER-001"))
+            .strategy_id(StrategyId::from("TEST-001"))
+            .instrument_id(InstrumentId::from("BTCUSDT.BINANCE"))
+            .client_order_id(ClientOrderId::from("O-EXIT-LOCAL"))
+            .side(OrderSide::Buy)
+            .trigger_price(Price::from("51000.00"))
+            .quantity(Quantity::from(2))
+            .emulation_trigger(TriggerType::BidAsk)
+            .build();
+
+        match status {
+            OrderStatus::Emulated => {
+                let event = OrderEmulatedSpec::builder()
+                    .trader_id(order.trader_id())
+                    .strategy_id(order.strategy_id())
+                    .instrument_id(order.instrument_id())
+                    .client_order_id(order.client_order_id())
+                    .build();
+                order.apply(OrderEventAny::Emulated(event)).unwrap();
+                add_order_to_cache(&strategy, &order);
+            }
+            OrderStatus::Released => {
+                let event = OrderReleasedSpec::builder()
+                    .trader_id(order.trader_id())
+                    .strategy_id(order.strategy_id())
+                    .instrument_id(order.instrument_id())
+                    .client_order_id(order.client_order_id())
+                    .released_price(Price::from("51001.00"))
+                    .build();
+                order.apply(OrderEventAny::Released(event)).unwrap();
+                order.set_emulation_trigger(None);
+                add_order_to_cache(&strategy, &order);
+            }
+            OrderStatus::Initialized => {
+                order.set_emulation_trigger(None);
+                strategy
+                    .submit_order(order.clone(), None, None, None)
+                    .unwrap();
+            }
+            _ => unreachable!(),
+        }
+
+        assert_eq!(
+            strategy
+                .cache()
+                .order(&order.client_order_id())
+                .unwrap()
+                .status(),
+            status
+        );
+
+        if manage_stop {
+            assert!(!Strategy::stop(&mut strategy));
+        } else {
+            strategy.market_exit().unwrap();
+        }
+
+        let event = TimeEvent::new(
+            strategy.core.market_exit_timer_name,
+            UUID4::new(),
+            0.into(),
+            0.into(),
+        );
+        strategy.check_market_exit(event);
+
+        let emulator_messages = emulator_messages.get_messages();
+        let exec_messages = exec_messages.get_messages();
+        assert_eq!(emulator_messages.len() + exec_messages.len(), 1);
+        let command = emulator_messages
+            .iter()
+            .chain(&exec_messages)
+            .next()
+            .unwrap();
+        assert!(matches!(command, TradingCommand::CancelOrder(cancel)
+            if cancel.client_order_id == order.client_order_id()
+                && cancel.instrument_id == order.instrument_id()
+                && cancel.strategy_id == order.strategy_id()));
+        assert_eq!(
+            emulator_messages.len(),
+            usize::from(status == OrderStatus::Emulated)
+        );
+        assert_eq!(
+            risk_messages.get_messages().len(),
+            usize::from(status == OrderStatus::Initialized)
+        );
+        assert!(strategy.is_exiting());
+        assert_eq!(strategy.core.pending_stop, manage_stop);
+        assert_eq!(strategy.state(), ComponentState::Running);
+        assert_eq!(strategy.core.market_exit_attempts, 1);
+
+        strategy
+            .core
+            .cache_rc()
+            .borrow_mut()
+            .update_order(&make_canceled(order.client_order_id()))
+            .unwrap();
+
+        let event = TimeEvent::new(
+            strategy.core.market_exit_timer_name,
+            UUID4::new(),
+            0.into(),
+            0.into(),
+        );
+        strategy.check_market_exit(event);
+
+        assert!(!strategy.is_exiting());
+        assert!(!strategy.core.pending_stop);
+        assert_eq!(strategy.core.market_exit_attempts, 0);
+        assert_eq!(
+            strategy.state(),
+            if manage_stop {
+                ComponentState::Stopped
+            } else {
+                ComponentState::Running
+            }
+        );
+    }
+
+    #[rstest]
+    #[case(false)]
+    #[case(true)]
+    fn test_market_exit_canceled_emulated_order_cannot_release_to_risk(#[case] manage_stop: bool) {
+        let mut strategy = TestStrategy::new(StrategyConfig {
+            strategy_id: Some(StrategyId::from("TEST-001")),
+            order_id_tag: Some("001".to_string()),
+            manage_stop,
+            ..Default::default()
+        });
+
+        let clock = register_strategy_with_clock(&mut strategy);
+        clock
+            .borrow_mut()
+            .register_default_handler(TimeEventCallback::from(|_event: TimeEvent| {}));
+        start_strategy(&mut strategy);
+        let cache = strategy.core.cache_rc();
+        let instrument = currency_pair_btcusdt();
+        cache
+            .borrow_mut()
+            .add_instrument(InstrumentAny::CurrencyPair(instrument.clone()))
+            .unwrap();
+        let emulator = Rc::new(RefCell::new(OrderEmulator::new(clock, cache.clone())));
+        OrderEmulator::register_msgbus_handlers(&emulator);
+        let (risk_handler, risk_messages): (_, TypedIntoMessageSavingHandler<TradingCommand>) =
+            get_typed_into_message_saving_handler(Some(Ustr::from("RiskEngine.queue_execute")));
+        msgbus::register_trading_command_endpoint(
+            MessagingSwitchboard::risk_engine_queue_execute(),
+            risk_handler,
+        );
+        let order_ids = [
+            ClientOrderId::from("O-EXIT-EMULATED"),
+            ClientOrderId::from("O-SIBLING-EMULATED"),
+        ];
+
+        for (client_order_id, strategy_id) in order_ids.into_iter().zip([
+            StrategyId::from("TEST-001"),
+            StrategyId::from("SIBLING-001"),
+        ]) {
+            let order = OrderTestBuilder::new(OrderType::StopMarket)
+                .trader_id(TraderId::from("TRADER-001"))
+                .strategy_id(strategy_id)
+                .instrument_id(instrument.id)
+                .client_order_id(client_order_id)
+                .side(OrderSide::Buy)
+                .trigger_price(Price::from("51000.00"))
+                .quantity(Quantity::from(2))
+                .emulation_trigger(TriggerType::BidAsk)
+                .build();
+
+            if strategy_id == StrategyId::from("TEST-001") {
+                strategy.submit_order(order, None, None, None).unwrap();
+            } else {
+                add_order_to_cache(&strategy, &order);
+                let command = make_submit_command(&order);
+                emulator
+                    .borrow_mut()
+                    .execute(TradingCommand::SubmitOrder(command));
+            }
+        }
+
+        assert_eq!(
+            cache.borrow().order(&order_ids[0]).unwrap().status(),
+            OrderStatus::Emulated
+        );
+        assert_eq!(
+            cache.borrow().order(&order_ids[1]).unwrap().status(),
+            OrderStatus::Emulated
+        );
+        assert!(risk_messages.get_messages().is_empty());
+
+        if manage_stop {
+            assert!(!Strategy::stop(&mut strategy));
+        } else {
+            strategy.market_exit().unwrap();
+        }
+
+        assert!(strategy.is_exiting());
+        assert_eq!(
+            cache.borrow().order(&order_ids[0]).unwrap().status(),
+            OrderStatus::Canceled
+        );
+        assert_eq!(
+            cache.borrow().order(&order_ids[1]).unwrap().status(),
+            OrderStatus::Emulated
+        );
+        assert!(
+            !emulator
+                .borrow()
+                .get_submit_order_commands()
+                .contains_key(&order_ids[0])
+        );
+
+        let event = TimeEvent::new(
+            strategy.core.market_exit_timer_name,
+            UUID4::new(),
+            0.into(),
+            0.into(),
+        );
+        strategy.check_market_exit(event);
+
+        assert!(!strategy.is_exiting());
+        assert_eq!(
+            strategy.state(),
+            if manage_stop {
+                ComponentState::Stopped
+            } else {
+                ComponentState::Running
+            }
+        );
+
+        let quote = QuoteTick::new(
+            instrument.id,
+            Price::from("51001.00"),
+            Price::from("51002.00"),
+            Quantity::from(3),
+            Quantity::from(4),
+            1.into(),
+            1.into(),
+        );
+        emulator.borrow_mut().on_quote_tick(quote);
+
+        assert_eq!(
+            cache.borrow().order(&order_ids[0]).unwrap().status(),
+            OrderStatus::Canceled
+        );
+        assert_eq!(
+            cache.borrow().order(&order_ids[1]).unwrap().status(),
+            OrderStatus::Released
+        );
+        let commands = risk_messages.get_messages();
+        assert_eq!(commands.len(), 1);
+        assert!(
+            matches!(&commands[0], TradingCommand::SubmitOrder(command) if command.client_order_id == order_ids[1])
+        );
     }
 
     #[rstest]
@@ -7490,7 +8955,11 @@ mod tests {
         let OrderEventAny::Denied(denied) = &event_messages[1] else {
             panic!("expected OrderDenied event");
         };
-        assert_eq!(denied.reason, Ustr::from("MARKET_EXIT_IN_PROGRESS"));
+
+        assert_eq!(
+            denied.reason,
+            Ustr::from(&OrderDeniedReason::MarketExitInProgress.to_string())
+        );
     }
 
     #[rstest]
@@ -7499,6 +8968,7 @@ mod tests {
         register_strategy(&mut strategy);
         start_strategy(&mut strategy);
         strategy.core.is_exiting = true;
+        let reason = Ustr::from(&OrderDeniedReason::MarketExitInProgress.to_string());
 
         let orders = vec![
             make_initialized_market_order("O-20250208-LIST-DENY-001"),
@@ -7524,14 +8994,14 @@ mod tests {
                         timeline.borrow_mut().push("init2");
                     }
                     OrderEventAny::Denied(e) if e.client_order_id == client_order_id1 => {
-                        assert_eq!(e.reason, Ustr::from("MARKET_EXIT_IN_PROGRESS"));
+                        assert_eq!(e.reason, reason);
                         let cache = cache_rc.borrow();
                         let cached_order = cache.order(&client_order_id1).unwrap();
                         assert_eq!(cached_order.status(), OrderStatus::Denied);
                         timeline.borrow_mut().push("denied1");
                     }
                     OrderEventAny::Denied(e) if e.client_order_id == client_order_id2 => {
-                        assert_eq!(e.reason, Ustr::from("MARKET_EXIT_IN_PROGRESS"));
+                        assert_eq!(e.reason, reason);
                         let cache = cache_rc.borrow();
                         let cached_order = cache.order(&client_order_id2).unwrap();
                         assert_eq!(cached_order.status(), OrderStatus::Denied);
@@ -7579,8 +9049,7 @@ mod tests {
         assert!(matches!(
             &event_messages[1],
             OrderEventAny::Denied(e)
-                if e.client_order_id == client_order_id1
-                    && e.reason == Ustr::from("MARKET_EXIT_IN_PROGRESS")
+                if e.client_order_id == client_order_id1 && e.reason == reason
         ));
         assert_eq!(
             event_messages[2],
@@ -7589,8 +9058,7 @@ mod tests {
         assert!(matches!(
             &event_messages[3],
             OrderEventAny::Denied(e)
-                if e.client_order_id == client_order_id2
-                    && e.reason == Ustr::from("MARKET_EXIT_IN_PROGRESS")
+                if e.client_order_id == client_order_id2 && e.reason == reason
         ));
         assert_eq!(
             timeline.borrow().as_slice(),
@@ -7752,13 +9220,51 @@ mod tests {
     #[derive(Debug)]
     struct MacroTestWithHooks {
         core: StrategyCore,
+        start_trace: Vec<&'static str>,
+        start_fails: bool,
     }
 
     nautilus_strategy!(MacroTestWithHooks, {
+        fn on_start(&mut self) -> anyhow::Result<()> {
+            self.start_trace.push("strategy");
+            anyhow::ensure!(!self.start_fails, "Strategy start failed");
+            Ok(())
+        }
+
         fn on_order_rejected(&mut self, _event: OrderRejected) {}
     });
 
-    impl DataActor for MacroTestWithHooks {}
+    impl DataActor for MacroTestWithHooks {
+        fn on_start(&mut self) -> anyhow::Result<()> {
+            self.start_trace.push("actor");
+            Ok(())
+        }
+    }
+
+    #[rstest]
+    #[case::success(false)]
+    #[case::failure(true)]
+    fn test_component_start_dispatches_strategy_before_actor(#[case] start_fails: bool) {
+        let mut strategy = MacroTestWithHooks {
+            core: create_test_strategy().core,
+            start_trace: Vec::new(),
+            start_fails,
+        };
+
+        strategy.initialize().unwrap();
+
+        let result = Component::start(&mut strategy);
+
+        if start_fails {
+            assert_eq!(result.unwrap_err().to_string(), "Strategy start failed");
+            assert_eq!(strategy.state(), ComponentState::Starting);
+            assert_eq!(strategy.start_trace, vec!["strategy"]);
+        } else {
+            result.unwrap();
+            assert_eq!(strategy.state(), ComponentState::Running);
+            assert_eq!(strategy.start_trace, vec!["strategy", "actor"]);
+        }
+    }
 
     #[derive(Debug)]
     struct MacroTestCustomField {
@@ -7802,6 +9308,8 @@ mod tests {
 
         let hooks = MacroTestWithHooks {
             core: StrategyCore::new(config.clone()),
+            start_trace: Vec::new(),
+            start_fails: false,
         };
         assert_eq!(hooks.strategy_id(), config.strategy_id);
         assert_eq!(hooks.config().order_id_tag, config.order_id_tag);
@@ -7821,8 +9329,8 @@ mod tests {
         let _guard = init_logging(
             TraderId::from("TRADER-001"),
             UUID4::new(),
-            Default::default(),
-            Default::default(),
+            LoggerConfig::default(),
+            FileWriterConfig::default(),
         )
         .unwrap();
         let mut strategy = create_test_strategy();

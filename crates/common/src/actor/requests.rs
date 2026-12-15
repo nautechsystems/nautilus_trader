@@ -200,13 +200,13 @@ impl Clone for RequestLifecycle {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 enum RequestState {
     Pending,
     Complete(Option<String>),
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 struct RequestGroup {
     children: Vec<UUID4>,
     remaining: usize,

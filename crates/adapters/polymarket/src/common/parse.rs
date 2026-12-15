@@ -15,7 +15,8 @@
 
 //! Parsing utilities for the Polymarket adapter.
 
-use alloy_primitives::hex::Buffer;
+use ahash::AHashMap;
+use alloy_primitives::U256;
 pub(crate) use nautilus_core::serialization::decimal::parse as parse_decimal_exact;
 pub use nautilus_core::serialization::{
     decimal::{
@@ -29,13 +30,71 @@ use rust_decimal::Decimal;
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error};
 use serde_json::{Number, value::RawValue};
 
-use crate::common::{consts::SUPPORTED_MARKET_VERSION, enums::PolymarketOrderSide};
+use crate::common::{
+    consts::{MARKET_VERSION_V2, SUPPORTED_MARKET_VERSION},
+    enums::PolymarketOrderSide,
+};
 
 pub(crate) fn validate_market_version(version: Option<&str>) -> anyhow::Result<()> {
     anyhow::ensure!(
         version == Some(SUPPORTED_MARKET_VERSION),
         "Unsupported Polymarket market protocol {}; only {SUPPORTED_MARKET_VERSION} CTF markets are supported",
         version.unwrap_or("missing"),
+    );
+    Ok(())
+}
+
+pub(crate) fn validate_data_market_version(version: Option<&str>) -> anyhow::Result<&str> {
+    match version {
+        Some(version @ (SUPPORTED_MARKET_VERSION | MARKET_VERSION_V2)) => Ok(version),
+        _ => anyhow::bail!(
+            "Unsupported Polymarket data protocol {}; expected v1 or v2",
+            version.unwrap_or("missing"),
+        ),
+    }
+}
+
+pub(crate) fn validate_execution_market(
+    version: Option<&str>,
+    asset_id: &str,
+) -> anyhow::Result<()> {
+    if validate_data_market_version(version)? == MARKET_VERSION_V2 {
+        let position_id = U256::from_str_radix(asset_id, 10)?;
+        anyhow::ensure!(
+            position_id.to_be_bytes::<32>()[0] != 3,
+            "Unsupported Polymarket Combo execution",
+        );
+    }
+
+    Ok(())
+}
+
+pub(crate) fn validate_outcome_ids(ids: &[String]) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        ids.len() == 2,
+        "Expected 2 asset IDs, received {}",
+        ids.len()
+    );
+    let mut parsed = Vec::with_capacity(2);
+
+    for id in ids {
+        anyhow::ensure!(
+            !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_digit()),
+            "Invalid Polymarket asset ID '{id}': expected decimal uint256",
+        );
+        parsed.push(U256::from_str_radix(id, 10)?);
+    }
+
+    anyhow::ensure!(parsed[0] != parsed[1], "Duplicate Polymarket asset IDs");
+    Ok(())
+}
+
+pub(crate) fn validate_outcomes(outcomes: &[String]) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        outcomes.len() == 2
+            && outcomes.iter().all(|outcome| !outcome.trim().is_empty())
+            && outcomes[0] != outcomes[1],
+        "Expected 2 distinct nonempty Polymarket outcomes",
     );
     Ok(())
 }
@@ -171,13 +230,11 @@ where
 const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV_PRIME: u64 = 0x0100_0000_01b3;
 
-/// Derives a deterministic [`TradeId`] for a Polymarket market data trade.
+/// Assigns a [`TradeId`] from the public trade fields and their occurrence in the stream.
 ///
-/// Polymarket does not publish a trade ID with `last_trade_price` events, so
-/// one is derived from the trade's identifying fields. FNV-1a is stable across
-/// architectures and crate versions, and the 0x1f delimiter prevents
-/// variable-length fields from colliding (e.g. `"0.12"` + `"34"` vs `"0.1"` +
-/// `"234"`).
+/// FNV-1a is stable across architectures and crate versions. The 0x1f delimiter distinguishes
+/// field boundaries (e.g. `"0.12"` + `"34"` vs `"0.1"` + `"234"`).
+/// The first occurrence of each hash has suffix `0`.
 #[must_use]
 pub fn determine_trade_id(
     asset_id: &str,
@@ -185,12 +242,14 @@ pub fn determine_trade_id(
     price: &str,
     size: &str,
     timestamp: &str,
+    trade_id_suffixes: &mut AHashMap<u64, u32>,
 ) -> TradeId {
     let side_byte: &[u8] = match side {
         PolymarketOrderSide::Buy => b"B",
         PolymarketOrderSide::Sell => b"S",
     };
-    let mut h: u64 = FNV_OFFSET_BASIS;
+
+    let mut hash = FNV_OFFSET_BASIS;
 
     for bytes in [
         asset_id.as_bytes(),
@@ -204,13 +263,16 @@ pub fn determine_trade_id(
         timestamp.as_bytes(),
     ] {
         for &b in bytes {
-            h ^= u64::from(b);
-            h = h.wrapping_mul(FNV_PRIME);
+            hash ^= u64::from(b);
+            hash = hash.wrapping_mul(FNV_PRIME);
         }
     }
 
-    let encoded = Buffer::<8>::new().const_format(&h.to_be_bytes());
-    TradeId::new(encoded.as_str())
+    let suffix = trade_id_suffixes
+        .entry(hash)
+        .and_modify(|suffix| *suffix += 1)
+        .or_default();
+    TradeId::new(format!("{hash:016x}-{suffix}"))
 }
 
 #[cfg(test)]
@@ -224,6 +286,7 @@ mod tests {
     fn test_raw_decimal_shapes_and_twap_value() {
         let tokens: Vec<Box<RawValue>> =
             serde_json::from_str(include_str!("../../test_data/decimal_tokens.json")).unwrap();
+
         let expected = [
             Decimal::from_str_exact("0.1234567890123456789012345678").unwrap(),
             Decimal::from_str_exact("123456789.1234567890123456789").unwrap(),
@@ -297,7 +360,7 @@ mod tests {
         game_id: Option<String>,
     }
 
-    #[derive(Debug, Deserialize, Serialize)]
+    #[derive(Debug, Serialize, Deserialize)]
     struct JsonDecimalHolder {
         #[serde(
             deserialize_with = "deserialize_decimal_from_json_number",
@@ -376,30 +439,111 @@ mod tests {
 
     #[rstest]
     fn test_determine_trade_id_is_deterministic() {
-        let id1 = determine_trade_id("asset-1", PolymarketOrderSide::Buy, "0.5", "10", "1700000");
-        let id2 = determine_trade_id("asset-1", PolymarketOrderSide::Buy, "0.5", "10", "1700000");
+        let make_id = || {
+            determine_trade_id(
+                "asset-1",
+                PolymarketOrderSide::Buy,
+                "0.5",
+                "10",
+                "1700000",
+                &mut AHashMap::new(),
+            )
+        };
+
+        let id1 = make_id();
+        let id2 = make_id();
         assert_eq!(id1, id2);
     }
 
     #[rstest]
     fn test_determine_trade_id_differentiates_sides() {
-        let buy = determine_trade_id("asset-1", PolymarketOrderSide::Buy, "0.5", "10", "1700000");
-        let sell = determine_trade_id("asset-1", PolymarketOrderSide::Sell, "0.5", "10", "1700000");
+        let make_id = |side| {
+            determine_trade_id(
+                "asset-1",
+                side,
+                "0.5",
+                "10",
+                "1700000",
+                &mut AHashMap::new(),
+            )
+        };
+
+        let buy = make_id(PolymarketOrderSide::Buy);
+        let sell = make_id(PolymarketOrderSide::Sell);
         assert_ne!(buy, sell);
     }
 
     #[rstest]
     fn test_determine_trade_id_field_delimiter_prevents_collision() {
         // "0.12" + "34" would collide with "0.1" + "234" if fields were concatenated
-        let a = determine_trade_id("asset-1", PolymarketOrderSide::Buy, "0.12", "34", "1700000");
-        let b = determine_trade_id("asset-1", PolymarketOrderSide::Buy, "0.1", "234", "1700000");
+        let make_id = |price, size| {
+            determine_trade_id(
+                "asset-1",
+                PolymarketOrderSide::Buy,
+                price,
+                size,
+                "1700000",
+                &mut AHashMap::new(),
+            )
+        };
+
+        let a = make_id("0.12", "34");
+        let b = make_id("0.1", "234");
         assert_ne!(a, b);
     }
 
     #[rstest]
     fn test_determine_trade_id_format() {
         let side = PolymarketOrderSide::Sell;
-        let id = determine_trade_id("asset-225", side, "0.01", "123.45", "1700000000000");
-        assert_eq!(id.as_str(), "007f43ec998548a8");
+        let mut trade_id_suffixes = AHashMap::new();
+
+        let mut make_id = || {
+            determine_trade_id(
+                "asset-225",
+                side,
+                "0.01",
+                "123.45",
+                "1700000000000",
+                &mut trade_id_suffixes,
+            )
+        };
+
+        assert_eq!(make_id().as_str(), "007f43ec998548a8-0");
+        assert_eq!(make_id().as_str(), "007f43ec998548a8-1");
+    }
+
+    #[rstest]
+    #[case(
+        Some("v1"),
+        "1356938545749799165119972480570561420155507632800475359837393562592731987968",
+        true
+    )]
+    #[case(
+        Some("v2"),
+        "452312848583266388373324160190187140051835877600158453279131187530910662656",
+        true
+    )]
+    #[case(
+        Some("v2"),
+        "904625697166532776746648320380374280103671755200316906558262375061821325312",
+        true
+    )]
+    #[case(
+        Some("v2"),
+        "1356938545749799165119972480570561420155507632800475359837393562592731987968",
+        false
+    )]
+    #[case(Some("v2"), "invalid", false)]
+    #[case(None, "1", false)]
+    #[case(Some("unknown"), "1", false)]
+    fn test_execution_protocol_and_product_boundary(
+        #[case] version: Option<&str>,
+        #[case] asset_id: &str,
+        #[case] supported: bool,
+    ) {
+        assert_eq!(
+            validate_execution_market(version, asset_id).is_ok(),
+            supported
+        );
     }
 }

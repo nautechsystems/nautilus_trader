@@ -253,6 +253,7 @@ impl PartialEq for TrailingStopMarketOrder {
 
 impl Deref for TrailingStopMarketOrder {
     type Target = OrderCore;
+
     fn deref(&self) -> &Self::Target {
         &self.core
     }
@@ -477,6 +478,14 @@ impl Order for TrailingStopMarketOrder {
         self.ts_last
     }
 
+    fn has_pending_update_command(&self) -> bool {
+        self.core.has_pending_update_command()
+    }
+
+    fn has_pending_cancel_command(&self) -> bool {
+        self.core.has_pending_cancel_command()
+    }
+
     fn events(&self) -> Vec<&OrderEventAny> {
         self.events.iter().collect()
     }
@@ -615,6 +624,7 @@ impl TryFrom<OrderInitialized> for TrailingStopMarketOrder {
                         "`trigger_type` is required for `TrailingStopMarketOrder` initialization"
                             .to_string(),
                 })?;
+
         let trailing_offset =
             event
                 .trailing_offset
@@ -623,13 +633,15 @@ impl TryFrom<OrderInitialized> for TrailingStopMarketOrder {
                         "`trailing_offset` is required for `TrailingStopMarketOrder` initialization"
                             .to_string(),
                 })?;
+
         let trailing_offset_type = event.trailing_offset_type.ok_or_else(|| {
             CorrectnessError::PredicateViolation {
                 message: "`trailing_offset_type` is required for `TrailingStopMarketOrder` initialization"
                     .to_string(),
             }
         })?;
-        Self::new_checked(
+
+        let mut order = Self::new_checked(
             event.trader_id,
             event.strategy_id,
             event.instrument_id,
@@ -658,7 +670,9 @@ impl TryFrom<OrderInitialized> for TrailingStopMarketOrder {
             event.tags,
             event.event_id,
             event.ts_event,
-        )
+        )?;
+        order.set_init_metadata(event.reconciliation, event.causation_id, event.ts_init);
+        Ok(order)
     }
 }
 
@@ -766,6 +780,7 @@ mod tests {
             .quantity(Quantity::from(1))
             .build();
     }
+
     #[rstest]
     fn test_trailing_stop_market_order_update() {
         // Create and accept a basic trailing stop market order
@@ -808,12 +823,14 @@ mod tests {
             .trailing_offset_type(TrailingOffsetType::Price)
             .build();
         let mut accepted_order = TestOrderStubs::make_accepted_order(&order);
+
         let state = (
             accepted_order.status(),
             accepted_order.previous_status(),
             accepted_order.ts_last(),
             accepted_order.events().len(),
         );
+
         let event = OrderUpdated {
             client_order_id: accepted_order.client_order_id(),
             strategy_id: accepted_order.strategy_id(),

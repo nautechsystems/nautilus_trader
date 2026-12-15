@@ -32,12 +32,14 @@ unsupported trigger type as an error.
 **Trigger behavior**: emulation depends on the selected trigger type.
 
 - For stop orders, the emulator compares the trigger price with the selected market data.
-- For trailing-stop orders, it updates the trailing trigger from that market data.
+- For trailing-stop orders, `trigger_type` selects the trailing calculation. With `LAST_PRICE`
+  emulation, the emulator uses trade prices for activation and trailing calculations.
 - For emulated `LIMIT` orders, it compares the limit price with that market data and releases a
   `MARKET` order when matched.
 
-**Cached data**: the emulator creates a matching core for a trigger instrument. The first order's
-`emulation_trigger` selects the cached market data used to seed that core.
+**Cached data**: on submission, the emulator initializes missing quote or trade prices from the cache
+for the selected `emulation_trigger`. It preserves existing prices. Orders that share a trigger
+instrument still use their own selected source.
 
 - `DEFAULT` and `BID_ASK` use the latest cached quote's bid and ask.
 - `LAST_PRICE` uses the latest cached trade price.
@@ -168,8 +170,23 @@ when the emulated order is *released*. Use the `Cache` instead.
 
 ## Persistence and recovery
 
-On startup, the `OrderEmulator` reactivates emulated orders that the configured cache database
-restored into the cache. This preserves their state across restarts.
+On startup, the `OrderEmulator` recovers emulated orders that the configured cache database restored into
+the cache. It cancels an OTO child when its parent:
+
+- Is missing from the cache.
+- Is closed and has no position ID.
+- Is closed and its position has closed, been purged, or reopened as a NETTING position that does
+  not include a fill from the parent.
+
+For a reconciled NETTING fill, startup can use the recorded covering fill in the current position
+even after the synthetic order is purged. Older reconciled fills without coverage records retain
+their recovery behavior when their position ID still resolves to an open position.
+
+Order purging can remove a closed parent while its position remains open. At the next startup, the
+emulator cancels its child before strategy order-event callbacks are active.
+
+Spread fills do not create positions. A child of a filled spread order can resume when the parent
+instrument definition remains cached.
 
 ## Best practices
 

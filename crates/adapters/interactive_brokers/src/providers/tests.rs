@@ -75,7 +75,7 @@ fn create_test_option_spread(instrument_id: InstrumentId) -> OptionSpread {
 #[rstest]
 fn test_get_instrument_id_by_contract_id() {
     let provider = create_test_provider();
-    let contract_id = 265598;
+    let contract_id = 265_598;
 
     // Before loading, should return None
     assert!(
@@ -90,10 +90,10 @@ fn test_resolve_instrument_id_for_contract_uses_cached_contract_id() {
     let provider = create_test_provider();
     let instrument = equity_aapl();
     let expected_id = instrument.id();
-    provider.insert_test_instrument(InstrumentAny::from(instrument), 265598, 1);
+    provider.insert_test_instrument(InstrumentAny::from(instrument), 265_598, 1);
 
     let contract = Contract {
-        contract_id: 265598,
+        contract_id: 265_598,
         symbol: Symbol::from("AAPL"),
         security_type: SecurityType::Stock,
         exchange: Exchange::from("SMART"),
@@ -113,7 +113,7 @@ fn test_resolve_instrument_id_for_contract_reuses_cached_stock_venue() {
     let provider = create_test_provider();
     let instrument = equity_aapl();
     let expected_id = instrument.id();
-    provider.insert_test_instrument(InstrumentAny::from(instrument), 265598, 1);
+    provider.insert_test_instrument(InstrumentAny::from(instrument), 265_598, 1);
 
     let contract = Contract {
         contract_id: 0,
@@ -282,7 +282,7 @@ fn test_determine_stock_venue_reuses_compatible_cached_mic_venue() {
     };
 
     let provider = InteractiveBrokersInstrumentProvider::new(config).unwrap();
-    provider.insert_test_instrument(InstrumentAny::from(equity_aapl()), 265598, 1);
+    provider.insert_test_instrument(InstrumentAny::from(equity_aapl()), 265_598, 1);
 
     let contract = Contract {
         contract_id: 0,
@@ -302,7 +302,7 @@ fn test_determine_stock_venue_reuses_compatible_cached_mic_venue() {
 #[rstest]
 fn test_determine_stock_smart_venue_reuses_cached_symbol_venue() {
     let provider = create_test_provider();
-    provider.insert_test_instrument(InstrumentAny::from(equity_aapl()), 265598, 1);
+    provider.insert_test_instrument(InstrumentAny::from(equity_aapl()), 265_598, 1);
 
     let contract = Contract {
         contract_id: 0,
@@ -355,7 +355,7 @@ fn test_determine_stock_venue_symbol_mapping_wins_over_cached_venue() {
     };
 
     let provider = InteractiveBrokersInstrumentProvider::new(config).unwrap();
-    provider.insert_test_instrument(InstrumentAny::from(equity_aapl()), 265598, 1);
+    provider.insert_test_instrument(InstrumentAny::from(equity_aapl()), 265_598, 1);
 
     let contract = Contract {
         contract_id: 0,
@@ -384,7 +384,7 @@ fn test_get_price_magnifier_defaults_zero_to_one() {
     let instrument = equity_aapl();
     let instrument_id = instrument.id();
 
-    provider.insert_test_instrument(InstrumentAny::from(instrument), 265598, 0);
+    provider.insert_test_instrument(InstrumentAny::from(instrument), 265_598, 0);
 
     assert_eq!(provider.get_price_magnifier(&instrument_id), 1);
 }
@@ -444,4 +444,34 @@ fn test_parse_spread_instrument_id_to_legs() {
     // Check second leg (negative ratio)
     assert_eq!(legs[1].0.symbol.as_str(), "MSFT");
     assert_eq!(legs[1].1, -2);
+}
+
+#[rstest]
+fn test_share_class_space_names_stock_with_space_both_ways() {
+    let config = InteractiveBrokersInstrumentProviderConfig {
+        symbol_to_mic_venue: HashMap::from([("BRK".to_string(), "EQUS".to_string())]),
+        ..Default::default()
+    };
+    let provider = InteractiveBrokersInstrumentProvider::new(config).unwrap();
+    let contract = Contract {
+        contract_id: 0,
+        symbol: Symbol::from("BRK B"),
+        security_type: SecurityType::Stock,
+        exchange: Exchange::from("SMART"),
+        primary_exchange: Exchange::from("NYSE"),
+        currency: Currency::from("USD"),
+        local_symbol: "BRK B".to_string(),
+        ..Default::default()
+    };
+
+    let instrument_id = provider
+        .resolve_instrument_id_for_contract(&contract)
+        .unwrap();
+    let outbound = provider
+        .resolve_contract_for_instrument(instrument_id)
+        .unwrap();
+
+    assert_eq!(instrument_id, InstrumentId::from("BRK B.EQUS"));
+    assert_eq!(outbound.symbol.as_str(), "BRK B");
+    assert_eq!(outbound.security_type, SecurityType::Stock);
 }

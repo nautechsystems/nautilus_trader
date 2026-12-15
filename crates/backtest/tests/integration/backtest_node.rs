@@ -15,26 +15,54 @@
 
 #![cfg(feature = "streaming")]
 
-//! Integration tests for BacktestNode streaming runs.
+//! Integration tests for `BacktestNode` streaming runs.
 //!
 //! Tests that arm shutdown-on-error use global logging state. Run with cargo-nextest for process
 //! isolation, or use --test-threads=1.
 
-use std::{cell::RefCell, fmt::Debug, rc::Rc, str::FromStr};
+use std::{
+    any::Any,
+    cell::RefCell,
+    fmt::Debug,
+    rc::Rc,
+    str::FromStr,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 
 use nautilus_backtest::{
-    config::{BacktestDataConfig, BacktestEngineConfig, BacktestRunConfig, BacktestVenueConfig},
+    config::{
+        BacktestDataConfig, BacktestEngineConfig, BacktestRunConfig, BacktestVenueConfig,
+        SimulatedVenueConfig,
+    },
+    engine::BacktestEngine,
+    modules::{
+        AccountAdjustmentOutcome, ExchangeContext, SimulationModule, SimulationModuleHandle,
+        SimulationModuleResult,
+    },
     node::BacktestNode,
     result::BacktestResult,
 };
-use nautilus_common::{actor::DataActor, component::Component};
-use nautilus_core::{Params, UnixNanos};
+use nautilus_common::{
+    actor::{DataActor, DataActorNative},
+    component::{Component, component_state},
+    enums::ComponentState,
+    messages::data::{
+        DataCommand, DataResponse, DataResponseEnvelope, RequestCommand, RequestQuotes,
+    },
+    msgbus::{self, BusTap, Endpoint, MStr, Topic, TypedHandler, switchboard::get_quotes_topic},
+    runner::{DataCommandSender, SyncDataCommandSender},
+};
+use nautilus_core::{Params, UUID4, UnixNanos};
+use nautilus_data::engine::DataEngine;
 use nautilus_execution::models::fee::{FeeModelAny, MakerTakerFeeModel};
 use nautilus_model::{
     data::{
-        BarSpecification, BookOrder, Data, FundingRateUpdate, IndexPriceUpdate, MarkPriceUpdate,
-        NautilusDataType, OptionGreekValues, OptionGreeks, OrderBookDelta, OrderBookDeltas,
-        QuoteTick, TradeTick,
+        BarSpecification, BookOrder, Data, DataBatch, FundingRateUpdate, IndexPriceUpdate,
+        MarkPriceUpdate, NautilusDataType, NautilusRecordType, OptionGreekValues, OptionGreeks,
+        OrderBookDelta, OrderBookDeltas, QuoteTick, TradeTick,
         stubs::{
             quote_ethusdt_binance, stub_bar, stub_delta, stub_depth10, stub_instrument_close,
             stub_instrument_status, stub_trade_ethusdt_buy,
@@ -47,16 +75,20 @@ use nautilus_model::{
     identifiers::{InstrumentId, StrategyId, TradeId},
     instruments::{CryptoPerpetual, Instrument, InstrumentAny, stubs::crypto_perpetual_ethusdt},
     orders::Order,
-    types::{Price, Quantity},
+    types::{Money, Price, Quantity},
 };
 use nautilus_persistence::{
-    backend::parquet::catalog::ParquetDataCatalog,
+    backend::{extend_catalog_factories, parquet::catalog::ParquetDataCatalog},
     catalog::{
-        traits::{CatalogReader, CatalogWriter},
+        factory::{CatalogFactory, CatalogFactoryRegistry},
+        session::DataBatchQueryResult,
+        traits::{CatalogReader, CatalogWriter, DataCatalog, RecordBatch},
         types::{CatalogInstrumentQuery, CatalogQuery},
+        worker::CatalogReadTimeout,
     },
     config::{CatalogBackendType, DataCatalogConfig},
 };
+use nautilus_system::config::{RotationConfig, StreamingConfig};
 use nautilus_trading::{Strategy, StrategyConfig, StrategyCore, nautilus_strategy};
 use rstest::*;
 use rust_decimal::Decimal;
@@ -70,7 +102,10 @@ fn create_catalog_with_quotes(
 ) -> (TempDir, String) {
     let temp_dir = TempDir::new().unwrap();
     let catalog_path = temp_dir.path().to_str().unwrap().to_string();
-    let catalog = ParquetDataCatalog::new(temp_dir.path(), None, None, None, None);
+    let catalog = ParquetDataCatalog::builder()
+        .uri(temp_dir.path())
+        .build()
+        .unwrap();
 
     catalog.write_instruments(vec![instrument.clone()]).unwrap();
 
@@ -103,7 +138,10 @@ fn create_catalog_with_quotes_and_trades(
 ) -> (TempDir, String) {
     let temp_dir = TempDir::new().unwrap();
     let catalog_path = temp_dir.path().to_str().unwrap().to_string();
-    let catalog = ParquetDataCatalog::new(temp_dir.path(), None, None, None, None);
+    let catalog = ParquetDataCatalog::builder()
+        .uri(temp_dir.path())
+        .build()
+        .unwrap();
 
     catalog.write_instruments(vec![instrument.clone()]).unwrap();
 
@@ -151,7 +189,10 @@ fn create_catalog_with_funding_rates(
 ) -> (TempDir, String, Vec<FundingRateUpdate>) {
     let temp_dir = TempDir::new().unwrap();
     let catalog_path = temp_dir.path().to_str().unwrap().to_string();
-    let catalog = ParquetDataCatalog::new(temp_dir.path(), None, None, None, None);
+    let catalog = ParquetDataCatalog::builder()
+        .uri(temp_dir.path())
+        .build()
+        .unwrap();
 
     catalog.write_instruments(vec![instrument.clone()]).unwrap();
 
@@ -488,14 +529,18 @@ impl DataActor for LogErrorOnTick {
 }
 
 #[rstest]
-fn test_new_rejects_empty_configs() {
-    let result = BacktestNode::new(vec![]);
-    assert!(result.is_err());
-    assert!(
-        result
-            .unwrap_err()
-            .to_string()
-            .contains("At least one run config")
+#[case::constructor(false)]
+#[case::builder(true)]
+fn test_node_rejects_empty_configs(#[case] use_builder: bool) {
+    let result = if use_builder {
+        BacktestNode::builder(vec![]).build()
+    } else {
+        BacktestNode::new(vec![])
+    };
+
+    assert_eq!(
+        result.unwrap_err().to_string(),
+        "At least one run config is required",
     );
 }
 
@@ -607,7 +652,12 @@ fn test_run_clears_data_after_suppressed_error(crypto_perpetual_ethusdt: CryptoP
 }
 
 #[rstest]
-fn test_new_validates_venue_exists_for_instruments(crypto_perpetual_ethusdt: CryptoPerpetual) {
+#[case::constructor(false)]
+#[case::builder(true)]
+fn test_node_validates_venue_exists_for_instruments(
+    crypto_perpetual_ethusdt: CryptoPerpetual,
+    #[case] use_builder: bool,
+) {
     let instrument = InstrumentAny::CryptoPerpetual(crypto_perpetual_ethusdt);
     let (_temp_dir, catalog_path) = create_catalog_with_quotes(&instrument, 5, 1_000_000_000);
 
@@ -628,9 +678,19 @@ fn test_new_validates_venue_exists_for_instruments(crypto_perpetual_ethusdt: Cry
         .build()
         .unwrap();
 
-    let result = BacktestNode::new(vec![config]);
-    assert!(result.is_err());
-    assert!(result.unwrap_err().to_string().contains("No venue config"));
+    let result = if use_builder {
+        BacktestNode::builder(vec![config]).build()
+    } else {
+        BacktestNode::new(vec![config])
+    };
+
+    assert_eq!(
+        result.unwrap_err().to_string(),
+        format!(
+            "No venue config found for venue 'BINANCE' (required by instrument {})",
+            instrument.id(),
+        ),
+    );
 }
 
 #[rstest]
@@ -645,8 +705,8 @@ fn test_data_config_rejects_inverted_time_range(crypto_perpetual_ethusdt: Crypto
             None,
         ))
         .instrument_id(instrument.id())
-        .start_time(UnixNanos::from(5_000_000_000u64))
-        .end_time(UnixNanos::from(1_000_000_000u64))
+        .start_time(UnixNanos::from(5_000_000_000_u64))
+        .end_time(UnixNanos::from(1_000_000_000_u64))
         .build();
 
     assert!(result.is_err());
@@ -722,7 +782,7 @@ fn test_run_auto_builds(crypto_perpetual_ethusdt: CryptoPerpetual) {
 #[rstest]
 fn test_run_oneshot_with_time_bounds(crypto_perpetual_ethusdt: CryptoPerpetual) {
     let instrument = InstrumentAny::CryptoPerpetual(crypto_perpetual_ethusdt);
-    let base_ts = 1_000_000_000u64;
+    let base_ts = 1_000_000_000_u64;
     let (_temp_dir, catalog_path) = create_catalog_with_quotes(&instrument, 10, base_ts);
 
     let data = BacktestDataConfig::builder()
@@ -817,6 +877,547 @@ fn test_run_streaming(crypto_perpetual_ethusdt: CryptoPerpetual) {
 }
 
 #[rstest]
+#[case::queued_streaming(Some(1), false, false)]
+#[case::direct_streaming(Some(1), true, false)]
+#[case::queued_oneshot(None, false, false)]
+#[case::worker_timeout(Some(1), false, true)]
+fn test_run_settles_historical_quotes_before_replay(
+    #[case] chunk_size: Option<usize>,
+    #[case] direct: bool,
+    #[case] fail_with_timeout: bool,
+    crypto_perpetual_ethusdt: CryptoPerpetual,
+) {
+    let instrument = InstrumentAny::CryptoPerpetual(crypto_perpetual_ethusdt);
+    let (_temp_dir, catalog_path) = create_catalog_with_quotes(&instrument, 5, 1_000_000_000);
+    let start = UnixNanos::from(2_500_000_000);
+
+    let config = BacktestRunConfig::builder()
+        .venues(vec![binance_venue_config()])
+        .data(vec![data_config(&catalog_path, instrument.id())])
+        .maybe_chunk_size(chunk_size)
+        .dispose_on_completion(false)
+        .start(start)
+        .raise_exception(true)
+        .build()
+        .unwrap();
+
+    let config_id = config.id().to_string();
+    let mut node = BacktestNode::new(vec![config]).unwrap();
+    node.build().unwrap();
+    let replies = Rc::new(RefCell::new(Vec::new()));
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let engine = node.get_engine_mut(&config_id).unwrap();
+    let catalog = ParquetDataCatalog::builder()
+        .uri(&catalog_path)
+        .build()
+        .unwrap();
+    engine.kernel().data_engine.borrow_mut().register_catalog(
+        Box::new(HistoricalQuoteCatalog {
+            catalog: Box::new(catalog),
+            calls: Arc::clone(&calls),
+            fork: false,
+            fail_with_timeout: Arc::new(AtomicBool::new(fail_with_timeout)),
+        }),
+        None,
+    );
+
+    let direct_engine = direct.then(|| Rc::clone(&engine.kernel().data_engine));
+    let strategy_id = StrategyId::from("HISTORICAL-001");
+    engine
+        .add_strategy(HistoricalQuoteStrategy {
+            core: StrategyCore::new(StrategyConfig {
+                strategy_id: Some(strategy_id),
+                order_id_tag: Some("001".to_owned()),
+                manage_stop: fail_with_timeout,
+                ..Default::default()
+            }),
+            instrument_id: instrument.id(),
+            request_ids: Vec::new(),
+            replies: Rc::clone(&replies),
+            direct_engine,
+        })
+        .unwrap();
+
+    msgbus::set_bus_tap(Rc::new(HistoricalQuoteTrace(Arc::clone(&calls))));
+    let results = node.run();
+    msgbus::clear_bus_tap();
+
+    if fail_with_timeout {
+        let error = results.unwrap_err();
+        assert!(error.is::<CatalogReadTimeout>());
+        assert!(error.to_string().starts_with("Timed out settling catalog "));
+        let engine = node.get_engine_mut(&config_id).unwrap();
+        let next_batch = UnixNanos::from(3_000_000_000);
+        let resume_error = engine
+            .run(Some(next_batch), Some(next_batch), None, true)
+            .unwrap_err();
+
+        assert_eq!(resume_error.to_string(), error.to_string());
+        assert_eq!(engine.end().unwrap_err().to_string(), error.to_string());
+        assert_eq!(engine.iteration(), 0);
+        assert_eq!(engine.kernel().clock.borrow().timestamp_ns(), start);
+        assert_eq!(
+            component_state(&strategy_id.inner()).unwrap(),
+            ComponentState::Stopped
+        );
+        assert!(replies.borrow().is_empty());
+        assert_eq!(
+            calls
+                .lock()
+                .unwrap()
+                .iter()
+                .copied()
+                .filter(|call| *call != "worker stopped")
+                .collect::<Vec<_>>(),
+            ["plan coverage", "worker session"],
+        );
+
+        assert_eq!(node.run().unwrap_err().to_string(), error.to_string());
+        node.get_engine_mut(&config_id).unwrap().reset().unwrap();
+        let replayed = Rc::new(RefCell::new(Vec::new()));
+        let captured = Rc::clone(&replayed);
+        msgbus::subscribe_quotes(
+            get_quotes_topic(instrument.id()).into(),
+            TypedHandler::from(move |quote: &QuoteTick| captured.borrow_mut().push(quote.ts_init)),
+            None,
+        );
+
+        let results = node.run().unwrap();
+        assert_eq!(results[0].iterations, 3);
+        assert_eq!(
+            replayed.borrow().as_slice(),
+            [3_000_000_000, 4_000_000_000, 5_000_000_000].map(UnixNanos::from)
+        );
+        return;
+    }
+
+    let results = results.unwrap();
+
+    assert_eq!(results[0].iterations, 3);
+
+    let expected_calls: &[&str] = match (direct, chunk_size) {
+        (true, _) => &["plan coverage", "eager read", "terminal reply"],
+        (false, Some(_)) => &[
+            "plan coverage",
+            "worker session",
+            "terminal reply",
+            "plan coverage",
+            "worker session",
+            "terminal reply",
+            "worker stopped",
+        ],
+        (false, None) => &[
+            "plan coverage",
+            "eager read",
+            "terminal reply",
+            "plan coverage",
+            "eager read",
+            "terminal reply",
+        ],
+    };
+
+    assert_eq!(calls.lock().unwrap().as_slice(), expected_calls);
+    let replies = replies.borrow();
+    assert_eq!(replies.len(), if direct { 1 } else { 2 });
+
+    for (id, ts, reply) in replies.iter() {
+        assert_eq!(reply.correlation_id(), id);
+        assert_eq!(*ts, start);
+        assert!(reply.completed());
+        assert_eq!(reply.failure_reason(), None);
+
+        let Some(DataResponse::Quotes(response)) = reply.response() else {
+            panic!("Expected a quote response, found {reply:?}");
+        };
+
+        assert_eq!(response.instrument_ids, [instrument.id()]);
+        assert_eq!(response.start, Some(UnixNanos::from(1_000_000_000)));
+        assert_eq!(response.end, Some(UnixNanos::from(2_000_000_000)));
+        assert_eq!(
+            response
+                .data
+                .iter()
+                .map(|quote| (quote.ts_init, quote.bid_price))
+                .collect::<Vec<_>>(),
+            [
+                (UnixNanos::from(1_000_000_000), Price::from("999.95")),
+                (UnixNanos::from(2_000_000_000), Price::from("1000.45")),
+            ]
+        );
+    }
+}
+
+#[rstest]
+fn test_reset_settles_streaming_catalog_reads(crypto_perpetual_ethusdt: CryptoPerpetual) {
+    let instrument = InstrumentAny::CryptoPerpetual(crypto_perpetual_ethusdt);
+    let (_temp_dir, catalog_path) = create_catalog_with_quotes(&instrument, 5, 1_000_000_000);
+    let config = run_config(&catalog_path, instrument.id(), Some(1));
+    let config_id = config.id().to_string();
+    let mut node = BacktestNode::new(vec![config]).unwrap();
+    node.build().unwrap();
+    let engine = node.get_engine_mut(&config_id).unwrap();
+    let catalog = ParquetDataCatalog::builder()
+        .uri(&catalog_path)
+        .build()
+        .unwrap();
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    engine.kernel().data_engine.borrow_mut().register_catalog(
+        Box::new(HistoricalQuoteCatalog {
+            catalog: Box::new(catalog),
+            calls: Arc::clone(&calls),
+            fork: false,
+            fail_with_timeout: Arc::new(AtomicBool::new(true)),
+        }),
+        None,
+    );
+
+    let start = UnixNanos::from(2_500_000_000);
+    engine.run(Some(start), Some(start), None, true).unwrap();
+
+    let request = RequestQuotes::new(
+        instrument.id(),
+        Some(UnixNanos::from(1_000_000_000).to_datetime_utc()),
+        Some(UnixNanos::from(2_000_000_000).to_datetime_utc()),
+        None,
+        None,
+        UUID4::new(),
+        start,
+        None,
+    );
+
+    SyncDataCommandSender.execute(DataCommand::Request(RequestCommand::Quotes(request)));
+
+    assert!(engine.reset().unwrap_err().is::<CatalogReadTimeout>());
+    assert_eq!(
+        calls
+            .lock()
+            .unwrap()
+            .iter()
+            .copied()
+            .filter(|call| *call != "worker stopped")
+            .collect::<Vec<_>>(),
+        ["plan coverage", "worker session"]
+    );
+}
+
+#[rstest]
+fn test_final_catalog_timeout_leaves_output_for_reset(
+    crypto_perpetual_ethusdt: CryptoPerpetual,
+    mut quote_ethusdt_binance: QuoteTick,
+) {
+    let instrument = InstrumentAny::CryptoPerpetual(crypto_perpetual_ethusdt);
+    let (_catalog_dir, catalog_path) = create_catalog_with_quotes(&instrument, 5, 1_000_000_000);
+    let output_dir = TempDir::new().unwrap();
+    let instance_id = UUID4::new();
+
+    let mut engine = BacktestEngine::new(BacktestEngineConfig {
+        instance_id: Some(instance_id),
+        streaming: Some(StreamingConfig::new(
+            output_dir.path().to_string_lossy().into_owned(),
+            None,
+            1_000,
+            false,
+            RotationConfig::NoRotation,
+        )),
+        bypass_logging: true,
+        run_analysis: false,
+        ..Default::default()
+    })
+    .unwrap();
+
+    let start = UnixNanos::from(2_500_000_000);
+
+    let request = RequestQuotes::new(
+        instrument.id(),
+        Some(UnixNanos::from(1_000_000_000).to_datetime_utc()),
+        Some(UnixNanos::from(2_000_000_000).to_datetime_utc()),
+        None,
+        None,
+        UUID4::new(),
+        start,
+        None,
+    );
+
+    let module = SimulationModuleHandle::new(DiagnosticsQuoteRequest(request));
+    let venue = SimulatedVenueConfig::builder()
+        .venue(instrument.id().venue)
+        .oms_type(OmsType::Netting)
+        .account_type(AccountType::Margin)
+        .book_type(BookType::L1_MBP)
+        .starting_balances(vec![Money::from("1_000_000 USDT")])
+        .fee_model(FeeModelAny::MakerTaker(MakerTakerFeeModel::zero()).into())
+        .modules(vec![module])
+        .build()
+        .unwrap();
+    engine.add_venue(venue).unwrap();
+    engine.add_instrument(&instrument).unwrap();
+    let catalog = ParquetDataCatalog::builder()
+        .uri(&catalog_path)
+        .build()
+        .unwrap();
+    engine.kernel().data_engine.borrow_mut().register_catalog(
+        Box::new(HistoricalQuoteCatalog {
+            catalog: Box::new(catalog),
+            calls: Arc::new(Mutex::new(Vec::new())),
+            fork: false,
+            fail_with_timeout: Arc::new(AtomicBool::new(true)),
+        }),
+        None,
+    );
+
+    engine.run(Some(start), Some(start), None, true).unwrap();
+    quote_ethusdt_binance.instrument_id = instrument.id();
+    quote_ethusdt_binance.ts_event = start;
+    quote_ethusdt_binance.ts_init = start;
+    let topic = get_quotes_topic(instrument.id());
+    msgbus::publish_quote(topic, &quote_ethusdt_binance);
+
+    let quotes = output_dir
+        .path()
+        .join("backtest")
+        .join(instance_id.to_string())
+        .join("quotes");
+    let files: Vec<_> = std::fs::read_dir(quotes)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    let [partial] = files.try_into().unwrap();
+    let destination = partial.with_extension("");
+    std::fs::create_dir(&destination).unwrap();
+
+    assert!(engine.end().unwrap_err().is::<CatalogReadTimeout>());
+    let seal_error = engine.reset().unwrap_err().to_string();
+    assert!(seal_error.contains("Failed to close streaming writer"));
+
+    std::fs::remove_dir(destination).unwrap();
+    assert_eq!(engine.reset().unwrap_err().to_string(), seal_error);
+    let next = UnixNanos::from(3_000_000_000);
+    assert_eq!(
+        engine
+            .run(Some(next), Some(next), None, true)
+            .unwrap_err()
+            .to_string(),
+        seal_error,
+    );
+    assert_eq!(engine.kernel().clock.borrow().timestamp_ns(), start);
+}
+
+struct DiagnosticsQuoteRequest(RequestQuotes);
+
+impl SimulationModule for DiagnosticsQuoteRequest {
+    fn pre_process(&self, _: &Data) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    fn process(&self, _: UnixNanos, _: &ExchangeContext) -> anyhow::Result<SimulationModuleResult> {
+        Ok(SimulationModuleResult::NotReady)
+    }
+
+    fn acknowledge(&self, _: &[AccountAdjustmentOutcome]) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    fn log_diagnostics(&self) -> anyhow::Result<()> {
+        SyncDataCommandSender.execute(DataCommand::Request(RequestCommand::Quotes(self.0.clone())));
+        Ok(())
+    }
+
+    fn reset(&self) -> anyhow::Result<()> {
+        Ok(())
+    }
+}
+
+#[derive(Debug)]
+struct HistoricalQuoteCatalog {
+    catalog: DataCatalog,
+    calls: Arc<Mutex<Vec<&'static str>>>,
+    fork: bool,
+    fail_with_timeout: Arc<AtomicBool>,
+}
+
+impl Drop for HistoricalQuoteCatalog {
+    fn drop(&mut self) {
+        if self.fork {
+            self.calls.lock().unwrap().push("worker stopped");
+        }
+    }
+}
+
+impl CatalogReader for HistoricalQuoteCatalog {
+    fn fork_query_catalog(&self) -> anyhow::Result<Option<DataCatalog>> {
+        Ok(self.catalog.fork_query_catalog()?.map(|catalog| {
+            Box::new(Self {
+                catalog,
+                calls: Arc::clone(&self.calls),
+                fork: true,
+                fail_with_timeout: Arc::clone(&self.fail_with_timeout),
+            }) as DataCatalog
+        }))
+    }
+
+    fn reset_session(&mut self) {
+        self.catalog.reset_session();
+    }
+
+    fn instruments(
+        &mut self,
+        query: &CatalogInstrumentQuery,
+    ) -> anyhow::Result<Vec<InstrumentAny>> {
+        self.catalog.instruments(query)
+    }
+
+    fn query_batch(&mut self, query: &CatalogQuery) -> anyhow::Result<DataBatch> {
+        self.calls.lock().unwrap().push("eager read");
+        self.catalog.query_batch(query)
+    }
+
+    fn query_batch_session(
+        &mut self,
+        query: &CatalogQuery,
+        chunk_size: Option<usize>,
+    ) -> anyhow::Result<DataBatchQueryResult> {
+        self.calls.lock().unwrap().push("worker session");
+
+        if self.fail_with_timeout.swap(false, Ordering::Relaxed) {
+            return Err(CatalogReadTimeout.into());
+        }
+
+        self.catalog.query_batch_session(query, chunk_size)
+    }
+
+    fn get_missing_intervals_for_request(
+        &mut self,
+        start: UnixNanos,
+        end: UnixNanos,
+        data_type: NautilusDataType,
+        identifier: Option<&str>,
+    ) -> anyhow::Result<Vec<(u64, u64)>> {
+        self.calls.lock().unwrap().push("plan coverage");
+        self.catalog
+            .get_missing_intervals_for_request(start, end, data_type, identifier)
+    }
+}
+
+impl CatalogWriter for HistoricalQuoteCatalog {
+    fn write_instruments(&mut self, _: &[InstrumentAny]) -> anyhow::Result<()> {
+        anyhow::bail!("Unexpected instrument write")
+    }
+
+    fn write_data(
+        &mut self,
+        _: &[Data],
+        _: Option<UnixNanos>,
+        _: Option<UnixNanos>,
+        _: Option<Params>,
+    ) -> anyhow::Result<()> {
+        anyhow::bail!("Unexpected data write")
+    }
+
+    fn write_records(
+        &mut self,
+        _: NautilusRecordType,
+        _: &[RecordBatch],
+        _: Option<Params>,
+    ) -> anyhow::Result<()> {
+        anyhow::bail!("Unexpected record write")
+    }
+
+    fn record_empty_coverage(
+        &mut self,
+        _: NautilusDataType,
+        _: Option<&str>,
+        _: UnixNanos,
+        _: UnixNanos,
+    ) -> anyhow::Result<()> {
+        anyhow::bail!("Unexpected coverage write")
+    }
+}
+
+#[derive(Debug)]
+struct HistoricalQuoteStrategy {
+    core: StrategyCore,
+    instrument_id: InstrumentId,
+    request_ids: Vec<UUID4>,
+    replies: Rc<RefCell<Vec<(UUID4, UnixNanos, DataResponseEnvelope)>>>,
+    direct_engine: Option<Rc<RefCell<DataEngine>>>,
+}
+
+nautilus_strategy!(HistoricalQuoteStrategy);
+
+impl DataActor for HistoricalQuoteStrategy {
+    fn on_start(&mut self) -> anyhow::Result<()> {
+        let start = Some(UnixNanos::from(1_000_000_000).to_datetime_utc());
+        let end = Some(UnixNanos::from(2_000_000_000).to_datetime_utc());
+
+        if let Some(engine) = &self.direct_engine {
+            let id = UUID4::new();
+            let replies = Rc::clone(&self.replies);
+            let clock = self.clock_rc();
+            msgbus::register_response_handler(
+                &id,
+                TypedHandler::from(move |reply: &DataResponseEnvelope| {
+                    replies
+                        .borrow_mut()
+                        .push((id, clock.borrow().timestamp_ns(), reply.clone()));
+                }),
+            );
+
+            let mut engine = engine.borrow_mut();
+            engine.execute_request(RequestCommand::Quotes(RequestQuotes::new(
+                self.instrument_id,
+                start,
+                end,
+                None,
+                None,
+                id,
+                self.clock().timestamp_ns(),
+                None,
+            )))?;
+            anyhow::ensure!(
+                engine.request_pipeline_count() == 0,
+                "Direct historical request did not settle synchronously"
+            );
+            self.request_ids.push(id);
+        } else {
+            for _ in 0..2 {
+                let id = self.request_quotes(self.instrument_id, start, end, None, None, None)?;
+                self.request_ids.push(id);
+            }
+        }
+
+        Ok(())
+    }
+
+    fn on_data_response(&mut self, reply: &DataResponseEnvelope) -> anyhow::Result<()> {
+        let mut replies = self.replies.borrow_mut();
+        let id = self
+            .request_ids
+            .get(replies.len())
+            .copied()
+            .ok_or_else(|| anyhow::anyhow!("Request ID has not returned"))?;
+        replies.push((id, self.clock().timestamp_ns(), reply.clone()));
+        Ok(())
+    }
+}
+
+struct HistoricalQuoteTrace(Arc<Mutex<Vec<&'static str>>>);
+
+impl BusTap for HistoricalQuoteTrace {
+    fn on_publish(&self, _: MStr<Topic>, _: &dyn Any) {}
+
+    fn on_send(&self, _: MStr<Endpoint>, _: &dyn Any) {}
+
+    fn on_response(&self, _: &UUID4, message: &dyn Any) {
+        if let Some(reply) = message.downcast_ref::<DataResponseEnvelope>()
+            && reply.completed()
+            && matches!(reply.response(), Some(DataResponse::Quotes(_)))
+        {
+            self.0.lock().unwrap().push("terminal reply");
+        }
+    }
+}
+
+#[rstest]
 fn test_run_streaming_with_strategy(crypto_perpetual_ethusdt: CryptoPerpetual) {
     let instrument = InstrumentAny::CryptoPerpetual(crypto_perpetual_ethusdt);
     let (_temp_dir, catalog_path) = create_catalog_with_quotes(&instrument, 20, 1_000_000_000);
@@ -842,10 +1443,10 @@ fn test_run_streaming_shutdown_stops_between_chunks(crypto_perpetual_ethusdt: Cr
     // Regression for #3920: shutdown_system() during a streaming run must
     // prevent later chunks from being loaded and processed.
     let instrument = InstrumentAny::CryptoPerpetual(crypto_perpetual_ethusdt);
-    let total = 50usize;
+    let total = 50_usize;
     let (_temp_dir, catalog_path) = create_catalog_with_quotes(&instrument, total, 1_000_000_000);
 
-    let chunk_size = 10usize;
+    let chunk_size = 10_usize;
     let config = run_config(&catalog_path, instrument.id(), Some(chunk_size));
     let config_id = config.id().to_string();
 
@@ -879,11 +1480,12 @@ mod serial_tests {
     #[rstest]
     fn test_run_streaming_error_log_triggers_shutdown(crypto_perpetual_ethusdt: CryptoPerpetual) {
         let instrument = InstrumentAny::CryptoPerpetual(crypto_perpetual_ethusdt);
-        let total = 50usize;
+        let total = 50_usize;
         let (_temp_dir, catalog_path) =
             create_catalog_with_quotes(&instrument, total, 1_000_000_000);
 
-        let chunk_size = 10usize;
+        let chunk_size = 10_usize;
+
         let config = BacktestRunConfig::builder()
             .venues(vec![binance_venue_config()])
             .data(vec![data_config(&catalog_path, instrument.id())])
@@ -1005,6 +1607,111 @@ fn test_load_catalog(crypto_perpetual_ethusdt: CryptoPerpetual) {
 }
 
 #[rstest]
+#[case::oneshot(None)]
+#[case::streaming(Some(2))]
+fn test_node_uses_extended_catalog_factories(
+    crypto_perpetual_ethusdt: CryptoPerpetual,
+    #[case] chunk_size: Option<usize>,
+) {
+    let instrument = InstrumentAny::CryptoPerpetual(crypto_perpetual_ethusdt);
+    let (_temp_dir, catalog_path) = create_catalog_with_quotes(&instrument, 5, 1_000_000_000);
+
+    let expected_quotes =
+        BacktestNode::load_data_config(&data_config(&catalog_path, instrument.id()), None, None)
+            .unwrap()
+            .into_iter()
+            .rev()
+            .map(|data| match data {
+                Data::Quote(quote) => quote,
+                _ => panic!("Expected a quote"),
+            })
+            .collect::<Vec<_>>();
+
+    let connections = Arc::new(Mutex::new(Vec::new()));
+    let factory_connections = Arc::clone(&connections);
+    let factory: CatalogFactory = Arc::new(move |config| {
+        factory_connections.lock().unwrap().push(config.uri.clone());
+        let catalog = ParquetDataCatalog::builder().uri(&catalog_path).build()?;
+        Ok(Box::new(catalog))
+    });
+
+    let factories = extend_catalog_factories([("Indexed".to_string(), factory)]).unwrap();
+
+    let catalog = DataCatalogConfig::new(
+        "indexed://quotes".to_string(),
+        None,
+        Some(CatalogBackendType::External("Indexed".to_string())),
+    );
+    let data = BacktestDataConfig::builder()
+        .data_type(NautilusDataType::QuoteTick)
+        .catalog(catalog)
+        .instrument_id(instrument.id())
+        .build()
+        .unwrap();
+    let run = BacktestRunConfig::builder()
+        .venues(vec![binance_venue_config()])
+        .data(vec![data])
+        .maybe_chunk_size(chunk_size)
+        .raise_exception(true)
+        .dispose_on_completion(false)
+        .build()
+        .unwrap();
+    let run_id = run.id().to_string();
+    let mut node = BacktestNode::builder(vec![run])
+        .with_catalog_factories(factories)
+        .build()
+        .unwrap();
+
+    assert!(node.get_engines().is_empty());
+
+    let results = node.run().unwrap();
+    let engine = node.get_engine(&run_id).unwrap();
+    let cache = engine.kernel().cache();
+    let cache = cache.borrow();
+    let cached_instrument = cache.instrument(&instrument.id()).unwrap();
+
+    assert_eq!(
+        *connections.lock().unwrap(),
+        vec!["indexed://quotes", "indexed://quotes"],
+    );
+    assert_eq!(
+        serde_json::to_value(cached_instrument).unwrap(),
+        serde_json::to_value(&instrument).unwrap(),
+    );
+    assert_eq!(cache.quotes(&instrument.id()), Some(expected_quotes));
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0].iterations, 5);
+}
+
+#[rstest]
+fn test_node_rejects_unregistered_builtin_catalog_factory(
+    crypto_perpetual_ethusdt: CryptoPerpetual,
+) {
+    let temp_dir = TempDir::new().unwrap();
+    let data = data_config(
+        temp_dir.path().to_str().unwrap(),
+        crypto_perpetual_ethusdt.id(),
+    );
+    let config = BacktestRunConfig::builder()
+        .venues(vec![binance_venue_config()])
+        .data(vec![data])
+        .raise_exception(true)
+        .build()
+        .unwrap();
+    let mut node = BacktestNode::builder(vec![config])
+        .with_catalog_factories(CatalogFactoryRegistry::new())
+        .build()
+        .unwrap();
+
+    let error = node.build().unwrap_err();
+
+    assert_eq!(
+        error.to_string(),
+        "No catalog factory registered for 'Parquet'",
+    );
+}
+
+#[rstest]
 #[case::params(
     CatalogBackendType::Parquet,
     Some(Params::new(indexmap::IndexMap::from([(
@@ -1063,7 +1770,7 @@ fn test_load_data_config(crypto_perpetual_ethusdt: CryptoPerpetual) {
 #[rstest]
 fn test_load_data_config_with_time_bounds(crypto_perpetual_ethusdt: CryptoPerpetual) {
     let instrument = InstrumentAny::CryptoPerpetual(crypto_perpetual_ethusdt);
-    let base_ts = 1_000_000_000u64;
+    let base_ts = 1_000_000_000_u64;
     let (_temp_dir, catalog_path) = create_catalog_with_quotes(&instrument, 10, base_ts);
 
     let config = data_config(&catalog_path, instrument.id());
@@ -1344,7 +2051,7 @@ fn test_run_streaming_uneven_chunks(crypto_perpetual_ethusdt: CryptoPerpetual) {
 #[rstest]
 fn test_multiple_data_configs_mixed_types(crypto_perpetual_ethusdt: CryptoPerpetual) {
     let instrument = InstrumentAny::CryptoPerpetual(crypto_perpetual_ethusdt);
-    let base_ts = 1_000_000_000u64;
+    let base_ts = 1_000_000_000_u64;
     let (_temp_dir, catalog_path) =
         create_catalog_with_quotes_and_trades(&instrument, 10, 10, base_ts);
 
@@ -1424,7 +2131,7 @@ fn test_multiple_data_configs_share_one_matching_engine(crypto_perpetual_ethusdt
 #[rstest]
 fn test_run_streaming_multiple_data_configs(crypto_perpetual_ethusdt: CryptoPerpetual) {
     let instrument = InstrumentAny::CryptoPerpetual(crypto_perpetual_ethusdt);
-    let base_ts = 1_000_000_000u64;
+    let base_ts = 1_000_000_000_u64;
     let (_temp_dir, catalog_path) =
         create_catalog_with_quotes_and_trades(&instrument, 10, 10, base_ts);
 
@@ -1467,7 +2174,7 @@ fn test_run_streaming_multiple_data_configs(crypto_perpetual_ethusdt: CryptoPerp
     assert_eq!(results[0].iterations, 20);
 
     // Trades sit 500ms after each quote, so both configs must arrive interleaved
-    let expected: Vec<UnixNanos> = (0..10u64)
+    let expected: Vec<UnixNanos> = (0..10_u64)
         .flat_map(|i| {
             let ts = base_ts + i * 1_000_000_000;
             [UnixNanos::from(ts), UnixNanos::from(ts + 500_000_000)]
@@ -1544,7 +2251,7 @@ fn test_data_config_time_bounds_intersect_with_run_bounds(
     crypto_perpetual_ethusdt: CryptoPerpetual,
 ) {
     let instrument = InstrumentAny::CryptoPerpetual(crypto_perpetual_ethusdt);
-    let base_ts = 1_000_000_000u64;
+    let base_ts = 1_000_000_000_u64;
     let (_temp_dir, catalog_path) = create_catalog_with_quotes(&instrument, 20, base_ts);
 
     // Data config restricts to [5s, 15s]
@@ -1577,7 +2284,7 @@ fn test_data_config_time_bounds_intersect_with_run_bounds(
 #[rstest]
 fn test_empty_catalog_data_handled_gracefully(crypto_perpetual_ethusdt: CryptoPerpetual) {
     let instrument = InstrumentAny::CryptoPerpetual(crypto_perpetual_ethusdt);
-    let base_ts = 1_000_000_000u64;
+    let base_ts = 1_000_000_000_u64;
     let (_temp_dir, catalog_path) = create_catalog_with_quotes(&instrument, 5, base_ts);
 
     // Query time range with no data (far in the future)
@@ -1585,8 +2292,8 @@ fn test_empty_catalog_data_handled_gracefully(crypto_perpetual_ethusdt: CryptoPe
         .data_type(NautilusDataType::QuoteTick)
         .catalog(DataCatalogConfig::new(catalog_path, None, None))
         .instrument_id(instrument.id())
-        .start_time(UnixNanos::from(999_000_000_000u64))
-        .end_time(UnixNanos::from(999_999_000_000u64))
+        .start_time(UnixNanos::from(999_000_000_000_u64))
+        .end_time(UnixNanos::from(999_999_000_000_u64))
         .build()
         .unwrap();
 
@@ -1678,7 +2385,11 @@ fn test_l2_streaming_accepts_quote_chunk_after_book_chunk(
     let instrument_id = instrument.id();
     let temp_dir = TempDir::new().unwrap();
     let catalog_path = temp_dir.path().to_str().unwrap().to_string();
-    let catalog = ParquetDataCatalog::new(temp_dir.path(), None, None, None, None);
+    let catalog = ParquetDataCatalog::builder()
+        .uri(temp_dir.path())
+        .build()
+        .unwrap();
+
     let delta = OrderBookDelta::new(
         instrument_id,
         BookAction::Add,
@@ -1750,12 +2461,15 @@ fn test_streaming_same_timestamp_events(crypto_perpetual_ethusdt: CryptoPerpetua
     let instrument = InstrumentAny::CryptoPerpetual(crypto_perpetual_ethusdt);
     let temp_dir = TempDir::new().unwrap();
     let catalog_path = temp_dir.path().to_str().unwrap().to_string();
-    let catalog = ParquetDataCatalog::new(temp_dir.path(), None, None, None, None);
+    let catalog = ParquetDataCatalog::builder()
+        .uri(temp_dir.path())
+        .build()
+        .unwrap();
 
     catalog.write_instruments(vec![instrument.clone()]).unwrap();
 
     let instrument_id = instrument.id();
-    let base_ts = 1_000_000_000u64;
+    let base_ts = 1_000_000_000_u64;
 
     // Create 12 quotes where groups of 3 share the same timestamp,
     // so chunk_size=5 would split a same-ts group without alignment
@@ -1896,7 +2610,10 @@ fn create_catalog_with_deltas(
 ) -> (TempDir, String) {
     let temp_dir = TempDir::new().unwrap();
     let catalog_path = temp_dir.path().to_str().unwrap().to_string();
-    let catalog = ParquetDataCatalog::new(temp_dir.path(), None, None, None, None);
+    let catalog = ParquetDataCatalog::builder()
+        .uri(temp_dir.path())
+        .build()
+        .unwrap();
 
     catalog.write_instruments(vec![instrument.clone()]).unwrap();
 
@@ -2509,7 +3226,10 @@ fn test_catalog_replay_rows_match_timestamp_aligned_batches(
     #[values(1, 2, 5)] chunk_size: usize,
 ) {
     let temp = TempDir::new().unwrap();
-    let mut catalog = ParquetDataCatalog::new(temp.path(), None, None, None, None);
+    let mut catalog = ParquetDataCatalog::builder()
+        .uri(temp.path())
+        .build()
+        .unwrap();
     let data_type = NautilusDataType::from_data(&sample);
     let ts = 1_700_000_000_000_000_123_u64;
 

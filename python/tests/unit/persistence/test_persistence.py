@@ -24,9 +24,9 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import pandas as pd
+import pyarrow as pa
 import pytest
 
-from nautilus_trader.common import Cache
 from nautilus_trader.common import Clock
 from nautilus_trader.common import Environment
 from nautilus_trader.model import Bar
@@ -62,6 +62,7 @@ from nautilus_trader.persistence import RotationConfig
 from nautilus_trader.persistence import StreamingFeatherWriter
 from nautilus_trader.persistence import StreamingWriter
 from nautilus_trader.persistence import TradeTickDataWrangler
+from nautilus_trader.serialization import trades_to_arrow_record_batch_bytes
 from tests.providers import TEST_DATA_DIR
 from tests.providers import TestInstrumentProvider
 from tests.stubs import TestDataProviderPyo3
@@ -90,7 +91,7 @@ def test_migration_preserves_released_catalog_values(tmp_path: Path, precision: 
     assert catalog.migrate_from_legacy_parquet_path(str(source)) == 4
     quotes = [QuoteTick.from_dict(value).to_dict() for value in expected["quotes"]]
     instrument = CurrencyPair.from_dict(expected["instrument"]).to_dict()
-    assert [row.to_dict() for row in catalog.query_quote_ticks()] == quotes
+    assert [row.to_dict() for row in catalog.query_quotes()] == quotes
     assert [row.to_dict() for row in catalog.instruments()] == [instrument]
     assert {path: path.read_bytes() for path in originals} == originals
 
@@ -189,10 +190,11 @@ def test_catalog_write_and_read_quotes(tmp_path: Path) -> None:
         TestDataProviderPyo3.quote_tick(instrument_id=AUDUSD_SIM, ts_event=1, ts_init=1),
         TestDataProviderPyo3.quote_tick(instrument_id=AUDUSD_SIM, ts_event=2, ts_init=2),
     ]
-    catalog.write_quote_ticks(quotes)
+
+    catalog.write_quotes(quotes)
 
     intervals = catalog.get_intervals(NautilusDataType.QuoteTick, "AUD/USD.SIM")
-    loaded = catalog.query_quote_ticks(["AUD/USD.SIM"])
+    loaded = catalog.query_quotes(["AUD/USD.SIM"])
 
     assert intervals == [(1, 2)]
     assert loaded == quotes
@@ -210,10 +212,11 @@ def test_catalog_write_and_read_trades(tmp_path: Path) -> None:
         TestDataProviderPyo3.trade_tick(instrument_id=AUDUSD_SIM, ts_event=1, ts_init=1),
         TestDataProviderPyo3.trade_tick(instrument_id=AUDUSD_SIM, ts_event=2, ts_init=2),
     ]
-    catalog.write_trade_ticks(trades)
+
+    catalog.write_trades(trades)
 
     intervals = catalog.get_intervals(NautilusDataType.TradeTick, "AUD/USD.SIM")
-    loaded = catalog.query_trade_ticks(["AUD/USD.SIM"])
+    loaded = catalog.query_trades(["AUD/USD.SIM"])
 
     assert intervals == [(1, 2)]
     assert loaded == trades
@@ -226,6 +229,7 @@ def test_catalog_write_and_read_order_book_deltas(tmp_path: Path) -> None:
     path = str(tmp_path / "catalog")
     os.makedirs(path, exist_ok=True)
     catalog = ParquetDataCatalog(path)
+
     deltas = [
         OrderBookDelta(
             instrument_id=AUDUSD_SIM,
@@ -256,6 +260,7 @@ def test_catalog_write_and_read_order_book_deltas(tmp_path: Path) -> None:
             ts_init=4,
         ),
     ]
+
     catalog.write_order_book_deltas(deltas)
 
     loaded = catalog.query_order_book_deltas(["AUD/USD.SIM"])
@@ -300,6 +305,7 @@ def test_catalog_write_and_read_order_book_depths(tmp_path: Path) -> None:
         )
         for level in range(10)
     ]
+
     depths = [
         OrderBookDepth(
             instrument_id=AUDUSD_SIM,
@@ -313,6 +319,7 @@ def test_catalog_write_and_read_order_book_depths(tmp_path: Path) -> None:
             ts_init=6,
         ),
     ]
+
     catalog.write_order_book_depths(depths)
 
     loaded = catalog.query_order_book_depths(["AUD/USD.SIM"])
@@ -388,7 +395,11 @@ def test_catalog_file_operations_take_identifier_keyword(tmp_path: Path) -> None
     extended = catalog.get_intervals(NautilusDataType.Bar, identifier=bar_type)
     catalog.reset_data_file_names(NautilusDataType.Bar, identifier=bar_type)
     reset = catalog.get_intervals(NautilusDataType.Bar, identifier=bar_type)
-    catalog.consolidate_data(NautilusDataType.Bar, identifier=bar_type)
+    catalog.consolidate_data(
+        NautilusDataType.Bar,
+        identifier=bar_type,
+        ensure_contiguous_files=False,
+    )
     consolidated = catalog.get_intervals(NautilusDataType.Bar, identifier=bar_type)
     missing = catalog.get_missing_intervals_for_request(
         0,
@@ -436,7 +447,8 @@ def test_catalog_list_parquet_files_with_typed_selectors(tmp_path: Path) -> None
     quotes = [
         TestDataProviderPyo3.quote_tick(instrument_id=AUDUSD_SIM, ts_event=1, ts_init=1),
     ]
-    catalog.write_quote_ticks(quotes)
+
+    catalog.write_quotes(quotes)
     currency_pair = TestInstrumentProvider.default_fx_ccy("AUD/USD")
     equity = TestInstrumentProvider.aapl_equity()
     catalog.write_instruments([currency_pair, equity])
@@ -512,20 +524,22 @@ def test_catalog_query_handles_multiple_instrument_identifier_patterns(tmp_path:
     path = str(tmp_path / "catalog")
     os.makedirs(path, exist_ok=True)
     catalog = ParquetDataCatalog(path)
+
     instrument_ids = [
         InstrumentId.from_str("EUR/USD.SIM"),
         InstrumentId.from_str("BTC-USD.COINBASE"),
         InstrumentId.from_str("ETH/USDT.BINANCE"),
     ]
+
     quotes = [
         TestDataProviderPyo3.quote_tick(instrument_id=instrument_id, ts_event=i, ts_init=i)
         for i, instrument_id in enumerate(instrument_ids, start=1)
     ]
 
     for quote in quotes:
-        catalog.write_quote_ticks([quote])
+        catalog.write_quotes([quote])
 
-    loaded = catalog.query_quote_ticks([str(instrument_id) for instrument_id in instrument_ids])
+    loaded = catalog.query_quotes([str(instrument_id) for instrument_id in instrument_ids])
 
     assert loaded == quotes
 
@@ -558,6 +572,51 @@ def test_trade_tick_wrangler_construction() -> None:
     assert wrangler.instrument_id == "ETHUSDT.BINANCE"
     assert wrangler.price_precision == 2
     assert wrangler.size_precision == 5
+
+
+@pytest.mark.parametrize("string_type", [pa.string(), pa.string_view()])
+@pytest.mark.parametrize(
+    ("trade_id", "message"),
+    [
+        ("", "row 1: String is empty"),
+        ("A" * 37, "row 1: String exceeds maximum length of 36 characters, was 37"),
+        ("é", "row 1: String contains non-ASCII character"),
+        (" ", "row 1: String contains only whitespace"),
+        ("a\0b", "row 1: String contains interior NUL byte"),
+        (None, "NULL value at row 1"),
+    ],
+)
+def test_trade_tick_wrangler_rejects_malformed_trade_ids_and_recovers(
+    string_type: pa.DataType,
+    trade_id: str | None,
+    message: str,
+) -> None:
+    """
+    Reject invalid IPC trade IDs without leaving the wrangler unusable.
+    """
+    wrangler = TradeTickDataWrangler("ETHUSDT.BINANCE", 2, 5)
+
+    trades = [
+        TestDataProviderPyo3.trade_tick(price="1234.56", size="1.23456", ts_event=12, ts_init=34),
+        TestDataProviderPyo3.trade_tick(price="2345.67", size="8.90123", ts_event=56, ts_init=78),
+    ]
+
+    valid_bytes = trades_to_arrow_record_batch_bytes(trades)
+    batch = next(pa.ipc.open_stream(valid_bytes))
+    batch = batch.set_column(
+        batch.schema.get_field_index("trade_id"),
+        pa.field("trade_id", string_type, nullable=True),
+        pa.array(["1", trade_id], type=string_type),
+    )
+    sink = pa.BufferOutputStream()
+    with pa.ipc.new_stream(sink, batch.schema) as writer:
+        writer.write_batch(batch)
+
+    with pytest.raises(ValueError, match="trade_id") as exc_info:
+        wrangler.process_record_batch_bytes(sink.getvalue().to_pybytes())
+
+    assert str(exc_info.value) == f"Error parsing `trade_id`: {message}"
+    assert wrangler.process_record_batch_bytes(valid_bytes) == trades
 
 
 def test_bar_wrangler_construction() -> None:
@@ -612,14 +671,18 @@ def test_streaming_feather_writer_construction(tmp_path: Path) -> None:
     path = str(tmp_path / "streaming")
     os.makedirs(path, exist_ok=True)
 
-    writer = StreamingFeatherWriter(
-        path=path,
-        cache=Cache(),
-        clock=Clock.new_test(),
-    )
+    writer = StreamingFeatherWriter(path, Clock.new_test())
 
-    assert writer is not None
-    assert isinstance(writer.is_closed, bool)
+    assert writer.is_closed is True
+    writer.close()
+
+
+def test_streaming_feather_writer_rejects_cache_argument(tmp_path: Path) -> None:
+    """
+    Test streaming Feather writer rejects the former cache argument.
+    """
+    with pytest.raises(TypeError, match="unexpected keyword argument 'cache'"):
+        StreamingFeatherWriter(str(tmp_path), clock=Clock.new_test(), cache=None)
 
 
 def test_streaming_feather_writer_write_and_flush(tmp_path: Path) -> None:
@@ -631,9 +694,9 @@ def test_streaming_feather_writer_write_and_flush(tmp_path: Path) -> None:
 
     writer = StreamingFeatherWriter(
         path=path,
-        cache=Cache(),
         clock=Clock.new_test(),
     )
+
     quote = TestDataProviderPyo3.quote_tick()
     writer.write(quote)
     writer.flush()
@@ -648,9 +711,9 @@ def test_streaming_feather_writer_write_trade(tmp_path: Path) -> None:
 
     writer = StreamingFeatherWriter(
         path=path,
-        cache=Cache(),
         clock=Clock.new_test(),
     )
+
     trade = TestDataProviderPyo3.trade_tick()
     writer.write(trade)
     writer.flush()
@@ -705,9 +768,9 @@ def test_streaming_feather_writer_uses_one_file_per_type(
     """
     path = tmp_path / f"streaming_{data_name}"
     path.mkdir()
+
     writer = StreamingFeatherWriter(
         path=str(path),
-        cache=Cache(),
         clock=Clock.new_test(),
         include_types=[data_type],
     )
@@ -728,23 +791,24 @@ def test_streaming_feather_writer_replace_removes_local_files(tmp_path: Path) ->
     path = tmp_path / "streaming_replace"
     path.mkdir()
     instrument_id = InstrumentId.from_str("ETHUSDT.BINANCE")
+
     writer = StreamingFeatherWriter(
         path=str(path),
-        cache=Cache(),
         clock=Clock.new_test(),
         include_types=[NautilusDataType.QuoteTick],
     )
+
     writer.write(TestDataProviderPyo3.quote_tick(instrument_id=instrument_id))
     writer.close()
     assert len(list(path.glob("quotes/*.feather"))) == 1
 
     replacement = StreamingFeatherWriter(
         path=str(path),
-        cache=Cache(),
         clock=Clock.new_test(),
         include_types=[NautilusDataType.QuoteTick],
         replace=True,
     )
+
     replacement.close()
 
     assert list(path.glob("quotes/*.feather")) == []
@@ -757,12 +821,13 @@ def test_streaming_feather_writer_recovers_partial_files_on_start(tmp_path: Path
     path = tmp_path / "streaming_recover"
     path.mkdir()
     instrument_id = InstrumentId.from_str("ETHUSDT.BINANCE")
+
     writer = StreamingFeatherWriter(
         path=str(path),
-        cache=Cache(),
         clock=Clock.new_test(),
         include_types=[NautilusDataType.QuoteTick],
     )
+
     writer.write(TestDataProviderPyo3.quote_tick(instrument_id=instrument_id))
     writer.close()
 
@@ -772,10 +837,10 @@ def test_streaming_feather_writer_recovers_partial_files_on_start(tmp_path: Path
 
     restarted = StreamingFeatherWriter(
         path=str(path),
-        cache=Cache(),
         clock=Clock.new_test(),
         include_types=[NautilusDataType.QuoteTick],
     )
+
     files = [file.relative_to(path).as_posix() for file in path.rglob("*.feather*")]
     restarted.close()
 
@@ -792,7 +857,6 @@ def test_streaming_feather_writer_rejects_string_include_type(tmp_path: Path) ->
     ):
         StreamingFeatherWriter(
             path=str(tmp_path),
-            cache=Cache(),
             clock=Clock.new_test(),
             include_types=["quotes"],
         )
@@ -805,7 +869,6 @@ def test_streaming_feather_writer_rejects_remote_path() -> None:
     with pytest.raises(OSError, match="writer path must be local, was s3://test-bucket/stream"):
         StreamingFeatherWriter(
             path="s3://test-bucket/stream",
-            cache=Cache(),
             clock=Clock.new_test(),
         )
 
@@ -815,18 +878,20 @@ def test_streaming_writer_promotes_into_catalog(tmp_path: Path) -> None:
     Test streaming writer with a catalog promotes its Feather files into that catalog.
     """
     catalog_path = tmp_path / "catalog"
+
     writer = StreamingWriter(
         str(tmp_path / "stream" / "backtest" / "run-1"),
         Clock.new_test(),
         catalog=DataCatalogConfig(path=str(catalog_path)),
     )
+
     quote = TestDataProviderPyo3.quote_tick()
 
     writer.write(quote)
     writer.close()
 
     assert writer.backend == "Parquet"
-    assert ParquetDataCatalog(str(catalog_path)).query_quote_ticks() == [quote]
+    assert ParquetDataCatalog(str(catalog_path)).query_quotes() == [quote]
 
 
 @pytest.mark.parametrize("automatic", [False, True])
@@ -842,13 +907,16 @@ def test_streaming_clear_snapshots_preserve_rows(
     catalog_path = tmp_path / "catalog"
     catalog_path.mkdir()
     source = tmp_path / "stream" if automatic else catalog_path
+
     writer = StreamingWriter(
         str(source / "live" / "run-clear"),
         Clock.new_test(),
         DataCatalogConfig(path=str(catalog_path)) if automatic else None,
     )
+
     ts = 1_700_000_000_000_000_123
     clear = OrderBookDelta.clear(AUDUSD_SIM, 7, ts, ts)
+
     add = OrderBookDelta(
         AUDUSD_SIM,
         BookAction.ADD,
@@ -858,6 +926,7 @@ def test_streaming_clear_snapshots_preserve_rows(
         ts,
         ts,
     )
+
     second_add = OrderBookDelta(
         AUDUSD_SIM,
         BookAction.ADD,
@@ -867,6 +936,7 @@ def test_streaming_clear_snapshots_preserve_rows(
         ts,
         ts,
     )
+
     rows = [clear, add, clear, second_add]
     if batched:
         writer.write(OrderBookDeltas(AUDUSD_SIM, rows))
@@ -941,9 +1011,9 @@ def test_streaming_feather_writer_close(tmp_path: Path) -> None:
 
     writer = StreamingFeatherWriter(
         path=path,
-        cache=Cache(),
         clock=Clock.new_test(),
     )
+
     quote = TestDataProviderPyo3.quote_tick()
     writer.write(quote)
     writer.close()
@@ -955,7 +1025,6 @@ def test_streaming_feather_writer_rotation_modes(tmp_path: Path) -> None:
     """
     Test streaming feather writer rotation modes.
     """
-    cache = Cache()
     clock = Clock.new_test()
 
     for index, rotation_config in enumerate(
@@ -968,12 +1037,13 @@ def test_streaming_feather_writer_rotation_modes(tmp_path: Path) -> None:
     ):
         path = str(tmp_path / f"streaming_{index}")
         os.makedirs(path, exist_ok=True)
+
         writer = StreamingFeatherWriter(
             path=path,
-            cache=cache,
             clock=clock,
             rotation_config=rotation_config,
         )
+
         assert writer is not None
 
 
@@ -1001,11 +1071,12 @@ def test_streaming_feather_writer_scheduled_rotation_matches_python_across_dst(
     """
     path = str(tmp_path / "streaming")
     os.makedirs(path, exist_ok=True)
+    now_ns = pd.Timestamp(now).value
     clock = Clock.new_test()
-    clock.set_time(pd.Timestamp(now).value)
+    clock.set_time(now_ns)
+
     writer = StreamingFeatherWriter(
         path=path,
-        cache=Cache(),
         clock=clock,
         rotation_config=RotationConfig.scheduled_dates(
             86_400_000_000_000,
@@ -1013,7 +1084,9 @@ def test_streaming_feather_writer_scheduled_rotation_matches_python_across_dst(
             timezone="America/New_York",
         ),
     )
-    quote = TestDataProviderPyo3.quote_tick()
+
+    # The file's first row sets its rotation from its own ts_init
+    quote = TestDataProviderPyo3.quote_tick(ts_event=now_ns, ts_init=now_ns)
 
     writer.write(quote)
 
@@ -1030,7 +1103,6 @@ def _next_rotation_python(now: object) -> object:
     rotation_timezone = ZoneInfo("America/New_York")
     rotation_time = pd.Timestamp.combine(now.date(), dt.time(0, 30))
     next_rotation = pd.Timestamp(rotation_time, tz=rotation_timezone).tz_convert("UTC")
-
     while next_rotation <= now:
         next_rotation += pd.Timedelta(days=1)
 
@@ -1046,7 +1118,6 @@ def test_streaming_feather_writer_include_types(tmp_path: Path) -> None:
 
     writer = StreamingFeatherWriter(
         path=path,
-        cache=Cache(),
         clock=Clock.new_test(),
         include_types=[NautilusDataType.QuoteTick, NautilusDataType.TradeTick],
     )
@@ -1063,7 +1134,6 @@ def test_streaming_feather_writer_flush_interval(tmp_path: Path) -> None:
 
     writer = StreamingFeatherWriter(
         path=path,
-        cache=Cache(),
         clock=Clock.new_test(),
         flush_interval_ms=500,
     )

@@ -338,6 +338,279 @@ pub fn lookup() -> Option<u32> { None }
 pub fn parse() -> Result<(), String> { Ok(()) }
 RUST
 
+run_rustdoc_case ordered_sections '' 0 << 'RUST'
+//! # Examples
+//!
+//! ~~~~text
+//! ~~~
+//! # Errors
+//! ~~~~text
+//! # Safety
+//! ~~~~~
+
+/// # Errors
+///
+/// Returns an error if parsing fails.
+///
+/// # Notes
+///
+/// Describes retry behavior.
+///
+/// # Examples
+///
+/// ````text
+/// ```
+/// # Errors
+/// `````
+///
+///     # Panics
+pub fn parse() -> Result<(), String> { Ok(()) }
+RUST
+
+run_rustdoc_case section_order "Rustdoc section \`# Safety\` must precede \`# Examples\` in crates/demo/src/lib.rs:7" 1 << 'RUST'
+//! # Examples
+//!
+//! ~~~~text
+//! # Errors
+//! ~~~~~
+//!
+//! # Safety
+RUST
+
+run_rustdoc_case indented_fences '' 0 << 'RUST'
+/// # Errors
+///
+/// Returns an error if:
+/// - The input is invalid.
+///
+///    ```text
+///    - example without a period
+///    ```
+///
+/// # Examples
+///
+/// - ~~~text
+///   # Errors
+///   ~~~
+pub fn parse() -> Result<(), String> { Ok(()) }
+RUST
+
+run_rustdoc_case order_across_attribute "Rustdoc section \`# Safety\` must precede \`# Examples\` in crates/demo/src/lib.rs:3" 1 << 'RUST'
+/// # Examples
+#[must_use]
+/// # Safety
+pub fn parse() -> u32 { 0 }
+RUST
+
+run_rustdoc_case after_list_fence "Rustdoc section \`# Safety\` must precede \`# Examples\` in crates/demo/src/lib.rs:6" 1 << 'RUST'
+/// # Examples
+///
+/// 10. ~~~text
+///     # Panics
+///
+///    # Safety
+pub fn parse() -> u32 { 0 }
+RUST
+
+run_rustdoc_case markdown_context '' 0 << 'RUST'
+/// # Examples
+///
+/// - Example
+///     ~~~text
+///   # Safety
+///   ~~~
+///
+/// <!--
+/// # Safety
+/// -->
+fn documented() {}
+
+const EXAMPLE: &str = r#"
+/// # Examples
+/// # Safety
+"#;
+
+///# Examples
+///
+///    # Safety
+fn indented_code() {}
+
+#[cfg_attr(rustfmt, rustfmt::skip)]
+mod skipped {
+    /// # Examples
+    /// # Safety
+    fn example() {}
+}
+RUST
+
+run_rustdoc_case header_after_continuation "Rustdoc section \`# Safety\` must precede \`# Examples\` in crates/demo/src/lib.rs:7" 1 << 'RUST'
+/// # Examples
+///
+/// - Example
+///   ~~~text
+///   # Safety
+///
+/// # Safety
+fn documented() {}
+RUST
+
+run_rustdoc_case multiline_attribute "Rustdoc section \`# Safety\` must precede \`# Examples\` in crates/demo/src/lib.rs:7" 1 << 'RUST'
+/// # Examples
+#[cfg_attr(
+    feature = "demo",
+    must_use
+)]
+// Ordinary comment
+/// # Safety
+fn documented() {}
+RUST
+
+run_rustdoc_case inner_module_docs "Rustdoc section \`# Safety\` must precede \`# Examples\` in crates/demo/src/lib.rs:3" 1 << 'RUST'
+/// # Examples
+mod documented {
+    //! # Safety
+}
+RUST
+
+run_rustdoc_case mixed_indentation "Rustdoc section \`# Safety\` must precede \`# Examples\` in crates/demo/src/lib.rs:3" 1 << 'RUST'
+#[doc = "# Examples"]
+///
+///    # Safety
+fn documented() {}
+RUST
+
+run_rustdoc_case cooked_literal_lines "Rustdoc section \`# Safety\` must precede \`# Examples\` in crates/demo/src/lib.rs:2" 1 << 'RUST'
+#[doc = "# Examples\n
+# Safety"]
+fn documented() {}
+RUST
+
+run_rustdoc_case escaped_section_names "Rustdoc section \`# Safety\` must precede \`# Examples\` in crates/demo/src/lib.rs:1" 1 << 'RUST'
+#[doc = "\x23 \x45xamples\n\x23 Saf\
+    ety"]
+fn documented() {}
+RUST
+
+run_rustdoc_case order_after_closing_attribute "Rustdoc section \`# Safety\` must precede \`# Examples\` in crates/demo/src/lib.rs:5" 1 << 'RUST'
+/// # Examples
+///
+/// ~~~text
+#[doc = "~~~"]
+/// # Safety
+fn documented() {}
+RUST
+
+run_rustdoc_case starred_block "Rustdoc section \`# Safety\` must precede \`# Examples\` in crates/demo/src/lib.rs:2" 1 << 'RUST'
+/** * # Examples
+    * # Safety
+    */
+fn documented() {}
+RUST
+
+run_rustdoc_case starred_heading "Rustdoc section \`# Safety\` must precede \`# Examples\` in crates/demo/src/lib.rs:5" 1 << 'RUST'
+/** Overview.
+ * # Examples
+ * Some examples.
+ *
+ *   # Safety
+ */
+pub fn documented() {}
+RUST
+
+run_rustdoc_case starred_code '' 0 << 'RUST'
+/** Overview.
+ * # Examples
+ * Some examples.
+ *
+ *    # Safety
+ */
+pub fn documented() {}
+RUST
+
+run_rustdoc_case starred_emphasis_heading "Rustdoc section \`# Safety\` must precede \`# Examples\` in crates/demo/src/lib.rs:5" 1 << 'RUST'
+/**
+ * # Examples
+ *Overview*
+ *
+ *   # Safety
+ */
+pub fn documented() {}
+RUST
+
+run_rustdoc_case starred_emphasis_code '' 0 << 'RUST'
+/**
+ * # Examples
+ *Overview*
+ *
+ *    # Safety
+ */
+pub fn documented() {}
+RUST
+
+run_rustdoc_case comment_in_attribute "Rustdoc section \`# Safety\` must precede \`# Examples\` in crates/demo/src/lib.rs:3" 1 << 'RUST'
+/// # Examples
+#[ /* reason */ allow(dead_code)]
+/// # Safety
+pub fn documented() {}
+RUST
+
+run_rustdoc_case carriage_return_escape "Rustdoc section \`# Safety\` must precede \`# Examples\` in crates/demo/src/lib.rs:1" 1 << 'RUST'
+#[doc = "# Examples\r# Safety"]
+pub fn documented() {}
+RUST
+
+run_rustdoc_case carriage_return_heading "Rustdoc section \`# Safety\` must precede \`# Examples\` in crates/demo/src/lib.rs:1" 1 << 'RUST'
+#[doc = "    # Examples\r   # Safety"]
+pub fn documented() {}
+RUST
+
+run_rustdoc_case carriage_return_code '' 0 << 'RUST'
+#[doc = "    # Examples\r    # Safety"]
+pub fn documented() {}
+RUST
+
+run_rustdoc_case macro_tokens '' 0 << 'RUST'
+pub const TEXT: &str = stringify!(
+/// # Examples
+/// # Safety
+pub fn fake() {}
+);
+RUST
+
+run_rustdoc_case heading_in_footnote "Rustdoc section \`# Safety\` must precede \`# Examples\` in crates/demo/src/lib.rs:6" 1 << 'RUST'
+/// # Examples
+/// See this note.[^details]
+///
+/// [^details]: A note.
+///
+///     # Safety
+pub fn documented() {}
+RUST
+
+run_rustdoc_case contract_after_doc_attribute "Nonstandard \`# Errors\` lead-in in crates/demo/src/lib.rs:6" 2 << 'RUST'
+/// # Notes
+///
+/// ~~~text
+#[doc = "~~~"]
+/// # Errors
+/// Unsupported error text.
+pub fn example() {}
+RUST
+rg -Fq "False \`# Errors\` doc on \`example\` in crates/demo/src/lib.rs:5" "$CASE_ROOT/contract_after_doc_attribute/output.txt"
+
+run_rustdoc_case contract_with_indented_list_fence '' 0 << 'RUST'
+/// # Errors
+///
+/// Returns an error if the input is invalid.
+///
+/// 1. Example
+///
+///     ~~~text
+///     - placeholder
+///     ~~~
+pub fn example() -> Result<(), String> { Ok(()) }
+RUST
+
 run_rustdoc_case return_types '' 0 << 'RUST'
 /// # Errors
 ///

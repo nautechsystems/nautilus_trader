@@ -14,6 +14,7 @@
 // -------------------------------------------------------------------------------------------------
 
 use std::{
+    collections::HashMap,
     hash::Hash,
     sync::{
         Arc,
@@ -25,8 +26,10 @@ use std::{
 use ahash::AHashMap;
 use anyhow::Context;
 use nautilus_common::{
-    live::runner::get_exec_event_sender,
+    live::runner::{get_exec_event_sender, try_get_data_event_sender},
+    messages::DataEvent,
     msgbus::{self, TypedHandler},
+    providers::InstrumentProvider,
 };
 use nautilus_core::{collections::AtomicMap, string::secret::SecretString, time::AtomicTime};
 use nautilus_live::{ExecutionClientCore, execution::context::OrderContext, task::TaskGroupGuard};
@@ -38,6 +41,7 @@ use nautilus_model::{
     orders::Order,
     types::{Money, Price, Quantity},
 };
+use nautilus_network::retry::RetryConfig;
 use parking_lot::Mutex;
 use tokio_util::sync::CancellationToken;
 use ustr::Ustr;
@@ -48,16 +52,21 @@ use crate::{
     execution::{
         collateral::CollateralLocks,
         context::OrderContextRegistry,
-        reconciliation::venue_leg_filled_before_and_quantity,
+        reconciliation::{
+            polymarket_instrument_ids_equivalent, venue_leg_filled_before_and_quantity,
+            wallet_instrument_ids,
+        },
         reports::{fetch_and_emit_account_state, get_pusd_currency},
         settlement::{SettlementRegistry, UncertainOrder, UncertainOrderKind},
     },
     http::{
         clob::{HeartbeatResponse, PolymarketClobHttpClient},
         error::Error as HttpError,
+        gamma::PolymarketGammaHttpClient,
         models::PolymarketTradeReport,
         query::GetTradesParams,
     },
+    providers::PolymarketInstrumentProvider,
     websocket::{
         dispatch::{
             WsDispatchContext, WsDispatchState, apply_rest_trade_evidence,
@@ -84,6 +93,9 @@ const TASK_ABORT_TIMEOUT: Duration = Duration::from_secs(2);
 // canceled.
 const DISCONNECT_BUDGET: Duration = Duration::from_secs(6);
 const DISCONNECT_ABORT_JOIN: Duration = Duration::from_secs(1);
+
+// LiveNode's default connection timeout is 60s and also covers data client connection
+const WALLET_INSTRUMENT_LOAD_BUDGET: Duration = Duration::from_secs(15);
 
 /// Sweep interval for retrying targeted terminal REST resolution.
 const RESOLUTION_SWEEP_INTERVAL: Duration = Duration::from_millis(500);
@@ -208,6 +220,7 @@ impl PolymarketExecutionClient {
         let clock = self.clock;
         let shared_token_instruments = self.shared_token_instruments.clone();
         let neg_risk_index = self.neg_risk_index.clone();
+
         let handler = TypedHandler::from(move |event: &PositionEvent| {
             if !matches!(event, PositionEvent::PositionClosed(_)) {
                 return;
@@ -377,6 +390,7 @@ impl PolymarketExecutionClient {
                 Some(venue_order_id),
                 "Polymarket modification was interrupted during shutdown",
                 ts_event,
+                None,
             );
 
             if let Some(cancel_ts) = cancel_ts
@@ -404,13 +418,13 @@ impl PolymarketExecutionClient {
             self.clock,
             self.config.signature_type,
             &self.collateral_locks,
+            &self.settlement,
         )
         .await
     }
 
     pub(super) async fn await_account_registered(&self, timeout_secs: f64) -> anyhow::Result<()> {
         let account_id = self.core.account_id;
-
         if self.core.cache().account(&account_id).is_some() {
             log::info!("Account {account_id} registered");
             return Ok(());
@@ -419,7 +433,6 @@ impl PolymarketExecutionClient {
         let start = Instant::now();
         let timeout = Duration::from_secs_f64(timeout_secs);
         let interval = Duration::from_millis(10);
-
         loop {
             tokio::time::sleep(interval).await;
 
@@ -453,6 +466,7 @@ impl PolymarketExecutionClient {
                     "Polymarket WebSocket startup rollback failed: {shutdown_error}"
                 )));
             }
+
             return Err(e);
         }
 
@@ -463,6 +477,7 @@ impl PolymarketExecutionClient {
                     "Polymarket WebSocket startup rollback failed: {shutdown_error}"
                 )));
             }
+
             return Err(receiver_error);
         };
 
@@ -519,25 +534,31 @@ impl PolymarketExecutionClient {
                             let http = http_client.clone();
                             let emit = emitter.clone();
                             let reservations = collateral_locks.clone();
+                            let settlement = settlement.clone();
                             let session_spawner = session_spawner.clone();
 
                             let future = async move {
                                 match fetch_and_emit_account_state(
-                                    &http, &emit, clock, signature_type, &reservations,
+                                    &http,
+                                    &emit,
+                                    clock,
+                                    signature_type,
+                                    &reservations,
+                                    &settlement,
                                 )
                                 .await
                                 {
                                     Ok(()) => log::debug!(
-                                        "Account state refreshed after finalized trade for {account_id}"
+                                        "Account state refreshed after user event for {account_id}"
                                     ),
                                     Err(e) => log::warn!(
-                                        "Failed to refresh account after finalized trade: {e}"
+                                        "Failed to refresh account after user event: {e}"
                                     ),
                                 }
                             };
 
                             if let Err(e) = session_spawner.spawn(future) {
-                                log::debug!("Skipping finalized trade refresh during shutdown: {e}");
+                                log::debug!("Skipping user event refresh during shutdown: {e}");
                             }
                         }
                     }
@@ -550,16 +571,27 @@ impl PolymarketExecutionClient {
                         settlement.note_stream_gap(clock.get_time_ns());
 
                         if stopping.load(Ordering::Acquire) {
-                            log::debug!("Skipping account refresh because execution client is stopping");
+                            log::debug!(
+                                "Skipping account refresh because execution client is stopping"
+                            );
                             continue;
                         }
 
                         let http = http_client.clone();
                         let emit = emitter.clone();
                         let reservations = collateral_locks.clone();
+                        let settlement = settlement.clone();
+
                         let future = async move {
-                            match fetch_and_emit_account_state(&http, &emit, clock, signature_type, &reservations)
-                                .await
+                            match fetch_and_emit_account_state(
+                                &http,
+                                &emit,
+                                clock,
+                                signature_type,
+                                &reservations,
+                                &settlement,
+                            )
+                            .await
                             {
                                 Ok(()) => {
                                     log::info!("Account state refreshed after WebSocket reconnect");
@@ -588,6 +620,7 @@ impl PolymarketExecutionClient {
                     "Polymarket WebSocket startup rollback failed: {shutdown_error}"
                 )));
             }
+
             return Err(e.into());
         }
 
@@ -614,6 +647,7 @@ impl PolymarketExecutionClient {
         if let Err(e) = self.await_pending_tasks().await {
             self.shutdown_errors.push(e.to_string());
         }
+
         self.core.set_disconnected();
 
         if self.shutdown_errors.is_empty() {
@@ -628,9 +662,8 @@ impl PolymarketExecutionClient {
     }
 
     pub(super) fn get_neg_risk(&self, instrument_id: &InstrumentId) -> bool {
-        self.neg_risk_index
-            .get_cloned(instrument_id)
-            .unwrap_or(false)
+        self.flush_pending_instruments();
+        Self::get_neg_risk_from_snapshot(&self.neg_risk_index.load(), instrument_id)
     }
 
     /// Spawns the task that performs targeted terminal REST reads for quarantined and
@@ -711,6 +744,7 @@ impl PolymarketExecutionClient {
                         clock,
                         signature_type,
                         &collateral_locks,
+                        &settlement,
                     )
                     .await
                 {
@@ -735,15 +769,8 @@ impl PolymarketExecutionClient {
         neg_risk_index.get(instrument_id).copied().unwrap_or(false)
     }
 
-    fn upsert_execution_lookup(&self, instrument: &InstrumentAny) {
-        upsert_execution_lookup(
-            &self.shared_token_instruments,
-            &self.neg_risk_index,
-            instrument,
-        );
-    }
-
     pub(super) fn load_instruments_from_cache(&self) {
+        self.flush_pending_instruments();
         let cache = self.core.cache();
         let instruments: Vec<InstrumentAny> = cache
             .instruments(&self.core.venue, None)
@@ -758,6 +785,92 @@ impl PolymarketExecutionClient {
         );
 
         log::debug!("Loaded {} instruments from cache", instruments.len());
+    }
+
+    pub(super) fn flush_pending_instruments(&self) {
+        if let Some(instruments) = self.instruments_pending.take() {
+            upsert_execution_lookups(
+                &self.shared_token_instruments,
+                &self.neg_risk_index,
+                &instruments,
+            );
+        }
+    }
+
+    // The node caches emitted instruments before startup reconciliation
+    pub(super) async fn load_wallet_instruments(&self) -> anyhow::Result<()> {
+        let ctx = self.fill_context();
+        let resolved_balances = self.resolved_balance_scope();
+        let mut required = wallet_instrument_ids(
+            &self.http_client,
+            &self.data_api_client,
+            &self.shared_token_instruments,
+            &ctx,
+            self.config.reconciliation_load_ids(),
+            &resolved_balances,
+        )
+        .await?;
+        required.sort_unstable();
+        required.dedup();
+        if required.is_empty() {
+            return Ok(());
+        }
+
+        let gamma_client = PolymarketGammaHttpClient::new_with_proxy(
+            Some(self.config.gamma_url()),
+            self.config.http_timeout_secs,
+            RetryConfig::default(),
+            self.config.validated_proxy_url()?,
+        )?;
+        let mut provider = PolymarketInstrumentProvider::new(gamma_client, None)?;
+
+        for closed in [false, true] {
+            let filters = HashMap::from([("closed".to_string(), closed.to_string())]);
+            provider.load_ids(&required, Some(&filters)).await?;
+        }
+
+        let mut instruments: Vec<_> = provider.store().get_all().values().cloned().collect();
+        instruments.retain(|instrument| {
+            required
+                .iter()
+                .any(|id| polymarket_instrument_ids_equivalent(instrument.id(), *id))
+        });
+
+        let missing: Vec<_> = required
+            .iter()
+            .filter(|id| {
+                !instruments
+                    .iter()
+                    .any(|instrument| polymarket_instrument_ids_equivalent(instrument.id(), **id))
+            })
+            .collect();
+
+        if !missing.is_empty() {
+            log::warn!("Gamma returned no metadata for Polymarket wallet instruments {missing:?}");
+        }
+
+        if instruments.is_empty() {
+            return Ok(());
+        }
+
+        let sender = try_get_data_event_sender().context("data event sender is not installed")?;
+
+        for instrument in &instruments {
+            let instrument_id = instrument.id();
+            sender
+                .send(DataEvent::Data(instrument.clone().into()))
+                .map_err(|e| {
+                    anyhow::anyhow!("Failed to emit wallet instrument {instrument_id}: {e}")
+                })?;
+        }
+
+        upsert_execution_lookups(
+            &self.shared_token_instruments,
+            &self.neg_risk_index,
+            &instruments,
+        );
+
+        Ok(())
     }
 
     pub(super) fn load_orders_from_cache(&self) {
@@ -793,6 +906,7 @@ impl PolymarketExecutionClient {
                 .ws_dispatch_state
                 .lock()
                 .replaced_venue_order_id(venue_order_id);
+
             if replaced_venue_order_id {
                 log::debug!(
                     "Skipping stale cache restore for replaced Polymarket venue order ID {venue_order_id}"
@@ -801,11 +915,28 @@ impl PolymarketExecutionClient {
                 self.order_contexts
                     .register_context(venue_order_id, OrderContext::from(order));
                 self.order_contexts.mark_accepted(venue_order_id);
+
+                // An integer-sized order can receive fractional fills. Recovery uses the
+                // instrument precision, as live reconciliation does, without rounding history.
+                let Some(size_precision) = self
+                    .core
+                    .cache()
+                    .instrument(&order.instrument_id())
+                    .map(|instrument| instrument.size_precision())
+                else {
+                    log::error!(
+                        "Cannot restore Polymarket order {}: instrument {} not cached",
+                        order.client_order_id(),
+                        order.instrument_id(),
+                    );
+                    continue;
+                };
+
                 let (prior_filled, current_leg_quantity) =
                     match venue_leg_filled_before_and_quantity(
                         order,
                         venue_order_id,
-                        order.quantity().precision,
+                        size_precision,
                     ) {
                         Ok(quantities) => quantities,
                         Err(e) => {
@@ -911,6 +1042,7 @@ impl PolymarketExecutionClient {
         self.clear_settlement_observers();
         self.shared_token_instruments.store(AHashMap::new());
         self.neg_risk_index.store(AHashMap::new());
+        *self.instruments_pending.borrow_mut() = Some(Vec::new());
         self.collateral_locks.lock().clear_session();
         self.ws_dispatch_state.lock().reset_session();
         self.settlement.clear();
@@ -941,6 +1073,7 @@ impl PolymarketExecutionClient {
                 anyhow::anyhow!("Failed to start Polymarket session generation: {e}")
             })?;
         }
+
         self.stopping.store(false, Ordering::Release);
         let ws_shutdown = self.ws_client.shutdown_handle();
         let stopping = Arc::clone(&self.stopping);
@@ -969,6 +1102,23 @@ impl PolymarketExecutionClient {
         self.ensure_settlement_observers();
         self.load_instruments_from_cache();
         self.load_orders_from_cache();
+
+        // Reconciliation fails later if a required instrument is still missing
+        let result = tokio::time::timeout(
+            WALLET_INSTRUMENT_LOAD_BUDGET,
+            self.load_wallet_instruments(),
+        )
+        .await
+        .unwrap_or_else(|_| {
+            Err(anyhow::anyhow!(
+                "timed out after {WALLET_INSTRUMENT_LOAD_BUDGET:?}"
+            ))
+        });
+
+        if let Err(e) = result {
+            log::warn!("Failed to load Polymarket wallet instruments: {e:#}");
+        }
+
         self.core.set_instruments_initialized();
         self.settlement.begin_session();
         self.settlement.mark_live();
@@ -980,8 +1130,10 @@ impl PolymarketExecutionClient {
                     "Polymarket startup teardown failed: {teardown_error}"
                 )));
             }
+
             return Err(e);
         }
+
         self.ensure_position_event_subscription();
 
         let post_ws = async {
@@ -993,11 +1145,13 @@ impl PolymarketExecutionClient {
 
         if let Err(e) = post_ws.await {
             log::warn!("Connect failed after WS started, tearing down: {e}");
+
             if let Err(teardown_error) = self.teardown_partial_connect().await {
                 return Err(e.context(format!(
                     "Polymarket startup teardown failed: {teardown_error}"
                 )));
             }
+
             return Err(e);
         }
 
@@ -1091,10 +1245,6 @@ impl PolymarketExecutionClient {
         self.finish_interrupted_modifies();
         self.core.set_disconnected();
     }
-
-    pub(super) fn on_instrument_update(&self, instrument: &InstrumentAny) {
-        self.upsert_execution_lookup(instrument);
-    }
 }
 
 async fn run_heartbeats(
@@ -1124,6 +1274,7 @@ async fn run_heartbeats(
             let request_timeout = now
                 .checked_add(HEARTBEAT_REQUEST_TIMEOUT)
                 .expect("heartbeat request timeout should fit in an instant");
+
             let health_deadline = last_acknowledged.map(|acknowledged: tokio::time::Instant| {
                 acknowledged
                     .checked_add(heartbeat_health_timeout)
@@ -1149,6 +1300,7 @@ async fn run_heartbeats(
             match response {
                 Ok(HeartbeatResponse::Acknowledged(next_id)) => {
                     let acknowledged = tokio::time::Instant::now();
+
                     if health_deadline.is_some_and(|deadline| acknowledged >= deadline) {
                         log::error!(
                             "Polymarket heartbeat was acknowledged after the health deadline"
@@ -1189,7 +1341,9 @@ async fn run_heartbeats(
                         );
                         continue;
                     };
+
                     let now = tokio::time::Instant::now();
+
                     let Some(retry_at) = now.checked_add(retry_after) else {
                         log::error!(
                             "Polymarket heartbeat retry delay exceeded the safety deadline"
@@ -1567,6 +1721,7 @@ fn update_order_reservation(
 ) {
     let cache = core.cache();
     let order = cache.order(&client_order_id);
+
     let Some(order) = order.filter(|order| {
         order.account_id() == Some(core.account_id)
             && order.instrument_id().venue == core.venue
@@ -1577,10 +1732,12 @@ fn update_order_reservation(
         locks.reservations.remove(&client_order_id);
         return;
     };
+
     let Some(price) = order.price() else {
         locks.reservations.remove(&client_order_id);
         return;
     };
+
     let Some(instrument) = cache.instrument(&order.instrument_id()) else {
         log::error!("Cannot calculate Polymarket reservation: no instrument for {client_order_id}");
         return;
@@ -1723,8 +1880,8 @@ fn update_open_order(
     }
 }
 
-fn upsert_execution_lookup(
-    shared_token_instruments: &AtomicMap<Ustr, InstrumentAny>,
+pub(super) fn upsert_execution_lookup(
+    shared_token_instruments: &AtomicMap<Ustr, Arc<InstrumentAny>>,
     neg_risk_index: &AtomicMap<InstrumentId, bool>,
     instrument: &InstrumentAny,
 ) {
@@ -1736,7 +1893,7 @@ fn upsert_execution_lookup(
 }
 
 fn upsert_execution_lookups(
-    shared_token_instruments: &AtomicMap<Ustr, InstrumentAny>,
+    shared_token_instruments: &AtomicMap<Ustr, Arc<InstrumentAny>>,
     neg_risk_index: &AtomicMap<InstrumentId, bool>,
     instruments: &[InstrumentAny],
 ) {
@@ -1746,7 +1903,10 @@ fn upsert_execution_lookups(
 
     shared_token_instruments.rcu(|cache| {
         for instrument in instruments {
-            cache.insert(instrument.raw_symbol().inner(), instrument.clone());
+            cache.insert(
+                instrument.raw_symbol().inner(),
+                Arc::new(instrument.clone()),
+            );
         }
     });
 
@@ -1765,7 +1925,7 @@ fn upsert_execution_lookups(
 }
 
 fn remove_execution_lookup(
-    shared_token_instruments: &AtomicMap<Ustr, InstrumentAny>,
+    shared_token_instruments: &AtomicMap<Ustr, Arc<InstrumentAny>>,
     neg_risk_index: &AtomicMap<InstrumentId, bool>,
     instrument: &InstrumentAny,
 ) {
@@ -1776,7 +1936,7 @@ fn remove_execution_lookup(
 fn sync_execution_lookup_for_instrument(
     core: &ExecutionClientCore,
     clock: &'static AtomicTime,
-    shared_token_instruments: &AtomicMap<Ustr, InstrumentAny>,
+    shared_token_instruments: &AtomicMap<Ustr, Arc<InstrumentAny>>,
     neg_risk_index: &AtomicMap<InstrumentId, bool>,
     instrument_id: InstrumentId,
 ) {
@@ -1844,13 +2004,14 @@ mod tests {
         messages::{
             ExecutionEvent,
             execution::{
-                CancelAllOrders, GenerateFillReportsBuilder, ModifyOrder, SubmitOrder,
-                SubmitOrderList,
+                CancelAllOrders, GenerateFillReportsBuilder, GenerateOrderStatusReportBuilder,
+                GenerateOrderStatusReportsBuilder, ModifyOrder, SubmitOrder, SubmitOrderList,
             },
         },
         msgbus::{publish_order_event, publish_position_event, switchboard},
     };
     use nautilus_core::{UUID4, UnixNanos, nanos::DurationNanos};
+    use nautilus_execution::reconciliation::create_inferred_reconciliation_trade_id;
     use nautilus_live::ExecutionClientCore;
     use nautilus_model::{
         enums::{
@@ -1865,15 +2026,18 @@ mod tests {
             },
         },
         identifiers::{
-            AccountId, ClientId, ClientOrderId, InstrumentId, OrderListId, StrategyId, Symbol,
-            TradeId, TraderId, VenueOrderId,
+            AccountId, ClientId, ClientOrderId, InstrumentId, OrderListId, PositionId, StrategyId,
+            Symbol, TradeId, TraderId, VenueOrderId,
         },
         instruments::stubs::binary_option,
         orders::{
             LimitOrder, Order, OrderAny, OrderList, OrderTestBuilder, stubs::TestOrderEventStubs,
         },
         position::Position,
-        types::{Currency, Money, Price, Price as ModelPrice, Quantity, Quantity as ModelQuantity},
+        types::{
+            AccountBalance, Currency, Money, Price, Price as ModelPrice, Quantity,
+            Quantity as ModelQuantity,
+        },
     };
     use rstest::rstest;
     use serde_json::Value;
@@ -1881,15 +2045,21 @@ mod tests {
     use super::*;
     use crate::{
         common::enums::PolymarketTradeStatus,
-        execution::settlement::{
-            AdmittedLeg,
-            admission::AdmittedTrade,
-            registry::tests::{
-                force_client_fault, force_trade_fault, leg_application, trade_hard_fault,
+        execution::{
+            collateral::AppliedBalance,
+            settlement::{
+                AdmittedLeg,
+                admission::AdmittedTrade,
+                registry::{
+                    CollectedFillReports,
+                    tests::{
+                        force_client_fault, force_trade_fault, leg_application, trade_hard_fault,
+                    },
+                },
+                state::LegApplication,
             },
-            state::LegApplication,
         },
-        factories::spawn_rejecting_proxy,
+        factories::proxy::spawn_rejecting_proxy,
     };
 
     const TEST_PRIVATE_KEY: &str =
@@ -1916,6 +2086,7 @@ mod tests {
         base_url_data_api: &str,
     ) -> (PolymarketExecutionClient, Rc<RefCell<Cache>>) {
         let cache = Rc::new(RefCell::new(Cache::default()));
+
         let core = ExecutionClientCore::new(
             TraderId::from("TESTER-001"),
             ClientId::from("POLYMARKET"),
@@ -1926,8 +2097,10 @@ mod tests {
             None,
             cache.clone(),
         );
+
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
         set_exec_event_sender(tx);
+
         let client = PolymarketExecutionClient::new(
             core,
             crate::config::PolymarketExecutionClientConfig {
@@ -1961,6 +2134,7 @@ mod tests {
             "https://data-auth.fixture",
         );
         let debug = format!("{client:?}");
+
         let errors = [
             client
                 .http_client
@@ -1975,6 +2149,7 @@ mod tests {
                 .unwrap_err()
                 .to_string(),
         ];
+
         let requests = requests.lock().await;
         let request_lines = requests
             .iter()
@@ -2008,6 +2183,7 @@ mod tests {
                         .then_some(value.trim())
                 })
                 .expect("Proxy-Authorization header");
+
             assert_eq!(auth, expected_auth);
         }
 
@@ -2015,6 +2191,7 @@ mod tests {
             assert!(!error.contains(SECRET));
             assert!(!error.contains(&expected_auth));
         }
+
         assert!(!debug.contains(SECRET));
     }
 
@@ -2024,6 +2201,7 @@ mod tests {
         binary.id = InstrumentId::from(format!("{raw_symbol}.POLYMARKET").as_str());
         binary.raw_symbol = Symbol::new(raw_symbol);
         binary.currency = Currency::pUSD();
+
         binary.expiration_ns = if expired {
             UnixNanos::from(clock.get_time_ns().as_u64().saturating_sub(1_000_000_000))
         } else {
@@ -2092,6 +2270,7 @@ mod tests {
 
     fn open_position(instrument: &InstrumentAny) -> Position {
         let order = open_limit_order(instrument.id());
+
         let filled = match TestOrderEventStubs::filled(
             &order,
             instrument,
@@ -2154,9 +2333,16 @@ mod tests {
 
     #[rstest]
     fn load_instruments_from_cache_preloads_expired_execution_lookup_state() {
-        let (client, cache) = test_client();
+        let (mut client, cache) = test_client();
         let active = test_binary_option("0xACTIVE", false, false);
         let expired = test_binary_option("0xEXPIRED", true, true);
+        let pending = test_binary_option("0xPENDING", false, true);
+        for instrument in [&active, &expired, &pending] {
+            client.on_instrument(instrument.clone());
+        }
+
+        assert!(client.shared_token_instruments.is_empty());
+        assert!(client.neg_risk_index.is_empty());
 
         {
             let mut cache = cache.borrow_mut();
@@ -2166,10 +2352,10 @@ mod tests {
 
         client.load_instruments_from_cache();
 
-        assert_eq!(client.shared_token_instruments.len(), 2);
-        assert_eq!(client.neg_risk_index.len(), 2);
+        assert_eq!(client.shared_token_instruments.len(), 3);
+        assert_eq!(client.neg_risk_index.len(), 3);
 
-        for (instrument, neg_risk) in [(&active, false), (&expired, true)] {
+        for (instrument, neg_risk) in [(&active, false), (&expired, true), (&pending, true)] {
             assert_eq!(
                 serde_json::to_value(
                     client
@@ -2185,6 +2371,113 @@ mod tests {
                 Some(neg_risk)
             );
         }
+    }
+
+    #[rstest]
+    #[case::open_partial("0.200000", false, true, true)]
+    #[case::canceled_partial("0.200000", true, true, true)]
+    #[case::minimum_fill("0.000001", true, true, true)]
+    #[case::unrepresentable_fill("0.0000001", true, true, false)]
+    #[case::missing_instrument("0.200000", false, false, false)]
+    fn load_orders_from_cache_preserves_fractional_fills_of_integer_orders(
+        #[case] filled_quantity: &str,
+        #[case] canceled: bool,
+        #[case] instrument_cached: bool,
+        #[case] restored: bool,
+    ) {
+        let (client, cache) = test_client();
+        let mut instrument = test_binary_option("0xFRACTIONAL-RESTART", false, false);
+
+        let InstrumentAny::BinaryOption(ref mut binary) = instrument else {
+            unreachable!();
+        };
+
+        binary.size_precision = 6;
+        binary.size_increment = ModelQuantity::from("0.000001");
+        let venue_order_id = VenueOrderId::from("V-001");
+        let trade_id = TradeId::from("trade-fractional-restart");
+        let filled_quantity = ModelQuantity::from(filled_quantity);
+
+        let order = {
+            let mut cache = cache.borrow_mut();
+            if instrument_cached {
+                cache.add_instrument(instrument.clone()).unwrap();
+            }
+
+            let mut order = cache_accepted(
+                &mut cache,
+                OrderTestBuilder::new(OrderType::Limit)
+                    .instrument_id(instrument.id())
+                    .side(OrderSide::Buy)
+                    .price(ModelPrice::from("0.5000"))
+                    .quantity(ModelQuantity::from("5"))
+                    .build(),
+            );
+            let fill = TestOrderEventStubs::filled(
+                &order,
+                &instrument,
+                Some(trade_id),
+                None,
+                Some(ModelPrice::from("0.5000")),
+                Some(filled_quantity),
+                None,
+                None,
+                None,
+                Some(client.core.account_id),
+            );
+            order = cache.update_order(&fill).unwrap();
+
+            if canceled {
+                let cancel = TestOrderEventStubs::canceled(
+                    &order,
+                    client.core.account_id,
+                    Some(venue_order_id),
+                );
+                order = cache.update_order(&cancel).unwrap();
+            }
+
+            order
+        };
+
+        assert_eq!(order.quantity().precision, 0);
+        let before = serde_json::to_value(&order).unwrap();
+
+        client.load_orders_from_cache();
+
+        // Repeating recovery preserves the same quantities and event-derived settlement state
+        client.load_orders_from_cache();
+
+        assert_eq!(
+            client.fill_tracker.get_cumulative_filled(&venue_order_id),
+            restored.then_some(filled_quantity),
+        );
+        assert_eq!(
+            leg_application(&client.settlement, &trade_id),
+            restored.then_some(LegApplication::FillObserved),
+        );
+
+        if restored {
+            assert_eq!(
+                client.fill_tracker.prior_filled(&venue_order_id),
+                Some(ModelQuantity::from("0"))
+            );
+            assert_eq!(
+                client.fill_tracker.submitted_qty(&venue_order_id),
+                Some(ModelQuantity::from("5"))
+            );
+        }
+
+        assert_eq!(
+            serde_json::to_value(
+                cache
+                    .borrow()
+                    .order(&order.client_order_id())
+                    .unwrap()
+                    .cloned()
+            )
+            .unwrap(),
+            before,
+        );
     }
 
     #[rstest]
@@ -2222,6 +2515,7 @@ mod tests {
                 OrderEventAny::Filled(filled) => filled,
                 other => panic!("expected filled event, was {other:?}"),
             };
+
             cache
                 .update_order(&OrderEventAny::Filled(filled.clone()))
                 .unwrap();
@@ -2347,9 +2641,11 @@ mod tests {
                 );
                 order = cache.update_order(&filled).unwrap();
             }
+
             let Some(OrderEventAny::Filled(filled)) = order.events().last().copied() else {
                 panic!("expected the voided trade's fill");
             };
+
             let voided = OrderFillVoidedSpec::builder()
                 .trader_id(filled.trader_id)
                 .strategy_id(filled.strategy_id)
@@ -2407,7 +2703,15 @@ mod tests {
         #[case] voided_qty: &str,
     ) {
         let (client, cache) = test_client();
-        let instrument = test_binary_option("0xDUST-AFTER-VOID", false, false);
+        let mut instrument = test_binary_option("0xDUST-AFTER-VOID", false, false);
+
+        let InstrumentAny::BinaryOption(ref mut binary) = instrument else {
+            unreachable!();
+        };
+
+        // Match the adapter's six-decimal instrument precision for the 9.9950 fill below
+        binary.size_precision = 6;
+        binary.size_increment = ModelQuantity::from("0.000001");
         let new_venue_order_id = VenueOrderId::from("V-002");
         let voided_qty = ModelQuantity::from(voided_qty);
 
@@ -2442,9 +2746,11 @@ mod tests {
                 );
                 order = cache.update_order(&filled).unwrap();
             }
+
             let Some(OrderEventAny::Filled(filled)) = order.events().last().copied() else {
                 panic!("expected the voided trade's fill");
             };
+
             let voided = OrderFillVoidedSpec::builder()
                 .trader_id(filled.trader_id)
                 .strategy_id(filled.strategy_id)
@@ -2464,6 +2770,7 @@ mod tests {
             order = cache
                 .update_order(&OrderEventAny::FillVoided(voided))
                 .unwrap();
+
             let updated = |order: &OrderAny, quantity: ModelQuantity, reconciliation: bool| {
                 OrderEventAny::Updated(
                     OrderUpdatedSpec::builder()
@@ -2479,6 +2786,7 @@ mod tests {
                         .build(),
                 )
             };
+
             let replaced = updated(&order, ModelQuantity::from("40.0000") + voided_qty, false);
             order = cache.update_order(&replaced).unwrap();
             let filled = TestOrderEventStubs::filled(
@@ -2497,6 +2805,7 @@ mod tests {
             let terminal = updated(&order, order.filled_qty(), true);
             cache.update_order(&terminal).unwrap()
         };
+
         assert_eq!(order.status(), OrderStatus::Filled);
         assert_eq!(order.quantity(), ModelQuantity::from("39.9950"));
         assert_eq!(order.non_reopened_voided_qty(), voided_qty);
@@ -2556,6 +2865,7 @@ mod tests {
                 Some(AccountId::from("POLYMARKET-001")),
             );
             let mut order = cache.update_order(&filled).unwrap();
+
             let OrderEventAny::Filled(fill) = filled else {
                 panic!("expected filled event");
             };
@@ -2581,6 +2891,7 @@ mod tests {
                     .update_order(&OrderEventAny::FillVoided(voided))
                     .unwrap();
             }
+
             assert_eq!(order.filled_qty(), ModelQuantity::from("2"));
             assert_eq!(order.non_reopened_voided_qty(), ModelQuantity::from("2"));
         }
@@ -2612,6 +2923,7 @@ mod tests {
             .order_contexts
             .get(&old_venue_order_id)
             .expect("old venue context loaded");
+
         {
             let mut state = client.ws_dispatch_state.lock();
             assert!(state.begin_modify(
@@ -2635,6 +2947,7 @@ mod tests {
             price: Some(ModelPrice::from("0.6000")),
             ..context
         };
+
         client
             .order_contexts
             .register_context(new_venue_order_id, replacement_context);
@@ -2679,11 +2992,36 @@ mod tests {
     }
 
     #[rstest]
+    fn instrument_update_shares_other_lookup_values() {
+        let (mut client, _cache) = test_client();
+        let first = test_binary_option("0xSHARED_FIRST", false, false);
+        let second = test_binary_option("0xSHARED_SECOND", false, false);
+        client.flush_pending_instruments();
+        client.on_instrument(first.clone());
+        client.on_instrument(second.clone());
+        let second_token = second.raw_symbol().inner();
+        let before = client
+            .shared_token_instruments
+            .get_cloned(&second_token)
+            .unwrap();
+
+        client.on_instrument(test_binary_option("0xSHARED_FIRST", false, true));
+
+        let after = client
+            .shared_token_instruments
+            .get_cloned(&second_token)
+            .unwrap();
+        assert!(Arc::ptr_eq(&before, &after));
+        assert_eq!(client.neg_risk_index.get_cloned(&first.id()), Some(true));
+    }
+
+    #[rstest]
     fn on_instrument_update_upserts_expired_execution_lookup_state() {
-        let (client, _cache) = test_client();
+        let (mut client, _cache) = test_client();
         let expired = test_binary_option("0xEXPIRED_ONLY", true, true);
 
-        client.on_instrument_update(&expired);
+        client.flush_pending_instruments();
+        client.on_instrument(expired.clone());
 
         assert!(
             client
@@ -2805,8 +3143,11 @@ mod tests {
 
         let token = Ustr::from(expired.raw_symbol().as_str());
         assert_eq!(
-            client.shared_token_instruments.get_cloned(&token),
-            retain.then_some(expired.clone())
+            client
+                .shared_token_instruments
+                .get_cloned(&token)
+                .as_deref(),
+            retain.then_some(&expired)
         );
         assert_eq!(
             client.neg_risk_index.get_cloned(&expired.id()),
@@ -2869,8 +3210,11 @@ mod tests {
 
         let token = Ustr::from(expired.raw_symbol().as_str());
         assert_eq!(
-            client.shared_token_instruments.get_cloned(&token),
-            retain.then_some(expired.clone())
+            client
+                .shared_token_instruments
+                .get_cloned(&token)
+                .as_deref(),
+            retain.then_some(&expired)
         );
         assert_eq!(
             client.neg_risk_index.get_cloned(&expired.id()),
@@ -2939,7 +3283,8 @@ mod tests {
     fn position_event_subscription_ignores_other_venue_events() {
         let (mut client, _cache) = test_client();
         let expired = test_binary_option("0xOTHER_VENUE", true, true);
-        client.upsert_execution_lookup(&expired);
+        client.flush_pending_instruments();
+        client.on_instrument(expired.clone());
         client.ensure_position_event_subscription();
 
         let mut event = position_closed_event(&closed_position(&open_position(&expired)));
@@ -3104,6 +3449,7 @@ mod tests {
                 &updated,
             );
         }
+
         assert_eq!(
             client.collateral_locks.lock().reservations,
             AHashMap::from([(order.client_order_id(), Money::from("8.4 pUSD"))])
@@ -3112,10 +3458,6 @@ mod tests {
 
     #[rstest]
     fn buy_fill_reduces_free_until_drained_refresh() {
-        use nautilus_model::types::AccountBalance;
-
-        use crate::execution::collateral::AppliedBalance;
-
         let (mut client, cache) = test_client();
         let instrument = test_binary_option("0xUNSETTLED_BUY", false, false);
         cache
@@ -3127,7 +3469,10 @@ mod tests {
         let topic = msgbus::switchboard::get_event_order_topic(order.strategy_id());
 
         let apply = |client: &PolymarketExecutionClient, total: &str, now: u64| {
-            let ticket = client.collateral_locks.lock().begin_refresh();
+            let ticket = client
+                .collateral_locks
+                .lock()
+                .begin_refresh(&client.settlement);
             match client
                 .collateral_locks
                 .lock()
@@ -3190,10 +3535,6 @@ mod tests {
 
     #[rstest]
     fn load_orders_from_cache_keeps_unsettled_buy_spend() {
-        use nautilus_model::types::AccountBalance;
-
-        use crate::execution::collateral::AppliedBalance;
-
         let (mut client, cache) = test_client();
         let instrument = test_binary_option("0xRECONNECT_BUY", false, false);
         cache
@@ -3205,7 +3546,10 @@ mod tests {
         let topic = msgbus::switchboard::get_event_order_topic(order.strategy_id());
 
         let apply = |client: &PolymarketExecutionClient, total: &str, now: u64| {
-            let ticket = client.collateral_locks.lock().begin_refresh();
+            let ticket = client
+                .collateral_locks
+                .lock()
+                .begin_refresh(&client.settlement);
             match client
                 .collateral_locks
                 .lock()
@@ -3236,7 +3580,10 @@ mod tests {
         );
         cache.borrow_mut().update_order(&filled).unwrap();
         publish_order_event(topic, &filled);
-        let stale = client.collateral_locks.lock().begin_refresh();
+        let stale = client
+            .collateral_locks
+            .lock()
+            .begin_refresh(&client.settlement);
 
         client.load_orders_from_cache();
         let discarded = client
@@ -3260,10 +3607,6 @@ mod tests {
 
     #[rstest]
     fn terminal_rest_buy_fill_is_not_locked() {
-        use nautilus_model::types::AccountBalance;
-
-        use crate::execution::collateral::AppliedBalance;
-
         let (mut client, cache) = test_client();
         let instrument = test_binary_option("0xREST_BUY", false, false);
         cache
@@ -3289,7 +3632,10 @@ mod tests {
             }],
         });
 
-        let ticket = client.collateral_locks.lock().begin_refresh();
+        let ticket = client
+            .collateral_locks
+            .lock()
+            .begin_refresh(&client.settlement);
         client
             .collateral_locks
             .lock()
@@ -3314,8 +3660,10 @@ mod tests {
             msgbus::switchboard::get_event_order_topic(StrategyId::from("S-001")),
             &filled,
         );
-        let ticket = client.collateral_locks.lock().begin_refresh();
-
+        let ticket = client
+            .collateral_locks
+            .lock()
+            .begin_refresh(&client.settlement);
         let after_fill = match client
             .collateral_locks
             .lock()
@@ -3339,10 +3687,6 @@ mod tests {
 
     #[rstest]
     fn confirmed_fill_report_is_not_locked() {
-        use nautilus_model::types::AccountBalance;
-
-        use crate::execution::collateral::AppliedBalance;
-
         let (mut client, cache) = test_client();
         let instrument = test_binary_option("0xREPORT_BUY", false, false);
         cache
@@ -3365,11 +3709,22 @@ mod tests {
             ts_event: UnixNanos::from(19_000_000_000_u64),
         };
 
-        client
+        let report = client
             .settlement
             .build_fill_report("REPORT-BUY", &leg, UnixNanos::from(1))
             .unwrap();
-        let ticket = client.collateral_locks.lock().begin_refresh();
+        client
+            .settlement
+            .accept_fill_reports(&CollectedFillReports {
+                reports: vec![report],
+                venue_trade_ids: ahash::AHashMap::from_iter([(trade_id, "REPORT-BUY".to_string())]),
+            })
+            .unwrap();
+
+        let ticket = client
+            .collateral_locks
+            .lock()
+            .begin_refresh(&client.settlement);
         client
             .collateral_locks
             .lock()
@@ -3399,8 +3754,10 @@ mod tests {
             msgbus::switchboard::get_event_order_topic(StrategyId::from("S-001")),
             &filled,
         );
-        let ticket = client.collateral_locks.lock().begin_refresh();
-
+        let ticket = client
+            .collateral_locks
+            .lock()
+            .begin_refresh(&client.settlement);
         let after_fill = match client
             .collateral_locks
             .lock()
@@ -3427,11 +3784,112 @@ mod tests {
     }
 
     #[rstest]
+    #[case::inferred(true, true, "0 pUSD", "100 pUSD")]
+    #[case::reconciled_venue_trade(true, false, "5.125 pUSD", "94.875 pUSD")]
+    #[case::live_trade_with_inferred_id_format(false, true, "5.125 pUSD", "94.875 pUSD")]
+    fn buy_fill_locks_unless_inferred_by_reconciliation(
+        #[case] reconciliation: bool,
+        #[case] inferred_id_format: bool,
+        #[case] locked: &str,
+        #[case] free: &str,
+    ) {
+        let (mut client, cache) = test_client();
+        let instrument = test_binary_option("0xSTARTUP_BUY", false, false);
+        cache
+            .borrow_mut()
+            .add_instrument(instrument.clone())
+            .unwrap();
+        client.ensure_order_event_subscription();
+        let client_order_id = ClientOrderId::from("O-STARTUP");
+        let venue_order_id = VenueOrderId::from("V-STARTUP");
+        let last_qty = Quantity::from("10");
+        let last_px = Price::from("0.5000");
+        let ts_startup = UnixNanos::from(20_500_000_000_u64);
+
+        let trade_id = if inferred_id_format {
+            create_inferred_reconciliation_trade_id(
+                client.core.account_id,
+                instrument.id(),
+                client_order_id,
+                Some(venue_order_id),
+                OrderSide::Buy,
+                OrderType::Market,
+                last_qty,
+                last_qty,
+                last_px,
+                PositionId::from(format!("{}-EXTERNAL", instrument.id()).as_str()),
+                ts_startup,
+            )
+        } else {
+            TradeId::from("VENUE-TRADE")
+        };
+
+        let ticket = client
+            .collateral_locks
+            .lock()
+            .begin_refresh(&client.settlement);
+        client
+            .collateral_locks
+            .lock()
+            .apply_refresh(
+                ticket,
+                Money::from("100 pUSD"),
+                UnixNanos::from(20_000_000_000_u64),
+            )
+            .unwrap();
+        let filled = OrderEventAny::Filled(
+            OrderFilledSpec::builder()
+                .trader_id(TraderId::from("TESTER-001"))
+                .strategy_id(StrategyId::from("S-001"))
+                .instrument_id(instrument.id())
+                .client_order_id(client_order_id)
+                .venue_order_id(venue_order_id)
+                .account_id(client.core.account_id)
+                .trade_id(trade_id)
+                .order_side(OrderSide::Buy)
+                .order_type(OrderType::Market)
+                .last_qty(last_qty)
+                .last_px(last_px)
+                .currency(Currency::pUSD())
+                .commission(Money::from("0.125 pUSD"))
+                .ts_event(ts_startup)
+                .reconciliation(reconciliation)
+                .build(),
+        );
+        publish_order_event(
+            msgbus::switchboard::get_event_order_topic(StrategyId::from("S-001")),
+            &filled,
+        );
+        let ticket = client
+            .collateral_locks
+            .lock()
+            .begin_refresh(&client.settlement);
+        let after_fill = match client
+            .collateral_locks
+            .lock()
+            .apply_refresh(
+                ticket,
+                Money::from("100 pUSD"),
+                UnixNanos::from(21_000_000_000_u64),
+            )
+            .unwrap()
+        {
+            AppliedBalance::Fresh(balance) => balance,
+            AppliedBalance::Stale => panic!("refresh was stale"),
+        };
+
+        assert_eq!(
+            after_fill,
+            AccountBalance::new(
+                Money::from("100 pUSD"),
+                Money::from(locked),
+                Money::from(free)
+            )
+        );
+    }
+
+    #[rstest]
     fn sell_fill_does_not_lock_unsettled_collateral() {
-        use nautilus_model::types::AccountBalance;
-
-        use crate::execution::collateral::AppliedBalance;
-
         let (mut client, cache) = test_client();
         let instrument = test_binary_option("0xSELL_FILL", false, false);
         cache
@@ -3439,8 +3897,10 @@ mod tests {
             .add_instrument(instrument.clone())
             .unwrap();
         client.ensure_order_event_subscription();
-        let ticket = client.collateral_locks.lock().begin_refresh();
-
+        let ticket = client
+            .collateral_locks
+            .lock()
+            .begin_refresh(&client.settlement);
         let baseline = match client
             .collateral_locks
             .lock()
@@ -3469,8 +3929,10 @@ mod tests {
             msgbus::switchboard::get_event_order_topic(StrategyId::from("S-001")),
             &fill,
         );
-        let ticket = client.collateral_locks.lock().begin_refresh();
-
+        let ticket = client
+            .collateral_locks
+            .lock()
+            .begin_refresh(&client.settlement);
         let after_sell = match client
             .collateral_locks
             .lock()
@@ -3613,6 +4075,7 @@ mod tests {
             .add_instrument(instrument.clone())
             .unwrap();
         client.ensure_order_event_subscription();
+
         let order = if accepted {
             cache_accepted_open_order(&mut cache.borrow_mut(), instrument.id())
         } else {
@@ -3629,6 +4092,7 @@ mod tests {
                 ))
                 .unwrap()
         };
+
         let event = if cancel {
             OrderEventAny::PendingCancel(
                 OrderPendingCancelSpec::builder()
@@ -3652,11 +4116,13 @@ mod tests {
                     .build(),
             )
         };
+
         cache.borrow_mut().update_order(&event).unwrap();
         publish_order_event(
             msgbus::switchboard::get_event_order_topic(order.strategy_id()),
             &event,
         );
+
         let expected = if accepted {
             AHashMap::from([(order.client_order_id(), Money::from("5 pUSD"))])
         } else {
@@ -3668,13 +4134,10 @@ mod tests {
 
     #[rstest]
     fn reset_clears_subscriptions_and_lookup_state() {
-        use nautilus_model::types::AccountBalance;
-
-        use crate::execution::collateral::AppliedBalance;
-
         let (mut client, _cache) = test_client();
         let expired = test_binary_option("0xRESET", true, true);
-        client.upsert_execution_lookup(&expired);
+        client.flush_pending_instruments();
+        client.on_instrument(expired.clone());
         client.ensure_order_event_subscription();
         client.ensure_position_event_subscription();
         client.settlement.quarantine_invalid_trade("trade-1");
@@ -3693,9 +4156,12 @@ mod tests {
         }
 
         client.reset_client();
+        client.flush_pending_instruments();
 
-        let ticket = client.collateral_locks.lock().begin_refresh();
-
+        let ticket = client
+            .collateral_locks
+            .lock()
+            .begin_refresh(&client.settlement);
         let balance = match client
             .collateral_locks
             .lock()
@@ -3889,6 +4355,7 @@ mod tests {
             UnixNanos::default(),
             None,
         );
+
         let batch_error = client
             .submit_order_list(submit_list)
             .unwrap_err()
@@ -3909,12 +4376,16 @@ mod tests {
             None,
             None,
         );
+
+        let cause = modify.command_id;
         client.modify_order(modify).unwrap();
         let rejected = rx.try_recv().unwrap();
 
-        let ExecutionEvent::Order(OrderEventAny::ModifyRejected(rejected)) = rejected else {
-            panic!("Expected ModifyRejected, was {rejected:?}");
+        let ExecutionEvent::Order(OrderEventAny::ModifyDenied(rejected)) = rejected else {
+            panic!("Expected ModifyDenied, was {rejected:?}");
         };
+
+        assert_eq!(rejected.causation_id, Some(cause));
 
         let cancel = CancelAllOrders::new(
             order.trader_id(),
@@ -3927,6 +4398,7 @@ mod tests {
             None,
             None,
         );
+
         let cancel_error = client.cancel_all_orders(cancel).unwrap_err().to_string();
 
         assert_eq!(submit_error, expected);
@@ -3996,9 +4468,22 @@ mod tests {
             .ts_init(UnixNanos::default())
             .build()
             .unwrap();
+        let order_reports_cmd = GenerateOrderStatusReportsBuilder::default()
+            .ts_init(UnixNanos::default())
+            .open_only(false)
+            .build()
+            .unwrap();
+        let order_report_cmd = GenerateOrderStatusReportBuilder::default()
+            .ts_init(UnixNanos::default())
+            .build()
+            .unwrap();
 
         let mass_status = client.generate_mass_status(None).await;
         let fill_reports = client.generate_fill_reports(fill_reports_cmd).await;
+        let order_reports = client
+            .generate_order_status_reports(&order_reports_cmd)
+            .await;
+        let order_report = client.generate_order_status_report(&order_report_cmd).await;
 
         assert_eq!(
             mass_status.unwrap_err().to_string(),
@@ -4009,6 +4494,16 @@ mod tests {
             fill_reports.unwrap_err().to_string(),
             "cannot generate fill reports: Polymarket settlement registry holds 1 record(s) \
              with unresolved evidence"
+        );
+        assert_eq!(
+            order_reports.unwrap_err().to_string(),
+            "cannot generate order status reports: Polymarket settlement registry holds 1 \
+             record(s) with unresolved evidence"
+        );
+        assert_eq!(
+            order_report.unwrap_err().to_string(),
+            "cannot generate order status report: Polymarket settlement registry holds 1 \
+             record(s) with unresolved evidence"
         );
     }
 
@@ -4150,7 +4645,6 @@ mod tests {
         let (client, _cache) =
             test_client_with_proxy_and_http_urls(None, "http://127.0.0.1:1", "http://127.0.0.1:1");
         let order_count = UNCERTAIN_ORDER_READS_PER_SWEEP + 2;
-
         for index in 0..order_count {
             client.settlement.note_order_open(
                 ClientOrderId::from(format!("O-{index}").as_str()),
@@ -4247,11 +4741,13 @@ mod tests {
         let (mut client, cache) = test_client();
         let instrument = test_binary_option("TEST", false, false);
         let instrument_id = instrument.id();
+
         let abandoned_order = {
             let mut cache = cache.borrow_mut();
             cache.add_instrument(instrument).unwrap();
             cache_accepted_open_order(&mut cache, instrument_id)
         };
+
         let abandoned_client_order_id = abandoned_order.client_order_id();
         let unresolved_client_order_id = ClientOrderId::from("O-UNRESOLVED-MODIFY");
         let abandoned_venue_order_id = abandoned_order.venue_order_id().unwrap();
@@ -4293,6 +4789,7 @@ mod tests {
             .unwrap();
 
         client.reset_client();
+
         {
             let mut state = client.ws_dispatch_state.lock();
             assert!(!state.begin_modify(
@@ -4316,9 +4813,11 @@ mod tests {
             .await
             .expect("shutdown should emit a modify outcome")
             .expect("execution event channel should remain open");
+
         let ExecutionEvent::Order(OrderEventAny::ModifyRejected(rejected)) = event else {
             panic!("expected ModifyRejected, was {event:?}");
         };
+
         assert_eq!(rejected.client_order_id, abandoned_client_order_id);
         assert_eq!(rejected.venue_order_id, Some(abandoned_venue_order_id));
         assert_eq!(
@@ -4330,9 +4829,11 @@ mod tests {
             .await
             .expect("confirmed cancel should close the old venue leg")
             .expect("execution event channel should remain open");
+
         let ExecutionEvent::Order(OrderEventAny::Canceled(canceled)) = event else {
             panic!("expected Canceled, was {event:?}");
         };
+
         assert_eq!(canceled.client_order_id, abandoned_client_order_id);
         assert_eq!(canceled.venue_order_id, Some(abandoned_venue_order_id));
         assert_eq!(canceled.ts_event, UnixNanos::from(123));

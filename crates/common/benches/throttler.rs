@@ -161,7 +161,6 @@ fn bench_try_reserve(c: &mut Criterion) {
 
 fn bench_used_count_in_window(c: &mut Criterion) {
     let mut group = c.benchmark_group("throttler/count_in_window");
-
     for limit in WINDOW_SIZES {
         group.throughput(Throughput::Elements(limit as u64));
         group.bench_with_input(BenchmarkId::from_parameter(limit), &limit, |b, &limit| {

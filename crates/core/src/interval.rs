@@ -16,7 +16,7 @@
 //! Closed interval types shared across request planning and persistence coverage.
 
 /// A closed nanosecond interval, inclusive at both ends.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ClosedInterval {
     /// Inclusive start in nanoseconds since the Unix epoch.
     pub start: u64,

@@ -15,10 +15,13 @@
 
 use std::num::NonZeroUsize;
 
-use nautilus_core::{Params, UUID4, UnixNanos};
+use nautilus_core::{
+    Params, UUID4, UnixNanos,
+    correctness::{CorrectnessError, CorrectnessResult, check_positive_u64},
+};
 use nautilus_model::{
     data::{BarType, DataType, option_chain::StrikeRange},
-    enums::BookType,
+    enums::{BookType, GreeksConvention},
     identifiers::{ClientId, InstrumentId, OptionSeriesId, Venue},
 };
 use serde::{Deserialize, Serialize};
@@ -61,6 +64,7 @@ impl SubscribeCustomData {
         params: Option<Params>,
     ) -> Self {
         check_client_id_or_venue(&client_id, &venue);
+
         Self {
             client_id,
             venue,
@@ -116,6 +120,7 @@ impl SubscribeInstrument {
             .into_instrument_ids()
             .expect("invalid instrument identifier list");
         check_client_id_or_venue(&client_id, &venue);
+
         Self {
             instrument_ids,
             client_id,
@@ -248,6 +253,7 @@ impl SubscribeBookDeltas {
             .into_instrument_ids()
             .expect("invalid instrument identifier list");
         check_client_id_or_venue(&client_id, &venue);
+
         Self {
             instrument_ids,
             book_type,
@@ -347,6 +353,7 @@ impl SubscribeBookDepth {
             .into_instrument_ids()
             .expect("invalid instrument identifier list");
         check_client_id_or_venue(&client_id, &venue);
+
         Self {
             instrument_ids,
             book_type,
@@ -438,6 +445,7 @@ impl SubscribeBookSnapshots {
             .into_instrument_ids()
             .expect("invalid instrument identifier list");
         check_client_id_or_venue(&client_id, &venue);
+
         Self {
             instrument_ids,
             book_type,
@@ -530,6 +538,7 @@ impl SubscribeQuotes {
             .into_instrument_ids()
             .expect("invalid instrument identifier list");
         check_client_id_or_venue(&client_id, &venue);
+
         Self {
             instrument_ids,
             client_id,
@@ -653,6 +662,7 @@ impl SubscribeTrades {
             .into_instrument_ids()
             .expect("invalid instrument identifier list");
         check_client_id_or_venue(&client_id, &venue);
+
         Self {
             instrument_ids,
             client_id,
@@ -737,6 +747,7 @@ impl SubscribeBars {
     ) -> Self {
         let bar_types = bar_types.into_bar_types().expect("invalid bar type list");
         check_client_id_or_venue(&client_id, &venue);
+
         Self {
             bar_types,
             client_id,
@@ -821,6 +832,7 @@ impl SubscribeMarkPrices {
             .into_instrument_ids()
             .expect("invalid instrument identifier list");
         check_client_id_or_venue(&client_id, &venue);
+
         Self {
             instrument_ids,
             client_id,
@@ -907,6 +919,7 @@ impl SubscribeIndexPrices {
             .into_instrument_ids()
             .expect("invalid instrument identifier list");
         check_client_id_or_venue(&client_id, &venue);
+
         Self {
             instrument_ids,
             client_id,
@@ -993,6 +1006,7 @@ impl SubscribeFundingRates {
             .into_instrument_ids()
             .expect("invalid instrument identifier list");
         check_client_id_or_venue(&client_id, &venue);
+
         Self {
             instrument_ids,
             client_id,
@@ -1079,6 +1093,7 @@ impl SubscribeInstrumentStatus {
             .into_instrument_ids()
             .expect("invalid instrument identifier list");
         check_client_id_or_venue(&client_id, &venue);
+
         Self {
             instrument_ids,
             client_id,
@@ -1165,6 +1180,7 @@ impl SubscribeOptionGreeks {
             .into_instrument_ids()
             .expect("invalid instrument identifier list");
         check_client_id_or_venue(&client_id, &venue);
+
         Self {
             instrument_ids,
             client_id,
@@ -1251,6 +1267,7 @@ impl SubscribeInstrumentClose {
             .into_instrument_ids()
             .expect("invalid instrument identifier list");
         check_client_id_or_venue(&client_id, &venue);
+
         Self {
             instrument_ids,
             client_id,
@@ -1309,7 +1326,25 @@ pub struct SubscribeOptionChain {
 }
 
 impl SubscribeOptionChain {
-    /// Creates a new [`SubscribeOptionChain`] instance.
+    const GREEKS_CONVENTION_PARAM: &'static str = "greeks_convention";
+
+    /// Returns the subscription owner ID: `correlation_id` when set, otherwise `command_id`.
+    #[must_use]
+    pub fn owner_id(&self) -> UUID4 {
+        self.correlation_id.unwrap_or(self.command_id)
+    }
+
+    // panics-doc-ok
+    /// Creates a checked option-chain subscription command.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the snapshot interval is zero or the Greeks convention parameter
+    /// is invalid.
+    ///
+    /// # Panics
+    ///
+    /// Panics if both client and venue are absent.
     #[expect(
         clippy::too_many_arguments,
         reason = "constructor exposes the option chain subscription fields"
@@ -1323,9 +1358,14 @@ impl SubscribeOptionChain {
         client_id: Option<ClientId>,
         venue: Option<Venue>,
         params: Option<Params>,
-    ) -> Self {
+    ) -> CorrectnessResult<Self> {
         check_client_id_or_venue(&client_id, &venue);
-        Self {
+
+        if let Some(interval) = snapshot_interval_ms {
+            check_positive_u64(interval, "snapshot_interval_ms")?;
+        }
+
+        let command = Self {
             series_id,
             strike_range,
             snapshot_interval_ms,
@@ -1335,6 +1375,172 @@ impl SubscribeOptionChain {
             venue,
             correlation_id: None,
             params,
+        };
+
+        command.greeks_convention()?;
+        Ok(command)
+    }
+
+    /// Returns the Greeks convention selected by this subscription.
+    ///
+    /// The `greeks_convention` parameter accepts case-insensitive `BLACK_SCHOLES` and
+    /// `PRICE_ADJUSTED` strings. Black-Scholes is selected when the parameter is omitted
+    /// or lists both conventions.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the parameter is neither a supported convention string nor a
+    /// nonempty array of supported convention strings.
+    pub fn greeks_convention(&self) -> CorrectnessResult<GreeksConvention> {
+        let default = GreeksConvention::default();
+
+        let Some(value) = self
+            .params
+            .as_ref()
+            .and_then(|p| p.get(Self::GREEKS_CONVENTION_PARAM))
+        else {
+            return Ok(default);
+        };
+
+        let invalid_value = || CorrectnessError::InvalidValue {
+            param: Self::GREEKS_CONVENTION_PARAM.to_string(),
+            value: value.to_string(),
+            type_name: "Greeks convention",
+        };
+
+        let values = value
+            .as_array()
+            .map_or(std::slice::from_ref(value), Vec::as_slice);
+        let mut selected = None;
+
+        for value in values {
+            let convention = value
+                .as_str()
+                .and_then(|name| name.parse::<GreeksConvention>().ok())
+                .ok_or_else(invalid_value)?;
+
+            if selected.is_none() || convention == default {
+                selected = Some(convention);
+            }
         }
+
+        selected.ok_or_else(invalid_value)
+    }
+
+    /// Returns the parameters for acquiring the shared Greeks feed.
+    ///
+    /// The convention selects which events this chain consumes. If the chain
+    /// opens the feed, it uses the data client's default convention coverage.
+    #[must_use]
+    pub fn greeks_feed_params(&self) -> Option<Params> {
+        let params = self.params.as_ref()?;
+        if !params.contains_key(Self::GREEKS_CONVENTION_PARAM) {
+            return Some(params.clone());
+        }
+
+        let mut feed_params = params.to_shared_map();
+        feed_params.shift_remove(Self::GREEKS_CONVENTION_PARAM);
+        (!feed_params.is_empty()).then(|| Params::from_shared(feed_params))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use nautilus_model::types::Price;
+    use rstest::rstest;
+
+    use super::*;
+
+    #[rstest]
+    #[case(None)]
+    #[case(Some(1))]
+    #[case(Some(250))]
+    fn test_option_chain_command_preserves_valid_inputs(#[case] interval: Option<u64>) {
+        let series_id = OptionSeriesId::new_derived(
+            Venue::from("DERIBIT"),
+            "BTC".into(),
+            "USD".into(),
+            UnixNanos::from(37),
+        );
+        let range = StrikeRange::Fixed(vec![Price::from("50000.00")]);
+        let command_id = UUID4::new();
+        let command = SubscribeOptionChain::new(
+            series_id,
+            range.clone(),
+            interval,
+            command_id,
+            UnixNanos::from(19),
+            Some(ClientId::from("SOURCE")),
+            Some(Venue::from("DERIBIT")),
+            None,
+        )
+        .unwrap();
+        assert_eq!(command.series_id, series_id);
+        assert_eq!(command.strike_range, range);
+        assert_eq!(command.snapshot_interval_ms, interval);
+        assert_eq!(command.command_id, command_id);
+        assert_eq!(command.ts_init, UnixNanos::from(19));
+        assert_eq!(command.client_id, Some(ClientId::from("SOURCE")));
+        assert_eq!(command.venue, Some(Venue::from("DERIBIT")));
+        assert_eq!(command.correlation_id, None);
+        assert_eq!(command.params, None);
+    }
+
+    #[rstest]
+    fn test_option_chain_command_rejects_zero_interval() {
+        let series_id = OptionSeriesId::new_derived(
+            Venue::from("DERIBIT"),
+            "BTC".into(),
+            "USD".into(),
+            UnixNanos::from(37),
+        );
+        let error = SubscribeOptionChain::new(
+            series_id,
+            StrikeRange::Fixed(vec![]),
+            Some(0),
+            UUID4::new(),
+            UnixNanos::from(19),
+            None,
+            Some(Venue::from("DERIBIT")),
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "invalid u64 for 'snapshot_interval_ms' not positive, was 0",
+        );
+    }
+
+    #[rstest]
+    #[case::unknown(serde_json::json!("INDEX_PRICE"))]
+    #[case::wrong_type(serde_json::json!(7))]
+    #[case::empty_list(serde_json::json!([]))]
+    #[case::mixed_list(serde_json::json!(["BLACK_SCHOLES", "INDEX_PRICE"]))]
+    fn test_option_chain_command_rejects_invalid_greeks_convention(
+        #[case] value: serde_json::Value,
+    ) {
+        let venue = Venue::from("OKX");
+        let error = SubscribeOptionChain::new(
+            OptionSeriesId::new_derived(venue, "BTC".into(), "BTC".into(), UnixNanos::from(37)),
+            StrikeRange::Fixed(vec![]),
+            None,
+            UUID4::new(),
+            UnixNanos::from(19),
+            None,
+            Some(venue),
+            Some(Params::new(
+                [("greeks_convention".to_string(), value.clone())].into(),
+            )),
+        )
+        .unwrap_err();
+
+        assert_eq!(
+            error,
+            CorrectnessError::InvalidValue {
+                param: "greeks_convention".to_string(),
+                value: value.to_string(),
+                type_name: "Greeks convention",
+            },
+        );
     }
 }

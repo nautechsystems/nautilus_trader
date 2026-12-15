@@ -26,7 +26,8 @@
 //! [`RateLimiter`](crate::ratelimiter::RateLimiter) instances. Sharing a limiter across clients
 //! enforces one process-wide budget for scopes such as an IP address or account. The client accepts
 //! default and per-request headers, repeated query values, raw bodies, and client-level and
-//! per-request timeouts.
+//! per-request timeouts. Default header values are marked sensitive: `Debug` hides them, and
+//! HTTP/2 excludes them from the header compression table.
 //!
 //! # Proxy routing
 //!
@@ -63,13 +64,15 @@
 //!
 //! Buffered requests advertise gzip unless default or per-request headers set `Accept-Encoding`.
 //! Gzip responses are decoded before return; unsupported encodings and corrupt bodies are errors.
+//! A `Content-Encoding: gzip` response with zero wire bytes is returned without decoding, preserving
+//! its status and headers selected through `header_keys`.
 //! The request deadline includes gzip decoding. Responses whose method or status forbids content
 //! preserve their encoding metadata. Decoded responses omit `Content-Encoding` and `Content-Length`,
 //! even when selected through `header_keys`.
 //!
-//! Buffered responses reject wire bodies larger than 100 MiB, including chunked bodies without a
-//! declared length. Decoded bodies have a separate 100 MiB default limit, configurable through
-//! `max_decompressed_bytes`. [`HttpClient::get_stream`] returns raw body chunks without decoding,
+//! Buffered responses enforce `max_response_bytes` on wire bodies, including chunked bodies
+//! without a declared length. The default is 100 MiB. Decoded bodies use the same limit unless
+//! `max_decompressed_bytes` is set. [`HttpClient::get_stream`] returns raw body chunks without decoding,
 //! adding `Accept-Encoding`, or applying a total size limit. Request URLs in transport errors and
 //! response-stream diagnostics are limited to their origin (scheme, host, and port). Setting `redact_url(true)` on the
 //! builder omits the origin too. This policy controls the URL context added by this client;
@@ -83,14 +86,14 @@ pub mod client;
 pub mod error;
 pub mod types;
 
+mod stream;
+
 #[cfg(not(all(feature = "simulation", madsim)))]
 mod connector;
 #[cfg(all(feature = "simulation", madsim))]
 mod simulation;
 #[cfg(not(all(feature = "simulation", madsim)))]
 mod transport;
-
-mod stream;
 
 #[cfg(all(test, not(all(feature = "simulation", madsim))))]
 mod tests;

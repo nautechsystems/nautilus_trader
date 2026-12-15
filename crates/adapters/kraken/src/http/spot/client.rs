@@ -16,7 +16,7 @@
 //! HTTP client for the Kraken Spot REST API.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fmt::Debug,
     num::NonZeroU32,
     sync::{
@@ -25,13 +25,13 @@ use std::{
     },
 };
 
-use ahash::AHashMap;
+use ahash::{AHashMap, AHashSet};
 use anyhow::Context;
 use indexmap::IndexMap;
 use jiff::Timestamp;
 use nautilus_common::cache::InstrumentLookupError;
 use nautilus_core::{
-    AtomicMap, AtomicTime, UUID4, datetime::NANOSECONDS_IN_SECOND, nanos::UnixNanos,
+    AtomicMap, AtomicTime, Params, UUID4, datetime::NANOSECONDS_IN_SECOND, nanos::UnixNanos,
     time::get_atomic_clock_realtime,
 };
 use nautilus_model::{
@@ -65,8 +65,8 @@ use super::{models::*, query::*};
 use crate::{
     common::{
         consts::{
-            KRAKEN_ALTNAME_KEY, KRAKEN_OFLAG_POST_ONLY, KRAKEN_OFLAG_QUOTE_QUANTITY, KRAKEN_VENUE,
-            NAUTILUS_KRAKEN_BROKER_ID,
+            KRAKEN_ALTNAME_KEY, KRAKEN_LEVERAGE_TIERS_KEY, KRAKEN_OFLAG_POST_ONLY,
+            KRAKEN_OFLAG_QUOTE_QUANTITY, KRAKEN_VENUE, NAUTILUS_KRAKEN_BROKER_ID,
         },
         credential::KrakenCredential,
         enums::{
@@ -76,7 +76,8 @@ use crate::{
         parse::{
             bar_type_to_spot_interval, normalize_currency_code, normalize_spot_symbol, parse_bar,
             parse_fill_report, parse_order_status_report, parse_spot_instrument,
-            parse_tokenized_instrument, parse_trade_tick_from_array, truncate_cl_ord_id,
+            parse_tokenized_instrument, parse_trade_tick_from_array, parse_venue_order_id,
+            truncate_cl_ord_id,
         },
         urls::get_kraken_http_base_url,
     },
@@ -84,7 +85,7 @@ use crate::{
         apply_count_limit,
         coverage::ReportCoverage,
         error::{
-            KrakenBatchOrderError, KrakenHttpError, KrakenModifyOrderError, KrakenSubmitOrderError,
+            KrakenBatchOrderError, KrakenHttpError, KrakenSubmitOrderError,
             kraken_http_should_retry,
         },
     },
@@ -1049,9 +1050,7 @@ impl KrakenSpotRawHttpClient {
         params: &KrakenSpotCancelOrderParams,
     ) -> anyhow::Result<SpotCancelOrderResponse, KrakenHttpError> {
         if self.credential.is_none() {
-            return Err(KrakenHttpError::AuthenticationError(
-                "API credentials required for canceling orders".to_string(),
-            ));
+            return Err(KrakenHttpError::MissingCredentials);
         }
 
         let param_string = serde_urlencoded::to_string(params)
@@ -1060,7 +1059,7 @@ impl KrakenSpotRawHttpClient {
         let body = Some(param_string.into_bytes());
 
         let response: KrakenResponse<SpotCancelOrderResponse> = self
-            .send_request(Method::POST, "/0/private/CancelOrder", body, true)
+            .send_request_once(Method::POST, "/0/private/CancelOrder", body, true)
             .await?;
 
         response
@@ -1073,11 +1072,10 @@ impl KrakenSpotRawHttpClient {
         &self,
         params: &KrakenSpotCancelOrderBatchParams,
     ) -> anyhow::Result<SpotCancelOrderBatchResponse, KrakenHttpError> {
-        let credential = self.credential.as_ref().ok_or_else(|| {
-            KrakenHttpError::AuthenticationError(
-                "API credentials required for canceling orders".to_string(),
-            )
-        })?;
+        let credential = self
+            .credential
+            .as_ref()
+            .ok_or(KrakenHttpError::MissingCredentials)?;
 
         // Serialize authenticated requests to ensure nonces arrive at Kraken in order
         let _guard = self.auth_mutex.lock().await;
@@ -1101,7 +1099,7 @@ impl KrakenSpotRawHttpClient {
 
         let signature = credential
             .sign_spot_json(endpoint, nonce, &json_str)
-            .map_err(|e| KrakenHttpError::AuthenticationError(format!("Failed to sign: {e}")))?;
+            .map_err(|e| KrakenHttpError::RequestNotStarted(format!("Failed to sign: {e}")))?;
 
         let mut headers = Self::default_headers();
         headers.insert("API-Key".to_string(), credential.api_key().to_string());
@@ -1166,13 +1164,11 @@ impl KrakenSpotRawHttpClient {
         &self,
     ) -> anyhow::Result<SpotCancelOrderResponse, KrakenHttpError> {
         if self.credential.is_none() {
-            return Err(KrakenHttpError::AuthenticationError(
-                "API credentials required for canceling orders".to_string(),
-            ));
+            return Err(KrakenHttpError::MissingCredentials);
         }
 
         let response: KrakenResponse<SpotCancelOrderResponse> = self
-            .send_request(Method::POST, "/0/private/CancelAll", None, true)
+            .send_request_once(Method::POST, "/0/private/CancelAll", None, true)
             .await?;
 
         response
@@ -1197,7 +1193,7 @@ impl KrakenSpotRawHttpClient {
         let body = Some(param_string.into_bytes());
 
         let response: KrakenResponse<SpotEditOrderResponse> = self
-            .send_request(Method::POST, "/0/private/EditOrder", body, true)
+            .send_request_once(Method::POST, "/0/private/EditOrder", body, true)
             .await?;
 
         response
@@ -1413,6 +1409,15 @@ pub(crate) type SpotBatchOrder = (
     Option<u16>,
 );
 
+/// Order status reports from a spot read, with what the read covered.
+pub(crate) struct SpotOrderReports {
+    pub(crate) reports: Vec<OrderStatusReport>,
+    pub(crate) coverage: ReportCoverage,
+    /// The Kraken order type of each open order read. A report's order type cannot tell a
+    /// trailing stop from a fixed one.
+    pub(crate) open_order_types: Vec<(VenueOrderId, KrakenOrderType)>,
+}
+
 /// High-level HTTP client for the Kraken Spot REST API.
 ///
 /// This client wraps the raw client and provides Nautilus domain types.
@@ -1439,6 +1444,12 @@ pub struct KrakenSpotHttpClient {
     leverage_tiers_cache: LeverageTiersCache,
     clock: &'static AtomicTime,
     cache_initialized: Arc<AtomicBool>,
+}
+
+pub(crate) struct SpotInstrumentSnapshot {
+    pub(crate) instruments: Vec<InstrumentAny>,
+    pairs: AssetPairsResponse,
+    tokenized_pairs: AssetPairsResponse,
 }
 
 impl Clone for KrakenSpotHttpClient {
@@ -1608,9 +1619,30 @@ impl KrakenSpotHttpClient {
 
     /// Caches an instrument for symbol lookup.
     pub fn cache_instrument(&self, instrument: InstrumentAny) {
+        let symbol = instrument.symbol().inner();
+        if let InstrumentAny::TokenizedAsset(current) = &instrument
+            && let Some(InstrumentAny::TokenizedAsset(previous)) =
+                self.instruments_cache.get_cloned(&symbol)
+            && previous.id == current.id
+            && previous.base_currency == current.base_currency
+            && previous.quote_currency == current.quote_currency
+            && previous.raw_symbol != current.raw_symbol
+        {
+            self.pair_aliases
+                .insert(previous.raw_symbol.inner(), current.raw_symbol.inner());
+        }
+
         self.record_instrument_aliases(std::slice::from_ref(&instrument));
-        self.instruments_cache
-            .insert(instrument.symbol().inner(), instrument);
+        if let Some(tiers) = instrument
+            .info()
+            .and_then(|info| info.get(KRAKEN_LEVERAGE_TIERS_KEY))
+            .and_then(|value| serde::Deserialize::deserialize(value).ok())
+        {
+            self.leverage_tiers_cache
+                .insert(instrument.raw_symbol().inner(), tiers);
+        }
+
+        self.instruments_cache.insert(symbol, instrument);
         self.cache_initialized.store(true, Ordering::Release);
     }
 
@@ -1652,14 +1684,24 @@ impl KrakenSpotHttpClient {
         self.instruments_cache.get_cloned(symbol)
     }
 
-    /// Records the `altname` of each pair against the `AssetPairs` key.
+    /// Records equivalent pair names against the key used by the instrument.
     ///
     /// Only differing spellings are stored, so a key is never shadowed by another pair's altname.
-    fn record_pair_aliases(&self, pairs: &AssetPairsResponse) {
+    fn record_pair_aliases(&self, pairs: &AssetPairsResponse, accepts: impl Fn(&str) -> bool) {
         let aliases: Vec<(Ustr, Ustr)> = pairs
             .iter()
-            .filter(|(pair_name, definition)| definition.altname.as_str() != pair_name.as_str())
-            .map(|(pair_name, definition)| (definition.altname, Ustr::from(pair_name)))
+            .filter_map(|(pair_name, definition)| {
+                let altname = definition.altname;
+                if altname.as_str() == pair_name {
+                    return None;
+                }
+
+                if Self::has_canonical_tokenized_pair(pairs, pair_name, definition) {
+                    accepts(altname.as_str()).then(|| (Ustr::from(pair_name), altname))
+                } else {
+                    accepts(pair_name).then(|| (altname, Ustr::from(pair_name)))
+                }
+            })
             .collect();
 
         if aliases.is_empty() {
@@ -1671,6 +1713,23 @@ impl KrakenSpotHttpClient {
                 m.insert(*altname, *pair_name);
             }
         });
+    }
+
+    fn has_canonical_tokenized_pair(
+        pairs: &AssetPairsResponse,
+        pair_name: &str,
+        definition: &AssetPairInfo,
+    ) -> bool {
+        definition.aclass_base == KrakenAssetClass::TokenizedAsset
+            && pair_name != definition.altname.as_str()
+            && pairs
+                .get(definition.altname.as_str())
+                .is_some_and(|canonical| {
+                    canonical.wsname == definition.wsname
+                        && canonical.altname == definition.altname
+                        && canonical.base == definition.base
+                        && canonical.quote == definition.quote
+                })
     }
 
     /// Resolves a cached instrument from whichever spelling Kraken used for the pair.
@@ -1721,81 +1780,149 @@ impl KrakenSpotHttpClient {
         &self,
         pairs: Option<Vec<String>>,
     ) -> anyhow::Result<Vec<InstrumentAny>, KrakenHttpError> {
+        let snapshot = self.fetch_instruments(pairs).await?;
+        self.record_pair_aliases(&snapshot.pairs, |_| true);
+        self.record_pair_aliases(&snapshot.tokenized_pairs, |_| true);
+        self.cache_leverage_tiers(&snapshot.pairs, &snapshot.instruments);
+        Ok(snapshot.instruments)
+    }
+
+    pub(crate) async fn fetch_instruments(
+        &self,
+        pairs: Option<Vec<String>>,
+    ) -> anyhow::Result<SpotInstrumentSnapshot, KrakenHttpError> {
         let ts_init = self.generate_ts_init();
         let asset_pairs = self.inner.get_asset_pairs(pairs.clone(), None).await?;
-        self.record_pair_aliases(&asset_pairs);
-        let mut leverage_tiers = AHashMap::new();
 
         let mut instruments: Vec<InstrumentAny> = asset_pairs
             .iter()
             .filter_map(|(pair_name, definition)| {
                 match parse_spot_instrument(pair_name, definition, ts_init, ts_init) {
-                    Ok(instrument) => Some((instrument, definition)),
+                    Ok(instrument) => Some(instrument),
                     Err(e) => {
                         log::warn!("Failed to parse instrument {pair_name}: {e}");
                         None
                     }
                 }
             })
-            .map(|(instrument, definition)| {
-                let key = Ustr::from(instrument.raw_symbol().as_str());
-                let tiers = (
-                    definition.leverage_buy.clone(),
-                    definition.leverage_sell.clone(),
-                );
-                leverage_tiers.insert(key, tiers);
-                instrument
-            })
             .collect();
-
-        if !leverage_tiers.is_empty() {
-            self.leverage_tiers_cache.rcu(|cache| {
-                cache.extend(
-                    leverage_tiers
-                        .iter()
-                        .map(|(key, tiers)| (*key, tiers.clone())),
-                );
-            });
-        }
 
         // Also fetch tokenized asset pairs (xStocks). When loading all pairs this
         // picks up tokenized equities; when loading specific pairs it covers the
         // case where the requested symbols are tokenized assets.
+        let tokenized_pairs = match self
+            .inner
+            .get_asset_pairs(pairs, Some("tokenized_asset"))
+            .await
         {
-            match self
-                .inner
-                .get_asset_pairs(pairs, Some("tokenized_asset"))
-                .await
-            {
-                Ok(tokenized_pairs) => {
-                    if !tokenized_pairs.is_empty() {
-                        log::debug!("Fetched {} tokenized asset pairs", tokenized_pairs.len());
-                    }
-                    self.record_pair_aliases(&tokenized_pairs);
-                    let tokenized_instruments: Vec<InstrumentAny> =
-                        tokenized_pairs
-                            .iter()
-                            .filter_map(|(pair_name, definition)| match parse_tokenized_instrument(
-                                pair_name, definition, ts_init, ts_init,
-                            ) {
-                                Ok(instrument) => Some(instrument),
-                                Err(e) => {
-                                    log::warn!(
-                                        "Failed to parse tokenized instrument {pair_name}: {e}"
-                                    );
-                                    None
-                                }
-                            })
-                            .collect();
-                    instruments.extend(tokenized_instruments);
+            Ok(tokenized_pairs) => {
+                if !tokenized_pairs.is_empty() {
+                    log::debug!("Fetched {} tokenized asset pairs", tokenized_pairs.len());
                 }
-                Err(e) => {
-                    log::warn!("Failed to fetch tokenized asset pairs: {e}");
-                }
-            }
-        }
 
-        Ok(instruments)
+                let legacy_pairs: AHashMap<_, _> = tokenized_pairs
+                    .iter()
+                    .filter(|(name, definition)| {
+                        Self::has_canonical_tokenized_pair(&tokenized_pairs, name, definition)
+                    })
+                    .map(|(name, definition)| (definition.altname, name))
+                    .collect();
+
+                let tokenized_instruments: Vec<InstrumentAny> = tokenized_pairs
+                    .iter()
+                    .filter_map(|(pair_name, definition)| {
+                        if Self::has_canonical_tokenized_pair(
+                            &tokenized_pairs,
+                            pair_name,
+                            definition,
+                        ) {
+                            return None;
+                        }
+
+                        match parse_tokenized_instrument(pair_name, definition, ts_init, ts_init) {
+                            Ok(mut instrument) => {
+                                if let InstrumentAny::TokenizedAsset(asset) = &mut instrument
+                                    && let Some(name) = legacy_pairs.get(&definition.altname)
+                                {
+                                    let mut info: IndexMap<_, _> = asset
+                                        .info
+                                        .iter()
+                                        .flat_map(Params::borrowed_entries)
+                                        .map(|(key, value)| (key.clone(), value.clone()))
+                                        .collect();
+                                    info.insert(
+                                        KRAKEN_ALTNAME_KEY.to_owned(),
+                                        (*name).clone().into(),
+                                    );
+                                    asset.info = Some(Params::new(info));
+                                }
+
+                                Some(instrument)
+                            }
+                            Err(e) => {
+                                log::warn!("Failed to parse tokenized instrument {pair_name}: {e}");
+                                None
+                            }
+                        }
+                    })
+                    .collect();
+
+                instruments.extend(tokenized_instruments);
+                tokenized_pairs
+            }
+            Err(e) => {
+                log::warn!("Failed to fetch tokenized asset pairs: {e}");
+                AssetPairsResponse::new()
+            }
+        };
+
+        Ok(SpotInstrumentSnapshot {
+            instruments,
+            pairs: asset_pairs,
+            tokenized_pairs,
+        })
+    }
+
+    pub(crate) fn cache_instrument_snapshot(
+        &self,
+        snapshot: &SpotInstrumentSnapshot,
+        accepted: &[InstrumentAny],
+    ) {
+        let symbols: AHashSet<_> = accepted.iter().map(|i| i.raw_symbol().inner()).collect();
+        self.record_pair_aliases(&snapshot.pairs, |symbol| {
+            symbols.contains(&Ustr::from(symbol))
+        });
+
+        self.record_pair_aliases(&snapshot.tokenized_pairs, |symbol| {
+            symbols.contains(&Ustr::from(symbol))
+        });
+
+        self.cache_leverage_tiers(&snapshot.pairs, accepted);
+        self.cache_instruments(accepted);
+    }
+
+    fn cache_leverage_tiers(&self, pairs: &AssetPairsResponse, instruments: &[InstrumentAny]) {
+        let tiers: Vec<_> = instruments
+            .iter()
+            .filter(|instrument| !matches!(instrument, InstrumentAny::TokenizedAsset(_)))
+            .filter_map(|instrument| {
+                let symbol = instrument.raw_symbol().inner();
+                pairs.get(symbol.as_str()).map(|definition| {
+                    (
+                        symbol,
+                        (
+                            definition.leverage_buy.clone(),
+                            definition.leverage_sell.clone(),
+                        ),
+                    )
+                })
+            })
+            .collect();
+
+        if !tiers.is_empty() {
+            self.leverage_tiers_cache
+                .rcu(|cache| cache.extend(tiers.iter().cloned()));
+        }
     }
 
     /// Requests the current market status for Kraken Spot instruments.
@@ -2234,10 +2361,11 @@ impl KrakenSpotHttpClient {
     ) -> anyhow::Result<Vec<OrderStatusReport>> {
         self.request_order_status_reports_checked(account_id, instrument_id, start, end, open_only)
             .await
-            .map(|(reports, _)| reports)
+            .map(|read| read.reports)
     }
 
-    /// Requests order status reports, also reporting what the read covered.
+    /// Requests order status reports, also reporting what the read covered and the Kraken order
+    /// type of each open order it read.
     ///
     /// An in-scope open order whose pair cannot be resolved, or that cannot be parsed, fails the
     /// read, except that a read scoped to one instrument skips an order whose pair it cannot
@@ -2254,12 +2382,13 @@ impl KrakenSpotHttpClient {
         start: Option<Timestamp>,
         end: Option<Timestamp>,
         open_only: bool,
-    ) -> anyhow::Result<(Vec<OrderStatusReport>, ReportCoverage)> {
+    ) -> anyhow::Result<SpotOrderReports> {
         const PAGE_SIZE: i32 = 50;
 
         let ts_init = self.generate_ts_init();
         let mut all_reports = Vec::new();
         let mut coverage = ReportCoverage::default();
+        let mut open_order_types = Vec::new();
 
         // A scoped read for an instrument this client does not hold can match nothing, so return
         // before the request rather than falling through and reporting every instrument's rows.
@@ -2273,7 +2402,12 @@ impl KrakenSpotHttpClient {
             if product_type_from_symbol(target_id.symbol.as_str()) == KrakenProductType::Spot {
                 coverage.truncate(None);
             }
-            return Ok((all_reports, coverage));
+
+            return Ok(SpotOrderReports {
+                reports: all_reports,
+                coverage,
+                open_order_types,
+            });
         }
 
         let open_orders = self.inner.get_open_orders(Some(true), None).await?;
@@ -2308,11 +2442,17 @@ impl KrakenSpotHttpClient {
                     .map_err(|e| {
                         anyhow::anyhow!("OpenOrders: failed to parse order {order_id}: {e}")
                     })?;
+
+            open_order_types.push((report.venue_order_id, order.descr.ordertype));
             all_reports.push(report);
         }
 
         if open_only {
-            return Ok((all_reports, coverage));
+            return Ok(SpotOrderReports {
+                reports: all_reports,
+                coverage,
+                open_order_types,
+            });
         }
 
         // Kraken API expects Unix timestamps in seconds
@@ -2379,7 +2519,11 @@ impl KrakenSpotHttpClient {
             offset += PAGE_SIZE;
         }
 
-        Ok((all_reports, coverage))
+        Ok(SpotOrderReports {
+            reports: all_reports,
+            coverage,
+            open_order_types,
+        })
     }
 
     /// Requests fill/trade reports from Kraken.
@@ -2450,6 +2594,7 @@ impl KrakenSpotHttpClient {
 
             for (trade_id, trade) in &trades {
                 let resolved = self.get_instrument_by_raw_symbol(trade.pair.as_str());
+
                 if let Some(ref target_id) = instrument_id
                     && resolved.as_ref().is_none_or(|inst| inst.id() != *target_id)
                 {
@@ -2507,6 +2652,124 @@ impl KrakenSpotHttpClient {
         } else {
             Ok(Vec::new())
         }
+    }
+
+    /// Requests wallet position reports for the startup mass status, adding a FLAT report for
+    /// each of `flat_candidates` whose base asset the `Balance` read establishes as flat.
+    ///
+    /// Every row that counts toward a candidate's base, suffixed and staked rows included, must
+    /// parse and be non-negative. A candidate is flat when the sum of its base's rows rounds to
+    /// zero at the instrument's size precision, so an absent, zero or dust balance qualifies. A
+    /// nonzero sum with no LONG report withholds the FLAT with a warning. Tokenized assets never
+    /// get a FLAT, since their `Balance` key and units are undocumented.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the request fails, or if a row that counts toward a candidate's base
+    /// cannot be parsed or is negative.
+    pub(crate) async fn request_wallet_position_reports_with_flats(
+        &self,
+        account_id: AccountId,
+        quote_currency: Ustr,
+        flat_candidates: &[InstrumentId],
+    ) -> anyhow::Result<Vec<PositionStatusReport>> {
+        let balances_raw = self.inner.get_balance().await?;
+        let ts_init = self.generate_ts_init();
+
+        let mut candidates: Vec<(InstrumentId, Ustr, u8)> = Vec::new();
+
+        for instrument_id in flat_candidates {
+            let Some((instrument, base_currency)) = self
+                .get_cached_instrument(&instrument_id.symbol.inner())
+                .and_then(|instrument| {
+                    wallet_report_base_currency(&instrument, quote_currency)
+                        .map(|base_currency| (instrument, base_currency))
+                })
+            else {
+                log::warn!(
+                    "Withholding flat position report for {instrument_id}: not covered by the wallet read"
+                );
+                continue;
+            };
+
+            if matches!(instrument, InstrumentAny::TokenizedAsset(_)) {
+                log::warn!(
+                    "Withholding flat position report for {instrument_id}: tokenized asset balances are not read"
+                );
+                continue;
+            }
+
+            candidates.push((
+                *instrument_id,
+                base_currency.code,
+                instrument.size_precision(),
+            ));
+        }
+
+        let candidate_bases: HashSet<Ustr> = candidates.iter().map(|(_, base, _)| *base).collect();
+        let mut rows_by_base: HashMap<Ustr, Vec<(&str, Decimal)>> = HashMap::new();
+
+        for (key, amount) in &balances_raw {
+            let Some(base) = covered_balance_base(key, &candidate_bases) else {
+                continue;
+            };
+            let amount = Decimal::from_str_exact(amount)
+                .with_context(|| format!("Balance: failed to parse '{amount}' for {key}"))?;
+            anyhow::ensure!(
+                amount >= Decimal::ZERO,
+                "Balance: negative balance '{amount}' for {key}"
+            );
+            rows_by_base
+                .entry(base)
+                .or_default()
+                .push((key.as_str(), amount));
+        }
+
+        let mut reports = self.spot_position_reports_from_balances(
+            &balances_raw,
+            account_id,
+            None,
+            quote_currency,
+            ts_init,
+        )?;
+
+        for (instrument_id, base, size_precision) in candidates {
+            let rows = rows_by_base.get(&base).map_or_default(Vec::as_slice);
+            let total: Decimal = rows.iter().map(|(_, amount)| *amount).sum();
+            let held = Quantity::from_decimal_dp(total, size_precision)?;
+
+            if !held.is_zero() {
+                if !reports
+                    .iter()
+                    .any(|report| report.instrument_id == instrument_id)
+                {
+                    let keys: Vec<&str> = rows
+                        .iter()
+                        .filter(|(_, amount)| !amount.is_zero())
+                        .map(|(key, _)| *key)
+                        .collect();
+                    log::warn!(
+                        "Withholding flat position report for {instrument_id}: {base} balance {held} held in {}",
+                        keys.join(", "),
+                    );
+                }
+                continue;
+            }
+
+            reports.push(PositionStatusReport::new(
+                account_id,
+                instrument_id,
+                PositionSide::Flat,
+                Quantity::zero(size_precision),
+                ts_init,
+                ts_init,
+                None,
+                None,
+                None,
+            ));
+        }
+
+        Ok(reports)
     }
 
     /// Returns whether a bulk position read covers `instrument_id`, so that an absent report is
@@ -2700,9 +2963,10 @@ impl KrakenSpotHttpClient {
 
     /// Generates SPOT position reports from wallet balances.
     ///
-    /// Kraken spot balances are simple totals (no borrowing concept).
-    /// Positive balances are reported as LONG positions.
-    /// Zero balances are reported as FLAT.
+    /// Kraken spot balances are simple totals (no borrowing concept). A requested instrument is
+    /// reported LONG for a positive balance and FLAT otherwise. The bulk read reports LONG for each
+    /// covered instrument whose balance is nonzero at its size precision and omits every other
+    /// instrument.
     async fn generate_spot_position_reports_from_wallet(
         &self,
         account_id: AccountId,
@@ -2711,9 +2975,26 @@ impl KrakenSpotHttpClient {
     ) -> anyhow::Result<Vec<PositionStatusReport>> {
         let balances_raw = self.inner.get_balance().await?;
         let ts_init = self.generate_ts_init();
+        self.spot_position_reports_from_balances(
+            &balances_raw,
+            account_id,
+            instrument_id,
+            quote_currency,
+            ts_init,
+        )
+    }
+
+    fn spot_position_reports_from_balances(
+        &self,
+        balances_raw: &BalanceResponse,
+        account_id: AccountId,
+        instrument_id: Option<InstrumentId>,
+        quote_currency: Ustr,
+        ts_init: UnixNanos,
+    ) -> anyhow::Result<Vec<PositionStatusReport>> {
         let mut wallet_by_coin: HashMap<Ustr, Decimal> = HashMap::new();
 
-        for (currency_code, amount_str) in &balances_raw {
+        for (currency_code, amount_str) in balances_raw {
             let balance = match Decimal::from_str_exact(amount_str) {
                 Ok(b) => b,
                 Err(_) => continue,
@@ -2822,6 +3103,7 @@ impl KrakenSpotHttpClient {
     /// - The order type or time in force is not supported.
     /// - The request fails.
     /// - The order is rejected.
+    /// - The response carries an invalid order ID.
     #[expect(clippy::too_many_arguments)]
     pub async fn submit_order(
         &self,
@@ -2875,7 +3157,12 @@ impl KrakenSpotHttpClient {
                     detail: "transaction ID was absent".to_string(),
                 })?;
 
-        Ok(VenueOrderId::new(venue_order_id))
+        parse_venue_order_id(venue_order_id, "spot submit response").map_err(|e| {
+            KrakenSubmitOrderError::InvalidOrderId {
+                detail: format!("{e:#}"),
+            }
+            .into()
+        })
     }
 
     /// Submits multiple orders to the Kraken Spot exchange.
@@ -2906,10 +3193,16 @@ impl KrakenSpotHttpClient {
         )>,
         account_type: AccountType,
     ) -> anyhow::Result<Vec<String>> {
-        Ok(self
-            .send_order_batches(orders, account_type)
-            .await
+        let mut results: Vec<Option<anyhow::Result<SpotBatchOrderResponse>>> =
+            (0..orders.len()).map(|_| None).collect();
+        self.send_order_batches(orders, account_type, |idx, result| {
+            results[idx] = Some(result);
+        })
+        .await;
+
+        Ok(results
             .into_iter()
+            .map(|result| result.unwrap_or_else(|| Err(KrakenBatchOrderError::NotAttempted.into())))
             .map(|result| match result {
                 Ok(order) if order.txid.is_some() => "placed".to_string(),
                 Ok(order) => order.error.unwrap_or_else(|| "Unknown error".to_string()),
@@ -2926,18 +3219,19 @@ impl KrakenSpotHttpClient {
             .collect())
     }
 
+    /// Sends `orders` as one request per pair, split at the venue's batch limit, one request after
+    /// another, and passes each order's result to `settle` with its index in `orders` once the
+    /// request carrying it returns, before the next request is sent.
+    ///
+    /// An order whose parameters cannot be built settles before any request. Once a request fails
+    /// without per-order results, its orders settle with that error and every later order settles
+    /// as not attempted without being sent.
     pub(crate) async fn send_order_batches(
         &self,
         orders: Vec<SpotBatchOrder>,
         account_type: AccountType,
-    ) -> Vec<anyhow::Result<SpotBatchOrderResponse>> {
-        let count = orders.len();
-        if count == 0 {
-            return Vec::new();
-        }
-
-        let mut results: Vec<Option<anyhow::Result<SpotBatchOrderResponse>>> =
-            (0..count).map(|_| None).collect();
+        mut settle: impl FnMut(usize, anyhow::Result<SpotBatchOrderResponse>),
+    ) {
         let mut grouped: AHashMap<Ustr, Vec<(usize, KrakenSpotAddOrderParams)>> = AHashMap::new();
 
         for (
@@ -2986,12 +3280,13 @@ impl KrakenSpotHttpClient {
                 Ok(params) => {
                     grouped.entry(params.pair).or_default().push((idx, params));
                 }
-                Err(e) => {
-                    results[idx] = Some(Err(KrakenBatchOrderError::Validation {
+                Err(e) => settle(
+                    idx,
+                    Err(KrakenBatchOrderError::Validation {
                         reason: e.to_string(),
                     }
-                    .into()));
-                }
+                    .into()),
+                ),
             }
         }
 
@@ -3031,43 +3326,44 @@ impl KrakenSpotHttpClient {
                 // positional correlation unambiguous.
                 Ok(response) if response.orders.len() == batch.len() => {
                     for ((idx, _), order) in batch.iter().zip(response.orders) {
-                        results[*idx] = Some(Ok(order));
+                        settle(*idx, Ok(order));
                     }
                 }
                 Ok(response) => {
                     for (idx, _) in batch {
-                        results[*idx] = Some(Err(KrakenBatchOrderError::ResponseCount {
-                            expected: batch.len(),
-                            actual: response.orders.len(),
-                        }
-                        .into()));
+                        settle(
+                            *idx,
+                            Err(KrakenBatchOrderError::ResponseCount {
+                                expected: batch.len(),
+                                actual: response.orders.len(),
+                            }
+                            .into()),
+                        );
                     }
                 }
                 Err(e) => {
                     for (idx, _) in batch {
-                        results[*idx] = Some(Err(anyhow::Error::new(e.clone())));
+                        settle(*idx, Err(anyhow::Error::new(e.clone())));
                     }
 
                     for later_batch in &batches[batch_index + 1..] {
                         for (idx, _) in later_batch {
-                            results[*idx] = Some(Err(KrakenBatchOrderError::NotAttempted.into()));
+                            settle(*idx, Err(KrakenBatchOrderError::NotAttempted.into()));
                         }
                     }
                     break;
                 }
             }
         }
-
-        results
-            .into_iter()
-            .map(|result| result.unwrap_or_else(|| Err(KrakenBatchOrderError::NotAttempted.into())))
-            .collect()
     }
 
     /// Modifies an existing order on the Kraken Spot exchange using atomic amend.
     ///
-    /// Uses the AmendOrder endpoint which modifies the order in-place,
+    /// Uses the `AmendOrder` endpoint which modifies the order in-place,
     /// keeping the same order ID and queue position.
+    ///
+    /// Returns the supplied `venue_order_id` as `Some`, or `None` when amending
+    /// by `client_order_id` alone.
     ///
     /// # Errors
     ///
@@ -3083,7 +3379,7 @@ impl KrakenSpotHttpClient {
         quantity: Option<Quantity>,
         price: Option<Price>,
         trigger_price: Option<Price>,
-    ) -> anyhow::Result<VenueOrderId> {
+    ) -> anyhow::Result<Option<VenueOrderId>> {
         let _ = self
             .get_cached_instrument(&instrument_id.symbol.inner())
             .ok_or_else(|| InstrumentLookupError::not_found(instrument_id))?;
@@ -3120,10 +3416,8 @@ impl KrakenSpotHttpClient {
 
         let _response = self.inner.amend_order(&params).await?;
 
-        // AmendOrder modifies in-place, so the order keeps its original ID
-        let order_id = venue_order_id.ok_or(KrakenModifyOrderError::MissingOrderId)?;
-
-        Ok(order_id)
+        // AmendOrder modifies in-place, so the order keeps its original ID if provided
+        Ok(venue_order_id)
     }
 
     /// Cancels an order on the Kraken Spot exchange.
@@ -3132,7 +3426,7 @@ impl KrakenSpotHttpClient {
     ///
     /// Returns an error if:
     /// - Credentials are missing.
-    /// - Neither client_order_id nor venue_order_id is provided.
+    /// - Neither `client_order_id` nor `venue_order_id` is provided.
     /// - The request fails.
     /// - The order cancellation is rejected.
     pub async fn cancel_order(
@@ -3483,6 +3777,28 @@ fn wallet_report_base_currency(
     instrument.base_currency()
 }
 
+/// Returns the covered base currency that a `Balance` row counts toward, or `None`.
+///
+/// The whole key matches first, so a dotted code such as `BRK.Bx` stays whole. Otherwise a dotted
+/// key counts toward the code before its last dot, as is or with trailing digits stripped, so
+/// `XBT.F`, `L3.F`, `DOT28.S` and `EUR.HOLD` count toward `BTC`, `L3`, `DOT` and `EUR`.
+fn covered_balance_base(key: &str, covered_bases: &HashSet<Ustr>) -> Option<Ustr> {
+    let whole = Ustr::from(normalize_currency_code(key));
+    if covered_bases.contains(&whole) {
+        return Some(whole);
+    }
+
+    let (code, _) = key.rsplit_once('.')?;
+    let base = Ustr::from(normalize_currency_code(code));
+    if covered_bases.contains(&base) {
+        return Some(base);
+    }
+
+    let stripped = code.trim_end_matches(|c: char| c.is_ascii_digit());
+    let base = Ustr::from(normalize_currency_code(stripped));
+    covered_bases.contains(&base).then_some(base)
+}
+
 /// Parses an optional `BalanceEx` credit amount, treating an absent field as zero.
 ///
 /// Kraken only includes `credit` and `credit_used` for accounts holding a credit line, so their
@@ -3533,13 +3849,53 @@ fn compute_time_in_force(
 
 #[cfg(test)]
 mod tests {
-    use std::{sync::Arc, time::Duration};
+    use std::{
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
+        time::Duration,
+    };
 
+    use axum::{Router, http::header, routing::post};
     use nautilus_model::instruments::CurrencyPair;
     use nautilus_testkit::http::assert_http_redirect_rejected;
     use rstest::rstest;
 
     use super::*;
+
+    #[rstest]
+    fn test_cache_instrument_keeps_previous_tokenized_pair_name() {
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../test_data/http_asset_pairs_tokenized.json"
+        ))
+        .unwrap();
+        let definition: AssetPairInfo =
+            serde_json::from_value(fixture["result"]["AAPLxUSD"].clone()).unwrap();
+        let client = KrakenSpotHttpClient::default();
+        let legacy = parse_tokenized_instrument(
+            "AAPLSPVUSD",
+            &definition,
+            UnixNanos::from(1),
+            UnixNanos::from(1),
+        )
+        .unwrap();
+        let current = parse_tokenized_instrument(
+            "AAPLxUSD",
+            &definition,
+            UnixNanos::from(2),
+            UnixNanos::from(2),
+        )
+        .unwrap();
+
+        client.cache_instrument(legacy);
+        client.cache_instrument(current);
+
+        let resolved = client.get_instrument_by_raw_symbol("AAPLSPVUSD").unwrap();
+        assert_eq!(resolved.id(), InstrumentId::from("AAPLx/USD.KRAKEN"));
+        assert_eq!(resolved.raw_symbol().as_str(), "AAPLxUSD");
+        assert_eq!(resolved.ts_init(), UnixNanos::from(2));
+    }
 
     #[tokio::test]
     async fn test_authenticated_client_rejects_redirects() {
@@ -3732,7 +4088,7 @@ mod tests {
     #[case::gtd_limit_with_expire(
         true,
         TimeInForce::Gtd,
-        Some(1_704_067_200_000_000_000u64),
+        Some(1_704_067_200_000_000_000_u64),
         Some("GTD"),
         Some("1704067200")
     )]
@@ -3950,6 +4306,387 @@ mod tests {
         assert!(!other);
     }
 
+    /// A `Balance` row counts toward the covered base it names, in any spelling or suffix, and a
+    /// dotted base code stays whole when it is itself covered.
+    #[rstest]
+    #[case::legacy("XXBT", &["BTC"], Some("BTC"))]
+    #[case::standard("XBT", &["BTC"], Some("BTC"))]
+    #[case::suffixed("XBT.F", &["BTC"], Some("BTC"))]
+    #[case::legacy_suffixed("XXBT.F", &["BTC"], Some("BTC"))]
+    #[case::margin_suffix("XBT.M", &["BTC"], Some("BTC"))]
+    #[case::staked("DOT.S", &["DOT"], Some("DOT"))]
+    #[case::staked_term("DOT28.S", &["DOT"], Some("DOT"))]
+    #[case::staked_digit_code("ETH2.S", &["ETH"], Some("ETH"))]
+    #[case::staked_term_atom("ATOM21.S", &["ATOM"], Some("ATOM"))]
+    #[case::hold("EUR.HOLD", &["EUR"], Some("EUR"))]
+    #[case::hold_uncovered("EUR.HOLD", &["BTC"], None)]
+    #[case::bare_digit_code("ETH2", &["ETH"], None)]
+    #[case::bare_digit_code_luna("LUNA2", &["LUNA"], None)]
+    #[case::fee_credit("KFEE", &["BTC"], None)]
+    #[case::uncovered("XXBT", &["ETH"], None)]
+    #[case::digit_base_suffixed("L3.F", &["L3"], Some("L3"))]
+    #[case::digit_base_before_stripped("LUNA2.S", &["LUNA2", "LUNA"], Some("LUNA2"))]
+    #[case::digit_base_stripped("LUNA2.S", &["LUNA"], Some("LUNA"))]
+    #[case::dotted_base_whole("BRK.Bx", &["BRK.Bx", "BRK"], Some("BRK.Bx"))]
+    #[case::dotted_base_prefix("BRK.Bx", &["BRK"], Some("BRK"))]
+    fn test_covered_balance_base(
+        #[case] key: &str,
+        #[case] covered: &[&str],
+        #[case] expected: Option<&str>,
+    ) {
+        let covered_bases: HashSet<Ustr> = covered.iter().map(|code| Ustr::from(code)).collect();
+
+        assert_eq!(
+            covered_balance_base(key, &covered_bases),
+            expected.map(Ustr::from)
+        );
+    }
+
+    /// An order the venue placed, answered with a transaction ID the model cannot hold, returns the
+    /// typed error: an untyped one would read as a command never sent and reject a live order.
+    #[rstest]
+    #[tokio::test]
+    async fn test_submit_order_returns_a_typed_error_for_an_invalid_order_id() {
+        use axum::{Router, http::header, routing::any};
+
+        let body = include_str!("../../../test_data/http_add_order_spot.json")
+            .replace("OUF4EM-FRGI2-MQMWZD", "");
+        let app = Router::new().route(
+            "/0/private/AddOrder",
+            any(move || {
+                let body = body.clone();
+                async move { ([(header::CONTENT_TYPE, "application/json")], body) }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let client = KrakenSpotHttpClient::with_credentials(
+            "test".to_string(),
+            "c2VjcmV0".to_string(),
+            KrakenEnvironment::Live,
+            Some(format!("http://{addr}")),
+            10,
+            None,
+            None,
+            None,
+            None,
+            10,
+        )
+        .unwrap();
+        let instrument_id = cache_test_spot_instrument(&client);
+
+        let error = client
+            .submit_order(
+                AccountId::from("KRAKEN-001"),
+                instrument_id,
+                ClientOrderId::from("O-SUBMIT"),
+                OrderSide::Buy,
+                OrderType::Limit,
+                Quantity::from("0.00100000"),
+                TimeInForce::Gtc,
+                None,
+                Some(Price::from("50000.0")),
+                None,
+                None,
+                None,
+                None,
+                false,
+                false,
+                false,
+                None,
+                None,
+                AccountType::Cash,
+            )
+            .await
+            .unwrap_err();
+
+        assert!(
+            matches!(
+                error.downcast_ref::<KrakenSubmitOrderError>(),
+                Some(KrakenSubmitOrderError::InvalidOrderId { detail })
+                    if detail.starts_with("Invalid order_id '' in Kraken spot submit response")
+            ),
+            "{error:#}"
+        );
+    }
+
+    /// A spot command that can change venue state, with the endpoint it writes to.
+    #[derive(Clone, Copy, Debug)]
+    enum StateChangingSpotCommand {
+        CancelOrder,
+        CancelAll,
+        EditOrder,
+    }
+
+    impl StateChangingSpotCommand {
+        fn endpoint(self) -> &'static str {
+            match self {
+                Self::CancelOrder => "/0/private/CancelOrder",
+                Self::CancelAll => "/0/private/CancelAll",
+                Self::EditOrder => "/0/private/EditOrder",
+            }
+        }
+
+        async fn send(
+            self,
+            client: &KrakenSpotRawHttpClient,
+        ) -> anyhow::Result<(), KrakenHttpError> {
+            match self {
+                Self::CancelOrder => {
+                    let params = KrakenSpotCancelOrderParamsBuilder::default()
+                        .txid("V-001".to_string())
+                        .build()
+                        .expect("cancel params should build");
+                    client.cancel_order(&params).await.map(|_| ())
+                }
+                Self::CancelAll => client.cancel_all_orders().await.map(|_| ()),
+                Self::EditOrder => {
+                    let params = KrakenSpotEditOrderParamsBuilder::default()
+                        .pair(Ustr::from("XXBTZUSD"))
+                        .txid("V-001".to_string())
+                        .volume("0.00100000".to_string())
+                        .build()
+                        .expect("edit params should build");
+                    client.edit_order(&params).await.map(|_| ())
+                }
+            }
+        }
+    }
+
+    /// A retryable transport failure as the mock venue presents it.
+    #[derive(Clone, Copy, Debug)]
+    enum RetryableTransportFailure {
+        /// Accepted connections are dropped before any response, failing at the transport layer.
+        DroppedConnection,
+        /// HTTP 429, which the client classifies as a retryable network error.
+        Http429,
+        /// HTTP 500, which the client classifies as a retryable network error.
+        Http500,
+        /// HTTP 200 carrying a rate-limit error array, Kraken's other retryable class.
+        ApiRateLimit,
+    }
+
+    /// Serves `endpoint` with the given failure and counts the requests that reach it.
+    async fn spawn_failing_spot_mock(
+        endpoint: &'static str,
+        failure: RetryableTransportFailure,
+    ) -> (String, Arc<AtomicUsize>) {
+        use axum::{Router, http::StatusCode, routing::post};
+
+        let request_count = Arc::new(AtomicUsize::new(0));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        match failure {
+            RetryableTransportFailure::DroppedConnection => {
+                let handler_count = request_count.clone();
+
+                tokio::spawn(async move {
+                    loop {
+                        match listener.accept().await {
+                            Ok((socket, _)) => {
+                                handler_count.fetch_add(1, Ordering::Relaxed);
+                                drop(socket);
+                            }
+                            Err(_) => return,
+                        }
+                    }
+                });
+            }
+            RetryableTransportFailure::ApiRateLimit => {
+                let handler_count = request_count.clone();
+                let router = Router::new().route(
+                    endpoint,
+                    post(move || {
+                        let handler_count = handler_count.clone();
+
+                        async move {
+                            use axum::response::IntoResponse;
+
+                            handler_count.fetch_add(1, Ordering::Relaxed);
+
+                            (
+                                [(axum::http::header::CONTENT_TYPE, "application/json")],
+                                r#"{"error":["EAPI:Rate limit exceeded"],"result":null}"#,
+                            )
+                                .into_response()
+                        }
+                    }),
+                );
+
+                tokio::spawn(async move {
+                    axum::serve(listener, router).await.unwrap();
+                });
+            }
+            RetryableTransportFailure::Http429 | RetryableTransportFailure::Http500 => {
+                let status = match failure {
+                    RetryableTransportFailure::Http429 => StatusCode::TOO_MANY_REQUESTS,
+                    RetryableTransportFailure::Http500 => StatusCode::INTERNAL_SERVER_ERROR,
+                    RetryableTransportFailure::DroppedConnection
+                    | RetryableTransportFailure::ApiRateLimit => unreachable!(),
+                };
+
+                let handler_count = request_count.clone();
+                let router = Router::new().route(
+                    endpoint,
+                    post(move || {
+                        let handler_count = handler_count.clone();
+                        async move {
+                            handler_count.fetch_add(1, Ordering::Relaxed);
+                            status
+                        }
+                    }),
+                );
+
+                tokio::spawn(async move {
+                    axum::serve(listener, router).await.unwrap();
+                });
+            }
+        }
+
+        (format!("http://{addr}"), request_count)
+    }
+
+    /// Builds a client with retries enabled (three retries, millisecond backoff) so send-once
+    /// behavior comes from the command's transport, not from the retry configuration.
+    fn retry_enabled_spot_client(base_url: String) -> KrakenSpotRawHttpClient {
+        KrakenSpotRawHttpClient::with_credentials(
+            "test".to_string(),
+            "c2VjcmV0".to_string(),
+            KrakenEnvironment::Live,
+            Some(base_url),
+            10,
+            Some(3),
+            Some(1),
+            Some(2),
+            None,
+            100,
+        )
+        .unwrap()
+    }
+
+    /// A spot command that can change venue state reaches the venue exactly once on a retryable
+    /// failure: a retransmitted cancel or edit may act on venue state twice.
+    #[rstest]
+    #[case::cancel_order_dropped_connection(
+        StateChangingSpotCommand::CancelOrder,
+        RetryableTransportFailure::DroppedConnection
+    )]
+    #[case::cancel_order_http_429(
+        StateChangingSpotCommand::CancelOrder,
+        RetryableTransportFailure::Http429
+    )]
+    #[case::cancel_order_http_500(
+        StateChangingSpotCommand::CancelOrder,
+        RetryableTransportFailure::Http500
+    )]
+    #[case::cancel_order_api_rate_limit(
+        StateChangingSpotCommand::CancelOrder,
+        RetryableTransportFailure::ApiRateLimit
+    )]
+    #[case::cancel_all_dropped_connection(
+        StateChangingSpotCommand::CancelAll,
+        RetryableTransportFailure::DroppedConnection
+    )]
+    #[case::cancel_all_http_429(
+        StateChangingSpotCommand::CancelAll,
+        RetryableTransportFailure::Http429
+    )]
+    #[case::cancel_all_http_500(
+        StateChangingSpotCommand::CancelAll,
+        RetryableTransportFailure::Http500
+    )]
+    #[case::cancel_all_api_rate_limit(
+        StateChangingSpotCommand::CancelAll,
+        RetryableTransportFailure::ApiRateLimit
+    )]
+    #[case::edit_order_dropped_connection(
+        StateChangingSpotCommand::EditOrder,
+        RetryableTransportFailure::DroppedConnection
+    )]
+    #[case::edit_order_http_429(
+        StateChangingSpotCommand::EditOrder,
+        RetryableTransportFailure::Http429
+    )]
+    #[case::edit_order_http_500(
+        StateChangingSpotCommand::EditOrder,
+        RetryableTransportFailure::Http500
+    )]
+    #[case::edit_order_api_rate_limit(
+        StateChangingSpotCommand::EditOrder,
+        RetryableTransportFailure::ApiRateLimit
+    )]
+    #[tokio::test]
+    async fn test_state_changing_spot_command_sends_once_on_retryable_failure(
+        #[case] command: StateChangingSpotCommand,
+        #[case] failure: RetryableTransportFailure,
+    ) {
+        let (base_url, request_count) = spawn_failing_spot_mock(command.endpoint(), failure).await;
+        let client = retry_enabled_spot_client(base_url);
+
+        let result = command.send(&client).await;
+
+        // The failing attempt must be retryable-class, so the single request count below
+        // proves the command's transport is send-once rather than the failure being final.
+        assert!(
+            result.as_ref().is_err_and(kraken_http_should_retry),
+            "{command:?} on {failure:?} must fail retryably, received {result:?}"
+        );
+        assert_eq!(
+            request_count.load(Ordering::Relaxed),
+            1,
+            "{command:?} on {failure:?} must reach the venue exactly once"
+        );
+    }
+
+    /// Reads keep the retrying transport: a transient HTTP 500 is retried and then succeeds.
+    #[tokio::test]
+    async fn test_spot_read_request_still_retries_transient_failure() {
+        use axum::{
+            Router,
+            http::{StatusCode, header},
+            routing::any,
+        };
+
+        let request_count = Arc::new(AtomicUsize::new(0));
+        let handler_count = request_count.clone();
+        let body = include_str!("../../../test_data/http_server_time.json").to_string();
+
+        let router = Router::new().route(
+            "/0/public/Time",
+            any(move || {
+                let handler_count = handler_count.clone();
+                let body = body.clone();
+                async move {
+                    use axum::response::IntoResponse;
+
+                    if handler_count.fetch_add(1, Ordering::Relaxed) == 0 {
+                        StatusCode::INTERNAL_SERVER_ERROR.into_response()
+                    } else {
+                        ([(header::CONTENT_TYPE, "application/json")], body).into_response()
+                    }
+                }
+            }),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, router).await.unwrap();
+        });
+
+        let client = retry_enabled_spot_client(format!("http://{addr}"));
+
+        let server_time = client.get_server_time().await.unwrap();
+
+        assert_eq!(request_count.load(Ordering::Relaxed), 2);
+        assert_eq!(server_time.unixtime, 1_762_820_224);
+        assert_eq!(server_time.rfc1123, "Tue, 11 Nov 25 00:17:04 +0000");
+    }
+
     fn cache_test_spot_instrument(client: &KrakenSpotHttpClient) -> InstrumentId {
         let instrument_id = InstrumentId::from("XBT/USD.KRAKEN");
 
@@ -3978,10 +4715,22 @@ mod tests {
         leverage_sell: &[i32],
     ) -> InstrumentId {
         let instrument_id = cache_test_spot_instrument(client);
-        let raw_symbol = Ustr::from("XBTUSD");
-        client.leverage_tiers_cache.rcu(|m| {
-            m.insert(raw_symbol, (leverage_buy.to_vec(), leverage_sell.to_vec()));
-        });
+
+        let InstrumentAny::CurrencyPair(mut instrument) = client
+            .get_cached_instrument(&instrument_id.symbol.inner())
+            .unwrap()
+        else {
+            panic!("expected currency pair");
+        };
+
+        instrument.info = Some(Params::new(
+            [(
+                KRAKEN_LEVERAGE_TIERS_KEY.to_owned(),
+                serde_json::json!([leverage_buy, leverage_sell]),
+            )]
+            .into(),
+        ));
+        client.cache_instrument(instrument.into());
         instrument_id
     }
 
@@ -4217,6 +4966,85 @@ mod tests {
         assert!(
             err.to_string().contains("Leverage tiers not loaded"),
             "expected cache-miss rejection: {err}"
+        );
+    }
+
+    #[rstest]
+    #[case::venue_id(None, Some(VenueOrderId::from("V-ORDER-001")))]
+    #[case::client_id(Some(ClientOrderId::new("C-ORDER-001")), None)]
+    #[tokio::test]
+    async fn test_modify_order_returns_supplied_venue_id(
+        #[case] client_order_id: Option<ClientOrderId>,
+        #[case] venue_order_id: Option<VenueOrderId>,
+    ) {
+        let app = Router::new().route(
+            "/0/private/AmendOrder",
+            post(|| async {
+                (
+                    [(header::CONTENT_TYPE, "application/json")],
+                    include_str!("../../../test_data/http_amend_order_spot.json"),
+                )
+            }),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let client = KrakenSpotHttpClient::with_credentials(
+            "test".to_string(),
+            "c2VjcmV0".to_string(),
+            KrakenEnvironment::Live,
+            Some(format!("http://{addr}")),
+            10,
+            None,
+            None,
+            None,
+            None,
+            10,
+        )
+        .unwrap();
+        let instrument_id = cache_test_spot_instrument(&client);
+
+        let result = client
+            .modify_order(
+                instrument_id,
+                client_order_id,
+                venue_order_id,
+                Some(Quantity::from("0.02")),
+                Some(Price::from("51000.0")),
+                None,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(result, venue_order_id);
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn test_modify_order_without_ids_fails() {
+        let client = KrakenSpotHttpClient::default();
+        let instrument_id = cache_test_spot_instrument(&client);
+
+        let err = client
+            .modify_order(
+                instrument_id,
+                None,
+                None,
+                Some(Quantity::from("0.02")),
+                Some(Price::from("51000.0")),
+                None,
+            )
+            .await
+            .unwrap_err();
+
+        assert!(
+            err.to_string()
+                .contains("Either client_order_id or venue_order_id must be provided"),
+            "expected missing ID rejection: {err}"
         );
     }
 }

@@ -24,6 +24,9 @@ use crate::{
     types::{AccountBalance, Currency, MarginBalance, balance::WalletAccountBalances},
 };
 
+/// The `AccountState.info` key which marks a complete balance snapshot.
+pub const BALANCES_SNAPSHOT_COMPLETE_INFO_KEY: &str = "balances_snapshot_complete";
+
 /// Represents an event which includes information on the state of the account.
 ///
 /// The optional `info` bag carries venue-specific account data that does not map
@@ -31,7 +34,7 @@ use crate::{
 /// available balance, or an account summary, so consumers can read the venue
 /// context that accompanied a given snapshot.
 #[repr(C)]
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(module = "nautilus_trader.model", from_py_object)
@@ -80,6 +83,7 @@ impl Serialize for AccountState {
         } else {
             state.serialize_field("balances", &self.balances)?;
         }
+
         state.serialize_field("margins", &self.margins)?;
         state.serialize_field("is_reported", &self.is_reported)?;
         state.serialize_field("event_id", &self.event_id)?;
@@ -88,6 +92,7 @@ impl Serialize for AccountState {
         if let Some(info) = &self.info {
             state.serialize_field("info", info)?;
         }
+
         state.end()
     }
 }
@@ -126,6 +131,16 @@ impl AccountState {
     pub fn with_info(mut self, info: Option<Params>) -> Self {
         self.info = info;
         self
+    }
+
+    /// Returns the currencies this account state references: those of its balances and margins, and
+    /// its base currency.
+    pub fn currencies(&self) -> impl Iterator<Item = Currency> + '_ {
+        self.balances
+            .iter()
+            .map(|balance| balance.currency)
+            .chain(self.margins.iter().map(|margin| margin.currency))
+            .chain(self.base_currency)
     }
 
     /// Returns `true` if this account state has the same balances and margins as another.
@@ -301,11 +316,13 @@ mod tests {
         let mut state2 = cash_account_state();
         // Create a different balance with same currency
         let usd = Currency::USD();
+
         let different_balance = AccountBalance::new(
             Money::new(2_000_000.0, usd),
             Money::new(50000.0, usd),
             Money::new(1_950_000.0, usd),
         );
+
         state2.balances = vec![different_balance];
         assert!(!state1.has_same_balances_and_margins(&state2));
     }
@@ -316,11 +333,13 @@ mod tests {
         let mut state2 = cash_account_state();
         // Create a balance with different currency
         let eur = Currency::EUR();
+
         let different_balance = AccountBalance::new(
             Money::new(1_525_000.0, eur),
             Money::new(25000.0, eur),
             Money::new(1_500_000.0, eur),
         );
+
         state2.balances = vec![different_balance];
         assert!(!state1.has_same_balances_and_margins(&state2));
     }
@@ -331,11 +350,13 @@ mod tests {
         let mut state2 = cash_account_state();
         // Add an additional balance to state2
         let eur = Currency::EUR();
+
         let additional_balance = AccountBalance::new(
             Money::new(1_000_000.0, eur),
             Money::new(0.0, eur),
             Money::new(1_000_000.0, eur),
         );
+
         state2.balances.push(additional_balance);
         assert!(!state1.has_same_balances_and_margins(&state2));
     }
@@ -347,11 +368,13 @@ mod tests {
         // Create a different margin with same instrument_id
         let usd = Currency::USD();
         let instrument_id = InstrumentId::from("BTCUSDT.COINBASE");
+
         let different_margin = MarginBalance::new(
             Money::new(10000.0, usd),
             Money::new(40000.0, usd),
             Some(instrument_id),
         );
+
         state2.margins = vec![different_margin];
         assert!(!state1.has_same_balances_and_margins(&state2));
     }
@@ -363,11 +386,13 @@ mod tests {
         // Create a margin with different instrument_id
         let usd = Currency::USD();
         let different_instrument_id = InstrumentId::from("ETHUSDT.BINANCE");
+
         let different_margin = MarginBalance::new(
             Money::new(5000.0, usd),
             Money::new(20000.0, usd),
             Some(different_instrument_id),
         );
+
         state2.margins = vec![different_margin];
         assert!(!state1.has_same_balances_and_margins(&state2));
     }
@@ -379,11 +404,13 @@ mod tests {
         // Add an additional margin to state2
         let usd = Currency::USD();
         let additional_instrument_id = InstrumentId::from("ETHUSDT.BINANCE");
+
         let additional_margin = MarginBalance::new(
             Money::new(3000.0, usd),
             Money::new(15000.0, usd),
             Some(additional_instrument_id),
         );
+
         state2.margins.push(additional_margin);
         assert!(!state1.has_same_balances_and_margins(&state2));
     }
@@ -565,6 +592,7 @@ mod tests {
             UnixNanos::from(456),
             Some(Currency::USD()),
         );
+
         let json = serde_json::to_value(&state).unwrap();
         let restored: AccountState = serde_json::from_value(json.clone()).unwrap();
         let msgpack = rmp_serde::to_vec_named(&state).unwrap();
@@ -593,6 +621,7 @@ mod tests {
     ) {
         let currency = Currency::USD();
         let total = Money::from("10.25 USD");
+
         let state = AccountState::new(
             AccountId::new("SERDE-001"),
             account_type,
@@ -626,6 +655,7 @@ mod tests {
     fn test_wallet_account_state_rejects_unaligned_raw_balance() {
         let currency = Currency::USD();
         let total = Money::from_raw(1, currency);
+
         let state = AccountState::new(
             AccountId::new("WALLET-SERDE-INVALID"),
             AccountType::Wallet,
@@ -652,6 +682,7 @@ mod tests {
     fn test_wallet_account_state_rejects_inconsistent_exact_balance() {
         let currency = Currency::USD();
         let total = Money::from("10.25 USD");
+
         let state = AccountState::new(
             AccountId::new("WALLET-SERDE-CORRUPT"),
             AccountType::Wallet,
@@ -663,6 +694,7 @@ mod tests {
             UnixNanos::from(2),
             None,
         );
+
         let mut value = serde_json::to_value(&state).expect("serialize account state");
         value["balances"][0]["free_minor"] = json!("999");
 
@@ -682,12 +714,14 @@ mod tests {
             Currency::new("ENG729D", 6, 0, "Balance token", CurrencyType::Crypto);
         let money_currency = Currency::new("ENG729D", 8, 0, "Money token", CurrencyType::Crypto);
         let total = Money::from_mantissa_exponent(123_456_789, -8, money_currency);
+
         let balance = AccountBalance {
             currency: balance_currency,
             total,
             locked: Money::zero(money_currency),
             free: total,
         };
+
         let state = AccountState::new(
             AccountId::new("WALLET-SERDE-IDENTITY"),
             AccountType::Wallet,
@@ -727,6 +761,7 @@ mod tests {
             let expected = wallet_serde_balances();
 
             assert_eq!(restored.balances.len(), expected.len());
+
             for (restored, expected) in restored.balances.iter().zip(&expected) {
                 assert_eq!(restored.total.raw(), expected.total.raw());
                 assert_eq!(restored.locked.raw(), expected.locked.raw());
@@ -736,6 +771,7 @@ mod tests {
                 assert_currency_identity(restored.locked.currency, expected.locked.currency);
                 assert_currency_identity(restored.free.currency, expected.free.currency);
             }
+
             assert!(Currency::try_from_str("ENG729A").is_none());
             assert!(Currency::try_from_str("ENG729B").is_none());
             println!("{SUCCESS_SENTINEL}");
@@ -749,7 +785,9 @@ mod tests {
             "Producer registered token",
             CurrencyType::Crypto,
         );
+
         Currency::register(producer_currency, false).expect("register producer-only currency");
+
         let state = AccountState::new(
             AccountId::new("WALLET-SERDE-001"),
             AccountType::Wallet,
@@ -761,6 +799,7 @@ mod tests {
             UnixNanos::from(2),
             None,
         );
+
         let payload = serde_json::to_string(&state).expect("serialize wallet account state");
 
         let output = Command::new(std::env::current_exe().expect("current test executable"))
@@ -786,6 +825,7 @@ mod tests {
     #[cfg(feature = "defi")]
     fn wallet_serde_balances() -> Vec<AccountBalance> {
         let eth = Currency::new("ETH", 18, 0, "Ethereum", CurrencyType::Crypto);
+
         let registered = Currency::new(
             "ENG729A",
             6,
@@ -793,6 +833,7 @@ mod tests {
             "Producer registered token",
             CurrencyType::Crypto,
         );
+
         let unregistered =
             Currency::new("ENG729B", 8, 0, "Unregistered token", CurrencyType::Crypto);
         let eth_total = Money::from_raw(1_234_567_890_123_456_789, eth);
@@ -820,10 +861,12 @@ mod tests {
         let base = account_state_with_info();
         let mut other_info = IndexMap::new();
         other_info.insert("different".to_string(), json!(1_u64));
+
         let other = AccountState {
             info: Some(Params::new(other_info)),
             ..base.clone()
         };
+
         assert_eq!(base, other);
     }
 }

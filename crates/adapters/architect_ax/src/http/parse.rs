@@ -20,9 +20,13 @@ use std::collections::HashMap;
 use anyhow::Context;
 use indexmap::IndexMap;
 use jiff::tz::Offset;
-use nautilus_core::{Params, UUID4, datetime::datetime_to_unix_nanos, nanos::UnixNanos};
+use nautilus_core::{
+    Params, UUID4,
+    datetime::{datetime_to_unix_nanos, try_datetime_to_unix_nanos},
+    nanos::UnixNanos,
+};
 use nautilus_model::{
-    data::{Bar, BarSpecification, BarType, FundingRateUpdate, TradeTick},
+    data::{Bar, BarSpecification, BarType, FundingRateUpdate, IndexPriceUpdate, TradeTick},
     enums::{
         AccountType, AggregationSource, AggressorSide, AssetClass, AvgPxReconciliation,
         BarAggregation, CurrencyType, LiquiditySide, OrderSide, OrderStatus, OrderType,
@@ -40,7 +44,7 @@ use ustr::Ustr;
 
 use super::models::{
     AxBalancesResponse, AxCandle, AxFill, AxFundingRate, AxInstrument, AxOpenOrder, AxOrderDetail,
-    AxOrderRejectReason, AxPosition, AxRestTrade, AxRiskSnapshot,
+    AxOrderRejectReason, AxPosition, AxRestTrade, AxRiskSnapshot, AxUnderlyingPrice,
 };
 use crate::common::{
     consts::{AX_FILL_ORDER_PREFIX, AX_VENUE},
@@ -130,6 +134,27 @@ pub fn parse_bar(
 
     Bar::new_checked(bar_type, open, high, low, close, volume, ts_event, ts_init)
         .context("Failed to construct Bar from Ax candle")
+}
+
+/// Parses an Ax underlying price into a Nautilus [`IndexPriceUpdate`].
+///
+/// # Errors
+///
+/// Returns an error if the timestamp is invalid or the price cannot be represented at the
+/// instrument's price precision.
+pub fn parse_index_price(
+    ax_price: &AxUnderlyingPrice,
+    instrument: &InstrumentAny,
+    ts_init: UnixNanos,
+) -> anyhow::Result<IndexPriceUpdate> {
+    let value = Price::from_decimal_dp(ax_price.price, instrument.price_precision())?;
+    let ts_event = try_datetime_to_unix_nanos(ax_price.timestamp)?;
+    Ok(IndexPriceUpdate::new(
+        instrument.id(),
+        value,
+        ts_event,
+        ts_init,
+    ))
 }
 
 /// Parses an Ax funding rate into a Nautilus [`FundingRateUpdate`].
@@ -446,17 +471,15 @@ pub fn parse_account_state(
         balances.push(AccountBalance::new(zero_money, zero_money, zero_money));
     }
 
-    let margins = risk
-        .map(|risk| {
-            vec![MarginBalance::new(
-                Money::from_decimal(risk.initial_margin_required_total, Currency::USD())
-                    .unwrap_or_else(|_| Money::zero(Currency::USD())),
-                Money::from_decimal(risk.maintenance_margin_required, Currency::USD())
-                    .unwrap_or_else(|_| Money::zero(Currency::USD())),
-                None,
-            )]
-        })
-        .unwrap_or_default();
+    let margins = risk.map_or_default(|risk| {
+        vec![MarginBalance::new(
+            Money::from_decimal(risk.initial_margin_required_total, Currency::USD())
+                .unwrap_or_else(|_| Money::zero(Currency::USD())),
+            Money::from_decimal(risk.maintenance_margin_required, Currency::USD())
+                .unwrap_or_else(|_| Money::zero(Currency::USD())),
+            None,
+        )]
+    });
 
     Ok(AccountState::new(
         account_id,
@@ -766,7 +789,7 @@ pub fn parse_fill_report(
                 fill.trade_id,
                 fill.timestamp
             );
-            UnixNanos::from(0u64)
+            UnixNanos::from(0_u64)
         }
     };
 
@@ -832,12 +855,7 @@ pub fn parse_position_status_report(
 
     let avg_px_open = if position.signed_quantity != 0 {
         let qty_dec = Decimal::from(position.signed_quantity);
-        Some(
-            position
-                .signed_cost_basis
-                .unwrap_or(position.signed_notional)
-                / qty_dec,
-        )
+        Some(position.signed_cost_basis / qty_dec)
     } else {
         None
     };
@@ -850,7 +868,7 @@ pub fn parse_position_status_report(
                 position.symbol,
                 position.timestamp
             );
-            UnixNanos::from(0u64)
+            UnixNanos::from(0_u64)
         }
     };
 
@@ -899,6 +917,7 @@ pub fn parse_trade_tick(
 
 #[cfg(test)]
 mod tests {
+    use ahash::AHashMap;
     use jiff::Timestamp;
     use nautilus_core::nanos::UnixNanos;
     use nautilus_model::enums::OrderStatus;
@@ -908,7 +927,7 @@ mod tests {
 
     use super::*;
     use crate::{
-        common::enums::{AxCategory, AxInstrumentState, AxOrderSide, AxOrderStatus, AxTimeInForce},
+        common::enums::{AxCategory, AxOrderSide, AxOrderStatus, AxTimeInForce},
         http::models::{
             AxBalance, AxBalancesResponse, AxFundingRatesResponse, AxInstrumentsResponse,
             AxOpenOrder, AxOrderDetail, AxOrderRejectReason,
@@ -918,7 +937,7 @@ mod tests {
     fn create_eurusd_instrument() -> AxInstrument {
         AxInstrument {
             price_scale: None,
-            additional_product_specs: Default::default(),
+            additional_product_specs: None,
             delisted_at: None,
             is_closing: false,
             estimated_funding_supported: false,
@@ -928,7 +947,6 @@ mod tests {
             trading_schedule: None,
             symbol: Ustr::from("EURUSD-PERP"),
             product: Some(Ustr::from("EURUSD")),
-            state: AxInstrumentState::Open,
             multiplier: dec!(1),
             minimum_order_size: dec!(100),
             tick_size: dec!(0.0001),
@@ -956,7 +974,7 @@ mod tests {
     fn create_nvda_instrument() -> AxInstrument {
         AxInstrument {
             price_scale: None,
-            additional_product_specs: Default::default(),
+            additional_product_specs: None,
             delisted_at: None,
             is_closing: false,
             estimated_funding_supported: false,
@@ -966,7 +984,6 @@ mod tests {
             trading_schedule: None,
             symbol: Ustr::from("NVDA-PERP"),
             product: Some(Ustr::from("NVDA")),
-            state: AxInstrumentState::Open,
             multiplier: dec!(1),
             minimum_order_size: dec!(1),
             tick_size: dec!(0.01),
@@ -996,7 +1013,7 @@ mod tests {
     fn create_xau_instrument() -> AxInstrument {
         AxInstrument {
             price_scale: None,
-            additional_product_specs: Default::default(),
+            additional_product_specs: None,
             delisted_at: None,
             is_closing: false,
             estimated_funding_supported: false,
@@ -1006,7 +1023,6 @@ mod tests {
             trading_schedule: None,
             symbol: Ustr::from("XAU-PERP"),
             product: Some(Ustr::from("XAU")),
-            state: AxInstrumentState::Open,
             multiplier: dec!(1),
             minimum_order_size: dec!(1),
             tick_size: dec!(0.1),
@@ -1047,18 +1063,6 @@ mod tests {
             account_id: Ustr::from("account-1"),
             realized_pnl: None,
         }
-    }
-
-    #[rstest]
-    fn test_decimal_to_price() {
-        let price = decimal_to_price(dec!(100.50), "test_field").unwrap();
-        assert_eq!(price.as_f64(), 100.50);
-    }
-
-    #[rstest]
-    fn test_decimal_to_quantity() {
-        let qty = decimal_to_quantity(dec!(1.5), "test_field").unwrap();
-        assert_eq!(qty.as_f64(), 1.5);
     }
 
     #[rstest]
@@ -1292,7 +1296,7 @@ mod tests {
             maintenance_margin_available: dec!(99000.75),
             maintenance_margin_required: dec!(3500.00),
             unrealized_pnl: dec!(2500.25),
-            per_symbol: Default::default(),
+            per_symbol: AHashMap::new(),
         }
     }
 
@@ -1625,7 +1629,12 @@ mod tests {
     }
 
     #[rstest]
-    fn test_parse_fill_report_rejects_missing_identity() {
+    #[case::missing_classification(None, None)]
+    #[case::regular_fill(Some(false), Some(false))]
+    fn test_parse_fill_report_rejects_missing_order_id(
+        #[case] is_block_trade: Option<bool>,
+        #[case] is_final_settlement: Option<bool>,
+    ) {
         let instrument = parse_instrument(
             &create_eurusd_instrument(),
             UnixNanos::default(),
@@ -1634,8 +1643,8 @@ mod tests {
         .unwrap();
         let mut fill = create_fill();
         fill.order_id = None;
-        fill.is_block_trade = None;
-        fill.is_final_settlement = None;
+        fill.is_block_trade = is_block_trade;
+        fill.is_final_settlement = is_final_settlement;
 
         let error = parse_fill_report(
             &fill,
@@ -1649,27 +1658,6 @@ mod tests {
             error.to_string(),
             "AX fill is missing order_id and explicit special-fill classification"
         );
-    }
-
-    #[rstest]
-    fn test_parse_fill_report_rejects_regular_fill_without_order_id() {
-        let instrument = parse_instrument(
-            &create_eurusd_instrument(),
-            UnixNanos::default(),
-            UnixNanos::default(),
-        )
-        .unwrap();
-        let mut fill = create_fill();
-        fill.order_id = None;
-
-        let result = parse_fill_report(
-            &fill,
-            AccountId::from("AX-001"),
-            &instrument,
-            UnixNanos::default(),
-        );
-
-        assert!(result.is_err());
     }
 
     #[rstest]
@@ -1792,6 +1780,7 @@ mod tests {
             .collect::<Vec<_>>();
 
         assert_eq!(instruments.len(), 2);
+
         for (instrument, expected_symbol, expected_expiration) in [
             (&instruments[0], "XAU-2026-SEP", "2026-09-30T15:00:00Z"),
             (&instruments[1], "XAU-2026-DEC", "2026-12-31T16:00:00Z"),
@@ -2012,29 +2001,6 @@ mod tests {
     }
 
     #[rstest]
-    fn test_deserialize_instruments_from_test_data() {
-        let test_data = include_str!("../../test_data/http_get_instruments.json");
-        let response: AxInstrumentsResponse =
-            serde_json::from_str(test_data).expect("Failed to deserialize test data");
-
-        assert_eq!(response.instruments.len(), 3);
-
-        let eurusd = &response.instruments[0];
-        assert_eq!(eurusd.symbol, "EURUSD-PERP");
-        assert_eq!(eurusd.category, AxCategory::Fx);
-        assert_eq!(eurusd.tick_size, dec!(0.0001));
-        assert_eq!(eurusd.minimum_order_size, dec!(100));
-
-        let xau = &response.instruments[1];
-        assert_eq!(xau.symbol, "XAU-PERP");
-        assert_eq!(xau.category, AxCategory::Metals);
-
-        let nvda = &response.instruments[2];
-        assert_eq!(nvda.symbol, "NVDA-PERP");
-        assert_eq!(nvda.category, AxCategory::Equities);
-    }
-
-    #[rstest]
     fn test_parse_all_instruments_from_test_data() {
         let test_data = include_str!("../../test_data/http_get_instruments.json");
         let response: AxInstrumentsResponse =
@@ -2042,15 +2008,9 @@ mod tests {
 
         let ts_now = UnixNanos::default();
 
-        let open_instruments: Vec<_> = response
-            .instruments
-            .iter()
-            .filter(|i| i.state == AxInstrumentState::Open)
-            .collect();
+        assert_eq!(response.instruments.len(), 3);
 
-        assert_eq!(open_instruments.len(), 3);
-
-        for instrument in open_instruments {
+        for instrument in &response.instruments {
             let result = parse_instrument(instrument, ts_now, ts_now);
             assert!(
                 result.is_ok(),
@@ -2082,7 +2042,7 @@ mod tests {
         .unwrap();
         let trade = create_rest_trade();
 
-        let tick = parse_trade_tick(&trade, &instrument, UnixNanos::from(7u64)).unwrap();
+        let tick = parse_trade_tick(&trade, &instrument, UnixNanos::from(7_u64)).unwrap();
 
         assert_eq!(tick.instrument_id, instrument.id());
         assert_eq!(
@@ -2092,8 +2052,11 @@ mod tests {
         assert_eq!(tick.price, Price::from("1.1719"));
         assert_eq!(tick.size, Quantity::from(400));
         assert_eq!(tick.aggressor_side, AggressorSide::Buy);
-        assert_eq!(tick.ts_event, UnixNanos::from(1_766_193_240_334_589_144u64));
-        assert_eq!(tick.ts_init, UnixNanos::from(7u64));
+        assert_eq!(
+            tick.ts_event,
+            UnixNanos::from(1_766_193_240_334_589_144_u64)
+        );
+        assert_eq!(tick.ts_init, UnixNanos::from(7_u64));
     }
 
     #[rstest]
@@ -2139,6 +2102,33 @@ mod tests {
     }
 
     #[rstest]
+    fn test_parse_index_price_uses_instrument_precision() {
+        let response: crate::http::models::AxUnderlyingPricesResponse = serde_json::from_str(
+            include_str!("../../test_data/http_get_underlying_prices.json"),
+        )
+        .unwrap();
+        let instrument = parse_instrument(
+            &create_eurusd_instrument(),
+            UnixNanos::default(),
+            UnixNanos::default(),
+        )
+        .unwrap();
+        let ts_init = UnixNanos::from(7_u64);
+
+        let update =
+            parse_index_price(&response.underlying_prices[0], &instrument, ts_init).unwrap();
+
+        assert_eq!(update.instrument_id, instrument.id());
+        assert_eq!(update.value, Price::from("739.1600"));
+        assert_eq!(update.value.precision, 4);
+        assert_eq!(
+            update.ts_event,
+            UnixNanos::from(1_796_160_840_000_000_000_u64)
+        );
+        assert_eq!(update.ts_init, ts_init);
+    }
+
+    #[rstest]
     fn test_deserialize_and_parse_funding_rates() {
         let test_data = include_str!("../../test_data/http_get_funding_rates.json");
         let response: AxFundingRatesResponse =
@@ -2149,7 +2139,7 @@ mod tests {
         assert_eq!(response.funding_rates[0].funding_rate, dec!(0.001234560000));
 
         let instrument_id = InstrumentId::new(Symbol::new("JPYUSD-PERP"), *AX_VENUE);
-        let ts_init = UnixNanos::from(1_000_000_000u64);
+        let ts_init = UnixNanos::from(1_000_000_000_u64);
 
         let update =
             parse_funding_rate(&response.funding_rates[1], instrument_id, ts_init).unwrap();
@@ -2157,7 +2147,10 @@ mod tests {
         assert_eq!(update.instrument_id, instrument_id);
         assert_eq!(update.rate, dec!(0.003558290026));
         assert_eq!(update.next_funding_ns, None);
-        assert_eq!(update.ts_event, UnixNanos::from(1770393600000000000u64));
+        assert_eq!(
+            update.ts_event,
+            UnixNanos::from(1_770_393_600_000_000_000_u64)
+        );
         assert_eq!(update.ts_init, ts_init);
     }
 
@@ -2173,8 +2166,8 @@ mod tests {
         .unwrap();
         let mut detail = create_order_detail(AxOrderStatus::Accepted, None, None);
         detail.po = post_only;
-        detail.ts = 1700000000;
-        detail.tn = 123456789;
+        detail.ts = 1_700_000_000;
+        detail.tn = 123_456_789;
         let open: AxOpenOrder =
             serde_json::from_value(serde_json::to_value(&detail).unwrap()).unwrap();
         let reports = [
@@ -2198,8 +2191,11 @@ mod tests {
 
         for report in reports {
             assert_eq!(report.post_only, post_only);
-            assert_eq!(report.ts_last, UnixNanos::from(1700000000123456789));
-            assert_eq!(report.ts_accepted, UnixNanos::from(1700000000123456789));
+            assert_eq!(report.ts_last, UnixNanos::from(1_700_000_000_123_456_789));
+            assert_eq!(
+                report.ts_accepted,
+                UnixNanos::from(1_700_000_000_123_456_789)
+            );
             assert_eq!(report.quantity.as_decimal(), Decimal::from(detail.q));
             assert_eq!(report.filled_qty.as_decimal(), Decimal::from(detail.xq));
         }
@@ -2226,39 +2222,6 @@ mod tests {
     }
 
     #[rstest]
-    #[case(Some(dec!(375)), dec!(1.25))]
-    #[case(None, dec!(1.5))]
-    fn test_position_prefers_cost_basis(
-        #[case] cost_basis: Option<Decimal>,
-        #[case] expected: Decimal,
-    ) {
-        let mut response: crate::http::models::AxPositionsResponse =
-            serde_json::from_str(include_str!("../../test_data/http_get_positions.json")).unwrap();
-        let position = &mut response.positions[0];
-        position.signed_quantity = -300;
-        position.signed_notional = dec!(-450);
-        position.signed_cost_basis = cost_basis.map(|value| -value);
-        let instrument = parse_instrument(
-            &create_eurusd_instrument(),
-            UnixNanos::default(),
-            UnixNanos::default(),
-        )
-        .unwrap();
-
-        let report = parse_position_status_report(
-            position,
-            AccountId::from("AX-001"),
-            &instrument,
-            UnixNanos::default(),
-        )
-        .unwrap();
-
-        assert_eq!(report.avg_px_open, Some(expected));
-        assert_eq!(report.position_side, PositionSide::Short);
-        assert_eq!(report.quantity.as_decimal(), dec!(300));
-    }
-
-    #[rstest]
     #[case::reduction(1, dec!(2) * dec!(100) - dec!(150), dec!(50))]
     #[case::short_reduction(-1, -dec!(2) * dec!(100) + dec!(150), dec!(50))]
     #[case::reversal(-1, dec!(2) * dec!(100) - dec!(3) * dec!(120), dec!(160))]
@@ -2271,15 +2234,13 @@ mod tests {
         #[case] quantity: i64,
         #[case] basis: Decimal,
         #[case] expected: Decimal,
-        #[values(false, true)] legacy_alias: bool,
     ) {
         let mut response: crate::http::models::AxPositionsResponse =
             serde_json::from_str(include_str!("../../test_data/http_get_positions.json")).unwrap();
         let position = &mut response.positions[0];
         position.signed_quantity = quantity;
-
-        position.signed_notional = if legacy_alias { basis } else { dec!(999) };
-        position.signed_cost_basis = (!legacy_alias).then_some(basis);
+        position.signed_notional = Some(dec!(999));
+        position.signed_cost_basis = basis;
         let instrument = parse_instrument(
             &create_eurusd_instrument(),
             UnixNanos::default(),

@@ -27,7 +27,10 @@ pub mod http;
 pub mod urls;
 
 use nautilus_common::factories::{ClientConfig, DataClientFactory, ExecutionClientFactory};
-use nautilus_core::python::{to_pyruntime_err, to_pyvalue_err};
+use nautilus_core::{
+    python::{to_pyruntime_err, to_pyvalue_err},
+    register_pyo3_constants,
+};
 use nautilus_model::data::ensure_rust_extractor_registered;
 use nautilus_system::get_global_pyo3_registry;
 use pyo3::prelude::*;
@@ -98,9 +101,13 @@ fn extract_deribit_exec_config(
 /// Returns an error if any bindings fail to register with the Python module.
 #[pymodule]
 pub fn deribit(_: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add(stringify!(DERIBIT), DERIBIT)?;
-    m.add(stringify!(DERIBIT_CLIENT_ID), *DERIBIT_CLIENT_ID)?;
-    m.add(stringify!(DERIBIT_VENUE), *DERIBIT_VENUE)?;
+    register_pyo3_constants!(
+        "nautilus_trader.adapters.deribit",
+        m,
+        DERIBIT,
+        DERIBIT_CLIENT_ID = *DERIBIT_CLIENT_ID,
+        DERIBIT_VENUE = *DERIBIT_VENUE,
+    );
     m.add_class::<super::http::client::DeribitHttpClient>()?;
     m.add_class::<crate::common::enums::DeribitCurrency>()?;
     m.add_class::<crate::common::enums::DeribitProductType>()?;

@@ -42,6 +42,7 @@ from nautilus_trader.model import Currency
 from nautilus_trader.model import InstrumentId
 from nautilus_trader.model import Money
 from nautilus_trader.model import OmsType
+from nautilus_trader.model import OptionContract
 from nautilus_trader.model import OrderSide
 from nautilus_trader.model import Quantity
 from nautilus_trader.model import QuoteTick
@@ -114,6 +115,7 @@ class OptionExerciseStrategy(Strategy):
 if __name__ == "__main__":
     repo_root = Path(__file__).resolve().parents[3]
     data_dir = repo_root / "test_data" / "databento" / "options_exercise" / "databento"
+
     loader = DatabentoDataLoader(
         repo_root / "crates" / "adapters" / "databento" / "publishers.json",
     )
@@ -143,11 +145,13 @@ if __name__ == "__main__":
         for index, bar in enumerate(bars)
     ]
 
-    future_id = InstrumentId.from_str("ESH6.XCME")
-    option_id = InstrumentId.from_str("EW2F6 C7000.XCME")
+    future_id = InstrumentId.from_str("ESH26.XCME")
+    option_id = InstrumentId.from_str("EW2F26 C7000.XCME")
+
     engine = BacktestEngine(
         BacktestEngineConfig(trader_id=TraderId.from_str("BACKTESTER-001")),
     )
+
     XCME = Venue("XCME")
     USD = Currency.from_str("USD")
     engine.add_venue(
@@ -162,7 +166,12 @@ if __name__ == "__main__":
         ),
     )
 
-    for instrument in futures + options:
+    for definition in futures + options:
+        instrument = definition
+        if isinstance(definition, OptionContract) and definition.id == option_id:
+            values = definition.to_dict()
+            values["underlying_instrument_id"] = str(future_id)
+            instrument = OptionContract.from_dict(values)
         engine.add_instrument(instrument)
     engine.add_data(quotes + bars + trades)
     engine.add_strategy(

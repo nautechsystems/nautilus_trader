@@ -59,7 +59,21 @@ export BETFAIR_PASSWORD=<your_password>
 export BETFAIR_APP_KEY=<your_app_key>
 ```
 
-The adapter uses Betfair's interactive login endpoint. It does not use client certificates.
+The adapter uses interactive login by default.
+
+### Certificate login
+
+For [certificate login](https://betfair-developer-docs.atlassian.net/wiki/spaces/1smk3cen4v3lu3yomq5qye0ni/pages/2687915/Non-Interactive+bot+login),
+set `certs_dir` on each `BetfairDataClientConfig` or `BetfairExecutionClientConfig` that needs it.
+
+- **Files**: Upload the certificate to your Betfair account first. The directory must contain a matching
+  client certificate and unencrypted PEM private key; client creation fails without a matching pair.
+- **Trust**: That client's HTTP requests use bundled roots plus other certificates in the directory instead of
+  system trust. Use a dedicated directory with restricted write access: those certificates become trust anchors.
+- **Direct Rust clients**: Set the directory with `BetfairCredential::with_certs_dir` when constructing
+  `BetfairHttpClient`.
+
+Keep-alive uses the interactive SSO endpoint for both login methods.
 
 ## Timestamp policy
 
@@ -296,8 +310,13 @@ Startup:
 1. Connect the HTTP client and fetch initial account funds.
 2. Seed OCM state from cached orders.
 3. Connect the Betfair execution stream and subscribe to order updates.
-4. Generate order and fill reports from the same `listCurrentOrders` observations.
-5. Reconcile order and fill reports into the execution engine.
+4. Handle the initial order stream image before marking the subscription ready.
+5. Generate order and fill reports from the same `listCurrentOrders` observations.
+6. Reconcile order and fill reports into the execution engine.
+
+When the REST snapshot includes a queued fill for an untracked bet, reconciliation uses the trade
+ID from the order stream. If the snapshot trails a queued fill for a cached order, startup
+reconciliation applies the queued fill and skips the stale status.
 
 Cached open orders with venue identity are restored as already accepted. The adapter also restores
 retained identity for up to 10,000 recent closed cached orders. Neither path emits another
@@ -558,10 +577,19 @@ suffixes distinct across tracked orders. A new submission whose reference matche
 colliding leg is denied.
 :::
 
-When OCM state is synchronized from cached orders, the adapter also recognizes the legacy
-first-32-character format. If either truncation identifies more than one tracked order, OCM and
-reconciliation order status and fill reports omit `client_order_id` and retain the Bet ID so
-reconciliation can match by venue identity.
+If a reference identifies more than one tracked order, OCM and reconciliation order status and fill
+reports omit `client_order_id` and retain the Bet ID so reconciliation can match by venue identity.
+Recovery can match historical orders by a known Bet ID.
+
+:::warning[Upgrade from the former reference format]
+Before upgrading to `2.0.0rc11` or later, resolve pending replacements of legacy Betfair orders on the
+previous version. Confirm that no affected order remains in `PENDING_UPDATE` and no bet using a legacy
+reference remains `EXECUTABLE` on Betfair, including replacement bets.
+
+The adapter switched from the first 32 characters of long client order IDs to the last 32 characters in
+`1.223.0` on February 21, 2026. A replacement keeps its original reference, even if a newer version submitted
+the replacement. IDs of 32 characters or fewer use the full ID in both formats.
+:::
 
 ### Retry and ambiguity
 
@@ -585,10 +613,11 @@ an ambiguous cancellation remains `PENDING_CANCEL` until OCM or reconciliation r
 adapter does not emit a rejection because Betfair may have applied the request. Once a dispatched
 attempt has an unknown outcome, a later failed attempt cannot make the overall result definitive.
 
-Definitive placement, cancellation, and modification failures normally emit `OrderRejected`,
-`OrderCancelRejected`, and `OrderModifyRejected`, respectively. A definitive price replacement
-failure instead emits `OrderCanceled` once the old-bet cancel has arrived because that bet is no
-longer executable. `BET_TAKEN_OR_LAPSED` completes a cancellation for the same terminal reason,
+Local modification and cancellation failures proven not sent emit `OrderModifyDenied` and
+`OrderCancelDenied`, respectively. Definitive placement failures emit `OrderRejected`; definitive venue
+cancellation and modification failures emit `OrderCancelRejected` and `OrderModifyRejected`, respectively.
+A definitive price replacement failure instead emits `OrderCanceled` once the old-bet cancel has
+arrived because that bet is no longer executable. `BET_TAKEN_OR_LAPSED` completes a cancellation for the same terminal reason,
 except on BSP bets, where the venue has not applied the cancel: there it emits
 `OrderCancelRejected` and the bet stays open until BSP reconciliation.
 
@@ -631,6 +660,8 @@ markets excluded from the filter miss live fill and cancel updates from the stre
 
 The adapter handles several edge cases when processing fills from the stream:
 
+- **Untracked bets**: the adapter sends each fill with its order status. The status supplies the
+  order type, full size, and any limit price when the engine creates the order.
 - **Incremental fills**: Betfair reports cumulative matched sizes per Bet ID. The adapter tracks a
   separate fill cursor for every current or historical Bet ID and restores those cursors from
   cached events during reconciliation.
@@ -856,6 +887,7 @@ The adapter configures stream liveness and message size as follows:
 | `subscribe_race_data`               | `False`  | Subscribe to RCM updates.                                  |
 | `subscribe_cricket_data`            | `False`  | Subscribe to cricket CCM updates.                          |
 | `book_snapshot_timeout_secs`        | `10`     | Initial and recovery market image wait; `0` disables it.   |
+| `certs_dir`                         | `None`   | Client certificate/key directory for certificate login.    |
 
 :::warning
 When `stream_conflate_ms` is `None`, the adapter omits `conflateMs` from the subscription and leaves
@@ -890,6 +922,7 @@ receive every price update.
 | `reconcile_market_ids`              | `None`        | Explicit startup reconciliation market IDs.                        |
 | `use_market_version`                | `False`       | Attach market version to orders; currently has no effect.          |
 | `stream_gap_recovery_lookback_mins` | `10`          | Lookback window for the post-reconnect mass-status reconciliation. |
+| `certs_dir`                         | `None`        | Client certificate/key directory for certificate login.            |
 
 ## Contributing
 

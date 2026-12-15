@@ -33,7 +33,7 @@ pub enum BusPayloadCategory {
 }
 
 /// Identifies the publisher and position of an external stream delivery.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BusMessageSource {
     /// Stable identity of the external publisher.
     pub publisher_id: TraderId,

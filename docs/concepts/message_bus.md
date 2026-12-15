@@ -106,9 +106,11 @@ log an error for each incompatible payload instead of invoking the Python callba
 
 Python object publication does not send the object to external message-bus storage or transport.
 
-Delivery is **synchronous**. Nested publication finishes before the publishing callback continues. Higher
-subscription priorities run first. Equal priority does not imply subscription insertion order. Use distinct
-priorities when callback order matters, including reproducible backtests.
+Delivery is **synchronous**, also during a run, when the system
+[queues typed handlers](callback_queueing.md). Nested publication finishes before the publishing
+callback continues. Higher subscription priorities run first. Equal priority does not imply
+subscription insertion order. Use distinct priorities when callback order matters, including
+reproducible backtests.
 
 A handler exception is logged, and delivery continues to the remaining handlers. This delivery model does not
 make it safe to re-enter a component that is already executing in the publishing call stack.
@@ -264,10 +266,12 @@ The Signal messaging approach works well when you need:
   receive `signal.value` as a `str`. Complex data structures are not preserved.
 - Differentiate between signals in the `on_signal` handler with `signal.name`.
 
-:::warning Signal callback reentry
-Signal publication can synchronously reenter an active actor, directly or through another subscriber,
-causing undefined behavior in Rust and Python-authored actors. **Releasing cache borrows does not make
-actor reentry safe.** Avoid publication cycles that invoke an actor before its current callback returns.
+:::warning[Signal callback reentry]
+During a backtest or live run, signal callbacks are [queued](callback_queueing.md) and cannot reenter
+an actor. Under [synchronous delivery](callback_queueing.md#synchronous-delivery), signal publication
+can reenter an active actor, directly or through another subscriber, causing undefined behavior in
+Rust and Python-authored actors. **Releasing cache borrows does not make actor reentry safe.** Avoid
+publication cycles that invoke an actor before its current callback returns.
 :::
 
 #### Quick overview code
@@ -366,9 +370,20 @@ Ingress yields the same `BusMessage { topic, payload_type, encoding, payload, so
 `republish_external_message` decodes supported inbound messages and republishes them internally
 without forwarding the message back out. Normal internal republishing requires the inbound payload
 type to be registered for streaming and skips unregistered types without decoding.
-Inbound `AccountState` messages go through Portfolio's account endpoint rather than directly to the
-inbound topic. Portfolio must be registered; it updates the cache before publishing accepted states
-on `events.account.{account_id}`. Rejected account updates are not published.
+When the `DataEngine` registers its handlers, external data-client registrations in its cache enable
+built-in market-data processing. Messages whose inbound topic exactly matches the engine's topic for
+that payload use normal cache updates, publication, and managed-book maintenance.
+Custom data, DeFi data, other topics, and buses without a registered engine retain direct republishing.
+See [external streams](#external-streams) for configuration.
+
+The built-in Redis ingress cannot authorize publishers for individual accounts. It rejects
+`AccountState` messages and logs an error for each rejection. Use [`types_filter`](#types-filtering)
+to exclude `AccountState` from a producer's outbound streams.
+
+A custom `MessageBusExternalIngress` must authorize the publisher for the target account before
+forwarding `AccountState` with a valid topic. The bus routes these messages to Portfolio's account
+endpoint regardless of topic. Portfolio must be registered. It updates the cache before publishing
+accepted states on `events.account.{account_id}`.
 
 A Rust ingress implementation can attach optional `BusMessageSource` provenance: the publisher ID,
 process instance ID, stream, and sequence. Rust `msgbus::current_external_source()` exposes it while
@@ -534,7 +549,14 @@ Building fails when a factory is combined with separately injected egress or ing
 installs egress and creates ingress only when `external_streams` is non-empty.
 
 Python exposes the same builder method. Its only supported built-in backing config is `RedisMessageBusConfig`.
-The existing `RedisMessageBusFactory` wrapper stays supported. Python does not accept arbitrary factory classes.
+The existing `RedisMessageBusFactory` wrapper stays supported. Native backends implement
+`MessageBusBackingFactory` and `MessageBusBacking` and own their concrete connection settings.
+Python accepts registered native factory types; it does not accept arbitrary Python factory classes.
+Custom backend factories have the same [native integration requirements](cache.md#database-configuration)
+as cache backends.
+
+Python configures external message bus backing through `LiveNodeBuilder.with_external_msgbus_factory`.
+The concrete Redis backing and its connection, publish, and stream methods are not exposed to Python.
 
 :::warning
 The built-in Redis ingress starts each configured stream at the current timestamp, so entries that already
@@ -677,8 +699,10 @@ Set `LiveDataEngineConfig.external_clients` to the list of `client_id`s represen
 clients. The `DataEngine` filters out subscription commands for these clients because external streaming
 supplies their subscription data.
 
-When the Rust `DataEngine` skips an external-client subscription, it registers the corresponding streaming
-payload type for inbound republishing on the message bus.
+External-client subscriptions register the corresponding streaming payload type for inbound processing.
+Managed delta and depth subscriptions also maintain local order books through `BookUpdater`.
+External book subscriptions use the same source-conflict checks as local subscriptions.
+The external stream must deliver a book snapshot before incremental deltas.
 :::
 
 ### Example configuration
@@ -721,8 +745,8 @@ node.run().await?;
 We configure the `MessageBus` of the consumer node to receive messages from the same `"binance"`
 stream. A `RedisMessageBusConfig` creates ingress from `external_streams`, and `LiveNode::run`
 publishes the received messages onto the node's internal message bus. We declare the client ID
-`"BINANCE_EXT"` as an external client so the `DataEngine` does not attempt to send data commands to
-this client ID.
+`"BINANCE_EXT"` as an external data client so the `DataEngine` forwards its data commands externally
+and processes inbound market data on matching topics for cache and managed book updates.
 
 ```rust
 let data_engine = LiveDataEngineConfig {

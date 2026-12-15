@@ -33,7 +33,7 @@ pub(crate) const MAX_HURST_VPIN_WINDOW: usize = 16_384;
 /// live quote stream.
 ///
 /// The Hurst and VPIN rolling windows must each be in the range `[1, 16_384]`.
-#[derive(Debug, Clone, bon::Builder)]
+#[derive(Clone, Debug, bon::Builder)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(module = "nautilus_trader.trading", from_py_object)

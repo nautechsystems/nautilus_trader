@@ -19,6 +19,7 @@
 )]
 
 use std::{
+    cell::RefCell,
     future::Future,
     sync::{Arc, Mutex},
     time::Duration,
@@ -30,9 +31,11 @@ use nautilus_coinapi::config::CoinApiDataClientConfig;
 use nautilus_coinapi::websocket::{
     client::{CoinApiWebSocketClient, CoinApiWebSocketConfig},
     error::Error,
-    messages::{Channel, CoinApiWsMessage, DataType, ScopeChange, Subscription},
+    messages::{Channel, CoinApiWsMessage, DataType, Frame, ScopeChange, Subscription},
 };
-use nautilus_core::string::secret::SecretString;
+use nautilus_core::{consts::NAUTILUS_USER_AGENT, string::secret::SecretString};
+#[cfg(not(all(feature = "simulation", madsim)))]
+use nautilus_network::TransportError;
 use nautilus_network::{
     dst::{
         net::{TcpListener, TcpStream},
@@ -50,7 +53,6 @@ use tokio_tungstenite::{
         handshake::server::{Request, Response},
     },
 };
-use ustr::Ustr;
 
 type Socket = WebSocketStream<TcpStream>;
 
@@ -105,7 +107,7 @@ fn ohlcv_message(bytes: &str) -> CoinApiWsMessage {
 fn ohlcv(period_id: &str) -> Channel {
     Channel {
         data_type: DataType::Ohlcv,
-        period_id: Some(Ustr::from(period_id)),
+        period_id: Some(period_id.into()),
     }
 }
 
@@ -130,17 +132,16 @@ async fn bounded<F: Future>(future: F) -> F::Output {
         .unwrap()
 }
 
-// Returns the socket and its upgrade-request API key and referrer headers
 #[allow(
     clippy::result_large_err,
     reason = "tungstenite fixes the handshake callback error type"
 )]
-async fn accept(listener: &TcpListener) -> (Socket, [String; 2]) {
+async fn accept(listener: &TcpListener) -> (Socket, [String; 3]) {
     let (stream, _) = listener.accept().await.unwrap();
-    let headers = Arc::new(Mutex::new([String::new(), String::new()]));
+    let headers = Arc::new(Mutex::new(Default::default()));
     let captured = Arc::clone(&headers);
     let socket = accept_hdr_async(stream, move |request: &Request, response: Response| {
-        *captured.lock().unwrap() = ["x-coinapi-key", "x-referrer"]
+        *captured.lock().unwrap() = ["x-coinapi-key", "x-referrer", "user-agent"]
             .map(|name| request.headers()[name].to_str().unwrap().to_owned());
         Ok(response)
     })
@@ -216,7 +217,7 @@ async fn subscribe_pins_upgrade_headers_and_union_scope() {
         let (headers, frames, extra_frame, extra_connection) = peer.await.unwrap();
         client.close().await;
 
-        assert_eq!(headers, ["test-api-key", "nautilus"]);
+        assert_eq!(headers, ["test-api-key", "nautilus", NAUTILUS_USER_AGENT]);
         assert_eq!(
             frames,
             [
@@ -575,7 +576,7 @@ async fn routes_each_message_family(
 
         let channel = Channel {
             data_type,
-            period_id: period_id.map(Ustr::from),
+            period_id: period_id.map(Into::into),
         };
 
         client
@@ -599,6 +600,111 @@ async fn routes_each_message_family(
 
         let _socket = peer.await.unwrap();
         client.close().await;
+    })
+    .await;
+}
+
+struct DiagnosticLog;
+
+thread_local! {
+    static DIAGNOSTIC_MESSAGES: RefCell<Vec<(log::Level, String)>> = const { RefCell::new(Vec::new()) };
+}
+
+impl log::Log for DiagnosticLog {
+    fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
+        metadata.target().starts_with("nautilus_coinapi::")
+    }
+
+    fn log(&self, record: &log::Record<'_>) {
+        if self.enabled(record.metadata()) {
+            DIAGNOSTIC_MESSAGES.with_borrow_mut(|messages| {
+                messages.push((record.level(), record.args().to_string()));
+            });
+        }
+    }
+
+    fn flush(&self) {}
+}
+
+#[cfg_attr(all(feature = "simulation", madsim), madsim::test)]
+#[cfg_attr(not(all(feature = "simulation", madsim)), tokio::test)]
+async fn inbound_diagnostics_omit_credentials_at_every_level() {
+    const KEY: &str = "test-api-key";
+    const ERROR: &str = include_str!("../../../test_data/ws_error_credential.json");
+
+    static INSTALL_LOGGER: std::sync::Once = std::sync::Once::new();
+    INSTALL_LOGGER.call_once(|| {
+        log::set_logger(&DiagnosticLog).unwrap();
+        log::set_max_level(log::LevelFilter::Trace);
+    });
+
+    DIAGNOSTIC_MESSAGES.with_borrow_mut(Vec::clear);
+
+    bounded(async {
+        let truncated = ERROR.trim_end().strip_suffix('}').unwrap().to_owned();
+        let padding = "x".repeat(124 - truncated.find("Invalid key ").unwrap());
+        let boundary = truncated.replace("Invalid key ", &padding);
+        assert_eq!(boundary.find(KEY), Some(124));
+        assert_eq!(&boundary[124..128], "test");
+
+        let mut invalid_trade: serde_json::Value = serde_json::from_str(TRADE).unwrap();
+        invalid_trade["sequence"] = KEY.into();
+        let invalid_trade = format!("{}{invalid_trade}", " ".repeat(160));
+        let decoder_error = Frame::decode(invalid_trade.as_bytes()).unwrap_err();
+        assert!(decoder_error.to_string().contains(KEY));
+        assert!(!invalid_trade[..128].contains(KEY));
+
+        let malformed = [truncated, boundary, invalid_trade];
+
+        let mut expected_messages = malformed
+            .iter()
+            .map(|frame| {
+                let e = Frame::decode(frame.as_bytes()).unwrap_err();
+                (
+                    log::Level::Warn,
+                    format!(
+                        "Failed to decode CoinAPI frame: category={:?}, line={}, column={}, bytes={}",
+                        e.classify(), e.line(), e.column(), frame.len()
+                    ),
+                )
+            })
+            .collect::<Vec<_>>();
+
+        let unknown = ERROR.replace("error", KEY);
+        let unsubscribed = trade_for(KEY);
+        let (listener, address) = listener().await;
+        let peer = task::spawn(async move {
+            let (mut socket, _) = accept(&listener).await;
+            next_text(&mut socket).await;
+            for frame in &malformed {
+                send(&mut socket, frame).await;
+            }
+
+            send(&mut socket, &unknown).await;
+            send(&mut socket, &unsubscribed).await;
+            send(&mut socket, TRADE).await;
+            send(&mut socket, ERROR).await;
+            socket
+        });
+
+        let (client, mut rx) = client(&address);
+        client.subscribe(subscription(TRADES, BTC)).await.unwrap();
+        let trade = recv(&mut rx).await;
+        let rejection = recv(&mut rx).await;
+        let _socket = peer.await.unwrap();
+        client.close().await;
+        let messages = DIAGNOSTIC_MESSAGES.with_borrow(Clone::clone);
+
+        assert_eq!(trade, trade_message(TRADE));
+        assert_eq!(rejection, CoinApiWsMessage::Error("Invalid key <redacted>".into()));
+        assert!(messages.iter().all(|(_, message)| !message.contains(KEY)), "{messages:?}");
+
+        expected_messages.extend([
+            (log::Level::Debug, "Ignoring unknown CoinAPI frame type".to_owned()),
+            (log::Level::Trace, "Dropping unsubscribed CoinAPI frame".to_owned()),
+            (log::Level::Error, "CoinAPI rejected the session: Invalid key <redacted>".to_owned()),
+        ]);
+        assert_eq!(messages, expected_messages);
     })
     .await;
 }
@@ -706,7 +812,7 @@ async fn disconnect_reconnects_and_replays_scope() {
 
         let (initial, headers, replay, _second) = peer.await.unwrap();
         assert_eq!(initial, [HELLO_BTC, HELLO_BTC_ETH]);
-        assert_eq!(headers, ["test-api-key", "nautilus"]);
+        assert_eq!(headers, ["test-api-key", "nautilus", NAUTILUS_USER_AGENT]);
         assert_eq!(replay, HELLO_BTC_ETH);
         client.close().await;
     })
@@ -762,6 +868,8 @@ async fn reconnect_notice_keeps_streaming_until_server_close() {
 async fn error_frame_retires_channel_without_replay() {
     bounded(async {
         let (listener, address) = listener().await;
+        let (quiet, retired) = tokio::sync::oneshot::channel();
+
         let peer = task::spawn(async move {
             let (mut socket, _) = accept(&listener).await;
             next_text(&mut socket).await;
@@ -788,6 +896,7 @@ async fn error_frame_retires_channel_without_replay() {
                         .unwrap_or(true);
             }
 
+            quiet.send(()).unwrap();
             let (mut resubscribed, _) = accept(&listener).await;
             let hello = next_text(&mut resubscribed).await;
             let pause = initial_at.elapsed();
@@ -804,7 +913,7 @@ async fn error_frame_retires_channel_without_replay() {
         );
         assert!(!format!("{error:?}").contains("test-api-key"));
 
-        time::sleep(Duration::from_millis(700)).await;
+        retired.await.unwrap();
         client.subscribe(subscription(TRADES, BTC)).await.unwrap();
 
         let (replayed, hello, pause, _socket) = peer.await.unwrap();
@@ -874,11 +983,11 @@ async fn data_config_routes_websocket_through_explicit_proxy(#[case] backend: Tr
     bounded(async {
         let (listener, address) = listener().await;
         let config = CoinApiDataClientConfig::builder()
-            .base_url_ws("ws://coinapi.invalid/v1/".into())
+            .base_url_ws("wss://coinapi.invalid/v1/".into())
             .proxy_url(format!("http://user:secret@{address}").into())
             .transport_backend(backend)
             .build();
-        let (client, mut messages) =
+        let (client, _messages) =
             CoinApiWebSocketClient::new("test-api-key".into(), config.websocket_config()).unwrap();
 
         let peer = task::spawn(async move {
@@ -890,51 +999,68 @@ async fn data_config_routes_websocket_through_explicit_proxy(#[case] backend: Tr
 
             let request = String::from_utf8(request).unwrap();
             stream
-                .write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
+                .write_all(b"HTTP/1.1 407 Proxy Authentication Required\r\n\r\n")
                 .await
                 .unwrap();
             stream.flush().await.unwrap();
 
-            #[allow(
-                clippy::result_large_err,
-                reason = "tungstenite fixes the handshake callback error type"
-            )]
-            let mut socket = accept_hdr_async(stream, |request: &Request, response: Response| {
-                assert_eq!(request.uri().path(), "/v1/");
-                assert_eq!(request.headers()["x-coinapi-key"], "test-api-key");
-                assert_eq!(request.headers()["x-referrer"], "nautilus");
-                assert!(!request.headers().contains_key("proxy-authorization"));
-                Ok(response)
-            })
-            .await
-            .unwrap();
-
-            let hello = next_text(&mut socket).await;
-            send(&mut socket, TRADE).await;
-            (request, hello)
+            request
         });
 
-        client.subscribe(subscription(TRADES, BTC)).await.unwrap();
-        let message = recv(&mut messages).await;
-        let (request, hello) = peer.await.unwrap();
-        client.close().await;
+        let error = client
+            .subscribe(subscription(TRADES, BTC))
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            Error::Transport(TransportError::ProxyConnectRejected(407))
+        ));
+        let request = peer.await.unwrap();
         let mut lines = request.split("\r\n");
-        assert_eq!(lines.next(), Some("CONNECT coinapi.invalid:80 HTTP/1.1"));
+        assert_eq!(lines.next(), Some("CONNECT coinapi.invalid:443 HTTP/1.1"));
         let mut headers: Vec<_> = lines.filter(|line| !line.is_empty()).collect();
         headers.sort_unstable();
         assert_eq!(
             headers,
             vec![
-                "Host: coinapi.invalid:80",
+                "Host: coinapi.invalid:443",
                 "Proxy-Authorization: Basic dXNlcjpzZWNyZXQ=",
-                "Proxy-Connection: Keep-Alive"
+                "Proxy-Connection: Keep-Alive",
+                &format!("User-Agent: {NAUTILUS_USER_AGENT}"),
             ]
         );
-        assert_eq!(hello, HELLO_BTC);
-        let expected = trade_message(TRADE);
-        assert_eq!(message, expected);
     })
     .await;
+}
+
+#[rstest]
+#[case("ws://coinapi.invalid/v1/", None, false)]
+#[case("ws://localhost/v1/", None, false)]
+#[case("ws://127.1/v1/", None, false)]
+#[case("ws://127.0.0.1:80/v1/", None, true)]
+#[case("ws://[::1]/v1/", None, true)]
+#[case("ws://127.0.0.1/v1/", Some("http://proxy.invalid:3128"), false)]
+#[case("ws://127.0.0.1/v1/", Some("https://proxy.invalid:3128"), false)]
+fn authenticated_endpoint_transport(
+    #[case] url: &str,
+    #[case] proxy: Option<&str>,
+    #[case] accepted: bool,
+) {
+    let result = CoinApiWebSocketClient::new(
+        "test-api-key".into(),
+        CoinApiWebSocketConfig {
+            url: url.into(),
+            proxy_url: proxy.map(Into::into),
+            ..CoinApiWebSocketConfig::default()
+        },
+    );
+
+    if accepted {
+        result.unwrap();
+    } else {
+        assert!(matches!(result, Err(Error::Validation(ref message))
+            if message == "URL must use WSS unless connecting directly to a canonical loopback IP"));
+    }
 }
 
 #[rstest]

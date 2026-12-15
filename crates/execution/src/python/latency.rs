@@ -148,8 +148,8 @@ impl PythonLatencyModel {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl StaticLatencyModel {
     /// Static latency model with fixed latency values.
     ///

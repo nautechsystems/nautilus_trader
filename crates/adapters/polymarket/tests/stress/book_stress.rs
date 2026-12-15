@@ -38,7 +38,7 @@ mod stress;
 
 use std::{
     cell::RefCell,
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     net::SocketAddr,
     rc::Rc,
     str::FromStr,
@@ -162,7 +162,13 @@ async fn churn(args: &StressArgs, ids: &[InstrumentId]) -> String {
             // A reconnect while a recovering book's events are held
             2 => {
                 start_held_recovery(&mut session, id).await;
+                let siblings = ids
+                    .iter()
+                    .copied()
+                    .filter(|sibling| *sibling != id)
+                    .collect::<Vec<_>>();
 
+                session.healthy(&siblings).await;
                 reconnect_all(&mut session);
                 session.fault(&id).hold = false;
                 session.healthy(ids).await;
@@ -272,7 +278,6 @@ async fn boundaries(args: &StressArgs, ids: &[InstrumentId]) -> String {
     // Unsubscribing a recovering book stops its replacement writes
     let id = ids[2];
     let attempts = start_held_recovery(&mut session, id).await;
-
     session
         .until(
             Duration::from_secs(60),
@@ -390,33 +395,25 @@ async fn wait_oracle(session: &mut PolymarketSession) {
         .await;
 }
 
-// Breaks the hash of a resubscribed book's snapshot so it needs recovery, then holds every
-// later event for the book so none can complete it; returns the book's replacement attempts
-// before the recovery. A book event relayed before the hold starts can still complete the
-// recovery, which then fails the caller's wait
+// Corrupts the reconnect snapshot of an established book to force recovery with the normal
+// retry budget, then holds subsequent events. Returns the replacement attempts before recovery.
 async fn start_held_recovery(session: &mut PolymarketSession, id: InstrumentId) -> usize {
-    let corrupted = {
+    let held = {
         let mut fault = session.fault(&id);
         fault.corrupt = 1;
-        fault.corrupted
+        fault.hold_snapshot_after_corrupt = true;
+        fault.held
     };
 
-    resubscribe(session, id).await;
     let attempts = session.venue().attempts(&id);
+    reconnect_all(session);
 
     session
         .until(
-            Duration::from_secs(30),
-            "subscribe snapshot rejected",
-            |s| s.fault(&id).corrupted > corrupted,
+            Duration::from_secs(60),
+            "replacement attempted with snapshots held",
+            |s| s.venue().attempts(&id) > attempts && s.fault(&id).held > held,
         )
-        .await;
-
-    session.fault(&id).hold = true;
-    session
-        .until(Duration::from_secs(60), "replacement attempted", |s| {
-            s.venue().attempts(&id) > attempts
-        })
         .await;
 
     attempts
@@ -491,7 +488,6 @@ async fn select_markets(args: &StressArgs) -> HashMap<InstrumentId, String> {
         })
         .filter_map(|market| {
             let tokens = serde_json::from_str::<Vec<String>>(&market.clob_token_ids).ok()?;
-
             let token = if requested.is_empty() {
                 tokens.into_iter().next()?
             } else {
@@ -582,7 +578,7 @@ impl StressVenue for Polymarket {
         default: "",
         help: "Comma-separated outcome token IDs from six distinct open markets to test instead",
     }];
-    // Polymarket books carry no sequence, so the wire oracle verifies content
+    // The adapter emits sequence zero, so the wire oracle verifies book content
     const SEQUENCED: bool = false;
     const COVERAGE: Coverage = Coverage::Episodes;
     const HEALTHY_LIMIT: Duration = Duration::from_secs(120);
@@ -702,7 +698,6 @@ impl StressVenue for Polymarket {
         let sample = source.hash.and_then(|hash| {
             let comparable = comparable && source.comparable;
             self.oracle_skipped += usize::from(!comparable);
-
             if !comparable {
                 return None;
             }
@@ -902,7 +897,7 @@ impl PolymarketWire {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct SourceView {
     snapshot: bool,
     hash: Option<String>,
@@ -1006,7 +1001,6 @@ impl PolymarketConnection {
     fn apply(&mut self, event: &Value) -> Option<(String, bool)> {
         let timestamp = event["timestamp"].as_str()?.parse::<u64>().ok()? * 1_000_000;
         let stale_snapshot = event["event_type"] == "book" && timestamp < self.position.0;
-
         let (key, snapshot, dump, hash) = match event["event_type"].as_str()? {
             "book" => {
                 let key = self.subscribed(event["asset_id"].as_str()?)?;
@@ -1030,7 +1024,6 @@ impl PolymarketConnection {
                     .filter(|change| change["asset_id"] == key.as_str())
                 {
                     let level = [(decimal(&change["price"]), decimal(&change["size"]))];
-
                     match change["side"].as_str()? {
                         "BUY" => book.apply(&level, &[]),
                         _ => book.apply(&[], &level),
@@ -1053,6 +1046,7 @@ impl PolymarketConnection {
 
         let comparable = advance_oracle_position(&mut self.position, timestamp, snapshot);
         let view = view_key(&key, snapshot);
+
         {
             let mut traces = self.wire.traces.lock();
             let trace = traces.entry(key.clone()).or_default();
@@ -1169,7 +1163,6 @@ impl WireConnection for PolymarketConnection {
             .filter(|asset| self.tokens.contains(asset))
             .collect::<Vec<_>>();
         let mut unsubscribes = self.wire.unsubscribes.lock();
-
         for key in &keys {
             *unsubscribes.entry(key.clone()).or_default() += 1;
         }
@@ -1188,7 +1181,6 @@ impl WireConnection for PolymarketConnection {
         }
 
         let mut frame = serde_json::from_str::<Value>(text).unwrap();
-
         let dump = match &mut frame {
             Value::Array(events) => events.iter_mut().find(|event| is_dump_of(event, key)),
             event => Some(event).filter(|event| is_dump_of(event, key)),
@@ -1371,7 +1363,7 @@ fn check_oracle_samples() {
         timestamp,
         book: WireBook {
             bids: [(Decimal::new(172, 3), Decimal::from(size))].into(),
-            asks: Default::default(),
+            asks: BTreeMap::new(),
         },
     };
 
@@ -1446,7 +1438,7 @@ fn check_oracle_samples() {
                 timestamp: 1_000_000,
                 book: WireBook {
                     bids: [(Decimal::new(40, 2), Decimal::from(9))].into(),
-                    asks: Default::default(),
+                    asks: BTreeMap::new(),
                 },
             },
         })
@@ -1474,7 +1466,7 @@ fn check_oracle_samples() {
             timestamp: 1_000_000,
             book: WireBook {
                 bids: [(Decimal::new(40, 2), Decimal::from(7))].into(),
-                asks: Default::default(),
+                asks: BTreeMap::new(),
             },
         })
     );
@@ -1501,7 +1493,10 @@ fn check_lagging_dump() {
     connection.apply(snapshot);
     connection.apply(&captured["newer_update"]);
     let expected = connection.books[token].clone();
-    assert_eq!(expected.asks[&Decimal::new(7, 2)], Decimal::new(6991471, 1));
+    assert_eq!(
+        expected.asks[&Decimal::new(7, 2)],
+        Decimal::new(6_991_471, 1)
+    );
     let timestamp = snapshot["timestamp"]
         .as_str()
         .unwrap()
@@ -1523,7 +1518,7 @@ fn check_lagging_dump() {
     let following = captured["following_updates"].as_array().unwrap();
     assert_eq!(following.len(), 2);
 
-    for (event, size) in following.iter().zip([8833274, 8992774]) {
+    for (event, size) in following.iter().zip([8_833_274, 8_992_774]) {
         connection.apply(event);
         let timestamp = event["timestamp"].as_str().unwrap().parse::<u64>().unwrap() * 1_000_000;
         let mut book = expected.top(DEPTH);

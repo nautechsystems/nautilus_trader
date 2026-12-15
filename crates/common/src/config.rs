@@ -28,7 +28,7 @@ pub type ConfigResult<T> = Result<T, ConfigError>;
     clippy::module_name_repetitions,
     reason = "public name states the error domain when imported outside the module"
 )]
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ConfigError {
     /// A field is not supported by the current runtime.
     UnsupportedField { field: String, reason: String },
@@ -228,6 +228,7 @@ impl Display for ConfigError {
             } => write!(f, "invalid {field} reference {reference}: {reason}"),
             Self::Multiple { errors } => {
                 write!(f, "multiple config validation errors")?;
+
                 if !errors.is_empty() {
                     write!(f, ": ")?;
 
@@ -235,9 +236,11 @@ impl Display for ConfigError {
                         if index > 0 {
                             write!(f, "; ")?;
                         }
+
                         write!(f, "{}. {error}", index + 1)?;
                     }
                 }
+
                 Ok(())
             }
         }
@@ -251,8 +254,10 @@ fn write_fields(f: &mut std::fmt::Formatter<'_>, fields: &[String]) -> std::fmt:
         if index > 0 {
             write!(f, ", ")?;
         }
+
         write!(f, "{field}")?;
     }
+
     Ok(())
 }
 
@@ -261,7 +266,7 @@ fn write_fields(f: &mut std::fmt::Formatter<'_>, fields: &[String]) -> std::fmt:
     clippy::module_name_repetitions,
     reason = "public name states the error domain when imported outside the module"
 )]
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ConfigErrorCollector {
     errors: Vec<ConfigError>,
 }
@@ -608,7 +613,6 @@ mod tests {
         collector.push(ConfigError::empty_field("field_c"));
 
         let error = collector.into_result().unwrap_err();
-
         match error {
             ConfigError::Multiple { errors } => assert_eq!(errors.len(), 3),
             _ => panic!("Expected multiple config errors, received {error:?}"),

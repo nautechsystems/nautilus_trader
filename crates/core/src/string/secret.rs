@@ -30,7 +30,7 @@ pub const REDACTED: &str = "<redacted>";
 ///
 /// Equality uses ordinary string comparison and is not constant-time. Do not use it to verify an
 /// attacker-controlled secret.
-#[derive(Clone, Default, Eq, PartialEq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 #[serde(transparent)]
 pub struct SecretString(String);
 
@@ -103,7 +103,6 @@ pub fn zeroize_json_value(value: &mut serde_json::Value) {
 pub fn mask_api_key(key: &str) -> String {
     // Work with Unicode scalars to avoid panicking on multibyte characters.
     let len = key.chars().count();
-
     if len <= 8 {
         return "*".repeat(len);
     }

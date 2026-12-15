@@ -47,10 +47,10 @@ use super::{
     },
 };
 use crate::{
-    common::credential::{SigningCredential, canonical_ws_query_string},
+    common::credential::{SigningCredential, ws_signature_payload},
     spot::{
         enums::BinanceSpotUserDataEventType,
-        http::parse,
+        http::{models::BinanceCancelOpenOrdersResponse, parse},
         sbe::spot::{
             ReadBuf,
             error_response_codec::ErrorResponseDecoder,
@@ -359,10 +359,7 @@ impl BinanceSpotWsTradingHandler {
             }
         }
 
-        // Sign over a key-sorted query string: Binance's WS API verifies the
-        // signature against the parameters sorted by key, which must not depend
-        // on serde_json's Map iteration order (issue #4410).
-        let query_string = canonical_ws_query_string(
+        let payload = ws_signature_payload(
             params
                 .as_object()
                 .into_iter()
@@ -370,7 +367,7 @@ impl BinanceSpotWsTradingHandler {
                 .map(|(k, v)| (k.as_str(), v)),
         )
         .map_err(|e| BinanceWsApiError::ClientError(e.to_string()))?;
-        let signature = self.credential.sign(&query_string);
+        let signature = self.credential.sign(&payload);
 
         if let Some(obj) = params.as_object_mut() {
             obj.insert("signature".to_string(), serde_json::json!(signature));
@@ -527,8 +524,7 @@ impl BinanceSpotWsTradingHandler {
                         let subscription_id = json
                             .get("result")
                             .and_then(|r| r.get("subscriptionId"))
-                            .map(|v| v.to_string())
-                            .unwrap_or_default();
+                            .map_or_default(|v| v.to_string());
                         log::debug!("User data stream subscribed: id={subscription_id}");
                         self.emit(BinanceSpotWsTradingMessage::UserDataSubscribed {
                             subscription_id,
@@ -690,20 +686,10 @@ impl BinanceSpotWsTradingHandler {
                 })
             }
             BinanceSpotWsTradingRequestMeta::CancelOrder => {
-                let response = parse::decode_cancel_order(&result_data)?;
-                Ok(BinanceSpotWsTradingMessage::OrderCanceled {
-                    request_id,
-                    response,
-                })
+                Self::decode_cancel_order(request_id, &result_data)
             }
             BinanceSpotWsTradingRequestMeta::CancelReplaceOrder => {
-                let (cancel_response, new_order_response) =
-                    parse::decode_cancel_replace_orders(&result_data)?;
-                Ok(BinanceSpotWsTradingMessage::CancelReplaceAccepted {
-                    request_id,
-                    cancel_response,
-                    new_order_response,
-                })
+                Self::decode_cancel_replace(request_id, &result_data)
             }
             BinanceSpotWsTradingRequestMeta::CancelAllOrders => {
                 let responses = parse::decode_cancel_open_orders(&result_data)?;
@@ -725,9 +711,52 @@ impl BinanceSpotWsTradingHandler {
         }
     }
 
-    /// Parses the WebSocketResponse SBE envelope.
+    fn decode_cancel_order(
+        request_id: String,
+        result_data: &[u8],
+    ) -> Result<BinanceSpotWsTradingMessage, BinanceWsApiError> {
+        match parse::decode_cancel_order_or_list(result_data)? {
+            BinanceCancelOpenOrdersResponse::Order(response) => {
+                Ok(BinanceSpotWsTradingMessage::OrderCanceled {
+                    request_id,
+                    response,
+                })
+            }
+            response @ BinanceCancelOpenOrdersResponse::OrderList(_) => {
+                Ok(BinanceSpotWsTradingMessage::AllOrdersCanceled {
+                    request_id,
+                    responses: vec![response],
+                })
+            }
+        }
+    }
+
+    fn decode_cancel_replace(
+        request_id: String,
+        result_data: &[u8],
+    ) -> Result<BinanceSpotWsTradingMessage, BinanceWsApiError> {
+        let (cancellation, new_order_response) = parse::decode_cancel_replace_orders(result_data)?;
+        Ok(match cancellation {
+            BinanceCancelOpenOrdersResponse::Order(cancel_response) => {
+                BinanceSpotWsTradingMessage::CancelReplaceAccepted {
+                    request_id,
+                    cancel_response,
+                    new_order_response,
+                }
+            }
+            BinanceCancelOpenOrdersResponse::OrderList(cancel_response) => {
+                BinanceSpotWsTradingMessage::CancelReplaceListAccepted {
+                    request_id,
+                    cancel_response,
+                    new_order_response,
+                }
+            }
+        })
+    }
+
+    /// Parses the `WebSocketResponse` SBE envelope.
     ///
-    /// Returns (request_id, status, result_payload).
+    /// Returns (`request_id`, status, `result_payload`).
     fn parse_envelope(&self, data: &[u8]) -> Result<(String, u16, Vec<u8>), BinanceWsApiError> {
         if data.len() < message_header_codec::ENCODED_LENGTH {
             return Err(BinanceWsApiError::DecodeError(
@@ -940,7 +969,7 @@ pub(crate) fn classify_user_data_event(
 /// Parses the `event_time` from an SBE `ServerShutdownEvent` (template 610) frame.
 ///
 /// The SBE field is microseconds; the trading message variant documents
-/// milliseconds (matching the JSON dispatch), so this divides by 1_000.
+/// milliseconds (matching the JSON dispatch), so this divides by `1_000`.
 /// Returns `0` when the buffer is too short to contain the field.
 pub(crate) fn parse_server_shutdown_event_time_ms(data: &[u8]) -> i64 {
     if data.len() < message_header_codec::ENCODED_LENGTH + 8 {
@@ -1106,7 +1135,9 @@ mod tests {
     }
 
     #[rstest]
-    fn test_cancel_replace_response_decodes_both_orders() {
+    #[case::single_order(false)]
+    #[case::order_list(true)]
+    fn test_cancel_replace_response_decodes_both_orders(#[case] list: bool) {
         let (_cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
         let (_raw_tx, raw_rx) = tokio::sync::mpsc::unbounded_channel();
         let (out_tx, _out_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -1127,9 +1158,15 @@ mod tests {
             "../../../../test_data/spot/user_data_sbe/mainnet/web_socket_response_2.sbe"
         );
         let (request_id, _, replacement) = handler.parse_envelope(placed).unwrap();
-        let (_, _, cancellation) = handler.parse_envelope(canceled).unwrap();
+
+        let cancellation = if list {
+            parse::tests::create_cancel_order_list_response_buffer()
+        } else {
+            handler.parse_envelope(canceled).unwrap().2
+        };
+
         let expected_new = parse::decode_new_order_full(&replacement).unwrap();
-        let expected_cancel = parse::decode_cancel_order(&cancellation).unwrap();
+        let expected_cancel = parse::decode_cancel_order_or_list(&cancellation).unwrap();
         let mut payload = Vec::new();
 
         for field in [
@@ -1156,14 +1193,26 @@ mod tests {
         );
 
         let decoded = handler.decode_ws_api_response(&response).unwrap();
-
-        let BinanceSpotWsTradingMessage::CancelReplaceAccepted {
-            request_id: actual_id,
-            cancel_response,
-            new_order_response,
-        } = decoded
-        else {
-            panic!("Expected cancel-replace acceptance");
+        let (actual_id, cancel_response, new_order_response) = match decoded {
+            BinanceSpotWsTradingMessage::CancelReplaceAccepted {
+                request_id,
+                cancel_response,
+                new_order_response,
+            } => (
+                request_id,
+                BinanceCancelOpenOrdersResponse::Order(cancel_response),
+                new_order_response,
+            ),
+            BinanceSpotWsTradingMessage::CancelReplaceListAccepted {
+                request_id,
+                cancel_response,
+                new_order_response,
+            } => (
+                request_id,
+                BinanceCancelOpenOrdersResponse::OrderList(cancel_response),
+                new_order_response,
+            ),
+            other => panic!("Expected cancel-replace acceptance, received {other:?}"),
         };
         assert_eq!(actual_id, request_id);
         assert_eq!(cancel_response, expected_cancel);
@@ -1264,14 +1313,14 @@ mod tests {
         #[case] event_time_us: i64,
         #[case] expected_ms: i64,
     ) {
-        let mut buf = vec![0u8; message_header_codec::ENCODED_LENGTH];
+        let mut buf = vec![0_u8; message_header_codec::ENCODED_LENGTH];
         buf.extend_from_slice(&event_time_us.to_le_bytes());
         assert_eq!(parse_server_shutdown_event_time_ms(&buf), expected_ms);
     }
 
     #[rstest]
     fn test_parse_server_shutdown_event_time_ms_short_buffer_returns_zero() {
-        let buf = vec![0u8; message_header_codec::ENCODED_LENGTH + 4];
+        let buf = vec![0_u8; message_header_codec::ENCODED_LENGTH + 4];
         assert_eq!(parse_server_shutdown_event_time_ms(&buf), 0);
     }
 
@@ -1323,25 +1372,23 @@ mod tests {
         )
         .with_recv_window(Some(45_000));
 
+        let symbol = "１２３４５６";
         let signed = handler
-            .sign_params(serde_json::json!({"symbol": "BTCUSDT"}))
+            .sign_params(serde_json::json!({"symbol": symbol}))
             .unwrap();
-        let mut unsigned = signed.clone();
-        let signature = unsigned
-            .as_object_mut()
-            .unwrap()
-            .remove("signature")
-            .unwrap();
-        let query = canonical_ws_query_string(
-            unsigned
-                .as_object()
-                .unwrap()
-                .iter()
-                .map(|(key, value)| (key.as_str(), value)),
-        )
-        .unwrap();
+        let timestamp = signed["timestamp"].as_i64().unwrap();
+        let payload =
+            format!("apiKey=api-key&recvWindow=45000&symbol={symbol}&timestamp={timestamp}");
 
-        assert_eq!(signed["recvWindow"], 45_000);
-        assert_eq!(signature, credential.sign(&query));
+        assert_eq!(
+            signed,
+            serde_json::json!({
+                "apiKey": "api-key",
+                "recvWindow": 45_000,
+                "symbol": symbol,
+                "timestamp": timestamp,
+                "signature": credential.sign(&payload),
+            })
+        );
     }
 }

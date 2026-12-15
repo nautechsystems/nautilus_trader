@@ -26,14 +26,14 @@ use crate::types::{
     fixed::{check_float_precision, raw_scales_match},
 };
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ArithmeticError {
     Overflow,
     DivisionByZero,
     IncompatibleOperands,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ArithmeticOperation {
     Add,
     Sub,
@@ -65,6 +65,7 @@ impl ArithmeticOperation {
             Self::Div => lhs.checked_div(rhs),
             Self::Rem => lhs.checked_rem(rhs),
         };
+
         result.ok_or(ArithmeticError::Overflow)
     }
 

@@ -22,7 +22,10 @@ use std::{
 
 use nautilus_common::config::{ConfigResult, check_unique_values};
 use nautilus_core::string::secret::SecretString;
-use nautilus_model::{identifiers::InstrumentId, types::Currency};
+use nautilus_model::{
+    identifiers::{InstrumentId, futures::FuturesYearDigits},
+    types::Currency,
+};
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error};
 
 use crate::common::{
@@ -32,19 +35,19 @@ use crate::common::{
 };
 
 /// Market data type for switching between real-time and frozen/delayed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(
+    feature = "python",
+    pyo3_stub_gen::derive::gen_stub_pyclass_enum(
+        module = "nautilus_trader.adapters.interactive_brokers"
+    )
+)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(
         module = "nautilus_trader.adapters.interactive_brokers",
         from_py_object,
         rename_all = "SCREAMING_SNAKE_CASE"
-    )
-)]
-#[cfg_attr(
-    feature = "python",
-    pyo3_stub_gen::derive::gen_stub_pyclass_enum(
-        module = "nautilus_trader.adapters.interactive_brokers"
     )
 )]
 #[derive(Default)]
@@ -72,20 +75,20 @@ impl From<MarketDataType> for ibapi::market_data::MarketDataType {
 }
 
 /// Configuration for Interactive Brokers data client.
-#[derive(Debug, Clone, Serialize, Deserialize, bon::Builder)]
+#[derive(Clone, Debug, Serialize, Deserialize, bon::Builder)]
 #[serde(default)]
+#[cfg_attr(
+    feature = "python",
+    pyo3_stub_gen::derive::gen_stub_pyclass(
+        module = "nautilus_trader.adapters.interactive_brokers"
+    )
+)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(
         module = "nautilus_trader.adapters.interactive_brokers",
         subclass,
         from_py_object
-    )
-)]
-#[cfg_attr(
-    feature = "python",
-    pyo3_stub_gen::derive::gen_stub_pyclass(
-        module = "nautilus_trader.adapters.interactive_brokers"
     )
 )]
 pub struct InteractiveBrokersDataClientConfig {
@@ -168,20 +171,20 @@ impl Default for InteractiveBrokersDataClientConfig {
 }
 
 /// Configuration for Interactive Brokers execution client.
-#[derive(Debug, Clone, Serialize, Deserialize, bon::Builder)]
+#[derive(Clone, Debug, Serialize, Deserialize, bon::Builder)]
 #[serde(default)]
+#[cfg_attr(
+    feature = "python",
+    pyo3_stub_gen::derive::gen_stub_pyclass(
+        module = "nautilus_trader.adapters.interactive_brokers"
+    )
+)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(
         module = "nautilus_trader.adapters.interactive_brokers",
         subclass,
         from_py_object
-    )
-)]
-#[cfg_attr(
-    feature = "python",
-    pyo3_stub_gen::derive::gen_stub_pyclass(
-        module = "nautilus_trader.adapters.interactive_brokers"
     )
 )]
 pub struct InteractiveBrokersExecutionClientConfig {
@@ -229,19 +232,19 @@ impl Default for InteractiveBrokersExecutionClientConfig {
 }
 
 /// Symbology method for converting between IB contracts and Nautilus instrument IDs.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(
+    feature = "python",
+    pyo3_stub_gen::derive::gen_stub_pyclass_enum(
+        module = "nautilus_trader.adapters.interactive_brokers"
+    )
+)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(
         module = "nautilus_trader.adapters.interactive_brokers",
         from_py_object,
         rename_all = "SCREAMING_SNAKE_CASE"
-    )
-)]
-#[cfg_attr(
-    feature = "python",
-    pyo3_stub_gen::derive::gen_stub_pyclass_enum(
-        module = "nautilus_trader.adapters.interactive_brokers"
     )
 )]
 #[derive(Default)]
@@ -256,20 +259,20 @@ pub enum SymbologyMethod {
 }
 
 /// Configuration for Interactive Brokers instrument provider.
-#[derive(Debug, Clone, Serialize, Deserialize, bon::Builder)]
+#[derive(Clone, Debug, Serialize, Deserialize, bon::Builder)]
 #[serde(default)]
+#[cfg_attr(
+    feature = "python",
+    pyo3_stub_gen::derive::gen_stub_pyclass(
+        module = "nautilus_trader.adapters.interactive_brokers"
+    )
+)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(
         module = "nautilus_trader.adapters.interactive_brokers",
         subclass,
         from_py_object
-    )
-)]
-#[cfg_attr(
-    feature = "python",
-    pyo3_stub_gen::derive::gen_stub_pyclass(
-        module = "nautilus_trader.adapters.interactive_brokers"
     )
 )]
 pub struct InteractiveBrokersInstrumentProviderConfig {
@@ -309,9 +312,16 @@ pub struct InteractiveBrokersInstrumentProviderConfig {
     ///
     /// Configuring this without the Python feature enabled is an error.
     pub filter_callable: Option<String>,
-    /// Path to cache file for persistent instrument caching (equivalent to pickle_path in Python).
+    /// Path to cache file for persistent instrument caching (equivalent to `pickle_path` in Python).
     /// If provided, instruments will be cached to disk and loaded from cache if still valid.
     pub cache_path: Option<String>,
+    /// Year digits in futures IDs: 2 by default, or 1 for existing catalogs and caches.
+    #[builder(default)]
+    pub futures_year_digits: FuturesYearDigits,
+    /// Whether simplified stock IDs keep IB's share-class space (`BRK B`), true by default,
+    /// or use a hyphen (`BRK-B`) for existing catalogs and caches.
+    #[builder(default = true)]
+    pub share_class_space: bool,
 }
 
 impl Default for InteractiveBrokersInstrumentProviderConfig {
@@ -348,19 +358,19 @@ where
 }
 
 /// Trading mode for Dockerized IB Gateway.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(
+    feature = "python",
+    pyo3_stub_gen::derive::gen_stub_pyclass_enum(
+        module = "nautilus_trader.adapters.interactive_brokers"
+    )
+)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(
         module = "nautilus_trader.adapters.interactive_brokers",
         from_py_object,
         rename_all = "SCREAMING_SNAKE_CASE"
-    )
-)]
-#[cfg_attr(
-    feature = "python",
-    pyo3_stub_gen::derive::gen_stub_pyclass_enum(
-        module = "nautilus_trader.adapters.interactive_brokers"
     )
 )]
 #[derive(Default)]
@@ -382,16 +392,16 @@ pub enum TradingMode {
 #[serde(default)]
 #[cfg_attr(
     feature = "python",
-    pyo3::pyclass(
-        module = "nautilus_trader.adapters.interactive_brokers",
-        subclass,
-        from_py_object
+    pyo3_stub_gen::derive::gen_stub_pyclass(
+        module = "nautilus_trader.adapters.interactive_brokers"
     )
 )]
 #[cfg_attr(
     feature = "python",
-    pyo3_stub_gen::derive::gen_stub_pyclass(
-        module = "nautilus_trader.adapters.interactive_brokers"
+    pyo3::pyclass(
+        module = "nautilus_trader.adapters.interactive_brokers",
+        subclass,
+        from_py_object
     )
 )]
 pub struct DockerizedIBGatewayConfig {
@@ -465,7 +475,7 @@ impl Default for DockerizedIBGatewayConfig {
 }
 
 impl InteractiveBrokersInstrumentProviderConfig {
-    /// Validates that configured selections contain no duplicates.
+    /// Validates configured selections.
     ///
     /// # Errors
     ///
@@ -489,7 +499,7 @@ impl InteractiveBrokersExecutionClientConfig {
 #[cfg(test)]
 mod tests {
     use nautilus_common::config::ConfigError;
-    use nautilus_model::types::Currency;
+    use nautilus_model::{identifiers::futures::FuturesYearDigits, types::Currency};
     use rstest::rstest;
 
     use super::{
@@ -534,14 +544,14 @@ mod tests {
                     "secType": "STK",
                     "symbol": "AAPL",
                     "exchange": "SMART",
-                    "conId": 265598
+                    "conId": 265_598
                 }],
                 "filter_sec_types": ["opt"]
             }))
             .unwrap();
 
         assert_eq!(config.load_contracts.len(), 1);
-        assert_eq!(config.load_contracts[0].contract.contract_id, 265598);
+        assert_eq!(config.load_contracts[0].contract.contract_id, 265_598);
         assert_eq!(
             config.load_contracts[0].contract.security_type,
             ibapi::contracts::SecurityType::Stock
@@ -611,11 +621,11 @@ mod tests {
     fn test_instrument_provider_config_accepts_con_id_only_contract() {
         let config: InteractiveBrokersInstrumentProviderConfig =
             serde_json::from_value(serde_json::json!({
-                "load_contracts": [{"conId": 265598}]
+                "load_contracts": [{"conId": 265_598}]
             }))
             .unwrap();
 
-        assert_eq!(config.load_contracts[0].contract.contract_id, 265598);
+        assert_eq!(config.load_contracts[0].contract.contract_id, 265_598);
         assert_eq!(
             config.load_contracts[0].contract.security_type,
             ibapi::contracts::SecurityType::Stock
@@ -658,7 +668,7 @@ mod tests {
     }
 
     #[rstest]
-    #[case("load_contracts", serde_json::json!([{"secType": "STK", "conId": 265598}, {"secType": "STK", "conId": 756733}]))]
+    #[case("load_contracts", serde_json::json!([{"secType": "STK", "conId": 265_598}, {"secType": "STK", "conId": 756_733}]))]
     fn test_instrument_provider_selection_uniqueness(
         #[case] field: &str,
         #[case] mut values: serde_json::Value,
@@ -691,7 +701,7 @@ mod tests {
     #[rstest]
     fn test_client_configs_reject_duplicate_provider_selections() {
         let provider: InteractiveBrokersInstrumentProviderConfig = serde_json::from_value(serde_json::json!({
-            "load_contracts": [{"secType": "STK", "conId": 265598}, {"secType": "STK", "conId": 265598}]
+            "load_contracts": [{"secType": "STK", "conId": 265_598}, {"secType": "STK", "conId": 265_598}]
         })).unwrap();
 
         let data = super::InteractiveBrokersDataClientConfig {
@@ -734,11 +744,16 @@ mod tests {
 
         let duplicate_config: InteractiveBrokersInstrumentProviderConfig =
             serde_json::from_value(serde_json::json!({
-                "load_contracts": [{"conId": 265598}, {"conId": 265598}]
+                "load_contracts": [{"conId": 265_598}, {"conId": 265_598}]
             }))
             .unwrap();
-        let provider =
-            Arc::new(InteractiveBrokersInstrumentProvider::new(Default::default()).unwrap());
+
+        let provider = Arc::new(
+            InteractiveBrokersInstrumentProvider::new(
+                InteractiveBrokersInstrumentProviderConfig::default(),
+            )
+            .unwrap(),
+        );
 
         let error = if execution {
             let core = ExecutionClientCore::new(
@@ -781,7 +796,7 @@ mod tests {
     #[rstest]
     fn test_provider_constructor_rejects_duplicate_config() {
         let config = serde_json::from_value(serde_json::json!({
-            "load_contracts": [{"conId": 265598}, {"conId": 265598}]
+            "load_contracts": [{"conId": 265_598}, {"conId": 265_598}]
         }))
         .unwrap();
 
@@ -790,5 +805,60 @@ mod tests {
                 .unwrap_err();
 
         assert_eq!(error, ConfigError::duplicate("load_contracts", None));
+    }
+
+    #[rstest]
+    fn test_provider_defaults_to_two_digit_futures_years() {
+        let config = InteractiveBrokersInstrumentProviderConfig::default();
+        let decoded: InteractiveBrokersInstrumentProviderConfig =
+            serde_json::from_str("{}").unwrap();
+        assert_eq!(config.futures_year_digits, FuturesYearDigits::Two);
+        assert_eq!(decoded.futures_year_digits, FuturesYearDigits::Two);
+    }
+
+    #[rstest]
+    #[case(1, FuturesYearDigits::One)]
+    #[case(2, FuturesYearDigits::Two)]
+    fn test_provider_deserializes_futures_year_digits(
+        #[case] digits: u8,
+        #[case] expected: FuturesYearDigits,
+    ) {
+        let config: InteractiveBrokersInstrumentProviderConfig =
+            serde_json::from_value(serde_json::json!({"futures_year_digits": digits})).unwrap();
+        assert_eq!(config.futures_year_digits, expected);
+        assert_eq!(
+            serde_json::to_value(&config).unwrap()["futures_year_digits"],
+            serde_json::json!(digits)
+        );
+    }
+
+    #[rstest]
+    #[case(0)]
+    #[case(3)]
+    #[case(4)]
+    #[case(u8::MAX)]
+    fn test_provider_rejects_invalid_serialized_futures_year_digits(#[case] digits: u8) {
+        let error = serde_json::from_value::<InteractiveBrokersInstrumentProviderConfig>(
+            serde_json::json!({"futures_year_digits": digits}),
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "`futures_year_digits` must be either 1 or 2"
+        );
+    }
+
+    #[rstest]
+    fn test_provider_share_class_space_defaults_on_and_round_trips() {
+        let default = InteractiveBrokersInstrumentProviderConfig::default();
+        let decoded: InteractiveBrokersInstrumentProviderConfig =
+            serde_json::from_value(serde_json::json!({"share_class_space": false})).unwrap();
+
+        assert!(default.share_class_space);
+        assert!(!decoded.share_class_space);
+        assert_eq!(
+            serde_json::to_value(&decoded).unwrap()["share_class_space"],
+            serde_json::json!(false)
+        );
     }
 }

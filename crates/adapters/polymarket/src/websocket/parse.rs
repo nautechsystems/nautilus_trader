@@ -15,6 +15,7 @@
 
 //! Parse functions for converting Polymarket WebSocket messages to Nautilus data types.
 
+use ahash::AHashMap;
 use aws_lc_rs::digest::{SHA1_FOR_LEGACY_USE_ONLY, digest};
 use nautilus_core::{
     UnixNanos,
@@ -26,7 +27,7 @@ use nautilus_model::{
     data::{BookOrder, OrderBookDelta, OrderBookDeltas, QuoteTick, TradeTick},
     enums::{AggressorSide, BookAction, OrderSide, RecordFlag},
     identifiers::InstrumentId,
-    types::{Price, Quantity},
+    types::{Price, Quantity, quantity::check_positive_quantity},
 };
 use rust_decimal::Decimal;
 use serde::Serialize;
@@ -55,6 +56,7 @@ pub(crate) fn parse_price(s: &str, precision: u8) -> CorrectnessResult<Price> {
     let value = parse_decimal_exact(s).map_err(|e| CorrectnessError::PredicateViolation {
         message: format!("Invalid price '{s}': {e}"),
     })?;
+
     Price::from_decimal_dp(value, precision)
 }
 
@@ -62,6 +64,7 @@ pub(crate) fn parse_quantity(s: &str, precision: u8) -> CorrectnessResult<Quanti
     let value = parse_decimal_exact(s).map_err(|e| CorrectnessError::PredicateViolation {
         message: format!("Invalid quantity '{s}': {e}"),
     })?;
+
     Quantity::from_decimal_dp(value, precision)
 }
 
@@ -70,7 +73,7 @@ pub(crate) fn verify_book_snapshot_hash(
     min_order_size: Option<&str>,
     neg_risk: Option<bool>,
 ) -> anyhow::Result<bool> {
-    let Some(expected) = snap.hash.as_deref() else {
+    let Some(expected) = snap.hash.as_deref().filter(|hash| !hash.is_empty()) else {
         return Ok(false);
     };
 
@@ -109,7 +112,7 @@ pub(crate) fn book_snapshot_hash(
         return Ok(None);
     };
 
-    // Keep field order aligned with the server-compatible payload in the official SDK:
+    // V2 appends the wire version; unversioned books retain the SDK field order
     // Polymarket/py-clob-client-v2@215fc63a8fd6ec3a10c7edb73997c9772d8686d3:utilities.py
     let preimage = BookSnapshotHashPreimage {
         market: snap.market.as_str(),
@@ -122,6 +125,7 @@ pub(crate) fn book_snapshot_hash(
         tick_size,
         neg_risk,
         last_trade_price,
+        version: snap.version.as_deref(),
     };
 
     let serialized = serde_json::to_vec(&preimage)?;
@@ -142,6 +146,8 @@ struct BookSnapshotHashPreimage<'a> {
     tick_size: &'a str,
     neg_risk: bool,
     last_trade_price: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    version: Option<&'a str>,
 }
 
 /// Parses a book snapshot into [`OrderBookDeltas`] (CLEAR + ADD).
@@ -168,7 +174,6 @@ pub fn parse_book_snapshot(
     // on the final delta. `OrderBookDelta::clear` already sets F_SNAPSHOT.
     let snapshot_flag = RecordFlag::F_SNAPSHOT as u8;
     let mut clear = OrderBookDelta::clear(instrument_id, 0, ts_event, ts_init);
-
     if total == 0 {
         clear.flags |= RecordFlag::F_LAST as u8;
     }
@@ -177,48 +182,28 @@ pub fn parse_book_snapshot(
 
     let mut count = 0;
 
-    for level in &snap.bids {
-        count += 1;
-        let price = parse_price(&level.price, price_precision)?;
-        let size = parse_quantity(&level.size, size_precision)?;
-        let order = BookOrder::new(OrderSide::Buy, price, size, 0);
+    for (side, levels) in [(OrderSide::Buy, &snap.bids), (OrderSide::Sell, &snap.asks)] {
+        for level in levels {
+            count += 1;
+            let price = parse_price(&level.price, price_precision)?;
+            let size = parse_quantity(&level.size, size_precision)?;
+            let order = BookOrder::new(side, price, size, 0);
 
-        let mut flags = snapshot_flag;
-        if count == total {
-            flags |= RecordFlag::F_LAST as u8;
+            let mut flags = snapshot_flag;
+            if count == total {
+                flags |= RecordFlag::F_LAST as u8;
+            }
+
+            deltas.push(OrderBookDelta::new_checked(
+                instrument_id,
+                BookAction::Add,
+                order,
+                flags,
+                0,
+                ts_event,
+                ts_init,
+            )?);
         }
-
-        deltas.push(OrderBookDelta::new_checked(
-            instrument_id,
-            BookAction::Add,
-            order,
-            flags,
-            0,
-            ts_event,
-            ts_init,
-        )?);
-    }
-
-    for level in &snap.asks {
-        count += 1;
-        let price = parse_price(&level.price, price_precision)?;
-        let size = parse_quantity(&level.size, size_precision)?;
-        let order = BookOrder::new(OrderSide::Sell, price, size, 0);
-
-        let mut flags = snapshot_flag;
-        if count == total {
-            flags |= RecordFlag::F_LAST as u8;
-        }
-
-        deltas.push(OrderBookDelta::new_checked(
-            instrument_id,
-            BookAction::Add,
-            order,
-            flags,
-            0,
-            ts_event,
-            ts_init,
-        )?);
     }
 
     Ok(OrderBookDeltas::new(instrument_id, deltas))
@@ -275,22 +260,29 @@ fn parse_book_delta(
         PolymarketOrderSide::Buy => OrderSide::Buy,
         PolymarketOrderSide::Sell => OrderSide::Sell,
     };
+
     let (action, order_size) = if size.is_zero() {
         (BookAction::Delete, Quantity::zero(size_precision))
     } else {
         (BookAction::Update, size)
     };
+
     let order = BookOrder::new(side, price, order_size, 0);
 
     OrderBookDelta::new_checked(instrument_id, action, order, 0, 0, ts_event, ts_init)
 }
 
-/// Parses a trade message into a [`TradeTick`].
-pub fn parse_trade_tick(
+/// Parses a public trade into a [`TradeTick`] and advances its ID suffix.
+///
+/// # Errors
+///
+/// Returns an error if the price, size, or timestamp is invalid or the parsed size is zero.
+pub fn parse_trade(
     trade: &PolymarketTrade,
     instrument_id: InstrumentId,
     price_precision: u8,
     size_precision: u8,
+    trade_id_suffixes: &mut AHashMap<u64, u32>,
     ts_init: UnixNanos,
 ) -> anyhow::Result<TradeTick> {
     let price = parse_price(&trade.price, price_precision)?;
@@ -299,7 +291,9 @@ pub fn parse_trade_tick(
         PolymarketOrderSide::Buy => AggressorSide::Buy,
         PolymarketOrderSide::Sell => AggressorSide::Sell,
     };
+
     let ts_event = parse_timestamp_ms(&trade.timestamp)?;
+    check_positive_quantity(size, stringify!(size))?;
 
     let trade_id = determine_trade_id(
         &trade.asset_id,
@@ -307,9 +301,10 @@ pub fn parse_trade_tick(
         &trade.price,
         &trade.size,
         &trade.timestamp,
+        trade_id_suffixes,
     );
 
-    TradeTick::new_checked(
+    Ok(TradeTick {
         instrument_id,
         price,
         size,
@@ -317,7 +312,7 @@ pub fn parse_trade_tick(
         trade_id,
         ts_event,
         ts_init,
-    )
+    })
 }
 
 /// Extracts a top-of-book [`QuoteTick`] from a book snapshot.
@@ -347,6 +342,7 @@ pub fn parse_quote_from_snapshot(
         ),
         None => (min_price, Quantity::zero(size_precision)),
     };
+
     let (ask_price, ask_size) = match snap.asks.last() {
         Some(best_ask) => (
             parse_price(&best_ask.price, price_precision)?,
@@ -366,7 +362,7 @@ pub fn parse_quote_from_snapshot(
     )?))
 }
 
-/// Parses a quote tick from a price change message using its best_bid/best_ask fields.
+/// Parses a quote tick from a price change message using its `best_bid/best_ask` fields.
 ///
 /// Returns `None` when either top-of-book side is absent or at the resolution
 /// boundary and `drop_quotes_missing_side` is enabled.
@@ -395,10 +391,12 @@ pub fn parse_quote_from_price_change(
     let (min_price, max_price) = quote_price_bounds(price_increment, price_increment.as_decimal())?;
     let bid_missing = bid_top.is_none();
     let ask_missing = ask_top.is_none();
+
     let bid_price = match bid_top {
         Some(price) => price,
         None => min_price,
     };
+
     let ask_price = match ask_top {
         Some(price) => price,
         None => max_price,
@@ -484,6 +482,7 @@ pub fn parse_quote_from_best_bid_ask(
         tick_size,
         |value| value >= Decimal::ONE,
     )?;
+
     let (bid, ask) = match (bid, ask) {
         (BestBidAskTop::Invalid, _) | (_, BestBidAskTop::Invalid) => return Ok(None),
         (BestBidAskTop::Missing, BestBidAskTop::Missing) => (None, None),
@@ -536,6 +535,7 @@ fn parse_best_bid_ask_top(
     let Some(value) = value else {
         return Ok(BestBidAskTop::Missing);
     };
+
     let decimal = parse_decimal_exact(value).map_err(|e| CorrectnessError::PredicateViolation {
         message: format!("Invalid price '{value}': {e}"),
     })?;
@@ -573,6 +573,7 @@ fn parse_top_price(
     let Some(value) = value else {
         return Ok(None);
     };
+
     let decimal = parse_decimal_exact(value).map_err(|e| CorrectnessError::PredicateViolation {
         message: format!("Invalid price '{value}': {e}"),
     })?;
@@ -608,24 +609,36 @@ mod tests {
     fn test_instrument() -> InstrumentAny {
         let market: crate::http::models::GammaMarket = load("gamma_market.json");
         let defs = parse_gamma_market(&market).unwrap();
-        create_instrument_from_def(&defs[0], UnixNanos::from(1_000_000_000u64)).unwrap()
+        create_instrument_from_def(&defs[0], UnixNanos::from(1_000_000_000_u64)).unwrap()
     }
 
     fn test_instrument_with_tick(tick_size: &str) -> InstrumentAny {
         let instrument = test_instrument();
-        let ts = UnixNanos::from(1_000_000_000u64);
+        let ts = UnixNanos::from(1_000_000_000_u64);
         rebuild_instrument_with_tick_size(&instrument, tick_size, ts, ts).unwrap()
     }
 
     #[rstest]
     fn test_parse_timestamp_ms() {
         let ns = parse_timestamp_ms("1703875200000").unwrap();
-        assert_eq!(ns, UnixNanos::from(1_703_875_200_000_000_000u64));
+        assert_eq!(ns, UnixNanos::from(1_703_875_200_000_000_000_u64));
     }
 
     #[rstest]
     fn test_parse_timestamp_ms_invalid() {
         assert!(parse_timestamp_ms("not_a_number").is_err());
+    }
+
+    #[rstest]
+    fn test_book_snapshot_hash_matches_captured_v2_snapshot() {
+        let snap: PolymarketBookSnapshot = load("ws_book_snapshot_v2_captured.json");
+
+        assert_eq!(snap.version.as_deref(), Some("v2"));
+        assert_eq!(
+            book_snapshot_hash(&snap, None, None).unwrap(),
+            Some("8a112445c8ac8c7fc9e66d9a404e3530a4668d88".to_string())
+        );
+        assert!(verify_book_snapshot_hash(&snap, None, None).unwrap());
     }
 
     #[rstest]
@@ -662,8 +675,59 @@ mod tests {
     }
 
     #[rstest]
+    #[case::missing(None, "87898258384b99c2c750cffe88735ff1017aaca7")]
+    #[case::changed(Some("v1"), "baf7e0f98650e72eec1ae9f158f901731416b189")]
+    fn test_book_snapshot_hash_v2_requires_captured_version(
+        #[case] version: Option<&str>,
+        #[case] computed: &str,
+    ) {
+        let mut snap: PolymarketBookSnapshot = load("ws_book_snapshot_v2_captured.json");
+        snap.version = version.map(str::to_string);
+
+        assert_eq!(
+            book_snapshot_hash(&snap, None, None).unwrap(),
+            Some(computed.to_string())
+        );
+        assert_eq!(
+            verify_book_snapshot_hash(&snap, None, None)
+                .unwrap_err()
+                .to_string(),
+            format!(
+                "Book snapshot hash mismatch for {}: expected {}, computed {computed}",
+                snap.asset_id,
+                snap.hash.as_deref().unwrap()
+            )
+        );
+    }
+
+    #[rstest]
+    fn test_book_snapshot_hash_v2_rejects_corrupted_book() {
+        let mut snap: PolymarketBookSnapshot = load("ws_book_snapshot_v2_captured.json");
+        snap.bids[0].size = "32".to_string();
+
+        assert_eq!(
+            verify_book_snapshot_hash(&snap, None, None)
+                .unwrap_err()
+                .to_string(),
+            format!(
+                "Book snapshot hash mismatch for {}: expected {}, computed a000d2ac896d14ce413a2f164eb6fb94dc98bf4a",
+                snap.asset_id,
+                snap.hash.as_deref().unwrap()
+            )
+        );
+    }
+
+    #[rstest]
     fn test_book_snapshot_hash_allows_missing_hash() {
         let snap: PolymarketBookSnapshot = load("ws_book_snapshot_missing_hash.json");
+
+        assert!(!verify_book_snapshot_hash(&snap, None, None).unwrap());
+    }
+
+    #[rstest]
+    fn test_book_snapshot_hash_allows_empty_hash() {
+        let mut snap: PolymarketBookSnapshot = load("ws_book_snapshot_v2_captured.json");
+        snap.hash = Some(String::new());
 
         assert!(!verify_book_snapshot_hash(&snap, None, None).unwrap());
     }
@@ -681,7 +745,7 @@ mod tests {
     fn test_parse_book_snapshot() {
         let snap: PolymarketBookSnapshot = load("ws_book_snapshot.json");
         let instrument = test_instrument();
-        let ts_init = UnixNanos::from(1_000_000_000u64);
+        let ts_init = UnixNanos::from(1_000_000_000_u64);
 
         let deltas = parse_book_snapshot(
             &snap,
@@ -719,12 +783,58 @@ mod tests {
     }
 
     #[rstest]
+    #[case::bids_only(OrderSide::Buy, "0.48", "500.00")]
+    #[case::asks_only(OrderSide::Sell, "0.53", "400.00")]
+    fn test_parse_book_snapshot_single_side(
+        #[case] side: OrderSide,
+        #[case] price: &str,
+        #[case] size: &str,
+    ) {
+        let mut snap: PolymarketBookSnapshot = load("ws_book_snapshot.json");
+
+        match side {
+            OrderSide::Buy => {
+                snap.bids.truncate(1);
+                snap.asks.clear();
+            }
+            OrderSide::Sell => {
+                snap.bids.clear();
+                snap.asks.truncate(1);
+            }
+        }
+
+        let instrument_id = InstrumentId::from("test.POLYMARKET");
+        let ts_event = UnixNanos::from(1_703_875_200_000_000_000_u64);
+        let ts_init = UnixNanos::from(1_000_000_000_u64);
+        let deltas = parse_book_snapshot(&snap, instrument_id, 2, 2, ts_init).unwrap();
+        let order = BookOrder::new(side, Price::from(price), Quantity::from(size), 0);
+        let last = OrderBookDelta::new_checked(
+            instrument_id,
+            BookAction::Add,
+            order,
+            RecordFlag::F_SNAPSHOT as u8 | RecordFlag::F_LAST as u8,
+            0,
+            ts_event,
+            ts_init,
+        )
+        .unwrap();
+
+        assert_eq!(
+            deltas.deltas,
+            vec![
+                OrderBookDelta::clear(instrument_id, 0, ts_event, ts_init),
+                last
+            ]
+        );
+    }
+
+    #[rstest]
     fn test_parse_book_snapshot_empty_book_parses_to_lone_clear() {
         let mut snap: PolymarketBookSnapshot = load("ws_book_snapshot.json");
         snap.bids.clear();
         snap.asks.clear();
         let instrument = test_instrument();
-        let ts_init = UnixNanos::from(1_000_000_000u64);
+        let ts_init = UnixNanos::from(1_000_000_000_u64);
 
         let deltas = parse_book_snapshot(
             &snap,
@@ -746,7 +856,7 @@ mod tests {
         let quotes: PolymarketQuotes = load("ws_quotes.json");
         let instrument = test_instrument();
         let ts_event = parse_timestamp_ms(&quotes.timestamp).unwrap();
-        let ts_init = UnixNanos::from(1_000_000_000u64);
+        let ts_init = UnixNanos::from(1_000_000_000_u64);
         let changes = quotes.price_changes.iter().collect::<Vec<_>>();
 
         let deltas = parse_book_deltas(
@@ -778,7 +888,7 @@ mod tests {
         quotes.price_changes[0].size = "0".to_string();
         let instrument = test_instrument();
         let ts_event = parse_timestamp_ms(&quotes.timestamp).unwrap();
-        let ts_init = UnixNanos::from(1_000_000_000u64);
+        let ts_init = UnixNanos::from(1_000_000_000_u64);
         let changes = quotes.price_changes.iter().collect::<Vec<_>>();
 
         let deltas = parse_book_deltas(
@@ -797,56 +907,71 @@ mod tests {
     }
 
     #[rstest]
-    fn test_parse_trade_tick() {
+    fn test_parse_trade() {
         let trade: PolymarketTrade = load("ws_last_trade.json");
         let instrument = test_instrument();
-        let ts_init = UnixNanos::from(1_000_000_000u64);
+        let ts_init = UnixNanos::from(1_000_000_000_u64);
 
-        let tick = parse_trade_tick(
+        let tick = parse_trade(
             &trade,
             instrument.id(),
             instrument.price_precision(),
             instrument.size_precision(),
+            &mut AHashMap::new(),
             ts_init,
         )
         .unwrap();
 
         assert_eq!(tick.instrument_id, instrument.id());
         assert_eq!(tick.aggressor_side, AggressorSide::Buy);
-        assert_eq!(tick.ts_event, UnixNanos::from(1_703_875_202_000_000_000u64));
+        assert_eq!(
+            tick.ts_event,
+            UnixNanos::from(1_703_875_202_000_000_000_u64)
+        );
     }
 
     #[rstest]
-    fn test_parse_trade_tick_deterministic_id() {
-        let trade: PolymarketTrade = load("ws_last_trade.json");
+    fn test_parse_trade_invalid_size_preserves_id_suffix() {
+        let mut trade: PolymarketTrade = load("ws_last_trade.json");
+        trade.size = "0.4".to_string();
         let instrument = test_instrument();
-        let ts_init = UnixNanos::from(1_000_000_000u64);
+        let ts_init = UnixNanos::from(1_000_000_000_u64);
+        let mut trade_id_suffixes = AHashMap::new();
 
-        let tick1 = parse_trade_tick(
+        let result = parse_trade(
             &trade,
             instrument.id(),
             instrument.price_precision(),
-            instrument.size_precision(),
+            0,
+            &mut trade_id_suffixes,
             ts_init,
-        )
-        .unwrap();
-        let tick2 = parse_trade_tick(
+        );
+        let tick = parse_trade(
             &trade,
             instrument.id(),
             instrument.price_precision(),
-            instrument.size_precision(),
+            1,
+            &mut trade_id_suffixes,
             ts_init,
         )
         .unwrap();
 
-        assert_eq!(tick1.trade_id, tick2.trade_id);
+        assert_eq!(
+            result.unwrap_err().downcast_ref::<CorrectnessError>(),
+            Some(&CorrectnessError::NotPositive {
+                param: "size".to_string(),
+                value: "0".to_string(),
+                type_name: "`Quantity`",
+            }),
+        );
+        assert_eq!(tick.trade_id.as_str(), "abeeaa004e5c51a3-0");
     }
 
     #[rstest]
     fn test_parse_quote_from_snapshot() {
         let snap: PolymarketBookSnapshot = load("ws_book_snapshot.json");
         let instrument = test_instrument();
-        let ts_init = UnixNanos::from(1_000_000_000u64);
+        let ts_init = UnixNanos::from(1_000_000_000_u64);
 
         let quote = parse_quote_from_snapshot(
             &snap,
@@ -865,7 +990,7 @@ mod tests {
         assert_eq!(quote.ask_price, Price::from("0.51"));
         assert_eq!(
             quote.ts_event,
-            UnixNanos::from(1_703_875_200_000_000_000u64)
+            UnixNanos::from(1_703_875_200_000_000_000_u64)
         );
     }
 
@@ -874,7 +999,7 @@ mod tests {
         let mut snap: PolymarketBookSnapshot = load("ws_book_snapshot.json");
         snap.bids.clear();
         let instrument = test_instrument();
-        let ts_init = UnixNanos::from(1_000_000_000u64);
+        let ts_init = UnixNanos::from(1_000_000_000_u64);
 
         let result = parse_quote_from_snapshot(
             &snap,
@@ -895,7 +1020,7 @@ mod tests {
         let mut snap: PolymarketBookSnapshot = load("ws_book_snapshot.json");
         snap.asks.clear();
         let instrument = test_instrument_with_tick("0.005");
-        let ts_init = UnixNanos::from(1_000_000_000u64);
+        let ts_init = UnixNanos::from(1_000_000_000_u64);
 
         let quote = parse_quote_from_snapshot(
             &snap,
@@ -920,7 +1045,7 @@ mod tests {
         let mut snap: PolymarketBookSnapshot = load("ws_book_snapshot.json");
         snap.bids.clear();
         let instrument = test_instrument_with_tick("0.0025");
-        let ts_init = UnixNanos::from(1_000_000_000u64);
+        let ts_init = UnixNanos::from(1_000_000_000_u64);
 
         let quote = parse_quote_from_snapshot(
             &snap,
@@ -945,7 +1070,7 @@ mod tests {
         let quotes: PolymarketQuotes = load("ws_quotes.json");
         let instrument = test_instrument();
         let ts_event = parse_timestamp_ms(&quotes.timestamp).unwrap();
-        let ts_init = UnixNanos::from(1_000_000_000u64);
+        let ts_init = UnixNanos::from(1_000_000_000_u64);
 
         let quote = parse_quote_from_price_change(
             &quotes.price_changes[0],
@@ -990,8 +1115,8 @@ mod tests {
             Price::from("0.52"),
             Quantity::from("100.00"),
             Quantity::from("75.00"),
-            UnixNanos::from(1_000_000u64),
-            UnixNanos::from(2_000_000u64),
+            UnixNanos::from(1_000_000_u64),
+            UnixNanos::from(2_000_000_u64),
         );
 
         let change = PolymarketQuote {
@@ -1000,12 +1125,14 @@ mod tests {
             size: changed_size.to_string(),
             side,
             hash: String::new(),
+            epoch: None,
+            seq: None,
             best_bid: Some(best_bid.to_string()),
             best_ask: Some(best_ask.to_string()),
         };
 
-        let ts_event = UnixNanos::from(3_000_000u64);
-        let ts_init = UnixNanos::from(4_000_000u64);
+        let ts_event = UnixNanos::from(3_000_000_u64);
+        let ts_init = UnixNanos::from(4_000_000_u64);
         let quote = parse_quote_from_price_change(
             &change,
             instrument_id,
@@ -1043,7 +1170,7 @@ mod tests {
         quotes.price_changes[0].best_ask = best_ask.map(str::to_string);
         let instrument = test_instrument();
         let ts_event = parse_timestamp_ms(&quotes.timestamp).unwrap();
-        let ts_init = UnixNanos::from(1_000_000_000u64);
+        let ts_init = UnixNanos::from(1_000_000_000_u64);
 
         let result = parse_quote_from_price_change(
             &quotes.price_changes[0],
@@ -1071,7 +1198,7 @@ mod tests {
         quotes.price_changes[0].best_ask = best_ask.map(str::to_string);
         let instrument = test_instrument_with_tick("0.005");
         let ts_event = parse_timestamp_ms(&quotes.timestamp).unwrap();
-        let ts_init = UnixNanos::from(1_000_000_000u64);
+        let ts_init = UnixNanos::from(1_000_000_000_u64);
 
         let quote = parse_quote_from_price_change(
             &quotes.price_changes[0],
@@ -1103,7 +1230,7 @@ mod tests {
         quotes.price_changes[0].best_ask = Some("0.52".to_string());
         let instrument = test_instrument_with_tick("0.0025");
         let ts_event = parse_timestamp_ms(&quotes.timestamp).unwrap();
-        let ts_init = UnixNanos::from(1_000_000_000u64);
+        let ts_init = UnixNanos::from(1_000_000_000_u64);
 
         let quote = parse_quote_from_price_change(
             &quotes.price_changes[0],
@@ -1132,7 +1259,7 @@ mod tests {
         quotes.price_changes[0].best_ask = Some("0.60".to_string());
         let instrument = test_instrument();
         let ts_event = parse_timestamp_ms(&quotes.timestamp).unwrap();
-        let ts_init = UnixNanos::from(1_000_000_000u64);
+        let ts_init = UnixNanos::from(1_000_000_000_u64);
 
         let result = parse_quote_from_price_change(
             &quotes.price_changes[0],
@@ -1169,8 +1296,8 @@ mod tests {
     fn test_parse_quote_from_best_bid_ask_sizes_only_matching_tops() {
         let instrument = test_instrument();
         let size_precision = instrument.size_precision();
-        let ts_event = UnixNanos::from(1_700_000_003_000_000_000u64);
-        let ts_init = UnixNanos::from(1_000_000_000u64);
+        let ts_event = UnixNanos::from(1_700_000_003_000_000_000_u64);
+        let ts_init = UnixNanos::from(1_000_000_000_u64);
 
         let quote = parse_quote_from_best_bid_ask(
             &best_bid_ask("0.50", "0.52"),

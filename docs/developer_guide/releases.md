@@ -10,6 +10,10 @@ NautilusTrader uses a three-branch model:
 - **`nightly`**: pre-release testing. Publishes all supported pre-release wheels and CLI binaries.
 - **`master`**: stable releases. Triggers the full release pipeline.
 
+The `nightly` macOS ARM64 wheel jobs set `CARGO_PROFILE_RELEASE_LTO=thin` on
+`macos-latest` to reduce build time. The stable macOS ARM64 wheel jobs use
+`depot-macos-26` and the workspace release profile's fat LTO.
+
 When a release commit merges to `master`, the pipeline automatically:
 
 - Tags the version from `python/pyproject.toml`.
@@ -152,6 +156,26 @@ Use the `recover-release` workflow when packages already exist on PyPI and crate
 verification or final GitHub publication fails. It verifies existing packages without rebuilding or
 republishing them. It also verifies a release that a maintainer has already published manually.
 
+If PyPI signing or publication fails before the Python packages are uploaded, first dispatch the `build`
+workflow on `master` with the existing `tag` and original `source-run`. Manual dispatch runs only the
+`recover-pypi` job. It retrieves the original distributions, requires every file to match the retained
+source-run artifacts and existing draft assets, signs with isolated Python, and uploads only missing PyPI
+files. Existing PyPI files must have the expected hashes. It does not rebuild distributions or publish the
+GitHub release.
+
+After that job succeeds, use its run ID as `publication-run` when dispatching `recover-release` in `recover`
+mode with the same original tag and source run. The finalizer retrieves the publication run's attestation
+artifact. Recovery attestations record the original source run and commit separately from the recovery run
+and commit. Verification requires the exact original artifact digest and a successful manual `build.yml`
+publication job on `master` in this repository. Normal build provenance remains valid without a publication
+recovery run.
+
+The `release-recovery/v1` predicate contains `repository`, `tag`, `source`, `recovery`, and `artifacts`.
+Both identity objects contain a 40-character commit `sha`, a positive workflow `run` ID, and a positive
+`attempt` number. Each artifact contains its distribution `name` and SHA256 digest as `sha256`.
+Verification checks the original attempt's metadata, so a later source-run attempt does not change the
+recorded identity.
+
 The source must be a completed `build` workflow run from a push to `master` in this repository, with a
 successful `tag-release` job. The release tag must resolve to that run's commit, and the tag version must
 match `python/pyproject.toml` at that commit. Recovery checks out that source and requires the release's
@@ -169,15 +193,18 @@ releases with a different matrix fail verification.
 1. Review the recovery artifact even when the workflow fails. After correcting the cause, rerun with
    the same tag and source run ID.
 
-Recovery verifies package attestations and their sibling bundles against the original build workflow and
-source commit, checks each envelope against its verified bundle, then verifies registry contents. It compares
+Recovery verifies normal package provenance against the original build workflow and source commit, or
+verifies the explicit publication recovery record described above. It checks each envelope against its
+verified bundle, then verifies registry contents. It compares
 existing GitHub assets by content, uploads only missing assets, and stops on a mismatch. Existing
 `dist-manifest.json` and `crates-manifest.json` assets keep their bytes when their JSON content matches apart
 from `generated_at`. Recovery updates checksum notes only when needed, verifies the complete draft asset
 set, checks Rekor readiness, publishes the draft, and verifies GitHub's release attestation.
 
-Recovery restores missing packages or provenance only from unexpired artifacts belonging to the selected
-source run. If required evidence is unavailable, recovery stops. A fully populated published release does
+Recovery restores missing distributions and original provenance only from unexpired artifacts belonging to
+the selected source run.
+New recovery provenance comes from the explicitly selected successful publication run. If required evidence
+is unavailable, recovery stops. A fully populated published release does
 not require retained source-run artifacts. After a failure that follows publication, rerun either mode to
 check the release again without republishing it.
 
@@ -222,12 +249,17 @@ Enable Trusted Publishing Only for crates after their trusted publisher is confi
 have never been published still need an initial manual publish before crates.io allows the trusted
 publisher configuration.
 
-Do not use `cargo publish --workspace` for CI releases. The release job runs
-`scripts/ci/publish-cargo-crates.sh`, which:
+The release job runs `scripts/ci/publish-cargo-crates.sh` with an explicit list of publishable crates.
+For a new release, it passes all missing versions to a single `cargo publish` invocation. Cargo
+packages the selected workspace dependencies together before their new versions enter crates.io,
+where the three-day cooldown would reject them during separate publish invocations. Preflight
+rehearses the same package selection and checks a consumer built from the packaged crates.
 
-- Publishes crates one at a time in dependency order.
-- Skips versions already present on crates.io.
-- Waits for each new version to appear in the crates.io API and sparse index before publishing dependents.
+The script skips versions already present on crates.io and verifies that every planned version appears
+in the crates.io API and sparse index. After a failed batch, it checks the pending versions again and
+retries those still missing. Confirmed versions stay out of later attempts in the same run. If a remaining
+crate depends on a version uploaded by an earlier attempt, Cargo can reject that dependency while it is
+inside the cooldown. Resume after the dependency clears the cooldown.
 
 The script fails before uploading if a publishable crate depends on a local `publish = false` crate
 absent from crates.io. Optional local dependencies also block publication because a public feature
@@ -253,6 +285,8 @@ Wrong trusted-publishing repositories and checksum or sparse-index mismatches al
   `bash scripts/ci/check-crates-io-trusted-publishing.sh`
 - [ ] Run `make check-features` locally on the final release candidate
 - [ ] Run `make check-docsrs` locally on the final release candidate
+- [ ] For runtime changes that affect live callback scheduling, fan-out, or storage, run the
+  [live callback soak test](testing.md#live-callback-soak-tests)
 - [ ] Ensure all CI checks pass on `develop`
 
 ### Release

@@ -15,32 +15,29 @@
 
 //! Registration of Python actors, strategies, controllers, and execution algorithms.
 //!
-//! Every Python component reaches the trader through one of the `add_python_*` methods here, so the
+//! Every Python component reaches the trader through a registration method in this module, so the
 //! sequence each component needs (component clock, register, global registries, lifecycle tracking)
 //! is expressed once. Registering in the global registries retains the component's Python wrapper,
-//! so a caller of that path cannot forget the wrapper. A [`PyExecutionAlgorithm`] registers through
-//! the native path instead, so [`Trader::add_py_execution_algorithm_instance`] retains its wrapper
-//! directly and is the only place that has to.
+//! so a caller of that path cannot forget the wrapper. The component and actor registries hold each
+//! component's shared inner state, the same allocation its Python facade uses.
 
 use std::{cell::RefCell, collections::HashMap, rc::Rc};
 
 use nautilus_common::{
-    actor::{DataActorNative, data_actor::ImportableActorConfig},
-    python::{
-        actor::{
-            PyDataActor, PyDataActorInner, prepare_python_actor,
-            register_python_exec_algorithm_endpoint,
-        },
-        wrappers::retain_python_wrapper,
+    actor::data_actor::ImportableActorConfig,
+    python::actor::{
+        PyDataActor, PyDataActorInner, prepare_python_actor,
+        register_python_exec_algorithm_endpoint,
     },
 };
-use nautilus_model::identifiers::{
-    ActorId, ComponentId, ExecAlgorithmId, StrategyId, normalize_order_id_tag,
+use nautilus_model::{
+    enums::OmsType,
+    identifiers::{ActorId, ComponentId, ExecAlgorithmId, StrategyId, normalize_order_id_tag},
 };
 use nautilus_trading::{
     ImportableControllerConfig, ImportableStrategyConfig,
     python::{
-        algorithm::PyExecutionAlgorithm,
+        algorithm::{PyExecutionAlgorithm, PyExecutionAlgorithmInner},
         strategy::{PyStrategy, PyStrategyInner},
     },
 };
@@ -49,7 +46,10 @@ use pyo3::{
     types::{PyDict, PyModule},
 };
 
-use crate::{registration::ensure_unique_order_id_tag, trader::Trader};
+use crate::{
+    registration::{ensure_unique_order_id_tag, next_order_id_tag},
+    trader::Trader,
+};
 
 impl Trader {
     /// Adds an importable Python actor to the trader.
@@ -218,14 +218,14 @@ impl Trader {
             }
 
             // Mirrors the native path: a configured ID is kept, otherwise the runtime class name
-            // takes the configured order ID tag, or the next positional tag
-            let runtime_order_id_tag = py_strategy_ref.order_id_tag();
-            let strategy_id = if let Some(strategy_id) = py_strategy_ref.configured_strategy_id() {
+            // takes the configured order ID tag, or the next unused numeric tag
+            let runtime_order_id_tag = py_strategy_ref.order_id_tag()?;
+            let strategy_id = if let Some(strategy_id) = py_strategy_ref.configured_strategy_id()? {
                 strategy_id
             } else {
                 let order_id_tag = normalize_order_id_tag(runtime_order_id_tag.as_deref())
                     .map_or_else(
-                        || format!("{:03}", existing_order_id_tags.len()),
+                        || next_order_id_tag(&existing_order_id_tags),
                         str::to_string,
                     );
                 StrategyId::new_checked(format!("{class_name}-{order_id_tag}"))?
@@ -239,7 +239,7 @@ impl Trader {
             py_strategy_ref.set_strategy_id(strategy_id)?;
             py_strategy_ref.set_python_instance(bound)?;
 
-            Ok(py_strategy_ref.strategy_id())
+            Ok(py_strategy_ref.strategy_id()?)
         })?;
 
         // Rejected here as well as on commit so a caller which acts between the two phases, such
@@ -259,19 +259,41 @@ impl Trader {
         &mut self,
         strategy: &Py<PyAny>,
     ) -> anyhow::Result<StrategyId> {
-        let strategy_id = Python::attach(|py| -> anyhow::Result<StrategyId> {
+        let oms_type = Python::attach(|py| -> PyResult<_> {
+            strategy
+                .bind(py)
+                .getattr_opt("config")?
+                .as_ref()
+                .map_or(Ok(None), extract_strategy_oms_type)
+        })?;
+
+        self.commit_python_strategy_instance_with_oms_type(strategy, oms_type)
+    }
+
+    /// Commits a prepared Python strategy with an OMS type already read from its config.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the strategy cannot be identified, registered, or tracked.
+    pub fn commit_python_strategy_instance_with_oms_type(
+        &mut self,
+        strategy: &Py<PyAny>,
+        oms_type: Option<OmsType>,
+    ) -> anyhow::Result<StrategyId> {
+        let strategy_id = Python::attach(|py| -> anyhow::Result<_> {
             Ok(strategy
                 .bind(py)
                 .extract::<PyRef<PyStrategy>>()
                 .map_err(Into::<PyErr>::into)
                 .map_err(|e| anyhow::anyhow!("Failed to extract PyStrategy: {e}"))?
-                .strategy_id())
+                .strategy_id()?)
         })?;
 
         let component_id = ComponentId::from(strategy_id);
         self.ensure_component_id_available(component_id)?;
 
-        if let Err(e) = self.register_python_strategy_components(strategy, strategy_id) {
+        let oms_type = self.prepare_strategy_oms_type(strategy_id, oms_type)?;
+        if let Err(e) = self.register_python_strategy_components(strategy, strategy_id, oms_type) {
             // Leave no clock, registry entry, or wrapper behind from a failed attempt
             self.release_component(component_id);
             return Err(e);
@@ -288,6 +310,7 @@ impl Trader {
         &mut self,
         strategy: &Py<PyAny>,
         strategy_id: StrategyId,
+        oms_type: Option<OmsType>,
     ) -> anyhow::Result<()> {
         let clock = self.create_component_clock(ComponentId::from(strategy_id));
         let trader_id = self.trader_id;
@@ -307,7 +330,7 @@ impl Trader {
 
             log::debug!(
                 "Internal PyStrategy registered: {}",
-                py_strategy_ref.is_registered()
+                py_strategy_ref.is_registered()?
             );
 
             Ok(())
@@ -322,24 +345,25 @@ impl Trader {
             Ok(())
         })?;
 
-        self.add_strategy_id_with_subscriptions::<PyStrategyInner>(strategy_id)
+        self.track_strategy::<PyStrategyInner>(strategy_id, oms_type)
     }
 
     /// Adds a constructed [`PyExecutionAlgorithm`] instance to the trader.
     ///
-    /// `wrapper` is the Python object which owns `algorithm`; the trader's registries keep it
-    /// alive for as long as the algorithm stays registered.
+    /// Attach the live Python object with `set_python_instance` before calling. Registration
+    /// retains that object for as long as the algorithm stays registered.
     ///
     /// # Errors
     ///
-    /// Returns an error if the trader already tracks a component under the algorithm's ID, or if
-    /// the algorithm cannot be registered or tracked.
+    /// Returns an error if:
+    /// - The trader already tracks a component under the algorithm's ID.
+    /// - The trader is not `PreInitialized`, `Ready`, or `Stopped`.
+    /// - The algorithm is already registered or has no live Python object attached.
     pub fn add_py_execution_algorithm_instance(
         &mut self,
-        algorithm: PyExecutionAlgorithm,
-        wrapper: &Py<PyAny>,
+        mut algorithm: PyExecutionAlgorithm,
     ) -> anyhow::Result<ExecAlgorithmId> {
-        let exec_algorithm_id = algorithm.exec_algorithm_id();
+        let exec_algorithm_id = algorithm.exec_algorithm_id()?;
 
         // Checked before the shared guard so a same-kind duplicate keeps its own message
         if self.exec_algorithm_ids.contains(&exec_algorithm_id) {
@@ -349,18 +373,38 @@ impl Trader {
         let component_id = ComponentId::from(exec_algorithm_id);
         self.ensure_component_id_available(component_id)?;
 
-        let message_bus = algorithm.core().message_bus();
-        if let Err(e) = self.add_exec_algorithm(algorithm) {
+        if let Err(e) =
+            self.register_py_execution_algorithm_components(&mut algorithm, exec_algorithm_id)
+        {
             // Without this the guard sees the stranded clock and dead-ends this ID until disposal
             self.release_component(component_id);
             return Err(e);
         }
 
-        Python::attach(|py| {
-            retain_python_wrapper(component_id, wrapper.clone_ref(py), message_bus);
-        });
-
+        log::info!(
+            "Registered Python execution algorithm {exec_algorithm_id} with trader {}",
+            self.trader_id
+        );
         Ok(exec_algorithm_id)
+    }
+
+    fn register_py_execution_algorithm_components(
+        &mut self,
+        algorithm: &mut PyExecutionAlgorithm,
+        exec_algorithm_id: ExecAlgorithmId,
+    ) -> anyhow::Result<()> {
+        self.validate_exec_algorithm_registration()?;
+
+        let clock = self.create_component_clock(ComponentId::from(exec_algorithm_id));
+        algorithm.register(
+            self.trader_id,
+            clock,
+            self.cache.clone(),
+            self.portfolio.clone(),
+        )?;
+        algorithm.register_in_global_registries()?;
+
+        self.add_exec_algorithm_id_with_wiring::<PyExecutionAlgorithmInner>(exec_algorithm_id)
     }
 
     /// Adds a constructed Python actor instance to the trader as an execution algorithm.
@@ -436,8 +480,8 @@ impl Trader {
 
             log::debug!(
                 "Internal PyDataActor registered: {}, state: {:?}",
-                py_data_actor_ref.is_registered(),
-                py_data_actor_ref.state()
+                py_data_actor_ref.is_registered()?,
+                py_data_actor_ref.state()?
             );
 
             Ok(())
@@ -451,36 +495,6 @@ impl Trader {
             py_data_actor_ref.borrow().register_in_global_registries()?;
             Ok(())
         })
-    }
-
-    /// Rejects a component ID this trader already tracks, whatever kind registered it.
-    ///
-    /// Duplicate adds are otherwise checked only within a kind, so an actor sharing an ID with a
-    /// live strategy would overwrite that strategy's clock, registry entries, and wrapper, and a
-    /// rollback would then remove state the attempt did not create. The lifecycle collections are
-    /// checked alongside the clocks because a component registered externally and tracked through
-    /// `add_*_id_for_lifecycle` has no trader-owned clock.
-    fn ensure_component_id_available(&self, component_id: ComponentId) -> anyhow::Result<()> {
-        let id = component_id.inner();
-        let tracked = self.clocks.contains_key(&component_id)
-            || self.actor_ids.iter().any(|actor_id| actor_id.inner() == id)
-            || self
-                .strategy_ids
-                .iter()
-                .any(|strategy_id| strategy_id.inner() == id)
-            || self
-                .exec_algorithm_ids
-                .iter()
-                .any(|exec_algorithm_id| exec_algorithm_id.inner() == id);
-
-        if tracked {
-            anyhow::bail!(
-                "Component {component_id} is already registered with trader {}",
-                self.trader_id
-            );
-        }
-
-        Ok(())
     }
 }
 
@@ -646,6 +660,18 @@ fn config_value_to_py<'py>(
         .into_any())
 }
 
+/// Reads the optional OMS mode from a Python strategy config.
+///
+/// # Errors
+///
+/// Returns an error if the property raises an exception other than `AttributeError` or the
+/// value is neither an `OmsType` nor `None`.
+pub fn extract_strategy_oms_type(config: &Bound<'_, PyAny>) -> PyResult<Option<OmsType>> {
+    config
+        .getattr_opt("oms_type")?
+        .map_or(Ok(None), |value| value.extract().map_err(Into::into))
+}
+
 fn configure_py_strategy(
     strategy: &mut PyRefMut<'_, PyStrategy>,
     config_obj: &Bound<'_, PyAny>,
@@ -677,11 +703,11 @@ fn configure_py_strategy(
     }
 
     if let Some(log_events) = extract_bool_config_attr(config_obj, "log_events") {
-        strategy.set_log_events(log_events);
+        strategy.set_log_events(log_events)?;
     }
 
     if let Some(log_commands) = extract_bool_config_attr(config_obj, "log_commands") {
-        strategy.set_log_commands(log_commands);
+        strategy.set_log_commands(log_commands)?;
     }
 
     Ok(())

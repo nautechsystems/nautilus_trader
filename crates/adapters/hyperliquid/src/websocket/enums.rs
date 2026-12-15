@@ -20,11 +20,11 @@ use strum::{AsRefStr, Display, EnumIter, EnumString};
 #[derive(
     Clone,
     Debug,
-    Display,
     PartialEq,
     Eq,
     Hash,
     AsRefStr,
+    Display,
     EnumIter,
     EnumString,
     Serialize,
@@ -37,6 +37,8 @@ pub enum HyperliquidWsChannel {
     Trades,
     #[serde(rename = "l2Book")]
     L2Book,
+    #[serde(rename = "l2")]
+    L2,
     #[serde(rename = "bbo")]
     Bbo,
     #[serde(rename = "candle")]
@@ -78,6 +80,10 @@ pub enum HyperliquidWsChannel {
     Pong,
     #[serde(rename = "error")]
     Error,
+    #[serde(rename = "clearinghouseState")]
+    ClearinghouseState,
+    #[serde(rename = "spotState")]
+    SpotState,
 }
 
 impl HyperliquidWsChannel {
@@ -87,6 +93,7 @@ impl HyperliquidWsChannel {
             Self::SubscriptionResponse => "subscriptionResponse",
             Self::Trades => "trades",
             Self::L2Book => "l2Book",
+            Self::L2 => "l2",
             Self::Bbo => "bbo",
             Self::Candle => "candle",
             Self::AllMids => "allMids",
@@ -107,6 +114,8 @@ impl HyperliquidWsChannel {
             Self::Post => "post",
             Self::Pong => "pong",
             Self::Error => "error",
+            Self::ClearinghouseState => "clearinghouseState",
+            Self::SpotState => "spotState",
         }
     }
 
@@ -117,6 +126,7 @@ impl HyperliquidWsChannel {
             Self::SubscriptionResponse
                 | Self::Trades
                 | Self::L2Book
+                | Self::L2
                 | Self::Bbo
                 | Self::Candle
                 | Self::AllMids
@@ -229,14 +239,17 @@ mod tests {
     #[rstest]
     fn test_enum_iter() {
         let channels: Vec<HyperliquidWsChannel> = HyperliquidWsChannel::iter().collect();
-        assert_eq!(channels.len(), 23);
+        assert_eq!(channels.len(), 26);
         assert!(channels.contains(&HyperliquidWsChannel::Trades));
         assert!(channels.contains(&HyperliquidWsChannel::L2Book));
+        assert!(channels.contains(&HyperliquidWsChannel::L2));
         assert!(channels.contains(&HyperliquidWsChannel::UserFills));
         assert!(channels.contains(&HyperliquidWsChannel::Candle));
         assert!(channels.contains(&HyperliquidWsChannel::AllMids));
         assert!(channels.contains(&HyperliquidWsChannel::AllDexsAssetCtxs));
         assert!(channels.contains(&HyperliquidWsChannel::Notification));
+        assert!(channels.contains(&HyperliquidWsChannel::ClearinghouseState));
+        assert!(channels.contains(&HyperliquidWsChannel::SpotState));
     }
 
     #[rstest]

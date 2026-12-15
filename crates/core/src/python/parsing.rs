@@ -32,9 +32,7 @@ use super::{to_pykey_err, to_pyvalue_err};
 ///
 /// Returns an error if the key is missing or value extraction fails.
 pub fn get_required_string(dict: &Bound<'_, PyDict>, key: &str) -> PyResult<String> {
-    dict.get_item(key)?
-        .ok_or_else(|| to_pykey_err(format!("Missing required key: {key}")))?
-        .extract()
+    get_required::<String>(dict, key)
 }
 
 /// Extracts a required value from a Python dictionary.
@@ -217,6 +215,7 @@ mod tests {
                 value.parse::<u64>().map_err(|e| e.to_string())
             })
             .unwrap();
+
             let levels = get_required_list(&dict, "levels")
                 .unwrap()
                 .extract::<Vec<u64>>()
@@ -249,16 +248,19 @@ mod tests {
         Python::attach(|py| {
             let dict = PyDict::new(py);
             dict.set_item("value", "42").unwrap();
+
             let parsed = get_optional_parsed(&dict, "value", |value| {
                 value.parse::<u64>().map_err(|e| e.to_string())
             })
             .unwrap();
+
             let missing = get_optional_parsed(&dict, "missing", |value| {
                 value.parse::<u64>().map_err(|e| e.to_string())
             })
             .unwrap();
 
             dict.set_item("value", py.None()).unwrap();
+
             let none = get_optional_parsed(&dict, "value", |value| {
                 value.parse::<u64>().map_err(|e| e.to_string())
             })

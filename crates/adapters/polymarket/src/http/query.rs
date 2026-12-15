@@ -97,6 +97,8 @@ pub struct CancelMarketOrdersParams {
 pub enum AssetType {
     Collateral,
     Conditional,
+    #[serde(rename = "CONDITIONAL-V2")]
+    ConditionalV2,
 }
 
 /// Strict balance and allowance response for callers that require allowance evidence from
@@ -185,9 +187,11 @@ where
                         spender.raw,
                     )));
                 }
+
                 let allowance = map.next_value::<String>()?;
                 allowances.insert(spender.raw, allowance);
             }
+
             Ok(allowances)
         }
     }
@@ -549,6 +553,7 @@ impl GetGammaEventsParams {
 
         if let (Some(tag_ids), Some(excluded_ids)) = (&self.tag_id, &self.exclude_tag_id) {
             let tag_ids: AHashSet<u64> = tag_ids.iter().copied().collect();
+
             if excluded_ids.iter().any(|id| tag_ids.contains(id)) {
                 return Err("tag_id and exclude_tag_id cannot overlap".to_string());
             }
@@ -590,6 +595,7 @@ fn validate_limit(limit: Option<u32>, ceiling: u32, endpoint: &str) -> Result<()
             "{endpoint} limit must be between 1 and {ceiling}, was {limit}"
         ));
     }
+
     Ok(())
 }
 
@@ -599,6 +605,7 @@ fn validate_non_empty_list(values: Option<&[String]>, name: &str) -> Result<(), 
     {
         return Err(format!("{name} must contain non-empty values"));
     }
+
     Ok(())
 }
 
@@ -606,6 +613,7 @@ fn validate_non_empty_values<T>(values: Option<&[T]>, name: &str) -> Result<(), 
     if values.is_some_and(<[T]>::is_empty) {
         return Err(format!("{name} must contain at least one value"));
     }
+
     Ok(())
 }
 
@@ -619,6 +627,7 @@ fn validate_decimal_bounds(
     {
         return Err(format!("{name}_min cannot exceed {name}_max"));
     }
+
     Ok(())
 }
 
@@ -630,6 +639,7 @@ fn validate_date_bounds(min: Option<&str>, max: Option<&str>, name: &str) -> Res
     {
         return Err(format!("{name}_min cannot exceed {name}_max"));
     }
+
     Ok(())
 }
 
@@ -667,6 +677,7 @@ fn validate_non_empty_string(value: Option<&str>, name: &str) -> Result<(), Stri
     if value.is_some_and(|value| value.trim().is_empty()) {
         return Err(format!("{name} cannot be empty"));
     }
+
     Ok(())
 }
 
@@ -1135,6 +1146,7 @@ mod tests {
                 Some("already canceled".to_string()),
             )]),
         };
+
         merged.merge(CancelResponse {
             canceled: vec!["order-3".to_string()],
             not_canceled: AHashMap::from_iter([(
@@ -1166,6 +1178,10 @@ mod tests {
             serde_json::to_string(&AssetType::Conditional).unwrap(),
             "\"CONDITIONAL\""
         );
+        assert_eq!(
+            serde_json::to_string(&AssetType::ConditionalV2).unwrap(),
+            "\"CONDITIONAL-V2\""
+        );
     }
 
     #[rstest]
@@ -1178,6 +1194,11 @@ mod tests {
             serde_json::from_str::<AssetType>("\"CONDITIONAL\"").unwrap(),
             AssetType::Conditional
         );
+        assert_eq!(
+            serde_json::from_str::<AssetType>("\"CONDITIONAL-V2\"").unwrap(),
+            AssetType::ConditionalV2
+        );
+        assert!(serde_json::from_str::<AssetType>("\"CONDITIONAL_V2\"").is_err());
     }
 
     #[rstest]
@@ -1195,6 +1216,7 @@ mod tests {
             next_cursor: Some("MA==".to_string()),
             ..Default::default()
         };
+
         let json = serde_json::to_string(&params).unwrap();
         assert!(json.contains("\"market\""));
         assert!(json.contains("\"next_cursor\""));
@@ -1207,6 +1229,7 @@ mod tests {
             id: Some("0xorder123".to_string()),
             ..Default::default()
         };
+
         let json = serde_json::to_string(&params).unwrap();
         assert!(json.contains("\"id\""));
         assert!(json.contains("0xorder123"));
@@ -1218,6 +1241,7 @@ mod tests {
             slug: Some(vec!["btc-updown-15m-1741500000".to_string()]),
             ..Default::default()
         };
+
         let json = serde_json::to_string(&params).unwrap();
         assert!(json.contains("\"slug\""));
         assert!(json.contains("btc-updown-15m-1741500000"));
@@ -1230,6 +1254,7 @@ mod tests {
             active: Some(true),
             ..Default::default()
         };
+
         let json = serde_json::to_string(&params).unwrap();
         assert!(!json.contains("\"slug\""));
         assert!(json.contains("\"active\""));
@@ -1243,6 +1268,7 @@ mod tests {
             end_date_min: Some("2025-06-01T00:00:00Z".to_string()),
             ..Default::default()
         };
+
         let json = serde_json::to_string(&params).unwrap();
         assert!(json.contains("\"volume_num_min\":\"1000.0\""));
         assert!(json.contains("\"tag_id\":[123]"));
@@ -1258,6 +1284,7 @@ mod tests {
             liquidity_num_min: Some(dec!(500.0)),
             ..Default::default()
         };
+
         let json = serde_json::to_string(&params).unwrap();
         assert!(json.contains("\"condition_ids\":[\"0xcond1\",\"0xcond2\"]"));
         assert!(json.contains("\"liquidity_num_min\":\"500.0\""));
@@ -1276,6 +1303,7 @@ mod tests {
             order_type: PolymarketOrderType::GTC,
             post_only: false,
         };
+
         let json = serde_json::to_string(&params).unwrap();
         assert!(!json.contains("post_only"));
         assert!(!json.contains("postOnly"));
@@ -1287,6 +1315,7 @@ mod tests {
             order_type: PolymarketOrderType::GTC,
             post_only: true,
         };
+
         let json = serde_json::to_string(&params).unwrap();
         assert!(json.contains("postOnly"));
     }

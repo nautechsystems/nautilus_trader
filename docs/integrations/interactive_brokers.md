@@ -293,7 +293,7 @@ sequenceDiagram
 ```mermaid
 flowchart TD
     Command[Submit or modify command] --> Ready{Client ready}
-    Ready -->|no| Rejected[Emit rejection event]
+    Ready -->|no| Denied[Emit denial event]
     Ready -->|yes| Transform[Transform Nautilus order]
     Transform --> Submit[Submit through ibapi]
     Submit --> Track[Record order state]
@@ -393,14 +393,54 @@ requests with both bounds. They deduplicate the boundary second that IB's second
 re-delivers. When one second holds a full page and the window cannot retreat, the request stops with a warning
 instead of looping.
 
-A bar request whose segment fails returns an error rather than a series with a silent hole. Historical trade
-ticks with IB's zero size are skipped before constructing the positive-quantity Nautilus type. Other invalid
-conversions still fail the request.
+A bar request with a start time returns the bars closing within `[start, end]`. The adapter fetches it in one
+request, or for one-second bars in consecutive requests of at most `2000 S`, IB's limit for that bar size. IB's
+pacing rules refuse six or more requests for one contract within two seconds, so a one-second range over about
+10,000 seconds can fail. On an IB request error, the historical client returns the error. The data client skips
+a page when IB explicitly reports that the query returned no data. Other request errors return
+`DataRequestFailed` with the bars fetched so far.
+
+Historical trade ticks with IB's zero size are skipped before constructing the positive-quantity Nautilus
+type. Other invalid conversions still fail the request.
 
 IB controls pacing, available history, supported bar sizes, and regular-trading-hours filtering.
 For continuous futures, IB rejects an explicit bar end time. The adapter omits it and requests one
 duration segment anchored to the request time, so the result can fall outside the requested start
 and end range.
+
+### Historical and instrument responses
+
+The IB data client returns historical data and instrument definitions without writing them back to the catalog.
+When a request fails, `DataRequestFailed` carries the usable rows received.
+The client fails `request_trades` for a currency pair and `request_bars` for bars other than time bars with
+`DataRequestFailed`, without sending a request to IB.
+
+Trades without size, trades with zero size, and ticks that exceed the instrument's size precision are skipped.
+If ibapi reports a subscription buffer overflow (`SUBSCRIPTION_LAG_CODE`), the data client stops paging
+and returns the ticks it received before the notice in `DataRequestFailed`.
+
+A bar page with no `HistoricalDataEnd` stops paging and returns its usable bars and earlier pages in
+`DataRequestFailed`. A page with an end marker that reports shorter bounds preserves its usable bars and
+allows paging to continue. An explicit HMDS no-data reply also allows paging to continue. Other HMDS errors,
+including pacing and permission failures, stop the request and retain bars from earlier successful pages.
+
+Use `params={"force_instrument_update": True}` to route an instrument refresh past the catalog and to IB.
+The adapter also accepts a string flag on requests it receives. A forced `request_instrument` completes only
+when TWS supplies the requested definition. If the lookup fails after receiving it, `DataRequestFailed`
+includes that definition. The adapter rebuilds generic spreads from freshly loaded legs.
+
+A forced `request_instruments` refresh returns the definitions received for the requested contracts.
+Without an explicit contract list, it refreshes the instruments already known to the live provider for
+the requested venue. When IB has qualified a contract, the refresh uses its IB contract ID, currency, and exchange,
+including on a bounded lookup. A bounded lookup uses a temporary provider and leaves the live provider's disk
+cache untouched.
+
+An invalid `ib_contracts` value or a contract specification that fails to parse, fails to load, or produces no
+instruments fails the request. A `conId` must be a JSON integer in the range [0, 2147483647]. Zero means
+unspecified and requires another contract selector, such as a symbol. If a spec fails, the response includes
+instruments loaded from the other specs and any usable rows from the failed spec. A row with invalid venue
+data or an invalid price increment fails individually, and later valid definitions still appear in the response.
+When the request specifies a venue, only instruments with that Nautilus venue appear in the response.
 
 ## Execution capabilities
 
@@ -418,15 +458,24 @@ and end range.
 | `TRAILING_STOP_MARKET` | Trailing stop       | Trailing offset and optional trigger. |
 | `TRAILING_STOP_LIMIT`  | Trailing stop limit | Limit and trailing offsets.           |
 
+For individual contracts, including spread legs loaded from IB, `instrument.info["orderTypes"]`
+contains a comma-separated list of the order types IB reports. `ALGO` is a hint that the contract
+may support algo orders. Adaptive eligibility also depends on the specific order.
+
+Instruments restored from a provider cache written before this update lack `orderTypes`.
+To populate the field after upgrading, move the existing cache file (`cache_path`) aside and
+reload the instruments from IB.
+
 The adapter maps `DAY`, `GTC`, `IOC`, `FOK`, `GTD`, and `AT_THE_OPEN` time in force values. A market
 or limit order with `AT_THE_CLOSE` becomes the corresponding market-on-close or limit-on-close IB
 order. GTD orders include their Nautilus expiry time in the IB order.
 
-The adapter rejects post-only orders. Quote quantity is valid only for inverse instruments, and
-only on BUY `MARKET` orders, which IB sizes by `cashQty` (IB rejects a cash quantity on any other
-order type with error 10244). Trailing orders support price offsets and basis-point offsets, which
-IB receives as a trailing percent. These checks, and any order the adapter cannot resolve or
-transform for IB, emit coded `OrderDenied` reasons before the adapter sends an order to IB.
+The adapter rejects post-only and reduce-only orders. Quote quantity is valid only for inverse
+instruments, and only on BUY `MARKET` orders, which IB sizes by `cashQty` (IB rejects a cash
+quantity on any other order type with error 10244). Trailing orders support price offsets and
+basis-point offsets, which IB receives as a trailing percent. These checks, and any order the
+adapter cannot resolve or transform for IB, emit coded `OrderDenied` reasons before the adapter
+sends an order to IB.
 
 ### Commands and order attributes
 
@@ -439,6 +488,16 @@ transform for IB, emit coded `OrderDenied` reasons before the adapter sends an o
 | Cancel all orders | Yes     | Scoped through the execution client.                         |
 | Query order       | Yes     | Checks open orders, then executions before inferring cancel. |
 | Mass status       | Yes     | Orders, fills, and positions.                                |
+
+Brackets from `OrderFactory::bracket()` make the take-profit and stop-loss legs reduce-only by
+default, so the adapter denies the whole order list. Set `tp_reduce_only` and `sl_reduce_only` to
+`false` to submit the bracket to IB.
+
+:::warning
+Exits that are not reduce-only give up the reduce-only guarantee. IB does not cancel bracket exits
+when another order closes the position, so a later exit fill opens a position in the opposite
+direction. Cancel the remaining exits before closing the position separately.
+:::
 
 Pass `params={"exchange": "IEX"}` to submit, submit-list, or modify commands to override the
 cached contract exchange for that command. An omitted or empty value retains the cached exchange.
@@ -498,6 +557,16 @@ Mass status requests query three independent IB sources:
 - Executions paired with commission reports produce fill reports.
 - Account positions produce position status reports.
 
+An execution without its commission report produces no fill report, and the adapter logs a warning. A fill
+report request fails when such an execution falls within its filters, so a position check does not
+synthesize the fill while it is pending. Startup requires an affected order to be confirmed terminal
+before omitting it and its fills. A completed account-specific position snapshot establishes that an
+omitted contract is flat, including each leg of a deferred spread. Startup checks that exposure and
+average cost stay stable through order and fill collection. Reconciliation uses the position
+reports and the other orders to restore the position or leave it unresolved. A bounded mass status
+reports the history as incomplete. This recovery requires position reconciliation for the affected
+instruments. When position reports are filtered out, startup cannot restore or verify their exposure.
+
 Position updates do not create synthetic order status reports. If IB returns a position without
 matching order or fill history, the execution engine can adopt the position from the position report
 alone by creating its internal reconciliation fill. This preserves the report boundary: the adapter
@@ -520,7 +589,23 @@ report carries the replayed entry price only when both conditions hold:
 For this check, the expected average cost is the entry price plus opening commissions per unit for a long. For
 a short, it is the entry price minus those commissions. A lot opened by a flip carries no commission.
 
-Otherwise the report keeps IB's average cost, which the engine's reconciliation fill uses.
+Otherwise the report keeps IB's average cost, rounded to the instrument's price precision. The report
+sets `avg_px_open_precision` to that precision, so average-price comparisons allow one unit at that
+precision in addition to the default 0.01% relative tolerance. For price precision 2, the extra allowance
+is 0.01. This lets a cached fill-price average reconcile with IB's commission-inclusive average cost
+even after the entry fills leave the lookback window. Larger differences remain unresolved if recovery
+cannot restore the reported average.
+
+When the report carries this precision and the cached average matches within that allowance, same-side
+quantity increases and reductions use the cached average as the reconciliation fill price. This
+preserves the cached entry average instead of inferring a price from the small average-cost difference.
+Opening from flat or flipping the position uses the reported average cost. Outside the allowance,
+same-side increases use a price calculated to reach the reported average, while reductions use the
+reported average cost and leave the remaining entry average unchanged.
+
+When replayed fills replace IB's average cost, the adapter clears `avg_px_open_precision`. Comparisons
+then use the relative tolerance without the extra rounding allowance. The same-side preservation rule
+above no longer applies.
 
 On connect, the execution client resolves the instrument of every open position in the account. It publishes
 any instrument absent from the cache. Thus, a position in a contract outside the provider's `load_ids` still
@@ -544,6 +629,13 @@ Replies to execution queries (`reqExecutions`) also arrive on IB's order update 
 treats only unsolicited execution details there as live fills, so startup and periodic execution
 queries do not apply the same fills again.
 
+A live fill waits for a confirmed commission report, except a combo-level fill, which carries no commission.
+IB sometimes sends a placeholder commission before it sends the fee.
+If the report has not arrived after about 5 seconds, the adapter uses zero commission as a fallback.
+For an untracked order, a fee received during order recovery can still be included before the adapter
+forwards the fill. Once a fill goes out with zero commission, a real fee that arrives later triggers a
+warning. The emitted fill cannot be amended.
+
 ## Symbology and instruments
 
 `InteractiveBrokersInstrumentProviderConfig.symbology_method` selects one of two public methods:
@@ -554,20 +646,37 @@ queries do not apply the same fills again.
 | `SymbologyMethod.RAW`        | IDs that retain the IB security type for explicit lookup. |
 
 One symbology value built from this setting drives every mapping site in the adapter, so data,
-execution, and provider paths always resolve identical IDs. Raw symbology
-(`AAPL=STK.SMART`) is the lossless escape hatch: it preserves the IB local symbol and security
-type for instruments the simplified format rules cannot express, such as complex international
-listings.
+execution, and provider paths always resolve identical IDs. Raw symbology (`AAPL=STK.SMART`) preserves
+the IB security type and supports local symbols that simplified rules cannot express, such as complex
+international listings. Standard futures year suffixes are normalized under both methods.
 
-Futures and futures-option IDs carry the local symbol reported by IB, such as `YMM6.XCBT` and
-`YMM6 C45000.XCBT`. The adapter does not rewrite the contract year, so identifiers stay stable
-across catalogs and caches.
+Standard futures and futures-option codes use two-digit years by default, such as `YMM26.XCBT`
+and `YMM26 C45000.XCBT`. Futures-option underlying codes use the same year digits. The instrument's
+`raw_symbol` keeps the native IB symbol.
+
+Rust APIs use `nautilus_model::identifiers::futures::FuturesYearDigits::{One, Two}`, with `Two` as the
+default. Python configuration keeps the integer values `1` and `2`.
+
+When using Databento data with Interactive Brokers execution, set `futures_year_digits` to the same
+value in both adapters so their instrument IDs match.
+
+After upgrading, either set `futures_year_digits=1` on `InteractiveBrokersInstrumentProviderConfig` or
+re-import existing data into a separate catalog, rebuild instrument caches, and update configured instrument IDs. Renaming catalog files does not change
+IDs stored in records.
+
+Keep `futures_year_digits=1` until working orders are canceled and positions opened with one-digit IDs are
+closed. Rebuild cached trading state before switching to two-digit IDs.
+
+Simplified stock IDs keep IB's share-class space by default, such as `BRK B.XNYS`, which matches
+Databento's IDs. Set `share_class_space=False` on `InteractiveBrokersInstrumentProviderConfig` to retain
+existing hyphenated IDs such as `BRK-B.XNYS`. Rebuild instrument caches after changing it, since cached
+contracts keep the IDs they were loaded with.
 
 The symbology method controls symbol conversion. Venue selection is a separate step with this
 precedence:
 
 1. CFD and commodity contracts use the adapter pseudo-venues `IBCFD` and `IBCMDTY`.
-1. A matching `symbol_to_mic_venue` prefix wins for other security types.
+1. The longest matching `symbol_to_mic_venue` prefix wins for other security types.
 1. Stock primary exchange and a compatible cached venue take precedence over SMART routing.
 1. Contract details can supply a non-SMART valid exchange.
 1. `convert_exchange_to_mic_venue=True` converts a known exchange to its MIC.
@@ -592,6 +701,21 @@ symbology can produce `IBDE30.IBCFD` or `XAUUSD.IBCMDTY`, while raw symbology ad
 symbol. These venues take precedence over `symbol_to_mic_venue` and `convert_exchange_to_mic_venue`. They do
 not describe a separate IB routing mechanism.
 
+When the provider finds an instrument ID in its contract ID cache, it returns that ID before applying
+the venue rules above. A cache created before the longest-prefix rule can still return an ID assigned
+using a shorter prefix.
+
+A plain symbol such as `SPY.SMART` requests a SMART-routed stock. IB can return multiple listings
+for the same symbol. If the lookup is ambiguous, use the listing venue, such as `SPY.ARCX` for
+the ARCA-listed stock. See the [IB stock contract guide](https://www.interactivebrokers.com/docs/tws-api/contracts/stocks).
+
+To migrate a node that used simplified `.SMART` IDs for CFDs, close all positions and cancel all
+working orders on that node, including locally emulated orders, before switching to a fresh trading
+cache. Update `load_ids` and strategy configuration to use `.IBCFD`, for example `IBDE30.IBCFD` or
+`EUR/USD.IBCFD`. Move the provider cache file (`cache_path`) aside before restarting the node. Keep
+the old trading cache and its instrument definitions together if you need to recover historical
+positions.
+
 Use the same provider config for data and execution clients so both resolve identical IDs. Startup
 `load_ids` and `load_contracts` are required entries: client initialization fails if a configured
 instrument cannot be resolved.
@@ -601,6 +725,8 @@ instrument cannot be resolved.
 | Option                          | Default      | Purpose                                                 |
 | ------------------------------- | ------------ | ------------------------------------------------------- |
 | `symbology_method`              | `SIMPLIFIED` | Select simplified or raw symbol conversion.             |
+| `futures_year_digits`           | `2`          | Use two-digit years, or `1` for existing futures IDs.   |
+| `share_class_space`             | `True`       | Keep share-class spaces (`BRK B`), or use `BRK-B`.      |
 | `load_ids`                      | Empty        | Load Nautilus instrument IDs at startup.                |
 | `load_contracts`                | Empty        | Load IB contract dictionaries at startup.               |
 | `min_expiry_days`               | `None`       | Minimum relative expiry for chain loading.              |
@@ -677,6 +803,11 @@ combo order, so startup reconciliation restores those orders even when the node 
 itself. Startup fill reports hold each combo order's combo-level fills. Its leg executions are left out, and
 the leg positions reconcile from IB's position reports.
 
+During startup reconciliation, the adapter logs a warning and skips a completed order whose
+contract it cannot resolve. The adapter marks the mass status incomplete if the order completed
+within the lookback window or its completion time is unknown. An unresolved open order still
+causes an error, as does an unresolved contract in a standalone order status request.
+
 ### Price magnifier
 
 IB prices some contracts in a sub-unit of their currency, such as CBOT grains in cents and LSE
@@ -699,7 +830,7 @@ The execution client needs an instrument's magnifier before it submits or modifi
 When its provider has not loaded the instrument, for example one a data client loaded after the
 execution client was created, the client takes the contract and magnifier from the instrument in
 the cache, or else requests the contract details from IB and waits up to `request_timeout` for
-them. It denies the order, or rejects the modify, when neither supplies the magnifier in time.
+them. It emits `OrderDenied` or `OrderModifyDenied` when neither supplies the magnifier in time.
 An order canceled while it waits, singly or by a cancel-all, is canceled in the client and never
 reaches IB. Canceling one order of a waiting order list stops the whole list, and the client
 denies the list's other orders.
@@ -792,8 +923,9 @@ not restart a subscription.
 | `vnc_port`        | `None`                             | Expose VNC on a port from `5900` through `5999`; `None` disables it. |
 
 `DockerizedIBGateway` exposes asynchronous and blocking `start`, `safe_start`, and `stop` methods,
-plus `container_status`. The safe start variants reuse a ready container and replace an unhealthy
-one.
+plus `container_status`. The safe start variants reuse a ready container, wait for a starting one to
+log in, and replace an unhealthy one. A running container that never logs in is not replaced: the
+call fails at the timeout, and `stop` removes it.
 
 ## Python enum reference
 

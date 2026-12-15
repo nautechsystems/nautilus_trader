@@ -302,7 +302,7 @@ impl OrderSubmitter {
     /// # Protocol Constraints
     ///
     /// - **Short-term orders cannot be batched**: If any order is short-term (IOC, FOK, or
-    ///   expire_time within 60s), each order is submitted in a separate transaction.
+    ///   `expire_time` within 60s), each order is submitted in a separate transaction.
     /// - **Long-term orders can be batched**: All orders in a single transaction.
     ///
     /// # Returns
@@ -442,7 +442,7 @@ impl OrderSubmitter {
     ///
     /// # Arguments
     ///
-    /// * `orders` - Slice of (instrument_id, client_order_id, time_in_force, expire_time_ns) tuples
+    /// * `orders` - Slice of (`instrument_id`, `client_order_id`, `time_in_force`, `expire_time_ns`) tuples
     ///
     /// # Returns
     ///
@@ -741,8 +741,8 @@ impl OrderSubmitter {
 
     /// Submits a conditional order (generic interface).
     ///
-    /// This method handles all conditional order types: StopMarket, StopLimit,
-    /// TakeProfitMarket, and TakeProfitLimit.
+    /// This method handles all conditional order types: `StopMarket`, `StopLimit`,
+    /// `TakeProfitMarket`, and `TakeProfitLimit`.
     ///
     /// # Returns
     ///

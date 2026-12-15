@@ -17,12 +17,23 @@ use std::fmt::{Debug, Display};
 
 use indexmap::IndexMap;
 use nautilus_core::{UUID4, UnixNanos};
+use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
 use crate::{
+    data::InstrumentClose,
     identifiers::{AccountId, ClientId, InstrumentId, Venue, VenueOrderId},
     reports::{fill::FillReport, order::OrderStatusReport, position::PositionStatusReport},
 };
+
+/// Venue evidence for the delivery of a dated option in one account.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OptionDelivery {
+    /// Contract expiration and payout per unit, in settlement currency.
+    pub close: InstrumentClose,
+    /// Signed position quantity that the venue delivered.
+    pub signed_qty: Decimal,
+}
 
 /// Represents an execution mass status report for an execution client - including
 /// status of all orders, trades for those orders and open positions.
@@ -59,6 +70,11 @@ pub struct ExecutionMassStatus {
     fill_reports: IndexMap<VenueOrderId, Vec<FillReport>>,
     /// The position status reports.
     position_reports: IndexMap<InstrumentId, Vec<PositionStatusReport>>,
+    /// Authoritative option deliveries for this account.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    option_deliveries: Vec<OptionDelivery>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    position_settlements: Vec<FillReport>,
 }
 
 impl ExecutionMassStatus {
@@ -82,6 +98,8 @@ impl ExecutionMassStatus {
             order_reports: IndexMap::new(),
             fill_reports: IndexMap::new(),
             position_reports: IndexMap::new(),
+            option_deliveries: Vec::new(),
+            position_settlements: Vec::new(),
         }
     }
 
@@ -91,7 +109,9 @@ impl ExecutionMassStatus {
         self.order_reports.clone()
     }
 
-    /// Get a copy of the fill reports map.
+    /// Returns a copy of the order fills grouped by venue order ID.
+    ///
+    /// Use [`Self::position_settlements`] for account settlements.
     #[must_use]
     pub fn fill_reports(&self) -> IndexMap<VenueOrderId, Vec<FillReport>> {
         self.fill_reports.clone()
@@ -101,6 +121,23 @@ impl ExecutionMassStatus {
     #[must_use]
     pub fn position_reports(&self) -> IndexMap<InstrumentId, Vec<PositionStatusReport>> {
         self.position_reports.clone()
+    }
+
+    /// Returns the confirmed option deliveries for this account.
+    #[must_use]
+    pub fn option_deliveries(&self) -> &[OptionDelivery] {
+        &self.option_deliveries
+    }
+
+    /// Attaches confirmed option delivery evidence.
+    pub fn set_option_deliveries(&mut self, deliveries: Vec<OptionDelivery>) {
+        self.option_deliveries = deliveries;
+    }
+
+    /// Returns account position settlements reported alongside order fills.
+    #[must_use]
+    pub fn position_settlements(&self) -> &[FillReport] {
+        &self.position_settlements
     }
 
     /// Returns the lower timestamp bound applied to historical reports.
@@ -132,9 +169,14 @@ impl ExecutionMassStatus {
         }
     }
 
-    /// Add fill reports to the mass status.
+    /// Adds fill reports, keeping position settlements separate from order fills.
     pub fn add_fill_reports(&mut self, reports: Vec<FillReport>) {
         for report in reports {
+            if report.is_settlement {
+                self.position_settlements.push(report);
+                continue;
+            }
+
             self.fill_reports
                 .entry(report.venue_order_id)
                 .or_default()
@@ -184,8 +226,10 @@ impl<K: Debug, V: Display> Display for ReportMapDisplay<'_, K, V> {
             if index > 0 {
                 f.write_str(", ")?;
             }
+
             write!(f, "{key:?}: {value}")?;
         }
+
         f.write_str("}")
     }
 }
@@ -200,16 +244,20 @@ impl<K: Debug, V: Display> Display for ReportListMapDisplay<'_, K, V> {
             if map_index > 0 {
                 f.write_str(", ")?;
             }
+
             write!(f, "{key:?}: [")?;
 
             for (value_index, value) in values.iter().enumerate() {
                 if value_index > 0 {
                     f.write_str(", ")?;
                 }
+
                 write!(f, "{value}")?;
             }
+
             f.write_str("]")?;
         }
+
         f.write_str("}")
     }
 }
@@ -338,6 +386,7 @@ mod tests {
     fn test_add_order_reports() {
         let mut mass_status = test_execution_mass_status();
         let order_report1 = create_test_order_report();
+
         let order_report2 = OrderStatusReport::new(
             AccountId::from("IB-DU123456"),
             InstrumentId::from("MSFT.NASDAQ"),
@@ -373,6 +422,7 @@ mod tests {
     fn test_add_fill_reports() {
         let mut mass_status = test_execution_mass_status();
         let fill_report1 = create_test_fill_report();
+
         let fill_report2 = FillReport::new(
             AccountId::from("IB-DU123456"),
             InstrumentId::from("AAPL.NASDAQ"),
@@ -390,7 +440,14 @@ mod tests {
             None,
         );
 
-        mass_status.add_fill_reports(vec![fill_report1.clone(), fill_report2.clone()]);
+        let mut settlement = fill_report1.clone();
+        settlement.trade_id = TradeId::from("T-SETTLEMENT");
+        settlement.is_settlement = true;
+        mass_status.add_fill_reports(vec![
+            fill_report1.clone(),
+            settlement.clone(),
+            fill_report2.clone(),
+        ]);
 
         let fill_reports = mass_status.fill_reports();
         assert_eq!(fill_reports.len(), 1); // One entry because same venue order ID
@@ -399,12 +456,14 @@ mod tests {
         assert_eq!(fills_for_order.len(), 2);
         assert_eq!(fills_for_order[0], fill_report1);
         assert_eq!(fills_for_order[1], fill_report2);
+        assert_eq!(mass_status.position_settlements(), &[settlement]);
     }
 
     #[rstest]
     fn test_add_position_reports() {
         let mut mass_status = test_execution_mass_status();
         let position_report1 = create_test_position_report();
+
         let position_report2 = PositionStatusReport::new(
             AccountId::from("IB-DU123456"),
             InstrumentId::from("AAPL.NASDAQ"), // Same instrument ID
@@ -416,6 +475,7 @@ mod tests {
             None,
             None,
         );
+
         let position_report3 = PositionStatusReport::new(
             AccountId::from("IB-DU123456"),
             InstrumentId::from("MSFT.NASDAQ"), // Different instrument
@@ -457,6 +517,7 @@ mod tests {
     fn test_add_multiple_fills_for_different_orders() {
         let mut mass_status = test_execution_mass_status();
         let fill_report1 = create_test_fill_report(); // venue_order_id = "1"
+
         let fill_report2 = FillReport::new(
             AccountId::from("IB-DU123456"),
             InstrumentId::from("MSFT.NASDAQ"),
@@ -664,6 +725,7 @@ mod tests {
             UnixNanos::from(3_000_000_000),
             None,
         );
+
         mass_status.add_order_reports(vec![order_report2.clone()]);
 
         // Should have only one report (the latest one)

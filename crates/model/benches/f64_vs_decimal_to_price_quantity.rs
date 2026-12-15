@@ -52,13 +52,16 @@ fn bench_deser_type(c: &mut Criterion) {
     group.bench_function("f64_from_number", |b| {
         b.iter(|| serde_json::from_str::<F64Tick>(json_num).unwrap());
     });
+
     group.bench_function("decimal_from_string", |b| {
         b.iter(|| serde_json::from_str::<DecimalTick>(json_str).unwrap());
     });
+
     // Also test Decimal from numbers for fair comparison
     group.bench_function("decimal_from_number", |b| {
         b.iter(|| serde_json::from_str::<DecimalTick>(json_num).unwrap());
     });
+
     group.finish();
 }
 
@@ -67,7 +70,7 @@ fn bench_json_to_price(c: &mut Criterion) {
     let mut group = c.benchmark_group("json_to_price");
     let json_num = r#"{"p":50000.12345678,"q":1.5}"#;
     let json_str = r#"{"p":"50000.12345678","q":"1.5"}"#;
-    let precision = 8u8;
+    let precision = 8_u8;
 
     group.bench_function("via_f64", |b| {
         b.iter(|| {
@@ -79,12 +82,14 @@ fn bench_json_to_price(c: &mut Criterion) {
     group.bench_function("via_decimal", |b| {
         b.iter(|| {
             let t: DecimalTick = serde_json::from_str(json_str).unwrap();
+
             (
                 Price::from_decimal_dp(t.p, precision).unwrap(),
                 Quantity::from_decimal_dp(t.q, precision).unwrap(),
             )
         });
     });
+
     group.finish();
 }
 
@@ -98,7 +103,7 @@ fn bench_batch_to_price(c: &mut Criterion) {
                 format!(
                     r#"{{"p":{}.{:08},"q":{}.{:04}}}"#,
                     50000 + i,
-                    i * 12345678 % 100000000,
+                    i * 12_345_678 % 100_000_000,
                     (i % 10) + 1,
                     i * 1234 % 10000
                 )
@@ -115,7 +120,7 @@ fn bench_batch_to_price(c: &mut Criterion) {
                 format!(
                     r#"{{"p":"{}.{:08}","q":"{}.{:04}"}}"#,
                     50000 + i,
-                    i * 12345678 % 100000000,
+                    i * 12_345_678 % 100_000_000,
                     (i % 10) + 1,
                     i * 1234 % 10000
                 )
@@ -151,6 +156,7 @@ fn bench_batch_to_price(c: &mut Criterion) {
                 .collect::<Vec<_>>()
         });
     });
+
     group.finish();
 }
 

@@ -967,12 +967,18 @@ Test order modification (amend) and cancel-replace workflows.
 | TC-E33 | Cancel-replace limit SELL | Cancel and resubmit limit sell at new price.   | Never.                   |
 | TC-E34 | Modify stop trigger price | Amend stop order trigger price.                | No modify or no stop.    |
 | TC-E35 | Cancel-replace stop order | Cancel and resubmit stop at new trigger price. | No stop orders.          |
-| TC-E36 | Modify rejected           | Modify on unsupported adapter.                 | Adapter supports modify. |
+| TC-E36 | Unsupported modify denied | Modify on unsupported adapter.                 | Adapter supports modify. |
 
 `trigger_limit_order_maintenance_once=True` requires exactly one of the limit-order modify or
 cancel-replace modes and at least one enabled limit side. It is incompatible with bracket entries,
 `test_modify_rejected`, and two-sided batch limit submission. Configuration validation rejects these
 combinations.
+
+When the instrument defines a tick scheme, ExecTester calculates the initial offset in
+`price_increment` units and aligns the price to the scheme. It waits for a quote that leaves
+room for the aligned price and a move of one scheme tick farther from the market.
+Hyperliquid's tick size varies with price.
+See [Hyperliquid price normalization](../integrations/hyperliquid.md#price-normalization).
 
 ### TC-E30: Modify limit BUY price
 
@@ -986,8 +992,8 @@ combinations.
 
 **Considerations**:
 
-- `trigger_limit_order_maintenance_once=True` amends to a different valid price directly from
-  the first `OrderAccepted`, preferring one tick more passive. A quiet book is not inconclusive.
+- `trigger_limit_order_maintenance_once=True` amends directly from the first `OrderAccepted`,
+  preferring one tick farther from the market. It runs even when the book is quiet.
 - After the one-shot workflow starts, it stops further limit maintenance for that side. Thus, the tester does
   not immediately amend the order back to the TOB target.
 - Without that flag, the modify waits for the order price to drift from the target
@@ -1255,20 +1261,20 @@ ExecTesterConfig::builder()
     .build()?
 ```
 
-### TC-E36: Modify rejected
+### TC-E36: Unsupported modify denied
 
-| Field              | Value                                                                                                |
-| ------------------ | ---------------------------------------------------------------------------------------------------- |
-| **Prerequisite**   | Open limit order, adapter does NOT support modify.                                                   |
-| **Action**         | Attempt to modify the order (programmatically, not via ExecTester auto-maintain).                    |
-| **Event sequence** | `OrderModifyRejected`.                                                                               |
-| **Pass criteria**  | Modify attempt results in `OrderModifyRejected` event with reason. Original order remains unchanged. |
-| **Skip when**      | Adapter supports order modification.                                                                 |
+| Field              | Value                                                                                                           |
+| ------------------ | --------------------------------------------------------------------------------------------------------------- |
+| **Prerequisite**   | Open limit order, adapter does NOT support modify.                                                              |
+| **Action**         | Attempt to modify the order (programmatically, not via ExecTester auto-maintain).                               |
+| **Event sequence** | `OrderModifyDenied`.                                                                                            |
+| **Pass criteria**  | Modify attempt results in `OrderModifyDenied` with the command ID and reason. Original order remains unchanged. |
+| **Skip when**      | Adapter supports order modification.                                                                            |
 
 **Considerations**:
 
-- This tests the adapter's rejection path, not the ExecTester's cancel-replace logic.
-- The rejection reason should indicate that modification is not supported.
+- This tests the adapter's local denial path, not the ExecTester's cancel-replace logic.
+- The denial reason should indicate that modification is not supported.
 
 ---
 
@@ -1276,13 +1282,13 @@ ExecTesterConfig::builder()
 
 Test order cancellation workflows.
 
-| TC     | Name                       | Description                                       | Skip when        |
-| ------ | -------------------------- | ------------------------------------------------- | ---------------- |
-| TC-E40 | Cancel single limit order  | Cancel an open limit order.                       | Never.           |
-| TC-E41 | Cancel all on stop         | Strategy stop cancels all open orders (default).  | Never.           |
-| TC-E42 | Individual cancels on stop | Cancel orders one-by-one on stop.                 | Never.           |
-| TC-E43 | Batch cancel on stop       | Cancel orders via batch API on stop.              | No batch cancel. |
-| TC-E44 | Cancel already-canceled    | Verify documented rejection or idempotent result. | Never.           |
+| TC     | Name                       | Description                                                | Skip when        |
+| ------ | -------------------------- | ---------------------------------------------------------- | ---------------- |
+| TC-E40 | Cancel single limit order  | Cancel an open limit order.                                | Never.           |
+| TC-E41 | Cancel all on stop         | Strategy stop cancels all open orders (default).           | Never.           |
+| TC-E42 | Individual cancels on stop | Cancel orders one-by-one on stop.                          | Never.           |
+| TC-E43 | Batch cancel on stop       | Cancel orders via batch API on stop.                       | No batch cancel. |
+| TC-E44 | Cancel already-canceled    | Verify documented denial, rejection, or idempotent result. | Never.           |
 
 ### TC-E40: Cancel single limit order
 
@@ -1297,6 +1303,7 @@ Test order cancellation workflows.
 **Considerations**:
 
 - `cancel_orders_on_stop=True` (default) triggers cancellation when the strategy stops.
+- Set `use_individual_cancels_on_stop=True` to send a `CancelOrder` for the open order.
 - Verify the `OrderCanceled` event contains the correct `venue_order_id`.
 
 **Python config**:
@@ -1308,6 +1315,7 @@ ExecTesterConfig(
     enable_limit_buys=True,
     enable_limit_sells=False,
     cancel_orders_on_stop=True,
+    use_individual_cancels_on_stop=True,
 )
 ```
 
@@ -1325,6 +1333,7 @@ ExecTesterConfig::builder()
     .enable_limit_buys(true)
     .enable_limit_sells(false)
     .cancel_orders_on_stop(true)
+    .use_individual_cancels_on_stop(true)
     .build()?
 ```
 
@@ -1334,14 +1343,15 @@ ExecTesterConfig::builder()
 | ------------------ | -------------------------------------------------------------- |
 | **Prerequisite**   | Multiple open orders (limit buy + limit sell from TC-E12).     |
 | **Action**         | Stop the strategy with `cancel_orders_on_stop=True` (default). |
-| **Event sequence** | For each order: `OrderPendingCancel` -> `OrderCanceled`.       |
+| **Event sequence** | Each open order emits `OrderCanceled`.                         |
 | **Pass criteria**  | All open orders canceled. No open orders remaining.            |
 | **Skip when**      | Never.                                                         |
 
 **Considerations**:
 
-- Default stop uses `cancel_all`. Some venues implement that as account-wide. Confirm
-  the adapter's `CancelAllOrders` scope before running beside other open orders.
+- The default stop sends `CancelAllOrders`. `OrderPendingCancel` is optional on this path.
+  Some venues implement cancel-all as account-wide. Confirm the adapter's `CancelAllOrders` scope
+  before running beside other open orders.
   Use `use_individual_cancels_on_stop` or `use_batch_cancel_on_stop` to isolate.
 
 **Python config**:
@@ -1453,18 +1463,18 @@ ExecTesterConfig::builder()
 
 ### TC-E44: Cancel already-canceled order
 
-| Field              | Value                                                                                 |
-| ------------------ | ------------------------------------------------------------------------------------- |
-| **Prerequisite**   | A previously canceled order (from TC-E40).                                            |
-| **Action**         | Attempt to cancel the same order again.                                               |
-| **Event sequence** | `OrderCancelRejected` by default, or no new event for a documented idempotent result. |
-| **Pass criteria**  | Result matches the adapter contract without a duplicate terminal event.               |
-| **Skip when**      | Never.                                                                                |
+| Field              | Value                                                                                                 |
+| ------------------ | ----------------------------------------------------------------------------------------------------- |
+| **Prerequisite**   | A previously canceled order (from TC-E40).                                                            |
+| **Action**         | Attempt to cancel the same order again.                                                               |
+| **Event sequence** | `OrderCancelDenied` locally, `OrderCancelRejected` from the venue, or a documented idempotent result. |
+| **Pass criteria**  | Result matches the adapter contract without a duplicate terminal event.                               |
+| **Skip when**      | Never.                                                                                                |
 
 **Considerations**:
 
 - The default contract tests the adapter's error handling for invalid cancel requests. The
-  rejection reason should indicate the order is not in a cancelable state.
+  denial or rejection reason should indicate the order is not in a cancelable state.
 - `Strategy.cancel_order` and the order manager drop cancels for locally closed orders, so
   `ExecTester` cannot reach the adapter after TC-E40. A second `cancel_order` that never
   leaves the process is inconclusive.
@@ -1478,22 +1488,37 @@ ExecTesterConfig::builder()
 
 Test bracket order submission (entry + take-profit + stop-loss).
 
-| TC     | Name                         | Description                                     | Skip when           |
-| ------ | ---------------------------- | ----------------------------------------------- | ------------------- |
-| TC-E50 | Bracket BUY                  | Entry limit buy + TP limit sell + SL stop sell. | No bracket support. |
-| TC-E51 | Bracket SELL                 | Entry limit sell + TP limit buy + SL stop buy.  | No bracket support. |
-| TC-E52 | Bracket entry fill activates | Verify TP/SL become active after entry fill.    | No bracket support. |
-| TC-E53 | Bracket with post-only entry | Entry order uses post-only flag.                | No bracket or PO.   |
+`ExecTester` defaults to `OUO` exits and a `LIMIT` take-profit. For adapters that require native OCO
+exits with a conditional take-profit, set `bracket_contingency_type` to `OCO` and
+`bracket_tp_order_type` to `MARKET_IF_TOUCHED` or `LIMIT_IF_TOUCHED`, as supported by the adapter.
+For Lighter, use `OCO` and `MARKET_IF_TOUCHED`; see [contingent orders](../integrations/lighter.md#contingent-orders).
+
+Match the pre-fill checks to the adapter's bracket behavior. If the venue accepts the take-profit
+and stop-loss at submission, verify both are accepted. If the adapter stages the exits locally,
+verify both are linked to the entry, remain `INITIALIZED`, and have no venue order IDs before the
+entry's first fill. For Hyperliquid, which holds exits locally, see
+[Bracket orders](../integrations/hyperliquid.md#bracket-orders).
+
+| TC     | Name                         | Description                                  | Skip when           |
+| ------ | ---------------------------- | -------------------------------------------- | ------------------- |
+| TC-E50 | Bracket BUY                  | Entry limit buy + TP sell + SL stop sell.    | No bracket support. |
+| TC-E51 | Bracket SELL                 | Entry limit sell + TP buy + SL stop buy.     | No bracket support. |
+| TC-E52 | Bracket entry fill activates | Verify TP/SL become active after entry fill. | No bracket support. |
+| TC-E53 | Bracket with post-only entry | Entry order uses post-only flag.             | No bracket or PO.   |
 
 ### TC-E50: Bracket BUY
 
-| Field              | Value                                                                                                                                   |
-| ------------------ | --------------------------------------------------------------------------------------------------------------------------------------- |
-| **Prerequisite**   | Adapter connected, instrument loaded, quotes flowing.                                                                                   |
-| **Action**         | ExecTester submits a bracket order: limit buy entry + take-profit sell + stop-loss sell.                                                |
-| **Event sequence** | Entry: `OrderInitialized` -> `OrderSubmitted` -> `OrderAccepted`. TP and SL: `OrderInitialized` -> `OrderSubmitted` -> `OrderAccepted`. |
-| **Pass criteria**  | Three orders created and accepted: entry below bid, TP above ask, SL below entry.                                                       |
-| **Skip when**      | Adapter does not support bracket orders.                                                                                                |
+ExecTester offsets the take-profit price and stop-loss trigger from the entry by
+`bracket_offset_ticks`. If `clamp_to_instrument_price_range` is enabled, check the resulting
+prices against the instrument limits.
+
+| Field              | Value                                                                                                            |
+| ------------------ | ---------------------------------------------------------------------------------------------------------------- |
+| **Prerequisite**   | Adapter connected, instrument loaded, quotes flowing.                                                            |
+| **Action**         | ExecTester submits a bracket order: limit buy entry + take-profit sell + stop-loss sell.                         |
+| **Event sequence** | Entry: `OrderInitialized` -> `OrderSubmitted` -> `OrderAccepted`. TP and SL: see pre-fill checks.                |
+| **Pass criteria**  | Entry accepted below bid. Linked TP above entry, SL trigger below entry. Both exits satisfy the pre-fill checks. |
+| **Skip when**      | Adapter does not support bracket orders.                                                                         |
 
 **Python config**:
 
@@ -1530,38 +1555,40 @@ ExecTesterConfig::builder()
 
 ### TC-E51: Bracket SELL
 
-| Field              | Value                                                           |
-| ------------------ | --------------------------------------------------------------- |
-| **Prerequisite**   | Adapter connected, instrument loaded, quotes flowing.           |
-| **Action**         | ExecTester submits bracket: limit sell entry + TP buy + SL buy. |
-| **Event sequence** | Same pattern as TC-E50 but for sell side.                       |
-| **Pass criteria**  | Three orders created and accepted on sell side.                 |
-| **Skip when**      | Adapter does not support bracket orders.                        |
+| Field              | Value                                                                                                            |
+| ------------------ | ---------------------------------------------------------------------------------------------------------------- |
+| **Prerequisite**   | Adapter connected, instrument loaded, quotes flowing.                                                            |
+| **Action**         | ExecTester submits bracket: limit sell entry + TP buy + SL buy.                                                  |
+| **Event sequence** | Same sequence as TC-E50, with a sell entry.                                                                      |
+| **Pass criteria**  | Entry accepted above ask. Linked TP below entry, SL trigger above entry. Both exits satisfy the pre-fill checks. |
+| **Skip when**      | Adapter does not support bracket orders.                                                                         |
 
 ### TC-E52: Bracket entry fill activates TP/SL
 
-| Field              | Value                                                                 |
-| ------------------ | --------------------------------------------------------------------- |
-| **Prerequisite**   | Bracket order from TC-E50 where entry order fills.                    |
-| **Action**         | Entry order fills. Verify contingent TP and SL orders activate.       |
-| **Event sequence** | Entry: `OrderFilled`. TP and SL transition from contingent to active. |
-| **Pass criteria**  | After entry fill, TP and SL orders are live on the venue.             |
-| **Skip when**      | Adapter does not support bracket orders.                              |
+| Field              | Value                                                                                                    |
+| ------------------ | -------------------------------------------------------------------------------------------------------- |
+| **Prerequisite**   | Bracket order from TC-E50 or TC-E51 where the entry fills.                                               |
+| **Action**         | Entry order fills. Verify contingent TP and SL orders activate.                                          |
+| **Event sequence** | Entry: `OrderFilled`. Staged exits: `OrderSubmitted` -> `OrderAccepted`. Venue-held exits become active. |
+| **Pass criteria**  | Both exits are active on the venue after the entry fill.                                                 |
+| **Skip when**      | Adapter does not support bracket orders.                                                                 |
 
 **Considerations**:
 
 - This requires the entry order to actually fill, which may need aggressive pricing.
-- The TP/SL activation mechanism varies by venue (some activate immediately, some are OCA groups).
 
 ### TC-E53: Bracket with post-only entry
 
-| Field              | Value                                                                   |
-| ------------------ | ----------------------------------------------------------------------- |
-| **Prerequisite**   | Adapter supports brackets and post-only.                                |
-| **Action**         | Submit bracket with `use_post_only=True` (applied to entry and TP).     |
-| **Event sequence** | Same as TC-E50 with post-only flag on entry.                            |
-| **Pass criteria**  | Entry and TP orders accepted as post-only (maker). SL is not post-only. |
-| **Skip when**      | No bracket support or no post-only support.                             |
+| Field              | Value                                        |
+| ------------------ | -------------------------------------------- |
+| **Prerequisite**   | Adapter supports brackets and post-only.     |
+| **Action**         | Submit bracket with `use_post_only=True`.    |
+| **Event sequence** | Same as TC-E50 with post-only flag on entry. |
+| **Pass criteria**  | Entry order accepted as post-only (maker).   |
+| **Skip when**      | No bracket support or no post-only support.  |
+
+`LIMIT` and `LIMIT_IF_TOUCHED` take-profits are also post-only. Stop-loss and `MARKET_IF_TOUCHED`
+take-profit orders are not post-only.
 
 ---
 
@@ -1738,27 +1765,34 @@ WebSocket boundary rather than a live venue.
 These cases prove that adapter request failures do not turn into terminal rejection events when the venue
 outcome is unknown. The pass criteria also define an exception for local prepare failures. The command must be
 known not to have been sent. The failure must be attributable to one cancel or modify command. If both
-conditions hold, the adapter can emit the matching rejection event.
+conditions hold, the adapter emits the matching denied event with the command ID.
 
 **Pass criteria**:
 
 - Submit failures from transport errors, timeouts, WebSocket send failures, retry exhaustion, or
   response parse failures do not emit `OrderRejected`.
-- Cancel failures from transport errors, timeouts, WebSocket send failures, retry exhaustion, or
-  whole-request server failures do not emit `OrderCancelRejected`.
-- Modify failures from transport errors, timeouts, WebSocket send failures, retry exhaustion, or
-  whole-request server failures do not emit `OrderModifyRejected`.
-- Local cancel prepare failures that prove the command cannot be sent may emit
-  `OrderCancelRejected` when the adapter can attribute the failure to one cancel command.
-- Local modify prepare failures that prove the command cannot be sent may emit
-  `OrderModifyRejected` when the adapter can attribute the failure to one modify command.
-- Whole-batch request failures do not emit one rejection per order when the venue did not return
-  per-order results.
+- When the venue outcome is unknown, cancel failures from transport errors, timeouts, WebSocket send
+  failures, retry exhaustion, or whole-request server failures emit neither `OrderCancelDenied` nor
+  `OrderCancelRejected`.
+- When the venue outcome is unknown, modify failures from transport errors, timeouts, WebSocket send
+  failures, retry exhaustion, or whole-request server failures emit neither `OrderModifyDenied` nor
+  `OrderModifyRejected`.
+- Local cancel prepare failures that prove the command cannot be sent emit
+  `OrderCancelDenied` with the attributable cancel command ID.
+- Local modify prepare failures that prove the command cannot be sent emit
+  `OrderModifyDenied` with the attributable modify command ID.
+- Whole-batch failures with unknown per-order outcomes emit neither denied nor rejected events.
 - Explicit per-order venue rejections still emit the matching rejection event with the venue
   reason.
 
-The order remains in the appropriate in-flight state until a venue update, query result, or
-reconciliation pass resolves it.
+These criteria apply to adapter request failures. Separately, when the engine exhausts in-flight retries
+under `RetainUnresolved`, it emits `OrderCancelRejected` or `OrderModifyRejected` with reason
+`INFLIGHT_TIMEOUT` for a pending cancel or modify on an accepted order. This restores the prior order status
+without proving a venue rejection. See [In-flight checks](../concepts/execution/reconciliation.md#in-flight-checks).
+
+After an ambiguous outcome, the order remains in flight until venue evidence resolves it or the engine's
+in-flight timeout policy handles it. When periodic open-order checks are enabled, open-only missing-order
+queries can return a terminal report for a restored order; a missing report or failed query leaves it open.
 
 ### TC-E70: PostOnly rejection
 
@@ -1810,19 +1844,22 @@ ExecTesterConfig::builder()
 
 ### TC-E71: ReduceOnly rejection
 
-| Field              | Value                                                                                                                                                              |
-| ------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| **Prerequisite**   | Adapter connected, no open position for the instrument.                                                                                                            |
-| **Action**         | ExecTester opens a market position with `reduce_only=True` via `test_reject_reduce_only=True` and `open_position_on_start_qty`, when no position exists to reduce. |
-| **Event sequence** | `OrderInitialized` -> `OrderSubmitted` -> `OrderRejected`.                                                                                                         |
-| **Pass criteria**  | Order rejected. `OrderRejected` event with reason indicating reduce-only violation.                                                                                |
-| **Skip when**      | Adapter does not support reduce-only flag.                                                                                                                         |
+| Field              | Value                                                                                                      |
+| ------------------ | ---------------------------------------------------------------------------------------------------------- |
+| **Prerequisite**   | Adapter connected, no open position for the instrument.                                                    |
+| **Action**         | Submit a supported order type with `reduce_only=True` when no position exists to reduce.                   |
+| **Event sequence** | `OrderInitialized` -> `OrderDenied`, or `OrderInitialized` -> `OrderSubmitted` -> `OrderRejected`.         |
+| **Pass criteria**  | Order denied before submission or rejected by the venue, with a reason indicating a reduce-only violation. |
+| **Skip when**      | Adapter does not support the reduce-only flag.                                                             |
 
 **Considerations**:
 
 - The `test_reject_reduce_only` flag only applies to the opening market order submitted via
-  `open_position_on_start_qty`.
+  `open_position_on_start_qty`. For adapters without market orders, use a manual strategy with
+  a supported marketable limit IOC order.
 - Verify no prior position exists for the instrument before running this test.
+- An unsupported-order-type denial does not prove reduce-only validation. The reason must identify
+  the reduce-only violation.
 
 **Python config**:
 
@@ -1951,9 +1988,12 @@ ExecTesterConfig::builder()
 | ------------------ | -------------------------------------------------------------- |
 | **Prerequisite**   | Open limit orders from the strategy session.                   |
 | **Action**         | Stop the strategy with `cancel_orders_on_stop=True` (default). |
-| **Event sequence** | For each open order: `OrderPendingCancel` -> `OrderCanceled`.  |
+| **Event sequence** | Each open order emits `OrderCanceled`.                         |
 | **Pass criteria**  | All strategy-owned open orders canceled on stop.               |
 | **Skip when**      | Never.                                                         |
+
+The default cancel-all path may emit `OrderCanceled` directly. See [TC-E41](#tc-e41-cancel-all-on-stop)
+for cancellation scope.
 
 ### TC-E82: Close positions on stop
 
@@ -2145,16 +2185,17 @@ orders. Exact restrictions vary by venue. Consult the adapter guide.
 These tests require a `CryptoOption` instrument. Use an OTM option with
 reasonable liquidity for fills.
 
-| TC      | Name                          | Description                                                           | Skip when           |
-| ------- | ----------------------------- | --------------------------------------------------------------------- | ------------------- |
-| TC-E90  | Limit BUY option              | Place a limit buy on an option instrument.                            | No options support. |
-| TC-E91  | Limit SELL option             | Place a limit sell on an option instrument.                           | No options support. |
-| TC-E92  | Limit with alt pricing        | Place a limit order with adapter-specific pricing via `order_params`. | No alt pricing.     |
-| TC-E94  | Unsupported order type denied | Submit an order type the adapter rejects for options.                 | No options support. |
-| TC-E96  | Conditional order rejected    | Submit a stop/conditional order on an option. Expect rejection.       | No options support. |
-| TC-E99  | FOK limit option              | Place a FOK limit order on an option instrument.                      | No FOK options.     |
-| TC-E100 | Cancel option order           | Cancel an open limit order on an option instrument.                   | No options support. |
-| TC-E101 | Reconcile option position     | Reconcile an open option position from a prior session.               | No options support. |
+| TC      | Name                          | Description                                                           | Skip when                     |
+| ------- | ----------------------------- | --------------------------------------------------------------------- | ----------------------------- |
+| TC-E90  | Limit BUY option              | Place a limit buy on an option instrument.                            | No options support.           |
+| TC-E91  | Limit SELL option             | Place a limit sell on an option instrument.                           | No options support.           |
+| TC-E92  | Limit with alt pricing        | Place a limit order with adapter-specific pricing via `order_params`. | No alt pricing.               |
+| TC-E94  | Unsupported order type denied | Submit an order type the adapter rejects for options.                 | No options support.           |
+| TC-E96  | Conditional order rejected    | Submit an unsupported conditional order on an option.                 | Conditional type supported.   |
+| TC-E97  | Conditional order accepted    | Submit and cancel a supported conditional order on an option.         | Conditional type unsupported. |
+| TC-E99  | FOK limit option              | Place a FOK limit order on an option instrument.                      | No FOK options.               |
+| TC-E100 | Cancel option order           | Cancel an open limit order on an option instrument.                   | No options support.           |
+| TC-E101 | Reconcile option position     | Reconcile an open option position from a prior session.               | No options support.           |
 
 ### TC-E90: Limit BUY option
 
@@ -2253,10 +2294,10 @@ ExecTesterConfig(
 | Field              | Value                                                                                                       |
 | ------------------ | ----------------------------------------------------------------------------------------------------------- |
 | **Prerequisite**   | Adapter connected, option instrument loaded.                                                                |
-| **Action**         | Submit a conditional order on an option instrument.                                                         |
+| **Action**         | Submit an unsupported conditional order on an option instrument.                                            |
 | **Event sequence** | Adapter-dependent: `OrderDenied` (pre-submission) or `OrderSubmitted` -> `OrderRejected` (post-submission). |
 | **Pass criteria**  | Order does not fill. Reason references unsupported conditional order type.                                  |
-| **Skip when**      | Adapter does not support options, or adapter supports conditionals for options.                             |
+| **Skip when**      | Adapter does not support options or supports the selected conditional order type.                           |
 
 **Considerations**:
 
@@ -2265,6 +2306,16 @@ ExecTesterConfig(
   `TRAILING_STOP_MARKET`).
 - ExecTester can trigger conditional orders via `enable_stop_buys`/`enable_stop_sells`
   with `stop_order_type` on an option instrument.
+
+### TC-E97: Conditional order accepted for options
+
+| Field              | Value                                                                                                 |
+| ------------------ | ----------------------------------------------------------------------------------------------------- |
+| **Prerequisite**   | Adapter connected, option instrument loaded, quotes flowing.                                          |
+| **Action**         | Submit a supported conditional order with a trigger away from the market, then cancel it.             |
+| **Event sequence** | `OrderInitialized` -> `OrderSubmitted` -> `OrderAccepted` -> `OrderPendingCancel` -> `OrderCanceled`. |
+| **Pass criteria**  | Venue accepts the correct trigger price and side. The order stays untriggered and closes on cancel.   |
+| **Skip when**      | Adapter does not support the selected conditional order type for options.                             |
 
 ### TC-E99: FOK limit option
 
@@ -2278,8 +2329,7 @@ ExecTesterConfig(
 
 **Considerations**:
 
-- Some venues use a dedicated order type for options FOK orders (e.g. OKX uses
-  `op_fok`). The adapter handles this mapping transparently.
+- See the adapter's integration guide for its options FOK request mapping.
 - Use small quantities and aggressive pricing to get a fill for the positive case.
 
 ### TC-E100: Cancel option order
@@ -2354,6 +2404,8 @@ The Rust builder uses equivalent defaults.
 | `enable_brackets`                               | `bool`                | `False`                | 6              |
 | `batch_submit_limit_pair`                       | `bool`                | `False`                | 2, 5           |
 | `bracket_entry_order_type`                      | `OrderType`           | `LIMIT`                | 6              |
+| `bracket_contingency_type`                      | `ContingencyType`     | `OUO`                  | 6              |
+| `bracket_tp_order_type`                         | `OrderType`           | `LIMIT`                | 6              |
 | `bracket_offset_ticks`                          | `PositiveInt`         | `500`                  | 6              |
 | `modify_orders_to_maintain_tob_offset`          | `bool`                | `False`                | 4              |
 | `modify_stop_orders_to_maintain_offset`         | `bool`                | `False`                | 4              |

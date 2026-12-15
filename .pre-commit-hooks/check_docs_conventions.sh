@@ -6,6 +6,7 @@
 # 2. `# Panics` sections that say "does not panic" (self-contradictory)
 # 3. `# Errors` on functions that don't return Result/Option
 # 4. Nonstandard Errors/Panics lead-ins and condition bullets without periods
+#    Rustdoc section order: Errors, Panics, Safety, Examples
 #
 # Cargo features (crates/**/Cargo.toml):
 # 5. Every non-default feature is listed once, in alphabetical order, under
@@ -29,6 +30,9 @@ if ! command -v rg &> /dev/null; then
   echo "WARNING: ripgrep not found, skipping docs convention checks"
   exit 0
 fi
+
+# shellcheck source=.pre-commit-hooks/workspace_search.bash
+source "$(dirname "${BASH_SOURCE[0]}")/workspace_search.bash" || exit 1
 
 # Color output
 RED='\033[0;31m'
@@ -170,14 +174,12 @@ check_feature_docs() {
   VIOLATIONS=$((VIOLATIONS + 1))
 }
 
-# =============================================================================
 # Rust doc sections: `# Panics` and `# Errors` (crates/**/*.rs)
-# =============================================================================
 
 # One awk pass reads every file with a matching heading and reports each
 # violation as a kind, line, function name, and path record; the path comes
 # last so a tab in it cannot split the fields.
-doc_section_files=$(rg -l '^[[:space:]]*/// # (Panics|Errors)[[:space:]]*$' crates --type rust --sort path 2> /dev/null) || true
+doc_section_files=$(rg_workspace -l '^[[:space:]]*/// # (Panics|Errors)[[:space:]]*$' crates --type rust --sort path 2> /dev/null) || true
 
 doc_section_output=""
 if [[ -n "$doc_section_files" ]]; then
@@ -415,10 +417,22 @@ if [[ -n "$doc_section_files" ]]; then
   ' <<< "$doc_section_files")
 fi
 
+rustdoc_order_output=""
+if [[ -d crates ]]; then
+  rustdoc_order_output=$(
+    (rg_workspace --files crates --type rust --glob '!**/generated/**' --null --sort path || test "$?" -eq 1) |
+      uv run --quiet --script "$(dirname "${BASH_SOURCE[0]}")/check_rustdoc_order.py"
+  )
+fi
+
 while IFS=$'\t' read -r kind line_num fn_name file; do
   [[ -z "$kind" ]] && continue
 
   case "$kind" in
+    section-order)
+      echo -e "${RED}Error:${NC} Rustdoc section \`# ${fn_name% *}\` must precede \`# ${fn_name#* }\` in $file:$line_num"
+      echo
+      ;;
     lead-in)
       echo -e "${RED}Error:${NC} Nonstandard \`# ${fn_name}\` lead-in in $file:$line_num"
       if [[ "$fn_name" == "Panics" ]]; then
@@ -468,7 +482,7 @@ while IFS=$'\t' read -r kind line_num fn_name file; do
       ;;
   esac
   VIOLATIONS=$((VIOLATIONS + 1))
-done <<< "$doc_section_output"
+done <<< "$doc_section_output"$'\n'"$rustdoc_order_output"
 
 while IFS= read -r manifest; do
   expected=$(manifest_feature_names "$manifest")
@@ -478,11 +492,9 @@ while IFS= read -r manifest; do
   lib_path=$(manifest_lib_path "$manifest")
   check_feature_docs "$crate_dir/README.md" "## Feature flags" false "$expected"
   check_feature_docs "$crate_dir/$lib_path" "# Feature Flags" true "$expected"
-done < <(rg --files crates -g Cargo.toml 2> /dev/null | LC_ALL=C sort)
+done < <(rg_workspace --files crates -g Cargo.toml 2> /dev/null | LC_ALL=C sort)
 
-# =============================================================================
 # Markdown table checks (docs/**/*.md)
-# =============================================================================
 
 # One ripgrep pass per rule; each hit is reported as file:line:content. Hidden
 # files are included because the replaced find walk scanned them.
@@ -507,9 +519,7 @@ report_markdown_hits "Soft hyphen (U+00AD)" '\x{00AD}'
 # Table lines ending with a trailing hyphen on a word fragment
 report_markdown_hits "Trailing hyphen at end of table line" '^\|.*[a-z]-\s*$'
 
-# =============================================================================
 # Documentation site URL shape
-# =============================================================================
 
 # nautilustrader.io serves docs pages as directory URLs; the `.html` form 404s.
 # RELEASES.md is excluded because its entries record links as they were published, and
@@ -523,7 +533,7 @@ while IFS= read -r hit; do
   echo "  nautilustrader.io/docs serves directory URLs, so drop \`.html\`"
   echo
   VIOLATIONS=$((VIOLATIONS + 1))
-done < <(rg -n --no-heading --hidden -g '!.git/**' -g '!RELEASES.md' -g '!.pre-commit-hooks/test_*.sh' \
+done < <(rg_workspace -n --no-heading --hidden -g '!.git/**' -g '!RELEASES.md' -g '!.pre-commit-hooks/test_*.sh' \
   'nautilustrader\.io/docs/[^\s)>"]*\.html' . --sort path 2> /dev/null || true)
 
 if [ $VIOLATIONS -gt 0 ]; then

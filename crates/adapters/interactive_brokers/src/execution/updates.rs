@@ -39,7 +39,7 @@ pub(super) enum OrderUpdateStreamOutcome {
 }
 
 /// Why [`InteractiveBrokersExecutionClient::run_order_update_stream`] returned.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum OrderUpdateLoopOutcome {
     /// The execution client stopped the task.
     Canceled,
@@ -49,7 +49,7 @@ pub(super) enum OrderUpdateLoopOutcome {
     TransportShutdown,
 }
 
-/// Backoff of the order-update re-bind loop.
+/// Backoff of the order-update and account summary re-bind loops.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct RebindDelays {
     /// After the stream ended or errored, before re-binding.
@@ -68,7 +68,7 @@ impl RebindDelays {
 }
 
 /// Sleeps for `delay` unless `cancel` fires first; returns whether the sleep completed.
-async fn sleep_or_cancel(delay: Duration, cancel: &CancellationToken) -> bool {
+pub(super) async fn sleep_or_cancel(delay: Duration, cancel: &CancellationToken) -> bool {
     tokio::select! {
         () = cancel.cancelled() => false,
         () = tokio::time::sleep(delay) => true,
@@ -154,12 +154,11 @@ impl InteractiveBrokersExecutionClient {
 
         match correlation {
             OrderCorrelation::Tracked { order_id, context } => {
-                if exec_data.execution.perm_id > 0 {
-                    if let Some(order) = orders.lock()?.order_mut(order_id) {
-                        if order.perm_id == 0 {
-                            order.perm_id = exec_data.execution.perm_id;
-                        }
-                    }
+                if exec_data.execution.perm_id > 0
+                    && let Some(order) = orders.lock()?.order_mut(order_id)
+                    && order.perm_id == 0
+                {
+                    order.perm_id = exec_data.execution.perm_id;
                 }
 
                 let client_order_id = context.client_order_id;
@@ -585,11 +584,8 @@ impl InteractiveBrokersExecutionClient {
 
             tracing::warn!(
                 execution_id,
-                "IB commissionReport did not arrive within 5 seconds; emitting with zero commission",
+                "IB commissionReport did not arrive within 5 seconds",
             );
-            commission_cache
-                .lock()
-                .insert(execution_id, (0.0, commission_currency));
 
             if let Err(e) = Self::handle_execution_data(
                 &exec_data,
@@ -600,6 +596,7 @@ impl InteractiveBrokersExecutionClient {
                 account_id,
                 ib_account,
                 commission_cache,
+                Some(commission_currency),
                 position_tracker,
                 venue_ctx,
             )
@@ -607,7 +604,7 @@ impl InteractiveBrokersExecutionClient {
             {
                 tracing::error!(
                     execution_id = exec_data.execution.execution_id,
-                    "Failed to emit IB execution after commission timeout: {e}",
+                    "Failed to handle IB execution after commission timeout: {e}",
                 );
             }
         }
@@ -634,7 +631,12 @@ impl InteractiveBrokersExecutionClient {
                 tracing::warn!("Received IB order notice: {notice}");
                 return Ok(());
             }
-            NoticeCategory::OrderRejection | NoticeCategory::Error => {}
+            // ibapi 5.0 classifies some codes (354 and 366 among them) as `RequestError` rather
+            // than `OrderRejection`. For an order id this client tracks they are handled like any
+            // other error, so an order IB never accepted is not left waiting.
+            NoticeCategory::OrderRejection
+            | NoticeCategory::Error
+            | NoticeCategory::RequestError => {}
             _ => {
                 tracing::warn!("Received unclassified IB order notice: {notice}");
                 return Ok(());
@@ -695,8 +697,10 @@ impl InteractiveBrokersExecutionClient {
         // ibapi classifies every code outside its informational ranges as `Error`, including
         // notices for orders IB keeps working (10349 sets the TIF from an order preset), so
         // only an order IB lists nowhere is rejected
-        if notice.category() == NoticeCategory::Error
-            && let Some(venue_ctx) = venue_ctx
+        if matches!(
+            notice.category(),
+            NoticeCategory::Error | NoticeCategory::RequestError
+        ) && let Some(venue_ctx) = venue_ctx
         {
             tracing::warn!(
                 "IB notice for submitted order {client_order_id}; checking whether IB lists it: {notice}"
@@ -1223,6 +1227,18 @@ impl InteractiveBrokersExecutionClient {
                     return Ok(());
                 }
 
+                if orders
+                    .lock()?
+                    .commission_timeouts
+                    .contains_key(&exec_data.execution.execution_id)
+                {
+                    tracing::debug!(
+                        "Ignoring IB execution {} replayed after its commission wait timed out",
+                        exec_data.execution.execution_id
+                    );
+                    return Ok(());
+                }
+
                 Self::execution_context(exec_data, orders, instrument_provider, account_id)?;
                 // Record the own-fill delta immediately so the position stream cannot
                 // observe the post-fill quantity before the fill is known; the id
@@ -1276,6 +1292,7 @@ impl InteractiveBrokersExecutionClient {
                     account_id,
                     ib_account,
                     commission_cache,
+                    None,
                     position_tracker,
                     venue_ctx,
                 )
@@ -1288,26 +1305,42 @@ impl InteractiveBrokersExecutionClient {
                     currency = commission.currency,
                     "Received IB commissionReport",
                 );
+
+                if parse::is_pending_commission(commission.commission) {
+                    return Ok(());
+                }
+
                 let pending_exec_data = pending_live_exec_data
                     .lock()
                     .remove(&commission.execution_id);
 
                 {
-                    let mut cache = commission_cache.lock();
+                    let mut state = orders.lock()?;
+                    if let Some(timeout) = state.commission_timeouts.get(&commission.execution_id) {
+                        match timeout {
+                            CommissionTimeout::Emitted => tracing::warn!(
+                                execution_id = commission.execution_id,
+                                commission = commission.commission,
+                                currency = commission.currency,
+                                "IB commissionReport arrived after its fill was emitted with zero \
+                                 commission; the commission is not applied",
+                            ),
+                            CommissionTimeout::OrderRecovery(_) => state.record_held_commission(
+                                &commission.execution_id,
+                                commission.commission,
+                                &commission.currency,
+                            )?,
+                            CommissionTimeout::Recovered => {}
+                        }
 
-                    // IB uses -1.0 as a pending-sentinel before the real commission arrives;
-                    // clamp only that sentinel to zero (legitimate rebates can be negative).
-                    let commission_value = if commission.commission == -1.0_f64 {
-                        0.0_f64
-                    } else {
-                        commission.commission
-                    };
-
-                    cache.insert(
-                        commission.execution_id.clone(),
-                        (commission_value, commission.currency.clone()),
-                    );
+                        return Ok(());
+                    }
                 }
+
+                commission_cache.lock().insert(
+                    commission.execution_id.clone(),
+                    (commission.commission, commission.currency.clone()),
+                );
 
                 if let Some((_, exec_data)) = pending_exec_data {
                     Self::handle_execution_data(
@@ -1319,6 +1352,7 @@ impl InteractiveBrokersExecutionClient {
                         account_id,
                         ib_account,
                         commission_cache,
+                        None,
                         position_tracker,
                         venue_ctx,
                     )
@@ -1526,6 +1560,8 @@ impl InteractiveBrokersExecutionClient {
             return Ok(());
         };
 
+        let size_increment = instrument.size_increment();
+
         {
             let mut state = orders.lock()?;
             if let Some(order) = state.active_orders.get_mut(&order_data.order_id) {
@@ -1539,7 +1575,7 @@ impl InteractiveBrokersExecutionClient {
                 if order
                     .pending_modify
                     .as_ref()
-                    .is_some_and(|pending| pending.matches(&order_data.order))
+                    .is_some_and(|pending| pending.matches(&order_data.order, size_increment))
                 {
                     order.pending_modify = None;
                 }
@@ -1946,6 +1982,7 @@ impl InteractiveBrokersExecutionClient {
         account_id: AccountId,
         ib_account: Ustr,
         commission_cache: &Arc<Mutex<CommissionCache>>,
+        commission_fallback: Option<String>,
         position_tracker: &PositionTracker,
         venue_ctx: Option<&NoticeVenueContext>,
     ) -> anyhow::Result<()> {
@@ -1973,7 +2010,10 @@ impl InteractiveBrokersExecutionClient {
             Self::resolve_contract_instrument_id(instrument_provider, &exec_data.contract)?
         };
 
-        let (commission, commission_currency) = if parse::is_combo_execution(exec_data) {
+        let commission_timed_out = commission_fallback.is_some();
+        let (commission, commission_currency) = if let Some(currency) = commission_fallback {
+            (0.0, currency)
+        } else if parse::is_combo_execution(exec_data) {
             (0.0, exec_data.contract.currency.to_string())
         } else {
             let mut cache = commission_cache.lock();
@@ -2065,6 +2105,8 @@ impl InteractiveBrokersExecutionClient {
             && let Some(context) = tracked_context.as_ref()
         {
             let fill = SpreadFillContext {
+                order_id: tracking_order_id,
+                venue_order_id,
                 client_order_id,
                 spread_instrument_id: spread_id,
                 commission,
@@ -2090,6 +2132,14 @@ impl InteractiveBrokersExecutionClient {
                 }
                 Ok(leg_instrument_id) => {
                     if let Some(leg_instrument_id) = leg_instrument_id {
+                        if commission_timed_out {
+                            let execution_id = exec_data.execution.execution_id.clone();
+                            orders
+                                .lock()?
+                                .commission_timeouts
+                                .insert(execution_id, CommissionTimeout::Emitted);
+                        }
+
                         Self::record_spread_leg_fill(
                             orders,
                             tracking_order_id,
@@ -2161,6 +2211,14 @@ impl InteractiveBrokersExecutionClient {
                 Self::hold_spread_fill(orders, tracking_order_id, event, exec_sender)?;
             } else {
                 exec_sender.send(ExecutionEvent::Order(OrderEventAny::Filled(event)))?;
+
+                if commission_timed_out {
+                    let execution_id = exec_data.execution.execution_id.clone();
+                    orders
+                        .lock()?
+                        .commission_timeouts
+                        .insert(execution_id, CommissionTimeout::Emitted);
+                }
             }
         } else {
             let target = if exec_data.execution.perm_id > 0 {
@@ -2171,6 +2229,7 @@ impl InteractiveBrokersExecutionClient {
 
             Self::hold_fill(
                 Some(fill_report),
+                commission_timed_out,
                 target,
                 instrument_id,
                 correlated_id,
@@ -2209,6 +2268,7 @@ impl InteractiveBrokersExecutionClient {
         {
             return Self::hold_fill(
                 None,
+                false,
                 IbOrderSelector::PermId(perm_id),
                 report.instrument_id,
                 Some(client_order_id),
@@ -2233,6 +2293,7 @@ impl InteractiveBrokersExecutionClient {
     #[allow(clippy::too_many_arguments)] // Resolution shares the update stream context.
     fn hold_fill(
         fill: Option<FillReport>,
+        commission_timed_out: bool,
         target: IbOrderSelector,
         instrument_id: InstrumentId,
         client_order_id: Option<ClientOrderId>,
@@ -2243,18 +2304,39 @@ impl InteractiveBrokersExecutionClient {
         ib_account: Ustr,
         venue_ctx: Option<&NoticeVenueContext>,
     ) -> anyhow::Result<()> {
+        let timeout_id = fill
+            .as_ref()
+            .filter(|_| commission_timed_out)
+            .map(|fill| fill.trade_id.to_string());
+
         let Some(venue_ctx) = venue_ctx else {
             if let Some(fill) = fill {
                 exec_sender.send(ExecutionEvent::Report(ExecutionReport::Fill(Box::new(
                     fill,
                 ))))?;
+
+                if let Some(execution_id) = timeout_id {
+                    orders
+                        .lock()?
+                        .commission_timeouts
+                        .insert(execution_id, CommissionTimeout::Emitted);
+                }
             }
 
             return Ok(());
         };
 
-        if !orders.lock()?.hold_fill(target, fill) {
-            return Ok(());
+        {
+            let mut state = orders.lock()?;
+            if let Some(execution_id) = timeout_id {
+                state
+                    .commission_timeouts
+                    .insert(execution_id, CommissionTimeout::OrderRecovery(None));
+            }
+
+            if !state.hold_fill(target, fill) {
+                return Ok(());
+            }
         }
 
         let client = Arc::clone(&venue_ctx.client);
@@ -2295,9 +2377,7 @@ impl InteractiveBrokersExecutionClient {
                 .unwrap_or_default();
 
             for fill in held {
-                exec_sender.send(ExecutionEvent::Report(ExecutionReport::Fill(Box::new(
-                    fill,
-                ))))?;
+                Self::forward_held_fill(fill, orders, exec_sender)?;
             }
         }
 
@@ -2334,7 +2414,7 @@ impl InteractiveBrokersExecutionClient {
             ),
         )
         .await;
-        let mut held = orders
+        let held = orders
             .lock()?
             .fills_held
             .remove(&target)
@@ -2368,6 +2448,17 @@ impl InteractiveBrokersExecutionClient {
             }
         };
 
+        Self::dispatch_held_fills(resolved, held, target, client_order_id, orders, exec_sender)
+    }
+
+    fn dispatch_held_fills(
+        resolved: Option<(OrderStatusReport, Vec<FillReport>)>,
+        mut held: Vec<FillReport>,
+        target: IbOrderSelector,
+        client_order_id: Option<ClientOrderId>,
+        orders: &OrderTracker,
+        exec_sender: &EventSender<ExecutionEvent>,
+    ) -> anyhow::Result<()> {
         if let Some((mut report, mut fills)) = resolved {
             if let Some(client_order_id) = client_order_id {
                 report.client_order_id = Some(client_order_id);
@@ -2376,10 +2467,9 @@ impl InteractiveBrokersExecutionClient {
                 }
             }
 
+            let mut state = orders.lock()?;
             if let IbOrderSelector::PermId(perm_id) = target {
-                orders
-                    .lock()?
-                    .observe_duplicate_fills_resolved(perm_id, report.filled_qty.as_f64());
+                state.observe_duplicate_fills_resolved(perm_id, report.filled_qty.as_f64());
             }
 
             held.retain(|fill| {
@@ -2388,16 +2478,58 @@ impl InteractiveBrokersExecutionClient {
                     .any(|resolved| resolved.trade_id == fill.trade_id)
             });
 
+            let recovered: Vec<_> = fills
+                .iter()
+                .map(|fill| fill.trade_id.to_string())
+                .filter(|id| {
+                    matches!(
+                        state.commission_timeouts.get(id),
+                        Some(CommissionTimeout::OrderRecovery(_))
+                    )
+                })
+                .collect();
+
             exec_sender.send(ExecutionEvent::Report(ExecutionReport::OrderWithFills(
                 Box::new(report),
                 fills,
             )))?;
+
+            for execution_id in recovered {
+                state
+                    .commission_timeouts
+                    .insert(execution_id, CommissionTimeout::Recovered);
+            }
         }
 
         for fill in held {
-            exec_sender.send(ExecutionEvent::Report(ExecutionReport::Fill(Box::new(
-                fill,
-            ))))?;
+            Self::forward_held_fill(fill, orders, exec_sender)?;
+        }
+
+        Ok(())
+    }
+
+    fn forward_held_fill(
+        mut fill: FillReport,
+        orders: &OrderTracker,
+        exec_sender: &EventSender<ExecutionEvent>,
+    ) -> anyhow::Result<()> {
+        let execution_id = fill.trade_id.to_string();
+        let mut state = orders.lock()?;
+        let timeout = state.commission_timeouts.get_mut(&execution_id);
+        let outcome = match timeout.as_deref() {
+            Some(CommissionTimeout::OrderRecovery(Some(fee))) => {
+                fill.commission = *fee;
+                CommissionTimeout::Recovered
+            }
+            _ => CommissionTimeout::Emitted,
+        };
+
+        exec_sender.send(ExecutionEvent::Report(ExecutionReport::Fill(Box::new(
+            fill,
+        ))))?;
+
+        if let Some(timeout @ CommissionTimeout::OrderRecovery(_)) = timeout {
+            *timeout = outcome;
         }
 
         Ok(())
@@ -2517,9 +2649,9 @@ impl InteractiveBrokersExecutionClient {
 mod tests {
     use ibapi::{
         contracts::Contract,
-        orders::{Order, OrderData, OrderState},
+        orders::{CommissionReport, Order, OrderData, OrderState},
     };
-    use nautilus_model::types::Price;
+    use nautilus_model::{enums::TimeInForce, types::Price};
     use rstest::rstest;
 
     use super::*;
@@ -2572,5 +2704,151 @@ mod tests {
 
         assert_eq!(price, None);
         assert_eq!(trigger_price, Some(Price::from("4.8125")));
+    }
+
+    #[rstest]
+    #[case::fee_recovered(Some("1.25 USD"), None, CommissionTimeout::Recovered)]
+    #[case::fee_received_while_held(None, Some(1.75), CommissionTimeout::Recovered)]
+    #[case::forwarded_with_zero(None, None, CommissionTimeout::Emitted)]
+    #[tokio::test]
+    async fn test_held_fill_commission_timeout_tracks_delivery(
+        #[case] recovered_fee: Option<&str>,
+        #[case] late_fee: Option<f64>,
+        #[case] expected_timeout: CommissionTimeout,
+    ) {
+        let orders = OrderTracker::new(1);
+        let account_id = AccountId::from("IB-001");
+        let instrument_id = InstrumentId::from("AAPL.XNAS");
+        let venue_order_id = VenueOrderId::from("17");
+        let execution_id = String::from("exec-held");
+        let trade_id = TradeId::from(execution_id.as_str());
+        let quantity = Quantity::from(3);
+        let ts_event = UnixNanos::new(8);
+        let ts_init = UnixNanos::new(9);
+
+        let fill = FillReport::new(
+            account_id,
+            instrument_id,
+            venue_order_id,
+            trade_id,
+            OrderSide::Buy,
+            quantity,
+            Price::from("75.75"),
+            Money::from("0.00 USD"),
+            LiquiditySide::Taker,
+            None,
+            None,
+            ts_event,
+            ts_init,
+            None,
+        );
+
+        let resolved = recovered_fee.map(|fee| {
+            let report = OrderStatusReport::new(
+                account_id,
+                instrument_id,
+                None,
+                venue_order_id,
+                OrderSide::Buy.into(),
+                OrderType::Market,
+                TimeInForce::Day,
+                OrderStatus::Filled,
+                quantity,
+                quantity,
+                ts_event,
+                ts_event,
+                ts_init,
+                None,
+            );
+
+            let mut recovered = fill.clone();
+            recovered.commission = Money::from(fee);
+            (report, vec![recovered])
+        });
+
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        let sender = sender.into();
+
+        orders
+            .lock()
+            .unwrap()
+            .commission_timeouts
+            .insert(execution_id.clone(), CommissionTimeout::OrderRecovery(None));
+        let provider_config = crate::config::InteractiveBrokersInstrumentProviderConfig::default();
+        let provider =
+            Arc::new(InteractiveBrokersInstrumentProvider::new(provider_config).unwrap());
+        let commission_cache = Arc::new(Mutex::new(CommissionCache::new()));
+        let pending = Arc::new(Mutex::new(PendingExecutionCache::new()));
+        let position_tracker = create_position_tracker();
+        let clock = get_atomic_clock_realtime();
+
+        for commission in late_fee.into_iter().chain([parse::PENDING_COMMISSION]) {
+            let update = OrderUpdate::CommissionReport(CommissionReport {
+                execution_id: execution_id.clone(),
+                commission,
+                currency: String::from("USD"),
+                realized_pnl: None,
+                yields: None,
+                yield_redemption_date: String::new(),
+            });
+
+            InteractiveBrokersExecutionClient::handle_order_update(
+                &update,
+                &orders,
+                &provider,
+                &sender,
+                clock,
+                account_id,
+                Ustr::from("001"),
+                &commission_cache,
+                &pending,
+                &position_tracker,
+                None,
+            )
+            .await
+            .unwrap();
+        }
+
+        InteractiveBrokersExecutionClient::dispatch_held_fills(
+            resolved,
+            vec![fill],
+            IbOrderSelector::OrderId(17),
+            None,
+            &orders,
+            &sender,
+        )
+        .unwrap();
+
+        let event = receiver.try_recv().unwrap();
+        match (recovered_fee, event) {
+            (Some(fee), ExecutionEvent::Report(ExecutionReport::OrderWithFills(report, fills))) => {
+                let [fill] = fills.as_slice() else {
+                    panic!("expected one recovered fill");
+                };
+
+                assert_eq!(report.venue_order_id, venue_order_id);
+                assert_eq!(fill.trade_id, trade_id);
+                assert_eq!(fill.commission, Money::from(fee));
+            }
+            (None, ExecutionEvent::Report(ExecutionReport::Fill(fill))) => {
+                assert_eq!(fill.trade_id, trade_id);
+                assert_eq!(
+                    fill.commission,
+                    Money::new(late_fee.unwrap_or(0.0), Currency::USD())
+                );
+            }
+            (_, event) => panic!("unexpected execution event {event:?}"),
+        }
+
+        assert!(receiver.try_recv().is_err());
+        assert!(commission_cache.lock().is_empty());
+        assert_eq!(
+            orders
+                .lock()
+                .unwrap()
+                .commission_timeouts
+                .get(&execution_id),
+            Some(&expected_timeout),
+        );
     }
 }

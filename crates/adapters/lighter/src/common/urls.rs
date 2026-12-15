@@ -56,7 +56,7 @@ mod tests {
         );
         assert_eq!(
             lighter_http_base_url(LighterEnvironment::Testnet),
-            "https://testnet.zklighter.elliot.ai",
+            "https://api.testnet.lighter.xyz",
         );
     }
 
@@ -68,7 +68,7 @@ mod tests {
         );
         assert_eq!(
             lighter_ws_url(LighterEnvironment::Testnet),
-            "wss://testnet.zklighter.elliot.ai/stream",
+            "wss://api.testnet.lighter.xyz/stream",
         );
     }
 

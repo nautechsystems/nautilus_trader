@@ -55,7 +55,7 @@ use crate::{
     },
 };
 
-// ----- decode-only (whichever JSON tokenizer is active via features) --------
+// Use the JSON tokenizer selected by the active features
 
 fn bench_decode_trade(c: &mut Criterion) {
     let mut group = c.benchmark_group("decode_only");
@@ -80,7 +80,7 @@ fn bench_decode_book(c: &mut Criterion) {
     group.finish();
 }
 
-// ----- parse-only (skip JSON; start from pre-decoded typed input) -----------
+// Decode the input before measuring parse costs
 
 fn bench_parse_trade(c: &mut Criterion) {
     let instrument = btc_perp();
@@ -122,8 +122,6 @@ fn bench_parse_book_deltas(c: &mut Criterion) {
     });
     group.finish();
 }
-
-// ----- atomic costs: Decimal / Price / Quantity construction ---------------
 
 fn bench_decimal_from_str(c: &mut Criterion) {
     let s = "98450.5";
@@ -214,8 +212,6 @@ fn bench_data_converter_ws_snapshot(c: &mut Criterion) {
         });
     });
 }
-
-// ----- dispatch breakdown ----------------------------------------------------
 
 fn context(client_order_id: ClientOrderId) -> OrderContext {
     OrderContext {
@@ -384,6 +380,41 @@ fn bench_event_accepted_construct(c: &mut Criterion) {
     });
 }
 
+fn bench_execution_product_scope(c: &mut Criterion) {
+    use nautilus_model::identifiers::InstrumentId;
+
+    use crate::{HyperliquidHttpClient, common::enums::HyperliquidProductType};
+
+    let mut client = HyperliquidHttpClient::default();
+    client
+        .set_product_types(vec![
+            HyperliquidProductType::Perp,
+            HyperliquidProductType::Outcome,
+        ])
+        .unwrap();
+    let perp = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
+    let spot = InstrumentId::from("BTC-USDC-SPOT.HYPERLIQUID");
+    let mut group = c.benchmark_group("execution_product_scope");
+    group.bench_function("allows_perp", |b| {
+        b.iter(|| black_box(black_box(&client).allows_instrument(black_box(perp))));
+    });
+    group.bench_function("denies_spot", |b| {
+        b.iter(|| black_box(black_box(&client).allows_instrument(black_box(spot))));
+    });
+    group.bench_function("http_client_clone", |b| {
+        b.iter(|| black_box(black_box(&client).clone()));
+    });
+    client
+        .set_account_address(Some(
+            "0x1111111111111111111111111111111111111111".to_string(),
+        ))
+        .unwrap();
+    group.bench_function("http_client_clone_with_account", |b| {
+        b.iter(|| black_box(black_box(&client).clone()));
+    });
+    group.finish();
+}
+
 criterion_group!(
     benches,
     bench_decode_trade,
@@ -403,5 +434,6 @@ criterion_group!(
     bench_event_filled_construct,
     bench_dispatch_reused_fill,
     bench_event_accepted_construct,
+    bench_execution_product_scope,
 );
 criterion_main!(benches);

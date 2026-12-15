@@ -23,19 +23,20 @@ use std::{
     fmt::Debug,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU8, Ordering},
+        atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
     },
     time::Duration,
 };
 
+use ahash::AHashMap;
 use arc_swap::ArcSwap;
 use futures_util::{FutureExt, Stream, StreamExt, stream::FuturesUnordered};
 use nautilus_common::{enums::LogColor, log_debug};
 use nautilus_core::{
-    AtomicMap, AtomicSet, env::get_or_env_var_opt, string::secret::SecretString,
+    AtomicMap, AtomicSet, UUID4, env::get_or_env_var_opt, string::secret::SecretString,
     time::get_atomic_clock_realtime,
 };
-use nautilus_live::{SocketControl, task::TaskGroup};
+use nautilus_live::{SocketControl, book::DEFAULT_BOOK_SNAPSHOT_TIMEOUT_SECS, task::TaskGroup};
 use nautilus_model::{
     data::BarType,
     enums::OrderSide,
@@ -46,9 +47,10 @@ use nautilus_network::{
     ConnectionUrl,
     http::create_standard_nautilus_headers,
     mode::ConnectionMode,
+    ratelimiter::quota::Quota,
     websocket::{
         AuthTracker, SubscriptionState, TransportBackend, WebSocketClient, WebSocketConfig,
-        channel_message_handler,
+        channel_epoch_message_handler, channel_message_handler, split_topic,
     },
 };
 use parking_lot::{Mutex, RwLock, RwLockReadGuard};
@@ -59,13 +61,14 @@ use super::{
     auth::{AuthState, refresh_token_after_delay, send_auth_request},
     enums::{DeribitUpdateInterval, DeribitWsChannel},
     error::{DeribitWsError, DeribitWsResult},
-    handler::{DeribitWsFeedHandler, HandlerCommand},
+    handler::{DeribitWsFeedHandler, HandlerCommand, SocketMessages},
     messages::{
         DeribitCancelAllByInstrumentParams, DeribitCancelParams, DeribitEditParams,
         DeribitOrderParams, NautilusWsMessage,
     },
 };
 use crate::common::{
+    capabilities,
     consts::{
         DERIBIT_BOOK_DEFAULT_DEPTH, DERIBIT_TESTNET_WS_URL, DERIBIT_WS_HEARTBEAT_SECS,
         DERIBIT_WS_ORDER_KEY, DERIBIT_WS_ORDER_QUOTA, DERIBIT_WS_SUBSCRIPTION_KEY,
@@ -79,7 +82,20 @@ use crate::common::{
 /// Authentication timeout in seconds.
 const AUTHENTICATION_TIMEOUT_SECS: u64 = 30;
 
+/// Timeout in seconds for an already-started transport to become active.
+pub(crate) const TRANSPORT_ACTIVE_TIMEOUT_SECS: f64 = 10.0;
+
+const USER_ORDERS_CHANNEL: &str = "user.orders.any.any.raw";
+const USER_TRADES_CHANNEL: &str = "user.trades.any.any.raw";
+const USER_PORTFOLIO_CHANNEL: &str = "user.portfolio.any";
+
 type CommandSender = tokio::sync::mpsc::UnboundedSender<HandlerCommand>;
+
+#[derive(Clone)]
+struct PrivateSession {
+    transport_epoch: Arc<AtomicU64>,
+    authenticated_epoch: Arc<AtomicU64>,
+}
 
 /// WebSocket client for connecting to Deribit.
 #[derive(Clone)]
@@ -92,17 +108,21 @@ pub struct DeribitWebSocketClient {
     auth_state: Arc<tokio::sync::RwLock<Option<AuthState>>>,
     signal: Arc<AtomicBool>,
     connection_mode: Arc<ArcSwap<AtomicU8>>,
+    private_session: Option<PrivateSession>,
     auth_tracker: AuthTracker,
     cmd_tx: Arc<RwLock<CommandSender>>,
     out_rx: Option<Arc<tokio::sync::mpsc::UnboundedReceiver<NautilusWsMessage>>>,
     handler_tasks: Arc<TaskGroup>,
     connect_lock: Arc<tokio::sync::Mutex<()>>,
     subscriptions_state: SubscriptionState,
+    subscriptions_lock: Arc<Mutex<()>>,
     instruments_cache: Arc<AtomicMap<Ustr, InstrumentAny>>,
     option_greeks_subs: Arc<AtomicSet<InstrumentId>>,
     mark_price_subs: Arc<AtomicSet<InstrumentId>>,
     index_price_subs: Arc<AtomicSet<InstrumentId>>,
     book_depth_subs: Arc<tokio::sync::Mutex<SubscriptionState>>,
+    book_snapshot_timeout_secs: u64,
+    book_stale_threshold_secs: u64,
     cancellation_token: CancellationToken,
     account_id: Option<AccountId>,
     bars_timestamp_on_close: bool,
@@ -202,6 +222,7 @@ impl DeribitWebSocketClient {
             connection_mode: Arc::new(ArcSwap::from_pointee(AtomicU8::new(
                 ConnectionMode::Closed.as_u8(),
             ))),
+            private_session: None,
             auth_tracker: AuthTracker::new(),
             cmd_tx: {
                 let (tx, _) = tokio::sync::mpsc::unbounded_channel();
@@ -211,11 +232,14 @@ impl DeribitWebSocketClient {
             handler_tasks: Arc::new(TaskGroup::new()),
             connect_lock: Arc::new(tokio::sync::Mutex::new(())),
             subscriptions_state,
+            subscriptions_lock: Arc::new(Mutex::new(())),
             instruments_cache: Arc::new(AtomicMap::new()),
             option_greeks_subs: Arc::new(AtomicSet::new()),
             mark_price_subs: Arc::new(AtomicSet::new()),
             index_price_subs: Arc::new(AtomicSet::new()),
             book_depth_subs: Arc::new(tokio::sync::Mutex::new(SubscriptionState::new('.'))),
+            book_snapshot_timeout_secs: DEFAULT_BOOK_SNAPSHOT_TIMEOUT_SECS,
+            book_stale_threshold_secs: 120,
             cancellation_token: CancellationToken::new(),
             account_id: None,
             bars_timestamp_on_close: true,
@@ -227,14 +251,29 @@ impl DeribitWebSocketClient {
     }
 
     pub(crate) fn begin_shutdown(&self) {
-        self.handler_tasks.begin_shutdown();
         self.signal.store(true, Ordering::Relaxed);
+        self.handler_tasks.begin_shutdown();
+        self.cancellation_token.cancel();
     }
 
     /// Configures socket state reporting and reconnect control.
     #[must_use]
     pub fn with_socket_control(mut self, control: SocketControl) -> Self {
         self.socket_control = Some(control);
+        self
+    }
+
+    /// Configures the order book snapshot and stale-feed timers, in seconds.
+    ///
+    /// A zero value disables the corresponding timer.
+    #[must_use]
+    pub fn with_book_timeouts(
+        mut self,
+        snapshot_timeout_secs: u64,
+        stale_threshold_secs: u64,
+    ) -> Self {
+        self.book_snapshot_timeout_secs = snapshot_timeout_secs;
+        self.book_stale_threshold_secs = stale_threshold_secs;
         self
     }
 
@@ -327,8 +366,7 @@ impl DeribitWebSocketClient {
 
     /// Returns the current connection mode.
     fn connection_mode(&self) -> ConnectionMode {
-        let mode_u8 = self.connection_mode.load().load(Ordering::Relaxed);
-        ConnectionMode::from_u8(mode_u8)
+        ConnectionMode::from_atomic(&self.connection_mode.load())
     }
 
     /// Returns whether the client is actively connected.
@@ -365,6 +403,70 @@ impl DeribitWebSocketClient {
     #[must_use]
     pub fn cancellation_token(&self) -> &CancellationToken {
         &self.cancellation_token
+    }
+
+    /// Waits up to [`TRANSPORT_ACTIVE_TIMEOUT_SECS`] for the existing transport to become active.
+    ///
+    /// Does not open a socket.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the transport does not become active within that timeout.
+    pub(crate) async fn await_transport_active(&self) -> DeribitWsResult<()> {
+        if self.is_active() {
+            return Ok(());
+        }
+
+        self.wait_until_active(TRANSPORT_ACTIVE_TIMEOUT_SECS).await
+    }
+
+    pub(crate) async fn await_private_session(&self) -> DeribitWsResult<()> {
+        let session = self.private_session.as_ref().ok_or_else(|| {
+            DeribitWsError::ClientError(
+                "Private WebSocket transport is not initialized".to_string(),
+            )
+        })?;
+
+        let timeout = Duration::from_secs_f64(TRANSPORT_ACTIVE_TIMEOUT_SECS);
+
+        tokio::time::timeout(timeout, async {
+            loop {
+                if self.private_session_ready(session) {
+                    return;
+                }
+
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .map_err(|_| {
+            DeribitWsError::Timeout("Private WebSocket session did not become ready".to_string())
+        })
+    }
+
+    fn private_session_ready(&self, session: &PrivateSession) -> bool {
+        let epoch = session.transport_epoch.load(Ordering::Acquire);
+        if session.authenticated_epoch.load(Ordering::Acquire) != epoch
+            || !self.is_active()
+            || !self.is_authenticated()
+        {
+            return false;
+        }
+
+        let confirmed = self.subscriptions_state.confirmed();
+        [
+            USER_ORDERS_CHANNEL,
+            USER_TRADES_CHANNEL,
+            USER_PORTFOLIO_CHANNEL,
+        ]
+        .into_iter()
+        .all(|topic| {
+            let (channel, symbol) = split_topic(topic, self.subscriptions_state.delimiter());
+            confirmed
+                .get(&Ustr::from(channel))
+                .is_some_and(|symbols| symbols.contains(&Ustr::from(symbol.unwrap_or_default())))
+        }) && self.is_active()
+            && session.transport_epoch.load(Ordering::Acquire) == epoch
     }
 
     /// Waits until the client is active or timeout expires.
@@ -435,38 +537,21 @@ impl DeribitWebSocketClient {
 
     /// Caches instruments for use during message parsing.
     pub fn cache_instruments(&self, instruments: &[InstrumentAny]) {
-        let tx = self.command_sender();
-
-        self.instruments_cache.rcu(|m| {
-            for inst in instruments {
-                m.insert(inst.raw_symbol().inner(), inst.clone());
+        self.instruments_cache.rcu(|cache| {
+            for instrument in instruments {
+                cache.insert(instrument.raw_symbol().inner(), instrument.clone());
             }
         });
-        log::debug!("Cached {} instruments", self.instruments_cache.len());
-
-        // Send per-instrument updates to the live handler rather than
-        // a full snapshot, avoiding out-of-order snapshot races.
-        if self.is_active() {
-            for inst in instruments {
-                let _ = tx.send(HandlerCommand::UpdateInstrument(Box::new(inst.clone())));
-            }
-        }
     }
 
     /// Caches a single instrument.
     pub fn cache_instrument(&self, instrument: InstrumentAny) {
-        let tx = self.command_sender();
-        let symbol = instrument.raw_symbol().inner();
-        self.instruments_cache.insert(symbol, instrument);
+        self.instruments_cache
+            .insert(instrument.raw_symbol().inner(), instrument);
+    }
 
-        // If connected, send update to handler
-        if self.is_active() {
-            let inst = self.instruments_cache.get_cloned(&symbol);
-
-            if let Some(inst) = inst {
-                let _ = tx.send(HandlerCommand::UpdateInstrument(Box::new(inst)));
-            }
-        }
+    pub(crate) fn clear_cached_instruments(&self) {
+        self.instruments_cache.store(AHashMap::new());
     }
 
     /// Sets the shared option greeks subscription set for handler-side gating.
@@ -530,8 +615,8 @@ impl DeribitWebSocketClient {
         );
 
         if !self.handler_tasks.is_open() || !self.handler_tasks.is_empty() {
-            self.handler_tasks.begin_shutdown();
             self.signal.store(true, Ordering::Relaxed);
+            self.handler_tasks.begin_shutdown();
             self.finish_handler()
                 .await
                 .map_err(|e| anyhow::anyhow!("failed to stop prior WebSocket handler: {e}"))?;
@@ -546,11 +631,17 @@ impl DeribitWebSocketClient {
         // Reset stop signal and subscription state so callers can
         // resubscribe cleanly after a manual disconnect/connect cycle.
         self.signal.store(false, Ordering::Relaxed);
-        self.subscriptions_state.clear();
-        self.book_depth_subs.lock().await.clear();
 
-        // Create message handler and channel
-        let (message_handler, raw_rx) = channel_message_handler();
+        if self.cancellation_token.is_cancelled() {
+            self.cancellation_token = CancellationToken::new();
+        }
+
+        {
+            let _guard = self.subscriptions_lock.lock();
+            self.subscriptions_state.clear();
+        }
+
+        self.book_depth_subs.lock().await.clear();
 
         // No-op ping handler: handler responds to pings directly
         // Inbound Ping frames are answered by the transport, so no ping handler is needed;
@@ -592,14 +683,7 @@ impl DeribitWebSocketClient {
         ];
 
         // Connect the WebSocket
-        let ws_client = WebSocketClient::builder()
-            .config(config)
-            .message_handler(message_handler)
-            .keyed_quotas(keyed_quotas)
-            .default_quota(*DERIBIT_WS_SUBSCRIPTION_QUOTA)
-            .maybe_state_sink(self.socket_control.as_ref().map(SocketControl::sink))
-            .connect()
-            .await?;
+        let (ws_client, raw_rx) = self.connect_transport(config, keyed_quotas).await?;
 
         let connection_mode = ws_client.connection_mode_atomic();
         let reconnect_handle = ws_client.reconnect_handle();
@@ -613,7 +697,7 @@ impl DeribitWebSocketClient {
         self.subscribe_errors.lock().clear();
 
         // Create handler
-        let mut handler = DeribitWsFeedHandler::new(
+        let mut handler = DeribitWsFeedHandler::new_with_messages(
             self.signal.clone(),
             cmd_rx,
             raw_rx,
@@ -626,31 +710,29 @@ impl DeribitWebSocketClient {
             self.account_id,
             self.bars_timestamp_on_close,
             self.subscribe_errors.clone(),
+        )
+        .with_cancellation_token(self.handler_tasks.cancellation_token())
+        .with_instruments_cache(Arc::clone(&self.instruments_cache))
+        .with_authenticated_epoch(
+            self.private_session
+                .as_ref()
+                .map(|session| Arc::clone(&session.authenticated_epoch)),
         );
 
         handler.set_book_depth_subs(self.book_depth_subs.clone());
+        handler.set_book_sync(
+            cmd_tx.clone(),
+            Duration::from_secs(self.book_snapshot_timeout_secs),
+            Duration::from_secs(self.book_stale_threshold_secs),
+        );
 
         if let Some(control) = &self.socket_control {
             control.register(move || reconnect_handle.request_reconnect());
         }
 
-        // Cache updates hold a read guard while mutating the central cache. Publishing the new
-        // sender under the write guard ensures later subscriptions follow this cache snapshot.
         {
             let mut command_sender = self.cmd_tx.write();
             let _ = cmd_tx.send(HandlerCommand::SetClient(ws_client));
-
-            let instruments: Vec<InstrumentAny> =
-                self.instruments_cache.load().values().cloned().collect();
-
-            if !instruments.is_empty() {
-                log::debug!(
-                    "Sending {} cached instruments to handler",
-                    instruments.len()
-                );
-                let _ = cmd_tx.send(HandlerCommand::InitializeInstruments(instruments));
-            }
-
             if let Some(interval) = self.heartbeat_interval {
                 let _ = cmd_tx.send(HandlerCommand::SetHeartbeat { interval });
             }
@@ -661,6 +743,7 @@ impl DeribitWebSocketClient {
 
         // Spawn handler task
         let subscriptions_state = self.subscriptions_state.clone();
+        let subscriptions_lock = Arc::clone(&self.subscriptions_lock);
         let credential = self.credential.clone();
         let auth_tracker = self.auth_tracker.clone();
         let auth_state = self.auth_state.clone();
@@ -709,7 +792,13 @@ impl DeribitWebSocketClient {
                                 let _ = cmd_tx.send(HandlerCommand::SetHeartbeat { interval });
                             }
 
-                            let channels = subscriptions_state.reset_after_reconnect();
+                            {
+                                let _guard = subscriptions_lock.lock();
+                                let channels = subscriptions_state.reset_after_reconnect();
+                                if credential.is_none() && !channels.is_empty() {
+                                    let _ = cmd_tx.send(HandlerCommand::Subscribe { channels });
+                                }
+                            }
 
                             // Check if we need to re-authenticate
                             if let Some(cred) = &credential {
@@ -723,11 +812,6 @@ impl DeribitWebSocketClient {
                                     auth_state.read().await.as_ref().map(|s| s.scope.clone());
 
                                 send_auth_request(cred, previous_scope, &cmd_tx);
-                            } else {
-                                // No credentials - resubscribe immediately
-                                if !channels.is_empty() {
-                                    let _ = cmd_tx.send(HandlerCommand::Subscribe { channels });
-                                }
                             }
                         }
                         NautilusWsMessage::Authenticated(result) => {
@@ -759,6 +843,7 @@ impl DeribitWebSocketClient {
                                     result.scope
                                 );
 
+                                let _guard = subscriptions_lock.lock();
                                 let channels = subscriptions_state.all_topics();
 
                                 if !channels.is_empty() {
@@ -774,7 +859,7 @@ impl DeribitWebSocketClient {
                         }
                         NautilusWsMessage::AuthenticationFailed(reason) => {
                             if pending_reauth && reauth_attempts < MAX_REAUTH_ATTEMPTS {
-                                let delay_secs = 1u64 << reauth_attempts; // 2s, 4s
+                                let delay_secs = 1_u64 << reauth_attempts; // 2s, 4s
                                 log::warn!(
                                     "Re-authentication attempt {reauth_attempts}/{MAX_REAUTH_ATTEMPTS} \
                                     failed: {reason} - retrying in {delay_secs}s",
@@ -816,6 +901,7 @@ impl DeribitWebSocketClient {
                                     - resubscribing to public channels only"
                                 );
 
+                                let _guard = subscriptions_lock.lock();
                                 let all = subscriptions_state.all_topics();
                                 let mut public_channels = Vec::new();
 
@@ -826,6 +912,8 @@ impl DeribitWebSocketClient {
                                         subscriptions_state.mark_unsubscribe(ch);
                                         subscriptions_state.confirm_unsubscribe(ch);
                                         subscriptions_state.remove_reference(ch);
+                                        handler
+                                            .drop_released_book_tracking(std::slice::from_ref(ch));
                                     } else {
                                         public_channels.push(ch.clone());
                                     }
@@ -860,6 +948,44 @@ impl DeribitWebSocketClient {
         log::debug!("Connected to WebSocket");
 
         Ok(())
+    }
+
+    async fn connect_transport(
+        &mut self,
+        config: WebSocketConfig,
+        keyed_quotas: Vec<(String, Quota)>,
+    ) -> anyhow::Result<(WebSocketClient, SocketMessages)> {
+        let state_sink = self.socket_control.as_ref().map(SocketControl::sink);
+
+        if self.account_id.is_some() && self.credential.is_some() {
+            let (handler, rx) = channel_epoch_message_handler();
+            let transport = WebSocketClient::epoch_builder()
+                .config(config)
+                .epoch_handler(handler)
+                .keyed_quotas(keyed_quotas)
+                .default_quota(*DERIBIT_WS_SUBSCRIPTION_QUOTA)
+                .maybe_state_sink(state_sink)
+                .connect()
+                .await?;
+            transport.set_auth_tracker(self.auth_tracker.clone(), false);
+            self.private_session = Some(PrivateSession {
+                transport_epoch: transport.connection_epoch_atomic(),
+                authenticated_epoch: Arc::new(AtomicU64::new(u64::MAX)),
+            });
+
+            return Ok((transport, SocketMessages::Scoped(rx)));
+        }
+
+        let (handler, rx) = channel_message_handler();
+        let transport = WebSocketClient::builder()
+            .config(config)
+            .message_handler(handler)
+            .keyed_quotas(keyed_quotas)
+            .default_quota(*DERIBIT_WS_SUBSCRIPTION_QUOTA)
+            .maybe_state_sink(state_sink)
+            .connect()
+            .await?;
+        Ok((transport, SocketMessages::Unscoped(rx)))
     }
 
     /// Closes the WebSocket connection.
@@ -1027,6 +1153,8 @@ impl DeribitWebSocketClient {
     }
 
     async fn send_subscribe(&self, channels: Vec<String>) -> DeribitWsResult<()> {
+        let _guard = self.subscriptions_lock.lock();
+        self.validate_book_intervals(&channels)?;
         let mut channels_to_subscribe = Vec::new();
 
         for channel in channels {
@@ -1061,7 +1189,38 @@ impl DeribitWebSocketClient {
         Ok(())
     }
 
+    fn validate_book_intervals(&self, channels: &[String]) -> DeribitWsResult<()> {
+        let mut requested = AHashMap::new();
+
+        for channel in channels {
+            if let Some(instrument) = non_grouped_book_instrument(channel)
+                && let Some(previous) = requested.insert(instrument, channel.as_str())
+                && previous != channel
+            {
+                return Err(DeribitWsError::Subscribe(format!(
+                    "Conflicting book channels for {instrument}: {previous}, {channel}"
+                )));
+            }
+        }
+
+        if !requested.is_empty() {
+            for active in self.subscriptions_state.all_topics() {
+                if let Some(instrument) = non_grouped_book_instrument(&active)
+                    && let Some(channel) = requested.get(instrument)
+                    && *channel != active
+                {
+                    return Err(DeribitWsError::Subscribe(format!(
+                        "Unsubscribe from {active} before subscribing to {channel}"
+                    )));
+                }
+            }
+        }
+
+        Ok(())
+    }
+
     async fn send_unsubscribe(&self, channels: Vec<String>) -> DeribitWsResult<()> {
+        let _guard = self.subscriptions_lock.lock();
         let mut channels_to_unsubscribe = Vec::new();
 
         for channel in channels {
@@ -1117,6 +1276,7 @@ impl DeribitWebSocketClient {
         instrument_id: InstrumentId,
         interval: Option<DeribitUpdateInterval>,
     ) -> DeribitWsResult<()> {
+        self.validate_public_trades(instrument_id)?;
         let interval = interval.unwrap_or_default();
         self.check_auth_requirement(interval)?;
         let channel =
@@ -1149,7 +1309,8 @@ impl DeribitWebSocketClient {
     ///
     /// # Errors
     ///
-    /// Returns an error if subscription fails or raw is requested without authentication.
+    /// Returns an error if subscription fails, raw is requested without authentication, or
+    /// the instrument already has a different non-grouped interval on this connection.
     pub async fn subscribe_book(
         &self,
         instrument_id: InstrumentId,
@@ -1417,9 +1578,22 @@ impl DeribitWebSocketClient {
         instrument_id: InstrumentId,
         resolution: &str,
     ) -> DeribitWsResult<()> {
+        self.validate_public_trades(instrument_id)?;
         // Chart channel format: chart.trades.{instrument}.{resolution}
         let channel = format!("chart.trades.{}.{}", instrument_id.symbol, resolution);
         self.send_subscribe(vec![channel]).await
+    }
+
+    fn validate_public_trades(&self, instrument_id: InstrumentId) -> DeribitWsResult<()> {
+        if let Some(instrument) = self
+            .instruments_cache
+            .get_cloned(&instrument_id.symbol.inner())
+        {
+            capabilities::validate_public_trades(&instrument)
+                .map_err(|e| DeribitWsError::Subscribe(e.to_string()))?;
+        }
+
+        Ok(())
     }
 
     /// Unsubscribes from chart/OHLC bar updates.
@@ -1436,9 +1610,9 @@ impl DeribitWebSocketClient {
         self.send_unsubscribe(vec![channel]).await
     }
 
-    /// Subscribes to bar updates for an instrument using a BarType specification.
+    /// Subscribes to bar updates for an instrument using a `BarType` specification.
     ///
-    /// Converts the BarType to the nearest supported Deribit resolution and subscribes
+    /// Converts the `BarType` to the nearest supported Deribit resolution and subscribes
     /// to the chart channel.
     ///
     /// # Errors
@@ -1450,7 +1624,7 @@ impl DeribitWebSocketClient {
             .await
     }
 
-    /// Unsubscribes from bar updates for an instrument using a BarType specification.
+    /// Unsubscribes from bar updates for an instrument using a `BarType` specification.
     ///
     /// # Errors
     ///
@@ -1488,7 +1662,8 @@ impl DeribitWebSocketClient {
                 "User orders subscription requires authentication".to_string(),
             ));
         }
-        self.send_subscribe(vec!["user.orders.any.any.raw".to_string()])
+
+        self.send_subscribe(vec![USER_ORDERS_CHANNEL.to_string()])
             .await
     }
 
@@ -1498,7 +1673,7 @@ impl DeribitWebSocketClient {
     ///
     /// Returns an error if unsubscription fails.
     pub async fn unsubscribe_user_orders(&self) -> DeribitWsResult<()> {
-        self.send_unsubscribe(vec!["user.orders.any.any.raw".to_string()])
+        self.send_unsubscribe(vec![USER_ORDERS_CHANNEL.to_string()])
             .await
     }
 
@@ -1515,7 +1690,8 @@ impl DeribitWebSocketClient {
                 "User trades subscription requires authentication".to_string(),
             ));
         }
-        self.send_subscribe(vec!["user.trades.any.any.raw".to_string()])
+
+        self.send_subscribe(vec![USER_TRADES_CHANNEL.to_string()])
             .await
     }
 
@@ -1525,7 +1701,7 @@ impl DeribitWebSocketClient {
     ///
     /// Returns an error if unsubscription fails.
     pub async fn unsubscribe_user_trades(&self) -> DeribitWsResult<()> {
-        self.send_unsubscribe(vec!["user.trades.any.any.raw".to_string()])
+        self.send_unsubscribe(vec![USER_TRADES_CHANNEL.to_string()])
             .await
     }
 
@@ -1544,7 +1720,8 @@ impl DeribitWebSocketClient {
                 "User portfolio subscription requires authentication".to_string(),
             ));
         }
-        self.send_subscribe(vec!["user.portfolio.any".to_string()])
+
+        self.send_subscribe(vec![USER_PORTFOLIO_CHANNEL.to_string()])
             .await
     }
 
@@ -1554,7 +1731,7 @@ impl DeribitWebSocketClient {
     ///
     /// Returns an error if unsubscription fails.
     pub async fn unsubscribe_user_portfolio(&self) -> DeribitWsResult<()> {
-        self.send_unsubscribe(vec!["user.portfolio.any".to_string()])
+        self.send_unsubscribe(vec![USER_PORTFOLIO_CHANNEL.to_string()])
             .await
     }
 
@@ -1562,7 +1739,8 @@ impl DeribitWebSocketClient {
     ///
     /// # Errors
     ///
-    /// Returns an error if subscription fails.
+    /// Returns an error if subscription fails or a non-grouped book channel conflicts with
+    /// another interval for the same instrument. In the latter case, the entire batch is rejected.
     pub async fn subscribe(&self, channels: Vec<String>) -> DeribitWsResult<()> {
         self.send_subscribe(channels).await
     }
@@ -1630,7 +1808,7 @@ impl DeribitWebSocketClient {
 
         self.command_sender()
             .send(cmd)
-            .map_err(|e| DeribitWsError::Send(e.to_string()))?;
+            .map_err(|_| DeribitWsError::AdmissionClosed)?;
 
         Ok(())
     }
@@ -1653,6 +1831,26 @@ impl DeribitWebSocketClient {
         strategy_id: StrategyId,
         instrument_id: InstrumentId,
     ) -> DeribitWsResult<()> {
+        self.modify_order_with_causation(
+            params,
+            client_order_id,
+            trader_id,
+            strategy_id,
+            instrument_id,
+            None,
+        )
+        .await
+    }
+
+    pub(crate) async fn modify_order_with_causation(
+        &self,
+        params: DeribitEditParams,
+        client_order_id: ClientOrderId,
+        trader_id: TraderId,
+        strategy_id: StrategyId,
+        instrument_id: InstrumentId,
+        causation_id: Option<UUID4>,
+    ) -> DeribitWsResult<()> {
         if !self.is_authenticated() {
             return Err(DeribitWsError::Authentication(
                 "Modify order requires authentication. Call authenticate_session() first."
@@ -1669,13 +1867,14 @@ impl DeribitWebSocketClient {
 
         self.command_sender()
             .send(HandlerCommand::Edit {
+                causation_id,
                 params,
                 client_order_id,
                 trader_id,
                 strategy_id,
                 instrument_id,
             })
-            .map_err(|e| DeribitWsError::Send(e.to_string()))?;
+            .map_err(|_| DeribitWsError::AdmissionClosed)?;
 
         Ok(())
     }
@@ -1698,6 +1897,26 @@ impl DeribitWebSocketClient {
         strategy_id: StrategyId,
         instrument_id: InstrumentId,
     ) -> DeribitWsResult<()> {
+        self.cancel_order_with_causation(
+            order_id,
+            client_order_id,
+            trader_id,
+            strategy_id,
+            instrument_id,
+            None,
+        )
+        .await
+    }
+
+    pub(crate) async fn cancel_order_with_causation(
+        &self,
+        order_id: &str,
+        client_order_id: ClientOrderId,
+        trader_id: TraderId,
+        strategy_id: StrategyId,
+        instrument_id: InstrumentId,
+        causation_id: Option<UUID4>,
+    ) -> DeribitWsResult<()> {
         if !self.is_authenticated() {
             return Err(DeribitWsError::Authentication(
                 "Cancel order requires authentication. Call authenticate_session() first."
@@ -1713,13 +1932,14 @@ impl DeribitWebSocketClient {
 
         self.command_sender()
             .send(HandlerCommand::Cancel {
+                causation_id,
                 params,
                 client_order_id,
                 trader_id,
                 strategy_id,
                 instrument_id,
             })
-            .map_err(|e| DeribitWsError::Send(e.to_string()))?;
+            .map_err(|_| DeribitWsError::AdmissionClosed)?;
 
         Ok(())
     }
@@ -1759,7 +1979,7 @@ impl DeribitWebSocketClient {
                 params,
                 instrument_id,
             })
-            .map_err(|e| DeribitWsError::Send(e.to_string()))?;
+            .map_err(|_| DeribitWsError::AdmissionClosed)?;
 
         Ok(())
     }
@@ -1809,6 +2029,12 @@ impl DeribitWebSocketClient {
     }
 }
 
+fn non_grouped_book_instrument(channel: &str) -> Option<&str> {
+    let (instrument, interval) = channel.strip_prefix("book.")?.split_once('.')?;
+    (!instrument.is_empty() && !interval.is_empty() && !interval.contains('.'))
+        .then_some(instrument)
+}
+
 fn grouped_book_channel(
     instrument_id: InstrumentId,
     group: &str,
@@ -1838,9 +2064,146 @@ fn grouped_book_channel(
 #[cfg(test)]
 mod tests {
     use futures_util::StreamExt;
+    use nautilus_core::UnixNanos;
     use rstest::rstest;
 
     use super::*;
+    use crate::{
+        common::{
+            parse::parse_deribit_instrument_any,
+            rpc::DeribitJsonRpcResponse,
+            testing::{load_test_json, routed_spot_instrument},
+        },
+        http::models::DeribitInstrument,
+    };
+
+    #[rstest]
+    fn shutdown_from_a_clone_cancels_the_active_retry_token() {
+        let client = DeribitWebSocketClient::new_public(DeribitEnvironment::Testnet, None).unwrap();
+        let stale = client.clone();
+        let active = client.handler_tasks.cancellation_token();
+
+        stale.begin_shutdown();
+
+        assert!(active.is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn routed_spot_rejects_trades_and_charts_but_subscribes_books() {
+        let ws_client =
+            DeribitWebSocketClient::new_public(DeribitEnvironment::Testnet, None).unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        *ws_client.cmd_tx.write() = tx;
+        let instrument = routed_spot_instrument();
+        let instrument_id = instrument.id();
+        ws_client.cache_instruments(std::slice::from_ref(&instrument));
+
+        let trades_error = ws_client
+            .subscribe_trades(instrument_id, None)
+            .await
+            .unwrap_err();
+        let chart_error = ws_client
+            .subscribe_chart(instrument_id, "1")
+            .await
+            .unwrap_err();
+        let bars_error = ws_client
+            .subscribe_bars("BTC_USDC.DERIBIT-1-MINUTE-LAST-EXTERNAL".parse().unwrap())
+            .await
+            .unwrap_err();
+        ws_client.subscribe_book(instrument_id, None).await.unwrap();
+        let command = rx.try_recv().unwrap();
+
+        for error in [trades_error, chart_error, bars_error] {
+            assert_eq!(
+                error.to_string(),
+                "Subscribe error: Deribit routed spot does not support public trades or charts for BTC_USDC.DERIBIT"
+            );
+        }
+
+        assert!(
+            matches!(command, HandlerCommand::Subscribe { channels } if channels == vec!["book.BTC_USDC.100ms"])
+        );
+        assert!(matches!(
+            rx.try_recv(),
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+        ));
+    }
+
+    #[tokio::test]
+    async fn non_grouped_book_intervals_are_exclusive() {
+        let ws_client =
+            DeribitWebSocketClient::new_public(DeribitEnvironment::Testnet, None).unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        *ws_client.cmd_tx.write() = tx;
+        let clone = ws_client.clone();
+        let instrument_id = InstrumentId::from("BTC-PERPETUAL.DERIBIT");
+        let first = "book.BTC-PERPETUAL.100ms";
+        let second = "book.BTC-PERPETUAL.agg2";
+        let grouped = "book.BTC-PERPETUAL.none.10.100ms";
+
+        let conflict = ws_client
+            .subscribe(vec![first.to_owned(), second.to_owned()])
+            .await;
+        assert!(matches!(conflict, Err(DeribitWsError::Subscribe(_))));
+        assert!(ws_client.subscriptions_state.all_topics().is_empty());
+        assert_eq!(ws_client.subscriptions_state.get_reference_count(first), 0);
+        assert_eq!(ws_client.subscriptions_state.get_reference_count(second), 0);
+        assert!(rx.try_recv().is_err());
+
+        ws_client.subscribe_book(instrument_id, None).await.unwrap();
+        clone.subscribe(vec![first.to_owned()]).await.unwrap();
+        assert!(matches!(
+            clone
+                .subscribe_book(instrument_id, Some(DeribitUpdateInterval::Agg2))
+                .await,
+            Err(DeribitWsError::Subscribe(_))
+        ));
+        assert_eq!(ws_client.subscriptions_state.get_reference_count(first), 2);
+        assert_eq!(ws_client.subscriptions_state.get_reference_count(second), 0);
+
+        ws_client.subscribe(vec![grouped.to_owned()]).await.unwrap();
+        clone.unsubscribe_book(instrument_id, None).await.unwrap();
+        assert!(matches!(
+            clone
+                .subscribe_book(instrument_id, Some(DeribitUpdateInterval::Agg2))
+                .await,
+            Err(DeribitWsError::Subscribe(_))
+        ));
+        ws_client
+            .unsubscribe_book(instrument_id, None)
+            .await
+            .unwrap();
+        clone
+            .subscribe_book(instrument_id, Some(DeribitUpdateInterval::Agg2))
+            .await
+            .unwrap();
+
+        for (subscribe, channel) in [
+            (true, first),
+            (true, grouped),
+            (false, first),
+            (true, second),
+        ] {
+            let command = rx.try_recv().unwrap();
+            match command {
+                HandlerCommand::Subscribe { channels } if subscribe => {
+                    assert_eq!(channels, [channel]);
+                }
+                HandlerCommand::Unsubscribe { channels } if !subscribe => {
+                    assert_eq!(channels, [channel]);
+                }
+                _ => panic!("unexpected subscription command"),
+            }
+        }
+
+        assert!(rx.try_recv().is_err());
+        assert_eq!(ws_client.subscriptions_state.get_reference_count(first), 0);
+        assert_eq!(ws_client.subscriptions_state.get_reference_count(second), 1);
+        assert_eq!(
+            ws_client.subscriptions_state.get_reference_count(grouped),
+            1
+        );
+    }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn active_state_waits_for_sender_publication() {
@@ -2166,5 +2529,148 @@ mod tests {
                 .pending_unsubscribe_topics()
                 .is_empty()
         );
+    }
+
+    #[rstest]
+    #[case::active(ConnectionMode::Active)]
+    #[case::reconnect(ConnectionMode::Reconnect)]
+    fn test_cache_instruments_updates_shared_snapshot(#[case] mode: ConnectionMode) {
+        let client = DeribitWebSocketClient::new_public(DeribitEnvironment::Testnet, None).unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        *client.cmd_tx.write() = tx;
+        client
+            .connection_mode
+            .store(Arc::new(AtomicU8::new(mode.as_u8())));
+        let response: DeribitJsonRpcResponse<Vec<DeribitInstrument>> =
+            serde_json::from_str(&load_test_json("http_get_instruments.json")).unwrap();
+        let definition = response.result.unwrap().remove(0);
+        let ts_init = UnixNanos::default();
+        let instrument = parse_deribit_instrument_any(&definition, ts_init, ts_init)
+            .unwrap()
+            .unwrap();
+
+        client.cache_instruments(std::slice::from_ref(&instrument));
+        client.cache_instrument(instrument.clone());
+
+        let cached = client
+            .instruments_cache
+            .get_cloned(&instrument.raw_symbol().inner())
+            .unwrap();
+        assert!(cached.same_definition(&instrument));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[rstest]
+    fn test_private_session_rejects_previous_socket_acknowledgments() {
+        let client = DeribitWebSocketClient::new_public(DeribitEnvironment::Testnet, None).unwrap();
+
+        let session = PrivateSession {
+            transport_epoch: Arc::new(AtomicU64::new(1)),
+            authenticated_epoch: Arc::new(AtomicU64::new(0)),
+        };
+
+        client
+            .connection_mode
+            .load()
+            .store(ConnectionMode::Active.as_u8(), Ordering::Release);
+        client.auth_tracker.succeed();
+        for channel in [
+            USER_ORDERS_CHANNEL,
+            USER_TRADES_CHANNEL,
+            USER_PORTFOLIO_CHANNEL,
+        ] {
+            client.subscriptions_state.mark_subscribe(channel);
+            client.subscriptions_state.confirm_subscribe(channel);
+        }
+
+        assert!(!client.private_session_ready(&session));
+
+        session.authenticated_epoch.store(1, Ordering::Release);
+
+        assert!(client.private_session_ready(&session));
+    }
+
+    #[rstest]
+    fn test_clear_cached_instruments_updates_shared_snapshot() {
+        let client = DeribitWebSocketClient::new_public(DeribitEnvironment::Testnet, None).unwrap();
+        let response: DeribitJsonRpcResponse<Vec<DeribitInstrument>> =
+            serde_json::from_str(&load_test_json("http_get_instruments.json")).unwrap();
+        let definition = response.result.unwrap().remove(0);
+        let ts_init = UnixNanos::default();
+        let instrument = parse_deribit_instrument_any(&definition, ts_init, ts_init)
+            .unwrap()
+            .unwrap();
+        let symbol = instrument.raw_symbol().inner();
+        let clone = client.clone();
+        client.cache_instrument(instrument);
+
+        client.clear_cached_instruments();
+
+        assert!(!clone.instruments_cache.contains_key(&symbol));
+    }
+
+    fn order_params(client_order_id: &str) -> DeribitOrderParams {
+        DeribitOrderParams {
+            instrument_name: "BTC-PERPETUAL".to_string(),
+            amount: rust_decimal::Decimal::new(1, 0),
+            order_type: "limit".to_string(),
+            label: Some(client_order_id.to_string()),
+            price: Some(rust_decimal::Decimal::new(50_000, 0)),
+            time_in_force: Some("good_til_cancelled".to_string()),
+            post_only: None,
+            reject_post_only: None,
+            reduce_only: None,
+            trigger_price: None,
+            trigger: None,
+            max_show: None,
+            valid_until: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn unauthenticated_submit_sends_no_command() {
+        let client = DeribitWebSocketClient::new_public(DeribitEnvironment::Testnet, None).unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        *client.cmd_tx.write() = tx;
+        let client_order_id = ClientOrderId::new("auth-closed-001");
+
+        let error = client
+            .submit_order(
+                OrderSide::Buy,
+                order_params(client_order_id.as_str()),
+                client_order_id,
+                TraderId::from("TESTER-001"),
+                StrategyId::from("S-001"),
+                InstrumentId::from("BTC-PERPETUAL.DERIBIT"),
+            )
+            .await
+            .unwrap_err();
+
+        assert!(matches!(error, DeribitWsError::Authentication(_)));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn closed_command_channel_sends_no_order_command() {
+        let client = DeribitWebSocketClient::new_public(DeribitEnvironment::Testnet, None).unwrap();
+        client.auth_tracker.succeed();
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        drop(rx);
+        *client.cmd_tx.write() = tx;
+        let client_order_id = ClientOrderId::new("admission-closed-001");
+
+        let error = client
+            .submit_order(
+                OrderSide::Sell,
+                order_params(client_order_id.as_str()),
+                client_order_id,
+                TraderId::from("TESTER-001"),
+                StrategyId::from("S-001"),
+                InstrumentId::from("BTC-PERPETUAL.DERIBIT"),
+            )
+            .await
+            .unwrap_err();
+
+        assert!(matches!(error, DeribitWsError::AdmissionClosed));
     }
 }

@@ -29,70 +29,94 @@ pub trait BlackScholesReal:
     + std::ops::Neg<Output = Self>
 {
     type Mask: Copy;
+
     fn splat(val: f64) -> Self;
+
     #[must_use]
     fn abs(self) -> Self;
+
     #[must_use]
     fn sqrt(self) -> Self;
+
     #[must_use]
     fn ln(self) -> Self;
+
     #[must_use]
     fn exp(self) -> Self;
+
     #[must_use]
     fn cdf(self) -> Self;
+
     fn cdf_with_pdf(self) -> (Self, Self);
+
     #[must_use]
     fn mul_add(self, a: Self, b: Self) -> Self;
+
     #[must_use]
     fn recip_precise(self) -> Self;
+
     fn select(mask: Self::Mask, t: Self, f: Self) -> Self;
+
     fn cmp_gt(self, other: Self) -> Self::Mask;
+
     #[must_use]
     fn max(self, other: Self) -> Self;
+
     #[must_use]
     fn min(self, other: Self) -> Self;
+
     #[must_use]
     fn signum(self) -> Self;
 }
 
 impl BlackScholesReal for f32 {
     type Mask = bool;
+
     #[inline(always)]
     fn splat(val: f64) -> Self {
         val as Self
     }
+
     #[inline(always)]
     fn abs(self) -> Self {
         self.abs()
     }
+
     #[inline(always)]
     fn sqrt(self) -> Self {
         self.sqrt()
     }
+
     #[inline(always)]
     fn select(mask: bool, t: Self, f: Self) -> Self {
         if mask { t } else { f }
     }
+
     #[inline(always)]
     fn cmp_gt(self, other: Self) -> bool {
         self > other
     }
+
     #[inline(always)]
     fn recip_precise(self) -> Self {
         1.0 / self
     }
+
     #[inline(always)]
     fn max(self, other: Self) -> Self {
         self.max(other)
     }
+
     #[inline(always)]
     fn min(self, other: Self) -> Self {
         self.min(other)
     }
+
     #[inline(always)]
     fn signum(self) -> Self {
         self.signum()
     }
+
     #[inline(always)]
     fn mul_add(self, a: Self, b: Self) -> Self {
         self.mul_add(a, b)
@@ -115,7 +139,7 @@ impl BlackScholesReal for f32 {
         }
 
         let exponent = ((bits >> 23) as i32 - 127) as Self;
-        let mantissa = Self::from_bits((bits & 0x007F_FFFF) | 0x3f80_0000);
+        let mantissa = Self::from_bits((bits & 0x007f_ffff) | 0x3f80_0000);
         let x = (mantissa - 1.0) / (mantissa + 1.0);
         let x2 = x * x;
         let mut res = 0.239_282_85_f32;
@@ -193,7 +217,7 @@ impl BlackScholesReal for f32 {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Greeks<T> {
     pub price: T,
     pub vol: T,
@@ -434,7 +458,7 @@ mod tests {
     fn old_ln_formula(input: f32) -> f32 {
         let bits = input.to_bits();
         let exponent = ((bits >> 23) as i32 - 127) as f32;
-        let mantissa = f32::from_bits((bits & 0x007F_FFFF) | 0x3f80_0000);
+        let mantissa = f32::from_bits((bits & 0x007f_ffff) | 0x3f80_0000);
         let x = (mantissa - 1.0) / (mantissa + 1.0);
         let x2 = x * x;
         let mut res = 0.239_282_85_f32;
@@ -449,6 +473,7 @@ mod tests {
         assert_eq!(actual.is_nan(), expected.is_nan());
         assert_eq!(actual.is_infinite(), expected.is_infinite());
         assert_eq!(actual.is_sign_negative(), expected.is_sign_negative());
+
         if actual.is_finite() {
             assert!(
                 actual.to_bits().abs_diff(expected.to_bits()) <= max_ulps,
@@ -463,6 +488,7 @@ mod tests {
         assert_eq!(actual.is_nan(), expected.is_nan());
         assert_eq!(actual.is_infinite(), expected.is_infinite());
         assert_eq!(actual.is_sign_negative(), expected.is_sign_negative());
+
         if actual.is_finite() {
             assert!(
                 actual.to_bits().abs_diff(expected.to_bits()) <= max_ulps,
@@ -556,6 +582,7 @@ mod tests {
     #[rstest]
     fn test_exp_exponent_boundaries() {
         let ln_2 = std::f32::consts::LN_2;
+
         let inputs = [
             -126.5 * ln_2 - 0.000_1,
             -126.5 * ln_2 + 0.000_1,
@@ -603,6 +630,7 @@ mod tests {
                 "input={input}"
             );
         }
+
         assert!(<f32 as BlackScholesReal>::exp(f32::NAN).is_nan());
     }
 
@@ -621,13 +649,13 @@ mod tests {
 
     #[rstest]
     fn test_compute_greeks_accuracy_vs_exact() {
-        let s = 100.0f64;
-        let k = 100.0f64;
-        let t = 1.0f64;
-        let r = 0.05f64;
-        let b = 0.05f64; // cost of carry
-        let vol = 0.2f64;
-        let multiplier = 1.0f64;
+        let s = 100.0_f64;
+        let k = 100.0_f64;
+        let t = 1.0_f64;
+        let r = 0.05_f64;
+        let b = 0.05_f64; // cost of carry
+        let vol = 0.2_f64;
+        let multiplier = 1.0_f64;
 
         // Compute using fast f32 method
         let g_fast = compute_greeks::<f32>(
@@ -668,8 +696,8 @@ mod tests {
             vega_exact_raw,
             g_exact.vega
         );
-        // Theta units differ: exact uses multiplier * daily_factor (0.0027378507871321013), fast uses raw units
-        let theta_daily_factor = 0.002_737_850_787_132_101_3;
+        // The exact result scales theta by multiplier / 365, while the fast result is annualized
+        let theta_daily_factor = 1.0 / 365.0;
         let theta_exact_raw = g_exact.theta / (multiplier * theta_daily_factor);
         assert!(
             (f64::from(g_fast.theta) - theta_exact_raw).abs() < greeks_tol,
@@ -682,13 +710,13 @@ mod tests {
 
     #[rstest]
     fn test_put_theta_with_cost_of_carry_not_equal_to_rate() {
-        let s = 100.0f64;
-        let k = 100.0f64;
-        let t = 1.0f64;
-        let r = 0.05f64;
-        let b = 0.0f64; // cost of carry != r (e.g. futures option)
-        let vol = 0.2f64;
-        let multiplier = 1.0f64;
+        let s = 100.0_f64;
+        let k = 100.0_f64;
+        let t = 1.0_f64;
+        let r = 0.05_f64;
+        let b = 0.0_f64; // cost of carry != r (e.g. futures option)
+        let vol = 0.2_f64;
+        let multiplier = 1.0_f64;
 
         let g_fast = compute_greeks::<f32>(
             s as f32, k as f32, t as f32, r as f32, b as f32, vol as f32, false,
@@ -696,7 +724,7 @@ mod tests {
 
         let g_exact = black_scholes_greeks_exact(s, r, b, vol, false, k, t);
 
-        let theta_daily_factor = 0.002_737_850_787_132_101_3;
+        let theta_daily_factor = 1.0 / 365.0;
         let theta_exact_raw = g_exact.theta / (multiplier * theta_daily_factor);
         assert!(
             (f64::from(g_fast.theta) - theta_exact_raw).abs() < 1e-3,
@@ -708,14 +736,14 @@ mod tests {
 
     #[rstest]
     fn test_compute_iv_and_greeks_halley_accuracy() {
-        let s = 100.0f64;
-        let k = 100.0f64;
-        let t = 1.0f64;
-        let r = 0.05f64;
-        let b = 0.05f64; // cost of carry
-        let vol_true = 0.2f64; // True volatility
-        let initial_guess = 0.25f64; // Initial guess (25% higher than true)
-        let multiplier = 1.0f64;
+        let s = 100.0_f64;
+        let k = 100.0_f64;
+        let t = 1.0_f64;
+        let r = 0.05_f64;
+        let b = 0.05_f64; // cost of carry
+        let vol_true = 0.2_f64; // True volatility
+        let initial_guess = 0.25_f64; // Initial guess (25% higher than true)
+        let multiplier = 1.0_f64;
 
         // Compute the exact price using the true volatility
         let g_exact = black_scholes_greeks_exact(s, r, b, vol_true, true, k, t);
@@ -777,8 +805,8 @@ mod tests {
             g_halley.vega,
             vega_exact_raw
         );
-        // Theta units differ: exact uses multiplier * daily_factor (0.0027378507871321013), fast uses raw units
-        let theta_daily_factor = 0.002_737_850_787_132_101_3;
+        // The exact result scales theta by multiplier / 365, while the fast result is annualized
+        let theta_daily_factor = 1.0 / 365.0;
         let theta_exact_raw = g_exact.theta / (multiplier * theta_daily_factor);
         assert!(
             (f64::from(g_halley.theta) - theta_exact_raw).abs() < greeks_tol,
@@ -790,12 +818,12 @@ mod tests {
 
     #[rstest]
     fn test_print_halley_iv() {
-        let s = 100.0f64;
-        let k = 100.0f64;
-        let t = 1.0f64;
-        let r = 0.05f64;
-        let b = 0.05f64;
-        let vol_true = 0.2f64;
+        let s = 100.0_f64;
+        let k = 100.0_f64;
+        let t = 1.0_f64;
+        let r = 0.05_f64;
+        let b = 0.05_f64;
+        let vol_true = 0.2_f64;
 
         let g_exact = black_scholes_greeks_exact(s, r, b, vol_true, true, k, t);
         let mkt_price = g_exact.price;
@@ -831,14 +859,14 @@ mod tests {
 
     #[rstest]
     fn test_compute_iv_and_greeks_deep_itm_otm() {
-        let t = 1.0f64;
-        let r = 0.05f64;
-        let b = 0.05f64;
-        let vol_true = 0.2f64;
+        let t = 1.0_f64;
+        let r = 0.05_f64;
+        let b = 0.05_f64;
+        let vol_true = 0.2_f64;
 
         // Deep ITM: s=150, k=100 (spot is 50% above strike)
-        let s_itm = 150.0f64;
-        let k_itm = 100.0f64;
+        let s_itm = 150.0_f64;
+        let k_itm = 100.0_f64;
         let g_exact_itm = black_scholes_greeks_exact(s_itm, r, b, vol_true, true, k_itm, t);
         let mkt_price_itm = g_exact_itm.price;
 
@@ -865,8 +893,8 @@ mod tests {
         println!("Relative error: {rel_error_itm:.4}%");
 
         // Deep OTM: s=50, k=100 (spot is 50% below strike)
-        let s_otm = 50.0f64;
-        let k_otm = 100.0f64;
+        let s_otm = 50.0_f64;
+        let k_otm = 100.0_f64;
         let g_exact_otm = black_scholes_greeks_exact(s_otm, r, b, vol_true, true, k_otm, t);
         let mkt_price_otm = g_exact_otm.price;
 

@@ -21,8 +21,8 @@ use pyo3::prelude::*;
 use super::transform_returns;
 use crate::{statistic::PortfolioStatistic, statistics::tracking_error::TrackingError};
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl TrackingError {
     /// Calculates the tracking error of portfolio returns relative to a benchmark.
     ///

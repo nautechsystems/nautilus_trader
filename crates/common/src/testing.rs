@@ -39,6 +39,7 @@ pub fn init_logger_for_testing(stdout_level: Option<log::LevelFilter>) -> anyhow
         stdout_level: stdout_level.unwrap_or(log::LevelFilter::Trace),
         ..Default::default()
     };
+
     init_logging(
         TraderId::default(),
         UUID4::new(),

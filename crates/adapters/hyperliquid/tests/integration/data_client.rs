@@ -21,10 +21,12 @@
 //! Note: WebSocket subscription tests are in websocket.rs (50+ tests).
 
 use std::{
+    cell::RefCell,
     collections::HashMap,
     net::SocketAddr,
     num::NonZeroUsize,
     path::PathBuf,
+    rc::Rc,
     sync::{Arc, OnceLock},
     time::Duration,
 };
@@ -39,25 +41,49 @@ use axum::{
     routing::post,
 };
 use futures_util::StreamExt;
+use jiff::Timestamp;
 use log::{Level, LevelFilter, Log, Metadata, Record};
 use nautilus_common::{
+    actor::{DataActor, DataActorConfig, DataActorCore},
     clients::DataClient,
+    config::ConfigError,
+    enums::Environment,
     live::runner::{replace_system_event_sender, set_data_event_sender},
     messages::{
         DataEvent, DataResponse, SystemEvent,
         data::{
-            RequestBars, RequestBookSnapshot, RequestCustomData, RequestFundingRates,
-            RequestInstrument, RequestInstruments, RequestTrades, SubscribeBookDeltas,
-            SubscribeBookDepth, SubscribeCustomData, SubscribeInstrumentStatus,
-            SubscribeMarkPrices, SubscribeQuotes, SubscribeTrades, UnsubscribeCustomData,
-            UnsubscribeInstrumentStatus, UnsubscribeMarkPrices,
+            DataResponseEnvelope, RequestBars, RequestBookSnapshot, RequestCustomData,
+            RequestFundingRates, RequestInstrument, RequestInstruments, RequestTrades,
+            SubscribeBookDeltas, SubscribeBookDepth, SubscribeCustomData, SubscribeInstrument,
+            SubscribeInstrumentStatus, SubscribeMarkPrices, SubscribeQuotes, SubscribeTrades,
+            UnsubscribeCustomData, UnsubscribeInstrumentStatus, UnsubscribeMarkPrices,
         },
         system::SocketState,
     },
+    nautilus_actor,
     testing::wait_until_async,
 };
 use nautilus_core::{Params, UUID4, UnixNanos};
-use nautilus_hyperliquid::{
+use nautilus_live::{
+    SocketReconnectRegistry, SocketReconnectRequestOutcome,
+    node::{LiveNode, LiveNodeHandle},
+};
+use nautilus_model::{
+    data::{
+        Bar, BarType, CustomData, Data, DataType, InstrumentStatus, OrderBookDeltas, OrderBookDepth,
+    },
+    enums::{BookAction, BookType, MarketStatusAction, RecordFlag},
+    identifiers::{InstrumentId, TraderId},
+    instruments::Instrument,
+    types::Price,
+};
+use nautilus_network::http::{HttpClient, Method};
+use parking_lot::Mutex;
+use rstest::rstest;
+use serde_json::{Value, json};
+use ustr::Ustr;
+
+use crate::{
     common::{
         consts::{ASSET_INDEX_INFO_KEY, HYPERLIQUID_CLIENT_ID, HYPERLIQUID_VENUE},
         enums::HyperliquidEnvironment,
@@ -68,26 +94,19 @@ use nautilus_hyperliquid::{
         HyperliquidAllDexsAssetCtxs, HyperliquidOpenInterest, HyperliquidPublicTrade,
         HyperliquidTwapHistory, HyperliquidTwapSliceFill,
     },
+    factories::HyperliquidDataClientFactory,
     http::{
         models::{HyperliquidL2Book, PerpMeta},
         query::InfoRequest,
     },
 };
-use nautilus_live::{SocketReconnectRegistry, SocketReconnectRequestOutcome};
-use nautilus_model::{
-    data::{BarType, CustomData, Data, DataType, InstrumentStatus, OrderBookDeltas},
-    enums::{BookAction, BookType, MarketStatusAction, RecordFlag},
-    identifiers::InstrumentId,
-    instruments::Instrument,
-};
-use nautilus_network::http::{HttpClient, Method};
-use parking_lot::Mutex;
-use rstest::rstest;
-use serde_json::{Value, json};
-use ustr::Ustr;
 
 #[derive(Clone, Default)]
 struct TestServerState {
+    reject_info_requests: Arc<tokio::sync::Mutex<bool>>,
+    serve_outcome_meta: bool,
+    spot_meta_unavailable: Arc<tokio::sync::Mutex<bool>>,
+    hip3_collateral_token: Arc<tokio::sync::Mutex<Option<u32>>>,
     info_request_count: Arc<tokio::sync::Mutex<usize>>,
     all_perp_metas_request_count: Arc<tokio::sync::Mutex<usize>>,
     last_request_type: Arc<tokio::sync::Mutex<Option<String>>>,
@@ -95,6 +114,8 @@ struct TestServerState {
     unsubscriptions: Arc<tokio::sync::Mutex<Vec<Value>>>,
     asset_context_updates: Arc<tokio::sync::Notify>,
     bbo_updates: Arc<tokio::sync::Notify>,
+    compact_updates: Arc<tokio::sync::Notify>,
+    compact_messages: Arc<tokio::sync::Mutex<Vec<Value>>>,
     gate_bbo_messages: Arc<tokio::sync::Mutex<bool>>,
     initial_bbo_message: Arc<tokio::sync::Notify>,
     healing_bbo_message: Arc<tokio::sync::Notify>,
@@ -120,6 +141,9 @@ struct TestServerState {
     hold_next_all_perp_metas: Arc<tokio::sync::Mutex<bool>>,
     all_perp_metas_held: Arc<tokio::sync::Notify>,
     all_perp_metas_release: Arc<tokio::sync::Notify>,
+    // When set, `candleSnapshot` waits until the server has a trades subscription,
+    // then responds with HTTP 422 to fail a request while it seeds that subscription.
+    fail_candles_after_trades_subscription: Arc<tokio::sync::Mutex<bool>>,
 }
 
 #[derive(Default)]
@@ -251,6 +275,10 @@ async fn handle_info(State(state): State<TestServerState>, body: axum::body::Byt
 
     *state.last_request_type.lock().await = Some(request_type.clone());
 
+    if *state.reject_info_requests.lock().await {
+        return axum::http::StatusCode::BAD_REQUEST.into_response();
+    }
+
     match request_type.as_str() {
         "meta" => Json(standard_perp_meta(&state).await).into_response(),
         "allPerpMetas" => {
@@ -263,8 +291,9 @@ async fn handle_info(State(state): State<TestServerState>, body: axum::body::Byt
                     .into_response();
             }
             let standard_meta = standard_perp_meta(&state).await;
+            let collateral_token = state.hip3_collateral_token.lock().await.unwrap_or(360);
             let hip3_meta = json!({
-                "collateralToken": 360,
+                "collateralToken": collateral_token,
                 "universe": [
                     {"name": "xyz:XYZ100", "szDecimals": 4, "maxLeverage": 30, "growthMode": "enabled"},
                     {"name": "xyz:TSLA", "szDecimals": 3, "maxLeverage": 10, "growthMode": "enabled", "marginMode": "strictIsolated"},
@@ -285,8 +314,14 @@ async fn handle_info(State(state): State<TestServerState>, body: axum::body::Byt
             let meta = load_json("http_meta_perp_sample.json");
             Json(json!([meta, []])).into_response()
         }
+        "spotMeta" if *state.spot_meta_unavailable.lock().await => {
+            axum::http::StatusCode::BAD_REQUEST.into_response()
+        }
         "spotMeta" => Json(spot_meta_fixture()).into_response(),
         "spotMetaAndAssetCtxs" => Json(json!([spot_meta_fixture(), []])).into_response(),
+        "outcomeMeta" if state.serve_outcome_meta => {
+            Json(load_json("http_outcome_meta.json")).into_response()
+        }
         "fundingHistory" => Json(load_json("http_funding_history.json")).into_response(),
         "l2Book" => {
             let book = load_json("http_l2_book_btc.json");
@@ -302,10 +337,30 @@ async fn handle_info(State(state): State<TestServerState>, body: axum::body::Byt
             }
             Json(load_json("http_recent_trades_btc.json")).into_response()
         }
+        "candleSnapshot" if *state.fail_candles_after_trades_subscription.lock().await => {
+            wait_until_async(
+                || {
+                    let state = state.clone();
+                    async move {
+                        state.subscriptions.lock().await.iter().any(|subscription| {
+                            subscription.get("type").and_then(|value| value.as_str())
+                                == Some("trades")
+                        })
+                    }
+                },
+                Duration::from_secs(5),
+            )
+            .await;
+            (
+                axum::http::StatusCode::UNPROCESSABLE_ENTITY,
+                Json(json!({"error": "candleSnapshot unavailable"})),
+            )
+                .into_response()
+        }
         "candleSnapshot" => Json(json!([
             {
-                "t": 1703875200000u64,
-                "T": 1703875259999u64,
+                "t": 1_703_875_200_000_u64,
+                "T": 1_703_875_259_999_u64,
                 "s": "BTC",
                 "i": "1m",
                 "o": "98450.00",
@@ -316,8 +371,8 @@ async fn handle_info(State(state): State<TestServerState>, body: axum::body::Byt
                 "n": 50
             },
             {
-                "t": 4_102_444_800_000u64,
-                "T": 4_102_444_859_999u64,
+                "t": 4_102_444_800_000_u64,
+                "T": 4_102_444_859_999_u64,
                 "s": "BTC",
                 "i": "1m",
                 "o": "98460.00",
@@ -582,6 +637,13 @@ async fn handle_ws_socket(mut socket: WebSocket, state: TestServerState) {
 
                 continue;
             }
+            () = state.compact_updates.notified() => {
+                let messages = std::mem::take(&mut *state.compact_messages.lock().await);
+                for message in messages {
+                    socket.send(Message::Text(message.to_string().into())).await.unwrap();
+                }
+                continue;
+            }
         };
 
         let Some(message) = message else { break };
@@ -621,8 +683,8 @@ async fn handle_ws_socket(mut socket: WebSocket, state: TestServerState) {
                                             "px": "98450.00",
                                             "sz": "0.5",
                                             "hash": "0xabc123",
-                                            "time": 1703875200000u64,
-                                            "tid": 100001u64,
+                                            "time": 1_703_875_200_000_u64,
+                                            "tid": 100_001_u64,
                                             "users": ["0xbuyer", "0xseller"]
                                         }]
                                     })),
@@ -651,6 +713,23 @@ async fn handle_ws_socket(mut socket: WebSocket, state: TestServerState) {
                                         Some(bbo_message())
                                     }
                                     "l2Book" => l2_book_message(&state).await,
+                                    "l2" => {
+                                        let ack = json!({"channel":"subscriptionResponse", "data":{
+                                            "method":"subscribe", "subscription":subscription,
+                                        }});
+                                        socket
+                                            .send(Message::Text(ack.to_string().into()))
+                                            .await
+                                            .unwrap();
+
+                                        if *state.withhold_l2_book.lock().await {
+                                            None
+                                        } else {
+                                            Some(compact_snapshot(
+                                                subscription["c"].as_str().unwrap(),
+                                            ))
+                                        }
+                                    }
                                     "activeAssetCtx" => Some(active_asset_ctx_message()),
                                     "allDexsAssetCtxs" => {
                                         Some(load_json("ws_all_dexs_asset_ctxs.json"))
@@ -681,6 +760,15 @@ async fn handle_ws_socket(mut socket: WebSocket, state: TestServerState) {
                                     .lock()
                                     .await
                                     .push(subscription.clone());
+                                if subscription["type"] == "l2" {
+                                    let ack = json!({"channel":"subscriptionResponse", "data":{
+                                        "method":"unsubscribe", "subscription":subscription,
+                                    }});
+                                    socket
+                                        .send(Message::Text(ack.to_string().into()))
+                                        .await
+                                        .unwrap();
+                                }
                             }
                         }
                         _ => {}
@@ -735,12 +823,85 @@ async fn l2_book_message(state: &TestServerState) -> Option<Value> {
     Some(json!({"channel": "l2Book", "data": book_data}))
 }
 
+fn compact_snapshot(coin: &str) -> Value {
+    let bids: Vec<_> = (0..20)
+        .map(|index| {
+            json!({
+                "px":(100 - index).to_string(), "sz":"1", "n":3,
+            })
+        })
+        .collect();
+    let asks: Vec<_> = (0..20)
+        .map(|index| {
+            json!({
+                "px":(101 + index).to_string(), "sz":"1", "n":3,
+            })
+        })
+        .collect();
+    json!({"channel":"l2", "data":{"s":{
+        "coin":coin,"time":1_703_875_200_000_u64,"levels":[bids,asks],
+    }}})
+}
+
+fn compact_update(coin: &str, time: u64, removed: &Value, levels: &Value) -> Value {
+    use std::io::Write;
+
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use flate2::{Compression, write::DeflateEncoder};
+
+    let update = json!({"c":coin,"t":time,"r":removed,"l":levels});
+    let mut encoder = DeflateEncoder::new(Vec::new(), Compression::default());
+    encoder.write_all(update.to_string().as_bytes()).unwrap();
+    json!({"channel":"l2","data":{"c":STANDARD.encode(encoder.finish().unwrap())}})
+}
+
+async fn recv_compact_snapshot(
+    rx: &mut tokio::sync::mpsc::UnboundedReceiver<DataEvent>,
+    instrument_id: InstrumentId,
+) -> OrderBookDeltas {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let DataEvent::Data(Data::BookDeltas(deltas)) =
+                rx.recv().await.expect("data channel closed")
+                && deltas.instrument_id == instrument_id
+            {
+                return *deltas;
+            }
+        }
+    })
+    .await
+    .expect("missing reconstructed compact snapshot")
+}
+
+async fn recv_compact_depth_only(
+    rx: &mut tokio::sync::mpsc::UnboundedReceiver<DataEvent>,
+    instrument_id: InstrumentId,
+) -> Box<OrderBookDepth> {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match rx.recv().await.expect("data channel closed") {
+                DataEvent::Data(Data::BookDepth(depth)) if depth.instrument_id == instrument_id => {
+                    return depth;
+                }
+                DataEvent::Data(Data::BookDeltas(deltas))
+                    if deltas.instrument_id == instrument_id =>
+                {
+                    panic!("deltas emitted without a delta subscription");
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("compact depth did not arrive")
+}
+
 fn bbo_message() -> Value {
     json!({
         "channel": "bbo",
         "data": {
             "coin": "BTC",
-            "time": 1703875200000u64,
+            "time": 1_703_875_200_000_u64,
             "bbo": [
                 {"px": "98450.00", "sz": "1.5", "n": 3},
                 {"px": "98451.00", "sz": "2.0", "n": 2}
@@ -1178,15 +1339,26 @@ async fn test_data_client_connect_disconnect() {
 }
 
 #[rstest]
+#[case::healthy(false)]
+#[case::after_metadata_outage(true)]
 #[tokio::test]
-async fn test_data_client_emits_instruments_on_connect() {
+async fn test_data_client_emits_instruments_on_connect(#[case] initial_outage: bool) {
     let state = TestServerState::default();
-    let addr = start_mock_server(state).await;
+    let addr = start_mock_server(state.clone()).await;
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<DataEvent>();
     set_data_event_sender(tx);
 
     let config = create_data_client_config(addr);
     let mut client = HyperliquidDataClient::new(*HYPERLIQUID_CLIENT_ID, config).unwrap();
+
+    if initial_outage {
+        *state.reject_info_requests.lock().await = true;
+        let error = client.connect().await.unwrap_err();
+        assert!(format!("{error:#}").contains("no usable metadata"));
+        assert!(!client.is_connected());
+        *state.reject_info_requests.lock().await = false;
+    }
+
     client.connect().await.unwrap();
 
     let mut instrument_count = 0;
@@ -1197,10 +1369,7 @@ async fn test_data_client_emits_instruments_on_connect() {
         }
     }
 
-    assert!(
-        instrument_count > 0,
-        "Expected instrument events on connect"
-    );
+    assert_eq!(instrument_count, 7);
 
     client.disconnect().await.unwrap();
 }
@@ -1244,12 +1413,166 @@ async fn test_data_client_emits_hip3_instruments() {
     assert_eq!(standard_perp_symbols.len(), 3);
     assert_eq!(hip3_symbols.len(), 3);
     assert_eq!(spot_symbols.len(), 1);
-    assert!(hip3_symbols.contains(&"xyz:XYZ100-USD-PERP".to_string()));
-    assert!(hip3_symbols.contains(&"xyz:TSLA-USD-PERP".to_string()));
-    assert!(hip3_symbols.contains(&"xyz:NVDA-USD-PERP".to_string()));
+    assert!(
+        hip3_symbols
+            .iter()
+            .any(|i: &String| i == "xyz:XYZ100-USD-PERP")
+    );
+    assert!(
+        hip3_symbols
+            .iter()
+            .any(|i: &String| i == "xyz:TSLA-USD-PERP")
+    );
+    assert!(
+        hip3_symbols
+            .iter()
+            .any(|i: &String| i == "xyz:NVDA-USD-PERP")
+    );
     assert!(hip3_settlements.contains(&("xyz:TSLA-USD-PERP".to_string(), "USDH".to_string(),)));
 
     client.disconnect().await.unwrap();
+}
+
+#[rstest]
+#[case::unfiltered(
+    json!({}),
+    &[
+        "1-NO-OUTCOME", "1-YES-OUTCOME", "2-NO-OUTCOME", "2-YES-OUTCOME",
+        "3-NO-OUTCOME", "3-YES-OUTCOME", "ATOM-USD-PERP", "BTC-USD-PERP",
+        "ETH-USD-PERP", "PURR-USDC-SPOT", "xyz:NVDA-USD-PERP", "xyz:TSLA-USD-PERP",
+        "xyz:XYZ100-USD-PERP",
+    ],
+)]
+#[case::perp(json!({"market_types": "PeRp"}), &["ATOM-USD-PERP", "BTC-USD-PERP", "ETH-USD-PERP"])]
+#[case::hip3(
+    json!({"market_types": ["perp_hip3"]}),
+    &["xyz:NVDA-USD-PERP", "xyz:TSLA-USD-PERP", "xyz:XYZ100-USD-PERP"],
+)]
+#[case::spot_alias(json!({"kinds": "spot"}), &["PURR-USDC-SPOT"])]
+#[case::outcome(
+    json!({"market_types": ["outcome"]}),
+    &["1-NO-OUTCOME", "1-YES-OUTCOME", "2-NO-OUTCOME", "2-YES-OUTCOME", "3-NO-OUTCOME", "3-YES-OUTCOME"],
+)]
+#[case::base(json!({"bases": ["btc", "purr"]}), &["BTC-USD-PERP", "PURR-USDC-SPOT"])]
+#[case::quote(
+    json!({"quotes": "usdh"}),
+    &["2-NO-OUTCOME", "2-YES-OUTCOME", "xyz:NVDA-USD-PERP", "xyz:TSLA-USD-PERP", "xyz:XYZ100-USD-PERP"],
+)]
+#[case::symbol(json!({"symbols": "XYZ:TSLA-USD-PERP"}), &["xyz:TSLA-USD-PERP"])]
+#[case::intersection(
+    json!({"market_types": ["perp", "spot"], "kinds": "outcome", "bases": "btc"}),
+    &["BTC-USD-PERP"],
+)]
+#[case::empty_primary(json!({"market_types": [], "kinds": "spot"}), &["PURR-USDC-SPOT"])]
+#[case::no_match(json!({"symbols": "ABSENT-USD-PERP"}), &[])]
+#[tokio::test]
+async fn test_data_client_filters_loaded_instruments(
+    #[case] filters: Value,
+    #[case] expected: &[&str],
+) {
+    let state = TestServerState {
+        serve_outcome_meta: true,
+        ..Default::default()
+    };
+
+    let addr = start_mock_server(state).await;
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    set_data_event_sender(tx);
+
+    let mut config = create_data_client_config(addr);
+    config.instrument_provider.filters = serde_json::from_value(filters).unwrap();
+    let mut client = HyperliquidDataClient::new(*HYPERLIQUID_CLIENT_ID, config).unwrap();
+    client.connect().await.unwrap();
+
+    let mut symbols = Vec::new();
+
+    while let Ok(event) = rx.try_recv() {
+        if let DataEvent::Data(Data::Instrument(instrument)) = event {
+            symbols.push(instrument.symbol());
+        }
+    }
+
+    symbols.sort_unstable_by(|a, b| a.as_str().cmp(b.as_str()));
+
+    assert_eq!(
+        symbols
+            .iter()
+            .map(|symbol| symbol.as_str())
+            .collect::<Vec<_>>(),
+        expected,
+    );
+
+    client.disconnect().await.unwrap();
+}
+
+#[rstest]
+#[case::refresh(None)]
+#[case::dated(Some(Timestamp::UNIX_EPOCH))]
+#[tokio::test]
+async fn test_data_client_request_preserves_instrument_filters(#[case] start: Option<Timestamp>) {
+    let state = TestServerState::default();
+    let addr = start_mock_server(state.clone()).await;
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    set_data_event_sender(tx);
+
+    let mut config = create_data_client_config(addr);
+    config
+        .instrument_provider
+        .filters
+        .insert("bases".into(), json!("btc"));
+    let mut client = HyperliquidDataClient::new(*HYPERLIQUID_CLIENT_ID, config).unwrap();
+    client.connect().await.unwrap();
+
+    while rx.try_recv().is_ok() {}
+
+    *state.new_perp_listed.lock().await = true;
+
+    let mut request = instruments_request();
+    request.start = start;
+    let request_id = request.request_id;
+    client.request_instruments(request).unwrap();
+    let events = recv_until_response(&mut rx).await;
+    let (response, published) = events.split_last().unwrap();
+
+    let DataEvent::Response(DataResponse::Instruments(response)) = response else {
+        panic!("Expected instrument response, was {response:?}");
+    };
+
+    assert_eq!(response.correlation_id, request_id);
+    assert_eq!(response.start, start.map(|_| UnixNanos::default()));
+    assert_eq!(response.data.len(), 1);
+    assert_eq!(
+        response.data[0].id(),
+        InstrumentId::from("BTC-USD-PERP.HYPERLIQUID")
+    );
+    assert!(
+        !published
+            .iter()
+            .any(|event| matches!(event, DataEvent::Data(Data::Instrument(_))))
+    );
+
+    client.disconnect().await.unwrap();
+}
+
+#[rstest]
+#[case::scalar(json!(42))]
+#[case::array_member(json!(["BTC-USD-PERP", 42]))]
+fn test_data_client_rejects_invalid_instrument_filter(#[case] value: Value) {
+    let mut config = HyperliquidDataClientConfig::default();
+    config
+        .instrument_provider
+        .filters
+        .insert("symbols".into(), value);
+
+    let error = HyperliquidDataClient::new(*HYPERLIQUID_CLIENT_ID, config).unwrap_err();
+
+    assert_eq!(
+        error.downcast_ref::<ConfigError>(),
+        Some(&ConfigError::invalid_format(
+            "instrument_provider.filters.symbols",
+            "a string or an array of strings",
+        )),
+    );
 }
 
 #[rstest]
@@ -1972,6 +2295,202 @@ async fn test_data_client_subscribe_all_dex_asset_ctxs_custom_data() {
 
 #[rstest]
 #[tokio::test]
+async fn test_data_client_filters_all_dex_asset_ctxs() {
+    let _log_capture = lock_stale_log_capture().await;
+    let logger = install_capturing_warn_logger();
+    let addr = start_mock_server(TestServerState::default()).await;
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    set_data_event_sender(tx);
+
+    let mut config = create_data_client_config(addr);
+    config
+        .instrument_provider
+        .filters
+        .insert("symbols".into(), json!("ETH-USD-PERP"));
+    let mut client = HyperliquidDataClient::new(*HYPERLIQUID_CLIENT_ID, config).unwrap();
+    client.connect().await.unwrap();
+
+    let data_type = DataType::new("HyperliquidAllDexsAssetCtxs", None, None);
+
+    let subscription = SubscribeCustomData::new(
+        Some(*HYPERLIQUID_CLIENT_ID),
+        None,
+        data_type.clone(),
+        UUID4::new(),
+        UnixNanos::default(),
+        None,
+        None,
+    );
+
+    client.subscribe(subscription).unwrap();
+
+    let custom = tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(event) = rx.recv().await {
+            if let DataEvent::Data(Data::Custom(custom)) = event
+                && custom.data_type == data_type
+            {
+                return custom;
+            }
+        }
+
+        panic!("Data event channel closed before emitting all-dex asset contexts");
+    })
+    .await
+    .expect("Timed out waiting for all-dex asset contexts");
+
+    let payload = custom
+        .data
+        .as_any()
+        .downcast_ref::<HyperliquidAllDexsAssetCtxs>()
+        .unwrap();
+
+    assert_eq!(payload.entries.len(), 1);
+    assert_eq!(
+        payload.entries[0].instrument_id,
+        InstrumentId::from("ETH-USD-PERP.HYPERLIQUID"),
+    );
+    assert_eq!(payload.entries[0].mark_price, Price::from("2123.7"));
+    assert!(!logger.messages().iter().any(|message| {
+        message == "Missing Hyperliquid allDexsAssetCtxs instrument mapping for dex='' index=0"
+    }));
+
+    client.disconnect().await.unwrap();
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_data_client_removes_market_that_stops_matching_quotes() {
+    let state = TestServerState::default();
+    *state.hip3_collateral_token.lock().await = Some(0);
+    let addr = start_mock_server(state.clone()).await;
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    set_data_event_sender(tx);
+
+    let mut config = create_data_client_config(addr);
+    config
+        .instrument_provider
+        .filters
+        .insert("quotes".into(), json!("USDC"));
+    let mut client = HyperliquidDataClient::new(*HYPERLIQUID_CLIENT_ID, config).unwrap();
+    client.connect().await.unwrap();
+
+    while rx.try_recv().is_ok() {}
+
+    let instrument_id = InstrumentId::from("xyz:TSLA-USD-PERP.HYPERLIQUID");
+    client
+        .subscribe_instrument_status(instrument_status_subscription(instrument_id))
+        .unwrap();
+    let initial_status = rx.try_recv().unwrap();
+
+    let DataEvent::Data(Data::InstrumentStatus(status)) = initial_status else {
+        panic!("Expected initial trading status, was {initial_status:?}");
+    };
+
+    assert_eq!(status.instrument_id, instrument_id);
+    assert_eq!(status.action, MarketStatusAction::Trading);
+
+    *state.all_perp_metas_unavailable.lock().await = true;
+    client.request_instruments(instruments_request()).unwrap();
+    let partial = recv_until_response(&mut rx).await;
+    assert!(instrument_statuses(&partial).is_empty());
+    client
+        .subscribe_instrument(SubscribeInstrument::new(
+            instrument_id,
+            Some(*HYPERLIQUID_CLIENT_ID),
+            None,
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+            None,
+        ))
+        .unwrap();
+    let cached = rx.try_recv().unwrap();
+    assert!(
+        matches!(cached, DataEvent::Data(Data::Instrument(instrument)) if instrument.id() == instrument_id)
+    );
+
+    *state.all_perp_metas_unavailable.lock().await = false;
+    *state.hip3_collateral_token.lock().await = Some(360);
+    client.request_instruments(instruments_request()).unwrap();
+    let refreshed = recv_until_response(&mut rx).await;
+
+    let Some(DataEvent::Response(DataResponse::Instruments(response))) = refreshed.last() else {
+        panic!("Expected filtered instruments response");
+    };
+
+    assert_eq!(response.data.len(), 4);
+    assert!(
+        response
+            .data
+            .iter()
+            .all(|instrument| !instrument.symbol().as_str().contains(':'))
+    );
+    assert!(instrument_statuses(&refreshed).is_empty());
+
+    let command = SubscribeInstrument::new(
+        instrument_id,
+        Some(*HYPERLIQUID_CLIENT_ID),
+        None,
+        UUID4::new(),
+        UnixNanos::default(),
+        None,
+        None,
+    );
+
+    client.subscribe_instrument(command).unwrap();
+    assert!(rx.try_recv().is_err());
+    let data_type = DataType::new("HyperliquidAllDexsAssetCtxs", None, None);
+
+    let subscription = SubscribeCustomData::new(
+        Some(*HYPERLIQUID_CLIENT_ID),
+        None,
+        data_type.clone(),
+        UUID4::new(),
+        UnixNanos::default(),
+        None,
+        None,
+    );
+
+    client.subscribe(subscription).unwrap();
+
+    let ids = tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(event) = rx.recv().await {
+            if let DataEvent::Data(Data::Custom(custom)) = event
+                && custom.data_type == data_type
+            {
+                let payload = custom
+                    .data
+                    .as_any()
+                    .downcast_ref::<HyperliquidAllDexsAssetCtxs>()
+                    .unwrap();
+                return payload
+                    .entries
+                    .iter()
+                    .map(|entry| entry.instrument_id)
+                    .collect::<Vec<_>>();
+            }
+        }
+
+        panic!("Data event channel closed before emitting all-dex asset contexts");
+    })
+    .await
+    .unwrap();
+
+    assert_eq!(
+        ids,
+        [
+            "BTC-USD-PERP.HYPERLIQUID",
+            "ETH-USD-PERP.HYPERLIQUID",
+            "ATOM-USD-PERP.HYPERLIQUID"
+        ]
+        .map(InstrumentId::from)
+    );
+
+    client.disconnect().await.unwrap();
+}
+
+#[rstest]
+#[tokio::test]
 async fn test_data_client_partial_instrument_fetch_preserves_hip3_asset_ctxs_mapping() {
     let state = TestServerState::default();
     let addr = start_mock_server(state.clone()).await;
@@ -2100,6 +2619,624 @@ async fn test_data_client_subscribe_book_deltas() {
         "Expected Deltas event, was: {event:?}"
     );
 
+    client.disconnect().await.unwrap();
+}
+
+#[rstest]
+#[case::perp("BTC-USD-PERP.HYPERLIQUID", "BTC")]
+#[case::spot("PURR-USDC-SPOT.HYPERLIQUID", "PURR/USDC")]
+#[case::hip3("xyz:NVDA-USD-PERP.HYPERLIQUID", "xyz:NVDA")]
+#[tokio::test]
+async fn compact_l2_reconstructs_snapshots_through_the_data_client(
+    #[case] instrument_id: &str,
+    #[case] coin: &str,
+) {
+    use nautilus_model::{
+        orderbook::book::OrderBook,
+        types::{Price, Quantity},
+    };
+
+    let state = TestServerState::default();
+    let addr = start_mock_server(state.clone()).await;
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    set_data_event_sender(tx);
+    let mut config = create_data_client_config(addr);
+    config.book_feed = crate::config::HyperliquidBookFeed::L2;
+    let mut client = HyperliquidDataClient::new(*HYPERLIQUID_CLIENT_ID, config).unwrap();
+    client.connect().await.unwrap();
+    let instrument_id = InstrumentId::from(instrument_id);
+    client
+        .subscribe_book_deltas(book_deltas_subscription(instrument_id))
+        .unwrap();
+
+    let initial = recv_compact_snapshot(&mut rx, instrument_id).await;
+    assert_eq!(initial.deltas.len(), 41);
+    let mut book = OrderBook::new(instrument_id, BookType::L2_MBP);
+    book.apply_deltas(&initial).unwrap();
+    assert_eq!(book.best_ask_price(), Some(Price::from("101")));
+
+    // Same timestamp: match the web reducer instead of deduplicating by time
+    let update = compact_update(
+        coin,
+        1_703_875_200_000,
+        &json!([[0, 2], [0]]),
+        &json!([
+            [{"p":"100","s":"2"},{"p":"80","s":"4"}],
+            [{"p":"121","s":"3"}],
+        ]),
+    );
+    state.compact_messages.lock().await.push(update);
+    state.compact_updates.notify_one();
+    let updated = recv_compact_snapshot(&mut rx, instrument_id).await;
+    assert_eq!(updated.deltas.len(), 41);
+    assert!(RecordFlag::F_SNAPSHOT.matches(updated.flags));
+    assert!(RecordFlag::F_LAST.matches(updated.flags));
+    assert_eq!(updated.deltas[0].action, BookAction::Clear);
+    book.apply_deltas(&updated).unwrap();
+    assert_eq!(book.best_bid_price(), Some(Price::from("100")));
+    assert_eq!(book.best_bid_size(), Some(Quantity::from("2")));
+    assert_eq!(book.best_ask_price(), Some(Price::from("102")));
+
+    // Preserve every observation for capture, including unchanged books at equal timestamps
+    state
+        .compact_messages
+        .lock()
+        .await
+        .extend(["3", "4", "4"].map(|size| {
+            compact_update(
+                coin,
+                1_703_875_200_000,
+                &json!([[], []]),
+                &json!([[{"p":"100","s":size}], []]),
+            )
+        }));
+    state.compact_updates.notify_one();
+
+    for size in ["3", "4", "4"] {
+        let observation = recv_compact_snapshot(&mut rx, instrument_id).await;
+        assert_eq!(observation.ts_event, initial.ts_event);
+        assert_eq!(observation.deltas.len(), 41);
+        assert!(RecordFlag::F_SNAPSHOT.matches(observation.flags));
+        assert!(RecordFlag::F_LAST.matches(observation.flags));
+        book.apply_deltas(&observation).unwrap();
+        assert_eq!(book.best_bid_size(), Some(Quantity::from(size)));
+    }
+
+    state
+        .compact_messages
+        .lock()
+        .await
+        .push(compact_snapshot(coin));
+    state.compact_updates.notify_one();
+    let replaced = recv_compact_snapshot(&mut rx, instrument_id).await;
+    book.apply_deltas(&replaced).unwrap();
+    assert_eq!(book.best_bid_size(), Some(Quantity::from("1")));
+    assert_eq!(book.best_ask_price(), Some(Price::from("101")));
+
+    let subscriptions = state.subscriptions.lock().await;
+    let compact = subscriptions
+        .iter()
+        .find(|sub| sub["type"] == "l2")
+        .unwrap();
+    assert_eq!(compact["c"], coin);
+    assert!(!subscriptions.iter().any(|sub| sub["type"] == "l2Book"));
+    drop(subscriptions);
+    client.disconnect().await.unwrap();
+}
+
+#[rstest]
+#[tokio::test]
+async fn compact_l2_keeps_multiple_instrument_baselines_independent() {
+    use nautilus_model::{orderbook::book::OrderBook, types::Price};
+
+    let state = TestServerState::default();
+    let addr = start_mock_server(state.clone()).await;
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    set_data_event_sender(tx);
+    let mut config = create_data_client_config(addr);
+    config.book_feed = crate::config::HyperliquidBookFeed::L2;
+    let mut client = HyperliquidDataClient::new(*HYPERLIQUID_CLIENT_ID, config).unwrap();
+    client.connect().await.unwrap();
+    let btc = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
+    let hip3 = InstrumentId::from("xyz:NVDA-USD-PERP.HYPERLIQUID");
+    for id in [btc, hip3] {
+        client
+            .subscribe_book_deltas(book_deltas_subscription(id))
+            .unwrap();
+        recv_compact_snapshot(&mut rx, id).await;
+    }
+
+    state.compact_messages.lock().await.extend([
+        compact_update(
+            "BTC",
+            1_703_875_200_100,
+            &json!([[], [0]]),
+            &json!([[], []]),
+        ),
+        compact_update(
+            "xyz:NVDA",
+            1_703_875_200_100,
+            &json!([[], [0, 1]]),
+            &json!([[], []]),
+        ),
+    ]);
+    state.compact_updates.notify_one();
+    let btc_update = recv_compact_snapshot(&mut rx, btc).await;
+    let hip3_update = recv_compact_snapshot(&mut rx, hip3).await;
+    let mut btc_book = OrderBook::new(btc, BookType::L2_MBP);
+    let mut hip3_book = OrderBook::new(hip3, BookType::L2_MBP);
+    btc_book.apply_deltas(&btc_update).unwrap();
+    hip3_book.apply_deltas(&hip3_update).unwrap();
+    assert_eq!(btc_book.best_ask_price(), Some(Price::from("102")));
+    assert_eq!(hip3_book.best_ask_price(), Some(Price::from("103")));
+    let subscriptions = state.subscriptions.lock().await;
+    assert_eq!(
+        subscriptions
+            .iter()
+            .filter(|sub| sub["type"] == "l2")
+            .count(),
+        2
+    );
+    drop(subscriptions);
+    client.disconnect().await.unwrap();
+}
+
+#[rstest]
+#[case::deltas(false)]
+#[case::depth_only(true)]
+#[tokio::test]
+async fn compact_l2_invalid_index_recovers_with_the_same_feed_and_precision(
+    #[case] depth_only: bool,
+) {
+    let state = TestServerState::default();
+    let addr = start_mock_server(state.clone()).await;
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    set_data_event_sender(tx);
+    let mut config = create_data_client_config(addr);
+    config.book_feed = crate::config::HyperliquidBookFeed::L2;
+    let mut client = HyperliquidDataClient::new(*HYPERLIQUID_CLIENT_ID, config).unwrap();
+    client.connect().await.unwrap();
+    let id = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
+    let params = Params::new(
+        [
+            ("n_sig_figs".to_owned(), json!(5)),
+            ("mantissa".to_owned(), json!(2)),
+        ]
+        .into(),
+    );
+
+    if depth_only {
+        let mut subscription = book_depth_subscription(id);
+        subscription.params = Some(params);
+        client.subscribe_book_depth(subscription).unwrap();
+        recv_compact_depth_only(&mut rx, id).await;
+    } else {
+        let mut subscription = book_deltas_subscription(id);
+        subscription.params = Some(params);
+        client.subscribe_book_deltas(subscription).unwrap();
+        recv_compact_snapshot(&mut rx, id).await;
+    }
+    state.compact_messages.lock().await.push(compact_update(
+        "BTC",
+        1_703_875_200_100,
+        &json!([[20], []]),
+        &json!([[], []]),
+    ));
+    state.compact_updates.notify_one();
+
+    if depth_only {
+        let recovered = recv_compact_depth_only(&mut rx, id).await;
+        assert_eq!(recovered.asks[0].price, Price::from("101"));
+    } else {
+        let recovered = recv_compact_snapshot(&mut rx, id).await;
+        assert_eq!(recovered.deltas.len(), 41);
+    }
+    let subscriptions = state.subscriptions.lock().await;
+    assert_eq!(
+        subscriptions
+            .iter()
+            .filter(|sub| sub["type"] == "l2")
+            .count(),
+        2
+    );
+
+    for subscription in subscriptions.iter().filter(|sub| sub["type"] == "l2") {
+        assert_eq!(subscription["s"], 5);
+        assert_eq!(subscription["m"], 2);
+    }
+    let unsubscriptions = state.unsubscriptions.lock().await;
+    assert_eq!(
+        unsubscriptions.last().unwrap(),
+        subscriptions
+            .iter()
+            .find(|sub| sub["type"] == "l2")
+            .unwrap()
+    );
+    drop(unsubscriptions);
+    drop(subscriptions);
+    client.disconnect().await.unwrap();
+}
+
+#[rstest]
+#[case::transport(false)]
+#[case::malformed_compression(true)]
+#[tokio::test]
+async fn compact_l2_reconnect_replays_the_source_and_precision(#[case] malformed: bool) {
+    let state = TestServerState::default();
+    let addr = start_mock_server(state.clone()).await;
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    set_data_event_sender(tx);
+    let mut config = create_data_client_config(addr);
+    config.book_feed = crate::config::HyperliquidBookFeed::L2;
+    let mut client = HyperliquidDataClient::new(*HYPERLIQUID_CLIENT_ID, config).unwrap();
+    client.connect().await.unwrap();
+    let id = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
+    let mut subscription = book_deltas_subscription(id);
+    subscription.params = Some(Params::new(
+        [
+            ("n_sig_figs".to_owned(), json!(5)),
+            ("mantissa".to_owned(), json!(2)),
+        ]
+        .into(),
+    ));
+    client.subscribe_book_deltas(subscription).unwrap();
+    recv_compact_snapshot(&mut rx, id).await;
+
+    if malformed {
+        state
+            .compact_messages
+            .lock()
+            .await
+            .push(json!({"channel":"l2","data":{"c":"!"}}));
+        state.compact_updates.notify_one();
+    } else {
+        assert!(client.ws_client.request_reconnect());
+    }
+
+    let recovered = recv_compact_snapshot(&mut rx, id).await;
+    assert_eq!(recovered.deltas.len(), 41);
+    let subscriptions = state.subscriptions.lock().await;
+    let books: Vec<_> = subscriptions
+        .iter()
+        .filter(|sub| sub["type"] == "l2")
+        .collect();
+    assert_eq!(books.len(), 2);
+    assert_eq!(books[0], books[1]);
+    assert_eq!(books[1]["s"], 5);
+    assert_eq!(books[1]["m"], 2);
+    drop(subscriptions);
+    client.disconnect().await.unwrap();
+}
+
+#[rstest]
+#[tokio::test]
+async fn compact_l2_depth_keeps_the_baseline_after_delta_unsubscribe() {
+    use nautilus_common::messages::data::{SubscribeCommand, UnsubscribeCommand};
+
+    let state = TestServerState::default();
+    let addr = start_mock_server(state.clone()).await;
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    set_data_event_sender(tx);
+    let mut config = create_data_client_config(addr);
+    config.book_feed = crate::config::HyperliquidBookFeed::L2;
+    let mut client = HyperliquidDataClient::new(*HYPERLIQUID_CLIENT_ID, config).unwrap();
+    client.connect().await.unwrap();
+    let id = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
+    let deltas = book_deltas_subscription(id);
+    client.subscribe_book_deltas(deltas.clone()).unwrap();
+    recv_compact_snapshot(&mut rx, id).await;
+    let depth = book_depth_subscription(id);
+    client.subscribe_book_depth(depth.clone()).unwrap();
+    wait_until_async(
+        || {
+            let complete = client.pending_tasks.all_finished();
+            async move { complete }
+        },
+        Duration::from_secs(5),
+    )
+    .await;
+
+    // A resubscribe gives a wire barrier after the depth registration command
+    client.ws_client.resubscribe_book(id).await.unwrap();
+    recv_compact_snapshot(&mut rx, id).await;
+    let unsubscription = SubscribeCommand::BookDeltas(deltas).into_unsubscribe(
+        UUID4::new(),
+        UnixNanos::default(),
+        None,
+    );
+    let UnsubscribeCommand::BookDeltas(unsubscription) = unsubscription else {
+        unreachable!()
+    };
+    client.unsubscribe_book_deltas(&unsubscription).unwrap();
+    wait_until_async(
+        || {
+            let complete = client.pending_tasks.all_finished();
+            async move { complete }
+        },
+        Duration::from_secs(5),
+    )
+    .await;
+    assert_eq!(state.unsubscriptions.lock().await.len(), 1);
+
+    state.compact_messages.lock().await.push(compact_update(
+        "BTC",
+        1_703_875_200_100,
+        &json!([[], [0]]),
+        &json!([[],[{"p":"121","s":"3"}]]),
+    ));
+    state.compact_updates.notify_one();
+    let depth_event = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let DataEvent::Data(Data::BookDepth(depth)) = rx.recv().await.unwrap()
+                && depth.ts_event.as_u64() == 1_703_875_200_100_000_000
+            {
+                break depth;
+            }
+        }
+    })
+    .await
+    .expect("depth lost its compact baseline after delta unsubscribe");
+    assert_eq!(depth_event.asks[0].price, Price::from("102"));
+    assert!(depth_event.ask_counts.iter().all(|count| *count == 0));
+
+    let UnsubscribeCommand::BookDepth(unsubscription) = SubscribeCommand::BookDepth(depth)
+        .into_unsubscribe(UUID4::new(), UnixNanos::default(), None)
+    else {
+        unreachable!()
+    };
+    client.unsubscribe_book_depth(&unsubscription).unwrap();
+    wait_until_async(
+        || {
+            let state = state.clone();
+            async move { state.unsubscriptions.lock().await.len() == 2 }
+        },
+        Duration::from_secs(5),
+    )
+    .await;
+    assert!(
+        state
+            .unsubscriptions
+            .lock()
+            .await
+            .iter()
+            .all(|sub| sub["type"] == "l2")
+    );
+    client.disconnect().await.unwrap();
+}
+
+#[rstest]
+#[case::depth_remains(true)]
+#[case::last_consumer(false)]
+#[tokio::test]
+async fn compact_l2_delta_unsubscribe_during_recovery(#[case] keep_depth: bool) {
+    use nautilus_common::messages::data::{SubscribeCommand, UnsubscribeCommand};
+    use nautilus_model::types::Quantity;
+
+    use crate::websocket::client::tests::command_sender_lock;
+
+    let state = TestServerState::default();
+    let addr = start_mock_server(state.clone()).await;
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    set_data_event_sender(tx);
+    let mut config = create_data_client_config(addr);
+    config.book_feed = crate::config::HyperliquidBookFeed::L2;
+    assert!(!config.stale_stream_recovery_enabled);
+    let mut client = HyperliquidDataClient::new(*HYPERLIQUID_CLIENT_ID, config).unwrap();
+    client.connect().await.unwrap();
+    let id = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
+    let mut deltas = book_deltas_subscription(id);
+    deltas.params = Some(Params::new(
+        [
+            ("n_sig_figs".to_owned(), json!(5)),
+            ("mantissa".to_owned(), json!(2)),
+        ]
+        .into(),
+    ));
+    client.subscribe_book_deltas(deltas.clone()).unwrap();
+    recv_compact_snapshot(&mut rx, id).await;
+
+    if keep_depth {
+        client
+            .subscribe_book_depth(book_depth_subscription(id))
+            .unwrap();
+        wait_until_async(
+            || {
+                let complete = client.pending_tasks.all_finished();
+                async move { complete }
+            },
+            Duration::from_secs(5),
+        )
+        .await;
+
+        // Establish that the retained consumer has received depth on the shared stream
+        state.compact_messages.lock().await.push(compact_update(
+            "BTC",
+            1_703_875_200_100,
+            &json!([[], []]),
+            &json!([[], []]),
+        ));
+        state.compact_updates.notify_one();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(DataEvent::Data(Data::BookDepth(depth))) = rx.recv().await {
+                    assert_eq!(depth.bids[0].price, Price::from("100"));
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("depth did not receive the baseline update");
+    }
+
+    let unsubscribe = SubscribeCommand::BookDeltas(deltas).into_unsubscribe(
+        UUID4::new(),
+        UnixNanos::default(),
+        None,
+    );
+    let UnsubscribeCommand::BookDeltas(unsubscribe) = unsubscribe else {
+        unreachable!()
+    };
+
+    // Hold a read guard so the unsubscribe writer queues before recovery starts
+    {
+        let ws = client.ws_client.clone();
+        let commands = command_sender_lock(&ws);
+        let admission = commands.read().await;
+        assert!(commands.try_read().is_ok());
+        client.unsubscribe_book_deltas(&unsubscribe).unwrap();
+        wait_until_async(
+            || async { commands.try_read().is_err() },
+            Duration::from_secs(5),
+        )
+        .await;
+
+        state.compact_messages.lock().await.extend([
+            compact_update(
+                "BTC",
+                1_703_875_200_160,
+                &json!([[], []]),
+                &json!([[{"p":"100","s":"2"}], []]),
+            ),
+            compact_update(
+                "BTC",
+                1_703_875_200_200,
+                &json!([[20], []]),
+                &json!([[], []]),
+            ),
+            bbo_message(),
+        ]);
+        state.compact_updates.notify_one();
+        let depth_while_waiting = tokio::time::timeout(Duration::from_secs(5), async {
+            let mut depth_seen = false;
+
+            loop {
+                match rx.recv().await.unwrap() {
+                    DataEvent::Data(Data::Quote(_)) => return depth_seen,
+                    DataEvent::Data(Data::BookDeltas(_)) => {
+                        panic!("deltas emitted while the unsubscribe command was blocked");
+                    }
+                    DataEvent::Data(Data::BookDepth(depth)) => {
+                        assert!(keep_depth);
+                        assert_eq!(depth.ts_event.as_u64(), 1_703_875_200_160_000_000);
+                        assert_eq!(depth.bids[0].size, Quantity::from("2"));
+                        depth_seen = true;
+                    }
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("data client did not process the frame following the invalid update");
+        assert_eq!(depth_while_waiting, keep_depth);
+        assert_eq!(state.subscriptions.lock().await.len(), 1);
+        assert!(state.unsubscriptions.lock().await.is_empty());
+        drop(admission);
+    }
+
+    if keep_depth {
+        let snapshot = recv_compact_depth_only(&mut rx, id).await;
+        assert_eq!(snapshot.ts_event.as_u64(), 1_703_875_200_000_000_000);
+        assert_eq!(snapshot.bids[0].size, Quantity::from("1"));
+
+        state.compact_messages.lock().await.push(compact_update(
+            "BTC",
+            1_703_875_200_300,
+            &json!([[], [0]]),
+            &json!([[{"p":"100","s":"3"}], []]),
+        ));
+        state.compact_updates.notify_one();
+        let depth = recv_compact_depth_only(&mut rx, id).await;
+        assert_eq!(depth.ts_event.as_u64(), 1_703_875_200_300_000_000);
+        assert_eq!(depth.bids[0].size, Quantity::from("3"));
+        assert_eq!(depth.asks[0].price, Price::from("102"));
+    } else {
+        wait_until_async(
+            || {
+                let complete = client.pending_tasks.all_finished();
+                async move { complete }
+            },
+            Duration::from_secs(5),
+        )
+        .await;
+
+        // A quote subscription gives a wire barrier after all queued book commands
+        client.ws_client.subscribe_quotes(id).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match rx.recv().await.unwrap() {
+                    DataEvent::Data(Data::Quote(_)) => break,
+                    DataEvent::Data(Data::BookDeltas(_) | Data::BookDepth(_)) => {
+                        panic!("book emitted after the final consumer left");
+                    }
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("quote wire barrier did not arrive");
+    }
+
+    let subscriptions = state.subscriptions.lock().await;
+    let compact: Vec<_> = subscriptions
+        .iter()
+        .filter(|sub| sub["type"] == "l2")
+        .collect();
+    assert_eq!(compact.len(), if keep_depth { 2 } else { 1 });
+    assert!(
+        compact
+            .iter()
+            .all(|sub| **sub == json!({"type":"l2","c":"BTC","s":5,"m":2}))
+    );
+    let unsubscriptions = state.unsubscriptions.lock().await;
+    assert_eq!(unsubscriptions.as_slice(), std::slice::from_ref(compact[0]));
+    drop(unsubscriptions);
+    drop(subscriptions);
+    client.disconnect().await.unwrap();
+}
+
+#[rstest]
+#[tokio::test]
+async fn compact_l2_queued_unsubscribe_retires_the_pending_publication() {
+    use nautilus_common::messages::data::{SubscribeCommand, UnsubscribeCommand};
+
+    use crate::websocket::client::tests::command_sender_lock;
+
+    let state = TestServerState::default();
+    let addr = start_mock_server(state.clone()).await;
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    set_data_event_sender(tx);
+    let mut config = create_data_client_config(addr);
+    config.book_feed = crate::config::HyperliquidBookFeed::L2;
+    let mut client = HyperliquidDataClient::new(*HYPERLIQUID_CLIENT_ID, config).unwrap();
+    client.connect().await.unwrap();
+    let id = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
+    let mut deltas = book_deltas_subscription(id);
+    let unsubscribe = SubscribeCommand::BookDeltas(deltas.clone()).into_unsubscribe(
+        UUID4::new(),
+        UnixNanos::default(),
+        None,
+    );
+    let UnsubscribeCommand::BookDeltas(unsubscribe) = unsubscribe else {
+        unreachable!()
+    };
+
+    {
+        let ws = client.ws_client.clone();
+        let admission = command_sender_lock(&ws).read().await;
+        client.subscribe_book_deltas(deltas.clone()).unwrap();
+        client.unsubscribe_book_deltas(&unsubscribe).unwrap();
+        deltas.params = Some(Params::new([("n_sig_figs".to_owned(), json!(5))].into()));
+        client.subscribe_book_deltas(deltas).unwrap();
+        drop(admission);
+    }
+
+    let snapshot = recv_compact_snapshot(&mut rx, id).await;
+    assert_eq!(snapshot.instrument_id, id);
+    assert_eq!(
+        state.subscriptions.lock().await.as_slice(),
+        &[json!({"type":"l2", "c":"BTC", "s":5})],
+    );
+    assert!(state.unsubscriptions.lock().await.is_empty());
     client.disconnect().await.unwrap();
 }
 
@@ -2841,6 +3978,291 @@ async fn test_data_client_request_instruments() {
     client.disconnect().await.unwrap();
 }
 
+fn submit_instrument_request(client: &HyperliquidDataClient, single: bool) -> UUID4 {
+    if single {
+        let request = btc_instrument_request();
+        let id = request.request_id;
+        client.request_instrument(request).unwrap();
+        id
+    } else {
+        let request = instruments_request();
+        let id = request.request_id;
+        client.request_instruments(request).unwrap();
+        id
+    }
+}
+
+#[derive(Debug)]
+struct InstrumentRequestActor {
+    core: DataActorCore,
+    handle: LiveNodeHandle,
+    requests: Rc<RefCell<Vec<UUID4>>>,
+    responses: Rc<RefCell<Vec<DataResponseEnvelope>>>,
+}
+
+nautilus_actor!(InstrumentRequestActor);
+
+impl DataActor for InstrumentRequestActor {
+    fn on_start(&mut self) -> anyhow::Result<()> {
+        let success = self.request_instrument(
+            InstrumentId::from("BTC-USD-PERP.HYPERLIQUID"),
+            None,
+            None,
+            Some(*HYPERLIQUID_CLIENT_ID),
+            None,
+        )?;
+        let missing = self.request_instrument(
+            InstrumentId::from("MISSING-USD-PERP.HYPERLIQUID"),
+            None,
+            None,
+            Some(*HYPERLIQUID_CLIENT_ID),
+            None,
+        )?;
+        let group = self.request_group(vec![success, missing], None)?;
+        self.requests.borrow_mut().extend([success, missing, group]);
+        Ok(())
+    }
+
+    #[expect(
+        clippy::panic_in_result_fn,
+        reason = "hook errors are logged, so failed assertions must panic"
+    )]
+    fn on_data_response(&mut self, response: &DataResponseEnvelope) -> anyhow::Result<()> {
+        assert!(response.completed());
+        assert!(!self.core.is_pending_request(response.correlation_id()));
+        self.responses.borrow_mut().push(response.clone());
+
+        if self.requests.borrow().last() == Some(response.correlation_id()) {
+            assert!(self.core.pending_requests().is_empty());
+            self.handle.stop();
+        }
+        Ok(())
+    }
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_instrument_request_failure_completes_actor_and_group() {
+    let addr = start_mock_server(TestServerState::default()).await;
+    let requests = Rc::new(RefCell::new(Vec::new()));
+    let responses = Rc::new(RefCell::new(Vec::new()));
+    let mut node = LiveNode::builder(TraderId::from("TESTER-001"), Environment::Live)
+        .unwrap()
+        .with_name("HyperliquidInstrumentRequests")
+        .with_reconciliation(false)
+        .with_delay_post_stop_secs(0)
+        .add_data_client(
+            None,
+            Box::new(HyperliquidDataClientFactory::new()),
+            Box::new(create_data_client_config(addr)),
+        )
+        .unwrap()
+        .build()
+        .unwrap();
+    node.add_actor(InstrumentRequestActor {
+        core: DataActorCore::new(DataActorConfig::default()),
+        handle: node.handle(),
+        requests: requests.clone(),
+        responses: responses.clone(),
+    })
+    .unwrap();
+
+    tokio::time::timeout(Duration::from_secs(15), node.run())
+        .await
+        .expect("instrument requests and group must complete")
+        .unwrap();
+    let requests = requests.borrow();
+    let responses = responses.borrow();
+    assert_eq!(responses.len(), 3);
+    for id in requests.iter() {
+        assert_eq!(
+            responses
+                .iter()
+                .filter(|r| r.correlation_id() == id)
+                .count(),
+            1
+        );
+    }
+    let success = responses
+        .iter()
+        .find(|r| r.correlation_id() == &requests[0])
+        .unwrap();
+    assert!(success.failure_reason().is_none());
+    assert!(matches!(
+        success.response(),
+        Some(DataResponse::Instrument(_))
+    ));
+
+    for id in &requests[1..] {
+        let failure = responses.iter().find(|r| r.correlation_id() == id).unwrap();
+        assert!(
+            failure
+                .failure_reason()
+                .unwrap()
+                .contains("MISSING-USD-PERP.HYPERLIQUID")
+        );
+        assert!(failure.response().is_none());
+    }
+}
+
+#[rstest]
+#[case::all(false)]
+#[case::single(true)]
+#[tokio::test]
+async fn test_instrument_request_times_out_while_queued_and_recovers(#[case] single: bool) {
+    let state = TestServerState::default();
+    let addr = start_mock_server(state.clone()).await;
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<DataEvent>();
+    set_data_event_sender(tx);
+    let mut config = create_data_client_config(addr);
+    config.http_timeout_secs = 1;
+    let mut client = HyperliquidDataClient::new(*HYPERLIQUID_CLIENT_ID, config).unwrap();
+    client.connect().await.unwrap();
+    drain_initial_events(&mut rx).await;
+
+    // Hold the production refresh lock so the request cannot start HTTP work
+    let update_guard = client.instrument_update_lock.lock().await;
+    let before = *state.info_request_count.lock().await;
+    let id = submit_instrument_request(&client, single);
+    let event = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+        .await
+        .expect("queued request must reach its total deadline")
+        .unwrap();
+    let DataEvent::RequestFailed(failure) = event else {
+        panic!("expected queued request failure, was {event:?}");
+    };
+    assert_eq!(failure.request_id, id);
+    assert!(failure.reason.contains("timed out"));
+    assert!(failure.response.is_none());
+    assert_eq!(*state.info_request_count.lock().await, before);
+
+    drop(update_guard);
+    let next_id = submit_instrument_request(&client, single);
+    let events = recv_until_response(&mut rx).await;
+    assert!(
+        events
+            .iter()
+            .all(|event| !matches!(event, DataEvent::RequestFailed(_)))
+    );
+    assert!(matches!(events.last(),
+        Some(DataEvent::Response(response)) if response.correlation_id() == &next_id
+    ));
+    client.disconnect().await.unwrap();
+    assert!(rx.try_recv().is_err());
+}
+
+#[rstest]
+#[case::all_disconnect(false, false)]
+#[case::single_disconnect(true, false)]
+#[case::all_reset(false, true)]
+#[case::single_reset(true, true)]
+#[tokio::test]
+async fn test_instrument_refresh_reports_terminal_failures_and_recovers(
+    #[case] single: bool,
+    #[case] reset: bool,
+) {
+    let state = TestServerState::default();
+    let addr = start_mock_server(state.clone()).await;
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<DataEvent>();
+    set_data_event_sender(tx);
+    let mut config = create_data_client_config(addr);
+    config.http_timeout_secs = 3;
+    let mut client = HyperliquidDataClient::new(*HYPERLIQUID_CLIENT_ID, config).unwrap();
+    client.connect().await.unwrap();
+    drain_initial_events(&mut rx).await;
+
+    for reason in [
+        "no usable metadata",
+        "failed to resolve perp collateral currency",
+        "timed out",
+    ] {
+        let stall = reason == "timed out";
+        *state.reject_info_requests.lock().await = reason == "no usable metadata";
+        *state.spot_meta_unavailable.lock().await =
+            reason == "failed to resolve perp collateral currency";
+        *state.hold_next_all_perp_metas.lock().await = stall;
+        let id = submit_instrument_request(&client, single);
+
+        if stall {
+            tokio::time::timeout(Duration::from_secs(5), state.all_perp_metas_held.notified())
+                .await
+                .unwrap();
+        }
+        let event = tokio::time::timeout(Duration::from_secs(6), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let DataEvent::RequestFailed(failure) = event else {
+            panic!("expected request failure, was {event:?}");
+        };
+        assert_eq!(failure.request_id, id);
+        assert!(failure.reason.contains(reason), "{}", failure.reason);
+        assert!(failure.response.is_none());
+
+        if stall {
+            state.all_perp_metas_release.notify_one();
+        }
+    }
+
+    *state.new_perp_listed.lock().await = true;
+    let id = submit_instrument_request(&client, single);
+    let events = recv_until_response(&mut rx).await;
+    let Some(DataEvent::Response(response)) = events.last() else {
+        panic!("expected successful response: {events:?}");
+    };
+    assert_eq!(*response.correlation_id(), id);
+    assert!(
+        events
+            .iter()
+            .all(|event| !matches!(event, DataEvent::RequestFailed(_)))
+    );
+    assert_new_listing_published_before_response(&events);
+
+    *state.hold_next_all_perp_metas.lock().await = true;
+    let id = submit_instrument_request(&client, single);
+    tokio::time::timeout(Duration::from_secs(5), state.all_perp_metas_held.notified())
+        .await
+        .unwrap();
+
+    if reset {
+        client.reset().unwrap();
+    }
+
+    client.disconnect().await.unwrap();
+    let event = rx.try_recv().unwrap();
+    let DataEvent::RequestFailed(failure) = event else {
+        panic!("expected cancelled request, was {event:?}");
+    };
+    assert_eq!(failure.request_id, id);
+    assert!(failure.reason.contains("cancelled"));
+    state.all_perp_metas_release.notify_one();
+    let before = *state.info_request_count.lock().await;
+    assert!(
+        if single {
+            client.request_instrument(btc_instrument_request())
+        } else {
+            client.request_instruments(instruments_request())
+        }
+        .is_err()
+    );
+    assert_eq!(*state.info_request_count.lock().await, before);
+    assert!(rx.try_recv().is_err());
+
+    client.connect().await.unwrap();
+    drain_initial_events(&mut rx).await;
+    let id = submit_instrument_request(&client, single);
+    let events = recv_until_response(&mut rx).await;
+    assert!(
+        events
+            .iter()
+            .all(|event| !matches!(event, DataEvent::RequestFailed(_)))
+    );
+    assert!(
+        matches!(events.last(), Some(DataEvent::Response(response)) if response.correlation_id() == &id)
+    );
+    client.disconnect().await.unwrap();
+}
+
 #[rstest]
 #[tokio::test(flavor = "multi_thread")]
 async fn test_data_client_request_instrument() {
@@ -2991,7 +4413,7 @@ async fn test_data_client_instrument_refresh_emits_status_change_for_subscribed(
 #[rstest]
 #[case::disconnect(false)]
 #[case::reset(true)]
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test]
 async fn test_data_client_periodic_instrument_refresh_survives_reconnect(#[case] reset: bool) {
     let state = TestServerState::default();
     let addr = start_mock_server(state.clone()).await;
@@ -3004,20 +4426,30 @@ async fn test_data_client_periodic_instrument_refresh_survives_reconnect(#[case]
     let btc_id = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
 
     for (size_precision, request_refresh) in [(4, true), (5, false)] {
-        client.connect().await.unwrap();
+        connect_with_refresh(&mut client).await;
+        let started = tokio::time::Instant::now();
 
         while rx.try_recv().is_ok() {}
         let before = *state.all_perp_metas_request_count.lock().await;
-        client.connect().await.unwrap();
+        connect_with_refresh(&mut client).await;
         assert_eq!(*state.all_perp_metas_request_count.lock().await, before);
         *state.btc_size_decimals_changed.lock().await = size_precision == 4;
 
         // Only the post-reconnect refresh needs to wait for the periodic timer
         if request_refresh {
             client.request_instruments(instruments_request()).unwrap();
+        } else {
+            advance_refresh_clock(Duration::from_secs(59).saturating_sub(started.elapsed())).await;
+            assert!(
+                tokio::time::timeout(Duration::from_millis(100), rx.recv())
+                    .await
+                    .is_err()
+            );
+            assert_eq!(*state.all_perp_metas_request_count.lock().await, before);
+            advance_refresh_clock(Duration::from_secs(60).saturating_sub(started.elapsed())).await;
         }
 
-        let refreshed = tokio::time::timeout(Duration::from_secs(70), async {
+        let refreshed = tokio::time::timeout(Duration::from_secs(5), async {
             loop {
                 if let Some(DataEvent::Data(Data::Instrument(instrument))) = rx.recv().await
                     && instrument.id() == btc_id
@@ -3054,8 +4486,12 @@ async fn test_data_client_periodic_instrument_refresh_survives_reconnect(#[case]
 }
 
 #[rstest]
+#[case::partial(false)]
+#[case::fallback_only(true)]
 #[tokio::test(flavor = "multi_thread")]
-async fn test_data_client_instrument_refresh_keeps_status_on_partial_perp_load() {
+async fn test_data_client_instrument_refresh_keeps_status_on_partial_perp_load(
+    #[case] spot_meta_unavailable: bool,
+) {
     let state = TestServerState::default();
     let addr = start_mock_server(state.clone()).await;
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<DataEvent>();
@@ -3083,6 +4519,7 @@ async fn test_data_client_instrument_refresh_keeps_status_on_partial_perp_load()
 
     // the `meta` fallback only returns the standard dex, so perps are not fully loaded
     *state.all_perp_metas_unavailable.lock().await = true;
+    *state.spot_meta_unavailable.lock().await = spot_meta_unavailable;
     *state.btc_delisted.lock().await = true;
     client.request_instruments(instruments_request()).unwrap();
     let events = recv_until_response(&mut rx).await;
@@ -3331,6 +4768,249 @@ async fn test_data_client_request_bars_filters_unfinished_candle() {
     }
 
     client.disconnect().await.unwrap();
+}
+
+#[derive(Debug, Clone, Copy)]
+enum SpawnedRequest {
+    Bars,
+    Trades,
+    PublicTrades,
+    FundingRates,
+    BookSnapshot,
+}
+
+fn submit_spawned_request(
+    client: &HyperliquidDataClient,
+    kind: SpawnedRequest,
+) -> anyhow::Result<UUID4> {
+    let instrument_id = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
+    let request_id = UUID4::new();
+    let client_id = Some(*HYPERLIQUID_CLIENT_ID);
+    let ts_init = UnixNanos::default();
+
+    match kind {
+        SpawnedRequest::Bars => client.request_bars(RequestBars::new(
+            BarType::from("BTC-USD-PERP.HYPERLIQUID-1-MINUTE-LAST-EXTERNAL"),
+            None,
+            None,
+            None,
+            client_id,
+            request_id,
+            ts_init,
+            None,
+        )),
+        SpawnedRequest::Trades => client.request_trades(RequestTrades::new(
+            instrument_id,
+            None,
+            None,
+            None,
+            client_id,
+            request_id,
+            ts_init,
+            None,
+        )),
+        SpawnedRequest::PublicTrades => client.request_data(RequestCustomData::new(
+            *HYPERLIQUID_CLIENT_ID,
+            public_trade_data_type(instrument_id),
+            None,
+            None,
+            None,
+            request_id,
+            ts_init,
+            None,
+        )),
+        SpawnedRequest::FundingRates => client.request_funding_rates(RequestFundingRates::new(
+            instrument_id,
+            None,
+            None,
+            None,
+            client_id,
+            request_id,
+            ts_init,
+            None,
+        )),
+        SpawnedRequest::BookSnapshot => client.request_book_snapshot(RequestBookSnapshot::new(
+            instrument_id,
+            None,
+            client_id,
+            request_id,
+            ts_init,
+            None,
+        )),
+    }?;
+
+    Ok(request_id)
+}
+
+#[rstest]
+#[case::bars(SpawnedRequest::Bars)]
+#[case::trades(SpawnedRequest::Trades)]
+#[case::public_trades(SpawnedRequest::PublicTrades)]
+#[case::funding_rates(SpawnedRequest::FundingRates)]
+#[case::book_snapshot(SpawnedRequest::BookSnapshot)]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_data_client_request_failure_completes_request(#[case] kind: SpawnedRequest) {
+    let state = TestServerState::default();
+    let addr = start_mock_server(state.clone()).await;
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<DataEvent>();
+    set_data_event_sender(tx);
+    let config = create_data_client_config(addr);
+    let mut client = HyperliquidDataClient::new(*HYPERLIQUID_CLIENT_ID, config).unwrap();
+    client.connect().await.unwrap();
+    drain_initial_events(&mut rx).await;
+
+    *state.reject_info_requests.lock().await = true;
+    let id = submit_spawned_request(&client, kind).unwrap();
+    let event = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .expect("failed request must complete")
+        .unwrap();
+    let DataEvent::RequestFailed(failure) = event else {
+        panic!("expected request failure, was {event:?}");
+    };
+    assert_eq!(failure.request_id, id);
+    assert!(
+        failure.reason.contains("request failed"),
+        "{}",
+        failure.reason
+    );
+    assert!(failure.response.is_none());
+
+    client.disconnect().await.unwrap();
+    let before = *state.info_request_count.lock().await;
+    assert!(submit_spawned_request(&client, kind).is_err());
+    assert_eq!(*state.info_request_count.lock().await, before);
+    assert!(rx.try_recv().is_err());
+}
+
+const SEEDED_BAR_TYPE: &str = "BTC-USD-PERP.HYPERLIQUID-1-TICK-LAST-INTERNAL";
+
+#[derive(Debug)]
+struct BarRequestActor {
+    core: DataActorCore,
+    handle: LiveNodeHandle,
+    trade_messages: Arc<tokio::sync::Mutex<Vec<Value>>>,
+    trade_updates: Arc<tokio::sync::Notify>,
+    request: Rc<RefCell<Option<UUID4>>>,
+    responses: Rc<RefCell<Vec<DataResponseEnvelope>>>,
+    bars: Rc<RefCell<Vec<Bar>>>,
+}
+
+nautilus_actor!(BarRequestActor);
+
+impl DataActor for BarRequestActor {
+    fn on_start(&mut self) -> anyhow::Result<()> {
+        let params: Params = serde_json::from_value(json!({
+            "bar_types": [SEEDED_BAR_TYPE],
+            "update_subscriptions": true,
+        }))?;
+
+        let id = self.request_bars(
+            BarType::from("BTC-USD-PERP.HYPERLIQUID-1-MINUTE-LAST-EXTERNAL"),
+            None,
+            None,
+            None,
+            Some(*HYPERLIQUID_CLIENT_ID),
+            Some(params),
+        )?;
+        self.request.replace(Some(id));
+        self.subscribe_bars(
+            BarType::from(SEEDED_BAR_TYPE),
+            Some(*HYPERLIQUID_CLIENT_ID),
+            None,
+        );
+        Ok(())
+    }
+
+    #[expect(
+        clippy::panic_in_result_fn,
+        reason = "hook errors are logged, so failed assertions must panic"
+    )]
+    fn on_data_response(&mut self, response: &DataResponseEnvelope) -> anyhow::Result<()> {
+        assert!(response.completed());
+        assert!(!self.core.is_pending_request(response.correlation_id()));
+        self.responses.borrow_mut().push(response.clone());
+
+        // Source data after the failed seed must reach the subscription live
+        self.trade_messages
+            .try_lock()
+            .map_err(anyhow::Error::from)?
+            .push(json!({
+                "channel": "trades",
+                "data": [{
+                    "coin": "BTC",
+                    "side": "A",
+                    "px": "98500.00",
+                    "sz": "0.25",
+                    "hash": "0xdef456",
+                    "time": 1_703_875_260_000_u64,
+                    "tid": 100_002_u64,
+                    "users": ["0xbuyer", "0xseller"]
+                }]
+            }));
+        self.trade_updates.notify_one();
+        Ok(())
+    }
+
+    fn on_bar(&mut self, bar: &Bar) -> anyhow::Result<()> {
+        self.bars.borrow_mut().push(*bar);
+        if bar.close == Price::from("98500.00") {
+            self.handle.stop();
+        }
+        Ok(())
+    }
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_bar_request_failure_completes_actor() {
+    let state = TestServerState::default();
+    *state.fail_candles_after_trades_subscription.lock().await = true;
+    let addr = start_mock_server(state.clone()).await;
+    let request = Rc::new(RefCell::new(None));
+    let responses = Rc::new(RefCell::new(Vec::new()));
+    let bars = Rc::new(RefCell::new(Vec::new()));
+    let mut node = LiveNode::builder(TraderId::from("TESTER-001"), Environment::Live)
+        .unwrap()
+        .with_name("HyperliquidBarRequests")
+        .with_reconciliation(false)
+        .with_delay_post_stop_secs(0)
+        .add_data_client(
+            None,
+            Box::new(HyperliquidDataClientFactory::new()),
+            Box::new(create_data_client_config(addr)),
+        )
+        .unwrap()
+        .build()
+        .unwrap();
+    node.add_actor(BarRequestActor {
+        core: DataActorCore::new(DataActorConfig::default()),
+        handle: node.handle(),
+        trade_messages: state.compact_messages.clone(),
+        trade_updates: state.compact_updates.clone(),
+        request: request.clone(),
+        responses: responses.clone(),
+        bars: bars.clone(),
+    })
+    .unwrap();
+
+    tokio::time::timeout(Duration::from_secs(15), node.run())
+        .await
+        .expect("failed bar request must complete")
+        .unwrap();
+    let responses = responses.borrow();
+    assert_eq!(responses.len(), 1);
+    assert_eq!(Some(*responses[0].correlation_id()), *request.borrow());
+    assert!(
+        responses[0]
+            .failure_reason()
+            .unwrap()
+            .contains("bar request failed")
+    );
+    assert!(responses[0].response().is_none());
+    assert!(bars.borrow().iter().any(|bar| {
+        bar.bar_type == BarType::from(SEEDED_BAR_TYPE) && bar.close == Price::from("98500.00")
+    }));
 }
 
 #[rstest]
@@ -3600,9 +5280,9 @@ async fn test_request_funding_rates_emits_data_response_from_mock() {
             assert_eq!(response.data.len(), 3, "fixture carries three entries");
 
             let rates: Vec<_> = response.data.iter().map(|u| u.rate.to_string()).collect();
-            assert!(rates.contains(&"0.0000125".to_string()));
-            assert!(rates.contains(&"-0.0000081".to_string()));
-            assert!(rates.contains(&"0.0000033".to_string()));
+            assert!(rates.iter().any(|i: &String| i == "0.0000125"));
+            assert!(rates.iter().any(|i: &String| i == "-0.0000081"));
+            assert!(rates.iter().any(|i: &String| i == "0.0000033"));
 
             for update in response.data.iter() {
                 assert_eq!(update.interval, Some(60), "Hyperliquid funds hourly");
@@ -3787,4 +5467,70 @@ async fn test_data_client_reset_recreates_public_trade_stream() {
     wait_for_public_trade_event(&mut rx, instrument_id, data_type).await;
 
     client.disconnect().await.unwrap();
+}
+
+#[rstest]
+#[case::disabled(0)]
+#[case::enabled(1)]
+#[tokio::test]
+async fn test_connect_registers_one_instrument_refresh(#[case] minutes: u64) {
+    let addr = start_mock_server(TestServerState::default()).await;
+    let mut config = create_data_client_config(addr);
+    config.stream_health_check_interval_secs = 0;
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel::<DataEvent>();
+    set_data_event_sender(tx);
+    config.update_instruments_interval_mins = minutes;
+    let mut client = HyperliquidDataClient::new(*HYPERLIQUID_CLIENT_ID, config).unwrap();
+
+    client.connect().await.unwrap();
+    client.connect().await.unwrap();
+
+    assert_eq!(client.session_tasks.len(), 1 + usize::from(minutes != 0));
+    client.disconnect().await.unwrap();
+    assert!(client.session_tasks.is_empty());
+}
+
+async fn connect_with_refresh(client: &mut HyperliquidDataClient) {
+    if client.is_connected() {
+        client.connect().await.unwrap();
+        return;
+    }
+
+    // Keep the refresh timer on the test clock and retain session task ownership
+    let minutes = client.config.update_instruments_interval_mins;
+    client.config.update_instruments_interval_mins = 0;
+    client.connect().await.unwrap();
+    client.config.update_instruments_interval_mins = minutes;
+
+    if let Some(future) = client.instrument_refresh() {
+        let (ready, started) = tokio::sync::oneshot::channel();
+        let mut tasks = tokio::task::JoinSet::new();
+        tasks.spawn(async move {
+            let mut future = Box::pin(future);
+            let mut ready = Some(ready);
+            std::future::poll_fn(move |cx| {
+                let result = future.as_mut().poll(cx);
+
+                if let Some(ready) = ready.take() {
+                    let _ = ready.send(());
+                }
+
+                result
+            })
+            .await;
+        });
+
+        client
+            .session_tasks
+            .spawn(async move { tasks.join_next().await.unwrap().unwrap() })
+            .unwrap();
+        started.await.unwrap();
+    }
+}
+
+async fn advance_refresh_clock(duration: Duration) {
+    tokio::time::pause();
+    tokio::time::advance(duration).await;
+    tokio::time::resume();
+    tokio::task::yield_now().await;
 }

@@ -16,7 +16,7 @@ Nautilus domain messages. This page covers the shared transport behavior beneath
 
 ## HTTP client
 
-[`HttpClient`](../../crates/network/src/http/client.rs) wraps one reusable Hyper client and one or more shared
+[`HttpClient`](https://github.com/nautechsystems/nautilus_trader/blob/develop/crates/network/src/http/client.rs) wraps one reusable Hyper client and one or more shared
 rate limiters. A request waits for each applicable quota before the inner client builds and executes it.
 
 ```mermaid
@@ -56,6 +56,19 @@ The client accepts default and per-request headers, query parameters with repeat
 request bodies, and `GET`, `POST`, `PUT`, `PATCH`, and `DELETE` methods. A client-level timeout applies to
 all requests unless a request supplies its own timeout.
 
+### Client certificates
+
+By default, HTTPS uses system trust without a client certificate. Set `certs_dir` on
+`HttpClient::builder()` for mutual TLS.
+
+- **Identity**: Supply a PEM client certificate and matching unencrypted PEM private key. Client creation
+  fails without a matching pair.
+- **Server trust**: All HTTPS requests from that client use bundled web PKI roots plus other certificates
+  in the directory instead of system trust. Use a dedicated directory with restricted write access,
+  because those additional certificates become trust anchors. On Unix, a world-writable directory
+  logs a warning.
+- **Simulation**: Setting `certs_dir` fails client creation; client certificates are unsupported.
+
 ### Proxy routing
 
 By default the client honors ambient proxy configuration. With `use_system_proxy` at its default of `true` and
@@ -76,7 +89,7 @@ retry rules. Transport retries cover:
 - Remote HTTP/2 `GOAWAY(NO_ERROR)` or `REFUSED_STREAM` errors, with two retries allowed.
 
 Other transport failures and HTTP status codes do not trigger retries. Adapters can wrap retryable operations
-with [`RetryManager`](../../crates/network/src/retry.rs), but the adapter must decide which venue errors and
+with [`RetryManager`](https://github.com/nautechsystems/nautilus_trader/blob/develop/crates/network/src/retry.rs), but the adapter must decide which venue errors and
 operations are safe to retry.
 
 ### Connection reuse and response bounds
@@ -101,6 +114,8 @@ from lower layers are unchanged; TLS certificate errors and dependency logs can 
 Buffered requests advertise gzip unless default or per-request headers set `Accept-Encoding`. The client
 decodes gzip and removes `Content-Encoding` and `Content-Length` from selected headers. Unsupported or corrupt
 encodings fail regardless of status; responses whose method or status forbids content are not decoded.
+With `Content-Encoding: gzip` and zero wire bytes, the client returns the response without decoding and
+preserves its status and selected headers.
 
 Received and decoded bodies have separate 100 MiB default limits. Oversized declared lengths fail before
 reading; chunked or unbounded bodies stop at the limit on received bytes. The request deadline includes
@@ -119,7 +134,7 @@ the configured timeout in total.
 
 ### HTTP transport benchmarks
 
-The [HTTP comparison](../../crates/network/benches/BENCHMARKS.md#http-transport-comparison), measured
+The [HTTP comparison](https://github.com/nautechsystems/nautilus_trader/blob/develop/crates/network/benches/BENCHMARKS.md#http-transport-comparison), measured
 2026-09-09 on an AMD Ryzen Threadripper 9980X, compares the previous Reqwest 0.13.4 client with the
 direct Hyper implementation. Both run in the same `bench-lto` binary with fat LTO and one codegen
 unit. The CPU governor is `performance`, ASLR is disabled per process, and client and server threads
@@ -197,12 +212,12 @@ connection. Adaptive windows allow at most 16 MiB for each.
 Loopback bandwidth is effectively unlimited, so the benchmark overstates large-body gains. On a real link, the
 window limits throughput only when it is smaller than bandwidth times RTT. At 100 ms RTT, 2 MiB allows about
 20 MiB/s and 16 MiB about 160 MiB/s. The
-[HTTP/2 flow-control benchmark](../../crates/network/benches/BENCHMARKS.md#http2-flow-control-windows) has the
+[HTTP/2 flow-control benchmark](https://github.com/nautechsystems/nautilus_trader/blob/develop/crates/network/benches/BENCHMARKS.md#http2-flow-control-windows) has the
 full tables, the method, and the Cloudflare runs.
 
 ## WebSocket client
 
-[`WebSocketClient`](../../crates/network/src/websocket/client.rs) separates connection lifecycle
+[`WebSocketClient`](https://github.com/nautechsystems/nautilus_trader/blob/develop/crates/network/src/websocket/client.rs) separates connection lifecycle
 from frame transport. A controller owns reconnect and shutdown transitions, one writer serializes
 all sink access, and handler mode assigns each connection to one reader task. An optional heartbeat
 task sends liveness traffic through the same writer.
@@ -253,6 +268,11 @@ WebSocket library.
 Handler mode is the usual choice for long-lived adapter connections. Stream mode suits adapters
 that need direct stream backpressure or own a protocol-specific reconnect sequence.
 
+Handler-mode builders accept an `InitialConnectRetryPolicy` for the initial connection. Its
+`max_attempts` includes the initial attempt, so a value of 1 disables retries. Without a policy, the
+builder makes one attempt. Retryable failures use the policy's backoff and jitter; permanent failures
+return before the attempt limit. Stream mode does not use this policy.
+
 ### Transport backends
 
 The `WsTransport` abstraction normalizes text, binary, Ping, Pong, and Close frames together with
@@ -268,8 +288,9 @@ backends use `rustls` for `wss://` connections and set `TCP_NODELAY` on paths wh
 the TCP stream.
 
 :::warning
-A recognized SOCKS proxy URL logs a warning and **connects directly** because WebSocket SOCKS
-tunneling is not implemented. Malformed proxy URLs and other unsupported schemes return an error.
+Malformed proxy URLs and unsupported schemes return an error. This includes SOCKS, because
+WebSocket SOCKS tunneling is not implemented. The client **never connects directly** when
+`proxy_url` is set.
 :::
 
 ### Inbound size limits
@@ -311,7 +332,8 @@ A read failure, write failure, Close frame, heartbeat timeout, idle timeout, or 
 moves a handler-mode client into reconnecting state. Reconnect uses exponential backoff with bounded jitter
 and allows unlimited attempts by default. A replacement connection that stays active for at least 10 seconds
 resets the attempt count and backoff. A configured maximum closes the client after that many consecutive
-failed or short-lived attempts.
+failed or short-lived attempts. `reconnect_max_attempts: Some(0)` closes the client instead of
+reconnecting.
 
 ```mermaid
 stateDiagram-v2
@@ -380,6 +402,10 @@ caller-owned.
 Application text and binary sends wait for their rate-limit keys and for an active connection. The ordinary
 send methods return after enqueueing the frame, so **success does not prove delivery**.
 
+In handler mode, `connect_timeout_ms` bounds the wait for an active connection and each connection
+attempt, but not the rate-limit wait. Keep it above the normal reconnect backoff so sends do not expire
+during routine recovery. The client has no separate send-wait timeout.
+
 The writer keeps FIFO order for application messages buffered during reconnect or after a failed write and
 replays them on a replacement connection. A control frame belongs to the connection it was issued on, so a
 failed Ping, Pong, or Close is dropped rather than replayed.
@@ -407,7 +433,7 @@ authentication can proceed when replay fills the ordinary allowance. A full allo
 
 ### Backend benchmarks
 
-The [WebSocket benchmark](../../crates/network/benches/BENCHMARKS.md) was measured on
+The [WebSocket benchmark](https://github.com/nautechsystems/nautilus_trader/blob/develop/crates/network/benches/BENCHMARKS.md) was measured on
 2026-07-29. The following 512 B results are the median of three back-to-back runs on the same AMD
 Ryzen Threadripper 9980X host:
 
@@ -431,7 +457,7 @@ compared on the same machine.
 
 ## Raw TCP socket client
 
-[`SocketClient`](../../crates/network/src/socket/client.rs) supports plain and TLS byte streams for
+[`SocketClient`](https://github.com/nautechsystems/nautilus_trader/blob/develop/crates/network/src/socket/client.rs) supports plain and TLS byte streams for
 protocols that delimit messages with a fixed suffix. A controller coordinates the connection, one
 reader splits inbound frames, and one writer appends the suffix while serializing concurrent sends.
 
@@ -489,12 +515,13 @@ web PKI roots. A certificate directory can add trusted roots and, when it contai
 certificate and private key, supply a client identity for mutual TLS.
 
 Initial connection establishment makes up to five attempts by default, with a 10-second bound per attempt and
-exponential backoff.
+exponential backoff. Despite its name, `connection_max_retries` bounds total attempts including the first.
+`Some(0)` and `Some(1)` both make one attempt.
 
 Once connected, transport loss uses the configurable reconnect timeout, exponential backoff, bounded jitter,
-and unlimited attempts by default. As with the WebSocket client, 10 seconds of stable uptime resets the
-reconnect cycle. The same reconnect throttling bounds its attempt rate once reconnects flap. An optional state
-sink reports semantic connection loss and recovery.
+and unlimited attempts by default. `reconnect_max_attempts: Some(0)` disables reconnection. As with the
+WebSocket client, 10 seconds of stable uptime resets the reconnect cycle. The same reconnect throttling bounds
+its attempt rate once reconnects flap. An optional state sink reports semantic connection loss and recovery.
 
 ### State reporting and explicit reconnect
 

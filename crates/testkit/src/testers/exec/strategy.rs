@@ -27,8 +27,9 @@ use nautilus_model::{
     data::{Bar, IndexPriceUpdate, MarkPriceUpdate, OrderBookDeltas, QuoteTick, TradeTick},
     enums::{ContingencyType, OrderSide, OrderStatus, OrderType, TimeInForce},
     events::{
-        OrderAccepted, OrderCancelRejected, OrderCanceled, OrderDenied, OrderEvent, OrderEventAny,
-        OrderExpired, OrderFilled, OrderModifyRejected, OrderRejected, OrderUpdated,
+        OrderAccepted, OrderCancelDenied, OrderCancelRejected, OrderCanceled, OrderDenied,
+        OrderEvent, OrderEventAny, OrderExpired, OrderFilled, OrderModifyDenied,
+        OrderModifyRejected, OrderRejected, OrderUpdated,
     },
     identifiers::{ClientId, ClientOrderId, InstrumentId, StrategyId},
     instruments::{Instrument, InstrumentAny},
@@ -40,7 +41,7 @@ use nautilus_trading::{
     nautilus_strategy,
     strategy::{Strategy, StrategyCore, StrategyNative},
 };
-use rust_decimal::{Decimal, prelude::ToPrimitive};
+use rust_decimal::Decimal;
 
 use super::config::ExecTesterConfig;
 use crate::testers::timestamps::warn_if_implausible_unix_nanos;
@@ -84,7 +85,7 @@ pub struct ExecTester {
     pub(super) sell_limit_maintenance_state: LimitOrderMaintenanceState,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum LimitOrderMaintenanceState {
     Disabled,
     Ready,
@@ -128,8 +129,17 @@ nautilus_strategy!(ExecTester, {
         self.handle_stop_order_canceled(event);
     }
 
+    fn on_order_modify_denied(&mut self, event: OrderModifyDenied) {
+        self.finish_limit_order_maintenance(event.client_order_id);
+    }
+
     fn on_order_modify_rejected(&mut self, event: OrderModifyRejected) {
         self.finish_limit_order_maintenance(event.client_order_id);
+    }
+
+    fn on_order_cancel_denied(&mut self, event: OrderCancelDenied) {
+        self.finish_limit_order_maintenance(event.client_order_id);
+        self.clear_stop_order_replacement(event.client_order_id);
     }
 
     fn on_order_cancel_rejected(&mut self, event: OrderCancelRejected) {
@@ -181,8 +191,6 @@ nautilus_strategy!(ExecTester, {
 
 impl DataActor for ExecTester {
     fn on_start(&mut self) -> anyhow::Result<()> {
-        Strategy::on_start(self)?;
-
         let instrument_id = self.config.instrument_id;
         let client_id = self.config.client_id;
 
@@ -225,54 +233,57 @@ impl DataActor for ExecTester {
         self.buy_stop_replacement = None;
         self.sell_stop_replacement = None;
 
+        let instrument_id = self.config.instrument_id;
+        let client_id = self.config.client_id;
+
         if self.config.dry_run {
             log_warn!("Dry run mode, skipping cancel all orders and close all positions");
+        } else {
+            let strategy_id = StrategyId::from(
+                DataActorNative::core(&self.core)
+                    .actor_id()
+                    .inner()
+                    .as_str(),
+            );
+
+            if self.config.cancel_orders_on_stop {
+                self.cancel_active_orders(instrument_id, strategy_id, client_id);
+            }
+
+            if self.config.close_positions_on_stop {
+                let time_in_force = self
+                    .config
+                    .close_positions_time_in_force
+                    .or(Some(TimeInForce::Gtc));
+
+                if let Err(e) = self.close_positions_on_stop(strategy_id, time_in_force) {
+                    log::error!("Failed to close all positions: {e}");
+                }
+            }
+        }
+
+        if !self.config.can_unsubscribe {
             return Ok(());
         }
 
-        let instrument_id = self.config.instrument_id;
-        let client_id = self.config.client_id;
-        let strategy_id = StrategyId::from(
-            DataActorNative::core(&self.core)
-                .actor_id()
-                .inner()
-                .as_str(),
-        );
-
-        if self.config.cancel_orders_on_stop {
-            self.cancel_active_orders(instrument_id, strategy_id, client_id);
+        self.unsubscribe_instrument(instrument_id, client_id, None);
+        if self.config.subscribe_quotes {
+            self.unsubscribe_quotes(instrument_id, client_id, None);
         }
 
-        if self.config.close_positions_on_stop {
-            let time_in_force = self
-                .config
-                .close_positions_time_in_force
-                .or(Some(TimeInForce::Gtc));
-
-            if let Err(e) = self.close_positions_on_stop(strategy_id, time_in_force) {
-                log::error!("Failed to close all positions: {e}");
-            }
+        if self.config.subscribe_trades {
+            self.unsubscribe_trades(instrument_id, client_id, None);
         }
 
-        if self.config.can_unsubscribe && self.instrument.is_some() {
-            if self.config.subscribe_quotes {
-                self.unsubscribe_quotes(instrument_id, client_id, None);
-            }
-
-            if self.config.subscribe_trades {
-                self.unsubscribe_trades(instrument_id, client_id, None);
-            }
-
-            if self.config.subscribe_book {
-                self.unsubscribe_book_at_interval(
-                    instrument_id,
-                    NonZeroUsize::new(self.config.book_interval_ms).ok_or_else(|| {
-                        ConfigError::range("book_interval_ms", "must be positive, was 0")
-                    })?,
-                    client_id,
-                    None,
-                );
-            }
+        if self.config.subscribe_book {
+            self.unsubscribe_book_at_interval(
+                instrument_id,
+                NonZeroUsize::new(self.config.book_interval_ms).ok_or_else(|| {
+                    ConfigError::range("book_interval_ms", "must be positive, was 0")
+                })?,
+                client_id,
+                None,
+            );
         }
 
         Ok(())
@@ -291,7 +302,9 @@ impl DataActor for ExecTester {
             self.submit_pending_open_position();
         }
 
-        self.maintain_orders(quote.bid_price, quote.ask_price);
+        let best_bid = (!quote.bid_size.is_zero()).then_some(quote.bid_price);
+        let best_ask = (!quote.ask_size.is_zero()).then_some(quote.ask_price);
+        self.maintain_orders(best_bid, best_ask);
         Ok(())
     }
 
@@ -588,11 +601,17 @@ impl ExecTester {
     }
 
     /// Maintain orders based on current market prices.
-    pub(super) fn maintain_orders(&mut self, best_bid: Price, best_ask: Price) {
+    pub(super) fn maintain_orders(
+        &mut self,
+        best_bid: impl Into<Option<Price>>,
+        best_ask: impl Into<Option<Price>>,
+    ) {
         if self.instrument.is_none() || self.config.dry_run {
             return;
         }
 
+        let best_bid = best_bid.into();
+        let best_ask = best_ask.into();
         if self.config.batch_submit_limit_pair
             && self.config.enable_limit_buys
             && self.config.enable_limit_sells
@@ -656,7 +675,7 @@ impl ExecTester {
     }
 
     /// Maintain buy limit orders.
-    fn maintain_buy_orders(&mut self, best_bid: Price, best_ask: Price) {
+    fn maintain_buy_orders(&mut self, best_bid: Option<Price>, best_ask: Option<Price>) {
         // Refresh from cache first so post-submit event state (venue_order_id,
         // status) is visible. Done before binding `&self.instrument` to avoid
         // holding an immutable borrow across the mutable refresh call.
@@ -665,28 +684,13 @@ impl ExecTester {
         let Some(instrument) = &self.instrument else {
             return;
         };
-        let Some(price_offset_ticks) = self.price_offset else {
+
+        let Some(price) = self.limit_price(OrderSide::Buy, best_bid, best_ask) else {
             return;
         };
 
         let increment = instrument.price_increment();
         let precision = instrument.price_precision();
-
-        // `test_reject_post_only` and `limit_aggressive` both cross the spread for
-        // BUY (place at/above the ask). `test_reject_post_only` additionally sets
-        // post_only=true downstream to trigger venue rejection; `limit_aggressive`
-        // pairs with IOC/FOK TIF for marketable-fill scenarios.
-        let cross_spread = self.config.test_reject_post_only || self.config.limit_aggressive;
-        let unclamped_price = if cross_spread {
-            add_price_ticks(best_ask, increment, price_offset_ticks, precision)
-        } else {
-            sub_price_ticks(best_bid, increment, price_offset_ticks, precision)
-        };
-        let price = clamp_price_to_range(
-            unclamped_price,
-            instrument,
-            self.config.clamp_to_instrument_price_range,
-        );
 
         if self.limit_order_maintenance_suppressed(OrderSide::Buy) {
             return;
@@ -743,6 +747,7 @@ impl ExecTester {
             {
                 if self.config.modify_orders_to_maintain_tob_offset {
                     let order_clone = order.clone();
+
                     if let Err(e) = self.modify_order(
                         order_clone.client_order_id(),
                         None,
@@ -762,7 +767,7 @@ impl ExecTester {
     }
 
     /// Maintain sell limit orders.
-    fn maintain_sell_orders(&mut self, best_bid: Price, best_ask: Price) {
+    fn maintain_sell_orders(&mut self, best_bid: Option<Price>, best_ask: Option<Price>) {
         // Refresh from cache before borrowing `&self.instrument`; see the
         // matching comment in `maintain_buy_orders`.
         self.refresh_tracked_order(OrderSide::Sell);
@@ -770,25 +775,13 @@ impl ExecTester {
         let Some(instrument) = &self.instrument else {
             return;
         };
-        let Some(price_offset_ticks) = self.price_offset else {
+
+        let Some(price) = self.limit_price(OrderSide::Sell, best_bid, best_ask) else {
             return;
         };
 
         let increment = instrument.price_increment();
         let precision = instrument.price_precision();
-
-        // See `maintain_buy_orders` for the cross_spread and refresh rationale.
-        let cross_spread = self.config.test_reject_post_only || self.config.limit_aggressive;
-        let unclamped_price = if cross_spread {
-            sub_price_ticks(best_bid, increment, price_offset_ticks, precision)
-        } else {
-            add_price_ticks(best_ask, increment, price_offset_ticks, precision)
-        };
-        let price = clamp_price_to_range(
-            unclamped_price,
-            instrument,
-            self.config.clamp_to_instrument_price_range,
-        );
 
         if self.limit_order_maintenance_suppressed(OrderSide::Sell) {
             return;
@@ -844,6 +837,7 @@ impl ExecTester {
             {
                 if self.config.modify_orders_to_maintain_tob_offset {
                     let order_clone = order.clone();
+
                     if let Err(e) = self.modify_order(
                         order_clone.client_order_id(),
                         None,
@@ -884,6 +878,7 @@ impl ExecTester {
                 let accepted_at_expected_price = self
                     .tracked_limit_order(side)
                     .is_some_and(|order| order.price() == Some(price) && order.is_open());
+
                 if !accepted_at_expected_price {
                     log::error!(
                         "Replacement {side} order {client_order_id} was accepted with unexpected state"
@@ -949,6 +944,7 @@ impl ExecTester {
         replacement_price: Price,
     ) {
         let state = self.limit_order_maintenance_state(side);
+
         if !matches!(
             state,
             LimitOrderMaintenanceState::AwaitingAcceptance {
@@ -993,6 +989,7 @@ impl ExecTester {
             && self
                 .tracked_limit_order(side)
                 .is_some_and(|order| order.price() == Some(price) && order.is_open());
+
         if !updated_at_expected_price {
             log::error!(
                 "Updated {side} limit order {client_order_id} has unexpected price or state"
@@ -1075,6 +1072,12 @@ impl ExecTester {
 
     fn limit_order_trigger_price(&self, side: OrderSide, order_price: Price) -> Option<Price> {
         let instrument = self.instrument.as_ref()?;
+        if instrument.tick_scheme().is_some() {
+            return instrument
+                .next_price_from_decimal(side, order_price.as_decimal(), 1)
+                .filter(Price::is_positive);
+        }
+
         let increment = instrument.price_increment();
         let precision = instrument.price_precision();
         let passive = match side {
@@ -1140,7 +1143,7 @@ impl ExecTester {
     }
 
     /// Submits a buy and sell limit order as an order list (batch).
-    fn maintain_batch_limit_pair(&mut self, best_bid: Price, best_ask: Price) {
+    fn maintain_batch_limit_pair(&mut self, best_bid: Option<Price>, best_ask: Option<Price>) {
         // Same rationale as the non-batch path: refresh from cache so the
         // active-order check sees the latest status. Done before binding
         // `&self.instrument` to avoid an immutable-vs-mutable borrow conflict.
@@ -1148,9 +1151,6 @@ impl ExecTester {
         self.refresh_tracked_order(OrderSide::Sell);
 
         let Some(instrument) = &self.instrument else {
-            return;
-        };
-        let Some(price_offset_ticks) = self.price_offset else {
             return;
         };
 
@@ -1167,28 +1167,15 @@ impl ExecTester {
             return;
         }
 
-        let increment = instrument.price_increment();
-        let precision = instrument.price_precision();
-
-        // `test_reject_post_only` and `limit_aggressive` flip the BUY/SELL
-        // pricing to cross the spread; mirrored from `maintain_buy_orders` /
-        // `maintain_sell_orders` so batch mode supports the same scenarios.
-        let cross_spread = self.config.test_reject_post_only || self.config.limit_aggressive;
-        let (unclamped_buy_price, unclamped_sell_price) = if cross_spread {
-            (
-                add_price_ticks(best_ask, increment, price_offset_ticks, precision),
-                sub_price_ticks(best_bid, increment, price_offset_ticks, precision),
-            )
-        } else {
-            (
-                sub_price_ticks(best_bid, increment, price_offset_ticks, precision),
-                add_price_ticks(best_ask, increment, price_offset_ticks, precision),
-            )
+        let Some(buy_price) = self.limit_price(OrderSide::Buy, best_bid, best_ask) else {
+            return;
         };
-        let clamp = self.config.clamp_to_instrument_price_range;
-        let buy_price = clamp_price_to_range(unclamped_buy_price, instrument, clamp);
-        let sell_price = clamp_price_to_range(unclamped_sell_price, instrument, clamp);
-        let quantity = instrument.make_qty(self.config.order_qty.as_f64(), None);
+
+        let Some(sell_price) = self.limit_price(OrderSide::Sell, best_bid, best_ask) else {
+            return;
+        };
+
+        let quantity = instrument.make_qty_from_decimal(self.config.order_qty.as_decimal(), None);
         let (time_in_force, expire_time) =
             self.resolve_time_in_force(self.config.limit_time_in_force);
         let instrument_id = self.config.instrument_id;
@@ -1239,13 +1226,69 @@ impl ExecTester {
         self.sell_order = Some(sell_order.clone());
 
         let client_id = self.config.client_id;
-        if let Err(e) = self.submit_order_list(vec![buy_order, sell_order], None, client_id, None) {
+        let params = self.config.order_params.clone();
+        if let Err(e) = self.submit_order_list(vec![buy_order, sell_order], None, client_id, params)
+        {
             log::error!("Failed to submit batch limit pair: {e}");
         }
     }
 
+    fn limit_price(
+        &self,
+        side: OrderSide,
+        best_bid: Option<Price>,
+        best_ask: Option<Price>,
+    ) -> Option<Price> {
+        let instrument = self.instrument.as_ref()?;
+        let offset_ticks = self.price_offset?;
+        let increment = instrument.price_increment();
+        let precision = instrument.price_precision();
+        let cross_spread = self.config.test_reject_post_only || self.config.limit_aggressive;
+
+        let round_down = matches!(
+            (side, cross_spread),
+            (OrderSide::Buy, false) | (OrderSide::Sell, true)
+        );
+
+        let reference_price = if round_down { best_bid? } else { best_ask? };
+        let price = if round_down {
+            sub_price_ticks(reference_price, increment, offset_ticks, precision)
+        } else {
+            add_price_ticks(reference_price, increment, offset_ticks, precision)
+        };
+
+        let clamp = self.config.clamp_to_instrument_price_range;
+        let price = clamp_price_to_range(price, instrument, clamp);
+        let use_tick_scheme =
+            self.config.trigger_limit_order_maintenance_once && instrument.tick_scheme().is_some();
+        let clamped_zero = clamp && price.is_zero() && instrument.min_price() == Some(price);
+        if !(price.is_positive() || use_tick_scheme && clamped_zero) {
+            log_warn!("Skipping {side} limit order with non-positive price {price}");
+            return None;
+        }
+
+        if use_tick_scheme {
+            let grid_side = if round_down {
+                OrderSide::Buy
+            } else {
+                OrderSide::Sell
+            };
+
+            return initial_one_shot_limit_price(
+                instrument,
+                side,
+                grid_side,
+                price,
+                reference_price,
+                clamp,
+            );
+        }
+
+        Some(price)
+    }
+
     /// Maintain stop buy orders.
-    fn maintain_stop_buy_orders(&mut self, best_bid: Price, best_ask: Price) {
+    fn maintain_stop_buy_orders(&mut self, best_bid: Option<Price>, best_ask: Option<Price>) {
         self.refresh_tracked_stop_order(OrderSide::Buy);
 
         // Avoid churn: leave a rejected/denied stop alone (no resubmit or modify)
@@ -1269,10 +1312,14 @@ impl ExecTester {
             OrderType::LimitIfTouched | OrderType::MarketIfTouched | OrderType::TrailingStopMarket
         ) {
             // IF_TOUCHED and trailing-stop buy: place BELOW market
-            sub_price_ticks(best_bid, increment, stop_offset_ticks, precision)
+            best_bid.map(|bid| sub_price_ticks(bid, increment, stop_offset_ticks, precision))
         } else {
             // STOP buy orders are placed ABOVE the market (stop loss on short)
-            add_price_ticks(best_ask, increment, stop_offset_ticks, precision)
+            best_ask.map(|ask| add_price_ticks(ask, increment, stop_offset_ticks, precision))
+        };
+
+        let Some(unclamped_trigger_price) = unclamped_trigger_price else {
+            return;
         };
         let clamp = self.config.clamp_to_instrument_price_range;
         let trigger_price = clamp_price_to_range(unclamped_trigger_price, instrument, clamp);
@@ -1282,13 +1329,13 @@ impl ExecTester {
             self.config.stop_order_type,
             OrderType::StopLimit | OrderType::LimitIfTouched
         ) {
-            let unclamped_limit_price =
-                if let Some(limit_offset_ticks) = self.config.stop_limit_offset_ticks {
-                    // BUY LIT/StopLimit both require trigger_price <= price.
-                    add_price_ticks(trigger_price, increment, limit_offset_ticks, precision)
-                } else {
-                    trigger_price
-                };
+            let unclamped_limit_price = self
+                .config
+                .stop_limit_offset_ticks
+                .map_or(trigger_price, |ticks| {
+                    add_price_ticks(trigger_price, increment, ticks, precision)
+                });
+
             Some(clamp_price_to_range(
                 unclamped_limit_price,
                 instrument,
@@ -1342,7 +1389,7 @@ impl ExecTester {
     }
 
     /// Maintain stop sell orders.
-    fn maintain_stop_sell_orders(&mut self, best_bid: Price, best_ask: Price) {
+    fn maintain_stop_sell_orders(&mut self, best_bid: Option<Price>, best_ask: Option<Price>) {
         self.refresh_tracked_stop_order(OrderSide::Sell);
 
         // Avoid churn: leave a rejected/denied stop alone (no resubmit or modify)
@@ -1366,10 +1413,14 @@ impl ExecTester {
             OrderType::LimitIfTouched | OrderType::MarketIfTouched | OrderType::TrailingStopMarket
         ) {
             // IF_TOUCHED and trailing-stop sell: place ABOVE market
-            add_price_ticks(best_ask, increment, stop_offset_ticks, precision)
+            best_ask.map(|ask| add_price_ticks(ask, increment, stop_offset_ticks, precision))
         } else {
             // STOP sell orders are placed BELOW the market (stop loss on long)
-            sub_price_ticks(best_bid, increment, stop_offset_ticks, precision)
+            best_bid.map(|bid| sub_price_ticks(bid, increment, stop_offset_ticks, precision))
+        };
+
+        let Some(unclamped_trigger_price) = unclamped_trigger_price else {
+            return;
         };
         let clamp = self.config.clamp_to_instrument_price_range;
         let trigger_price = clamp_price_to_range(unclamped_trigger_price, instrument, clamp);
@@ -1379,13 +1430,13 @@ impl ExecTester {
             self.config.stop_order_type,
             OrderType::StopLimit | OrderType::LimitIfTouched
         ) {
-            let unclamped_limit_price =
-                if let Some(limit_offset_ticks) = self.config.stop_limit_offset_ticks {
-                    // SELL LIT/StopLimit both require trigger_price >= price.
-                    sub_price_ticks(trigger_price, increment, limit_offset_ticks, precision)
-                } else {
-                    trigger_price
-                };
+            let unclamped_limit_price = self
+                .config
+                .stop_limit_offset_ticks
+                .map_or(trigger_price, |ticks| {
+                    sub_price_ticks(trigger_price, increment, ticks, precision)
+                });
+
             Some(clamp_price_to_range(
                 unclamped_limit_price,
                 instrument,
@@ -1498,9 +1549,26 @@ impl ExecTester {
             return;
         };
 
-        if let Err(e) =
-            self.submit_stop_order(side, replacement.trigger_price, replacement.limit_price)
-        {
+        let Some((quantity, quote_quantity)) = self
+            .cache()
+            .order(&client_order_id)
+            .map(|order| (order.leaves_qty(), order.is_quote_quantity()))
+        else {
+            log::error!("Canceled {side} stop order {client_order_id} is not cached");
+            return;
+        };
+
+        if quantity.is_zero() {
+            return;
+        }
+
+        if let Err(e) = self.submit_stop_order_with_qty(
+            side,
+            quantity,
+            replacement.trigger_price,
+            replacement.limit_price,
+            quote_quantity,
+        ) {
             log::error!("Failed to submit replacement {side} stop order: {e}");
         }
     }
@@ -1532,7 +1600,9 @@ impl ExecTester {
         let Some(instrument) = self.instrument.as_ref() else {
             anyhow::bail!("No instrument loaded");
         };
-        let quantity = instrument.make_qty(self.config.order_qty.as_f64(), None);
+
+        let quantity = instrument.make_qty_from_decimal(self.config.order_qty.as_decimal(), None);
+
         let Some(order) = self.create_tracked_limit_order(order_side, price, quantity)? else {
             return Ok(());
         };
@@ -1648,10 +1718,6 @@ impl ExecTester {
     /// # Errors
     ///
     /// Returns an error if order creation or submission fails.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "stop order submission covers all supported stop order scenarios"
-    )]
     pub(super) fn submit_stop_order(
         &mut self,
         order_side: OrderSide,
@@ -1675,15 +1741,38 @@ impl ExecTester {
             return Ok(());
         }
 
+        let quantity = instrument.make_qty_from_decimal(self.config.order_qty.as_decimal(), None);
+
+        self.submit_stop_order_with_qty(
+            order_side,
+            quantity,
+            trigger_price,
+            limit_price,
+            self.config.use_quote_quantity,
+        )
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "stop order submission covers all supported stop order scenarios"
+    )]
+    fn submit_stop_order_with_qty(
+        &mut self,
+        order_side: OrderSide,
+        quantity: Quantity,
+        trigger_price: Price,
+        limit_price: Option<Price>,
+        quote_quantity: bool,
+    ) -> anyhow::Result<()> {
         let (time_in_force, expire_time) =
             self.resolve_time_in_force(self.config.stop_time_in_force);
 
-        // Use instrument's make_qty to ensure correct precision
-        let quantity = instrument.make_qty(self.config.order_qty.as_f64(), None);
         let instrument_id = self.config.instrument_id;
         let trigger_type = self.config.stop_trigger_type;
-        let quote_quantity = self.config.use_quote_quantity;
-        let display_qty = self.config.order_display_qty;
+        let display_qty = self
+            .config
+            .order_display_qty
+            .map(|display_qty| display_qty.min(quantity));
         let emulation_trigger = self.config.emulation_trigger;
         let stop_order_type = self.config.stop_order_type;
         let trailing_offset = self.config.trailing_offset;
@@ -1827,6 +1916,10 @@ impl ExecTester {
     /// # Errors
     ///
     /// Returns an error if order creation or submission fails.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "bracket validation and linked entry, stop-loss, and take-profit construction stay together"
+    )]
     pub(super) fn submit_bracket_order(
         &mut self,
         order_side: OrderSide,
@@ -1848,12 +1941,39 @@ impl ExecTester {
             );
         }
 
+        anyhow::ensure!(
+            matches!(
+                self.config.bracket_contingency_type,
+                ContingencyType::Oco | ContingencyType::Ouo
+            ),
+            "Bracket exits require OCO or OUO contingency, was {:?}",
+            self.config.bracket_contingency_type
+        );
+        anyhow::ensure!(
+            matches!(
+                self.config.bracket_tp_order_type,
+                OrderType::Limit | OrderType::MarketIfTouched | OrderType::LimitIfTouched
+            ),
+            "Bracket take-profit requires LIMIT, MARKET_IF_TOUCHED, or LIMIT_IF_TOUCHED, was {:?}",
+            self.config.bracket_tp_order_type
+        );
+
         if order_side == OrderSide::Buy && !self.config.enable_limit_buys {
             log_warn!("BUY orders not enabled, skipping bracket");
             return Ok(());
         } else if order_side == OrderSide::Sell && !self.config.enable_limit_sells {
             log_warn!("SELL orders not enabled, skipping bracket");
             return Ok(());
+        }
+
+        if matches!(
+            (
+                self.config.limit_time_in_force,
+                self.config.order_expire_time_delta_mins
+            ),
+            (Some(TimeInForce::Gtd), _) | (None, Some(_))
+        ) {
+            anyhow::bail!("GTD time in force not supported for bracket take-profit legs");
         }
 
         let (time_in_force, expire_time) =
@@ -1863,7 +1983,7 @@ impl ExecTester {
             anyhow::bail!("GTD time in force not supported for bracket stop-loss legs");
         }
 
-        let quantity = instrument.make_qty(self.config.order_qty.as_f64(), None);
+        let quantity = instrument.make_qty_from_decimal(self.config.order_qty.as_decimal(), None);
         let increment = instrument.price_increment();
         let precision = instrument.price_precision();
         let bracket_offset_ticks = self.config.bracket_offset_ticks;
@@ -1889,6 +2009,8 @@ impl ExecTester {
         let quote_quantity = self.config.use_quote_quantity;
         let emulation_trigger = self.config.emulation_trigger;
         let stop_trigger_type = self.config.stop_trigger_type;
+        let contingency_type = self.config.bracket_contingency_type;
+        let tp_order_type = self.config.bracket_tp_order_type;
         let orders = self
             .order_factory()
             .bracket()
@@ -1896,13 +2018,16 @@ impl ExecTester {
             .order_side(order_side)
             .quantity(quantity)
             .quote_quantity(quote_quantity)
+            .contingency_type(contingency_type)
             .entry_order_type(OrderType::Limit)
             .entry_price(entry_price)
             .time_in_force(time_in_force)
             .entry_post_only(entry_post_only)
             .maybe_emulation_trigger(emulation_trigger)
             .maybe_expire_time(expire_time)
+            .tp_order_type(tp_order_type)
             .tp_price(tp_price)
+            .tp_trigger_price(tp_price)
             .tp_post_only(entry_post_only)
             .tp_time_in_force(time_in_force)
             .sl_trigger_price(sl_trigger_price)
@@ -1910,14 +2035,14 @@ impl ExecTester {
             .sl_time_in_force(sl_time_in_force)
             .call();
 
-        if let Some(entry_order) = orders.first() {
-            if order_side == OrderSide::Buy {
-                self.buy_order = Some(entry_order.clone());
-            } else {
-                self.sell_order = Some(entry_order.clone());
-            }
-            self.arm_limit_order_maintenance(order_side, entry_order.client_order_id());
+        let entry_order = &orders[0];
+        if order_side == OrderSide::Buy {
+            self.buy_order = Some(entry_order.clone());
+        } else {
+            self.sell_order = Some(entry_order.clone());
         }
+
+        self.arm_limit_order_maintenance(order_side, entry_order.client_order_id());
 
         let client_id = self.config.client_id;
         if let Some(params) = &self.config.order_params {
@@ -2028,7 +2153,7 @@ impl ExecTester {
             OrderSide::Sell
         };
 
-        let quantity = instrument.make_qty(net_qty.abs().to_f64().unwrap_or(0.0), None);
+        let quantity = instrument.make_qty_from_decimal(net_qty.abs(), None);
 
         // Test reduce_only rejection by setting reduce_only on open position order
         let reduce_only = if self.config.test_reject_reduce_only {
@@ -2062,8 +2187,11 @@ impl ExecTester {
         strategy_id: StrategyId,
         client_id: Option<ClientId>,
     ) {
-        // Reach INITIALIZED contingent legs that the open/emulated/inflight indexes
-        // miss. Skip non-bracket lists so the configured cancel mode owns them.
+        let venue_wide =
+            !self.config.use_individual_cancels_on_stop && !self.config.use_batch_cancel_on_stop;
+
+        // The venue-wide cancel covers open plain orders. Staged children and
+        // algorithmic orders still need their individual cancel route.
         let bracket_targets: Vec<ClientOrderId> = {
             let cache = self.cache();
             let mut targets = Vec::new();
@@ -2085,6 +2213,7 @@ impl ExecTester {
                     if let Some(order) = cache.order(cid)
                         && !order.is_closed()
                         && !order.is_pending_cancel()
+                        && (!venue_wide || !order.is_open() || order.exec_algorithm_id().is_some())
                     {
                         targets.push(*cid);
                     }
@@ -2272,6 +2401,49 @@ fn clamp_price_to_range(price: Price, instrument: &InstrumentAny, enabled: bool)
     }
 
     clamped
+}
+
+fn initial_one_shot_limit_price(
+    instrument: &InstrumentAny,
+    side: OrderSide,
+    grid_side: OrderSide,
+    price: Price,
+    reference_price: Price,
+    clamp: bool,
+) -> Option<Price> {
+    let next = |side, value: Price, ticks| {
+        instrument
+            .next_price_from_decimal(side, value.as_decimal(), ticks)
+            .filter(Price::is_positive)
+    };
+
+    let fits_reference = |price: &Price| match grid_side {
+        OrderSide::Buy => *price <= reference_price,
+        OrderSide::Sell => *price >= reference_price,
+    };
+
+    let aligned = next(grid_side, price, 0).or_else(|| {
+        if !clamp {
+            return None;
+        }
+
+        let alternate_side = grid_side.opposite();
+        next(alternate_side, price, 0)
+            .or_else(|| {
+                if price.is_zero() {
+                    next(alternate_side, price, 1)
+                } else {
+                    None
+                }
+            })
+            .filter(fits_reference)
+    })?;
+
+    if next(side, aligned, 1).is_some() {
+        return Some(aligned);
+    }
+
+    next(side.opposite(), aligned, 1).filter(fits_reference)
 }
 
 #[derive(Debug)]

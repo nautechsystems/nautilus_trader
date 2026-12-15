@@ -21,7 +21,7 @@ use arrow::{
     error::ArrowError,
     record_batch::RecordBatch,
 };
-use nautilus_model::{data::prices::IndexPriceUpdate, identifiers::InstrumentId};
+use nautilus_model::{data::IndexPriceUpdate, identifiers::InstrumentId};
 
 use super::{
     DecodeDataFromRecordBatch, EncodingError, KEY_IDENTIFIER, KEY_INSTRUMENT_ID,
@@ -100,16 +100,7 @@ impl EncodeToRecordBatch for IndexPriceUpdate {
     }
 
     fn metadata(&self) -> HashMap<String, String> {
-        let mut metadata = HashMap::new();
-        metadata.insert(
-            KEY_INSTRUMENT_ID.to_string(),
-            self.instrument_id.to_string(),
-        );
-        metadata.insert(
-            KEY_PRICE_PRECISION.to_string(),
-            self.value.precision.to_string(),
-        );
-        metadata
+        Self::get_metadata(&self.instrument_id, self.value.precision)
     }
 }
 
@@ -165,6 +156,27 @@ mod tests {
 
     use super::*;
     use crate::arrow::{KEY_TYPE_NAME, get_raw_price};
+
+    #[rstest]
+    fn test_metadata() {
+        let update = IndexPriceUpdate::new(
+            InstrumentId::from("BTCUSDT-PERP.BINANCE"),
+            Price::from("50200.25"),
+            1.into(),
+            2.into(),
+        );
+
+        assert_eq!(
+            update.metadata(),
+            HashMap::from([
+                (
+                    KEY_INSTRUMENT_ID.to_string(),
+                    "BTCUSDT-PERP.BINANCE".to_string()
+                ),
+                (KEY_PRICE_PRECISION.to_string(), "2".to_string()),
+            ])
+        );
+    }
 
     #[rstest]
     fn test_get_schema() {

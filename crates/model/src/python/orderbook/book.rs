@@ -34,8 +34,8 @@ use crate::{
     types::{Price, Quantity},
 };
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl OrderBook {
     /// Provides a high-performance, versatile order book.
     ///
@@ -113,6 +113,7 @@ impl OrderBook {
         for order in orders {
             restored.add(order, 0, 0, 0.into());
         }
+
         restored
             .bids
             .set_batch_state_code(bid_batch_state)
@@ -136,7 +137,8 @@ impl OrderBook {
     }
 
     #[staticmethod]
-    fn _safe_constructor(instrument_id: InstrumentId, book_type: &str) -> PyResult<Self> {
+    #[pyo3(name = "_safe_constructor")]
+    fn py_safe_constructor(instrument_id: InstrumentId, book_type: &str) -> PyResult<Self> {
         let book_type = BookType::from_str(book_type).map_err(to_pyvalue_err)?;
         Ok(Self::new(instrument_id, book_type))
     }

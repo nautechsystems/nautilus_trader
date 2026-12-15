@@ -47,18 +47,20 @@ use super::{
     },
     settlement::{
         AdmissionContext, AdmissionError, AdmittedLeg, SettlementRegistry, TradeEvidence,
-        admit_trade_legs,
+        admit_trade_legs, registry::CollectedFillReports,
     },
 };
 use crate::{
     common::{
-        consts::{DUST_POSITION_THRESHOLD, DUST_SNAP_THRESHOLD_DEC, USDC_DECIMALS},
+        consts::{
+            DUST_POSITION_THRESHOLD, DUST_SNAP_THRESHOLD_DEC, MARKET_VERSION_KEY, USDC_DECIMALS,
+        },
         enums::{
             PolymarketLiquiditySide, PolymarketOrderSide, PolymarketOutcome, PolymarketSignerType,
             PolymarketTradeStatus,
         },
         models::is_owned_by_account,
-        parse::validate_market_version,
+        parse::{validate_data_market_version, validate_execution_market},
     },
     http::{
         clob::PolymarketClobHttpClient,
@@ -132,6 +134,7 @@ fn non_reopened_voided_before_leg(
         .fold(Quantity::zero(order.quantity().precision), |total, void| {
             total + void.voided_qty
         });
+
     voided.checked_sub(leg_voided)
 }
 
@@ -149,6 +152,7 @@ fn latest_leg_voids(
             voids.insert(event.trade_id, event);
         }
     }
+
     voids
 }
 
@@ -161,6 +165,22 @@ pub(crate) struct FillContext<'a> {
     pub pusd: Currency,
     pub clock: &'static AtomicTime,
     pub settlement: Arc<SettlementRegistry>,
+}
+
+impl FillContext<'_> {
+    fn admission_context<'a>(
+        &'a self,
+        instruments: &'a AtomicMap<Ustr, Arc<InstrumentAny>>,
+    ) -> AdmissionContext<'a> {
+        AdmissionContext {
+            signer_type: self.signer_type,
+            user_address: self.user_address,
+            api_key: self.api_key,
+            pusd: self.pusd,
+            instruments,
+            fee_bases: Some(self.settlement.as_ref()),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -191,6 +211,7 @@ impl FillReportScope {
         } else {
             None
         };
+
         self
     }
 }
@@ -206,6 +227,7 @@ fn validate_expected_order_side(
             "{evidence} side {actual} does not match known order side {expected}",
         );
     }
+
     Ok(())
 }
 
@@ -223,6 +245,7 @@ fn validate_target_trade_role(
     if !target_is_taker && !target_is_maker {
         return Ok(false);
     }
+
     anyhow::ensure!(
         usize::from(target_is_taker) + target_maker_occurrences == 1,
         "target order {venue_order_id} appears more than once in trade {}",
@@ -243,6 +266,39 @@ pub(crate) fn checked_venue_order_id(value: &str, evidence: &str) -> anyhow::Res
         .with_context(|| format!("{evidence} has invalid venue order ID {value:?}"))
 }
 
+// Pre-rc9 cache entries preserve the Gamma response without a top-level protocol field.
+// Use that saved evidence, without rewriting instruments or defaulting unknown protocols.
+fn validate_cached_execution_market(instrument: &InstrumentAny) -> anyhow::Result<()> {
+    let info = instrument.info();
+    if let Some(info) = info
+        && !info.contains_key(MARKET_VERSION_KEY)
+        && let Some(raw) = info.get_str("gamma_market")
+    {
+        #[derive(serde::Deserialize)]
+        struct SavedMarket {
+            #[serde(rename = "conditionId")]
+            condition_id: String,
+            version: Option<String>,
+        }
+        let market: SavedMarket =
+            serde_json::from_str(raw).context("Cannot read protocol from saved Gamma market")?;
+        anyhow::ensure!(
+            info.get_str("condition_id")
+                .is_some_and(|id| id.eq_ignore_ascii_case(&market.condition_id)),
+            "Saved Gamma condition does not match cached Polymarket instrument",
+        );
+        return validate_execution_market(
+            market.version.as_deref(),
+            instrument.raw_symbol().as_str(),
+        );
+    }
+
+    validate_execution_market(
+        info.and_then(|info| info.get_str(MARKET_VERSION_KEY)),
+        instrument.raw_symbol().as_str(),
+    )
+}
+
 pub(crate) fn validate_instrument_binding(
     instrument: &InstrumentAny,
     condition_id: &str,
@@ -251,6 +307,8 @@ pub(crate) fn validate_instrument_binding(
     let InstrumentAny::BinaryOption(binary) = instrument else {
         anyhow::bail!("expected Polymarket BinaryOption instrument, found {instrument:?}");
     };
+
+    validate_cached_execution_market(instrument)?;
     let instrument_condition = binary
         .info
         .as_ref()
@@ -290,6 +348,7 @@ pub(crate) fn validate_quantity_evidence(
     let quantity = Quantity::from_decimal_dp(value, precision).with_context(|| {
         format!("failed to represent {field} {value} with quantity precision {precision}")
     })?;
+
     anyhow::ensure!(
         quantity.as_decimal() == value,
         "{field} {value} is not exactly representable with quantity precision {precision}",
@@ -306,9 +365,11 @@ pub(crate) fn validate_price_evidence(
         value > Decimal::ZERO && value < Decimal::ONE,
         "{field} {value} must be greater than zero and less than one",
     );
+
     let price = Price::from_decimal_dp(value, precision).with_context(|| {
         format!("failed to represent {field} {value} with price precision {precision}")
     })?;
+
     anyhow::ensure!(
         price.as_decimal() == value,
         "{field} {value} is not exactly representable with price precision {precision}",
@@ -336,6 +397,7 @@ fn parse_provider_order_expiration(
             if seconds == 0 {
                 return Ok(None);
             }
+
             seconds
                 .checked_mul(NANOSECONDS_IN_SECOND)
                 .map(UnixNanos::from)
@@ -369,6 +431,7 @@ fn validate_order_row_values(
         price_precision,
         &format!("provider order {} price", order.id),
     )?;
+
     let ts_accepted = order
         .created_at
         .checked_mul(NANOSECONDS_IN_SECOND)
@@ -378,6 +441,7 @@ fn validate_order_row_values(
                 order.id, order.created_at,
             )
         })?;
+
     let expire_time = parse_provider_order_expiration(order)?;
     anyhow::ensure!(
         TimeInForce::from(order.order_type) != TimeInForce::Gtd || expire_time.is_some(),
@@ -392,12 +456,12 @@ fn validate_order_row_values(
 }
 
 fn resolve_target_instrument(
-    instruments: &AtomicMap<Ustr, InstrumentAny>,
+    instruments: &AtomicMap<Ustr, Arc<InstrumentAny>>,
     token_id: Ustr,
     requested_instrument_id: Option<InstrumentId>,
     evidence: &str,
 ) -> anyhow::Result<InstrumentAny> {
-    let instrument = instruments.get_cloned(&token_id).with_context(|| {
+    let instrument = instruments.get_cloned(&token_id).map(Arc::unwrap_or_clone).with_context(|| {
         requested_instrument_id.map_or_else(
             || format!("{evidence} token {token_id} has no loaded Polymarket instrument"),
             |requested_instrument_id| {
@@ -415,6 +479,7 @@ fn resolve_target_instrument(
             instrument.id(),
         );
     }
+
     Ok(instrument)
 }
 
@@ -480,6 +545,7 @@ fn validate_client_bound_order_row(
         .expire_time()
         .filter(|value| !value.is_zero())
         .map(|value| value.as_seconds());
+
     if cached_order.time_in_force() == TimeInForce::Gtd {
         anyhow::ensure!(
             cached_expire_seconds == provider_expire_seconds,
@@ -488,11 +554,6 @@ fn validate_client_bound_order_row(
     }
 
     Ok(())
-}
-
-struct OrderRowResult {
-    report: Option<OrderStatusReport>,
-    counted_filtered: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -522,193 +583,25 @@ impl<'a> TargetOrderReportScope<'a> {
     }
 }
 
-#[derive(Clone, Copy)]
-enum OrderEvidenceScope<'a> {
-    Collection {
-        instrument_filter: Option<InstrumentId>,
-    },
-    Target {
-        instrument_id: InstrumentId,
-        venue_order_id: VenueOrderId,
-        client_order_id: Option<ClientOrderId>,
-        cached_order: Option<&'a OrderAny>,
-        expected_quantity: Option<Quantity>,
-    },
-}
-
-fn build_order_report_from_order(
-    order: &PolymarketOpenOrder,
-    instruments: &AtomicMap<Ustr, InstrumentAny>,
-    ctx: &FillContext<'_>,
-    scope: OrderEvidenceScope<'_>,
-    ts_init: UnixNanos,
-    load_ids: Option<&[InstrumentId]>,
-) -> anyhow::Result<OrderRowResult> {
-    let collection_load_ids = match scope {
-        OrderEvidenceScope::Collection {
-            instrument_filter: None,
-        } => load_ids,
-        _ => None,
-    };
-
-    if let OrderEvidenceScope::Target { venue_order_id, .. } = scope {
-        anyhow::ensure!(
-            order.id == venue_order_id.as_str(),
-            "provider venue order {} does not match requested venue order {venue_order_id}",
-            order.id,
-        );
-    }
-
-    if !is_owned_by_account(
-        &order.maker_address,
-        &order.owner,
-        ctx.user_address,
-        ctx.api_key,
-        ctx.signer_type,
-    ) {
-        return match scope {
-            OrderEvidenceScope::Collection { .. } => {
-                log::debug!("Dropping open order {} not owned by the account", order.id);
-                Ok(OrderRowResult {
-                    report: None,
-                    counted_filtered: true,
-                })
-            }
-            OrderEvidenceScope::Target { .. } => {
-                anyhow::bail!(
-                    "provider venue order {} is not owned by the account",
-                    order.id
-                )
-            }
-        };
-    }
-
-    let instrument = match scope {
-        OrderEvidenceScope::Target { instrument_id, .. } => resolve_target_instrument(
-            instruments,
-            order.asset_id,
-            Some(instrument_id),
-            &format!("provider venue order {}", order.id),
-        )?,
-        OrderEvidenceScope::Collection { instrument_filter } => match instruments
-            .get_cloned(&order.asset_id)
-        {
-            Some(instrument) => instrument,
-            None => {
-                let instrument_id =
-                    instrument_id_from_market_token(order.market.as_str(), order.asset_id.as_str());
-
-                if instrument_filter.is_some_and(|filter_id| {
-                    !polymarket_instrument_ids_equivalent(filter_id, instrument_id)
-                }) {
-                    return Ok(OrderRowResult {
-                        report: None,
-                        counted_filtered: false,
-                    });
-                }
-
-                if instrument_in_load_ids_scope(instrument_id, collection_load_ids) {
-                    anyhow::bail!(unmapped_in_scope_message(
-                        "open order",
-                        instrument_id,
-                        Some(&format!("token {}", order.asset_id)),
-                        collection_load_ids,
-                    ));
-                }
-                log::debug!("Dropping out-of-scope unmapped open order instrument {instrument_id}");
-                return Ok(OrderRowResult {
-                    report: None,
-                    counted_filtered: true,
-                });
-            }
-        },
-    };
-    let instrument_id = instrument.id();
-
-    if let OrderEvidenceScope::Collection {
-        instrument_filter: Some(filter_id),
-    } = scope
-        && !polymarket_instrument_ids_equivalent(filter_id, instrument_id)
-    {
-        return Ok(OrderRowResult {
-            report: None,
-            counted_filtered: false,
-        });
-    }
-
-    if matches!(
-        scope,
-        OrderEvidenceScope::Collection {
-            instrument_filter: None
-        }
-    ) && !instrument_in_load_ids_scope(instrument_id, collection_load_ids)
-    {
-        log::debug!("Dropping loaded out-of-scope open order instrument {instrument_id}");
-        return Ok(OrderRowResult {
-            report: None,
-            counted_filtered: true,
-        });
-    }
-
-    validate_instrument_binding(&instrument, order.market.as_str(), order.outcome)?;
-    let validated = validate_order_row_values(
-        order,
-        instrument.price_precision(),
-        instrument.size_precision(),
-    )?;
-    let (client_order_id, cached_order, expected_quantity) = match scope {
-        OrderEvidenceScope::Collection { .. } => (None, None, None),
-        OrderEvidenceScope::Target {
-            client_order_id,
-            cached_order,
-            expected_quantity,
-            ..
-        } => (client_order_id, cached_order, expected_quantity),
-    };
-
-    if let Some(cached_order) = cached_order {
-        let expected_quantity = expected_quantity.unwrap_or_else(|| cached_order.quantity());
-        validate_client_bound_order_row(
-            order,
-            cached_order,
-            expected_quantity,
-            validated.expire_time,
-        )?;
-    }
-
-    let report = parse_validated_order_status_report(
-        order,
-        OrderReportParseContext {
-            instrument_id,
-            account_id: ctx.account_id,
-            client_order_id,
-            venue_order_id: validated.venue_order_id,
-            price_precision: instrument.price_precision(),
-            size_precision: instrument.size_precision(),
-            ts_accepted: validated.ts_accepted,
-            expire_time: validated.expire_time,
-            ts_init,
-        },
-    )?;
-    Ok(OrderRowResult {
-        report: Some(report),
-        counted_filtered: false,
-    })
-}
-
 pub(crate) fn build_target_order_report(
     order: &PolymarketOpenOrder,
-    instruments: &AtomicMap<Ustr, InstrumentAny>,
+    instruments: &AtomicMap<Ustr, Arc<InstrumentAny>>,
     ctx: &FillContext<'_>,
     scope: TargetOrderReportScope<'_>,
     ts_init: UnixNanos,
 ) -> anyhow::Result<OrderStatusReport> {
     let logical_fill_offset = match (scope.cached_order, scope.expected_quantity) {
         (Some(cached_order), None) => {
+            let instrument = resolve_target_instrument(
+                instruments,
+                order.asset_id,
+                Some(scope.instrument_id),
+                &format!("provider venue order {}", order.id),
+            )?;
             let (filled_before, leg_quantity) = venue_leg_filled_before_and_quantity(
                 cached_order,
                 scope.venue_order_id,
-                cached_order.quantity().precision,
+                instrument.size_precision(),
             )?;
             Some((cached_order.quantity(), filled_before, leg_quantity))
         }
@@ -718,22 +611,33 @@ pub(crate) fn build_target_order_report(
     let expected_quantity = scope
         .expected_quantity
         .or_else(|| logical_fill_offset.map(|(_, _, leg_quantity)| leg_quantity));
-    let mut report = build_order_report_from_order(
-        order,
+
+    let venue_order_id = scope.venue_order_id;
+    anyhow::ensure!(
+        order.id == venue_order_id.as_str(),
+        "provider venue order {} does not match requested venue order {venue_order_id}",
+        order.id,
+    );
+    anyhow::ensure!(
+        order_owned_by_account(order, ctx),
+        "provider venue order {} is not owned by the account",
+        order.id,
+    );
+    let instrument = resolve_target_instrument(
         instruments,
-        ctx,
-        OrderEvidenceScope::Target {
-            instrument_id: scope.instrument_id,
-            venue_order_id: scope.venue_order_id,
-            client_order_id: scope.client_order_id,
-            cached_order: scope.cached_order,
-            expected_quantity,
-        },
+        order.asset_id,
+        Some(scope.instrument_id),
+        &format!("provider venue order {}", order.id),
+    )?;
+    let mut report = parse_open_order_report(
+        order,
+        &instrument,
+        ctx.account_id,
+        scope.client_order_id,
+        scope.cached_order,
+        expected_quantity,
         ts_init,
-        None,
-    )?
-    .report
-    .context("target order evidence was unexpectedly ignored")?;
+    )?;
 
     if let Some((logical_quantity, filled_before, _)) = logical_fill_offset {
         report.quantity = logical_quantity;
@@ -778,6 +682,77 @@ pub(crate) fn admit_selected_trade<'a>(
     Ok(true)
 }
 
+/// Returns whether an order-status recovery must treat these trades as not yet applied.
+pub(crate) fn order_status_trades_await_application(
+    settlement: &SettlementRegistry,
+    trades: &[PolymarketTradeReport],
+    venue_order_id: &VenueOrderId,
+) -> bool {
+    trades.iter().any(|trade| {
+        trade_touches_venue_order(trade, venue_order_id)
+            && settlement.omits_order_status_quantity(&trade.id)
+    })
+}
+
+/// Returns whether a fill or void is waiting on this order, including a previous venue leg.
+pub(crate) fn order_status_scope_awaits_application(
+    settlement: &SettlementRegistry,
+    trades: &[PolymarketTradeReport],
+    cached: Option<&OrderAny>,
+    venue_order_id: &VenueOrderId,
+) -> bool {
+    let mut ids = cached.map_or_default(|order| {
+        order
+            .venue_order_ids()
+            .into_iter()
+            .copied()
+            .collect::<Vec<_>>()
+    });
+
+    if !ids.contains(venue_order_id) {
+        ids.push(*venue_order_id);
+    }
+
+    ids.iter().any(|id| {
+        settlement.order_awaits_application(id)
+            || order_status_trades_await_application(settlement, trades, id)
+    })
+}
+
+pub(crate) fn order_status_recovery_status(
+    cached_status: OrderStatus,
+    filled_qty_is_zero: bool,
+    keep_cached_status: bool,
+) -> OrderStatus {
+    if keep_cached_status {
+        cached_status
+    } else if filled_qty_is_zero {
+        OrderStatus::Accepted
+    } else {
+        OrderStatus::PartiallyFilled
+    }
+}
+
+pub(super) fn trade_touches_venue_order(
+    trade: &PolymarketTradeReport,
+    venue_order_id: &VenueOrderId,
+) -> bool {
+    trade.taker_order_id == venue_order_id.as_str()
+        || trade
+            .maker_orders
+            .iter()
+            .any(|maker| maker.order_id == venue_order_id.as_str())
+}
+
+/// Drops trades an order-status quantity cap must not count or fail on.
+pub(crate) fn without_order_status_pending_trades(
+    settlement: &SettlementRegistry,
+    mut trades: Vec<PolymarketTradeReport>,
+) -> Vec<PolymarketTradeReport> {
+    trades.retain(|trade| !settlement.omits_order_status_quantity(&trade.id));
+    trades
+}
+
 /// Converts trade reports into fill reports: single implementation of maker/taker
 /// parsing used by both `generate_fill_reports()` and `generate_mass_status()`.
 ///
@@ -785,20 +760,35 @@ pub(crate) fn admit_selected_trade<'a>(
 pub(crate) fn build_fill_reports_from_trades(
     trades: &[PolymarketTradeReport],
     ctx: &FillContext<'_>,
-    instruments: &AtomicMap<Ustr, InstrumentAny>,
+    instruments: &AtomicMap<Ustr, Arc<InstrumentAny>>,
     scope: FillReportScope,
     ts_init: UnixNanos,
     load_ids: Option<&[InstrumentId]>,
     lookback_start: Option<UnixNanos>,
 ) -> anyhow::Result<(Vec<FillReport>, FillBuildDiscards)> {
-    let admission_ctx = AdmissionContext {
-        signer_type: ctx.signer_type,
-        user_address: ctx.user_address,
-        api_key: ctx.api_key,
-        pusd: ctx.pusd,
+    let (reports, discards) = collect_fill_reports_from_trades(
+        trades,
+        ctx,
         instruments,
-        fee_bases: Some(ctx.settlement.as_ref()),
-    };
+        scope,
+        ts_init,
+        load_ids,
+        lookback_start,
+    )?;
+    ctx.settlement.accept_fill_reports(&reports)?;
+    Ok((reports.reports, discards))
+}
+
+pub(crate) fn collect_fill_reports_from_trades(
+    trades: &[PolymarketTradeReport],
+    ctx: &FillContext<'_>,
+    instruments: &AtomicMap<Ustr, Arc<InstrumentAny>>,
+    scope: FillReportScope,
+    ts_init: UnixNanos,
+    load_ids: Option<&[InstrumentId]>,
+    lookback_start: Option<UnixNanos>,
+) -> anyhow::Result<(CollectedFillReports, FillBuildDiscards)> {
+    let admission_ctx = ctx.admission_context(instruments);
 
     if let Some(target_order_id) = scope.venue_order_id {
         return build_target_fill_reports(
@@ -811,7 +801,7 @@ pub(crate) fn build_fill_reports_from_trades(
         );
     }
 
-    let mut reports = Vec::new();
+    let mut reports = CollectedFillReports::default();
     let mut discards = FillBuildDiscards::default();
     let mut selected_trades = AHashMap::new();
 
@@ -872,11 +862,10 @@ pub(crate) fn build_fill_reports_from_trades(
         }
 
         for leg in &admitted.legs {
-            reports.push(ctx.settlement.build_fill_report(
-                &admitted.venue_trade_id,
-                leg,
-                ts_init,
-            )?);
+            let report =
+                ctx.settlement
+                    .build_fill_report(&admitted.venue_trade_id, leg, ts_init)?;
+            reports.push(report, &admitted.venue_trade_id);
         }
     }
 
@@ -890,8 +879,8 @@ fn build_target_fill_reports(
     scope: FillReportScope,
     target_order_id: VenueOrderId,
     ts_init: UnixNanos,
-) -> anyhow::Result<(Vec<FillReport>, FillBuildDiscards)> {
-    let mut reports = Vec::new();
+) -> anyhow::Result<(CollectedFillReports, FillBuildDiscards)> {
+    let mut reports = CollectedFillReports::default();
     let mut discards = FillBuildDiscards::default();
     let mut selected_trades = AHashMap::new();
 
@@ -914,9 +903,11 @@ fn build_target_fill_reports(
 
         match target {
             TargetTrade::Unrelated | TargetTrade::Failed => {}
+            TargetTrade::Untimestamped(e) => return Err(e),
             TargetTrade::Pending => discards.has_pending_target = true,
             TargetTrade::Confirmed(leg) => {
-                reports.push(settlement.build_fill_report(&trade.id, &leg, ts_init)?);
+                let report = settlement.build_fill_report(&trade.id, &leg, ts_init)?;
+                reports.push(report, &trade.id);
             }
         }
     }
@@ -927,6 +918,7 @@ fn build_target_fill_reports(
 #[cfg_attr(feature = "high-precision", expect(clippy::large_enum_variant))]
 enum TargetTrade {
     Unrelated,
+    Untimestamped(anyhow::Error),
     Pending,
     Confirmed(AdmittedLeg),
     Failed,
@@ -943,17 +935,23 @@ fn classify_target_trade(
         return Ok(TargetTrade::Unrelated);
     }
 
-    let admitted = admit_trade_legs(TradeEvidence::Rest(trade), ctx, &[venue_order_id.as_str()])
-        .map_err(|e| match e {
-            AdmissionError::Untimestamped(e) | AdmissionError::Invalid(e) => e,
-            AdmissionError::Unowned => {
-                anyhow::anyhow!("target order {venue_order_id} is not owned by the account")
+    let admitted =
+        match admit_trade_legs(TradeEvidence::Rest(trade), ctx, &[venue_order_id.as_str()]) {
+            Ok(admitted) => admitted,
+            Err(AdmissionError::Untimestamped(error)) => {
+                return Ok(TargetTrade::Untimestamped(error));
             }
-            AdmissionError::UnknownInstrument(token_id) => anyhow::anyhow!(
-                "target trade {} token {token_id} has no loaded Polymarket instrument",
-                trade.id,
-            ),
-        })?;
+            Err(AdmissionError::Invalid(e)) => return Err(e),
+            Err(AdmissionError::Unowned) => {
+                anyhow::bail!("target order {venue_order_id} is not owned by the account");
+            }
+            Err(AdmissionError::UnknownInstrument(token_id)) => {
+                anyhow::bail!(
+                    "target trade {} token {token_id} has no loaded Polymarket instrument",
+                    trade.id,
+                );
+            }
+        };
 
     let status = admitted.status;
     let leg = admitted
@@ -990,7 +988,7 @@ fn classify_target_trade(
 fn select_reportable_order_ids<'a>(
     trade: &'a PolymarketTradeReport,
     ctx: &FillContext<'_>,
-    instruments: &AtomicMap<Ustr, InstrumentAny>,
+    instruments: &AtomicMap<Ustr, Arc<InstrumentAny>>,
     instrument_filter: Option<InstrumentId>,
     load_ids: Option<&[InstrumentId]>,
     lookback_start: Option<UnixNanos>,
@@ -1068,43 +1066,142 @@ fn select_reportable_order_ids<'a>(
 /// Converts open orders into order status reports.
 pub(crate) fn build_order_reports_from_orders(
     orders: &[PolymarketOpenOrder],
-    instruments: &AtomicMap<Ustr, InstrumentAny>,
+    instruments: &AtomicMap<Ustr, Arc<InstrumentAny>>,
     ctx: &FillContext<'_>,
     instrument_filter: Option<InstrumentId>,
     ts_init: UnixNanos,
     load_ids: Option<&[InstrumentId]>,
 ) -> anyhow::Result<(Vec<OrderStatusReport>, usize)> {
+    let load_ids = if instrument_filter.is_none() {
+        load_ids
+    } else {
+        None
+    };
+
     let mut reports = Vec::new();
-    let mut filtered = 0usize;
+    let mut filtered = 0_usize;
     let mut selected_orders = AHashMap::new();
 
     for order in orders {
-        let result = build_order_report_from_order(
+        if !order_owned_by_account(order, ctx) {
+            log::debug!("Dropping open order {} not owned by the account", order.id);
+            filtered += 1;
+            continue;
+        }
+
+        let instrument = instruments
+            .get_cloned(&order.asset_id)
+            .map(Arc::unwrap_or_clone);
+        let instrument_id = instrument.as_ref().map_or_else(
+            || instrument_id_from_market_token(order.market.as_str(), order.asset_id.as_str()),
+            Instrument::id,
+        );
+
+        if instrument_filter.is_some_and(|filter_id| {
+            !polymarket_instrument_ids_equivalent(filter_id, instrument_id)
+        }) {
+            continue;
+        }
+
+        let in_scope = instrument_in_load_ids_scope(instrument_id, load_ids);
+
+        let Some(instrument) = instrument else {
+            if in_scope {
+                anyhow::bail!(unmapped_in_scope_message(
+                    "open order",
+                    instrument_id,
+                    Some(&format!("token {}", order.asset_id)),
+                    load_ids,
+                ));
+            }
+
+            log::debug!("Dropping out-of-scope unmapped open order instrument {instrument_id}");
+            filtered += 1;
+            continue;
+        };
+
+        if !in_scope {
+            log::debug!("Dropping loaded out-of-scope open order instrument {instrument_id}");
+            filtered += 1;
+            continue;
+        }
+
+        let report = parse_open_order_report(
             order,
-            instruments,
-            ctx,
-            OrderEvidenceScope::Collection { instrument_filter },
+            &instrument,
+            ctx.account_id,
+            None,
+            None,
+            None,
             ts_init,
-            load_ids,
         )?;
 
-        if let Some(report) = result.report {
-            if let Some(previous) = selected_orders.get(&report.venue_order_id) {
-                anyhow::ensure!(
-                    *previous == order,
-                    "provider venue order {} repeats with contradictory evidence",
-                    report.venue_order_id,
-                );
-                continue;
-            }
-            selected_orders.insert(report.venue_order_id, order);
-            reports.push(report);
-        } else {
-            filtered += usize::from(result.counted_filtered);
+        if let Some(previous) = selected_orders.get(&report.venue_order_id) {
+            anyhow::ensure!(
+                *previous == order,
+                "provider venue order {} repeats with contradictory evidence",
+                report.venue_order_id,
+            );
+            continue;
         }
+
+        selected_orders.insert(report.venue_order_id, order);
+        reports.push(report);
     }
 
     Ok((reports, filtered))
+}
+
+fn order_owned_by_account(order: &PolymarketOpenOrder, ctx: &FillContext<'_>) -> bool {
+    is_owned_by_account(
+        &order.maker_address,
+        &order.owner,
+        ctx.user_address,
+        ctx.api_key,
+        ctx.signer_type,
+    )
+}
+
+fn parse_open_order_report(
+    order: &PolymarketOpenOrder,
+    instrument: &InstrumentAny,
+    account_id: AccountId,
+    client_order_id: Option<ClientOrderId>,
+    cached_order: Option<&OrderAny>,
+    expected_quantity: Option<Quantity>,
+    ts_init: UnixNanos,
+) -> anyhow::Result<OrderStatusReport> {
+    validate_instrument_binding(instrument, order.market.as_str(), order.outcome)?;
+    let validated = validate_order_row_values(
+        order,
+        instrument.price_precision(),
+        instrument.size_precision(),
+    )?;
+
+    if let Some(cached_order) = cached_order {
+        let expected_quantity = expected_quantity.unwrap_or_else(|| cached_order.quantity());
+        validate_client_bound_order_row(
+            order,
+            cached_order,
+            expected_quantity,
+            validated.expire_time,
+        )?;
+    }
+
+    parse_validated_order_status_report(
+        order,
+        OrderReportParseContext {
+            instrument_id: instrument.id(),
+            account_id,
+            client_order_id,
+            venue_order_id: validated.venue_order_id,
+            price_precision: instrument.price_precision(),
+            size_precision: instrument.size_precision(),
+            ts_accepted: validated.ts_accepted,
+            expire_time: validated.expire_time,
+            ts_init,
+        },
+    )
 }
 
 /// Applies time-range filters to fill reports.
@@ -1197,6 +1294,10 @@ impl ResolvedBalanceScope {
     }
 
     fn excludes(&self, position: &DataApiPosition, instrument_id: InstrumentId) -> bool {
+        self.excludes_balance(instrument_id, position.redeemable)
+    }
+
+    pub(super) fn excludes_balance(&self, instrument_id: InstrumentId, redeemable: bool) -> bool {
         let contains = |instrument_ids: &AHashSet<InstrumentId>| {
             instrument_ids
                 .iter()
@@ -1204,7 +1305,7 @@ impl ResolvedBalanceScope {
         };
 
         contains(&self.settled_instrument_ids)
-            || (position.redeemable && !contains(&self.open_instrument_ids))
+            || (redeemable && !contains(&self.open_instrument_ids))
     }
 }
 
@@ -1212,14 +1313,13 @@ pub(crate) fn build_reconciliation_position_reports(
     positions: &[DataApiPosition],
     account_id: AccountId,
     ts_init: UnixNanos,
-    instruments: &AtomicMap<Ustr, InstrumentAny>,
+    instruments: &AtomicMap<Ustr, Arc<InstrumentAny>>,
     instrument_filter: Option<InstrumentId>,
     load_ids: Option<&[InstrumentId]>,
     resolved_balances: &ResolvedBalanceScope,
 ) -> anyhow::Result<Vec<PositionStatusReport>> {
     let collection_load_ids = instrument_filter.is_none().then_some(load_ids).flatten();
     let mut reports = Vec::with_capacity(positions.len());
-
     for position in positions {
         if let Some(report) = build_reconciliation_position_report(
             position,
@@ -1241,41 +1341,31 @@ fn build_reconciliation_position_report(
     position: &DataApiPosition,
     account_id: AccountId,
     ts_init: UnixNanos,
-    instruments: &AtomicMap<Ustr, InstrumentAny>,
+    instruments: &AtomicMap<Ustr, Arc<InstrumentAny>>,
     instrument_filter: Option<InstrumentId>,
     collection_load_ids: Option<&[InstrumentId]>,
     resolved_balances: &ResolvedBalanceScope,
 ) -> anyhow::Result<Option<PositionStatusReport>> {
     let instrument_id = instrument_id_from_market_token(&position.condition_id, &position.asset);
-
-    if instrument_filter
-        .is_some_and(|filter_id| !polymarket_instrument_ids_equivalent(filter_id, instrument_id))
+    if !position_in_report_scope(position, instrument_filter, collection_load_ids)
+        || resolved_balances.excludes(position, instrument_id)
     {
         return Ok(None);
     }
 
-    if !instrument_in_load_ids_scope(instrument_id, collection_load_ids) {
-        log::debug!("Dropping out-of-scope position instrument {instrument_id}");
-        return Ok(None);
-    }
+    let instrument = instruments
+        .get_cloned(&Ustr::from(position.asset.as_str()))
+        .filter(|instrument| polymarket_instrument_ids_equivalent(instrument.id(), instrument_id))
+        .ok_or_else(|| {
+            anyhow::anyhow!(unmapped_in_scope_message(
+                "position",
+                instrument_id,
+                None,
+                collection_load_ids,
+            ))
+        })?;
 
-    if resolved_balances.excludes(position, instrument_id) {
-        log::debug!("Dropping resolved position balance for {instrument_id}");
-        return Ok(None);
-    }
-
-    if position_is_dust(position) {
-        return Ok(None);
-    }
-
-    if !position_instrument_loaded(&position.asset, instrument_id, instruments) {
-        anyhow::bail!(unmapped_in_scope_message(
-            "position",
-            instrument_id,
-            None,
-            collection_load_ids,
-        ));
-    }
+    validate_cached_execution_market(&instrument)?;
 
     Ok(build_position_report_from_reportable_position(
         position, account_id, ts_init,
@@ -1287,7 +1377,7 @@ fn build_reconciliation_position_report(
 pub(crate) async fn generate_mass_status(
     http_client: &PolymarketClobHttpClient,
     data_api_client: &PolymarketDataApiHttpClient,
-    instruments: &AtomicMap<Ustr, InstrumentAny>,
+    instruments: &AtomicMap<Ustr, Arc<InstrumentAny>>,
     ctx: &FillContext<'_>,
     core: &ExecutionClientCore,
     lookback_mins: Option<u64>,
@@ -1341,7 +1431,7 @@ pub(crate) async fn generate_mass_status(
     )
     .await?;
 
-    let (mut fill_reports, fill_discards) = build_fill_reports_from_trades(
+    let (mut fills, mut fill_discards) = collect_fill_reports_from_trades(
         &trades,
         ctx,
         instruments,
@@ -1351,10 +1441,11 @@ pub(crate) async fn generate_mass_status(
         lookback_start,
     )?;
 
-    let window_fill_count = fill_reports.len();
+    let window_fill_count = fills.reports.len();
+    let mut failed_history_markets = 0;
 
-    if lookback_start.is_some() {
-        let recovered = recover_open_order_fills(
+    if let Some(lookback_start) = lookback_start {
+        let (recovered, associated_trades) = recover_open_order_fills(
             http_client,
             &orders,
             &order_reports,
@@ -1365,17 +1456,41 @@ pub(crate) async fn generate_mass_status(
             core,
         )
         .await?;
-        let mut included: AHashSet<_> = fill_reports
+        let mut included: AHashSet<_> = fills
+            .reports
             .iter()
             .map(|fill| (fill.venue_order_id, fill.trade_id))
             .collect();
 
-        fill_reports.extend(
-            recovered
-                .into_iter()
-                .filter(|fill| included.insert((fill.venue_order_id, fill.trade_id))),
-        );
+        append_unique_fills(&mut fills, recovered, &mut included);
+
+        let confirmed_by_order = {
+            let cache = core.cache();
+            let orders = cache.orders_refs(Some(&venue), None, None, Some(&ctx.account_id), None);
+            ctx.settlement
+                .report_filled_quantities(&fills.reports, orders.iter().map(|order| &**order))?
+        };
+
+        let (recovered, failed_markets) = recover_older_open_order_fills(
+            http_client,
+            &orders,
+            &order_reports,
+            &confirmed_by_order,
+            &associated_trades,
+            &trades,
+            ctx,
+            instruments,
+            lookback_start,
+            ts_init,
+            &mut fill_discards,
+        )
+        .await?;
+        failed_history_markets = failed_markets;
+        append_unique_fills(&mut fills, recovered, &mut included);
     }
+
+    ctx.settlement.accept_fill_reports(&fills)?;
+    let fill_reports = fills.reports;
 
     if fill_discards.unowned_maker_trades > 0 {
         log::error!(
@@ -1399,7 +1514,7 @@ pub(crate) async fn generate_mass_status(
         )?
     };
 
-    {
+    let missing_open_order_history = {
         let cache = core.cache();
         let orders = cache.orders_refs(Some(&venue), None, None, Some(&ctx.account_id), None);
         cap_order_reports_to_confirmed_fills(
@@ -1408,8 +1523,8 @@ pub(crate) async fn generate_mass_status(
             &ctx.settlement,
             orders.iter().map(|order| &**order),
             lookback_start.is_some(),
-        )?;
-    }
+        )?
+    };
 
     let mut aligned_instrument_ids =
         align_position_reports_to_fills(&mut position_reports, &fill_reports, retained_trade_ids)?;
@@ -1464,6 +1579,8 @@ pub(crate) async fn generate_mass_status(
             &order_reports,
             cached_orders,
             load_ids,
+            missing_open_order_history,
+            failed_history_markets,
         );
     }
 
@@ -1477,14 +1594,58 @@ pub(crate) async fn generate_mass_status(
     Ok(Some(mass_status))
 }
 
+pub(crate) async fn wallet_instrument_ids(
+    http_client: &PolymarketClobHttpClient,
+    data_api_client: &PolymarketDataApiHttpClient,
+    instruments: &AtomicMap<Ustr, Arc<InstrumentAny>>,
+    ctx: &FillContext<'_>,
+    load_ids: Option<&[InstrumentId]>,
+    resolved_balances: &ResolvedBalanceScope,
+) -> anyhow::Result<Vec<InstrumentId>> {
+    let mut orders = http_client
+        .get_orders(GetOrdersParams::default())
+        .await
+        .context("failed to fetch wallet orders")?;
+
+    let mut required =
+        filter_unsupported_orders(http_client, &mut orders, instruments, ctx, None, load_ids)
+            .await?;
+
+    if ctx.signer_type != PolymarketSignerType::Session {
+        let mut positions = data_api_client
+            .get_positions(ctx.user_address)
+            .await
+            .context("failed to fetch wallet positions")?;
+
+        let position_ids = filter_unsupported_positions(
+            http_client,
+            &mut positions,
+            instruments,
+            None,
+            load_ids,
+            resolved_balances,
+        )
+        .await?;
+        required.extend(position_ids);
+    }
+
+    Ok(required)
+}
+
 pub(crate) async fn filter_unsupported_orders(
     http_client: &PolymarketClobHttpClient,
     orders: &mut Vec<PolymarketOpenOrder>,
-    instruments: &AtomicMap<Ustr, InstrumentAny>,
+    instruments: &AtomicMap<Ustr, Arc<InstrumentAny>>,
     ctx: &FillContext<'_>,
     instrument_filter: Option<InstrumentId>,
     load_ids: Option<&[InstrumentId]>,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Vec<InstrumentId>> {
+    orders.retain(|order| {
+        instruments
+            .get_cloned(&order.asset_id)
+            .is_none_or(|instrument| execution_protocol_supported(&instrument))
+    });
+
     let requires_lookup = |order: &PolymarketOpenOrder| {
         let instrument_id =
             instrument_id_from_market_token(order.market.as_str(), order.asset_id.as_str());
@@ -1520,28 +1681,37 @@ pub(crate) async fn filter_unsupported_orders(
         true
     });
 
-    Ok(())
+    Ok(orders
+        .iter()
+        .filter(|order| requires_lookup(order))
+        .map(|order| {
+            instrument_id_from_market_token(order.market.as_str(), order.asset_id.as_str())
+        })
+        .collect())
 }
 
 pub(crate) async fn filter_unsupported_positions(
     http_client: &PolymarketClobHttpClient,
     positions: &mut Vec<DataApiPosition>,
-    instruments: &AtomicMap<Ustr, InstrumentAny>,
+    instruments: &AtomicMap<Ustr, Arc<InstrumentAny>>,
     instrument_filter: Option<InstrumentId>,
     load_ids: Option<&[InstrumentId]>,
     resolved_balances: &ResolvedBalanceScope,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Vec<InstrumentId>> {
     let collection_load_ids = instrument_filter.is_none().then_some(load_ids).flatten();
+
+    positions.retain(|position| {
+        instruments
+            .get_cloned(&Ustr::from(position.asset.as_str()))
+            .is_none_or(|instrument| execution_protocol_supported(&instrument))
+    });
 
     let requires_lookup = |position: &DataApiPosition| {
         let instrument_id =
             instrument_id_from_market_token(&position.condition_id, &position.asset);
         !instruments.contains_key(&Ustr::from(position.asset.as_str()))
-            && instrument_filter
-                .is_none_or(|filter| polymarket_instrument_ids_equivalent(filter, instrument_id))
-            && instrument_in_load_ids_scope(instrument_id, collection_load_ids)
+            && position_in_report_scope(position, instrument_filter, collection_load_ids)
             && !resolved_balances.excludes(position, instrument_id)
-            && !position_is_dust(position)
     };
 
     let conditions = positions
@@ -1563,7 +1733,24 @@ pub(crate) async fn filter_unsupported_positions(
         true
     });
 
-    Ok(())
+    Ok(positions
+        .iter()
+        .filter(|position| requires_lookup(position))
+        .map(|position| instrument_id_from_market_token(&position.condition_id, &position.asset))
+        .collect())
+}
+
+fn execution_protocol_supported(instrument: &InstrumentAny) -> bool {
+    match validate_cached_execution_market(instrument) {
+        Ok(()) => true,
+        Err(e) => {
+            log::warn!(
+                "Skipping unsupported cached Polymarket instrument {}: {e}",
+                instrument.id()
+            );
+            false
+        }
+    }
 }
 
 async fn unsupported_market_conditions<'a>(
@@ -1584,13 +1771,35 @@ async fn unsupported_market_conditions<'a>(
             market.condition_id
         );
 
-        if let Err(e) = validate_market_version(market.version.as_deref()) {
+        let validation = validate_data_market_version(market.version.as_deref()).and_then(|_| {
+            for token in &market.tokens {
+                validate_execution_market(market.version.as_deref(), &token.token_id)?;
+            }
+
+            Ok(())
+        });
+
+        if let Err(e) = validation {
             log::warn!("Unsupported Polymarket condition {condition_id}: {e}");
             unsupported.insert(condition_id.to_string());
         }
     }
 
     Ok(unsupported)
+}
+
+fn append_unique_fills(
+    fills: &mut CollectedFillReports,
+    recovered: CollectedFillReports,
+    included: &mut AHashSet<(VenueOrderId, TradeId)>,
+) {
+    fills.reports.extend(
+        recovered
+            .reports
+            .into_iter()
+            .filter(|fill| included.insert((fill.venue_order_id, fill.trade_id))),
+    );
+    fills.venue_trade_ids.extend(recovered.venue_trade_ids);
 }
 
 #[expect(clippy::too_many_arguments)]
@@ -1600,16 +1809,19 @@ async fn recover_open_order_fills(
     reports: &[OrderStatusReport],
     trades: &[PolymarketTradeReport],
     ctx: &FillContext<'_>,
-    instruments: &AtomicMap<Ustr, InstrumentAny>,
+    instruments: &AtomicMap<Ustr, Arc<InstrumentAny>>,
     ts_init: UnixNanos,
     core: &ExecutionClientCore,
-) -> anyhow::Result<Vec<FillReport>> {
+) -> anyhow::Result<(
+    CollectedFillReports,
+    AHashMap<String, PolymarketTradeReport>,
+)> {
     let reports: AHashMap<_, _> = reports
         .iter()
         .map(|report| (report.venue_order_id.as_str(), report))
         .collect();
     let mut evidence: AHashMap<String, PolymarketTradeReport> = AHashMap::new();
-    let mut fills = Vec::new();
+    let mut fills = CollectedFillReports::default();
 
     for order in orders {
         let Some(report) = reports.get(order.id.as_str()) else {
@@ -1626,7 +1838,6 @@ async fn recover_open_order_fills(
             let composite = trade_id
                 .is_ascii()
                 .then(|| composite_trade_id_value(trade_id, report.venue_order_id.as_str()));
-
             if cached.contains(trade_id) || composite.as_ref().is_some_and(|id| cached.contains(id))
             {
                 continue;
@@ -1643,7 +1854,7 @@ async fn recover_open_order_fills(
                 "associated trade {trade_id} contains no leg for order {}",
                 report.venue_order_id,
             );
-            let (reports, _) = build_fill_reports_from_trades(
+            let (reports, _) = collect_fill_reports_from_trades(
                 std::slice::from_ref(trade),
                 ctx,
                 instruments,
@@ -1653,11 +1864,12 @@ async fn recover_open_order_fills(
                 None,
                 None,
             )?;
-            fills.extend(reports);
+            fills.reports.extend(reports.reports);
+            fills.venue_trade_ids.extend(reports.venue_trade_ids);
         }
     }
 
-    Ok(fills)
+    Ok((fills, evidence))
 }
 
 async fn fetch_associated_trade(
@@ -1694,6 +1906,194 @@ async fn fetch_associated_trade(
     }
 
     Ok(rows.remove(0))
+}
+
+#[expect(clippy::too_many_arguments)]
+async fn recover_older_open_order_fills(
+    http_client: &PolymarketClobHttpClient,
+    orders: &[PolymarketOpenOrder],
+    reports: &[OrderStatusReport],
+    confirmed_by_order: &AHashMap<VenueOrderId, Decimal>,
+    associated_trades: &AHashMap<String, PolymarketTradeReport>,
+    window_trades: &[PolymarketTradeReport],
+    ctx: &FillContext<'_>,
+    instruments: &AtomicMap<Ustr, Arc<InstrumentAny>>,
+    lookback_start: UnixNanos,
+    ts_init: UnixNanos,
+    discards: &mut FillBuildDiscards,
+) -> anyhow::Result<(CollectedFillReports, usize)> {
+    let cutoff = unix_secs(lookback_start);
+    let reports: AHashMap<_, _> = reports
+        .iter()
+        .filter(|report| missing_open_order_fill_quantity(report, confirmed_by_order))
+        .map(|report| (report.venue_order_id.as_str(), report))
+        .collect();
+    let mut by_market: AHashMap<_, Vec<_>> = AHashMap::new();
+
+    for order in orders.iter().filter(|order| order.created_at <= cutoff) {
+        if let Some(&report) = reports.get(order.id.as_str()) {
+            by_market.entry(order.market).or_default().push(report);
+        }
+    }
+
+    let mut fills = CollectedFillReports::default();
+    let mut failed_markets = 0;
+    let admission = ctx.admission_context(instruments);
+    let mut previous_trades: AHashMap<&str, Vec<&PolymarketTradeReport>> = AHashMap::new();
+
+    if !by_market.is_empty() {
+        for trade in window_trades.iter().chain(associated_trades.values()) {
+            previous_trades.entry(&trade.id).or_default().push(trade);
+        }
+    }
+
+    for (market, targets) in by_market {
+        let earliest = targets.iter().map(|report| report.ts_accepted).min();
+        let mut params = trades_params_for_window(earliest, None);
+        params.market = Some(market.to_string());
+        // The overlapping second can hold confirmations that arrived since the bulk read
+        params.before = Some(cutoff + 1);
+        let trades = match http_client.get_trades(params).await {
+            Ok(trades) => trades,
+            Err(e) => {
+                log::warn!("Failed to recover older open order fills for {market}: {e}");
+                failed_markets += 1;
+                continue;
+            }
+        };
+
+        validate_older_trade_copies(&trades, &previous_trades)?;
+
+        discards.untimestamped_trades += collect_older_open_order_fills(
+            &trades,
+            targets,
+            &admission,
+            &ctx.settlement,
+            cutoff,
+            ts_init,
+            &mut fills,
+        )?;
+    }
+
+    Ok((fills, failed_markets))
+}
+
+fn validate_older_trade_copies(
+    trades: &[PolymarketTradeReport],
+    previous: &AHashMap<&str, Vec<&PolymarketTradeReport>>,
+) -> anyhow::Result<()> {
+    for trade in trades {
+        anyhow::ensure!(
+            previous.get(trade.id.as_str()).is_none_or(|rows| rows
+                .iter()
+                .all(|earlier| older_trade_agrees(earlier, trade))),
+            "historical trade {} conflicts with earlier trade evidence",
+            trade.id,
+        );
+    }
+
+    Ok(())
+}
+
+fn older_trade_agrees(earlier: &PolymarketTradeReport, later: &PolymarketTradeReport) -> bool {
+    if earlier == later {
+        return true;
+    }
+
+    if !earlier.status.is_pending_settlement() {
+        return false;
+    }
+
+    let mut earlier = earlier.clone();
+    earlier.status = later.status;
+    earlier.last_update.clone_from(&later.last_update);
+    earlier.transaction_hash.clone_from(&later.transaction_hash);
+    earlier == *later
+}
+
+fn collect_older_open_order_fills(
+    trades: &[PolymarketTradeReport],
+    targets: Vec<&OrderStatusReport>,
+    admission: &AdmissionContext<'_>,
+    settlement: &SettlementRegistry,
+    cutoff: u64,
+    ts_init: UnixNanos,
+    fills: &mut CollectedFillReports,
+) -> anyhow::Result<usize> {
+    let targets: AHashMap<_, _> = targets
+        .into_iter()
+        .map(|report| (report.venue_order_id.as_str(), report))
+        .collect();
+    let linked_trades: AHashSet<_> = trades
+        .iter()
+        .filter(|trade| trade_order_ids(trade).any(|id| targets.contains_key(id)))
+        .map(|trade| trade.id.as_str())
+        .collect();
+    let mut selected = AHashMap::new();
+    let mut untimestamped = 0;
+
+    for trade in trades
+        .iter()
+        .filter(|trade| linked_trades.contains(trade.id.as_str()))
+    {
+        if !admit_selected_trade(&mut selected, trade)? {
+            continue;
+        }
+
+        let ts_event = parse_timestamp(&trade.match_time);
+        if ts_event.is_some_and(|ts| unix_secs(ts) > cutoff) {
+            continue;
+        }
+
+        let mut untimestamped_confirmation = false;
+
+        for report in trade_order_ids(trade)
+            .filter_map(|id| targets.get(id))
+            .filter(|report| ts_event.is_none_or(|ts| ts >= report.ts_accepted))
+        {
+            match classify_target_trade(
+                trade,
+                admission,
+                Some(report.instrument_id),
+                report.venue_order_id,
+                report.order_side,
+            )? {
+                TargetTrade::Confirmed(leg) => {
+                    let fill = settlement.build_fill_report(&trade.id, &leg, ts_init)?;
+                    fills.push(fill, &trade.id);
+                }
+                TargetTrade::Untimestamped(_) => {
+                    untimestamped_confirmation = trade.status == PolymarketTradeStatus::Confirmed;
+                }
+                TargetTrade::Unrelated | TargetTrade::Pending | TargetTrade::Failed => {}
+            }
+        }
+
+        untimestamped += usize::from(untimestamped_confirmation);
+    }
+
+    Ok(untimestamped)
+}
+
+fn trade_order_ids(trade: &PolymarketTradeReport) -> impl Iterator<Item = &str> {
+    std::iter::once(trade.taker_order_id.as_str()).chain(
+        trade
+            .maker_orders
+            .iter()
+            .map(|maker| maker.order_id.as_str()),
+    )
+}
+
+fn missing_open_order_fill_quantity(
+    report: &OrderStatusReport,
+    confirmed_by_order: &AHashMap<VenueOrderId, Decimal>,
+) -> bool {
+    report.order_status.is_open()
+        && report.filled_qty.as_decimal()
+            > confirmed_by_order
+                .get(&report.venue_order_id)
+                .copied()
+                .unwrap_or_default()
 }
 
 fn validate_open_order_history(
@@ -1764,7 +2164,7 @@ fn cached_order_trade_ids(
             order.account_id() == Some(report.account_id)
                 && order.instrument_id() == report.instrument_id
         })
-        .map(|order| {
+        .map_or_default(|order| {
             order
                 .events()
                 .iter()
@@ -1776,7 +2176,6 @@ fn cached_order_trade_ids(
                 })
                 .collect()
         })
-        .unwrap_or_default()
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1857,15 +2256,19 @@ fn set_bounded_report_window(
     order_reports: &[OrderStatusReport],
     cached_orders: &AHashMap<VenueOrderId, Vec<CachedOrderScope>>,
     load_ids: Option<&[InstrumentId]>,
+    missing_open_order_history: usize,
+    failed_history_markets: usize,
 ) {
-    let reason = incompleteness_reason(&bounded_window_gaps(
+    let mut gaps = bounded_window_gaps(
         discards,
         fill_reports,
         order_reports,
         cached_orders,
         load_ids,
-    ));
-
+    );
+    gaps.missing_open_order_history = missing_open_order_history;
+    gaps.failed_history_markets = failed_history_markets;
+    let reason = incompleteness_reason(&gaps);
     if let Some(reason) = &reason {
         let warning = bounded_incompleteness_warning(venue, reason);
         log::warn!("{warning}");
@@ -1879,6 +2282,8 @@ struct BoundedWindowGaps {
     unowned_maker_trades: usize,
     untimestamped_trades: usize,
     unbacked_order_ids: Vec<VenueOrderId>,
+    missing_open_order_history: usize,
+    failed_history_markets: usize,
 }
 
 const UNBACKED_ORDER_SAMPLE: usize = 3;
@@ -1914,6 +2319,8 @@ fn bounded_window_gaps(
         unowned_maker_trades: discards.unowned_maker_trades,
         untimestamped_trades: discards.untimestamped_trades,
         unbacked_order_ids,
+        missing_open_order_history: 0,
+        failed_history_markets: 0,
     }
 }
 
@@ -1936,7 +2343,6 @@ fn eligible_cached_order(
 
 fn incompleteness_reason(gaps: &BoundedWindowGaps) -> Option<String> {
     let mut parts = Vec::new();
-
     if gaps.in_scope_historical > 0 {
         parts.push(format!(
             "{} in-scope historical fill(s) are unmapped",
@@ -1958,6 +2364,20 @@ fn incompleteness_reason(gaps: &BoundedWindowGaps) -> Option<String> {
         ));
     }
 
+    if gaps.missing_open_order_history > 0 {
+        parts.push(format!(
+            "{} open order(s) have matched quantity without confirmed fill history",
+            gaps.missing_open_order_history,
+        ));
+    }
+
+    if gaps.failed_history_markets > 0 {
+        parts.push(format!(
+            "{} older market history read(s) failed",
+            gaps.failed_history_markets
+        ));
+    }
+
     if !gaps.unbacked_order_ids.is_empty() {
         let shown = gaps.unbacked_order_ids.len().min(UNBACKED_ORDER_SAMPLE);
         let sample = gaps.unbacked_order_ids[..shown]
@@ -1971,6 +2391,7 @@ fn incompleteness_reason(gaps: &BoundedWindowGaps) -> Option<String> {
         } else {
             String::new()
         };
+
         parts.push(format!(
             "{} venue order(s) have no eligible order report or in-scope cached order ({sample}{more})",
             gaps.unbacked_order_ids.len(),
@@ -2081,6 +2502,7 @@ fn build_closed_order_report(
         ts_init,
         None,
     );
+
     report.avg_px = weighted_average_price(fills, filled);
     Ok(report)
 }
@@ -2138,6 +2560,7 @@ fn align_position_reports_to_fills(
             report.venue_position_id,
             Some(avg_px),
         );
+
         aligned_instrument_ids.insert(report.instrument_id);
     }
 
@@ -2149,7 +2572,6 @@ fn align_position_reports_to_fills(
 fn long_position_from_fills(fills: &[&FillReport]) -> Option<(Decimal, Decimal)> {
     let mut sorted_fills = fills.to_vec();
     sorted_fills.sort_by_key(|fill| fill.ts_event);
-
     if sorted_fills.windows(2).any(|pair| {
         matches!(pair, [left, right]
             if left.ts_event == right.ts_event && left.order_side != right.order_side)
@@ -2162,7 +2584,6 @@ fn long_position_from_fills(fills: &[&FillReport]) -> Option<(Decimal, Decimal)>
 
     for fill in sorted_fills {
         let last_qty = fill.last_qty.as_decimal();
-
         match fill.order_side {
             OrderSide::Buy => {
                 qty += last_qty;
@@ -2198,7 +2619,7 @@ fn unix_secs(timestamp: UnixNanos) -> u64 {
     timestamp.as_u64() / NANOSECONDS_IN_SECOND
 }
 
-fn instrument_id_from_market_token(market: &str, token_id: &str) -> InstrumentId {
+pub(super) fn instrument_id_from_market_token(market: &str, token_id: &str) -> InstrumentId {
     InstrumentId::from(format!("{market}-{token_id}.POLYMARKET").as_str())
 }
 
@@ -2214,7 +2635,10 @@ fn instrument_in_load_ids_scope(
     }
 }
 
-fn polymarket_instrument_ids_equivalent(left: InstrumentId, right: InstrumentId) -> bool {
+pub(super) fn polymarket_instrument_ids_equivalent(
+    left: InstrumentId,
+    right: InstrumentId,
+) -> bool {
     if left == right {
         return true;
     }
@@ -2226,6 +2650,7 @@ fn polymarket_instrument_ids_equivalent(left: InstrumentId, right: InstrumentId)
     let Some((left_condition, left_token)) = left.symbol.as_str().rsplit_once('-') else {
         return false;
     };
+
     let Some((right_condition, right_token)) = right.symbol.as_str().rsplit_once('-') else {
         return false;
     };
@@ -2258,21 +2683,21 @@ fn unmapped_in_scope_message(
     }
 }
 
-fn position_instrument_loaded(
-    token_id: &str,
-    instrument_id: InstrumentId,
-    instruments: &AtomicMap<Ustr, InstrumentAny>,
+pub(super) fn position_in_report_scope(
+    position: &DataApiPosition,
+    instrument_filter: Option<InstrumentId>,
+    load_ids: Option<&[InstrumentId]>,
 ) -> bool {
-    instruments
-        .get_cloned(&Ustr::from(token_id))
-        .is_some_and(|instrument| {
-            polymarket_instrument_ids_equivalent(instrument.id(), instrument_id)
-        })
+    let instrument_id = instrument_id_from_market_token(&position.condition_id, &position.asset);
+    let collection_load_ids = instrument_filter.is_none().then_some(load_ids).flatten();
+    instrument_filter
+        .is_none_or(|filter| polymarket_instrument_ids_equivalent(filter, instrument_id))
+        && instrument_in_load_ids_scope(instrument_id, collection_load_ids)
+        && !position_is_dust(position)
 }
 
 fn position_is_dust(position: &DataApiPosition) -> bool {
     let is_dust = position.size < DUST_POSITION_THRESHOLD;
-
     if is_dust && position.size > Decimal::ZERO {
         log::debug!(
             "Filtering dust position: {}-{}, size={}",
@@ -2306,6 +2731,7 @@ fn trade_in_lookback_window(
                     "Dropping out-of-scope historical trade {trade_id} with unparsable match_time"
                 );
             }
+
             false
         }
     }
@@ -2334,7 +2760,7 @@ fn cap_order_reports_to_confirmed_fills<'a>(
     settlement: &SettlementRegistry,
     orders: impl IntoIterator<Item = &'a OrderAny>,
     is_bounded: bool,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<usize> {
     let orders: Vec<_> = orders.into_iter().collect();
     let confirmed_by_order =
         settlement.report_filled_quantities(fill_reports, orders.iter().copied())?;
@@ -2342,6 +2768,7 @@ fn cap_order_reports_to_confirmed_fills<'a>(
         .into_iter()
         .filter_map(|order| order.venue_order_id().map(|id| (id, order)))
         .collect();
+    let mut missing_open_order_history = 0;
 
     for report in order_reports {
         if is_bounded && report.order_status.is_open() {
@@ -2352,9 +2779,14 @@ fn cap_order_reports_to_confirmed_fills<'a>(
                 "open order {} has confirmed fills exceeding matched quantity",
                 report.venue_order_id,
             );
+            missing_open_order_history += usize::from(missing_open_order_fill_quantity(
+                report,
+                &confirmed_by_order,
+            ));
         }
 
         let zero = Quantity::zero(report.quantity.precision);
+
         let cached_order = current_orders.get(&report.venue_order_id).filter(|order| {
             order.account_id() == Some(report.account_id) && order.venue_order_ids().len() > 1
         });
@@ -2375,7 +2807,7 @@ fn cap_order_reports_to_confirmed_fills<'a>(
         );
     }
 
-    Ok(())
+    Ok(missing_open_order_history)
 }
 
 pub(crate) fn apply_logical_order_quantity(
@@ -2427,8 +2859,9 @@ pub(crate) fn cap_order_report_filled_qty(
     confirmed_filled: Option<Decimal>,
     non_reopened_voided: Quantity,
 ) {
+    // A whole-share order can have fractional confirmed fills.
     let confirmed_filled = confirmed_filled
-        .and_then(|qty| Quantity::from_decimal_dp(qty, report.quantity.precision).ok())
+        .and_then(|qty| Quantity::from_decimal(qty).ok())
         .unwrap_or_else(|| Quantity::zero(report.quantity.precision));
 
     let capped = report.filled_qty.min(local_filled.max(confirmed_filled));
@@ -2486,6 +2919,7 @@ pub(crate) fn normalize_terminal_order_report_quantity(
 
 #[cfg(test)]
 mod tests {
+    use indexmap::IndexMap;
     use nautilus_core::Params;
     use nautilus_model::{
         data::InstrumentClose,
@@ -2541,9 +2975,9 @@ mod tests {
             .expect("valid test instrument")
     }
 
-    fn test_instruments() -> AtomicMap<Ustr, InstrumentAny> {
+    fn test_instruments() -> AtomicMap<Ustr, Arc<InstrumentAny>> {
         let instruments = AtomicMap::new();
-        instruments.insert(Ustr::from(TEST_TOKEN_ID), test_instrument());
+        instruments.insert(Ustr::from(TEST_TOKEN_ID), Arc::new(test_instrument()));
         instruments
     }
 
@@ -2562,6 +2996,143 @@ mod tests {
     fn confirmed_taker_trade() -> PolymarketTradeReport {
         serde_json::from_str(include_str!("../../test_data/http_trade_report.json"))
             .expect("valid trade fixture")
+    }
+
+    #[rstest]
+    #[case(None)]
+    #[case(Some("unknown"))]
+    fn test_cached_protocol_refuses_execution_evidence(#[case] version: Option<&str>) {
+        let InstrumentAny::BinaryOption(mut binary) = test_instrument() else {
+            unreachable!()
+        };
+
+        let mut info = IndexMap::clone(binary.info.as_ref().unwrap());
+        info.insert(MARKET_VERSION_KEY.into(), serde_json::json!(version));
+        // Explicit invalid metadata must not be rescued by a valid saved response.
+        info.insert(
+            "gamma_market".into(),
+            serde_json::json!(
+                serde_json::json!({
+                    "conditionId": TEST_CONDITION_ID,
+                    "version": "v1",
+                })
+                .to_string()
+            ),
+        );
+        binary.info = Some(Params::new(info));
+        let instrument = InstrumentAny::BinaryOption(binary);
+        let error =
+            validate_instrument_binding(&instrument, TEST_CONDITION_ID, PolymarketOutcome::up())
+                .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("Unsupported Polymarket data protocol")
+        );
+        let instruments = AtomicMap::new();
+        instruments.insert(Ustr::from(TEST_TOKEN_ID), Arc::new(instrument));
+        let ctx = test_fill_context();
+        let trade = confirmed_taker_trade();
+        let result = build_fill_reports_from_trades(
+            &[trade],
+            &ctx,
+            &instruments,
+            FillReportScope::new(None, None),
+            UnixNanos::from(1),
+            None,
+            None,
+        );
+        assert!(result.is_err());
+    }
+
+    #[rstest]
+    #[case::v1("v1", true, true)]
+    #[case::v2("v2", true, true)]
+    #[case::unknown("v3", true, false)]
+    #[case::different_condition("v1", false, false)]
+    fn test_legacy_gamma_protocol_preserves_fill_reconciliation(
+        #[case] version: &str,
+        #[case] matching_condition: bool,
+        #[case] supported: bool,
+    ) {
+        let InstrumentAny::BinaryOption(mut binary) = test_instrument() else {
+            unreachable!()
+        };
+
+        let mut info = IndexMap::clone(binary.info.as_ref().unwrap());
+        info.shift_remove(MARKET_VERSION_KEY);
+        let saved = serde_json::json!({
+            "conditionId": if matching_condition { TEST_CONDITION_ID } else { "other" },
+            "version": version,
+        });
+        info.insert("gamma_market".into(), serde_json::json!(saved.to_string()));
+        binary.info = Some(Params::new(info));
+        let instrument = InstrumentAny::BinaryOption(binary);
+        let original = serde_json::to_value(&instrument).unwrap();
+        assert_eq!(execution_protocol_supported(&instrument), supported);
+        let instruments = AtomicMap::new();
+        instruments.insert(Ustr::from(TEST_TOKEN_ID), Arc::new(instrument.clone()));
+        let ctx = test_fill_context();
+        let trade = confirmed_taker_trade();
+        let result = build_fill_reports_from_trades(
+            std::slice::from_ref(&trade),
+            &ctx,
+            &instruments,
+            FillReportScope::new(None, None),
+            UnixNanos::from(1),
+            None,
+            None,
+        );
+
+        if supported {
+            let (reports, _) = result.unwrap();
+            let (mut expected, _) = build_fill_reports_from_trades(
+                &[trade],
+                &ctx,
+                &test_instruments(),
+                FillReportScope::new(None, None),
+                UnixNanos::from(1),
+                None,
+                None,
+            )
+            .unwrap();
+            assert!(!reports.is_empty());
+            assert_eq!(reports.len(), expected.len());
+
+            // Report IDs are generated independently; all economic and routing fields must match.
+            for (actual, baseline) in reports.iter().zip(&mut expected) {
+                baseline.report_id = actual.report_id;
+            }
+
+            assert_eq!(
+                serde_json::to_value(reports).unwrap(),
+                serde_json::to_value(expected).unwrap()
+            );
+        } else {
+            assert!(result.is_err());
+        }
+
+        assert_eq!(serde_json::to_value(&instrument).unwrap(), original);
+    }
+
+    #[rstest]
+    #[case::malformed(None)]
+    #[case::missing_version(Some(serde_json::json!({"conditionId": TEST_CONDITION_ID})))]
+    #[case::null_version(Some(serde_json::json!({"conditionId": TEST_CONDITION_ID, "version": null})))]
+    fn test_legacy_gamma_protocol_rejects_unusable_evidence(
+        #[case] saved: Option<serde_json::Value>,
+    ) {
+        let raw = saved.map_or_else(|| "{".to_string(), |value| value.to_string());
+
+        let InstrumentAny::BinaryOption(mut binary) = test_instrument() else {
+            unreachable!()
+        };
+
+        let mut info = IndexMap::clone(binary.info.as_ref().unwrap());
+        info.shift_remove(MARKET_VERSION_KEY);
+        info.insert("gamma_market".into(), serde_json::json!(raw));
+        binary.info = Some(Params::new(info));
+        assert!(validate_cached_execution_market(&InstrumentAny::BinaryOption(binary)).is_err());
     }
 
     #[rstest]
@@ -2620,6 +3191,134 @@ mod tests {
         ctx.settlement.ensure_resolved(None, "fills").unwrap();
     }
 
+    #[rstest]
+    #[case::collection(false)]
+    #[case::target(true)]
+    fn order_status_quantity_omits_confirmed_fill_awaiting_application(#[case] targeted: bool) {
+        let ctx = test_fill_context();
+        let instruments = test_instruments();
+        let trade = confirmed_taker_trade();
+        let venue_order_id = VenueOrderId::from(trade.taker_order_id.as_str());
+
+        let admission_ctx = AdmissionContext {
+            signer_type: ctx.signer_type,
+            user_address: ctx.user_address,
+            api_key: ctx.api_key,
+            pusd: ctx.pusd,
+            instruments: &instruments,
+            fee_bases: Some(ctx.settlement.as_ref()),
+        };
+
+        let mut admitted = admit_trade_legs(
+            TradeEvidence::Rest(&trade),
+            &admission_ctx,
+            &[venue_order_id.as_str()],
+        )
+        .unwrap();
+
+        ctx.settlement.mark_live();
+        ctx.settlement.begin_session();
+        ctx.settlement.note_order_submitted(venue_order_id);
+        admitted.status = PolymarketTradeStatus::Matched;
+        ctx.settlement.admit_stream_trade(&admitted);
+        ctx.settlement.note_leg_enqueued(&admitted.legs[0].trade_id);
+        admitted.status = PolymarketTradeStatus::Confirmed;
+        ctx.settlement.admit_rest_result(&admitted);
+
+        let scope = FillReportScope::new(None, targeted.then_some(venue_order_id));
+        let unresolved = build_fill_reports_from_trades(
+            std::slice::from_ref(&trade),
+            &ctx,
+            &instruments,
+            scope,
+            UnixNanos::from(1),
+            None,
+            None,
+        );
+        let order_status_trades =
+            without_order_status_pending_trades(&ctx.settlement, vec![trade.clone()]);
+        let order_status = build_fill_reports_from_trades(
+            &order_status_trades,
+            &ctx,
+            &instruments,
+            scope,
+            UnixNanos::from(1),
+            None,
+            None,
+        )
+        .expect("pending application must not fail the order-status quantity lookup");
+
+        assert_eq!(
+            super::super::settlement::registry::tests::leg_application(
+                &ctx.settlement,
+                &admitted.legs[0].trade_id,
+            ),
+            Some(super::super::settlement::state::LegApplication::FillPending),
+        );
+        assert_eq!(
+            super::super::settlement::registry::tests::settlement_state(
+                &ctx.settlement,
+                &admitted.venue_trade_id,
+            ),
+            Some(super::super::settlement::state::SettlementState::RestConfirmed),
+        );
+        assert!(
+            unresolved
+                .unwrap_err()
+                .to_string()
+                .contains("unresolved settlement evidence")
+        );
+        assert!(order_status_trades.is_empty());
+        assert!(order_status.0.is_empty());
+        assert!(order_status_trades_await_application(
+            &ctx.settlement,
+            std::slice::from_ref(&trade),
+            &venue_order_id,
+        ));
+        let mut other_order = trade.clone();
+        other_order.taker_order_id = "0xother".to_string();
+        for maker in &mut other_order.maker_orders {
+            maker.order_id = "0xother-maker".to_string();
+        }
+
+        assert!(!order_status_trades_await_application(
+            &ctx.settlement,
+            std::slice::from_ref(&other_order),
+            &venue_order_id,
+        ));
+        assert_eq!(
+            order_status_recovery_status(OrderStatus::Filled, false, true),
+            OrderStatus::Filled
+        );
+        assert_eq!(
+            order_status_recovery_status(OrderStatus::Filled, false, false),
+            OrderStatus::PartiallyFilled
+        );
+        assert!(
+            ctx.settlement
+                .ensure_order_status_available(None, "order status reports")
+                .is_ok()
+        );
+        assert!(
+            ctx.settlement
+                .ensure_resolved(None, "fill reports")
+                .is_err()
+        );
+
+        super::super::settlement::registry::tests::force_trade_fault(
+            &ctx.settlement,
+            &admitted.venue_trade_id,
+            "core declined the fill",
+        );
+        let faulted = without_order_status_pending_trades(&ctx.settlement, vec![trade]);
+        assert_eq!(faulted.len(), 1);
+        assert!(
+            ctx.settlement
+                .ensure_order_status_available(None, "order status reports")
+                .is_err()
+        );
+    }
+
     fn instrument_with_fee_schedule(rate: Decimal) -> InstrumentAny {
         let InstrumentAny::BinaryOption(mut binary) = test_instrument() else {
             panic!("expected binary option test instrument");
@@ -2647,7 +3346,7 @@ mod tests {
         let instruments = AtomicMap::new();
         instruments.insert(
             Ustr::from(TEST_TOKEN_ID),
-            instrument_with_fee_schedule(dec!(0.01)),
+            Arc::new(instrument_with_fee_schedule(dec!(0.01))),
         );
         let trade = confirmed_taker_trade();
         let venue_order_id = VenueOrderId::from(trade.taker_order_id.as_str());
@@ -2672,7 +3371,7 @@ mod tests {
 
         instruments.insert(
             Ustr::from(TEST_TOKEN_ID),
-            instrument_with_fee_schedule(dec!(0.02)),
+            Arc::new(instrument_with_fee_schedule(dec!(0.02))),
         );
 
         let (reports, _) = build_fill_reports_from_trades(
@@ -2703,6 +3402,149 @@ mod tests {
             .expect("valid open-order fixture")
     }
 
+    #[rstest]
+    #[case::cutoff_second(0, 1)]
+    #[case::after_cutoff_second(1, 0)]
+    fn test_collect_older_open_order_fills_cutoff_second(
+        #[case] seconds_after_cutoff: u64,
+        #[case] expected_fills: usize,
+    ) {
+        let ctx = test_fill_context();
+        let instruments = test_instruments();
+        let order = open_order();
+        let mut trade = confirmed_taker_trade();
+        let ts_event = parse_timestamp(&trade.match_time).unwrap();
+        let cutoff = unix_secs(ts_event);
+        trade.match_time = (cutoff + seconds_after_cutoff).to_string();
+        let (reports, filtered) =
+            build_order_reports_from_orders(&[order], &instruments, &ctx, None, ts_event, None)
+                .unwrap();
+        assert_eq!(filtered, 0);
+        let mut fills = CollectedFillReports::default();
+
+        let untimestamped = collect_older_open_order_fills(
+            &[trade],
+            reports.iter().collect(),
+            &ctx.admission_context(&instruments),
+            &ctx.settlement,
+            cutoff,
+            ts_event,
+            &mut fills,
+        )
+        .unwrap();
+
+        assert_eq!(fills.reports.len(), expected_fills);
+        assert_eq!(untimestamped, 0);
+
+        if let Some(fill) = fills.reports.first() {
+            assert_eq!(fill.venue_order_id, reports[0].venue_order_id);
+            assert_eq!(fill.trade_id, TradeId::from("trade-0xabcdef1234"));
+            assert_eq!(fill.last_qty, Quantity::from("25.000000"));
+            assert_eq!(fill.ts_event, ts_event);
+        }
+    }
+
+    #[rstest]
+    #[case::partial("0.200000", "valid", None)]
+    #[case::minimum_fill("0.000001", "valid", None)]
+    #[case::unrepresentable_fill("0.0000001", "valid", Some("cannot be represented exactly"))]
+    #[case::missing_instrument("0.200000", "missing", Some("has no loaded Polymarket instrument"))]
+    #[case::wrong_instrument("0.200000", "mismatched", Some("not requested instrument"))]
+    fn test_target_report_preserves_fractional_fills_of_integer_orders(
+        #[case] filled_quantity: &str,
+        #[case] instrument_state: &str,
+        #[case] expected_error: Option<&str>,
+    ) {
+        use nautilus_model::orders::{builder::OrderTestBuilder, stubs::TestOrderEventStubs};
+
+        let instrument = test_instrument();
+
+        let instruments = if instrument_state == "missing" {
+            AtomicMap::default()
+        } else {
+            test_instruments()
+        };
+
+        let ctx = test_fill_context();
+        let venue_order_id = VenueOrderId::from("V-PARTIAL");
+        let filled_quantity = Quantity::from(filled_quantity);
+        let mut cached = OrderTestBuilder::new(OrderType::Limit)
+            .instrument_id(instrument.id())
+            .side(OrderSide::Buy)
+            .price(Price::from("0.500"))
+            .quantity(Quantity::from("5"))
+            .build();
+        cached
+            .apply(TestOrderEventStubs::submitted(&cached, ctx.account_id))
+            .unwrap();
+        cached
+            .apply(TestOrderEventStubs::accepted(
+                &cached,
+                ctx.account_id,
+                venue_order_id,
+            ))
+            .unwrap();
+        let fill = TestOrderEventStubs::filled(
+            &cached,
+            &instrument,
+            None,
+            None,
+            Some(Price::from("0.500")),
+            Some(filled_quantity),
+            None,
+            None,
+            None,
+            Some(ctx.account_id),
+        );
+        cached.apply(fill).unwrap();
+        assert_eq!(cached.quantity().precision, 0);
+        let before = serde_json::to_value(&cached).unwrap();
+        let mut provider = open_order();
+        provider.id = venue_order_id.to_string();
+        provider.market = Ustr::from(TEST_CONDITION_ID);
+        provider.asset_id = Ustr::from(TEST_TOKEN_ID);
+        provider.outcome = crate::common::enums::PolymarketOutcome::yes();
+        provider.maker_address = TEST_USER_ADDRESS.to_string();
+        provider.owner = TEST_API_KEY.to_string();
+        provider.side = PolymarketOrderSide::Buy;
+        provider.status = crate::common::enums::PolymarketOrderStatus::Live;
+        provider.order_type = crate::common::enums::PolymarketOrderType::GTC;
+        provider.expiration = Some("0".to_string());
+        provider.original_size = dec!(5);
+        provider.price = dec!(0.5);
+        provider.size_matched = filled_quantity.as_decimal();
+
+        let result = build_target_order_report(
+            &provider,
+            &instruments,
+            &ctx,
+            TargetOrderReportScope::new(
+                if instrument_state == "mismatched" {
+                    InstrumentId::from("OTHER.POLYMARKET")
+                } else {
+                    instrument.id()
+                },
+                venue_order_id,
+                Some(cached.client_order_id()),
+                Some(&cached),
+                None,
+            ),
+            UnixNanos::from(123_000_000_000_u64),
+        );
+
+        if let Some(expected_error) = expected_error {
+            let error = result.unwrap_err().to_string();
+            assert!(error.contains(expected_error), "unexpected error: {error}");
+        } else {
+            let report = result.unwrap();
+            assert_eq!(report.order_status, OrderStatus::PartiallyFilled);
+            assert_eq!(report.quantity, Quantity::from("5"));
+            assert_eq!(report.filled_qty, filled_quantity);
+        }
+
+        assert_eq!(serde_json::to_value(&cached).unwrap(), before);
+    }
+
     fn data_api_positions() -> Vec<DataApiPosition> {
         let page: crate::http::models::DataApiPage<DataApiPosition> = serde_json::from_str(
             include_str!("../../test_data/data_api_positions_response.json"),
@@ -2717,7 +3559,7 @@ mod tests {
             "../../test_data/decimal_precision_position.json"
         ))
         .unwrap();
-        let ts = UnixNanos::from(123_456_789u64);
+        let ts = UnixNanos::from(123_456_789_u64);
         let account_id = AccountId::from("POLYMARKET-001");
         let report =
             build_position_report_from_reportable_position(&position, account_id, ts).unwrap();
@@ -2751,7 +3593,7 @@ mod tests {
         let report = build_position_report_from_reportable_position(
             &positions[position_index],
             AccountId::from("POLYMARKET-001"),
-            UnixNanos::from(1_000_000_000u64),
+            UnixNanos::from(1_000_000_000_u64),
         )
         .expect("fixture position is reportable");
 
@@ -2769,7 +3611,7 @@ mod tests {
         let report = build_position_report_from_reportable_position(
             &position,
             AccountId::from("POLYMARKET-001"),
-            UnixNanos::from(1_000_000_000u64),
+            UnixNanos::from(1_000_000_000_u64),
         )
         .expect("fixture position is reportable");
 
@@ -2927,7 +3769,6 @@ mod tests {
 
         let mut cache = Cache::default();
         cache.add_instrument(instrument.clone()).unwrap();
-
         for instrument_close in [
             close(settled_id, InstrumentCloseType::ContractExpired),
             close(
@@ -3101,6 +3942,95 @@ mod tests {
         .expect_err("owned open order with contradictory outcome must fail");
 
         assert!(error.to_string().contains("outcome"));
+    }
+
+    #[rstest]
+    #[case("1.130000")]
+    #[case("0.250000")]
+    #[case("2.750001")]
+    fn mass_status_preserves_fractional_fills_after_order_replay(#[case] matched: &str) {
+        use nautilus_execution::reconciliation::generate_reconciliation_order_snapshot_events;
+        use nautilus_model::{
+            events::order::spec::OrderUpdatedSpec,
+            orders::{
+                builder::OrderTestBuilder,
+                stubs::{OrderFilledTestBuilder, TestOrderEventStubs},
+            },
+        };
+
+        let instrument = test_instrument();
+        let ctx = test_fill_context();
+        let venue_id = VenueOrderId::from("V-1");
+        let price = Price::from("0.50");
+        let quantity = Quantity::from("39");
+        let filled = Quantity::from(matched);
+        let mut order = OrderTestBuilder::new(OrderType::Limit)
+            .instrument_id(instrument.id())
+            .side(OrderSide::Buy)
+            .price(price)
+            .quantity(quantity)
+            .build();
+        order
+            .apply(TestOrderEventStubs::submitted(&order, ctx.account_id))
+            .unwrap();
+        // The adapter can attach the signed venue ID before the venue acknowledges it.
+        let updated = OrderUpdatedSpec::builder()
+            .trader_id(order.trader_id())
+            .strategy_id(order.strategy_id())
+            .instrument_id(instrument.id())
+            .client_order_id(order.client_order_id())
+            .account_id(ctx.account_id)
+            .venue_order_id(venue_id)
+            .quantity(quantity)
+            .price(price)
+            .build();
+        order.apply(OrderEventAny::Updated(updated)).unwrap();
+        order
+            .apply(TestOrderEventStubs::accepted(
+                &order,
+                ctx.account_id,
+                venue_id,
+            ))
+            .unwrap();
+        let fill = OrderFilledTestBuilder::new(&order, &instrument)
+            .last_px(price)
+            .last_qty(filled)
+            .liquidity_side(LiquiditySide::Maker)
+            .build();
+        order.apply(fill).unwrap();
+        let restored =
+            OrderAny::from_events(order.events().into_iter().cloned().collect()).unwrap();
+
+        let row = PolymarketOpenOrder {
+            id: venue_id.to_string(),
+            market: Ustr::from(TEST_CONDITION_ID),
+            asset_id: Ustr::from(TEST_TOKEN_ID),
+            original_size: quantity.as_decimal(),
+            price: price.as_decimal(),
+            size_matched: matched.parse().unwrap(),
+            ..unmapped_open_order()
+        };
+
+        let now = ctx.clock.get_time_ns();
+        let (mut reports, _) =
+            build_order_reports_from_orders(&[row], &test_instruments(), &ctx, None, now, None)
+                .unwrap();
+        assert_eq!(reports[0].filled_qty, filled);
+        cap_order_reports_to_confirmed_fills(&mut reports, &[], &ctx.settlement, [&restored], true)
+            .unwrap();
+        let report = &reports[0];
+        let events = generate_reconciliation_order_snapshot_events(
+            &restored,
+            report,
+            Some(&instrument),
+            now,
+        );
+        assert!(
+            events.is_empty(),
+            "filled_qty={}, events={events:?}",
+            report.filled_qty
+        );
+        assert_eq!(report.filled_qty, filled);
     }
 
     #[rstest]
@@ -3703,6 +4633,7 @@ mod tests {
     #[rstest]
     fn order_report_backs_fill_without_a_cached_order() {
         let fill = window_fill("V-OPEN", OrderSide::Buy, dec!(1), dec!(0.5), 10);
+
         let order = OrderStatusReport::new(
             fill.account_id,
             fill.instrument_id,
@@ -3908,6 +4839,7 @@ mod tests {
             window_fill("V-3", OrderSide::Buy, dec!(1), dec!(0.5), 30),
             window_fill("V-4", OrderSide::Buy, dec!(1), dec!(0.5), 40),
         ];
+
         let discards = FillBuildDiscards {
             in_scope_historical: 1,
             unowned_maker_trades: 1,

@@ -20,7 +20,7 @@
     reason = "errors documented on underlying Rust methods"
 )]
 
-use nautilus_core::python::to_pyvalue_err;
+use nautilus_core::{python::to_pyvalue_err, register_pyo3_constants};
 use pyo3::{PyErr, prelude::*};
 
 pub mod account;
@@ -43,10 +43,14 @@ pub mod defi;
 use crate::{
     data::{
         CustomDataTrait, ensure_py_extractor_registered, ensure_rust_extractor_registered,
-        get_rust_extractor, greeks::YieldCurve,
+        get_rust_extractor,
+        greeks::{GreeksData, PortfolioGreeks, YieldCurve},
     },
     identifiers::{InstrumentIdError, OptionSeriesIdError},
-    types::CurrencyLookupError,
+    types::{
+        CurrencyLookupError,
+        fixed::{FIXED_PRECISION, FIXED_SCALAR, HIGH_PRECISION_MODE, PRECISION_BYTES},
+    },
 };
 
 /// Converts an instrument ID validation failure to a Python `ValueError`.
@@ -86,17 +90,29 @@ pub fn currency_lookup_error_to_pyvalue_err(e: CurrencyLookupError) -> PyErr {
 /// Returns an error if registering any module components fails.
 #[pymodule]
 pub fn model(_: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
+    let _result = ensure_rust_extractor_registered::<GreeksData>();
+    let _result = ensure_rust_extractor_registered::<PortfolioGreeks>();
     let _result = ensure_rust_extractor_registered::<YieldCurve>();
-    let type_name = YieldCurve::type_name_static();
-    if let Some(extractor) = get_rust_extractor(type_name) {
-        let _result = ensure_py_extractor_registered(type_name, extractor);
+
+    for type_name in [
+        GreeksData::type_name_static(),
+        PortfolioGreeks::type_name_static(),
+        YieldCurve::type_name_static(),
+    ] {
+        if let Some(extractor) = get_rust_extractor(type_name) {
+            let _result = ensure_py_extractor_registered(type_name, extractor);
+        }
     }
 
     // Types
-    m.add("HIGH_PRECISION", crate::types::fixed::HIGH_PRECISION_MODE)?;
-    m.add("FIXED_SCALAR", crate::types::fixed::FIXED_SCALAR)?;
-    m.add("FIXED_PRECISION", crate::types::fixed::FIXED_PRECISION)?;
-    m.add("PRECISION_BYTES", crate::types::fixed::PRECISION_BYTES)?;
+    register_pyo3_constants!(
+        "nautilus_trader.model",
+        m,
+        HIGH_PRECISION = HIGH_PRECISION_MODE,
+        FIXED_SCALAR,
+        FIXED_PRECISION,
+        PRECISION_BYTES,
+    );
     m.add_class::<crate::types::currency::Currency>()?;
     m.add_class::<crate::types::money::Money>()?;
     m.add_class::<crate::types::price::Price>()?;
@@ -126,6 +142,7 @@ pub fn model(_: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
             )?,
         )?;
     }
+
     m.add_class::<crate::data::DataType>()?;
     m.add_class::<crate::data::CustomData>()?;
     m.add_function(pyo3::wrap_pyfunction!(
@@ -146,8 +163,8 @@ pub fn model(_: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<crate::data::bet::Bet>()?;
     m.add_class::<crate::data::bet::BetPosition>()?;
     m.add_class::<crate::data::order::BookOrder>()?;
-    m.add_class::<crate::data::prices::MarkPriceUpdate>()?;
-    m.add_class::<crate::data::prices::IndexPriceUpdate>()?;
+    m.add_class::<crate::data::mark::MarkPriceUpdate>()?;
+    m.add_class::<crate::data::index::IndexPriceUpdate>()?;
     m.add_class::<crate::data::delta::OrderBookDelta>()?;
     m.add_class::<crate::data::deltas::OrderBookDeltas>()?;
     m.add_class::<crate::data::depth::OrderBookDepth>()?;
@@ -195,6 +212,7 @@ pub fn model(_: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<crate::enums::ContingencyType>()?;
     m.add_class::<crate::enums::ContinuousFutureAdjustmentType>()?;
     m.add_class::<crate::enums::CurrencyType>()?;
+    m.add_class::<crate::enums::ExerciseStyle>()?;
     m.add_class::<crate::enums::GreeksConvention>()?;
     m.add_class::<crate::enums::InstrumentClass>()?;
     m.add_class::<crate::enums::InstrumentCloseType>()?;
@@ -203,6 +221,7 @@ pub fn model(_: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<crate::enums::MarketStatusAction>()?;
     m.add_class::<crate::enums::OmsType>()?;
     m.add_class::<crate::enums::OptionKind>()?;
+    m.add_class::<crate::enums::OptionPremiumStyle>()?;
     m.add_class::<crate::enums::OptionSideFilter>()?;
     m.add_class::<crate::enums::OtoTriggerMode>()?;
     m.add_class::<crate::enums::OrderSide>()?;
@@ -212,6 +231,7 @@ pub fn model(_: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<crate::enums::PositionSide>()?;
     m.add_class::<crate::enums::PriceType>()?;
     m.add_class::<crate::enums::RecordFlag>()?;
+    m.add_class::<crate::enums::SettlementType>()?;
     m.add_class::<crate::enums::TimeInForce>()?;
     m.add_class::<crate::enums::TradingState>()?;
     m.add_class::<crate::enums::TrailingOffsetType>()?;
@@ -266,6 +286,7 @@ pub fn model(_: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     // Instruments
     m.add_class::<instruments::tick_scheme::PyFixedTickScheme>()?;
     m.add_class::<instruments::tick_scheme::PyTieredTickScheme>()?;
+    m.add_class::<instruments::tick_scheme::PySignificantFiguresTickScheme>()?;
     m.add_function(wrap_pyfunction!(
         instruments::tick_scheme::py_register_tick_scheme,
         m
@@ -324,8 +345,10 @@ pub fn model(_: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<crate::events::OrderUpdated>()?;
     m.add_class::<crate::events::OrderPendingUpdate>()?;
     m.add_class::<crate::events::OrderPendingCancel>()?;
+    m.add_class::<crate::events::OrderModifyDenied>()?;
     m.add_class::<crate::events::OrderModifyRejected>()?;
     m.add_class::<crate::events::OrderAccepted>()?;
+    m.add_class::<crate::events::OrderCancelDenied>()?;
     m.add_class::<crate::events::OrderCancelRejected>()?;
     m.add_class::<crate::events::OrderCanceled>()?;
     m.add_class::<crate::events::OrderExpired>()?;
@@ -372,6 +395,7 @@ pub fn model(_: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
         crate::python::data::bet::py_inverse_probability_to_bet,
         m
     )?)?;
+
     // DeFi
     #[cfg(feature = "defi")]
     {
@@ -401,6 +425,7 @@ pub fn model(_: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
         m.add_class::<crate::defi::pool_analysis::snapshot::PoolState>()?;
         m.add_class::<crate::defi::tick_map::tick::PoolTick>()?;
     }
+
     Ok(())
 }
 

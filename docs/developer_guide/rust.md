@@ -16,7 +16,7 @@ cannot check.
 | Formatting and imports.    | `rustfmt.toml`.                                    |
 | Workspace lints.           | `Cargo.toml` and `clippy.toml`.                    |
 | Cargo layout.              | `.pre-commit-hooks/check_cargo_conventions.sh`.    |
-| Rust layout.               | `.pre-commit-hooks/check_formatting_rs.sh`.        |
+| Rust layout.               | `scripts/check-rust-formatting.bash`.              |
 | Nautilus type conventions. | `.pre-commit-hooks/check_nautilus_conventions.sh`. |
 | Async boundaries.          | `.pre-commit-hooks/check_tokio_usage.sh`.          |
 | DST boundaries.            | `.pre-commit-hooks/check_dst_conventions.sh`.      |
@@ -71,6 +71,17 @@ allowance flags from the same generator.
 `make clippy-strict-audit` uses `--force-warn` to report candidate lints even at deliberately allowed
 sites; findings do not fail that audit.
 
+### All-targets checks in pre-flight
+
+`make pre-flight` runs `check-all-targets` for the host with HyperSync and SBE enabled. On Linux,
+`check-all-targets-macos` also checks macOS ARM64 with Python 3.13 when `MACOS_SDKROOT` is set.
+The cross-check keeps its Cargo cache under `$(TARGET_DIR)/macos`.
+
+To enable the check on Linux, install Clang and `llvm-ar`, and make both available on `PATH`.
+Install the Rust target with `rustup target add aarch64-apple-darwin` from the repository root.
+Set `MACOS_SDKROOT` to the absolute path to your macOS SDK when running `make pre-flight` or
+`make check-all-targets-macos`. On Linux, pre-flight reports a skip when `MACOS_SDKROOT` is unset.
+
 ## Module layout
 
 Arrange each hand-written module so its primary behavior appears before its supporting
@@ -78,18 +89,19 @@ implementation details.
 
 ### Module roots and declarations
 
-Preserve the surrounding module-root style when adding child modules. In each contiguous
-declaration block in a `mod.rs` file, order out-of-line module declarations by these sections:
+Preserve the surrounding module-root style when adding child modules.
+
+In each contiguous declaration block in a hand-written Rust file, order top-level out-of-line module
+declarations by these sections:
 
 1. `#[macro_use]` modules.
-1. Public modules.
-1. Restricted modules such as `pub(crate)`.
-1. Non-test `#[cfg(...)]`-gated modules.
-1. Private modules.
+1. Unconditional modules: public, restricted (such as `pub(crate)`), then private.
+1. Non-test `#[cfg(...)]`-gated modules: public, restricted, then private.
 1. Test-only modules.
 
-Alphabetize declarations within each section and leave one blank line between sections. The
-formatting hook enforces this order in `mod.rs` files.
+Alphabetize declarations in each visibility group, the `#[macro_use]` section, and the test-only section.
+Leave one blank line between groups and sections. The formatting hook enforces this order in all
+hand-written Rust files, including `lib.rs` and `mod.rs`.
 
 Use the narrowest visibility that serves the caller. The workspace denies unreachable `pub` items.
 
@@ -249,24 +261,19 @@ Keep comments and attributes attached to their statement when inserting a separa
 `rustfmt::skip` regions. Apply the multiline statement rules around changed code. Leave unrelated code alone.
 Add only blank lines that `rustfmt` preserves.
 
-The formatting hook:
+The formatting hook checks control-flow spacing, spacing above `spawn`, `spawn_local`, and
+`spawn_blocking` calls, and module order throughout each Rust file it receives. It skips macro bodies
+and files under `generated` directories. The hook reports violations by path and line number without
+modifying files.
 
-- Checks existing control-flow, spawn, and module-ordering rules at changed boundaries.
-- Compares staged and unstaged changes against `HEAD`, or against the merge base with `CHANGED_BASE_SHA` when set.
-- Checks all tracked Rust files under `crates`, `examples`, and `docs` when the configured base cannot be resolved.
-- Reads complete changed files for context and includes lines used by exemption checks when selecting diagnostics.
-- Does not modify files.
-
-`make pre-commit` checks committed, staged, and unstaged Rust changes against the merge base with the
-local `origin/develop` ref, then runs prek if formatting passes. Set `CHANGED_BASE_SHA` to select
-another base. The default applies only to this formatting check. Commit-time hooks and direct
-`prek run --all-files` compare against `HEAD` unless `CHANGED_BASE_SHA` is set.
+At commit time, the hook checks staged Rust files. Run `prek run check-rust-formatting --all-files`
+to check all Rust files in the hook's scope. `make pre-commit` runs this check as part of the full
+pre-commit suite.
 
 These remain review conventions:
 
 - Multiline statement spacing.
 - Construction spacing.
-- `spawn_local` and `spawn_blocking` spacing.
 
 Keep changed code readable for a human reader. If those separators still leave a dense block hard to follow,
 add more blank lines.
@@ -433,7 +440,8 @@ profile.
   WebSocket internals at `DEBUG`.
 - Log a warning or error when an unexpected, user-actionable, or data-loss condition is handled
   locally. Do not log an error that continues to propagate through `?` or `anyhow::bail!`.
-- Leave a blank line above a log call unless it is the first line of the function.
+- Use a blank line before a logging section when it marks a distinct step. Group related log calls
+  and keep diagnostics next to the code they describe.
 - Do not write to stdout or stderr or terminate the process from production library code. Binaries,
   examples, benches, tests, adapters, the CLI, and testkit may control their process when that is
   part of their role.
@@ -677,15 +685,15 @@ fallible conditions, panic conditions, safety obligations, and non-obvious input
 
 ### Rustdoc sections
 
-Use Title Case for Rustdoc section headings:
+Use Title Case for Rustdoc section headings. Keep these sections in order when present.
 
-- `# Examples`
-- `# Errors`
-- `# Panics`
-- `# Safety`
-- `# Notes`
-- `# Thread Safety`
-- `# Feature Flags`
+1. `# Errors`
+1. `# Panics`
+1. `# Safety`
+1. `# Examples`
+
+The documentation hook checks the relative order of these sections.
+Other headings such as `# Notes`, `# Thread Safety`, and `# Feature Flags` can appear where they fit.
 
 Start `# Errors` descriptions with `Returns an error if`, or ``Returns `None` if`` for an `Option`
 return. Start `# Panics` descriptions with `Panics if`. Describe the failure conditions without
@@ -810,6 +818,8 @@ Every Python-exposed type and function needs the matching `pyo3-stub-gen` annota
 - Add `pyo3-stub-gen` as an optional dependency and include it in the `python` feature.
 
 ### Generated Python artifacts
+
+See [Python Stub Generation](spec_python_stubs.md) for the generator requirements.
 
 The Python surface commits generated `.pyi` files under `python/nautilus_trader/` and generated
 wrapper doc comments under `crates/**/src/python/`. Regenerate both with:

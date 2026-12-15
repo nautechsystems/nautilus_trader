@@ -90,11 +90,13 @@ pub fn cash_account_state_multi() -> AccountState {
         Money::from("0 BTC"),
         Money::from("10 BTC"),
     );
+
     let eth_account_balance = AccountBalance::new(
         Money::from("20 ETH"),
         Money::from("0 ETH"),
         Money::from("20 ETH"),
     );
+
     AccountState::new(
         account_id(),
         AccountType::Cash,
@@ -115,11 +117,13 @@ pub fn cash_account_state_multi_changed_btc() -> AccountState {
         Money::from("0.5 BTC"),
         Money::from("8.5 BTC"),
     );
+
     let eth_account_balance = AccountBalance::new(
         Money::from("20 ETH"),
         Money::from("0 ETH"),
         Money::from("20 ETH"),
     );
+
     AccountState::new(
         account_id(),
         AccountType::Cash,
@@ -193,11 +197,13 @@ pub fn wallet_account_state() -> AccountState {
         Money::from("0 ETH"),
         Money::from("10 ETH"),
     );
+
     let usdc_account_balance = AccountBalance::new(
         Money::from("25000 USDC"),
         Money::from("0 USDC"),
         Money::from("25000 USDC"),
     );
+
     AccountState::new(
         account_id(),
         AccountType::Wallet,
@@ -218,11 +224,13 @@ pub fn wallet_account_state_changed() -> AccountState {
         Money::from("0 ETH"),
         Money::from("9.5 ETH"),
     );
+
     let usdc_account_balance = AccountBalance::new(
         Money::from("30000 USDC"),
         Money::from("0 USDC"),
         Money::from("30000 USDC"),
     );
+
     AccountState::new(
         account_id(),
         AccountType::Wallet,

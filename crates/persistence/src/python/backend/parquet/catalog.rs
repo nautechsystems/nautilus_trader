@@ -105,17 +105,20 @@ fn query_parquet_data<T>(
 where
     T: DecodeTypedFromRecordBatch + HasCatalogDataType + HasTsInit + Send,
 {
+    let start = start.map(UnixNanos::from);
+    let end = end.map(UnixNanos::from);
     py.detach(move || {
-        catalog.query::<T>(
-            identifiers,
-            start.map(UnixNanos::from),
-            end.map(UnixNanos::from),
-            where_clause,
-            files,
-            optimize_file_loading,
-        )
+        catalog
+            .query::<T>()
+            .maybe_identifiers(identifiers)
+            .maybe_start(start)
+            .maybe_end(end)
+            .maybe_where_clause(where_clause)
+            .maybe_files(files)
+            .optimize_file_loading(optimize_file_loading)
+            .execute()
     })
-    .map_err(|e| PyIOError::new_err(format!("{error_context}: {e}")))
+    .map_err(|e| PyIOError::new_err(format!("{error_context}: {e:#}")))
 }
 
 fn reject_parquet_as_of(as_of: Option<&Bound<'_, PyAny>>) -> PyResult<()> {
@@ -127,15 +130,15 @@ fn reject_parquet_as_of(as_of: Option<&Bound<'_, PyAny>>) -> PyResult<()> {
 }
 
 /// A catalog for writing data to Parquet files.
-#[pyclass(name = "ParquetDataCatalog", module = "nautilus_trader.persistence")]
 #[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.persistence")]
+#[pyclass(name = "ParquetDataCatalog", module = "nautilus_trader.persistence")]
 pub struct PyParquetDataCatalog {
     inner: ParquetDataCatalog,
     mutation_lock: Mutex<()>,
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl PyParquetDataCatalog {
     /// Create a new `ParquetCatalog` with the given base path and optional parameters.
     ///
@@ -168,17 +171,17 @@ impl PyParquetDataCatalog {
         // Convert HashMap to AHashMap for internal use
         let storage_options = storage_options.map(|m| m.into_iter().collect());
 
-        let inner = ParquetDataCatalog::from_uri(
-            base_path,
-            storage_options,
-            batch_size,
-            compression,
-            max_row_group_size,
-        )
-        .map_err(|e| match e.downcast::<ConfigError>() {
-            Ok(e) => config_error_to_pyvalue_err(e),
-            Err(e) => PyIOError::new_err(format!("Failed to create ParquetDataCatalog: {e}")),
-        })?;
+        let inner = ParquetDataCatalog::builder()
+            .uri(base_path)
+            .maybe_storage_options(storage_options)
+            .maybe_batch_size(batch_size)
+            .maybe_compression(compression)
+            .maybe_max_row_group_size(max_row_group_size)
+            .build()
+            .map_err(|e| match e.downcast::<ConfigError>() {
+                Ok(e) => config_error_to_pyvalue_err(e),
+                Err(e) => PyIOError::new_err(format!("Failed to create ParquetDataCatalog: {e}")),
+            })?;
 
         Ok(Self {
             inner,
@@ -195,7 +198,10 @@ impl PyParquetDataCatalog {
         dry_run: bool,
     ) -> PyResult<usize> {
         let storage_options = storage_options.map(|m| m.into_iter().collect());
-        let source = ParquetDataCatalog::from_uri(parquet_path, storage_options, None, None, None)
+        let source = ParquetDataCatalog::builder()
+            .uri(parquet_path)
+            .maybe_storage_options(storage_options)
+            .build()
             .map_err(to_pyio_err)?;
         let py = slf.py();
         if dry_run {
@@ -215,68 +221,6 @@ impl PyParquetDataCatalog {
                 .map(|report| report.migrated_rows)
         })
         .map_err(to_pyio_err)
-    }
-
-    /// Write quote tick data to Parquet files.
-    ///
-    /// # Parameters
-    ///
-    /// - `data`: Vector of quote ticks to write
-    /// - `start`: Optional start timestamp override (nanoseconds since Unix epoch)
-    /// - `end`: Optional end timestamp override (nanoseconds since Unix epoch)
-    ///
-    /// # Returns
-    ///
-    /// Returns the path of the created file as a string.
-    #[pyo3(signature = (data, start=None, end=None, skip_disjoint_check=false))]
-    pub fn write_quote_ticks(
-        &self,
-        py: Python<'_>,
-        data: Vec<QuoteTick>,
-        start: Option<u64>,
-        end: Option<u64>,
-        skip_disjoint_check: bool,
-    ) -> PyResult<String> {
-        write_parquet_data(
-            py,
-            self,
-            data,
-            start,
-            end,
-            skip_disjoint_check,
-            "quote ticks",
-        )
-    }
-
-    /// Write trade tick data to Parquet files.
-    ///
-    /// # Parameters
-    ///
-    /// - `data`: Vector of trade ticks to write
-    /// - `start`: Optional start timestamp override (nanoseconds since Unix epoch)
-    /// - `end`: Optional end timestamp override (nanoseconds since Unix epoch)
-    ///
-    /// # Returns
-    ///
-    /// Returns the path of the created file as a string.
-    #[pyo3(signature = (data, start=None, end=None, skip_disjoint_check=false))]
-    pub fn write_trade_ticks(
-        &self,
-        py: Python<'_>,
-        data: Vec<TradeTick>,
-        start: Option<u64>,
-        end: Option<u64>,
-        skip_disjoint_check: bool,
-    ) -> PyResult<String> {
-        write_parquet_data(
-            py,
-            self,
-            data,
-            start,
-            end,
-            skip_disjoint_check,
-            "trade ticks",
-        )
     }
 
     /// Write order book delta data to Parquet files.
@@ -310,29 +254,6 @@ impl PyParquetDataCatalog {
         )
     }
 
-    /// Write bar data to Parquet files.
-    ///
-    /// # Parameters
-    ///
-    /// - `data`: Vector of bars to write
-    /// - `start`: Optional start timestamp override (nanoseconds since Unix epoch)
-    /// - `end`: Optional end timestamp override (nanoseconds since Unix epoch)
-    ///
-    /// # Returns
-    ///
-    /// Returns the path of the created file as a string.
-    #[pyo3(signature = (data, start=None, end=None, skip_disjoint_check=false))]
-    pub fn write_bars(
-        &self,
-        py: Python<'_>,
-        data: Vec<Bar>,
-        start: Option<u64>,
-        end: Option<u64>,
-        skip_disjoint_check: bool,
-    ) -> PyResult<String> {
-        write_parquet_data(py, self, data, start, end, skip_disjoint_check, "bars")
-    }
-
     /// Write order book depth data to Parquet files.
     ///
     /// # Parameters
@@ -362,6 +283,75 @@ impl PyParquetDataCatalog {
             skip_disjoint_check,
             "order book depths",
         )
+    }
+
+    /// Write quote data to Parquet files.
+    ///
+    /// # Parameters
+    ///
+    /// - `data`: Vector of quotes to write
+    /// - `start`: Optional start timestamp override (nanoseconds since Unix epoch)
+    /// - `end`: Optional end timestamp override (nanoseconds since Unix epoch)
+    ///
+    /// # Returns
+    ///
+    /// Returns the path of the created file as a string.
+    #[pyo3(signature = (data, start=None, end=None, skip_disjoint_check=false))]
+    pub fn write_quotes(
+        &self,
+        py: Python<'_>,
+        data: Vec<QuoteTick>,
+        start: Option<u64>,
+        end: Option<u64>,
+        skip_disjoint_check: bool,
+    ) -> PyResult<String> {
+        write_parquet_data(py, self, data, start, end, skip_disjoint_check, "quotes")
+    }
+
+    /// Write trade data to Parquet files.
+    ///
+    /// # Parameters
+    ///
+    /// - `data`: Vector of trades to write
+    /// - `start`: Optional start timestamp override (nanoseconds since Unix epoch)
+    /// - `end`: Optional end timestamp override (nanoseconds since Unix epoch)
+    ///
+    /// # Returns
+    ///
+    /// Returns the path of the created file as a string.
+    #[pyo3(signature = (data, start=None, end=None, skip_disjoint_check=false))]
+    pub fn write_trades(
+        &self,
+        py: Python<'_>,
+        data: Vec<TradeTick>,
+        start: Option<u64>,
+        end: Option<u64>,
+        skip_disjoint_check: bool,
+    ) -> PyResult<String> {
+        write_parquet_data(py, self, data, start, end, skip_disjoint_check, "trades")
+    }
+
+    /// Write bar data to Parquet files.
+    ///
+    /// # Parameters
+    ///
+    /// - `data`: Vector of bars to write
+    /// - `start`: Optional start timestamp override (nanoseconds since Unix epoch)
+    /// - `end`: Optional end timestamp override (nanoseconds since Unix epoch)
+    ///
+    /// # Returns
+    ///
+    /// Returns the path of the created file as a string.
+    #[pyo3(signature = (data, start=None, end=None, skip_disjoint_check=false))]
+    pub fn write_bars(
+        &self,
+        py: Python<'_>,
+        data: Vec<Bar>,
+        start: Option<u64>,
+        end: Option<u64>,
+        skip_disjoint_check: bool,
+    ) -> PyResult<String> {
+        write_parquet_data(py, self, data, start, end, skip_disjoint_check, "bars")
     }
 
     /// Write mark price update data to Parquet files.
@@ -423,6 +413,37 @@ impl PyParquetDataCatalog {
             end,
             skip_disjoint_check,
             "index price updates",
+        )
+    }
+
+    /// Write funding rate update data to Parquet files.
+    ///
+    /// # Parameters
+    ///
+    /// - `data`: Vector of funding rate updates to write
+    /// - `start`: Optional start timestamp override (nanoseconds since Unix epoch)
+    /// - `end`: Optional end timestamp override (nanoseconds since Unix epoch)
+    ///
+    /// # Returns
+    ///
+    /// Returns the path of the created file as a string.
+    #[pyo3(signature = (data, start=None, end=None, skip_disjoint_check=false))]
+    pub fn write_funding_rate_updates(
+        &self,
+        py: Python<'_>,
+        data: Vec<FundingRateUpdate>,
+        start: Option<u64>,
+        end: Option<u64>,
+        skip_disjoint_check: bool,
+    ) -> PyResult<String> {
+        write_parquet_data(
+            py,
+            self,
+            data,
+            start,
+            end,
+            skip_disjoint_check,
+            "funding rate updates",
         )
     }
 
@@ -574,7 +595,7 @@ impl PyParquetDataCatalog {
                     instrument_type.as_ref(),
                 )
             })
-            .map_err(|e| PyIOError::new_err(format!("Failed to query instruments: {e}")))?;
+            .map_err(|e| PyIOError::new_err(format!("Failed to query instruments: {e:#}")))?;
 
         rust_instruments
             .into_iter()
@@ -612,7 +633,7 @@ impl PyParquetDataCatalog {
                     instrument_type.as_ref(),
                 )
             })
-            .map_err(|e| PyIOError::new_err(format!("Failed query instruments: {e}")))?;
+            .map_err(|e| PyIOError::new_err(format!("Failed query instruments: {e:#}")))?;
 
         let batch = encode_instruments(&instruments)
             .map_err(|e| PyIOError::new_err(format!("Failed encode instruments: {e}")))?;
@@ -650,7 +671,7 @@ impl PyParquetDataCatalog {
                     instrument_type.as_ref(),
                 )
             })
-            .map_err(|e| PyIOError::new_err(format!("Failed query instruments: {e}")))?;
+            .map_err(|e| PyIOError::new_err(format!("Failed query instruments: {e:#}")))?;
 
         let batch = encode_instruments(&instruments)
             .map_err(|e| PyIOError::new_err(format!("Failed encode instruments: {e}")))?;
@@ -715,7 +736,7 @@ impl PyParquetDataCatalog {
                 deduplicate,
             )
         })
-        .map_err(|e| PyIOError::new_err(format!("Failed to consolidate catalog: {e}")))
+        .map_err(|e| PyIOError::new_err(format!("Failed to consolidate catalog: {e:#}")))
     }
 
     /// Consolidate data files for a specific data type within the specified time range.
@@ -754,7 +775,7 @@ impl PyParquetDataCatalog {
                 deduplicate,
             )
         })
-        .map_err(|e| PyIOError::new_err(format!("Failed to consolidate data: {e}")))
+        .map_err(|e| PyIOError::new_err(format!("Failed to consolidate data: {e:#}")))
     }
 
     /// Consolidate all data files in the catalog by splitting them into fixed time periods.
@@ -790,7 +811,7 @@ impl PyParquetDataCatalog {
                 ensure_contiguous_files,
             )
             .map_err(|e| {
-                PyIOError::new_err(format!("Failed to consolidate catalog by period: {e}"))
+                PyIOError::new_err(format!("Failed to consolidate catalog by period: {e:#}"))
             })
     }
 
@@ -845,13 +866,14 @@ impl PyParquetDataCatalog {
             py.detach(consolidate)
         };
 
-        result.map_err(|e| PyIOError::new_err(format!("Failed to consolidate data by period: {e}")))
+        result
+            .map_err(|e| PyIOError::new_err(format!("Failed to consolidate data by period: {e:#}")))
     }
 
     /// Reset all catalog file names to their canonical form.
     pub fn reset_all_file_names(&self, py: Python<'_>) -> PyResult<()> {
         self.mutate(py, || self.inner.reset_all_file_names())
-            .map_err(|e| PyIOError::new_err(format!("Failed to reset catalog file names: {e}")))
+            .map_err(|e| PyIOError::new_err(format!("Failed to reset catalog file names: {e:#}")))
     }
 
     /// Reset data file names for a specific data class to their canonical form.
@@ -873,7 +895,7 @@ impl PyParquetDataCatalog {
             self.inner
                 .reset_data_file_names(&data_type, identifier.as_deref())
         })
-        .map_err(|e| PyIOError::new_err(format!("Failed to reset data file names: {e}")))
+        .map_err(|e| PyIOError::new_err(format!("Failed to reset data file names: {e:#}")))
     }
 
     /// Delete data within a specified time range across the entire catalog.
@@ -904,7 +926,7 @@ impl PyParquetDataCatalog {
 
         self.inner
             .delete_catalog_range(start_nanos, end_nanos)
-            .map_err(|e| PyIOError::new_err(format!("Failed to delete catalog range: {e}")))
+            .map_err(|e| PyIOError::new_err(format!("Failed to delete catalog range: {e:#}")))
     }
 
     /// Delete data within a specified time range for a specific data type and instrument.
@@ -956,7 +978,7 @@ impl PyParquetDataCatalog {
             py.detach(delete)
         };
 
-        result.map_err(|e| PyIOError::new_err(format!("Failed to delete data range: {e}")))
+        result.map_err(|e| PyIOError::new_err(format!("Failed to delete data range: {e:#}")))
     }
 
     /// Writes custom data to Parquet files.
@@ -1018,7 +1040,7 @@ impl PyParquetDataCatalog {
     ) -> PyResult<Vec<String>> {
         let data_type = data_type.into_inner();
         py.detach(|| self.inner.list_instruments(&data_type))
-            .map_err(|e| PyIOError::new_err(format!("Failed to list instruments: {e}")))
+            .map_err(|e| PyIOError::new_err(format!("Failed to list instruments: {e:#}")))
     }
 
     /// List all Parquet files in the catalog for a given data type and identifier.
@@ -1035,7 +1057,7 @@ impl PyParquetDataCatalog {
                 .make_path(prefix, Some(identifier))
                 .map_err(|e| PyIOError::new_err(format!("Failed to list parquet files: {e}")))?;
             py.detach(|| self.inner.list_parquet_files(&directory))
-                .map_err(|e| PyIOError::new_err(format!("Failed to list parquet files: {e}")))
+                .map_err(|e| PyIOError::new_err(format!("Failed to list parquet files: {e:#}")))
         };
         let mut files = Vec::new();
 
@@ -1077,7 +1099,7 @@ impl PyParquetDataCatalog {
             self.inner
                 .query_files(&data_type, identifiers, start_nanos, end_nanos)
         })
-        .map_err(|e| PyIOError::new_err(format!("Failed to query files list: {e}")))
+        .map_err(|e| PyIOError::new_err(format!("Failed to query files list: {e:#}")))
     }
 
     /// Query catalog metadata keyed by the first timestamp where each metadata is used.
@@ -1106,7 +1128,7 @@ impl PyParquetDataCatalog {
                         .with_where_clause(where_clause.map(str::to_string)),
                 )
             })
-            .map_err(|e| PyIOError::new_err(format!("Metadata query failed: {e}")))?;
+            .map_err(|e| PyIOError::new_err(format!("Metadata query failed: {e:#}")))?;
 
         catalog_metadata_to_pydict(py, metadata)
     }
@@ -1152,7 +1174,7 @@ impl PyParquetDataCatalog {
                     crate::common::arrow::data_to_arrow_batches(&data_type, data)
                 }
             })
-            .map_err(|e| PyIOError::new_err(format!("Query failed: {e}")))?;
+            .map_err(|e| PyIOError::new_err(format!("Query failed: {e:#}")))?;
 
         let schema = arrow_ipc_data_schema(&data_type, &batches, display)?;
         let batches = arrow_ipc_batches(&schema, batches)?;
@@ -1200,7 +1222,7 @@ impl PyParquetDataCatalog {
                     crate::common::arrow::data_to_arrow_batches(&data_type, data)
                 }
             })
-            .map_err(|e| PyIOError::new_err(format!("Query failed: {e}")))?;
+            .map_err(|e| PyIOError::new_err(format!("Query failed: {e:#}")))?;
 
         let schema = arrow_ipc_data_schema(&data_type, &batches, display)?;
         let batches = arrow_ipc_batches(&schema, batches)?;
@@ -1373,7 +1395,7 @@ impl PyParquetDataCatalog {
                 identifier.as_deref(),
             )
         })
-        .map_err(|e| PyIOError::new_err(format!("Failed to get missing intervals: {e}")))
+        .map_err(|e| PyIOError::new_err(format!("Failed to get missing intervals: {e:#}")))
     }
 
     /// Query the first timestamp for a specific data class and instrument.
@@ -1399,7 +1421,7 @@ impl PyParquetDataCatalog {
             self.inner
                 .query_first_timestamp(&data_type, identifier.as_deref())
         })
-        .map_err(|e| PyIOError::new_err(format!("Failed to query first timestamp: {e}")))
+        .map_err(|e| PyIOError::new_err(format!("Failed to query first timestamp: {e:#}")))
     }
 
     /// Query the last timestamp for a specific data class and instrument.
@@ -1425,7 +1447,7 @@ impl PyParquetDataCatalog {
             self.inner
                 .query_last_timestamp(&data_type, identifier.as_deref())
         })
-        .map_err(|e| PyIOError::new_err(format!("Failed to query last timestamp: {e}")))
+        .map_err(|e| PyIOError::new_err(format!("Failed to query last timestamp: {e:#}")))
     }
 
     /// Get time intervals covered by data for a specific data class and instrument.
@@ -1448,7 +1470,7 @@ impl PyParquetDataCatalog {
     ) -> PyResult<Vec<(u64, u64)>> {
         let data_type = data_type.into_inner();
         py.detach(|| self.inner.get_intervals(&data_type, identifier.as_deref()))
-            .map_err(|e| PyIOError::new_err(format!("Failed to get intervals: {e}")))
+            .map_err(|e| PyIOError::new_err(format!("Failed to get intervals: {e:#}")))
     }
 
     /// Queries one data family and returns the decoded Python objects.
@@ -1495,17 +1517,6 @@ impl PyParquetDataCatalog {
         }
 
         let data = match data_type {
-            NautilusDataType::QuoteTick => typed!(QuoteTick),
-            NautilusDataType::TradeTick => typed!(TradeTick),
-            NautilusDataType::Bar => typed!(Bar),
-            NautilusDataType::OrderBookDelta => typed!(OrderBookDelta),
-            NautilusDataType::OrderBookDepth => typed!(OrderBookDepth),
-            NautilusDataType::IndexPriceUpdate => typed!(IndexPriceUpdate),
-            NautilusDataType::MarkPriceUpdate => typed!(MarkPriceUpdate),
-            NautilusDataType::FundingRateUpdate => typed!(FundingRateUpdate),
-            NautilusDataType::OptionGreeks => typed!(OptionGreeks),
-            NautilusDataType::InstrumentStatus => typed!(InstrumentStatus),
-            NautilusDataType::InstrumentClose => typed!(InstrumentClose),
             NautilusDataType::Custom { type_name } => py
                 .detach(|| {
                     self.inner.query_custom_data_dynamic(
@@ -1518,7 +1529,7 @@ impl PyParquetDataCatalog {
                         optimize_file_loading,
                     )
                 })
-                .map_err(|e| PyIOError::new_err(format!("Query failed: {e}")))?,
+                .map_err(|e| PyIOError::new_err(format!("Query failed: {e:#}")))?,
             NautilusDataType::Instrument => {
                 let instruments = py
                     .detach(|| {
@@ -1529,13 +1540,24 @@ impl PyParquetDataCatalog {
                             where_clause,
                         )
                     })
-                    .map_err(|e| PyIOError::new_err(format!("Query failed: {e}")))?;
+                    .map_err(|e| PyIOError::new_err(format!("Query failed: {e:#}")))?;
 
                 return instruments
                     .into_iter()
                     .map(|instrument| instrument_any_to_pyobject(py, instrument))
                     .collect();
             }
+            NautilusDataType::OrderBookDelta => typed!(OrderBookDelta),
+            NautilusDataType::OrderBookDepth => typed!(OrderBookDepth),
+            NautilusDataType::QuoteTick => typed!(QuoteTick),
+            NautilusDataType::TradeTick => typed!(TradeTick),
+            NautilusDataType::Bar => typed!(Bar),
+            NautilusDataType::MarkPriceUpdate => typed!(MarkPriceUpdate),
+            NautilusDataType::IndexPriceUpdate => typed!(IndexPriceUpdate),
+            NautilusDataType::FundingRateUpdate => typed!(FundingRateUpdate),
+            NautilusDataType::OptionGreeks => typed!(OptionGreeks),
+            NautilusDataType::InstrumentStatus => typed!(InstrumentStatus),
+            NautilusDataType::InstrumentClose => typed!(InstrumentClose),
             #[cfg(feature = "defi")]
             NautilusDataType::Defi => {
                 return Err(to_pytype_err("Defi data is not supported by query"));
@@ -1554,78 +1576,6 @@ impl PyParquetDataCatalog {
         }
 
         Ok(python_objects)
-    }
-
-    /// Query quote tick data from Parquet files.
-    ///
-    /// # Parameters
-    ///
-    /// - `identifiers`: Optional list of identifiers to filter by. Can be `instrument_id` strings
-    ///   (e.g., "EUR/USD.SIM") or `bar_type` strings (e.g., "EUR/USD.SIM-1-MINUTE-LAST-EXTERNAL").
-    ///   For bars, partial matching is supported.
-    /// - `start`: Optional start timestamp (nanoseconds since Unix epoch)
-    /// - `end`: Optional end timestamp (nanoseconds since Unix epoch)
-    /// - `where_clause`: Optional SQL WHERE clause for additional filtering
-    ///
-    /// # Returns
-    ///
-    /// Returns a vector of `QuoteTick` objects matching the query criteria.
-    #[pyo3(signature = (identifiers=None, start=None, end=None, where_clause=None))]
-    pub fn query_quote_ticks(
-        &mut self,
-        py: Python<'_>,
-        identifiers: Option<Vec<String>>,
-        start: Option<u64>,
-        end: Option<u64>,
-        where_clause: Option<&str>,
-    ) -> PyResult<Vec<QuoteTick>> {
-        query_parquet_data::<QuoteTick>(
-            py,
-            &mut self.inner,
-            identifiers,
-            start,
-            end,
-            where_clause,
-            None,
-            true,
-            "Failed to query data",
-        )
-    }
-
-    /// Query trade tick data from Parquet files.
-    ///
-    /// # Parameters
-    ///
-    /// - `identifiers`: Optional list of identifiers to filter by. Can be `instrument_id` strings
-    ///   (e.g., "EUR/USD.SIM") or `bar_type` strings (e.g., "EUR/USD.SIM-1-MINUTE-LAST-EXTERNAL").
-    ///   For bars, partial matching is supported.
-    /// - `start`: Optional start timestamp (nanoseconds since Unix epoch)
-    /// - `end`: Optional end timestamp (nanoseconds since Unix epoch)
-    /// - `where_clause`: Optional SQL WHERE clause for additional filtering
-    ///
-    /// # Returns
-    ///
-    /// Returns a vector of `TradeTick` objects matching the query criteria.
-    #[pyo3(signature = (identifiers=None, start=None, end=None, where_clause=None))]
-    pub fn query_trade_ticks(
-        &mut self,
-        py: Python<'_>,
-        identifiers: Option<Vec<String>>,
-        start: Option<u64>,
-        end: Option<u64>,
-        where_clause: Option<&str>,
-    ) -> PyResult<Vec<TradeTick>> {
-        query_parquet_data::<TradeTick>(
-            py,
-            &mut self.inner,
-            identifiers,
-            start,
-            end,
-            where_clause,
-            None,
-            true,
-            "Failed to query data",
-        )
     }
 
     /// Query order book delta data from Parquet files.
@@ -1664,6 +1614,112 @@ impl PyParquetDataCatalog {
         )
     }
 
+    /// Query order book depth data from Parquet files.
+    ///
+    /// # Parameters
+    ///
+    /// - `identifiers`: Optional list of identifiers to filter by.
+    /// - `start`: Optional start timestamp (nanoseconds since Unix epoch)
+    /// - `end`: Optional end timestamp (nanoseconds since Unix epoch)
+    /// - `where_clause`: Optional SQL WHERE clause for additional filtering
+    ///
+    /// # Returns
+    ///
+    /// Returns a vector of `OrderBookDepth` objects matching the query criteria.
+    #[pyo3(signature = (identifiers=None, start=None, end=None, where_clause=None))]
+    pub fn query_order_book_depths(
+        &mut self,
+        py: Python<'_>,
+        identifiers: Option<Vec<String>>,
+        start: Option<u64>,
+        end: Option<u64>,
+        where_clause: Option<&str>,
+    ) -> PyResult<Vec<OrderBookDepth>> {
+        query_parquet_data::<OrderBookDepth>(
+            py,
+            &mut self.inner,
+            identifiers,
+            start,
+            end,
+            where_clause,
+            None,
+            true,
+            "Failed to query data",
+        )
+    }
+
+    /// Query quote data from Parquet files.
+    ///
+    /// # Parameters
+    ///
+    /// - `identifiers`: Optional list of identifiers to filter by. Can be `instrument_id` strings
+    ///   (e.g., "EUR/USD.SIM") or `bar_type` strings (e.g., "EUR/USD.SIM-1-MINUTE-LAST-EXTERNAL").
+    ///   For bars, partial matching is supported.
+    /// - `start`: Optional start timestamp (nanoseconds since Unix epoch)
+    /// - `end`: Optional end timestamp (nanoseconds since Unix epoch)
+    /// - `where_clause`: Optional SQL WHERE clause for additional filtering
+    ///
+    /// # Returns
+    ///
+    /// Returns a vector of `QuoteTick` objects matching the query criteria.
+    #[pyo3(signature = (identifiers=None, start=None, end=None, where_clause=None))]
+    pub fn query_quotes(
+        &mut self,
+        py: Python<'_>,
+        identifiers: Option<Vec<String>>,
+        start: Option<u64>,
+        end: Option<u64>,
+        where_clause: Option<&str>,
+    ) -> PyResult<Vec<QuoteTick>> {
+        query_parquet_data::<QuoteTick>(
+            py,
+            &mut self.inner,
+            identifiers,
+            start,
+            end,
+            where_clause,
+            None,
+            true,
+            "Failed to query data",
+        )
+    }
+
+    /// Query trade data from Parquet files.
+    ///
+    /// # Parameters
+    ///
+    /// - `identifiers`: Optional list of identifiers to filter by. Can be `instrument_id` strings
+    ///   (e.g., "EUR/USD.SIM") or `bar_type` strings (e.g., "EUR/USD.SIM-1-MINUTE-LAST-EXTERNAL").
+    ///   For bars, partial matching is supported.
+    /// - `start`: Optional start timestamp (nanoseconds since Unix epoch)
+    /// - `end`: Optional end timestamp (nanoseconds since Unix epoch)
+    /// - `where_clause`: Optional SQL WHERE clause for additional filtering
+    ///
+    /// # Returns
+    ///
+    /// Returns a vector of `TradeTick` objects matching the query criteria.
+    #[pyo3(signature = (identifiers=None, start=None, end=None, where_clause=None))]
+    pub fn query_trades(
+        &mut self,
+        py: Python<'_>,
+        identifiers: Option<Vec<String>>,
+        start: Option<u64>,
+        end: Option<u64>,
+        where_clause: Option<&str>,
+    ) -> PyResult<Vec<TradeTick>> {
+        query_parquet_data::<TradeTick>(
+            py,
+            &mut self.inner,
+            identifiers,
+            start,
+            end,
+            where_clause,
+            None,
+            true,
+            "Failed to query data",
+        )
+    }
+
     /// Query bar data from Parquet files.
     ///
     /// # Parameters
@@ -1688,40 +1744,6 @@ impl PyParquetDataCatalog {
         where_clause: Option<&str>,
     ) -> PyResult<Vec<Bar>> {
         query_parquet_data::<Bar>(
-            py,
-            &mut self.inner,
-            identifiers,
-            start,
-            end,
-            where_clause,
-            None,
-            true,
-            "Failed to query data",
-        )
-    }
-
-    /// Query order book depth data from Parquet files.
-    ///
-    /// # Parameters
-    ///
-    /// - `identifiers`: Optional list of identifiers to filter by.
-    /// - `start`: Optional start timestamp (nanoseconds since Unix epoch)
-    /// - `end`: Optional end timestamp (nanoseconds since Unix epoch)
-    /// - `where_clause`: Optional SQL WHERE clause for additional filtering
-    ///
-    /// # Returns
-    ///
-    /// Returns a vector of `OrderBookDepth` objects matching the query criteria.
-    #[pyo3(signature = (identifiers=None, start=None, end=None, where_clause=None))]
-    pub fn query_order_book_depths(
-        &mut self,
-        py: Python<'_>,
-        identifiers: Option<Vec<String>>,
-        start: Option<u64>,
-        end: Option<u64>,
-        where_clause: Option<&str>,
-    ) -> PyResult<Vec<OrderBookDepth>> {
-        query_parquet_data::<OrderBookDepth>(
             py,
             &mut self.inner,
             identifiers,
@@ -1802,6 +1824,40 @@ impl PyParquetDataCatalog {
         )
     }
 
+    /// Query funding rate update data from Parquet files.
+    ///
+    /// # Parameters
+    ///
+    /// - `identifiers`: Optional list of identifiers to filter by.
+    /// - `start`: Optional start timestamp (nanoseconds since Unix epoch)
+    /// - `end`: Optional end timestamp (nanoseconds since Unix epoch)
+    /// - `where_clause`: Optional SQL WHERE clause for additional filtering
+    ///
+    /// # Returns
+    ///
+    /// Returns a vector of `FundingRateUpdate` objects matching the query criteria.
+    #[pyo3(signature = (identifiers=None, start=None, end=None, where_clause=None))]
+    pub fn query_funding_rate_updates(
+        &mut self,
+        py: Python<'_>,
+        identifiers: Option<Vec<String>>,
+        start: Option<u64>,
+        end: Option<u64>,
+        where_clause: Option<&str>,
+    ) -> PyResult<Vec<FundingRateUpdate>> {
+        query_parquet_data::<FundingRateUpdate>(
+            py,
+            &mut self.inner,
+            identifiers,
+            start,
+            end,
+            where_clause,
+            None,
+            true,
+            "Failed to query data",
+        )
+    }
+
     /// Query option greeks data from Parquet files.
     #[pyo3(signature = (identifiers=None, start=None, end=None, where_clause=None))]
     pub fn query_option_greeks(
@@ -1813,6 +1869,52 @@ impl PyParquetDataCatalog {
         where_clause: Option<&str>,
     ) -> PyResult<Vec<OptionGreeks>> {
         query_parquet_data::<OptionGreeks>(
+            py,
+            &mut self.inner,
+            identifiers,
+            start,
+            end,
+            where_clause,
+            None,
+            true,
+            "Failed to query data",
+        )
+    }
+
+    /// Queries instrument status data from Parquet files.
+    #[pyo3(signature = (identifiers=None, start=None, end=None, where_clause=None))]
+    pub fn query_instrument_statuses(
+        &mut self,
+        py: Python<'_>,
+        identifiers: Option<Vec<String>>,
+        start: Option<u64>,
+        end: Option<u64>,
+        where_clause: Option<&str>,
+    ) -> PyResult<Vec<InstrumentStatus>> {
+        query_parquet_data::<InstrumentStatus>(
+            py,
+            &mut self.inner,
+            identifiers,
+            start,
+            end,
+            where_clause,
+            None,
+            true,
+            "Failed to query data",
+        )
+    }
+
+    /// Queries instrument close data from Parquet files.
+    #[pyo3(signature = (identifiers=None, start=None, end=None, where_clause=None))]
+    pub fn query_instrument_closes(
+        &mut self,
+        py: Python<'_>,
+        identifiers: Option<Vec<String>>,
+        start: Option<u64>,
+        end: Option<u64>,
+        where_clause: Option<&str>,
+    ) -> PyResult<Vec<InstrumentClose>> {
+        query_parquet_data::<InstrumentClose>(
             py,
             &mut self.inner,
             identifiers,
@@ -1843,7 +1945,7 @@ impl PyParquetDataCatalog {
     /// Returns a list of live run IDs (as directory stems) in the catalog.
     pub fn list_live_runs(&self, py: Python<'_>) -> PyResult<Vec<String>> {
         py.detach(|| self.inner.list_live_runs())
-            .map_err(|e| PyIOError::new_err(format!("Failed to list live runs: {e}")))
+            .map_err(|e| PyIOError::new_err(format!("Failed to list live runs: {e:#}")))
     }
 
     /// List all backtest run IDs available in the catalog.
@@ -1853,13 +1955,13 @@ impl PyParquetDataCatalog {
     /// Returns a list of backtest run IDs (as directory stems) in the catalog.
     pub fn list_backtest_runs(&self, py: Python<'_>) -> PyResult<Vec<String>> {
         py.detach(|| self.inner.list_backtest_runs())
-            .map_err(|e| PyIOError::new_err(format!("Failed to list backtest runs: {e}")))
+            .map_err(|e| PyIOError::new_err(format!("Failed to list backtest runs: {e:#}")))
     }
 
     /// List all backtest run instances available in the catalog.
     pub fn list_backtests(&self, py: Python<'_>) -> PyResult<Vec<String>> {
         py.detach(|| self.inner.list_backtest_runs())
-            .map_err(|e| PyIOError::new_err(format!("Failed to list backtests: {e}")))
+            .map_err(|e| PyIOError::new_err(format!("Failed to list backtests: {e:#}")))
     }
 
     /// Read data from a live run instance.
@@ -1876,7 +1978,7 @@ impl PyParquetDataCatalog {
         let data = self
             .inner
             .read_live_run(instance_id)
-            .map_err(|e| PyIOError::new_err(format!("Failed to read live run: {e}")))?;
+            .map_err(|e| PyIOError::new_err(format!("Failed to read live run: {e:#}")))?;
 
         let mut python_objects = Vec::new();
         for item in data {
@@ -1900,7 +2002,7 @@ impl PyParquetDataCatalog {
         let data = self
             .inner
             .read_backtest(instance_id)
-            .map_err(|e| PyIOError::new_err(format!("Failed to read backtest: {e}")))?;
+            .map_err(|e| PyIOError::new_err(format!("Failed to read backtest: {e:#}")))?;
 
         let mut python_objects = Vec::new();
         for item in data {
@@ -1968,7 +2070,7 @@ impl PyParquetDataCatalog {
                 use_ts_event_for_ts_init,
             )
         })
-        .map_err(|e| PyIOError::new_err(format!("Failed to convert stream to data: {e}")))
+        .map_err(|e| PyIOError::new_err(format!("Failed to convert stream to data: {e:#}")))
     }
 
     /// Query custom data from Parquet files.
@@ -2005,7 +2107,7 @@ impl PyParquetDataCatalog {
                     true,
                 )
             })
-            .map_err(|e| PyIOError::new_err(format!("Failed to query custom data: {e}")))?;
+            .map_err(|e| PyIOError::new_err(format!("Failed to query custom data: {e:#}")))?;
 
         let mut python_objects = Vec::new();
 
@@ -2132,10 +2234,7 @@ mod tests {
             .unwrap()
         });
 
-        let loaded = catalog
-            .inner
-            .query::<OrderBookDelta>(None, None, None, None, None, true)
-            .unwrap();
+        let loaded = catalog.inner.query::<OrderBookDelta>().execute().unwrap();
 
         assert!(catalog.inner.file_exists(&path).unwrap());
         assert_eq!(loaded, vec![delta]);
@@ -2145,7 +2244,10 @@ mod tests {
     fn test_query_parquet_data_releases_gil() {
         Python::initialize();
         let directory = TempDir::new().unwrap();
-        let mut catalog = ParquetDataCatalog::new(directory.path(), None, None, None, None);
+        let mut catalog = ParquetDataCatalog::builder()
+            .uri(directory.path())
+            .build()
+            .unwrap();
         let delta = OrderBookDelta::clear(
             InstrumentId::from("ETH/USDT.BINANCE"),
             17,
@@ -2370,10 +2472,7 @@ mod tests {
             }
         };
 
-        let loaded = catalog
-            .inner
-            .query::<OrderBookDelta>(None, None, None, None, None, true)
-            .unwrap();
+        let loaded = catalog.inner.query::<OrderBookDelta>().execute().unwrap();
 
         Python::attach(|py| {
             assert!(error.is_instance_of::<PyIOError>(py));
@@ -2487,7 +2586,7 @@ mod tests {
         register_gil_checked_custom_data();
         let directory = TempDir::new().unwrap();
 
-        let expected = [11u64, 29, 47]
+        let expected = [11_u64, 29, 47]
             .into_iter()
             .map(|ts| {
                 let value = GilCheckedCustomData {

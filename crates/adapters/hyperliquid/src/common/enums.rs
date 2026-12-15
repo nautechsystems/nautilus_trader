@@ -21,7 +21,7 @@ use strum::{AsRefStr, Display, EnumIter, EnumString};
 
 use super::{consts::HYPERLIQUID_POST_ONLY_WOULD_MATCH, parse::OUTCOME_SYMBOL_SUFFIX};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum HyperliquidBarInterval {
     #[serde(rename = "1m")]
     OneMinute,
@@ -106,14 +106,14 @@ impl Display for HyperliquidBarInterval {
 
 /// Represents the order side (Buy or Sell).
 #[derive(
-    Copy,
     Clone,
+    Copy,
     Debug,
-    Display,
     PartialEq,
     Eq,
     Hash,
     AsRefStr,
+    Display,
     EnumIter,
     EnumString,
     Serialize,
@@ -157,14 +157,14 @@ impl From<HyperliquidSide> for AggressorSide {
 
 /// Represents the time in force for limit orders.
 #[derive(
-    Copy,
     Clone,
+    Copy,
     Debug,
-    Display,
     PartialEq,
     Eq,
     Hash,
     AsRefStr,
+    Display,
     EnumIter,
     EnumString,
     Serialize,
@@ -206,18 +206,22 @@ pub enum HyperliquidOrderType {
 
 /// Represents the take profit / stop loss type.
 #[derive(
-    Copy,
     Clone,
+    Copy,
     Debug,
-    Display,
     PartialEq,
     Eq,
     Hash,
     AsRefStr,
+    Display,
     EnumIter,
     EnumString,
     Serialize,
     Deserialize,
+)]
+#[cfg_attr(
+    feature = "python",
+    pyo3_stub_gen::derive::gen_stub_pyclass_enum(module = "nautilus_trader.adapters.hyperliquid")
 )]
 #[cfg_attr(
     feature = "python",
@@ -226,10 +230,6 @@ pub enum HyperliquidOrderType {
         from_py_object,
         rename_all = "SCREAMING_SNAKE_CASE",
     )
-)]
-#[cfg_attr(
-    feature = "python",
-    pyo3_stub_gen::derive::gen_stub_pyclass_enum(module = "nautilus_trader.adapters.hyperliquid")
 )]
 #[serde(rename_all = "lowercase")]
 #[strum(serialize_all = "lowercase")]
@@ -243,20 +243,24 @@ pub enum HyperliquidTpSl {
 /// Represents conditional/trigger order types.
 ///
 /// Hyperliquid supports various conditional order types that trigger
-/// based on market conditions. These map to Nautilus OrderType variants.
+/// based on market conditions. These map to Nautilus `OrderType` variants.
 #[derive(
-    Copy,
     Clone,
+    Copy,
     Debug,
-    Display,
     PartialEq,
     Eq,
     Hash,
     AsRefStr,
+    Display,
     EnumIter,
     EnumString,
     Serialize,
     Deserialize,
+)]
+#[cfg_attr(
+    feature = "python",
+    pyo3_stub_gen::derive::gen_stub_pyclass_enum(module = "nautilus_trader.adapters.hyperliquid")
 )]
 #[cfg_attr(
     feature = "python",
@@ -265,10 +269,6 @@ pub enum HyperliquidTpSl {
         from_py_object,
         rename_all = "SCREAMING_SNAKE_CASE",
     )
-)]
-#[cfg_attr(
-    feature = "python",
-    pyo3_stub_gen::derive::gen_stub_pyclass_enum(module = "nautilus_trader.adapters.hyperliquid")
 )]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 #[strum(serialize_all = "SCREAMING_SNAKE_CASE")]
@@ -319,20 +319,24 @@ impl From<OrderType> for HyperliquidConditionalOrderType {
 /// Trailing stops adjust dynamically based on market movement:
 /// - Price: Fixed price offset (e.g., $100)
 /// - Percentage: Percentage offset (e.g., 5%)
-/// - BasisPoints: Basis points offset (e.g., 250 bps = 2.5%)
+/// - `BasisPoints`: Basis points offset (e.g., 250 bps = 2.5%)
 #[derive(
-    Copy,
     Clone,
+    Copy,
     Debug,
-    Display,
     PartialEq,
     Eq,
     Hash,
     AsRefStr,
+    Display,
     EnumIter,
     EnumString,
     Serialize,
     Deserialize,
+)]
+#[cfg_attr(
+    feature = "python",
+    pyo3_stub_gen::derive::gen_stub_pyclass_enum(module = "nautilus_trader.adapters.hyperliquid")
 )]
 #[cfg_attr(
     feature = "python",
@@ -341,10 +345,6 @@ impl From<OrderType> for HyperliquidConditionalOrderType {
         from_py_object,
         rename_all = "SCREAMING_SNAKE_CASE",
     )
-)]
-#[cfg_attr(
-    feature = "python",
-    pyo3_stub_gen::derive::gen_stub_pyclass_enum(module = "nautilus_trader.adapters.hyperliquid")
 )]
 #[serde(rename_all = "lowercase")]
 #[strum(serialize_all = "lowercase")]
@@ -360,7 +360,7 @@ pub enum HyperliquidTrailingOffsetType {
 }
 
 /// Represents the reduce only flag wrapper.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct HyperliquidReduceOnly(pub bool);
 
@@ -378,14 +378,14 @@ impl HyperliquidReduceOnly {
 
 /// Represents the liquidity flag indicating maker or taker.
 #[derive(
-    Copy,
     Clone,
+    Copy,
     Debug,
-    Display,
     PartialEq,
     Eq,
     Hash,
     AsRefStr,
+    Display,
     EnumIter,
     EnumString,
     Serialize,
@@ -409,7 +409,7 @@ impl From<bool> for HyperliquidLiquidityFlag {
 
 /// Hyperliquid liquidation method.
 #[derive(
-    Clone, Copy, Debug, Display, PartialEq, Eq, Hash, Serialize, Deserialize, AsRefStr, EnumString,
+    Clone, Copy, Debug, PartialEq, Eq, Hash, AsRefStr, Display, EnumString, Serialize, Deserialize,
 )]
 #[serde(rename_all = "lowercase")]
 #[strum(serialize_all = "lowercase")]
@@ -422,7 +422,7 @@ pub enum HyperliquidLiquidationMethod {
 
 /// Hyperliquid position type/mode.
 #[derive(
-    Clone, Copy, Debug, Display, PartialEq, Eq, Hash, Serialize, Deserialize, AsRefStr, EnumString,
+    Clone, Copy, Debug, PartialEq, Eq, Hash, AsRefStr, Display, EnumString, Serialize, Deserialize,
 )]
 #[serde(rename_all = "camelCase")]
 #[strum(serialize_all = "camelCase")]
@@ -434,7 +434,7 @@ pub enum HyperliquidPositionType {
 
 /// Hyperliquid TWAP order status.
 #[derive(
-    Clone, Copy, Debug, Display, PartialEq, Eq, Hash, Serialize, Deserialize, AsRefStr, EnumString,
+    Clone, Copy, Debug, PartialEq, Eq, Hash, AsRefStr, Display, EnumString, Serialize, Deserialize,
 )]
 #[serde(rename_all = "lowercase")]
 #[strum(serialize_all = "lowercase")]
@@ -454,7 +454,7 @@ pub enum HyperliquidRejectCode {
     Tick,
     /// Order must have minimum value of $10.
     MinTradeNtl,
-    /// Order must have minimum value of 10 {quote_token}.
+    /// Order must have minimum value of 10 {`quote_token`}.
     MinTradeSpotNtl,
     /// Insufficient margin to place order.
     PerpMargin,
@@ -490,11 +490,7 @@ pub enum HyperliquidRejectCode {
 
 impl HyperliquidRejectCode {
     /// Parse reject code from Hyperliquid API error message.
-    pub fn from_api_error(error_message: &str) -> Self {
-        Self::from_error_string_internal(error_message)
-    }
-
-    fn from_error_string_internal(error: &str) -> Self {
+    pub fn from_api_error(error: &str) -> Self {
         // Normalize: trim whitespace and convert to lowercase for robust matching
         let normalized = error.trim().to_lowercase();
 
@@ -566,32 +562,20 @@ impl HyperliquidRejectCode {
             }
         }
     }
-
-    /// Parses reject code from error string.
-    ///
-    /// **Deprecated**: This method uses substring matching which is fragile and not robust.
-    /// Use `from_api_error()` instead, which provides a migration path for structured error handling.
-    #[deprecated(
-        since = "0.50.0",
-        note = "String parsing is fragile; use HyperliquidRejectCode::from_api_error() instead"
-    )]
-    pub fn from_error_string(error: &str) -> Self {
-        Self::from_error_string_internal(error)
-    }
 }
 
 /// Represents Hyperliquid order status from API responses.
 ///
 /// Hyperliquid uses lowercase status values with camelCase for compound words.
 #[derive(
-    Copy,
     Clone,
+    Copy,
     Debug,
-    Display,
     PartialEq,
     Eq,
     Hash,
     AsRefStr,
+    Display,
     EnumIter,
     EnumString,
     Serialize,
@@ -756,22 +740,22 @@ impl HyperliquidOrderStatus {
 /// Represents the direction of a fill (open/close position).
 ///
 /// For perpetuals:
-/// - OpenLong: Opening a long position
-/// - OpenShort: Opening a short position
-/// - CloseLong: Closing an existing long position
-/// - CloseShort: Closing an existing short position
+/// - `OpenLong`: Opening a long position
+/// - `OpenShort`: Opening a short position
+/// - `CloseLong`: Closing an existing long position
+/// - `CloseShort`: Closing an existing short position
 ///
 /// For spot:
 /// - Sell: Selling an asset
 #[derive(
-    Copy,
     Clone,
+    Copy,
     Debug,
-    Display,
     PartialEq,
     Eq,
     Hash,
     AsRefStr,
+    Display,
     EnumIter,
     EnumString,
     Serialize,
@@ -854,14 +838,14 @@ pub enum HyperliquidFillDirection {
 ///
 /// These correspond to the "type" field in info endpoint requests.
 #[derive(
-    Copy,
     Clone,
+    Copy,
     Debug,
-    Display,
     PartialEq,
     Eq,
     Hash,
     AsRefStr,
+    Display,
     EnumIter,
     EnumString,
     Serialize,
@@ -986,7 +970,7 @@ impl HyperliquidInfoRequestType {
 /// Under a unified or portfolio margin account, every balance and hold is reported in the spot
 /// clearinghouse state and the per-dex perp states do not describe account collateral. Under
 /// the other modes USDC collateral stays in the perp clearinghouse.
-#[derive(Clone, Copy, Debug, Display, PartialEq, Eq, Hash, Serialize, Deserialize, AsRefStr)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, AsRefStr, Display, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 #[strum(serialize_all = "camelCase")]
 pub enum HyperliquidAccountAbstraction {
@@ -1008,7 +992,7 @@ impl HyperliquidAccountAbstraction {
 }
 
 #[derive(
-    Clone, Copy, Debug, Display, PartialEq, Eq, Hash, Serialize, Deserialize, AsRefStr, EnumString,
+    Clone, Copy, Debug, PartialEq, Eq, Hash, AsRefStr, Display, EnumString, Serialize, Deserialize,
 )]
 #[serde(rename_all = "lowercase")]
 #[strum(serialize_all = "lowercase")]
@@ -1021,18 +1005,22 @@ pub enum HyperliquidLeverageType {
 
 /// Hyperliquid product type.
 #[derive(
-    Copy,
     Clone,
+    Copy,
     Debug,
-    Display,
     PartialEq,
     Eq,
     Hash,
     AsRefStr,
+    Display,
     EnumIter,
     EnumString,
     Serialize,
     Deserialize,
+)]
+#[cfg_attr(
+    feature = "python",
+    pyo3_stub_gen::derive::gen_stub_pyclass_enum(module = "nautilus_trader.adapters.hyperliquid")
 )]
 #[cfg_attr(
     feature = "python",
@@ -1041,10 +1029,6 @@ pub enum HyperliquidLeverageType {
         from_py_object,
         rename_all = "SCREAMING_SNAKE_CASE",
     )
-)]
-#[cfg_attr(
-    feature = "python",
-    pyo3_stub_gen::derive::gen_stub_pyclass_enum(module = "nautilus_trader.adapters.hyperliquid")
 )]
 #[serde(rename_all = "UPPERCASE")]
 #[strum(serialize_all = "UPPERCASE")]
@@ -1095,15 +1079,15 @@ fn is_outcome_wire_symbol(symbol: &str) -> bool {
 
 /// Hyperliquid API environment.
 #[derive(
-    Copy,
     Clone,
+    Copy,
     Debug,
     Default,
-    Display,
     PartialEq,
     Eq,
     Hash,
     AsRefStr,
+    Display,
     EnumIter,
     EnumString,
     Serialize,
@@ -1113,6 +1097,10 @@ fn is_outcome_wire_symbol(symbol: &str) -> bool {
 #[strum(ascii_case_insensitive, serialize_all = "lowercase")]
 #[cfg_attr(
     feature = "python",
+    pyo3_stub_gen::derive::gen_stub_pyclass_enum(module = "nautilus_trader.adapters.hyperliquid")
+)]
+#[cfg_attr(
+    feature = "python",
     pyo3::pyclass(
         eq,
         eq_int,
@@ -1120,10 +1108,6 @@ fn is_outcome_wire_symbol(symbol: &str) -> bool {
         from_py_object,
         rename_all = "SCREAMING_SNAKE_CASE",
     )
-)]
-#[cfg_attr(
-    feature = "python",
-    pyo3_stub_gen::derive::gen_stub_pyclass_enum(module = "nautilus_trader.adapters.hyperliquid")
 )]
 pub enum HyperliquidEnvironment {
     /// Mainnet trading environment.
@@ -1306,40 +1290,6 @@ mod tests {
             HyperliquidLiquidityFlag::from(false),
             HyperliquidLiquidityFlag::Maker
         );
-    }
-
-    #[rstest]
-    #[allow(deprecated)]
-    fn test_reject_code_from_error_string() {
-        let test_cases = [
-            (
-                "Price must be divisible by tick size.",
-                HyperliquidRejectCode::Tick,
-            ),
-            (
-                "Order must have minimum value of $10.",
-                HyperliquidRejectCode::MinTradeNtl,
-            ),
-            (
-                "Insufficient margin to place order.",
-                HyperliquidRejectCode::PerpMargin,
-            ),
-            (
-                "Post only order would have immediately matched, bbo was 1.23",
-                HyperliquidRejectCode::BadAloPx,
-            ),
-            (
-                "Some unknown error",
-                HyperliquidRejectCode::Unknown("Some unknown error".to_string()),
-            ),
-        ];
-
-        for (error_str, expected_code) in test_cases {
-            assert_eq!(
-                HyperliquidRejectCode::from_error_string(error_str),
-                expected_code
-            );
-        }
     }
 
     #[rstest]

@@ -65,6 +65,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         update_instruments_interval_mins: Some(1),
         ..Default::default()
     };
+
     let client_factory = PolymarketDataClientFactory;
     let client_id = *POLYMARKET_CLIENT_ID;
 

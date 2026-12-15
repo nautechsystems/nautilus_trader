@@ -15,14 +15,14 @@ use dashmap::{DashMap, mapref::entry::Entry};
 use ustr::Ustr;
 
 /// A logical consumer of a venue `trades` stream.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum TradeStreamUse {
     Ticks,
     PublicTrades,
 }
 
 /// Active logical consumers for one coin's venue `trades` stream.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct TradeStreamUses {
     pub ticks: bool,
     pub public_trades: bool,
@@ -42,21 +42,21 @@ impl TradeStreamUses {
 }
 
 /// Outcome of registering a logical use of a venue `trades` stream.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct TradeStreamRegistration {
     pub subscribe: bool,
     pub uses: TradeStreamUses,
 }
 
 /// Outcome of releasing a logical use of a venue `trades` stream.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct TradeStreamRelease {
     pub unsubscribe: bool,
     pub uses: TradeStreamUses,
 }
 
 /// Registry of active venue `trades` streams keyed by coin, shared across client clones.
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct TradeStreamRegistry {
     streams: Arc<DashMap<Ustr, TradeStreamUses>>,
 }

@@ -25,6 +25,8 @@ pub mod controller;
 pub mod sessions;
 pub mod strategy;
 
+mod delivery;
+
 #[cfg(feature = "examples")]
 mod examples;
 
@@ -61,6 +63,6 @@ pub fn trading(_: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     #[cfg(feature = "examples")]
     m.add_class::<crate::examples::strategies::HurstVpinDirectionalConfig>()?;
     #[cfg(feature = "examples")]
-    m.add_class::<crate::examples::actors::BookImbalanceActorConfig>()?;
+    m.add_class::<crate::examples::strategies::OrderBookImbalanceConfig>()?;
     Ok(())
 }

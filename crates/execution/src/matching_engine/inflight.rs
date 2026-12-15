@@ -22,7 +22,7 @@ use nautilus_common::messages::execution::TradingCommand;
 use nautilus_model::identifiers::ClientOrderId;
 
 /// Shared receipt state for a venue's command queues and matching engines.
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct InflightOrders {
     orders: Rc<RefCell<AHashSet<ClientOrderId>>>,
 }

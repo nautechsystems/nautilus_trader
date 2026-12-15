@@ -23,14 +23,13 @@ use nautilus_core::python::to_pyvalue_err;
 use nautilus_model::defi::{Pool, PoolProfiler};
 use nautilus_model::{
     data::{
-        Bar, BarType, FundingRateUpdate, InstrumentClose, InstrumentStatus, QuoteTick, TradeTick,
-        YieldCurve,
-        prices::{IndexPriceUpdate, MarkPriceUpdate},
+        Bar, BarType, CustomData, DataType, FundingRateUpdate, IndexPriceUpdate, InstrumentClose,
+        InstrumentStatus, MarkPriceUpdate, QuoteTick, TradeTick, YieldCurve,
     },
     enums::{AggregationSource, OmsType, OrderSide, PositionSide, PriceType},
     identifiers::{
-        AccountId, ClientId, ClientOrderId, ExecAlgorithmId, InstrumentId, OrderListId, PositionId,
-        StrategyId, Venue, VenueOrderId,
+        AccountId, ActorId, ClientId, ClientOrderId, ExecAlgorithmId, InstrumentId, OrderListId,
+        PositionId, StrategyId, Venue, VenueOrderId,
     },
     instruments::SyntheticInstrument,
     orderbook::{OrderBook, own::OwnOrderBook},
@@ -69,14 +68,14 @@ pub fn get_global_cache_database_factory_registry() -> &'static CacheDatabaseFac
 /// This wrapper holds an `Rc<RefCell<Cache>>` allowing actors to share
 /// the same cache instance. All methods delegate to the underlying cache.
 #[allow(non_camel_case_types)]
+#[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.common")]
 #[pyo3::pyclass(
     module = "nautilus_trader.common",
     name = "Cache",
     unsendable,
     from_py_object
 )]
-#[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.common")]
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct PyCache(Rc<RefCell<Cache>>);
 
 impl PyCache {
@@ -93,8 +92,8 @@ impl PyCache {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl PyCache {
     #[new]
     #[pyo3(signature = (config=None))]
@@ -113,28 +112,105 @@ impl PyCache {
         self.0.borrow_mut().dispose();
     }
 
-    #[pyo3(name = "purge_closed_orders", signature = (ts_now, buffer_secs=0))]
-    fn py_purge_closed_orders(&mut self, ts_now: u64, buffer_secs: u64) {
+    #[pyo3(name = "purge_closed_orders", signature = (ts_now, buffer_secs=0, purge_from_database=false))]
+    fn py_purge_closed_orders(
+        &mut self,
+        ts_now: u64,
+        buffer_secs: u64,
+        purge_from_database: bool,
+    ) -> PyResult<()> {
         self.0
             .borrow_mut()
-            .purge_closed_orders(ts_now.into(), buffer_secs);
+            .purge_closed_orders(ts_now.into(), buffer_secs, purge_from_database)
+            .map_err(to_pyvalue_err)
     }
 
-    #[pyo3(name = "purge_closed_positions", signature = (ts_now, buffer_secs=0))]
-    fn py_purge_closed_positions(&mut self, ts_now: u64, buffer_secs: u64) {
+    #[pyo3(name = "purge_closed_positions", signature = (ts_now, buffer_secs=0, purge_from_database=false))]
+    fn py_purge_closed_positions(
+        &mut self,
+        ts_now: u64,
+        buffer_secs: u64,
+        purge_from_database: bool,
+    ) -> PyResult<()> {
         self.0
             .borrow_mut()
-            .purge_closed_positions(ts_now.into(), buffer_secs);
+            .purge_closed_positions(ts_now.into(), buffer_secs, purge_from_database)
+            .map_err(to_pyvalue_err)
     }
 
-    #[pyo3(name = "purge_order")]
-    fn py_purge_order(&mut self, client_order_id: ClientOrderId) {
-        self.0.borrow_mut().purge_order(client_order_id);
+    #[pyo3(name = "delete_actor")]
+    fn py_delete_actor(&self, actor_id: ActorId) -> PyResult<()> {
+        self.0
+            .borrow()
+            .delete_actor(&actor_id)
+            .map_err(to_pyvalue_err)
     }
 
-    #[pyo3(name = "purge_position")]
-    fn py_purge_position(&mut self, position_id: PositionId) {
-        self.0.borrow_mut().purge_position(position_id);
+    #[pyo3(name = "delete_strategy")]
+    fn py_delete_strategy(&self, strategy_id: StrategyId) -> PyResult<()> {
+        self.0
+            .borrow()
+            .delete_strategy(&strategy_id)
+            .map_err(to_pyvalue_err)
+    }
+
+    #[pyo3(name = "heartbeat")]
+    fn py_heartbeat(&self, timestamp: u64) -> PyResult<()> {
+        self.0
+            .borrow()
+            .heartbeat(timestamp.into())
+            .map_err(to_pyvalue_err)
+    }
+
+    #[pyo3(name = "load_instrument")]
+    fn py_load_instrument(
+        &mut self,
+        py: Python<'_>,
+        instrument_id: InstrumentId,
+    ) -> PyResult<Option<Py<PyAny>>> {
+        let instrument = self
+            .0
+            .borrow_mut()
+            .load_instrument(&instrument_id)
+            .map_err(to_pyvalue_err)?;
+        instrument
+            .map(|instrument| instrument_any_to_pyobject(py, instrument))
+            .transpose()
+    }
+
+    #[pyo3(name = "load_synthetic")]
+    fn py_load_synthetic(
+        &mut self,
+        instrument_id: InstrumentId,
+    ) -> PyResult<Option<SyntheticInstrument>> {
+        self.0
+            .borrow_mut()
+            .load_synthetic(&instrument_id)
+            .map_err(to_pyvalue_err)
+    }
+
+    #[pyo3(name = "purge_order", signature = (client_order_id, purge_from_database=false))]
+    fn py_purge_order(
+        &mut self,
+        client_order_id: ClientOrderId,
+        purge_from_database: bool,
+    ) -> PyResult<()> {
+        self.0
+            .borrow_mut()
+            .purge_order(client_order_id, purge_from_database)
+            .map_err(to_pyvalue_err)
+    }
+
+    #[pyo3(name = "purge_position", signature = (position_id, purge_from_database=false))]
+    fn py_purge_position(
+        &mut self,
+        position_id: PositionId,
+        purge_from_database: bool,
+    ) -> PyResult<()> {
+        self.0
+            .borrow_mut()
+            .purge_position(position_id, purge_from_database)
+            .map_err(to_pyvalue_err)
     }
 
     #[pyo3(name = "purge_instrument")]
@@ -142,11 +218,17 @@ impl PyCache {
         self.0.borrow_mut().purge_instrument(instrument_id);
     }
 
-    #[pyo3(name = "purge_account_events", signature = (ts_now, lookback_secs=0))]
-    fn py_purge_account_events(&mut self, ts_now: u64, lookback_secs: u64) {
+    #[pyo3(name = "purge_account_events", signature = (ts_now, lookback_secs=0, purge_from_database=false))]
+    fn py_purge_account_events(
+        &mut self,
+        ts_now: u64,
+        lookback_secs: u64,
+        purge_from_database: bool,
+    ) -> PyResult<()> {
         self.0
             .borrow_mut()
-            .purge_account_events(ts_now.into(), lookback_secs);
+            .purge_account_events(ts_now.into(), lookback_secs, purge_from_database)
+            .map_err(to_pyvalue_err)
     }
 
     #[pyo3(name = "get")]
@@ -172,6 +254,15 @@ impl PyCache {
             .borrow_mut()
             .add_instrument_close(close)
             .map_err(to_pyvalue_err)
+    }
+
+    /// Adds custom data as the newest entry in its bounded history.
+    ///
+    /// Each data type topic has its own history, limited by `CacheConfig::data_capacity`.
+    /// This operation updates memory only.
+    #[pyo3(name = "add_custom_data")]
+    fn py_add_custom_data(&mut self, data: CustomData) {
+        self.0.borrow_mut().add_custom_data(data);
     }
 
     #[pyo3(name = "add_yield_curve")]
@@ -241,6 +332,32 @@ impl PyCache {
         self.0.borrow().bars(&bar_type)
     }
 
+    /// Returns the most recently added custom data for the `data_type`, or `None` if absent.
+    #[pyo3(name = "custom_data")]
+    fn py_custom_data(&self, data_type: &DataType) -> Option<CustomData> {
+        self.0.borrow().custom_data(data_type).cloned()
+    }
+
+    /// Returns custom data at `index` for the `data_type`.
+    ///
+    /// Index 0 is the most recently added item. Entries are not sorted by timestamp.
+    /// Returns `None` when no item exists at the index.
+    #[pyo3(name = "custom_data_at_index")]
+    fn py_custom_data_at_index(&self, data_type: &DataType, index: usize) -> Option<CustomData> {
+        self.0
+            .borrow()
+            .custom_data_at_index(data_type, index)
+            .cloned()
+    }
+
+    /// Returns custom data for the `data_type` in reverse insertion order.
+    ///
+    /// Entries are not sorted by timestamp. The history is empty when no data is cached.
+    #[pyo3(name = "custom_data_history")]
+    fn py_custom_data_history(&self, data_type: &DataType) -> Vec<CustomData> {
+        self.0.borrow().custom_data_history(data_type)
+    }
+
     #[pyo3(name = "bar_types", signature = (aggregation_source, instrument_id=None, price_type=None))]
     fn py_bar_types(
         &self,
@@ -260,10 +377,16 @@ impl PyCache {
             .collect()
     }
 
-    /// Returns the most recently added mark price update for the `instrument_id`, or `None` if absent.
-    #[pyo3(name = "mark_price")]
-    fn py_mark_price(&self, instrument_id: InstrumentId) -> Option<MarkPriceUpdate> {
-        self.0.borrow().mark_price(&instrument_id).copied()
+    /// Returns the mark price update at `index` for the `instrument_id`.
+    ///
+    /// Index 0 is the most recently added update; index 1 is the previous insertion.
+    /// Entries are not sorted by timestamp. Returns `None` when no update exists at the index.
+    #[pyo3(name = "mark_price", signature = (instrument_id, index=0))]
+    fn py_mark_price(&self, instrument_id: InstrumentId, index: usize) -> Option<MarkPriceUpdate> {
+        self.0
+            .borrow()
+            .mark_price_at_index(&instrument_id, index)
+            .copied()
     }
 
     /// Returns cached mark price updates for the `instrument_id` in reverse insertion order.
@@ -275,10 +398,20 @@ impl PyCache {
         self.0.borrow().mark_prices(&instrument_id)
     }
 
-    /// Returns the most recently added index price update for the `instrument_id`, or `None` if absent.
-    #[pyo3(name = "index_price")]
-    fn py_index_price(&self, instrument_id: InstrumentId) -> Option<IndexPriceUpdate> {
-        self.0.borrow().index_price(&instrument_id).copied()
+    /// Returns the index price update at `index` for the `instrument_id`.
+    ///
+    /// Index 0 is the most recently added update; index 1 is the previous insertion.
+    /// Entries are not sorted by timestamp. Returns `None` when no update exists at the index.
+    #[pyo3(name = "index_price", signature = (instrument_id, index=0))]
+    fn py_index_price(
+        &self,
+        instrument_id: InstrumentId,
+        index: usize,
+    ) -> Option<IndexPriceUpdate> {
+        self.0
+            .borrow()
+            .index_price_at_index(&instrument_id, index)
+            .copied()
     }
 
     /// Returns cached index price updates for the `instrument_id` in reverse insertion order.
@@ -290,10 +423,20 @@ impl PyCache {
         self.0.borrow().index_prices(&instrument_id)
     }
 
-    /// Returns the most recently added funding rate update for the `instrument_id`, or `None` if absent.
-    #[pyo3(name = "funding_rate")]
-    fn py_funding_rate(&self, instrument_id: InstrumentId) -> Option<FundingRateUpdate> {
-        self.0.borrow().funding_rate(&instrument_id).copied()
+    /// Returns the funding rate update at `index` for the `instrument_id`.
+    ///
+    /// Index 0 is the most recently added update; index 1 is the previous insertion.
+    /// Entries are not sorted by timestamp. Returns `None` when no update exists at the index.
+    #[pyo3(name = "funding_rate", signature = (instrument_id, index=0))]
+    fn py_funding_rate(
+        &self,
+        instrument_id: InstrumentId,
+        index: usize,
+    ) -> Option<FundingRateUpdate> {
+        self.0
+            .borrow()
+            .funding_rate_at_index(&instrument_id, index)
+            .copied()
     }
 
     /// Returns cached funding rate updates for the `instrument_id` in reverse insertion order.
@@ -377,14 +520,14 @@ impl PyCache {
         self.0.borrow().book_update_count(&instrument_id)
     }
 
-    #[pyo3(name = "has_quote_ticks")]
-    fn py_has_quote_ticks(&self, instrument_id: InstrumentId) -> bool {
-        self.0.borrow().has_quote_ticks(&instrument_id)
+    #[pyo3(name = "has_quotes")]
+    fn py_has_quotes(&self, instrument_id: InstrumentId) -> bool {
+        self.0.borrow().has_quotes(&instrument_id)
     }
 
-    #[pyo3(name = "has_trade_ticks")]
-    fn py_has_trade_ticks(&self, instrument_id: InstrumentId) -> bool {
-        self.0.borrow().has_trade_ticks(&instrument_id)
+    #[pyo3(name = "has_trades")]
+    fn py_has_trades(&self, instrument_id: InstrumentId) -> bool {
+        self.0.borrow().has_trades(&instrument_id)
     }
 
     #[pyo3(name = "has_mark_prices")]
@@ -518,6 +661,7 @@ impl PyCache {
                 }
             }
         }
+
         Ok(py_instruments)
     }
 
@@ -1365,6 +1509,7 @@ mod tests {
         if let Some(side) = side {
             book.add(book_order(side, "0.70000", "10", 1), 0, 1, 1.into());
         }
+
         let mut cache = Cache::default();
         cache.add_order_book(book).unwrap();
         let cache = PyCache::from_rc(Rc::new(RefCell::new(cache)));
@@ -1398,12 +1543,14 @@ mod tests {
             let original = py_cache
                 .call_method1(py, "top_of_book", (instrument_id,))
                 .unwrap();
+
             let expected = (
                 Price::from("0.70000"),
                 Quantity::from("10"),
                 Price::from("0.70010"),
                 Quantity::from("20"),
             );
+
             assert_eq!(
                 original
                     .extract::<(Price, Quantity, Price, Quantity)>(py)
@@ -1427,6 +1574,7 @@ mod tests {
                     4.into(),
                 );
             }
+
             let updated = py_cache
                 .call_method1(py, "top_of_book", (instrument_id,))
                 .unwrap()
@@ -1502,6 +1650,7 @@ mod tests {
             book.delete(first_bid, 0, 5, 5.into());
             book.delete(first_ask, 0, 6, 6.into());
         }
+
         assert_eq!(
             cache.py_top_of_book(instrument_id),
             Some((
@@ -1547,6 +1696,7 @@ mod tests {
     #[rstest]
     fn test_add_instrument_close_replaces_existing() {
         let first = stub_instrument_close();
+
         let replacement = InstrumentClose::new(
             first.instrument_id,
             Price::from("0.00000"),
@@ -1554,6 +1704,7 @@ mod tests {
             UnixNanos::from(3_u64),
             UnixNanos::from(4_u64),
         );
+
         let mut py_cache = PyCache::from_rc(Rc::new(RefCell::new(Cache::default())));
 
         py_cache.py_add_instrument_close(first).unwrap();
@@ -1568,8 +1719,9 @@ mod tests {
     #[rstest]
     fn test_py_cache_constructor_returns_value_error_for_invalid_config() {
         Python::initialize();
+
         let config = CacheConfig {
-            tick_capacity: 0,
+            data_capacity: 0,
             ..Default::default()
         };
 
@@ -1581,6 +1733,7 @@ mod tests {
     #[rstest]
     fn test_native_cache_binding_returns_value_error_for_invalid_config() {
         Python::initialize();
+
         let config = CacheConfig {
             bar_capacity: 0,
             ..Default::default()
@@ -1593,8 +1746,8 @@ mod tests {
 }
 
 #[cfg(feature = "defi")]
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl PyCache {
     #[pyo3(name = "pool")]
     fn py_pool(&self, instrument_id: InstrumentId) -> Option<Pool> {
@@ -1613,8 +1766,8 @@ impl PyCache {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl CacheConfig {
     /// Configuration for `Cache` instances.
     #[new]
@@ -1628,7 +1781,7 @@ impl CacheConfig {
         use_instance_id=None,
         flush_on_start=None,
         drop_instruments_on_reset=None,
-        tick_capacity=None,
+        data_capacity=None,
         bar_capacity=None,
         save_market_data=None,
         persist_account_events=None,
@@ -1642,7 +1795,7 @@ impl CacheConfig {
         use_instance_id: Option<bool>,
         flush_on_start: Option<bool>,
         drop_instruments_on_reset: Option<bool>,
-        tick_capacity: Option<usize>,
+        data_capacity: Option<usize>,
         bar_capacity: Option<usize>,
         save_market_data: Option<bool>,
         persist_account_events: Option<bool>,
@@ -1656,11 +1809,12 @@ impl CacheConfig {
             use_instance_id: use_instance_id.unwrap_or(false),
             flush_on_start: flush_on_start.unwrap_or(false),
             drop_instruments_on_reset: drop_instruments_on_reset.unwrap_or(true),
-            tick_capacity: tick_capacity.unwrap_or(10_000),
+            data_capacity: data_capacity.unwrap_or(10_000),
             bar_capacity: bar_capacity.unwrap_or(10_000),
             persist_account_events: persist_account_events.unwrap_or(true),
             save_market_data: save_market_data.unwrap_or(false),
         };
+
         config.validate().map_err(config_error_to_pyvalue_err)?;
         Ok(config)
     }
@@ -1714,8 +1868,8 @@ impl CacheConfig {
     }
 
     #[getter]
-    fn tick_capacity(&self) -> usize {
-        self.tick_capacity
+    fn data_capacity(&self) -> usize {
+        self.data_capacity
     }
 
     #[getter]
@@ -1751,8 +1905,8 @@ impl Cache {
     /// All stateful fields are reset to their initial value. Instruments,
     /// currencies, and synthetics are retained when `drop_instruments_on_reset`
     /// is `false` so that repeated backtest runs can reuse the same dataset. External order claims
-    /// and execution client account, route, and external client registrations are retained so
-    /// registered strategy and client routing remain configured across resets.
+    /// and execution client account, route, external client, and OMS registrations are retained
+    /// along with strategy OMS overrides.
     #[pyo3(name = "reset")]
     fn py_reset(&mut self) {
         self.reset();
@@ -1768,34 +1922,160 @@ impl Cache {
 
     /// Purges all closed orders from the cache that are older than `buffer_secs`.
     ///
-    ///
     /// Only orders that have been closed for at least this amount of time will be purged.
     /// A value of 0 means purge all closed orders regardless of when they were closed.
-    #[pyo3(name = "purge_closed_orders", signature = (ts_now, buffer_secs=0))]
-    fn py_purge_closed_orders(&mut self, ts_now: u64, buffer_secs: u64) {
-        self.purge_closed_orders(ts_now.into(), buffer_secs);
+    /// Applies the spawn order retention rule in `Self.purge_order`.
+    ///
+    /// When `purge_from_database` is true, also requests deletion from the backing database.
+    ///
+    /// Persistence failures are logged without failing the operation.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the backing reports a DeFi currency integrity error.
+    #[pyo3(name = "purge_closed_orders", signature = (ts_now, buffer_secs=0, purge_from_database=false))]
+    fn py_purge_closed_orders(
+        &mut self,
+        ts_now: u64,
+        buffer_secs: u64,
+        purge_from_database: bool,
+    ) -> PyResult<()> {
+        self.purge_closed_orders(ts_now.into(), buffer_secs, purge_from_database)
+            .map_err(to_pyvalue_err)
     }
 
     /// Purges all closed positions from the cache that are older than `buffer_secs`.
-    #[pyo3(name = "purge_closed_positions", signature = (ts_now, buffer_secs=0))]
-    fn py_purge_closed_positions(&mut self, ts_now: u64, buffer_secs: u64) {
-        self.purge_closed_positions(ts_now.into(), buffer_secs);
+    ///
+    /// When `purge_from_database` is true, also requests deletion from the backing database.
+    ///
+    /// Persistence failures are logged without failing the operation.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the backing reports a DeFi currency integrity error.
+    #[pyo3(name = "purge_closed_positions", signature = (ts_now, buffer_secs=0, purge_from_database=false))]
+    fn py_purge_closed_positions(
+        &mut self,
+        ts_now: u64,
+        buffer_secs: u64,
+        purge_from_database: bool,
+    ) -> PyResult<()> {
+        self.purge_closed_positions(ts_now.into(), buffer_secs, purge_from_database)
+            .map_err(to_pyvalue_err)
+    }
+
+    /// Deletes persisted actor state. Does nothing without a database.
+    ///
+    /// Persistence failures are logged without failing the operation.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the backing reports a DeFi currency integrity error.
+    #[pyo3(name = "delete_actor")]
+    fn py_delete_actor(&self, actor_id: ActorId) -> PyResult<()> {
+        self.delete_actor(&actor_id).map_err(to_pyvalue_err)
+    }
+
+    /// Deletes persisted strategy state. Does nothing without a database.
+    ///
+    /// Persistence failures are logged without failing the operation.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the backing reports a DeFi currency integrity error.
+    #[pyo3(name = "delete_strategy")]
+    fn py_delete_strategy(&self, strategy_id: StrategyId) -> PyResult<()> {
+        self.delete_strategy(&strategy_id).map_err(to_pyvalue_err)
+    }
+
+    /// Persists the heartbeat timestamp. Does nothing without a database.
+    ///
+    /// Persistence failures are logged without failing the operation.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the backing reports a DeFi currency integrity error.
+    #[pyo3(name = "heartbeat")]
+    fn py_heartbeat(&self, timestamp: u64) -> PyResult<()> {
+        self.heartbeat(timestamp.into()).map_err(to_pyvalue_err)
+    }
+
+    /// Loads an instrument from memory, falling back to the database and caching the result.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if loading the instrument fails.
+    #[pyo3(name = "load_instrument")]
+    fn py_load_instrument(
+        &mut self,
+        py: Python<'_>,
+        instrument_id: InstrumentId,
+    ) -> PyResult<Option<Py<PyAny>>> {
+        let instrument = self
+            .load_instrument(&instrument_id)
+            .map_err(to_pyvalue_err)?;
+        instrument
+            .map(|instrument| instrument_any_to_pyobject(py, instrument))
+            .transpose()
+    }
+
+    /// Loads a synthetic from memory, falling back to the database and caching the result.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the ID is not synthetic or loading the instrument fails.
+    #[pyo3(name = "load_synthetic")]
+    fn py_load_synthetic(
+        &mut self,
+        instrument_id: InstrumentId,
+    ) -> PyResult<Option<SyntheticInstrument>> {
+        self.load_synthetic(&instrument_id).map_err(to_pyvalue_err)
     }
 
     /// Purges the order with the `client_order_id` from the cache (if found).
     ///
-    /// For safety, an order is prevented from being purged if it's open.
-    #[pyo3(name = "purge_order")]
-    fn py_purge_order(&mut self, client_order_id: ClientOrderId) {
-        self.purge_order(client_order_id);
+    /// Skips open orders with a warning. Purging an order retains its fills in cached positions.
+    ///
+    /// Retains a spawn order with fills while another order in the spawn has a nonterminal OTO
+    /// child that uses the spawn's filled quantity.
+    ///
+    /// When `purge_from_database` is true, also requests deletion from the backing database.
+    ///
+    /// Persistence failures are logged without failing the operation.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the backing reports a DeFi currency integrity error.
+    #[pyo3(name = "purge_order", signature = (client_order_id, purge_from_database=false))]
+    fn py_purge_order(
+        &mut self,
+        client_order_id: ClientOrderId,
+        purge_from_database: bool,
+    ) -> PyResult<()> {
+        self.purge_order(client_order_id, purge_from_database)
+            .map_err(to_pyvalue_err)
     }
 
     /// Purges the position with the `position_id` from the cache (if found).
     ///
-    /// For safety, a position is prevented from being purged if it's open.
-    #[pyo3(name = "purge_position")]
-    fn py_purge_position(&mut self, position_id: PositionId) {
-        self.purge_position(position_id);
+    /// Skips open positions with a warning. Clears `Self.position_id` lookups that point to the
+    /// purged position. Preserves pre-fill assignments when the position has yet to be created.
+    ///
+    /// When `purge_from_database` is true, also requests deletion from the backing database.
+    ///
+    /// Persistence failures are logged without failing the operation.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the backing reports a DeFi currency integrity error.
+    #[pyo3(name = "purge_position", signature = (position_id, purge_from_database=false))]
+    fn py_purge_position(
+        &mut self,
+        position_id: PositionId,
+        purge_from_database: bool,
+    ) -> PyResult<()> {
+        self.purge_position(position_id, purge_from_database)
+            .map_err(to_pyvalue_err)
     }
 
     /// Purges the instrument with the `instrument_id` from the cache.
@@ -1810,17 +2090,36 @@ impl Cache {
     /// Purges all account state events which are outside the lookback window.
     ///
     /// Only events which are outside the lookback window will be purged.
-    /// A value of 0 means purge all account state events.
-    #[pyo3(name = "purge_account_events", signature = (ts_now, lookback_secs=0))]
-    fn py_purge_account_events(&mut self, ts_now: u64, lookback_secs: u64) {
-        self.purge_account_events(ts_now.into(), lookback_secs);
+    /// A value of 0 purges all but the latest account state event.
+    ///
+    /// When `purge_from_database` is true, also requests deletion from the backing database.
+    /// Redis purges expired events and stores a replay checkpoint when it removes distinct events.
+    /// PostgreSQL retains the full history.
+    ///
+    /// Persistence failures are logged without failing the operation.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the backing reports a DeFi currency integrity error.
+    #[pyo3(name = "purge_account_events", signature = (ts_now, lookback_secs=0, purge_from_database=false))]
+    fn py_purge_account_events(
+        &mut self,
+        ts_now: u64,
+        lookback_secs: u64,
+        purge_from_database: bool,
+    ) -> PyResult<()> {
+        self.purge_account_events(ts_now.into(), lookback_secs, purge_from_database)
+            .map_err(to_pyvalue_err)
     }
 
     /// Adds the `currency` to the cache.
     ///
+    /// Persistence failures are logged without failing the operation.
+    ///
     /// # Errors
     ///
-    /// Returns an error if persisting the currency to the backing database fails.
+    /// Returns an error if the currency definition conflicts with existing state or the backing
+    /// reports a DeFi currency integrity error.
     #[pyo3(name = "add_currency")]
     fn py_add_currency(&mut self, currency: Currency) -> PyResult<()> {
         self.add_currency(currency).map_err(to_pyvalue_err)
@@ -1828,9 +2127,12 @@ impl Cache {
 
     /// Adds the `instrument` to the cache.
     ///
+    /// Persistence failures are logged without failing the operation.
+    ///
     /// # Errors
     ///
-    /// Returns an error if persisting the instrument to the backing database fails.
+    /// Returns an error if the instrument or its currency identities conflict with existing state,
+    /// or the backing reports a DeFi currency integrity error.
     #[pyo3(name = "add_instrument")]
     fn py_add_instrument(&mut self, py: Python, instrument: Py<PyAny>) -> PyResult<()> {
         let instrument_any = pyobject_to_instrument_any(py, instrument)?;
@@ -1883,18 +2185,19 @@ impl Cache {
 
     /// Adds the `order` to the cache indexed with any given identifiers.
     ///
+    /// Persistence failures are logged without failing the operation.
+    ///
     /// # Parameters
     ///
-    /// `override_existing`: If the added order should 'override' any existing order and replace
-    /// it in the cache. This is currently used for emulated orders which are
-    /// being released and transformed into another type.
+    /// `replace_existing`: Replaces an existing order with the same client order ID. Emulated
+    /// orders use this when release transforms them into another order type.
     ///
     /// # Errors
     ///
-    /// Returns an error if not `replace_existing` and the `order.client_order_id` is already contained in the cache,
-    /// or if persisting the order to the backing database fails. The order and every index are
-    /// committed to memory before persistence is attempted, so a persistence error leaves the
-    /// cache internally consistent.
+    /// Returns an error if:
+    /// - The client order ID exists and `replace_existing` is false.
+    /// - The order claims a venue order ID that belongs to another order.
+    /// - The backing reports a DeFi currency integrity error.
     #[pyo3(name = "add_order")]
     fn py_add_order(
         &mut self,
@@ -2058,14 +2361,15 @@ impl Cache {
 
     /// Adds the `position` to the cache.
     ///
-    /// For `OmsType.Unspecified`, IDs matching `{instrument_id}-{strategy_id}` resolve to
-    /// `OmsType.Netting`. Other IDs retain the supplied OMS type.
+    /// With `OmsType.Unspecified`, the cache infers `OmsType.Netting` for IDs matching
+    /// `{instrument_id}-{strategy_id}` or the account-scoped EXTERNAL NETTING ID.
+    ///
+    /// Persistence failures are logged without failing the operation.
     ///
     /// # Errors
     ///
-    /// Returns an error if persisting the position to the backing database fails. After
-    /// serialization succeeds, the complete operation is committed to memory before persistence
-    /// is attempted, so a persistence error leaves the cache internally consistent.
+    /// Returns an error if validating or serializing the position metadata fails, or the backing
+    /// reports a DeFi currency integrity error.
     #[pyo3(name = "add_position")]
     #[expect(clippy::needless_pass_by_value)]
     fn py_add_position(
@@ -2087,9 +2391,12 @@ impl Cache {
     /// encodes only when a consumer asks for the bytes, so this call stays off the encode path
     /// unless a backing database has to persist the frame.
     ///
+    /// Persistence failures are logged without failing the operation.
+    ///
     /// # Errors
     ///
-    /// Returns an error if serializing or storing the position snapshot fails.
+    /// Returns an error if serializing the snapshot or validating its cache entry fails, or the
+    /// backing reports a DeFi currency integrity error.
     #[pyo3(name = "snapshot_position")]
     #[expect(clippy::needless_pass_by_value)]
     fn py_snapshot_position(&mut self, py: Python, position: Py<PyAny>) -> PyResult<()> {
@@ -2186,9 +2493,11 @@ impl Cache {
 
     /// Adds the `quote` tick to the cache.
     ///
+    /// Persistence failures are logged without failing the operation.
+    ///
     /// # Errors
     ///
-    /// Returns an error if persisting the quote tick to the backing database fails.
+    /// Returns an error if the backing reports a DeFi currency integrity error.
     #[pyo3(name = "add_quote")]
     fn py_add_quote(&mut self, quote: QuoteTick) -> PyResult<()> {
         self.add_quote(quote).map_err(to_pyvalue_err)
@@ -2196,9 +2505,11 @@ impl Cache {
 
     /// Adds the `trade` tick to the cache.
     ///
+    /// Persistence failures are logged without failing the operation.
+    ///
     /// # Errors
     ///
-    /// Returns an error if persisting the trade tick to the backing database fails.
+    /// Returns an error if the backing reports a DeFi currency integrity error.
     #[pyo3(name = "add_trade")]
     fn py_add_trade(&mut self, trade: TradeTick) -> PyResult<()> {
         self.add_trade(trade).map_err(to_pyvalue_err)
@@ -2209,9 +2520,11 @@ impl Cache {
     /// A newer bar is pushed, an older `ts_event` is skipped, and an equal
     /// `ts_event` replaces the front bar for time bars.
     ///
+    /// Persistence failures are logged without failing the operation.
+    ///
     /// # Errors
     ///
-    /// Returns an error if persisting the bar to the backing database fails.
+    /// Returns an error if the backing reports a DeFi currency integrity error.
     #[pyo3(name = "add_bar")]
     fn py_add_bar(&mut self, bar: Bar) -> PyResult<()> {
         self.add_bar(bar).map_err(to_pyvalue_err)
@@ -2262,15 +2575,15 @@ impl Cache {
     }
 
     /// Returns whether the cache contains quotes for the `instrument_id`.
-    #[pyo3(name = "has_quote_ticks")]
-    fn py_has_quote_ticks(&self, instrument_id: InstrumentId) -> bool {
-        self.has_quote_ticks(&instrument_id)
+    #[pyo3(name = "has_quotes")]
+    fn py_has_quotes(&self, instrument_id: InstrumentId) -> bool {
+        self.has_quotes(&instrument_id)
     }
 
     /// Returns whether the cache contains trades for the `instrument_id`.
-    #[pyo3(name = "has_trade_ticks")]
-    fn py_has_trade_ticks(&self, instrument_id: InstrumentId) -> bool {
-        self.has_trade_ticks(&instrument_id)
+    #[pyo3(name = "has_trades")]
+    fn py_has_trades(&self, instrument_id: InstrumentId) -> bool {
+        self.has_trades(&instrument_id)
     }
 
     /// Returns whether the cache contains mark price updates for the `instrument_id`.

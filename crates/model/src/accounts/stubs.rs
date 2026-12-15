@@ -55,6 +55,7 @@ impl Default for CashAccount {
             0.into(),
             Some(Currency::USD()),
         );
+
         Self::new(init_event, false, false)
     }
 }
@@ -125,6 +126,7 @@ pub fn calculate_commission(
     } else {
         cash_account_state_million_usd("1000000 USD", "0 USD", "1000000 USD")
     };
+
     let account = cash_account_million_usd(account_state);
     let fee_rates = MakerTakerFeeRates::new(Decimal::ZERO, Decimal::ZERO);
     account

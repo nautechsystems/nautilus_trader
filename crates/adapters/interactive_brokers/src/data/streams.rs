@@ -80,7 +80,7 @@ struct StreamContext {
 
 type StreamFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub(super) struct StreamConfig {
     client_id: ClientId,
     all_last_trades: bool,
@@ -319,14 +319,14 @@ const HISTORICAL_BAR_MIN_COUNT: i64 = 300;
 const HISTORICAL_BAR_RETRY_DELAY: Duration = Duration::from_secs(1);
 const IB_GENERIC_TICK_OPTION_OPEN_INTEREST: &str = "101";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum DataFarmKind {
     MarketData,
     HistoricalData,
     SecurityDefinition,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum DataFarmRecoveryScope {
     MarketData,
     HistoricalData,
@@ -344,7 +344,7 @@ impl From<DataFarmKind> for DataFarmRecoveryScope {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct DataFarmIdentity {
     kind: DataFarmKind,
     name: Option<String>,
@@ -710,11 +710,10 @@ impl HistoricalBarCompletion {
         }
 
         let mut completed = Vec::new();
-
-        if let Some(pending) = self.pending.take() {
-            if pending.ts_event < bar.ts_event {
-                completed.push(pending);
-            }
+        if let Some(pending) = self.pending.take()
+            && pending.ts_event < bar.ts_event
+        {
+            completed.push(pending);
         }
 
         if bar.ts_event <= now {
@@ -2010,7 +2009,7 @@ where
                         };
                         sequence += 1;
                         let size = Quantity::new(depth.size, size_precision);
-                        let order_key = (depth.position, depth.market_maker.clone());
+                        let order_key = (depth.position, depth.market_maker);
                         let order_id = *l2_order_ids.entry(order_key.clone()).or_insert_with(|| {
                             let order_id = next_l2_order_id;
                             next_l2_order_id += 1;
@@ -2964,7 +2963,7 @@ mod tests {
         let action = process_index_price_tick_result(
             Ok::<_, &'static str>(TickTypes::Price(TickPrice {
                 tick_type: TickType::Last,
-                price: 452525.0,
+                price: 452_525.0,
                 attributes: TickAttribute::default(),
             })),
             instrument_id,
@@ -4187,7 +4186,7 @@ mod tests {
         let instrument_id = instrument_id();
         let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel::<DataEvent>();
         assert!(matches!(
-            send_quote_tick(None, &sender.clone().into(), instrument_id),
+            send_quote_tick(None, &sender.into(), instrument_id),
             StreamAction::Continue
         ));
     }

@@ -15,12 +15,15 @@
 
 //! Engine-wired seam harness for Polymarket live execution tests.
 
+pub(crate) mod polybolt;
+pub(crate) mod proxy;
+
 use std::{
     ops::{Deref, DerefMut},
     time::Duration,
 };
 
-use nautilus_common::clients::ExecutionClient;
+use nautilus_common::{cache::Cache, clients::ExecutionClient};
 use nautilus_core::{UUID4, UnixNanos};
 pub(crate) use nautilus_live::testing::invariants;
 use nautilus_live::{ExecutionClientCore, SocketReconnectRegistry, testing::ExecutionHarness};
@@ -67,12 +70,13 @@ impl Harness {
         let instrument = instrument();
         let execution =
             ExecutionHarness::new(trader_id, *POLYMARKET_CLIENT_ID, account_id, instrument);
-        add_account(&execution, account_id);
+        add_account(&mut execution.cache().borrow_mut(), account_id);
         seed(&execution);
 
         let mock_state = TestServerState::default();
         mock_state.configure_default_order_success().await;
         let addr = start_mock_server(mock_state.clone()).await;
+
         let core = ExecutionClientCore::new(
             trader_id,
             *POLYMARKET_CLIENT_ID,
@@ -83,6 +87,7 @@ impl Harness {
             None,
             execution.cache().clone(),
         );
+
         let sockets = SocketReconnectRegistry::default();
         let mut client = sockets
             .scope(|| PolymarketExecutionClient::new(core, execution_config(addr)))
@@ -178,7 +183,7 @@ pub(crate) fn quote(instrument_id: InstrumentId) -> QuoteTick {
     )
 }
 
-fn add_account(execution: &ExecutionHarness, account_id: AccountId) {
+pub(crate) fn add_account(cache: &mut Cache, account_id: AccountId) {
     let state = AccountState::new(
         account_id,
         AccountType::Cash,
@@ -194,9 +199,8 @@ fn add_account(execution: &ExecutionHarness, account_id: AccountId) {
         UnixNanos::default(),
         None,
     );
-    execution
-        .cache()
-        .borrow_mut()
+
+    cache
         .add_account(AccountAny::Cash(CashAccount::new(state, true, false)))
         .unwrap();
 }

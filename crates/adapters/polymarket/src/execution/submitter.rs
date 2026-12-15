@@ -29,7 +29,7 @@ use std::{
     },
 };
 
-use nautilus_core::UnixNanos;
+use anyhow::Context;
 use nautilus_model::{
     enums::{OrderSide, TimeInForce},
     events::OrderDeniedReason,
@@ -37,59 +37,43 @@ use nautilus_model::{
     types::{Price, Quantity},
 };
 use nautilus_network::retry::{RetryConfig, RetryError, RetryManager};
+use parking_lot::Mutex;
 use rust_decimal::Decimal;
 use thiserror::Error;
 
 use super::{
-    order_builder::PolymarketOrderBuilder,
-    parse::{InvalidMarketPriceError, adjust_market_buy_amount, calculate_market_price},
+    collateral::CollateralLocks,
+    order_builder::{PolymarketOrderBuilder, signed_base_quantity},
+    parse::{
+        InvalidMarketPriceError, calculate_market_price, market_buy_fee_fraction_bound,
+        parse_balance_allowance, shrink_market_buy_principal,
+    },
+    reports::{fetch_collateral_balance, get_pusd_currency},
     settlement::SettlementRegistry,
     types::{LimitOrderSubmitRequest, SignedLimitOrderSubmission},
 };
 use crate::{
-    common::enums::{PolymarketOrderSide, PolymarketOrderType},
+    common::{
+        consts::POLYMARKET_PRICE_PRECISION,
+        enums::{PolymarketOrderSide, PolymarketOrderType, PolymarketSignatureType},
+    },
     http::{
         clob::PolymarketClobHttpClient,
         error::{Error, Result as HttpResult, sanitize_error_text},
-        models::{PolymarketOpenOrder, PolymarketOrder},
+        models::{ClobBookLevel, ClobMarketOrderBook, PolymarketOpenOrder, PolymarketOrder},
         query::{CancelMarketOrdersParams, CancelResponse, OrderResponse},
     },
+    signing::eip712::OrderSigningContext,
 };
 
-/// Fee-adjustment context for market BUYs sized to the user's pUSD balance.
-///
-/// When supplied to [`OrderSubmitter::prepare_market_order_submission`] alongside
-/// `OrderSide::Buy`, the submitter shrinks `amount` so `amount + fees`
-/// fits within `user_pusd_balance`, mirroring the SDK behavior. SELL
-/// orders ignore this context.
-#[derive(Debug, Clone)]
-pub(crate) struct MarketBuyFeeContext {
-    pub user_pusd_balance: Decimal,
-    pub fee_rate: Decimal,
-    pub fee_exponent: Decimal,
-    pub builder_taker_fee_rate: Decimal,
-}
-
-#[derive(Debug, Clone)]
-pub(crate) struct MarketOrderSubmitRequest {
-    pub(crate) token_id: String,
-    pub(crate) side: OrderSide,
-    pub(crate) amount: Quantity,
-    pub(crate) time_in_force: TimeInForce,
-    pub(crate) neg_risk: bool,
-    pub(crate) tick_size: Price,
-    pub(crate) tick_decimals: u32,
-    pub(crate) fee_context: Option<MarketBuyFeeContext>,
-}
-
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub(crate) struct MarketOrderSubmitResult {
     pub response: OrderResponse,
     pub expected_base_qty: Decimal,
     pub expected_venue_order_id: VenueOrderId,
 }
 
-#[derive(Debug, Clone, Error)]
+#[derive(Clone, Debug, Error)]
 #[error("submit outcome unknown for {expected_venue_order_id}: {reason}")]
 pub(crate) struct UnknownSubmitError {
     pub reason: String,
@@ -113,7 +97,7 @@ pub(super) enum SubmitResponseOutcome {
 ///
 /// Fees are set by the protocol at match time in CLOB V2 (no longer embedded
 /// in the signed order), so the submitter does not pre-fetch fee rates.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub(crate) struct OrderSubmitter {
     http_client: PolymarketClobHttpClient,
     order_builder: Arc<PolymarketOrderBuilder>,
@@ -136,84 +120,105 @@ impl OrderSubmitter {
         }
     }
 
-    /// Fetches the book, calculates the crossing price, and signs a market order.
-    ///
-    /// Converts Nautilus side to Polymarket side, walks the appropriate book side
-    /// to find the crossing price, then builds a FAK or FOK order.
-    /// The book fetch is not retried; only the final POST is retried.
+    async fn fetch_market_book(&self, token_id: &str) -> anyhow::Result<ClobMarketOrderBook> {
+        self.http_client
+            .get_market_order_book(token_id)
+            .await
+            .map_err(|e| anyhow::anyhow!("Failed to fetch order book: {e}"))
+    }
+
+    pub(super) async fn prepare_market_buy(
+        &self,
+        token_id: &str,
+        amount: Decimal,
+        fee_rate: Decimal,
+        fee_exponent: Decimal,
+        signature_type: PolymarketSignatureType,
+        collateral_locks: &Mutex<CollateralLocks>,
+    ) -> anyhow::Result<MarketOrderPlan> {
+        for _ in 0..2 {
+            let book = self.fetch_market_book(token_id).await?;
+
+            let (generation, mut confirmed) = {
+                let locks = collateral_locks.lock();
+
+                (
+                    locks.balance_generation(),
+                    locks.confirmed_spend(&self.settlement),
+                )
+            };
+
+            let balance =
+                fetch_collateral_balance(&self.http_client, signature_type, !confirmed.is_empty())
+                    .await
+                    .context("Failed to fetch pUSD balance for fee adjustment")?;
+            let total = parse_balance_allowance(balance, get_pusd_currency())?.total;
+
+            let available = {
+                let locks = collateral_locks.lock();
+                if locks.balance_generation() != generation {
+                    continue;
+                }
+
+                let view = self.settlement.confirmed_fills();
+                confirmed.retain(|trade_id| view.contains(trade_id));
+                locks.available_for_market_buy(total, &confirmed)?
+            };
+
+            return plan_market_order(
+                &book,
+                OrderSide::Buy,
+                amount,
+                Some(available),
+                fee_rate,
+                fee_exponent,
+            );
+        }
+
+        anyhow::bail!("Polymarket collateral changed while preparing the market order")
+    }
+
+    pub(super) async fn prepare_market_sell(
+        &self,
+        token_id: &str,
+        amount: Decimal,
+    ) -> anyhow::Result<MarketOrderPlan> {
+        let book = self.fetch_market_book(token_id).await?;
+        plan_market_order(
+            &book,
+            OrderSide::Sell,
+            amount,
+            None,
+            Decimal::ZERO,
+            Decimal::ONE,
+        )
+    }
+
+    /// Signs a market order from a plan computed against one book snapshot.
     ///
     /// The submission carries the signed base quantity. For BUY this is derived from the
     /// signed `taker_amount` so quote-to-base conversion matches what the venue
-    /// can fill (single crossing price), not the multi-level book walk total.
-    ///
-    /// `request.fee_context`, when supplied with `OrderSide::Buy`, is used to shrink
-    /// `amount` for taker fees before signing so balance-sized BUYs are not
-    /// rejected by the venue. SELL ignores the context.
-    pub(crate) async fn prepare_market_order_submission(
+    /// can fill at the signed cap, not the multi-level book walk total.
+    pub(super) fn sign_market_order_plan(
         &self,
-        request: MarketOrderSubmitRequest,
+        token_id: &str,
+        side: OrderSide,
+        time_in_force: TimeInForce,
+        signing_context: OrderSigningContext,
+        plan: &MarketOrderPlan,
     ) -> anyhow::Result<SignedMarketOrderSubmission> {
-        let MarketOrderSubmitRequest {
-            token_id,
-            side,
-            amount,
-            time_in_force,
-            neg_risk,
-            tick_size,
-            tick_decimals,
-            fee_context,
-        } = request;
         let poly_side = PolymarketOrderSide::from(side);
         let order_type = PolymarketOrderType::from_market_time_in_force(time_in_force)
             .map_err(|e| anyhow::anyhow!("{e}"))?;
-        let amount_dec = amount.as_decimal();
-
-        let book = self
-            .http_client
-            .get_book(&token_id)
-            .await
-            .map_err(|e| anyhow::anyhow!("Failed to fetch order book: {e}"))?;
-
-        let levels = match poly_side {
-            PolymarketOrderSide::Buy => &book.asks,
-            PolymarketOrderSide::Sell => &book.bids,
-        };
-
-        let result = calculate_market_price(levels, amount_dec, poly_side).map_err(|e| {
-            let message = format!("Market price calculation failed: {e}");
-            e.context(message)
-        })?;
-        let price = PolymarketOrderBuilder::normalize_market_price(
-            result.crossing_price,
-            tick_size,
-            tick_decimals,
-        )
-        .map_err(InvalidMarketPriceError)?;
-
-        // Fee-aware sizing applies to BUY only and only when a context is
-        // provided. Run before signing so the on-chain `taker_amount` and
-        // the emitted base quantity both reflect the venue-fillable amount.
-        let signed_amount = match (poly_side, fee_context) {
-            (PolymarketOrderSide::Buy, Some(ctx)) => adjust_market_buy_amount(
-                amount_dec,
-                ctx.user_pusd_balance,
-                price,
-                ctx.fee_rate,
-                ctx.fee_exponent,
-                ctx.builder_taker_fee_rate,
-            )?,
-            _ => amount_dec,
-        };
-
         let poly_order = self
             .order_builder
-            .build_market_order(
-                &token_id,
+            .build_market_order_with_context(
+                token_id,
                 poly_side,
-                price,
-                signed_amount,
-                neg_risk,
-                tick_decimals,
+                plan.price,
+                plan.signed_amount,
+                signing_context,
+                plan.tick_decimals,
             )
             .map_err(|e| anyhow::anyhow!("Failed to build market order: {e}"))?;
 
@@ -224,7 +229,7 @@ impl OrderSubmitter {
             signed_base_quantity(poly_order.maker_amount, poly_order.taker_amount, poly_side);
         let expected_venue_order_id = self
             .order_builder
-            .expected_order_id(&poly_order, neg_risk)?;
+            .expected_order_id_with_context(&poly_order, signing_context)?;
         Ok(SignedMarketOrderSubmission {
             order: poly_order,
             order_type,
@@ -258,6 +263,7 @@ impl OrderSubmitter {
                     let http_client = http_client.clone();
                     let poly_order = poly_order.clone();
                     let saw_unknown_outcome = saw_unknown_outcome.clone();
+
                     async move {
                         let result = http_client
                             .post_order_guarded(&poly_order, order_type, false, || {
@@ -344,6 +350,7 @@ impl OrderSubmitter {
             .retry_delay(&Error::retry_after)
             .execute()
             .await
+            .inspect(|response| self.settlement.note_rest_cancellations(&response.canceled))
     }
 
     /// Cancels all orders for one outcome token with retry on transient failures.
@@ -357,6 +364,7 @@ impl OrderSubmitter {
                 || {
                     let http_client = http_client.clone();
                     let asset_id = asset_id.clone();
+
                     async move {
                         http_client
                             .cancel_market_orders(CancelMarketOrdersParams {
@@ -372,6 +380,7 @@ impl OrderSubmitter {
             .retry_delay(&Error::retry_after)
             .execute()
             .await
+            .inspect(|response| self.settlement.note_rest_cancellations(&response.canceled))
     }
 
     /// Cancels multiple orders with retry on transient failures.
@@ -423,6 +432,7 @@ impl OrderSubmitter {
                 }
             }
         }
+
         Ok(response)
     }
 
@@ -442,6 +452,7 @@ impl OrderSubmitter {
                     let http_client = http_client.clone();
                     let order_ids = order_ids.clone();
                     let attempted = &attempted;
+
                     async move {
                         let refs: Vec<&str> = order_ids.iter().map(String::as_str).collect();
                         let result = http_client.cancel_orders(&refs).await;
@@ -461,7 +472,8 @@ impl OrderSubmitter {
             )
             .retry_delay(&Error::retry_after)
             .execute()
-            .await;
+            .await
+            .inspect(|response| self.settlement.note_rest_cancellations(&response.canceled));
 
         (result, attempted.load(Ordering::Acquire))
     }
@@ -493,16 +505,6 @@ impl OrderSubmitter {
             .map_err(|e| anyhow::anyhow!("Failed to fetch order status: {e}"))
     }
 
-    pub(crate) fn prepare_limit_order_submissions(
-        &self,
-        requests: &[LimitOrderSubmitRequest],
-    ) -> Vec<anyhow::Result<SignedLimitOrderSubmission>> {
-        requests
-            .iter()
-            .map(|request| self.prepare_limit_order_submission(request))
-            .collect()
-    }
-
     pub(crate) fn prepare_limit_order_submission(
         &self,
         request: &LimitOrderSubmitRequest,
@@ -510,7 +512,6 @@ impl OrderSubmitter {
         let order_type = PolymarketOrderType::try_from(request.time_in_force)
             .map_err(|e| anyhow::anyhow!("Unsupported time in force: {e}"))?;
         let side = PolymarketOrderSide::from(request.side);
-        let expiration = limit_order_expiration(request.expire_time);
 
         let order = if request.quote_quantity {
             anyhow::ensure!(
@@ -521,25 +522,26 @@ impl OrderSubmitter {
                 &request.token_id,
                 request.price.as_decimal(),
                 request.quantity.as_decimal(),
-                &expiration,
-                request.neg_risk,
+                request.expire_time,
+                request.signing_context,
                 request.tick_decimals,
             )
         } else {
-            self.order_builder.build_limit_order(
+            self.order_builder.build_limit_order_with_context(
                 &request.token_id,
                 side,
                 request.price.as_decimal(),
                 request.quantity.as_decimal(),
                 order_type,
-                &expiration,
-                request.neg_risk,
+                request.expire_time,
+                request.signing_context,
                 request.tick_decimals,
             )
         }
         .map_err(|e| anyhow::anyhow!("{e}"))?;
 
         let signed_base_qty = signed_base_quantity(order.maker_amount, order.taker_amount, side);
+
         let expected_base_qty =
             Quantity::from_decimal_dp(signed_base_qty, request.size_precision).map_err(|e| {
                 anyhow::anyhow!(
@@ -547,6 +549,7 @@ impl OrderSubmitter {
                     request.size_precision,
                 )
             })?;
+
         anyhow::ensure!(
             expected_base_qty.as_decimal() == signed_base_qty,
             "Signed limit order share quantity {signed_base_qty} cannot be represented exactly at instrument size precision {}",
@@ -555,7 +558,7 @@ impl OrderSubmitter {
 
         let expected_venue_order_id = self
             .order_builder
-            .expected_order_id(&order, request.neg_risk)?;
+            .expected_order_id_with_context(&order, request.signing_context)?;
         self.settlement
             .note_order_submitted(expected_venue_order_id);
 
@@ -583,6 +586,7 @@ impl OrderSubmitter {
                     let http_client = http_client.clone();
                     let submission = submission.clone();
                     let saw_unknown_outcome = saw_unknown_outcome.clone();
+
                     async move {
                         let result = http_client
                             .post_order_guarded(
@@ -612,7 +616,6 @@ impl OrderSubmitter {
                 let time_in_force = TimeInForce::from(submission.order_type);
                 let earlier_attempt_unknown = saw_unknown_outcome.load(Ordering::Acquire);
                 let outcome = submit_response_outcome(&response, time_in_force);
-
                 if outcome == SubmitResponseOutcome::Unknown
                     || (earlier_attempt_unknown
                         && !submit_response_confirms_expected(
@@ -683,6 +686,87 @@ pub(crate) struct SignedMarketOrderSubmission {
     order_type: PolymarketOrderType,
     expected_base_qty: Decimal,
     expected_venue_order_id: VenueOrderId,
+}
+
+#[derive(Debug)]
+pub(super) struct MarketOrderPlan {
+    price: Decimal,
+    signed_amount: Decimal,
+    tick_decimals: u32,
+}
+
+fn plan_market_order(
+    book: &ClobMarketOrderBook,
+    side: OrderSide,
+    amount: Decimal,
+    available: Option<Decimal>,
+    fee_rate: Decimal,
+    fee_exponent: Decimal,
+) -> anyhow::Result<MarketOrderPlan> {
+    let Some(tick) = book.tick_size else {
+        anyhow::bail!("market book is missing tick_size");
+    };
+
+    let tick_decimals = book_tick_decimals(tick)?;
+
+    let tick_size = Price::from_decimal_dp(tick, POLYMARKET_PRICE_PRECISION).map_err(|e| {
+        anyhow::anyhow!("book tick {tick} is not representable at price precision {POLYMARKET_PRICE_PRECISION}: {e}")
+    })?;
+
+    let poly_side = PolymarketOrderSide::from(side);
+    let levels = match poly_side {
+        PolymarketOrderSide::Buy => &book.asks,
+        PolymarketOrderSide::Sell => &book.bids,
+    };
+
+    let mut price = crossing_price(levels, amount, poly_side, tick_size, tick_decimals)?;
+    let mut signed_amount = amount;
+
+    if poly_side == PolymarketOrderSide::Buy
+        && let Some(available) = available
+    {
+        let fraction = market_buy_fee_fraction_bound(fee_rate, fee_exponent, tick, price)?;
+        signed_amount = shrink_market_buy_principal(amount, available, fraction)?;
+        if signed_amount != amount {
+            price = crossing_price(levels, signed_amount, poly_side, tick_size, tick_decimals)?;
+        }
+    }
+
+    Ok(MarketOrderPlan {
+        price,
+        signed_amount,
+        tick_decimals,
+    })
+}
+
+fn book_tick_decimals(tick: Decimal) -> anyhow::Result<u32> {
+    anyhow::ensure!(
+        tick > Decimal::ZERO && tick < Decimal::ONE,
+        "book tick {tick} must be in (0, 1)"
+    );
+    let scale = tick.normalize().scale();
+    anyhow::ensure!(
+        (1..=u32::from(POLYMARKET_PRICE_PRECISION)).contains(&scale),
+        "book tick {tick} is not representable at price precision {POLYMARKET_PRICE_PRECISION}"
+    );
+    Ok(scale)
+}
+
+fn crossing_price(
+    levels: &[ClobBookLevel],
+    amount: Decimal,
+    side: PolymarketOrderSide,
+    tick_size: Price,
+    tick_decimals: u32,
+) -> anyhow::Result<Decimal> {
+    let walked = calculate_market_price(levels, amount, side).map_err(|e| {
+        let message = format!("Market price calculation failed: {e}");
+        e.context(message)
+    })?;
+
+    PolymarketOrderBuilder::normalize_market_price(walked.crossing_price, tick_size, tick_decimals)
+        .map_err(InvalidMarketPriceError)
+        .map_err(Into::into)
 }
 
 fn submit_outcome_is_unknown(error: &Error, earlier_attempt_unknown: bool) -> bool {
@@ -793,38 +877,22 @@ fn is_fak_unfilled(reason: &str) -> bool {
     reason == FAK_UNFILLED_REASON
 }
 
-fn signed_base_quantity(
-    maker_amount: Decimal,
-    taker_amount: Decimal,
-    side: PolymarketOrderSide,
-) -> Decimal {
-    let usdc_scale = Decimal::from(1_000_000u32);
-    match side {
-        PolymarketOrderSide::Buy => taker_amount / usdc_scale,
-        PolymarketOrderSide::Sell => maker_amount / usdc_scale,
-    }
-}
-
-// Converts a nanos expire time to the unix-seconds string expected by the
-// Polymarket API. Returns `"0"` when there is no expiration.
-fn limit_order_expiration(expire_time: Option<UnixNanos>) -> String {
-    match expire_time {
-        Some(ns) if !ns.is_zero() => ns.as_seconds().to_string(),
-        _ => "0".to_string(),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::{future::Future, sync::atomic::AtomicUsize, task::Poll};
 
+    use ahash::AHashSet;
     use axum::{
         Router,
         http::StatusCode,
         routing::{delete, post},
     };
     use nautilus_core::string::secret::SecretString;
-    use nautilus_model::identifiers::AccountId;
+    use nautilus_model::{
+        enums::OrderSide,
+        identifiers::{AccountId, ClientOrderId},
+        types::Money,
+    };
     use rstest::rstest;
     use rust_decimal_macros::dec;
 
@@ -835,9 +903,65 @@ mod tests {
             enums::PolymarketSignatureType,
         },
         execution::settlement::registry::tests::force_trade_fault,
-        http::rate_limits::{PolymarketRateLimiter, RateLimitHeaders, TradingBucket},
+        http::{
+            models::ClobBookLevel,
+            rate_limits::{PolymarketRateLimiter, RateLimitHeaders, TradingBucket},
+        },
         signing::eip712::OrderSigner,
     };
+
+    #[rstest]
+    fn test_plan_market_buy_uses_book_tick_and_fee_bound() {
+        let book = ClobMarketOrderBook {
+            bids: vec![level("0.505", "100")],
+            asks: vec![level("0.20", "25"), level("0.80", "100")],
+            tick_size: Some(dec!(0.001)),
+        };
+
+        let buy = plan_market_order(
+            &book,
+            OrderSide::Buy,
+            dec!(10),
+            Some(dec!(10)),
+            dec!(0.07),
+            dec!(1),
+        )
+        .unwrap();
+        let sell =
+            plan_market_order(&book, OrderSide::Sell, dec!(10), None, dec!(0), dec!(1)).unwrap();
+
+        let mut locks = super::super::collateral::CollateralLocks::default();
+        locks
+            .reservations
+            .insert(ClientOrderId::from("O-LIMIT"), Money::from("2 pUSD"));
+        let available = locks
+            .available_for_market_buy(Money::from("10 pUSD"), &AHashSet::new())
+            .unwrap();
+        let reserved_by_ledger = plan_market_order(
+            &book,
+            OrderSide::Buy,
+            dec!(10),
+            Some(available),
+            dec!(0.07),
+            dec!(1),
+        )
+        .unwrap();
+
+        assert_eq!(buy.price, dec!(0.80));
+        assert_eq!(buy.signed_amount, dec!(9.34));
+        assert_eq!(buy.tick_decimals, 3);
+        assert_eq!(reserved_by_ledger.signed_amount, dec!(7.47));
+        assert_eq!(sell.price, dec!(0.505));
+        assert_eq!(sell.signed_amount, dec!(10));
+        assert_eq!(sell.tick_decimals, 3);
+    }
+
+    fn level(price: &str, size: &str) -> ClobBookLevel {
+        ClobBookLevel {
+            price: price.to_string(),
+            size: size.to_string(),
+        }
+    }
 
     #[rstest]
     #[tokio::test(start_paused = true)]
@@ -1028,17 +1152,26 @@ mod tests {
         );
         post_submission(&submitter, kind).await.unwrap();
         force_trade_fault(&settlement, "cancel-trade", "terminal conflict");
+        let canceled_order_id = VenueOrderId::from(
+            "0xb816482a1234567890abcdef1234567890abcdef1234567890abcdef12345678",
+        );
+        assert_eq!(
+            settlement.terminal_confirmed_fill_quantity(&canceled_order_id),
+            Some(Decimal::ZERO)
+        );
+
         let response = submitter
-            .cancel_order("0xb816482a1234567890abcdef1234567890abcdef1234567890abcdef12345678")
+            .cancel_order(canceled_order_id.as_str())
             .await
             .unwrap();
         server.abort();
 
-        assert_eq!(
-            response.canceled,
-            vec!["0xb816482a1234567890abcdef1234567890abcdef1234567890abcdef12345678"]
-        );
+        assert_eq!(response.canceled, vec![canceled_order_id.to_string()]);
         assert_eq!(response.not_canceled, ahash::AHashMap::new());
+        assert_eq!(
+            settlement.terminal_confirmed_fill_quantity(&canceled_order_id),
+            None
+        );
         assert_eq!(posts.load(Ordering::Relaxed), 1);
         assert_eq!(cancels.load(Ordering::Relaxed), 1);
     }
@@ -1228,16 +1361,6 @@ mod tests {
     }
 
     #[rstest]
-    #[case::none(None, "0")]
-    #[case::zero(Some(UnixNanos::from(0u64)), "0")]
-    #[case::one_second(Some(UnixNanos::from(1_000_000_000u64)), "1")]
-    #[case::sub_second_truncates(Some(UnixNanos::from(1_500_000_000u64)), "1")]
-    #[case::typical(Some(UnixNanos::from(1_735_689_600_000_000_000u64)), "1735689600")]
-    fn test_limit_order_expiration(#[case] expire_time: Option<UnixNanos>, #[case] expected: &str) {
-        assert_eq!(limit_order_expiration(expire_time), expected);
-    }
-
-    #[rstest]
     #[case::buy(dec!(4_800_000), dec!(5_202_897), PolymarketOrderSide::Buy, dec!(5.202897))]
     #[case::sell(dec!(5_200_000), dec!(4_992_000), PolymarketOrderSide::Sell, dec!(5.2))]
     fn test_signed_base_quantity_uses_share_denominated_wire_leg(
@@ -1261,6 +1384,7 @@ mod tests {
             message: "rate limit exceeded".to_string(),
             signer_limited: true,
         };
+
         let bare_rate_limit = Error::rate_limit("/order", 1, Some(2_000));
 
         assert!(!submit_outcome_is_unknown(&signer_limited, false));
@@ -1433,6 +1557,7 @@ mod tests {
     #[rstest]
     fn test_submit_response_matched_fok_confirms_expected_order_id() {
         let expected_venue_order_id = VenueOrderId::from("0xmatched-fok");
+
         let response = OrderResponse {
             success: true,
             order_id: Some(expected_venue_order_id.to_string()),
@@ -1461,6 +1586,7 @@ mod tests {
     #[rstest]
     fn test_submit_response_confirms_only_expected_order_id() {
         let expected_venue_order_id = VenueOrderId::from("0xexpected");
+
         let mut response = OrderResponse {
             success: true,
             order_id: Some(expected_venue_order_id.to_string()),

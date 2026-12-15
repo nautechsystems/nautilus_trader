@@ -261,13 +261,14 @@ impl PolymarketRateLimiter {
                     .blocked_until
                     .and_then(|blocked_until| blocked_until.checked_duration_since(now))
                     .unwrap_or_default();
+
                 let token_wait = if bucket.tokens >= f64::from(cost) {
                     Duration::ZERO
                 } else {
                     Duration::from_secs_f64((f64::from(cost) - bucket.tokens) / limits.rate)
                 };
-                let wait = blocked_for.max(token_wait);
 
+                let wait = blocked_for.max(token_wait);
                 if wait.is_zero() {
                     bucket.tokens -= f64::from(cost);
                     return Ok(());
@@ -297,7 +298,6 @@ impl PolymarketRateLimiter {
             let mut state = self.state.lock().await;
             let now = Instant::now();
             state.refill(now);
-
             if let Some(tier) = headers.tier
                 && tier != state.tier
             {
@@ -308,7 +308,6 @@ impl PolymarketRateLimiter {
             let bucket_limits = limits.bucket(bucket);
             let bucket_state = state.bucket_mut(bucket);
             bucket_state.tokens -= f64::from(post_response_cost);
-
             if let Some(remaining) = headers.remaining {
                 bucket_state.tokens = bucket_state
                     .tokens
@@ -358,6 +357,7 @@ impl RateLimitState {
     fn new() -> Self {
         let now = Instant::now();
         let limits = RateLimitTier::Standard.limits();
+
         Self {
             tier: RateLimitTier::Standard,
             order: BucketState::new(limits.order, now),
@@ -423,6 +423,7 @@ impl BucketState {
         let Some(blocked_until) = now.checked_add(duration) else {
             return;
         };
+
         self.blocked_until = Some(
             self.blocked_until
                 .map_or(blocked_until, |current| current.max(blocked_until)),
@@ -452,6 +453,7 @@ fn parse_tier(headers: &HashMap<String, String>) -> Option<RateLimitTier> {
     if tier.is_none() {
         log::warn!("Invalid Polymarket rate-limit header {HEADER_RATE_LIMIT_TIER}={value:?}");
     }
+
     tier
 }
 
@@ -474,6 +476,7 @@ fn parse_warning(headers: &HashMap<String, String>) -> bool {
 
 fn parse_retry_after(headers: &HashMap<String, String>) -> Option<Duration> {
     let seconds = parse_number(headers, HEADER_RETRY_AFTER, false)?;
+
     let Ok(duration) = Duration::try_from_secs_f64(seconds) else {
         log::warn!("Invalid Polymarket rate-limit header {HEADER_RETRY_AFTER}={seconds:?}");
         return None;
@@ -483,6 +486,7 @@ fn parse_retry_after(headers: &HashMap<String, String>) -> Option<Duration> {
         log::warn!("Invalid Polymarket rate-limit header {HEADER_RETRY_AFTER}={seconds:?}");
         return None;
     }
+
     Some(duration)
 }
 
@@ -496,6 +500,7 @@ fn reset_wait(reset: Option<f64>) -> Option<Duration> {
     if wait <= 0.0 {
         return None;
     }
+
     let duration = Duration::try_from_secs_f64(wait).ok()?;
     Instant::now().checked_add(duration).map(|_| duration)
 }
@@ -728,21 +733,16 @@ mod tests {
             .observe_response("/cancel-all", TradingBucket::Cancel, 1, 0, &headers, false)
             .await;
 
-        let limiter_clone = limiter.clone();
-        let acquire = tokio::spawn(async move {
-            limiter_clone
-                .acquire("/order", TradingBucket::Cancel, 1)
-                .await
-        });
-        tokio::task::yield_now().await;
-        assert!(!acquire.is_finished());
+        let started = tokio::time::Instant::now();
+        let acquire = limiter.acquire("/order", TradingBucket::Cancel, 1);
+        tokio::pin!(acquire);
+        assert!(futures_util::poll!(&mut acquire).is_pending());
 
         tokio::time::advance(Duration::from_millis(74)).await;
-        tokio::task::yield_now().await;
-        assert!(!acquire.is_finished());
+        assert!(futures_util::poll!(&mut acquire).is_pending());
 
-        tokio::time::advance(Duration::from_millis(1)).await;
-        acquire.await.unwrap().unwrap();
+        acquire.await.unwrap();
+        assert_eq!(started.elapsed(), Duration::from_millis(75));
     }
 
     #[rstest]
@@ -806,21 +806,16 @@ mod tests {
             .await
             .unwrap();
 
-        let limiter_clone = limiter.clone();
-        let acquire = tokio::spawn(async move {
-            limiter_clone
-                .acquire("/order", TradingBucket::Order, 1)
-                .await
-        });
-        tokio::task::yield_now().await;
-        assert!(!acquire.is_finished());
+        let started = tokio::time::Instant::now();
+        let acquire = limiter.acquire("/order", TradingBucket::Order, 1);
+        tokio::pin!(acquire);
+        assert!(futures_util::poll!(&mut acquire).is_pending());
 
         tokio::time::advance(Duration::from_millis(24)).await;
-        tokio::task::yield_now().await;
-        assert!(!acquire.is_finished());
+        assert!(futures_util::poll!(&mut acquire).is_pending());
 
-        tokio::time::advance(Duration::from_millis(1)).await;
-        acquire.await.unwrap().unwrap();
+        acquire.await.unwrap();
+        assert_eq!(started.elapsed(), Duration::from_millis(25));
 
         let error = limiter
             .acquire("/orders", TradingBucket::Order, 61)
@@ -844,20 +839,15 @@ mod tests {
             .observe_response("/order", TradingBucket::Order, 1, 0, &headers, true)
             .await;
 
-        let limiter_clone = limiter.clone();
-        let acquire = tokio::spawn(async move {
-            limiter_clone
-                .acquire("/order", TradingBucket::Order, 1)
-                .await
-        });
-        tokio::task::yield_now().await;
-        assert!(!acquire.is_finished());
+        let started = tokio::time::Instant::now();
+        let acquire = limiter.acquire("/order", TradingBucket::Order, 1);
+        tokio::pin!(acquire);
+        assert!(futures_util::poll!(&mut acquire).is_pending());
 
         tokio::time::advance(Duration::from_millis(1_999)).await;
-        tokio::task::yield_now().await;
-        assert!(!acquire.is_finished());
+        assert!(futures_util::poll!(&mut acquire).is_pending());
 
-        tokio::time::advance(Duration::from_millis(1)).await;
-        acquire.await.unwrap().unwrap();
+        acquire.await.unwrap();
+        assert_eq!(started.elapsed(), Duration::from_millis(2_000));
     }
 }

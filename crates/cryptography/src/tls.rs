@@ -18,19 +18,23 @@ use std::sync::Arc;
 use rustls::{ClientConfig, RootCertStore};
 use webpki_roots;
 
-use crate::providers::install_cryptographic_provider;
+use crate::providers::cryptographic_provider;
 
 /// Loads a TLS client configuration with certificates.
+///
+/// # Panics
+///
+/// Panics if the installed provider cannot use the default TLS protocol versions.
 #[must_use]
 pub fn create_tls_config() -> Arc<ClientConfig> {
-    install_cryptographic_provider();
-
     log::debug!("Loading certificates");
 
     let mut root_store = RootCertStore::empty();
     root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
 
-    let config = ClientConfig::builder()
+    let config = ClientConfig::builder_with_provider(cryptographic_provider())
+        .with_safe_default_protocol_versions()
+        .expect("rustls provider supports the default TLS protocol versions")
         .with_root_certificates(root_store)
         .with_no_client_auth();
 

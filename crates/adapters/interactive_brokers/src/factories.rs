@@ -50,7 +50,7 @@ impl ClientConfig for InteractiveBrokersExecutionClientConfig {
 }
 
 /// Factory for creating Interactive Brokers data clients.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(
@@ -121,7 +121,7 @@ impl DataClientFactory for InteractiveBrokersDataClientFactory {
 }
 
 /// Factory for creating Interactive Brokers execution clients.
-#[derive(Debug, Default, Clone)]
+#[derive(Clone, Debug, Default)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(
@@ -360,7 +360,7 @@ mod tests {
             .unwrap();
         let balances = vec![
             AccountBalance::from_total_and_free(
-                Decimal::new(100050, 2),
+                Decimal::new(100_050, 2),
                 Decimal::new(90025, 2),
                 Currency::USD(),
             )

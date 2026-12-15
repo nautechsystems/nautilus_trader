@@ -40,19 +40,19 @@ use crate::{
 
 #[repr(C)]
 #[derive(
-    Copy,
     Clone,
+    Copy,
     Debug,
-    Display,
-    Hash,
     PartialEq,
     Eq,
     PartialOrd,
     Ord,
+    Hash,
     AsRefStr,
-    FromRepr,
+    Display,
     EnumIter,
     EnumString,
+    FromRepr,
 )]
 #[strum(ascii_case_insensitive)]
 #[strum(serialize_all = "SCREAMING_SNAKE_CASE")]

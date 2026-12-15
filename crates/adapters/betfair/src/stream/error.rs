@@ -16,7 +16,7 @@
 //! Betfair stream client error types.
 
 /// Represents stream client errors for the Betfair adapter.
-#[derive(Debug, Clone, thiserror::Error)]
+#[derive(Clone, Debug, thiserror::Error)]
 pub enum BetfairStreamError {
     /// Failed to establish a connection.
     #[error("Connection failed: {0}")]

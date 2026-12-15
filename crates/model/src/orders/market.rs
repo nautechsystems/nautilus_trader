@@ -439,7 +439,16 @@ impl Order for MarketOrder {
         if let Some(protection_price) = event.protection_price {
             self.protection_price = Some(protection_price);
         }
+
         self.core.apply_updated_quantity(event.quantity);
+    }
+
+    fn has_pending_update_command(&self) -> bool {
+        self.core.has_pending_update_command()
+    }
+
+    fn has_pending_cancel_command(&self) -> bool {
+        self.core.has_pending_cancel_command()
     }
 
     fn events(&self) -> Vec<&OrderEventAny> {
@@ -543,7 +552,7 @@ impl TryFrom<OrderInitialized> for MarketOrder {
     type Error = OrderError;
 
     fn try_from(event: OrderInitialized) -> Result<Self, Self::Error> {
-        Self::new_checked(
+        let mut order = Self::new_checked(
             event.trader_id,
             event.strategy_id,
             event.instrument_id,
@@ -563,7 +572,9 @@ impl TryFrom<OrderInitialized> for MarketOrder {
             event.exec_algorithm_params,
             event.exec_spawn_id,
             event.tags,
-        )
+        )?;
+        order.set_init_metadata(event.reconciliation, event.causation_id, event.ts_init);
+        Ok(order)
     }
 }
 
@@ -607,6 +618,7 @@ mod tests {
             .time_in_force(TimeInForce::Gtd)
             .build();
     }
+
     #[rstest]
     fn test_market_order_creation(audusd_sim: CurrencyPair) {
         // Create a MarketOrder with specific parameters
@@ -634,6 +646,7 @@ mod tests {
         else {
             panic!("expected a predicate violation, was {result:?}");
         };
+
         assert_eq!(
             message,
             "`linked_order_ids` is required for contingent orders"
@@ -654,6 +667,7 @@ mod tests {
         else {
             panic!("expected a predicate violation, was {result:?}");
         };
+
         assert_eq!(
             message,
             "`exec_spawn_id` is required when `exec_algorithm_id` is set"
@@ -687,6 +701,7 @@ mod tests {
         else {
             panic!("expected a predicate violation, was {result:?}");
         };
+
         assert_eq!(message, expected);
     }
 
@@ -731,12 +746,14 @@ mod tests {
             .side(OrderSide::Buy)
             .build();
         let mut accepted_order = TestOrderStubs::make_accepted_order(&order);
+
         let state = (
             accepted_order.status(),
             accepted_order.previous_status(),
             accepted_order.ts_last(),
             accepted_order.events().len(),
         );
+
         let event = OrderUpdated {
             client_order_id: accepted_order.client_order_id(),
             strategy_id: accepted_order.strategy_id(),

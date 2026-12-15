@@ -21,6 +21,9 @@
 //! event counts and final order states so a rejection or no-op cannot be timed
 //! as successful work.
 
+#[path = "matching_engine/spread.rs"]
+mod spread;
+
 use std::{
     cell::RefCell,
     hint::black_box,
@@ -72,7 +75,7 @@ const ITERATION_COUNT: usize = 1_000;
 const BASE_TS_NS: u64 = 1_735_689_600_000_000_000;
 const ACCOUNT_ID: &str = "ACCOUNT-001";
 
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct EventCounts {
     accepted: usize,
     filled: usize,
@@ -1653,5 +1656,6 @@ criterion_group!(
     bench_resting_fill,
     bench_reduce_only_contingencies,
     bench_commands,
+    spread::bench_spreads,
 );
 criterion_main!(benches);

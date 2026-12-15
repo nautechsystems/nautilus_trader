@@ -22,8 +22,9 @@ use crate::{
     hypersync::{
         HypersyncLog,
         log::{
-            extract_address_from_topic, extract_block_number, extract_log_index,
-            extract_transaction_hash, extract_transaction_index, validate_event_signature_hash,
+            extract_address_from_topic, extract_block_hash, extract_block_number,
+            extract_log_index, extract_transaction_hash, extract_transaction_index,
+            validate_event_signature_hash,
         },
     },
     rpc::log as rpc_log,
@@ -77,7 +78,6 @@ pub fn parse_swap_event_hypersync(dex: SharedDex, log: &HypersyncLog) -> anyhow:
         };
         let pool_address = Address::from_slice(
             log.address
-                .clone()
                 .expect("Contract address should be set in logs")
                 .as_ref(),
         );
@@ -86,6 +86,7 @@ pub fn parse_swap_event_hypersync(dex: SharedDex, log: &HypersyncLog) -> anyhow:
             dex,
             pool_identifier,
             extract_block_number(log)?,
+            extract_block_hash(log),
             extract_transaction_hash(log)?,
             extract_transaction_index(log)?,
             extract_log_index(log)?,
@@ -130,6 +131,7 @@ pub fn parse_swap_event_rpc(dex: SharedDex, log: &RpcLog) -> anyhow::Result<Swap
         dex,
         pool_identifier,
         rpc_log::extract_block_number(log)?,
+        rpc_log::extract_block_hash(log)?,
         rpc_log::extract_transaction_hash(log)?,
         rpc_log::extract_transaction_index(log)?,
         rpc_log::extract_log_index(log)?,
@@ -145,9 +147,9 @@ pub fn parse_swap_event_rpc(dex: SharedDex, log: &RpcLog) -> anyhow::Result<Swap
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
+    use std::{str::FromStr, sync::Arc};
 
-    use alloy::primitives::{I256, U160, U256};
+    use alloy::primitives::{B256, I256, U160, U256};
     use rstest::*;
 
     use super::*;
@@ -174,6 +176,8 @@ mod tests {
         let dex = Arc::clone(&bsc::PANCAKESWAP_V3.dex);
         let event = parse_swap_event_hypersync(dex, &hypersync_log).unwrap();
 
+        assert_eq!(event.block_hash, None);
+
         assert_eq!(
             event.pool_identifier.to_string(),
             "0x172fcD41E0913e95784454622d1c3724f546f849"
@@ -188,7 +192,7 @@ mod tests {
         );
         assert_eq!(
             event.amount0,
-            I256::try_from(2291588381489685660_i128).unwrap()
+            I256::try_from(2_291_588_381_489_685_660_i128).unwrap()
         );
         let expected_amount1 = I256::from_raw(
             U256::from_str_radix(
@@ -203,7 +207,7 @@ mod tests {
         let expected_liquidity = u128::from_str_radix("310fdcabce7b0096dfc84", 16).unwrap();
         assert_eq!(event.liquidity, expected_liquidity);
         assert_eq!(event.tick, -63769);
-        assert_eq!(event.block_number, 105495649);
+        assert_eq!(event.block_number, 105_495_649);
     }
 
     #[rstest]
@@ -211,13 +215,18 @@ mod tests {
         let dex = Arc::clone(&bsc::PANCAKESWAP_V3.dex);
         let event = parse_swap_event_rpc(dex, &rpc_log).unwrap();
 
+        let expected =
+            B256::from_str("0x7c92e97f57ff8f490095730746b0b90a7c9e035bcf94c800f50b56fb18986e97")
+                .unwrap();
+        assert_eq!(event.block_hash, Some(expected));
+
         assert_eq!(
             event.pool_identifier.to_string(),
             "0x172fcD41E0913e95784454622d1c3724f546f849"
         );
         assert_eq!(
             event.amount0,
-            I256::try_from(2291588381489685660_i128).unwrap()
+            I256::try_from(2_291_588_381_489_685_660_i128).unwrap()
         );
         let expected_amount1 = I256::from_raw(
             U256::from_str_radix(
@@ -228,7 +237,7 @@ mod tests {
         );
         assert_eq!(event.amount1, expected_amount1);
         assert_eq!(event.tick, -63769);
-        assert_eq!(event.block_number, 105495649);
+        assert_eq!(event.block_number, 105_495_649);
     }
 
     #[rstest]

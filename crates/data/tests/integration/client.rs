@@ -110,10 +110,6 @@ fn venue() -> Venue {
     Venue::test_default()
 }
 
-// --------------------------------------------------------------------------------------------
-// Subscription handler tests
-// --------------------------------------------------------------------------------------------
-
 #[rstest]
 fn test_custom_data_subscription(
     clock: Rc<RefCell<VirtualClock>>,
@@ -2181,10 +2177,6 @@ fn test_instrument_close_unsubscribe_idempotent(
     assert!(adapter.subscriptions_instrument_close.is_empty());
 }
 
-// --------------------------------------------------------------------------------------------
-// Request handler tests
-// --------------------------------------------------------------------------------------------
-
 #[rstest]
 fn test_request_data(
     clock: Rc<RefCell<VirtualClock>>,
@@ -2508,10 +2500,6 @@ fn test_request_order_book_depth(
     assert_eq!(rec.len(), 1);
     assert_eq!(rec[0], DataCommand::Request(RequestCommand::BookDepth(req)));
 }
-
-// ------------------------------------------------------------------------------------------------
-// DeFi subscription tests
-// ------------------------------------------------------------------------------------------------
 
 #[cfg(feature = "defi")]
 #[rstest]

@@ -161,7 +161,7 @@ impl Debug for SocketStateSink {
 }
 
 /// Represents the availability state reported by a socket transport.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum SocketState {
     /// The transport is available.
     Connected,

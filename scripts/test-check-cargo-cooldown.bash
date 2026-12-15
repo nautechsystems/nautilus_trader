@@ -242,6 +242,7 @@ run_build() {
   PATH="${fake_bin}:${PATH}" BUILD_LOG="$build_log" \
     make -C "$REPO_ROOT" --no-print-directory -j2 \
     -f Makefile -f "$build_makefile" \
+    MAKE="make -f Makefile -f \"$build_makefile\"" \
     CARGO_CI_PROFILE=nextest \
     TARGET_DIR="$build_target" PY_STUB_INPUTS= PY_STUB_INPUT_LIST_COMMAND=true \
     "$@" > "${test_root}/make.log" 2>&1
@@ -268,6 +269,14 @@ for target in $build_targets; do
     exit 1
   fi
 done
+
+: > "$build_log"
+run_build COOLDOWN_STATUS=0 cargo-test-extras
+if [[ "$(grep -Fxc cooldown "$build_log")" -ne 1 ]] ||
+  ! grep -Fq 'nextest run --locked --workspace --lib --tests' "$build_log"; then
+  echo "Workspace test shortcut did not check cooldown once before running nextest" >&2
+  exit 1
+fi
 
 : > "$build_log"
 run_build COOLDOWN_STATUS=0 build-wheel
@@ -301,7 +310,7 @@ for cargo_target in "" "${test_root}/persistent-target"; do
   command=$(make -C "$REPO_ROOT" --no-print-directory --dry-run \
     TARGET_DIR="$build_target" CARGO_TARGET_DIR="$cargo_target" check-cargo-cooldown)
   expected="bash scripts/check-cargo-cooldown.sh --all --cache \"${expected_target}/.cargo-cooldown.json\""
-  if [[ "$command" != "$expected" ]]; then
+  if [[ "$command" != *'"Cargo dependency cooldown"'$'\n'"$expected" ]]; then
     printf 'Unexpected cooldown invocation: %s\n' "$command" >&2
     exit 1
   fi

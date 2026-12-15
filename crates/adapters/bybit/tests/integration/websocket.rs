@@ -19,7 +19,7 @@ use std::{
     net::SocketAddr,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicI8, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -30,7 +30,7 @@ use axum::{
         State,
         ws::{Message, WebSocket, WebSocketUpgrade},
     },
-    response::Response,
+    response::{Json, Response},
     routing::get,
 };
 use futures_util::StreamExt;
@@ -39,6 +39,7 @@ use nautilus_bybit::{
         BybitBboSideType, BybitEnvironment, BybitOrderSide, BybitOrderType, BybitProductType,
         BybitTimeInForce, BybitTriggerType,
     },
+    http::client::BybitHttpClient,
     websocket::{
         client::BybitWebSocketClient,
         messages::{
@@ -74,6 +75,11 @@ struct TestServerState {
     ping_count: Arc<AtomicUsize>,
     pong_count: Arc<AtomicUsize>,
     captured_messages: Arc<tokio::sync::Mutex<Vec<serde_json::Value>>>,
+    maker_fee_bps: Arc<AtomicI8>,
+    fee_queries: Arc<AtomicUsize>,
+    fee_query_error: Arc<AtomicBool>,
+    fee_query_blocked: Arc<AtomicBool>,
+    fee_query_gate: Arc<tokio::sync::Notify>,
 }
 
 impl Default for TestServerState {
@@ -91,6 +97,11 @@ impl Default for TestServerState {
             ping_count: Arc::new(AtomicUsize::new(0)),
             pong_count: Arc::new(AtomicUsize::new(0)),
             captured_messages: Arc::new(tokio::sync::Mutex::new(Vec::new())),
+            maker_fee_bps: Arc::new(AtomicI8::new(0)),
+            fee_queries: Arc::new(AtomicUsize::new(0)),
+            fee_query_error: Arc::new(AtomicBool::new(false)),
+            fee_query_blocked: Arc::new(AtomicBool::new(false)),
+            fee_query_gate: Arc::new(tokio::sync::Notify::new()),
         }
     }
 }
@@ -266,7 +277,8 @@ async fn handle_socket(mut socket: WebSocket, state: TestServerState) {
 
                             for topic in topics {
                                 if let Some(topic_str) = topic.as_str() {
-                                    let should_fail = fail_list.contains(&topic_str.to_string());
+                                    let should_fail =
+                                        fail_list.iter().any(|i: &String| i == topic_str);
 
                                     state
                                         .subscription_events
@@ -559,6 +571,8 @@ fn create_test_router(state: TestServerState) -> Router {
     Router::new()
         .route("/v5/public/linear", get(handle_websocket))
         .route("/v5/private", get(handle_websocket))
+        .route("/v5/trade", get(handle_websocket))
+        .route("/v5/account/fee-rate", get(handle_attribution_fee_rates))
         .with_state(state)
 }
 
@@ -2564,8 +2578,7 @@ async fn test_order_rate_wait_precedes_fresh_websocket_header() {
     let ws_url = format!("ws://{addr}/v5/private");
     let mut client = BybitWebSocketClient::new_trade(
         BybitEnvironment::Mainnet,
-        Some("test_api_key".to_string()),
-        Some("test_api_secret".to_string()),
+        trade_http_client(addr),
         Some(ws_url),
         20,
         TransportBackend::default(),
@@ -2630,8 +2643,7 @@ async fn test_trade_order_response_preserves_request_id() {
     let ws_url = format!("ws://{addr}/v5/private");
     let mut client = BybitWebSocketClient::new_trade(
         BybitEnvironment::Mainnet,
-        Some("test_api_key".to_string()),
-        Some("test_api_secret".to_string()),
+        trade_http_client(addr),
         Some(ws_url),
         20,
         TransportBackend::default(),
@@ -3297,4 +3309,300 @@ async fn test_batch_amend_order_with_order_iv() {
     assert!(args[0]["request"][0].get("category").is_none());
 
     client.close().await.unwrap();
+}
+
+#[rstest]
+#[case(0, true, false, Some("Qy000878"))]
+#[case(-1, true, false, None)]
+#[case(-1, false, false, None)]
+#[case(1, false, false, Some("Qy000878"))]
+#[case(0, true, true, Some("Qy000878"))]
+#[case(-1, true, true, None)]
+#[case(-1, false, true, None)]
+#[tokio::test]
+async fn test_trade_attribution_uses_cached_maker_fee(
+    #[case] maker_fee_bps: i8,
+    #[case] post_only: bool,
+    #[case] batch: bool,
+    #[case] expected_referer: Option<&str>,
+) {
+    let (addr, state) = start_test_server().await.unwrap();
+    state.maker_fee_bps.store(maker_fee_bps, Ordering::Relaxed);
+    let http_client = trade_http_client(addr);
+    http_client
+        .request_fee_rates(BybitProductType::Linear, None, None)
+        .await
+        .unwrap();
+    let mut client = BybitWebSocketClient::new_trade(
+        BybitEnvironment::Mainnet,
+        http_client,
+        Some(format!("ws://{addr}/v5/trade")),
+        20,
+        TransportBackend::default(),
+        None,
+    );
+    client.connect().await.unwrap();
+    client.wait_until_active(5.0).await.unwrap();
+    let order: BybitWsPlaceOrderParams = serde_json::from_value(json!({
+        "category": "linear", "symbol": "BTCUSDT", "side": "Buy",
+        "orderType": "Limit", "qty": "0.001", "price": "50000",
+        "timeInForce": if post_only { "PostOnly" } else { "GTC" },
+        "orderLinkId": "detected-mm-level",
+    }))
+    .unwrap();
+
+    if batch {
+        client.batch_place_orders(vec![order]).await.unwrap();
+    } else {
+        client.place_order(order).await.unwrap();
+    }
+
+    wait_until_async(
+        || async { state.captured_messages.lock().await.len() == 1 },
+        Duration::from_secs(5),
+    )
+    .await;
+    let messages = state.captured_messages.lock().await.clone();
+    client.close().await.unwrap();
+
+    assert_eq!(state.fee_queries.load(Ordering::Relaxed), 1);
+    assert_eq!(messages.len(), 1);
+    assert_eq!(messages[0]["header"]["Referer"].as_str(), expected_referer);
+    assert_eq!(
+        messages[0]["op"],
+        if batch {
+            "order.create-batch"
+        } else {
+            "order.create"
+        }
+    );
+}
+
+#[tokio::test]
+async fn test_trade_attribution_splits_mixed_rebate_batch() {
+    let (addr, state) = start_test_server().await.unwrap();
+    state.maker_fee_bps.store(-1, Ordering::Relaxed);
+    let http_client = trade_http_client(addr);
+    http_client
+        .request_fee_rates(BybitProductType::Linear, None, None)
+        .await
+        .unwrap();
+    let mut client = BybitWebSocketClient::new_trade(
+        BybitEnvironment::Mainnet,
+        http_client,
+        Some(format!("ws://{addr}/v5/trade")),
+        20,
+        TransportBackend::default(),
+        None,
+    );
+    client.connect().await.unwrap();
+    client.wait_until_active(5.0).await.unwrap();
+    let requests = json!([
+        {
+            "symbol": "BTCUSDT", "side": "Buy", "orderType": "Limit",
+            "qty": "0.001", "price": "50000", "timeInForce": "PostOnly",
+            "orderLinkId": "mixed-mm-post-only",
+        },
+        {
+            "symbol": "BTCUSDT", "side": "Sell", "orderType": "Market",
+            "qty": "0.002", "timeInForce": "IOC",
+            "orderLinkId": "mixed-market",
+        }
+    ]);
+
+    let orders = requests
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|request| {
+            let mut order = request.clone();
+            order["category"] = json!("linear");
+            serde_json::from_value(order).unwrap()
+        })
+        .collect();
+
+    let ids = client.batch_place_orders(orders).await.unwrap();
+    wait_until_async(
+        || async { state.captured_messages.lock().await.len() == 2 },
+        Duration::from_secs(5),
+    )
+    .await;
+    let messages = state.captured_messages.lock().await.clone();
+    client.close().await.unwrap();
+
+    assert_eq!(state.fee_queries.load(Ordering::Relaxed), 1);
+    assert_eq!(messages.len(), 2);
+    assert_eq!(ids.len(), 2);
+    assert_ne!(ids[0], ids[1]);
+
+    for (i, message) in messages.iter().enumerate() {
+        assert_eq!(message["reqId"], ids[i]);
+        assert_eq!(message["op"], "order.create-batch");
+        assert_eq!(
+            message["header"]["Referer"].as_str(),
+            (i == 1).then_some("Qy000878")
+        );
+        assert_eq!(
+            message["args"],
+            json!([{"category":"linear","request":[requests[i].clone()]}])
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_trade_attribution_caches_maker_fee_across_connections() {
+    let (addr, state) = start_test_server().await.unwrap();
+    state.maker_fee_bps.store(-1, Ordering::Relaxed);
+    let http_client = trade_http_client(addr);
+    http_client
+        .request_fee_rates(BybitProductType::Linear, None, None)
+        .await
+        .unwrap();
+    let mut client = BybitWebSocketClient::new_trade(
+        BybitEnvironment::Mainnet,
+        http_client,
+        Some(format!("ws://{addr}/v5/trade")),
+        20,
+        TransportBackend::default(),
+        None,
+    );
+
+    for (index, maker_fee_bps) in [-1, 0].into_iter().enumerate() {
+        state.maker_fee_bps.store(maker_fee_bps, Ordering::Relaxed);
+        client.connect().await.unwrap();
+        client.wait_until_active(5.0).await.unwrap();
+        let order = serde_json::from_value(json!({
+            "category": "linear", "symbol": "BTCUSDT", "side": "Buy",
+            "orderType": "Limit", "qty": "0.001", "price": "50000",
+            "timeInForce": "PostOnly", "orderLinkId": format!("refresh-mm-{index}"),
+        }))
+        .unwrap();
+        client.place_order(order).await.unwrap();
+        wait_until_async(
+            || async { state.captured_messages.lock().await.len() == index + 1 },
+            Duration::from_secs(5),
+        )
+        .await;
+        client.close().await.unwrap();
+    }
+
+    let messages = state.captured_messages.lock().await.clone();
+
+    assert_eq!(state.fee_queries.load(Ordering::Relaxed), 1);
+    assert_eq!(state.upgrade_requests.load(Ordering::Relaxed), 2);
+    assert_eq!(messages.len(), 2);
+    assert_eq!(messages[0]["header"]["Referer"], serde_json::Value::Null);
+    assert_eq!(messages[1]["header"]["Referer"], serde_json::Value::Null);
+}
+
+#[tokio::test]
+async fn test_trade_submission_does_not_wait_for_fee_lookup() {
+    let (addr, state) = start_test_server().await.unwrap();
+    state.fee_query_blocked.store(true, Ordering::Relaxed);
+    let mut client = BybitWebSocketClient::new_trade(
+        BybitEnvironment::Mainnet,
+        trade_http_client(addr),
+        Some(format!("ws://{addr}/v5/trade")),
+        20,
+        TransportBackend::default(),
+        None,
+    );
+    tokio::time::timeout(Duration::from_secs(5), client.connect())
+        .await
+        .unwrap()
+        .unwrap();
+    client.wait_until_active(5.0).await.unwrap();
+    let order = serde_json::from_value(json!({
+        "category":"linear","symbol":"BTCUSDT","side":"Buy","orderType":"Limit","qty":"0.001","price":"50000"
+    })).unwrap();
+    client.place_order(order).await.unwrap();
+    wait_until_async(
+        || async {
+            state.fee_queries.load(Ordering::Relaxed) == 1
+                && !state.captured_messages.lock().await.is_empty()
+        },
+        Duration::from_secs(5),
+    )
+    .await;
+
+    state.fee_query_gate.notify_one();
+    assert_eq!(
+        state.captured_messages.lock().await[0]["header"]["Referer"],
+        "Qy000878"
+    );
+    client.close().await.unwrap();
+
+    assert_eq!(state.fee_queries.load(Ordering::Relaxed), 1);
+    assert_eq!(state.upgrade_requests.load(Ordering::Relaxed), 1);
+}
+
+#[tokio::test]
+async fn test_trade_submission_continues_after_failed_fee_lookup() {
+    let (addr, state) = start_test_server().await.unwrap();
+    state.fee_query_error.store(true, Ordering::Relaxed);
+    let mut client = BybitWebSocketClient::new_trade(
+        BybitEnvironment::Mainnet,
+        trade_http_client(addr),
+        Some(format!("ws://{addr}/v5/trade")),
+        20,
+        TransportBackend::default(),
+        None,
+    );
+    client.connect().await.unwrap();
+    client.wait_until_active(5.0).await.unwrap();
+    let order = serde_json::from_value(json!({
+        "category":"linear","symbol":"BTCUSDT","side":"Buy","orderType":"Limit","qty":"0.001","price":"50000"
+    })).unwrap();
+    client.place_order(order).await.unwrap();
+    wait_until_async(
+        || async {
+            state.fee_queries.load(Ordering::Relaxed) == 1
+                && !state.captured_messages.lock().await.is_empty()
+        },
+        Duration::from_secs(5),
+    )
+    .await;
+
+    assert_eq!(
+        state.captured_messages.lock().await[0]["header"]["Referer"],
+        "Qy000878"
+    );
+    client.close().await.unwrap();
+    assert_eq!(state.fee_queries.load(Ordering::Relaxed), 1);
+    assert_eq!(state.upgrade_requests.load(Ordering::Relaxed), 1);
+}
+
+async fn handle_attribution_fee_rates(
+    State(state): State<TestServerState>,
+) -> Json<serde_json::Value> {
+    state.fee_queries.fetch_add(1, Ordering::Relaxed);
+    if state.fee_query_blocked.load(Ordering::Relaxed) {
+        state.fee_query_gate.notified().await;
+    }
+
+    if state.fee_query_error.load(Ordering::Relaxed) {
+        return Json(json!({"retCode": 10003, "retMsg": "Invalid API key", "result": {}}));
+    }
+
+    let mut response = load_test_data("http_get_fee_rate.json");
+    response["result"]["list"][0]["makerFeeRate"] = json!(
+        rust_decimal::Decimal::new(i64::from(state.maker_fee_bps.load(Ordering::Relaxed)), 4)
+            .to_string()
+    );
+    Json(response)
+}
+
+fn trade_http_client(addr: SocketAddr) -> BybitHttpClient {
+    BybitHttpClient::with_credentials(
+        "test_api_key".to_string(),
+        "test_api_secret".to_string(),
+        Some(format!("http://{addr}")),
+        2,
+        0,
+        1,
+        1,
+        5_000,
+        None,
+    )
+    .unwrap()
 }

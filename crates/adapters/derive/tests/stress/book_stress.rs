@@ -53,6 +53,7 @@ fn main() {
             InstrumentId::from("ETH-PERP.DERIVE"),
             InstrumentId::from("ETH-USDC.DERIVE"),
         ];
+
         let mut session = DeriveSession::connect(&args).await;
         subscribe_books(&mut session, &ids, args.scenario() == "initial").await;
         if args.scenario() == "edges" {
@@ -175,6 +176,7 @@ async fn interrupt_recovery(session: &mut DeriveSession, ids: &[InstrumentId]) {
 
 async fn recover_stale(session: &mut DeriveSession, ids: &[InstrumentId]) {
     let connections = session.proxy().connections(STREAM);
+
     let before = ids
         .iter()
         .map(|id| {
@@ -530,6 +532,7 @@ impl StressVenue for Derive {
 struct DeriveWire {
     views: WireViews,
 }
+
 impl WireCodec for DeriveWire {
     fn open(&self, _route: &Route, epoch: usize) -> Box<dyn WireConnection> {
         Box::new(DeriveConnection {
@@ -539,11 +542,13 @@ impl WireCodec for DeriveWire {
         })
     }
 }
+
 struct DeriveConnection {
     views: WireViews,
     epoch: usize,
     unsubscribes: HashMap<u64, String>,
 }
+
 impl WireConnection for DeriveConnection {
     fn upstream(&mut self, message: &Message) -> Upstream {
         let Message::Text(text) = message else {

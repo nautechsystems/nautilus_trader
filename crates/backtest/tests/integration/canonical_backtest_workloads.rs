@@ -13,12 +13,17 @@
 //  limitations under the License.
 // -------------------------------------------------------------------------------------------------
 
-#[path = "../../benches/engine/canonical.rs"]
-mod canonical;
+#[path = "."]
+mod canonical {
+    include!("../../benches/engine/canonical.rs");
+
+    #[path = "canonical_reference.rs"]
+    mod tests;
+}
 
 use rstest::rstest;
 
 #[rstest]
 fn test_canonical_backtest_workload_matrix() {
-    canonical::verify_matrix().unwrap();
+    canonical::verify_matrix().expect("canonical workload matrix");
 }

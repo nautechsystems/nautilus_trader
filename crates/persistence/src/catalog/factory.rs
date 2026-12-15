@@ -32,9 +32,10 @@ use crate::{
 pub const PARQUET_CATALOG_FACTORY_NAME: &str = "Parquet";
 
 /// Minimal connection-config supplied to [`CatalogFactory`].
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct CatalogConnectConfig {
-    /// Resolved URI for the catalog backend (e.g. `file:///tmp/cat`, `s3://bucket/cat`).
+    /// URI for the catalog backend (e.g. `file:///tmp/cat`, `s3://bucket/cat`), or a relative local
+    /// path for the backend to resolve (e.g. `./catalog`).
     pub uri: String,
     /// Optional storage-backend options (credentials, region, ...) passed to `object_store`.
     pub storage_options: Option<AHashMap<String, String>>,
@@ -66,6 +67,7 @@ impl CatalogConnectConfig {
     /// Builds a [`CatalogConnectConfig`] from `path` + optional `fs_protocol`.
     ///
     /// A `file` protocol with a Windows drive path becomes `file:///C:/...`.
+    /// A `file` protocol leaves a relative path unchanged, for the backend to resolve.
     /// A path that already contains `://` is left unchanged.
     #[must_use]
     pub fn from_path_and_protocol(
@@ -110,7 +112,7 @@ pub fn create_catalog(
 }
 
 /// The JSON type a catalog param holds.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CatalogParamKind {
     /// An object of named values.
     Object,
@@ -225,9 +227,6 @@ mod tests {
     fn from_path_and_protocol_keeps_non_drive_file_joins() {
         let cfg = CatalogConnectConfig::from_path_and_protocol("/tmp/cat", Some("file"), None);
         assert_eq!(cfg.uri, "file:///tmp/cat");
-
-        let cfg = CatalogConnectConfig::from_path_and_protocol("data/cat", Some("file"), None);
-        assert_eq!(cfg.uri, "file://data/cat");
 
         let cfg = CatalogConnectConfig::from_path_and_protocol(
             r"\\server\share\catalog",

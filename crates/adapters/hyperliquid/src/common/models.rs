@@ -38,7 +38,7 @@ use crate::{
 };
 
 /// Configuration for price/size precision.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct HyperliquidInstrumentInfo {
     pub instrument_id: InstrumentId,
     pub price_decimals: u8,
@@ -240,7 +240,7 @@ impl HyperliquidDataConverter {
         })
     }
 
-    /// Convert Hyperliquid HTTP L2Book snapshot to OrderBookDeltas
+    /// Convert Hyperliquid HTTP `L2Book` snapshot to `OrderBookDeltas`
     pub fn convert_http_snapshot(
         &self,
         data: &HyperliquidL2Book,
@@ -259,7 +259,7 @@ impl HyperliquidDataConverter {
             ts_init,
         ));
 
-        let mut order_id = 1u64; // Sequential order IDs for snapshot
+        let mut order_id = 1_u64; // Sequential order IDs for snapshot
 
         // Convert bid levels
         for level in &data.levels[0] {
@@ -300,7 +300,7 @@ impl HyperliquidDataConverter {
         Ok(OrderBookDeltas::new(instrument_id, deltas))
     }
 
-    /// Convert Hyperliquid WebSocket book data to OrderBookDeltas
+    /// Convert Hyperliquid WebSocket book data to `OrderBookDeltas`
     pub fn convert_ws_snapshot(
         &self,
         data: &WsBookData,
@@ -319,7 +319,7 @@ impl HyperliquidDataConverter {
             ts_init,
         ));
 
-        let mut order_id = 1u64; // Sequential order IDs for snapshot
+        let mut order_id = 1_u64; // Sequential order IDs for snapshot
 
         // Convert bid levels
         for level in &data.levels[0] {
@@ -360,7 +360,7 @@ impl HyperliquidDataConverter {
         Ok(OrderBookDeltas::new(instrument_id, deltas))
     }
 
-    /// Convert price/size changes to OrderBookDeltas
+    /// Convert price/size changes to `OrderBookDeltas`
     /// This would be used for incremental WebSocket updates if Hyperliquid provided them
     #[expect(clippy::too_many_arguments)]
     pub fn convert_delta_update(
@@ -554,13 +554,13 @@ fn size_from_decimal(value: Decimal, precision: Option<u8>) -> Result<Quantity, 
 }
 
 /// Error conditions from Hyperliquid data conversion.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ConversionError {
     /// Invalid price string format.
     InvalidPrice { value: String },
     /// Invalid size string format.
     InvalidSize { value: String },
-    /// Error creating OrderBookDeltas
+    /// Error creating `OrderBookDeltas`
     OrderBookDeltasError(String),
 }
 
@@ -587,7 +587,7 @@ impl std::error::Error for ConversionError {}
 /// Raw position data from Hyperliquid API for parsing position status reports.
 ///
 /// This struct is used only for parsing API responses and converting to Nautilus
-/// PositionStatusReport events. The actual position tracking is handled by the
+/// `PositionStatusReport` events. The actual position tracking is handled by the
 /// Nautilus platform, not the adapter.
 ///
 /// See Hyperliquid API documentation:
@@ -622,7 +622,7 @@ impl HyperliquidPositionData {
 /// Balance information from Hyperliquid API.
 ///
 /// Represents account balance for a specific asset (currency) as returned by Hyperliquid.
-/// Used for converting to Nautilus AccountBalance and AccountState events.
+/// Used for converting to Nautilus `AccountBalance` and `AccountState` events.
 ///
 /// See Hyperliquid API documentation:
 /// - [Perpetuals Account Summary](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/info-endpoint/perpetuals#retrieve-users-perpetuals-account-summary)
@@ -660,12 +660,12 @@ impl HyperliquidBalance {
 
 /// Simplified account state for Hyperliquid adapter.
 ///
-/// This tracks only the essential state needed for generating Nautilus AccountState events.
+/// This tracks only the essential state needed for generating Nautilus `AccountState` events.
 /// Position tracking is handled by the Nautilus platform, not the adapter.
 ///
 /// See Hyperliquid API documentation:
 /// - [User State Info](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/info-endpoint/perpetuals#retrieve-users-perpetuals-account-summary)
-#[derive(Default, Debug)]
+#[derive(Debug, Default)]
 pub struct HyperliquidAccountState {
     pub balances: AHashMap<String, HyperliquidBalance>,
     pub last_sequence: u64,
@@ -696,14 +696,14 @@ impl HyperliquidAccountState {
         self.balances.values().map(|balance| balance.total).sum()
     }
 
-    /// Convert HyperliquidAccountState to Nautilus AccountState event.
+    /// Convert `HyperliquidAccountState` to Nautilus `AccountState` event.
     ///
-    /// This creates a standard Nautilus AccountState from the Hyperliquid-specific account state,
+    /// This creates a standard Nautilus `AccountState` from the Hyperliquid-specific account state,
     /// converting balances and handling the margin account type since Hyperliquid supports leverage.
     ///
     /// # Returns
     ///
-    /// A Nautilus AccountState event that can be processed by the platform
+    /// A Nautilus `AccountState` event that can be processed by the platform
     pub fn to_account_state(
         &self,
         account_id: AccountId,
@@ -752,7 +752,7 @@ impl HyperliquidAccountState {
 /// See Hyperliquid documentation:
 /// - [WebSocket API](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/websocket)
 /// - [User State Updates](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/websocket#user-data)
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub enum HyperliquidAccountEvent {
     /// Complete snapshot of balances
     BalanceSnapshot {
@@ -793,10 +793,10 @@ impl HyperliquidAccountState {
     }
 }
 
-/// Parse Hyperliquid position data into a Nautilus PositionStatusReport.
+/// Parse Hyperliquid position data into a Nautilus `PositionStatusReport`.
 ///
 /// This function converts raw position data from Hyperliquid API responses into
-/// the standardized Nautilus PositionStatusReport format. The actual position
+/// the standardized Nautilus `PositionStatusReport` format. The actual position
 /// tracking and management is handled by the Nautilus platform.
 ///
 /// See Hyperliquid API documentation:
@@ -1005,7 +1005,7 @@ mod tests {
         assert_eq!(first_delta.order.price.precision, 2);
         assert_eq!(first_delta.order.size, Quantity::from("0.00000"));
         assert_eq!(first_delta.order.size.precision, 5);
-        assert_eq!(first_delta.order.order_id, 123000);
+        assert_eq!(first_delta.order.order_id, 123_000);
         assert_eq!(first_delta.flags, 0);
         assert_eq!(first_delta.sequence, 123);
         assert_eq!(first_delta.ts_event, ts_event);

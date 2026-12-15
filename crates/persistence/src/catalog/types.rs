@@ -27,14 +27,14 @@ use nautilus_model::{
         Bar, FundingRateUpdate, HasTsInit, IndexPriceUpdate, InstrumentClose, InstrumentStatus,
         MarkPriceUpdate, NautilusDataType, NautilusRecordType, OptionGreeks, OrderBookDelta,
         OrderBookDepth, QuoteTick, TradeTick,
-        greeks::{GreeksData, PortfolioGreeks},
     },
     events::{
-        AccountState, OrderAccepted, OrderCancelRejected, OrderCanceled, OrderDenied,
-        OrderEmulated, OrderExpired, OrderFillVoided, OrderFilled, OrderInitialized,
-        OrderModifyRejected, OrderPendingCancel, OrderPendingUpdate, OrderRejected, OrderReleased,
-        OrderSnapshot, OrderSubmitted, OrderTriggered, OrderUpdated, PortfolioSnapshot,
-        PositionAdjusted, PositionChanged, PositionClosed, PositionOpened, PositionSnapshot,
+        AccountState, OrderAccepted, OrderCancelDenied, OrderCancelRejected, OrderCanceled,
+        OrderDenied, OrderEmulated, OrderExpired, OrderFillVoided, OrderFilled, OrderInitialized,
+        OrderModifyDenied, OrderModifyRejected, OrderPendingCancel, OrderPendingUpdate,
+        OrderRejected, OrderReleased, OrderSnapshot, OrderSubmitted, OrderTriggered, OrderUpdated,
+        PortfolioSnapshot, PositionAdjusted, PositionChanged, PositionClosed, PositionOpened,
+        PositionSnapshot,
     },
     instruments::{Instrument, InstrumentAny, NautilusInstrumentType},
     reports::{ExecutionMassStatus, FillReport, OrderStatusReport, PositionStatusReport},
@@ -50,7 +50,7 @@ use crate::common::paths::CatalogPathPrefix;
 /// backend stores, and each backend resolves the per-class fan-out itself. `Instrument(class)`
 /// addresses one class. Every value of the three families is a valid selector, so `From` and
 /// `Into` are the only construction paths.
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum CatalogDataType {
     Data(NautilusDataType),
     Record(NautilusRecordType),
@@ -86,7 +86,7 @@ impl From<NautilusInstrumentType> for CatalogDataType {
 }
 
 /// Backend-native point in catalog history used by a query or restore.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum CatalogAsOf {
     /// Read the current catalog head.
     #[default]
@@ -98,7 +98,7 @@ pub enum CatalogAsOf {
 }
 
 /// Common catalog commit-history row, ordered newest first by callers.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CatalogCommit {
     /// Backend-native table version or catalog snapshot id.
     pub version: i64,
@@ -115,7 +115,7 @@ pub struct CatalogCommit {
 /// Data queries share this shape across the reader trait, the catalog worker, and the PyO3
 /// bindings, so a filter can be added without changing every signature and neither `start` and
 /// `end` nor `where_clause` and `params` can be transposed at a call site.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CatalogQuery {
     /// The data family to read.
     pub data_type: NautilusDataType,
@@ -202,7 +202,7 @@ impl CatalogQuery {
 /// Filters selecting catalog record rows.
 ///
 /// Records are keyed by a single identifier because a record family stores one identifier column.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CatalogRecordQuery {
     /// The record family to read.
     pub record_type: NautilusRecordType,
@@ -273,7 +273,7 @@ impl CatalogRecordQuery {
 }
 
 /// Filters selecting catalog instrument definitions.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CatalogInstrumentQuery {
     /// Instrument ids to match, or every instrument when `None`.
     pub instrument_ids: Option<Vec<String>>,
@@ -469,11 +469,13 @@ pub fn record_path_prefix(record_type: &NautilusRecordType) -> Cow<'static, str>
         NautilusRecordType::OrderRejected => Cow::Borrowed("order_rejected"),
         NautilusRecordType::OrderPendingCancel => Cow::Borrowed("order_pending_cancel"),
         NautilusRecordType::OrderCanceled => Cow::Borrowed("order_canceled"),
+        NautilusRecordType::OrderCancelDenied => Cow::Borrowed("order_cancel_denied"),
         NautilusRecordType::OrderCancelRejected => Cow::Borrowed("order_cancel_rejected"),
         NautilusRecordType::OrderExpired => Cow::Borrowed("order_expired"),
         NautilusRecordType::OrderTriggered => Cow::Borrowed("order_triggered"),
         NautilusRecordType::OrderPendingUpdate => Cow::Borrowed("order_pending_update"),
         NautilusRecordType::OrderReleased => Cow::Borrowed("order_released"),
+        NautilusRecordType::OrderModifyDenied => Cow::Borrowed("order_modify_denied"),
         NautilusRecordType::OrderModifyRejected => Cow::Borrowed("order_modify_rejected"),
         NautilusRecordType::OrderUpdated => Cow::Borrowed("order_updated"),
         NautilusRecordType::OrderFilled => Cow::Borrowed("order_filled"),
@@ -488,8 +490,6 @@ pub fn record_path_prefix(record_type: &NautilusRecordType) -> Cow<'static, str>
         NautilusRecordType::FillReport => Cow::Borrowed("fill_report"),
         NautilusRecordType::PositionStatusReport => Cow::Borrowed("position_status_report"),
         NautilusRecordType::ExecutionMassStatus => Cow::Borrowed("execution_mass_status"),
-        NautilusRecordType::GreeksData => Cow::Borrowed("greeks_data"),
-        NautilusRecordType::PortfolioGreeks => Cow::Borrowed("portfolio_greeks"),
 
         #[cfg(feature = "defi")]
         NautilusRecordType::Defi => Cow::Borrowed("defi"),
@@ -679,11 +679,13 @@ impl_catalog_record_family!(OrderAccepted, "order_accepted");
 impl_catalog_record_family!(OrderRejected, "order_rejected");
 impl_catalog_record_family!(OrderPendingCancel, "order_pending_cancel");
 impl_catalog_record_family!(OrderCanceled, "order_canceled");
+impl_catalog_record_family!(OrderCancelDenied, "order_cancel_denied");
 impl_catalog_record_family!(OrderCancelRejected, "order_cancel_rejected");
 impl_catalog_record_family!(OrderExpired, "order_expired");
 impl_catalog_record_family!(OrderTriggered, "order_triggered");
 impl_catalog_record_family!(OrderPendingUpdate, "order_pending_update");
 impl_catalog_record_family!(OrderReleased, "order_released");
+impl_catalog_record_family!(OrderModifyDenied, "order_modify_denied");
 impl_catalog_record_family!(OrderModifyRejected, "order_modify_rejected");
 impl_catalog_record_family!(OrderUpdated, "order_updated");
 impl_catalog_record_family!(OrderFilled, "order_filled");
@@ -700,8 +702,6 @@ impl_catalog_record_family!(FillReport, "fill_report");
 impl_catalog_record_family!(OrderStatusReport, "order_status_report");
 impl_catalog_record_family!(PositionStatusReport, "position_status_report");
 impl_catalog_record_family!(ExecutionMassStatus, "execution_mass_status");
-impl_catalog_record_family!(GreeksData, "greeks_data");
-impl_catalog_record_family!(PortfolioGreeks, "portfolio_greeks");
 
 impl NautilusDataTypePrefix for NautilusDataType {
     fn path_prefix(&self) -> Cow<'static, str> {
@@ -985,11 +985,13 @@ mod tests {
             OrderRejected,
             OrderPendingCancel,
             OrderCanceled,
+            OrderCancelDenied,
             OrderCancelRejected,
             OrderExpired,
             OrderTriggered,
             OrderPendingUpdate,
             OrderReleased,
+            OrderModifyDenied,
             OrderModifyRejected,
             OrderUpdated,
             OrderFilled,
@@ -1004,8 +1006,6 @@ mod tests {
             FillReport,
             PositionStatusReport,
             ExecutionMassStatus,
-            GreeksData,
-            PortfolioGreeks,
         );
     }
 

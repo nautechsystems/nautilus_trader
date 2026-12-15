@@ -26,10 +26,7 @@ use std::{
 };
 
 use nautilus_common::{
-    clock::Clock,
-    enums::Environment,
-    live::block_on_nautilus_with,
-    python::{cache::PyCache, clock::PyClock},
+    clock::Clock, enums::Environment, live::block_on_nautilus_with, python::clock::PyClock,
 };
 use nautilus_core::python::to_pyvalue_err;
 use nautilus_model::{
@@ -37,14 +34,13 @@ use nautilus_model::{
         Bar, CustomData, Data, FundingRateUpdate, IndexPriceUpdate, InstrumentStatus,
         MarkPriceUpdate, OptionGreeks, OrderBookDelta, OrderBookDepth, QuoteTick, TradeTick,
         close::InstrumentClose,
-        greeks::{GreeksData, PortfolioGreeks},
     },
     events::{
-        AccountState, OrderAccepted, OrderCancelRejected, OrderCanceled, OrderDenied,
-        OrderEmulated, OrderExpired, OrderFillVoided, OrderFilled, OrderInitialized,
-        OrderModifyRejected, OrderPendingCancel, OrderPendingUpdate, OrderRejected, OrderReleased,
-        OrderSnapshot, OrderSubmitted, OrderTriggered, OrderUpdated, PositionAdjusted,
-        PositionChanged, PositionClosed, PositionOpened, PositionSnapshot,
+        AccountState, OrderAccepted, OrderCancelDenied, OrderCancelRejected, OrderCanceled,
+        OrderDenied, OrderEmulated, OrderExpired, OrderFillVoided, OrderFilled, OrderInitialized,
+        OrderModifyDenied, OrderModifyRejected, OrderPendingCancel, OrderPendingUpdate,
+        OrderRejected, OrderReleased, OrderSnapshot, OrderSubmitted, OrderTriggered, OrderUpdated,
+        PositionAdjusted, PositionChanged, PositionClosed, PositionOpened, PositionSnapshot,
     },
     python::instruments::pyobject_to_instrument_any,
     reports::{ExecutionMassStatus, FillReport, OrderStatusReport, PositionStatusReport},
@@ -74,14 +70,13 @@ type ClockBridge = (Rc<RefCell<dyn Clock>>, Arc<AtomicU64>);
 
 /// Python binding for the Rust `FeatherWriter`.
 ///
-/// This provides a streaming writer of Nautilus objects into feather files with rotation
-/// capabilities, matching the interface of Python's `StreamingFeatherWriter`.
+/// Streams Nautilus objects to Feather files with optional file rotation.
+#[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.persistence")]
 #[pyclass(
     name = "StreamingFeatherWriter",
     module = "nautilus_trader.persistence",
     unsendable
 )]
-#[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.persistence")]
 pub struct PyStreamingFeatherWriter {
     writer: Rc<RefCell<FeatherWriter>>,
     handler: Option<StreamingSinkSubscription>,
@@ -94,15 +89,14 @@ pub struct PyStreamingFeatherWriter {
     clock_bridge: Option<ClockBridge>,
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl PyStreamingFeatherWriter {
     /// Creates a new `StreamingFeatherWriter` instance.
     ///
     /// # Parameters
     ///
     /// - `path`: The local directory to append the stream files to.
-    /// - `cache`: The cache for query info (`PyCache`).
     /// - `clock`: The clock to use for time-related operations (`PyClock`).
     /// - `include_types`: Optional data or record types to include, as `NautilusDataType` or
     ///   `NautilusRecordType` values.
@@ -113,7 +107,6 @@ impl PyStreamingFeatherWriter {
     #[new]
     #[pyo3(signature = (
         path,
-        cache,
         clock,
         include_types=None,
         record_types=None,
@@ -129,7 +122,6 @@ impl PyStreamingFeatherWriter {
     )]
     pub fn py_new(
         path: String,
-        cache: PyCache,
         clock: PyClock,
         include_types: Option<Vec<Bound<'_, PyAny>>>,
         record_types: Option<&Bound<'_, PyAny>>,
@@ -194,9 +186,6 @@ impl PyStreamingFeatherWriter {
         // test clocks are bridged through a shared atomic)
         let clock_rc = clock.clock_rc();
         let (writer_clock, shared_time) = WriterClock::from_shared_clock(&clock_rc);
-        // Note: Cache parameter is kept for API compatibility with Python StreamingFeatherWriter
-        // but is not directly used by FeatherWriter
-        let _cache = cache;
 
         // Create FeatherWriter
         let writer = FeatherWriter::new(
@@ -330,11 +319,13 @@ impl PyStreamingFeatherWriter {
         try_write!(OrderRejected, "OrderRejected");
         try_write!(OrderPendingCancel, "OrderPendingCancel");
         try_write!(OrderCanceled, "OrderCanceled");
+        try_write!(OrderCancelDenied, "OrderCancelDenied");
         try_write!(OrderCancelRejected, "OrderCancelRejected");
         try_write!(OrderExpired, "OrderExpired");
         try_write!(OrderTriggered, "OrderTriggered");
         try_write!(OrderPendingUpdate, "OrderPendingUpdate");
         try_write!(OrderReleased, "OrderReleased");
+        try_write!(OrderModifyDenied, "OrderModifyDenied");
         try_write!(OrderModifyRejected, "OrderModifyRejected");
         try_write!(OrderUpdated, "OrderUpdated");
         try_write!(OrderFilled, "OrderFilled");
@@ -349,8 +340,6 @@ impl PyStreamingFeatherWriter {
         try_write!(FillReport, "FillReport");
         try_write!(PositionStatusReport, "PositionStatusReport");
         try_write!(ExecutionMassStatus, "ExecutionMassStatus");
-        try_write!(GreeksData, "GreeksData");
-        try_write!(PortfolioGreeks, "PortfolioGreeks");
 
         // Try instrument types (uses type_str attribute for dispatch)
         if let Ok(instrument) = pyobject_to_instrument_any(py, data.clone_ref(py)) {
@@ -469,11 +458,14 @@ impl PyStreamingFeatherWriter {
 
 fn run_environment_and_instance_id_from_path(path: &str) -> Option<(Environment, String)> {
     let normalized = normalize_path_separators(path);
-    let parsed_url = url::Url::parse(&normalized).ok();
-
-    let path = parsed_url.as_ref().map_or(normalized.as_str(), |url| {
-        url.path().trim_start_matches('/')
-    });
+    let parsed_url = normalized
+        .split_once("://")
+        .filter(|(scheme, _)| *scheme != "file")
+        .and_then(|_| url::Url::parse(&normalized).ok());
+    let path = parsed_url.as_ref().map_or_else(
+        || normalized.strip_prefix("file://").unwrap_or(&normalized),
+        |url| url.path().trim_start_matches('/'),
+    );
 
     let components: Vec<&str> = path
         .trim_matches('/')
@@ -504,6 +496,18 @@ mod tests {
     #[case(r"\\server\share\live\run-2", Environment::Live, "run-2")]
     #[case("/tmp/catalog/sandbox/run-3", Environment::Sandbox, "run-3")]
     #[case("file:///C:/catalog/backtest/run-1", Environment::Backtest, "run-1")]
+    #[case(r"C:\C# work\backtest\run-1", Environment::Backtest, "run-1")]
+    #[case("file:///C:/C# work/backtest/run-1", Environment::Backtest, "run-1")]
+    #[case("/tmp/a?b/live/run-2", Environment::Live, "run-2")]
+    #[case("file:///tmp/a?b/live/run-2", Environment::Live, "run-2")]
+    #[case(
+        "file:///tmp/a%20b/backtest/run%20id",
+        Environment::Backtest,
+        "run%20id"
+    )]
+    #[case::file_uri_space("file:///tmp/catalog/backtest/run 1", Environment::Backtest, "run 1")]
+    #[case::windows_drive_space(r"C:\catalog\backtest\run 1", Environment::Backtest, "run 1")]
+    #[case("s3://bucket/catalog/sandbox/run-3", Environment::Sandbox, "run-3")]
     fn run_environment_and_instance_id_handles_platform_paths(
         #[case] path: &str,
         #[case] environment: Environment,

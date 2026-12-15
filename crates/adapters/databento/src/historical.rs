@@ -17,7 +17,7 @@
 
 use std::{fmt::Debug, fs, num::NonZeroU64, path::PathBuf, str::FromStr, sync::Arc};
 
-use ahash::AHashMap;
+use ahash::{AHashMap, AHashSet};
 use databento::{
     dbn::{self, decode::DbnMetadata},
     historical::timeseries::GetRangeParams,
@@ -27,20 +27,21 @@ use nautilus_core::{AtomicMap, UnixNanos, consts::NAUTILUS_USER_AGENT, time::Ato
 use nautilus_model::{
     data::{Bar, Data, InstrumentStatus, OrderBookDelta, OrderBookDepth, QuoteTick, TradeTick},
     enums::BarAggregation,
-    identifiers::{InstrumentId, Symbol, Venue},
+    identifiers::{InstrumentId, Symbol, Venue, futures::FuturesYearDigits},
     instruments::{Instrument, InstrumentAny},
 };
+use reqwest::{ClientBuilder, Url, redirect::Policy};
 
 use crate::{
     common::{Credential, get_date_time_range, ohlcv_schema_from_aggregation},
     decode::{
         MboDeltaBuffer, decode_imbalance_msg, decode_instrument_def_msg, decode_mbo_msg,
         decode_mbp10_msg, decode_record, decode_statistics_msg, decode_status_msg,
-        is_supported_stat_type,
+        is_supported_stat_type, skip_glbx_outright_without_multiplier,
     },
     symbology::{
         MetadataCache, check_consistent_symbology, decode_nautilus_instrument_id,
-        infer_symbology_type,
+        infer_symbology_type, nautilus_symbol, raw_symbol,
     },
     types::{DatabentoImbalance, DatabentoPublisher, DatabentoStatistics, PublisherId},
 };
@@ -51,6 +52,8 @@ use crate::{
 /// various types of historical market data from Databento.
 #[derive(Clone)]
 pub struct DatabentoHistoricalClient {
+    futures_year_digits: FuturesYearDigits,
+    share_class_space: bool,
     credential: Credential,
     clock: &'static AtomicTime,
     inner: Arc<databento::HistoricalClient>,
@@ -58,6 +61,7 @@ pub struct DatabentoHistoricalClient {
     symbol_venue_map: Arc<AtomicMap<Symbol, Venue>>,
     price_precisions: Arc<AtomicMap<Symbol, u8>>,
     use_exchange_as_venue: bool,
+    futures_symbols: Arc<AtomicMap<(PublisherId, u32, time::Date), Symbol>>,
 }
 
 /// Parameters for range queries to Databento historical API.
@@ -72,7 +76,7 @@ pub struct RangeQueryParams {
 }
 
 /// Result containing dataset date range information.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct DatasetRange {
     pub start: String,
     pub end: String,
@@ -104,20 +108,27 @@ impl DatabentoHistoricalClient {
         clock: &'static AtomicTime,
         use_exchange_as_venue: bool,
     ) -> anyhow::Result<Self> {
-        let client = databento::HistoricalClient::builder()
-            .user_agent_extension(NAUTILUS_USER_AGENT.into())
-            .key(credential.api_key())
-            .map_err(|e| anyhow::anyhow!("Failed to create client builder: {e}"))?
-            .build()
-            .map_err(|e| anyhow::anyhow!("Failed to build client: {e}"))?;
-
-        Self::from_client(
+        Self::build(
             credential,
             publishers_filepath,
             clock,
             use_exchange_as_venue,
-            client,
+            None,
         )
+    }
+
+    /// Selects one- or two-digit years for futures instrument IDs.
+    #[must_use]
+    pub fn with_futures_year_digits(mut self, futures_year_digits: FuturesYearDigits) -> Self {
+        self.futures_year_digits = futures_year_digits;
+        self
+    }
+
+    /// Spells a share class with a space in instrument IDs (`BRK.B` -> `BRK B`).
+    #[must_use]
+    pub fn with_share_class_space(mut self, share_class_space: bool) -> Self {
+        self.share_class_space = share_class_space;
+        self
     }
 
     /// Creates a new [`DatabentoHistoricalClient`] instance with a custom API base URL.
@@ -135,32 +146,42 @@ impl DatabentoHistoricalClient {
         use_exchange_as_venue: bool,
         base_url: &str,
     ) -> anyhow::Result<Self> {
-        let client = databento::HistoricalClient::builder()
+        let base_url = base_url.parse().map_err(|e| {
+            anyhow::anyhow!("Failed to parse Databento Historical API base URL: {e}")
+        })?;
+
+        Self::build(
+            credential,
+            publishers_filepath,
+            clock,
+            use_exchange_as_venue,
+            Some(base_url),
+        )
+    }
+
+    fn build(
+        credential: Credential,
+        publishers_filepath: PathBuf,
+        clock: &'static AtomicTime,
+        use_exchange_as_venue: bool,
+        base_url: Option<Url>,
+    ) -> anyhow::Result<Self> {
+        let mut builder = databento::HistoricalClient::builder()
             .user_agent_extension(NAUTILUS_USER_AGENT.into())
-            .base_url(base_url.parse().map_err(|e| {
-                anyhow::anyhow!("Failed to parse Databento Historical API base URL: {e}")
-            })?)
+            .http_client_builder(ClientBuilder::new().redirect(Policy::custom(|attempt| {
+                attempt.error("Databento Historical API redirects are disabled")
+            })));
+
+        if let Some(base_url) = base_url {
+            builder = builder.base_url(base_url);
+        }
+
+        let client = builder
             .key(credential.api_key())
             .map_err(|e| anyhow::anyhow!("Failed to create client builder: {e}"))?
             .build()
             .map_err(|e| anyhow::anyhow!("Failed to build client: {e}"))?;
 
-        Self::from_client(
-            credential,
-            publishers_filepath,
-            clock,
-            use_exchange_as_venue,
-            client,
-        )
-    }
-
-    fn from_client(
-        credential: Credential,
-        publishers_filepath: PathBuf,
-        clock: &'static AtomicTime,
-        use_exchange_as_venue: bool,
-        client: databento::HistoricalClient,
-    ) -> anyhow::Result<Self> {
         let file_content = fs::read_to_string(publishers_filepath)?;
         let publishers_vec: Vec<DatabentoPublisher> = serde_json::from_str(&file_content)?;
 
@@ -171,12 +192,15 @@ impl DatabentoHistoricalClient {
 
         Ok(Self {
             clock,
+            futures_year_digits: FuturesYearDigits::default(),
+            share_class_space: true,
             inner: Arc::new(client),
             publisher_venue_map: Arc::new(publisher_venue_map),
             symbol_venue_map: Arc::new(AtomicMap::new()),
             price_precisions: Arc::new(AtomicMap::new()),
             credential,
             use_exchange_as_venue,
+            futures_symbols: Arc::new(AtomicMap::new()),
         })
     }
 
@@ -273,7 +297,8 @@ impl DatabentoHistoricalClient {
         &self,
         params: RangeQueryParams,
     ) -> anyhow::Result<Vec<InstrumentAny>> {
-        let symbols: Vec<&str> = params.symbols.iter().map(String::as_str).collect();
+        let (raw_symbols, requested_symbols) = self.prepare_symbols(&params);
+        let symbols: Vec<&str> = raw_symbols.iter().map(String::as_str).collect();
         check_consistent_symbology(&symbols)?;
 
         let first_symbol = params
@@ -303,8 +328,13 @@ impl DatabentoHistoricalClient {
         let metadata = decoder.metadata().clone();
         let mut metadata_cache = MetadataCache::new(metadata);
         let mut instruments = Vec::new();
+        let mut futures_symbols = Vec::new();
 
         while let Some(msg) = decoder.decode_record::<dbn::InstrumentDefMsg>().await? {
+            if skip_glbx_outright_without_multiplier(msg) {
+                continue;
+            }
+
             let record = dbn::RecordRef::from(msg);
             let sym_map = self.symbol_venue_map.load();
             let mut instrument_id = decode_nautilus_instrument_id(
@@ -312,6 +342,10 @@ impl DatabentoHistoricalClient {
                 &mut metadata_cache,
                 &self.publisher_venue_map,
                 &sym_map,
+                self.futures_year_digits,
+                self.share_class_space,
+                &self.futures_symbols.load(),
+                Some(&requested_symbols),
             )?;
 
             if self.use_exchange_as_venue && instrument_id.venue == Venue::GLBX() {
@@ -324,10 +358,30 @@ impl DatabentoHistoricalClient {
             }
 
             match decode_instrument_def_msg(msg, instrument_id, None, None) {
-                Ok(Some(instrument)) => instruments.push(instrument),
-                Ok(None) => {} // Decoder logged a warning for the unsupported class
+                Ok(Some(instrument)) => {
+                    if nautilus_symbol(instrument.raw_symbol().as_str(), self.share_class_space)
+                        != instrument.id().symbol
+                    {
+                        let date = time::OffsetDateTime::from_unix_timestamp_nanos(i128::from(
+                            msg.ts_recv,
+                        ))?
+                        .date();
+                        futures_symbols.push((
+                            (msg.hd.publisher_id, msg.hd.instrument_id, date),
+                            instrument.id().symbol,
+                        ));
+                    }
+
+                    instruments.push(instrument);
+                }
+                Ok(None) => {}
                 Err(e) => anyhow::bail!("Failed to decode instrument {instrument_id}: {e}"),
             }
+        }
+
+        if !futures_symbols.is_empty() {
+            self.futures_symbols
+                .rcu(|symbols| symbols.extend(futures_symbols.iter().copied()));
         }
 
         self.cache_price_precisions(&instruments);
@@ -357,7 +411,8 @@ impl DatabentoHistoricalClient {
         params: RangeQueryParams,
         schema: Option<String>,
     ) -> anyhow::Result<Vec<QuoteTick>> {
-        let symbols: Vec<&str> = params.symbols.iter().map(String::as_str).collect();
+        let (raw_symbols, requested_symbols) = self.prepare_symbols(&params);
+        let symbols: Vec<&str> = raw_symbols.iter().map(String::as_str).collect();
         check_consistent_symbology(&symbols)?;
 
         let first_symbol = params
@@ -408,13 +463,8 @@ impl DatabentoHistoricalClient {
         let mut result: Vec<QuoteTick> = Vec::new();
 
         let mut process_record = |record: dbn::RecordRef| -> anyhow::Result<()> {
-            let sym_map = self.symbol_venue_map.load();
-            let instrument_id = decode_nautilus_instrument_id(
-                &record,
-                &mut metadata_cache,
-                &self.publisher_venue_map,
-                &sym_map,
-            )?;
+            let instrument_id =
+                self.instrument_id(&record, &mut metadata_cache, &requested_symbols)?;
             let price_precision = self.resolve_cached_price_precision(
                 &instrument_id,
                 price_precision_arg,
@@ -490,7 +540,8 @@ impl DatabentoHistoricalClient {
         params: RangeQueryParams,
         depth: Option<usize>,
     ) -> anyhow::Result<Vec<OrderBookDepth>> {
-        let symbols: Vec<&str> = params.symbols.iter().map(String::as_str).collect();
+        let (raw_symbols, requested_symbols) = self.prepare_symbols(&params);
+        let symbols: Vec<&str> = raw_symbols.iter().map(String::as_str).collect();
         check_consistent_symbology(&symbols)?;
 
         let first_symbol = params
@@ -531,13 +582,8 @@ impl DatabentoHistoricalClient {
         let mut result: Vec<OrderBookDepth> = Vec::new();
 
         let mut process_record = |record: dbn::RecordRef| -> anyhow::Result<()> {
-            let sym_map = self.symbol_venue_map.load();
-            let instrument_id = decode_nautilus_instrument_id(
-                &record,
-                &mut metadata_cache,
-                &self.publisher_venue_map,
-                &sym_map,
-            )?;
+            let instrument_id =
+                self.instrument_id(&record, &mut metadata_cache, &requested_symbols)?;
             let price_precision = self.resolve_cached_price_precision(
                 &instrument_id,
                 price_precision_arg,
@@ -568,7 +614,8 @@ impl DatabentoHistoricalClient {
         &self,
         params: RangeQueryParams,
     ) -> anyhow::Result<Vec<OrderBookDelta>> {
-        let symbols: Vec<&str> = params.symbols.iter().map(String::as_str).collect();
+        let (raw_symbols, requested_symbols) = self.prepare_symbols(&params);
+        let symbols: Vec<&str> = raw_symbols.iter().map(String::as_str).collect();
         check_consistent_symbology(&symbols)?;
 
         let first_symbol = params
@@ -604,13 +651,8 @@ impl DatabentoHistoricalClient {
         let mut delta_buffer = MboDeltaBuffer::default();
 
         let mut process_record = |record: dbn::RecordRef| -> anyhow::Result<()> {
-            let sym_map = self.symbol_venue_map.load();
-            let instrument_id = decode_nautilus_instrument_id(
-                &record,
-                &mut metadata_cache,
-                &self.publisher_venue_map,
-                &sym_map,
-            )?;
+            let instrument_id =
+                self.instrument_id(&record, &mut metadata_cache, &requested_symbols)?;
             let price_precision = self.resolve_cached_price_precision(
                 &instrument_id,
                 price_precision_arg,
@@ -651,7 +693,8 @@ impl DatabentoHistoricalClient {
         params: RangeQueryParams,
         schema: Option<String>,
     ) -> anyhow::Result<Vec<TradeTick>> {
-        let symbols: Vec<&str> = params.symbols.iter().map(String::as_str).collect();
+        let (raw_symbols, requested_symbols) = self.prepare_symbols(&params);
+        let symbols: Vec<&str> = raw_symbols.iter().map(String::as_str).collect();
         check_consistent_symbology(&symbols)?;
 
         let first_symbol = params
@@ -699,13 +742,8 @@ impl DatabentoHistoricalClient {
         let mut result: Vec<TradeTick> = Vec::new();
 
         let mut process_record = |record: dbn::RecordRef| -> anyhow::Result<()> {
-            let sym_map = self.symbol_venue_map.load();
-            let instrument_id = decode_nautilus_instrument_id(
-                &record,
-                &mut metadata_cache,
-                &self.publisher_venue_map,
-                &sym_map,
-            )?;
+            let instrument_id =
+                self.instrument_id(&record, &mut metadata_cache, &requested_symbols)?;
             let price_precision = self.resolve_cached_price_precision(
                 &instrument_id,
                 price_precision_arg,
@@ -771,7 +809,8 @@ impl DatabentoHistoricalClient {
         aggregation: BarAggregation,
         timestamp_on_close: bool,
     ) -> anyhow::Result<Vec<Bar>> {
-        let symbols: Vec<&str> = params.symbols.iter().map(String::as_str).collect();
+        let (raw_symbols, requested_symbols) = self.prepare_symbols(&params);
+        let symbols: Vec<&str> = raw_symbols.iter().map(String::as_str).collect();
         check_consistent_symbology(&symbols)?;
 
         let first_symbol = params
@@ -809,13 +848,8 @@ impl DatabentoHistoricalClient {
 
         while let Some(msg) = decoder.decode_record::<dbn::OhlcvMsg>().await? {
             let record = dbn::RecordRef::from(msg);
-            let sym_map = self.symbol_venue_map.load();
-            let instrument_id = decode_nautilus_instrument_id(
-                &record,
-                &mut metadata_cache,
-                &self.publisher_venue_map,
-                &sym_map,
-            )?;
+            let instrument_id =
+                self.instrument_id(&record, &mut metadata_cache, &requested_symbols)?;
             let price_precision = self.resolve_cached_price_precision(
                 &instrument_id,
                 price_precision_arg,
@@ -851,7 +885,8 @@ impl DatabentoHistoricalClient {
         &self,
         params: RangeQueryParams,
     ) -> anyhow::Result<Vec<DatabentoImbalance>> {
-        let symbols: Vec<&str> = params.symbols.iter().map(String::as_str).collect();
+        let (raw_symbols, requested_symbols) = self.prepare_symbols(&params);
+        let symbols: Vec<&str> = raw_symbols.iter().map(String::as_str).collect();
         check_consistent_symbology(&symbols)?;
 
         let first_symbol = params
@@ -887,13 +922,8 @@ impl DatabentoHistoricalClient {
 
         while let Some(msg) = decoder.decode_record::<dbn::ImbalanceMsg>().await? {
             let record = dbn::RecordRef::from(msg);
-            let sym_map = self.symbol_venue_map.load();
-            let instrument_id = decode_nautilus_instrument_id(
-                &record,
-                &mut metadata_cache,
-                &self.publisher_venue_map,
-                &sym_map,
-            )?;
+            let instrument_id =
+                self.instrument_id(&record, &mut metadata_cache, &requested_symbols)?;
             let price_precision = self.resolve_cached_price_precision(
                 &instrument_id,
                 price_precision_arg,
@@ -916,7 +946,8 @@ impl DatabentoHistoricalClient {
         &self,
         params: RangeQueryParams,
     ) -> anyhow::Result<Vec<DatabentoStatistics>> {
-        let symbols: Vec<&str> = params.symbols.iter().map(String::as_str).collect();
+        let (raw_symbols, requested_symbols) = self.prepare_symbols(&params);
+        let symbols: Vec<&str> = raw_symbols.iter().map(String::as_str).collect();
         check_consistent_symbology(&symbols)?;
 
         let first_symbol = params
@@ -958,13 +989,8 @@ impl DatabentoHistoricalClient {
             }
 
             let record = dbn::RecordRef::from(msg);
-            let sym_map = self.symbol_venue_map.load();
-            let instrument_id = decode_nautilus_instrument_id(
-                &record,
-                &mut metadata_cache,
-                &self.publisher_venue_map,
-                &sym_map,
-            )?;
+            let instrument_id =
+                self.instrument_id(&record, &mut metadata_cache, &requested_symbols)?;
             let price_precision = self.resolve_cached_price_precision(
                 &instrument_id,
                 price_precision_arg,
@@ -990,7 +1016,8 @@ impl DatabentoHistoricalClient {
         &self,
         params: RangeQueryParams,
     ) -> anyhow::Result<Vec<InstrumentStatus>> {
-        let symbols: Vec<&str> = params.symbols.iter().map(String::as_str).collect();
+        let (raw_symbols, requested_symbols) = self.prepare_symbols(&params);
+        let symbols: Vec<&str> = raw_symbols.iter().map(String::as_str).collect();
         check_consistent_symbology(&symbols)?;
 
         let first_symbol = params
@@ -1023,19 +1050,57 @@ impl DatabentoHistoricalClient {
 
         while let Some(msg) = decoder.decode_record::<dbn::StatusMsg>().await? {
             let record = dbn::RecordRef::from(msg);
-            let sym_map = self.symbol_venue_map.load();
-            let instrument_id = decode_nautilus_instrument_id(
-                &record,
-                &mut metadata_cache,
-                &self.publisher_venue_map,
-                &sym_map,
-            )?;
+            let instrument_id =
+                self.instrument_id(&record, &mut metadata_cache, &requested_symbols)?;
 
             let status = decode_status_msg(msg, instrument_id, None)?;
             result.push(status);
         }
 
         Ok(result)
+    }
+
+    fn instrument_id(
+        &self,
+        record: &dbn::RecordRef,
+        metadata: &mut MetadataCache,
+        requested_symbols: &AHashSet<Symbol>,
+    ) -> anyhow::Result<InstrumentId> {
+        decode_nautilus_instrument_id(
+            record,
+            metadata,
+            &self.publisher_venue_map,
+            &self.symbol_venue_map.load(),
+            self.futures_year_digits,
+            self.share_class_space,
+            &self.futures_symbols.load(),
+            Some(requested_symbols),
+        )
+    }
+
+    fn prepare_symbols(&self, params: &RangeQueryParams) -> (Vec<String>, AHashSet<Symbol>) {
+        let mut requested_symbols = AHashSet::new();
+
+        let raw_symbols = params
+            .symbols
+            .iter()
+            .map(|symbol| {
+                let raw = raw_symbol(
+                    symbol,
+                    &params.dataset,
+                    self.futures_year_digits,
+                    self.share_class_space,
+                );
+
+                if raw != *symbol {
+                    requested_symbols.insert(Symbol::from(symbol.as_str()));
+                }
+
+                raw
+            })
+            .collect();
+
+        (raw_symbols, requested_symbols)
     }
 
     /// Prepares symbols from instrument IDs.
@@ -1058,18 +1123,26 @@ impl DatabentoHistoricalClient {
 
 #[cfg(test)]
 mod tests {
-    use std::ffi::c_char;
+    use std::{
+        ffi::c_char, io::ErrorKind, net::TcpListener as StdTcpListener, process::Command,
+        time::Duration,
+    };
 
-    use databento::dbn::{MappingInterval, SymbolMapping, encode::EncodeRecord};
+    use databento::dbn::{
+        MappingInterval, SymbolMapping, decode::DecodeRecord, encode::EncodeRecord,
+    };
     use nautilus_core::time::get_atomic_clock_realtime;
+    use nautilus_model::types::{Price, Quantity};
     use rstest::{fixture, rstest};
     use time::macros::date;
     use tokio::{
-        io::{AsyncReadExt, AsyncWriteExt},
+        io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
         net::TcpListener,
     };
 
     use super::*;
+
+    const REDIRECT_TEST_ORIGIN: &str = "NAUTILUS_TEST_DATABENTO_HISTORICAL_ORIGIN";
 
     fn test_api_key() -> String {
         "test-000000000000000000000000000".to_string()
@@ -1089,7 +1162,7 @@ mod tests {
             flags: dbn::FlagSet::new(flags),
             channel_id: 1,
             action,
-            side: 'A' as c_char,
+            side: b'A' as c_char,
             ts_recv: ts_event,
             ts_in_delta: 0,
             sequence,
@@ -1124,18 +1197,7 @@ mod tests {
 
     async fn serve_response(listener: TcpListener, body: Vec<u8>) {
         let (mut stream, _) = listener.accept().await.unwrap();
-        let mut request = Vec::new();
-        let mut buffer = [0_u8; 1024];
-        loop {
-            let read = stream.read(&mut buffer).await.unwrap();
-            if read == 0 {
-                break;
-            }
-            request.extend_from_slice(&buffer[..read]);
-            if request.windows(4).any(|window| window == b"\r\n\r\n") {
-                break;
-            }
-        }
+        let _ = read_headers(&mut stream).await;
 
         let headers = format!(
             "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -1176,13 +1238,218 @@ mod tests {
     }
 
     #[rstest]
+    #[case("302 Found")]
+    #[case("307 Temporary Redirect")]
+    #[tokio::test]
+    async fn test_custom_historical_rejects_redirect(#[case] status: &str) {
+        let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let location = format!("http://{}/", origin.local_addr().unwrap());
+        let destination = redirect_destination();
+        let mut child = redirect_client_command();
+        child.env(REDIRECT_TEST_ORIGIN, location);
+
+        tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(
+                async {
+                    let (stream, _) = origin.accept().await.unwrap();
+                    serve_redirect(stream, status, &destination).await;
+                },
+                run_redirect_client(child),
+            );
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(
+            destination.accept().unwrap_err().kind(),
+            ErrorKind::WouldBlock
+        );
+    }
+
+    // The Linux certificate verifier can load isolated roots from SSL_CERT_FILE
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn test_default_historical_rejects_redirect() {
+        let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let destination = redirect_destination();
+        let gateway = "hist.databento.com";
+        let rcgen::CertifiedKey { cert, signing_key } =
+            rcgen::generate_simple_self_signed(vec![gateway.to_string()]).unwrap();
+        let roots = tempfile::NamedTempFile::new().unwrap();
+        fs::write(roots.path(), cert.pem()).unwrap();
+        let identity = rustls::pki_types::PrivatePkcs8KeyDer::from(signing_key.serialize_der());
+        let tls = rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![cert.der().clone()], identity.into())
+        .unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(tls));
+
+        let mut child = redirect_client_command();
+        child
+            .env(REDIRECT_TEST_ORIGIN, "")
+            .env(
+                "HTTPS_PROXY",
+                format!("http://{}", proxy.local_addr().unwrap()),
+            )
+            .env("SSL_CERT_FILE", roots.path())
+            .env_remove("SSL_CERT_DIR");
+
+        tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(run_redirect_client(child), async {
+                let (mut stream, _) = proxy.accept().await.unwrap();
+                let request = read_headers(&mut stream).await;
+                assert!(request.starts_with(&format!("CONNECT {gateway}:443 HTTP/1.1\r\n")));
+                stream
+                    .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                    .await
+                    .unwrap();
+                let stream = acceptor.accept(stream).await.unwrap();
+                serve_redirect(stream, "302 Found", &destination).await;
+            },);
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(
+            destination.accept().unwrap_err().kind(),
+            ErrorKind::WouldBlock
+        );
+    }
+
+    #[ignore = "runs only in the Historical redirect test subprocess"]
+    #[tokio::test]
+    async fn historical_redirect_client() {
+        let Ok(base_url) = std::env::var(REDIRECT_TEST_ORIGIN) else {
+            return;
+        };
+
+        let client = if base_url.is_empty() {
+            assert!(
+                std::env::var("HTTPS_PROXY")
+                    .is_ok_and(|proxy| proxy.starts_with("http://127.0.0.1:"))
+            );
+            historical_client()
+        } else {
+            DatabentoHistoricalClient::new_with_base_url(
+                Credential::new(test_api_key()),
+                publishers_path(),
+                get_atomic_clock_realtime(),
+                false,
+                &base_url,
+            )
+            .unwrap()
+        };
+
+        assert_redirect_error(&client).await;
+    }
+
+    fn redirect_client_command() -> Command {
+        let mut child = Command::new(std::env::current_exe().unwrap());
+
+        // Reqwest disables environment proxies under CGI
+        child
+            .args([
+                "--exact",
+                "historical::tests::historical_redirect_client",
+                "--ignored",
+            ])
+            .env_remove("REQUEST_METHOD")
+            .env_remove("ALL_PROXY")
+            .env_remove("all_proxy")
+            .env_remove("HTTP_PROXY")
+            .env_remove("http_proxy")
+            .env_remove("HTTPS_PROXY")
+            .env_remove("https_proxy")
+            .env_remove("no_proxy")
+            .env("NO_PROXY", "127.0.0.1");
+        child
+    }
+
+    async fn run_redirect_client(mut child: Command) {
+        let output = tokio::task::spawn_blocking(move || child.output().unwrap())
+            .await
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+    }
+
+    fn redirect_destination() -> StdTcpListener {
+        let listener = StdTcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        listener
+    }
+
+    async fn assert_redirect_error(client: &DatabentoHistoricalClient) {
+        let error = tokio::time::timeout(
+            Duration::from_secs(5),
+            client.get_dataset_range("GLBX.MDP3"),
+        )
+        .await
+        .expect("Historical request timed out")
+        .expect_err("Historical request accepted a redirect");
+        assert!(
+            error
+                .to_string()
+                .contains("Databento Historical API redirects are disabled"),
+            "{error}",
+        );
+    }
+
+    async fn serve_redirect(
+        mut stream: impl AsyncRead + AsyncWrite + Unpin,
+        status: &str,
+        destination: &StdTcpListener,
+    ) {
+        let request = read_headers(&mut stream).await;
+        assert!(
+            request
+                .starts_with("GET /v0/metadata.get_dataset_range?dataset=GLBX.MDP3 HTTP/1.1\r\n")
+        );
+        assert!(
+            request
+                .to_ascii_lowercase()
+                .contains("\r\nauthorization: basic ")
+        );
+        let user_agent = request
+            .lines()
+            .filter_map(|line| line.split_once(": "))
+            .find_map(|(name, value)| name.eq_ignore_ascii_case("user-agent").then_some(value))
+            .expect("Historical request includes a user-agent");
+        assert!(user_agent.starts_with("Databento/"));
+        assert!(user_agent.ends_with(NAUTILUS_USER_AGENT));
+        let response = format!(
+            "HTTP/1.1 {status}\r\nLocation: http://{}/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            destination.local_addr().unwrap(),
+        );
+        stream.write_all(response.as_bytes()).await.unwrap();
+        stream.shutdown().await.unwrap();
+    }
+
+    async fn read_headers(stream: &mut (impl AsyncRead + Unpin)) -> String {
+        let mut bytes = Vec::new();
+        while !bytes.ends_with(b"\r\n\r\n") {
+            bytes.push(stream.read_u8().await.unwrap());
+        }
+
+        String::from_utf8(bytes).unwrap()
+    }
+
+    #[rstest]
     #[tokio::test]
     async fn test_get_range_order_book_deltas_preserves_boundaries_and_drains_end() {
         let last = dbn::flags::LAST;
         let body = encode_mbo_response(&[
-            mbo_record('C' as c_char, 0, 1),
-            mbo_record('N' as c_char, last, 2),
-            mbo_record('C' as c_char, 0, 3),
+            mbo_record(b'C' as c_char, 0, 1),
+            mbo_record(b'N' as c_char, last, 2),
+            mbo_record(b'C' as c_char, 0, 3),
         ]);
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base_url = format!("http://{}/", listener.local_addr().unwrap());
@@ -1210,11 +1477,11 @@ mod tests {
         server.await.unwrap();
 
         assert_eq!(deltas.len(), 2);
-        assert_eq!(deltas[0].instrument_id, InstrumentId::from("ESM4.GLBX"));
+        assert_eq!(deltas[0].instrument_id, InstrumentId::from("ESM24.GLBX"));
         assert_eq!(deltas[0].order.order_id, 1);
         assert_eq!(deltas[0].flags, last);
         assert_eq!(deltas[0].sequence, 1);
-        assert_eq!(deltas[1].instrument_id, InstrumentId::from("ESM4.GLBX"));
+        assert_eq!(deltas[1].instrument_id, InstrumentId::from("ESM24.GLBX"));
         assert_eq!(deltas[1].order.order_id, 3);
         assert_eq!(deltas[1].flags, 0);
         assert_eq!(deltas[1].sequence, 3);
@@ -1305,6 +1572,317 @@ mod tests {
         assert!(
             err_msg.contains("ESM4.GLBX"),
             "error should name the instrument: {err_msg}",
+        );
+    }
+
+    #[rstest]
+    #[case(1_000)]
+    #[case(10_000)]
+    #[tokio::test]
+    async fn test_historical_definition_batch_preserves_all_symbols(#[case] count: u32) {
+        let path = publishers_path()
+            .parent()
+            .unwrap()
+            .join("test_data/test_data.definition.futures_contract.dbn.zst");
+        let mut decoder = dbn::decode::dbn::Decoder::from_zstd_file(path).unwrap();
+        let mut definition = decoder
+            .decode_record::<dbn::InstrumentDefMsg>()
+            .unwrap()
+            .unwrap()
+            .clone();
+        definition.ts_recv = "2026-01-01T00:00:00Z"
+            .parse::<jiff::Timestamp>()
+            .unwrap()
+            .as_nanosecond() as u64;
+        definition.maturity_year = 2026;
+        let mut definitions = Vec::new();
+        let mut mappings = Vec::new();
+
+        for id in 1..=count {
+            let raw = format!("T{id}U6");
+            definition.hd.instrument_id = id;
+            definition.raw_symbol.fill(0);
+
+            for (target, byte) in definition.raw_symbol.iter_mut().zip(raw.bytes()) {
+                *target = byte as c_char;
+            }
+
+            definitions.push(definition.clone());
+            mappings.push(SymbolMapping {
+                raw_symbol: raw,
+                intervals: vec![MappingInterval {
+                    start_date: date!(2026 - 01 - 01),
+                    end_date: date!(2026 - 01 - 02),
+                    symbol: id.to_string(),
+                }],
+            });
+        }
+
+        let mut replacement = definitions[0].clone();
+        replacement.maturity_year = 2036;
+        definitions.push(replacement);
+        let mut missing_multiplier = definitions[0].clone();
+        missing_multiplier.unit_of_measure_qty = dbn::UNDEF_PRICE;
+        definitions.insert(1, missing_multiplier);
+
+        let metadata = dbn::Metadata::builder()
+            .dataset("GLBX.MDP3")
+            .schema(Some(dbn::Schema::Definition))
+            .start(definition.ts_recv)
+            .stype_in(Some(dbn::SType::Parent))
+            .stype_out(dbn::SType::InstrumentId)
+            .mappings(mappings)
+            .build();
+        let mut body = Vec::new();
+        {
+            let mut encoder = dbn::encode::dbn::Encoder::with_zstd(&mut body, &metadata).unwrap();
+            encoder.encode_records(&definitions).unwrap();
+            encoder.flush().unwrap();
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}/", listener.local_addr().unwrap());
+
+        let server = tokio::spawn(serve_response(listener, body));
+        let client = DatabentoHistoricalClient::new_with_base_url(
+            Credential::new(test_api_key()),
+            publishers_path(),
+            get_atomic_clock_realtime(),
+            false,
+            &base_url,
+        )
+        .unwrap();
+        let publisher = definition.hd.publisher_id;
+        let old_key = (publisher, 1, date!(2025 - 12 - 31));
+        client
+            .futures_symbols
+            .insert(old_key, Symbol::from("T1U16"));
+        let started = std::time::Instant::now();
+
+        let instruments = client
+            .get_range_instruments(RangeQueryParams {
+                dataset: "GLBX.MDP3".to_string(),
+                symbols: vec!["T.FUT".to_string()],
+                start: definition.ts_recv.into(),
+                end: Some((definition.ts_recv + 1).into()),
+                limit: None,
+                price_precision: None,
+            })
+            .await
+            .unwrap();
+
+        let elapsed = started.elapsed();
+        server.await.unwrap();
+        let symbols = client.futures_symbols.load();
+        let mut expected = AHashMap::new();
+        expected.insert(old_key, Symbol::from("T1U16"));
+
+        for id in 1..=count {
+            let symbol = Symbol::from(format!("T{id}U26").as_str());
+            expected.insert((publisher, id, date!(2026 - 01 - 01)), symbol);
+            assert_eq!(
+                instruments[(id - 1) as usize].id(),
+                InstrumentId::new(symbol, Venue::GLBX())
+            );
+            assert_eq!(
+                instruments[(id - 1) as usize].raw_symbol(),
+                Symbol::from(format!("T{id}U6").as_str())
+            );
+        }
+
+        expected.insert((publisher, 1, date!(2026 - 01 - 01)), Symbol::from("T1U36"));
+        assert_eq!(instruments.len(), count as usize + 1);
+        assert_eq!(
+            instruments.last().unwrap().id(),
+            InstrumentId::from("T1U36.GLBX")
+        );
+        assert_eq!(symbols.as_ref(), &expected);
+        eprintln!("Decoded {count} definitions plus replacement in {elapsed:?}");
+    }
+
+    #[tokio::test]
+    async fn test_historical_records_use_definition_year_for_the_same_date() {
+        let path = publishers_path()
+            .parent()
+            .unwrap()
+            .join("test_data/test_data.definition.futures_contract.dbn.zst");
+        let mut decoder = dbn::decode::dbn::Decoder::from_zstd_file(path).unwrap();
+        let mut definition = decoder
+            .decode_record::<dbn::InstrumentDefMsg>()
+            .unwrap()
+            .unwrap()
+            .clone();
+        definition.ts_recv = "2028-01-01T00:00:00Z"
+            .parse::<jiff::Timestamp>()
+            .unwrap()
+            .as_nanosecond() as u64;
+        let metadata = dbn::Metadata::builder()
+            .dataset("GLBX.MDP3")
+            .schema(Some(dbn::Schema::Definition))
+            .start(definition.ts_recv)
+            .stype_in(Some(dbn::SType::RawSymbol))
+            .stype_out(dbn::SType::InstrumentId)
+            .mappings(vec![SymbolMapping {
+                raw_symbol: "ESU6".to_string(),
+                intervals: vec![MappingInterval {
+                    start_date: date!(2028 - 01 - 01),
+                    end_date: date!(2028 - 01 - 02),
+                    symbol: definition.hd.instrument_id.to_string(),
+                }],
+            }])
+            .build();
+        let mut body = Vec::new();
+        {
+            let mut encoder = dbn::encode::dbn::Encoder::with_zstd(&mut body, &metadata).unwrap();
+            encoder.encode_record(&definition).unwrap();
+            encoder.flush().unwrap();
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}/", listener.local_addr().unwrap());
+
+        let server = tokio::spawn(serve_response(listener, body));
+        let client = DatabentoHistoricalClient::new_with_base_url(
+            Credential::new(test_api_key()),
+            publishers_path(),
+            get_atomic_clock_realtime(),
+            false,
+            &base_url,
+        )
+        .unwrap();
+
+        let instruments = client
+            .get_range_instruments(RangeQueryParams {
+                dataset: "GLBX.MDP3".to_string(),
+                symbols: vec!["ESU26".to_string()],
+                start: definition.ts_recv.into(),
+                end: Some((definition.ts_recv + 1).into()),
+                limit: Some(1),
+                price_precision: None,
+            })
+            .await
+            .unwrap();
+
+        server.await.unwrap();
+        let mut record = dbn::BboMsg::default_for_schema(dbn::Schema::Bbo1S);
+        record.hd.publisher_id = definition.hd.publisher_id;
+        record.hd.instrument_id = definition.hd.instrument_id;
+        record.ts_recv = definition.ts_recv;
+        let id = client
+            .instrument_id(
+                &dbn::RecordRef::from(&record),
+                &mut MetadataCache::new(metadata),
+                &AHashSet::from_iter([Symbol::from("ESU36")]),
+            )
+            .unwrap();
+        assert_eq!(instruments.len(), 1);
+        assert_eq!(instruments[0].id(), InstrumentId::from("ESU26.GLBX"));
+        assert_eq!(instruments[0].raw_symbol(), Symbol::from("ESU6"));
+        assert_eq!(id, InstrumentId::from("ESU26.GLBX"));
+    }
+
+    #[rstest]
+    #[case(None, "SR3Z26.XCME", true)]
+    #[case(Some("SR3Z36.XNYM"), "SR3Z26.XCME", true)]
+    #[case(Some("SR3Z26.XNYM"), "SR3Z36.XCME", true)]
+    #[case(Some("SR3Z36.XNYM"), "SR3Z26.GLBX", false)]
+    #[tokio::test]
+    async fn test_requested_post_year_quotes_use_cached_precision_without_definitions(
+        #[case] previous: Option<&str>,
+        #[case] requested: &str,
+        #[case] register_venue: bool,
+    ) {
+        let ts = "2027-02-01T00:00:00Z"
+            .parse::<jiff::Timestamp>()
+            .unwrap()
+            .as_nanosecond() as u64;
+        let mut msg = dbn::BboMsg::default_for_schema(dbn::Schema::Bbo1S);
+        msg.hd.publisher_id = 1;
+        msg.hd.instrument_id = 42;
+        msg.hd.ts_event = ts - 1;
+        msg.ts_recv = ts;
+        msg.levels[0].bid_px = 95_125_000_000;
+        msg.levels[0].ask_px = 95_250_000_000;
+        msg.levels[0].bid_sz = 7;
+        msg.levels[0].ask_sz = 11;
+        let metadata = dbn::Metadata::builder()
+            .dataset("GLBX.MDP3")
+            .schema(Some(dbn::Schema::Bbo1S))
+            .start(ts)
+            .stype_in(Some(dbn::SType::RawSymbol))
+            .stype_out(dbn::SType::InstrumentId)
+            .mappings(vec![SymbolMapping {
+                raw_symbol: "SR3Z6".to_string(),
+                intervals: vec![MappingInterval {
+                    start_date: date!(2027 - 02 - 01),
+                    end_date: date!(2027 - 02 - 02),
+                    symbol: "42".to_string(),
+                }],
+            }])
+            .build();
+        let mut body = Vec::new();
+        {
+            let mut encoder = dbn::encode::dbn::Encoder::with_zstd(&mut body, &metadata).unwrap();
+            encoder.encode_record(&msg).unwrap();
+            encoder.flush().unwrap();
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}/", listener.local_addr().unwrap());
+
+        let server = tokio::spawn(serve_response(listener, body));
+        let client = DatabentoHistoricalClient::new_with_base_url(
+            Credential::new(test_api_key()),
+            publishers_path(),
+            get_atomic_clock_realtime(),
+            false,
+            &base_url,
+        )
+        .unwrap();
+
+        if let Some(previous) = previous {
+            let previous = InstrumentId::from(previous);
+            client.prepare_symbols_from_instrument_ids(&[previous]);
+            client.set_price_precision(previous.symbol, 3);
+        }
+
+        let id = InstrumentId::from(requested);
+        let symbols = if register_venue {
+            client.prepare_symbols_from_instrument_ids(&[id])
+        } else {
+            vec![id.symbol.to_string()]
+        };
+
+        client.set_price_precision(id.symbol, 3);
+
+        let quotes = client
+            .get_range_quotes(
+                RangeQueryParams {
+                    dataset: "GLBX.MDP3".to_string(),
+                    symbols,
+                    start: ts.into(),
+                    end: Some((ts + 1).into()),
+                    limit: Some(1),
+                    price_precision: None,
+                },
+                Some("bbo-1s".to_string()),
+            )
+            .await
+            .unwrap();
+
+        server.await.unwrap();
+
+        assert_eq!(
+            quotes,
+            vec![QuoteTick::new(
+                id,
+                Price::from("95.125"),
+                Price::from("95.250"),
+                Quantity::from(7),
+                Quantity::from(11),
+                ts.into(),
+                ts.into(),
+            )]
         );
     }
 }

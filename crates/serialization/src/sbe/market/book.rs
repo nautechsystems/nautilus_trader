@@ -176,8 +176,9 @@ fn decode_order_book_deltas_body(
 
 impl MarketSbeMessage for OrderBookDepth {
     const TEMPLATE_ID: u16 = template_id::ORDER_BOOK_DEPTH;
-    const BLOCK_LENGTH: u16 =
-        (DEPTH10_LEVEL_BLOCK_LENGTH * 20) + (DEPTH10_COUNTS_BLOCK_LENGTH as u16 * 2) + 25;
+    const BLOCK_LENGTH: u16 = (DEPTH10_LEVEL_BLOCK_LENGTH * DEPTH10_LEVEL_COUNT as u16 * 2)
+        + (DEPTH10_COUNTS_BLOCK_LENGTH as u16 * 2)
+        + 25;
 
     fn template_id(&self) -> u16 {
         if depth_uses_legacy_layout(self) {
@@ -263,8 +264,8 @@ impl MarketSbeMessage for OrderBookDepth {
             );
         }
 
-        let mut bid_counts = [0u32; DEPTH10_LEVEL_COUNT];
-        let mut ask_counts = [0u32; DEPTH10_LEVEL_COUNT];
+        let mut bid_counts = [0_u32; DEPTH10_LEVEL_COUNT];
+        let mut ask_counts = [0_u32; DEPTH10_LEVEL_COUNT];
 
         for count in &mut bid_counts {
             *count = cursor.read_u32_le()?;

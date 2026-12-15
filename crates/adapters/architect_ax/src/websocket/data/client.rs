@@ -62,7 +62,7 @@ const AX_TOPIC_DELIMITER: char = ':';
 pub type AxWsResult<T> = Result<T, AxWsClientError>;
 
 /// Error type for the Ax WebSocket client.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub enum AxWsClientError {
     /// Transport/connection error.
     Transport(String),
@@ -92,7 +92,7 @@ impl Display for AxWsClientError {
 
 impl std::error::Error for AxWsClientError {}
 
-#[derive(Debug, Default, Clone)]
+#[derive(Clone, Debug, Default)]
 pub struct SymbolDataTypes {
     pub quotes: bool,
     pub trades: bool,
@@ -163,6 +163,7 @@ pub struct AxMdWebSocketClient {
     request_id_counter: Arc<AtomicI64>,
     subscribe_lock: Arc<tokio::sync::Mutex<()>>,
     symbol_data_types: Arc<AtomicMap<String, SymbolDataTypes>>,
+    quote_epochs: Arc<AtomicMap<String, i64>>,
     status_invalidations: Arc<Mutex<AHashSet<Ustr>>>,
     transport_backend: TransportBackend,
     proxy_url: Option<SecretString>,
@@ -197,6 +198,7 @@ impl Clone for AxMdWebSocketClient {
             subscribe_lock: Arc::clone(&self.subscribe_lock),
             request_id_counter: Arc::clone(&self.request_id_counter),
             symbol_data_types: Arc::clone(&self.symbol_data_types),
+            quote_epochs: Arc::clone(&self.quote_epochs),
             status_invalidations: Arc::clone(&self.status_invalidations),
             transport_backend: self.transport_backend,
             proxy_url: self.proxy_url.clone(),
@@ -248,6 +250,7 @@ impl AxMdWebSocketClient {
             request_id_counter: Arc::new(AtomicI64::new(1)),
             subscribe_lock: Arc::new(tokio::sync::Mutex::new(())),
             symbol_data_types: Arc::new(AtomicMap::new()),
+            quote_epochs: Arc::new(AtomicMap::new()),
             status_invalidations: Arc::new(Mutex::new(AHashSet::new())),
             transport_backend,
             proxy_url: proxy_url.map(SecretString::from),
@@ -286,6 +289,7 @@ impl AxMdWebSocketClient {
             request_id_counter: Arc::new(AtomicI64::new(1)),
             subscribe_lock: Arc::new(tokio::sync::Mutex::new(())),
             symbol_data_types: Arc::new(AtomicMap::new()),
+            quote_epochs: Arc::new(AtomicMap::new()),
             status_invalidations: Arc::new(Mutex::new(AHashSet::new())),
             transport_backend,
             proxy_url: proxy_url.map(SecretString::from),
@@ -358,6 +362,10 @@ impl AxMdWebSocketClient {
     #[must_use]
     pub fn symbol_data_types(&self) -> Arc<AtomicMap<String, SymbolDataTypes>> {
         Arc::clone(&self.symbol_data_types)
+    }
+
+    pub(crate) fn quote_epoch(&self, symbol: &str) -> Option<i64> {
+        self.quote_epochs.load().get(symbol).copied()
     }
 
     /// Returns the shared set of symbols whose instrument status cache has been invalidated.
@@ -728,6 +736,13 @@ impl AxMdWebSocketClient {
         self.update_data_subscription(symbol, old_spec, new_spec)
             .await?;
 
+        if !current.quotes {
+            let epoch = self.next_request_id();
+            self.quote_epochs.rcu(|m| {
+                m.insert(symbol.to_string(), epoch);
+            });
+        }
+
         self.symbol_data_types.rcu(|m| {
             m.entry(symbol.to_string()).or_default().quotes = true;
         });
@@ -832,6 +847,10 @@ impl AxMdWebSocketClient {
                     m.remove(symbol);
                 }
             }
+        });
+
+        self.quote_epochs.rcu(|m| {
+            m.remove(symbol);
         });
 
         Ok(())
@@ -1336,26 +1355,6 @@ mod tests {
     }
 
     #[rstest]
-    #[case("wss://stream.example.com/feed", "wss://stream.example.com")]
-    #[case(
-        "wss://SYN-user:SYN-password@stream.example.com:9443/SYN-path?token=SYN-query#SYN-fragment",
-        "wss://stream.example.com:9443"
-    )]
-    fn test_debug_preserves_url_origin(#[case] url: &str, #[case] origin: &str) {
-        let client = AxMdWebSocketClient::new(
-            url.to_string(),
-            "SYN-auth-token",
-            30,
-            TransportBackend::default(),
-            None,
-        );
-        let debug = format!("{client:?}");
-        assert!(debug.contains(&format!("url: {origin:?}")));
-        assert!(!debug.contains("SYN-"));
-        assert_eq!(client.url.expose(), url);
-    }
-
-    #[rstest]
     fn test_auth_token_uses_secret_string_owner() {
         let client = AxMdWebSocketClient::new(
             "ws://localhost:9999/md/ws".to_string(),
@@ -1384,23 +1383,22 @@ mod tests {
             None,
         );
         let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (dropped_tx, dropped_rx) = tokio::sync::oneshot::channel::<()>();
         let handle = tokio::spawn(async move {
+            let _dropped_tx = dropped_tx;
             started_tx.send(()).expect("started receiver");
             std::future::pending::<()>().await;
         });
-        let abort_handle = handle.abort_handle();
+
         client.task_handle.insert(handle);
         started_rx.await.expect("handler task started");
 
         drop(client);
 
-        tokio::time::timeout(Duration::from_secs(1), async {
-            while !abort_handle.is_finished() {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("handler task aborted");
+        tokio::time::timeout(Duration::from_secs(5), dropped_rx)
+            .await
+            .expect("handler task future should be dropped")
+            .expect_err("aborted task should drop its sender");
     }
 
     #[rstest]

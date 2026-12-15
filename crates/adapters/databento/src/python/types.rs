@@ -34,8 +34,8 @@ use crate::{
     types::{DatabentoImbalance, DatabentoStatistics},
 };
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl DatabentoImbalance {
     fn __richcmp__(&self, other: &Self, op: CompareOp, py: Python<'_>) -> Py<PyAny> {
         match op {
@@ -153,8 +153,8 @@ impl DatabentoImbalance {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl DatabentoStatistics {
     fn __richcmp__(&self, other: &Self, op: CompareOp, py: Python<'_>) -> Py<PyAny> {
         match op {
@@ -296,7 +296,7 @@ impl DatabentoStatistics {
     feature = "python",
     pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.adapters.databento")
 )]
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct DatabentoSubscriptionAck {
     #[pyo3(get)]
     pub schema: String,

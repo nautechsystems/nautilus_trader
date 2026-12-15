@@ -26,14 +26,14 @@ use crate::common::consts::{OKX_ADVANCE_ALGO_ORDER_TYPES, OKX_CONDITIONAL_ORDER_
 
 /// Represents the type of book action.
 #[derive(
-    Copy,
     Clone,
+    Copy,
     Debug,
-    Display,
     PartialEq,
     Eq,
     Hash,
     AsRefStr,
+    Display,
     EnumIter,
     EnumString,
     Serialize,
@@ -49,14 +49,14 @@ pub enum OKXBookAction {
 
 /// Represents the possible states of an order throughout its lifecycle.
 #[derive(
-    Copy,
     Clone,
+    Copy,
     Debug,
-    Display,
     PartialEq,
     Eq,
     Hash,
     AsRefStr,
+    Display,
     EnumIter,
     EnumString,
     Serialize,
@@ -73,14 +73,14 @@ pub enum OKXCandleConfirm {
 
 /// Represents the side of an order or trade (Buy/Sell).
 #[derive(
-    Copy,
     Clone,
+    Copy,
     Debug,
-    Display,
     PartialEq,
     Eq,
     Hash,
     AsRefStr,
+    Display,
     EnumIter,
     EnumString,
     Serialize,
@@ -114,14 +114,14 @@ impl From<OKXSide> for AggressorSide {
 
 /// Represents the available order types on OKX.
 #[derive(
-    Copy,
     Clone,
+    Copy,
     Debug,
-    Display,
     PartialEq,
     Eq,
     Hash,
     AsRefStr,
+    Display,
     EnumIter,
     EnumString,
     Serialize,
@@ -142,7 +142,7 @@ pub enum OKXOrderType {
     OptimalLimitIoc, // Market order with immediate-or-cancel order
     Mmp,             // Market Maker Protection (only applicable to Option in Portfolio Margin mode)
     MmpAndPostOnly, // Market Maker Protection and Post-only order(only applicable to Option in Portfolio Margin mode)
-    OpFok,          // Fill-or-Kill for options (only applicable to Option)
+    OpFok,          // Simple options FOK reported by OKX
     Trigger,        // Conditional/algo order (stop orders, etc.)
     /// Forward-compatible fallback for order types OKX adds later.
     #[serde(other)]
@@ -151,20 +151,24 @@ pub enum OKXOrderType {
 
 /// Represents the possible states of an order throughout its lifecycle.
 #[derive(
-    Copy,
     Clone,
+    Copy,
     Debug,
-    Display,
     PartialEq,
     Eq,
     Hash,
     AsRefStr,
+    Display,
     EnumIter,
     EnumString,
     Serialize,
     Deserialize,
 )]
 #[serde(rename_all = "snake_case")]
+#[cfg_attr(
+    feature = "python",
+    pyo3_stub_gen::derive::gen_stub_pyclass_enum(module = "nautilus_trader.adapters.okx")
+)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(
@@ -174,10 +178,6 @@ pub enum OKXOrderType {
         from_py_object,
         rename_all = "SCREAMING_SNAKE_CASE",
     )
-)]
-#[cfg_attr(
-    feature = "python",
-    pyo3_stub_gen::derive::gen_stub_pyclass_enum(module = "nautilus_trader.adapters.okx")
 )]
 pub enum OKXOrderStatus {
     Canceled,
@@ -211,15 +211,15 @@ impl TryFrom<OrderStatus> for OKXOrderStatus {
 
 /// Represents the type of execution that generated a trade.
 #[derive(
-    Copy,
     Clone,
+    Copy,
     Debug,
     Default,
-    Display,
     PartialEq,
     Eq,
     Hash,
     AsRefStr,
+    Display,
     EnumIter,
     EnumString,
     Serialize,
@@ -247,21 +247,25 @@ impl From<LiquiditySide> for OKXExecType {
 
 /// Represents instrument types on OKX.
 #[derive(
-    Copy,
     Clone,
+    Copy,
     Debug,
-    Display,
     Default,
     PartialEq,
     Eq,
     Hash,
     AsRefStr,
+    Display,
     EnumIter,
     EnumString,
     Serialize,
     Deserialize,
 )]
 #[serde(rename_all = "UPPERCASE")]
+#[cfg_attr(
+    feature = "python",
+    pyo3_stub_gen::derive::gen_stub_pyclass_enum(module = "nautilus_trader.adapters.okx")
+)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(
@@ -271,10 +275,6 @@ impl From<LiquiditySide> for OKXExecType {
         from_py_object,
         rename_all = "SCREAMING_SNAKE_CASE",
     )
-)]
-#[cfg_attr(
-    feature = "python",
-    pyo3_stub_gen::derive::gen_stub_pyclass_enum(module = "nautilus_trader.adapters.okx")
 )]
 pub enum OKXInstrumentType {
     #[default]
@@ -301,15 +301,15 @@ pub enum OKXInstrumentType {
 /// mapping. Unknown or future codes fall back to
 /// [`OKXInstrumentCategory::Unknown`] rather than failing to parse.
 #[derive(
-    Copy,
     Clone,
+    Copy,
     Debug,
     Default,
-    Display,
     PartialEq,
     Eq,
     Hash,
     AsRefStr,
+    Display,
     EnumIter,
     EnumString,
     Serialize,
@@ -345,14 +345,14 @@ pub enum OKXInstrumentCategory {
 
 /// Represents an instrument status on OKX.
 #[derive(
-    Copy,
     Clone,
+    Copy,
     Debug,
-    Display,
     PartialEq,
     Eq,
     Hash,
     AsRefStr,
+    Display,
     EnumIter,
     EnumString,
     Serialize,
@@ -374,14 +374,14 @@ pub enum OKXInstrumentStatus {
 
 /// Represents a spread type on OKX.
 #[derive(
-    Copy,
     Clone,
+    Copy,
     Debug,
-    Display,
     PartialEq,
     Eq,
     Hash,
     AsRefStr,
+    Display,
     EnumIter,
     EnumString,
     Serialize,
@@ -399,14 +399,14 @@ pub enum OKXSpreadType {
 
 /// Represents a spread status on OKX.
 #[derive(
-    Copy,
     Clone,
+    Copy,
     Debug,
-    Display,
     PartialEq,
     Eq,
     Hash,
     AsRefStr,
+    Display,
     EnumIter,
     EnumString,
     Serialize,
@@ -424,21 +424,25 @@ pub enum OKXSpreadState {
 
 /// Represents an instrument contract type on OKX.
 #[derive(
-    Copy,
     Clone,
-    Default,
+    Copy,
     Debug,
-    Display,
+    Default,
     PartialEq,
     Eq,
     Hash,
     AsRefStr,
+    Display,
     EnumIter,
     EnumString,
     Serialize,
     Deserialize,
 )]
 #[serde(rename_all = "snake_case")]
+#[cfg_attr(
+    feature = "python",
+    pyo3_stub_gen::derive::gen_stub_pyclass_enum(module = "nautilus_trader.adapters.okx")
+)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(
@@ -448,10 +452,6 @@ pub enum OKXSpreadState {
         from_py_object,
         rename_all = "SCREAMING_SNAKE_CASE",
     )
-)]
-#[cfg_attr(
-    feature = "python",
-    pyo3_stub_gen::derive::gen_stub_pyclass_enum(module = "nautilus_trader.adapters.okx")
 )]
 pub enum OKXContractType {
     #[serde(rename = "")]
@@ -463,14 +463,14 @@ pub enum OKXContractType {
 
 /// Represents an option type on OKX.
 #[derive(
-    Copy,
     Clone,
+    Copy,
     Debug,
-    Display,
     PartialEq,
     Eq,
     Hash,
     AsRefStr,
+    Display,
     EnumIter,
     EnumString,
     Serialize,
@@ -509,15 +509,15 @@ impl TryFrom<OKXOptionType> for OptionKind {
 /// Black-Scholes greeks denominated in USD, and price-adjusted greeks denominated
 /// in the underlying/coin units.
 #[derive(
-    Copy,
     Clone,
+    Copy,
     Debug,
     Default,
-    Display,
     PartialEq,
     Eq,
     Hash,
     AsRefStr,
+    Display,
     EnumIter,
     EnumString,
     Serialize,
@@ -527,6 +527,10 @@ impl TryFrom<OKXOptionType> for OptionKind {
 #[strum(serialize_all = "UPPERCASE", ascii_case_insensitive)]
 #[cfg_attr(
     feature = "python",
+    pyo3_stub_gen::derive::gen_stub_pyclass_enum(module = "nautilus_trader.adapters.okx")
+)]
+#[cfg_attr(
+    feature = "python",
     pyo3::pyclass(
         eq,
         eq_int,
@@ -534,10 +538,6 @@ impl TryFrom<OKXOptionType> for OptionKind {
         from_py_object,
         rename_all = "SCREAMING_SNAKE_CASE",
     )
-)]
-#[cfg_attr(
-    feature = "python",
-    pyo3_stub_gen::derive::gen_stub_pyclass_enum(module = "nautilus_trader.adapters.okx")
 )]
 pub enum OKXGreeksType {
     /// Black-Scholes greeks in USD.
@@ -580,15 +580,15 @@ impl From<OKXGreeksType> for GreeksConvention {
 
 /// Represents the trading mode for OKX orders.
 #[derive(
-    Copy,
     Clone,
+    Copy,
     Debug,
-    Display,
     Default,
     PartialEq,
     Eq,
     Hash,
     AsRefStr,
+    Display,
     EnumIter,
     EnumString,
     Serialize,
@@ -598,6 +598,10 @@ impl From<OKXGreeksType> for GreeksConvention {
 #[strum(ascii_case_insensitive)]
 #[cfg_attr(
     feature = "python",
+    pyo3_stub_gen::derive::gen_stub_pyclass_enum(module = "nautilus_trader.adapters.okx")
+)]
+#[cfg_attr(
+    feature = "python",
     pyo3::pyclass(
         eq,
         eq_int,
@@ -605,10 +609,6 @@ impl From<OKXGreeksType> for GreeksConvention {
         from_py_object,
         rename_all = "SCREAMING_SNAKE_CASE",
     )
-)]
-#[cfg_attr(
-    feature = "python",
-    pyo3_stub_gen::derive::gen_stub_pyclass_enum(module = "nautilus_trader.adapters.okx")
 )]
 pub enum OKXTradeMode {
     #[default]
@@ -627,21 +627,25 @@ pub enum OKXTradeMode {
 /// - <https://www.okx.com/en-au/help/iii-single-currency-margin-cross-margin-trading>
 /// - <https://www.okx.com/en-au/help/iv-multi-currency-margin-mode-cross-margin-trading>
 #[derive(
-    Copy,
     Clone,
-    Default,
+    Copy,
     Debug,
-    Display,
+    Default,
     PartialEq,
     Eq,
     Hash,
     AsRefStr,
+    Display,
     EnumIter,
     EnumString,
     Serialize,
     Deserialize,
 )]
 #[serde(rename_all = "snake_case")]
+#[cfg_attr(
+    feature = "python",
+    pyo3_stub_gen::derive::gen_stub_pyclass_enum(module = "nautilus_trader.adapters.okx")
+)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(
@@ -651,10 +655,6 @@ pub enum OKXTradeMode {
         from_py_object,
         rename_all = "SCREAMING_SNAKE_CASE",
     )
-)]
-#[cfg_attr(
-    feature = "python",
-    pyo3_stub_gen::derive::gen_stub_pyclass_enum(module = "nautilus_trader.adapters.okx")
 )]
 pub enum OKXMarginMode {
     #[serde(rename = "")]
@@ -670,19 +670,23 @@ pub enum OKXMarginMode {
 ///
 /// <https://www.okx.com/docs-v5/en/#trading-account-rest-api-set-position-mode>
 #[derive(
-    Copy,
     Clone,
-    Default,
+    Copy,
     Debug,
-    Display,
+    Default,
     PartialEq,
     Eq,
     Hash,
     AsRefStr,
+    Display,
     EnumIter,
     EnumString,
     Serialize,
     Deserialize,
+)]
+#[cfg_attr(
+    feature = "python",
+    pyo3_stub_gen::derive::gen_stub_pyclass_enum(module = "nautilus_trader.adapters.okx")
 )]
 #[cfg_attr(
     feature = "python",
@@ -694,10 +698,6 @@ pub enum OKXMarginMode {
         rename_all = "SCREAMING_SNAKE_CASE",
     )
 )]
-#[cfg_attr(
-    feature = "python",
-    pyo3_stub_gen::derive::gen_stub_pyclass_enum(module = "nautilus_trader.adapters.okx")
-)]
 pub enum OKXPositionMode {
     #[default]
     #[serde(rename = "net_mode")]
@@ -707,7 +707,7 @@ pub enum OKXPositionMode {
 }
 
 /// Represents the account mode reported by OKX account configuration.
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum OKXAccountLevel {
     /// Spot mode.
     #[serde(rename = "1")]
@@ -724,7 +724,7 @@ pub enum OKXAccountLevel {
 }
 
 /// Represents the fee-charging currency configured for an OKX account.
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum OKXFeeType {
     /// Fees are charged in the currency received from the trade.
     #[serde(rename = "0")]
@@ -735,7 +735,7 @@ pub enum OKXFeeType {
 }
 
 /// Represents a permission of the requesting OKX API key or access token.
-#[derive(Copy, Clone, Debug, PartialEq, Eq, AsRefStr, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, AsRefStr, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[strum(serialize_all = "snake_case")]
 pub enum OKXApiKeyPermission {
@@ -748,14 +748,14 @@ pub enum OKXApiKeyPermission {
 }
 
 #[derive(
-    Copy,
     Clone,
+    Copy,
     Debug,
-    Display,
     PartialEq,
     Eq,
     Hash,
     AsRefStr,
+    Display,
     EnumIter,
     EnumString,
     Serialize,
@@ -771,15 +771,15 @@ pub enum OKXPositionSide {
 }
 
 #[derive(
-    Copy,
     Clone,
+    Copy,
     Debug,
     Default,
-    Display,
     PartialEq,
     Eq,
     Hash,
     AsRefStr,
+    Display,
     EnumIter,
     EnumString,
     Serialize,
@@ -796,15 +796,15 @@ pub enum OKXSelfTradePreventionMode {
 }
 
 #[derive(
-    Copy,
     Clone,
+    Copy,
     Debug,
     Default,
-    Display,
     PartialEq,
     Eq,
     Hash,
     AsRefStr,
+    Display,
     EnumIter,
     EnumString,
     Serialize,
@@ -1075,14 +1075,14 @@ mod tests {
 
 /// Represents the target currency for order quantity.
 #[derive(
-    Copy,
     Clone,
+    Copy,
     Debug,
-    Display,
     PartialEq,
     Eq,
     Hash,
     AsRefStr,
+    Display,
     EnumIter,
     EnumString,
     Serialize,
@@ -1098,7 +1098,7 @@ pub enum OKXTargetCurrency {
 }
 
 /// Represents an OKX order book channel.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OKXBookChannel {
     /// Standard depth-first book channel (`books`).
     Book,
@@ -1114,14 +1114,14 @@ pub enum OKXBookChannel {
 
 /// Represents an account's RPI permission for an instrument.
 #[derive(
-    Copy,
     Clone,
+    Copy,
     Debug,
-    Display,
     PartialEq,
     Eq,
     Hash,
     AsRefStr,
+    Display,
     EnumIter,
     EnumString,
     Serialize,
@@ -1150,20 +1150,24 @@ pub enum OKXRpiPermission {
 /// - "books-l2-tbt" channel (400 depth, 10ms updates).
 /// - "books50-l2-tbt" channel (50 depth, 10ms updates).
 #[derive(
-    Copy,
     Clone,
+    Copy,
     Debug,
-    Display,
     PartialEq,
     Eq,
     PartialOrd,
     Ord,
     Hash,
     AsRefStr,
+    Display,
     EnumIter,
     EnumString,
     Serialize,
     Deserialize,
+)]
+#[cfg_attr(
+    feature = "python",
+    pyo3_stub_gen::derive::gen_stub_pyclass_enum(module = "nautilus_trader.adapters.okx")
 )]
 #[cfg_attr(
     feature = "python",
@@ -1172,10 +1176,6 @@ pub enum OKXRpiPermission {
         from_py_object,
         rename_all = "SCREAMING_SNAKE_CASE",
     )
-)]
-#[cfg_attr(
-    feature = "python",
-    pyo3_stub_gen::derive::gen_stub_pyclass_enum(module = "nautilus_trader.adapters.okx")
 )]
 pub enum OKXVipLevel {
     /// VIP level 0 (default tier).
@@ -1366,14 +1366,14 @@ impl From<PositionSide> for OKXPositionSide {
 }
 
 #[derive(
-    Copy,
     Clone,
+    Copy,
     Debug,
-    Display,
     PartialEq,
     Eq,
     Hash,
     AsRefStr,
+    Display,
     EnumIter,
     EnumString,
     Serialize,
@@ -1392,6 +1392,28 @@ pub enum OKXAlgoOrderType {
     /// Forward-compatible fallback for algo order types OKX adds later.
     #[serde(other)]
     Other,
+}
+
+/// Execution type selected by an OKX trigger order.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OKXAdvanceOrderType {
+    Fok,
+    Ioc,
+    Chase,
+    /// An unrecognized execution type, preserved as received from OKX.
+    #[serde(untagged)]
+    Other(String),
+}
+
+/// Unit for a chase order's distance from the best bid or ask.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OKXChaseType {
+    /// Absolute price distance.
+    Distance,
+    /// Fractional distance, where `0.1` represents 10%.
+    Ratio,
 }
 
 /// Returns whether an order type requires algo order handling.
@@ -1422,20 +1444,24 @@ pub fn conditional_order_to_algo_type(order_type: OrderType) -> anyhow::Result<O
 
 /// Represents the state of an algo (trigger/OCO/conditional) order on OKX.
 #[derive(
-    Copy,
     Clone,
+    Copy,
     Debug,
-    Display,
     PartialEq,
     Eq,
     Hash,
     AsRefStr,
+    Display,
     EnumIter,
     EnumString,
     Serialize,
     Deserialize,
 )]
 #[serde(rename_all = "snake_case")]
+#[cfg_attr(
+    feature = "python",
+    pyo3_stub_gen::derive::gen_stub_pyclass_enum(module = "nautilus_trader.adapters.okx")
+)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(
@@ -1445,10 +1471,6 @@ pub fn conditional_order_to_algo_type(order_type: OrderType) -> anyhow::Result<O
         from_py_object,
         rename_all = "SCREAMING_SNAKE_CASE",
     )
-)]
-#[cfg_attr(
-    feature = "python",
-    pyo3_stub_gen::derive::gen_stub_pyclass_enum(module = "nautilus_trader.adapters.okx")
 )]
 pub enum OKXAlgoOrderStatus {
     Live,
@@ -1475,14 +1497,14 @@ pub enum OKXAlgoOrderStatus {
 ///
 /// <https://www.okx.com/docs-v5/en/#order-book-trading-ws-order-channel>
 #[derive(
-    Copy,
     Clone,
+    Copy,
     Debug,
-    Display,
     PartialEq,
     Eq,
     Hash,
     AsRefStr,
+    Display,
     EnumIter,
     EnumString,
     Serialize,
@@ -1520,14 +1542,14 @@ pub enum OKXOrderCategory {
 }
 
 #[derive(
-    Copy,
     Clone,
+    Copy,
     Debug,
-    Display,
     PartialEq,
     Eq,
     Hash,
     AsRefStr,
+    Display,
     EnumIter,
     EnumString,
     Serialize,
@@ -1574,15 +1596,15 @@ pub enum OKXBarSize {
 
 /// Options price type for order pricing.
 #[derive(
-    Copy,
     Clone,
+    Copy,
     Debug,
     Default,
-    Display,
     PartialEq,
     Eq,
     Hash,
     AsRefStr,
+    Display,
     EnumIter,
     EnumString,
     Serialize,
@@ -1606,15 +1628,15 @@ pub enum OKXPriceType {
 
 /// Funding rate settlement state.
 #[derive(
-    Copy,
     Clone,
+    Copy,
     Debug,
     Default,
-    Display,
     PartialEq,
     Eq,
     Hash,
     AsRefStr,
+    Display,
     EnumIter,
     EnumString,
     Serialize,
@@ -1634,15 +1656,15 @@ pub enum OKXSettlementState {
 
 /// Quick margin type for order margin management.
 #[derive(
-    Copy,
     Clone,
+    Copy,
     Debug,
     Default,
-    Display,
     PartialEq,
     Eq,
     Hash,
     AsRefStr,
+    Display,
     EnumIter,
     EnumString,
     Serialize,
@@ -1664,15 +1686,15 @@ pub enum OKXQuickMarginType {
 
 /// OKX API environment.
 #[derive(
-    Copy,
     Clone,
+    Copy,
     Debug,
     Default,
-    Display,
     PartialEq,
     Eq,
     Hash,
     AsRefStr,
+    Display,
     EnumIter,
     EnumString,
     Serialize,
@@ -1682,6 +1704,10 @@ pub enum OKXQuickMarginType {
 #[strum(ascii_case_insensitive, serialize_all = "lowercase")]
 #[cfg_attr(
     feature = "python",
+    pyo3_stub_gen::derive::gen_stub_pyclass_enum(module = "nautilus_trader.adapters.okx")
+)]
+#[cfg_attr(
+    feature = "python",
     pyo3::pyclass(
         eq,
         eq_int,
@@ -1689,10 +1715,6 @@ pub enum OKXQuickMarginType {
         from_py_object,
         rename_all = "SCREAMING_SNAKE_CASE",
     )
-)]
-#[cfg_attr(
-    feature = "python",
-    pyo3_stub_gen::derive::gen_stub_pyclass_enum(module = "nautilus_trader.adapters.okx")
 )]
 pub enum OKXEnvironment {
     /// Live trading environment.
@@ -1708,15 +1730,15 @@ pub enum OKXEnvironment {
 /// API key registered in one region is rejected by another region's endpoints
 /// (returning `API key doesn't exist`).
 #[derive(
-    Copy,
     Clone,
+    Copy,
     Debug,
     Default,
-    Display,
     PartialEq,
     Eq,
     Hash,
     AsRefStr,
+    Display,
     EnumIter,
     EnumString,
     Serialize,
@@ -1726,6 +1748,10 @@ pub enum OKXEnvironment {
 #[strum(ascii_case_insensitive, serialize_all = "lowercase")]
 #[cfg_attr(
     feature = "python",
+    pyo3_stub_gen::derive::gen_stub_pyclass_enum(module = "nautilus_trader.adapters.okx")
+)]
+#[cfg_attr(
+    feature = "python",
     pyo3::pyclass(
         eq,
         eq_int,
@@ -1733,10 +1759,6 @@ pub enum OKXEnvironment {
         from_py_object,
         rename_all = "SCREAMING_SNAKE_CASE",
     )
-)]
-#[cfg_attr(
-    feature = "python",
-    pyo3_stub_gen::derive::gen_stub_pyclass_enum(module = "nautilus_trader.adapters.okx")
 )]
 pub enum OKXRegion {
     /// Global endpoints (accounts registered on www.okx.com).

@@ -50,8 +50,6 @@ use nautilus_model::{
     types::{Currency, Price, Quantity},
 };
 
-// ----- Signing fixtures ---------------------------------------------------
-
 /// Lighter L2 mainnet chain id, used by every `compute_tx_hash` / `sign_tx`
 /// fixture so the bench numbers reflect the production hash domain.
 pub(crate) const CHAIN_ID: u32 = 304;
@@ -62,6 +60,7 @@ pub(crate) fn fixed_sk() -> PrivateKey {
         0x73, 0xc4, 0xa8, 0xd2, 0xbb, 0x8b, 0x16, 0xdc, 0x4f, 0xa9, 0xd7, 0xc2, 0xe1, 0xd3, 0xa8,
         0xb1, 0xf0, 0xe8, 0xd3, 0xa4, 0xc5, 0xb6, 0xe7, 0xf0, 0x01,
     ];
+
     PrivateKey::from_le_bytes_reduce(bytes)
 }
 
@@ -70,7 +69,7 @@ pub(crate) fn fixed_pk() -> PublicKey {
 }
 
 pub(crate) fn fixed_k() -> Scalar {
-    let mut bytes = [0u8; SCALAR_BYTES];
+    let mut bytes = [0_u8; SCALAR_BYTES];
     bytes[0] = 0x42;
     bytes[7] = 0x01;
     bytes[16] = 0x91;
@@ -80,8 +79,8 @@ pub(crate) fn fixed_k() -> Scalar {
 
 pub(crate) fn fixed_hashed_msg() -> Fp5 {
     Fp5::from_u64s_reduce([
-        0x0123_4567_89AB_CDEF,
-        0xFEDC_BA98_7654_3210,
+        0x0123_4567_89ab_cdef,
+        0xfedc_ba98_7654_3210,
         0x1111_2222_3333_4444,
         0x5555_6666_7777_8888,
         0x0000_0001_0000_0001,
@@ -89,7 +88,9 @@ pub(crate) fn fixed_hashed_msg() -> Fp5 {
 }
 
 pub(crate) fn fixed_signature() -> Signature {
-    fixed_sk().sign(fixed_hashed_msg(), fixed_k())
+    fixed_sk()
+        .sign(fixed_hashed_msg(), fixed_k())
+        .expect("the fixture signing nonce is valid")
 }
 
 pub(crate) fn create_order_tx() -> CreateOrderTxInfo {
@@ -132,26 +133,26 @@ pub(crate) fn cancel_order_tx() -> CancelOrderTxInfo {
 
 pub(crate) fn fp_inputs() -> (Fp, Fp) {
     (
-        Fp::from_u64_reduce(0x9E37_79B9_7F4A_7C15),
-        Fp::from_u64_reduce(0xBB67_AE85_84CA_A73B),
+        Fp::from_u64_reduce(0x9e37_79b9_7f4a_7c15),
+        Fp::from_u64_reduce(0xbb67_ae85_84ca_a73b),
     )
 }
 
 pub(crate) fn fp5_inputs() -> (Fp5, Fp5) {
     (
         Fp5::from_u64s_reduce([
-            0x9E37_79B9_7F4A_7C15,
-            0xBB67_AE85_84CA_A73B,
-            0x3C6E_F372_FE94_F82B,
-            0xA54F_F53A_5F1D_36F1,
-            0x510E_527F_ADE6_82D1,
+            0x9e37_79b9_7f4a_7c15,
+            0xbb67_ae85_84ca_a73b,
+            0x3c6e_f372_fe94_f82b,
+            0xa54f_f53a_5f1d_36f1,
+            0x510e_527f_ade6_82d1,
         ]),
         Fp5::from_u64s_reduce([
-            0xCBBB_9D5D_C105_9ED8,
-            0x629A_292A_367C_D507,
-            0x9159_015A_3070_DD17,
-            0x152F_ECD8_F70E_5939,
-            0x6712_6F22_38D5_C9F8,
+            0xcbbb_9d5d_c105_9ed8,
+            0x629a_292a_367c_d507,
+            0x9159_015a_3070_dd17,
+            0x152f_ecd8_f70e_5939,
+            0x6712_6f22_38d5_c9f8,
         ]),
     )
 }
@@ -160,8 +161,6 @@ pub(crate) fn fixed_signed_tx() -> SignedTx {
     sign_tx(&create_order_tx(), CHAIN_ID, &fixed_sk(), fixed_k())
         .expect("benchmark transaction attributes are valid")
 }
-
-// ----- Data / exec pipeline fixtures --------------------------------------
 
 pub(crate) const TRADER_ID: &str = "BENCH-001";
 pub(crate) const ACCOUNT_ID: &str = "LIGHTER-001";
@@ -197,8 +196,8 @@ pub(crate) fn btc_perp() -> InstrumentAny {
 fn perp_instrument(coin: &str, price_precision: u8, size_precision: u8) -> InstrumentAny {
     let raw_symbol = Symbol::new(coin);
     let instrument_id = InstrumentId::new(raw_symbol, *LIGHTER_VENUE);
-    let price_increment = Price::new(10f64.powi(-(price_precision as i32)), price_precision);
-    let size_increment = Quantity::new(10f64.powi(-(size_precision as i32)), size_precision);
+    let price_increment = Price::new(10_f64.powi(-(price_precision as i32)), price_precision);
+    let size_increment = Quantity::new(10_f64.powi(-(size_precision as i32)), size_precision);
     InstrumentAny::CryptoPerpetual(
         CryptoPerpetual::builder()
             .instrument_id(instrument_id)

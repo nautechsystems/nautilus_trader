@@ -15,17 +15,17 @@ transitions, see [Orders](../orders/index.md#order-state-flow).
 | Order state             | Each applied event must satisfy the order state machine and identity checks.                    | A status alone does not identify whether venue evidence or reconciliation produced it.          |
 | Command outcome         | Adapters distinguish definitive local failures, definitive venue results, and unknown outcomes. | A transport result does not necessarily prove what the venue did.                               |
 | Command delivery        | The contract retries a state-changing command only when repeating the same request is safe.     | Not all adapters follow that contract, and delivery is not exactly once.                        |
-| Event application       | Order identity and transition checks reject invalid events. Fills reject a repeated `trade_id`. | No blanket exactly-once guarantee applies across all event types or across lost retained state. |
-| Persistence before send | The cache enqueues the order and resolved execution-client origin before calling the client.    | The built-in cache backends do not wait for durable storage before the client can send.         |
+| Event application       | A repeated trade ID on an order adds no quantity. A new price restates that trade's price.      | No blanket exactly-once guarantee applies across all event types or across lost retained state. |
+| Persistence before send | The cache attempts to enqueue the order and resolved origin before calling the client.          | Persistence failures are logged; sending does not wait for durable storage.                     |
 | Bounded recovery        | Reconciliation recovers reported order state without applying unsupported fill economics.       | Partial history does not prove historical position economics, realized PnL, or average price.   |
 | Terminal policy         | Reconciliation may resolve missing or timed-out orders after configured retries.                | A policy resolution is not a venue-confirmed rejection or cancellation.                         |
 
 ## Order state
 
 Orders are event sourced. Each order starts with `OrderInitialized`, and `OrderCore::apply` validates the
-event against the order identity and the transition allowed from its present status. It rejects an invalid
-transition or a repeated fill `trade_id` before changing the order, then appends each accepted event to the
-order's event history.
+event against the order identity and appends accepted events to the order's history. It rejects invalid
+state transitions. For a known `trade_id` on that order, it rejects a fill at the last recorded price.
+A different price restates the trade price and updates the order's average fill price without adding quantity.
 
 The [order state flow](../orders/index.md#order-state-flow) shows the primary lifecycle. The model also
 accepts selected recovery and real-world edge cases, including fills received while a command is
@@ -73,20 +73,25 @@ venue delivery exactly once.
 
 Execution commands resolve according to the evidence available:
 
-| Evidence                 | Meaning                                                         | Result                                                                                          |
-| ------------------------ | --------------------------------------------------------------- | ----------------------------------------------------------------------------------------------- |
-| Definitive local failure | Validation proves that the command was not sent.                | Denies a submit or rejects a modify or cancel when the failure is attributable to that command. |
-| Definitive venue result  | The matching engine or venue explicitly confirms the outcome.   | Applies the corresponding accepted, updated, canceled, or rejected event.                       |
-| Unknown live outcome     | The command may have reached the venue, but no result is known. | Keeps the command in flight for stream updates, polling, queries, or reconciliation.            |
+| Evidence                 | Meaning                                                         | Result                                                                               |
+| ------------------------ | --------------------------------------------------------------- | ------------------------------------------------------------------------------------ |
+| Definitive local failure | Validation proves that the command was not sent.                | Emits the local failure event for the command's execution stage, when attributable.  |
+| Definitive venue result  | The matching engine or venue explicitly confirms the outcome.   | Applies the corresponding accepted, updated, canceled, or rejected event.            |
+| Unknown live outcome     | The command may have reached the venue, but no result is known. | Keeps the command in flight for stream updates, polling, queries, or reconciliation. |
 
-The failure event depends on the command and when the failure becomes definitive:
+The event depends on the command and the available evidence:
 
-| Command                             | Event                 | Meaning                                                         |
-| ----------------------------------- | --------------------- | --------------------------------------------------------------- |
-| Submit or submit order list         | `OrderDenied`         | Local checks prevent submission. No `OrderSubmitted` event.     |
-| Submit or submit order list         | `OrderRejected`       | The submit entered execution and was later proven unsuccessful. |
-| Modify                              | `OrderModifyRejected` | The requested modification was proven unsuccessful.             |
-| Cancel, cancel-all, or batch cancel | `OrderCancelRejected` | The requested cancellation was proven unsuccessful.             |
+| Command                             | Event                 | Meaning                                                     |
+| ----------------------------------- | --------------------- | ----------------------------------------------------------- |
+| Submit or submit order list         | `OrderDenied`         | Local checks prevent submission. No `OrderSubmitted` event. |
+| Submit or submit order list         | `OrderRejected`       | The submit failed or reconciliation rejected it locally.    |
+| Modify                              | `OrderModifyDenied`   | Local checks prove the command was not sent.                |
+| Cancel, cancel-all, or batch cancel | `OrderCancelDenied`   | Local checks prove the command was not sent.                |
+| Modify                              | `OrderModifyRejected` | The sent modification definitively failed.                  |
+| Cancel, cancel-all, or batch cancel | `OrderCancelRejected` | The venue or matching engine refused the command.           |
+
+For a reconciliation event, check the [terminal event provenance](#terminal-reconciliation-provenance)
+before treating a rejection as venue confirmation.
 
 A submit command is evaluated only against eligible orders. A cached order is ineligible once it has left
 `INITIALIZED` or `RELEASED`. It is also ineligible between dispatch to an execution client and application of
@@ -103,7 +108,7 @@ The **dispatch record is process-local**: a reset clears it, and it is absent af
 a still-`INITIALIZED` dispatched order is treated like any other unrouted order. This continues until the
 client's events or a venue cancel or expiry report resolve it.
 
-For modify or cancel preparation, NautilusTrader emits the matching rejection only when the
+For modify or cancel preparation, NautilusTrader emits the matching denial only when the
 failure is attributable to that command and proves it was not sent. Otherwise, it logs the failure
 without inventing an outcome.
 
@@ -180,15 +185,15 @@ For a submission handled by the built-in execution engine:
 1. The order exists in the cache with its `ClientOrderId` and `OrderInitialized` event before the
    final execution-client call.
 1. The engine selects and validates the execution client.
-1. The cache enqueues the resolved order-to-client origin for persistence, then updates the
+1. The cache attempts to enqueue the resolved order-to-client origin for persistence, then updates the
    in-memory origin index.
 1. The engine calls the selected `ExecutionClient`.
 1. The cache backend processes its queued writes independently of venue transport and
    acknowledgement.
 
-The enqueue steps fail before the client call when the cache backend cannot accept them. Successful
-enqueue does not mean the backing store has committed the order or origin. The built-in Redis and
-PostgreSQL cache backends process these writes asynchronously.
+Enqueue failures are logged without blocking the client call. Successful enqueue does not mean the
+backing store has committed the order or origin. The built-in Redis and PostgreSQL cache backends process
+these writes asynchronously. See the [cache persistence failure policy](../cache.md#persistence-failure-policy).
 
 The final step is only the call into the adapter's `ExecutionClient`. The adapter owns the later
 wire send and maps venue responses or stream updates to order events. Neither a successful client
@@ -211,13 +216,26 @@ adapter reports provide the venue evidence used to align that state. Reconciliat
 reports in order-status, fill, and position phases so position checks build on the reconciled order
 and fill state.
 
-Recovery means restoring available cached state, reconciling available venue reports, and holding the
-strategy-start barrier until startup reconciliation finishes. It does not prove that the venue returned
-complete history or that all unknown command outcomes were resolved.
+The node restores available cache state before actors and strategies start. When enabled, startup
+reconciliation also runs before they start. A venue order report with the original client order ID can
+update a restored `SUBMITTED` order with its venue identity and any reported fills. Startup success
+alone does not prove the venue returned complete history. An empty or unavailable mass status can
+leave the original order unresolved when components start. See
+[Failure handling](reconciliation.md#failure-handling) for the startup outcome of each mass-status response.
 
-:::info[Position reports are market exposure]
-**An explicit position report is authoritative. During startup reconciliation,
-the engine either aligns to that report within reconciliation tolerances or fails closed.**
+The application decides when to submit new orders after restart. While a submission remains unresolved:
+
+- Hold new risk that depends on its outcome. An explicit submit with the same client order ID can
+  reach the execution client again when only `INITIALIZED` survived. See [Command outcomes](#command-outcomes).
+- Retain the original client order ID and match it to venue order or fill reports.
+- Before sending a separate replacement, confirm from venue evidence that the original can no
+  longer fill. A local terminal resolution does not establish this. See
+  [Terminal reconciliation provenance](#terminal-reconciliation-provenance).
+- Account for all fills when sizing the replacement. The remainder of a partially filled order can still execute.
+
+:::info[Position reports at startup]
+**During startup reconciliation, the engine aligns to an explicit position report within
+reconciliation tolerances or fails closed.**
 
 Authoritative position reports:
 
@@ -230,8 +248,8 @@ Not evidence of a flat position:
 - A null quantity.
 - A venue that does not publish positions.
 
-The fill window does not decide whether the report is authoritative. Missing reports do
-not mean flat.
+The fill window does not decide whether the report is authoritative. See
+[Missing position reports](reconciliation.md#missing-position-reports) for the runtime rule.
 
 By default, `generate_missing_orders` is enabled. The engine generates the
 orders and fills needed to align local state to the report. Disabling generation
@@ -242,16 +260,17 @@ filters, with reconciliation enabled. Unresolved reports prevent actors and
 strategies from starting.
 :::
 
-Reports for orders absent from the cache can create external orders. Active claims assign an external order to
-a strategy. Unclaimed orders use the `EXTERNAL` strategy. See
-[External order creation](reconciliation.md#external-order-creation).
+When a report creates an external order, the active claim for its instrument determines which
+strategy manages it. Unclaimed orders use the `EXTERNAL` strategy. Cached orders keep their strategy.
+To identify the original submission, match its order identifiers to venue evidence from the expected
+account and execution client. For compatibility, startup reconciliation logs a deprecation warning
+and continues when a cached order's client origin conflicts with the client reporting it. See
+[External order creation](reconciliation.md#external-order-creation) and
+[Execution-client origins](reconciliation.md#execution-client-origins).
 
 External orders and fills still participate in position tracking and portfolio calculations when
 their evidence passes the same reconciliation rules. The bounded-history safeguards apply whether
 or not a strategy claims the activity.
-
-Startup reconciliation runs before trader components start. A startup failure stops the node from
-starting unless a documented compatibility path handles that specific condition.
 
 ### Terminal reconciliation provenance
 
@@ -264,18 +283,30 @@ reconcile retained orders:
 | ----------------------------------------------------------------- | ----------------------------------- | ------------------------------- | --------------------------------------------------------------------------------------------------------------------------------- |
 | Explicit venue status report                                      | Any transition allowed by the model | `OrderRejected`/`OrderCanceled` | `reconciliation=true`. A rejection keeps the reported reason, or `UNKNOWN` when absent. A cancellation keeps any reported reason. |
 | In-flight retry exhaustion                                        | `SUBMITTED`                         | `OrderRejected`                 | `reconciliation=true`, reason `INFLIGHT_TIMEOUT`.                                                                                 |
-| In-flight retry exhaustion                                        | `PENDING_UPDATE`/`PENDING_CANCEL`   | `OrderCanceled`                 | `reconciliation=true`, `reason=None`.                                                                                             |
+| In-flight retry exhaustion under `ResolveLocally`                 | `PENDING_UPDATE`/`PENDING_CANCEL`   | `OrderCanceled`                 | `reconciliation=true`, reason `INFLIGHT_TIMEOUT`.                                                                                 |
 | Full-history order stays missing after retries and targeted query | `SUBMITTED`/`ACCEPTED`              | `OrderRejected`                 | `reconciliation=true`, reason `NOT_FOUND_AT_VENUE`.                                                                               |
 | Full-history order stays missing after retries and targeted query | `PARTIALLY_FILLED`                  | `OrderCanceled`                 | `reconciliation=true`, `reason=None`.                                                                                             |
 
-The `submission_recovery_policy` setting defaults to `SubmissionRecoveryPolicy::ResolveLocally`. With
-`SubmissionRecoveryPolicy::RetainUnresolved`, orders that have never been accepted keep their unacknowledged
-state after recovery exhaustion, including a pending cancel or update. The Polymarket client requires this
-behavior regardless of the configured policy.
+The `submission_recovery_policy` setting defaults to `SubmissionRecoveryPolicy::RetainUnresolved`. Orders that
+have never been accepted keep their unacknowledged state after recovery exhaustion, including a pending cancel
+or update. Select `SubmissionRecoveryPolicy::ResolveLocally` to close these orders through the local resolution
+rules above. The Polymarket client requires retention even when local resolution is selected.
 
 For these retained orders, automatic per-order recovery queries stop, but later venue events and
-reports can still resolve the order. Already accepted orders continue to use the local resolution
-rules above.
+reports can still resolve the order.
+
+`RetainUnresolved` also keeps an already accepted order open when a pending cancel or update exhausts
+its in-flight retries. The order receives `OrderCancelRejected` or `OrderModifyRejected` with
+`reconciliation=true` and reason `INFLIGHT_TIMEOUT`, and returns to its status before the command.
+These rejections do not prove that the venue refused the command; later venue events and reports can
+still close or amend the order. Client-required retention does not change this rule. Already accepted
+orders continue to use the missing-order rules above.
+
+Under `RetainUnresolved`, no order closes on a timeout alone. The remaining local resolutions are the
+missing-order rows. They require repeated omissions from the bulk query in full-history mode and a
+successful targeted lookup with no report from any responsible client. In either mode, the check
+skips missing orders whose last update predates `open_check_lookback_mins`. It issues a warning and
+leaves their status unchanged.
 
 :::warning[Local terminal state is not venue confirmation]
 The first row is backed by an explicit venue status. The remaining rows restore a terminal local
@@ -283,11 +314,11 @@ state after an operator-configured retry policy expires. They do not prove that 
 the submit or canceled the working order.
 :::
 
-`OrderCanceled.reason` can carry a venue-reported cancellation reason, but the two synthetic
-reconciliation paths leave it unset. When no reason is present, the event alone cannot distinguish
-a venue-reported cancellation from those synthetic paths. Consumers that require that distinction
-must preserve the associated reconciliation inputs and operational logs. The optional event store
-captures raw venue reports when enabled, but no `OrderCanceled` field carries the policy reason.
+`OrderCanceled.reason` can carry a venue-reported cancellation reason or `INFLIGHT_TIMEOUT`. The
+full-history missing-order cancellation leaves it unset, so the event alone cannot distinguish that local
+resolution from a venue-reported cancellation. Consumers that require the distinction must preserve the
+associated reconciliation inputs and operational logs. The optional event store captures raw venue reports
+when enabled, but no `OrderCanceled` field identifies the missing-order policy.
 
 See [Runtime checks](reconciliation.md#runtime-checks) for query coordination, recent-order
 protection, and missing-order behavior.

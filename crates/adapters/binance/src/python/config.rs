@@ -34,8 +34,8 @@ use crate::{
     },
 };
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl BinanceInstrumentProviderConfig {
     /// Configuration for Binance instrument loading.
     #[new]
@@ -115,8 +115,8 @@ impl BinanceInstrumentProviderConfig {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl BinanceDataClientConfig {
     /// Configuration for Binance data client.
     ///
@@ -131,7 +131,7 @@ impl BinanceDataClientConfig {
         api_secret = None,
         spot_market_data_mode = None,
         instrument_provider = None,
-        instrument_refresh_interval_secs = None,
+        update_instruments_interval_mins = None,
         instrument_status_poll_secs = None,
         proxy_url = None,
         recv_window_ms = None,
@@ -141,6 +141,7 @@ impl BinanceDataClientConfig {
         retry_delay_initial_ms = None,
         retry_delay_max_ms = None,
         book_snapshot_timeout_secs = None,
+        use_usdm_raw_trades = false,
     ))]
     #[expect(clippy::too_many_arguments)]
     fn py_new(
@@ -152,7 +153,7 @@ impl BinanceDataClientConfig {
         api_secret: Option<String>,
         spot_market_data_mode: Option<BinanceSpotMarketDataMode>,
         instrument_provider: Option<BinanceInstrumentProviderConfig>,
-        instrument_refresh_interval_secs: Option<u64>,
+        update_instruments_interval_mins: Option<u64>,
         instrument_status_poll_secs: Option<u64>,
         proxy_url: Option<String>,
         recv_window_ms: Option<u64>,
@@ -162,6 +163,7 @@ impl BinanceDataClientConfig {
         retry_delay_initial_ms: Option<u64>,
         retry_delay_max_ms: Option<u64>,
         book_snapshot_timeout_secs: Option<u64>,
+        use_usdm_raw_trades: bool,
     ) -> PyResult<Self> {
         let defaults = Self::default();
         let config = Self {
@@ -172,9 +174,10 @@ impl BinanceDataClientConfig {
             api_key: api_key.map(SecretString::from).or(defaults.api_key),
             api_secret: api_secret.map(SecretString::from).or(defaults.api_secret),
             spot_market_data_mode: spot_market_data_mode.unwrap_or(defaults.spot_market_data_mode),
+            use_usdm_raw_trades,
             instrument_provider: instrument_provider.unwrap_or(defaults.instrument_provider),
-            instrument_refresh_interval_secs: instrument_refresh_interval_secs
-                .unwrap_or(defaults.instrument_refresh_interval_secs),
+            update_instruments_interval_mins: update_instruments_interval_mins
+                .unwrap_or(defaults.update_instruments_interval_mins),
             instrument_status_poll_secs: instrument_status_poll_secs
                 .unwrap_or(defaults.instrument_status_poll_secs),
             book_snapshot_timeout_secs: book_snapshot_timeout_secs
@@ -202,8 +205,8 @@ impl BinanceDataClientConfig {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl BinanceExecutionClientConfig {
     /// Configuration for Binance execution client.
     ///
@@ -220,7 +223,7 @@ impl BinanceExecutionClientConfig {
         use_ws_trading = true,
         ws_trading_setup_timeout_ms = None,
         instrument_provider = None,
-        instrument_refresh_interval_secs = None,
+        update_instruments_interval_mins = None,
         use_gtd = true,
         use_position_ids = true,
         oms_type = None,
@@ -251,7 +254,7 @@ impl BinanceExecutionClientConfig {
         use_ws_trading: bool,
         ws_trading_setup_timeout_ms: Option<u64>,
         instrument_provider: Option<BinanceInstrumentProviderConfig>,
-        instrument_refresh_interval_secs: Option<u64>,
+        update_instruments_interval_mins: Option<u64>,
         use_gtd: bool,
         use_position_ids: bool,
         oms_type: Option<OmsType>,
@@ -283,13 +286,13 @@ impl BinanceExecutionClientConfig {
             ws_trading_setup_timeout_ms: ws_trading_setup_timeout_ms
                 .unwrap_or(defaults.ws_trading_setup_timeout_ms),
             instrument_provider: instrument_provider.unwrap_or(defaults.instrument_provider),
-            instrument_refresh_interval_secs: instrument_refresh_interval_secs
-                .unwrap_or(defaults.instrument_refresh_interval_secs),
+            update_instruments_interval_mins: update_instruments_interval_mins
+                .unwrap_or(defaults.update_instruments_interval_mins),
             use_gtd,
             use_position_ids,
             oms_type,
             default_taker_fee: default_taker_fee
-                .map_or_else(|| Ok(defaults.default_taker_fee), Decimal::try_from)
+                .map_or(Ok(defaults.default_taker_fee), Decimal::try_from)
                 .unwrap_or(defaults.default_taker_fee),
             proxy_url: proxy_url.map(SecretString::from).or(defaults.proxy_url),
             recv_window_ms: recv_window_ms.unwrap_or(defaults.recv_window_ms),
@@ -323,6 +326,8 @@ impl BinanceExecutionClientConfig {
 
 #[cfg(test)]
 mod tests {
+    use std::ffi::CStr;
+
     use rstest::rstest;
     use rust_decimal::Decimal;
 
@@ -376,7 +381,7 @@ mod tests {
     fn test_data_client_py_new_uses_defaults_for_omitted_fields() {
         let config = BinanceDataClientConfig::py_new(
             None, None, None, None, None, None, None, None, None, None, None, None, false, None,
-            None, None, None, None,
+            None, None, None, None, false,
         )
         .unwrap();
         let defaults = BinanceDataClientConfig::default();
@@ -388,10 +393,11 @@ mod tests {
         assert_eq!(config.api_key, defaults.api_key);
         assert_eq!(config.api_secret, defaults.api_secret);
         assert_eq!(config.spot_market_data_mode, defaults.spot_market_data_mode);
+        assert!(!config.use_usdm_raw_trades);
         assert_eq!(config.instrument_provider, defaults.instrument_provider);
         assert_eq!(
-            config.instrument_refresh_interval_secs,
-            defaults.instrument_refresh_interval_secs
+            config.update_instruments_interval_mins,
+            defaults.update_instruments_interval_mins
         );
         assert_eq!(
             config.instrument_status_poll_secs,
@@ -427,6 +433,7 @@ mod tests {
             Some(123),
             Some(456),
             Some(0),
+            true,
         )
         .unwrap();
 
@@ -449,7 +456,8 @@ mod tests {
             config.spot_market_data_mode,
             BinanceSpotMarketDataMode::Json
         );
-        assert_eq!(config.instrument_refresh_interval_secs, 30);
+        assert!(config.use_usdm_raw_trades);
+        assert_eq!(config.update_instruments_interval_mins, 30);
         assert_eq!(config.instrument_status_poll_secs, 15);
         assert_eq!(
             config.proxy_url.as_ref().map(SecretString::expose_secret),
@@ -483,8 +491,8 @@ mod tests {
         assert_eq!(config.ws_trading_setup_timeout_ms, 10_000);
         assert_eq!(config.instrument_provider, defaults.instrument_provider);
         assert_eq!(
-            config.instrument_refresh_interval_secs,
-            defaults.instrument_refresh_interval_secs
+            config.update_instruments_interval_mins,
+            defaults.update_instruments_interval_mins
         );
         assert!(config.use_gtd);
         assert_eq!(config.oms_type, defaults.oms_type);
@@ -558,7 +566,7 @@ mod tests {
         );
         assert!(!config.use_ws_trading);
         assert_eq!(config.ws_trading_setup_timeout_ms, 250);
-        assert_eq!(config.instrument_refresh_interval_secs, 45);
+        assert_eq!(config.update_instruments_interval_mins, 45);
         assert!(!config.use_gtd);
         assert!(!config.use_position_ids);
         assert_eq!(config.oms_type, Some(OmsType::Hedging));
@@ -626,7 +634,11 @@ mod tests {
         Python::initialize();
         Python::attach(|py| {
             let symbols = vec!["BTCUSDT", "ETHUSDT"].into_pyobject(py).unwrap();
-            let filters = HashMap::from([("symbols".to_string(), symbols.into_any().unbind())]);
+            let quotes = "None".into_pyobject(py).unwrap();
+            let filters = HashMap::from([
+                ("symbols".to_string(), symbols.into_any().unbind()),
+                ("quotes".to_string(), quotes.into_any().unbind()),
+            ]);
 
             let config = BinanceInstrumentProviderConfig::py_new(
                 false,
@@ -641,11 +653,36 @@ mod tests {
             assert!(!config.load_all);
             assert_eq!(config.load_ids, Some(vec!["BTCUSDT.BINANCE".to_string()]));
             assert_eq!(
-                config.filters["symbols"],
-                serde_json::json!(["BTCUSDT", "ETHUSDT"])
+                serde_json::to_value(&config.filters).unwrap(),
+                serde_json::json!({"symbols": ["BTCUSDT", "ETHUSDT"], "quotes": "None"})
             );
             assert!(!config.log_warnings);
             assert!(config.query_commission_rates);
+        });
+    }
+
+    #[rstest]
+    #[case::value(c"None", r#"filter "symbols" is not a string or array"#)]
+    #[case::array_item(
+        c"['BTCUSDT', None]",
+        r#"filter "symbols" contains a non-string value"#
+    )]
+    fn test_python_provider_rejects_null_filter(#[case] input: &CStr, #[case] message: &str) {
+        Python::initialize();
+        Python::attach(|py| {
+            let value = py.eval(input, None, None).unwrap();
+            let filters = PyDict::new(py);
+            filters.set_item("symbols", value).unwrap();
+            let kwargs = PyDict::new(py);
+            kwargs.set_item("filters", filters).unwrap();
+
+            let error = py
+                .get_type::<BinanceInstrumentProviderConfig>()
+                .call((), Some(&kwargs))
+                .unwrap_err();
+
+            assert!(error.is_instance_of::<pyo3::exceptions::PyValueError>(py));
+            assert_eq!(error.value(py).str().unwrap().to_str().unwrap(), message);
         });
     }
 

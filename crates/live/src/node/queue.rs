@@ -33,7 +33,7 @@ use super::metrics::{RunnerMetricsDelta, RunnerMetricsSnapshot};
     feature = "python",
     pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.live")
 )]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, bon::Builder)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, bon::Builder)]
 #[serde(deny_unknown_fields)]
 pub struct QueueMonitorConfig {
     /// Queue depth that triggers a backlogged state.
@@ -84,17 +84,7 @@ pub(crate) const SYSTEM_CHANNELS: [SystemChannel; 5] = [
     SystemChannel::DataCommands,
 ];
 
-pub(crate) const fn system_channel_index(channel: SystemChannel) -> usize {
-    match channel {
-        SystemChannel::TimeEvents => 0,
-        SystemChannel::ExecEvents => 1,
-        SystemChannel::ExecCommands => 2,
-        SystemChannel::DataEvents => 3,
-        SystemChannel::DataCommands => 4,
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct QueueStateTransition {
     pub channel: SystemChannel,
     pub condition: QueueCondition,
@@ -130,11 +120,9 @@ impl QueueMonitor {
         self.previous_snapshot = snapshot;
         let mut transitions = Vec::new();
 
-        for channel in SYSTEM_CHANNELS {
+        for (channel, state) in SYSTEM_CHANNELS.into_iter().zip(&mut self.states) {
             let queue_depth = channel_queue_depth(snapshot, channel);
-            let mean_dispatch_ns = delta.channel_mean_dispatch_ns(channel);
-            let dispatched = channel_dispatched(delta, channel);
-            let state = &mut self.states[system_channel_index(channel)];
+            let (dispatched, mean_dispatch_ns) = delta.channel_dispatch_stats(channel);
 
             if let Some(queue_state) = condition_transition(
                 &mut state.backlogged,
@@ -174,7 +162,7 @@ impl QueueMonitor {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Clone, Copy, Debug, Default)]
 struct QueueChannelState {
     slow: bool,
     backlogged: bool,
@@ -207,15 +195,5 @@ const fn channel_queue_depth(snapshot: RunnerMetricsSnapshot, channel: SystemCha
         SystemChannel::ExecCommands => snapshot.exec_commands.queue_depth,
         SystemChannel::DataEvents => snapshot.data_events.queue_depth,
         SystemChannel::DataCommands => snapshot.data_commands.queue_depth,
-    }
-}
-
-const fn channel_dispatched(delta: RunnerMetricsDelta, channel: SystemChannel) -> u64 {
-    match channel {
-        SystemChannel::TimeEvents => delta.time_events,
-        SystemChannel::ExecEvents => delta.exec_events,
-        SystemChannel::ExecCommands => delta.exec_commands,
-        SystemChannel::DataEvents => delta.data_events,
-        SystemChannel::DataCommands => delta.data_commands,
     }
 }

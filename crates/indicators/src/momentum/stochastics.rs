@@ -20,7 +20,7 @@ use std::{
 
 use nautilus_core::correctness::FAILED;
 use nautilus_model::data::Bar;
-use strum::{AsRefStr, Display as StrumDisplay, EnumIter, EnumString, FromRepr};
+use strum::{AsRefStr, EnumIter, EnumString, FromRepr};
 
 use crate::{
     average::{MovingAverageFactory, MovingAverageType},
@@ -42,20 +42,20 @@ const FLAT_WINDOW_VALUE: f64 = 50.0;
 ///   cTrader/MetaTrader/TradingView implementations.
 #[repr(C)]
 #[derive(
-    Copy,
     Clone,
+    Copy,
     Debug,
     Default,
-    Hash,
     PartialEq,
     Eq,
     PartialOrd,
     Ord,
+    Hash,
     AsRefStr,
-    FromRepr,
+    strum::Display,
     EnumIter,
     EnumString,
-    StrumDisplay,
+    FromRepr,
 )]
 #[strum(ascii_case_insensitive)]
 #[strum(serialize_all = "SCREAMING_SNAKE_CASE")]
@@ -387,6 +387,7 @@ impl Stochastics {
                         .slowing_ma
                         .as_ref()
                         .is_none_or(|slowing_ma| slowing_ma.initialized());
+
                     if k_ready && slowing_ready {
                         ma.update_raw(slowed_k);
                     }

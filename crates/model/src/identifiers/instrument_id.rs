@@ -40,7 +40,7 @@ pub const GENERIC_SPREAD_ID_SEPARATOR: &str = "___";
 ///
 /// The symbol and venue combination should uniquely identify the instrument.
 #[repr(C)]
-#[derive(Clone, Copy, Hash, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(module = "nautilus_trader.model", from_py_object)
@@ -57,7 +57,7 @@ pub struct InstrumentId {
 }
 
 /// Error returned when a value is not a valid [`InstrumentId`].
-#[derive(Clone, Debug, Error, Eq, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq, Error)]
 pub enum InstrumentIdError {
     /// The value does not contain the required separator.
     #[error(
@@ -138,6 +138,7 @@ impl InstrumentId {
         if root.is_empty() || suffix.contains('.') {
             return None;
         }
+
         let class = InstrumentClass::try_from_parent_suffix(suffix)?;
         Some((root, class))
     }
@@ -177,6 +178,7 @@ impl FromStr for InstrumentId {
                             reason: e.to_string(),
                         })?
                 };
+
                 Symbol::new_checked(validated_symbol).map_err(|source| {
                     InstrumentIdError::InvalidSymbol {
                         value: s.to_string(),

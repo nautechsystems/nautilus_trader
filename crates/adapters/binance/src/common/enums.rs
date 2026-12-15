@@ -24,8 +24,12 @@ use serde::{Deserialize, Serialize};
 ///
 /// Each product type corresponds to a different Binance API domain and
 /// has distinct trading rules and instrument specifications.
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+#[cfg_attr(
+    feature = "python",
+    pyo3_stub_gen::derive::gen_stub_pyclass_enum(module = "nautilus_trader.adapters.binance")
+)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(
@@ -34,10 +38,6 @@ use serde::{Deserialize, Serialize};
         from_py_object,
         rename_all = "SCREAMING_SNAKE_CASE"
     )
-)]
-#[cfg_attr(
-    feature = "python",
-    pyo3_stub_gen::derive::gen_stub_pyclass_enum(module = "nautilus_trader.adapters.binance")
 )]
 pub enum BinanceProductType {
     /// Spot trading (api.binance.com).
@@ -116,7 +116,11 @@ impl Display for BinanceProductType {
 }
 
 /// Binance environment type.
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(
+    feature = "python",
+    pyo3_stub_gen::derive::gen_stub_pyclass_enum(module = "nautilus_trader.adapters.binance")
+)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(
@@ -125,10 +129,6 @@ impl Display for BinanceProductType {
         from_py_object,
         rename_all = "SCREAMING_SNAKE_CASE"
     )
-)]
-#[cfg_attr(
-    feature = "python",
-    pyo3_stub_gen::derive::gen_stub_pyclass_enum(module = "nautilus_trader.adapters.binance")
 )]
 pub enum BinanceEnvironment {
     /// Live exchange environment.
@@ -155,7 +155,7 @@ impl BinanceEnvironment {
 }
 
 /// Order side for Binance orders and trades.
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "UPPERCASE")]
 pub enum BinanceSide {
     /// Buy side.
@@ -185,7 +185,7 @@ impl From<BinanceSide> for OrderSide {
 }
 
 /// Position side for dual-side position mode.
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "UPPERCASE")]
 #[cfg_attr(
     feature = "python",
@@ -212,7 +212,11 @@ pub enum BinancePositionSide {
 /// Serializes to the POST format (`CROSSED`/`ISOLATED`) expected by
 /// `/fapi/v1/marginType`. Deserializes from both POST and GET/WS
 /// formats (`cross`/`isolated`) via serde aliases.
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(
+    feature = "python",
+    pyo3_stub_gen::derive::gen_stub_pyclass_enum(module = "nautilus_trader.adapters.binance")
+)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(
@@ -221,10 +225,6 @@ pub enum BinancePositionSide {
         from_py_object,
         rename_all = "SCREAMING_SNAKE_CASE"
     )
-)]
-#[cfg_attr(
-    feature = "python",
-    pyo3_stub_gen::derive::gen_stub_pyclass_enum(module = "nautilus_trader.adapters.binance")
 )]
 pub enum BinanceMarginType {
     /// Cross margin.
@@ -240,7 +240,7 @@ pub enum BinanceMarginType {
 }
 
 /// Working type for trigger price evaluation.
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum BinanceWorkingType {
     /// Use the contract price.
@@ -253,7 +253,7 @@ pub enum BinanceWorkingType {
 }
 
 /// Order status lifecycle values.
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum BinanceOrderStatus {
     /// Order accepted and working.
@@ -286,9 +286,9 @@ pub enum BinanceOrderStatus {
 /// Algo order status lifecycle values (Binance Futures Algo Service).
 ///
 /// These statuses are specific to conditional orders submitted via the
-/// `/fapi/v1/algoOrder` endpoint (STOP_MARKET, STOP_LIMIT, TAKE_PROFIT,
-/// TAKE_PROFIT_MARKET, TRAILING_STOP_MARKET).
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+/// `/fapi/v1/algoOrder` endpoint (`STOP_MARKET`, `STOP_LIMIT`, `TAKE_PROFIT`,
+/// `TAKE_PROFIT_MARKET`, `TRAILING_STOP_MARKET`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum BinanceAlgoStatus {
     /// Algo order accepted and waiting for trigger condition.
@@ -313,7 +313,7 @@ pub enum BinanceAlgoStatus {
 /// Algo order type for Binance Futures Algo Service.
 ///
 /// Currently only `Conditional` is supported by Binance.
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum BinanceAlgoType {
     /// Conditional algo order (stop, take-profit, trailing stop).
@@ -325,7 +325,7 @@ pub enum BinanceAlgoType {
 }
 
 /// Futures order type enumeration.
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum BinanceFuturesOrderType {
     /// Limit order.
@@ -370,11 +370,14 @@ impl TryFrom<BinanceFuturesOrderType> for OrderType {
 }
 
 /// Time in force options.
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "UPPERCASE")]
 pub enum BinanceTimeInForce {
     /// Good till canceled.
     Gtc,
+    /// Good till canceled while the linked position remains open.
+    #[serde(rename = "GTE_GTC")]
+    GteGtc,
     /// Immediate or cancel.
     Ioc,
     /// Fill or kill.
@@ -405,7 +408,7 @@ impl TryFrom<TimeInForce> for BinanceTimeInForce {
 }
 
 /// Income type for account income history.
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum BinanceIncomeType {
     /// Internal transfers.
@@ -459,7 +462,7 @@ pub enum BinanceIncomeType {
 }
 
 /// Price match mode for futures maker orders.
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum BinancePriceMatch {
     /// No price match (default).
@@ -513,7 +516,7 @@ impl BinancePriceMatch {
 }
 
 /// Self-trade prevention mode.
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum BinanceSelfTradePreventionMode {
     /// No self-trade prevention.
@@ -534,7 +537,7 @@ pub enum BinanceSelfTradePreventionMode {
 }
 
 /// Trading status for symbols.
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum BinanceTradingStatus {
     /// Trading is active.
@@ -600,7 +603,7 @@ impl From<BinanceTradingStatus> for MarketStatusAction {
 }
 
 /// Contract status for coin-margined futures.
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum BinanceContractStatus {
     /// Trading is active.
@@ -660,7 +663,7 @@ impl From<BinanceContractStatus> for MarketStatusAction {
 /// WebSocket stream event types.
 ///
 /// These are the "e" field values in WebSocket JSON messages.
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum BinanceWsEventType {
     /// Aggregate trade event.
@@ -744,10 +747,32 @@ impl Display for BinanceWsEventType {
     }
 }
 
+/// Trade type in the `X` field of USD-M Futures `<symbol>@trade` stream messages.
+///
+/// Binance does not document the USD-M raw trade stream. Its aggregate trade stream
+/// excludes insurance fund and ADL trades.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum BinanceFuturesTradeType {
+    /// Order book trade.
+    Market,
+    /// Order book trade against a Retail Price Improvement order.
+    Rpi,
+    /// Insurance fund trade.
+    InsuranceFund,
+    /// Auto-deleveraging trade.
+    Adl,
+    /// Not a trade; the message carries zero price and quantity.
+    Na,
+    /// Unknown or undocumented value.
+    #[serde(other)]
+    Unknown,
+}
+
 /// WebSocket request method (operation type).
 ///
 /// Used for subscription requests on both Spot and Futures WebSocket APIs.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "UPPERCASE")]
 pub enum BinanceWsMethod {
     /// Subscribe to streams.
@@ -757,7 +782,7 @@ pub enum BinanceWsMethod {
 }
 
 /// Filter type identifiers returned in exchange info.
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum BinanceFilterType {
     /// Price filter.
@@ -818,7 +843,7 @@ impl Display for BinanceEnvironment {
 }
 
 /// Rate limit type for API request quotas.
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum BinanceRateLimitType {
     /// Weighted request limit.
@@ -833,7 +858,7 @@ pub enum BinanceRateLimitType {
 }
 
 /// Rate limit time interval.
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum BinanceRateLimitInterval {
     /// One second interval.
@@ -851,7 +876,7 @@ pub enum BinanceRateLimitInterval {
 ///
 /// # References
 /// - <https://developers.binance.com/docs/binance-spot-api-docs/rest-api/market-data-endpoints>
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum BinanceKlineInterval {
     /// 1 second (only for spot).
     #[serde(rename = "1s")]
@@ -981,6 +1006,21 @@ mod tests {
         #[case] expected: BinanceRateLimitType,
     ) {
         let value: BinanceRateLimitType = serde_json::from_str(raw).unwrap();
+        assert_eq!(value, expected);
+    }
+
+    #[rstest]
+    #[case("\"MARKET\"", BinanceFuturesTradeType::Market)]
+    #[case("\"RPI\"", BinanceFuturesTradeType::Rpi)]
+    #[case("\"INSURANCE_FUND\"", BinanceFuturesTradeType::InsuranceFund)]
+    #[case("\"ADL\"", BinanceFuturesTradeType::Adl)]
+    #[case("\"NA\"", BinanceFuturesTradeType::Na)]
+    #[case("\"UNDOCUMENTED\"", BinanceFuturesTradeType::Unknown)]
+    fn test_futures_trade_type_deserializes(
+        #[case] raw: &str,
+        #[case] expected: BinanceFuturesTradeType,
+    ) {
+        let value: BinanceFuturesTradeType = serde_json::from_str(raw).unwrap();
         assert_eq!(value, expected);
     }
 

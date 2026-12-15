@@ -27,7 +27,7 @@ use crate::{Returns, statistic::PortfolioStatistic};
 /// Downsamples high-frequency returns to daily bins before calculation
 /// for consistency with other ratio-based statistics.
 #[repr(C)]
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Debug, Default)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(module = "nautilus_trader.analysis", from_py_object)

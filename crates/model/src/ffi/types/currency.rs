@@ -67,12 +67,14 @@ pub extern "C" fn currency_hash(currency: &Currency) -> u64 {
 }
 
 /// Registers a currency in the global map for FFI.
+///
+/// Conflicting DeFi definitions are logged and leave the registered definition unchanged.
 #[unsafe(no_mangle)]
 pub extern "C" fn currency_register(currency: Currency) {
     abort_on_panic(|| {
-        CURRENCY_MAP
-            .lock()
-            .insert(currency.code.to_string(), currency);
+        if let Err(e) = Currency::register(currency, true) {
+            log::error!("Failed to register currency: {e}");
+        }
     });
 }
 
@@ -120,6 +122,7 @@ mod tests {
     fn test_registration() {
         let currency = Currency::new("MYC", 4, 0, "My Currency", CurrencyType::Crypto);
         currency_register(currency);
+
         unsafe {
             assert_eq!(currency_exists(str_to_cstr("MYC")), 1);
         }
@@ -129,9 +132,11 @@ mod tests {
     fn test_currency_from_py() {
         let code = CString::new("MYC").unwrap();
         let name = CString::new("My Currency").unwrap();
+
         let currency = unsafe {
             super::currency_from_py(code.as_ptr(), 4, 0, name.as_ptr(), CurrencyType::Crypto)
         };
+
         assert_eq!(currency.code, "MYC");
         assert_eq!(currency.name, "My Currency");
         assert_eq!(currency.currency_type, CurrencyType::Crypto);

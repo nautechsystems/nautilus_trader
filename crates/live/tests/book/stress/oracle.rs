@@ -26,7 +26,7 @@ use rust_decimal::Decimal;
 const VIEWS_MAX: usize = 2048;
 
 /// Price levels a harness oracle rebuilds from raw venue frames.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct WireBook {
     /// Bid sizes by price.
     pub(crate) bids: BTreeMap<Decimal, Decimal>,
@@ -70,7 +70,7 @@ impl WireBook {
 }
 
 /// The best levels of a harness oracle's book after one raw venue frame.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct WireView {
     /// Proxied connection that carried the frame, counting from one.
     pub(crate) epoch: usize,
@@ -83,7 +83,7 @@ pub(crate) struct WireView {
 }
 
 /// Recent oracle views by fault key, shared by every proxied connection.
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct WireViews {
     views: Arc<Mutex<HashMap<String, VecDeque<WireView>>>>,
 }
@@ -94,7 +94,6 @@ impl WireViews {
         let mut views = self.views.lock();
         let views = views.entry(key.to_string()).or_default();
         views.push_back(view);
-
         if views.len() > VIEWS_MAX {
             views.pop_front();
         }
@@ -198,7 +197,6 @@ mod tests {
     #[rstest]
     fn record_keeps_the_latest_views_per_key() {
         let views = WireViews::default();
-
         for sequence in 0..=VIEWS_MAX as u64 {
             views.record("A", view(1, sequence, sequence, dec!(10)));
         }

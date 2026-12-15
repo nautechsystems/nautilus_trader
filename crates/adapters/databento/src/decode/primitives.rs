@@ -18,10 +18,14 @@ use std::ffi::c_char;
 use databento::dbn;
 use nautilus_core::UnixNanos;
 use nautilus_model::{
-    enums::{AggressorSide, AssetClass, BookAction, InstrumentClass, OptionKind, OrderSide},
-    identifiers::Symbol,
+    enums::{
+        AggressorSide, AssetClass, BookAction, ExerciseStyle, InstrumentClass, OptionKind,
+        OrderSide, SettlementType,
+    },
+    identifiers::{InstrumentId, Symbol},
     types::{
         Currency, Price, Quantity,
+        fixed::{FIXED_PRECISION, FIXED_PRECISION_STANDARD},
         price::{PRICE_UNDEF, decode_raw_price_i64},
     },
 };
@@ -29,27 +33,27 @@ use ustr::Ustr;
 
 #[must_use]
 pub const fn parse_optional_bool(c: c_char) -> Option<bool> {
-    match c as u8 as char {
-        'Y' => Some(true),
-        'N' => Some(false),
+    match c.to_ne_bytes()[0] {
+        b'Y' => Some(true),
+        b'N' => Some(false),
         _ => None,
     }
 }
 
 #[must_use]
 pub const fn parse_order_side(c: c_char) -> Option<OrderSide> {
-    match c as u8 as char {
-        'A' => Some(OrderSide::Sell),
-        'B' => Some(OrderSide::Buy),
+    match c.to_ne_bytes()[0] {
+        b'A' => Some(OrderSide::Sell),
+        b'B' => Some(OrderSide::Buy),
         _ => None,
     }
 }
 
 #[must_use]
 pub const fn parse_aggressor_side(c: c_char) -> AggressorSide {
-    match c as u8 as char {
-        'A' => AggressorSide::Sell,
-        'B' => AggressorSide::Buy,
+    match c.to_ne_bytes()[0] {
+        b'A' => AggressorSide::Sell,
+        b'B' => AggressorSide::Buy,
         _ => AggressorSide::NoAggressor,
     }
 }
@@ -60,7 +64,7 @@ pub const fn parse_aggressor_side(c: c_char) -> AggressorSide {
 ///
 /// Returns an error if `c` is not a valid `BookAction` character.
 pub fn parse_book_action(c: c_char) -> anyhow::Result<BookAction> {
-    match c as u8 as char {
+    match char::from(c.to_ne_bytes()[0]) {
         'A' => Ok(BookAction::Add),
         'C' => Ok(BookAction::Delete),
         'M' => Ok(BookAction::Update),
@@ -79,7 +83,7 @@ pub fn parse_book_action(c: c_char) -> anyhow::Result<BookAction> {
 ///
 /// Returns an error if `c` is not a valid `OptionKind` character.
 pub fn parse_option_kind(c: c_char) -> anyhow::Result<OptionKind> {
-    match c as u8 as char {
+    match char::from(c.to_ne_bytes()[0]) {
         'C' => Ok(OptionKind::Call),
         'P' => Ok(OptionKind::Put),
         invalid => anyhow::bail!("Invalid `OptionKind`, was '{invalid}'"),
@@ -137,6 +141,32 @@ pub fn parse_cfi_iso10926(value: &str) -> (Option<AssetClass>, Option<Instrument
     }
 
     (asset_class, instrument_class)
+}
+
+// ISO 10962 call and put codes carry the exercise style third and the delivery method fifth
+pub(super) fn parse_cfi_option_terms(
+    value: &str,
+) -> (Option<ExerciseStyle>, Option<SettlementType>) {
+    let code = value.as_bytes();
+
+    if !matches!(code, [b'O', b'C' | b'P', ..]) {
+        return (None, None);
+    }
+
+    let exercise_style = match code.get(2) {
+        Some(b'A') => Some(ExerciseStyle::American),
+        Some(b'E') => Some(ExerciseStyle::European),
+        Some(b'B') => Some(ExerciseStyle::Bermudan),
+        _ => None,
+    };
+
+    let settlement_type = match code.get(4) {
+        Some(b'C') => Some(SettlementType::Cash),
+        Some(b'P') => Some(SettlementType::Physical),
+        _ => None,
+    };
+
+    (exercise_style, settlement_type)
 }
 
 pub(super) fn decode_underlying(underlying_str: &str, symbol: &Symbol) -> Ustr {
@@ -226,13 +256,14 @@ pub fn parse_status_trading_event(value: u16) -> anyhow::Result<Option<Ustr>> {
 ///
 /// # Errors
 ///
-/// Returns an error if `value` is `i64::MAX` (undefined).
+/// Returns an error if `value` is undefined or cannot be represented exactly at `precision`.
 #[inline(always)]
 pub fn decode_price(value: i64, precision: u8, field_name: &str) -> anyhow::Result<Price> {
     if value == i64::MAX {
         anyhow::bail!("Missing required price for `{field_name}`")
     } else {
-        Ok(Price::from_raw(decode_raw_price_i64(value), precision))
+        decode_price_or_undef(value, precision)
+            .map_err(|e| anyhow::anyhow!("Invalid price for `{field_name}`: {e}"))
     }
 }
 
@@ -240,27 +271,71 @@ pub fn decode_price(value: i64, precision: u8, field_name: &str) -> anyhow::Resu
 ///
 /// Databento uses `i64::MAX` as a sentinel value for unset/null prices (see
 /// [`UNDEF_PRICE`](https://docs.rs/dbn/latest/dbn/constant.UNDEF_PRICE.html)).
+///
+/// # Errors
+///
+/// Returns an error if a defined value cannot be represented exactly at `precision`.
 #[inline(always)]
-#[must_use]
-pub fn decode_optional_price(value: i64, precision: u8) -> Option<Price> {
+pub fn decode_optional_price(value: i64, precision: u8) -> anyhow::Result<Option<Price>> {
     if value == i64::MAX {
-        None
+        Ok(None)
     } else {
-        Some(Price::from_raw(decode_raw_price_i64(value), precision))
+        decode_price_or_undef(value, precision).map(Some)
     }
+}
+
+#[inline(always)]
+pub(super) fn decode_price_field(
+    value: i64,
+    precision: u8,
+    instrument_id: InstrumentId,
+    field_name: &str,
+) -> anyhow::Result<Price> {
+    decode_price_or_undef(value, precision)
+        .map_err(|e| anyhow::anyhow!("Invalid `{field_name}` for {instrument_id}: {e}"))
 }
 
 /// Decodes a price, returning `PRICE_UNDEF` if the value is undefined.
 ///
 /// This is used for market data where undefined prices should pass through
 /// as `PRICE_UNDEF` rather than causing an error.
+///
+/// # Errors
+///
+/// Returns an error if a defined value cannot be represented exactly at `precision`.
 #[inline(always)]
-#[must_use]
-pub fn decode_price_or_undef(value: i64, precision: u8) -> Price {
+pub fn decode_price_or_undef(value: i64, precision: u8) -> anyhow::Result<Price> {
     if value == i64::MAX {
-        Price::from_raw(PRICE_UNDEF, 0)
+        Ok(Price::from_raw(PRICE_UNDEF, 0))
     } else {
-        Price::from_raw(decode_raw_price_i64(value), precision)
+        let raw = decode_raw_price_i64(value);
+
+        // Extended precision uses a finer raw scale than decode_raw_price_i64
+        let result = if precision > FIXED_PRECISION {
+            Price::from_mantissa_exponent_checked(
+                value,
+                -(FIXED_PRECISION_STANDARD as i8),
+                precision,
+            )
+        } else {
+            Price::from_raw_checked(raw, precision)
+        };
+
+        result.map_err(|e| {
+            let required = precision_from_raw(value);
+            if required > precision
+                && let Ok(price) = Price::from_raw_checked(raw, FIXED_PRECISION_STANDARD)
+            {
+                let price = price.to_string();
+                let price = price.trim_end_matches('0').trim_end_matches('.');
+                anyhow::anyhow!(
+                    "Price {price} requires at least {required} decimal places, \
+                     but resolved precision is {precision}; increase `price_precision` explicitly"
+                )
+            } else {
+                anyhow::anyhow!("Invalid price raw {value} at precision {precision}: {e}")
+            }
+        })
     }
 }
 
@@ -276,7 +351,8 @@ pub fn precision_from_raw(value: i64) -> u8 {
     if v == 0 {
         return 0;
     }
-    let mut trailing = 0u8;
+
+    let mut trailing = 0_u8;
     while trailing < 9 && v.is_multiple_of(10) {
         v /= 10;
         trailing += 1;
@@ -373,7 +449,7 @@ pub fn decode_multiplier(value: i64) -> anyhow::Result<Quantity> {
         v => {
             let mantissa = v as u64;
             let mut frac_part = mantissa % SCALE;
-            let mut precision = 9u8;
+            let mut precision = 9_u8;
             while precision > 0 && frac_part.is_multiple_of(10) {
                 frac_part /= 10;
                 precision -= 1;

@@ -39,7 +39,7 @@ use crate::{Returns, statistic::PortfolioStatistic};
 ///
 /// - empyrical `tail_ratio` (<https://github.com/quantopian/empyrical>).
 #[repr(C)]
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Debug, Default)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(module = "nautilus_trader.analysis", from_py_object)

@@ -19,7 +19,7 @@ use alloy::primitives::{Address, U256};
 use nautilus_model::identifiers::InstrumentId;
 
 /// Deployed-bytecode check for a single contract address.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct ContractCodeCheck {
     /// The checked address.
     pub address: Address,
@@ -28,7 +28,7 @@ pub struct ContractCodeCheck {
 }
 
 /// Preflight check for the selected pool.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct PoolPreflightCheck {
     /// The instrument ID the pool was selected by.
     pub instrument_id: InstrumentId,
@@ -45,7 +45,7 @@ pub struct PoolPreflightCheck {
 }
 
 /// Preflight check for a pool token, including wallet balance and router allowances.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct TokenPreflightCheck {
     /// The token address.
     pub address: Address,
@@ -62,7 +62,7 @@ pub struct TokenPreflightCheck {
 /// Structured, sanitized result of an execution preflight.
 ///
 /// Contains no RPC URLs, keys, or raw signed transactions.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct BlockchainPreflightReport {
     /// The configured expected chain ID.
     pub expected_chain_id: u64,

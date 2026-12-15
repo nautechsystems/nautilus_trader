@@ -94,7 +94,7 @@ impl Add<Nanos> for Duration {
 ///
 /// The mock time is represented as an atomic u64 count of nanoseconds, behind an [`Arc`].
 /// Clones of this clock will all show the same time, even if the original advances.
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct FakeRelativeClock {
     now: Arc<AtomicU64>,
 }
@@ -157,11 +157,7 @@ impl Add<Nanos> for Instant {
 
 impl Reference for Instant {
     fn duration_since(&self, earlier: Self) -> Nanos {
-        if earlier < *self {
-            (*self - earlier).into()
-        } else {
-            Nanos::from(Duration::new(0, 0))
-        }
+        self.saturating_duration_since(earlier).into()
     }
 
     fn saturating_sub(&self, duration: Nanos) -> Self {

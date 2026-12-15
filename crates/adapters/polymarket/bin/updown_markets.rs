@@ -60,10 +60,12 @@ fn build_updown_slugs() -> Vec<String> {
 
     for i in 0..NUM_PERIODS {
         let timestamp = period_start + i * PERIOD_SECS;
+
         for asset in ASSETS {
             slugs.push(format!("{asset}-updown-15m-{timestamp}"));
         }
     }
+
     slugs
 }
 
@@ -82,6 +84,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     for instrument in instruments {
         let id = Instrument::id(instrument);
+
         let expiration = Instrument::expiration_ns(instrument).map_or("N/A".to_string(), |ns| {
             ns.to_datetime_utc()
                 .strftime("%Y-%m-%d %H:%M UTC")

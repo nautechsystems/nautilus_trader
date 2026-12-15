@@ -25,8 +25,8 @@ use crate::{
     identifiers::{AccountId, ClientOrderId, InstrumentId, StrategyId, TraderId, VenueOrderId},
 };
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl OrderCanceled {
     /// Represents an event where an order has been canceled at the trading venue.
     #[expect(clippy::too_many_arguments)]
@@ -185,6 +185,7 @@ impl OrderCanceled {
             Some(causation_id) => dict.set_item("causation_id", causation_id.to_string())?,
             None => dict.set_item("causation_id", py.None())?,
         }
+
         Ok(dict.into())
     }
 }

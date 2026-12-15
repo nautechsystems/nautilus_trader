@@ -27,8 +27,8 @@ use crate::{
     python::common::PY_MODULE_MODEL,
 };
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl OrderBookDeltas {
     /// Represents a grouped batch of `OrderBookDelta` updates for an `OrderBook`.
     ///
@@ -122,17 +122,20 @@ impl OrderBookDeltas {
     }
 
     #[staticmethod]
-    fn _from_dicts(
+    #[pyo3(name = "_from_dicts")]
+    fn py_from_dicts(
         instrument_id: InstrumentId,
         delta_dicts: Vec<pyo3::Py<pyo3::types::PyDict>>,
     ) -> PyResult<Self> {
         use nautilus_core::python::serialization::from_dict_pyo3;
+
         let deltas: Vec<OrderBookDelta> = pyo3::Python::attach(|py| {
             delta_dicts
                 .into_iter()
                 .map(|d| from_dict_pyo3(py, d))
                 .collect::<PyResult<_>>()
         })?;
+
         Self::new_checked(instrument_id, deltas).map_err(to_pyvalue_err)
     }
 }

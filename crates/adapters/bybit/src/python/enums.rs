@@ -26,8 +26,8 @@ use crate::common::enums::{
     BybitPositionMode, BybitProductType,
 };
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl BybitProductType {
     /// Product categories supported by the v5 API.
     #[new]
@@ -79,8 +79,8 @@ impl BybitProductType {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl BybitEnvironment {
     /// Environments supported by the Bybit API stack.
     #[new]
@@ -132,8 +132,8 @@ impl BybitEnvironment {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl BybitAccountType {
     /// Account type enumeration.
     #[new]
@@ -185,8 +185,8 @@ impl BybitAccountType {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl BybitMarginMode {
     /// Margin mode used by Bybit when switching risk profiles.
     #[new]
@@ -242,8 +242,8 @@ impl BybitMarginMode {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl BybitPositionMode {
     /// Position mode as returned by the v5 API.
     #[new]
@@ -307,8 +307,8 @@ impl BybitPositionMode {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl BybitPositionIdx {
     /// Position index values used for hedge mode payloads.
     #[new]
@@ -371,8 +371,8 @@ impl BybitPositionIdx {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl BybitMarginAction {
     /// Margin actions for spot margin trading operations.
     #[new]

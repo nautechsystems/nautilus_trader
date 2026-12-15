@@ -22,8 +22,8 @@ use crate::{
     factories::{DeriveDataClientFactory, DeriveExecutionClientFactory},
 };
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl DeriveDataClientFactory {
     /// Factory for creating Derive data clients.
     #[new]
@@ -37,8 +37,8 @@ impl DeriveDataClientFactory {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl DeriveExecutionClientFactory {
     /// Factory for creating Derive execution clients.
     #[new]

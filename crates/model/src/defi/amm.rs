@@ -62,7 +62,7 @@ use crate::{
     feature = "python",
     pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.model")
 )]
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Pool {
     /// The blockchain network where this pool exists.
     pub chain: SharedChain,
@@ -204,7 +204,6 @@ impl Pool {
     pub fn get_base_token(&self) -> &Token {
         let priority0 = self.token0.get_token_priority();
         let priority1 = self.token1.get_token_priority();
-
         if priority0 < priority1 {
             &self.token1
         } else {
@@ -221,7 +220,6 @@ impl Pool {
     pub fn get_quote_token(&self) -> &Token {
         let priority0 = self.token0.get_token_priority();
         let priority1 = self.token1.get_token_priority();
-
         if priority0 < priority1 {
             &self.token0
         } else {
@@ -283,6 +281,7 @@ mod tests {
     #[rstest]
     fn test_pool_constructor_and_methods() {
         let chain = Arc::new(chains::ETHEREUM.clone());
+
         let dex = Dex::new(
             chains::ETHEREUM.clone(),
             DexType::UniswapV3,
@@ -320,7 +319,7 @@ mod tests {
             .parse()
             .unwrap();
         let pool_identifier = PoolIdentifier::from_address(pool_address);
-        let ts_init = UnixNanos::from(1_234_567_890_000_000_000u64);
+        let ts_init = UnixNanos::from(1_234_567_890_000_000_000_u64);
 
         let pool = Pool::new(
             Arc::clone(&chain),

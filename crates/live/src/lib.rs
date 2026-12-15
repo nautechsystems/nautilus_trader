@@ -91,6 +91,7 @@
     clippy::manual_let_else,
     clippy::option_if_let_else,
     clippy::or_fun_call,
+    clippy::redundant_closure_for_method_calls,
     clippy::redundant_else,
     clippy::similar_names,
     clippy::single_match_else,
@@ -119,19 +120,24 @@
 // macro expansion; an item-level `allow` cannot reach the expansion
 #![allow(clippy::clone_on_copy)]
 
+// Cargo features are additive, so `examples` enables testkit even in Rust-only builds
+#[cfg(all(
+    feature = "examples",
+    not(any(feature = "python", feature = "test-support"))
+))]
+use nautilus_testkit as _;
+
 pub mod book;
 pub mod execution;
 pub mod runner;
 pub mod socket;
 pub mod task;
 
-#[cfg(feature = "fuzz")]
-#[doc(hidden)]
-pub mod fuzz;
+mod dispatch;
 
 #[cfg(feature = "fuzz")]
 #[doc(hidden)]
-pub use fuzz::Corpus;
+pub mod fuzz;
 
 #[cfg(feature = "node")]
 pub mod node;
@@ -142,10 +148,11 @@ pub mod python;
 #[cfg(feature = "test-support")]
 pub mod testing;
 
-mod dispatch;
-
 // Re-exports for adapters
 pub use execution::{emitter, emitter::ExecutionEventEmitter, manager};
+#[cfg(feature = "fuzz")]
+#[doc(hidden)]
+pub use fuzz::Corpus;
 pub use nautilus_common::factories::OrderEventFactory;
 pub use nautilus_execution::client::core::ExecutionClientCore;
 #[cfg(feature = "plugin")]

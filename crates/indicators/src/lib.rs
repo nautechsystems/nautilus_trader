@@ -55,6 +55,7 @@
     clippy::manual_let_else,
     clippy::option_if_let_else,
     clippy::or_fun_call,
+    clippy::redundant_closure_for_method_calls,
     clippy::redundant_else,
     clippy::similar_names,
     clippy::single_match_else,
@@ -96,12 +97,13 @@ pub mod book;
 pub mod indicator;
 pub mod momentum;
 pub mod ratio;
-mod support;
 pub mod testing;
 pub mod volatility;
 
-#[cfg(test)]
-mod stubs;
+mod support;
 
 #[cfg(feature = "python")]
 pub mod python;
+
+#[cfg(test)]
+mod stubs;

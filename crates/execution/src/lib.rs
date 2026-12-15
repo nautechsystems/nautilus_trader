@@ -22,7 +22,7 @@
 //! - **Execution engine**: Central orchestration of order routing and position management.
 //! - **Order matching engine**: High-fidelity market simulation for backtesting and paper trading.
 //! - **Order emulator**: Advanced order types not natively supported by venues (trailing stops, contingent orders).
-//! - **Execution clients**: Abstract interfaces for connecting to trading venues and brokers.
+//! - **Execution clients**: Abstract interfaces for connecting to trading venues and execution providers.
 //! - **Order manager**: Local order lifecycle management and state tracking.
 //! - **Matching core**: Low-level order book and price-time priority matching algorithms.
 //! - **Fee and fill models**: Configurable execution cost simulation and realistic fill behavior.
@@ -60,6 +60,7 @@
     clippy::manual_let_else,
     clippy::option_if_let_else,
     clippy::or_fun_call,
+    clippy::redundant_closure_for_method_calls,
     clippy::redundant_else,
     clippy::similar_names,
     clippy::single_match_else,
@@ -127,7 +128,6 @@
 #![cfg_attr(
     test,
     allow(
-        clippy::default_trait_access,
         clippy::float_cmp,
         clippy::should_panic_without_expect,
         clippy::unreadable_literal,

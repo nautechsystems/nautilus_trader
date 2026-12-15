@@ -201,7 +201,6 @@ mod tests {
             // separate lookup bodies, so both need asserting field by field.
             let try_from = Currency::try_from_str(code).expect("constant must be registered");
             let from_str = Currency::from(code);
-
             for (label, found) in [("try_from_str", try_from), ("from", from_str)] {
                 assert_eq!(found.code, currency.code, "{code} via {label}");
                 assert_eq!(found.precision, currency.precision, "{code} via {label}");
@@ -327,6 +326,7 @@ mod tests {
                 )
             })
             .collect();
+
         actual.sort();
 
         assert_eq!(

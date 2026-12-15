@@ -24,6 +24,7 @@
     clippy::manual_let_else,
     clippy::option_if_let_else,
     clippy::or_fun_call,
+    clippy::redundant_closure_for_method_calls,
     clippy::redundant_else,
     clippy::similar_names,
     clippy::single_match_else,
@@ -128,6 +129,7 @@ impl ExecutionHarness {
             clock.clone(),
             cache.clone(),
         )));
+
         RiskEngine::register_msgbus_handlers(&risk_engine);
 
         let exec_config = ExecutionEngineConfig::builder()
@@ -140,6 +142,7 @@ impl ExecutionHarness {
             cache.clone(),
             Some(exec_config),
         )));
+
         ExecutionEngine::register_msgbus_handlers(&exec_engine);
 
         let (exec_tx, exec_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -274,7 +277,8 @@ impl ExecutionHarness {
         price: Option<Price>,
         quantity: Option<Quantity>,
     ) {
-        self.mark_pending_update(order);
+        let command_id = UUID4::new();
+        self.mark_pending_update(order, command_id);
         let venue_order_id = self
             .cache
             .borrow()
@@ -291,11 +295,12 @@ impl ExecutionHarness {
             quantity,
             price,
             None,
-            UUID4::new(),
+            command_id,
             UnixNanos::default(),
             None,
             None,
         );
+
         msgbus::send_trading_command(
             MessagingSwitchboard::risk_engine_execute(),
             TradingCommand::ModifyOrder(cmd),
@@ -304,7 +309,8 @@ impl ExecutionHarness {
 
     /// Marks an order pending cancel and sends its cancellation through the execution engine.
     pub fn cancel_via_execution(&self, order: &OrderAny) {
-        self.mark_pending_cancel(order);
+        let command_id = UUID4::new();
+        self.mark_pending_cancel(order, Some(command_id));
         let venue_order_id = self
             .cache
             .borrow()
@@ -318,11 +324,12 @@ impl ExecutionHarness {
             order.instrument_id(),
             order.client_order_id(),
             venue_order_id,
-            UUID4::new(),
+            command_id,
             UnixNanos::default(),
             None,
             None,
         );
+
         msgbus::send_trading_command(
             MessagingSwitchboard::exec_engine_queue_execute(),
             TradingCommand::CancelOrder(cmd),
@@ -348,7 +355,6 @@ impl ExecutionHarness {
     /// Routes every execution event received during the supplied duration.
     pub async fn pump_for(&mut self, duration: Duration) {
         let deadline = dst::time::Instant::now() + duration;
-
         while dst::time::Instant::now() < deadline {
             let remaining = deadline.saturating_duration_since(dst::time::Instant::now());
             match dst::time::timeout(remaining.min(EVENT_POLL_INTERVAL), self.exec_rx.recv()).await
@@ -379,6 +385,7 @@ impl ExecutionHarness {
             self.cache.clone(),
             None,
         )));
+
         StrategyNative::strategy_core_mut(&mut tester)
             .register(
                 self.trader_id,
@@ -391,10 +398,11 @@ impl ExecutionHarness {
     }
 
     /// Applies a pending-cancel event to the cached order.
-    pub fn mark_pending_cancel(&self, order: &OrderAny) {
+    pub fn mark_pending_cancel(&self, order: &OrderAny, causation_id: Option<UUID4>) {
         let cached = self.cached_order(order);
         let ts_now = self.clock.borrow().timestamp_ns();
-        let event = OrderEventAny::PendingCancel(OrderPendingCancel::new(
+
+        let mut pending = OrderPendingCancel::new(
             cached.trader_id(),
             cached.strategy_id(),
             cached.instrument_id(),
@@ -405,8 +413,10 @@ impl ExecutionHarness {
             ts_now,
             false,
             cached.venue_order_id(),
-        ));
-        self.apply_pending_event(&event);
+        );
+
+        pending.causation_id = causation_id;
+        self.apply_pending_event(&OrderEventAny::PendingCancel(pending));
     }
 
     /// Generates and applies execution mass status from the registered adapter client.
@@ -428,10 +438,11 @@ impl ExecutionHarness {
         mass_status
     }
 
-    fn mark_pending_update(&self, order: &OrderAny) {
+    fn mark_pending_update(&self, order: &OrderAny, command_id: UUID4) {
         let cached = self.cached_order(order);
         let ts_now = self.clock.borrow().timestamp_ns();
-        let event = OrderEventAny::PendingUpdate(OrderPendingUpdate::new(
+
+        let mut pending = OrderPendingUpdate::new(
             cached.trader_id(),
             cached.strategy_id(),
             cached.instrument_id(),
@@ -442,8 +453,10 @@ impl ExecutionHarness {
             ts_now,
             false,
             cached.venue_order_id(),
-        ));
-        self.apply_pending_event(&event);
+        );
+
+        pending.causation_id = Some(command_id);
+        self.apply_pending_event(&OrderEventAny::PendingUpdate(pending));
     }
 
     fn cached_order(&self, order: &OrderAny) -> OrderAny {
@@ -494,7 +507,7 @@ impl ExecutionHarness {
 const EVENT_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
 /// Classifies which branch of the live execution routing fork handles an event.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RoutedKind {
     /// Typed order-event path.
     Order,
@@ -502,6 +515,8 @@ pub enum RoutedKind {
     Report,
     /// Account-state path.
     Account,
+    /// Custom-data publication path.
+    Data,
 }
 
 impl RoutedKind {
@@ -509,6 +524,7 @@ impl RoutedKind {
         match event {
             ExecutionEvent::Report(_) => Self::Report,
             ExecutionEvent::Account(_) => Self::Account,
+            ExecutionEvent::Data(_) => Self::Data,
             _ => Self::Order,
         }
     }
@@ -667,6 +683,7 @@ mod tests {
             account_id,
             instrument.clone().into(),
         );
+
         harness
             .register_client(Box::new(StubExecutionClient::new(
                 client_id,

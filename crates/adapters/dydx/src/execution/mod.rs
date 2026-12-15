@@ -59,6 +59,7 @@ use nautilus_common::{
         GenerateOrderStatusReport, GenerateOrderStatusReports, GeneratePositionStatusReports,
         ModifyOrder, QueryAccount, QueryOrder, SubmitOrder, SubmitOrderList,
     },
+    msgbus::{InstrumentSubscription, TypedHandler, switchboard::get_instruments_pattern},
 };
 use nautilus_core::{
     DurationNanos, Params, UUID4, UnixNanos,
@@ -66,7 +67,7 @@ use nautilus_core::{
 };
 use nautilus_live::{
     ExecutionClientCore, ExecutionEventEmitter, SocketControlFactory,
-    execution::reports::retain_order_status_reports,
+    execution::{failure::CommandFailure, reports::retain_order_status_reports},
     task::{TaskGroup, TaskGroupGuard},
 };
 use nautilus_model::{
@@ -131,12 +132,21 @@ pub mod wallet;
 
 use block_time::BlockTimeMonitor;
 
+const DYDX_SUPPORTED_ORDER_TYPES: &[OrderType] = &[
+    OrderType::Market,
+    OrderType::Limit,
+    OrderType::StopMarket,
+    OrderType::StopLimit,
+    OrderType::MarketIfTouched,
+    OrderType::LimitIfTouched,
+];
+
 const DYDX_INDEXER_REPORT_LIMIT: u32 = 1_000;
 
 /// Live execution client for the dYdX v4 exchange adapter.
 ///
-/// Supports Market, Limit, Stop Market, Stop Limit, Take Profit Market (MarketIfTouched),
-/// and Take Profit Limit (LimitIfTouched) orders via gRPC. Trailing stops are NOT supported
+/// Supports Market, Limit, Stop Market, Stop Limit, Take Profit Market (`MarketIfTouched`),
+/// and Take Profit Limit (`LimitIfTouched`) orders via gRPC. Trailing stops are NOT supported
 /// by the dYdX v4 protocol. dYdX requires u32 client IDs - strings are hashed to fit.
 ///
 /// # Architecture
@@ -153,6 +163,7 @@ pub struct DydxExecutionClient {
     http_client: DydxHttpClient,
     ws_client: DydxWebSocketClient,
     grpc_client: Arc<tokio::sync::RwLock<Option<DydxGrpcClient>>>,
+    instrument_subscription: Option<InstrumentSubscription>,
     instrument_cache: Arc<InstrumentCache>,
     block_time_monitor: Arc<BlockTimeMonitor>,
     oracle_prices: Arc<DashMap<InstrumentId, Decimal>>,
@@ -248,6 +259,7 @@ impl DydxExecutionClient {
             http_client,
             ws_client,
             grpc_client,
+            instrument_subscription: None,
             instrument_cache,
             block_time_monitor: Arc::new(BlockTimeMonitor::new()),
             oracle_prices: Arc::new(DashMap::new()),
@@ -1003,22 +1015,24 @@ impl DydxExecutionClient {
         shutdown_result
     }
 
-    fn send_modify_rejected(
+    fn send_modify_denied(
         &self,
         strategy_id: StrategyId,
         instrument_id: InstrumentId,
         client_order_id: ClientOrderId,
         venue_order_id: Option<VenueOrderId>,
         reason: &str,
+        causation_id: UUID4,
     ) {
         let ts_event = self.clock.get_time_ns();
-        self.emitter.emit_order_modify_rejected_event(
+        self.emitter.emit_order_modify_denied_event(
             strategy_id,
             instrument_id,
             client_order_id,
             venue_order_id,
             reason,
             ts_event,
+            Some(causation_id),
         );
     }
 
@@ -1091,6 +1105,7 @@ async fn broadcast_partitioned_cancels(
         match order_builder.build_batch_cancel_short_term(&st_pairs, block_height) {
             Ok(msg) => {
                 let operation = format!("BatchCancel {} short-term orders", st_pairs.len());
+
                 match broadcaster
                     .broadcast_short_term(&tx_manager, vec![msg], &operation)
                     .await
@@ -1109,11 +1124,11 @@ async fn broadcast_partitioned_cancels(
                         // A CheckTx rejection refuses the whole transaction
                         // atomically: a venue result for every cancel in it.
                         if e.is_definitive_broadcast_rejection() {
-                            emit_partitioned_cancel_rejections(
+                            emit_partitioned_cancel_failure(
                                 &short_term_orders,
                                 &emitter,
                                 clock,
-                                &msg,
+                                &CommandFailure::venue_rejected(&msg),
                             );
                         }
                         errors.push(msg);
@@ -1123,6 +1138,12 @@ async fn broadcast_partitioned_cancels(
             Err(e) => {
                 let msg = format!("Failed to build MsgBatchCancel: {e:?}");
                 log::error!("{msg}");
+                emit_partitioned_cancel_failure(
+                    &short_term_orders,
+                    &emitter,
+                    clock,
+                    &CommandFailure::not_sent(&msg),
+                );
                 errors.push(msg);
             }
         }
@@ -1142,6 +1163,7 @@ async fn broadcast_partitioned_cancels(
         match order_builder.build_cancel_orders_batch_with_flags(&lt_tuples, block_height) {
             Ok(cancel_msgs) => {
                 let operation = format!("BatchCancel {} long-term orders", long_term_orders.len());
+
                 match broadcaster
                     .broadcast_with_retry(&tx_manager, cancel_msgs, &operation)
                     .await
@@ -1158,11 +1180,11 @@ async fn broadcast_partitioned_cancels(
                         log::warn!("{msg}");
 
                         if e.is_definitive_broadcast_rejection() {
-                            emit_partitioned_cancel_rejections(
+                            emit_partitioned_cancel_failure(
                                 &long_term_orders,
                                 &emitter,
                                 clock,
-                                &msg,
+                                &CommandFailure::venue_rejected(&msg),
                             );
                         }
                         errors.push(msg);
@@ -1172,6 +1194,12 @@ async fn broadcast_partitioned_cancels(
             Err(e) => {
                 let msg = format!("Failed to build long-term cancel messages: {e:?}");
                 log::error!("{msg}");
+                emit_partitioned_cancel_failure(
+                    &long_term_orders,
+                    &emitter,
+                    clock,
+                    &CommandFailure::not_sent(&msg),
+                );
                 errors.push(msg);
             }
         }
@@ -1184,27 +1212,62 @@ async fn broadcast_partitioned_cancels(
     Ok(())
 }
 
-fn emit_partitioned_cancel_rejections(
+fn emit_partitioned_cancel_failure(
     orders: &[DydxCancelOrderRequest],
     emitter: &ExecutionEventEmitter,
     clock: &AtomicTime,
-    reason: &str,
+    failure: &CommandFailure,
 ) {
     for order in orders {
-        emitter.emit_order_cancel_rejected_event(
-            order.strategy_id,
-            order.instrument_id,
-            order.client_order_id,
-            order.venue_order_id,
-            reason,
-            clock.get_time_ns(),
-        );
+        match failure {
+            CommandFailure::NotSent(reason) => emitter.emit_order_cancel_denied_event(
+                order.strategy_id,
+                order.instrument_id,
+                order.client_order_id,
+                order.venue_order_id,
+                reason,
+                clock.get_time_ns(),
+                Some(order.command_id),
+            ),
+            CommandFailure::VenueRejected(reason) => emitter.emit_order_cancel_rejected_event(
+                order.strategy_id,
+                order.instrument_id,
+                order.client_order_id,
+                order.venue_order_id,
+                reason,
+                clock.get_time_ns(),
+                Some(order.command_id),
+            ),
+            CommandFailure::Ambiguous(_) => {}
+        }
     }
 }
 
 fn is_definitive_broadcast_rejection(err: &anyhow::Error) -> bool {
     err.downcast_ref::<DydxError>()
         .is_some_and(DydxError::is_definitive_broadcast_rejection)
+}
+
+impl DydxExecutionClient {
+    fn subscribe_instruments(&mut self) {
+        if self.instrument_subscription.is_some() {
+            return;
+        }
+
+        let instrument_cache = Arc::clone(&self.instrument_cache);
+        self.instrument_subscription = Some(InstrumentSubscription::new(
+            get_instruments_pattern(self.venue()),
+            TypedHandler::from(move |instrument: &InstrumentAny| {
+                Self::apply_instrument(&instrument_cache, instrument.clone());
+            }),
+        ));
+    }
+
+    fn apply_instrument(instrument_cache: &InstrumentCache, instrument: InstrumentAny) {
+        if instrument.id().venue == *DYDX_VENUE {
+            instrument_cache.update_definition(instrument);
+        }
+    }
 }
 
 #[async_trait(?Send)]
@@ -1223,6 +1286,10 @@ impl ExecutionClient for DydxExecutionClient {
 
     fn venue(&self) -> Venue {
         *DYDX_VENUE
+    }
+
+    fn on_instrument(&mut self, instrument: InstrumentAny) {
+        Self::apply_instrument(&self.instrument_cache, instrument);
     }
 
     fn oms_type(&self) -> OmsType {
@@ -1247,6 +1314,8 @@ impl ExecutionClient for DydxExecutionClient {
     }
 
     fn start(&mut self) -> anyhow::Result<()> {
+        self.subscribe_instruments();
+
         if self.core.is_started() {
             log::warn!("dYdX execution client already started");
             return Ok(());
@@ -1260,6 +1329,8 @@ impl ExecutionClient for DydxExecutionClient {
     }
 
     fn stop(&mut self) -> anyhow::Result<()> {
+        self.instrument_subscription.take();
+
         if self.core.is_stopped() {
             log::warn!("dYdX execution client not started");
             return Ok(());
@@ -1324,25 +1395,13 @@ impl ExecutionClient for DydxExecutionClient {
             return Ok(());
         }
 
-        match order.order_type() {
-            OrderType::Market
-            | OrderType::Limit
-            | OrderType::StopMarket
-            | OrderType::StopLimit
-            | OrderType::MarketIfTouched
-            | OrderType::LimitIfTouched => {}
-            OrderType::TrailingStopMarket | OrderType::TrailingStopLimit => {
-                let reason = "Trailing stop orders not supported by dYdX v4 protocol";
-                log::warn!("{reason}");
-                self.emitter.emit_order_denied(&order, reason);
-                return Ok(());
-            }
-            order_type => {
-                let reason = format!("Order type {order_type:?} not supported by dYdX");
-                log::warn!("{reason}");
-                self.emitter.emit_order_denied(&order, &reason);
-                return Ok(());
-            }
+        let order_type = order.order_type();
+        if !DYDX_SUPPORTED_ORDER_TYPES.contains(&order_type) {
+            let reason = OrderDeniedReason::UnsupportedOrderType { order_type }.to_string();
+
+            log::warn!("{reason}");
+            self.emitter.emit_order_denied(&order, &reason);
+            return Ok(());
         }
 
         let (tx_manager, broadcaster, order_builder) = match self.get_execution_components() {
@@ -1612,6 +1671,7 @@ impl ExecutionClient for DydxExecutionClient {
         if current_block == 0 {
             let reason = "Block height not initialized";
             log::warn!("Cannot submit order list: {reason}");
+
             for order in &orders {
                 self.emitter.emit_order_denied(order, reason);
             }
@@ -1622,6 +1682,7 @@ impl ExecutionClient for DydxExecutionClient {
             Ok(components) => components,
             Err(e) => {
                 log::error!("Failed to get execution components for batch: {e}");
+
                 for order in &orders {
                     self.emitter.emit_order_denied(order, &e.to_string());
                 }
@@ -1883,24 +1944,38 @@ impl ExecutionClient for DydxExecutionClient {
 
     /// dYdX does not support native order modification.
     ///
-    /// Strategies should handle `OrderModifyRejected` by canceling and resubmitting.
+    /// Strategies should handle `OrderModifyDenied` by canceling and resubmitting.
     fn modify_order(&self, cmd: ModifyOrder) -> anyhow::Result<()> {
         let reason = "dYdX does not support order modification. Use cancel and resubmit instead.";
         log::warn!("{reason}");
 
-        self.send_modify_rejected(
+        self.send_modify_denied(
             cmd.strategy_id,
             cmd.instrument_id,
             cmd.client_order_id,
             cmd.venue_order_id,
             reason,
+            cmd.command_id,
         );
         Ok(())
     }
 
     fn cancel_order(&self, cmd: CancelOrder) -> anyhow::Result<()> {
+        let deny = |reason: &str| {
+            self.emitter.emit_order_cancel_denied_event(
+                cmd.strategy_id,
+                cmd.instrument_id,
+                cmd.client_order_id,
+                cmd.venue_order_id,
+                reason,
+                self.clock.get_time_ns(),
+                Some(cmd.command_id),
+            );
+        };
+
         if !self.is_connected() {
-            anyhow::bail!("Cannot cancel order: not connected");
+            deny("Cannot cancel order: not connected");
+            return Ok(());
         }
 
         let client_order_id = cmd.client_order_id;
@@ -1914,8 +1989,8 @@ impl ExecutionClient for DydxExecutionClient {
             let order = match cache.order(&client_order_id) {
                 Some(order) => order,
                 None => {
-                    log::error!("Cannot cancel order {client_order_id}: not found in cache");
-                    return Ok(()); // Not an error - order may have been filled/canceled already
+                    deny("Order not found in cache for cancel");
+                    return Ok(());
                 }
             };
 
@@ -1925,6 +2000,7 @@ impl ExecutionClient for DydxExecutionClient {
                     client_order_id,
                     order.status()
                 );
+                deny("Cannot cancel a closed order");
                 return Ok(());
             }
 
@@ -1932,7 +2008,8 @@ impl ExecutionClient for DydxExecutionClient {
                 log::error!(
                     "Cannot cancel order {client_order_id}: instrument {instrument_id} not found in cache"
                 );
-                return Ok(()); // Not an error - missing instrument is a cache issue
+                deny("Instrument not found in cache for cancel");
+                return Ok(());
             }
 
             (
@@ -1946,7 +2023,9 @@ impl ExecutionClient for DydxExecutionClient {
         let (tx_manager, broadcaster, order_builder) = match self.get_execution_components() {
             Ok(components) => components,
             Err(e) => {
-                log::error!("Failed to get execution components for cancel: {e}");
+                deny(&format!(
+                    "Failed to get execution components for cancel: {e}"
+                ));
                 return Ok(());
             }
         };
@@ -1956,8 +2035,8 @@ impl ExecutionClient for DydxExecutionClient {
         let encoded = match self.encoder.get(&client_order_id) {
             Some(enc) => enc,
             None => {
-                log::error!("Client order ID {client_order_id} not found in cache");
-                anyhow::bail!("Client order ID not found in cache")
+                deny("Client order ID not found in encoder for cancel");
+                return Ok(());
             }
         };
         let client_id_u32 = encoded.client_id;
@@ -1995,10 +2074,14 @@ impl ExecutionClient for DydxExecutionClient {
             ) {
                 Ok(msg) => msg,
                 Err(e) => {
-                    // Local validation failure: leave the cancel outcome for
-                    // in-flight resolution.
-                    log::warn!(
-                        "Cancel command failed local validation for {client_order_id}: {e:?}"
+                    emitter.emit_order_cancel_denied_event(
+                        strategy_id,
+                        instrument_id,
+                        client_order_id,
+                        venue_order_id,
+                        &format!("Cancel command failed local validation: {e:?}"),
+                        clock.get_time_ns(),
+                        Some(cmd.command_id),
                     );
                     return Ok(());
                 }
@@ -2031,6 +2114,7 @@ impl ExecutionClient for DydxExecutionClient {
                         venue_order_id,
                         &format!("Cancel order failed: {e:?}"),
                         ts_event,
+                        Some(cmd.command_id),
                     );
                 }
                 Err(e) => {
@@ -2113,6 +2197,7 @@ impl ExecutionClient for DydxExecutionClient {
                 continue;
             };
             orders_to_cancel.push(DydxCancelOrderRequest {
+                command_id: cmd.command_id,
                 instrument_id,
                 client_id: client_id_u32,
                 order_flags: ctx.order_flags,
@@ -2164,13 +2249,36 @@ impl ExecutionClient for DydxExecutionClient {
         }
 
         if !self.is_connected() {
-            anyhow::bail!("Cannot cancel orders: not connected");
+            for cancel in &cmd.cancels {
+                self.emitter.emit_order_cancel_denied_event(
+                    cancel.strategy_id,
+                    cancel.instrument_id,
+                    cancel.client_order_id,
+                    cancel.venue_order_id,
+                    "Cannot cancel orders: not connected",
+                    self.clock.get_time_ns(),
+                    Some(cancel.command_id),
+                );
+            }
+
+            return Ok(());
         }
 
         let (tx_manager, broadcaster, order_builder) = match self.get_execution_components() {
             Ok(components) => components,
             Err(e) => {
-                log::error!("Failed to get execution components for batch cancel: {e}");
+                for cancel in &cmd.cancels {
+                    self.emitter.emit_order_cancel_denied_event(
+                        cancel.strategy_id,
+                        cancel.instrument_id,
+                        cancel.client_order_id,
+                        cancel.venue_order_id,
+                        &format!("Failed to get execution components for batch cancel: {e}"),
+                        self.clock.get_time_ns(),
+                        Some(cancel.command_id),
+                    );
+                }
+
                 return Ok(());
             }
         };
@@ -2181,8 +2289,14 @@ impl ExecutionClient for DydxExecutionClient {
             let encoded = match self.encoder.get(&client_order_id) {
                 Some(enc) => enc,
                 None => {
-                    log::warn!(
-                        "No u32 mapping found for client_order_id={client_order_id}, skipping cancel"
+                    self.emitter.emit_order_cancel_denied_event(
+                        cancel.strategy_id,
+                        cancel.instrument_id,
+                        client_order_id,
+                        cancel.venue_order_id,
+                        "Client order ID not found in encoder for cancel",
+                        self.clock.get_time_ns(),
+                        Some(cancel.command_id),
                     );
                     continue;
                 }
@@ -2190,13 +2304,20 @@ impl ExecutionClient for DydxExecutionClient {
             let client_id_u32 = encoded.client_id;
 
             let Some(ctx) = self.get_order_context(client_id_u32) else {
-                log::debug!(
-                    "Skipping cancel for {client_order_id}: order context already cleaned up (terminal)"
+                self.emitter.emit_order_cancel_denied_event(
+                    cancel.strategy_id,
+                    cancel.instrument_id,
+                    client_order_id,
+                    cancel.venue_order_id,
+                    "Order context not found for cancel",
+                    self.clock.get_time_ns(),
+                    Some(cancel.command_id),
                 );
                 continue;
             };
 
             orders_to_cancel.push(DydxCancelOrderRequest {
+                command_id: cancel.command_id,
                 instrument_id: cancel.instrument_id,
                 client_id: client_id_u32,
                 order_flags: ctx.order_flags,
@@ -2307,6 +2428,8 @@ impl ExecutionClient for DydxExecutionClient {
     }
 
     async fn connect(&mut self) -> anyhow::Result<()> {
+        self.subscribe_instruments();
+
         if self.core.is_connected() && self.session_tasks.is_open() && self.pending_tasks.is_open()
         {
             log::warn!("dYdX execution client already connected");
@@ -2773,7 +2896,7 @@ impl ExecutionClient for DydxExecutionClient {
             .context("failed to fetch fills for mass status")?;
 
         let mut order_reports = Vec::new();
-        let mut orders_filtered = 0usize;
+        let mut orders_filtered = 0_usize;
 
         for order in orders_response {
             let instrument = match self.get_instrument_by_clob_pair_id(order.clob_pair_id) {
@@ -2837,7 +2960,7 @@ impl ExecutionClient for DydxExecutionClient {
         }
 
         let mut fill_reports = Vec::new();
-        let mut fills_filtered = 0usize;
+        let mut fills_filtered = 0_usize;
 
         for fill in fills_response.fills {
             let instrument = match self.get_instrument_by_market(&fill.market) {
@@ -2945,6 +3068,7 @@ type CancelAllOrderData = (
 
 #[derive(Clone, Copy)]
 struct DydxCancelOrderRequest {
+    command_id: UUID4,
     instrument_id: InstrumentId,
     client_id: u32,
     order_flags: u32,
@@ -3058,7 +3182,7 @@ mod tests {
         enums::OrderSide,
         identifiers::{Symbol, TraderId},
         instruments::{CryptoPerpetual, InstrumentAny},
-        orders::{Order as _, OrderAny},
+        orders::{Order as _, OrderAny, OrderTestBuilder},
         types::{Currency, Price, Quantity},
     };
     use rstest::rstest;
@@ -3282,6 +3406,40 @@ mod tests {
             }
             event => panic!("Expected order denied event, was {event:?}"),
         }
+    }
+
+    #[rstest]
+    fn test_submit_order_denies_unsupported_order_type() {
+        let (client, cache, mut rx) = create_execution_client();
+        let order = OrderTestBuilder::new(OrderType::MarketToLimit)
+            .instrument_id(InstrumentId::from("BTC-USD-PERP.DYDX"))
+            .client_order_id(ClientOrderId::from("O-UNSUPPORTED-TYPE"))
+            .quantity(Quantity::from("0.1"))
+            .build();
+        cache_order(&cache, order.clone());
+        let command = SubmitOrder::from_order(
+            &order,
+            order.trader_id(),
+            Some(*DYDX_CLIENT_ID),
+            None,
+            UUID4::new(),
+            UnixNanos::default(),
+        );
+
+        client.submit_order(command).unwrap();
+
+        let event = recv_order_event(&mut rx);
+
+        let OrderEventAny::Denied(denied) = event else {
+            panic!("Expected OrderDenied, was {event:?}");
+        };
+
+        assert_eq!(denied.client_order_id, order.client_order_id());
+        assert_eq!(denied.reason, "UNSUPPORTED_ORDER_TYPE: MARKET_TO_LIMIT");
+        assert_eq!(
+            rx.try_recv().unwrap_err(),
+            tokio::sync::mpsc::error::TryRecvError::Empty
+        );
     }
 
     #[rstest]
@@ -3732,7 +3890,9 @@ mod tests {
     }
 
     #[rstest]
-    fn test_emit_partitioned_cancel_rejections_emits_each_cancel() {
+    #[case(false)]
+    #[case(true)]
+    fn test_emit_partitioned_cancel_failure_emits_each_cancel(#[case] not_sent: bool) {
         let clock = get_atomic_clock_realtime();
         let mut emitter = ExecutionEventEmitter::new(
             clock,
@@ -3747,6 +3907,7 @@ mod tests {
         let instrument_id = InstrumentId::from("BTC-USD-PERP.DYDX");
         let orders = vec![
             DydxCancelOrderRequest {
+                command_id: UUID4::new(),
                 instrument_id,
                 client_id: 1,
                 order_flags: types::ORDER_FLAG_SHORT_TERM,
@@ -3755,6 +3916,7 @@ mod tests {
                 venue_order_id: Some(VenueOrderId::from("V-1")),
             },
             DydxCancelOrderRequest {
+                command_id: UUID4::new(),
                 instrument_id,
                 client_id: 2,
                 order_flags: types::ORDER_FLAG_LONG_TERM,
@@ -3764,11 +3926,25 @@ mod tests {
             },
         ];
 
-        emit_partitioned_cancel_rejections(&orders, &emitter, clock, "broadcast failed");
+        let failure = if not_sent {
+            CommandFailure::not_sent("broadcast failed")
+        } else {
+            CommandFailure::venue_rejected("broadcast failed")
+        };
+
+        emit_partitioned_cancel_failure(&orders, &emitter, clock, &failure);
 
         for order in &orders {
             match recv_order_event(&mut rx) {
-                OrderEventAny::CancelRejected(event) => {
+                OrderEventAny::CancelDenied(event) if not_sent => {
+                    assert_eq!(event.client_order_id, order.client_order_id);
+                    assert_eq!(event.instrument_id, order.instrument_id);
+                    assert_eq!(event.venue_order_id, order.venue_order_id);
+                    assert_eq!(event.reason, "broadcast failed");
+                    assert_eq!(event.causation_id, Some(order.command_id));
+                }
+                OrderEventAny::CancelRejected(event) if !not_sent => {
+                    assert_eq!(event.causation_id, Some(order.command_id));
                     assert_eq!(event.client_order_id, order.client_order_id);
                     assert_eq!(event.instrument_id, order.instrument_id);
                     assert_eq!(event.venue_order_id, order.venue_order_id);

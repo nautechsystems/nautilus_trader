@@ -37,7 +37,7 @@ use crate::{Returns, statistic::PortfolioStatistic};
 /// - Sortino, F. A., & Price, L. N. (1994). "Performance Measurement in a Downside Risk Framework".
 ///   *Journal of Investing*, 3(3), 59-64.
 #[repr(C)]
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(module = "nautilus_trader.analysis", from_py_object)

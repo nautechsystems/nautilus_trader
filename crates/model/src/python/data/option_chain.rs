@@ -15,7 +15,7 @@
 
 use std::collections::BTreeMap;
 
-use nautilus_core::UnixNanos;
+use nautilus_core::{UnixNanos, python::to_pyvalue_err};
 use pyo3::prelude::*;
 
 use crate::{
@@ -30,15 +30,15 @@ use crate::{
 };
 
 /// Python wrapper for `StrikeRange` (complex enum).
-#[pyclass(name = "StrikeRange", module = "nautilus_trader.model", from_py_object)]
 #[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.model")]
+#[pyclass(name = "StrikeRange", module = "nautilus_trader.model", from_py_object)]
 #[derive(Clone, Debug)]
 pub struct PyStrikeRange {
     pub inner: StrikeRange,
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl PyStrikeRange {
     /// Creates a `StrikeRange::Fixed` variant.
     #[staticmethod]
@@ -64,19 +64,17 @@ impl PyStrikeRange {
     /// Creates a `StrikeRange::AtmPercent` variant.
     #[staticmethod]
     #[pyo3(name = "atm_percent")]
-    fn py_atm_percent(pct: f64) -> Self {
-        Self {
-            inner: StrikeRange::AtmPercent { pct },
-        }
+    fn py_atm_percent(pct: f64) -> PyResult<Self> {
+        let inner = StrikeRange::atm_percent(pct).map_err(to_pyvalue_err)?;
+        Ok(Self { inner })
     }
 
     /// Creates a `StrikeRange::Delta` variant.
     #[staticmethod]
     #[pyo3(name = "delta")]
-    fn py_delta(target: f64, tolerance: f64) -> Self {
-        Self {
-            inner: StrikeRange::Delta { target, tolerance },
-        }
+    fn py_delta(target: f64, tolerance: f64) -> PyResult<Self> {
+        let inner = StrikeRange::delta(target, tolerance).map_err(to_pyvalue_err)?;
+        Ok(Self { inner })
     }
 
     /// Returns the variant name (`Fixed`, `AtmRelative`, `AtmPercent`, or `Delta`).
@@ -100,8 +98,8 @@ impl PyStrikeRange {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl OptionGreeks {
     /// Exchange-provided option Greeks and implied volatility for a single instrument.
     #[new]
@@ -236,8 +234,8 @@ impl OptionGreeks {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl OptionStrikeData {
     /// Combined quote and Greeks data for a single strike in an option chain.
     #[new]
@@ -266,8 +264,8 @@ impl OptionStrikeData {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl OptionChainSlice {
     /// A point-in-time snapshot of an option chain for a single series.
     #[new]

@@ -42,10 +42,10 @@ thread_local! {
 // SplitMix64 PRNG (Steele, Lea, Flood 2014): owning the algorithm here keeps the test UUID
 // sequence stable regardless of upstream PRNG crate versions, with zero added dependencies.
 fn splitmix64(state: &mut u64) -> u64 {
-    *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    *state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
     let mut z = *state;
-    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
     z ^ (z >> 31)
 }
 
@@ -65,7 +65,7 @@ pub fn test_uuid() -> UUID4 {
         let lo = splitmix64(&mut state).to_be_bytes();
         cell.set(state);
 
-        let mut bytes = [0u8; 16];
+        let mut bytes = [0_u8; 16];
         bytes[..8].copy_from_slice(&hi);
         bytes[8..].copy_from_slice(&lo);
         UUID4::from_bytes(bytes)
@@ -115,7 +115,6 @@ pub fn calculate_commission(
         .calculate_notional_value(last_qty, last_px, use_quote_for_inverse)
         .as_f64();
     let commission = notional * fee_rate.to_f64().unwrap();
-
     if instrument.is_inverse() && !use_quote_for_inverse.unwrap_or(false) {
         Money::new(commission, instrument.base_currency().unwrap())
     } else {
@@ -189,16 +188,19 @@ pub fn stub_order_book_mbp(
             price_increment.mul_add(-(i as f64), top_bid_price),
             price_precision,
         );
+
         let size = Quantity::new(
             size_increment.mul_add(i as f64, top_bid_size),
             size_precision,
         );
+
         let order = BookOrder::new(
             OrderSide::Buy,
             price,
             size,
             0, // order_id not applicable for MBP (market by price) books
         );
+
         book.add(order, 0, 1, 2.into());
     }
 
@@ -208,16 +210,19 @@ pub fn stub_order_book_mbp(
             price_increment.mul_add(i as f64, top_ask_price),
             price_precision,
         );
+
         let size = Quantity::new(
             size_increment.mul_add(i as f64, top_ask_size),
             size_precision,
         );
+
         let order = BookOrder::new(
             OrderSide::Sell,
             price,
             size,
             0, // order_id not applicable for MBP (market by price) books
         );
+
         book.add(order, 0, 1, 2.into());
     }
 

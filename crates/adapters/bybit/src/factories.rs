@@ -54,7 +54,7 @@ impl ClientConfig for BybitExecutionClientConfig {
 }
 
 /// Factory for creating Bybit data clients.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(module = "nautilus_trader.adapters.bybit", from_py_object)
@@ -112,7 +112,7 @@ impl DataClientFactory for BybitDataClientFactory {
 }
 
 /// Factory for creating Bybit execution clients.
-#[derive(Debug, Default, Clone)]
+#[derive(Clone, Debug, Default)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(module = "nautilus_trader.adapters.bybit", from_py_object)

@@ -24,8 +24,8 @@ use crate::{
     types::Price,
 };
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl SyntheticInstrument {
     /// Represents a synthetic instrument with prices derived from component instruments using a
     /// formula.
@@ -156,11 +156,13 @@ impl SyntheticInstrument {
         inputs: &Bound<'_, PyDict>,
     ) -> PyResult<Price> {
         let mut map: HashMap<String, f64> = HashMap::new();
+
         for (key, value) in inputs.iter() {
             let k: String = key.extract()?;
             let v: f64 = value.extract()?;
             map.insert(k, v);
         }
+
         self.calculate_from_map(&map).map_err(to_pyvalue_err)
     }
 }

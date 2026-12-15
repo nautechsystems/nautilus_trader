@@ -36,14 +36,14 @@ use crate::{factories::OrderFactory, python::clock::PyClock};
 
 /// Wrapper providing shared access to [`OrderFactory`] from Python.
 #[allow(non_camel_case_types)]
+#[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.common")]
 #[pyo3::pyclass(
     module = "nautilus_trader.common",
     name = "OrderFactory",
     unsendable,
     from_py_object
 )]
-#[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.common")]
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct PyOrderFactory(Rc<RefCell<OrderFactory>>);
 
 impl PyOrderFactory {
@@ -60,8 +60,8 @@ impl PyOrderFactory {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 #[expect(
     clippy::too_many_arguments,
     reason = "factory methods mirror the Python order factory API"
@@ -722,7 +722,9 @@ impl PyOrderFactory {
         sl_exec_algorithm_id=None,
         sl_exec_algorithm_params=None,
         sl_tags=None,
-        sl_client_order_id=None
+        sl_client_order_id=None,
+        tp_reduce_only=true,
+        sl_reduce_only=true
     ))]
     fn py_bracket(
         &mut self,
@@ -769,6 +771,8 @@ impl PyOrderFactory {
         sl_exec_algorithm_params: Option<IndexMap<String, String>>,
         sl_tags: Option<Vec<String>>,
         sl_client_order_id: Option<ClientOrderId>,
+        tp_reduce_only: bool,
+        sl_reduce_only: bool,
     ) -> PyResult<Py<PyList>> {
         let orders = py_orders_from_factory(|| {
             self.0
@@ -803,6 +807,7 @@ impl PyOrderFactory {
                 .maybe_tp_limit_offset(tp_limit_offset)
                 .tp_time_in_force(tp_time_in_force)
                 .tp_post_only(tp_post_only)
+                .tp_reduce_only(tp_reduce_only)
                 .maybe_tp_exec_algorithm_id(tp_exec_algorithm_id)
                 .maybe_tp_exec_algorithm_params(tp_exec_algorithm_params.map(str_indexmap_to_ustr))
                 .maybe_tp_tags(tp_tags.map(strings_to_ustrs))
@@ -814,12 +819,14 @@ impl PyOrderFactory {
                 .maybe_sl_trailing_offset(sl_trailing_offset)
                 .sl_trailing_offset_type(sl_trailing_offset_type)
                 .sl_time_in_force(sl_time_in_force)
+                .sl_reduce_only(sl_reduce_only)
                 .maybe_sl_exec_algorithm_id(sl_exec_algorithm_id)
                 .maybe_sl_exec_algorithm_params(sl_exec_algorithm_params.map(str_indexmap_to_ustr))
                 .maybe_sl_tags(sl_tags.map(strings_to_ustrs))
                 .maybe_sl_client_order_id(sl_client_order_id)
                 .call()
         })?;
+
         let py_orders = orders
             .into_iter()
             .map(|order| order_any_to_pyobject(py, order))

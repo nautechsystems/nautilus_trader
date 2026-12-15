@@ -45,7 +45,7 @@ use crate::{Returns, statistic::PortfolioStatistic};
     reason = "citation contains proper nouns with intra-word capitals"
 )]
 #[repr(C)]
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(module = "nautilus_trader.analysis", from_py_object)
@@ -177,6 +177,14 @@ mod tests {
         let result = var.calculate_from_returns(&returns);
         assert!(result.is_some());
         assert!(result.unwrap().is_nan());
+    }
+
+    #[rstest]
+    fn test_single_return_preserves_value_at_risk() {
+        let var = ValueAtRisk::new(None);
+        let returns = create_returns(&[1e-17]);
+
+        assert_eq!(var.calculate_from_returns(&returns), Some(1e-17));
     }
 
     #[rstest]

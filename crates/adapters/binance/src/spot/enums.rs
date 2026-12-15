@@ -21,7 +21,7 @@ use serde::{Deserialize, Serialize};
 use crate::common::enums::BinanceTimeInForce;
 
 /// Spot order type enumeration.
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum BinanceSpotOrderType {
     /// Limit order.
@@ -44,7 +44,7 @@ pub enum BinanceSpotOrderType {
 }
 
 /// Spot order response type.
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum BinanceOrderResponseType {
     /// Acknowledge only (fastest).
@@ -57,7 +57,7 @@ pub enum BinanceOrderResponseType {
 }
 
 /// Cancel/replace mode for order modification.
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum BinanceCancelReplaceMode {
     /// Stop if cancel fails.
@@ -73,7 +73,7 @@ pub enum BinanceCancelReplaceMode {
 /// camelCase throughout; this enum is kept separate from
 /// [`crate::common::enums::BinanceWsEventType`], which mixes camelCase
 /// market-data events with `SCREAMING_SNAKE_CASE` Futures user-data events.
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum BinanceSpotUserDataEventType {
     /// Order execution report (`executionReport`).

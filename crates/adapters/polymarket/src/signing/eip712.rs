@@ -16,15 +16,16 @@
 //! EIP-712 order signing for the Polymarket CTF Exchange.
 //!
 //! Orders on Polymarket are signed typed structured data (EIP-712) against the
-//! CTF Exchange contract on Polygon. Two exchange contracts exist:
+//! exchange contract selected by the market protocol on Polygon. CTF markets use:
 //! - [`CTF_EXCHANGE`]: Standard binary markets.
 //! - [`NEG_RISK_CTF_EXCHANGE`]: Negative-risk (multi-outcome) markets.
 //!
-//! Both share the same EIP-712 domain name and version; only the
-//! `verifyingContract` differs.
+//! CTF exchanges share domain version `2`. Protocol V2 markets use [`EXCHANGE_V3`] and domain
+//! version `3`, irrespective of `neg_risk`. [`OrderSigningContext`] binds this selection for
+//! ordinary signatures, Deposit Wallet signatures, allowance requests, and order IDs.
 //!
-//! This module also owns the CLOB V2 contract identities and ordered on-chain
-//! approval plan ([`approval_plan`]) used by the set-allowances binary.
+//! This module owns Polygon contract identities and the CTF and V2 approval plans
+//! ([`approval_plan`], [`approval_plan_v2`]) used by the set-allowances binary.
 
 use std::str::FromStr;
 
@@ -39,12 +40,15 @@ use rust_decimal::Decimal;
 
 use crate::{
     common::{
+        consts::MARKET_VERSION_V2,
         credential::EvmPrivateKey,
         enums::{PolymarketOrderSide, PolymarketSignatureType, PolymarketSignerType},
+        parse::validate_data_market_version,
     },
     http::{
         error::{Error, Result},
         models::PolymarketOrder,
+        query::AssetType,
     },
 };
 
@@ -58,6 +62,15 @@ pub const CTF_EXCHANGE: Address = address!("0xE111180000d2663C0091e4f400237545B8
 
 /// Neg Risk CTF Exchange contract address on Polygon mainnet (CLOB V2).
 pub const NEG_RISK_CTF_EXCHANGE: Address = address!("0xe2222d279d744050d28e00520010520000310F59");
+
+/// Protocol V2 exchange contract on Polygon mainnet.
+pub const EXCHANGE_V3: Address = address!("0xe3333700cA9d93003F00f0F71f8515005F6c00Aa");
+
+/// Protocol V2 position ledger on Polygon mainnet.
+pub const POSITION_MANAGER: Address = address!("0x006F54F7f9A22e0000CC2AB60031000000ae9fEF");
+
+/// Protocol V2 position-operation Router proxy on Polygon mainnet.
+pub const ROUTER: Address = address!("0x12121212006e4CD160D18e3f00711DA5c3372600");
 
 /// Standard CTF collateral adapter address on Polygon mainnet.
 pub const CTF_COLLATERAL_ADAPTER: Address = address!("0xAdA100Db00Ca00073811820692005400218FcE1f");
@@ -76,7 +89,7 @@ pub const POLYMARKET_COLLATERAL_TOKEN: Address =
 /// Conditional Tokens Framework contract address on Polygon mainnet.
 pub const CONDITIONAL_TOKENS: Address = address!("0x4D97DCd97eC945f40cF65F87097ACe5EA0476045");
 
-/// Complete spender set requiring collateral approval for Polymarket CLOB V2 orders.
+/// CTF-market spender set requiring pUSD collateral approval.
 pub const COLLATERAL_APPROVAL_TARGETS: &[Address] = &[
     CTF_EXCHANGE,
     NEG_RISK_CTF_EXCHANGE,
@@ -84,7 +97,7 @@ pub const COLLATERAL_APPROVAL_TARGETS: &[Address] = &[
 ];
 
 /// One transaction in the Polymarket approval plan.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PolymarketApproval {
     /// Approves a contract to spend pUSD collateral.
     Collateral {
@@ -95,18 +108,18 @@ pub enum PolymarketApproval {
         /// Collateral allowance amount.
         amount: U256,
     },
-    /// Enables a contract as an operator for conditional tokens.
+    /// Enables a contract as an operator for a position ledger.
     ConditionalTokens {
-        /// Conditional Tokens contract receiving the operator call.
+        /// Position ledger receiving the operator call.
         contract: Address,
-        /// Contract receiving conditional-token operator authority.
+        /// Contract receiving position-ledger operator authority.
         operator: Address,
         /// Whether operator authority is enabled.
         approved: bool,
     },
 }
 
-/// Returns the ordered approval plan for Polymarket CLOB V2.
+/// Returns the ordered approval plan for CTF (`v1`) markets.
 pub fn approval_plan() -> impl Iterator<Item = PolymarketApproval> {
     COLLATERAL_APPROVAL_TARGETS
         .iter()
@@ -127,8 +140,29 @@ pub fn approval_plan() -> impl Iterator<Item = PolymarketApproval> {
         })
 }
 
+/// Returns the V2 trading approvals for an explicit pUSD limit in six-decimal base units.
+///
+/// The asset holder submits these calls. The collateral limit must cover BUY spend plus fees.
+/// This plan grants neither Router nor `AutoRedeemer` permission.
+#[must_use]
+pub fn approval_plan_v2(collateral_allowance: U256) -> [PolymarketApproval; 2] {
+    [
+        PolymarketApproval::Collateral {
+            contract: POLYMARKET_COLLATERAL_TOKEN,
+            spender: EXCHANGE_V3,
+            amount: collateral_allowance,
+        },
+        PolymarketApproval::ConditionalTokens {
+            contract: POSITION_MANAGER,
+            operator: EXCHANGE_V3,
+            approved: true,
+        },
+    ]
+}
+
 const DOMAIN_NAME: &str = "Polymarket CTF Exchange";
 const DOMAIN_VERSION: &str = "2";
+const DOMAIN_VERSION_V3: &str = "3";
 const POLYGON_CHAIN_ID: u64 = 137;
 const ORDER_TYPE_STRING: &str = concat!(
     "Order(uint256 salt,address maker,address signer,uint256 tokenId,",
@@ -146,6 +180,49 @@ const DOMAIN_TYPE_STRING: &str =
     "EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)";
 const DEPOSIT_WALLET_DOMAIN_NAME: &str = "DepositWallet";
 const DEPOSIT_WALLET_DOMAIN_VERSION: &str = "1";
+
+/// Validated exchange and EIP-712 domain for a market's orders and order IDs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OrderSigningContext {
+    contract: Address,
+    version: &'static str,
+}
+
+impl OrderSigningContext {
+    /// Selects the exchange from explicit `v1` or `v2` market metadata.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if market metadata is missing or unsupported.
+    pub fn new(market_version: Option<&str>, neg_risk: bool) -> anyhow::Result<Self> {
+        let version = validate_data_market_version(market_version)?;
+        Ok(if version == MARKET_VERSION_V2 {
+            Self {
+                contract: EXCHANGE_V3,
+                version: DOMAIN_VERSION_V3,
+            }
+        } else {
+            Self::ctf(neg_risk)
+        })
+    }
+
+    /// Returns the position ledger's exact CLOB balance/allowance asset type.
+    #[must_use]
+    pub fn position_asset_type(self) -> AssetType {
+        if self.contract == EXCHANGE_V3 {
+            AssetType::ConditionalV2
+        } else {
+            AssetType::Conditional
+        }
+    }
+
+    pub(crate) const fn ctf(neg_risk: bool) -> Self {
+        Self {
+            contract: exchange_contract(neg_risk),
+            version: DOMAIN_VERSION,
+        }
+    }
+}
 
 // EIP-712 ClobAuth struct for L1 API authentication.
 //
@@ -234,8 +311,8 @@ impl OrderSigner {
 
     /// Signs a [`PolymarketOrder`] and returns the hex-encoded ECDSA signature.
     ///
-    /// The `neg_risk` flag selects which exchange contract to use as the
-    /// EIP-712 `verifyingContract`.
+    /// This CTF-only method uses domain version `2`; `neg_risk` selects the CTF exchange.
+    /// Use [`Self::sign_order_with_context`] for a Protocol V2 market.
     ///
     /// # Errors
     ///
@@ -243,6 +320,19 @@ impl OrderSigner {
     /// signer's address, or if a `POLY_1271` order does not use the deposit
     /// wallet for both `maker` and `signer`.
     pub fn sign_order(&self, order: &PolymarketOrder, neg_risk: bool) -> Result<String> {
+        self.sign_order_with_context(order, OrderSigningContext::ctf(neg_risk))
+    }
+
+    /// Signs an order with the validated market's exchange and domain.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if signer validation or signing fails; see [`Self::sign_order`].
+    pub fn sign_order_with_context(
+        &self,
+        order: &PolymarketOrder,
+        context: OrderSigningContext,
+    ) -> Result<String> {
         if self.signer_type == PolymarketSignerType::Session
             && order.signature_type != PolymarketSignatureType::Poly1271
         {
@@ -267,27 +357,25 @@ impl OrderSigner {
         }
 
         let eip712_order = build_eip712_order(order)?;
-        let contract = exchange_contract(neg_risk);
-
         if order.signature_type == PolymarketSignatureType::Poly1271 {
-            return self.sign_poly_1271_order(&eip712_order, contract);
+            return self.sign_poly_1271_order(&eip712_order, context);
         }
 
         let domain = eip712_domain! {
             name: DOMAIN_NAME,
-            version: DOMAIN_VERSION,
+            version: context.version,
             chain_id: POLYGON_CHAIN_ID,
-            verifying_contract: contract,
+            verifying_contract: context.contract,
         };
 
         let signing_hash = eip712_order.eip712_signing_hash(&domain);
         self.sign_hash(&signing_hash.0)
     }
 
-    fn sign_poly_1271_order(&self, order: &Order, contract: Address) -> Result<String> {
+    fn sign_poly_1271_order(&self, order: &Order, context: OrderSigningContext) -> Result<String> {
         let contents_hash = poly_1271_contents_hash(order);
         let wallet_struct_hash = poly_1271_wallet_struct_hash(contents_hash, order.signer);
-        let app_domain_separator = ctf_exchange_domain_separator(contract);
+        let app_domain_separator = exchange_domain_separator(context);
         let signing_hash = typed_data_hash(app_domain_separator, wallet_struct_hash);
         let signature = self.sign_hash_b256(&signing_hash)?;
 
@@ -385,17 +473,24 @@ pub struct DepositWalletCall {
 
 /// Computes the EIP-712 signing hash used by Polymarket as the order ID.
 ///
-/// The `neg_risk` flag selects which exchange contract to use as the
-/// EIP-712 `verifyingContract`.
+/// This CTF-only function uses domain version `2`; `neg_risk` selects the CTF exchange.
+/// Use [`order_hash_with_context`] for a Protocol V2 market.
 pub fn order_hash(order: &PolymarketOrder, neg_risk: bool) -> Result<B256> {
+    order_hash_with_context(order, OrderSigningContext::ctf(neg_risk))
+}
+
+/// Computes the order ID with the same validated context used for signing.
+pub fn order_hash_with_context(
+    order: &PolymarketOrder,
+    context: OrderSigningContext,
+) -> Result<B256> {
     let eip712_order = build_eip712_order(order)?;
-    let contract = exchange_contract(neg_risk);
 
     let domain = eip712_domain! {
         name: DOMAIN_NAME,
-        version: DOMAIN_VERSION,
+        version: context.version,
         chain_id: POLYGON_CHAIN_ID,
-        verifying_contract: contract,
+        verifying_contract: context.contract,
     };
 
     Ok(eip712_order.eip712_signing_hash(&domain))
@@ -425,10 +520,6 @@ fn domain_name_hash() -> B256 {
     keccak256(DOMAIN_NAME.as_bytes())
 }
 
-fn domain_version_hash() -> B256 {
-    keccak256(DOMAIN_VERSION.as_bytes())
-}
-
 fn deposit_wallet_name_hash() -> B256 {
     keccak256(DEPOSIT_WALLET_DOMAIN_NAME.as_bytes())
 }
@@ -452,6 +543,7 @@ fn poly_1271_contents_hash(order: &Order) -> B256 {
         order.metadata,
         order.builder,
     );
+
     keccak256(tuple.abi_encode())
 }
 
@@ -465,17 +557,19 @@ fn poly_1271_wallet_struct_hash(contents_hash: B256, deposit_wallet: Address) ->
         deposit_wallet,
         FixedBytes::<32>::ZERO,
     );
+
     keccak256(tuple.abi_encode())
 }
 
-fn ctf_exchange_domain_separator(contract: Address) -> B256 {
+fn exchange_domain_separator(context: OrderSigningContext) -> B256 {
     let tuple = (
         domain_type_hash(),
         domain_name_hash(),
-        domain_version_hash(),
+        keccak256(context.version.as_bytes()),
         U256::from(POLYGON_CHAIN_ID),
-        contract,
+        context.contract,
     );
+
     keccak256(tuple.abi_encode())
 }
 
@@ -488,7 +582,7 @@ fn typed_data_hash(domain_separator: B256, struct_hash: B256) -> B256 {
     keccak256(bytes)
 }
 
-/// Signs a ClobAuth EIP-712 message for L1 API authentication.
+/// Signs a `ClobAuth` EIP-712 message for L1 API authentication.
 ///
 /// Used to create or derive API credentials via the CLOB `/auth/api-key`
 /// and `/auth/derive-api-key` endpoints.
@@ -528,7 +622,7 @@ pub fn sign_clob_auth(
 
     let r = signature.r();
     let s = signature.s();
-    let v = if signature.v() { 28u8 } else { 27u8 };
+    let v = if signature.v() { 28_u8 } else { 27_u8 };
 
     Ok((
         format!("{address:#x}"),
@@ -569,10 +663,12 @@ fn decimal_to_u256(d: Decimal, field: &str) -> Result<U256> {
     if normalized.scale() != 0 {
         return Err(Error::bad_request(format!("{field} must be an integer")));
     }
+
     let mantissa = normalized.mantissa();
     if mantissa < 0 {
         return Err(Error::bad_request(format!("{field} must be non-negative")));
     }
+
     Ok(U256::from(mantissa as u128))
 }
 
@@ -606,7 +702,7 @@ mod tests {
 
     fn test_order() -> PolymarketOrder {
         PolymarketOrder {
-            salt: 123456789,
+            salt: 123_456_789,
             maker: "0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266".to_string(),
             signer: "0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266".to_string(),
             token_id: Ustr::from(
@@ -730,8 +826,8 @@ mod tests {
         let sig = signer
             .sign_deposit_wallet_batch(
                 deposit_wallet,
-                U256::from(7u64),
-                U256::from(1_714_000_000u64),
+                U256::from(7_u64),
+                U256::from(1_714_000_000_u64),
                 &calls,
             )
             .unwrap();
@@ -741,8 +837,8 @@ mod tests {
 
         let batch = Batch {
             wallet: deposit_wallet,
-            nonce: U256::from(7u64),
-            deadline: U256::from(1_714_000_000u64),
+            nonce: U256::from(7_u64),
+            deadline: U256::from(1_714_000_000_u64),
             calls: vec![Call {
                 target: CTF_COLLATERAL_ADAPTER,
                 value: U256::ZERO,
@@ -770,8 +866,8 @@ mod tests {
         let err = signer
             .sign_deposit_wallet_batch(
                 address!("0x1111111111111111111111111111111111111111"),
-                U256::from(1u64),
-                U256::from(1_714_000_000u64),
+                U256::from(1_u64),
+                U256::from(1_714_000_000_u64),
                 &[],
             )
             .unwrap_err();
@@ -818,16 +914,16 @@ mod tests {
         let order = test_order();
         let eip712 = build_eip712_order(&order).unwrap();
 
-        assert_eq!(eip712.salt, U256::from(123456789u64));
+        assert_eq!(eip712.salt, U256::from(123_456_789_u64));
         assert_eq!(
             eip712.maker,
             Address::from_str("0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266").unwrap()
         );
-        assert_eq!(eip712.makerAmount, U256::from(100000000u128));
-        assert_eq!(eip712.takerAmount, U256::from(50000000u128));
+        assert_eq!(eip712.makerAmount, U256::from(100_000_000_u128));
+        assert_eq!(eip712.takerAmount, U256::from(50_000_000_u128));
         assert_eq!(eip712.side, 0); // BUY
         assert_eq!(eip712.signatureType, 0); // EOA
-        assert_eq!(eip712.timestamp, U256::from(1713398400000u128));
+        assert_eq!(eip712.timestamp, U256::from(1_713_398_400_000_u128));
         assert_eq!(eip712.metadata, FixedBytes::<32>::ZERO);
         assert_eq!(eip712.builder, FixedBytes::<32>::ZERO);
     }
@@ -839,7 +935,7 @@ mod tests {
             "0x0000000000000000000000000000000000000000000000000000000000000001".to_string();
         let eip712 = build_eip712_order(&order).unwrap();
 
-        let mut expected = [0u8; 32];
+        let mut expected = [0_u8; 32];
         expected[31] = 1;
         assert_eq!(eip712.builder, FixedBytes::<32>::from(expected));
     }
@@ -847,7 +943,7 @@ mod tests {
     #[rstest]
     fn test_decimal_to_u256_integer() {
         let result = decimal_to_u256(dec!(100000000), "test").unwrap();
-        assert_eq!(result, U256::from(100000000u128));
+        assert_eq!(result, U256::from(100_000_000_u128));
     }
 
     #[rstest]
@@ -1043,7 +1139,7 @@ mod tests {
     #[rstest]
     #[case::buy_standard_eoa(
         parity_order(
-            123456789,
+            123_456_789,
             PolymarketOrderSide::Buy,
             PolymarketSignatureType::Eoa,
             dec!(100000000),
@@ -1057,7 +1153,7 @@ mod tests {
     )]
     #[case::sell_neg_risk_eoa(
         parity_order(
-            987654321,
+            987_654_321,
             PolymarketOrderSide::Sell,
             PolymarketSignatureType::Eoa,
             dec!(50000000),
@@ -1261,5 +1357,84 @@ mod tests {
                 vector.signature_chunks.concat()
             );
         }
+    }
+
+    #[rstest]
+    fn test_protocol_signatures_and_order_ids_match_official_sdk() {
+        #[derive(serde::Deserialize)]
+        struct Fixture {
+            private_key: String,
+            vectors: Vec<Vector>,
+        }
+
+        #[derive(serde::Deserialize)]
+        struct Vector {
+            market_version: String,
+            neg_risk: bool,
+            signer_type: String,
+            exchange: Address,
+            domain_version: String,
+            order: PolymarketOrder,
+            order_hash: B256,
+            signature_chunks: Vec<String>,
+        }
+        let fixture: Fixture =
+            serde_json::from_str(include_str!("../../test_data/protocol_signatures.json")).unwrap();
+        let key = EvmPrivateKey::new(&fixture.private_key).unwrap();
+        assert_eq!(fixture.vectors.len(), 20);
+
+        for vector in fixture.vectors {
+            let context =
+                OrderSigningContext::new(Some(&vector.market_version), vector.neg_risk).unwrap();
+            let role = if vector.signer_type == "SESSION_KEY" {
+                PolymarketSignerType::Session
+            } else {
+                PolymarketSignerType::Owner
+            };
+
+            let signer = OrderSigner::new(&key).unwrap().with_signer_type(role);
+            assert_eq!(context.contract, vector.exchange);
+            assert_eq!(context.version, vector.domain_version);
+            assert_eq!(
+                order_hash_with_context(&vector.order, context).unwrap(),
+                vector.order_hash
+            );
+            assert_eq!(
+                signer
+                    .sign_order_with_context(&vector.order, context)
+                    .unwrap(),
+                vector.signature_chunks.concat()
+            );
+        }
+    }
+
+    #[rstest]
+    #[case(None)]
+    #[case(Some(""))]
+    #[case(Some("V2"))]
+    #[case(Some("2"))]
+    #[case(Some("v3"))]
+    fn test_signing_context_refuses_invalid_protocol(#[case] version: Option<&str>) {
+        assert!(OrderSigningContext::new(version, false).is_err());
+    }
+
+    #[rstest]
+    fn test_v2_approval_plan_uses_explicit_limit_and_position_manager() {
+        let amount = U256::from(12_345_678_u64);
+        assert_eq!(
+            approval_plan_v2(amount),
+            [
+                PolymarketApproval::Collateral {
+                    contract: POLYMARKET_COLLATERAL_TOKEN,
+                    spender: EXCHANGE_V3,
+                    amount
+                },
+                PolymarketApproval::ConditionalTokens {
+                    contract: POSITION_MANAGER,
+                    operator: EXCHANGE_V3,
+                    approved: true
+                },
+            ]
+        );
     }
 }

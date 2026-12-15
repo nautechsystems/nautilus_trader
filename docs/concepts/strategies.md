@@ -36,7 +36,7 @@ simulation may not reproduce. See
 
 See the [`Strategy` API Reference](/docs/python-api-latest/trading.html) for all available methods.
 
-:::info Rust implementation
+:::info[Rust implementation]
 Rust strategy authors implement the `DataActor` callbacks they need and use `nautilus_strategy!` to generate
 the `Strategy` implementation. They then call facade methods such as `clock()`, `cache()`, `order()`, and
 `portfolio()` on `self`.
@@ -83,6 +83,10 @@ Subscribed data, order, and position handlers dispatch only while the strategy i
 Messages that arrive in any other state are logged but not passed to your handlers. Request
 responses are not gated this way: an `on_historical_*` handler still runs if its response lands
 after the strategy stops.
+
+During a backtest or live run, the system queues handler calls and delivers them in publication
+order at boundary points. A handler can therefore read cache state that is newer than its event.
+See [Callback Queueing](callback_queueing.md).
 
 #### Stateful actions
 
@@ -172,6 +176,7 @@ from typing import Any
 
 from nautilus_trader.model import OrderAccepted
 from nautilus_trader.model import OrderCanceled
+from nautilus_trader.model import OrderCancelDenied
 from nautilus_trader.model import OrderCancelRejected
 from nautilus_trader.model import OrderDenied
 from nautilus_trader.model import OrderEmulated
@@ -179,6 +184,7 @@ from nautilus_trader.model import OrderExpired
 from nautilus_trader.model import OrderFilled
 from nautilus_trader.model import OrderFillVoided
 from nautilus_trader.model import OrderInitialized
+from nautilus_trader.model import OrderModifyDenied
 from nautilus_trader.model import OrderModifyRejected
 from nautilus_trader.model import OrderPendingCancel
 from nautilus_trader.model import OrderPendingUpdate
@@ -200,6 +206,8 @@ def on_order_expired(self, event: OrderExpired) -> None:
 def on_order_triggered(self, event: OrderTriggered) -> None:
 def on_order_pending_update(self, event: OrderPendingUpdate) -> None:
 def on_order_pending_cancel(self, event: OrderPendingCancel) -> None:
+def on_order_modify_denied(self, event: OrderModifyDenied) -> None:
+def on_order_cancel_denied(self, event: OrderCancelDenied) -> None:
 def on_order_modify_rejected(self, event: OrderModifyRejected) -> None:
 def on_order_cancel_rejected(self, event: OrderCancelRejected) -> None:
 def on_order_updated(self, event: OrderUpdated) -> None:
@@ -380,7 +388,7 @@ In live trading, `set_timer_zoned()` fires the next pending occurrence immediate
 scheduled timestamp, then resumes at the first deadline after now. Virtual clocks emit each due occurrence
 during advancement. Event timestamps stay UTC UNIX nanoseconds.
 
-:::info Rust implementation
+:::info[Rust implementation]
 Use `ClockApi::set_timer_zoned()` in Rust strategies. With a raw `Clock`, pass
 `Arc::new(CalendarSchedule::new(&start_time, span)?)` to `set_timer_schedule()`. The schedule implements
 `TimerSchedule` and supplies UTC deadlines. Clocks and timers own delivery and cancellation.
@@ -720,7 +728,8 @@ is already in progress.
 The market exit process:
 
 1. Calls `on_market_exit()`.
-2. Cancels all open and in-flight orders for the strategy.
+2. Cancels all open, in-flight, emulated, and active-local orders for the strategy, including initialized and
+   released orders.
 3. Closes all open positions with market orders tagged `MARKET_EXIT`.
 1. Periodically checks (at `market_exit_interval_ms`) until all orders resolve and positions close. When the
    number of working orders is zero, it re-submits a closing order for any position still open.
@@ -969,14 +978,17 @@ order if it is not already *closed*.
 On start, the strategy also reinstates alerts for its open GTD orders held in the cache, and cancels
 any whose expiry has already passed.
 
-When a cancel request is rejected, a running strategy preserves existing alerts. For an open or inflight GTD
-order with a missing expiry alert:
+When a cancel request is rejected or denied, a running strategy preserves existing alerts. If another
+cancel command remains pending, it takes no timer action. For an open or inflight GTD order with a
+missing expiry alert:
 
-- If expiry has already passed, it immediately retries the cancel.
-- Otherwise, it restores the expiry alert.
+- After `OrderCancelDenied`, if expiry has passed, it logs a warning and leaves the order open without retrying.
+- After `OrderCancelRejected`, if expiry has passed, it immediately retries the cancel.
+- If expiry has not passed, it restores the expiry alert.
 
-This runs before `on_order_cancel_rejected`, so an immediate retry can return the order to `PENDING_CANCEL`
-before the callback runs. A stopped strategy does not restore alerts or retry cancels on rejection.
+This runs before `on_order_cancel_rejected` or `on_order_cancel_denied`. An immediate retry can return
+the order to `PENDING_CANCEL` before the rejected callback runs. A stopped strategy does not restore
+alerts or retry cancels on rejection or denial.
 
 Some venues (such as Binance Futures) support the GTD time in force, so to avoid conflicts when using
 `manage_gtd_expiry` you should set `use_gtd=False` for your execution client config.
@@ -1017,7 +1029,7 @@ strategy ID is already registered. Two different strategy IDs that share an orde
 `RuntimeError` that reports the tag conflict.
 :::
 
-:::info Rust implementation
+:::info[Rust implementation]
 Rust treats `StrategyConfig` as immutable construction input. The runtime
 `StrategyId` carries the order ID tag, matching the Python behavior. This keeps
 actor registration, client order ID generation, order list ID generation, and

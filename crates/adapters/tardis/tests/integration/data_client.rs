@@ -135,7 +135,7 @@ fn test_factory_create_wrong_config_type_errors() {
     assert!(err.to_string().contains("Invalid config type"));
 }
 
-/// Tests the SIGINT shutdown sequence: stop() then disconnect() must
+/// Tests the SIGINT shutdown sequence: `stop()` then `disconnect()` must
 /// complete promptly even when called on an already-disconnected client.
 #[rstest]
 #[tokio::test]

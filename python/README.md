@@ -45,7 +45,7 @@ make pytest       # Run Python tests
 ### Prerequisites
 
 - Rust toolchain (via `rustup`)
-- Python 3.13-3.14
+- Python 3.13-3.15
 - `patchelf` (Linux only) for setting rpath on the compiled extension
 
 ### Quick start
@@ -58,6 +58,9 @@ make build-debug
 
 This compiles the Rust extension and installs it into the project environment (`python/.venv`). Run
 it again after Rust changes.
+
+To select a Python version or install documentation dependencies, see
+[environment setup](../docs/developer_guide/environment_setup.md#1-install-dependencies).
 
 ## How it works
 
@@ -96,10 +99,10 @@ uv pip install --pre --index-url=https://packages.nautechsystems.io/simple/ naut
 
 | Platform           | Python    | Develop | Nightly |
 | :----------------- | :-------- | :------ | :------ |
-| `Linux (x86_64)`   | 3.13-3.14 | ✓       | ✓       |
-| `Linux (ARM64)`    | 3.13-3.14 | -       | ✓       |
-| `macOS (ARM64)`    | 3.13-3.14 | -       | ✓       |
-| `Windows (x86_64)` | 3.13-3.14 | -       | ✓       |
+| `Linux (x86_64)`   | 3.13-3.15 | ✓       | ✓       |
+| `Linux (ARM64)`    | 3.13-3.15 | -       | ✓       |
+| `macOS (ARM64)`    | 3.13-3.15 | -       | ✓       |
+| `Windows (x86_64)` | 3.13-3.15 | -       | ✓       |
 
 The nightly merge builds and tests wheels on every listed platform.
 
@@ -128,9 +131,8 @@ Importable test fixtures (actors, strategies, algorithms) live in `tests/unit/co
 
 ## Type stubs
 
-Type stubs (`.pyi` files) are auto-generated using
-[`pyo3-stub-gen`](https://github.com/Jij-Inc/pyo3-stub-gen). To regenerate after modifying
-Rust bindings:
+[`nautilus-pyo3-stubgen`](../crates/pyo3-stubgen/README.md) generates type stubs (`.pyi` files).
+To regenerate them after modifying Rust bindings, run:
 
 ```bash
 make py-stubs

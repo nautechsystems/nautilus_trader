@@ -111,7 +111,7 @@ use crate::{
 };
 
 /// Identifies a dYdX channel for per-channel capacity accounting in the pool.
-#[derive(Copy, Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 #[repr(u8)]
 enum ChannelKind {
     Trades = 0,
@@ -540,7 +540,7 @@ impl DydxWebSocketClient {
         self.instrument_cache.len()
     }
 
-    /// Retrieves an instrument from the cache by InstrumentId.
+    /// Retrieves an instrument from the cache by `InstrumentId`.
     ///
     /// Returns `None` if the instrument is not found.
     #[must_use]

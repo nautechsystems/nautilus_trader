@@ -26,16 +26,14 @@ use std::hint::black_box;
 
 use criterion::{criterion_group, criterion_main, Criterion};
 
-// -----------------------------------------------------------------------------
 // Replace `my_function` and set-up code with your real workload.
-// -----------------------------------------------------------------------------
 
 fn my_function(input: &[u8]) -> usize {
     input.iter().map(|b| *b as usize).sum()
 }
 
 fn prepare_data() -> Vec<u8> {
-    (0u8..=255).collect()
+    (0_u8..=255).collect()
 }
 
 fn bench_my_function(c: &mut Criterion) {

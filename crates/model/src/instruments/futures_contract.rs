@@ -262,6 +262,7 @@ impl Instrument for FuturesContract {
     fn instrument_class(&self) -> InstrumentClass {
         InstrumentClass::Future
     }
+
     fn underlying(&self) -> Option<Ustr> {
         Some(self.underlying)
     }

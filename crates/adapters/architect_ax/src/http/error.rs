@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 /// Build error for query parameter validation.
-#[derive(Debug, Clone, Error)]
+#[derive(Clone, Debug, Error)]
 pub enum AxBuildError {
     /// Missing required symbol.
     #[error("Missing required symbol")]
@@ -40,7 +40,7 @@ pub enum AxBuildError {
 ///
 /// Note: The exact error response format will be updated as we learn more about
 /// the AX Exchange API error structure.
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AxErrorResponse {
     /// Error code or type.
     #[serde(default)]
@@ -54,7 +54,7 @@ pub struct AxErrorResponse {
 }
 
 /// A typed error enumeration for the Ax HTTP client.
-#[derive(Debug, Clone, Error)]
+#[derive(Clone, Debug, Error)]
 pub enum AxHttpError {
     /// Error variant when credentials are missing but the request is authenticated.
     #[error("Missing credentials for authenticated request")]

@@ -24,8 +24,8 @@ use crate::{
     identifiers::{ClientOrderId, InstrumentId, StrategyId, TraderId},
 };
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl OrderEmulated {
     /// Represents an event where an order has become emulated by the Nautilus system.
     #[new]
@@ -134,6 +134,7 @@ impl OrderEmulated {
             Some(causation_id) => dict.set_item("causation_id", causation_id.to_string())?,
             None => dict.set_item("causation_id", py.None())?,
         }
+
         Ok(dict.into())
     }
 }

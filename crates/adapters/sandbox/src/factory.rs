@@ -36,7 +36,7 @@ impl ClientConfig for SandboxExecutionClientConfig {
 }
 
 /// Factory for creating sandbox execution clients.
-#[derive(Debug, Default, Clone)]
+#[derive(Clone, Debug, Default)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(
@@ -96,7 +96,7 @@ impl SimulatedExecutionClientFactory for SandboxExecutionClientFactory {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 struct ConfiguredSandboxExecutionClientFactory {
     fee_model_factory: Option<fn() -> FeeModelHandle>,
 }

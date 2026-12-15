@@ -46,7 +46,7 @@ use crate::{
 };
 
 /// Price/quantity level in an order book.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct BinancePriceLevel {
     /// Price mantissa (multiply by 10^exponent to get actual price).
     pub price_mantissa: i64,
@@ -55,7 +55,7 @@ pub struct BinancePriceLevel {
 }
 
 /// Binance order book depth response.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct BinanceDepth {
     /// Last update ID for this depth snapshot.
     pub last_update_id: i64,
@@ -70,7 +70,7 @@ pub struct BinanceDepth {
 }
 
 /// A single trade from Binance.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct BinanceTrade {
     /// Trade ID.
     pub id: i64,
@@ -89,7 +89,7 @@ pub struct BinanceTrade {
 }
 
 /// Binance trades response.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct BinanceTrades {
     /// Price exponent for all trades.
     pub price_exponent: i8,
@@ -100,7 +100,7 @@ pub struct BinanceTrades {
 }
 
 /// A single aggregate trade from Binance Spot.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct BinanceAggTrade {
     /// Aggregate trade ID.
     pub id: i64,
@@ -121,7 +121,7 @@ pub struct BinanceAggTrade {
 }
 
 /// Binance Spot aggregate trades response.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct BinanceAggTrades {
     /// Price exponent for all trades.
     pub price_exponent: i8,
@@ -132,7 +132,7 @@ pub struct BinanceAggTrades {
 }
 
 /// A fill from an order execution.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct BinanceOrderFill {
     /// Fill price mantissa.
     pub price_mantissa: i64,
@@ -149,7 +149,7 @@ pub struct BinanceOrderFill {
 }
 
 /// New order response (FULL response type).
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct BinanceNewOrderResponse {
     /// Price exponent for this response.
     pub price_exponent: i8,
@@ -194,7 +194,7 @@ pub struct BinanceNewOrderResponse {
 }
 
 /// Cancel order response.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct BinanceCancelOrderResponse {
     /// Price exponent for this response.
     pub price_exponent: i8,
@@ -233,7 +233,7 @@ pub struct BinanceCancelOrderResponse {
 }
 
 /// One order identity in a canceled order list.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct BinanceCancelOrderListOrder {
     /// Trading pair symbol.
     pub symbol: String,
@@ -244,7 +244,7 @@ pub struct BinanceCancelOrderListOrder {
 }
 
 /// Cancel order-list response.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct BinanceCancelOrderListResponse {
     /// Exchange order-list ID.
     pub order_list_id: i64,
@@ -267,7 +267,7 @@ pub struct BinanceCancelOrderListResponse {
 }
 
 /// One item returned by canceling all open orders.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum BinanceCancelOpenOrdersResponse {
     /// An ordinary canceled order.
     Order(BinanceCancelOrderResponse),
@@ -276,7 +276,7 @@ pub enum BinanceCancelOpenOrdersResponse {
 }
 
 /// Query order response.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct BinanceOrderResponse {
     /// Price exponent for this response.
     pub price_exponent: i8,
@@ -327,7 +327,7 @@ pub struct BinanceOrderResponse {
 }
 
 /// Account balance for a single asset.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct BinanceBalance {
     /// Asset symbol.
     pub asset: String,
@@ -340,7 +340,7 @@ pub struct BinanceBalance {
 }
 
 /// Account information response.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct BinanceAccountInfo {
     /// Commission exponent.
     pub commission_exponent: i8,
@@ -424,7 +424,7 @@ impl BinanceAccountInfo {
 }
 
 /// Price filter from SBE response.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct BinancePriceFilterSbe {
     /// Price exponent for mantissa conversion.
     pub price_exponent: i8,
@@ -437,7 +437,7 @@ pub struct BinancePriceFilterSbe {
 }
 
 /// Lot size filter from SBE response.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct BinanceLotSizeFilterSbe {
     /// Quantity exponent for mantissa conversion.
     pub qty_exponent: i8,
@@ -450,7 +450,7 @@ pub struct BinanceLotSizeFilterSbe {
 }
 
 /// Decoded Binance Spot notional filter.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct BinanceNotionalFilter {
     /// Minimum quote-currency amount.
     pub min: Decimal,
@@ -465,7 +465,7 @@ pub struct BinanceNotionalFilter {
 }
 
 /// Symbol filters from SBE response.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct BinanceSymbolFiltersSbe {
     /// Price filter (required for trading).
     pub price_filter: Option<BinancePriceFilterSbe>,
@@ -476,7 +476,7 @@ pub struct BinanceSymbolFiltersSbe {
 }
 
 /// Symbol information from SBE exchange info response.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct BinanceSymbolSbe {
     /// Symbol name (e.g., "BTCUSDT").
     pub symbol: String,
@@ -517,21 +517,21 @@ pub struct BinanceSymbolSbe {
 }
 
 /// Exchange information from SBE response.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct BinanceExchangeInfoSbe {
     /// List of symbols.
     pub symbols: Vec<BinanceSymbolSbe>,
 }
 
 /// Exchange information returned as JSON by Binance US.
-#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, serde::Deserialize)]
 pub struct BinanceExchangeInfoJson {
     /// Symbol definitions.
     pub symbols: Vec<BinanceSymbolJson>,
 }
 
 /// Spot symbol definition returned by JSON exchange info.
-#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BinanceSymbolJson {
     /// Raw venue symbol.
@@ -551,7 +551,7 @@ pub struct BinanceSymbolJson {
 }
 
 /// Spot JSON symbol filter fields used for instrument construction.
-#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BinanceSymbolFilterJson {
     /// Venue filter type.
@@ -583,7 +583,7 @@ pub struct BinanceSymbolFilterJson {
 }
 
 /// Account-specific Spot commission response.
-#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BinanceAccountCommission {
     /// Venue symbol.
@@ -593,7 +593,7 @@ pub struct BinanceAccountCommission {
 }
 
 /// Maker and taker commission rates.
-#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, serde::Deserialize)]
 pub struct BinanceCommissionRates {
     /// Maker rate.
     pub maker: String,
@@ -602,7 +602,7 @@ pub struct BinanceCommissionRates {
 }
 
 /// Minimal JSON account response used for Binance US commission fallback.
-#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BinanceAccountRatesJson {
     /// Account-wide commission rates.
@@ -610,7 +610,7 @@ pub struct BinanceAccountRatesJson {
 }
 
 /// Account trade history entry.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct BinanceAccountTrade {
     /// Price exponent.
     pub price_exponent: i8,
@@ -647,7 +647,7 @@ pub struct BinanceAccountTrade {
 }
 
 /// Kline (candlestick) data response.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct BinanceKlines {
     /// Price exponent for all klines.
     pub price_exponent: i8,
@@ -658,7 +658,7 @@ pub struct BinanceKlines {
 }
 
 /// Listen key response for user data stream.
-#[derive(Debug, Clone, PartialEq, serde::Deserialize, Zeroize, ZeroizeOnDrop)]
+#[derive(Clone, Debug, PartialEq, serde::Deserialize, Zeroize, ZeroizeOnDrop)]
 #[serde(rename_all = "camelCase")]
 pub struct ListenKeyResponse {
     /// The listen key for WebSocket user data stream.
@@ -674,7 +674,7 @@ impl ListenKeyResponse {
 }
 
 /// 24-hour ticker statistics response.
-#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Ticker24hr {
     /// Trading pair symbol.
@@ -722,7 +722,7 @@ pub struct Ticker24hr {
 }
 
 /// Symbol price ticker response.
-#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, serde::Deserialize)]
 pub struct TickerPrice {
     /// Trading pair symbol.
     pub symbol: String,
@@ -731,7 +731,7 @@ pub struct TickerPrice {
 }
 
 /// Book ticker response (best bid/ask).
-#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BookTicker {
     /// Trading pair symbol.
@@ -747,7 +747,7 @@ pub struct BookTicker {
 }
 
 /// Average price response.
-#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, serde::Deserialize)]
 pub struct AvgPrice {
     /// Average price interval in minutes.
     pub mins: i64,
@@ -759,7 +759,7 @@ pub struct AvgPrice {
 }
 
 /// Trade fee information for a symbol.
-#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TradeFee {
     /// Trading pair symbol.
@@ -771,7 +771,7 @@ pub struct TradeFee {
 }
 
 /// Response from a new OCO order-list request.
-#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NewOcoOrderListResponse {
     /// Exchange order list ID.
@@ -793,7 +793,7 @@ pub struct NewOcoOrderListResponse {
 }
 
 /// Order summary inside an order-list response.
-#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OrderListOrder {
     /// Trading pair symbol.
@@ -807,7 +807,7 @@ pub struct OrderListOrder {
 /// Result of a single order in a batch operation.
 ///
 /// Each item in a batch response can be either a success or an error.
-#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, serde::Deserialize)]
 #[serde(untagged)]
 pub enum BatchOrderResult {
     /// Successful order placement.
@@ -817,7 +817,7 @@ pub enum BatchOrderResult {
 }
 
 /// Successful order in a batch response.
-#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BatchOrderSuccess {
     /// Trading pair symbol.
@@ -858,7 +858,7 @@ pub struct BatchOrderSuccess {
 }
 
 /// Error in a batch order response.
-#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, serde::Deserialize)]
 pub struct BatchOrderError {
     /// Error code from Binance.
     pub code: i64,
@@ -867,7 +867,7 @@ pub struct BatchOrderError {
 }
 
 /// Result of a single cancel in a batch cancel operation.
-#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, serde::Deserialize)]
 #[serde(untagged)]
 pub enum BatchCancelResult {
     /// Successful order cancellation.
@@ -877,7 +877,7 @@ pub enum BatchCancelResult {
 }
 
 /// Successful cancel in a batch response.
-#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BatchCancelSuccess {
     /// Trading pair symbol.
@@ -918,7 +918,7 @@ pub struct BatchCancelSuccess {
 }
 
 /// A single kline (candlestick) from Binance.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct BinanceKline {
     /// Kline open time in microseconds.
     pub open_time: i64,
@@ -993,7 +993,7 @@ mod tests {
         let response: AvgPrice = serde_json::from_str(&json).unwrap();
         assert_eq!(response.mins, 5);
         assert_eq!(response.price, "9.35751834");
-        assert_eq!(response.close_time, 1694061154503);
+        assert_eq!(response.close_time, 1_694_061_154_503);
     }
 
     #[rstest]

@@ -90,7 +90,6 @@ mod tests {
         let tasks = TaskHandles::default();
 
         let finished = task::spawn(async {});
-
         time::timeout(Duration::from_secs(1), async {
             while !finished.is_finished() {
                 task::yield_now().await;
@@ -100,6 +99,7 @@ mod tests {
         .expect("task should finish");
 
         tasks.push(finished);
+
         tasks.push(task::spawn(std::future::pending()));
 
         assert_eq!(tasks.len(), 1);
@@ -120,6 +120,7 @@ mod tests {
                 let _signal = signal;
                 std::future::pending::<()>().await;
             }));
+
             drop_receivers.push(drop_rx);
         }
 
@@ -149,6 +150,7 @@ mod tests {
                 let _signal = signal;
                 std::future::pending::<()>().await;
             }));
+
             drop_receivers.push(drop_rx);
         }
 
@@ -169,6 +171,7 @@ mod tests {
             }
         })
         .await;
+
         assert!(tasks.all_finished());
     }
 
@@ -177,13 +180,16 @@ mod tests {
     #[cfg_attr(all(feature = "simulation", madsim), madsim::test)]
     async fn test_take_all_extracts_handles() {
         let tasks = TaskHandles::default();
+
         tasks.push(task::spawn(std::future::pending()));
+
         tasks.push(task::spawn(std::future::pending()));
 
         let handles = tasks.take_all();
 
         assert!(tasks.is_empty());
         assert_eq!(handles.len(), 2);
+
         for handle in handles {
             handle.abort();
         }
@@ -229,6 +235,7 @@ mod tests {
             let _ = release_rx.await;
             let _ = done_tx.send(());
         }));
+
         drop(tasks);
         let _ = release_tx.send(());
 

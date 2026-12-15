@@ -1,0 +1,17 @@
+{
+  "chain_id": 304,
+  "auth_token": "1800000000:12345:5:cbcbe4d6e40dbd6edd86d12ea82181cef12e09726ef6e2695c5071d881cf52112af16aeae40ccaafe3efa87666d040b0e0e51f14c560eac6f46a0bf68d3473d6",
+  "tx_type": 15,
+  "tx_hash": "c661c3e6638ed0948e17e66aff8f73c2ee9945357abff05b0e66cbe4d660623c6f8b7aa9b6391fea",
+  "tx_info": {
+    "AccountIndex": 12345,
+    "ApiKeyIndex": 5,
+    "MarketIndex": 3,
+    "Index": 129678,
+    "ExpiredAt": 1797034383612,
+    "Nonce": 41,
+    "Sig": "BqhD/oO6SKB75CP94FXSUb1sVUw6I+69DTxulr2Ah98EMNsFLoMKsG/avH8e+RcNiTJl6xf5UPHIHCMe7NDzeA==",
+    "L2TxAttributes": null
+  },
+  "address": "0xc7cddbf948d1f78144306ac73f197482fe035c2a"
+}

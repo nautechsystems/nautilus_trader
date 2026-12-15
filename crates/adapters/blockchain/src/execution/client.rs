@@ -58,7 +58,7 @@ use nautilus_model::{
         validation::validate_address,
         wallet::{TokenBalance, WalletBalance},
     },
-    enums::{CurrencyType, LiquiditySide, OmsType, OrderSide, OrderStatus, OrderType},
+    enums::{LiquiditySide, OmsType, OrderSide, OrderStatus, OrderType},
     events::{OrderCanceled, OrderDeniedReason, OrderEventAny, OrderFilled, OrderRejected},
     identifiers::{AccountId, ClientId, ClientOrderId, InstrumentId, TradeId, Venue, VenueOrderId},
     orders::{Order, OrderAny},
@@ -117,6 +117,8 @@ use crate::{
         },
     },
 };
+
+const BLOCKCHAIN_SUPPORTED_ORDER_TYPES: &[OrderType] = &[OrderType::Market];
 
 const RECEIPT_POLL_INTERVAL: Duration = Duration::from_secs(1);
 const MAX_PAYLOAD_OPERATION_BATCH_SIZE: usize = 1_000;
@@ -234,7 +236,7 @@ impl BlockchainExecutionClient {
 
         let pending_tasks = TaskGroup::new();
 
-        Ok(Self {
+        let client = Self {
             core: core_client,
             emitter,
             wallet_balance: Arc::new(Mutex::new(wallet_balance)),
@@ -252,7 +254,62 @@ impl BlockchainExecutionClient {
             verification,
             wallet_address,
             pending_tasks,
-        })
+        };
+
+        client.register_migration_check();
+        Ok(client)
+    }
+
+    fn register_migration_check(&self) {
+        let database = self.cache.database.clone();
+        let options = self.config.postgres_cache_database_config.clone();
+        let in_flight = Arc::clone(&self.in_flight);
+        self.core.cache().register_defi_execution_check(
+            self.core.client_id,
+            self.chain.chain_id,
+            move |instrument_id| {
+                anyhow::ensure!(
+                    in_flight.lock().is_none(),
+                    "Blockchain submissions must stop before legacy instrument replacement"
+                );
+                anyhow::ensure!(
+                    database.is_some() || options.is_some(),
+                    "No authoritative execution store is configured for {instrument_id}"
+                );
+                let database = database.clone();
+                let options = options.clone();
+                let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+
+                nautilus_common::live::get_runtime().spawn(async move {
+                    let result = async {
+                        let database = match database {
+                            Some(database) => database,
+                            None => {
+                                BlockchainCacheDatabase::connect(
+                                    options.expect("execution store checked").into(),
+                                )
+                                .await?
+                            }
+                        };
+
+                        database.check_instrument_migration(instrument_id).await
+                    }
+                    .await;
+
+                    let _ = sender.send(result);
+                });
+
+                let on_runtime = tokio::runtime::Handle::try_current().is_ok_and(|handle| {
+                    handle.id() == nautilus_common::live::get_runtime().handle().id()
+                });
+
+                if on_runtime {
+                    tokio::task::block_in_place(|| receiver.recv())?
+                } else {
+                    receiver.recv()?
+                }
+            },
+        );
     }
 
     fn transaction_limits(
@@ -691,6 +748,7 @@ impl BlockchainExecutionClient {
         let executor = self.transaction_executor()?;
         let included = executor
             .transact(
+                SystemTime::now(),
                 self.weth_address,
                 amount_wei,
                 Bytes::from(calldata),
@@ -716,7 +774,7 @@ impl BlockchainExecutionClient {
         Ok(included.tx_hash)
     }
 
-    /// Approves an allowlisted SwapRouter to spend `amount` of `token` via an ERC-20
+    /// Approves an allowlisted `SwapRouter` to spend `amount` of `token` via an ERC-20
     /// `approve` transaction. Zero always revokes the allowance. For nonzero requests,
     /// `unlimited_approval` changes the target to `U256::MAX`.
     ///
@@ -774,6 +832,7 @@ impl BlockchainExecutionClient {
         let executor = self.transaction_executor()?;
         let included = executor
             .transact(
+                SystemTime::now(),
                 token,
                 U256::ZERO,
                 Bytes::from(calldata),
@@ -1093,13 +1152,7 @@ impl BlockchainExecutionClient {
                 .ok_or_else(|| anyhow::anyhow!("Restored pool {instrument_id} has no fee"))?,
         )?;
         let quote_token = pool.get_quote_token();
-        let quote_currency = Currency::new_checked(
-            &quote_token.symbol,
-            quote_token.decimals,
-            0,
-            &quote_token.name,
-            CurrencyType::Crypto,
-        )?;
+        let quote_currency = quote_token.currency()?;
         let (token_in, token_out) = swap_token_pair(
             order.order_side(),
             pool.get_base_token().address,
@@ -1157,6 +1210,7 @@ impl BlockchainExecutionClient {
             .get_active_execution_intent(self.chain.chain_id, &wallet_address)
             .await?
         else {
+            *self.in_flight.lock() = None;
             return Ok(());
         };
         anyhow::ensure!(
@@ -1170,7 +1224,7 @@ impl BlockchainExecutionClient {
             database
                 .mark_execution_intent_recoverable(intent.id)
                 .await?;
-            release_preparing_slot(&self.in_flight);
+            *self.in_flight.lock() = None;
             return Ok(());
         }
 
@@ -1563,12 +1617,11 @@ impl BlockchainExecutionClient {
         let instrument_id = order.instrument_id();
         let pool = self.resolve_pool(&instrument_id)?;
 
-        if order.order_type() != OrderType::Market {
-            anyhow::bail!(
-                "Unsupported order type {}; only Market is supported",
-                order.order_type()
-            );
-        }
+        let order_type = order.order_type();
+        anyhow::ensure!(
+            BLOCKCHAIN_SUPPORTED_ORDER_TYPES.contains(&order_type),
+            OrderDeniedReason::UnsupportedOrderType { order_type }
+        );
 
         if !matches!(order.order_side(), OrderSide::Buy | OrderSide::Sell) {
             anyhow::bail!(
@@ -1589,13 +1642,7 @@ impl BlockchainExecutionClient {
 
         let base_token = pool.get_base_token();
         let quote_token = pool.get_quote_token();
-        let quote_currency = Currency::new_checked(
-            &quote_token.symbol,
-            quote_token.decimals,
-            0,
-            &quote_token.name,
-            CurrencyType::Crypto,
-        )?;
+        let quote_currency = quote_token.currency()?;
         let (token_in, token_out) =
             swap_token_pair(order.order_side(), base_token.address, quote_token.address);
 
@@ -1761,7 +1808,7 @@ impl BlockchainExecutionClient {
 }
 
 /// Result of authenticating every persisted signed transaction in one execution database.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PayloadStorageCheck {
     /// Whether payload protection is active.
     pub protected: bool,
@@ -1797,7 +1844,7 @@ impl From<ExecutionPayloadCheck> for PayloadStorageCheck {
 }
 
 // A broadcast transaction awaiting finality, occupying the single in-flight slot.
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 struct InFlightTransaction {
     intent_id: i64,
     nonce: u64,
@@ -1805,7 +1852,7 @@ struct InFlightTransaction {
     purpose: TransactionPurpose,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 struct RecoveryTransaction {
     intent_id: i64,
     nonce: u64,
@@ -1816,10 +1863,11 @@ struct RecoveryTransaction {
 ///
 /// The slot is claimed before any preparation RPC call so the `pending` nonce read stays
 /// authoritative: a second transaction is rejected before it can sign. A claim is released
-/// only when preparation fails before signing; from persistence onward the slot is never
-/// released on failure, because the database may have committed before its acknowledgement
-/// was lost.
-#[derive(Debug, Clone, Copy)]
+/// when preparation fails before signing. From persistence onward a failure keeps the slot,
+/// because the database may have committed before its acknowledgement was lost; connect-time
+/// recovery releases it once the database shows that no active intent owns the signer and no
+/// released intent retains signed bytes.
+#[derive(Clone, Copy, Debug)]
 enum InFlightSlot {
     /// Claimed before preparation; no signed transaction exists yet.
     Preparing(TransactionPurpose),
@@ -1829,7 +1877,7 @@ enum InFlightSlot {
     AwaitingFinality(InFlightTransaction),
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 struct IncludedTransaction {
     intent_id: i64,
     nonce: u64,
@@ -1839,14 +1887,14 @@ struct IncludedTransaction {
     finality: StableFinality,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 struct StableFinality {
     decisions: Vec<ExecutionVerificationDecision>,
     inclusion_header: ExecutionVerifiedHeader,
     finalized_headers: Vec<ExecutionVerifiedHeader>,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 enum TransactionAuthorization {
     Wrap {
         weth: Address,
@@ -1913,7 +1961,7 @@ struct TransactionLimits {
     receipt_timeout_secs: u64,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 struct QuoteSpendCeiling {
     spend_token: Address,
     spend_token_decimals: u8,
@@ -2072,7 +2120,7 @@ fn durable_verified_header(header: &VerifiedBlockHeader) -> ExecutionVerifiedHea
 /// signing, persistence, and broadcast policy cannot drift between operator transactions
 /// and order flow. Carries only `Send` state so order submission can run on a spawned task
 /// after the synchronous trait method returns.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 struct TransactionExecutor {
     http_rpc_client: Arc<BlockchainHttpRpcClient>,
     verification: VerificationCoordinator,
@@ -2104,12 +2152,17 @@ impl TransactionExecutor {
     /// Order of operations: claim the in-flight slot, chain ID verification, nonce and fee and
     /// gas policy checks, local signing, persist-before-broadcast, broadcast, inclusion
     /// observation. The persisted record guarantees a signed transaction is never forgotten.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Transaction fields and trusted clock input stay explicit"
+    )]
     #[allow(
         clippy::large_futures,
         reason = "keeps transaction verification futures inline without additional boxing"
     )]
     async fn transact(
         &self,
+        now: SystemTime,
         to: Address,
         value: U256,
         input: Bytes,
@@ -2118,7 +2171,15 @@ impl TransactionExecutor {
         authorization: TransactionAuthorization,
     ) -> anyhow::Result<IncludedTransaction> {
         self.claim_slot(purpose)?;
-        let now_unix_secs = current_unix_secs()?;
+
+        let now_unix_secs = match unix_secs_since_epoch(now) {
+            Ok(now_unix_secs) => now_unix_secs,
+            Err(e) => {
+                release_preparing_slot(&self.in_flight);
+                return Err(e);
+            }
+        };
+
         let decision_header = match required_verification(
             self.verification
                 .verify_decision_header(now_unix_secs)
@@ -3615,8 +3676,11 @@ fn replacement_scan_range(from_block: u64, head_block: u64) -> anyhow::Result<Ra
 }
 
 fn current_unix_secs() -> anyhow::Result<u64> {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
+    unix_secs_since_epoch(SystemTime::now())
+}
+
+fn unix_secs_since_epoch(now: SystemTime) -> anyhow::Result<u64> {
+    now.duration_since(UNIX_EPOCH)
         .map_err(|_| anyhow::anyhow!("Trusted host clock precedes the Unix epoch"))
         .map(|duration| duration.as_secs())
 }
@@ -3716,7 +3780,7 @@ struct SwapPlan {
     profiler_position: Option<BlockPosition>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 struct SwapQuoteAnchors {
     watermark: VerifiedBlockHeader,
     state: VerifiedBlockHeader,
@@ -3729,7 +3793,7 @@ struct SwapQuoteAnchors {
     precondition_decisions: Vec<ExecutionVerificationDecision>,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 enum SwapQuoteKind {
     ExactInput(U256),
     ExactOutput(U256),
@@ -4636,12 +4700,18 @@ async fn complete_finalized_swap(
     plan: &SwapPlan,
     intent_id: i64,
     tx_hash: B256,
-    fill: Option<FinalizedSwapFill>,
+    fill: FinalizedSwapFill,
     wallet: VerifiedWalletRefresh,
     executor: &TransactionExecutor,
     emitter: &ExecutionEventEmitter,
 ) -> anyhow::Result<()> {
-    if let Some(fill) = fill {
+    let fill_applied = plan
+        .order
+        .trade_ids()
+        .iter()
+        .any(|existing| **existing == fill.trade_id);
+
+    if !fill_applied {
         let filled = OrderFilled::new(
             emitter.trader_id(),
             plan.order.strategy_id(),
@@ -4665,23 +4735,25 @@ async fn complete_finalized_swap(
             None,
         );
         emitter.try_send_order_event(OrderEventAny::Filled(filled))?;
+    }
 
-        if fill.last_qty < plan.order.quantity() {
-            let canceled = OrderCanceled::new(
-                emitter.trader_id(),
-                plan.order.strategy_id(),
-                plan.order.instrument_id(),
-                plan.order.client_order_id(),
-                execution_event_id(tx_hash, b"partial_cancel"),
-                fill.ts_event,
-                fill.ts_event,
-                false,
-                Some(fill.venue_order_id),
-                Some(emitter.account_id()),
-                None,
-            );
-            emitter.try_send_order_event(OrderEventAny::Canceled(canceled))?;
-        }
+    let remainder_closed = fill_applied && plan.order.is_closed();
+    if fill.last_qty < plan.order.quantity() && !remainder_closed {
+        let canceled = OrderCanceled::new(
+            emitter.trader_id(),
+            plan.order.strategy_id(),
+            plan.order.instrument_id(),
+            plan.order.client_order_id(),
+            execution_event_id(tx_hash, b"partial_cancel"),
+            fill.ts_event,
+            fill.ts_event,
+            false,
+            Some(fill.venue_order_id),
+            Some(emitter.account_id()),
+            None,
+        );
+
+        emitter.try_send_order_event(OrderEventAny::Canceled(canceled))?;
     }
 
     *executor.wallet_balance.lock() = wallet.wallet_balance;
@@ -4739,7 +4811,7 @@ fn execution_event_id(tx_hash: B256, event: &[u8]) -> UUID4 {
     identity.extend_from_slice(tx_hash.as_slice());
     identity.extend_from_slice(event);
     let digest = keccak256(identity);
-    let mut bytes = [0u8; 16];
+    let mut bytes = [0_u8; 16];
     bytes.copy_from_slice(&digest[..16]);
     UUID4::from_bytes(bytes)
 }
@@ -4762,7 +4834,7 @@ struct VerifiedWalletRefresh {
 fn validate_finalized_swap_fill(
     plan: &SwapPlan,
     included: &IncludedTransaction,
-) -> anyhow::Result<Option<FinalizedSwapFill>> {
+) -> anyhow::Result<FinalizedSwapFill> {
     let signature =
         keccak256("Swap(address,address,int256,int256,uint160,uint128,int24)").to_string();
     let swap_logs = included
@@ -4880,30 +4952,21 @@ fn validate_finalized_swap_fill(
     let trade_digest = keccak256(format!("{}:{}", included.tx_hash, swap.log_index));
     let trade_digest = trade_digest.to_string();
     let trade_id = TradeId::new_checked(&trade_digest[2..38])?;
-
-    if plan
-        .order
-        .trade_ids()
-        .iter()
-        .any(|existing| **existing == trade_id)
-    {
-        return Ok(None);
-    }
-
     let venue_order_id = VenueOrderId::new_checked(included.tx_hash.to_string())?;
     let ts_event = UnixNanos::from(timestamp_ns);
     let last_px = match plan.order.order_side() {
         OrderSide::Buy => fill_price_from_quote(last_qty, plan.amount_in, plan.quote_currency)?,
         _ => trade.execution_price,
     };
-    Ok(Some(FinalizedSwapFill {
+
+    Ok(FinalizedSwapFill {
         venue_order_id,
         trade_id,
         last_qty,
         last_px,
         commission,
         ts_event,
-    }))
+    })
 }
 
 async fn load_verified_wallet_after_fill(
@@ -5033,7 +5096,7 @@ async fn verify_connect_capabilities(
                     &quote_contract,
                     token_in,
                     token_out,
-                    U256::from(1u64),
+                    U256::from(1_u64),
                     fee,
                     block,
                 )
@@ -5250,14 +5313,14 @@ fn quantity_to_raw_amount(quantity: Quantity, decimals: u8) -> anyhow::Result<U2
     let raw = U256::from(quantity.raw());
     let raw_precision = quantity.precision.max(FIXED_PRECISION);
     if decimals >= raw_precision {
-        let scale = U256::from(10u64)
+        let scale = U256::from(10_u64)
             .checked_pow(U256::from(decimals - raw_precision))
             .ok_or_else(|| anyhow::anyhow!("Order amount scaling overflow"))?;
         raw.checked_mul(scale).ok_or_else(|| {
             anyhow::anyhow!("Order amount overflow scaling quantity to raw token units")
         })
     } else {
-        let divisor = U256::from(10u64)
+        let divisor = U256::from(10_u64)
             .checked_pow(U256::from(raw_precision - decimals))
             .ok_or_else(|| anyhow::anyhow!("Order amount scaling overflow"))?;
         if !(raw % divisor).is_zero() {
@@ -5290,8 +5353,9 @@ fn raw_amount_to_quantity(amount: U256, decimals: u8) -> anyhow::Result<Quantity
     if amount.is_zero() {
         anyhow::bail!("Executed amount must be positive");
     }
+
     let quantity = if decimals >= FIXED_PRECISION {
-        let scale = U256::from(10u64)
+        let scale = U256::from(10_u64)
             .checked_pow(U256::from(decimals - FIXED_PRECISION))
             .ok_or_else(|| anyhow::anyhow!("Executed amount scaling overflow"))?;
         Quantity::from_u256(amount / scale, FIXED_PRECISION).map_err(anyhow::Error::from)?
@@ -5387,8 +5451,7 @@ impl BlockchainExecutionClient {
             })?;
             let hashes = hashes_by_intent
                 .get(&intent.id)
-                .map(Vec::as_slice)
-                .unwrap_or_default();
+                .map_or_default(Vec::as_slice);
             let current = hashes
                 .iter()
                 .copied()
@@ -5806,32 +5869,52 @@ impl ExecutionClient for BlockchainExecutionClient {
     }
 
     fn modify_order(&self, cmd: ModifyOrder) -> anyhow::Result<()> {
-        let Ok(order) = self.core.cache().try_order_owned(&cmd.client_order_id) else {
-            log::warn!("Cannot modify unknown order {}", cmd.client_order_id);
-            return Ok(());
-        };
+        let ts_event = get_atomic_clock_realtime().get_time_ns();
 
-        self.emitter.emit_order_modify_rejected(
-            &order,
-            cmd.venue_order_id,
-            ORDER_MODIFY_UNSUPPORTED,
-            get_atomic_clock_realtime().get_time_ns(),
-        );
+        if let Ok(order) = self.core.get_order(&cmd.client_order_id) {
+            self.emitter.emit_order_modify_denied(
+                &order,
+                ORDER_MODIFY_UNSUPPORTED,
+                ts_event,
+                Some(cmd.command_id),
+            );
+        } else {
+            self.emitter.emit_order_modify_denied_event(
+                cmd.strategy_id,
+                cmd.instrument_id,
+                cmd.client_order_id,
+                cmd.venue_order_id,
+                ORDER_MODIFY_UNSUPPORTED,
+                ts_event,
+                Some(cmd.command_id),
+            );
+        }
+
         Ok(())
     }
 
     fn cancel_order(&self, cmd: CancelOrder) -> anyhow::Result<()> {
-        let Ok(order) = self.core.cache().try_order_owned(&cmd.client_order_id) else {
-            log::warn!("Cannot cancel unknown order {}", cmd.client_order_id);
-            return Ok(());
-        };
+        let ts_event = get_atomic_clock_realtime().get_time_ns();
 
-        self.emitter.emit_order_cancel_rejected(
-            &order,
-            cmd.venue_order_id,
-            ORDER_CANCEL_UNSUPPORTED,
-            get_atomic_clock_realtime().get_time_ns(),
-        );
+        if let Ok(order) = self.core.get_order(&cmd.client_order_id) {
+            self.emitter.emit_order_cancel_denied(
+                &order,
+                ORDER_CANCEL_UNSUPPORTED,
+                ts_event,
+                Some(cmd.command_id),
+            );
+        } else {
+            self.emitter.emit_order_cancel_denied_event(
+                cmd.strategy_id,
+                cmd.instrument_id,
+                cmd.client_order_id,
+                cmd.venue_order_id,
+                ORDER_CANCEL_UNSUPPORTED,
+                ts_event,
+                Some(cmd.command_id),
+            );
+        }
+
         Ok(())
     }
 
@@ -6266,6 +6349,8 @@ impl ExecutionClient for BlockchainExecutionClient {
             self.signer = None;
             return Err(e);
         }
+
+        self.register_migration_check();
         self.core.set_connected();
         setup_guard.disarm();
         log::info!(
@@ -6346,6 +6431,7 @@ mod tests {
 
     use std::{
         cell::RefCell,
+        future::Future,
         rc::Rc,
         sync::atomic::{AtomicU64, Ordering},
     };
@@ -6381,18 +6467,22 @@ mod tests {
             },
             tick_map::{tick::PoolTick, tick_math::get_tick_at_sqrt_ratio},
         },
-        enums::AccountType,
-        events::OrderEventAny,
+        enums::{AccountType, CurrencyType},
+        events::{OrderEventAny, OrderPendingCancel, OrderPendingUpdate},
         identifiers::{OrderListId, StrategyId, TraderId},
-        orders::{OrderList, OrderTestBuilder},
+        orders::{OrderList, OrderTestBuilder, stubs::TestOrderEventStubs},
         types::Price,
     };
     use rstest::rstest;
-    use sqlx::postgres::{PgAdvisoryLock, PgAdvisoryLockKey, PgPoolOptions};
+    use sqlx::{
+        PgPool,
+        postgres::{PgAdvisoryLock, PgAdvisoryLockKey, PgPoolOptions},
+    };
+    use ustr::Ustr;
 
     use super::*;
     use crate::{
-        cache::database::tests::connect_test_database,
+        cache::database::tests::{connect_test_database, postgres_backend_pid},
         config::{
             BlockchainCallEdgeManifest, BlockchainChainAnchorConfig, BlockchainContractManifest,
             BlockchainContractProbe, BlockchainContractRole, BlockchainDeploymentManifest,
@@ -6401,10 +6491,7 @@ mod tests {
         },
         constants::BLOCKCHAIN_VENUE,
         exchanges::arbitrum::UNISWAP_V3,
-        rpc::http::{
-            EXECUTION_RPC_TIMEOUT_SECS,
-            tests::mock::{MockRpcState, start_mock_rpc_server},
-        },
+        rpc::http::tests::mock::{MockRpcState, start_mock_rpc_server},
     };
 
     /// Polls for the receipt of a broadcast transaction until it exists or the poll bound
@@ -6608,7 +6695,7 @@ mod tests {
                         UniswapV3Factory::getPoolCall {
                             tokenA: WETH_ADDRESS,
                             tokenB: USDC_ADDRESS,
-                            fee: U24::try_from(500u32).unwrap(),
+                            fee: U24::try_from(500_u32).unwrap(),
                         }
                         .abi_encode(),
                     ),
@@ -6983,7 +7070,7 @@ mod tests {
             pool,
             block_number,
             block_hash,
-            U160::from(1u128 << 96),
+            U160::from(1_u128 << 96),
             -887_220,
             887_220,
             TEST_LIQUIDITY,
@@ -7265,7 +7352,7 @@ mod tests {
             .as_ref()
             .unwrap()
             .ensure_execution_verification_schema(&ExecutionVerificationBootstrap {
-                chain_id: 42_161,
+                chain_id: 42161,
                 wallet_address: WALLET,
                 manifest_version: &verification.manifest_version,
                 manifest_digest: &verification.manifest_digest,
@@ -7316,7 +7403,7 @@ mod tests {
             .as_ref()
             .unwrap()
             .ensure_execution_verification_schema(&ExecutionVerificationBootstrap {
-                chain_id: 42_161,
+                chain_id: 42161,
                 wallet_address: WALLET,
                 manifest_version: &verification.manifest_version,
                 manifest_digest: &verification.manifest_digest,
@@ -7496,7 +7583,7 @@ mod tests {
             130_000_000,
             10_000_000,
             WETH_ADDRESS,
-            U256::from(1u64),
+            U256::from(1_u64),
             Bytes::from(nautilus_core::hex::decode("d0e30db0").unwrap()),
         );
         let (tx_hash, raw_tx) = sign_eip1559_transaction(
@@ -7520,6 +7607,52 @@ mod tests {
             .await
             .unwrap();
         (intent, tx_hash, raw_tx)
+    }
+
+    #[tokio::test]
+    async fn migration_check_reads_authoritative_swap_intents() {
+        let (admin, config) = connect_test_postgres("migration_check")
+            .await
+            .expect("Postgres required");
+        let schema = format!("migration_check_{}", UUID4::new()).replace('-', "_");
+        setup_execution_schema(&admin, &schema).await;
+        let options: sqlx::postgres::PgConnectOptions = config.into();
+        let database = connect_test_database(options.options([("search_path", schema.clone())]))
+            .await
+            .unwrap();
+        database
+            .ensure_execution_transaction_schema()
+            .await
+            .unwrap();
+        let id = test_pool().instrument_id;
+        database.check_instrument_migration(id).await.unwrap();
+        let intent = reserve_test_swap_intent(&database).await;
+
+        let active = database.check_instrument_migration(id).await.unwrap_err();
+        let unrelated = database
+            .check_instrument_migration(InstrumentId::from("UNRELATED.DEFI"))
+            .await;
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "UPDATE {schema}.execution_intent SET active = FALSE WHERE id = $1"
+        )))
+        .bind(intent.id)
+        .execute(&admin)
+        .await
+        .unwrap();
+        let inactive = database.check_instrument_migration(id).await;
+        drop_execution_schema(&admin, &schema).await;
+        let unavailable = database.check_instrument_migration(id).await.unwrap_err();
+
+        assert_eq!(
+            active.to_string(),
+            format!("Instrument {id} has active swap intents")
+        );
+        unrelated.unwrap();
+        inactive.unwrap();
+        assert_eq!(
+            unavailable.to_string(),
+            "failed to check active swap intents before instrument replacement"
+        );
     }
 
     async fn reserve_test_swap_intent(database: &BlockchainCacheDatabase) -> ExecutionIntentRow {
@@ -7619,18 +7752,18 @@ mod tests {
             database.reserve_execution_payload_seal(keys).await.unwrap();
             let transaction_hash = tx_hash.to_string();
             let context =
-                payload_context_identity(intent, &transaction_hash, 42_161, keys.deployment_id())
+                payload_context_identity(intent, &transaction_hash, 42161, keys.deployment_id())
                     .unwrap();
             let envelope = keys.seal(raw_transaction, &context).unwrap();
             database
-                .add_execution_transaction_envelope(intent.id, 42_161, &transaction_hash, &envelope)
+                .add_execution_transaction_envelope(intent.id, 42161, &transaction_hash, &envelope)
                 .await
                 .unwrap();
         } else {
             database
                 .add_execution_transaction_hash(
                     intent.id,
-                    42_161,
+                    42161,
                     &tx_hash.to_string(),
                     raw_transaction,
                 )
@@ -7665,13 +7798,11 @@ mod tests {
     }
 
     async fn await_pending_tasks(client: &BlockchainExecutionClient) {
-        tokio::time::timeout(TEST_TIMEOUT, async {
-            while !client.pending_tasks.all_finished() {
-                tokio::time::sleep(Duration::from_millis(1)).await;
-            }
-        })
-        .await
-        .unwrap();
+        wait_until_async(
+            || async { client.pending_tasks.all_finished() },
+            TEST_TIMEOUT,
+        )
+        .await;
     }
 
     fn collect_order_events(
@@ -7703,10 +7834,10 @@ mod tests {
             params: UniswapV3SwapRouter::ExactInputSingleParams {
                 tokenIn: WETH_ADDRESS,
                 tokenOut: address!("af88d065e77c8cC2239327C5EDb3A432268e5831"),
-                fee: U24::try_from(500u32).unwrap(),
+                fee: U24::try_from(500_u32).unwrap(),
                 recipient: address!("f39Fd6e51aad88F6F4ce6aB8827279cffFb92266"),
                 deadline: U256::from(FIXTURE_BLOCK_TIMESTAMP + 300),
-                amountIn: U256::from(1_000_000_000_000_000u64),
+                amountIn: U256::from(1_000_000_000_000_000_u64),
                 amountOutMinimum: min_amount_out,
                 sqrtPriceLimitX96: U160::ZERO,
             },
@@ -7721,7 +7852,7 @@ mod tests {
     fn expected_min_amount_out_for(pool: &Pool, zero_for_one: bool, slippage_bps: u32) -> U256 {
         let profiler = test_profiler(pool, FIXTURE_BLOCK);
         let quote = profiler
-            .swap_exact_in(U256::from(1_000_000_000_000_000u64), zero_for_one, None)
+            .swap_exact_in(U256::from(1_000_000_000_000_000_u64), zero_for_one, None)
             .unwrap();
         let quoted = exact_output_amount(&quote, zero_for_one).unwrap();
         derive_min_amount_out(quoted, slippage_bps).unwrap()
@@ -7730,13 +7861,19 @@ mod tests {
     fn expected_sell_quote_amount() -> U256 {
         let profiler = test_profiler(&test_pool(), FIXTURE_BLOCK);
         let quote = profiler
-            .swap_exact_in(U256::from(1_000_000_000_000_000u64), true, None)
+            .swap_exact_in(U256::from(1_000_000_000_000_000_u64), true, None)
             .unwrap();
         exact_output_amount(&quote, true).unwrap()
     }
 
     fn quote_response(amount: U256) -> String {
-        let result = (amount, U160::from(1u128 << 96), 0u32, U256::from(50_000u64)).abi_encode();
+        let result = (
+            amount,
+            U160::from(1_u128 << 96),
+            0_u32,
+            U256::from(50_000_u64),
+        )
+            .abi_encode();
         serde_json::json!({
             "jsonrpc": "2.0",
             "id": 1,
@@ -7768,7 +7905,7 @@ mod tests {
     }
 
     fn expected_buy_base_amount() -> U256 {
-        U256::from(1_000_000_000_000_000u64)
+        U256::from(1_000_000_000_000_000_u64)
     }
 
     fn expected_buy_amount_in() -> U256 {
@@ -7788,7 +7925,7 @@ mod tests {
             params: UniswapV3SwapRouter::ExactInputSingleParams {
                 tokenIn: USDC_ADDRESS,
                 tokenOut: WETH_ADDRESS,
-                fee: U24::try_from(500u32).unwrap(),
+                fee: U24::try_from(500_u32).unwrap(),
                 recipient: address!("f39Fd6e51aad88F6F4ce6aB8827279cffFb92266"),
                 deadline: U256::from(FIXTURE_BLOCK_TIMESTAMP + 300),
                 amountIn: amount_in,
@@ -8159,14 +8296,7 @@ mod tests {
         let quote_token = pool.get_quote_token();
         SwapPlan {
             order,
-            quote_currency: Currency::new_checked(
-                &quote_token.symbol,
-                quote_token.decimals,
-                0,
-                &quote_token.name,
-                CurrencyType::Crypto,
-            )
-            .unwrap(),
+            quote_currency: quote_token.currency().unwrap(),
             instrument_id: pool.instrument_id,
             pool_address: pool.address,
             router: ROUTER_ADDRESS,
@@ -8174,8 +8304,8 @@ mod tests {
             weth: WETH_ADDRESS,
             token_in: WETH_ADDRESS,
             token_out: USDC_ADDRESS,
-            fee: U24::try_from(500u32).unwrap(),
-            amount_in: U256::from(1_000_000_000_000_000u64),
+            fee: U24::try_from(500_u32).unwrap(),
+            amount_in: U256::from(1_000_000_000_000_000_u64),
             min_amount_out: expected_min_amount_out(50),
             slippage_bps: 50,
             quote_spend_ceiling: None,
@@ -8244,21 +8374,21 @@ mod tests {
     fn quantity_to_raw_amount_scales_by_token_decimals() {
         assert_eq!(
             quantity_to_raw_amount(Quantity::from("0.001"), 18).unwrap(),
-            U256::from(1_000_000_000_000_000u64)
+            U256::from(1_000_000_000_000_000_u64)
         );
         assert_eq!(
             quantity_to_raw_amount(Quantity::from("1.5"), 18).unwrap(),
-            U256::from(1_500_000_000_000_000_000u128)
+            U256::from(1_500_000_000_000_000_000_u128)
         );
         assert_eq!(
             quantity_to_raw_amount(Quantity::from("12.5"), 6).unwrap(),
-            U256::from(12_500_000u64)
+            U256::from(12_500_000_u64)
         );
     }
 
     #[rstest]
     fn quantity_to_raw_amount_uses_defi_quantity_precision() {
-        let amount = U256::from(10_000_000_000_000_000u64);
+        let amount = U256::from(10_000_000_000_000_000_u64);
         let quantity = Quantity::from_u256(amount, 18).unwrap();
 
         assert_eq!(quantity_to_raw_amount(quantity, 18).unwrap(), amount);
@@ -8293,7 +8423,7 @@ mod tests {
 
     #[rstest]
     fn raw_amount_to_quantity_rejects_positive_amount_truncated_to_zero() {
-        let error = raw_amount_to_quantity(U256::from(99u64), 18).unwrap_err();
+        let error = raw_amount_to_quantity(U256::from(99_u64), 18).unwrap_err();
 
         assert!(
             error
@@ -8305,8 +8435,8 @@ mod tests {
 
     #[rstest]
     fn fill_price_from_quote_recovers_spent_quote_after_quantity_truncation() {
-        let last_qty = raw_amount_to_quantity(U256::from(1_000_000_403_079_044u64), 18).unwrap();
-        let quote_amount = U256::from(1_891_348u64);
+        let last_qty = raw_amount_to_quantity(U256::from(1_000_000_403_079_044_u64), 18).unwrap();
+        let quote_amount = U256::from(1_891_348_u64);
         let quote = Currency::new_checked("USDC", 6, 0, "USD Coin", CurrencyType::Crypto).unwrap();
         let last_px = fill_price_from_quote(last_qty, quote_amount, quote).unwrap();
 
@@ -8337,7 +8467,8 @@ mod tests {
             .borrow_mut()
             .add_order(order.clone(), None, None, true)
             .unwrap();
-        let amount_in = U256::from(2_345_678u64);
+        let amount_in = U256::from(2_345_678_u64);
+
         let intent = ExecutionIntentRow {
             id: 7,
             schema_version: crate::execution::transaction::EXECUTION_SCHEMA_VERSION,
@@ -8388,7 +8519,7 @@ mod tests {
 
     #[rstest]
     fn derive_min_amount_out_rejects_zero_result() {
-        let error = derive_min_amount_out(U256::from(9_999u64), 9_999).unwrap_err();
+        let error = derive_min_amount_out(U256::from(9_999_u64), 9_999).unwrap_err();
 
         assert!(
             error.to_string().contains("Derived minimum output is zero"),
@@ -8398,7 +8529,7 @@ mod tests {
 
     #[rstest]
     fn derive_min_amount_out_rejects_full_slippage() {
-        let error = derive_min_amount_out(U256::from(1_000_000u64), 10_000).unwrap_err();
+        let error = derive_min_amount_out(U256::from(1_000_000_u64), 10_000).unwrap_err();
 
         assert!(
             error.to_string().contains("must be below 10000"),
@@ -8462,7 +8593,7 @@ mod tests {
         let signed = crate::execution::transaction::DecodedSignedTransaction {
             hash: B256::from([1; 32]),
             signer: Address::from_str(WALLET).unwrap(),
-            chain_id: 42_161,
+            chain_id: 42161,
             nonce: 7,
             to: ROUTER_ADDRESS,
             value: U256::ZERO,
@@ -8593,7 +8724,7 @@ mod tests {
         let signed = crate::execution::transaction::DecodedSignedTransaction {
             hash: B256::from([1; 32]),
             signer: Address::from_str(WALLET).unwrap(),
-            chain_id: 42_161,
+            chain_id: 42161,
             nonce: 7,
             to: ROUTER_ADDRESS,
             value: U256::ZERO,
@@ -8804,14 +8935,14 @@ mod tests {
         let plan = fixture_sell_plan();
         let quote = UniswapV3Quote {
             amount: expected_sell_quote_amount(),
-            sqrt_price_x96_after: U160::from(1u128 << 96),
+            sqrt_price_x96_after: U160::from(1_u128 << 96),
             initialized_ticks_crossed: 0,
-            gas_estimate: U256::from(50_000u64),
+            gas_estimate: U256::from(50_000_u64),
         };
 
         let (amount_in, min_amount_out) = verified_swap_amounts(&plan, quote).unwrap();
 
-        assert_eq!(amount_in, U256::from(1_000_000_000_000_000u64));
+        assert_eq!(amount_in, U256::from(1_000_000_000_000_000_u64));
         assert_eq!(min_amount_out, expected_min_amount_out(50));
     }
 
@@ -8820,13 +8951,13 @@ mod tests {
         let pool = test_pool();
         let profiler = test_profiler(&pool, FIXTURE_BLOCK);
         let quote = profiler
-            .swap_exact_in(U256::from(1_000_000_000_000_000u64), true, None)
+            .swap_exact_in(U256::from(1_000_000_000_000_000_u64), true, None)
             .unwrap();
 
         let amount = exact_output_amount(&quote, true).unwrap();
 
-        assert!(amount < U256::from(1_000_000_000_000_000u64));
-        assert!(amount > U256::from(990_000_000_000_000u64));
+        assert!(amount < U256::from(1_000_000_000_000_000_u64));
+        assert!(amount > U256::from(990_000_000_000_000_u64));
 
         let error = exact_output_amount(&quote, false).unwrap_err();
         assert!(
@@ -9046,7 +9177,7 @@ mod tests {
         let amount_in = expected_buy_amount_in();
         let mut config = buy_test_config("http://127.0.0.1:1".to_string());
         config.quote_spend_limits.as_mut().unwrap()[0].max_amount =
-            (amount_in - U256::from(1u8)).to_string();
+            (amount_in - U256::from(1_u8)).to_string();
         let (mut client, cache) = swap_client_with_cache(config);
         let order = test_market_buy_order(test_pool().instrument_id);
         cache
@@ -9102,11 +9233,9 @@ mod tests {
         let OrderEventAny::Denied(denied) = &events[0] else {
             panic!("expected OrderDenied, was {:?}", events[0]);
         };
-        assert!(
-            denied.reason.contains("only Market is supported"),
-            "was: {}",
-            denied.reason
-        );
+
+        assert_eq!(denied.client_order_id, order.client_order_id());
+        assert_eq!(denied.reason, "UNSUPPORTED_ORDER_TYPE: LIMIT");
     }
 
     #[tokio::test]
@@ -10125,7 +10254,7 @@ mod tests {
         assert_eq!(fill.order_side, OrderSide::Sell);
         assert_eq!(fill.last_qty, Quantity::from("0.001"));
         assert_eq!(fill.last_px, Price::from("1000"));
-        assert_eq!(fill.currency.code, "USDC");
+        assert_eq!(fill.currency.code, "USDC@ARBITRUM");
         assert_eq!(fill.commission, Some(expected_commission));
         assert_eq!(fill.liquidity_side, LiquiditySide::Taker);
         assert_eq!(account_states.len(), 1);
@@ -10418,7 +10547,7 @@ mod tests {
         assert_eq!(fill.venue_order_id.as_str(), expected_hash.to_string());
         assert_eq!(fill.order_side, OrderSide::Buy);
         assert_eq!(fill.last_qty, Quantity::from("0.001"));
-        assert_eq!(fill.currency.code, "USDC");
+        assert_eq!(fill.currency.code, "USDC@ARBITRUM");
         assert_eq!(fill.commission, Some(expected_commission));
         assert_eq!(fill.liquidity_side, LiquiditySide::Taker);
         assert_eq!(
@@ -10521,6 +10650,129 @@ mod tests {
         );
 
         drop_execution_schema(&admin_pool, &schema).await;
+    }
+
+    #[rstest]
+    #[case::remainder_open("execution_restart_buy_short_fill_test", false)]
+    #[case::remainder_canceled("execution_restart_buy_short_cancel_test", true)]
+    #[tokio::test]
+    async fn restart_cancels_restored_short_buy_remainder_once(
+        #[case] test_name: &str,
+        #[case] cancel_applied: bool,
+    ) {
+        let amount_in = expected_buy_amount_in();
+        let min_amount_out = expected_buy_min_amount_out(50);
+        let (expected_hash, _) = expected_buy_swap_tx(min_amount_out, amount_in).await;
+        let state = finalized_buy_swap_rpc_state(expected_hash, min_amount_out, amount_in)
+            .with_response(
+                "eth_getTransactionReceipt",
+                &finalized_buy_swap_receipt_with_base_out(expected_hash, amount_in, min_amount_out),
+            );
+
+        let Some((admin_pool, schema, mut client, _, cache)) =
+            swap_client_with_buy_database(test_name, state).await
+        else {
+            return;
+        };
+
+        let order = test_market_buy_order(test_pool().instrument_id);
+        let client_order_id = order.client_order_id();
+        cache
+            .borrow_mut()
+            .add_order(order.clone(), None, None, true)
+            .unwrap();
+        let mut receiver = start_with_events(&mut client);
+        let plan = client
+            .prepare_swap(&submit_order_cmd(&order), &order)
+            .unwrap();
+        execute_swap(
+            plan,
+            client.transaction_executor().unwrap(),
+            client.emitter.clone(),
+            client.transaction_limits.max_quote_age_blocks,
+            client.transaction_limits.deadline_seconds,
+        )
+        .await
+        .unwrap();
+        let swap_events = collect_order_events(&mut receiver);
+        let restored_events = if cancel_applied {
+            &swap_events[..]
+        } else {
+            &swap_events[..2]
+        };
+
+        // The restored order holds these events, but the intent lost its fill marker
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "UPDATE {schema}.execution_intent SET fill_emitted = FALSE, active = TRUE"
+        )))
+        .execute(&admin_pool)
+        .await
+        .unwrap();
+        let database = client.cache.database.as_ref().unwrap().clone();
+        let payload_keys = client.payload_keys.clone();
+        let restart_config = client.config.clone();
+        drop(client);
+        let (mut restarted, restarted_cache) = swap_client_with_cache(restart_config);
+        restarted_cache
+            .borrow_mut()
+            .add_order(order.clone(), None, None, true)
+            .unwrap();
+
+        for event in restored_events {
+            restarted_cache.borrow_mut().update_order(event).unwrap();
+        }
+
+        restarted.cache.database = Some(database);
+        restarted.payload_keys = payload_keys;
+        restarted.signer = Some(Arc::new(
+            PrivateKeySigner::from_str(TEST_PRIVATE_KEY).unwrap(),
+        ));
+
+        // A closed event channel fails publication before the intent can record its marker
+        let (closed_sender, _) = tokio::sync::mpsc::unbounded_channel();
+        restarted.emitter.set_sender(closed_sender);
+        restarted
+            .reconcile_unresolved_execution()
+            .await
+            .unwrap_err();
+        let marker_after_failure: (bool, bool) = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT fill_emitted, active FROM {schema}.execution_intent"
+        )))
+        .fetch_one(&admin_pool)
+        .await
+        .unwrap();
+
+        let mut restart_receiver = start_with_events(&mut restarted);
+        restarted.reconcile_unresolved_execution().await.unwrap();
+        let restart_events = collect_order_events(&mut restart_receiver);
+        let marker: (bool, bool) = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT fill_emitted, active FROM {schema}.execution_intent"
+        )))
+        .fetch_one(&admin_pool)
+        .await
+        .unwrap();
+        drop_execution_schema(&admin_pool, &schema).await;
+
+        let expected_events = if cancel_applied {
+            Vec::new()
+        } else {
+            vec![swap_events[2].clone()]
+        };
+
+        assert_eq!(restart_events, expected_events);
+
+        for event in &restart_events {
+            restarted_cache.borrow_mut().update_order(event).unwrap();
+        }
+
+        let restored_status = restarted_cache
+            .borrow()
+            .order(&client_order_id)
+            .unwrap()
+            .status();
+        assert_eq!(restored_status, OrderStatus::Canceled);
+        assert_eq!(marker_after_failure, (false, true));
+        assert_eq!(marker, (true, false));
     }
 
     #[tokio::test]
@@ -12298,18 +12550,15 @@ mod tests {
             .ensure_execution_payload_storage(&keys)
             .await
             .unwrap();
-        let lease = database
+        let mut lease = database
             .acquire_execution_payload_lease(&keys)
             .await
             .unwrap();
+        let blocker_pid = lease.backend_pid().await;
         let rotated = payload_test_keys([0x72; 32], vec![[0x71; 32]], "action-lease");
         let mut operation = Box::pin(database.rewrap_execution_payload_storage(&rotated, 1));
 
-        assert!(
-            tokio::time::timeout(Duration::from_millis(50), &mut operation)
-                .await
-                .is_err()
-        );
+        wait_for_postgres_blocker(&admin_pool, &schema, blocker_pid, &mut operation).await;
         let state: String = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
             "SELECT operation FROM {schema}.execution_payload_state"
         )))
@@ -12319,7 +12568,7 @@ mod tests {
         assert_eq!(state, "ready");
 
         drop(lease);
-        tokio::time::timeout(Duration::from_secs(2), operation)
+        tokio::time::timeout(TEST_TIMEOUT, operation)
             .await
             .unwrap()
             .unwrap();
@@ -12759,7 +13008,7 @@ mod tests {
                 &pool,
                 FIXTURE_BLOCK,
                 FIXTURE_BLOCK_HASH,
-                U160::from(1u128 << 96),
+                U160::from(1_u128 << 96),
                 -10,
                 10,
                 1,
@@ -12929,7 +13178,7 @@ mod tests {
             .add_pool_profiler(test_profiler_with_state(
                 &pool,
                 FIXTURE_BLOCK,
-                U160::from(2u128 << 96),
+                U160::from(2_u128 << 96),
                 TEST_LIQUIDITY,
             ))
             .unwrap();
@@ -13006,16 +13255,16 @@ mod tests {
         let profiler = test_profiler_with_state(
             &pool,
             FIXTURE_BLOCK,
-            U160::from(2u128 << 96),
+            U160::from(2_u128 << 96),
             TEST_LIQUIDITY,
         );
         let quote = profiler
-            .swap_exact_in(U256::from(1_000_000_000_000_000u64), false, None)
+            .swap_exact_in(U256::from(1_000_000_000_000_000_u64), false, None)
             .unwrap();
         let quoted = exact_output_amount(&quote, false).unwrap();
         let expected_min_out = derive_min_amount_out(quoted, 50).unwrap();
         let wrong_direction_quote = profiler
-            .swap_exact_in(U256::from(1_000_000_000_000_000u64), true, None)
+            .swap_exact_in(U256::from(1_000_000_000_000_000_u64), true, None)
             .unwrap();
         let wrong_direction_out = exact_output_amount(&wrong_direction_quote, true).unwrap();
         assert_ne!(
@@ -13097,7 +13346,8 @@ mod tests {
         let state = swap_rpc_state()
             .await
             .with_response("eth_getTransactionReceipt", RECEIPT_NULL)
-            .with_response_release("eth_getTransactionReceipt", Arc::clone(&receipt_release));
+            .with_response_release("eth_getTransactionReceipt", receipt_release);
+
         let Some((admin_pool, schema, mut client, state, _)) =
             swap_client_with_database("execution_submit_inclusion_timeout_test", state).await
         else {
@@ -13108,11 +13358,10 @@ mod tests {
         let mut receiver = start_with_events(&mut client);
 
         client.submit_order(submit_order_cmd(&order)).unwrap();
-        await_recorded_requests(&state, "eth_getTransactionReceipt", 3).await;
+        await_recorded_requests(&state, "eth_getTransactionReceipt", 1).await;
         tokio::time::timeout(Duration::from_secs(3), await_pending_tasks(&client))
             .await
-            .unwrap();
-        receipt_release.add_permits(3);
+            .expect("execution did not honor the receipt timeout");
 
         // Broadcast acceptance was observed, so the order is submitted; the unobserved
         // inclusion justifies no further event
@@ -13279,18 +13528,18 @@ mod tests {
         assert_eq!(report.tokens.len(), 2);
         assert_eq!(
             report.tokens[0].wallet_balance,
-            U256::from(500_000_000_000_000_000u64)
+            U256::from(500_000_000_000_000_000_u64)
         );
         assert_eq!(
             report.tokens[0].router_allowances,
             vec![(
                 address!("E592427A0AEce92De3Edee1F18E0157C05861564"),
-                U256::from(1_000_000_000_000_000_000u64)
+                U256::from(1_000_000_000_000_000_000_u64)
             )]
         );
         assert_eq!(
             report.native_balance_wei,
-            U256::from(1_000_000_000_000_000_000u64)
+            U256::from(1_000_000_000_000_000_000_u64)
         );
         assert_eq!(report.base_fee_per_gas_wei, 100_000_000);
         assert_eq!(report.max_priority_fee_per_gas_wei, 10_000_000);
@@ -13544,7 +13793,7 @@ mod tests {
         assert_eq!(sell_ceiling.max_amount, U256::MAX);
         assert_eq!(buy_ceiling.spend_token, USDC_ADDRESS);
         assert_eq!(buy_ceiling.spend_token_decimals, 6);
-        assert_eq!(buy_ceiling.max_amount, U256::from(1_000_000_000u64));
+        assert_eq!(buy_ceiling.max_amount, U256::from(1_000_000_000_u64));
     }
 
     #[rstest]
@@ -13667,7 +13916,7 @@ mod tests {
         let (mut client, _) = client_with_mock_rpc(ready_rpc_state()).await;
         client.core.set_connected();
 
-        let error = client.wrap(U256::from(1_000u64)).await.unwrap_err();
+        let error = client.wrap(U256::from(1_000_u64)).await.unwrap_err();
 
         assert!(
             error.to_string().contains("No durable store configured"),
@@ -13682,7 +13931,7 @@ mod tests {
         let error = client
             .approve(
                 WETH_ADDRESS,
-                U256::from(1_000u64),
+                U256::from(1_000_u64),
                 address!("68b3465833fb72A70ecDF485E0e4C7bD8665Fc45"),
             )
             .await
@@ -13703,7 +13952,7 @@ mod tests {
         let (mut client, state) = client_with_mock_rpc(ready_rpc_state()).await;
 
         let error = client
-            .approve(USDC_ADDRESS, U256::from(1_000u64), ROUTER_ADDRESS)
+            .approve(USDC_ADDRESS, U256::from(1_000_u64), ROUTER_ADDRESS)
             .await
             .unwrap_err();
 
@@ -13727,7 +13976,7 @@ mod tests {
             purpose: TransactionPurpose::Wrap,
         }));
 
-        let error = client.wrap(U256::from(1_000u64)).await.unwrap_err();
+        let error = client.wrap(U256::from(1_000_u64)).await.unwrap_err();
 
         assert!(
             error.to_string().contains("still awaiting finality"),
@@ -13757,7 +14006,7 @@ mod tests {
         };
 
         let error = client
-            .wrap(U256::from(1_000_000_000_000_000u64))
+            .wrap(U256::from(1_000_000_000_000_000_u64))
             .await
             .unwrap_err();
 
@@ -13795,7 +14044,7 @@ mod tests {
         };
 
         let error = client
-            .wrap(U256::from(1_000_000_000_000_000u64))
+            .wrap(U256::from(1_000_000_000_000_000_u64))
             .await
             .unwrap_err();
 
@@ -13826,7 +14075,7 @@ mod tests {
         };
 
         let error = client
-            .wrap(U256::from(1_000_000_000_000_000u64))
+            .wrap(U256::from(1_000_000_000_000_000_u64))
             .await
             .unwrap_err();
 
@@ -13854,7 +14103,7 @@ mod tests {
             .count();
         assert_eq!(broadcasts, 1);
 
-        let expected_hash = expected_wrap_tx_hash(U256::from(1_000_000_000_000_000u64)).await;
+        let expected_hash = expected_wrap_tx_hash(U256::from(1_000_000_000_000_000_u64)).await;
         let block = finalized_wrap_block(expected_hash);
         let receipt = receipt_with_transaction_hash(RECEIPT_SUCCESS, expected_hash);
         let restart_state = with_finalized_identity(
@@ -13909,7 +14158,7 @@ mod tests {
         };
 
         let error = client
-            .wrap(U256::from(1_000_000_000_000_000u64))
+            .wrap(U256::from(1_000_000_000_000_000_u64))
             .await
             .unwrap_err();
 
@@ -13939,7 +14188,7 @@ mod tests {
         };
 
         let error = client
-            .approve(WETH_ADDRESS, U256::from(1_000u64), ROUTER_ADDRESS)
+            .approve(WETH_ADDRESS, U256::from(1_000_u64), ROUTER_ADDRESS)
             .await
             .unwrap_err();
 
@@ -13991,7 +14240,7 @@ mod tests {
         };
 
         let error = client
-            .approve(WETH_ADDRESS, U256::from(1_000u64), ROUTER_ADDRESS)
+            .approve(WETH_ADDRESS, U256::from(1_000_u64), ROUTER_ADDRESS)
             .await
             .unwrap_err();
 
@@ -14026,7 +14275,7 @@ mod tests {
         };
 
         let error = client
-            .approve(WETH_ADDRESS, U256::from(1_000u64), ROUTER_ADDRESS)
+            .approve(WETH_ADDRESS, U256::from(1_000_u64), ROUTER_ADDRESS)
             .await
             .unwrap_err();
 
@@ -14061,7 +14310,7 @@ mod tests {
         };
 
         let error = client
-            .approve(WETH_ADDRESS, U256::from(1_000u64), ROUTER_ADDRESS)
+            .approve(WETH_ADDRESS, U256::from(1_000_u64), ROUTER_ADDRESS)
             .await
             .unwrap_err();
 
@@ -14167,7 +14416,7 @@ mod tests {
         };
 
         let tx_hash = client
-            .approve(WETH_ADDRESS, U256::from(1_000u64), ROUTER_ADDRESS)
+            .approve(WETH_ADDRESS, U256::from(1_000_u64), ROUTER_ADDRESS)
             .await
             .unwrap();
 
@@ -14200,7 +14449,7 @@ mod tests {
         };
 
         let error = client
-            .approve(WETH_ADDRESS, U256::from(1_000u64), ROUTER_ADDRESS)
+            .approve(WETH_ADDRESS, U256::from(1_000_u64), ROUTER_ADDRESS)
             .await
             .unwrap_err();
 
@@ -14224,8 +14473,8 @@ mod tests {
         .unwrap();
         assert_eq!(nonce_state, (7, 0));
 
-        let expected_hash = expected_approve_tx_hash(U256::from(1_000u64)).await;
-        let block = finalized_approve_block(expected_hash, U256::from(1_000u64));
+        let expected_hash = expected_approve_tx_hash(U256::from(1_000_u64)).await;
+        let block = finalized_approve_block(expected_hash, U256::from(1_000_u64));
         let receipt = receipt_with_transaction_hash(RECEIPT_SUCCESS, expected_hash);
         let restart_state = with_finalized_identity(
             execution_rpc_state()
@@ -14280,7 +14529,7 @@ mod tests {
         };
 
         let error = client
-            .approve(WETH_ADDRESS, U256::from(1_000u64), ROUTER_ADDRESS)
+            .approve(WETH_ADDRESS, U256::from(1_000_u64), ROUTER_ADDRESS)
             .await
             .unwrap_err();
 
@@ -14329,13 +14578,13 @@ mod tests {
         assert_eq!(balances[0].total.raw(), 1_000_000_000_000_000_000);
         assert_eq!(balances[0].free, balances[0].total);
         assert_eq!(balances[0].locked, Money::zero(balances[0].currency));
-        assert_eq!(balances[1].currency.code, "WETH");
+        assert_eq!(balances[1].currency.code, "WETH@ARBITRUM");
         assert_eq!(balances[1].currency.name, "Wrapped Ether");
         assert_eq!(balances[1].currency.precision, 18);
         assert_eq!(balances[1].total.raw(), 1_234_567_890_123_456_789);
         assert_eq!(balances[1].free, balances[1].total);
         assert_eq!(balances[1].locked, Money::zero(balances[1].currency));
-        assert_eq!(balances[2].currency.code, "USDC");
+        assert_eq!(balances[2].currency.code, "USDC@ARBITRUM");
         assert_eq!(balances[2].currency.name, "USD Coin");
         assert_eq!(balances[2].currency.precision, 6);
         assert_eq!(balances[2].total.raw(), 9_876_543_210_000_000_000);
@@ -14663,7 +14912,7 @@ mod tests {
             .as_ref()
             .unwrap()
             .load_execution_verification_position(
-                42_161,
+                42161,
                 WALLET,
                 &verification.manifest_version,
                 &verification.manifest_digest,
@@ -14677,7 +14926,7 @@ mod tests {
             .as_ref()
             .unwrap()
             .load_execution_verification_resume(
-                42_161,
+                42161,
                 WALLET,
                 &verification.manifest_version,
                 &verification.manifest_digest,
@@ -14727,7 +14976,7 @@ mod tests {
         ));
 
         client.disconnect().await.unwrap();
-        let error = client.wrap(U256::from(1_000u64)).await.unwrap_err();
+        let error = client.wrap(U256::from(1_000_u64)).await.unwrap_err();
 
         assert!(!client.is_connected());
         assert!(client.signer.is_none());
@@ -14768,7 +15017,9 @@ mod tests {
     async fn reconnect_after_aborted_submission_releases_preparing_claim() {
         // The swap task blocks in its first RPC; disconnect aborts it mid-preparation, and the
         // following connect awaits termination and releases the stale claim
-        let state = ready_rpc_state().with_sleep("eth_getBlockByNumber", Duration::from_secs(30));
+        let response_gate = Arc::new(tokio::sync::Semaphore::new(0));
+        let state = ready_rpc_state().with_response_release("eth_getBlockByNumber", response_gate);
+
         let Some((admin_pool, schema, mut client, state, _)) =
             swap_client_with_database("execution_reconnect_claim_test", state).await
         else {
@@ -14857,7 +15108,9 @@ mod tests {
         setup_execution_schema(&admin_pool, &schema).await;
 
         let db_options: sqlx::postgres::PgConnectOptions = pg_config.into();
-        let db_options = db_options.options([("search_path", schema.clone())]);
+        let db_options = db_options
+            .options([("search_path", schema.clone())])
+            .application_name(&schema);
         let database = connect_test_database(db_options).await.unwrap();
 
         let state = signing_rpc_state();
@@ -14903,32 +15156,17 @@ mod tests {
             .execute(&mut *lock_transaction)
             .await
             .unwrap();
+        let blocker_pid = postgres_backend_pid(&mut lock_transaction).await;
 
-        let value = U256::from(1_000_000_000_000_000u64);
-        let in_flight = Arc::clone(&client.in_flight);
+        let value = U256::from(1_000_000_000_000_000_u64);
         let mut wrap = Box::pin(client.wrap(value));
-        tokio::time::timeout(Duration::from_secs(2), async {
-            loop {
-                tokio::select! {
-                    result = &mut wrap => {
-                        panic!("persistence completed while the table was locked: {result:?}")
-                    }
-                    () = tokio::time::sleep(Duration::from_millis(1)) => {}
-                }
-
-                if matches!(*in_flight.lock(), Some(InFlightSlot::AwaitingFinality(_))) {
-                    break;
-                }
-            }
-        })
-        .await
-        .unwrap();
+        wait_for_postgres_blocker(&admin_pool, &schema, blocker_pid, &mut wrap).await;
         drop(wrap);
         lock_transaction.rollback().await.unwrap();
 
         let slot = *client.in_flight.lock();
         let second_error = client
-            .wrap(U256::from(2_000_000_000_000_000u64))
+            .wrap(U256::from(2_000_000_000_000_000_u64))
             .await
             .unwrap_err();
         let broadcasts = state
@@ -14955,6 +15193,91 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn clock_error_releases_preparing_slot_and_allows_retry() {
+        let state = broadcast_rpc_state().with_call_response(BALANCE_OF_SELECTOR, CALL_BALANCE);
+
+        let Some((admin_pool, schema, client, state)) =
+            execution_client_with_database("execution_clock_error_test", state).await
+        else {
+            return;
+        };
+
+        let executor = client.transaction_executor().unwrap();
+        let value = U256::from(1_000_000_000_000_000_u64);
+        let input = Bytes::from(WETH9::depositCall {}.abi_encode());
+        let authorization = TransactionAuthorization::Wrap { weth: WETH_ADDRESS };
+
+        let error = executor
+            .transact(
+                UNIX_EPOCH - Duration::from_secs(1),
+                WETH_ADDRESS,
+                value,
+                input.clone(),
+                TransactionPurpose::Wrap,
+                None,
+                authorization,
+            )
+            .await
+            .unwrap_err();
+        let slot_after_error = *client.in_flight.lock();
+        let requests_after_error = state.recorded_requests();
+        let intent_count_after_error: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT COUNT(*) FROM {schema}.execution_intent"
+        )))
+        .fetch_one(&admin_pool)
+        .await
+        .unwrap();
+        let retry = executor
+            .transact(
+                SystemTime::now(),
+                WETH_ADDRESS,
+                value,
+                input,
+                TransactionPurpose::Wrap,
+                None,
+                authorization,
+            )
+            .await;
+        let slot_after_retry = *client.in_flight.lock();
+        let requests_after_retry = state.recorded_requests();
+        let intent_count_after_retry: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT COUNT(*) FROM {schema}.execution_intent"
+        )))
+        .fetch_one(&admin_pool)
+        .await
+        .unwrap();
+        let expected_hash = expected_wrap_tx_hash(value).await;
+
+        drop_execution_schema(&admin_pool, &schema).await;
+
+        assert_eq!(
+            error.to_string(),
+            "Trusted host clock precedes the Unix epoch"
+        );
+        assert!(slot_after_error.is_none(), "was: {slot_after_error:?}");
+        assert!(
+            requests_after_error.is_empty(),
+            "was: {requests_after_error:?}"
+        );
+        assert_eq!(intent_count_after_error, 0);
+        let included = retry.unwrap();
+        assert_eq!(included.nonce, 7);
+        assert_eq!(included.tx_hash, expected_hash);
+        assert!(matches!(
+            slot_after_retry,
+            Some(InFlightSlot::AwaitingFinality(_))
+        ));
+        assert_eq!(intent_count_after_retry, 1);
+        assert_eq!(
+            requests_after_retry
+                .iter()
+                .filter(|request| request["method"] == "eth_sendRawTransaction")
+                .count(),
+            1
+        );
+    }
+
+    #[tokio::test]
     async fn reservation_failure_releases_preparing_slot() {
         let state = signing_rpc_state();
         let Some((admin_pool, schema, mut client, state)) =
@@ -14970,11 +15293,11 @@ mod tests {
         .unwrap();
 
         let error = client
-            .wrap(U256::from(1_000_000_000_000_000u64))
+            .wrap(U256::from(1_000_000_000_000_000_u64))
             .await
             .unwrap_err();
         let retry_error = client
-            .wrap(U256::from(2_000_000_000_000_000u64))
+            .wrap(U256::from(2_000_000_000_000_000_u64))
             .await
             .unwrap_err();
         let broadcasts = state
@@ -15009,12 +15332,12 @@ mod tests {
         install_reservation_commit_rejection(&admin_pool, &schema).await;
 
         let error = client
-            .wrap(U256::from(1_000_000_000_000_000u64))
+            .wrap(U256::from(1_000_000_000_000_000_u64))
             .await
             .unwrap_err();
         let slot = *client.in_flight.lock();
         let second_error = client
-            .wrap(U256::from(2_000_000_000_000_000u64))
+            .wrap(U256::from(2_000_000_000_000_000_u64))
             .await
             .unwrap_err();
         let requests = state.recorded_requests();
@@ -15076,11 +15399,11 @@ mod tests {
         .await
         .unwrap();
 
-        let value = U256::from(1_000_000_000_000_000u64);
+        let value = U256::from(1_000_000_000_000_000_u64);
         let error = client.wrap(value).await.unwrap_err();
         let in_flight = awaiting_in_flight(&client);
         let second_error = client
-            .wrap(U256::from(2_000_000_000_000_000u64))
+            .wrap(U256::from(2_000_000_000_000_000_u64))
             .await
             .unwrap_err();
         let broadcasts = state
@@ -15112,17 +15435,17 @@ mod tests {
 
     #[tokio::test]
     async fn cancellation_after_dispatch_keeps_record_and_in_flight_slot() {
-        let state = signing_rpc_state().with_sleep(
-            "eth_sendRawTransaction",
-            Duration::from_secs(EXECUTION_RPC_TIMEOUT_SECS + 2),
-        );
+        let response_gate = Arc::new(tokio::sync::Semaphore::new(0));
+        let state =
+            signing_rpc_state().with_response_release("eth_sendRawTransaction", response_gate);
+
         let Some((admin_pool, schema, mut client, state)) =
             execution_client_with_database("execution_cancel_test", state).await
         else {
             return;
         };
 
-        let mut wrap = Box::pin(client.wrap(U256::from(1_000_000_000_000_000u64)));
+        let mut wrap = Box::pin(client.wrap(U256::from(1_000_000_000_000_000_u64)));
         tokio::select! {
             result = &mut wrap => panic!("broadcast completed before cancellation: {result:?}"),
             () = await_recorded_requests(&state, "eth_sendRawTransaction", 1) => {}
@@ -15131,7 +15454,7 @@ mod tests {
 
         let in_flight = awaiting_in_flight(&client);
         let error = client
-            .wrap(U256::from(2_000_000_000_000_000u64))
+            .wrap(U256::from(2_000_000_000_000_000_u64))
             .await
             .unwrap_err();
         let record = client
@@ -15160,20 +15483,19 @@ mod tests {
 
     #[tokio::test]
     async fn cancellation_during_receipt_polling_keeps_record_and_in_flight_slot() {
+        let response_gate = Arc::new(tokio::sync::Semaphore::new(0));
         let state = signing_rpc_state()
             .with_send_raw_transaction_echo()
             .with_response("eth_getTransactionReceipt", RECEIPT_SUCCESS)
-            .with_sleep(
-                "eth_getTransactionReceipt",
-                Duration::from_secs(EXECUTION_RPC_TIMEOUT_SECS + 2),
-            );
+            .with_response_release("eth_getTransactionReceipt", response_gate);
+
         let Some((admin_pool, schema, mut client, state)) =
             execution_client_with_database("execution_receipt_cancel_test", state).await
         else {
             return;
         };
 
-        let mut wrap = Box::pin(client.wrap(U256::from(1_000_000_000_000_000u64)));
+        let mut wrap = Box::pin(client.wrap(U256::from(1_000_000_000_000_000_u64)));
         tokio::select! {
             result = &mut wrap => panic!("receipt polling completed before cancellation: {result:?}"),
             () = await_recorded_requests(&state, "eth_getTransactionReceipt", 3) => {}
@@ -15182,7 +15504,7 @@ mod tests {
 
         let in_flight = awaiting_in_flight(&client);
         let second_error = client
-            .wrap(U256::from(2_000_000_000_000_000u64))
+            .wrap(U256::from(2_000_000_000_000_000_u64))
             .await
             .unwrap_err();
         let record = client
@@ -15233,7 +15555,7 @@ mod tests {
         };
 
         let error = client
-            .wrap(U256::from(1_000_000_000_000_000u64))
+            .wrap(U256::from(1_000_000_000_000_000_u64))
             .await
             .unwrap_err();
         let (purpose, status): (String, String) = sqlx::query_as(sqlx::AssertSqlSafe(format!(
@@ -15262,17 +15584,19 @@ mod tests {
 
     #[tokio::test]
     async fn legacy_table_loss_does_not_release_rejected_broadcast() {
+        let response_gate = Arc::new(tokio::sync::Semaphore::new(0));
         let state = signing_rpc_state()
             .with_response("eth_sendRawTransaction", SEND_RAW_TRANSACTION_REJECTED)
             .with_response("eth_getTransactionReceipt", RECEIPT_NULL)
-            .with_sleep("eth_sendRawTransaction", Duration::from_secs(1));
+            .with_response_release("eth_sendRawTransaction", Arc::clone(&response_gate));
+
         let Some((admin_pool, schema, mut client, state)) =
             execution_client_with_database("execution_rejected_update_test", state).await
         else {
             return;
         };
 
-        let mut wrap = Box::pin(client.wrap(U256::from(1_000_000_000_000_000u64)));
+        let mut wrap = Box::pin(client.wrap(U256::from(1_000_000_000_000_000_u64)));
         tokio::select! {
             result = &mut wrap => panic!("broadcast completed before database failure: {result:?}"),
             () = await_recorded_requests(&state, "eth_sendRawTransaction", 1) => {}
@@ -15283,6 +15607,7 @@ mod tests {
         .execute(&admin_pool)
         .await
         .unwrap();
+        response_gate.add_permits(1);
 
         let error = wrap.await.unwrap_err();
 
@@ -15299,7 +15624,7 @@ mod tests {
 
     #[tokio::test]
     async fn finalized_receipt_keeps_slot_when_status_update_fails() {
-        let expected_hash = expected_wrap_tx_hash(U256::from(1_000_000_000_000_000u64)).await;
+        let expected_hash = expected_wrap_tx_hash(U256::from(1_000_000_000_000_000_u64)).await;
         let block = finalized_wrap_block(expected_hash);
         let receipt = receipt_with_transaction_hash(RECEIPT_SUCCESS, expected_hash);
         let state = with_finalized_identity(
@@ -15350,7 +15675,7 @@ mod tests {
         }
 
         let error = client
-            .wrap(U256::from(1_000_000_000_000_000u64))
+            .wrap(U256::from(1_000_000_000_000_000_u64))
             .await
             .unwrap_err();
         let in_flight = awaiting_in_flight(&client);
@@ -15384,12 +15709,11 @@ mod tests {
 
     #[tokio::test]
     async fn broadcast_timeout_marks_dropped_and_keeps_ownership() {
+        let response_gate = Arc::new(tokio::sync::Semaphore::new(0));
         let state = signing_rpc_state()
             .with_response("eth_getTransactionReceipt", RECEIPT_NULL)
-            .with_sleep(
-                "eth_sendRawTransaction",
-                Duration::from_secs(EXECUTION_RPC_TIMEOUT_SECS + 2),
-            );
+            .with_response_release("eth_sendRawTransaction", response_gate);
+
         let Some((admin_pool, schema, mut client, _)) =
             execution_client_with_database("execution_timeout_test", state).await
         else {
@@ -15397,7 +15721,7 @@ mod tests {
         };
 
         let error = client
-            .wrap(U256::from(1_000_000_000_000_000u64))
+            .wrap(U256::from(1_000_000_000_000_000_u64))
             .await
             .unwrap_err();
 
@@ -15518,7 +15842,7 @@ mod tests {
         ExecutionIntentRow {
             id,
             schema_version: crate::execution::transaction::EXECUTION_SCHEMA_VERSION,
-            chain_id: 42_161,
+            chain_id: 42161,
             wallet_address: WALLET.to_string(),
             nonce: None,
             purpose: "wrap".to_string(),
@@ -15650,7 +15974,7 @@ mod tests {
 
     #[tokio::test]
     async fn verification_migration_reconstructs_consumed_active_intent() {
-        let expected_hash = expected_wrap_tx_hash(U256::from(1u64)).await;
+        let expected_hash = expected_wrap_tx_hash(U256::from(1_u64)).await;
         let mut block_value: serde_json::Value =
             serde_json::from_str(&finalized_wrap_block(expected_hash)).unwrap();
         block_value["result"]["transactions"][0]["value"] = serde_json::json!("0x1");
@@ -15692,7 +16016,7 @@ mod tests {
         assert_eq!(persisted_hash, expected_hash);
 
         let snapshot = database
-            .load_execution_verification_migration_snapshot(42_161, WALLET)
+            .load_execution_verification_migration_snapshot(42161, WALLET)
             .await
             .unwrap();
         let nonce_verification = required_verification(
@@ -15759,7 +16083,7 @@ mod tests {
         let migrated = database.get_execution_intent(intent.id).await.unwrap();
         let resume = database
             .load_execution_verification_resume(
-                42_161,
+                42161,
                 WALLET,
                 &client
                     .config
@@ -15803,7 +16127,7 @@ mod tests {
         persist_test_wrap_broadcast(database, client.payload_keys.as_deref()).await;
         let resume = database
             .load_execution_verification_resume(
-                42_161,
+                42161,
                 WALLET,
                 &client
                     .config
@@ -15915,7 +16239,7 @@ mod tests {
             }
             let resume = database
                 .load_execution_verification_resume(
-                    42_161,
+                    42161,
                     WALLET,
                     &client
                         .config
@@ -15998,6 +16322,148 @@ mod tests {
                 .iter()
                 .all(|request| request["method"] != "eth_sendRawTransaction")
         );
+
+        drop_execution_schema(&admin_pool, &schema).await;
+    }
+
+    #[allow(unsafe_code)] // env-var mutation uses the test client's dedicated signer variable
+    #[tokio::test]
+    async fn reconnect_releases_stale_slot_after_payload_rollback() {
+        let state = ready_rpc_state()
+            .with_response("eth_getTransactionReceipt", RECEIPT_NULL)
+            .with_send_raw_transaction_echo();
+
+        let Some((admin_pool, schema, mut client, _)) =
+            execution_client_with_database("execution_payload_rollback_restart_test", state).await
+        else {
+            return;
+        };
+
+        // SAFETY: this test binary owns the dedicated test signer variable
+        unsafe { std::env::set_var("BLOCKCHAIN_TEST_PRIVATE_KEY", TEST_PRIVATE_KEY) };
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "ALTER TABLE {schema}.execution_transaction_hash \
+             ADD CONSTRAINT execution_hash_reject CHECK (FALSE)"
+        )))
+        .execute(&admin_pool)
+        .await
+        .unwrap();
+        client
+            .wrap(U256::from(1_000_000_000_000_000_u64))
+            .await
+            .unwrap_err();
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "ALTER TABLE {schema}.execution_transaction_hash DROP CONSTRAINT execution_hash_reject"
+        )))
+        .execute(&admin_pool)
+        .await
+        .unwrap();
+        client.disconnect().await.unwrap();
+        let _events = start_with_events(&mut client);
+
+        client.connect().await.unwrap();
+        let released = *client.in_flight.lock();
+        // The fixture chain stays behind the finalized tip that connect records, so the admitted
+        // wrap reserves its intent and then stops before signing
+        client
+            .wrap(U256::from(2_000_000_000_000_000_u64))
+            .await
+            .unwrap_err();
+
+        assert!(released.is_none(), "was: {released:?}");
+        assert_eq!(
+            execution_intent_markers(&admin_pool, &schema).await,
+            vec![
+                ("wrap".into(), "recoverable".into(), false, false),
+                ("wrap".into(), "recoverable".into(), false, false),
+            ]
+        );
+
+        drop_execution_schema(&admin_pool, &schema).await;
+    }
+
+    #[tokio::test]
+    async fn restart_keeps_stale_slot_when_recoverable_commit_fails() {
+        let Some((admin_pool, schema, client, _)) = execution_client_with_database(
+            "execution_recoverable_commit_restart_test",
+            ready_rpc_state(),
+        )
+        .await
+        else {
+            return;
+        };
+
+        let database = client.cache.database.as_ref().unwrap();
+        let intent = reserve_test_wrap_intent(database).await;
+        let tx_hash = B256::from([0x55; 32]);
+        *client.in_flight.lock() = Some(InFlightSlot::AwaitingFinality(InFlightTransaction {
+            intent_id: intent.id,
+            nonce: 7,
+            tx_hash,
+            purpose: TransactionPurpose::Wrap,
+        }));
+
+        install_recoverable_commit_rejection(&admin_pool, &schema).await;
+
+        let error = client.reconcile_unresolved_execution().await.unwrap_err();
+
+        assert!(
+            error
+                .to_string()
+                .contains("Failed to commit recoverable transition"),
+            "was: {error}"
+        );
+        assert_eq!(awaiting_in_flight(&client).tx_hash, tx_hash);
+
+        drop_execution_schema(&admin_pool, &schema).await;
+    }
+
+    #[allow(unsafe_code)] // env-var mutation uses the test client's dedicated signer variable
+    #[tokio::test]
+    async fn reconnect_releases_stale_slot_after_terminal_marker() {
+        let state = ready_rpc_state()
+            .with_response("eth_getTransactionReceipt", RECEIPT_NULL)
+            .with_send_raw_transaction_echo();
+
+        let Some((admin_pool, schema, mut client, _)) =
+            execution_client_with_database("execution_terminal_marker_restart_test", state).await
+        else {
+            return;
+        };
+
+        // SAFETY: this test binary owns the dedicated test signer variable
+        unsafe { std::env::set_var("BLOCKCHAIN_TEST_PRIVATE_KEY", TEST_PRIVATE_KEY) };
+        client
+            .wrap(U256::from(1_000_000_000_000_000_u64))
+            .await
+            .unwrap_err();
+        let in_flight = awaiting_in_flight(&client);
+        // A terminal marker committed without releasing the slot stands in for one whose
+        // commit acknowledgement was lost
+        let database = client.cache.database.as_ref().unwrap();
+        database
+            .record_execution_status(
+                in_flight.intent_id,
+                &in_flight.tx_hash.to_string(),
+                TransactionStatus::Reverted,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        database
+            .mark_execution_event_emitted(in_flight.intent_id, "terminal")
+            .await
+            .unwrap();
+        client.disconnect().await.unwrap();
+        let _events = start_with_events(&mut client);
+
+        client.connect().await.unwrap();
+
+        assert!(client.in_flight.lock().is_none());
 
         drop_execution_schema(&admin_pool, &schema).await;
     }
@@ -16123,16 +16589,12 @@ mod tests {
         .await
         .unwrap();
 
+        let blocker_pid = postgres_backend_pid(&mut reservation).await;
         let mut reconciliation = Box::pin(database.get_active_execution_intent(42161, WALLET));
-        assert!(
-            tokio::time::timeout(Duration::from_millis(100), &mut reconciliation)
-                .await
-                .is_err(),
-            "reconciliation did not wait for the reservation fence"
-        );
+        wait_for_postgres_blocker(&admin_pool, &schema, blocker_pid, &mut reconciliation).await;
 
         reservation.commit().await.unwrap();
-        let intent = tokio::time::timeout(Duration::from_secs(2), reconciliation)
+        let intent = tokio::time::timeout(TEST_TIMEOUT, reconciliation)
             .await
             .unwrap()
             .unwrap()
@@ -16164,7 +16626,7 @@ mod tests {
             130_000_000,
             10_000_000,
             WETH_ADDRESS,
-            U256::from(1u64),
+            U256::from(1_u64),
             Bytes::from(nautilus_core::hex::decode("d0e30db0").unwrap()),
         );
         let (tx_hash, raw_transaction) = sign_eip1559_transaction(
@@ -16246,6 +16708,12 @@ mod tests {
         .execute(&admin_pool)
         .await
         .unwrap();
+        *client.in_flight.lock() = Some(InFlightSlot::AwaitingFinality(InFlightTransaction {
+            intent_id: intent.id,
+            nonce: 7,
+            tx_hash,
+            purpose: TransactionPurpose::Wrap,
+        }));
 
         let error = client.reconcile_unresolved_execution().await.unwrap_err();
 
@@ -16255,7 +16723,7 @@ mod tests {
                 .contains("retains signed transaction bytes"),
             "was: {error}"
         );
-        assert!(client.in_flight.lock().is_none());
+        assert_eq!(awaiting_in_flight(&client).tx_hash, tx_hash);
         assert!(
             state
                 .recorded_requests()
@@ -16382,7 +16850,7 @@ mod tests {
             return;
         };
         let database = first_client.cache.database.as_ref().unwrap().clone();
-        let (_, _, raw_tx) =
+        let (_, tx_hash, raw_tx) =
             persist_test_wrap_broadcast(&database, first_client.payload_keys.as_deref()).await;
         let payload_keys = first_client.payload_keys.clone();
         drop(first_client);
@@ -16407,6 +16875,7 @@ mod tests {
             .into_iter()
             .filter(|request| request["method"] == "eth_sendRawTransaction")
             .collect::<Vec<_>>();
+        assert_eq!(awaiting_in_flight(&restarted).tx_hash, tx_hash);
         assert_eq!(broadcasts.len(), 1);
         assert_eq!(broadcasts[0]["params"][0], hex::encode_prefixed(&raw_tx));
         assert_eq!(
@@ -17075,9 +17544,10 @@ mod tests {
         else {
             return;
         };
-        let expected_hash = expected_approve_tx_hash(U256::from(1_000u64)).await;
+
+        let expected_hash = expected_approve_tx_hash(U256::from(1_000_u64)).await;
         let error = first_client
-            .approve(WETH_ADDRESS, U256::from(1_000u64), ROUTER_ADDRESS)
+            .approve(WETH_ADDRESS, U256::from(1_000_u64), ROUTER_ADDRESS)
             .await
             .unwrap_err();
         assert!(
@@ -17088,7 +17558,7 @@ mod tests {
         let payload_keys = first_client.payload_keys.clone();
         drop(first_client);
 
-        let block = finalized_approve_block(expected_hash, U256::from(1_000u64));
+        let block = finalized_approve_block(expected_hash, U256::from(1_000_u64));
         let receipt = receipt_with_transaction_hash(RECEIPT_SUCCESS, expected_hash);
         let restart_state = with_finalized_identity(
             execution_rpc_state()
@@ -17158,9 +17628,10 @@ mod tests {
         else {
             return;
         };
-        let expected_hash = expected_approve_tx_hash(U256::from(1_000u64)).await;
+
+        let expected_hash = expected_approve_tx_hash(U256::from(1_000_u64)).await;
         let error = first_client
-            .approve(WETH_ADDRESS, U256::from(1_000u64), ROUTER_ADDRESS)
+            .approve(WETH_ADDRESS, U256::from(1_000_u64), ROUTER_ADDRESS)
             .await
             .unwrap_err();
         assert!(
@@ -17172,7 +17643,7 @@ mod tests {
         drop(first_client);
 
         // Call identity matches, but the allowance does not equal the approved amount
-        let block = finalized_approve_block(expected_hash, U256::from(1_000u64));
+        let block = finalized_approve_block(expected_hash, U256::from(1_000_u64));
         let receipt = receipt_with_transaction_hash(RECEIPT_SUCCESS, expected_hash);
         let restart_state = with_finalized_identity(
             execution_rpc_state()
@@ -17852,7 +18323,7 @@ mod tests {
         client.transaction_limits.receipt_timeout_secs = 3;
 
         let wrap_hash = client
-            .wrap(U256::from(1_000_000_000_000_000u64))
+            .wrap(U256::from(1_000_000_000_000_000_u64))
             .await
             .unwrap();
 
@@ -17871,7 +18342,7 @@ mod tests {
         );
 
         let approve_hash = client
-            .approve(WETH_ADDRESS, U256::from(1_000u64), ROUTER_ADDRESS)
+            .approve(WETH_ADDRESS, U256::from(1_000_u64), ROUTER_ADDRESS)
             .await
             .unwrap();
 
@@ -18014,7 +18485,7 @@ mod tests {
         };
 
         let error = client
-            .wrap(U256::from(1_000_000_000_000_000u64))
+            .wrap(U256::from(1_000_000_000_000_000_u64))
             .await
             .unwrap_err();
 
@@ -18024,7 +18495,7 @@ mod tests {
         );
         assert!(client.in_flight.lock().is_none());
 
-        let expected_hash = expected_wrap_tx_hash(U256::from(1_000_000_000_000_000u64)).await;
+        let expected_hash = expected_wrap_tx_hash(U256::from(1_000_000_000_000_000_u64)).await;
 
         let record = client
             .cache
@@ -18253,23 +18724,23 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn modify_order_rejects_without_side_effects() {
+    async fn modify_order_denies_without_side_effects() {
         let (mut client, state, cache) = unsupported_client_with_mock_rpc().await;
         let order = test_market_sell_order(test_pool().instrument_id);
         let mut receiver = start_with_events(&mut client);
 
-        client
-            .modify_order(modify_order_cmd(
-                order.instrument_id(),
-                order.client_order_id(),
-            ))
-            .unwrap();
+        let command = modify_order_cmd(order.instrument_id(), order.client_order_id());
+        let cause = command.command_id;
+        client.modify_order(command).unwrap();
 
         let events = collect_order_events(&mut receiver);
         assert_eq!(events.len(), 1, "was: {events:?}");
-        let OrderEventAny::ModifyRejected(rejected) = &events[0] else {
-            panic!("expected OrderModifyRejected, was {:?}", events[0]);
+
+        let OrderEventAny::ModifyDenied(rejected) = &events[0] else {
+            panic!("expected OrderModifyDenied, was {:?}", events[0]);
         };
+
+        assert_eq!(rejected.causation_id, Some(cause));
         assert_eq!(rejected.client_order_id, order.client_order_id());
         assert_eq!(rejected.reason, ORDER_MODIFY_UNSUPPORTED);
         assert!(state.recorded_requests().is_empty());
@@ -18280,23 +18751,23 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cancel_order_rejects_without_side_effects() {
+    async fn cancel_order_denies_without_side_effects() {
         let (mut client, state, cache) = unsupported_client_with_mock_rpc().await;
         let order = test_market_sell_order(test_pool().instrument_id);
         let mut receiver = start_with_events(&mut client);
 
-        client
-            .cancel_order(cancel_order_cmd(
-                order.instrument_id(),
-                order.client_order_id(),
-            ))
-            .unwrap();
+        let command = cancel_order_cmd(order.instrument_id(), order.client_order_id());
+        let cause = command.command_id;
+        client.cancel_order(command).unwrap();
 
         let events = collect_order_events(&mut receiver);
         assert_eq!(events.len(), 1, "was: {events:?}");
-        let OrderEventAny::CancelRejected(rejected) = &events[0] else {
-            panic!("expected OrderCancelRejected, was {:?}", events[0]);
+
+        let OrderEventAny::CancelDenied(rejected) = &events[0] else {
+            panic!("expected OrderCancelDenied, was {:?}", events[0]);
         };
+
+        assert_eq!(rejected.causation_id, Some(cause));
         assert_eq!(rejected.client_order_id, order.client_order_id());
         assert_eq!(rejected.reason, ORDER_CANCEL_UNSUPPORTED);
         assert!(state.recorded_requests().is_empty());
@@ -18307,7 +18778,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn batch_cancel_orders_rejects_each_order_without_side_effects() {
+    async fn batch_cancel_orders_denies_each_order_without_side_effects() {
         let (mut client, state, cache) = unsupported_client_with_mock_rpc().await;
         let pool = test_pool();
         let first = test_market_sell_order(pool.instrument_id);
@@ -18320,6 +18791,10 @@ mod tests {
         let cancels = orders
             .iter()
             .map(|order| cancel_order_cmd(order.instrument_id(), order.client_order_id()))
+            .collect::<Vec<_>>();
+        let causes: std::collections::HashMap<_, _> = cancels
+            .iter()
+            .map(|command| (command.client_order_id, command.command_id))
             .collect();
         let mut receiver = start_with_events(&mut client);
 
@@ -18331,9 +18806,14 @@ mod tests {
         let mut rejected_ids = Vec::new();
 
         for event in &events {
-            let OrderEventAny::CancelRejected(rejected) = event else {
-                panic!("expected OrderCancelRejected, was {event:?}");
+            let OrderEventAny::CancelDenied(rejected) = event else {
+                panic!("expected OrderCancelDenied, was {event:?}");
             };
+
+            assert_eq!(
+                rejected.causation_id,
+                Some(causes[&rejected.client_order_id])
+            );
             assert_eq!(rejected.reason, ORDER_CANCEL_UNSUPPORTED);
             rejected_ids.push(rejected.client_order_id);
         }
@@ -18342,6 +18822,132 @@ mod tests {
             rejected_ids,
             [first.client_order_id(), second.client_order_id()]
         );
+        assert!(state.recorded_requests().is_empty());
+        assert!(client.in_flight.lock().is_none());
+    }
+
+    #[rstest]
+    #[case::modify(true)]
+    #[case::cancel(false)]
+    #[tokio::test]
+    async fn command_denial_preserves_cached_owner(
+        #[case] modify: bool,
+        #[values(false, true)] cached: bool,
+    ) {
+        let (mut client, state, cache) = unsupported_client_with_mock_rpc().await;
+        let mut order = test_market_sell_order(test_pool().instrument_id);
+        let venue = VenueOrderId::from("V-OWNER-029");
+        let account = AccountId::from("BLOCKCHAIN-001");
+        let accepted = TestOrderEventStubs::accepted(&order, account, venue);
+        order.apply(accepted.clone()).unwrap();
+        cache.borrow_mut().update_order(&accepted).unwrap();
+
+        let target = if cached {
+            order.client_order_id()
+        } else {
+            ClientOrderId::from("O-UNCACHED")
+        };
+
+        let requester = StrategyId::from("REQUESTER-031");
+        let explicit_venue = VenueOrderId::from("V-REQUESTER-037");
+        let command_id = UUID4::new();
+
+        let pending = if modify {
+            let mut event = OrderPendingUpdate::new(
+                order.trader_id(),
+                order.strategy_id(),
+                order.instrument_id(),
+                order.client_order_id(),
+                Some(account),
+                UUID4::new(),
+                UnixNanos::default(),
+                UnixNanos::default(),
+                false,
+                Some(venue),
+            );
+            event.causation_id = Some(command_id);
+            OrderEventAny::PendingUpdate(event)
+        } else {
+            let mut event = OrderPendingCancel::new(
+                order.trader_id(),
+                order.strategy_id(),
+                order.instrument_id(),
+                order.client_order_id(),
+                Some(account),
+                UUID4::new(),
+                UnixNanos::default(),
+                UnixNanos::default(),
+                false,
+                Some(venue),
+            );
+            event.causation_id = Some(command_id);
+            OrderEventAny::PendingCancel(event)
+        };
+
+        if cached {
+            cache.borrow_mut().update_order(&pending).unwrap();
+        }
+
+        let mut receiver = start_with_events(&mut client);
+
+        if modify {
+            let mut command = modify_order_cmd(order.instrument_id(), target);
+            command.strategy_id = requester;
+            command.venue_order_id = Some(explicit_venue);
+            command.command_id = command_id;
+            client.modify_order(command).unwrap();
+        } else {
+            let mut command = cancel_order_cmd(order.instrument_id(), target);
+            command.strategy_id = requester;
+            command.venue_order_id = Some(explicit_venue);
+            command.command_id = command_id;
+            client.cancel_order(command).unwrap();
+        }
+
+        let events = collect_order_events(&mut receiver);
+        assert_eq!(events.len(), 1);
+        let event = &events[0];
+        assert_eq!(
+            event.strategy_id(),
+            if cached {
+                order.strategy_id()
+            } else {
+                requester
+            }
+        );
+        assert_eq!(event.client_order_id(), target);
+        assert_eq!(event.instrument_id(), order.instrument_id());
+        assert_eq!(
+            event.venue_order_id(),
+            Some(if cached { venue } else { explicit_venue })
+        );
+
+        let cause = match event {
+            OrderEventAny::ModifyDenied(denied) => {
+                assert!(modify);
+                denied.causation_id
+            }
+            OrderEventAny::CancelDenied(denied) => {
+                assert!(!modify);
+                denied.causation_id
+            }
+            other => panic!("expected command denial, was {other:?}"),
+        };
+
+        assert_eq!(cause, Some(command_id));
+
+        if cached {
+            cache.borrow_mut().update_order(event).unwrap();
+            let after = cache.borrow().try_order_owned(&target).unwrap();
+            assert_eq!(after.status(), OrderStatus::Accepted);
+            assert_eq!(after.quantity(), order.quantity());
+            assert_eq!(after.filled_qty(), order.filled_qty());
+            assert!(!after.has_pending_update_command());
+            assert!(!after.has_pending_cancel_command());
+        } else {
+            assert!(cache.borrow().order_ref(&target).is_none());
+        }
+
         assert!(state.recorded_requests().is_empty());
         assert!(client.in_flight.lock().is_none());
     }
@@ -18378,24 +18984,65 @@ mod tests {
         let unknown = ClientOrderId::from("O-UNKNOWN");
         let mut receiver = start_with_events(&mut client);
 
-        client
-            .modify_order(modify_order_cmd(instrument_id, unknown))
-            .unwrap();
-        client
-            .cancel_order(cancel_order_cmd(instrument_id, unknown))
-            .unwrap();
-        client
-            .batch_cancel_orders(batch_cancel_orders_cmd(vec![cancel_order_cmd(
+        let modify = modify_order_cmd(instrument_id, unknown);
+        let cancel = cancel_order_cmd(instrument_id, unknown);
+        let batch_cancel = cancel_order_cmd(instrument_id, unknown);
+        let expected = vec![
+            (
+                true,
                 instrument_id,
                 unknown,
-            )]))
+                Ustr::from(ORDER_MODIFY_UNSUPPORTED),
+                Some(modify.command_id),
+            ),
+            (
+                false,
+                instrument_id,
+                unknown,
+                Ustr::from(ORDER_CANCEL_UNSUPPORTED),
+                Some(cancel.command_id),
+            ),
+            (
+                false,
+                instrument_id,
+                unknown,
+                Ustr::from(ORDER_CANCEL_UNSUPPORTED),
+                Some(batch_cancel.command_id),
+            ),
+        ];
+        client.modify_order(modify).unwrap();
+        client.cancel_order(cancel).unwrap();
+        client
+            .batch_cancel_orders(batch_cancel_orders_cmd(vec![batch_cancel]))
             .unwrap();
         client
             .query_order(query_order_cmd(instrument_id, unknown))
             .unwrap();
 
         let events = collect_order_events(&mut receiver);
-        assert!(events.is_empty(), "was: {events:?}");
+
+        let outcomes: Vec<_> = events
+            .iter()
+            .map(|event| match event {
+                OrderEventAny::ModifyDenied(event) => (
+                    true,
+                    event.instrument_id,
+                    event.client_order_id,
+                    event.reason,
+                    event.causation_id,
+                ),
+                OrderEventAny::CancelDenied(event) => (
+                    false,
+                    event.instrument_id,
+                    event.client_order_id,
+                    event.reason,
+                    event.causation_id,
+                ),
+                other => panic!("Expected unsupported command denial, was {other:?}"),
+            })
+            .collect();
+
+        assert_eq!(outcomes, expected);
         assert!(state.recorded_requests().is_empty());
         assert!(client.in_flight.lock().is_none());
     }
@@ -18472,6 +19119,43 @@ mod tests {
         assert!(client.in_flight.lock().is_none());
     }
 
+    async fn wait_for_postgres_blocker<T: Debug>(
+        admin_pool: &PgPool,
+        application: &str,
+        blocker_pid: i32,
+        operation: impl Future<Output = T>,
+    ) {
+        let observer = PgPoolOptions::new()
+            .max_connections(1)
+            .acquire_timeout(TEST_TIMEOUT)
+            .connect_with((*admin_pool.connect_options()).clone())
+            .await
+            .unwrap();
+
+        let blocked = wait_until_async(
+            || async {
+                sqlx::query_scalar(
+                    "SELECT EXISTS (
+                         SELECT 1 FROM pg_stat_activity
+                         WHERE datname = current_database() AND wait_event_type = 'Lock'
+                         AND application_name = $1 AND $2 = ANY(pg_blocking_pids(pid))
+                     )",
+                )
+                .bind(application)
+                .bind(blocker_pid)
+                .fetch_one(&observer)
+                .await
+                .unwrap()
+            },
+            TEST_TIMEOUT,
+        );
+
+        tokio::select! {
+            result = operation => panic!("operation completed before reaching the PostgreSQL lock: {result:?}"),
+            () = blocked => {}
+        }
+    }
+
     async fn connect_test_postgres(
         test_name: &str,
     ) -> Option<(sqlx::PgPool, PostgresConnectOptions)> {
@@ -18521,7 +19205,9 @@ mod tests {
         setup_execution_schema(&admin_pool, &schema).await;
 
         let db_options: sqlx::postgres::PgConnectOptions = pg_config.into();
-        let db_options = db_options.options([("search_path", schema.clone())]);
+        let db_options = db_options
+            .options([("search_path", schema.clone())])
+            .application_name(&schema);
         let database = connect_test_database(db_options).await.unwrap();
         let addr = start_mock_rpc_server(state.clone()).await;
         let mut client = test_client(format!("http://{addr}"));
@@ -18627,5 +19313,112 @@ mod tests {
             .expect("execution_transaction CREATE TABLE is unterminated")
             + 1;
         &statement[..end]
+    }
+
+    #[rstest]
+    #[case(17)]
+    #[case(18)]
+    fn closed_pool_position_records_high_precision_quote_pnl(#[case] precision: u8) {
+        use nautilus_model::{
+            events::{PositionClosed, PositionEvent, order::spec::OrderFilledSpec},
+            identifiers::PositionId,
+            instruments::{CurrencyPair, Instrument},
+            position::Position,
+        };
+        use nautilus_portfolio::Portfolio;
+
+        let template = test_pool();
+
+        let base = Token::new(
+            Arc::clone(&template.chain),
+            Address::from([precision; 20]),
+            "Portfolio base".into(),
+            format!("PNLBASE{precision}"),
+            18,
+        );
+
+        let quote_token = Token::new(
+            Arc::clone(&template.chain),
+            Address::from([precision + 50; 20]),
+            "Portfolio quote".into(),
+            format!("PNLQUOTE{precision}"),
+            precision,
+        );
+        let address = Address::from([precision + 100; 20]);
+
+        let pool = Pool::new(
+            template.chain,
+            template.dex,
+            address,
+            PoolIdentifier::from_address(address),
+            1,
+            base,
+            quote_token,
+            Some(500),
+            Some(10),
+            UnixNanos::default(),
+        );
+        let instrument = CurrencyPair::try_from(&pool).unwrap().into_any();
+        let quote = instrument.quote_currency();
+        let position_id = PositionId::new(format!("P-QUOTE{precision}"));
+        let mut fill = OrderFilledSpec::builder()
+            .instrument_id(instrument.id())
+            .position_id(position_id)
+            .order_side(OrderSide::Buy)
+            .last_qty(Quantity::from("0.1"))
+            .last_px(Price::from("1.0000000000000000"))
+            .currency(quote)
+            .commission(Money::zero(quote))
+            .ts_event(UnixNanos::from(1))
+            .build();
+        let mut position = Position::new(&instrument, fill.clone());
+        let cache = Rc::new(RefCell::new(Cache::default()));
+        cache.borrow_mut().add_instrument(instrument).unwrap();
+        cache
+            .borrow_mut()
+            .add_position(&position, OmsType::Netting)
+            .unwrap();
+        fill.event_id = UUID4::new();
+        fill.trade_id = TradeId::new("CLOSE");
+        fill.client_order_id = ClientOrderId::new("CLOSE");
+        fill.order_side = OrderSide::Sell;
+        fill.last_px = Price::from("1.0000000000000001");
+        fill.ts_event = UnixNanos::from(2);
+        position.try_apply(&fill).unwrap();
+        cache.borrow_mut().update_position(&position).unwrap();
+
+        let mut portfolio = Portfolio::new(
+            Rc::new(RefCell::new(VirtualClock::new())),
+            Rc::clone(&cache),
+            None,
+        );
+        portfolio.update_position(&PositionEvent::PositionClosed(PositionClosed::create(
+            &position,
+            &fill,
+            UUID4::new(),
+            UnixNanos::from(3),
+        )));
+        let records = portfolio.recorded_realized_pnls();
+        let analyzer = portfolio.analyzer();
+        let pnl = position.realized_pnl.unwrap();
+        assert!(position.is_closed());
+        assert_eq!(quote.precision, precision);
+        assert_eq!(quote.code.as_str(), format!("PNLQUOTE{precision}@ARBITRUM"));
+        assert_eq!(pnl.currency.precision, precision);
+        assert_eq!(pnl.currency, quote);
+        assert_eq!(
+            pnl.as_decimal(),
+            "0.00000000000000001"
+                .parse::<rust_decimal::Decimal>()
+                .unwrap()
+        );
+        assert_eq!(
+            records.get(&quote).unwrap(),
+            &vec![(position_id, UnixNanos::from(2), 1e-17)]
+        );
+        assert_eq!(
+            analyzer.realized_pnls(Some(&quote)).unwrap(),
+            &[(position_id, UnixNanos::from(2), 1e-17)]
+        );
     }
 }

@@ -32,8 +32,25 @@ Orders routed to TWAP require these string-valued `exec_algorithm_params`:
 Both values must parse as positive numbers, and `horizon_secs` must be at least `interval_secs`.
 The algorithm submits the first slice immediately and the remaining slices at the configured interval.
 
+TWAP divides the order quantity across `floor(horizon_secs / interval_secs)` slices and rounds each
+slice down to the instrument size increment:
+
+- **Remainder**: TWAP submits any remainder as an extra final slice. A remainder below the
+  instrument minimum quantity joins the last regular slice instead.
+- **Whole order**: When a slice would be smaller than the size increment or the minimum quantity,
+  TWAP submits the whole order at once.
+
 TWAP denies the primary order before submission when the order type, instrument, or schedule is
-unsupported or invalid.
+unsupported or invalid. When TWAP slices the order, it also denies the order in these cases:
+
+- **Quantity**: The order quantity has more decimal places than the instrument size precision or
+  is off the size grid.
+- **Slice size**: A slice exceeds the instrument maximum quantity.
+- **Schedule capacity**: The interval count is too large to schedule.
+
+For quote-quantity orders, TWAP rounds each slice to the decimal places of the size increment
+instead of down to the increment. It skips the remainder merge and the size grid and maximum
+quantity denials, because those instrument limits apply to base quantities.
 
 ## Custom execution algorithms
 
@@ -110,7 +127,9 @@ The built-in TWAP algorithm submits the remaining primary order on the final int
 
 ## Spawned orders
 
-Each spawned order sets `exec_spawn_id` to the primary order's `client_order_id`. Its own `client_order_id`
+Each spawned order sets `exec_spawn_id` to the primary order's `client_order_id`.
+
+When hyphens are enabled (`use_hyphens_in_client_order_ids=True`), its own `client_order_id`
 follows this pattern:
 
 ```text
@@ -119,6 +138,14 @@ follows this pattern:
 
 For example, the first order spawned from `O-20230404-001-000` has the ID
 `O-20230404-001-000-E1`.
+
+When hyphens are disabled (`use_hyphens_in_client_order_ids=False`), the algorithm derives a
+32-character UUID from the full primary order ID and the spawn sequence. The same inputs produce
+the same child ID. The UUID contains only hexadecimal characters, which meets OKX's client order
+ID requirements.
+
+When the setting is omitted or `None`, the algorithm uses hyphens if the primary order ID contains
+one.
 
 :::note
 The primary and spawned terminology distinguishes execution slicing from parent and child

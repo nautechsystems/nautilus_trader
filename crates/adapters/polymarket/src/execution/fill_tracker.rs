@@ -18,8 +18,6 @@
 use ahash::AHashMap;
 use indexmap::IndexMap;
 use nautilus_common::cache::fifo::FifoCacheMap;
-#[cfg(test)]
-use nautilus_model::identifiers::InstrumentId;
 use nautilus_model::{
     enums::OrderSide,
     events::OrderFilled,
@@ -143,6 +141,7 @@ impl OrderFillTrackerMap {
                     correction: Some(correction),
                 },
             );
+
             None
         }
     }
@@ -154,9 +153,9 @@ impl OrderFillTrackerMap {
     /// Returns the report to emit when the order is registered, or `None` when it was buffered.
     pub(crate) fn accept_or_buffer_report(
         &self,
-        venue_order_id: VenueOrderId,
         report: OrderStatusReport,
     ) -> Option<OrderStatusReport> {
+        let venue_order_id = report.venue_order_id;
         let mut guard = self.inner.lock();
         if guard.orders.get(&venue_order_id).is_some() {
             Some(report)
@@ -250,7 +249,6 @@ impl OrderFillTrackerMap {
         F: FnOnce(OrderFilled, Option<Quantity>),
     {
         let mut guard = self.inner.lock();
-
         if !authorize() {
             reverse_fill_in(&mut guard.orders, &fill.venue_order_id, fill.last_qty);
             return false;
@@ -301,14 +299,26 @@ impl OrderFillTrackerMap {
         &self,
         venue_order_id: &VenueOrderId,
     ) -> Option<Quantity> {
+        self.check_terminal_quantity_normalization_if(venue_order_id, |_| true)
+    }
+
+    pub(crate) fn check_terminal_quantity_normalization_if(
+        &self,
+        venue_order_id: &VenueOrderId,
+        authorizes: impl FnOnce(Quantity) -> bool,
+    ) -> Option<Quantity> {
         let mut guard = self.inner.lock();
         let s = guard.orders.get(venue_order_id)?;
         if s.cumulative_filled >= s.submitted_qty {
             return None;
         }
-        let leaves = s.submitted_qty.as_decimal() - s.cumulative_filled.as_decimal();
 
+        let leaves = s.submitted_qty.as_decimal() - s.cumulative_filled.as_decimal();
         if leaves > Decimal::ZERO && leaves < DUST_SNAP_THRESHOLD_DEC {
+            if !authorizes(s.cumulative_filled) {
+                return None;
+            }
+
             let filled_qty = s.prior_filled + s.cumulative_filled;
 
             log::debug!(
@@ -327,6 +337,7 @@ impl OrderFillTrackerMap {
                     s.submitted_qty,
                 );
             }
+
             None
         }
     }
@@ -358,7 +369,7 @@ impl OrderFillTrackerMap {
 /// quantity carried by earlier venue orders, and the order quantity is `prior_qty` plus
 /// `submitted_qty`. `prior_filled` is the part of `prior_qty` they filled, without their
 /// non-reopened voided quantity.
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 struct OrderFillState {
     submitted_qty: Quantity,
     prior_qty: Quantity,
@@ -422,6 +433,7 @@ fn take_and_prepare_fills(
     let Some(buffered) = inner.pending_fills.remove(&venue_order_id) else {
         return Vec::new();
     };
+
     buffered
         .into_iter()
         .map(|mut buffered| {
@@ -441,97 +453,6 @@ fn push_buffered<V>(
         values.push(value);
     } else {
         buffer.insert(venue_order_id, vec![value]);
-    }
-}
-
-#[cfg(test)]
-impl OrderFillTrackerMap {
-    /// Registers an order directly, for tests that set up an already-accepted order.
-    pub(crate) fn register(
-        &self,
-        venue_order_id: VenueOrderId,
-        submitted_qty: Quantity,
-        order_side: OrderSide,
-        _instrument_id: InstrumentId,
-        _size_precision: u8,
-        _price_precision: u8,
-    ) {
-        let zero = Quantity::zero(submitted_qty.precision);
-        self.inner.lock().orders.insert(
-            venue_order_id,
-            new_order_state(submitted_qty, zero, zero, order_side),
-        );
-    }
-
-    /// Returns the registered submitted quantity for an order, if tracked.
-    pub(crate) fn submitted_qty(&self, venue_order_id: &VenueOrderId) -> Option<Quantity> {
-        self.inner
-            .lock()
-            .orders
-            .get(venue_order_id)
-            .map(|s| s.submitted_qty)
-    }
-
-    /// Returns the quantity earlier venue orders filled, if tracked.
-    pub(crate) fn prior_filled(&self, venue_order_id: &VenueOrderId) -> Option<Quantity> {
-        self.inner
-            .lock()
-            .orders
-            .get(venue_order_id)
-            .map(|s| s.prior_filled)
-    }
-
-    /// Records a fill against a registered order, for tests that drive fill accumulation directly.
-    pub(crate) fn record_fill(&self, venue_order_id: &VenueOrderId, qty: Quantity) {
-        record_fill_in(&mut self.inner.lock().orders, venue_order_id, qty);
-    }
-
-    /// Buffers a fill as if it arrived on the WS channel before the order was registered.
-    pub(crate) fn buffer_fill_for_test(&self, venue_order_id: VenueOrderId, report: FillReport) {
-        push_buffered(
-            &mut self.inner.lock().pending_fills,
-            venue_order_id,
-            BufferedFill {
-                report,
-                correction: None,
-            },
-        );
-    }
-
-    /// Buffers an order report as if it arrived on the WS channel before the order was registered.
-    pub(crate) fn buffer_report_for_test(
-        &self,
-        venue_order_id: VenueOrderId,
-        report: OrderStatusReport,
-    ) {
-        push_buffered(
-            &mut self.inner.lock().pending_reports,
-            venue_order_id,
-            report,
-        );
-    }
-
-    /// Returns true if a fill is currently buffered for the order.
-    pub(crate) fn has_pending_fill(&self, venue_order_id: &VenueOrderId) -> bool {
-        self.inner.lock().pending_fills.contains_key(venue_order_id)
-    }
-
-    /// Returns the fills currently buffered for the order.
-    pub(crate) fn pending_fills_for(&self, venue_order_id: &VenueOrderId) -> Vec<FillReport> {
-        self.inner
-            .lock()
-            .pending_fills
-            .get(venue_order_id)
-            .map(|fills| fills.iter().map(|fill| fill.report.clone()).collect())
-            .unwrap_or_default()
-    }
-
-    /// Returns true if an order report is currently buffered for the order.
-    pub(crate) fn has_pending_report(&self, venue_order_id: &VenueOrderId) -> bool {
-        self.inner
-            .lock()
-            .pending_reports
-            .contains_key(venue_order_id)
     }
 }
 
@@ -564,12 +485,105 @@ mod tests {
     use nautilus_core::{UUID4, UnixNanos};
     use nautilus_model::{
         enums::LiquiditySide,
-        identifiers::{AccountId, TradeId},
+        identifiers::{AccountId, InstrumentId, TradeId},
         types::{Currency, Money, Price},
     };
     use rstest::rstest;
 
     use super::*;
+
+    impl OrderFillTrackerMap {
+        /// Registers an order directly, for tests that set up an already-accepted order.
+        pub(crate) fn register(
+            &self,
+            venue_order_id: VenueOrderId,
+            submitted_qty: Quantity,
+            order_side: OrderSide,
+            _instrument_id: InstrumentId,
+            _size_precision: u8,
+            _price_precision: u8,
+        ) {
+            let zero = Quantity::zero(submitted_qty.precision);
+            self.inner.lock().orders.insert(
+                venue_order_id,
+                new_order_state(submitted_qty, zero, zero, order_side),
+            );
+        }
+
+        /// Returns the registered submitted quantity for an order, if tracked.
+        pub(crate) fn submitted_qty(&self, venue_order_id: &VenueOrderId) -> Option<Quantity> {
+            self.inner
+                .lock()
+                .orders
+                .get(venue_order_id)
+                .map(|s| s.submitted_qty)
+        }
+
+        /// Returns the quantity earlier venue orders filled, if tracked.
+        pub(crate) fn prior_filled(&self, venue_order_id: &VenueOrderId) -> Option<Quantity> {
+            self.inner
+                .lock()
+                .orders
+                .get(venue_order_id)
+                .map(|s| s.prior_filled)
+        }
+
+        /// Records a fill against a registered order, for tests that drive fill accumulation directly.
+        pub(crate) fn record_fill(&self, venue_order_id: &VenueOrderId, qty: Quantity) {
+            record_fill_in(&mut self.inner.lock().orders, venue_order_id, qty);
+        }
+
+        /// Buffers a fill as if it arrived on the WS channel before the order was registered.
+        pub(crate) fn buffer_fill_for_test(
+            &self,
+            venue_order_id: VenueOrderId,
+            report: FillReport,
+        ) {
+            push_buffered(
+                &mut self.inner.lock().pending_fills,
+                venue_order_id,
+                BufferedFill {
+                    report,
+                    correction: None,
+                },
+            );
+        }
+
+        /// Buffers an order report as if it arrived on the WS channel before the order was registered.
+        pub(crate) fn buffer_report_for_test(
+            &self,
+            venue_order_id: VenueOrderId,
+            report: OrderStatusReport,
+        ) {
+            push_buffered(
+                &mut self.inner.lock().pending_reports,
+                venue_order_id,
+                report,
+            );
+        }
+
+        /// Returns true if a fill is currently buffered for the order.
+        pub(crate) fn has_pending_fill(&self, venue_order_id: &VenueOrderId) -> bool {
+            self.inner.lock().pending_fills.contains_key(venue_order_id)
+        }
+
+        /// Returns the fills currently buffered for the order.
+        pub(crate) fn pending_fills_for(&self, venue_order_id: &VenueOrderId) -> Vec<FillReport> {
+            self.inner
+                .lock()
+                .pending_fills
+                .get(venue_order_id)
+                .map_or_default(|fills| fills.iter().map(|fill| fill.report.clone()).collect())
+        }
+
+        /// Returns true if an order report is currently buffered for the order.
+        pub(crate) fn has_pending_report(&self, venue_order_id: &VenueOrderId) -> bool {
+            self.inner
+                .lock()
+                .pending_reports
+                .contains_key(venue_order_id)
+        }
+    }
 
     fn pusd() -> Currency {
         Currency::pUSD()
@@ -664,6 +678,7 @@ mod tests {
         let tracker = OrderFillTrackerMap::new();
         let venue_order_id = VenueOrderId::from("order-failed-before-drain");
         let instrument_id = InstrumentId::from("TEST.POLYMARKET");
+
         let report = FillReport {
             account_id: AccountId::from("POLY-001"),
             instrument_id,
@@ -680,6 +695,7 @@ mod tests {
             ts_init: UnixNanos::default(),
             client_order_id: None,
             venue_position_id: None,
+            is_settlement: false,
         };
 
         let venue_trade_id = "trade-failed-before-drain-order-failed-before-drain";
@@ -702,6 +718,7 @@ mod tests {
             OrderSide::Buy,
         );
         let buffered = &drained[0];
+
         let fill = OrderFilled::new(
             TraderId::from("TESTER-001"),
             StrategyId::from("S-001"),
@@ -724,6 +741,7 @@ mod tests {
             Some(report.commission),
             None,
         );
+
         let was_emitted = Cell::new(false);
 
         let emitted = tracker.emit_buffered_fill(
@@ -916,6 +934,7 @@ mod tests {
                 3,
             );
         }
+
         tracker.record_fill(&filled, Quantity::from("20.000000"));
 
         assert!(tracker.take_terminal_ioc_remainder(&unfilled).is_none());
@@ -1226,10 +1245,11 @@ mod tests {
             liquidity_side: LiquiditySide::Taker,
             avg_px: None,
             report_id: UUID4::new(),
-            ts_event: UnixNanos::from(12_345_678u64),
-            ts_init: UnixNanos::from(93_456_789u64),
+            ts_event: UnixNanos::from(12_345_678_u64),
+            ts_init: UnixNanos::from(93_456_789_u64),
             client_order_id: None,
             venue_position_id: None,
+            is_settlement: false,
         };
 
         tracker.buffer_fill_for_test(venue_order_id, report.clone());
@@ -1265,6 +1285,7 @@ mod tests {
             Some(report.commission),
             None,
         );
+
         let emitted_qty = Cell::new(None);
         let emitted = tracker.emit_buffered_fill(
             fill,

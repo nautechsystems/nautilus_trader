@@ -19,7 +19,7 @@ jobs:
     runs-on: [self-hosted, Linux, X64, build]
     steps:
       # https://github.com/step-security/harden-runner
-      - uses: step-security/harden-runner@e14015d583714f6e62063499dc959a02595150a1 # v2.21.1
+      - uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
         with:
           egress-policy: ${{ vars.STEP_SECURITY_EGRESS_POLICY || 'block' }}
           allowed-endpoints: >-
@@ -34,8 +34,10 @@ jobs:
 
       - name: Install ripgrep
         run: |
-          sudo apt-get update -o Acquire::Retries=5
-          sudo apt-get install -y ripgrep -o Acquire::Retries=5
+          if ! command -v rg >/dev/null; then
+            sudo apt-get update -o Acquire::Retries=5
+            sudo apt-get install -y ripgrep -o Acquire::Retries=5
+          fi
 
       - name: Check GitHub Action pins
         env:
@@ -50,7 +52,7 @@ jobs:
 
       - name: Set up Rust toolchain
         # https://github.com/actions-rust-lang/setup-rust-toolchain
-        uses: actions-rust-lang/setup-rust-toolchain@ecabd13d1c56bd1345c230e542e9144811ad706f # v2.0.0
+        uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
         with:
           toolchain: ${{ env.TOOLCHAIN }}
           components: clippy
@@ -75,7 +77,7 @@ jobs:
       CHANGED_BASE_SHA: ${{ github.event.before }}
     steps:
       # https://github.com/step-security/harden-runner
-      - uses: step-security/harden-runner@e14015d583714f6e62063499dc959a02595150a1 # v2.21.1
+      - uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
         with:
           egress-policy: ${{ vars.STEP_SECURITY_EGRESS_POLICY || 'block' }}
           allowed-endpoints: >-
@@ -108,7 +110,7 @@ jobs:
 
       - name: Install lychee
         # https://github.com/taiki-e/install-action
-        uses: taiki-e/install-action@83ac0ad63c0167e6f06796fab0fce28db1bf3db0 # v2.87.22
+        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         with:
           tool: lychee@${{ env.LYCHEE_VERSION }}
         env:
@@ -122,7 +124,7 @@ jobs:
 
       - name: Install cargo-machete
         # https://github.com/taiki-e/install-action
-        uses: taiki-e/install-action@83ac0ad63c0167e6f06796fab0fce28db1bf3db0 # v2.87.22
+        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         with:
           tool: cargo-machete@${{ env.CARGO_MACHETE_VERSION }}
 
@@ -130,22 +132,28 @@ jobs:
         run: prek run --all-files
 
   python-tests-linux-x86:
-    name: python (Linux x86_64, Python 3.14)
+    name: python (Linux x86_64, Python ${{ matrix.python-version }})
     needs:
       - pre-commit
       - test-scripts
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version:
+          - "3.14"
+          - "3.15"
     runs-on: [self-hosted, Linux, X64, build]
     defaults:
       run:
         shell: bash
     env:
       CARGO_CI_PROFILE: nextest
-      CARGO_TARGET_DIR: /home/runner/.cache/cargo-target/test-python-py3.14
+      CARGO_TARGET_DIR: /home/runner/.cache/cargo-target/test-python-py${{ matrix.python-version }}
       MATURIN_PROFILE: release
       RUST_BACKTRACE: 1
     steps:
       # https://github.com/step-security/harden-runner
-      - uses: step-security/harden-runner@e14015d583714f6e62063499dc959a02595150a1 # v2.21.1
+      - uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
         with:
           egress-policy: ${{ vars.STEP_SECURITY_EGRESS_POLICY || 'block' }}
           allowed-endpoints: >-
@@ -164,7 +172,7 @@ jobs:
       - name: Common setup
         uses: $/.github/actions/common-setup
         with:
-          python-version: "3.14"
+          python-version: ${{ matrix.python-version }}
           free-disk-space: "true"
           rust-cache-enabled: "false"
 
@@ -174,6 +182,7 @@ jobs:
       - name: Build wheel
         working-directory: python
         run: |
+          bash ../scripts/package-version.sh --check > /dev/null
           MATURIN_VERSION="$(bash ../scripts/maturin-version.bash)"
           uv run --no-project --no-build --with "maturin==${MATURIN_VERSION}" -- \
             maturin build --locked --profile "$MATURIN_PROFILE" --out ../dist
@@ -199,7 +208,7 @@ jobs:
     # yamllint disable rule:line-length
     services:
       redis:
-        image: ghcr.io/nautechsystems/redis:8.10.2-alpine3.23@sha256:16b124a2d3eacd620d917ead6fd26cbf1f1d7117fa94122398971931cfe2d403
+        image: ghcr.io/nautechsystems/redis:8.10.5-alpine3.23@sha256:2c4ca846a3dba625c0050b7ed19d57617b46eb9bb48305d6ca7db666b59cd06c
         credentials:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
@@ -211,7 +220,7 @@ jobs:
           --health-timeout 5s
           --health-retries 5
       postgres:
-        image: ghcr.io/nautechsystems/postgres:18.6-alpine3.23@sha256:dd504ba15d335bb17f83ed48a75899501be82726126a691f597fb91e1e505373
+        image: ghcr.io/nautechsystems/postgres:18.7-alpine3.23@sha256:e3e4bb0e8e79a27c00ae2e3c9af7893fab214df6d98b145ad8e3623fe060496e
         credentials:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
@@ -226,7 +235,7 @@ jobs:
     # yamllint enable rule:line-length
     steps:
       # https://github.com/step-security/harden-runner
-      - uses: step-security/harden-runner@e14015d583714f6e62063499dc959a02595150a1 # v2.21.1
+      - uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
         with:
           egress-policy: ${{ vars.STEP_SECURITY_EGRESS_POLICY || 'block' }}
           allowed-endpoints: >-

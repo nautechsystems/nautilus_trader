@@ -31,7 +31,7 @@ use crate::{
 /// - Commission adjustments that affect the actual quantity held (e.g., crypto spot commissions)
 /// - Funding payments that affect realized PnL (e.g., perpetual futures funding)
 #[repr(C)]
-#[derive(Clone, Copy, PartialEq, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type")]
 #[cfg_attr(
     feature = "python",

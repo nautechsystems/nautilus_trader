@@ -105,6 +105,7 @@ impl DataIterator {
     ///
     /// When `append_data` is true the stream gets lower priority on equal replay keys;
     /// when false (prepend) it wins ties. Named replacements retain their original priority.
+    /// Empty input leaves any existing stream unchanged.
     pub fn add_data(&mut self, name: &str, mut data: Vec<Data>, append_data: bool) {
         if data.is_empty() {
             return;
@@ -119,7 +120,7 @@ impl DataIterator {
     ///
     /// Items are ordered by replay key before insertion. A batch that arrives out of order while
     /// sharing its backing allocation with another view is copied once, so the shared allocation
-    /// is never reordered.
+    /// is never reordered. Empty input leaves any existing stream unchanged.
     pub fn add_data_batch(&mut self, name: &str, data: DataBatch, append_data: bool) {
         self.add_batch(name, ReplayBatch::Typed(data), append_data);
     }
@@ -690,7 +691,7 @@ impl SourceCursor {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SourceState {
     Buffered,
     Exhausted,
@@ -705,7 +706,7 @@ struct ReplayCursor {
 }
 
 /// An opaque, full-width replay ordering key, excluding stream priority.
-#[derive(Debug, Clone, Copy, Default, Eq, PartialEq, Ord, PartialOrd)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ReplayKey {
     ts: UnixNanos,
     block_number: u64,
@@ -830,7 +831,7 @@ fn sort_view_by_replay_key<T: Clone>(view: &mut BatchView<T>, as_ref: fn(&T) -> 
 }
 
 /// Internal convenience struct to keep heap entries ordered by replay key and priority.
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Debug, PartialEq, Eq)]
 struct HeapEntry {
     key: ReplayKey,
     priority: i32,
@@ -2158,12 +2159,23 @@ mod tests {
     }
 
     #[rstest]
-    fn test_add_empty_data_is_noop() {
+    #[case::new_name(None)]
+    #[case::existing_name(Some(10))]
+    fn test_add_empty_data_is_noop(#[case] existing_ts: Option<u64>) {
         let mut it = DataIterator::new();
-        it.add_data("empty", vec![], true);
+        if let Some(ts) = existing_ts {
+            it.add_data("stream", vec![quote("A.B", ts)], true);
+        }
 
-        assert!(it.is_done());
-        assert!(matches!(it.next(), Ok(ReplayPoll::Complete)));
+        it.add_data("stream", vec![], false);
+
+        assert_eq!(it.is_done(), existing_ts.is_none());
+
+        if let Some(ts) = existing_ts {
+            assert_eq!(collect_ts(&mut it), [ts]);
+        } else {
+            assert!(matches!(it.next(), Ok(ReplayPoll::Complete)));
+        }
     }
 
     #[rstest]
@@ -2391,12 +2403,23 @@ mod tests {
     }
 
     #[rstest]
-    fn test_add_empty_data_batch_is_noop() {
+    #[case::new_name(None)]
+    #[case::existing_name(Some(10))]
+    fn test_add_empty_data_batch_is_noop(#[case] existing_ts: Option<u64>) {
         let mut it = DataIterator::new();
-        it.add_data_batch("typed", DataBatch::from(Vec::<QuoteTick>::new()), true);
+        if let Some(ts) = existing_ts {
+            it.add_data_batch("typed", DataBatch::from(vec![quote_tick("A.B", ts)]), true);
+        }
 
-        assert!(it.is_done());
-        assert!(matches!(it.peek(), Ok(ReplayPoll::Complete)));
+        it.add_data_batch("typed", DataBatch::from(Vec::<QuoteTick>::new()), false);
+
+        assert_eq!(it.is_done(), existing_ts.is_none());
+
+        if let Some(ts) = existing_ts {
+            assert_eq!(collect_ts(&mut it), [ts]);
+        } else {
+            assert!(matches!(it.peek(), Ok(ReplayPoll::Complete)));
+        }
     }
 
     #[rstest]

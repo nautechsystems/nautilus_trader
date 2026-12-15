@@ -51,7 +51,7 @@ impl ClientConfig for CoinbaseExecutionClientConfig {
 }
 
 /// Factory for creating Coinbase data clients.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(module = "nautilus_trader.adapters.coinbase", from_py_object)
@@ -117,7 +117,7 @@ impl DataClientFactory for CoinbaseDataClientFactory {
 /// produces position reports from the CFM endpoints. Other account types
 /// are rejected. Hedge mode is not exposed by the venue, so OMS is always
 /// `Netting`.
-#[derive(Debug, Default, Clone)]
+#[derive(Clone, Debug, Default)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(module = "nautilus_trader.adapters.coinbase", from_py_object)

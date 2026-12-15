@@ -81,21 +81,23 @@ impl Fp5 {
     ///
     /// Returns `None` if any limb is non-canonical (`>= p`).
     pub fn try_from_le_bytes(bytes: [u8; 40]) -> Option<Self> {
-        let mut limbs = [0u64; 5];
+        let mut limbs = [0_u64; 5];
         for (i, limb) in limbs.iter_mut().enumerate() {
-            let mut chunk = [0u8; 8];
+            let mut chunk = [0_u8; 8];
             chunk.copy_from_slice(&bytes[i * 8..(i + 1) * 8]);
             *limb = u64::from_le_bytes(chunk);
         }
+
         Self::from_u64s_canonical(limbs)
     }
 
     /// Canonical 40-byte little-endian encoding (5 x 8-byte limbs, low-to-high degree).
     pub fn to_le_bytes(self) -> [u8; 40] {
-        let mut out = [0u8; 40];
+        let mut out = [0_u8; 40];
         for i in 0..5 {
             out[i * 8..(i + 1) * 8].copy_from_slice(&self.0[i].to_le_bytes());
         }
+
         out
     }
 
@@ -329,6 +331,7 @@ impl Fp5 {
         for _ in 0..n {
             x = x.square();
         }
+
         x
     }
 
@@ -393,6 +396,7 @@ impl Fp5 {
             sign = sign || (zero && sign_i);
             zero = zero && zero_i;
         }
+
         sign
     }
 
@@ -485,9 +489,11 @@ impl Fp5 {
             if exp & 1 == 1 {
                 result *= base;
             }
+
             base = base.square();
             exp >>= 1;
         }
+
         result
     }
 }
@@ -501,6 +507,7 @@ impl Default for Fp5 {
 
 impl Add for Fp5 {
     type Output = Self;
+
     #[inline]
     fn add(self, rhs: Self) -> Self {
         self.add_inner(rhs)
@@ -516,6 +523,7 @@ impl AddAssign for Fp5 {
 
 impl Sub for Fp5 {
     type Output = Self;
+
     #[inline]
     fn sub(self, rhs: Self) -> Self {
         self.sub_inner(rhs)
@@ -531,6 +539,7 @@ impl SubAssign for Fp5 {
 
 impl Neg for Fp5 {
     type Output = Self;
+
     #[inline]
     fn neg(self) -> Self {
         self.neg_inner()
@@ -539,6 +548,7 @@ impl Neg for Fp5 {
 
 impl Mul for Fp5 {
     type Output = Self;
+
     #[inline]
     fn mul(self, rhs: Self) -> Self {
         self.mul_inner(rhs)
@@ -591,7 +601,7 @@ mod tests {
     fn decode_le40(hex: &str) -> [u8; 40] {
         let bytes = hex_to_bytes(hex);
         assert_eq!(bytes.len(), 40, "expected 40 bytes, was {}", bytes.len());
-        let mut out = [0u8; 40];
+        let mut out = [0_u8; 40];
         out.copy_from_slice(&bytes);
         out
     }
@@ -679,7 +689,7 @@ mod tests {
     #[case(3)]
     #[case(4)]
     fn from_u64s_canonical_rejects_non_canonical_limb(#[case] limb_index: usize) {
-        let mut limbs = [1u64, 2, 3, 4, 5];
+        let mut limbs = [1_u64, 2, 3, 4, 5];
         limbs[limb_index] = MODULUS;
         assert!(
             Fp5::from_u64s_canonical(limbs).is_none(),
@@ -864,7 +874,7 @@ mod tests {
             prop_assert_eq!(Fp5::try_from_le_bytes(bytes).unwrap(), a);
         }
 
-        /// `ct_select` picks `a` for mask 0 and `b` for mask u64::MAX.
+        /// `ct_select` picks `a` for mask `0` and `b` for mask `u64::MAX`
         #[rstest]
         fn prop_ct_select_picks_branch(a in arb_fp5(), b in arb_fp5()) {
             prop_assert_eq!(Fp5::ct_select(0, a, b), a);

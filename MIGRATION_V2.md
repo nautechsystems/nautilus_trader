@@ -150,8 +150,8 @@ database, or gateway credentials without returning values. Retain reusable secre
   `reconcile_market_ids_only` still controls whether the filter applies.
 - Rename `stream_heartbeat_ms` to `stream_heartbeat_secs` and `stream_idle_timeout_ms` to
   `stream_heartbeat_timeout_secs`, then convert configured values from milliseconds to seconds.
-- `certs_dir` is removed because v2 uses interactive login. The HTTP keepalive interval is fixed
-  internally at 36,000 seconds rather than exposed as `keep_alive_secs`.
+- `certs_dir` enables certificate login when set. Without it, v2 uses interactive login.
+  The HTTP keepalive interval is fixed internally at 36,000 seconds rather than exposed as `keep_alive_secs`.
 
 ### Databento
 
@@ -190,36 +190,41 @@ step.
 
 ### Strategy and cache renames
 
-`QuoteTick`, `TradeTick`, and `register_indicator_for_*_ticks` retain their names:
+`QuoteTick` and `TradeTick` retain their names:
 
-| v1 name                              | v2 name                        |
-| ------------------------------------ | ------------------------------ |
-| `on_quote_tick`                      | `on_quote`                     |
-| `on_trade_tick`                      | `on_trade`                     |
-| `on_order_book`                      | `on_book`                      |
-| `on_order_book_deltas`               | `on_book_deltas`               |
-| `on_order_book_depth`                | `on_book_depth`                |
-| `subscribe_quote_ticks`              | `subscribe_quotes`             |
-| `subscribe_trade_ticks`              | `subscribe_trades`             |
-| `unsubscribe_quote_ticks`            | `unsubscribe_quotes`           |
-| `unsubscribe_trade_ticks`            | `unsubscribe_trades`           |
-| `request_quote_ticks`                | `request_quotes`               |
-| `request_trade_ticks`                | `request_trades`               |
-| `subscribe_order_book_deltas`        | `subscribe_book_deltas`        |
-| `subscribe_order_book_depth`         | `subscribe_book_depth`         |
-| `subscribe_order_book_at_interval`   | `subscribe_book_at_interval`   |
-| `unsubscribe_order_book_deltas`      | `unsubscribe_book_deltas`      |
-| `unsubscribe_order_book_depth`       | `unsubscribe_book_depth`       |
-| `unsubscribe_order_book_at_interval` | `unsubscribe_book_at_interval` |
-| `request_order_book_snapshot`        | `request_book_snapshot`        |
-| `request_order_book_deltas`          | `request_book_deltas`          |
-| `request_order_book_depth`           | `request_book_depth`           |
-| `cache.quote_tick`                   | `cache.quote`                  |
-| `cache.trade_tick`                   | `cache.trade`                  |
-| `cache.quote_ticks`                  | `cache.quotes`                 |
-| `cache.trade_ticks`                  | `cache.trades`                 |
-| `cache.quote_tick_count`             | `cache.quote_count`            |
-| `cache.trade_tick_count`             | `cache.trade_count`            |
+| v1 name                              | v2 name                         |
+| ------------------------------------ | ------------------------------- |
+| `on_quote_tick`                      | `on_quote`                      |
+| `on_trade_tick`                      | `on_trade`                      |
+| `on_order_book`                      | `on_book`                       |
+| `on_order_book_deltas`               | `on_book_deltas`                |
+| `on_order_book_depth`                | `on_book_depth`                 |
+| `subscribe_quote_ticks`              | `subscribe_quotes`              |
+| `subscribe_trade_ticks`              | `subscribe_trades`              |
+| `unsubscribe_quote_ticks`            | `unsubscribe_quotes`            |
+| `unsubscribe_trade_ticks`            | `unsubscribe_trades`            |
+| `request_quote_ticks`                | `request_quotes`                |
+| `request_trade_ticks`                | `request_trades`                |
+| `subscribe_order_book_deltas`        | `subscribe_book_deltas`         |
+| `subscribe_order_book_depth`         | `subscribe_book_depth`          |
+| `subscribe_order_book_at_interval`   | `subscribe_book_at_interval`    |
+| `unsubscribe_order_book_deltas`      | `unsubscribe_book_deltas`       |
+| `unsubscribe_order_book_depth`       | `unsubscribe_book_depth`        |
+| `unsubscribe_order_book_at_interval` | `unsubscribe_book_at_interval`  |
+| `request_order_book_snapshot`        | `request_book_snapshot`         |
+| `request_order_book_deltas`          | `request_book_deltas`           |
+| `request_order_book_depth`           | `request_book_depth`            |
+| `register_indicator_for_quote_ticks` | `register_indicator_for_quotes` |
+| `register_indicator_for_trade_ticks` | `register_indicator_for_trades` |
+| `cache.quote_tick`                   | `cache.quote`                   |
+| `cache.trade_tick`                   | `cache.trade`                   |
+| `cache.quote_ticks`                  | `cache.quotes`                  |
+| `cache.trade_ticks`                  | `cache.trades`                  |
+| `cache.quote_tick_count`             | `cache.quote_count`             |
+| `cache.trade_tick_count`             | `cache.trade_count`             |
+| `cache.has_quote_ticks`              | `cache.has_quotes`              |
+| `cache.has_trade_ticks`              | `cache.has_trades`              |
+| `CacheConfig.tick_capacity`          | `CacheConfig.data_capacity`     |
 
 ### Data subscription lists
 
@@ -627,8 +632,24 @@ outputs instead.
   values. Use `activation_ns` and `expiration_ns` when exact nanosecond precision is required.
 - v2 caches `OptionGreeks` for option fee calculation; this extends v1.
 
+`OptionContract` and `CryptoOption` add optional `underlying_instrument_id`, `premium_style`,
+`exercise_style`, and `settlement_type` fields:
+
+- **Rust**: add the fields to struct literals and direct `build_checked` calls; use `None` when unknown.
+- **Defaults**: builders and Python constructors default the fields to `None`.
+- **Python**: `premium_style` precedes `exercise_style` and `settlement_type`.
+  Use keyword arguments for `exercise_style` and later optional parameters when migrating positional calls.
+- **Legacy data**: missing JSON and Arrow fields load as `None`. Parquet files without the columns remain readable.
+- **Consolidation**: Parquet files with and without these columns cannot be consolidated together.
+  Read the instruments and write them to a separate catalog with the current schema first.
+
+See [option contract metadata](docs/concepts/options.md#option-instrument-types).
+
 High-precision prices and quantities use exact scaled integers. Parse decimal text exactly; do not use v1
 display strings to check compatibility.
+
+`Price.from_raw` and `Quantity.from_raw` reject raw values with fractional digits beyond the declared
+precision. Arrow and SBE decoding reject the same values without rounding.
 
 ### Margin accounts
 
@@ -745,19 +766,22 @@ then supply `data_factories` and `exec_factories` to `LiveNode.build(...)` or `L
 
 ### Timeouts
 
-On `LiveNodeConfig`, timeout names now state their unit and the post-stop wait is a delay:
+In Python, `LiveNodeConfig` and `BacktestEngineConfig` use these names for timeouts and the post-stop delay.
 
-| v1 field                 | v2 `LiveNodeConfig` field     |
+| v1 field                 | v2 Python field               |
 | ------------------------ | ----------------------------- |
 | `timeout_connection`     | `timeout_connection_secs`     |
 | `timeout_reconciliation` | `timeout_reconciliation_secs` |
 | `timeout_portfolio`      | `timeout_portfolio_secs`      |
 | `timeout_disconnection`  | `timeout_disconnection_secs`  |
 | `timeout_post_stop`      | `delay_post_stop_secs`        |
-| `timeout_shutdown`       | `timeout_shutdown_secs`       |
 
-`BacktestEngineConfig` keeps the v1 timeout names without the `_secs` suffix, except that `timeout_post_stop`
-becomes `delay_post_stop`.
+Remove `timeout_shutdown` or `timeout_shutdown_secs` from existing live-node and backtest configs.
+If you used `delay_post_stop` in a v2 prerelease, rename it to `delay_post_stop_secs`.
+
+For `NautilusKernelBuilder`, drop calls to `with_timeout_shutdown` and append `_secs` to the remaining
+timeout and post-stop delay setter names.
+Remove `timeout_shutdown` from Rust `KernelConfig` and `BacktestEngineConfig` struct literals.
 
 ### Backtest models and settlement
 
@@ -769,8 +793,10 @@ Rust models compose at compile time; v1 provided no runtime native model plugins
 subclasses are also accepted; see [behavioral models](docs/concepts/behavioral_models.md#supplying-implementations).
 
 - Backtest venues no longer accept `settlement_prices`. Add `InstrumentClose` data with
-  `close_type=InstrumentCloseType.CONTRACT_EXPIRED`; its exact `close_price` settles futures, binary
-  contracts, and option close legs at expiry.
+  `close_type=InstrumentCloseType.CONTRACT_EXPIRED` to supply the expiry close price.
+- Simulated vanilla option expiry requires `underlying_instrument_id` and `settlement_type`.
+  Populate those fields if the loaded definitions omit them. See
+  [simulated expiry settlement](docs/concepts/options.md#simulated-expiry-settlement).
 - An omitted backtest `default_leverage` now selects 10x for margin accounts and 1x for cash
   accounts. Set `default_leverage=Decimal(1)` to retain v1's unleveraged behavior.
 - Adding an instrument that is already registered no longer replaces its matching engine. An
@@ -896,12 +922,15 @@ See the [Python adapter guide](docs/developer_guide/python_adapters.md) and
 ### Catalog queries and legacy data
 
 `DataBackendSession`, `DataQueryResult`, and `ParquetDataCatalog.backend_session()` are removed. Query a
-catalog with `ParquetDataCatalog.query(...)` or a typed method such as `query_quote_ticks(...)`, which return
+catalog with `ParquetDataCatalog.query(...)` or a typed method such as `query_quotes(...)`, which return
 typed Python objects, or stream Arrow data with `query_data_arrow_stream(...)`.
 
 The v2 Python catalog API and Arrow schemas differ from v1. Migrate recognized legacy files before querying
 them with v2. The [Parquet migration guide](docs/how_to/migrate_parquet_catalog.md) covers schema
 fingerprints, tested source formats, and recovery from partial migrations.
+
+Legacy catalog migration does not round raw digits. Built-in rows with digits beyond their declared
+precision fail migration. Regenerate affected data or explicitly correct its precision or scaling before migration.
 
 Catalog order-event data written before `activation_price` and `OrderFilled.info` were added cannot be read by
 the new schema. Regenerate or migrate that data before upgrading a catalog in place.
@@ -950,6 +979,14 @@ such as `anon` to `skip_signature`. See [storage
 options](docs/concepts/data/catalog.md#filesystem-protocols-and-storage-options).
 
 ## Update Rust integrations
+
+### Value types
+
+`Price::from_raw` and `Quantity::from_raw` panic on digits beyond the declared precision. Their
+`from_raw_checked` counterparts return an error.
+
+Quantity multiplication retains the maximum operand precision even when its raw product has finer digits.
+Explicitly rescale to sufficient precision or round the raw value before reconstruction or serialization.
 
 ### Data subscription APIs
 
@@ -1067,9 +1104,14 @@ an explicit unsupported-mode error from a custom selector. Matches inside `nauti
 
 This extension boundary covers `StrikeRange` only. `OptionSideFilter` retains its exhaustive `Both`,
 `Calls`, `Puts`, and `Otm` variants. `StrikeSearchProfile` uses checked construction and private fields.
-`SubscribeOptionChain` retains its existing fields and constructor.
+`SubscribeOptionChain` retains its existing fields.
 
-Existing selection behavior, serialized variant names, and variant order are unchanged. New variants
+Construct numeric ranges through `StrikeRange::atm_percent` or `StrikeRange::delta`, which return `Result`.
+`SubscribeOptionChain::new`, `DataActor::subscribe_option_chain`, and
+`DataActorCore::subscribe_option_chain` return `Result` for zero snapshot intervals. Handle errors or propagate
+them with `?`. Direct construction and deserialization leave input validity to the caller.
+
+Selection behavior for valid inputs, serialized variant names, and variant order are unchanged. New variants
 are appended after existing ones, preserving variant indices for downstream index-based Serde formats.
 Older readers still reject new variants during deserialization.
 
@@ -1141,6 +1183,14 @@ is unchanged.
 Postgres-backed deployments must run `nautilus database init` before starting a v2 node. The `order.avg_px`
 and `order.slippage` columns move from `double precision` to `NUMERIC`, and the node fails at connect time
 while the old column types remain.
+
+The initialization also adds nullable `instrument.tick_scheme`, `instrument.underlying_instrument_id`,
+`instrument.premium_style`, `instrument.exercise_style`, and `instrument.settlement_type` columns:
+
+- Existing rows keep `NULL`, which loads as `None`.
+- Cache startup rejects schemas missing any of these columns.
+
+Register custom tick schemes before loading cached option spreads.
 
 Existing databases whose `AGGRESSOR_SIDE` enum still contains `BUYER` and `SELLER` also need this one-time
 migration before ingesting v2 data:
@@ -1271,9 +1321,9 @@ medians, minimum-to-maximum spread, v2/v1 ratios, and percentage gaps. The drive
   engine, on-the-fly downloads, custom data, or data frames.
 - **Custom statistics**: `BacktestNode` builds engines internally, so a custom portfolio statistic cannot be registered
   before a node run. Use `BacktestEngine` directly when a run needs one.
-- **Provider filters**: instrument-provider filter dictionaries are not a common v2 adapter contract. Hyperliquid v2
-  loads its configured instrument universe and does not accept the v1 `instrument_provider` field.
-  Check each adapter's Rust/PyO3 config rather than copying v1 provider examples.
+- **Provider filters**: check each adapter's Rust/PyO3 config for its supported filters. The Hyperliquid
+  data client accepts `instrument_provider.filters` with the v1 keys. See
+  [Hyperliquid instrument loading](docs/integrations/hyperliquid.md#instrument-loading).
 
 The [v2 roadmap][v2-roadmap] tracks the wider post-cutover surface. Release-specific breaking changes remain
 in [RELEASES.md][release-notes].

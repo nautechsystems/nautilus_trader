@@ -50,7 +50,7 @@ mod active_future;
 // Each variant is exercised by the tests and selected by editing DATA_SPEC_PROFILE,
 // but only the default is constructed in a non-test build
 #[allow(dead_code)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum IbDataSpecProfile {
     Supported,
     UnsupportedSurfaces,

@@ -27,7 +27,7 @@ use nautilus_model::defi::DexType;
 pub struct DefiDataSubscriptionManager {
     block_demand_explicit: bool,
     block_demand_pool_events: bool,
-    block_feed_backend: Option<BlockFeedBackend>,
+    block_feed_state: Option<BlockFeedState>,
     pool_swap_event_encoded: AHashMap<DexType, String>,
     pool_mint_event_encoded: AHashMap<DexType, String>,
     pool_burn_event_encoded: AHashMap<DexType, String>,
@@ -61,13 +61,21 @@ impl DefiDataSubscriptionManager {
             BlockFeedOwner::PoolEvents => self.block_demand_pool_events = true,
         }
 
-        self.block_feed_backend
-            .is_none()
-            .then_some(preferred_backend)
+        self.block_feed_state.is_none().then_some(preferred_backend)
+    }
+
+    pub(crate) fn block_feed_rpc_pending(&mut self) {
+        self.block_feed_state = Some(BlockFeedState::RpcPending);
+    }
+
+    pub(crate) fn block_feed_reconnecting(&mut self) {
+        if self.block_feed_state == Some(BlockFeedState::Active(BlockFeedBackend::Rpc)) {
+            self.block_feed_rpc_pending();
+        }
     }
 
     pub(crate) fn block_feed_started(&mut self, backend: BlockFeedBackend) {
-        self.block_feed_backend = Some(backend);
+        self.block_feed_state = Some(BlockFeedState::Active(backend));
     }
 
     pub(crate) fn remove_block_demand(
@@ -82,20 +90,31 @@ impl DefiDataSubscriptionManager {
         if self.has_block_demand() {
             None
         } else {
-            self.block_feed_backend
+            self.block_feed_backend()
         }
     }
 
     pub(crate) fn block_feed_stopped(&mut self, backend: BlockFeedBackend) {
-        if self.block_feed_backend == Some(backend) {
-            self.block_feed_backend = None;
+        if self.block_feed_backend() == Some(backend) {
+            self.block_feed_state = None;
         }
     }
 
     pub(crate) fn clear_block_demand(&mut self) {
         self.block_demand_explicit = false;
         self.block_demand_pool_events = false;
-        self.block_feed_backend = None;
+        self.block_feed_state = None;
+    }
+
+    pub(crate) fn has_explicit_block_demand(&self) -> bool {
+        self.block_demand_explicit
+    }
+
+    fn block_feed_backend(&self) -> Option<BlockFeedBackend> {
+        self.block_feed_state.map(|state| match state {
+            BlockFeedState::RpcPending => BlockFeedBackend::Rpc,
+            BlockFeedState::Active(backend) => backend,
+        })
     }
 
     pub(crate) fn has_pool_event_subscriptions(&self) -> bool {
@@ -261,13 +280,58 @@ impl DefiDataSubscriptionManager {
         result
     }
 
+    /// Gets each registered pool event signature for the given DEX as a hex string,
+    /// paired with the addresses of pools subscribed to that event type.
+    /// Omits event types with no subscribed pools.
+    #[must_use]
+    pub fn get_active_pool_event_filters(&self, dex: &DexType) -> Vec<(String, Vec<Address>)> {
+        let mut result = Vec::new();
+
+        push_active_pool_event_pair(
+            &mut result,
+            self.pool_swap_event_encoded.get(dex),
+            self.get_subscribed_pool_swap_addresses(dex),
+        );
+        push_active_pool_event_pair(
+            &mut result,
+            self.pool_mint_event_encoded.get(dex),
+            self.get_subscribed_pool_mint_addresses(dex),
+        );
+        push_active_pool_event_pair(
+            &mut result,
+            self.pool_burn_event_encoded.get(dex),
+            self.get_subscribed_pool_burn_addresses(dex),
+        );
+        push_active_pool_event_pair(
+            &mut result,
+            self.pool_collect_event_encoded.get(dex),
+            self.get_subscribed_pool_collect_addresses(dex),
+        );
+        push_active_pool_event_pair(
+            &mut result,
+            self.pool_flash_event_encoded.get(dex),
+            self.get_subscribed_pool_flash_addresses(dex),
+        );
+        push_active_pool_event_pair(
+            &mut result,
+            self.pool_fee_protocol_update_event_encoded.get(dex),
+            self.get_subscribed_pool_fee_protocol_update_addresses(dex),
+        );
+        push_active_pool_event_pair(
+            &mut result,
+            self.pool_fee_protocol_collect_event_encoded.get(dex),
+            self.get_subscribed_pool_fee_protocol_collect_addresses(dex),
+        );
+
+        result
+    }
+
     /// Gets pool addresses subscribed to swap events for a given DEX.
     #[must_use]
     pub fn get_subscribed_pool_swap_addresses(&self, dex: &DexType) -> Vec<Address> {
         self.subscribed_pool_swaps
             .get(dex)
-            .map(|addresses| addresses.keys().copied().collect())
-            .unwrap_or_default()
+            .map_or_default(|addresses| addresses.keys().copied().collect())
     }
 
     /// Gets pool addresses subscribed to mint events for a given DEX.
@@ -275,8 +339,7 @@ impl DefiDataSubscriptionManager {
     pub fn get_subscribed_pool_mint_addresses(&self, dex: &DexType) -> Vec<Address> {
         self.subscribed_pool_mints
             .get(dex)
-            .map(|addresses| addresses.keys().copied().collect())
-            .unwrap_or_default()
+            .map_or_default(|addresses| addresses.keys().copied().collect())
     }
 
     /// Gets pool addresses subscribed to burn events for a given DEX.
@@ -284,8 +347,7 @@ impl DefiDataSubscriptionManager {
     pub fn get_subscribed_pool_burn_addresses(&self, dex: &DexType) -> Vec<Address> {
         self.subscribed_pool_burns
             .get(dex)
-            .map(|addresses| addresses.keys().copied().collect())
-            .unwrap_or_default()
+            .map_or_default(|addresses| addresses.keys().copied().collect())
     }
 
     /// Gets pool addresses subscribed to collect events for a given DEX.
@@ -293,8 +355,7 @@ impl DefiDataSubscriptionManager {
     pub fn get_subscribed_pool_collect_addresses(&self, dex: &DexType) -> Vec<Address> {
         self.subscribed_pool_collects
             .get(dex)
-            .map(|addresses| addresses.keys().copied().collect())
-            .unwrap_or_default()
+            .map_or_default(|addresses| addresses.keys().copied().collect())
     }
 
     /// Gets pool addresses subscribed to flash events for a given DEX.
@@ -302,8 +363,7 @@ impl DefiDataSubscriptionManager {
     pub fn get_subscribed_pool_flash_addresses(&self, dex: &DexType) -> Vec<Address> {
         self.subscribed_pool_flashes
             .get(dex)
-            .map(|addresses| addresses.keys().copied().collect())
-            .unwrap_or_default()
+            .map_or_default(|addresses| addresses.keys().copied().collect())
     }
 
     /// Gets pool addresses subscribed to fee-protocol update events for a given DEX.
@@ -311,8 +371,7 @@ impl DefiDataSubscriptionManager {
     pub fn get_subscribed_pool_fee_protocol_update_addresses(&self, dex: &DexType) -> Vec<Address> {
         self.subscribed_pool_fee_protocol_updates
             .get(dex)
-            .map(|addresses| addresses.keys().copied().collect())
-            .unwrap_or_default()
+            .map_or_default(|addresses| addresses.keys().copied().collect())
     }
 
     /// Gets pool addresses subscribed to fee-protocol collect events for a given DEX.
@@ -323,8 +382,7 @@ impl DefiDataSubscriptionManager {
     ) -> Vec<Address> {
         self.subscribed_pool_fee_protocol_collects
             .get(dex)
-            .map(|addresses| addresses.keys().copied().collect())
-            .unwrap_or_default()
+            .map_or_default(|addresses| addresses.keys().copied().collect())
     }
 
     /// Gets the swap event signature for a specific DEX.
@@ -632,13 +690,35 @@ fn release_pool_event(demand: &mut PoolEventDemand, address: Address) {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+fn push_active_pool_event_pair(
+    pairs: &mut Vec<(String, Vec<Address>)>,
+    signature: Option<&String>,
+    addresses: Vec<Address>,
+) {
+    let Some(signature) = signature else {
+        return;
+    };
+
+    if addresses.is_empty() {
+        return;
+    }
+
+    pairs.push((signature.clone(), addresses));
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum BlockFeedBackend {
     Rpc,
     HyperSync,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BlockFeedState {
+    RpcPending,
+    Active(BlockFeedBackend),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum BlockFeedOwner {
     Explicit,
     PoolEvents,
@@ -840,7 +920,7 @@ mod tests {
 
         assert!(!manager.block_demand_explicit);
         assert!(!manager.block_demand_pool_events);
-        assert_eq!(manager.block_feed_backend, None);
+        assert_eq!(manager.block_feed_state, None);
         assert_eq!(
             manager.add_block_demand(BlockFeedOwner::Explicit, backend),
             Some(backend)
@@ -1047,6 +1127,98 @@ mod tests {
         assert!(addresses.contains(&pool_address));
         assert!(active_signatures.contains(&update_sig));
         assert!(active_signatures.contains(&collect_sig));
+    }
+
+    #[rstest]
+    fn test_active_pool_event_filters_keep_narrow_pairs(
+        mut registered_manager: DefiDataSubscriptionManager,
+    ) {
+        let pool_a = address!("1111111111111111111111111111111111111111");
+        let pool_b = address!("2222222222222222222222222222222222222222");
+        let swap_sig = registered_manager
+            .get_dex_pool_swap_event_signature(&DexType::UniswapV3)
+            .unwrap();
+        let mint_sig = registered_manager
+            .get_dex_pool_mint_event_signature(&DexType::UniswapV3)
+            .unwrap();
+        let burn_sig = registered_manager
+            .get_dex_pool_burn_event_signature(&DexType::UniswapV3)
+            .unwrap();
+
+        assert!(
+            registered_manager
+                .get_active_pool_event_filters(&DexType::UniswapV3)
+                .is_empty()
+        );
+
+        registered_manager.subscribe_swaps(DexType::UniswapV3, pool_a);
+        registered_manager.subscribe_mints(DexType::UniswapV3, pool_b);
+        registered_manager.subscribe_burns(DexType::UniswapV3, pool_b);
+
+        assert_eq!(
+            registered_manager.get_active_pool_event_filters(&DexType::UniswapV3),
+            vec![
+                (swap_sig, vec![pool_a]),
+                (mint_sig, vec![pool_b]),
+                (burn_sig, vec![pool_b]),
+            ]
+        );
+    }
+
+    #[rstest]
+    fn test_active_pool_event_filters_cover_overlapping_subscriptions_without_duplicates(
+        mut registered_manager: DefiDataSubscriptionManager,
+    ) {
+        let pool_a = address!("1111111111111111111111111111111111111111");
+        let pool_b = address!("2222222222222222222222222222222222222222");
+        registered_manager.register_dex_fee_protocol_events(
+            DexType::UniswapV3,
+            Some("SetFeeProtocol(uint8,uint8,uint8,uint8)"),
+            Some("CollectProtocol(address,address,uint128,uint128)"),
+        );
+        let swap_sig = registered_manager
+            .get_dex_pool_swap_event_signature(&DexType::UniswapV3)
+            .unwrap();
+        let mint_sig = registered_manager
+            .get_dex_pool_mint_event_signature(&DexType::UniswapV3)
+            .unwrap();
+        let burn_sig = registered_manager
+            .get_dex_pool_burn_event_signature(&DexType::UniswapV3)
+            .unwrap();
+        let collect_sig = registered_manager
+            .get_dex_pool_collect_event_signature(&DexType::UniswapV3)
+            .unwrap();
+        let flash_sig = registered_manager
+            .get_dex_pool_flash_event_signature(&DexType::UniswapV3)
+            .unwrap();
+        let fee_update_sig = registered_manager
+            .get_dex_pool_fee_protocol_update_event_signature(&DexType::UniswapV3)
+            .unwrap();
+        let fee_collect_sig = registered_manager
+            .get_dex_pool_fee_protocol_collect_event_signature(&DexType::UniswapV3)
+            .unwrap();
+
+        registered_manager.subscribe_pool(DexType::UniswapV3, pool_a);
+        registered_manager.subscribe_swaps(DexType::UniswapV3, pool_b);
+        registered_manager.subscribe_swaps(DexType::UniswapV3, pool_a);
+
+        let mut filters = registered_manager.get_active_pool_event_filters(&DexType::UniswapV3);
+        for (_, addresses) in &mut filters {
+            addresses.sort_unstable();
+        }
+
+        assert_eq!(
+            filters,
+            vec![
+                (swap_sig, vec![pool_a, pool_b]),
+                (mint_sig, vec![pool_a]),
+                (burn_sig, vec![pool_a]),
+                (collect_sig, vec![pool_a]),
+                (flash_sig, vec![pool_a]),
+                (fee_update_sig, vec![pool_a]),
+                (fee_collect_sig, vec![pool_a]),
+            ]
+        );
     }
 
     #[rstest]

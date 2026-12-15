@@ -44,7 +44,7 @@ use nautilus_core::{
     string::secret::SecretString,
 };
 use rust_decimal::Decimal;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de};
 use serde_json::{Value, value::RawValue};
 use ustr::Ustr;
 
@@ -60,7 +60,7 @@ use crate::common::{
 /// Outbound JSON-RPC request frame. Used as-is by the WebSocket transport; the
 /// REST transport addresses the method by URL path and sends only `params` on
 /// the wire, but keeps the same `id` for telemetry.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct JsonRpcRequest<P> {
     /// JSON-RPC version tag; constant `"2.0"`.
     pub jsonrpc: &'static str,
@@ -87,7 +87,7 @@ impl<P> JsonRpcRequest<P> {
 
 /// Inbound JSON-RPC response frame. Exactly one of `result` or `error` is set
 /// by the venue.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(bound(deserialize = "R: Deserialize<'de>"))]
 pub struct JsonRpcResponse<R> {
     /// Correlator echoing the request `id`. The Derive REST API may omit this
@@ -129,7 +129,7 @@ where
 }
 
 /// JSON-RPC error object as returned by Derive on failed requests.
-#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JsonRpcError {
     /// Numeric error code defined by the venue.
     pub code: i64,
@@ -153,7 +153,7 @@ pub struct DeriveOptionPublicDetails {
     /// Final settlement price, populated after expiry.
     #[serde(default, deserialize_with = "deserialize_optional_decimal")]
     pub settlement_price: Option<Decimal>,
-    /// Strike price in quote currency.
+    /// Strike price in the underlying index currency.
     #[serde(deserialize_with = "deserialize_decimal")]
     pub strike: Decimal,
 }
@@ -318,10 +318,11 @@ pub struct DeriveOptionPricing {
     pub vega: Decimal,
 }
 
-/// Current ticker snapshot returned by `public/get_tickers` and `ticker_slim`.
+/// Current ticker snapshot from `public/get_ticker`, `public/get_tickers`, and `ticker_slim`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DeriveTickerSnapshot {
-    /// Instrument identifier, injected from the `tickers` map key.
+    /// Instrument identifier, which the venue omits. `get_ticker` sets it from the request and
+    /// `ticker_slim` decoding fills an empty name from the channel. `get_tickers` uses map keys.
     #[serde(default)]
     pub instrument_name: Ustr,
     /// Best ask amount.
@@ -494,7 +495,7 @@ pub struct DeriveTicker {
 
 /// Order record returned by `private/order`, `private/get_open_orders`,
 /// `private/get_order_history`, and the `{subaccount_id}.orders` WS channel.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DeriveOrder {
     /// Order amount in base units.
     #[serde(deserialize_with = "deserialize_decimal_token")]
@@ -718,10 +719,43 @@ fn validate_replace_order_scope(
 }
 
 /// Result returned by `private/cancel_by_label`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct DeriveCancelByLabelResult {
     /// Confirmed count, or -1 for an unscoped acknowledgement requiring state confirmation.
     pub cancelled_orders: i64,
+}
+
+impl<'de> Deserialize<'de> for DeriveCancelByLabelResult {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct CancelCountVisitor;
+
+        impl<'de> de::Visitor<'de> for CancelCountVisitor {
+            type Value = DeriveCancelByLabelResult;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("an object with an integer cancelled_orders field")
+            }
+
+            fn visit_map<A>(self, map: A) -> Result<Self::Value, A::Error>
+            where
+                A: de::MapAccess<'de>,
+            {
+                #[derive(Deserialize)]
+                struct Fields {
+                    cancelled_orders: i64,
+                }
+
+                let Fields { cancelled_orders } =
+                    Fields::deserialize(de::value::MapAccessDeserializer::new(map))?;
+                Ok(DeriveCancelByLabelResult { cancelled_orders })
+            }
+        }
+
+        deserializer.deserialize_map(CancelCountVisitor)
+    }
 }
 
 /// Result returned by `private/cancel_by_instrument`.
@@ -753,7 +787,8 @@ pub struct DerivePosition {
     /// Signed position amount; positive = long, negative = short.
     #[serde(deserialize_with = "deserialize_decimal_token")]
     pub amount: Decimal,
-    /// Average entry price over the lifetime of the position; includes opening fees for perpetuals.
+    /// Average entry price over the lifetime of the position;
+    /// includes opening fees for perpetuals and options.
     #[serde(deserialize_with = "deserialize_decimal_token")]
     pub average_price: Decimal,
     /// Position opening timestamp (UNIX ms).
@@ -936,7 +971,7 @@ pub struct DeriveSubaccount {
 }
 
 /// Pending vault-deposit reservation returned with a subaccount.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DeriveVaultDepositHold {
     /// Reserved amount in native asset units.
     #[serde(
@@ -1080,7 +1115,7 @@ pub struct DerivePaginationInfo {
     pub num_pages: i64,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub(crate) struct DeriveInstrumentsResult {
     pub(crate) instruments: Vec<DeriveInstrument>,
     pub(crate) pagination: DerivePaginationInfo,
@@ -1129,6 +1164,7 @@ impl<'de> Deserialize<'de> for DeriveTradesResult {
             pagination: DerivePaginationInfo,
             subaccount_id: i64,
         }
+
         #[derive(Deserialize)]
         struct TradeFee {
             #[serde(rename = "trade_fee", deserialize_with = "deserialize_decimal_token")]

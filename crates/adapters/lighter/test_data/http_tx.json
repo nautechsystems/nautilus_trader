@@ -1,0 +1,23 @@
+{
+  "code": 200,
+  "message": null,
+  "hash": "abc123",
+  "type": 15,
+  "info": "{\"Nonce\":19}",
+  "event_info": "{\"ae\":\"\"}",
+  "status": 2,
+  "account_index": 101,
+  "nonce": 19,
+  "api_key_index": 4,
+  "transaction_index": 13,
+  "l1_address": "0x000000000000000000000000000000000000abcd",
+  "expire_at": 1700000995001,
+  "block_height": 1500002,
+  "queued_at": 1699999990003,
+  "executed_at": 1700000000005,
+  "sequence_index": 9007199254740993,
+  "parent_hash": "",
+  "transaction_time": 1700000000005019,
+  "committed_at": 1700000001000,
+  "verified_at": 0
+}

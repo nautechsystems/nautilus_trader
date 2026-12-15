@@ -18,8 +18,8 @@
 #[macro_export]
 macro_rules! identifier_for_python {
     ($ty:ty) => {
-        #[pymethods]
         #[pyo3_stub_gen::derive::gen_stub_pymethods]
+        #[pymethods]
         impl $ty {
             #[new]
             fn py_new(value: &str) -> PyResult<Self> {
@@ -48,7 +48,8 @@ macro_rules! identifier_for_python {
             }
 
             #[staticmethod]
-            fn _safe_constructor() -> PyResult<Self> {
+            #[pyo3(name = "_safe_constructor")]
+            fn py_safe_constructor() -> PyResult<Self> {
                 <$ty>::new_checked("NULL-NULL").map_err(to_pyvalue_err)
             }
 

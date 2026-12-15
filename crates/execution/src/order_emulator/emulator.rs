@@ -40,12 +40,15 @@ use nautilus_common::{
 use nautilus_core::{UUID4, WeakCell};
 use nautilus_model::{
     data::{OrderBookDeltas, QuoteTick, TradeTick},
-    enums::{ContingencyType, OrderSide, OrderStatus, OrderType, TimeInForce, TriggerType},
+    enums::{
+        ContingencyType, OmsType, OrderSide, OrderStatus, OrderType, TimeInForce, TriggerType,
+    },
     events::{
-        OrderCanceled, OrderEmulated, OrderEventAny, OrderInitialized, OrderReleased, OrderUpdated,
+        OrderCancelDenied, OrderCanceled, OrderEmulated, OrderEventAny, OrderInitialized,
+        OrderModifyDenied, OrderReleased, OrderUpdated,
     },
     identifiers::{ClientOrderId, ExecAlgorithmId, InstrumentId, PositionId, StrategyId},
-    instruments::Instrument,
+    instruments::{Instrument, InstrumentAny},
     orders::{LimitOrder, MarketOrder, Order, OrderAny},
     types::{Price, Quantity},
 };
@@ -55,7 +58,7 @@ use super::{PendingMessage, handlers::OrderEmulatorOnEventHandler};
 use crate::{
     matching::{MatchAction, OrderMatchingCore, RestingOrder},
     order_manager::{OrderManagerAction, manager::OrderManager},
-    trailing::{store_trailing_stop_activation, trailing_stop_calculate},
+    trailing::trailing_stop_calculate,
 };
 
 pub struct OrderEmulator {
@@ -63,8 +66,6 @@ pub struct OrderEmulator {
     cache: Rc<RefCell<Cache>>,
     manager: OrderManager,
     matching_cores: AHashMap<InstrumentId, OrderMatchingCore>,
-    subscribed_quotes: AHashSet<InstrumentId>,
-    subscribed_trades: AHashSet<InstrumentId>,
     subscribed_strategies: AHashSet<StrategyId>,
     monitored_positions: AHashSet<PositionId>,
     quote_tick_handler: Option<TypedHandler<QuoteTick>>,
@@ -79,8 +80,8 @@ impl Debug for OrderEmulator {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct(stringify!(OrderEmulator))
             .field("cores", &self.matching_cores.len())
-            .field("subscribed_quotes", &self.subscribed_quotes.len())
-            .field("subscribed_trades", &self.subscribed_trades.len())
+            .field("subscribed_quotes", &self.quote_handlers.len())
+            .field("subscribed_trades", &self.trade_handlers.len())
             .field("subscribed_strategies", &self.subscribed_strategies.len())
             .finish()
     }
@@ -96,8 +97,6 @@ impl OrderEmulator {
             cache,
             manager,
             matching_cores: AHashMap::new(),
-            subscribed_quotes: AHashSet::new(),
-            subscribed_trades: AHashSet::new(),
             subscribed_strategies: AHashSet::new(),
             monitored_positions: AHashSet::new(),
             quote_tick_handler: None,
@@ -166,15 +165,15 @@ impl OrderEmulator {
     }
 
     /// Subscribes to quote data for the given instrument.
-    fn subscribe_quotes_for_instrument(&mut self, instrument_id: InstrumentId) -> bool {
+    fn subscribe_quotes_for_instrument(&mut self, instrument_id: InstrumentId) {
         if self.quote_handlers.contains_key(&instrument_id) {
             log::warn!("OrderEmulator attempted duplicate quote subscription for {instrument_id}");
-            return true;
+            return;
         }
 
         let Some(handler) = self.quote_tick_handler.clone() else {
             log::warn!("Cannot subscribe to quotes: msgbus handlers not registered");
-            return false;
+            return;
         };
 
         let topic = get_quotes_topic(instrument_id);
@@ -191,20 +190,18 @@ impl OrderEmulator {
                 None,
             ),
         )));
-
-        true
     }
 
     /// Subscribes to trade data for the given instrument.
-    fn subscribe_trades_for_instrument(&mut self, instrument_id: InstrumentId) -> bool {
+    fn subscribe_trades_for_instrument(&mut self, instrument_id: InstrumentId) {
         if self.trade_handlers.contains_key(&instrument_id) {
             log::warn!("OrderEmulator attempted duplicate trade subscription for {instrument_id}");
-            return true;
+            return;
         }
 
         let Some(handler) = self.trade_tick_handler.clone() else {
             log::warn!("Cannot subscribe to trades: msgbus handlers not registered");
-            return false;
+            return;
         };
 
         let topic = get_trades_topic(instrument_id);
@@ -221,20 +218,18 @@ impl OrderEmulator {
                 None,
             ),
         )));
-
-        true
     }
 
     #[must_use]
     pub fn subscribed_quotes(&self) -> Vec<InstrumentId> {
-        let mut quotes: Vec<InstrumentId> = self.subscribed_quotes.iter().copied().collect();
+        let mut quotes: Vec<InstrumentId> = self.quote_handlers.keys().copied().collect();
         quotes.sort();
         quotes
     }
 
     #[must_use]
     pub fn subscribed_trades(&self) -> Vec<InstrumentId> {
-        let mut trades: Vec<_> = self.subscribed_trades.iter().copied().collect();
+        let mut trades: Vec<_> = self.trade_handlers.keys().copied().collect();
         trades.sort();
         trades
     }
@@ -285,11 +280,13 @@ impl OrderEmulator {
         log::info!("Disposed");
     }
 
-    /// Reactivates emulated orders from cache on start.
+    /// Recovers emulated orders from the cache on start.
     ///
-    /// # Errors
-    ///
-    /// Returns an error if processing fails.
+    /// Handles recovery errors locally and returns `Ok(())`.
+    #[allow(
+        clippy::missing_errors_doc,
+        reason = "startup handles recovery errors locally"
+    )]
     pub fn on_start(&mut self) -> anyhow::Result<()> {
         let emulated_orders: Vec<ClientOrderId> = self
             .cache
@@ -325,42 +322,39 @@ impl OrderEmulator {
             return; // No longer emulated
         }
 
-        if let Some(parent_order_id) = &order.parent_order_id() {
-            let parent_order = if let Some(order) = self.cache.borrow().order(parent_order_id) {
-                order.clone()
-            } else {
-                log::error!("Cannot handle order: parent {parent_order_id} not found");
-                return;
-            };
-
-            let is_position_closed = parent_order
-                .position_id()
-                .is_none_or(|id| self.cache.borrow().is_position_closed(&id));
-
-            if parent_order.is_closed() && is_position_closed {
-                let actions = self.manager.cancel_order(&order);
-                self.dispatch_manager_actions(actions);
-                return; // Parent already closed
+        if let Some(parent_order_id) = order.parent_order_id() {
+            let parent_order = self.cache.borrow().order_owned(&parent_order_id);
+            if parent_order.is_none() {
+                log::warn!(
+                    "Parent {parent_order_id} missing during reactivation of {client_order_id}"
+                );
             }
 
-            if parent_order.contingency_type() == Some(ContingencyType::Oto)
-                && (parent_order.is_active_local()
-                    || parent_order.filled_qty() == Quantity::zero(0))
+            if parent_order
+                .as_ref()
+                .is_none_or(|parent| self.should_cancel_reactivated_child(parent))
             {
+                let actions = self.manager.cancel_order(&order);
+                self.dispatch_manager_actions(actions);
+                return;
+            }
+
+            if parent_order.is_some_and(|parent| {
+                parent.contingency_type() == Some(ContingencyType::Oto)
+                    && (parent.is_active_local() || parent.filled_qty() == Quantity::zero(0))
+            }) {
                 return; // Process contingency order later once parent triggered
             }
         }
 
-        let position_id = self
-            .cache
-            .borrow()
-            .position_id(&order.client_order_id())
-            .copied();
-        let client_id = self
-            .cache
-            .borrow()
-            .client_id(&order.client_order_id())
-            .copied();
+        let (position_id, client_id) = {
+            let cache = self.cache.borrow();
+
+            (
+                cache.position_id(&client_order_id).copied(),
+                cache.client_id(&client_order_id).copied(),
+            )
+        };
 
         let command = SubmitOrder::new(
             order.trader_id(),
@@ -379,6 +373,31 @@ impl OrderEmulator {
 
         self.manager.cache_submit_order_command(command.clone());
         self.handle_submit_order(&command);
+    }
+
+    fn should_cancel_reactivated_child(&self, parent: &OrderAny) -> bool {
+        if !parent.is_closed() {
+            return false;
+        }
+
+        let cache = self.cache.borrow();
+
+        let Some(id) = parent.position_id() else {
+            return self.manager.snapshot_position_id(parent).is_none();
+        };
+
+        if let Some(position) = cache.position_ref(&id) {
+            // A reopened NETTING position can reuse the ID without the parent's fills
+            return position.is_closed()
+                || (cache.oms_type(&id) == Some(OmsType::Netting)
+                    && parent.filled_qty().is_positive()
+                    && !OrderManager::parent_matches_position(&position, parent));
+        }
+
+        // Spread fills carry a position ID without creating a position
+        !cache
+            .instrument(&parent.instrument_id())
+            .is_some_and(InstrumentAny::is_spread)
     }
 
     pub fn on_event(&mut self, event: &OrderEventAny) {
@@ -427,15 +446,15 @@ impl OrderEmulator {
 
     fn unsubscribe_all_market_data(&mut self) {
         // Sort so the emitted unsubscribe commands, and the UUID4 draws they consume,
-        // follow the same sequence across runs; the drained sets are AHash-backed.
-        let mut quote_instrument_ids: Vec<_> = self.subscribed_quotes.drain().collect();
+        // follow the same sequence across runs; the handler maps are AHash-backed.
+        let mut quote_instrument_ids: Vec<_> = self.quote_handlers.keys().copied().collect();
         quote_instrument_ids.sort();
 
         for instrument_id in quote_instrument_ids {
             self.unsubscribe_quotes_for_instrument(instrument_id);
         }
 
-        let mut trade_instrument_ids: Vec<_> = self.subscribed_trades.drain().collect();
+        let mut trade_instrument_ids: Vec<_> = self.trade_handlers.keys().copied().collect();
         trade_instrument_ids.sort();
 
         for instrument_id in trade_instrument_ids {
@@ -536,33 +555,6 @@ impl OrderEmulator {
         }
     }
 
-    fn create_matching_core(
-        &mut self,
-        instrument_id: InstrumentId,
-        price_increment: Price,
-        emulation_trigger: TriggerType,
-    ) -> OrderMatchingCore {
-        let mut matching_core = OrderMatchingCore::new(instrument_id, price_increment);
-        let cache = self.cache.borrow();
-        if emulation_trigger == TriggerType::LastPrice {
-            if let Some(trade) = cache.trade(&instrument_id) {
-                matching_core.set_bid_raw(trade.price);
-                matching_core.set_ask_raw(trade.price);
-                matching_core.set_last_raw(trade.price);
-            }
-        } else if let Some(quote) = cache.quote(&instrument_id) {
-            matching_core.set_bid_raw(quote.bid_price);
-            matching_core.set_ask_raw(quote.ask_price);
-        }
-
-        drop(cache);
-        self.matching_cores
-            .insert(instrument_id, matching_core.clone());
-
-        log::info!("Creating matching core for {instrument_id:?}");
-        matching_core
-    }
-
     /// # Panics
     ///
     /// Panics if the emulation trigger type is not set or if the order is not in the cache.
@@ -572,8 +564,7 @@ impl OrderEmulator {
         let mut order = self
             .cache
             .borrow()
-            .order(&client_order_id)
-            .map(|o| o.clone())
+            .order_owned(&client_order_id)
             .expect("order must exist in cache");
 
         if order.is_closed() {
@@ -613,48 +604,12 @@ impl OrderEmulator {
             .trigger_instrument_id()
             .unwrap_or_else(|| order.instrument_id());
 
-        let matching_core = self.matching_cores.get(&trigger_instrument_id).cloned();
-
-        let mut matching_core = if let Some(core) = matching_core {
-            core
-        } else {
-            // Handle synthetic instruments
-            let (instrument_id, price_increment) = if trigger_instrument_id.is_synthetic() {
-                let synthetic = self
-                    .cache
-                    .borrow()
-                    .try_synthetic(&trigger_instrument_id)
-                    .cloned();
-
-                match synthetic {
-                    Ok(synthetic) => (synthetic.id, synthetic.price_increment),
-                    Err(e) => {
-                        log::error!("Cannot emulate order: {e}");
-                        let actions = self.manager.cancel_order(&order);
-                        self.dispatch_manager_actions(actions);
-                        return;
-                    }
-                }
-            } else {
-                let instrument = self
-                    .cache
-                    .borrow()
-                    .instrument(&trigger_instrument_id)
-                    .cloned();
-
-                if let Some(instrument) = instrument {
-                    (instrument.id(), instrument.price_increment())
-                } else {
-                    log::error!(
-                        "Cannot emulate order: no instrument {trigger_instrument_id} for trigger"
-                    );
-                    let actions = self.manager.cancel_order(&order);
-                    self.dispatch_manager_actions(actions);
-                    return;
-                }
-            };
-
-            self.create_matching_core(instrument_id, price_increment, emulation_trigger)
+        let Some(mut matching_core) =
+            self.get_or_create_matching_core(trigger_instrument_id, emulation_trigger)
+        else {
+            let actions = self.manager.cancel_order(&order);
+            self.dispatch_manager_actions(actions);
+            return;
         };
 
         // Update trailing stop
@@ -663,7 +618,10 @@ impl OrderEmulator {
             OrderType::TrailingStopMarket | OrderType::TrailingStopLimit
         ) {
             self.update_trailing_stop_order(&mut order);
-            if order.trigger_price().is_none() && is_order_activated(&order) {
+            if order.trigger_price().is_none()
+                && is_order_activated(&order)
+                && order.status() != OrderStatus::Emulated
+            {
                 log::error!(
                     "Cannot handle trailing stop order with no trigger_price and no market updates"
                 );
@@ -672,46 +630,27 @@ impl OrderEmulator {
                 self.dispatch_manager_actions(actions);
                 return;
             }
-            // Not yet activated: held inert until the activation price is touched
         }
 
         self.check_monitoring(strategy_id, position_id);
 
         // Check if immediately marketable
-        let is_activated = is_order_activated(&order);
+        let match_info = matching_core_entry(&order);
 
-        let match_info = RestingOrder::new_with_trigger_type(
-            order.client_order_id(),
-            order.order_side(),
-            order.order_type(),
-            order.emulation_trigger(),
-            if is_activated {
-                order.trigger_price()
-            } else {
-                None
-            },
-            if is_activated { order.price() } else { None },
-            is_activated,
-        );
-
-        if let Some(action) = matching_core.match_order(&match_info) {
+        if let Some(action) = match_emulated_order(&matching_core, &match_info) {
             self.dispatch_match_action(action);
         }
 
         // Handle data subscriptions
         match emulation_trigger {
             TriggerType::Default | TriggerType::BidAsk => {
-                if !self.subscribed_quotes.contains(&trigger_instrument_id)
-                    && self.subscribe_quotes_for_instrument(trigger_instrument_id)
-                {
-                    self.subscribed_quotes.insert(trigger_instrument_id);
+                if !self.quote_handlers.contains_key(&trigger_instrument_id) {
+                    self.subscribe_quotes_for_instrument(trigger_instrument_id);
                 }
             }
             TriggerType::LastPrice => {
-                if !self.subscribed_trades.contains(&trigger_instrument_id)
-                    && self.subscribe_trades_for_instrument(trigger_instrument_id)
-                {
-                    self.subscribed_trades.insert(trigger_instrument_id);
+                if !self.trade_handlers.contains_key(&trigger_instrument_id) {
+                    self.subscribe_trades_for_instrument(trigger_instrument_id);
                 }
             }
             _ => {
@@ -766,6 +705,48 @@ impl OrderEmulator {
         log::info!("Emulating {order}");
     }
 
+    fn get_or_create_matching_core(
+        &mut self,
+        instrument_id: InstrumentId,
+        emulation_trigger: TriggerType,
+    ) -> Option<OrderMatchingCore> {
+        if let Some(matching_core) = self.matching_cores.get_mut(&instrument_id) {
+            seed_matching_core(matching_core, &self.cache.borrow(), emulation_trigger);
+            return Some(matching_core.clone());
+        }
+
+        // Handle synthetic instruments
+        let (instrument_id, price_increment) = if instrument_id.is_synthetic() {
+            let synthetic = self.cache.borrow().try_synthetic(&instrument_id).cloned();
+
+            match synthetic {
+                Ok(synthetic) => (synthetic.id, synthetic.price_increment),
+                Err(e) => {
+                    log::error!("Cannot emulate order: {e}");
+                    return None;
+                }
+            }
+        } else {
+            let instrument = self.cache.borrow().instrument(&instrument_id).cloned();
+
+            if let Some(instrument) = instrument {
+                (instrument.id(), instrument.price_increment())
+            } else {
+                log::error!("Cannot emulate order: no instrument {instrument_id} for trigger");
+                return None;
+            }
+        };
+
+        let mut matching_core = OrderMatchingCore::new(instrument_id, price_increment);
+        seed_matching_core(&mut matching_core, &self.cache.borrow(), emulation_trigger);
+
+        self.matching_cores
+            .insert(instrument_id, matching_core.clone());
+
+        log::info!("Creating matching core for {instrument_id:?}");
+        Some(matching_core)
+    }
+
     fn handle_submit_order_list(&mut self, command: &SubmitOrderList) {
         self.check_monitoring(command.strategy_id, command.position_id);
 
@@ -812,118 +793,106 @@ impl OrderEmulator {
     }
 
     fn handle_modify_order(&mut self, command: &ModifyOrder) {
+        let order = self.cache.borrow().order_owned(&command.client_order_id);
+
+        let Some(order) = order else {
+            self.deny_modify_command(command, "Order not found in cache");
+            return;
+        };
+
+        if order.is_closed() {
+            self.deny_modify_command(command, "Order already closed");
+            return;
+        }
+
+        let price = match command.price {
+            Some(price) => Some(price),
+            None => order.price(),
+        };
+
+        let trigger_price = match command.trigger_price {
+            Some(trigger_price) => Some(trigger_price),
+            None => order.trigger_price(),
+        };
+
+        let ts_now = self.clock.borrow().timestamp_ns();
+
+        let event = OrderUpdated::new(
+            order.trader_id(),
+            order.strategy_id(),
+            order.instrument_id(),
+            order.client_order_id(),
+            command.quantity.unwrap_or(order.quantity()),
+            UUID4::new(),
+            ts_now,
+            ts_now,
+            false,
+            order.venue_order_id(),
+            order.account_id(),
+            price,
+            trigger_price,
+            None,
+            order.is_quote_quantity(),
+        );
+
+        let event = OrderEventAny::Updated(event);
+
+        // Apply locally as for cancels, sending to the execution engine would re-enter it
+        // when a strategy modifies from an order or position event handler.
+        self.apply_order_event(&event);
+
+        // A synchronous event handler may supersede this update before dispatch returns
         let order = self
             .cache
             .borrow()
             .order(&command.client_order_id)
+            .filter(|order| order.last_event() == &event)
             .map(|order| order.clone());
 
-        if let Some(order) = order {
-            let price = match command.price {
-                Some(price) => Some(price),
-                None => order.price(),
-            };
+        let Some(order) = order else {
+            return;
+        };
 
-            let trigger_price = match command.trigger_price {
-                Some(trigger_price) => Some(trigger_price),
-                None => order.trigger_price(),
-            };
+        if !self
+            .manager
+            .get_submit_order_commands()
+            .contains_key(&command.client_order_id)
+        {
+            return;
+        }
 
-            let ts_now = self.clock.borrow().timestamp_ns();
-            let event = OrderUpdated::new(
-                order.trader_id(),
-                order.strategy_id(),
-                order.instrument_id(),
-                order.client_order_id(),
-                command.quantity.unwrap_or(order.quantity()),
-                UUID4::new(),
-                ts_now,
-                ts_now,
-                false,
-                order.venue_order_id(),
-                order.account_id(),
-                price,
-                trigger_price,
-                None,
-                order.is_quote_quantity(),
-            );
-
-            let event = OrderEventAny::Updated(event);
-
-            // Apply locally as for cancels, sending to the execution engine would re-enter it
-            // when a strategy modifies from an order or position event handler.
-            self.apply_order_event(&event);
-
-            // A synchronous event handler may supersede this update before dispatch returns
-            let order = self
-                .cache
-                .borrow()
-                .order(&command.client_order_id)
-                .filter(|order| order.last_event() == &event)
-                .map(|order| order.clone());
-
-            let Some(order) = order else {
-                return;
-            };
-
-            if !self
-                .manager
-                .get_submit_order_commands()
-                .contains_key(&command.client_order_id)
-            {
-                return;
+        let trigger_instrument_id = order
+            .trigger_instrument_id()
+            .unwrap_or_else(|| order.instrument_id());
+        let (action, match_info) = if let Some(matching_core) =
+            self.matching_cores.get_mut(&trigger_instrument_id)
+        {
+            if let Err(e) = matching_core.delete_order(order.client_order_id()) {
+                log::debug!("Cannot update order match info: {e:?}");
             }
 
-            let trigger_instrument_id = order
-                .trigger_instrument_id()
-                .unwrap_or_else(|| order.instrument_id());
+            let match_info = matching_core_entry(&order);
 
-            let (action, match_info) = if let Some(matching_core) =
-                self.matching_cores.get_mut(&trigger_instrument_id)
-            {
-                if let Err(e) = matching_core.delete_order(order.client_order_id()) {
-                    log::debug!("Cannot update order match info: {e:?}");
-                }
-
-                let is_activated = is_order_activated(&order);
-
-                let match_info = RestingOrder::new_with_trigger_type(
-                    order.client_order_id(),
-                    order.order_side(),
-                    order.order_type(),
-                    order.emulation_trigger(),
-                    if is_activated {
-                        order.trigger_price()
-                    } else {
-                        None
-                    },
-                    if is_activated { order.price() } else { None },
-                    is_activated,
-                );
-
-                (matching_core.match_order(&match_info), match_info)
-            } else {
-                log::error!(
-                    "Cannot handle `ModifyOrder`: no matching core for trigger instrument {trigger_instrument_id}"
-                );
-                return;
-            };
-
-            if let Some(action) = action {
-                self.dispatch_match_action(action);
-            }
-
-            // Hold in matching core unless the match released the order
-            if self
-                .manager
-                .get_submit_order_commands()
-                .contains_key(&command.client_order_id)
-                && let Some(matching_core) = self.matching_cores.get_mut(&trigger_instrument_id)
-            {
-                matching_core.add_order(match_info);
-            }
+            (match_emulated_order(matching_core, &match_info), match_info)
         } else {
-            log::error!("Cannot modify order: {} not found", command.client_order_id);
+            log::error!(
+                "Cannot handle `ModifyOrder`: no matching core for trigger instrument {trigger_instrument_id}"
+            );
+            return;
+        };
+
+        if let Some(action) = action {
+            self.dispatch_match_action(action);
+        }
+
+        // Hold in matching core unless the match released the order
+        if self
+            .manager
+            .get_submit_order_commands()
+            .contains_key(&command.client_order_id)
+            && let Some(matching_core) = self.matching_cores.get_mut(&trigger_instrument_id)
+        {
+            matching_core.add_order(match_info);
         }
     }
 
@@ -934,12 +903,17 @@ impl OrderEmulator {
     }
 
     pub fn handle_cancel_order(&mut self, command: CancelOrder) {
-        let order = if let Some(order) = self.cache.borrow().order(&command.client_order_id) {
-            order.clone()
-        } else {
-            log::error!("Cannot cancel order: {} not found", command.client_order_id);
+        let order = self.cache.borrow().order_owned(&command.client_order_id);
+
+        let Some(order) = order else {
+            self.deny_cancel_command(&command, "Order not found in cache");
             return;
         };
+
+        if order.is_closed() {
+            self.deny_cancel_command(&command, "Order already closed");
+            return;
+        }
 
         let trigger_instrument_id = order
             .trigger_instrument_id()
@@ -1096,12 +1070,6 @@ impl OrderEmulator {
         let instrument_id = &trade.instrument_id;
         if let Some(matching_core) = self.matching_cores.get_mut(instrument_id) {
             matching_core.set_last_raw(trade.price);
-
-            if !self.subscribed_quotes.contains(instrument_id) {
-                matching_core.set_bid_raw(trade.price);
-                matching_core.set_ask_raw(trade.price);
-            }
-
             self.iterate_orders(instrument_id);
         } else {
             log::error!(
@@ -1115,7 +1083,10 @@ impl OrderEmulator {
         // Process bid actions before ask actions so cross-side
         // contingencies (OCO/OUO) mutate state between sides
         let bid_actions = if let Some(matching_core) = self.matching_cores.get_mut(instrument_id) {
-            matching_core.iterate_bids()
+            matching_core
+                .iter_bid_orders()
+                .filter_map(|order| match_emulated_order(matching_core, order))
+                .collect::<Vec<_>>()
         } else {
             log::error!("Cannot iterate orders: no matching core for instrument {instrument_id}");
             return;
@@ -1126,7 +1097,10 @@ impl OrderEmulator {
         }
 
         let ask_actions = if let Some(matching_core) = self.matching_cores.get_mut(instrument_id) {
-            matching_core.iterate_asks()
+            matching_core
+                .iter_ask_orders()
+                .filter_map(|order| match_emulated_order(matching_core, order))
+                .collect::<Vec<_>>()
         } else {
             return;
         };
@@ -1150,12 +1124,7 @@ impl OrderEmulator {
                 continue;
             }
 
-            let mut order = match self
-                .cache
-                .borrow()
-                .order(&match_info.client_order_id)
-                .map(|o| o.clone())
-            {
+            let mut order = match self.cache.borrow().order_owned(&match_info.client_order_id) {
                 Some(order) => order,
                 None => continue,
             };
@@ -1183,7 +1152,7 @@ impl OrderEmulator {
             return;
         };
 
-        let Some(action) = core.match_order(order) else {
+        let Some(action) = match_emulated_order(core, order) else {
             return;
         };
 
@@ -1254,9 +1223,7 @@ impl OrderEmulator {
             }
         }
 
-        if let Some(position_id) = position_id
-            && !self.monitored_positions.contains(&position_id)
-        {
+        if let Some(position_id) = position_id {
             self.monitored_positions.insert(position_id);
         }
     }
@@ -1265,12 +1232,7 @@ impl OrderEmulator {
     ///
     /// Panics if the order type is invalid for a stop order.
     pub fn trigger_stop_order(&mut self, client_order_id: ClientOrderId) {
-        let order = match self
-            .cache
-            .borrow()
-            .order(&client_order_id)
-            .map(|o| o.clone())
-        {
+        let order = match self.cache.borrow().order_owned(&client_order_id) {
             Some(order) => order,
             None => {
                 log::error!(
@@ -1421,9 +1383,13 @@ impl OrderEmulator {
         matching_core: &OrderMatchingCore,
         trigger_instrument_id: InstrumentId,
     ) -> Option<Price> {
-        let released_price = match order.order_side() {
-            OrderSide::Buy => matching_core.ask,
-            OrderSide::Sell => matching_core.bid,
+        let released_price = if order.emulation_trigger() == Some(TriggerType::LastPrice) {
+            matching_core.last
+        } else {
+            match order.order_side() {
+                OrderSide::Buy => matching_core.ask,
+                OrderSide::Sell => matching_core.bid,
+            }
         };
 
         if released_price.is_none() {
@@ -1622,6 +1588,11 @@ impl OrderEmulator {
             }
         }
 
+        if order.emulation_trigger() == Some(TriggerType::LastPrice) {
+            bid = last;
+            ask = last;
+        }
+
         let was_activated = is_order_activated(order);
 
         if !self.maybe_activate_trailing_stop(order, bid, ask, last) {
@@ -1696,23 +1667,8 @@ impl OrderEmulator {
                 log::debug!("Cannot update trailing-stop match info: {e:?}");
             }
 
-            // A trailing stop with no trigger price yet must stay inert:
-            // its limit price must never match as a plain limit order.
-            let (trigger_price, limit_price) = if order.trigger_price().is_some() {
-                (order.trigger_price(), order.price())
-            } else {
-                (None, None)
-            };
-
-            matching_core.add_order(RestingOrder::new_with_trigger_type(
-                order.client_order_id(),
-                order.order_side(),
-                order.order_type(),
-                order.emulation_trigger(),
-                trigger_price,
-                limit_price,
-                is_order_activated(order),
-            ));
+            let entry = matching_core_entry(order);
+            matching_core.add_order(entry);
         }
     }
 
@@ -1748,52 +1704,33 @@ impl OrderEmulator {
             return true;
         }
 
-        if let Some(activation_price) = activation_price {
-            let hit = match order_side {
-                OrderSide::Buy => ask.is_some_and(|a| a <= activation_price),
-                OrderSide::Sell => bid.is_some_and(|b| b >= activation_price),
-            };
-
-            if hit {
-                Self::set_trailing_stop_activated(order, None);
-                store_trailing_stop_activation(&mut self.cache.borrow_mut(), order);
-            }
-            return hit;
-        }
-
-        let market_price = match trigger_type {
-            TriggerType::LastPrice => last,
-            _ => match order_side {
-                OrderSide::Buy => ask,
-                OrderSide::Sell => bid,
-            },
+        let activation_price = match (activation_price, order_side) {
+            (Some(price), OrderSide::Buy) => ask.is_some_and(|ask| ask <= price).then_some(price),
+            (Some(price), OrderSide::Sell) => bid.is_some_and(|bid| bid >= price).then_some(price),
+            (None, _) if trigger_type == TriggerType::LastPrice => last,
+            (None, OrderSide::Buy) => ask,
+            (None, OrderSide::Sell) => bid,
         };
 
-        let Some(market_price) = market_price else {
-            log::error!(
-                "Cannot activate trailing stop {}: no market price available",
-                order.client_order_id()
-            );
+        let Some(activation_price) = activation_price else {
             return false;
         };
 
-        Self::set_trailing_stop_activated(order, Some(market_price));
-        store_trailing_stop_activation(&mut self.cache.borrow_mut(), order);
+        Self::set_trailing_stop_activated(order, activation_price);
+        self.cache
+            .borrow_mut()
+            .store_trailing_stop_activation(order.client_order_id(), activation_price);
         true
     }
 
-    fn set_trailing_stop_activated(order: &mut OrderAny, activation_price: Option<Price>) {
+    fn set_trailing_stop_activated(order: &mut OrderAny, activation_price: Price) {
         match order {
             OrderAny::TrailingStopMarket(inner) => {
-                if let Some(price) = activation_price {
-                    inner.activation_price = Some(price);
-                }
+                inner.activation_price = Some(activation_price);
                 inner.set_activated();
             }
             OrderAny::TrailingStopLimit(inner) => {
-                if let Some(price) = activation_price {
-                    inner.activation_price = Some(price);
-                }
+                inner.activation_price = Some(activation_price);
                 inner.set_activated();
             }
             _ => {}
@@ -1848,6 +1785,68 @@ impl OrderEmulator {
         let endpoint = MessagingSwitchboard::data_engine_queue_execute();
         msgbus::send_data_command(endpoint, command);
     }
+
+    fn deny_modify_command(&self, command: &ModifyOrder, reason: &str) {
+        let ts_now = self.clock.borrow().timestamp_ns();
+        let order = self.cache.borrow().order_owned(&command.client_order_id);
+
+        let mut event = OrderModifyDenied::new(
+            order.as_ref().map_or(command.trader_id, Order::trader_id),
+            order
+                .as_ref()
+                .map_or(command.strategy_id, Order::strategy_id),
+            order
+                .as_ref()
+                .map_or(command.instrument_id, Order::instrument_id),
+            command.client_order_id,
+            reason.into(),
+            UUID4::new(),
+            ts_now,
+            ts_now,
+            order
+                .as_ref()
+                .and_then(Order::venue_order_id)
+                .or(command.venue_order_id),
+            order.as_ref().and_then(Order::account_id),
+        );
+        event.causation_id = Some(command.command_id);
+        self.apply_command_denied(&OrderEventAny::ModifyDenied(event));
+    }
+
+    fn deny_cancel_command(&self, command: &CancelOrder, reason: &str) {
+        let ts_now = self.clock.borrow().timestamp_ns();
+        let order = self.cache.borrow().order_owned(&command.client_order_id);
+
+        let mut event = OrderCancelDenied::new(
+            order.as_ref().map_or(command.trader_id, Order::trader_id),
+            order
+                .as_ref()
+                .map_or(command.strategy_id, Order::strategy_id),
+            order
+                .as_ref()
+                .map_or(command.instrument_id, Order::instrument_id),
+            command.client_order_id,
+            reason.into(),
+            UUID4::new(),
+            ts_now,
+            ts_now,
+            order
+                .as_ref()
+                .and_then(Order::venue_order_id)
+                .or(command.venue_order_id),
+            order.as_ref().and_then(Order::account_id),
+        );
+        event.causation_id = Some(command.command_id);
+        self.apply_command_denied(&OrderEventAny::CancelDenied(event));
+    }
+
+    fn apply_command_denied(&self, event: &OrderEventAny) {
+        if self.cache.borrow().order_exists(&event.client_order_id()) {
+            self.apply_order_event(event);
+        } else {
+            publish_order_event(event);
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -1858,10 +1857,73 @@ enum ReleaseType {
 
 fn publish_order_event(event: &OrderEventAny) {
     msgbus::publish_order_event(get_event_order_topic(event.strategy_id()), event);
+    let topic = match event {
+        OrderEventAny::Canceled(_) => get_order_canceled_topic(event.instrument_id()),
+        OrderEventAny::ModifyDenied(_) => {
+            msgbus::switchboard::get_order_modify_denied_topic(event.instrument_id())
+        }
+        OrderEventAny::CancelDenied(_) => {
+            msgbus::switchboard::get_order_cancel_denied_topic(event.instrument_id())
+        }
+        _ => return,
+    };
 
-    if let OrderEventAny::Canceled(_) = event {
-        msgbus::publish_order_event(get_order_canceled_topic(event.instrument_id()), event);
+    msgbus::publish_order_event(topic, event);
+}
+
+fn seed_matching_core(core: &mut OrderMatchingCore, cache: &Cache, trigger: TriggerType) {
+    if trigger == TriggerType::LastPrice {
+        if core.last.is_none()
+            && let Some(trade) = cache.trade(&core.instrument_id)
+        {
+            core.set_last_raw(trade.price);
+        }
+    } else if (core.bid.is_none() || core.ask.is_none())
+        && let Some(quote) = cache.quote(&core.instrument_id)
+    {
+        core.set_bid_raw(quote.bid_price);
+        core.set_ask_raw(quote.ask_price);
     }
+}
+
+fn match_emulated_order(core: &OrderMatchingCore, order: &RestingOrder) -> Option<MatchAction> {
+    if order.is_limit() && order.trigger_type == Some(TriggerType::LastPrice) {
+        core.is_touch_triggered_with_trigger_type(
+            order.order_side,
+            order.limit_price?,
+            TriggerType::LastPrice,
+        )
+        .then_some(MatchAction::FillLimit(order.client_order_id))
+    } else {
+        core.match_order(order)
+    }
+}
+
+fn matching_core_entry(order: &OrderAny) -> RestingOrder {
+    let order_type = order.order_type();
+    let is_activated = is_order_activated(order);
+    let trigger_price = order.trigger_price();
+
+    // A trailing limit must stay inert while it waits for its first trigger price
+    let (trigger_price, limit_price) = if matches!(
+        order_type,
+        OrderType::TrailingStopMarket | OrderType::TrailingStopLimit
+    ) && (!is_activated || trigger_price.is_none())
+    {
+        (None, None)
+    } else {
+        (trigger_price, order.price())
+    };
+
+    RestingOrder::new_with_trigger_type(
+        order.client_order_id(),
+        order.order_side(),
+        order_type,
+        order.emulation_trigger(),
+        trigger_price,
+        limit_price,
+        is_activated,
+    )
 }
 
 fn is_order_activated(order: &OrderAny) -> bool {
@@ -1905,16 +1967,23 @@ mod tests {
     use nautilus_model::{
         data::{QuoteTick, TradeTick},
         enums::{
-            AggressorSide, OrderSide, OrderType, TimeInForce, TrailingOffsetType, TriggerType,
+            AggressorSide, OmsType, OrderSide, OrderType, TimeInForce, TrailingOffsetType,
+            TriggerType,
         },
+        events::OrderFilled,
         identifiers::{
             AccountId, ClientId, ClientOrderId, OrderListId, StrategyId, Symbol, TradeId, TraderId,
+            VenueOrderId,
         },
         instruments::{
             CryptoPerpetual, Instrument, InstrumentAny, SyntheticInstrument,
-            stubs::{btcusd_bybit, crypto_perpetual_ethusdt},
+            stubs::{btcusd_bybit, crypto_perpetual_ethusdt, futures_spread_es},
         },
-        orders::{OrderList, OrderTestBuilder, stubs::TestOrderEventStubs},
+        orders::{
+            OrderList, OrderTestBuilder,
+            stubs::{OrderFilledTestBuilder, TestOrderEventStubs},
+        },
+        position::Position,
         types::{Price, Quantity},
     };
     use rstest::{fixture, rstest};
@@ -1922,6 +1991,7 @@ mod tests {
     use ustr::Ustr;
 
     use super::*;
+    use crate::reconciliation::{RECONCILIATION_ORDER_TAG, SNAPSHOT_COVERING_FILL_ID};
 
     #[fixture]
     fn instrument() -> CryptoPerpetual {
@@ -2108,6 +2178,111 @@ mod tests {
             None,
         );
         (handler, events)
+    }
+
+    #[rstest]
+    #[case::modify(false)]
+    #[case::cancel(true)]
+    fn test_command_refusal_preserves_closed_or_absent_order(
+        #[case] cancel: bool,
+        #[values(false, true)] cached: bool,
+        instrument: CryptoPerpetual,
+    ) {
+        let (_clock, cache, emulator) = create_emulator();
+        let mut order = create_stop_market_order(&instrument, TriggerType::BidAsk);
+
+        if cached {
+            let event = TestOrderEventStubs::canceled(
+                &order,
+                AccountId::from("SIM-001"),
+                Some(VenueOrderId::from("V-CLOSED")),
+            );
+            order.apply(event).unwrap();
+            cache
+                .borrow_mut()
+                .add_order(order.clone(), None, None, false)
+                .unwrap();
+        }
+
+        let (handler, events) = subscribe_order_topic(order.strategy_id());
+        let cause = UUID4::new();
+
+        if cancel {
+            emulator.borrow_mut().handle_cancel_order(CancelOrder::new(
+                order.trader_id(),
+                None,
+                order.strategy_id(),
+                order.instrument_id(),
+                order.client_order_id(),
+                order.venue_order_id(),
+                cause,
+                UnixNanos::from(17),
+                None,
+                None,
+            ));
+        } else {
+            emulator.borrow_mut().handle_modify_order(&ModifyOrder::new(
+                order.trader_id(),
+                None,
+                order.strategy_id(),
+                order.instrument_id(),
+                order.client_order_id(),
+                order.venue_order_id(),
+                Some(Quantity::from(2)),
+                None,
+                None,
+                cause,
+                UnixNanos::from(17),
+                None,
+                None,
+            ));
+        }
+
+        msgbus::unsubscribe_order_events(
+            format!("events.order.{}", order.strategy_id()).into(),
+            &handler,
+        );
+        let events = events.borrow();
+        assert_eq!(events.len(), 1);
+
+        let (actual_cause, reason) = match &events[0] {
+            OrderEventAny::ModifyDenied(event) if !cancel => {
+                (event.causation_id, event.reason.as_str())
+            }
+            OrderEventAny::CancelDenied(event) if cancel => {
+                (event.causation_id, event.reason.as_str())
+            }
+            event => panic!("unexpected command outcome {event:?}"),
+        };
+
+        assert_eq!(actual_cause, Some(cause));
+        assert_eq!(
+            reason,
+            if cached {
+                "Order already closed"
+            } else {
+                "Order not found in cache"
+            }
+        );
+        assert_eq!(events[0].trader_id(), order.trader_id());
+        assert_eq!(events[0].strategy_id(), order.strategy_id());
+        assert_eq!(events[0].instrument_id(), order.instrument_id());
+        assert_eq!(events[0].client_order_id(), order.client_order_id());
+        assert_eq!(events[0].venue_order_id(), order.venue_order_id());
+        assert_eq!(events[0].account_id(), order.account_id());
+
+        if cached {
+            let cache = cache.borrow();
+            let actual = cache.order(&order.client_order_id()).unwrap();
+            assert_eq!(actual.status(), order.status());
+            assert_eq!(actual.quantity(), order.quantity());
+            assert_eq!(actual.filled_qty(), order.filled_qty());
+            assert_eq!(actual.price(), order.price());
+            assert_eq!(actual.trigger_price(), order.trigger_price());
+            assert_eq!(actual.ts_closed(), order.ts_closed());
+        } else {
+            assert!(!cache.borrow().order_exists(&order.client_order_id()));
+        }
     }
 
     #[rstest]
@@ -2534,13 +2709,13 @@ mod tests {
 
     #[rstest]
     fn test_create_matching_core(instrument: CryptoPerpetual) {
-        let (_clock, _cache, emulator) = create_emulator();
+        let (_clock, cache, emulator) = create_emulator();
+        add_instrument_to_cache(&cache, &instrument);
 
-        emulator.borrow_mut().create_matching_core(
-            instrument.id(),
-            instrument.price_increment,
-            TriggerType::BidAsk,
-        );
+        emulator
+            .borrow_mut()
+            .get_or_create_matching_core(instrument.id(), TriggerType::BidAsk)
+            .unwrap();
 
         assert!(
             emulator
@@ -2666,12 +2841,84 @@ mod tests {
     }
 
     #[rstest]
-    fn test_reset_unsubscribes_market_data_and_clears_state(instrument: CryptoPerpetual) {
+    #[case(TriggerType::Default)]
+    #[case(TriggerType::BidAsk)]
+    #[case(TriggerType::LastPrice)]
+    fn test_subscriptions_retry_after_handler_registration_without_duplicates(
+        instrument: CryptoPerpetual,
+        #[case] emulation_trigger: TriggerType,
+    ) {
+        let clock = Rc::new(RefCell::new(VirtualClock::new()));
+        let cache = Rc::new(RefCell::new(Cache::default()));
+        let emulator = Rc::new(RefCell::new(OrderEmulator::new(clock, cache.clone())));
+        let data_commands = register_data_command_handler("DataEngine.queue_execute.retry");
+        add_instrument_to_cache(&cache, &instrument);
+
+        for i in 0..3 {
+            if i == 1 {
+                OrderEmulator::register_msgbus_handlers(&emulator);
+            }
+
+            let order = OrderTestBuilder::new(OrderType::StopMarket)
+                .instrument_id(instrument.id())
+                .client_order_id(ClientOrderId::from(format!("O-SUBSCRIBE-{i}")))
+                .side(OrderSide::Buy)
+                .trigger_price(Price::from("5100.00"))
+                .quantity(Quantity::from(1))
+                .emulation_trigger(emulation_trigger)
+                .build();
+            submit_to_emulator(&cache, &emulator, &instrument, &order);
+
+            let expected = if i == 0 {
+                Vec::new()
+            } else {
+                vec![instrument.id()]
+            };
+
+            let emulator = emulator.borrow();
+
+            if emulation_trigger == TriggerType::LastPrice {
+                assert_eq!(emulator.subscribed_trades(), expected);
+                assert_eq!(emulator.subscribed_quotes(), Vec::new());
+            } else {
+                assert_eq!(emulator.subscribed_quotes(), expected);
+                assert_eq!(emulator.subscribed_trades(), Vec::new());
+            }
+
+            assert_eq!(data_commands.get_messages().len(), usize::from(i != 0));
+        }
+
+        let quote = create_quote_tick(&instrument, "5000.00", "5001.00");
+        let trade = create_trade_tick(&instrument, "4999.00");
+        msgbus::publish_quote(get_quotes_topic(instrument.id()), &quote);
+        msgbus::publish_trade(get_trades_topic(instrument.id()), &trade);
+        let core = emulator
+            .borrow()
+            .get_matching_core(&instrument.id())
+            .unwrap();
+
+        if emulation_trigger == TriggerType::LastPrice {
+            assert_eq!(core.bid, None);
+            assert_eq!(core.ask, None);
+            assert_eq!(core.last, Some(trade.price));
+        } else {
+            assert_eq!(core.bid, Some(quote.bid_price));
+            assert_eq!(core.ask, Some(quote.ask_price));
+            assert_eq!(core.last, None);
+        }
+    }
+
+    #[rstest]
+    fn test_reset_unsubscribes_market_data_and_clears_state(
+        instrument: CryptoPerpetual,
+        #[values(false, true)] reregister: bool,
+    ) {
         let (_clock, cache, emulator) = create_emulator();
         let data_commands = register_data_command_handler("DataEngine.queue_execute.reset");
         add_instrument_to_cache(&cache, &instrument);
         let quote_order = create_stop_market_order(&instrument, TriggerType::BidAsk);
-        let quote_command = create_submit_order(&instrument, &quote_order);
+        let mut quote_command = create_submit_order(&instrument, &quote_order);
+        quote_command.position_id = Some(PositionId::from("P-RESET"));
         let trade_order = OrderTestBuilder::new(OrderType::StopMarket)
             .instrument_id(instrument.id())
             .client_order_id(ClientOrderId::from("O-RESET-TRADE"))
@@ -2680,7 +2927,8 @@ mod tests {
             .quantity(Quantity::from(1))
             .emulation_trigger(TriggerType::LastPrice)
             .build();
-        let trade_command = create_submit_order(&instrument, &trade_order);
+        let mut trade_command = create_submit_order(&instrument, &trade_order);
+        trade_command.position_id = quote_command.position_id;
         cache
             .borrow_mut()
             .add_order(quote_order, None, None, false)
@@ -2699,12 +2947,19 @@ mod tests {
         emulator.borrow_mut().handle_submit_order(&trade_command);
         data_commands.clear();
 
+        assert_eq!(emulator.borrow().subscribed_strategy_count(), 1);
+        assert_eq!(emulator.borrow().monitored_position_count(), 1);
+
+        if reregister {
+            OrderEmulator::register_msgbus_handlers(&emulator);
+        }
+
         emulator.borrow_mut().reset();
         let commands = data_commands.get_messages();
         let emulator_ref = emulator.borrow();
 
-        assert!(emulator_ref.subscribed_quotes.is_empty());
-        assert!(emulator_ref.subscribed_trades.is_empty());
+        assert!(emulator_ref.subscribed_quotes().is_empty());
+        assert!(emulator_ref.subscribed_trades().is_empty());
         assert!(emulator_ref.subscribed_strategies.is_empty());
         assert!(emulator_ref.monitored_positions.is_empty());
         assert!(emulator_ref.quote_handlers.is_empty());
@@ -2723,11 +2978,10 @@ mod tests {
         )));
 
         drop(emulator_ref);
-        emulator.borrow_mut().create_matching_core(
-            instrument.id(),
-            instrument.price_increment,
-            TriggerType::BidAsk,
-        );
+        emulator
+            .borrow_mut()
+            .get_or_create_matching_core(instrument.id(), TriggerType::BidAsk)
+            .unwrap();
         let quote = create_quote_tick(&instrument, "5060.00", "5070.00");
         let trade = create_trade_tick(&instrument, "5065.00");
         msgbus::publish_quote(get_quotes_topic(instrument.id()), &quote);
@@ -2742,7 +2996,10 @@ mod tests {
     }
 
     #[rstest]
-    fn test_reset_unsubscribes_in_sorted_instrument_order(instrument: CryptoPerpetual) {
+    fn test_reset_unsubscribes_in_sorted_instrument_order(
+        instrument: CryptoPerpetual,
+        #[values(TriggerType::BidAsk, TriggerType::LastPrice)] emulation_trigger: TriggerType,
+    ) {
         let (_clock, cache, emulator) = create_emulator();
         let data_commands = register_data_command_handler("DataEngine.queue_execute.reset_order");
 
@@ -2767,7 +3024,7 @@ mod tests {
                 .side(OrderSide::Buy)
                 .trigger_price(Price::from("5100.00"))
                 .quantity(Quantity::from(1))
-                .emulation_trigger(TriggerType::BidAsk)
+                .emulation_trigger(emulation_trigger)
                 .build();
             let command = create_submit_order(&variant, &order);
             cache
@@ -2787,7 +3044,14 @@ mod tests {
             .get_messages()
             .iter()
             .filter_map(|command| match command {
-                DataCommand::Unsubscribe(UnsubscribeCommand::Quotes(command)) => {
+                DataCommand::Unsubscribe(UnsubscribeCommand::Quotes(command))
+                    if emulation_trigger == TriggerType::BidAsk =>
+                {
+                    Some(command.single_instrument_id().unwrap())
+                }
+                DataCommand::Unsubscribe(UnsubscribeCommand::Trades(command))
+                    if emulation_trigger == TriggerType::LastPrice =>
+                {
                     Some(command.single_instrument_id().unwrap())
                 }
                 _ => None,
@@ -2923,17 +3187,87 @@ mod tests {
     }
 
     #[rstest]
-    fn test_submit_order_missing_synthetic_trigger_cancels_order(instrument: CryptoPerpetual) {
+    fn test_submit_order_unsupported_emulation_trigger_cancels_order(instrument: CryptoPerpetual) {
+        let (_clock, cache, emulator) = create_emulator();
+        let portfolio_events =
+            register_portfolio_event_handler("Portfolio.update_order.unsupported_trigger");
+        add_instrument_to_cache(&cache, &instrument);
+        let order = create_stop_market_order(&instrument, TriggerType::LastOrBidAsk);
+        let client_order_id = order.client_order_id();
+        let strategy_id = order.strategy_id();
+        let instrument_id = order.instrument_id();
+        let command = create_submit_order(&instrument, &order);
+        let (order_handler, order_events) = subscribe_order_topic(strategy_id);
+        let (cancel_handler, cancel_events) = subscribe_order_cancel_topic(instrument_id);
+        cache
+            .borrow_mut()
+            .add_order(order, None, None, false)
+            .unwrap();
+        emulator
+            .borrow_mut()
+            .cache_submit_order_command(command.clone());
+
+        emulator.borrow_mut().handle_submit_order(&command);
+        msgbus::unsubscribe_order_events(get_event_order_topic(strategy_id).into(), &order_handler);
+        msgbus::unsubscribe_order_events(
+            get_order_canceled_topic(instrument_id).into(),
+            &cancel_handler,
+        );
+        let cache = cache.borrow();
+        let cached_order = cache.order(&client_order_id).unwrap();
+        let emulator = emulator.borrow();
+        let portfolio_events = portfolio_events.get_messages();
+        let order_events = order_events.borrow();
+        let cancel_events = cancel_events.borrow();
+
+        assert_eq!(cached_order.status(), OrderStatus::Canceled);
+        assert!(matches!(
+            cached_order.last_event(),
+            OrderEventAny::Canceled(event) if event.client_order_id == client_order_id
+        ));
+        assert!(
+            !emulator
+                .get_submit_order_commands()
+                .contains_key(&client_order_id)
+        );
+        assert!(emulator.get_matching_core(&instrument_id).is_none());
+        assert!(emulator.subscribed_quotes().is_empty());
+        assert!(emulator.subscribed_trades().is_empty());
+        assert_eq!(
+            portfolio_events.as_slice(),
+            std::slice::from_ref(cached_order.last_event())
+        );
+        assert_eq!(
+            order_events.as_slice(),
+            std::slice::from_ref(cached_order.last_event())
+        );
+        assert_eq!(
+            cancel_events.as_slice(),
+            std::slice::from_ref(cached_order.last_event())
+        );
+    }
+
+    #[rstest]
+    fn test_submit_order_missing_trigger_instrument_cancels_order(
+        instrument: CryptoPerpetual,
+        #[values(false, true)] synthetic: bool,
+    ) {
         let (_clock, cache, emulator) = create_emulator();
         add_instrument_to_cache(&cache, &instrument);
-        let synthetic_id = InstrumentId::from("BTC-ETH-INDEX.SYNTH");
+
+        let trigger_instrument_id = if synthetic {
+            InstrumentId::from("BTC-ETH-INDEX.SYNTH")
+        } else {
+            InstrumentId::from("BTCUSDT-PERP.BINANCE")
+        };
+
         let order = OrderTestBuilder::new(OrderType::StopMarket)
             .instrument_id(instrument.id())
             .side(OrderSide::Buy)
             .trigger_price(Price::from("5100.00"))
             .quantity(Quantity::from(1))
             .emulation_trigger(TriggerType::BidAsk)
-            .trigger_instrument_id(synthetic_id)
+            .trigger_instrument_id(trigger_instrument_id)
             .build();
         let client_order_id = order.client_order_id();
         let command = create_submit_order(&instrument, &order);
@@ -2953,7 +3287,7 @@ mod tests {
         let commands = emulator.get_submit_order_commands();
 
         assert_eq!(cached_order.status(), OrderStatus::Canceled);
-        assert!(emulator.get_matching_core(&synthetic_id).is_none());
+        assert!(emulator.get_matching_core(&trigger_instrument_id).is_none());
         assert!(emulator.subscribed_quotes().is_empty());
         assert!(emulator.subscribed_trades().is_empty());
         assert!(!commands.contains_key(&client_order_id));
@@ -3137,17 +3471,18 @@ mod tests {
     }
 
     #[rstest]
-    #[case(TriggerType::Default, "5099.00", "5101.00", None)]
-    #[case(TriggerType::BidAsk, "5099.00", "5101.00", None)]
-    #[case(TriggerType::LastPrice, "5098.00", "5098.00", Some("5098.00"))]
+    #[case(TriggerType::Default, Some("5099.00"), Some("5101.00"), None)]
+    #[case(TriggerType::BidAsk, Some("5099.00"), Some("5101.00"), None)]
+    #[case(TriggerType::LastPrice, None, None, Some("5098.00"))]
     fn test_create_matching_core_seeds_cached_prices(
         instrument: CryptoPerpetual,
         #[case] emulation_trigger: TriggerType,
-        #[case] expected_bid: &str,
-        #[case] expected_ask: &str,
+        #[case] expected_bid: Option<&str>,
+        #[case] expected_ask: Option<&str>,
         #[case] expected_last: Option<&str>,
     ) {
         let (_clock, cache, emulator) = create_emulator();
+        add_instrument_to_cache(&cache, &instrument);
         cache
             .borrow_mut()
             .add_quote(create_quote_tick(&instrument, "5099.00", "5101.00"))
@@ -3157,16 +3492,15 @@ mod tests {
             .add_trade(create_trade_tick(&instrument, "5098.00"))
             .unwrap();
 
-        let core = emulator.borrow_mut().create_matching_core(
-            instrument.id(),
-            instrument.price_increment,
-            emulation_trigger,
-        );
+        let core = emulator
+            .borrow_mut()
+            .get_or_create_matching_core(instrument.id(), emulation_trigger)
+            .unwrap();
 
         let emulator = emulator.borrow();
         let stored_core = emulator.get_matching_core(&instrument.id()).unwrap();
-        assert_eq!(core.bid, Some(Price::from(expected_bid)));
-        assert_eq!(core.ask, Some(Price::from(expected_ask)));
+        assert_eq!(core.bid, expected_bid.map(Price::from));
+        assert_eq!(core.ask, expected_ask.map(Price::from));
         assert_eq!(core.last, expected_last.map(Price::from));
         assert_eq!(stored_core.bid, core.bid);
         assert_eq!(stored_core.ask, core.ask);
@@ -3222,14 +3556,9 @@ mod tests {
             .get_matching_core(&trigger_instrument.id())
             .unwrap();
 
-        let expected_bid = if emulation_trigger == TriggerType::LastPrice {
-            "5099.00"
-        } else {
-            "5098.00"
-        };
-
-        assert_eq!(core.bid, Some(Price::from(expected_bid)));
-        assert_eq!(core.ask, Some(Price::from("5099.00")));
+        let uses_quotes = emulation_trigger != TriggerType::LastPrice;
+        assert_eq!(core.bid, uses_quotes.then(|| Price::from("5098.00")));
+        assert_eq!(core.ask, uses_quotes.then(|| Price::from("5099.00")));
         assert_eq!(
             core.last,
             (emulation_trigger == TriggerType::LastPrice).then(|| Price::from("5099.00"))
@@ -3301,6 +3630,516 @@ mod tests {
     }
 
     #[rstest]
+    #[case(TriggerType::LastPrice, TriggerType::BidAsk)]
+    #[case(TriggerType::LastPrice, TriggerType::Default)]
+    #[case(TriggerType::BidAsk, TriggerType::LastPrice)]
+    #[case(TriggerType::Default, TriggerType::LastPrice)]
+    fn test_submit_order_uses_mixed_cached_sources(
+        instrument: CryptoPerpetual,
+        #[case] first_source: TriggerType,
+        #[case] second_source: TriggerType,
+        #[values(Some(("5098.00", "5099.00")), Some(("5101.00", "5102.00")), None)] quote: Option<
+            (&str, &str),
+        >,
+        #[values(Some("5099.00"), Some("5101.00"), None)] trade: Option<&str>,
+        #[values(
+            OrderType::Limit,
+            OrderType::StopMarket,
+            OrderType::StopLimit,
+            OrderType::MarketIfTouched,
+            OrderType::LimitIfTouched
+        )]
+        order_type: OrderType,
+        #[values(OrderSide::Buy, OrderSide::Sell)] side: OrderSide,
+    ) {
+        let (_clock, cache, emulator) = create_emulator();
+        let events = register_risk_event_handler("RiskEngine.process.mixed_cached_sources");
+        add_instrument_to_cache(&cache, &instrument);
+        if let Some((bid, ask)) = quote {
+            cache
+                .borrow_mut()
+                .add_quote(create_quote_tick(&instrument, bid, ask))
+                .unwrap();
+        }
+
+        if let Some(price) = trade {
+            cache
+                .borrow_mut()
+                .add_trade(create_trade_tick(&instrument, price))
+                .unwrap();
+        }
+
+        let first = OrderTestBuilder::new(OrderType::StopMarket)
+            .instrument_id(instrument.id())
+            .client_order_id(ClientOrderId::from("O-MIXED-FIRST"))
+            .side(side)
+            .trigger_price(Price::from(if side == OrderSide::Buy {
+                "6000.00"
+            } else {
+                "4000.00"
+            }))
+            .quantity(Quantity::from(2))
+            .emulation_trigger(first_source)
+            .build();
+
+        let second = OrderTestBuilder::new(order_type)
+            .instrument_id(instrument.id())
+            .client_order_id(ClientOrderId::from("O-MIXED-SECOND"))
+            .side(side)
+            .price(Price::from("5100.00"))
+            .trigger_price(Price::from("5100.00"))
+            .quantity(Quantity::from(3))
+            .emulation_trigger(second_source)
+            .build();
+        submit_to_emulator(&cache, &emulator, &instrument, &first);
+        let first_command = emulator
+            .borrow()
+            .get_submit_order_commands()
+            .get(&first.client_order_id())
+            .cloned()
+            .unwrap();
+        submit_to_emulator(&cache, &emulator, &instrument, &second);
+
+        let market_price = if second_source == TriggerType::LastPrice {
+            trade.map(Price::from)
+        } else {
+            quote.map(|(bid, ask)| Price::from(if side == OrderSide::Buy { ask } else { bid }))
+        };
+
+        let released = market_price.is_some_and(|price| {
+            let stop = matches!(order_type, OrderType::StopMarket | OrderType::StopLimit);
+            match (side, stop) {
+                (OrderSide::Buy, true) | (OrderSide::Sell, false) => {
+                    price >= Price::from("5100.00")
+                }
+                _ => price <= Price::from("5100.00"),
+            }
+        });
+
+        let cache = cache.borrow();
+        let emulator = emulator.borrow();
+        let core = emulator.get_matching_core(&instrument.id()).unwrap();
+        let commands = emulator.get_submit_order_commands();
+        let first_cached = cache.order(&first.client_order_id()).unwrap();
+        let second_cached = cache.order(&second.client_order_id()).unwrap();
+        assert_eq!(first_cached.status(), OrderStatus::Emulated);
+        assert_eq!(first_cached.quantity(), Quantity::from(2));
+        assert!(core.order_exists(first.client_order_id()));
+        assert_eq!(commands.get(&first.client_order_id()), Some(&first_command));
+        assert_eq!(
+            second_cached.status(),
+            if released {
+                OrderStatus::Released
+            } else {
+                OrderStatus::Emulated
+            }
+        );
+        assert_eq!(second_cached.quantity(), Quantity::from(3));
+        assert_eq!(core.order_exists(second.client_order_id()), !released);
+        assert_eq!(commands.contains_key(&second.client_order_id()), !released);
+        assert_eq!(commands.len(), if released { 1 } else { 2 });
+        assert_eq!(core.bid, quote.map(|(bid, _)| Price::from(bid)));
+        assert_eq!(core.ask, quote.map(|(_, ask)| Price::from(ask)));
+        assert_eq!(core.last, trade.map(Price::from));
+        assert_eq!(emulator.subscribed_quotes(), vec![instrument.id()]);
+        assert_eq!(emulator.subscribed_trades(), vec![instrument.id()]);
+        let events = events.get_messages();
+        assert_eq!(events.len(), 2);
+
+        match &events[1] {
+            OrderEventAny::Released(event) => {
+                assert!(released);
+                assert_eq!(event.client_order_id, second.client_order_id());
+                assert_eq!(event.released_price, market_price.unwrap());
+            }
+            OrderEventAny::Emulated(event) => {
+                assert!(!released);
+                assert_eq!(event.client_order_id, second.client_order_id());
+            }
+            event => panic!("Unexpected event: {event:?}"),
+        }
+    }
+
+    #[rstest]
+    fn test_mixed_sources_release_only_on_selected_updates(
+        instrument: CryptoPerpetual,
+        #[values(TriggerType::Default, TriggerType::BidAsk)] quote_source: TriggerType,
+        #[values(
+            OrderType::Limit,
+            OrderType::StopMarket,
+            OrderType::StopLimit,
+            OrderType::MarketIfTouched,
+            OrderType::LimitIfTouched
+        )]
+        order_type: OrderType,
+        #[values(OrderSide::Buy, OrderSide::Sell)] side: OrderSide,
+        #[values(false, true)] trade_first: bool,
+    ) {
+        let (_clock, cache, emulator) = create_emulator();
+        let events = register_risk_event_handler("RiskEngine.process.mixed_updates");
+        add_instrument_to_cache(&cache, &instrument);
+        let stop = matches!(order_type, OrderType::StopMarket | OrderType::StopLimit);
+        let releases_above = (side == OrderSide::Buy) == stop;
+
+        let (holding_bid, holding_ask, holding_trade, release_bid, release_ask, release_trade) =
+            if releases_above {
+                (
+                    "5097.00", "5098.00", "5099.00", "5102.00", "5103.00", "5101.00",
+                )
+            } else {
+                (
+                    "5102.00", "5103.00", "5101.00", "5097.00", "5098.00", "5099.00",
+                )
+            };
+
+        for (id, source) in [
+            ("O-UPDATE-QUOTE", quote_source),
+            ("O-UPDATE-TRADE", TriggerType::LastPrice),
+        ] {
+            let order = OrderTestBuilder::new(order_type)
+                .instrument_id(instrument.id())
+                .client_order_id(ClientOrderId::from(id))
+                .side(side)
+                .price(Price::from("5100.00"))
+                .trigger_price(Price::from("5100.00"))
+                .quantity(Quantity::from(3))
+                .emulation_trigger(source)
+                .build();
+            submit_to_emulator(&cache, &emulator, &instrument, &order);
+        }
+
+        emulator.borrow_mut().on_quote_tick(create_quote_tick(
+            &instrument,
+            holding_bid,
+            holding_ask,
+        ));
+        emulator
+            .borrow_mut()
+            .on_trade_tick(create_trade_tick(&instrument, holding_trade));
+
+        for step in 0..2 {
+            let is_trade = (step == 0) == trade_first;
+            if is_trade {
+                emulator
+                    .borrow_mut()
+                    .on_trade_tick(create_trade_tick(&instrument, release_trade));
+            } else {
+                emulator.borrow_mut().on_quote_tick(create_quote_tick(
+                    &instrument,
+                    release_bid,
+                    release_ask,
+                ));
+            }
+
+            let cache = cache.borrow();
+            let emulator = emulator.borrow();
+            let core = emulator.get_matching_core(&instrument.id()).unwrap();
+
+            for (id, is_trade_order) in [("O-UPDATE-QUOTE", false), ("O-UPDATE-TRADE", true)] {
+                let id = ClientOrderId::from(id);
+                let released = step == 1 || is_trade_order == is_trade;
+                assert_eq!(
+                    cache.order(&id).unwrap().status(),
+                    if released {
+                        OrderStatus::Released
+                    } else {
+                        OrderStatus::Emulated
+                    }
+                );
+                assert_eq!(core.order_exists(id), !released);
+                assert_eq!(
+                    emulator.get_submit_order_commands().contains_key(&id),
+                    !released
+                );
+            }
+        }
+
+        let released: Vec<_> = events
+            .get_messages()
+            .into_iter()
+            .filter_map(|event| match event {
+                OrderEventAny::Released(event) => {
+                    Some((event.client_order_id, event.released_price))
+                }
+                _ => None,
+            })
+            .collect();
+
+        let quote_price = Price::from(if side == OrderSide::Buy {
+            release_ask
+        } else {
+            release_bid
+        });
+
+        let mut expected = vec![
+            (ClientOrderId::from("O-UPDATE-QUOTE"), quote_price),
+            (
+                ClientOrderId::from("O-UPDATE-TRADE"),
+                Price::from(release_trade),
+            ),
+        ];
+
+        if trade_first {
+            expected.reverse();
+        }
+
+        assert_eq!(released, expected);
+    }
+
+    #[rstest]
+    #[case("5102.00", "5103.00", "5099.00", true)]
+    #[case("5097.00", "5098.00", "5101.00", false)]
+    fn test_modify_last_price_limit_uses_trade_in_mixed_core(
+        instrument: CryptoPerpetual,
+        #[case] bid: &str,
+        #[case] ask: &str,
+        #[case] trade: &str,
+        #[case] released: bool,
+    ) {
+        let (_clock, cache, emulator) = create_emulator();
+        let events = register_risk_event_handler("RiskEngine.process.modify_mixed_limit");
+        add_instrument_to_cache(&cache, &instrument);
+        cache
+            .borrow_mut()
+            .add_quote(create_quote_tick(&instrument, bid, ask))
+            .unwrap();
+        cache
+            .borrow_mut()
+            .add_trade(create_trade_tick(&instrument, trade))
+            .unwrap();
+        let quote_order = OrderTestBuilder::new(OrderType::StopMarket)
+            .instrument_id(instrument.id())
+            .client_order_id(ClientOrderId::from("O-MODIFY-QUOTE"))
+            .side(OrderSide::Buy)
+            .trigger_price(Price::from("6000.00"))
+            .quantity(Quantity::from(2))
+            .emulation_trigger(TriggerType::BidAsk)
+            .build();
+        let last_order = OrderTestBuilder::new(OrderType::Limit)
+            .instrument_id(instrument.id())
+            .client_order_id(ClientOrderId::from("O-MODIFY-LAST"))
+            .side(OrderSide::Buy)
+            .price(Price::from("5090.00"))
+            .quantity(Quantity::from(3))
+            .emulation_trigger(TriggerType::LastPrice)
+            .build();
+        submit_to_emulator(&cache, &emulator, &instrument, &quote_order);
+        submit_to_emulator(&cache, &emulator, &instrument, &last_order);
+
+        let modify = ModifyOrder::new(
+            last_order.trader_id(),
+            None,
+            last_order.strategy_id(),
+            instrument.id(),
+            last_order.client_order_id(),
+            None,
+            None,
+            Some(Price::from("5100.00")),
+            None,
+            UUID4::new(),
+            0.into(),
+            None,
+            None,
+        );
+
+        emulator.borrow_mut().handle_modify_order(&modify);
+
+        let cache = cache.borrow();
+        let emulator = emulator.borrow();
+        let core = emulator.get_matching_core(&instrument.id()).unwrap();
+        let cached = cache.order(&last_order.client_order_id()).unwrap();
+        assert_eq!(
+            cached.status(),
+            if released {
+                OrderStatus::Released
+            } else {
+                OrderStatus::Emulated
+            }
+        );
+        assert_eq!(cached.quantity(), Quantity::from(3));
+        assert_eq!(core.order_exists(last_order.client_order_id()), !released);
+        assert_eq!(
+            emulator
+                .get_submit_order_commands()
+                .contains_key(&last_order.client_order_id()),
+            !released
+        );
+        assert_eq!(
+            cache
+                .order(&quote_order.client_order_id())
+                .unwrap()
+                .status(),
+            OrderStatus::Emulated
+        );
+        assert!(core.order_exists(quote_order.client_order_id()));
+        assert!(
+            emulator
+                .get_submit_order_commands()
+                .contains_key(&quote_order.client_order_id())
+        );
+
+        let release_prices: Vec<_> = events
+            .get_messages()
+            .into_iter()
+            .filter_map(|event| match event {
+                OrderEventAny::Released(event) => Some(event.released_price),
+                _ => None,
+            })
+            .collect();
+
+        assert_eq!(
+            release_prices,
+            if released {
+                vec![Price::from(trade)]
+            } else {
+                vec![]
+            }
+        );
+    }
+
+    #[rstest]
+    fn test_last_price_trailing_activation_uses_trade_in_mixed_core(
+        instrument: CryptoPerpetual,
+        #[values(TriggerType::Default, TriggerType::BidAsk, TriggerType::LastPrice)]
+        trigger_type: TriggerType,
+        #[values(OrderType::TrailingStopMarket, OrderType::TrailingStopLimit)]
+        order_type: OrderType,
+        #[values(false, true)] explicit_activation: bool,
+    ) {
+        let (_clock, cache, emulator) = create_emulator();
+        let events = register_risk_event_handler("RiskEngine.process.mixed_trailing_activation");
+        add_instrument_to_cache(&cache, &instrument);
+        let quote_order = OrderTestBuilder::new(OrderType::StopMarket)
+            .instrument_id(instrument.id())
+            .client_order_id(ClientOrderId::from("O-ACTIVATION-QUOTE"))
+            .side(OrderSide::Buy)
+            .trigger_price(Price::from("7000.00"))
+            .quantity(Quantity::from(2))
+            .emulation_trigger(TriggerType::BidAsk)
+            .build();
+        let mut builder = OrderTestBuilder::new(order_type);
+        builder
+            .instrument_id(instrument.id())
+            .client_order_id(ClientOrderId::from("O-ACTIVATION-LAST"))
+            .side(OrderSide::Sell)
+            .quantity(Quantity::from(3))
+            .trigger_type(trigger_type)
+            .trailing_offset(dec!(10))
+            .limit_offset(dec!(12))
+            .trailing_offset_type(TrailingOffsetType::Price)
+            .emulation_trigger(TriggerType::LastPrice);
+
+        if explicit_activation {
+            builder.activation_price(Price::from("5050.00"));
+        }
+
+        let last_order = builder.build();
+        submit_to_emulator(&cache, &emulator, &instrument, &quote_order);
+        submit_to_emulator(&cache, &emulator, &instrument, &last_order);
+        emulator
+            .borrow_mut()
+            .on_quote_tick(create_quote_tick(&instrument, "6000.00", "6001.00"));
+        {
+            let cache = cache.borrow();
+            let cached = cache.order(&last_order.client_order_id()).unwrap();
+            let emulator = emulator.borrow();
+            let core = emulator.get_matching_core(&instrument.id()).unwrap();
+            assert!(!is_order_activated(&cached));
+            assert_eq!(cached.trigger_price(), None);
+            assert_eq!(cached.status(), OrderStatus::Emulated);
+            assert!(core.order_exists(last_order.client_order_id()));
+            assert!(
+                emulator
+                    .get_submit_order_commands()
+                    .contains_key(&last_order.client_order_id())
+            );
+        }
+
+        emulator
+            .borrow_mut()
+            .on_trade_tick(create_trade_tick(&instrument, "5000.00"));
+        emulator
+            .borrow_mut()
+            .on_quote_tick(create_quote_tick(&instrument, "6000.00", "6001.00"));
+        {
+            let cache = cache.borrow();
+            let cached = cache.order(&last_order.client_order_id()).unwrap();
+
+            assert_eq!(is_order_activated(&cached), !explicit_activation);
+            assert_eq!(
+                cached.trigger_price(),
+                (!explicit_activation).then(|| Price::from("4990.00"))
+            );
+            assert_eq!(cached.status(), OrderStatus::Emulated);
+        }
+
+        emulator
+            .borrow_mut()
+            .on_trade_tick(create_trade_tick(&instrument, "5055.00"));
+        emulator
+            .borrow_mut()
+            .on_quote_tick(create_quote_tick(&instrument, "5100.00", "5101.00"));
+        {
+            let cache = cache.borrow();
+            let cached = cache.order(&last_order.client_order_id()).unwrap();
+
+            assert!(is_order_activated(&cached));
+            assert_eq!(cached.trigger_price(), Some(Price::from("5045.00")));
+            assert_eq!(
+                cached.price(),
+                (order_type == OrderType::TrailingStopLimit).then(|| Price::from("5043.00"))
+            );
+            assert_eq!(cached.status(), OrderStatus::Emulated);
+        }
+
+        emulator
+            .borrow_mut()
+            .on_trade_tick(create_trade_tick(&instrument, "5044.00"));
+
+        let cache = cache.borrow();
+        let emulator = emulator.borrow();
+        let core = emulator.get_matching_core(&instrument.id()).unwrap();
+        let released = cache.order(&last_order.client_order_id()).unwrap();
+        assert_eq!(released.status(), OrderStatus::Released);
+        assert_eq!(released.quantity(), Quantity::from(3));
+        assert_eq!(
+            released.order_type(),
+            if order_type == OrderType::TrailingStopLimit {
+                OrderType::Limit
+            } else {
+                OrderType::Market
+            }
+        );
+        assert_eq!(
+            released.price(),
+            (order_type == OrderType::TrailingStopLimit).then(|| Price::from("5043.00"))
+        );
+        assert!(!core.order_exists(last_order.client_order_id()));
+        assert!(
+            !emulator
+                .get_submit_order_commands()
+                .contains_key(&last_order.client_order_id())
+        );
+        assert!(core.order_exists(quote_order.client_order_id()));
+
+        let releases: Vec<_> = events
+            .get_messages()
+            .into_iter()
+            .filter_map(|event| match event {
+                OrderEventAny::Released(event) => {
+                    Some((event.client_order_id, event.released_price))
+                }
+                _ => None,
+            })
+            .collect();
+
+        assert_eq!(
+            releases,
+            vec![(last_order.client_order_id(), Price::from("5044.00"))]
+        );
+    }
+
+    #[rstest]
     fn test_submit_order_preserves_existing_matching_core(
         instrument: CryptoPerpetual,
         #[values(TriggerType::BidAsk, TriggerType::LastPrice)] emulation_trigger: TriggerType,
@@ -3352,7 +4191,10 @@ mod tests {
 
         let emulator = emulator.borrow();
         let core = emulator.get_matching_core(&instrument.id()).unwrap();
-        assert_eq!(core.ask, Some(Price::from("5099.00")));
+        assert_eq!(
+            core.ask,
+            (emulation_trigger != TriggerType::LastPrice).then(|| Price::from("5099.00"))
+        );
         assert_eq!(
             core.last,
             (emulation_trigger == TriggerType::LastPrice).then(|| Price::from("5099.00"))
@@ -3431,8 +4273,8 @@ mod tests {
                 .borrow()
                 .get_matching_core(&instrument.id())
                 .unwrap();
-            assert_eq!(core.bid, Some(Price::from(trade)));
-            assert_eq!(core.ask, Some(Price::from(trade)));
+            assert_eq!(core.bid, None);
+            assert_eq!(core.ask, None);
             assert_eq!(core.last, Some(Price::from(trade)));
             assert_eq!(cached_order.status(), OrderStatus::Emulated);
             assert_eq!(
@@ -4031,6 +4873,7 @@ mod tests {
                 ));
 
                 if matches!(event, OrderEventAny::Initialized(_)) {
+                    assert!(!cache.borrow().is_order_emulated(&client_order_id));
                     msgbus::send_trading_command(
                         MessagingSwitchboard::order_emulator_execute(),
                         TradingCommand::CancelOrder(cancel.clone()),
@@ -4667,7 +5510,10 @@ mod tests {
     }
 
     #[rstest]
-    fn test_trade_tick_updates_matching_core_last_price(instrument: CryptoPerpetual) {
+    fn test_trade_tick_updates_matching_core_last_price(
+        instrument: CryptoPerpetual,
+        #[values(false, true)] quotes_subscribed: bool,
+    ) {
         let (_clock, cache, emulator) = create_emulator();
         add_instrument_to_cache(&cache, &instrument);
         let order = create_stop_market_order(&instrument, TriggerType::LastPrice);
@@ -4681,6 +5527,21 @@ mod tests {
             .cache_submit_order_command(command.clone());
         emulator.borrow_mut().handle_submit_order(&command);
 
+        let quote = create_quote_tick(&instrument, "5060.00", "5070.00");
+
+        if quotes_subscribed {
+            let order = OrderTestBuilder::new(OrderType::StopMarket)
+                .instrument_id(instrument.id())
+                .client_order_id(ClientOrderId::from("O-QUOTES"))
+                .side(OrderSide::Buy)
+                .trigger_price(Price::from("5200.00"))
+                .quantity(Quantity::from(1))
+                .emulation_trigger(TriggerType::BidAsk)
+                .build();
+            submit_to_emulator(&cache, &emulator, &instrument, &order);
+            emulator.borrow_mut().on_quote_tick(quote);
+        }
+
         let trade = create_trade_tick(&instrument, "5065.00");
         emulator.borrow_mut().on_trade_tick(trade);
 
@@ -4689,6 +5550,8 @@ mod tests {
             .get_matching_core(&instrument.id())
             .unwrap();
         assert_eq!(core.last, Some(Price::from("5065.00")));
+        assert_eq!(core.bid, quotes_subscribed.then_some(quote.bid_price));
+        assert_eq!(core.ask, quotes_subscribed.then_some(quote.ask_price));
     }
 
     #[rstest]
@@ -4735,6 +5598,78 @@ mod tests {
 
         let commands = emulator.borrow().get_submit_order_commands();
         assert!(!commands.contains_key(&client_order_id));
+    }
+
+    #[rstest]
+    fn test_cancel_order_after_release_forwards_to_execution_engine(instrument: CryptoPerpetual) {
+        let (_clock, cache, emulator) = create_emulator();
+        let _risk_events = register_risk_event_handler("RiskEngine.process.released_cancel");
+        let _risk_commands =
+            register_risk_command_handler("RiskEngine.queue_execute.released_cancel");
+        let (exec_handler, exec_commands) = get_typed_into_message_saving_handler::<TradingCommand>(
+            Some(Ustr::from("ExecutionEngine.queue_execute.released_cancel")),
+        );
+        msgbus::register_trading_command_endpoint(
+            MessagingSwitchboard::exec_engine_queue_execute(),
+            exec_handler,
+        );
+        add_instrument_to_cache(&cache, &instrument);
+        let order = create_stop_market_order(&instrument, TriggerType::BidAsk);
+        let client_order_id = order.client_order_id();
+        let strategy_id = order.strategy_id();
+        let instrument_id = order.instrument_id();
+        submit_to_emulator(&cache, &emulator, &instrument, &order);
+        emulator
+            .borrow_mut()
+            .on_quote_tick(create_quote_tick(&instrument, "5099.00", "5101.00"));
+        let released_order = cache.borrow().order_owned(&client_order_id).unwrap();
+        assert_eq!(released_order.status(), OrderStatus::Released);
+
+        let account_id = AccountId::from("ACCOUNT-001");
+        let submitted = TestOrderEventStubs::submitted(&released_order, account_id);
+        cache.borrow_mut().update_order(&submitted).unwrap();
+        let accepted = TestOrderEventStubs::accepted(
+            &released_order,
+            account_id,
+            VenueOrderId::from("V-RELEASED"),
+        );
+        cache.borrow_mut().update_order(&accepted).unwrap();
+        let accepted_order = cache.borrow().order_owned(&client_order_id).unwrap();
+        assert_eq!(accepted_order.status(), OrderStatus::Accepted);
+
+        let cancel = CancelOrder::new(
+            accepted_order.trader_id(),
+            None,
+            strategy_id,
+            instrument_id,
+            client_order_id,
+            accepted_order.venue_order_id(),
+            UUID4::new(),
+            UnixNanos::from(31),
+            None,
+            None,
+        );
+
+        let (order_handler, order_events) = subscribe_order_topic(strategy_id);
+        let (cancel_handler, cancel_events) = subscribe_order_cancel_topic(instrument_id);
+
+        emulator.borrow_mut().handle_cancel_order(cancel.clone());
+        msgbus::unsubscribe_order_events(get_event_order_topic(strategy_id).into(), &order_handler);
+        msgbus::unsubscribe_order_events(
+            get_order_canceled_topic(instrument_id).into(),
+            &cancel_handler,
+        );
+        let cached_order = cache.borrow().order_owned(&client_order_id).unwrap();
+        let exec_commands = exec_commands.get_messages();
+
+        assert_eq!(cached_order.status(), OrderStatus::Accepted);
+        assert_eq!(
+            exec_commands,
+            [TradingCommand::CancelOrder(cancel)],
+            "forwarded commands"
+        );
+        assert!(order_events.borrow().is_empty());
+        assert!(cancel_events.borrow().is_empty());
     }
 
     #[rstest]
@@ -4834,6 +5769,7 @@ mod tests {
     #[rstest]
     fn test_pending_activation_trailing_stop_limit_not_matched_as_plain_limit(
         instrument: CryptoPerpetual,
+        #[values(false, true)] modified: bool,
     ) {
         let (_clock, cache, emulator) = create_emulator();
         let (handler, risk_commands): (_, TypedIntoMessageSavingHandler<TradingCommand>) =
@@ -4857,7 +5793,7 @@ mod tests {
             .instrument_id(instrument.id())
             .client_order_id(ClientOrderId::from("O-TRAILING-LIMIT-1"))
             .side(OrderSide::Sell)
-            .price(Price::from("5010.00"))
+            .price(Price::from("4990.00"))
             .quantity(Quantity::from(1))
             .activation_price(Price::from("5050.00"))
             .trailing_offset(dec!(10))
@@ -4877,6 +5813,27 @@ mod tests {
             .cache_submit_order_command(command.clone());
         emulator.borrow_mut().handle_submit_order(&command);
 
+        let trigger_price = modified.then(|| Price::from("4995.00"));
+
+        if modified {
+            let modify = ModifyOrder::new(
+                command.trader_id,
+                None,
+                command.strategy_id,
+                instrument.id(),
+                client_order_id,
+                None,
+                None,
+                None,
+                trigger_price,
+                UUID4::new(),
+                0.into(),
+                None,
+                None,
+            );
+            emulator.borrow_mut().handle_modify_order(&modify);
+        }
+
         // The market falls below where the trailed trigger would sit (4990)
         // while staying below the 5050 activation price: must not release.
         emulator
@@ -4890,6 +5847,14 @@ mod tests {
                 .get_submit_order_commands()
                 .contains_key(&client_order_id),
             "order must remain held by the emulator before activation"
+        );
+        assert_eq!(
+            cache
+                .borrow()
+                .order(&client_order_id)
+                .unwrap()
+                .trigger_price(),
+            trigger_price
         );
     }
 
@@ -5021,6 +5986,78 @@ mod tests {
             &commands[0],
             TradingCommand::SubmitOrder(command) if command.client_order_id == client_order_id
         ));
+    }
+
+    #[rstest]
+    fn test_restore_activated_trailing_stop_without_trigger(
+        instrument: CryptoPerpetual,
+        #[values(OrderType::TrailingStopMarket, OrderType::TrailingStopLimit)]
+        order_type: OrderType,
+    ) {
+        let (_clock, cache, emulator) = create_emulator();
+        add_instrument_to_cache(&cache, &instrument);
+        let activation_price = Price::from("5050.00");
+        let mut builder = OrderTestBuilder::new(order_type);
+        builder
+            .instrument_id(instrument.id())
+            .side(OrderSide::Sell)
+            .quantity(Quantity::from(1))
+            .trigger_type(TriggerType::LastOrBidAsk)
+            .activation_price(activation_price)
+            .trailing_offset(dec!(10))
+            .trailing_offset_type(TrailingOffsetType::Price)
+            .emulation_trigger(TriggerType::BidAsk);
+
+        if order_type == OrderType::TrailingStopLimit {
+            builder.price(Price::from("5020.00")).limit_offset(dec!(5));
+        }
+
+        let order = builder.build();
+        let client_order_id = order.client_order_id();
+
+        let emulated = OrderEmulated::new(
+            order.trader_id(),
+            order.strategy_id(),
+            order.instrument_id(),
+            client_order_id,
+            UUID4::new(),
+            0.into(),
+            0.into(),
+        );
+
+        let event = OrderEventAny::Emulated(emulated);
+
+        {
+            let mut cache = cache.borrow_mut();
+            cache.add_order(order, None, None, false).unwrap();
+            cache.update_order(&event).unwrap();
+            cache.store_trailing_stop_activation(client_order_id, activation_price);
+        }
+
+        emulator.borrow_mut().on_start().unwrap();
+        let after_start = cache.borrow().order_owned(&client_order_id).unwrap();
+
+        // The quote crosses the preset limit but is below the activation price
+        emulator
+            .borrow_mut()
+            .on_quote_tick(create_quote_tick(&instrument, "5040.00", "5041.00"));
+        let after_quote = cache.borrow().order_owned(&client_order_id).unwrap();
+
+        emulator
+            .borrow_mut()
+            .on_trade_tick(create_trade_tick(&instrument, "5039.00"));
+        let after_trade = cache.borrow().order_owned(&client_order_id).unwrap();
+
+        assert_eq!(after_start.status(), OrderStatus::Emulated);
+        assert_eq!(after_quote.status(), OrderStatus::Emulated);
+        assert_eq!(after_quote.trigger_price(), None);
+        assert_eq!(after_trade.status(), OrderStatus::Emulated);
+        assert_eq!(after_trade.order_type(), order_type);
+        assert_eq!(after_trade.activation_price(), Some(activation_price));
+        assert_eq!(after_trade.trigger_price(), Some(Price::from("5030.00")));
+        let expected_limit =
+            (order_type == OrderType::TrailingStopLimit).then(|| Price::from("5035.00"));
+        assert_eq!(after_trade.price(), expected_limit);
     }
 
     #[rstest]
@@ -5523,13 +6560,451 @@ mod tests {
 
         emulator.borrow_mut().on_start().unwrap();
 
-        assert!(
+        assert_eq!(
             cache
                 .borrow()
                 .order(&child.client_order_id())
                 .unwrap()
-                .is_closed(),
-            "emulated child of a closed position-less parent must be canceled on reactivation"
+                .status(),
+            OrderStatus::Canceled
+        );
+    }
+
+    enum StartupPurge {
+        None,
+        ParentOrder,
+        ClosedOrders,
+        Position,
+    }
+
+    #[rstest]
+    #[case::targeted_parent(StartupPurge::ParentOrder, true, OrderStatus::Canceled)]
+    #[case::bulk_parent(StartupPurge::ClosedOrders, true, OrderStatus::Canceled)]
+    #[case::position(StartupPurge::Position, true, OrderStatus::Canceled)]
+    #[case::orphan_open_position(StartupPurge::ParentOrder, false, OrderStatus::Canceled)]
+    #[case::parent_and_closed_position(StartupPurge::None, true, OrderStatus::Canceled)]
+    #[case::parent_and_open_position(StartupPurge::None, false, OrderStatus::Emulated)]
+    fn test_on_start_recovers_oto_child_after_purge(
+        instrument: CryptoPerpetual,
+        #[case] purge: StartupPurge,
+        #[case] close_position: bool,
+        #[case] expected_status: OrderStatus,
+    ) {
+        let (_clock, cache, emulator) = create_emulator();
+        let instrument = InstrumentAny::CryptoPerpetual(instrument);
+        let position_id = PositionId::from("P-OTO");
+        let (parent_id, child_id) = cache_emulated_oto_pair(
+            &mut cache.borrow_mut(),
+            &instrument,
+            position_id,
+            ParentFill::Applied,
+        );
+        let parent_fill = cache
+            .borrow()
+            .order_ref(&parent_id)
+            .unwrap()
+            .last_event()
+            .clone();
+        let mut position = Position::new(&instrument, parent_fill.into());
+        cache
+            .borrow_mut()
+            .add_position(&position, OmsType::Hedging)
+            .unwrap();
+
+        if close_position {
+            let closing_order = OrderTestBuilder::new(OrderType::Market)
+                .instrument_id(instrument.id())
+                .client_order_id(ClientOrderId::from("O-CLOSE"))
+                .side(OrderSide::Sell)
+                .quantity(Quantity::from(1))
+                .build();
+            let fill = OrderFilledTestBuilder::new(&closing_order, &instrument)
+                .trade_id(TradeId::from("T-CLOSE"))
+                .position_id(position_id)
+                .last_px(Price::from("5001.00"))
+                .build();
+            position.apply(&fill.into());
+            cache.borrow_mut().update_position(&position).unwrap();
+            assert!(cache.borrow().is_position_closed(&position_id));
+        }
+
+        match purge {
+            StartupPurge::None => {}
+            StartupPurge::ParentOrder => cache.borrow_mut().purge_order(parent_id, false).unwrap(),
+            StartupPurge::ClosedOrders => cache
+                .borrow_mut()
+                .purge_closed_orders(UnixNanos::from(u64::MAX), 0, false)
+                .unwrap(),
+            StartupPurge::Position => cache
+                .borrow_mut()
+                .purge_position(position_id, false)
+                .unwrap(),
+        }
+
+        {
+            let cache = cache.borrow();
+            assert_eq!(
+                cache.order_exists(&parent_id),
+                matches!(purge, StartupPurge::None | StartupPurge::Position)
+            );
+            assert_eq!(
+                cache.position_exists(&position_id),
+                !matches!(purge, StartupPurge::Position)
+            );
+        }
+
+        emulator.borrow_mut().on_start().unwrap();
+
+        assert_emulated_oto_recovery(
+            &cache,
+            &emulator,
+            instrument.id(),
+            child_id,
+            expected_status,
+        );
+    }
+
+    #[rstest]
+    #[case::fill(false, false)]
+    #[case::snapshot(true, false)]
+    #[case::order_only(true, true)]
+    fn test_on_start_cancels_oto_child_after_netting_position_reopens(
+        instrument: CryptoPerpetual,
+        #[case] reconciled: bool,
+        #[case] order_only: bool,
+    ) {
+        let (_clock, cache, emulator) = create_emulator();
+        let instrument = InstrumentAny::CryptoPerpetual(instrument);
+        let position_id = PositionId::from("P-OTO");
+        let covering_fill_id = UUID4::new();
+        let parent_fill = if order_only {
+            ParentFill::OrderOnly(covering_fill_id)
+        } else if reconciled {
+            ParentFill::Reconciled(Some(covering_fill_id))
+        } else {
+            ParentFill::Applied
+        };
+
+        let (parent_id, child_id) = cache_emulated_oto_pair(
+            &mut cache.borrow_mut(),
+            &instrument,
+            position_id,
+            parent_fill,
+        );
+        let opening_fill = cache
+            .borrow()
+            .order_ref(&parent_id)
+            .unwrap()
+            .last_event()
+            .clone();
+        let mut opening_fill: OrderFilled = opening_fill.into();
+        if reconciled {
+            opening_fill.position_id = Some(position_id);
+            opening_fill.client_order_id = ClientOrderId::from("O-ORIGINAL-SNAPSHOT");
+            opening_fill.trade_id = TradeId::from("T-ORIGINAL-SNAPSHOT");
+            opening_fill.event_id = covering_fill_id;
+        }
+
+        let mut position = Position::new(&instrument, opening_fill);
+
+        let closing_order = OrderTestBuilder::new(OrderType::Market)
+            .instrument_id(instrument.id())
+            .client_order_id(ClientOrderId::from("O-CLOSE"))
+            .side(OrderSide::Sell)
+            .quantity(Quantity::from(1))
+            .build();
+        let closing_fill = OrderFilledTestBuilder::new(&closing_order, &instrument)
+            .trade_id(TradeId::from("T-CLOSE"))
+            .position_id(position_id)
+            .last_px(Price::from("5001.00"))
+            .ts_event(2.into())
+            .build();
+        position.apply(&closing_fill.into());
+
+        let mut builder = OrderTestBuilder::new(OrderType::Market);
+        builder
+            .instrument_id(instrument.id())
+            .client_order_id(ClientOrderId::from("O-REOPEN"))
+            .side(OrderSide::Buy)
+            .quantity(Quantity::from(1))
+            .submit(true);
+
+        if reconciled {
+            builder.tags(vec![Ustr::from(RECONCILIATION_ORDER_TAG)]);
+        }
+
+        let mut reopening_order = builder.build();
+
+        let OrderEventAny::Filled(mut reopening_fill) =
+            OrderFilledTestBuilder::new(&reopening_order, &instrument)
+                .trade_id(TradeId::from("T-REOPEN"))
+                .position_id(position_id)
+                .last_px(Price::from("5002.00"))
+                .ts_event(3.into())
+                .build()
+        else {
+            unreachable!()
+        };
+
+        reopening_fill.reconciliation = reconciled;
+        reopening_fill.venue_order_id = VenueOrderId::from("V-REOPEN");
+        let reopened_position = Position::new(&instrument, reopening_fill.clone());
+        reopening_order
+            .apply(OrderEventAny::Filled(reopening_fill))
+            .unwrap();
+
+        {
+            let mut cache = cache.borrow_mut();
+            cache.add_position(&position, OmsType::Netting).unwrap();
+            cache.purge_position(position_id, false).unwrap();
+            assert!(!cache.position_exists(&position_id));
+
+            let reopening_order_id = reopening_order.client_order_id();
+            cache
+                .add_order(reopening_order, Some(position_id), None, false)
+                .unwrap();
+            cache
+                .add_position(&reopened_position, OmsType::Netting)
+                .unwrap();
+            cache.build_index();
+
+            let reopened = cache.position_ref(&position_id).unwrap();
+            assert!(reopened.is_open());
+            assert_eq!(reopened.opening_order_id, reopening_order_id);
+            assert_eq!(
+                cache.position_id(&parent_id).copied(),
+                (!order_only).then_some(position_id)
+            );
+        }
+
+        emulator.borrow_mut().on_start().unwrap();
+
+        assert_emulated_oto_recovery(
+            &cache,
+            &emulator,
+            instrument.id(),
+            child_id,
+            OrderStatus::Canceled,
+        );
+    }
+
+    #[rstest]
+    fn test_on_start_reactivates_emulated_oto_child_of_spread() {
+        let (_clock, cache, emulator) = create_emulator();
+        let instrument = InstrumentAny::FuturesSpread(futures_spread_es());
+        let position_id = PositionId::from("P-OTO");
+        let (parent_id, child_id) = cache_emulated_oto_pair(
+            &mut cache.borrow_mut(),
+            &instrument,
+            position_id,
+            ParentFill::Applied,
+        );
+        assert_eq!(
+            cache.borrow().order_ref(&parent_id).unwrap().position_id(),
+            Some(position_id)
+        );
+        assert!(!cache.borrow().position_exists(&position_id));
+
+        emulator.borrow_mut().on_start().unwrap();
+
+        assert_emulated_oto_recovery(
+            &cache,
+            &emulator,
+            instrument.id(),
+            child_id,
+            OrderStatus::Emulated,
+        );
+    }
+
+    #[rstest]
+    #[case::cached(false, true, false)]
+    #[case::purged(true, true, false)]
+    #[case::legacy_purged(true, false, false)]
+    #[case::order_only(true, true, true)]
+    fn test_on_start_reactivates_oto_child_of_snapshot_reconciled_position(
+        instrument: CryptoPerpetual,
+        #[case] purge_snapshot: bool,
+        #[case] record_coverage: bool,
+        #[case] order_only: bool,
+    ) {
+        let (_clock, cache, emulator) = create_emulator();
+        let instrument = InstrumentAny::CryptoPerpetual(instrument);
+        let position_id = PositionId::from("P-OTO");
+        let snapshot_order_id = ClientOrderId::from("O-SNAPSHOT");
+
+        let child_id = {
+            let mut cache = cache.borrow_mut();
+            let covering_fill_id = UUID4::new();
+            let parent_fill = if order_only {
+                ParentFill::OrderOnly(covering_fill_id)
+            } else {
+                ParentFill::Reconciled(record_coverage.then_some(covering_fill_id))
+            };
+
+            let (parent_id, child_id) =
+                cache_emulated_oto_pair(&mut cache, &instrument, position_id, parent_fill);
+            let account_id = cache.order_ref(&parent_id).unwrap().account_id().unwrap();
+            let mut snapshot_order = OrderTestBuilder::new(OrderType::Market)
+                .instrument_id(instrument.id())
+                .client_order_id(snapshot_order_id)
+                .side(OrderSide::Buy)
+                .quantity(Quantity::from(1))
+                .tags(vec![Ustr::from(RECONCILIATION_ORDER_TAG)])
+                .submit(true)
+                .build();
+
+            let OrderEventAny::Filled(mut snapshot_fill) =
+                OrderFilledTestBuilder::new(&snapshot_order, &instrument)
+                    .trade_id(TradeId::from("T-SNAPSHOT"))
+                    .position_id(position_id)
+                    .account_id(account_id)
+                    .last_px(Price::from("5000.00"))
+                    .ts_event(2.into())
+                    .build()
+            else {
+                unreachable!()
+            };
+
+            snapshot_fill.reconciliation = true;
+            snapshot_fill.event_id = covering_fill_id;
+            snapshot_fill.venue_order_id = VenueOrderId::from("V-SNAPSHOT");
+            let position = Position::new(&instrument, snapshot_fill.clone());
+            snapshot_order
+                .apply(OrderEventAny::Filled(snapshot_fill))
+                .unwrap();
+            cache
+                .add_order(snapshot_order, Some(position_id), None, false)
+                .unwrap();
+            cache.add_position(&position, OmsType::Netting).unwrap();
+            if purge_snapshot {
+                cache.purge_order(snapshot_order_id, false).unwrap();
+            }
+
+            assert_eq!(cache.order_exists(&snapshot_order_id), !purge_snapshot);
+            assert_eq!(
+                cache.position_id(&parent_id).copied(),
+                (!order_only).then_some(position_id)
+            );
+            assert_eq!(
+                cache.position_ref(&position_id).unwrap().client_order_ids(),
+                vec![snapshot_order_id],
+            );
+            child_id
+        };
+
+        emulator.borrow_mut().on_start().unwrap();
+
+        assert_emulated_oto_recovery(
+            &cache,
+            &emulator,
+            instrument.id(),
+            child_id,
+            OrderStatus::Emulated,
+        );
+    }
+
+    #[derive(Clone, Copy)]
+    enum ParentFill {
+        Applied,
+        Reconciled(Option<UUID4>),
+        OrderOnly(UUID4),
+    }
+
+    fn cache_emulated_oto_pair(
+        cache: &mut Cache,
+        instrument: &InstrumentAny,
+        position_id: PositionId,
+        parent_fill: ParentFill,
+    ) -> (ClientOrderId, ClientOrderId) {
+        let parent_id = ClientOrderId::from("O-PARENT");
+        let child_id = ClientOrderId::from("O-CHILD");
+        let mut parent = OrderTestBuilder::new(OrderType::Limit)
+            .instrument_id(instrument.id())
+            .client_order_id(parent_id)
+            .side(OrderSide::Buy)
+            .price(Price::from("5000.00"))
+            .quantity(Quantity::from(1))
+            .contingency_type(ContingencyType::Oto)
+            .linked_order_ids(vec![child_id])
+            .submit(true)
+            .build();
+
+        let OrderEventAny::Filled(mut fill) = OrderFilledTestBuilder::new(&parent, instrument)
+            .trade_id(TradeId::from("T-OPEN"))
+            .position_id(position_id)
+            .last_px(Price::from("5000.00"))
+            .ts_event(1.into())
+            .build()
+        else {
+            unreachable!()
+        };
+
+        if matches!(parent_fill, ParentFill::OrderOnly(_)) {
+            fill.position_id = None;
+        }
+
+        fill.reconciliation = !matches!(parent_fill, ParentFill::Applied);
+        if let ParentFill::Reconciled(Some(covering_fill_id))
+        | ParentFill::OrderOnly(covering_fill_id) = parent_fill
+        {
+            fill.info.get_or_insert_with(Default::default).insert(
+                Ustr::from(SNAPSHOT_COVERING_FILL_ID),
+                Ustr::from(covering_fill_id.as_str()),
+            );
+        }
+
+        let parent_position_id = fill.position_id;
+        parent.apply(OrderEventAny::Filled(fill)).unwrap();
+        let mut child = OrderTestBuilder::new(OrderType::StopMarket)
+            .instrument_id(instrument.id())
+            .client_order_id(child_id)
+            .side(OrderSide::Sell)
+            .trigger_price(Price::from("4900.00"))
+            .quantity(Quantity::from(1))
+            .emulation_trigger(TriggerType::BidAsk)
+            .parent_order_id(parent_id)
+            .reduce_only(true)
+            .build();
+
+        let emulated = OrderEmulated::new(
+            child.trader_id(),
+            child.strategy_id(),
+            child.instrument_id(),
+            child_id,
+            UUID4::new(),
+            0.into(),
+            0.into(),
+        );
+
+        child.apply(OrderEventAny::Emulated(emulated)).unwrap();
+        let position_id = (!instrument.is_spread()).then_some(position_id);
+        cache.add_instrument(instrument.clone()).unwrap();
+        cache
+            .add_order(parent, position_id.and(parent_position_id), None, false)
+            .unwrap();
+        cache.add_order(child, position_id, None, false).unwrap();
+        (parent_id, child_id)
+    }
+
+    fn assert_emulated_oto_recovery(
+        cache: &Rc<RefCell<Cache>>,
+        emulator: &Rc<RefCell<OrderEmulator>>,
+        instrument_id: InstrumentId,
+        child_id: ClientOrderId,
+        expected_status: OrderStatus,
+    ) {
+        let cache = cache.borrow();
+        let child = cache.order_ref(&child_id).unwrap();
+        assert_eq!(child.status(), expected_status);
+
+        let is_emulated = expected_status == OrderStatus::Emulated;
+        assert_eq!(cache.is_order_emulated(&child_id), is_emulated);
+        assert_eq!(
+            emulator
+                .borrow()
+                .get_matching_core(&instrument_id)
+                .is_some_and(|core| core.order_exists(child_id)),
+            is_emulated,
         );
     }
 }

@@ -29,10 +29,11 @@ async fn test_bulk_report_acceptance_applies_after_finalization_crosses_deadline
         BlockingReportClientState::default(),
         BlockingReportClientState::default(),
     ];
+
     states[0]
         .order_report_finish_ns
         .store(200_000_000, Ordering::Relaxed);
-    let mut node = bulk_acceptance_node(&states, None, 1.0, 1, RECONCILIATION_TIMEOUT);
+    let mut node = bulk_acceptance_node(&states, None, 1.0, 1, RECONCILIATION_TIMEOUT, None);
     let cache = node.kernel().cache();
     let handle = node.handle();
 
@@ -95,6 +96,7 @@ async fn test_bulk_report_acceptance_discards_ready_client_with_pending_batch(
         BlockingReportClientState::default(),
         BlockingReportClientState::default(),
     ];
+
     let releases = [
         Arc::new(tokio::sync::Notify::new()),
         Arc::new(tokio::sync::Notify::new()),
@@ -106,7 +108,14 @@ async fn test_bulk_report_acceptance_discards_ready_client_with_pending_batch(
         RECONCILIATION_TIMEOUT
     };
 
-    let mut node = bulk_acceptance_node(&states, Some(&releases), 1.0, 1, timeout);
+    let mut node = bulk_acceptance_node(
+        &states,
+        Some(&releases),
+        1.0,
+        1,
+        timeout,
+        (!shutdown).then_some(1.0),
+    );
     let cache = node.kernel().cache();
     let handle = node.handle();
 
@@ -123,6 +132,7 @@ async fn test_bulk_report_acceptance_discards_ready_client_with_pending_batch(
         };
 
         releases[first].notify_one();
+
         while !states[1 - first]
             .bulk_order_report_requested
             .load(Ordering::Relaxed)
@@ -131,7 +141,13 @@ async fn test_bulk_report_acceptance_discards_ready_client_with_pending_batch(
         }
 
         if !shutdown {
-            dst::time::sleep(Duration::from_millis(150)).await;
+            // Position polling can start only after the pending order-report batch expires
+            while !states
+                .iter()
+                .any(|state| state.position_report_requested.load(Ordering::Relaxed))
+            {
+                dst::time::sleep(Duration::from_millis(1)).await;
+            }
         }
 
         handle.stop();
@@ -181,7 +197,7 @@ async fn bulk_report_maintenance_latency() {
         state.report_cpu_repeated.store(true, Ordering::Relaxed);
     }
 
-    let mut node = bulk_acceptance_node(&states, None, 0.01, REPORTS, RECONCILIATION_TIMEOUT);
+    let mut node = bulk_acceptance_node(&states, None, 0.01, REPORTS, RECONCILIATION_TIMEOUT, None);
     let handle = node.handle();
     let snapshot = handle.metrics_snapshot();
 
@@ -258,10 +274,12 @@ fn bulk_acceptance_node(
     interval_secs: f64,
     reports_per_client: usize,
     timeout: Duration,
+    position_interval_secs: Option<f64>,
 ) -> LiveNode {
     let mut config = reconciliation_node_config(1);
     config.timeout_reconciliation = timeout;
     config.exec_engine.open_check_interval_secs = Some(interval_secs);
+    config.exec_engine.position_check_interval_secs = position_interval_secs;
     let mut builder = LiveNodeBuilder::from_config(config)
         .unwrap()
         .with_name("BulkAcceptance");
@@ -401,6 +419,7 @@ async fn test_position_report_acceptance_delivers_fill_after_deadline() {
         None,
         None,
     );
+
     let replay = replay_client.fill_report_task(&command);
     replay.collection.await;
     assert_eq!((replay.finish)().unwrap(), Vec::<FillReport>::new());
@@ -584,6 +603,7 @@ async fn test_targeted_report_acceptance_delivers_fill_after_deadline() {
         None,
         None,
     );
+
     let replay = replay_client.fill_report_task(&command);
     replay.collection.await;
     assert_eq!((replay.finish)().unwrap(), Vec::<FillReport>::new());
@@ -629,6 +649,7 @@ async fn test_targeted_report_acceptance_carries_status_across_fill_failure(
         BlockingReportClientState::default(),
         BlockingReportClientState::default(),
     ];
+
     let release = Arc::new(tokio::sync::Notify::new());
     states[1].fill_report_error.store(error, Ordering::Relaxed);
     let mut config = reconciliation_node_config(2);
@@ -687,7 +708,7 @@ async fn test_targeted_report_acceptance_carries_status_across_fill_failure(
         let instrument = InstrumentAny::CryptoPerpetual(crypto_perpetual_ethusdt());
         let topic = switchboard::get_instrument_topic(instrument.id());
         msgbus::publish_instrument(topic, &instrument);
-        assert!(!states[1].instrument_received.load(Ordering::Relaxed));
+        assert!(states[1].instrument_received.load(Ordering::Relaxed));
 
         if error {
             release.notify_one();
@@ -756,7 +777,7 @@ async fn test_targeted_report_acceptance_carries_status_across_fill_failure(
 
     for index in 0..2 {
         let id = ClientOrderId::from(format!("O-CARRIED-{index}"));
-        node.exec_manager_mut().register_inflight(id);
+        node.exec_manager_mut().register_inflight(id, UUID4::new());
     }
 
     dst::time::sleep(Duration::from_millis(1)).await;
@@ -815,7 +836,7 @@ async fn targeted_report_maintenance_latency() {
         handle.stop();
     };
 
-    let core_poll_ns = Cell::new(0u64);
+    let core_poll_ns = Cell::new(0_u64);
     let run = node.run();
     tokio::pin!(run);
 

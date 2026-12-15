@@ -13,269 +13,20 @@
 //  limitations under the License.
 // -------------------------------------------------------------------------------------------------
 
-#[cfg(feature = "python")]
-use std::collections::HashSet;
 use std::{any::Any, fmt::Debug, sync::Arc};
 
-use nautilus_core::UnixNanos;
+use dashmap::{DashMap, mapref::entry::Entry};
+use nautilus_core::{Params, UnixNanos};
 #[cfg(feature = "python")]
-use parking_lot::RwLock;
-#[cfg(feature = "python")]
-use pyo3::{IntoPyObjectExt, prelude::*, types::PyAny};
+use pyo3::prelude::*;
 use serde::{Serialize, Serializer};
 
-use crate::data::{
-    Data, DataType, HasTsInit,
-    registry::{ensure_json_deserializer_registered, register_json_deserializer},
+use crate::data::{Data, DataType, HasTsInit};
+#[cfg(feature = "python")]
+pub use crate::python::data::custom::{
+    PythonCustomDataWrapper, clone_pyclass_to_pyobject, get_python_data_class,
+    reconstruct_python_custom_data, register_python_data_class,
 };
-
-#[cfg(feature = "python")]
-fn intern_type_name_static(name: String) -> &'static str {
-    static INTERNER: std::sync::OnceLock<RwLock<HashSet<&'static str>>> =
-        std::sync::OnceLock::new();
-    let set = INTERNER.get_or_init(|| RwLock::new(HashSet::new()));
-
-    let guard = set.read();
-    if let Some(&existing) = guard.get(name.as_str()) {
-        return existing;
-    }
-    drop(guard);
-
-    let mut guard = set.write();
-    if let Some(&existing) = guard.get(name.as_str()) {
-        return existing;
-    }
-    let leaked: &'static str = Box::leak(name.into_boxed_str());
-    guard.insert(leaked);
-    leaked
-}
-
-/// Wraps a Python custom data object so it can participate in the Rust data
-/// pipeline as an `Arc<dyn CustomDataTrait>`.
-///
-/// Holds a reference to the Python object and delegates trait methods via the
-/// Python GIL. `ts_event`, `ts_init`, and `type_name` are cached at construction
-/// to avoid GIL acquisition in the hot path (e.g., data sorting, message routing).
-#[cfg(feature = "python")]
-pub struct PythonCustomDataWrapper {
-    /// The Python object implementing the custom data interface.
-    py_object: Py<PyAny>,
-    /// Cached `ts_event` value (extracted once at construction).
-    cached_ts_event: UnixNanos,
-    /// Cached `ts_init` value (extracted once at construction).
-    cached_ts_init: UnixNanos,
-    /// Cached type name (extracted once at construction).
-    cached_type_name: String,
-    /// Leaked static string for `type_name()` return (required by trait signature).
-    cached_type_name_static: &'static str,
-}
-
-#[cfg(feature = "python")]
-impl PythonCustomDataWrapper {
-    /// Creates a new wrapper from a Python custom data object.
-    ///
-    /// Extracts and caches `ts_event`, `ts_init`, and the type name from the Python object.
-    ///
-    /// # Errors
-    /// Returns an error if required attributes cannot be extracted from the Python object.
-    pub fn new(_py: Python<'_>, py_object: &Bound<'_, PyAny>) -> PyResult<Self> {
-        // Extract ts_event
-        let ts_event: u64 = py_object.getattr("ts_event")?.extract()?;
-        let ts_event = UnixNanos::from(ts_event);
-
-        // Extract ts_init
-        let ts_init: u64 = py_object.getattr("ts_init")?.extract()?;
-        let ts_init = UnixNanos::from(ts_init);
-
-        // Get type name from class
-        let data_class = py_object.get_type();
-        let type_name: String = if data_class.hasattr("type_name_static")? {
-            data_class.call_method0("type_name_static")?.extract()?
-        } else {
-            data_class.getattr("__name__")?.extract()?
-        };
-
-        // Intern so we only store one static copy per distinct type name
-        let type_name_static: &'static str = intern_type_name_static(type_name.clone());
-
-        Ok(Self {
-            py_object: py_object.clone().unbind(),
-            cached_ts_event: ts_event,
-            cached_ts_init: ts_init,
-            cached_type_name: type_name,
-            cached_type_name_static: type_name_static,
-        })
-    }
-
-    /// Returns a reference to the underlying Python object.
-    #[must_use]
-    pub fn py_object(&self) -> &Py<PyAny> {
-        &self.py_object
-    }
-
-    /// Returns the cached type name.
-    #[must_use]
-    pub fn get_type_name(&self) -> &str {
-        &self.cached_type_name
-    }
-}
-
-#[cfg(feature = "python")]
-impl Clone for PythonCustomDataWrapper {
-    fn clone(&self) -> Self {
-        Python::attach(|py| Self {
-            py_object: self.py_object.clone_ref(py),
-            cached_ts_event: self.cached_ts_event,
-            cached_ts_init: self.cached_ts_init,
-            cached_type_name: self.cached_type_name.clone(),
-            cached_type_name_static: self.cached_type_name_static,
-        })
-    }
-}
-
-#[cfg(feature = "python")]
-impl Debug for PythonCustomDataWrapper {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct(stringify!(PythonCustomDataWrapper))
-            .field("py_object", &self.py_object)
-            .field("type_name", &self.cached_type_name)
-            .field("type_name_static", &self.cached_type_name_static)
-            .field("ts_event", &self.cached_ts_event)
-            .field("ts_init", &self.cached_ts_init)
-            .finish()
-    }
-}
-
-#[cfg(feature = "python")]
-impl HasTsInit for PythonCustomDataWrapper {
-    fn ts_init(&self) -> UnixNanos {
-        self.cached_ts_init
-    }
-}
-
-#[cfg(feature = "python")]
-impl CustomDataTrait for PythonCustomDataWrapper {
-    fn type_name(&self) -> &'static str {
-        self.cached_type_name_static
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
-    fn ts_event(&self) -> UnixNanos {
-        self.cached_ts_event
-    }
-
-    fn to_json(&self) -> anyhow::Result<String> {
-        Python::attach(|py| {
-            let obj = self.py_object.bind(py);
-            // Call to_json() on the Python object if available
-            if obj.hasattr("to_json")? {
-                let json_str: String = obj.call_method0("to_json")?.extract()?;
-                Ok(json_str)
-            } else {
-                // Fallback: use Python's json module
-                let json_module = py.import("json")?;
-                // Try to get a dict representation
-                let dict = if obj.hasattr("__dict__")? {
-                    obj.getattr("__dict__")?
-                } else {
-                    anyhow::bail!("Python object has no to_json() method or __dict__ attribute");
-                };
-                let json_str: String = json_module.call_method1("dumps", (dict,))?.extract()?;
-                Ok(json_str)
-            }
-        })
-    }
-
-    fn clone_arc(&self) -> Arc<dyn CustomDataTrait> {
-        Arc::new(self.clone())
-    }
-
-    fn eq_arc(&self, other: &dyn CustomDataTrait) -> bool {
-        // Equality by Python object identity only, to avoid false equality when two
-        // distinct Python objects share the same type name and timestamps.
-        if let Some(other_wrapper) = other.as_any().downcast_ref::<Self>() {
-            Python::attach(|py| {
-                let a = self.py_object.bind(py);
-                let b = other_wrapper.py_object.bind(py);
-                if a.is(b) {
-                    return true;
-                }
-                a.eq(b).unwrap_or(false)
-            })
-        } else {
-            false
-        }
-    }
-
-    fn to_pyobject(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        // Return the underlying Python object directly
-        Ok(self.py_object.clone_ref(py))
-    }
-}
-
-#[cfg(feature = "python")]
-fn python_data_classes() -> &'static dashmap::DashMap<String, Py<PyAny>> {
-    static PYTHON_DATA_CLASSES: std::sync::OnceLock<dashmap::DashMap<String, Py<PyAny>>> =
-        std::sync::OnceLock::new();
-    PYTHON_DATA_CLASSES.get_or_init(dashmap::DashMap::new)
-}
-
-#[cfg(feature = "python")]
-pub fn register_python_data_class(type_name: &str, data_class: &Bound<'_, PyAny>) {
-    python_data_classes().insert(type_name.to_string(), data_class.clone().unbind());
-}
-
-#[cfg(feature = "python")]
-#[must_use]
-pub fn get_python_data_class(py: Python<'_>, type_name: &str) -> Option<Py<PyAny>> {
-    python_data_classes()
-        .get(type_name)
-        .map(|entry| entry.value().clone_ref(py))
-}
-
-/// Reconstructs a Python custom data instance from type name and JSON.
-///
-/// # Errors
-///
-/// Returns an error if no class is registered for `type_name` or JSON parsing fails.
-#[cfg(feature = "python")]
-pub fn reconstruct_python_custom_data(
-    py: Python<'_>,
-    type_name: &str,
-    json: &str,
-) -> PyResult<Py<PyAny>> {
-    let data_class = get_python_data_class(py, type_name).ok_or_else(|| {
-        nautilus_core::python::to_pyruntime_err(format!(
-            "No registered Python class for custom data type `{type_name}`"
-        ))
-    })?;
-    let json_module = py.import("json")?;
-    let payload = json_module.call_method1("loads", (json,))?;
-    data_class
-        .bind(py)
-        .call_method1("from_json", (payload,))
-        .map(Bound::unbind)
-}
-
-/// Converts a cloneable PyO3-backed custom data value into a Python object.
-///
-/// This is intended for `#[pyclass]` custom data types, where PyO3 already
-/// provides `IntoPyObject` for owned values.
-///
-/// # Errors
-///
-/// Returns an error if PyO3 conversion fails.
-#[cfg(feature = "python")]
-pub fn clone_pyclass_to_pyobject<T>(value: &T, py: Python<'_>) -> PyResult<Py<PyAny>>
-where
-    T: Clone,
-    for<'py> T: pyo3::IntoPyObject<'py, Error = pyo3::PyErr>,
-{
-    value.clone().into_py_any(py)
-}
 
 /// Trait for typed custom data that can be used within the Nautilus domain model.
 pub trait CustomDataTrait: HasTsInit + Send + Sync + Debug {
@@ -375,11 +126,11 @@ pub fn ensure_custom_data_json_registered<T: CustomDataTrait + Sized>() -> anyho
 /// Custom data is always Rust-defined (optionally with PyO3 bindings).
 #[cfg_attr(
     feature = "python",
-    pyclass(module = "nautilus_trader.model", name = "CustomData", from_py_object)
+    pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.model")
 )]
 #[cfg_attr(
     feature = "python",
-    pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.model")
+    pyclass(module = "nautilus_trader.model", name = "CustomData", from_py_object)
 )]
 #[derive(Clone, Debug)]
 pub struct CustomData {
@@ -394,6 +145,7 @@ impl CustomData {
     /// deriving the data type from the inner type name.
     pub fn from_arc(arc: Arc<dyn CustomDataTrait>) -> Self {
         let data_type = DataType::new(arc.type_name(), None, None);
+
         Self {
             data: arc,
             data_type,
@@ -472,20 +224,22 @@ impl CustomData {
         let json = self.data.to_json().map_err(|e| {
             serde_json::Error::io(std::io::Error::new(std::io::ErrorKind::InvalidData, e))
         })?;
+
         let payload: serde_json::Value = serde_json::from_str(&json)?;
+
         let metadata_value = self.data_type.metadata().map_or(
             serde_json::Value::Object(serde_json::Map::new()),
             |m| {
                 serde_json::to_value(m).unwrap_or(serde_json::Value::Object(serde_json::Map::new()))
             },
         );
+
         let mut data_type_obj = serde_json::Map::new();
         data_type_obj.insert(
             "type_name".to_string(),
             serde_json::Value::String(self.data_type.type_name().to_string()),
         );
         data_type_obj.insert("metadata".to_string(), metadata_value);
-
         if let Some(id) = self.data_type.identifier() {
             data_type_obj.insert(
                 "identifier".to_string(),
@@ -498,6 +252,7 @@ impl CustomData {
             data_type: serde_json::Value::Object(data_type_obj),
             payload,
         };
+
         serde_json::to_value(envelope)
     }
 }
@@ -514,9 +269,125 @@ impl Serialize for CustomData {
     }
 }
 
+pub type JsonDeserializer =
+    Box<dyn Fn(serde_json::Value) -> Result<Arc<dyn CustomDataTrait>, anyhow::Error> + Send + Sync>;
+
+fn json_deserializers() -> &'static DashMap<String, JsonDeserializer> {
+    static JSON_DESERIALIZERS: std::sync::OnceLock<DashMap<String, JsonDeserializer>> =
+        std::sync::OnceLock::new();
+    JSON_DESERIALIZERS.get_or_init(DashMap::new)
+}
+
+/// Registers a JSON deserializer for the given custom data type name.
+/// When `Data::deserialize` sees this type name, it will call this function.
+///
+/// # Errors
+/// Returns an error if the type is already registered.
+pub fn register_json_deserializer(
+    type_name: &str,
+    deserializer: JsonDeserializer,
+) -> Result<(), anyhow::Error> {
+    match json_deserializers().entry(type_name.to_string()) {
+        Entry::Occupied(_) => {
+            anyhow::bail!("Custom data type \"{type_name}\" is already registered for JSON");
+        }
+        Entry::Vacant(v) => {
+            v.insert(deserializer);
+            Ok(())
+        }
+    }
+}
+
+/// Registers a JSON deserializer for the given custom data type name if not already registered.
+/// If the type is already registered, returns `Ok(())` without overwriting (idempotent).
+/// Use this where repeated registration can occur (e.g. module init).
+///
+/// Does not return an error (idempotent insert into `DashMap`).
+#[allow(
+    clippy::missing_errors_doc,
+    reason = "idempotent registration only inserts into a DashMap"
+)]
+pub fn ensure_json_deserializer_registered(
+    type_name: &str,
+    deserializer: JsonDeserializer,
+) -> Result<(), anyhow::Error> {
+    json_deserializers()
+        .entry(type_name.to_string())
+        .or_insert_with(|| deserializer);
+    Ok(())
+}
+
+/// Parses a "`data_type`" JSON object into `DataType` (`type_name`, metadata, identifier).
+fn parse_data_type_from_value(value: &serde_json::Value) -> anyhow::Result<Option<DataType>> {
+    let Some(obj) = value.get("data_type").and_then(|v| v.as_object()) else {
+        return Ok(None);
+    };
+
+    let Some(type_name) = obj.get("type_name").and_then(|v| v.as_str()) else {
+        return Ok(None);
+    };
+
+    let metadata = obj.get("metadata").and_then(|m| {
+        if m.is_null() {
+            None
+        } else {
+            let p: Params = serde_json::from_value(m.clone()).ok()?;
+            if p.is_empty() { None } else { Some(p) }
+        }
+    });
+
+    let identifier = obj
+        .get("identifier")
+        .and_then(|v| v.as_str())
+        .map(String::from);
+    DataType::try_new(type_name, metadata, identifier).map(Some)
+}
+
+/// Parses the canonical `CustomData` JSON envelope `{ type, data_type, payload }` and returns
+/// the payload value to pass to the registered type deserializer. Does not depend on
+/// user payload field names.
+fn parse_envelope_payload(value: &serde_json::Value) -> Result<serde_json::Value, anyhow::Error> {
+    let payload = value
+        .get("payload")
+        .cloned()
+        .ok_or_else(|| anyhow::anyhow!("CustomData JSON missing 'payload' field"))?;
+    Ok(payload)
+}
+
+/// Looks up and runs the JSON deserializer for the given type name.
+/// Returns `None` if the type is not registered.
+///
+/// # Errors
+///
+/// Returns an error if metadata contains the reserved `identifier` key, the payload is missing,
+/// or the deserializer fails.
+pub fn deserialize_custom_from_json(
+    type_name: &str,
+    value: &serde_json::Value,
+) -> Result<Option<Data>, anyhow::Error> {
+    let deserializer_ref = match json_deserializers().get(type_name) {
+        Some(d) => d,
+        None => return Ok(None),
+    };
+
+    let data_type = parse_data_type_from_value(value)?;
+    let payload = parse_envelope_payload(value)?;
+    let arc = deserializer_ref.value()(payload)?;
+    let custom = match data_type {
+        Some(dt) => CustomData::new(arc, dt),
+        None => CustomData::from_arc(arc),
+    };
+
+    Ok(Some(Data::Custom(custom)))
+}
+
 #[cfg(test)]
 mod tests {
-    use nautilus_core::{Params, UnixNanos};
+    use std::{
+        hash::{DefaultHasher, Hash, Hasher},
+        sync::atomic::{AtomicBool, Ordering},
+    };
+
     use rstest::rstest;
     use serde::Deserialize;
     use serde_json::json;
@@ -524,7 +395,7 @@ mod tests {
     use super::*;
     use crate::{data::HasTsInit, identifiers::InstrumentId};
 
-    #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+    #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
     struct TestCustomData {
         ts_init: UnixNanos,
         instrument_id: InstrumentId,
@@ -541,18 +412,23 @@ mod tests {
         fn type_name(&self) -> &'static str {
             "TestCustomData"
         }
+
         fn as_any(&self) -> &dyn Any {
             self
         }
+
         fn ts_event(&self) -> UnixNanos {
             self.ts_init
         }
+
         fn to_json(&self) -> anyhow::Result<String> {
             Ok(serde_json::to_string(self)?)
         }
+
         fn clone_arc(&self) -> Arc<dyn CustomDataTrait> {
             Arc::new(self.clone())
         }
+
         fn eq_arc(&self, other: &dyn CustomDataTrait) -> bool {
             if let Some(other) = other.as_any().downcast_ref::<Self>() {
                 self == other
@@ -635,15 +511,363 @@ mod tests {
     #[rstest]
     fn test_custom_data_wrapper() {
         let instrument_id = InstrumentId::from("TEST.SIM");
+
         let data = TestCustomData {
             ts_init: UnixNanos::from(100),
             instrument_id,
             payload: json!({"value": 42}),
         };
+
         let data_type = DataType::new("TestCustomData", None, Some(instrument_id.to_string()));
         let custom_data = CustomData::new(Arc::new(data), data_type);
 
         assert_eq!(custom_data.data.ts_init(), UnixNanos::from(100));
         assert_eq!(Data::Custom(custom_data).instrument_id(), instrument_id);
+    }
+
+    #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+    struct TestRegCustomData {
+        ts_init: UnixNanos,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct StrictRegCustomData {
+        ts_init: UnixNanos,
+    }
+
+    impl crate::data::HasTsInit for TestRegCustomData {
+        fn ts_init(&self) -> UnixNanos {
+            self.ts_init
+        }
+    }
+
+    impl crate::data::custom::CustomDataTrait for TestRegCustomData {
+        fn type_name(&self) -> &'static str {
+            "TestRegCustomData"
+        }
+
+        fn type_name_static() -> &'static str {
+            "TestRegCustomData"
+        }
+
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+
+        fn ts_event(&self) -> nautilus_core::UnixNanos {
+            self.ts_init
+        }
+
+        fn to_json(&self) -> anyhow::Result<String> {
+            Ok(serde_json::to_string(self)?)
+        }
+
+        fn clone_arc(&self) -> Arc<dyn crate::data::CustomDataTrait> {
+            Arc::new(self.clone())
+        }
+
+        fn eq_arc(&self, other: &dyn crate::data::CustomDataTrait) -> bool {
+            other.as_any().downcast_ref::<Self>() == Some(self)
+        }
+
+        fn from_json(
+            value: serde_json::Value,
+        ) -> anyhow::Result<Arc<dyn crate::data::CustomDataTrait>> {
+            let t: Self = serde_json::from_value(value)?;
+            Ok(Arc::new(t))
+        }
+    }
+
+    impl crate::data::HasTsInit for StrictRegCustomData {
+        fn ts_init(&self) -> UnixNanos {
+            self.ts_init
+        }
+    }
+
+    impl crate::data::custom::CustomDataTrait for StrictRegCustomData {
+        fn type_name(&self) -> &'static str {
+            "StrictRegCustomData"
+        }
+
+        fn type_name_static() -> &'static str {
+            "StrictRegCustomData"
+        }
+
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+
+        fn ts_event(&self) -> nautilus_core::UnixNanos {
+            self.ts_init
+        }
+
+        fn to_json(&self) -> anyhow::Result<String> {
+            Ok(serde_json::to_string(self)?)
+        }
+
+        fn clone_arc(&self) -> Arc<dyn crate::data::CustomDataTrait> {
+            Arc::new(self.clone())
+        }
+
+        fn eq_arc(&self, other: &dyn crate::data::CustomDataTrait) -> bool {
+            other.as_any().downcast_ref::<Self>() == Some(self)
+        }
+
+        fn from_json(
+            value: serde_json::Value,
+        ) -> anyhow::Result<Arc<dyn crate::data::CustomDataTrait>> {
+            let t: Self = serde_json::from_value(value)?;
+            Ok(Arc::new(t))
+        }
+    }
+
+    #[rstest]
+    fn json_registry_roundtrip() {
+        let _ = register_custom_data_json::<TestRegCustomData>();
+
+        let data = Data::Custom(CustomData::from_arc(Arc::new(TestRegCustomData {
+            ts_init: UnixNanos::from(100),
+        })));
+
+        let json = serde_json::to_string(&data).unwrap();
+        let back: Data = serde_json::from_str(&json).unwrap();
+        match (&data, &back) {
+            (Data::Custom(a), Data::Custom(b)) => {
+                assert_eq!(a.data.type_name(), b.data.type_name());
+                assert_eq!(a.data.ts_init(), b.data.ts_init());
+            }
+            _ => panic!("expected Custom variant"),
+        }
+    }
+
+    #[rstest]
+    fn json_registry_roundtrip_with_deny_unknown_fields() {
+        let _ = register_custom_data_json::<StrictRegCustomData>();
+
+        let data = Data::Custom(CustomData::from_arc(Arc::new(StrictRegCustomData {
+            ts_init: UnixNanos::from(200),
+        })));
+
+        let json = serde_json::to_string(&data).unwrap();
+        let back: Data = serde_json::from_str(&json).unwrap();
+        match (&data, &back) {
+            (Data::Custom(a), Data::Custom(b)) => {
+                assert_eq!(a.data.type_name(), b.data.type_name());
+                assert_eq!(a.data.ts_init(), b.data.ts_init());
+            }
+            _ => panic!("expected Custom variant"),
+        }
+    }
+
+    #[rstest]
+    #[case("ReservedMetadataString", serde_json::json!("shadow"))]
+    #[case("ReservedMetadataNull", serde_json::Value::Null)]
+    fn json_registry_rejects_reserved_metadata_before_callback(
+        #[case] type_name: &str,
+        #[case] value: serde_json::Value,
+    ) {
+        let called = Arc::new(AtomicBool::new(false));
+        let called_by_callback = called.clone();
+        register_json_deserializer(
+            type_name,
+            Box::new(move |_| {
+                called_by_callback.store(true, Ordering::SeqCst);
+                anyhow::bail!("invalid metadata reached callback")
+            }),
+        )
+        .unwrap();
+
+        let custom = CustomData::from_arc(Arc::new(TestRegCustomData {
+            ts_init: UnixNanos::from(317),
+        }));
+
+        let mut envelope = serde_json::to_value(custom).unwrap();
+        envelope["type"] = serde_json::json!(type_name);
+        envelope["data_type"]["type_name"] = serde_json::json!(type_name);
+        envelope["data_type"]["metadata"]["identifier"] = value;
+
+        let error = deserialize_custom_from_json(type_name, &envelope).unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            "`identifier` is reserved for DataType catalog identity"
+        );
+        assert!(!called.load(Ordering::SeqCst));
+    }
+
+    #[rstest]
+    #[case::missing(None)]
+    #[case::null(Some(serde_json::Value::Null))]
+    #[case::empty(Some(serde_json::json!({})))]
+    #[case::populated(Some(serde_json::json!({"source": "feed", "level": 3})))]
+    fn json_registry_preserves_envelope_metadata(#[case] metadata: Option<serde_json::Value>) {
+        ensure_custom_data_json_registered::<StrictRegCustomData>().unwrap();
+        let expected_metadata: Option<Params> = metadata
+            .clone()
+            .filter(|v| !v.is_null() && v.as_object().is_some_and(|m| !m.is_empty()))
+            .map(|v| serde_json::from_value(v).unwrap());
+
+        let data_type = DataType::new(
+            "StrictRegCustomData",
+            expected_metadata.clone(),
+            Some("catalog/317".to_string()),
+        );
+
+        let expected = CustomData::new(
+            Arc::new(StrictRegCustomData {
+                ts_init: UnixNanos::from(317),
+            }),
+            data_type,
+        );
+
+        let mut envelope = serde_json::to_value(&expected).unwrap();
+        if let Some(metadata) = metadata {
+            envelope["data_type"]["metadata"] = metadata;
+        } else {
+            envelope["data_type"]
+                .as_object_mut()
+                .unwrap()
+                .remove("metadata");
+        }
+
+        let actual = deserialize_custom_from_json("StrictRegCustomData", &envelope)
+            .unwrap()
+            .unwrap();
+
+        let Data::Custom(actual) = actual else {
+            panic!("expected Custom variant");
+        };
+
+        assert_eq!(
+            serde_json::to_value(&actual).unwrap(),
+            serde_json::to_value(&expected).unwrap()
+        );
+        assert_eq!(actual.data_type.metadata(), expected_metadata.as_ref());
+        assert_eq!(actual.data_type.identifier(), Some("catalog/317"));
+    }
+
+    #[rstest]
+    #[case::missing(None)]
+    #[case::null(Some(serde_json::Value::Null))]
+    #[case::missing_type_name(Some(serde_json::json!({"metadata": {"source": "feed"}})))]
+    fn json_registry_preserves_missing_descriptor_fallback(
+        #[case] descriptor: Option<serde_json::Value>,
+    ) {
+        ensure_custom_data_json_registered::<StrictRegCustomData>().unwrap();
+
+        let expected = CustomData::from_arc(Arc::new(StrictRegCustomData {
+            ts_init: UnixNanos::from(317),
+        }));
+
+        let mut envelope = serde_json::to_value(&expected).unwrap();
+        if let Some(descriptor) = descriptor {
+            envelope["data_type"] = descriptor;
+        } else {
+            envelope.as_object_mut().unwrap().remove("data_type");
+        }
+
+        let actual = deserialize_custom_from_json("StrictRegCustomData", &envelope)
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(
+            serde_json::to_value(actual).unwrap(),
+            serde_json::to_value(expected).unwrap()
+        );
+    }
+
+    #[rstest]
+    fn data_type_registry_result_hashes_like_equal_values_from_all_routes() {
+        fn hash_data_type(data_type: &DataType) -> u64 {
+            let mut hasher = DefaultHasher::new();
+            data_type.hash(&mut hasher);
+            hasher.finish()
+        }
+
+        let metadata = serde_json::json!({"key": "value"});
+
+        let constructed = DataType::new(
+            "ExampleType",
+            Some(serde_json::from_value(metadata.clone()).unwrap()),
+            Some("catalog/path".to_string()),
+        );
+
+        let persistence_json = serde_json::json!({
+            "type_name": constructed.type_name(),
+            "metadata": metadata,
+            "identifier": constructed.identifier(),
+        });
+        let persisted = DataType::from_persistence_json(&persistence_json.to_string()).unwrap();
+        let registry_envelope = serde_json::json!({"data_type": persistence_json});
+        let registered = parse_data_type_from_value(&registry_envelope)
+            .unwrap()
+            .unwrap();
+        let deserialization_payload = serde_json::json!({
+            "type_name": constructed.type_name(),
+            "metadata": constructed.metadata(),
+            "topic": constructed.topic(),
+            "hash": constructed.precomputed_hash() ^ u64::MAX,
+            "identifier": constructed.identifier(),
+        });
+        let deserialized: DataType = serde_json::from_value(deserialization_payload).unwrap();
+
+        // Eq and Hash both observe `topic` alone, so they cannot detect a route that drops or
+        // rewrites the other fields. Assert those explicitly as well, or a registry regression
+        // that lost `identifier` would still satisfy this test.
+        for data_type in [&deserialized, &persisted, &registered] {
+            assert_eq!(data_type, &constructed);
+            assert_eq!(hash_data_type(data_type), hash_data_type(&constructed));
+            assert_eq!(data_type.type_name(), constructed.type_name());
+            assert_eq!(data_type.metadata(), constructed.metadata());
+            assert_eq!(data_type.identifier(), constructed.identifier());
+            assert_eq!(data_type.topic(), constructed.topic());
+        }
+    }
+
+    #[rstest]
+    fn ensure_json_deserializer_registered_is_idempotent() {
+        let deserializer: JsonDeserializer = Box::new(|value| {
+            let t: TestRegCustomData = serde_json::from_value(value)?;
+            Ok(Arc::new(t) as Arc<dyn crate::data::CustomDataTrait>)
+        });
+
+        let r1 = ensure_json_deserializer_registered("IdempotentTestJson", deserializer);
+        assert!(r1.is_ok(), "first registration should succeed");
+
+        let deserializer2: JsonDeserializer = Box::new(|value| {
+            let t: TestRegCustomData = serde_json::from_value(value)?;
+            Ok(Arc::new(t) as Arc<dyn crate::data::CustomDataTrait>)
+        });
+
+        let r2 = ensure_json_deserializer_registered("IdempotentTestJson", deserializer2);
+        assert!(
+            r2.is_ok(),
+            "second registration with same type_name should succeed (idempotent)"
+        );
+    }
+
+    #[rstest]
+    fn register_json_deserializer_fails_on_duplicate() {
+        let deserializer: JsonDeserializer = Box::new(|value| {
+            let t: TestRegCustomData = serde_json::from_value(value)?;
+            Ok(Arc::new(t) as Arc<dyn crate::data::CustomDataTrait>)
+        });
+
+        let r1 = register_json_deserializer("StrictDuplicateTestJson", deserializer);
+        assert!(r1.is_ok());
+
+        let deserializer2: JsonDeserializer = Box::new(|value| {
+            let t: TestRegCustomData = serde_json::from_value(value)?;
+            Ok(Arc::new(t) as Arc<dyn crate::data::CustomDataTrait>)
+        });
+
+        let r2 = register_json_deserializer("StrictDuplicateTestJson", deserializer2);
+        assert!(r2.is_err());
+        let err_msg = r2.unwrap_err().to_string();
+        assert!(
+            err_msg.contains("already registered"),
+            "expected 'already registered' in error, found: {err_msg}"
+        );
     }
 }

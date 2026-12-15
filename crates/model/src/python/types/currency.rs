@@ -20,8 +20,8 @@ use pyo3::{IntoPyObjectExt, prelude::*};
 
 use crate::{enums::CurrencyType, python::currency_lookup_error_to_pyvalue_err, types::Currency};
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl Currency {
     /// Represents a medium of exchange in a specified denomination with a fixed decimal precision.
     ///
@@ -52,7 +52,8 @@ impl Currency {
     }
 
     #[staticmethod]
-    fn _unpickle(
+    #[pyo3(name = "_unpickle")]
+    fn py_unpickle(
         code: &str,
         precision: u8,
         iso4217: u16,
@@ -152,7 +153,12 @@ impl Currency {
     /// - If `overwrite` is `true`, any existing currency will be replaced.
     /// - If `overwrite` is `false` and the currency already exists, the operation is a no-op.
     ///
-    /// This function does not return an error.
+    /// Registered DeFi tokens retain their first name and amount definition, including when
+    /// `overwrite` is `true`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the amount definition conflicts with a registered DeFi token.
     #[staticmethod]
     #[pyo3(name = "register")]
     #[pyo3(signature = (currency, overwrite = false))]

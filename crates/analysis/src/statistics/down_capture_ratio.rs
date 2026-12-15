@@ -51,7 +51,7 @@ use crate::{
 ///   (<https://github.com/quantopian/empyrical>).
 /// - CFA Institute Investment Foundations, 3rd Edition
 #[repr(C)]
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(module = "nautilus_trader.analysis", from_py_object)

@@ -19,7 +19,7 @@ use nautilus_network::error::SendError;
 use thiserror::Error;
 
 /// Errors for Polymarket WebSocket operations.
-#[derive(Debug, Clone, Error)]
+#[derive(Clone, Debug, Error)]
 pub enum PolymarketWsError {
     #[error("URL parsing failed: {0}")]
     UrlParsing(String),

@@ -29,8 +29,7 @@ Use this template only for issues that fit the **Bug** definition.
 - [ ] I've re-read the relevant sections of the documentation.
 - [ ] I've searched existing issues and discussions to avoid duplicates.
 - [ ] I've reviewed or skimmed the source code (or examples) to confirm the behavior is not by design.
-- [ ] I've tested this issue using a recent pre-release or development wheel (`2.0.0rcN`,
-      `dev` develop, or `a` nightly) and can still reproduce it.
+- [ ] I can reproduce the issue with a recent pre-release or development wheel. See the [installation guide](https://nautilustrader.io/docs/latest/getting_started/installation).
 
 Checking a recent pre-release or development wheel can save time because the issue may already have been fixed.
 You can test the v2 release-candidate wheels from PyPI by running:
@@ -47,8 +46,6 @@ You can test branch development wheels by running:
 ```bash
 pip install -U nautilus_trader --pre --index-url https://packages.nautechsystems.io/simple
 ```
-
-See the [Installation Guide](https://nautilustrader.io/docs/latest/getting_started/installation) for more details.
 
 ## Expected behavior
 
@@ -74,7 +71,7 @@ template, which generates its own data so you do not need to attach market data 
 
 ## Specifications
 
-Run this and paste the output, then fill in the remaining fields:
+Paste the output of this command, then fill in the two fields below.
 
 ```bash
 python - <<'EOF'
@@ -89,8 +86,5 @@ print(f"- `nautilus_trader` version: {nautilus_trader.__version__}")
 EOF
 ```
 
-- OS platform:
-- Python version:
-- `nautilus_trader` version:
 - Installed from (PyPI wheel, package index wheel, or built from source):
 - Adapter/venue (if applicable):

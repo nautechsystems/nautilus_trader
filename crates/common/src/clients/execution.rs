@@ -106,10 +106,15 @@ impl<T: 'static> ExecutionReportTask<T> {
 #[async_trait(?Send)]
 pub trait ExecutionClient {
     fn is_connected(&self) -> bool;
+
     fn client_id(&self) -> ClientId;
+
     fn account_id(&self) -> AccountId;
+
     fn venue(&self) -> Venue;
+
     fn oms_type(&self) -> OmsType;
+
     fn get_account(&self) -> Option<AccountAny>;
 
     /// Returns whether unacknowledged orders require venue evidence before local closure.
@@ -153,13 +158,33 @@ pub trait ExecutionClient {
         false
     }
 
+    /// Returns whether order status reconciliation requires authoritative fills.
+    ///
+    /// When true, order status alone cannot create inferred fills. Missing executions and dependent
+    /// status transitions wait for venue fills from private updates or reconciliation. Defaults to
+    /// `false`. Position-only synthetic corrections are unaffected.
+    fn requires_authoritative_fills(&self) -> bool {
+        false
+    }
+
     /// Returns whether this client can execute orders for the given instrument venue.
     ///
-    /// Single-venue clients should use the default behavior. Routing brokers can
-    /// override this when their client venue identifies the broker rather than
+    /// Single-venue clients should use the default behavior. Routing execution providers can
+    /// override this when their client venue identifies the provider rather than
     /// the instrument's exchange venue.
     fn handles_order_venue(&self, venue: Venue) -> bool {
         self.venue() == venue
+    }
+
+    /// Returns whether this client supports targeted order status queries for the instrument.
+    ///
+    /// Defaults to `true`. When `false`, periodic open-order checks skip missing-order retries
+    /// and targeted status queries for orders this client owns on the instrument. The node
+    /// still requests bulk reports.
+    ///
+    /// Overrides must match the instrument scope of [`Self::generate_order_status_report`].
+    fn supports_order_status_query(&self, _instrument_id: InstrumentId) -> bool {
+        true
     }
 
     /// Returns whether a bulk position status report request provides complete coverage for the
@@ -297,6 +322,7 @@ pub trait ExecutionClient {
         for modify in cmd.modifies {
             self.modify_order(modify)?;
         }
+
         Ok(())
     }
 
@@ -473,10 +499,9 @@ pub trait ExecutionClient {
         // Default no-op implementation
     }
 
-    /// Handles an instrument update received via the message bus.
+    /// Applies an explicitly supplied instrument definition to the client's local state.
     ///
-    /// Exec clients that need live instrument updates (e.g. for internal maps)
-    /// can override this to process instruments for their venue.
+    /// Clients with local instrument state subscribe to the message bus for live updates.
     fn on_instrument(&mut self, _instrument: InstrumentAny) {
         // Default no-op
     }
@@ -568,6 +593,7 @@ pub async fn generate_mass_status<C: ExecutionClient + ?Sized>(
         ts_init,
         None,
     );
+
     mass_status.add_order_reports(order_reports);
     mass_status.add_fill_reports(fill_reports);
     mass_status.add_position_reports(position_reports);
@@ -837,6 +863,7 @@ mod tests {
             if self.fail_fill {
                 anyhow::bail!("sentinel fill report failure");
             }
+
             Ok(vec![test_fill_report()])
         }
 
@@ -908,6 +935,7 @@ mod tests {
         let instrument_id = InstrumentId::from("AUD/USD.SIM");
         let order1 = ClientOrderId::from("O-DEFAULT-BATCH-001");
         let order2 = ClientOrderId::from("O-DEFAULT-BATCH-002");
+
         let command = BatchModifyOrders::new(
             TraderId::from("TRADER-001"),
             Some(ClientId::from("TEST")),

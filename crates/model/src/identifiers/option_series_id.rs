@@ -37,7 +37,7 @@ use crate::{
 /// A reference matching `<UNDERLYING>.<VENUE>` uses the four-part representation. Others use
 /// `VENUE:UNDERLYING:UNDERLYING_INSTRUMENT_ID:SETTLEMENT:EXPIRY`.
 /// The reference instrument participates in equality, hashing, and ordering.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(module = "nautilus_trader.model", from_py_object)
@@ -60,7 +60,7 @@ pub struct OptionSeriesId {
 }
 
 /// Error returned when a value is not a valid [`OptionSeriesId`].
-#[derive(Clone, Debug, Error, Eq, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq, Error)]
 pub enum OptionSeriesIdError {
     /// The value does not match the expected format.
     #[error(
@@ -166,6 +166,7 @@ impl OptionSeriesId {
                 value: value.clone(),
                 source: Box::new(source),
             })?;
+
         let expiration_ns =
             UnixNanos::from_str(date_str).map_err(|e| OptionSeriesIdError::InvalidExpiration {
                 value: value.clone(),
@@ -310,7 +311,6 @@ impl FromStr for OptionSeriesId {
             })?;
 
         let (instrument, settlement, expiration) = parse_reference(rest);
-
         let instrument = match instrument {
             Some(instrument) => InstrumentId::from_str(instrument).map_err(|e| {
                 OptionSeriesIdError::InvalidUnderlyingInstrument {
@@ -386,6 +386,7 @@ fn parse_reference(rest: &str) -> (Option<&str>, Option<&str>, Option<&str>) {
         };
 
         extended = Some((Some(reference), Some(settlement), Some(expiration)));
+
         if UnixNanos::from_str(expiration).is_ok() {
             break;
         }
@@ -427,7 +428,7 @@ mod tests {
             Venue::new("DERIBIT"),
             Ustr::from("BTC"),
             Ustr::from("BTC"),
-            UnixNanos::from(1_700_000_000_000_000_000u64),
+            UnixNanos::from(1_700_000_000_000_000_000_u64),
         )
     }
 
@@ -436,7 +437,7 @@ mod tests {
         let venue = Venue::new("DERIBIT");
         let underlying = Ustr::from("BTC");
         let settlement = Ustr::from("BTC");
-        let expiration_ns = UnixNanos::from(1_700_000_000_000_000_000u64);
+        let expiration_ns = UnixNanos::from(1_700_000_000_000_000_000_u64);
 
         let id = OptionSeriesId::new_derived(venue, underlying, settlement, expiration_ns);
 
@@ -476,7 +477,7 @@ mod tests {
         assert_eq!(id.settlement_currency, Ustr::from("BTC"));
         assert_eq!(
             id.expiration_ns,
-            UnixNanos::from(1_700_000_000_000_000_000u64)
+            UnixNanos::from(1_700_000_000_000_000_000_u64)
         );
     }
 
@@ -487,7 +488,7 @@ mod tests {
         assert_eq!(id.underlying, Ustr::from("BTC"));
         assert_eq!(
             id.expiration_ns,
-            UnixNanos::from(1_700_000_000_000_000_000u64)
+            UnixNanos::from(1_700_000_000_000_000_000_u64)
         );
     }
 
@@ -499,7 +500,7 @@ mod tests {
         // Date parses as midnight UTC (1699920000 seconds)
         assert_eq!(
             id.expiration_ns,
-            UnixNanos::from(1_699_920_000_000_000_000u64)
+            UnixNanos::from(1_699_920_000_000_000_000_u64)
         );
     }
 
@@ -571,7 +572,7 @@ mod tests {
             Venue::new("DERIBIT"),
             Ustr::from("ETH"),
             Ustr::from("ETH"),
-            UnixNanos::from(1_700_000_000_000_000_000u64),
+            UnixNanos::from(1_700_000_000_000_000_000_u64),
         );
         assert_ne!(id1, id2);
     }
@@ -583,7 +584,7 @@ mod tests {
             Venue::new("DERIBIT"),
             Ustr::from("ETH"),
             Ustr::from("ETH"),
-            UnixNanos::from(1_700_000_000_000_000_000u64),
+            UnixNanos::from(1_700_000_000_000_000_000_u64),
         );
 
         let mut set = HashSet::new();
@@ -621,7 +622,7 @@ mod tests {
         assert_eq!(id.settlement_currency, Ustr::from("BTC"));
         assert_eq!(
             id.expiration_ns,
-            UnixNanos::from(1_743_120_000_000_000_000u64)
+            UnixNanos::from(1_743_120_000_000_000_000_u64)
         );
     }
 
@@ -679,7 +680,7 @@ mod tests {
         assert_eq!(id.settlement_currency, Ustr::from("USDC"));
         assert_eq!(
             id.expiration_ns,
-            UnixNanos::from(1_673_596_800_000_000_000u64)
+            UnixNanos::from(1_673_596_800_000_000_000_u64)
         );
     }
 
@@ -689,7 +690,7 @@ mod tests {
             "DERIBIT",
             "ETH",
             "USDC",
-            UnixNanos::from(1_700_000_000_000_000_000u64),
+            UnixNanos::from(1_700_000_000_000_000_000_u64),
             None,
         )
         .unwrap();
@@ -699,7 +700,7 @@ mod tests {
         assert_eq!(id.settlement_currency, Ustr::from("USDC"));
         assert_eq!(
             id.expiration_ns,
-            UnixNanos::from(1_700_000_000_000_000_000u64)
+            UnixNanos::from(1_700_000_000_000_000_000_u64)
         );
     }
 
@@ -709,7 +710,7 @@ mod tests {
             "",
             "ETH",
             "USDC",
-            UnixNanos::from(1_700_000_000_000_000_000u64),
+            UnixNanos::from(1_700_000_000_000_000_000_u64),
             None,
         )
         .unwrap_err();
@@ -738,7 +739,7 @@ mod tests {
             "DÉRIBIT",
             "ETH",
             "USDC",
-            UnixNanos::from(1_700_000_000_000_000_000u64),
+            UnixNanos::from(1_700_000_000_000_000_000_u64),
             None,
         )
         .unwrap_err();
@@ -761,7 +762,7 @@ mod tests {
             "DERIBIT",
             "",
             "",
-            UnixNanos::from(1_700_000_000_000_000_000u64),
+            UnixNanos::from(1_700_000_000_000_000_000_u64),
             None,
         )
         .unwrap_err();
@@ -819,9 +820,10 @@ mod tests {
             Venue::from("DERIBIT"),
             Ustr::from("BTC"),
             Ustr::from(settlement),
-            UnixNanos::from(1_700_000_000_123_456_789u64),
+            UnixNanos::from(1_700_000_000_123_456_789_u64),
             instrument,
         );
+
         let display = id.to_string();
         let wire = id.to_wire_string();
         let json = serde_json::to_value(id).unwrap();
@@ -838,7 +840,7 @@ mod tests {
             Venue::from("XCME"),
             Ustr::from("ES"),
             Ustr::from("USD"),
-            UnixNanos::from(17u64),
+            UnixNanos::from(17_u64),
             InstrumentId::from("ESH6.XCME"),
         );
 

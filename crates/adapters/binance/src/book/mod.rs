@@ -28,7 +28,7 @@ pub(crate) mod recovery;
 pub(crate) mod sync;
 
 /// Error from a Binance book snapshot attempt, classified for the shared retry runner.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub(crate) enum BinanceBookError {
     /// A later snapshot attempt can resolve the failure.
     #[error("{0}")]

@@ -254,8 +254,8 @@ pub fn fill_model_any_to_pyobject(py: Python<'_>, model: &FillModelAny) -> PyRes
 
 macro_rules! impl_fill_model_pymethods {
     ($type:ty) => {
-        #[pymethods]
         #[pyo3_stub_gen::derive::gen_stub_pymethods]
+        #[pymethods]
         impl $type {
             #[new]
             #[pyo3(signature = (prob_fill_on_limit=1.0, prob_slippage=0.0, random_seed=None))]
@@ -285,8 +285,8 @@ impl_fill_model_pymethods!(SizeAwareFillModel);
 impl_fill_model_pymethods!(VolumeSensitiveFillModel);
 impl_fill_model_pymethods!(MarketHoursFillModel);
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl CompetitionAwareFillModel {
     /// Fill model that reduces available liquidity by a factor to simulate market competition.
     #[new]
@@ -326,7 +326,7 @@ mod tests {
         orders::builder::OrderTestBuilder,
         types::Quantity,
     };
-    use pyo3::ffi::c_str;
+    use pyo3::{exceptions::PyTypeError, ffi::c_str};
     use rstest::rstest;
 
     use super::*;
@@ -394,6 +394,32 @@ mod tests {
             assert!(!handle.is_limit_filled().unwrap());
             assert!(handle.is_slipped().unwrap());
             assert!(handle.fill_limit_inside_spread().unwrap());
+        });
+    }
+
+    #[rstest]
+    #[case::neither(&[])]
+    #[case::limit_only(&["is_limit_filled"])]
+    #[case::slipped_only(&["is_slipped"])]
+    fn test_python_fill_model_any_rejects_missing_required_methods(#[case] methods: &[&str]) {
+        Python::initialize();
+
+        Python::attach(|py| {
+            let model = py
+                .eval(c_str!("type('CustomFillModel', (), {})()"), None, None)
+                .unwrap();
+            let callback = py.eval(c_str!("lambda self: True"), None, None).unwrap();
+            for method in methods {
+                model.setattr(*method, &callback).unwrap();
+            }
+
+            let error = pyobject_to_fill_model_any(&model).unwrap_err();
+
+            assert!(error.is_instance_of::<PyTypeError>(py));
+            assert_eq!(
+                error.to_string(),
+                "TypeError: Cannot convert CustomFillModel to FillModel"
+            );
         });
     }
 

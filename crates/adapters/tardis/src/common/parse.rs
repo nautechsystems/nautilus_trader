@@ -17,7 +17,10 @@ use anyhow::Context;
 use nautilus_core::{UnixNanos, datetime::NANOSECONDS_IN_MICROSECOND};
 use nautilus_model::{
     data::BarSpecification,
-    enums::{AggressorSide, BarAggregation, BookAction, OptionKind, OrderSide, PriceType},
+    enums::{
+        AggressorSide, BarAggregation, BookAction, ExerciseStyle, OptionKind, OrderSide, PriceType,
+        SettlementType,
+    },
     identifiers::{InstrumentId, Symbol, TradeId},
     types::{PRICE_MAX, PRICE_MIN, Price, fixed::check_fixed_precision},
 };
@@ -311,6 +314,24 @@ pub const fn parse_option_kind(value: TardisOptionType) -> OptionKind {
     match value {
         TardisOptionType::Call => OptionKind::Call,
         TardisOptionType::Put => OptionKind::Put,
+    }
+}
+
+/// Returns the option exercise style and settlement type for the given Tardis `exchange`.
+///
+/// Tardis metadata carries neither attribute, so each value follows the venue's contract
+/// specification. A value is `None` for an exchange with no verified specification, and for
+/// Deribit settlement, which no single settlement type represents.
+#[must_use]
+pub const fn option_terms(
+    exchange: TardisExchange,
+) -> (Option<ExerciseStyle>, Option<SettlementType>) {
+    match exchange {
+        TardisExchange::Deribit => (Some(ExerciseStyle::European), None),
+        TardisExchange::BybitOptions | TardisExchange::OkexOptions => {
+            (Some(ExerciseStyle::European), Some(SettlementType::Cash))
+        }
+        _ => (None, None),
     }
 }
 
@@ -625,8 +646,31 @@ mod tests {
     }
 
     #[rstest]
+    #[case::deribit(TardisExchange::Deribit, Some(ExerciseStyle::European), None)]
+    #[case::bybit_options(
+        TardisExchange::BybitOptions,
+        Some(ExerciseStyle::European),
+        Some(SettlementType::Cash)
+    )]
+    #[case::okex_options(
+        TardisExchange::OkexOptions,
+        Some(ExerciseStyle::European),
+        Some(SettlementType::Cash)
+    )]
+    #[case::binance_options(TardisExchange::BinanceOptions, None, None)]
+    #[case::binance_european_options(TardisExchange::BinanceEuropeanOptions, None, None)]
+    #[case::huobi_dm_options(TardisExchange::HuobiDmOptions, None, None)]
+    fn test_option_terms(
+        #[case] exchange: TardisExchange,
+        #[case] exercise_style: Option<ExerciseStyle>,
+        #[case] settlement_type: Option<SettlementType>,
+    ) {
+        assert_eq!(option_terms(exchange), (exercise_style, settlement_type));
+    }
+
+    #[rstest]
     fn test_parse_timestamp() {
-        let input_timestamp: u64 = 1583020803145000;
+        let input_timestamp: u64 = 1_583_020_803_145_000;
         let expected_nanos: UnixNanos =
             UnixNanos::from(input_timestamp * NANOSECONDS_IN_MICROSECOND);
 
@@ -651,7 +695,7 @@ mod tests {
     #[case("trade_bar_5m", 5, BarAggregation::Minute)]
     #[case("trade_bar_60m", 1, BarAggregation::Hour)]
     #[case("trade_bar_100ticks", 100, BarAggregation::Tick)]
-    #[case("trade_bar_100000vol", 100000, BarAggregation::Volume)]
+    #[case("trade_bar_100000vol", 100_000, BarAggregation::Volume)]
     fn test_parse_bar_spec(
         #[case] value: &str,
         #[case] expected_step: usize,

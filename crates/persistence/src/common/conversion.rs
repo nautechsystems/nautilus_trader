@@ -16,7 +16,7 @@
 use crate::catalog::types::CatalogDataType;
 
 /// Result of converting one Feather file.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FeatherConversionSummary {
     pub data_type: CatalogDataType,
     pub identifier: Option<String>,

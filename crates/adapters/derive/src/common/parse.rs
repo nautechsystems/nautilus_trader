@@ -18,7 +18,10 @@
 use anyhow::Context;
 use nautilus_core::{UnixNanos, datetime::NANOSECONDS_IN_SECOND, params::Params};
 use nautilus_model::{
-    enums::{OptionKind, OrderSide, OrderStatus, OrderType, TimeInForce, TriggerType},
+    enums::{
+        ExerciseStyle, OptionKind, OrderSide, OrderStatus, OrderType, SettlementType, TimeInForce,
+        TriggerType,
+    },
     identifiers::{InstrumentId, Symbol},
     instruments::{CryptoOption, CryptoPerpetual, CurrencyPair, InstrumentAny},
     types::{Currency, Price, Quantity},
@@ -432,6 +435,11 @@ fn parse_option_instrument(
     let quote_currency = Currency::get_or_create_crypto(instrument.quote_currency);
     let settlement_currency = quote_currency;
     let option_kind = parse_option_kind(details.option_type);
+    let (_, index_quote) = details
+        .index
+        .rsplit_once('-')
+        .context("missing quote currency in option_details.index")?;
+    let strike_currency = index_quote.parse()?;
     let strike_price = price_from_decimal(details.strike, "option_details.strike")?;
     let activation_ns =
         timestamp_seconds_to_nanos(instrument.scheduled_activation, "scheduled_activation")?;
@@ -447,6 +455,7 @@ fn parse_option_instrument(
         .raw_symbol(raw_symbol)
         .underlying(underlying)
         .quote_currency(quote_currency)
+        .strike_currency(strike_currency)
         .settlement_currency(settlement_currency)
         .is_inverse(false)
         .option_kind(option_kind)
@@ -461,6 +470,8 @@ fn parse_option_instrument(
         .lot_size(size_increment)
         .max_quantity(max_quantity)
         .info(info)
+        .exercise_style(ExerciseStyle::European)
+        .settlement_type(SettlementType::Cash)
         .ts_event(ts_init)
         .ts_init(ts_init)
         .build()?;
@@ -525,11 +536,13 @@ fn derive_instrument_info(instrument: &DeriveInstrument) -> anyhow::Result<Param
 }
 
 fn price_from_decimal(value: Decimal, field: &str) -> anyhow::Result<Price> {
-    Price::from_decimal(value).with_context(|| format!("invalid Derive {field}"))
+    Price::from_decimal_dp(value, value.scale() as u8)
+        .with_context(|| format!("invalid Derive {field}"))
 }
 
 fn quantity_from_decimal(value: Decimal, field: &str) -> anyhow::Result<Quantity> {
-    Quantity::from_decimal(value).with_context(|| format!("invalid Derive {field}"))
+    Quantity::from_decimal_dp(value, value.scale() as u8)
+        .with_context(|| format!("invalid Derive {field}"))
 }
 
 fn timestamp_seconds_to_nanos(value: i64, field: &str) -> anyhow::Result<UnixNanos> {
@@ -587,7 +600,7 @@ mod tests {
 
     use nautilus_core::{UnixNanos, serialization::ToMsgPack};
     use nautilus_model::{
-        enums::{OptionKind, OrderStatus, OrderType, TriggerType},
+        enums::{ExerciseStyle, OptionKind, OrderStatus, OrderType, SettlementType, TriggerType},
         identifiers::InstrumentId,
         instruments::{Instrument, InstrumentAny},
         types::{Currency, Price, Quantity},
@@ -604,6 +617,7 @@ mod tests {
         #[derive(Serialize)]
         #[serde(transparent)]
         struct NumericParams(Params);
+
         impl ToMsgPack for NumericParams {}
 
         let params = Params::new(
@@ -613,6 +627,7 @@ mod tests {
             ]
             .into(),
         );
+
         let encoded = NumericParams(params).to_msgpack_bytes().unwrap();
 
         assert_eq!(
@@ -804,6 +819,7 @@ mod tests {
     ) {
         let mut instrument: DeriveInstrument = serde_json::from_value(load_json(filename)).unwrap();
         instrument.instrument_name = symbol.into();
+
         let result = std::panic::catch_unwind(|| {
             parse_derive_instrument_any(&instrument, UnixNanos::from(17))
         });
@@ -905,7 +921,10 @@ mod tests {
         assert_eq!(option.quote_currency(), Currency::USDC());
         assert_eq!(option.settlement_currency(), Currency::USDC());
         assert_eq!(option.option_kind(), Some(OptionKind::Call));
+        assert_eq!(option.exercise_style, Some(ExerciseStyle::European));
+        assert_eq!(option.settlement_type, Some(SettlementType::Cash));
         assert_eq!(option.strike_price(), Some(Price::from("3500")));
+        assert_eq!(option.strike_currency(), Some(Currency::USD()));
         assert_eq!(
             option.activation_ns(),
             Some(UnixNanos::from(1_774_598_400_000_000_000)),
@@ -1091,6 +1110,28 @@ mod tests {
 
         assert!(message.contains("price_increment"), "{message}");
         assert!(message.contains("not positive"), "{message}");
+    }
+
+    #[rstest]
+    #[case("tick_size")]
+    #[case("amount_step")]
+    #[case("maximum_amount")]
+    fn test_parse_instrument_rejects_excess_precision(
+        #[case] field: &str,
+        #[values(
+            "perps/instrument_eth.json",
+            "options/instrument_eth.json",
+            "spot/instrument_eth.json"
+        )]
+        filename: &str,
+    ) {
+        let mut response = load_json(filename);
+        response[field] = json!(Decimal::new(1, 28).to_string());
+        let instrument: DeriveInstrument = serde_json::from_value(response).unwrap();
+
+        let error = parse_derive_instrument_any(&instrument, UnixNanos::from(123)).unwrap_err();
+
+        assert_eq!(error.to_string(), format!("invalid Derive {field}"));
     }
 
     #[rstest]

@@ -23,16 +23,16 @@ use sqlx::{
     postgres::{PgHasArrayType, PgTypeInfo},
 };
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct I256Pg(pub I256);
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct U256Pg(pub U256);
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct U160Pg(pub U160);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct U128Pg(pub u128);
 
 macro_rules! impl_pg_numeric {

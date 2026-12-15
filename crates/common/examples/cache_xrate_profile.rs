@@ -61,8 +61,10 @@ fn main() {
         for _ in 0..iterations {
             assert_eq!(steady_lookup(&cache, venue), expected);
         }
+
         samples_ns.push(started.elapsed().as_nanos());
     }
+
     let after_steady = ustr::total_allocated();
     println!(
         "{}",
@@ -83,6 +85,7 @@ fn initialize_currencies() {
     for code in FX_BASES {
         black_box(Currency::from(code));
     }
+
     black_box(Currency::USD());
 }
 
@@ -106,6 +109,7 @@ fn setup(mode: &str, pair_count: usize, steps: u64, venue_count: usize) -> Cache
             }
         }
     }
+
     cache
 }
 
