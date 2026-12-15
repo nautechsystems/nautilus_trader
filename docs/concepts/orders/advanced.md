@@ -284,6 +284,10 @@ conversion, so the order keeps its quantity denomination.
 - When the reduce-only order has no remaining capacity, cancel it and its eligible siblings without
   resizing the siblings. This also covers siblings whose acceptance event is still awaiting delivery.
 - When a sibling exhausts only its own parent allowance, resize it to its filled quantity, then cancel it.
+- When a reduce-only exit fill leaves its working OTO parent without working exits, cancel the
+  parent's remainder. Otherwise its next fill would open a position that no exit covers. Exits that
+  await release, are emulated, or rest on another instrument still count as working. A fill-or-kill
+  parent still fills in full.
 
 ## Constructing contingent orders
 
