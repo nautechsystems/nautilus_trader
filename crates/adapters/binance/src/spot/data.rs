@@ -2421,7 +2421,7 @@ mod tests {
                     Duration::from_secs(DEFAULT_BOOK_SNAPSHOT_TIMEOUT_SECS),
                     async move {
                         let keys = vec![request_key; weight as usize];
-                        client.await_rate_limits(Some(&keys)).await;
+                        client.await_rate_limits(Some(&keys)).await.unwrap();
                         permit.commit();
                     },
                 )

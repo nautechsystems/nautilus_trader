@@ -119,7 +119,7 @@ use crate::{
         ConnectionMode, ControllerLifecycle, ReadSessionFence, ReconnectOutcome,
         ReconnectRequestOutcome,
     },
-    ratelimiter::{RateLimiter, clock::MonotonicClock, quota::Quota},
+    ratelimiter::{BurstCapacityError, RateLimiter, clock::MonotonicClock, quota::Quota},
     retry::{RetryConfig, RetryError, RetryManager},
     transport::{
         BoxedWsTransport, CloseFrame, Message, TransportError, error::retryable_status,
@@ -191,6 +191,15 @@ pub struct WebSocketClientInner {
 struct ConnectionRateLimit {
     limiter: Arc<RateLimiter<Ustr, MonotonicClock>>,
     keys: Arc<[Ustr]>,
+}
+
+impl ConnectionRateLimit {
+    async fn acquire(&self) -> Result<(), TransportError> {
+        self.limiter
+            .await_keys_ready(Some(&self.keys))
+            .await
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e).into())
+    }
 }
 
 #[derive(Default)]
@@ -402,10 +411,7 @@ impl WebSocketClientInner {
             async {
                 await_initial_connect_attempt(&cancellation_token, async {
                     if let Some(rate_limit) = &connection_rate_limit {
-                        rate_limit
-                            .limiter
-                            .await_keys_ready(Some(&rate_limit.keys))
-                            .await;
+                        rate_limit.acquire().await?;
                     }
 
                     // Bound only the dial: the connection rate-limit wait has its own venue timing
@@ -1396,6 +1402,7 @@ impl WebSocketClientInner {
     /// # Errors
     ///
     /// Returns an error if:
+    /// - A connection rate-limit key repeats beyond its burst capacity.
     /// - The reconnection attempt times out.
     /// - The connection to the server fails.
     pub async fn reconnect(&mut self) -> Result<(), TransportError> {
@@ -1453,10 +1460,7 @@ impl WebSocketClientInner {
         }
 
         if let Some(rate_limit) = &self.connection_rate_limit {
-            rate_limit
-                .limiter
-                .await_keys_ready(Some(&rate_limit.keys))
-                .await;
+            rate_limit.acquire().await?;
         }
 
         if ConnectionMode::from_atomic(&self.connection_mode).is_disconnect() {
@@ -1579,6 +1583,35 @@ impl WebSocketClientInner {
             Some(read_task) => !read_task.is_finished() && !self.write_task.is_finished(),
             None => !self.write_task.is_finished(),
         }
+    }
+
+    async fn handle_reconnect_error(&mut self, e: TransportError) {
+        if let TransportError::Io(ref cause) = e
+            && cause
+                .get_ref()
+                .is_some_and(|cause| cause.is::<BurstCapacityError>())
+        {
+            log::warn!("Reconnect rejected: {cause}");
+
+            if ConnectionMode::close_websocket_on_loss(
+                &self.connection_mode,
+                self.state_sink.as_ref(),
+            ) {
+                fail_registered_auth(self.auth_tracker.as_ref(), "WebSocket client closed");
+            }
+
+            self.state_notify.notify_waiters();
+            return;
+        }
+
+        let duration = self.backoff.next_duration();
+        log::warn!(
+            "Reconnect attempt {} failed: {}",
+            self.reconnect_attempt_count,
+            e.redacted_message()
+        );
+
+        _ = wait_backoff(duration, &self.connection_mode, &self.state_notify).await;
     }
 
     fn end_read_session(&mut self) {
@@ -2851,6 +2884,8 @@ impl WebSocketClient {
     /// Set `rate_limiter` to share message quota state across clients. Otherwise, the client
     /// creates one from `default_quota` and `keyed_quotas`. `connection_rate_limiter` gates the
     /// initial connection and reconnects using `connection_rate_keys`.
+    /// If a quota change leaves a connection rate-limit key repeated beyond its burst capacity,
+    /// the client closes on its next automatic reconnect attempt.
     ///
     /// Without `initial_connect_retry_policy` the builder makes exactly one connection attempt.
     /// With one, failures classified as retryable are retried up to its `max_attempts`; see
@@ -2879,6 +2914,7 @@ impl WebSocketClient {
     /// - The configuration is invalid or the connection cannot be established.
     /// - A shared rate limiter is combined with quota configuration.
     /// - The connection rate limiter and its keys are not configured together.
+    /// - A connection rate-limit key repeats beyond its burst capacity.
     #[builder(finish_fn = connect)]
     pub async fn builder(
         config: WebSocketConfig,
@@ -2938,6 +2974,7 @@ impl WebSocketClient {
     /// - The configuration is invalid or the connection cannot be established.
     /// - A shared rate limiter is combined with quota configuration.
     /// - The connection rate limiter and its keys are not configured together.
+    /// - A connection rate-limit key repeats beyond its burst capacity.
     /// - Both `ping_handler` and `epoch_ping_handler` are configured.
     #[builder(
         builder_type = WebSocketClientEpochBuilder,
@@ -3248,7 +3285,9 @@ impl WebSocketClient {
 
         tokio::select! {
             biased;
-            () = self.rate_limiter.await_keys_ready(keys) => Ok(()),
+            result = self.rate_limiter.await_keys_ready(keys) => {
+                result.map_err(|e| SendError::InvalidInput(e.to_string()))
+            }
             () = async {
                 loop {
                     // Enable before the state check: an unpolled Notified is unregistered and misses notifies
@@ -3405,7 +3444,8 @@ impl WebSocketClient {
     ///
     /// # Errors
     ///
-    /// Returns an error if the writer capacity is exhausted, or if the client cannot send.
+    /// Returns an error if a rate-limit key repeats beyond its burst capacity, the writer capacity
+    /// is exhausted, or the client cannot send.
     pub async fn send_text(&self, data: String, keys: Option<&[Ustr]>) -> Result<(), SendError> {
         self.check_not_terminal()?;
 
@@ -3426,6 +3466,7 @@ impl WebSocketClient {
     /// # Errors
     ///
     /// Returns an error if:
+    /// - A rate-limit key repeats beyond its burst capacity.
     /// - The shared control allowance is full.
     /// - The client closes.
     /// - The active wait times out before the write starts.
@@ -3540,7 +3581,8 @@ impl WebSocketClient {
     ///
     /// # Errors
     ///
-    /// Returns an error if the writer capacity is exhausted, or if the client cannot send.
+    /// Returns an error if a rate-limit key repeats beyond its burst capacity, the writer capacity
+    /// is exhausted, or the client cannot send.
     pub async fn send_bytes(&self, data: Vec<u8>, keys: Option<&[Ustr]>) -> Result<(), SendError> {
         self.check_not_terminal()?;
 
@@ -3561,6 +3603,7 @@ impl WebSocketClient {
     /// # Errors
     ///
     /// Returns an error if:
+    /// - A rate-limit key repeats beyond its burst capacity.
     /// - The shared control allowance is full.
     /// - The client closes.
     /// - The active wait times out before the write starts.
@@ -3814,14 +3857,7 @@ impl WebSocketClient {
                             log::debug!("Reconnect aborted");
                         }
                         Some(Err(e)) => {
-                            let duration = inner.backoff.next_duration();
-                            log::warn!(
-                                "Reconnect attempt {} failed: {}",
-                                inner.reconnect_attempt_count,
-                                e.redacted_message()
-                            );
-
-                            _ = wait_backoff(duration, &connection_mode, &state_notify).await;
+                            inner.handle_reconnect_error(e).await;
                         }
                     }
                 }
@@ -6316,7 +6352,8 @@ mod rust_tests {
             None,
             vec![(key, Quota::with_period(Duration::from_secs(1)).unwrap())],
         ));
-        limiter.await_keys_ready(Some(&[key])).await;
+
+        limiter.await_keys_ready(Some(&[key])).await.unwrap();
 
         let rate_limit = ConnectionRateLimit {
             limiter,
@@ -6369,7 +6406,8 @@ mod rust_tests {
             None,
             vec![(key, Quota::with_period(Duration::from_secs(1)).unwrap())],
         ));
-        limiter.await_keys_ready(Some(&[key])).await;
+
+        limiter.await_keys_ready(Some(&[key])).await.unwrap();
 
         let rate_limit = ConnectionRateLimit {
             limiter,
@@ -6401,6 +6439,133 @@ mod rust_tests {
         assert!(
             matches!(error, TransportError::Io(ref error) if error.kind() == std::io::ErrorKind::Interrupted)
         );
+    }
+
+    #[rstest]
+    #[tokio::test(start_paused = true)]
+    async fn initial_connect_rejects_connection_weight_above_burst() {
+        let key = Ustr::from("connection-attempt");
+        let quota = Quota::with_period(Duration::from_secs(1)).unwrap();
+        let limiter = Arc::new(RateLimiter::new_with_quota(None, vec![(key, quota)]));
+        let (handler, _rx) = channel_message_handler();
+
+        let connect = WebSocketClient::builder()
+            .config(reconnect_test_config(1))
+            .message_handler(handler)
+            .connection_rate_limiter(Arc::clone(&limiter))
+            .connection_rate_keys(Arc::from([key; 2]))
+            .initial_connect_retry_policy(initial_connect_retry_policy(5, 30_000))
+            .connect();
+        tokio::pin!(connect);
+
+        let std::task::Poll::Ready(Err(TransportError::Io(error))) =
+            futures_util::poll!(&mut connect)
+        else {
+            panic!("Expected an immediate admission error");
+        };
+
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+        assert_eq!(
+            error.to_string(),
+            "Rate limit reservation weight 2 exceeds burst capacity 1"
+        );
+        assert_eq!(limiter.check_key(&key), Ok(()));
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn reconnect_closes_when_connection_weight_exceeds_updated_burst() {
+        #[cfg(target_os = "linux")]
+        let capture = capture_logs_for(&["nautilus_network::websocket::client"]).await;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (close, close_rx) = oneshot::channel();
+
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut socket = accept_async(stream).await.unwrap();
+            close_rx.await.unwrap();
+            socket.close(None).await.unwrap();
+            listener
+        });
+
+        let key = Ustr::from("connection-attempt");
+        let quota = Quota::with_period(Duration::from_secs(1)).unwrap();
+
+        let limiter = Arc::new(RateLimiter::new_with_quota(
+            Some(quota.allow_burst(std::num::NonZeroU32::new(2).unwrap())),
+            vec![],
+        ));
+
+        let (handler, _rx) = channel_message_handler();
+        let ws_client = WebSocketClient::builder()
+            .config(reconnect_test_config(port))
+            .message_handler(handler)
+            .connection_rate_limiter(Arc::clone(&limiter))
+            .connection_rate_keys(Arc::from([key; 2]))
+            .connect()
+            .await
+            .unwrap();
+
+        limiter.add_quota_for_key(key, quota);
+        close.send(()).unwrap();
+        let listener = server.await.unwrap();
+        wait_until_async(|| async { ws_client.is_closed() }, Duration::from_secs(3)).await;
+
+        assert!(futures_util::poll!(std::pin::pin!(listener.accept())).is_pending());
+        assert_eq!(limiter.check_key(&key), Ok(()));
+        #[cfg(target_os = "linux")]
+        assert!(
+            capture.messages().contains(&(
+                log::Level::Warn,
+                "Reconnect rejected: Rate limit reservation weight 2 exceeds burst capacity 1"
+                    .to_string(),
+            ))
+        );
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn send_rejects_weight_above_burst_before_enqueue() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut socket = accept_async(stream).await.unwrap();
+            socket.next().await.unwrap().unwrap()
+        });
+
+        let quota = Quota::with_period(Duration::from_secs(1)).unwrap();
+        let limiter = Arc::new(RateLimiter::new_with_quota(Some(quota), vec![]));
+        let (handler, _rx) = channel_message_handler();
+        let ws_client = WebSocketClient::builder()
+            .config(reconnect_test_config(port))
+            .message_handler(handler)
+            .rate_limiter(Arc::clone(&limiter))
+            .connect()
+            .await
+            .unwrap();
+        let key = Ustr::from("messages");
+        let keys = [key; 2];
+
+        let send = ws_client.send_text("rejected".to_string(), Some(&keys));
+        tokio::pin!(send);
+        assert!(matches!(
+            futures_util::poll!(&mut send),
+            std::task::Poll::Ready(Err(SendError::InvalidInput(message)))
+                if message == "Rate limit reservation weight 2 exceeds burst capacity 1"
+        ));
+        assert_eq!(limiter.check_key(&key), Ok(()));
+
+        ws_client
+            .send_text("accepted".to_string(), None)
+            .await
+            .unwrap();
+        let message = tokio::time::timeout(Duration::from_secs(3), server)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(message, WsMessage::Text("accepted".into()));
     }
 
     #[cfg(target_os = "linux")]

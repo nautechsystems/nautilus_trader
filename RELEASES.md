@@ -8,6 +8,8 @@ Released on TBD (UTC).
 
 - Removed Hyperliquid `WsDispatchState::buffer_submission_rejection`. Route reports via `dispatch_order_event`
 - Renamed Polymarket `parse_trade_tick` to `parse_trade`
+- Changed `RateLimiter::await_keys_ready` to return `Result`. Handle `BurstCapacityError`
+- Changed `HttpClient::await_rate_limits` to return `Result`. Handle `HttpClientError`
 - Changed Redis account and instrument writes. Allow `MULTI` and `EXEC`. Grant `SET` on currency keys
 - Changed Redis `DatabaseCommand` literals. Set `currencies` to the currency definitions the payload references
 - Changed Redis `DatabaseOperation::Defi` references to `Vec<Currency>`. Pass currency definitions
@@ -17,6 +19,7 @@ Released on TBD (UTC).
 
 ### Fixes
 
+- Fixed HTTP and WebSocket rate-limit waits hanging when a key repeats beyond its burst capacity
 - Fixed R2 publishing to keep the newest complete `develop` build and exclude partial uploads from the wheel index
 - Fixed Python `LiveNode.add_strategy_from_config()` ignoring `oms_type` (#5910), thanks for reporting @Tickwhiz
 - Fixed Redis cache loads failing after an interrupted currency write (#5886), thanks @zhaow-de

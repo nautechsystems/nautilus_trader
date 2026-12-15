@@ -1145,12 +1145,13 @@ mod tests {
         let second = websocket_connection_limiter("wss://connection-test.invalid/v5/private", None);
         assert!(Arc::ptr_eq(&first, &second));
         let key = websocket_connection_key();
-        first.await_keys_ready(Some(&[key])).await;
+        first.await_keys_ready(Some(&[key])).await.unwrap();
 
         let waiting = tokio::spawn(async move {
             second
                 .await_keys_ready(Some(&[websocket_connection_key()]))
-                .await;
+                .await
+                .unwrap();
         });
         tokio::task::yield_now().await;
         assert!(!waiting.is_finished());

@@ -27,7 +27,7 @@ use futures_util::FutureExt;
 use jiff::Timestamp;
 use nautilus_network::{
     dst::{self, time::Instant},
-    http::{HttpClient, parse_retry_after},
+    http::{HttpClient, HttpClientError, parse_retry_after},
     retry::RetryConfig,
 };
 use parking_lot::Mutex;
@@ -140,12 +140,15 @@ impl BinanceHttpBackoff {
         keys: Vec<Ustr>,
         use_orders: bool,
         wait: bool,
-    ) -> Result<(), ()> {
+    ) -> Result<bool, HttpClientError> {
         loop {
-            let remaining = self.remaining(use_orders)?;
+            let Ok(remaining) = self.remaining(use_orders) else {
+                return Ok(false);
+            };
+
             if !remaining.is_zero() {
                 if !wait {
-                    return Err(());
+                    return Ok(false);
                 }
 
                 dst::time::sleep(remaining).await;
@@ -154,17 +157,19 @@ impl BinanceHttpBackoff {
 
             let quota = client.await_rate_limits(Some(&keys));
             if wait {
-                quota.await;
-            } else if quota.now_or_never().is_none() {
-                return Err(());
+                quota.await?;
+            } else {
+                let Some(result) = quota.now_or_never() else {
+                    return Ok(false);
+                };
+
+                result?;
             }
 
-            if self.remaining(use_orders)?.is_zero() {
-                return Ok(());
-            }
-
-            if !wait {
-                return Err(());
+            match self.remaining(use_orders) {
+                Ok(remaining) if remaining.is_zero() => return Ok(true),
+                Ok(_) if wait => {}
+                _ => return Ok(false),
             }
         }
     }
@@ -529,7 +534,8 @@ mod tests {
             .unwrap();
         client
             .await_rate_limits(Some(&[Ustr::from("request")]))
-            .await;
+            .await
+            .unwrap();
         let start = Instant::now();
         let blocked = backoff
             .admit(&client, vec![Ustr::from("request")], false, false)
@@ -540,9 +546,32 @@ mod tests {
             .admit(&client, vec![Ustr::from("request")], false, false)
             .await;
 
-        assert_eq!(blocked, Err(()));
+        assert!(!blocked.unwrap());
         assert_eq!(elapsed, Duration::ZERO);
-        assert_eq!(admitted, Ok(()));
+        assert!(admitted.unwrap());
+    }
+
+    #[rstest]
+    #[case::wait(true)]
+    #[case::no_wait(false)]
+    #[tokio::test(start_paused = true)]
+    async fn test_admit_reports_weight_above_burst(#[case] wait: bool) {
+        let backoff = BinanceHttpBackoff {
+            ip: Arc::default(),
+            orders: None,
+        };
+
+        let quota = Quota::with_period(Duration::from_secs(1)).unwrap();
+        let client = HttpClient::builder().default_quota(quota).build().unwrap();
+        let key = Ustr::from("request");
+
+        let result = backoff
+            .admit(&client, vec![key; 2], false, wait)
+            .now_or_never()
+            .expect("admission should complete on the first poll");
+
+        assert!(matches!(result, Err(HttpClientError::Error(message))
+            if message == "Rate limit reservation weight 2 exceeds burst capacity 1"));
     }
 
     #[tokio::test(start_paused = true)]
@@ -561,7 +590,8 @@ mod tests {
             .unwrap();
         client
             .await_rate_limits(Some(&[Ustr::from("request")]))
-            .await;
+            .await
+            .unwrap();
         let other = backoff.clone();
         let start = Instant::now();
 
@@ -578,7 +608,7 @@ mod tests {
 
         assert!(!waiter.is_finished());
         tokio::time::advance(Duration::from_secs(2)).await;
-        assert_eq!(waiter.await.unwrap(), Ok(()));
+        assert!(waiter.await.unwrap().unwrap());
         assert_eq!(start.elapsed(), Duration::from_secs(3));
     }
 
@@ -605,7 +635,7 @@ mod tests {
 
         tokio::time::advance(Duration::from_secs(8)).await;
 
-        assert_eq!(waiter.await.unwrap(), Ok(()));
+        assert!(waiter.await.unwrap().unwrap());
         assert_eq!(start.elapsed(), Duration::from_secs(11));
     }
 
