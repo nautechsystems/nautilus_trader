@@ -318,6 +318,32 @@ Performance tests help evolve performance-critical components.
 Run tests with [pytest](https://docs.pytest.org), our primary test runner.
 Use parametrized tests and fixtures (e.g., `@pytest.mark.parametrize`) to avoid repetitive code and improve clarity.
 
+## Live callback soak tests
+
+Before releasing runtime changes that affect live callback scheduling, fan-out, or storage, run a soak
+test alongside the [deterministic callback tests](callback_dispatch.md#integration-requirements) and
+[benchmarks](benchmarking.md).
+
+1. Exercise each affected callback route on a live node for several hours. Use market data alone when
+   it covers those routes. For execution callbacks, use scripted events or a sandbox execution client.
+1. Repeat periods of steady traffic, high fan-out, and reduced load. Include nested publications
+   that span multiple [drain passes](callback_dispatch.md#live-running-loops).
+1. Sample [runner metrics](../concepts/live.md#rust-live-runner-metrics) at regular intervals. Record
+   input rates, expected and completed callback deliveries, delivery latency, and resident memory.
+1. After warm-up, compare periods with similar input rates and fan-out. Check whether channel queues
+   drain after bursts and whether latency, memory use, and time per drain stabilize across cycles.
+1. Stop the input and let pending work finish. Verify that completed deliveries match the expected count.
+   Investigate discrepancies or sustained degradation before release.
+
+The runner counts and times only drain passes at the start of a loop iteration that deliver callbacks
+or return a dispatch error. Use `RunnerMetricsDelta` to compare successive snapshots.
+
+- Divide `callback_drain_busy_ns` by `elapsed_ns` for the fraction of the interval spent in those passes.
+- Divide `callback_drain_busy_ns` by `callback_drains` for the mean time per measured pass. A single
+  pass can deliver many callbacks.
+
+Skip each calculation when its denominator is zero.
+
 ## Running tests
 
 CI runs `scripts/ci/check_test_network.py` through `make test-scripts` to flag direct network calls
