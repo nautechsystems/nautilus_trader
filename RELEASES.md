@@ -7,9 +7,11 @@ Released on TBD (UTC).
 ### Breaking Changes
 
 - Removed Hyperliquid `WsDispatchState::buffer_submission_rejection`. Route reports via `dispatch_order_event`
+- Renamed Polymarket `parse_trade_tick` to `parse_trade`
 - Changed Redis account and instrument writes. Allow `MULTI` and `EXEC`. Grant `SET` on currency keys
 - Changed Redis `DatabaseCommand` literals. Set `currencies` to the currency definitions the payload references
 - Changed Redis `DatabaseOperation::Defi` references to `Vec<Currency>`. Pass currency definitions
+- Changed Polymarket `parse_trade` and `determine_trade_id`. Pass a mutable suffix map per trade stream
 
 ### Security
 
@@ -19,6 +21,7 @@ Released on TBD (UTC).
 - Fixed Python `LiveNode.add_strategy_from_config()` ignoring `oms_type` (#5910), thanks for reporting @Tickwhiz
 - Fixed Redis cache loads failing after an interrupted currency write (#5886), thanks @zhaow-de
 - Fixed Hyperliquid partial IOC cancellation and bracket exits after partial entry fills (#5892), thanks @imbolc
+- Fixed Polymarket public trade ID collisions by numbering each occurrence of the same trade hash
 
 ### Internal Improvements
 

@@ -1647,9 +1647,12 @@ count toward this limit.
 
 ### Trade ID derivation
 
-Polymarket does not publish a trade ID on `last_trade_price` market-data events.
-The adapter derives a deterministic `TradeId` from the asset ID, side, price,
-size, and timestamp via the Rust `determine_trade_id` function using FNV-1a.
+Public `last_trade_price` events carry no venue trade ID. The adapter hashes the asset ID, side,
+price, size, and venue timestamp, then appends a zero-based occurrence number for that hash.
+For a repeated hash, the same data client assigns suffixes `-0`, `-1`, and so on, including when
+the venue resends a message. Each data client keeps one counter per observed hash across WebSocket
+reconnects and clears them when it disconnects. Gateways that observe the same occurrences for a
+hash assign the same IDs. Playing back stored ticks preserves their assigned IDs.
 
 Execution fills use the same IDs in REST reconciliation and the user WebSocket, so fills deduplicate
 across sources and replays:

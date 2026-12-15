@@ -46,7 +46,7 @@
 //! runner retries without waiting for that attempt's deadline. Rejected snapshot levels are not
 //! parsed, applied, or emitted as a quote.
 
-use std::sync::Arc;
+use std::{cell::RefCell, sync::Arc};
 
 use ahash::{AHashMap, AHashSet};
 use dashmap::{DashMap, mapref::one::Ref};
@@ -118,7 +118,7 @@ use crate::{
         parse::{
             parse_book_deltas, parse_book_snapshot, parse_price, parse_quote_from_best_bid_ask,
             parse_quote_from_price_change, parse_quote_from_snapshot, parse_timestamp_ms,
-            parse_trade_tick, verify_book_snapshot_hash,
+            parse_trade, verify_book_snapshot_hash,
         },
     },
 };
@@ -145,6 +145,7 @@ pub(super) struct WsMessageContext {
     pub(super) data_sender: EventSender<DataEvent>,
     pub(super) instruments: Arc<AtomicMap<InstrumentId, InstrumentAny>>,
     pub(super) instrument_update_state: Arc<Mutex<InstrumentUpdateState>>,
+    pub(super) trade_id_suffixes: RefCell<AHashMap<u64, u32>>,
     pub(super) gamma_client: PolymarketGammaHttpClient,
     pub(super) clob_client: crate::http::clob::PolymarketClobPublicClient,
     pub(super) filters: Vec<Arc<dyn InstrumentFilter>>,
@@ -818,13 +819,16 @@ fn handle_last_trade_price(trade: &PolymarketTrade, ctx: &WsMessageContext) {
     if ctx.subscriptions.active_trade_subs.contains(&instrument_id) {
         let ts_init = ctx.clock.get_time_ns();
 
-        match parse_trade_tick(
+        let result = parse_trade(
             trade,
             instrument_id,
             meta.price_precision,
             meta.size_precision,
+            &mut ctx.trade_id_suffixes.borrow_mut(),
             ts_init,
-        ) {
+        );
+
+        match result {
             Ok(tick) => {
                 if let Err(e) = ctx
                     .data_sender
@@ -2085,7 +2089,7 @@ mod tests {
         events::{PositionEvent, PositionOpened},
         identifiers::{
             AccountId, ClientId, ClientOrderId, InstrumentId, PositionId, StrategyId, Symbol,
-            TradeId, TraderId,
+            TraderId,
         },
         instruments::stubs::binary_option,
         types::{Currency, Price, Quantity},
@@ -2372,6 +2376,7 @@ mod tests {
             data_sender: data_tx.clone().into(),
             instruments,
             instrument_update_state: subscriptions.instrument_update_state.clone(),
+            trade_id_suffixes: RefCell::default(),
             subscriptions,
             gamma_client,
             clob_client: PolymarketClobPublicClient::new(Some(gamma_base_url.to_owned()), 2)
@@ -2537,6 +2542,7 @@ mod tests {
             data_sender: client.data_sender.clone(),
             instruments: client.instruments.clone(),
             instrument_update_state: client.instrument_update_state.clone(),
+            trade_id_suffixes: RefCell::default(),
             clob_client: client.clob_public_client.clone(),
             gamma_client: client.provider.http_client().clone(),
             filters: client.provider.filters(),
@@ -5947,7 +5953,10 @@ mod tests {
         #[case] subscribed: bool,
         #[case] resolved: bool,
     ) {
-        let (ctx, mut data_rx) = make_ws_ctx();
+        let (mut ctx, mut data_rx) = make_ws_ctx();
+        let ts_init = UnixNanos::from(1_703_875_202_123_456_789);
+        ctx.clock = Box::leak(Box::new(AtomicTime::new(false, ts_init)));
+
         let trade: PolymarketTrade =
             serde_json::from_str(include_str!("../../test_data/ws_last_trade.json")).unwrap();
         let mut instrument = stub_instrument(
@@ -5973,9 +5982,11 @@ mod tests {
                 .insert(trade.market.to_string());
         }
 
-        let before = ctx.clock.get_time_ns();
+        let mut intervening = trade.clone();
+        intervening.timestamp = "1703875202001".to_string();
+        handle_market_message(MarketWsMessage::LastTradePrice(trade.clone()), &ctx);
+        handle_market_message(MarketWsMessage::LastTradePrice(intervening), &ctx);
         handle_market_message(MarketWsMessage::LastTradePrice(trade), &ctx);
-        let after = ctx.clock.get_time_ns();
         let events = std::iter::from_fn(|| data_rx.try_recv().ok()).collect::<Vec<_>>();
 
         if !subscribed || resolved {
@@ -5983,21 +5994,29 @@ mod tests {
             return;
         }
 
-        assert_eq!(events.len(), 1);
+        let expected = [
+            ("9571b9f1372edac4-0", 1_703_875_202_000_000_000),
+            ("9571baf1372edc77-0", 1_703_875_202_001_000_000),
+            ("9571b9f1372edac4-1", 1_703_875_202_000_000_000),
+        ];
 
-        let DataEvent::Data(NautilusData::Trade(tick)) = &events[0] else {
-            panic!("expected trade tick");
-        };
+        assert_eq!(events.len(), expected.len());
 
-        assert_eq!(tick.instrument_id, instrument.id());
-        assert_eq!(tick.price, Price::from("0.5100"));
-        assert_eq!(tick.price.precision, 4);
-        assert_eq!(tick.size, Quantity::from("25.000000"));
-        assert_eq!(tick.size.precision, 6);
-        assert_eq!(tick.aggressor_side, AggressorSide::Buy);
-        assert_eq!(tick.trade_id, TradeId::from("9571b9f1372edac4"));
-        assert_eq!(tick.ts_event, UnixNanos::from(1_703_875_202_000_000_000));
-        assert!(tick.ts_init >= before && tick.ts_init <= after);
+        for (event, (trade_id, ts_event)) in events.iter().zip(expected) {
+            let DataEvent::Data(NautilusData::Trade(tick)) = event else {
+                panic!("expected a trade tick");
+            };
+
+            assert_eq!(tick.instrument_id, instrument.id());
+            assert_eq!(tick.price, Price::from("0.5100"));
+            assert_eq!(tick.price.precision, 4);
+            assert_eq!(tick.size, Quantity::from("25.000000"));
+            assert_eq!(tick.size.precision, 6);
+            assert_eq!(tick.aggressor_side, AggressorSide::Buy);
+            assert_eq!(tick.trade_id.as_str(), trade_id);
+            assert_eq!(tick.ts_event, UnixNanos::from(ts_event));
+            assert_eq!(tick.ts_init, ts_init);
+        }
     }
 
     #[rstest]
@@ -18767,10 +18786,14 @@ mod tests {
             make_price_change(market, asset_id_str, "0.5", "20")
         };
 
+        let subscriptions = ctx.subscriptions.clone();
+        let instruments = ctx.instruments.clone();
+        let data_sender = ctx.data_sender.clone();
+
         // A confirmed CLOB tick updates the cache and publishes under this lock
-        let publication = ctx.subscriptions.book_integrity.lock();
+        let publication = subscriptions.book_integrity.lock();
         std::thread::scope(|scope| {
-            let handler = scope.spawn(|| handle_market_message(message, &ctx));
+            let handler = scope.spawn(move || handle_market_message(message, &ctx));
             std::thread::sleep(StdDuration::from_millis(50));
             assert!(
                 data_rx.try_recv().is_err(),
@@ -18784,8 +18807,8 @@ mod tests {
                 UnixNanos::default(),
             )
             .unwrap();
-            cache_instrument_unchecked(&ctx.instruments, &ctx.subscriptions.token_meta, &fine);
-            ctx.data_sender.send(DataEvent::Data(fine.into())).unwrap();
+            cache_instrument_unchecked(&instruments, &subscriptions.token_meta, &fine);
+            data_sender.send(DataEvent::Data(fine.into())).unwrap();
             drop(publication);
             handler.join().unwrap();
         });

@@ -13,7 +13,7 @@
 //  limitations under the License.
 // -------------------------------------------------------------------------------------------------
 
-use std::time::Duration;
+use std::{cell::RefCell, time::Duration};
 
 use ahash::AHashSet;
 use dashmap::DashMap;
@@ -94,6 +94,7 @@ impl PolymarketDataClient {
             data_sender: self.data_sender.clone(),
             instruments: self.instruments.clone(),
             instrument_update_state: self.instrument_update_state.clone(),
+            trade_id_suffixes: RefCell::default(),
             gamma_client: self.provider.http_client().clone(),
             clob_client: self.clob_public_client.clone(),
             filters: self.provider.filters(),
@@ -629,7 +630,7 @@ mod tests {
         models::fee::{FeeModelAny, MakerTakerFeeModel},
     };
     use nautilus_model::{
-        data::{DataType, QuoteTick},
+        data::{Data as NautilusData, DataType, QuoteTick},
         enums::BookType,
         identifiers::{ClientId, InstrumentId, PositionId, Symbol, TraderId},
         instruments::{Instrument, InstrumentAny, stubs::binary_option},
@@ -656,7 +657,10 @@ mod tests {
             gamma::PolymarketGammaHttpClient,
         },
         resolve::upsert_resolve_watch_entry_from_instrument,
-        websocket::{messages::PolymarketWsMessage, pool::PolymarketMarketConnectionPool},
+        websocket::{
+            messages::{MarketWsMessage, PolymarketTrade, PolymarketWsMessage},
+            pool::{PolymarketMarketConnectionPool, PolymarketMarketPoolHandle},
+        },
     };
 
     #[rstest]
@@ -2249,6 +2253,77 @@ mod tests {
 
         assert!(client.instruments.load().contains_key(&inst.id()));
         assert!(!client.subscriptions.token_meta.contains_key(&token_id));
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn trade_id_suffixes_survive_socket_reconnect_and_reset_on_disconnect() {
+        let mut client = make_client_for_reset_test();
+        let (data_tx, mut data_rx) = tokio::sync::mpsc::unbounded_channel::<DataEvent>();
+        client.data_sender = data_tx.into();
+
+        let trade: PolymarketTrade =
+            serde_json::from_str(include_str!("../../test_data/ws_last_trade.json")).unwrap();
+        let mut instrument = binary_option();
+        instrument.id =
+            InstrumentId::from(format!("{}-{}.POLYMARKET", trade.market, trade.asset_id));
+        instrument.raw_symbol = Symbol::from(trade.asset_id.as_str());
+        instrument.expiration_ns = UnixNanos::from(u64::MAX);
+        let instrument_id = instrument.id;
+        cache_instrument_unchecked(
+            &client.instruments,
+            &client.subscriptions.token_meta,
+            &InstrumentAny::BinaryOption(instrument),
+        );
+        client.subscriptions.active_trade_subs.insert(instrument_id);
+        client.subscriptions.active_delta_subs.insert(instrument_id);
+        client.subscriptions.order_books.insert(
+            instrument_id,
+            OrderBook::new(instrument_id, BookType::L2_MBP),
+        );
+        let (ws_tx, _ws_rx) = tokio::sync::mpsc::unbounded_channel();
+        client.subscriptions.ws_client =
+            PolymarketMarketPoolHandle::test_single_shard(ws_tx, &[trade.asset_id.as_str()]);
+        let message =
+            || PolymarketWsMessage::Market(MarketWsMessage::LastTradePrice(trade.clone()));
+
+        let recv_trade_id = async |rx: &mut tokio::sync::mpsc::UnboundedReceiver<DataEvent>| {
+            let event = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+                .await
+                .expect("trade event timeout");
+
+            let Some(DataEvent::Data(NautilusData::Trade(tick))) = event else {
+                panic!("expected a trade tick");
+            };
+
+            tick.trade_id
+        };
+
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        client.register_message_handler(rx).unwrap();
+        tx.send(message()).unwrap();
+        let first = recv_trade_id(&mut data_rx).await;
+
+        tx.send(PolymarketWsMessage::Reconnected { shard_id: Some(0) })
+            .unwrap();
+        tx.send(message()).unwrap();
+        let after_reconnect = recv_trade_id(&mut data_rx).await;
+        let book_gated = client.subscriptions.book_sync.book_gated(instrument_id);
+
+        client.disconnect_client().await.unwrap();
+        client.tasks.start_generation().unwrap();
+        client.cancellation_token = client.tasks.cancellation_token();
+
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        client.register_message_handler(rx).unwrap();
+        tx.send(message()).unwrap();
+        let after_disconnect = recv_trade_id(&mut data_rx).await;
+        client.disconnect_client().await.unwrap();
+
+        assert_eq!(first.as_str(), "9571b9f1372edac4-0");
+        assert_eq!(after_reconnect.as_str(), "9571b9f1372edac4-1");
+        assert_eq!(after_disconnect, first);
+        assert!(book_gated);
     }
 
     // Matches EXPIRED_ENGINE_SWEEP_INTERVAL in crates/adapters/sandbox/src/execution.rs.
