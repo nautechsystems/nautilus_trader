@@ -20,6 +20,7 @@ Released on TBD (UTC).
 ### Fixes
 
 - Fixed HTTP and WebSocket rate-limit waits hanging when a key repeats beyond its burst capacity
+- Fixed TLS socket frames getting stuck under backpressure during sends and reconnect replay
 - Fixed R2 publishing to keep the newest complete `develop` build and exclude partial uploads from the wheel index
 - Fixed Python `LiveNode.add_strategy_from_config()` ignoring `oms_type` (#5910), thanks for reporting @Tickwhiz
 - Fixed Redis cache loads failing after an interrupted currency write (#5886), thanks @zhaow-de
