@@ -33,6 +33,7 @@ Released on TBD (UTC).
 - Fixed Binance Spot OCO list-status decoding after the SBE schema `3:6` rollout
 - Fixed `DeltaNeutralVol` strike selection, option entry pricing, and inverse hedge sizing
 - Fixed Hyperliquid partial IOC cancellation and bracket exits after partial entry fills (#5892), thanks @imbolc
+- Fixed rejected OKX reduce-only stop and touched orders in net mode (#5932), thanks for reporting @luka7110-sketch
 - Fixed Polymarket public trade ID collisions by numbering each occurrence of the same trade hash
 - Fixed Polymarket NEX taker fills failing on 32-byte hex trade IDs (#5918), thanks for reporting @Welith
 
