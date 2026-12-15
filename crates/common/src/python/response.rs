@@ -47,15 +47,17 @@ use ustr::Ustr;
 use crate::{
     actor::{
         BarWarmupBuffer, DataActor, DataActorNative, ResponseScope, callbacks_queued,
-        data_actor::{handle_released_bars, queue_released_bars},
+        data_actor::queue_released_bars,
         indicators::Indicators,
-        registry::{ActorEntry, DetachedCallback, try_get_actor_unchecked},
+        registry::{
+            ActorEntry, DetachedCallback, actor_lifecycle_generation, try_get_actor_unchecked,
+        },
     },
     component::ComponentAccessError,
     messages::data::{DataResponse, DataResponseEnvelope},
     msgbus::TypedHandler,
     python::{
-        delivery::{HookOwner, call_current_hook, queue},
+        delivery::{DataDelivery, HookOwner, call_current_hook, queue},
         logging::format_exception,
     },
 };
@@ -193,17 +195,27 @@ where
                 );
             }
 
-            let current = try_get_actor_unchecked::<T>(&actor_id)
-                .is_some_and(|actor| actor.core().complete_request(envelope, &scope));
+            let mut overflow = None;
+            let current = try_get_actor_unchecked::<T>(&actor_id).is_some_and(|actor| {
+                let core = actor.core();
+                overflow = core.bar_warmup().failure_after_history(envelope);
+                core.complete_request(overflow.as_ref().unwrap_or(envelope), &scope)
+            });
 
             if current {
+                let envelope = overflow.as_ref().unwrap_or(envelope);
+                let wrapper = if overflow.is_some() {
+                    PyDataResponse::new(envelope.clone())
+                } else {
+                    wrapper
+                };
                 dispatch_completion(py, instance.as_ref(), wrapper, None);
                 dispatch_callback::<T>(actor_id, &scope, envelope, callback.as_ref());
-                if let Some(mut actor) = try_get_actor_unchecked::<T>(&actor_id) {
-                    handle_released_bars(&mut *actor);
-                }
             }
 
+            if scope.is_outermost() {
+                replay_released_bars::<T>(actor_id);
+            }
             scope.leave();
             drain_groups::<T>(py, actor_id, instance.as_ref(), &scope);
         });
@@ -234,7 +246,7 @@ fn drain_groups<T>(
     instance: Option<&Py<PyAny>>,
     origin: &ResponseScope,
 ) where
-    T: DataActor + DataActorNative + Debug + 'static,
+    T: DataActor + HookOwner + Debug + 'static,
 {
     loop {
         let prepared = read_actor::<T, _>(actor_id, |actor| {
@@ -258,6 +270,11 @@ fn drain_groups<T>(
         let wrapper = PyDataResponse::new(envelope.clone());
         dispatch_completion(py, instance, wrapper, None);
         dispatch_callback::<T>(actor_id, &scope, &envelope, callback.as_ref());
+        drop(callback);
+
+        if !callbacks_queued() && scope.is_outermost() {
+            replay_released_bars::<T>(actor_id);
+        }
     }
 }
 
@@ -479,9 +496,44 @@ where
     let failure = core.bar_warmup().failure(envelope);
     let envelope = failure.as_ref().unwrap_or(envelope);
     let scope = core.begin_response(envelope.correlation_id())?;
-    update_indicators(core.indicators(), core.bar_warmup(), envelope);
-    let instance = upgrade_instance(actor.instance().as_deref(), actor_id);
+    let updates = updates_indicators(envelope)
+        .then(|| (core.indicators().clone(), core.bar_warmup().clone()));
+    let instance = actor.instance();
+    drop(actor);
+
+    if let Some((indicators, warmup)) = updates {
+        update_indicators(&indicators, &warmup, envelope);
+    }
+    let instance = upgrade_instance(instance.as_deref(), actor_id);
     Some((scope, instance, failure))
+}
+
+fn replay_released_bars<T: DataActor + HookOwner + Debug + 'static>(actor_id: Ustr) {
+    let Some(actor) = ActorEntry::<T>::find(&actor_id) else {
+        return;
+    };
+
+    while let Ok(Some((bar, current, _replay))) =
+        actor.read(|actor| actor.core().bar_warmup().next_released())
+    {
+        let generation = actor_lifecycle_generation(&actor_id);
+        let is_current = || {
+            current && generation.is_some() && actor_lifecycle_generation(&actor_id) == generation
+        };
+        let mut delivery = DataDelivery::new(&bar).expect("bars have a data delivery");
+        while let Ok(Some(invocation)) =
+            actor.step(|actor| delivery.prepare(actor, is_current(), |_, _| false))
+        {
+            delivery.invoke(invocation, is_current);
+        }
+    }
+}
+
+fn updates_indicators(envelope: &DataResponseEnvelope) -> bool {
+    matches!(
+        envelope.response(),
+        Some(DataResponse::Quotes(_) | DataResponse::Trades(_) | DataResponse::Bars(_))
+    )
 }
 
 fn update_indicators(
@@ -605,14 +657,7 @@ where
                     self.instance = actor.instance();
                     self.stage = ResponseStage::Payload;
 
-                    if matches!(
-                        self.envelope.response(),
-                        Some(
-                            DataResponse::Quotes(_)
-                                | DataResponse::Trades(_)
-                                | DataResponse::Bars(_)
-                        )
-                    ) {
+                    if updates_indicators(&self.envelope) {
                         let indicators = Box::new(core.indicators().clone());
                         let warmup = core.bar_warmup().clone();
                         return Some(ResponseInvocation::Indicators(indicators, warmup));
@@ -628,6 +673,9 @@ where
                     }
                 }
                 ResponseStage::Completion => {
+                    if let Some(failure) = core.bar_warmup().failure(&self.envelope) {
+                        self.envelope = failure;
+                    }
                     let scope = self.scope.as_ref()?;
                     if core.complete_request(&self.envelope, scope) {
                         queue_released_bars(&*actor);
@@ -724,6 +772,9 @@ where
                 let wrapper = self
                     .wrapper
                     .take()
+                    .filter(|wrapper| {
+                        wrapper.envelope.failure_reason() == self.envelope.failure_reason()
+                    })
                     .unwrap_or_else(|| PyDataResponse::new(self.envelope.clone()));
                 dispatch_completion(py, instance.as_ref(), wrapper, Some(&request_current));
             }

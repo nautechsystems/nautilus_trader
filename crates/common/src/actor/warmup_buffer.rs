@@ -15,7 +15,11 @@
 
 //! Live bars an actor holds back while its `update_subscriptions` bar requests are pending.
 
-use std::{cell::RefCell, collections::VecDeque, rc::Rc};
+use std::{
+    cell::RefCell,
+    collections::VecDeque,
+    rc::{Rc, Weak},
+};
 
 use ahash::AHashMap;
 use nautilus_core::{UUID4, UnixNanos};
@@ -31,17 +35,41 @@ const WARMUP_HELD_CAPACITY: usize = 10_000;
 /// of an evicted bar is delivered.
 const WARMUP_HISTORY_CAPACITY: usize = 10_000;
 
-/// A released bar queued for replay to the actor that held it.
-///
-/// The replay delivers the bar only while it is the next bar to replay, so dropping the held bars
-/// of its bar type cancels it.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct ReleasedBar {
-    pub(crate) bar: Bar,
-    id: u64,
+#[derive(Clone, Debug)]
+pub(crate) struct BarReplay(Rc<ReplayRange>);
+
+impl Payload for BarReplay {
+    fn heap_bytes(&self) -> usize {
+        size_of::<ReplayRange>() + 2 * size_of::<usize>()
+    }
 }
 
-impl Payload for ReleasedBar {}
+#[derive(Debug)]
+struct ReplayRange {
+    state: Weak<RefCell<WarmupState>>,
+    first: u64,
+    last: u64,
+}
+
+impl Drop for ReplayRange {
+    fn drop(&mut self) {
+        let Some(state) = self.state.upgrade() else {
+            return;
+        };
+        let mut state = state.borrow_mut();
+
+        // A cleared callback queue can abandon a release before it has replayed
+        if state
+            .released
+            .front()
+            .is_some_and(|bar| bar.id <= self.last)
+        {
+            state
+                .released
+                .retain(|bar| !(self.first..=self.last).contains(&bar.id));
+        }
+    }
+}
 
 /// Holds an actor's live time bars while its `update_subscriptions` bar requests are pending.
 ///
@@ -60,21 +88,21 @@ struct WarmupState {
     holds: AHashMap<BarType, Hold>,
     held: Vec<HeldBar>,
     released: VecDeque<Released>,
-    // Released bars up to this ID have a queued replay
+    replaying: Option<BarType>,
+    // Release IDs assigned to queued replay end at this ID
     replayed_through: u64,
     next_id: u64,
     lifecycle: u64,
     // The failure of each pending request whose hold filled
     failed: AHashMap<UUID4, String>,
-    // The request whose history the actor is applying
-    history: Option<UUID4>,
+    history: Vec<UUID4>,
 }
 
 #[derive(Debug)]
 struct Hold {
     requests: Vec<UUID4>,
     held_count: usize,
-    counted: FifoCacheMap<UnixNanos, u32, WARMUP_HISTORY_CAPACITY>,
+    counted: Option<FifoCacheMap<UnixNanos, u32, WARMUP_HISTORY_CAPACITY>>,
 }
 
 #[derive(Debug)]
@@ -88,10 +116,29 @@ struct HeldBar {
 struct Released {
     bar: Bar,
     lifecycle: u64,
+    publication: u64,
     id: u64,
 }
 
 impl BarWarmupBuffer {
+    pub(super) fn check_open(&self, bar_types: &[BarType]) -> anyhow::Result<()> {
+        if !dispatch::queued() {
+            let state = self.0.borrow();
+            for bar_type in bar_types {
+                if state
+                    .holds
+                    .get(bar_type)
+                    .is_some_and(|hold| hold.held_count == WARMUP_HELD_CAPACITY)
+                {
+                    anyhow::bail!(
+                        "Warmup hold for {bar_type} reached {WARMUP_HELD_CAPACITY} live bars"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Starts holding the live bars of each of `bar_types` for `request_id`.
     ///
     /// Joining a full hold, whose failure waits for a queued drain, fails `request_id` too.
@@ -103,7 +150,7 @@ impl BarWarmupBuffer {
             let hold = state.holds.entry(bar_type).or_insert_with(|| Hold {
                 requests: Vec::new(),
                 held_count: 0,
-                counted: FifoCacheMap::new(),
+                counted: None,
             });
             hold.requests.push(request_id);
 
@@ -125,24 +172,40 @@ impl BarWarmupBuffer {
     /// a hold fails the requests holding it through their response handlers, so the actor learns
     /// the warmup failed before the held bars are released. Under queued delivery that failure
     /// waits for a drain, and the full hold drops the bars that arrive before it.
-    pub(super) fn hold(&self, bar: &Bar) -> bool {
+    pub(super) fn hold(&self, bar: &Bar, is_subscribed: impl FnOnce() -> bool) -> bool {
         let bar_type = bar.bar_type;
         let failed = {
             let mut state = self.0.borrow_mut();
             let state = &mut *state;
             let Some(hold) = state.holds.get_mut(&bar_type) else {
-                let replaying = state
-                    .released
-                    .iter()
-                    .rev()
-                    .take_while(|released| released.id > state.replayed_through)
-                    .any(|released| released.bar.bar_type == bar_type);
+                let replaying = state.replaying == Some(bar_type)
+                    || state
+                        .released
+                        .iter()
+                        .rev()
+                        .take_while(|released| released.id > state.replayed_through)
+                        .any(|released| released.bar.bar_type == bar_type);
 
-                if replaying {
-                    state.release(*bar, state.lifecycle);
+                if replaying && is_subscribed() {
+                    let publication = dispatch::publication().unwrap_or(u64::MAX);
+                    let index = state.released.iter().position(|released| {
+                        released.id > state.replayed_through
+                            && released.bar.bar_type == bar_type
+                            && released.publication > publication
+                    });
+                    let released = state.release(*bar, state.lifecycle, publication);
+                    if let Some(index) = index {
+                        state.released.insert(index, released);
+                    } else {
+                        state.released.push_back(released);
+                    }
                 }
                 return replaying;
             };
+
+            if !is_subscribed() {
+                return true;
+            }
 
             if hold.held_count == WARMUP_HELD_CAPACITY {
                 log::warn!("Dropped live bar {bar}, the warmup hold for {bar_type} is full");
@@ -184,18 +247,46 @@ impl BarWarmupBuffer {
             return None;
         }
 
-        let request_id = response.correlation_id();
+        self.overflow_response(response.correlation_id())
+    }
+
+    pub(super) fn defers_failure(&self, request_id: &UUID4) -> bool {
+        !dispatch::queued() && {
+            let state = self.0.borrow();
+            state.history.contains(request_id) && state.failed.contains_key(request_id)
+        }
+    }
+
+    pub(crate) fn failure_after_history(
+        &self,
+        response: &DataResponseEnvelope,
+    ) -> Option<DataResponseEnvelope> {
+        if self.defers_failure(response.correlation_id()) {
+            return None;
+        }
+
+        if response.completed() || dispatch::queued() {
+            return self.failure(response);
+        }
+
+        // A synchronous partial response can finish its active history step before it fails
+        let failure = self.overflow_response(response.correlation_id())?;
+        let handler = msgbus::get_message_bus()
+            .borrow_mut()
+            .take_response_handler(response.correlation_id());
+        drop(handler);
+        Some(failure)
+    }
+
+    fn overflow_response(&self, request_id: &UUID4) -> Option<DataResponseEnvelope> {
         let reason = self.0.borrow().failed.get(request_id)?.clone();
         Some(DataResponseEnvelope::terminal(*request_id, Some(reason)))
     }
 
-    /// Applies the history of `request_id` until the returned scope ends.
+    /// Applies history for `request_id` until the returned scope ends.
     pub(crate) fn history(&self, request_id: UUID4) -> HistoryScope {
-        let previous = self.0.borrow_mut().history.replace(request_id);
-        HistoryScope {
-            buffer: self.clone(),
-            previous,
-        }
+        self.0.borrow_mut().history.push(request_id);
+        HistoryScope(self.clone())
     }
 
     /// Updates `indicators` with the history `bars` in order, and counts each bar that reached
@@ -214,17 +305,18 @@ impl BarWarmupBuffer {
 
             let mut state = self.0.borrow_mut();
             let WarmupState { holds, history, .. } = &mut *state;
-            let Some(hold) = history.and_then(|request_id| {
+            let Some(hold) = history.last().and_then(|request_id| {
                 holds
                     .get_mut(&bar.bar_type)
-                    .filter(|hold| hold.requests.contains(&request_id))
+                    .filter(|hold| hold.requests.contains(request_id))
             }) else {
                 continue;
             };
 
-            match hold.counted.get_mut(&bar.ts_event) {
+            let counted = hold.counted.get_or_insert_with(FifoCacheMap::new);
+            match counted.get_mut(&bar.ts_event) {
                 Some(count) => *count += 1,
-                None => hold.counted.insert(bar.ts_event, 1),
+                None => counted.insert(bar.ts_event, 1),
             }
         }
 
@@ -261,50 +353,75 @@ impl BarWarmupBuffer {
                 continue;
             };
 
-            match hold.counted.get_mut(&held.bar.ts_event) {
+            let count = hold
+                .counted
+                .as_mut()
+                .and_then(|counted| counted.get_mut(&held.bar.ts_event));
+
+            match count {
                 Some(count) if *count > 0 => *count -= 1,
-                _ => state.release(held.bar, held.lifecycle),
+                _ => {
+                    let released = state.release(held.bar, held.lifecycle, held.publication);
+                    state.released.push_back(released);
+                }
             }
         }
     }
 
-    /// Returns a replay for each released bar that has none queued, in release order.
-    pub(crate) fn queue_replays(&self) -> Vec<ReleasedBar> {
+    // One queue slot covers the release, with each bar counting against the drain budget
+    pub(crate) fn queue_replay(&self) -> Option<BarReplay> {
         let mut state = self.0.borrow_mut();
-        let replays = state
-            .released
-            .iter()
-            .filter(|released| released.id > state.replayed_through)
-            .map(|released| ReleasedBar {
-                bar: released.bar,
-                id: released.id,
-            })
-            .collect();
+        if state.next_id == state.replayed_through {
+            return None;
+        }
+
+        let first = state.replayed_through + 1;
         state.replayed_through = state.next_id;
-        replays
+        Some(BarReplay(Rc::new(ReplayRange {
+            state: Rc::downgrade(&self.0),
+            first,
+            last: state.replayed_through,
+        })))
     }
 
-    /// Takes the bar of `replay` when it is the next bar to replay, and returns whether it
-    /// arrived after the actor's last lifecycle transition.
-    pub(crate) fn take_replay(&self, replay: &ReleasedBar) -> Option<bool> {
+    pub(crate) fn take_replay(&self, replay: &BarReplay) -> Option<(Bar, bool)> {
         let mut state = self.0.borrow_mut();
-        let released = state.released.front().filter(|r| r.id == replay.id)?;
-        let current = released.lifecycle == state.lifecycle;
+        let bar = state
+            .released
+            .front()
+            .filter(|bar| (replay.0.first..=replay.0.last).contains(&bar.id))?;
+        let next = (bar.bar, bar.lifecycle == state.lifecycle);
         state.released.pop_front();
-        Some(current)
+
+        if state
+            .released
+            .front()
+            .is_some_and(|bar| bar.id <= replay.0.last)
+        {
+            dispatch::repeat_current();
+        }
+
+        Some(next)
     }
 
     /// Returns the next released bar that has no replay queued, and whether it arrived after the
     /// actor's last lifecycle transition.
-    pub(crate) fn next_released(&self) -> Option<(Bar, bool)> {
+    pub(crate) fn next_released(&self) -> Option<(Bar, bool, ReplayScope)> {
         let mut state = self.0.borrow_mut();
         let released = state
             .released
             .front()
             .filter(|released| released.id > state.replayed_through)?;
-        let next = (released.bar, released.lifecycle == state.lifecycle);
+        let (bar, current) = (released.bar, released.lifecycle == state.lifecycle);
         state.released.pop_front();
-        Some(next)
+        state.replaying = Some(bar.bar_type);
+        Some((
+            bar,
+            current,
+            ReplayScope {
+                buffer: self.clone(),
+            },
+        ))
     }
 
     /// Drops the bars held or awaiting replay for `bar_type`, and keeps holding.
@@ -348,6 +465,9 @@ impl BarWarmupBuffer {
         );
 
         for request_id in requests {
+            if !dispatch::queued() && self.0.borrow().history.contains(&request_id) {
+                continue;
+            }
             msgbus::send_response_envelope(&DataResponseEnvelope::terminal(
                 request_id,
                 Some(reason.clone()),
@@ -357,25 +477,33 @@ impl BarWarmupBuffer {
 }
 
 impl WarmupState {
-    fn release(&mut self, bar: Bar, lifecycle: u64) {
+    fn release(&mut self, bar: Bar, lifecycle: u64, publication: u64) -> Released {
         self.next_id += 1;
-        self.released.push_back(Released {
+        Released {
             bar,
             lifecycle,
+            publication,
             id: self.next_id,
-        });
+        }
     }
 }
 
-/// Restores the request whose history the actor applied before, when it ends.
-#[derive(Debug)]
-pub(crate) struct HistoryScope {
+pub(crate) struct ReplayScope {
     buffer: BarWarmupBuffer,
-    previous: Option<UUID4>,
 }
+
+impl Drop for ReplayScope {
+    fn drop(&mut self) {
+        self.buffer.0.borrow_mut().replaying = None;
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct HistoryScope(BarWarmupBuffer);
 
 impl Drop for HistoryScope {
     fn drop(&mut self) {
-        self.buffer.0.borrow_mut().history = self.previous;
+        let BarWarmupBuffer(state) = &self.0;
+        state.borrow_mut().history.pop();
     }
 }

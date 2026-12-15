@@ -53,7 +53,7 @@ pub(crate) use requests::ResponseScope;
 #[doc(hidden)]
 pub use storage::Payload as CallbackPayload;
 #[cfg(feature = "python")]
-pub(crate) use warmup_buffer::{BarWarmupBuffer, ReleasedBar};
+pub(crate) use warmup_buffer::{BarReplay, BarWarmupBuffer};
 
 pub use crate::component::Component;
 

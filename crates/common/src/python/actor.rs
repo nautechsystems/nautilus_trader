@@ -9654,6 +9654,9 @@ class OwnerIndicator:
     const BAR_WARMUP_CODE: &std::ffi::CStr = c_str!(
         r#"
 MINUTE = 60_000_000_000
+AFTER_HISTORY = []
+AFTER_INDICATOR = []
+AFTER_LIVE = []
 AFTER_RESPONSE = []
 
 class BarWarmupActor:
@@ -9667,8 +9670,12 @@ class BarWarmupActor:
         pass
     def on_bar(self, bar):
         self.events.append(("live", bar.ts_event // MINUTE))
+        for hook in AFTER_LIVE:
+            hook()
     def on_historical_bars(self, bars):
         self.events.append(("history", [bar.ts_event // MINUTE for bar in bars]))
+        for hook in AFTER_HISTORY:
+            hook()
     def on_data_response(self, response):
         self.events.append(("response", response.completed, response.failure_reason))
         for hook in AFTER_RESPONSE:
@@ -9680,6 +9687,8 @@ class BarWarmupIndicator:
         self.events = events
     def handle_bar(self, bar):
         self.events.append(("indicator", bar.ts_event // MINUTE))
+        for hook in AFTER_INDICATOR:
+            hook(bar)
 
 class FailOnceIndicator:
     initialized = True
@@ -9693,6 +9702,24 @@ class FailOnceIndicator:
 
 def unsubscribe_on_response(actor, bar_type):
     AFTER_RESPONSE.append(lambda: actor.unsubscribe_bars(bar_type))
+
+def install_restart(actor):
+    def restart(bar):
+        if bar.ts_event // MINUTE == 4:
+            actor.stop()
+            actor.resume()
+
+    AFTER_INDICATOR.append(restart)
+
+def install_retry(actor, bar_type, events):
+    def retry():
+        AFTER_RESPONSE.clear()
+        try:
+            actor.request_bars(bar_type, params={"update_subscriptions": True})
+        except ValueError as error:
+            events.append(("retry", str(error)))
+
+    AFTER_RESPONSE.append(retry)
 
 def released(first, last):
     return [(kind, minute) for minute in range(first, last + 1) for kind in ("indicator", "live")]
@@ -9953,7 +9980,15 @@ def released(first, last):
     }
 
     #[rstest]
-    fn test_python_update_subscriptions_bar_hold_filling_behind_queued_success_reports_failure(
+    #[case::before_history(true, None, true)]
+    #[case::during_queued_history(true, Some("AFTER_HISTORY"), true)]
+    #[case::during_synchronous_history(false, Some("AFTER_HISTORY"), true)]
+    #[case::during_synchronous_partial_history(false, Some("AFTER_HISTORY"), false)]
+    #[case::during_synchronous_partial_indicator(false, Some("AFTER_INDICATOR"), false)]
+    fn test_python_update_subscriptions_bar_overflow_while_final_response_is_pending(
+        #[case] queued: bool,
+        #[case] publish_from: Option<&str>,
+        #[case] terminal: bool,
         clock: Rc<RefCell<VirtualClock>>,
         cache: Rc<RefCell<Cache>>,
         trader_id: TraderId,
@@ -9967,39 +10002,109 @@ def released(first, last):
             let (actor, module, events) =
                 start_python_bar_warmup(py, clock, cache, trader_id, bar_type);
             let root = request_python_warmup_bars(py, &actor, bar_type);
+            let historical_minute = u64::from(publish_from == Some("AFTER_INDICATOR"));
             let response = DataResponse::Bars(BarsResponse::new(
                 root,
                 ClientId::new("HISTORY"),
                 bar_type,
-                vec![python_warmup_bar(bar_type, 0)],
+                vec![python_warmup_bar(bar_type, historical_minute)],
                 None,
                 None,
                 UnixNanos::from(47),
                 None,
             ));
             let topic = get_bars_topic(bar_type);
-            let queued_delivery = QueuedCallbackScope::enter();
+            let queued_delivery = queued.then(QueuedCallbackScope::enter);
 
-            msgbus::send_response_envelope(&DataResponseEnvelope::new(response, true, None));
-            for minute in 1..=HOLD_LIMIT {
+            let during_history = publish_from.is_some();
+            if let Some(publish_from) = publish_from {
+                let publish = PyCFunction::new_closure(py, None, None, move |args, _| {
+                    if let Ok(bar) = args.get_item(0)
+                        && bar.getattr("ts_event")?.extract::<u64>()? / 60_000_000_000
+                            != historical_minute
+                    {
+                        return PyResult::Ok(());
+                    }
+
+                    for minute in HOLD_LIMIT..=HOLD_LIMIT + 1 {
+                        msgbus::publish_bar(topic, &python_warmup_bar(bar_type, minute));
+                    }
+                    PyResult::Ok(())
+                })
+                .unwrap();
+                module
+                    .getattr(publish_from)
+                    .unwrap()
+                    .call_method1("append", (publish,))
+                    .unwrap();
+            } else {
+                msgbus::send_response_envelope(&DataResponseEnvelope::new(
+                    response.clone(),
+                    true,
+                    None,
+                ));
+            }
+
+            let last = if during_history {
+                HOLD_LIMIT - 1
+            } else {
+                HOLD_LIMIT
+            };
+
+            for minute in 1..=last {
                 msgbus::publish_bar(topic, &python_warmup_bar(bar_type, minute));
+            }
+
+            if during_history {
+                msgbus::send_response_envelope(&DataResponseEnvelope::new(
+                    response, terminal, None,
+                ));
             }
             let pending = drain_callbacks(8 * HOLD_LIMIT as usize);
             drop(queued_delivery);
 
-            let first = events.get_item(0).unwrap();
+            let response_index = if during_history {
+                assert_eq!(
+                    events
+                        .get_item(pyo3::types::PySlice::new(py, 0, 2, 1))
+                        .unwrap()
+                        .repr()
+                        .unwrap()
+                        .to_string(),
+                    format!(
+                        "[('indicator', {historical_minute}), ('history', [{historical_minute}])]"
+                    )
+                );
+                2
+            } else {
+                0
+            };
+            let completion = events.get_item(response_index).unwrap();
+            let last = if !terminal && publish_from == Some("AFTER_HISTORY") {
+                HOLD_LIMIT + 1
+            } else {
+                HOLD_LIMIT
+            };
             let released = module
                 .getattr("released")
                 .unwrap()
-                .call1((1, HOLD_LIMIT))
+                .call1((historical_minute + 1, last))
                 .unwrap();
             let rest = events
-                .get_item(pyo3::types::PySlice::new(py, 1, isize::MAX, 1))
+                .get_item(pyo3::types::PySlice::new(
+                    py,
+                    response_index + 1,
+                    isize::MAX,
+                    1,
+                ))
                 .unwrap();
             assert_eq!(pending, Ok(false));
-            assert_eq!(first.get_item(0).unwrap().to_string(), "response");
-            assert!(first.get_item(1).unwrap().extract::<bool>().unwrap());
-            assert!(!first.get_item(2).unwrap().is_none());
+            assert_eq!(completion.get_item(0).unwrap().to_string(), "response");
+            assert!(completion.get_item(1).unwrap().extract::<bool>().unwrap());
+            assert_eq!(
+                completion.get_item(2).unwrap().to_string(),
+                format!("Warmup hold for {bar_type} reached {HOLD_LIMIT} live bars")
+            );
             assert!(rest.eq(released).unwrap());
         });
     }
@@ -10111,6 +10216,259 @@ def released(first, last):
                  ('response', True, None), ('indicator', 2), ('live', 2), ('indicator', 3), \
                  ('live', 3)]"
             );
+        });
+    }
+    #[rstest]
+    fn test_python_update_subscriptions_bar_synchronous_replay_allows_lifecycle_calls(
+        clock: Rc<RefCell<VirtualClock>>,
+        cache: Rc<RefCell<Cache>>,
+        trader_id: TraderId,
+        bar_type: BarType,
+    ) {
+        Python::initialize();
+        Python::attach(|py| {
+            let (actor, module, events) =
+                start_python_bar_warmup(py, clock, cache, trader_id, bar_type);
+            let stop = actor.bind(py).getattr("stop").unwrap();
+            module
+                .getattr("AFTER_LIVE")
+                .unwrap()
+                .call_method1("append", (stop,))
+                .unwrap();
+            let request_id = request_python_warmup_bars(py, &actor, bar_type);
+            let topic = get_bars_topic(bar_type);
+
+            for minute in [4, 5] {
+                msgbus::publish_bar(topic, &python_warmup_bar(bar_type, minute));
+            }
+            msgbus::send_response_envelope(&DataResponseEnvelope::terminal(request_id, None));
+
+            assert_eq!(
+                events.repr().unwrap().to_string(),
+                "[('response', True, None), ('indicator', 4), ('live', 4), ('indicator', 5)]"
+            );
+        });
+    }
+    #[rstest]
+    #[case::publishes_next(
+        false,
+        "[('response', True, None), ('indicator', 4), ('live', 4), ('indicator', 5), ('live', 5)]"
+    )]
+    #[case::restarts(true, "[('response', True, None), ('indicator', 4)]")]
+    fn test_python_update_subscriptions_bar_last_synchronous_replay(
+        #[case] restarts: bool,
+        #[case] expected: &str,
+        clock: Rc<RefCell<VirtualClock>>,
+        cache: Rc<RefCell<Cache>>,
+        trader_id: TraderId,
+        bar_type: BarType,
+    ) {
+        Python::initialize();
+        Python::attach(|py| {
+            let (actor, module, events) =
+                start_python_bar_warmup(py, clock, cache, trader_id, bar_type);
+            let request_id = request_python_warmup_bars(py, &actor, bar_type);
+            let topic = get_bars_topic(bar_type);
+
+            if restarts {
+                module
+                    .getattr("install_restart")
+                    .unwrap()
+                    .call1((actor.bind(py),))
+                    .unwrap();
+            } else {
+                let publish = PyCFunction::new_closure(py, None, None, move |args, _| {
+                    let bar = args.get_item(0)?;
+                    let minute = bar.getattr("ts_event")?.extract::<u64>()? / 60_000_000_000;
+                    if minute == 4 {
+                        msgbus::publish_bar(topic, &python_warmup_bar(bar_type, 5));
+                    }
+                    PyResult::Ok(())
+                })
+                .unwrap();
+                module
+                    .getattr("AFTER_INDICATOR")
+                    .unwrap()
+                    .call_method1("append", (publish,))
+                    .unwrap();
+            }
+
+            msgbus::publish_bar(topic, &python_warmup_bar(bar_type, 4));
+            msgbus::send_response_envelope(&DataResponseEnvelope::terminal(request_id, None));
+
+            assert_eq!(events.repr().unwrap().to_string(), expected);
+        });
+    }
+
+    #[rstest]
+    fn test_python_update_subscriptions_bar_replays_after_synchronous_join_callback(
+        clock: Rc<RefCell<VirtualClock>>,
+        cache: Rc<RefCell<Cache>>,
+        trader_id: TraderId,
+        bar_type: BarType,
+    ) {
+        Python::initialize();
+        Python::attach(|py| {
+            let (actor, _module, events) =
+                start_python_bar_warmup(py, clock, cache, trader_id, bar_type);
+            let child = request_python_warmup_bars(py, &actor, bar_type);
+            msgbus::send_response_envelope(&DataResponseEnvelope::terminal(child, None));
+            let request = request_python_warmup_bars(py, &actor, bar_type);
+            msgbus::publish_bar(get_bars_topic(bar_type), &python_warmup_bar(bar_type, 4));
+            let callback = PyCFunction::new_closure(py, None, None, move |_, _| {
+                msgbus::send_response_envelope(&DataResponseEnvelope::terminal(request, None));
+            })
+            .unwrap();
+            let kwargs = PyDict::new(py);
+            kwargs.set_item("callback", callback).unwrap();
+
+            actor
+                .bind(py)
+                .call_method("request_join", (vec![child.to_string()],), Some(&kwargs))
+                .unwrap();
+
+            assert_eq!(
+                events.repr().unwrap().to_string(),
+                "[('response', True, None), ('response', True, None), ('response', True, None), ('indicator', 4), ('live', 4)]"
+            );
+        });
+    }
+    #[rstest]
+    fn test_python_update_subscriptions_bar_synchronous_request_rejects_full_hold(
+        clock: Rc<RefCell<VirtualClock>>,
+        cache: Rc<RefCell<Cache>>,
+        trader_id: TraderId,
+        bar_type: BarType,
+    ) {
+        const HOLD_LIMIT: u64 = 10_000;
+
+        Python::initialize();
+        Python::attach(|py| {
+            let (actor, module, events) =
+                start_python_bar_warmup(py, clock, cache, trader_id, bar_type);
+            request_python_warmup_bars(py, &actor, bar_type);
+            request_python_warmup_bars(py, &actor, bar_type);
+            module
+                .getattr("install_retry")
+                .unwrap()
+                .call1((actor.bind(py), bar_type, &events))
+                .unwrap();
+            let topic = get_bars_topic(bar_type);
+
+            for minute in 1..=HOLD_LIMIT {
+                msgbus::publish_bar(topic, &python_warmup_bar(bar_type, minute));
+            }
+
+            let reason = format!("Warmup hold for {bar_type} reached {HOLD_LIMIT} live bars");
+            let first = events
+                .get_item(pyo3::types::PySlice::new(py, 0, 3, 1))
+                .unwrap();
+            assert_eq!(
+                first.repr().unwrap().to_string(),
+                format!(
+                    "[('response', True, '{reason}'), ('retry', '{reason}'), ('response', True, '{reason}')]"
+                )
+            );
+            let rest = events
+                .get_item(pyo3::types::PySlice::new(py, 3, isize::MAX, 1))
+                .unwrap();
+            let expected = module
+                .getattr("released")
+                .unwrap()
+                .call1((1, HOLD_LIMIT))
+                .unwrap();
+            assert!(rest.eq(expected).unwrap());
+        });
+    }
+    #[rstest]
+    #[case::late_partial(false)]
+    #[case::in_flight_final(true)]
+    fn test_python_update_subscriptions_bar_overflow_waits_for_outer_history(
+        #[case] same_request: bool,
+        clock: Rc<RefCell<VirtualClock>>,
+        cache: Rc<RefCell<Cache>>,
+        trader_id: TraderId,
+        bar_type: BarType,
+    ) {
+        const HOLD_LIMIT: u64 = 10_000;
+
+        Python::initialize();
+        Python::attach(|py| {
+            let (actor, module, events) =
+                start_python_bar_warmup(py, clock, cache, trader_id, bar_type);
+            let outer = request_python_warmup_bars(py, &actor, bar_type);
+            let nested = if same_request {
+                outer
+            } else {
+                request_python_warmup_bars(py, &actor, bar_type)
+            };
+            let topic = get_bars_topic(bar_type);
+            let history = move |request_id, minute, completed| {
+                let response = DataResponse::Bars(BarsResponse::new(
+                    request_id,
+                    ClientId::new("HISTORY"),
+                    bar_type,
+                    vec![python_warmup_bar(bar_type, minute)],
+                    None,
+                    None,
+                    UnixNanos::default(),
+                    None,
+                ));
+                DataResponseEnvelope::new(response, completed, None)
+            };
+            let publish = PyCFunction::new_closure(py, None, None, move |args, _| {
+                let bar = args.get_item(0)?;
+                match bar.getattr("ts_event")?.extract::<u64>()? / 60_000_000_000 {
+                    0 => {
+                        msgbus::publish_bar(topic, &python_warmup_bar(bar_type, HOLD_LIMIT));
+                        msgbus::send_response_envelope(&history(outer, 3, false));
+                    }
+                    1 => msgbus::send_response_envelope(&history(nested, 0, true)),
+                    _ => {}
+                }
+                PyResult::Ok(())
+            })
+            .unwrap();
+            module
+                .getattr("AFTER_INDICATOR")
+                .unwrap()
+                .call_method1("append", (publish,))
+                .unwrap();
+
+            for minute in 1..HOLD_LIMIT {
+                msgbus::publish_bar(topic, &python_warmup_bar(bar_type, minute));
+            }
+            msgbus::send_response_envelope(&history(outer, 1, false));
+
+            let reason = format!("Warmup hold for {bar_type} reached {HOLD_LIMIT} live bars");
+            let (history_len, expected_history) = if same_request {
+                (
+                    5,
+                    format!(
+                        "[('indicator', 1), ('indicator', 0), ('history', [0]), ('history', [1]), ('response', True, '{reason}')]"
+                    ),
+                )
+            } else {
+                (
+                    6,
+                    format!(
+                        "[('indicator', 1), ('indicator', 0), ('history', [0]), ('response', True, '{reason}'), ('history', [1]), ('response', True, '{reason}')]"
+                    ),
+                )
+            };
+            let history_events = events
+                .get_item(pyo3::types::PySlice::new(py, 0, history_len, 1))
+                .unwrap();
+            assert_eq!(history_events.repr().unwrap().to_string(), expected_history);
+            let rest = events
+                .get_item(pyo3::types::PySlice::new(py, history_len, isize::MAX, 1))
+                .unwrap();
+            let expected = module
+                .getattr("released")
+                .unwrap()
+                .call1((2, HOLD_LIMIT))
+                .unwrap();
+            assert!(rest.eq(expected).unwrap());
         });
     }
 }

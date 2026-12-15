@@ -183,6 +183,7 @@ pub(super) fn reserve<T: 'static>(heap_bytes: usize) -> Option<Admission<T>> {
                     chain: Some(chain),
                     accounting,
                     state: RefCell::new(SlotState::Reserved),
+                    repeat: Cell::new(false),
                     bytes,
                 })
             };
@@ -314,6 +315,8 @@ fn drain_pending(budget: usize, start: impl FnOnce()) -> Result<DrainResult, Dis
 
         let _chain = ChainScope::enter(Some(slot.chain().clone()));
         let pending = std::mem::replace(&mut *slot.state.borrow_mut(), SlotState::Reserved);
+        let mut retire = true;
+
         match pending {
             SlotState::Reserved => {
                 status = DrainStatus::Reserved;
@@ -333,8 +336,13 @@ fn drain_pending(budget: usize, start: impl FnOnce()) -> Result<DrainResult, Dis
                     break;
                 }
 
-                // Callback-local guards end before the owned capture is destroyed
-                drop(delivery);
+                if slot.repeat.replace(false) {
+                    *slot.state.borrow_mut() = SlotState::Ready(delivery);
+                    retire = false;
+                } else {
+                    // Callback-local guards end before the owned capture is destroyed
+                    drop(delivery);
+                }
                 delivered += 1;
                 slot.chain().delivered.set(slot.chain().delivered.get() + 1);
             }
@@ -342,8 +350,11 @@ fn drain_pending(budget: usize, start: impl FnOnce()) -> Result<DrainResult, Dis
 
         processed += 1;
         drop(slot);
-        let removed = DISPATCH.with_borrow_mut(Dispatcher::retire);
-        drop(removed);
+
+        if retire {
+            let removed = DISPATCH.with_borrow_mut(Dispatcher::retire);
+            drop(removed);
+        }
     }
 
     DISPATCH.with_borrow_mut(|state| {
@@ -358,6 +369,16 @@ fn drain_pending(budget: usize, start: impl FnOnce()) -> Result<DrainResult, Dis
             delivered,
         })
     })
+}
+
+// Keeps the running callback at the head of the queue for another budgeted delivery
+pub(super) fn repeat_current() {
+    DISPATCH.with_borrow(|state| {
+        debug_assert!(state.draining);
+        let (_, slot) = state.pending.front().expect("callback is running");
+        debug_assert!(matches!(*slot.state.borrow(), SlotState::Reserved));
+        slot.repeat.set(true);
+    });
 }
 
 pub(super) fn record_failure(error: DispatchError) {
@@ -475,6 +496,7 @@ struct Slot {
     chain: Option<Rc<Chain>>,
     accounting: Rc<Accounting>,
     state: RefCell<SlotState>,
+    repeat: Cell<bool>,
     bytes: usize,
 }
 

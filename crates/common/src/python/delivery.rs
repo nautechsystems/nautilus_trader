@@ -43,7 +43,7 @@ use ustr::Ustr;
 
 use crate::{
     actor::{
-        Actor, CallbackPayload, DataActorNative, ReleasedBar,
+        Actor, BarReplay, CallbackPayload, DataActorNative,
         data_actor::{DataActorCore, log_error, log_not_running, log_received},
         indicators::SharedActorIndicator,
         registry::{DetachedCallback, actor_exists, reserve_actor_detached},
@@ -93,9 +93,9 @@ where
 /// under checked access and [`invoke`](Self::invoke) after releasing it.
 #[derive(Debug)]
 pub struct DataDelivery {
-    event: DataEvent,
+    event: Option<DataEvent>,
     stage: DataStage,
-    replay: Option<ReleasedBar>,
+    replay: Option<BarReplay>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -110,10 +110,11 @@ impl DataDelivery {
     /// Copies `payload` for delivery, or returns `None` when its type has no data hook.
     #[must_use]
     pub fn new<E: CallbackPayload>(payload: &E) -> Option<Self> {
-        let replay = (payload as &dyn Any).downcast_ref::<ReleasedBar>().copied();
-        let event = match replay {
-            Some(replay) => DataEvent::Bar(replay.bar),
-            None => DataEvent::new(payload)?,
+        let replay = (payload as &dyn Any).downcast_ref::<BarReplay>().cloned();
+        let event = if replay.is_none() {
+            Some(DataEvent::new(payload)?)
+        } else {
+            None
         };
 
         Some(Self {
@@ -140,20 +141,42 @@ impl DataDelivery {
         current: bool,
         maintain: impl FnOnce(&mut T, &DataEvent) -> bool,
     ) -> Option<DataInvocation> {
-        if self.stage == DataStage::Indicators {
-            self.stage = DataStage::Hook;
+        let mut replay_current = true;
 
-            // A held bar replays only while it is the next to replay, and reaches the hook only if
-            // it arrived after the component's last lifecycle transition
-            if let Some(replay) = self.replay.take() {
-                match component.core().bar_warmup().take_replay(&replay) {
-                    Some(true) => {}
-                    Some(false) => self.stage = DataStage::Complete,
-                    None => return None,
-                }
-            }
-            log_received(&self.event.payload());
-            let indicators = self.event.indicators(component.core());
+        if self.event.is_none() {
+            let (bar, current) = component
+                .core()
+                .bar_warmup()
+                .take_replay(self.replay.as_ref()?)?;
+            self.event = Some(DataEvent::Bar(bar));
+            self.stage = DataStage::Indicators;
+            replay_current = current;
+        }
+
+        let invocation = self.prepare_event(component, current, replay_current, maintain);
+        if invocation.is_none() && self.replay.is_some() {
+            self.event = None;
+        }
+        invocation
+    }
+
+    fn prepare_event<T: HookOwner>(
+        &mut self,
+        component: &mut T,
+        current: bool,
+        replay_current: bool,
+        maintain: impl FnOnce(&mut T, &DataEvent) -> bool,
+    ) -> Option<DataInvocation> {
+        let event = self.event.as_ref()?;
+
+        if self.stage == DataStage::Indicators {
+            self.stage = if replay_current {
+                DataStage::Hook
+            } else {
+                DataStage::Complete
+            };
+            log_received(&event.payload());
+            let indicators = event.indicators(component.core());
             if !indicators.is_empty() {
                 return Some(DataInvocation::Indicators(indicators));
             }
@@ -167,16 +190,16 @@ impl DataDelivery {
         self.stage = DataStage::Complete;
 
         if !current || !component.core().is_running() {
-            log_not_running(&self.event.payload());
+            log_not_running(&event.payload());
             return None;
         }
 
-        if !maintained && maintain(component, &self.event) {
+        if !maintained && maintain(component, event) {
             self.stage = DataStage::Maintained;
             return Some(DataInvocation::Recheck);
         }
 
-        let call = component.hook(self.event.hook())?;
+        let call = component.hook(event.hook())?;
         Some(DataInvocation::Hook(call))
     }
 
@@ -184,13 +207,18 @@ impl DataDelivery {
     ///
     /// An indicator failure completes the delivery without the hook.
     pub fn invoke(&mut self, invocation: DataInvocation, is_current: impl Fn() -> bool) {
+        let event = self
+            .event
+            .as_ref()
+            .expect("invocation has a prepared event");
+
         match invocation {
             DataInvocation::Indicators(indicators) => {
                 // Staying attached releases each indicator result and error before the next step
                 let updated = Python::attach(|_| {
                     let result = indicators
                         .iter()
-                        .try_for_each(|indicator| self.event.update_indicator(indicator));
+                        .try_for_each(|indicator| event.update_indicator(indicator));
                     result.map_err(|e| log_error(&e)).is_ok()
                 });
 
@@ -203,7 +231,7 @@ impl DataDelivery {
                 let name = call.name();
                 call.call(
                     is_current,
-                    |py| self.event.to_pyobject(py),
+                    |py| event.to_pyobject(py),
                     |e| log_error(&failure(name, &e)),
                 );
             }

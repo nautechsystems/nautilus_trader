@@ -55,7 +55,7 @@ use super::{
         ActorEntry, actor_exists, advance_lifecycle, reserve_actor, try_get_actor_unchecked,
     },
     storage::Payload,
-    warmup_buffer::{BarWarmupBuffer, ReleasedBar},
+    warmup_buffer::{BarReplay, BarWarmupBuffer},
 };
 #[cfg(feature = "defi")]
 use crate::defi;
@@ -1348,6 +1348,10 @@ pub trait DataActor {
             }
         }
 
+        // Historical hooks can publish enough live bars to fill the hold
+        let failure = self.core().bar_warmup.failure_after_history(envelope);
+        let envelope = failure.as_ref().unwrap_or(envelope);
+
         // Replays queue ahead of anything the completion hook publishes
         if self.core().complete_request(envelope, &scope) {
             queue_released_bars(self);
@@ -1357,7 +1361,9 @@ pub trait DataActor {
             }
         }
 
-        handle_released_bars(self);
+        if scope.is_outermost() {
+            handle_released_bars(self);
+        }
 
         drop(scope);
         self.drain_request_groups();
@@ -2004,8 +2010,17 @@ pub trait DataActor {
     {
         let actor_id = self.core().actor_id().inner();
         let warmup = self.core().bar_warmup.clone();
-        let handler = TypedHandler::from(move |bar: &Bar| {
-            if !warmup.hold(bar) {
+        let handler_id = Ustr::from(&UUID4::new().to_string());
+        let handler = TypedHandler::from_with_id(handler_id, move |bar: &Bar| {
+            let is_subscribed = || {
+                let topic = get_bars_topic(bar.bar_type.standard());
+                get_message_bus()
+                    .borrow()
+                    .router_bars
+                    .is_subscribed_id(topic.into(), handler_id)
+            };
+
+            if !warmup.hold(bar, is_subscribed) {
                 deliver_actor(actor_id, bar, "bar", Self::handle_bar);
             }
         });
@@ -6880,6 +6895,15 @@ impl DataActorCore {
             params,
         });
 
+        if !held_bar_types.is_empty()
+            && let Some(client_id) = client_id
+            && self.cache_ref().is_external_data_client(&client_id)
+        {
+            anyhow::bail!(
+                "Bar warmup requires historical data, external client {client_id} only streams live data"
+            );
+        }
+        self.bar_warmup.check_open(&held_bar_types)?;
         self.register_request_handler(command.request_id(), handler)?;
         self.bar_warmup.open(request_id, held_bar_types);
 
@@ -6968,6 +6992,9 @@ impl DataActorCore {
     }
 
     pub(crate) fn begin_response(&self, request_id: &UUID4) -> Option<ResponseScope> {
+        if self.bar_warmup.defers_failure(request_id) {
+            return None;
+        }
         self.requests.borrow().begin(request_id)
     }
 
@@ -6981,6 +7008,10 @@ impl DataActorCore {
         response: &DataResponseEnvelope,
         scope: &ResponseScope,
     ) -> bool {
+        if response.completed() && self.bar_warmup.defers_failure(response.correlation_id()) {
+            return false;
+        }
+
         if !self.requests.borrow_mut().complete(response, scope) {
             return false;
         }
@@ -7155,8 +7186,8 @@ where
     T::queue(actor_id, event, handler)
 }
 
-/// Queues a replay of each bar the completed `update_subscriptions` requests of `actor`
-/// released, under queued delivery, so each bar is a callback of its own.
+/// Queues the bars released by completed `update_subscriptions` requests under queued delivery.
+/// Each replayed bar counts as one callback delivery.
 ///
 /// Synchronous delivery replays them in [`handle_released_bars`].
 pub(crate) fn queue_released_bars<T>(actor: &T)
@@ -7168,17 +7199,17 @@ where
     }
     let actor_id = actor.core().actor_id().inner();
 
-    for replay in actor.core().bar_warmup.queue_replays() {
+    if let Some(replay) = actor.core().bar_warmup.queue_replay() {
         T::queue(actor_id, &replay, handle_released_bar::<T>);
     }
 }
 
 // Delivers a replayed bar while it is still the next bar to replay
-fn handle_released_bar<T>(actor: &mut T, replay: &ReleasedBar)
+fn handle_released_bar<T>(actor: &mut T, replay: &BarReplay)
 where
     T: DataActor + DataActorNative + Component + ?Sized,
 {
-    let Some(current) = actor.core().bar_warmup.take_replay(replay) else {
+    let Some((bar, current)) = actor.core().bar_warmup.take_replay(replay) else {
         return;
     };
 
@@ -7186,7 +7217,7 @@ where
     if !current {
         actor.core_mut().stale_delivery = true;
     }
-    actor.handle_bar(&replay.bar);
+    actor.handle_bar(&bar);
 }
 
 /// Delivers to `actor` the live bars its completed `update_subscriptions` requests released
@@ -7198,7 +7229,7 @@ pub(crate) fn handle_released_bars<T>(actor: &mut T)
 where
     T: DataActor + DataActorNative + Component + ?Sized,
 {
-    while let Some((bar, current)) = actor.core().bar_warmup.next_released() {
+    while let Some((bar, current, _replay)) = actor.core().bar_warmup.next_released() {
         actor.core_mut().stale_delivery = !current;
         StaleDelivery(&mut *actor).0.handle_bar(&bar);
     }
