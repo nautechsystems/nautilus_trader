@@ -13,25 +13,12 @@
 //  limitations under the License.
 // -------------------------------------------------------------------------------------------------
 
-//! Example demonstrating the delta-neutral volatility strategy on Derive options.
+//! Observes ETH options and the ETH perpetual on Derive testnet.
 //!
-//! This runs the `DeltaNeutralVol` strategy which:
-//! 1. Discovers ETH option instruments from the cache.
-//! 2. Selects OTM call and put strikes for a short strangle.
-//! 3. Subscribes to option greeks and hedge instrument quotes.
-//! 4. Delta-hedges with the ETH perpetual on a periodic timer.
-//!
-//! Edit the constants below to change the environment, option family, hedge
-//! instrument, target deltas, and hedging behavior. Entry is disabled by
-//! default (`ENTER_STRANGLE`).
-//!
-//! Run with: `cargo run --example derive-delta-neutral --package nautilus-derive --features examples`
-//!
-//! Required credential environment variables (testnet variants used when
-//! `DERIVE_ENVIRONMENT` is `DeriveEnvironment::Testnet`):
-//! - `DERIVE_WALLET_ADDRESS` / `DERIVE_TESTNET_WALLET_ADDRESS`
-//! - `DERIVE_SESSION_PRIVATE_KEY` / `DERIVE_TESTNET_SESSION_PRIVATE_KEY`
-//! - `DERIVE_SUBACCOUNT_ID` / `DERIVE_TESTNET_SUBACCOUNT_ID`
+//! Run with `cargo run -p nautilus-derive --example derive-delta-neutral --features examples`.
+//! Set `EXECUTE_ORDERS` to enable reconciliation and trading with a dedicated account.
+//! Existing positions can trigger hedge orders even with `ENTER_STRANGLE` disabled.
+//! Stopping the node leaves positions open.
 
 use nautilus_common::enums::Environment;
 use nautilus_derive::{
@@ -54,6 +41,7 @@ const NODE_NAME: &str = "DERIVE-DELTA-NEUTRAL-001";
 const OPTION_FAMILY: &str = "ETH";
 const HEDGE_INSTRUMENT_ID: &str = "ETH-PERP.DERIVE";
 
+const EXECUTE_ORDERS: bool = false;
 const ENTER_STRANGLE: bool = false;
 const HEDGE_ENABLED: bool = true;
 const REHEDGE_DELTA_THRESHOLD: f64 = 0.5;
@@ -62,7 +50,6 @@ const REHEDGE_INTERVAL_SECS: u64 = 30;
 const TARGET_CALL_DELTA: f64 = 0.20;
 const TARGET_PUT_DELTA: f64 = -0.20;
 const CONTRACTS: u64 = 1;
-const ENTRY_IV_OFFSET: f64 = 0.0;
 const ENTRY_PREMIUM_OFFSET_TICKS: i32 = 1;
 const EXPIRY_FILTER: Option<&str> = None;
 
@@ -71,12 +58,13 @@ const MARKET_ORDER_SLIPPAGE_BPS: u32 = 50;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    dotenvy::dotenv().ok();
+    if EXECUTE_ORDERS {
+        dotenvy::dotenv().ok();
+    }
 
     let environment = Environment::Live;
     let derive_environment = DERIVE_ENVIRONMENT;
     let trader_id = TraderId::from(TRADER_ID);
-    let account_id = AccountId::from(ACCOUNT_ID);
     let client_id = *DERIVE_CLIENT_ID;
     let option_family = OPTION_FAMILY.to_string();
     let hedge_instrument_id = InstrumentId::from(HEDGE_INSTRUMENT_ID);
@@ -94,16 +82,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         ..Default::default()
     };
 
-    let exec_config = DeriveExecutionClientConfig {
-        account_id,
-        environment: derive_environment,
-        max_fee_per_contract: Some(Decimal::from_str_exact(MAX_FEE_PER_CONTRACT)?),
-        market_order_slippage_bps: MARKET_ORDER_SLIPPAGE_BPS,
-        ..Default::default()
-    };
-
     let data_factory = DeriveDataClientFactory::new();
-    let exec_factory = DeriveExecutionClientFactory::new();
 
     let mut strategy_config = DeltaNeutralVolConfig::builder()
         .option_family(option_family)
@@ -114,8 +93,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .contracts(CONTRACTS)
         .rehedge_delta_threshold(rehedge_delta_threshold)
         .rehedge_interval_secs(REHEDGE_INTERVAL_SECS)
-        .enter_strangle(ENTER_STRANGLE)
-        .entry_iv_offset(ENTRY_IV_OFFSET)
+        .enter_strangle(EXECUTE_ORDERS && ENTER_STRANGLE)
         .entry_premium_offset_ticks(ENTRY_PREMIUM_OFFSET_TICKS)
         .build();
 
@@ -125,14 +103,28 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let strategy = DeltaNeutralVol::new(strategy_config);
 
-    let mut node = LiveNode::builder(trader_id, environment)?
+    let mut builder = LiveNode::builder(trader_id, environment)?
         .with_name(NODE_NAME.to_string())
         .add_data_client(None, Box::new(data_factory), Box::new(data_config))?
-        .add_exec_client(None, Box::new(exec_factory), Box::new(exec_config))?
-        .with_reconciliation(true)
-        .with_delay_post_stop_secs(5)
-        .build()?;
+        .with_reconciliation(EXECUTE_ORDERS)
+        .with_delay_post_stop_secs(5);
 
+    if EXECUTE_ORDERS {
+        let account_id = AccountId::from(ACCOUNT_ID);
+
+        let exec_config = DeriveExecutionClientConfig {
+            account_id,
+            environment: derive_environment,
+            max_fee_per_contract: Some(Decimal::from_str_exact(MAX_FEE_PER_CONTRACT)?),
+            market_order_slippage_bps: MARKET_ORDER_SLIPPAGE_BPS,
+            ..Default::default()
+        };
+
+        let exec_factory = DeriveExecutionClientFactory::new();
+        builder = builder.add_exec_client(None, Box::new(exec_factory), Box::new(exec_config))?;
+    }
+
+    let mut node = builder.build()?;
     node.add_strategy(strategy)?;
     node.run().await?;
 

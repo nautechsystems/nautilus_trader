@@ -19,17 +19,20 @@ use nautilus_common::{
     actor::{DataActor, drain_callbacks, registry::get_actor_unchecked},
     cache::Cache,
     clock::{Clock, VirtualClock},
-    messages::execution::TradingCommand,
+    messages::{
+        data::{DataCommand, SubscribeCommand, UnsubscribeCommand},
+        execution::TradingCommand,
+    },
     msgbus::{
         self, MessagingSwitchboard, stubs::get_typed_into_message_saving_handler,
         switchboard::get_event_order_topic,
     },
     timer::{TimeEvent, TimeEventCallback},
 };
-use nautilus_core::{UUID4, UnixNanos};
+use nautilus_core::{DurationNanos, UUID4, UnixNanos};
 use nautilus_model::{
     data::{QuoteTick, greeks::OptionGreekValues, option_chain::OptionGreeks},
-    enums::{OmsType, OptionKind, OrderSide, OrderType, TimeInForce},
+    enums::{GreeksConvention, OmsType, OptionKind, OrderSide, OrderType, TimeInForce},
     events::{
         OrderDenied, OrderEventAny, OrderExpired, OrderFilled, OrderRejected,
         order::spec::{
@@ -41,7 +44,9 @@ use nautilus_model::{
         AccountId, ClientId, ClientOrderId, InstrumentId, PositionId, StrategyId, Symbol, TradeId,
         TraderId, VenueOrderId,
     },
-    instruments::{CryptoPerpetual, Instrument, InstrumentAny, stubs::crypto_option_btc_deribit},
+    instruments::{
+        CryptoOption, CryptoPerpetual, Instrument, InstrumentAny, stubs::crypto_option_btc_deribit,
+    },
     orders::{Order, OrderAny, builder::OrderTestBuilder},
     position::Position,
     types::{Currency, Price, Quantity},
@@ -57,7 +62,7 @@ use crate::strategy::{Strategy, stubs::run_with_queued_order_events};
 
 fn create_config() -> DeltaNeutralVolConfig {
     DeltaNeutralVolConfig::builder()
-        .option_family("BTC-USD".to_string())
+        .option_family("BTC".to_string())
         .hedge_instrument_id(InstrumentId::from("BTC-USD-SWAP.OKX"))
         .client_id(ClientId::new("OKX"))
         .build()
@@ -138,6 +143,16 @@ fn register_strategy(strategy: &mut DeltaNeutralVol) {
         .unwrap();
 }
 
+fn set_strategy_time(strategy: &mut DeltaNeutralVol, now: UnixNanos) {
+    strategy
+        .core
+        .clock_mut()
+        .as_any_mut()
+        .downcast_mut::<VirtualClock>()
+        .unwrap()
+        .set_time(now);
+}
+
 fn make_order_rejected(instrument_id: InstrumentId) -> OrderRejected {
     OrderRejectedSpec::builder()
         .trader_id(TraderId::from("TESTER-001"))
@@ -195,7 +210,7 @@ fn test_config_defaults() {
 #[rstest]
 fn test_config_builder_methods() {
     let mut config = DeltaNeutralVolConfig::builder()
-        .option_family("BTC-USD".to_string())
+        .option_family("BTC".to_string())
         .hedge_instrument_id(InstrumentId::from("BTC-USD-SWAP.OKX"))
         .client_id(ClientId::new("OKX"))
         .target_call_delta(0.30)
@@ -219,6 +234,39 @@ fn test_config_builder_methods() {
         Some(StrategyId::from("CUSTOM-001"))
     );
     assert_eq!(config.base.order_id_tag.as_deref(), Some("002"));
+}
+
+#[rstest]
+#[case::zero_interval(
+    0,
+    1,
+    0.5,
+    "invalid u64 for 'rehedge_interval_secs' not positive, was 0"
+)]
+#[case::zero_contracts(30, 0, 0.5, "invalid u64 for 'contracts' not positive, was 0")]
+#[case::negative_threshold(30, 1, -0.1, "invalid f64 for 'rehedge_delta_threshold' negative, was -0.1")]
+#[case::nan_threshold(30, 1, f64::NAN, "invalid f64 for 'rehedge_delta_threshold', was NaN")]
+#[case::infinite_threshold(
+    30,
+    1,
+    f64::INFINITY,
+    "invalid f64 for 'rehedge_delta_threshold', was inf"
+)]
+fn test_start_rejects_invalid_settings_before_instrument_lookup(
+    #[case] interval: u64,
+    #[case] contracts: u64,
+    #[case] threshold: f64,
+    #[case] expected: &str,
+) {
+    let mut strategy = create_strategy();
+    strategy.config.rehedge_interval_secs = interval;
+    strategy.config.contracts = contracts;
+    strategy.config.rehedge_delta_threshold = threshold;
+    register_strategy(&mut strategy);
+
+    let error = DataActor::on_start(&mut strategy).unwrap_err();
+
+    assert_eq!(error.to_string(), expected);
 }
 
 #[rstest]
@@ -922,7 +970,7 @@ fn test_config_enter_strangle_default_true() {
 #[rstest]
 fn test_config_entry_builder_methods() {
     let config = DeltaNeutralVolConfig::builder()
-        .option_family("BTC-USD".to_string())
+        .option_family("BTC".to_string())
         .hedge_instrument_id(InstrumentId::from("BTC-USD-SWAP.OKX"))
         .client_id(ClientId::new("OKX"))
         .enter_strangle(false)
@@ -1065,7 +1113,7 @@ fn test_on_reset_restores_constructor_state() {
 }
 
 #[rstest]
-fn test_full_hedge_fill_void_restores_timer_hedge() {
+fn test_full_hedge_fill_void_retries_only_if_closed(#[values(false, true)] reopened: bool) {
     let mut strategy = create_initialized_strategy();
     register_strategy(&mut strategy);
     let instrument = InstrumentAny::CryptoPerpetual(hedge_swap_integer_sized());
@@ -1104,6 +1152,7 @@ fn test_full_hedge_fill_void_restores_timer_hedge() {
         .trade_id(fill.trade_id)
         .position_id(position.id)
         .voided_qty(fill.last_qty)
+        .is_reopened(reopened)
         .last_px(fill.last_px)
         .build();
     position
@@ -1137,6 +1186,16 @@ fn test_full_hedge_fill_void_restores_timer_hedge() {
 
     DataActor::on_time_event(&mut strategy, &timer).unwrap();
     let messages = commands.get_messages();
+    assert_eq!(
+        cache.borrow().is_order_open(&fill.client_order_id),
+        reopened
+    );
+
+    if reopened {
+        assert!(messages.is_empty());
+        return;
+    }
+
     assert_eq!(messages.len(), 1);
 
     let TradingCommand::SubmitOrder(command) = &messages[0] else {
@@ -1280,15 +1339,479 @@ fn test_fill_void_corrects_only_affected_leg_and_preserves_external_baseline(
     assert!(strategy.hedge_pending);
 }
 
-fn start_strategy_with_positions() -> (DeltaNeutralVol, [Position; 3]) {
-    let mut strategy = create_selected_strategy();
-    strategy.config.option_family = "BTC".to_string();
+fn leg_greeks(instrument_id: InstrumentId, delta: f64) -> OptionGreeks {
+    OptionGreeks {
+        instrument_id,
+        greeks: OptionGreekValues {
+            delta,
+            ..Default::default()
+        },
+        underlying_price: Some(70000.0),
+        mark_iv: Some(0.55),
+        ..Default::default()
+    }
+}
+
+fn select_from_cache(strategy: &mut DeltaNeutralVol) {
+    strategy
+        .core
+        .clock_mut()
+        .register_default_handler(TimeEventCallback::from(|_: TimeEvent| {}));
+    DataActor::on_start(strategy).unwrap();
+    let timer = TimeEvent::new(Ustr::from("delta_select"), UUID4::new(), 0.into(), 0.into());
+    DataActor::on_time_event(strategy, &timer).unwrap();
+}
+
+#[rstest]
+fn test_selection_waits_for_both_legs_of_the_matching_series() {
+    let mut strategy = create_strategy();
+    strategy.config.hedge_instrument_id = InstrumentId::from("BTC_USDC-PERPETUAL.DERIBIT");
     register_strategy(&mut strategy);
+    let cache = strategy.core.cache_rc();
+    let mut hedge = hedge_swap_integer_sized();
+    hedge.id = strategy.config.hedge_instrument_id;
+    hedge.settlement_currency = Currency::USDC();
+    cache
+        .borrow_mut()
+        .add_instrument(InstrumentAny::CryptoPerpetual(hedge))
+        .unwrap();
+
     let mut call = crypto_option_btc_deribit(3, 1, Price::from("0.001"), Quantity::from("0.1"));
-    call.id = strategy.call_instrument_id.unwrap();
+    call.id = InstrumentId::from("BTC_USDC-27MAR26-75000-C.DERIBIT");
+    call.settlement_currency = Currency::USDC();
     call.option_kind = OptionKind::Call;
-    let mut put = crypto_option_btc_deribit(3, 1, Price::from("0.001"), Quantity::from("0.1"));
-    put.id = strategy.put_instrument_id.unwrap();
+    call.strike_price = Price::from("75000");
+    let mut put = call.clone();
+    put.id = InstrumentId::from("BTC_USDC-27MAR26-65000-P.DERIBIT");
+    put.option_kind = OptionKind::Put;
+    put.strike_price = Price::from("65000");
+    let mut inverse = put.clone();
+    inverse.id = InstrumentId::from("BTC-27MAR26-65000-P.DERIBIT");
+    inverse.settlement_currency = Currency::BTC();
+    let mut later = put.clone();
+    later.id = InstrumentId::from("BTC_USDC-28MAR26-65000-P.DERIBIT");
+    later.expiration_ns += DurationNanos::from_secs(86_400);
+    let call_id = call.id;
+    let put_id = put.id;
+
+    for (id, delta) in [(call_id, 0.21), (inverse.id, -0.20), (later.id, -0.20)] {
+        cache.borrow_mut().add_option_greeks(leg_greeks(id, delta));
+    }
+
+    for option in [call, put, inverse, later] {
+        cache
+            .borrow_mut()
+            .add_instrument(InstrumentAny::CryptoOption(option))
+            .unwrap();
+    }
+
+    select_from_cache(&mut strategy);
+    assert_eq!(strategy.call_instrument_id, None);
+    assert_eq!(strategy.put_instrument_id, None);
+    assert_eq!(strategy.subscribed_greeks.len(), 2);
+    assert!(strategy.subscribed_greeks.contains(&call_id));
+    assert!(strategy.subscribed_greeks.contains(&put_id));
+
+    let now = UnixNanos::from(10_000_000_001);
+    set_strategy_time(&mut strategy, now);
+    let mut put_greeks = leg_greeks(put_id, -0.19);
+    put_greeks.ts_event = now;
+    put_greeks.ts_init = now;
+    cache.borrow_mut().add_option_greeks(put_greeks);
+    let timer = TimeEvent::new(Ustr::from("delta_select"), UUID4::new(), now, now);
+    DataActor::on_time_event(&mut strategy, &timer).unwrap();
+    assert_eq!(strategy.put_instrument_id, None);
+
+    let mut call_greeks = leg_greeks(call_id, 0.21);
+    call_greeks.ts_init = now;
+    cache.borrow_mut().add_option_greeks(call_greeks);
+    DataActor::on_time_event(&mut strategy, &timer).unwrap();
+    assert_eq!(strategy.call_instrument_id, None);
+
+    call_greeks.ts_event = now;
+    call_greeks.ts_init = UnixNanos::default();
+    cache.borrow_mut().add_option_greeks(call_greeks);
+    DataActor::on_time_event(&mut strategy, &timer).unwrap();
+    assert_eq!(strategy.call_instrument_id, None);
+
+    call_greeks.ts_event = UnixNanos::from(1);
+    call_greeks.ts_init = UnixNanos::from(1);
+    cache.borrow_mut().add_option_greeks(call_greeks);
+    DataActor::on_time_event(&mut strategy, &timer).unwrap();
+    assert_eq!(strategy.call_instrument_id, Some(call_id));
+    assert_eq!(strategy.put_instrument_id, Some(put_id));
+    assert!(!strategy.greeks_initialized());
+}
+
+fn selection_options(put_strike: &str) -> (CryptoOption, CryptoOption) {
+    let mut call = crypto_option_btc_deribit(3, 1, Price::from("0.001"), Quantity::from("0.1"));
+    call.id = InstrumentId::from("BTC-USD-260327-75000-C.OKX");
+    call.settlement_currency = Currency::USD();
+    call.option_kind = OptionKind::Call;
+    call.strike_price = Price::from("75000");
+    let mut put = call.clone();
+    put.id = InstrumentId::from(format!("BTC-USD-260327-{put_strike}-P.OKX").as_str());
+    put.option_kind = OptionKind::Put;
+    put.strike_price = Price::from(put_strike);
+    (call, put)
+}
+
+#[rstest]
+#[case("75000")]
+#[case("76000")]
+fn test_selection_rejects_overlapping_strikes(#[case] put_strike: &str) {
+    let mut strategy = create_strategy();
+    register_strategy(&mut strategy);
+    let cache = strategy.core.cache_rc();
+    let (call, put) = selection_options(put_strike);
+    let mut put_greeks = leg_greeks(put.id, -0.20);
+    put_greeks.underlying_price = Some(77000.0);
+    cache
+        .borrow_mut()
+        .add_option_greeks(leg_greeks(call.id, 0.20));
+    cache.borrow_mut().add_option_greeks(put_greeks);
+    for instrument in [
+        InstrumentAny::CryptoOption(call),
+        InstrumentAny::CryptoOption(put),
+        InstrumentAny::CryptoPerpetual(hedge_swap_integer_sized()),
+    ] {
+        cache.borrow_mut().add_instrument(instrument).unwrap();
+    }
+
+    select_from_cache(&mut strategy);
+
+    assert_eq!(strategy.call_instrument_id, None);
+    assert_eq!(strategy.put_instrument_id, None);
+    assert!(
+        strategy
+            .core
+            .clock_mut()
+            .timer_exists(&Ustr::from("delta_select"))
+    );
+}
+
+#[rstest]
+fn test_selection_refreshes_expired_candidates_before_picking_strikes() {
+    let mut strategy = create_strategy();
+    register_strategy(&mut strategy);
+    let cache = strategy.core.cache_rc();
+    let (call, put) = selection_options("65000");
+    let mut front = call.clone();
+    front.id = InstrumentId::from("BTC-USD-260326-75000-C.OKX");
+    let now = UnixNanos::from(10_000_000_000);
+    front.expiration_ns = now;
+    let (front_id, call_id, put_id) = (front.id, call.id, put.id);
+
+    for instrument in [
+        InstrumentAny::CryptoOption(front),
+        InstrumentAny::CryptoOption(call),
+        InstrumentAny::CryptoOption(put),
+        InstrumentAny::CryptoPerpetual(hedge_swap_integer_sized()),
+    ] {
+        cache.borrow_mut().add_instrument(instrument).unwrap();
+    }
+
+    select_from_cache(&mut strategy);
+    assert_eq!(strategy.subscribed_greeks, vec![front_id]);
+    let (handler, commands) = get_typed_into_message_saving_handler::<DataCommand>(None);
+    msgbus::register_data_command_endpoint(
+        MessagingSwitchboard::data_engine_queue_execute(),
+        handler,
+    );
+    set_strategy_time(&mut strategy, now);
+    let timer = TimeEvent::new(Ustr::from("delta_select"), UUID4::new(), now, now);
+    DataActor::on_time_event(&mut strategy, &timer).unwrap();
+    let messages = commands.get_messages();
+
+    let [
+        DataCommand::Subscribe(SubscribeCommand::OptionGreeks(subscribe)),
+        DataCommand::Unsubscribe(UnsubscribeCommand::OptionGreeks(unsubscribe)),
+    ] = messages.as_slice()
+    else {
+        panic!(
+            "Expected replacement Greeks before releasing the expired series, received {messages:?}"
+        )
+    };
+
+    assert_eq!(subscribe.instrument_ids, vec![put_id, call_id]);
+    assert_eq!(
+        subscribe
+            .params
+            .as_ref()
+            .unwrap()
+            .get_str("greeks_convention"),
+        Some("BLACK_SCHOLES")
+    );
+    assert_eq!(unsubscribe.instrument_ids, vec![front_id]);
+    assert_eq!(strategy.subscribed_greeks, vec![put_id, call_id]);
+
+    for (id, delta) in [(call_id, 0.20), (put_id, -0.20)] {
+        cache.borrow_mut().add_option_greeks(leg_greeks(id, delta));
+    }
+
+    DataActor::on_time_event(&mut strategy, &timer).unwrap();
+
+    assert_eq!(strategy.call_instrument_id, Some(call_id));
+    assert_eq!(strategy.put_instrument_id, Some(put_id));
+}
+
+#[rstest]
+#[case(false, "0.6")]
+#[case(true, "6")]
+fn test_strangle_fills_and_delta_hedge(#[case] inverse: bool, #[case] expected_qty: &str) {
+    let mut strategy = create_strategy();
+    strategy.config.enter_strangle = false;
+    register_strategy(&mut strategy);
+    let mut hedge = hedge_swap_integer_sized();
+    hedge.is_inverse = inverse;
+
+    hedge.settlement_currency = if inverse {
+        Currency::BTC()
+    } else {
+        Currency::USDC()
+    };
+
+    if inverse {
+        hedge.multiplier = Quantity::from(100);
+        strategy.config.rehedge_delta_threshold = 0.005;
+    } else {
+        hedge.size_increment = Quantity::from("0.1");
+        hedge.size_precision = 1;
+    }
+
+    let hedge_id = hedge.id;
+    let call = InstrumentId::from("BTC-USD-260327-75000-C.OKX");
+    let put = InstrumentId::from("BTC-USD-260327-65000-P.OKX");
+    let cache = strategy.core.cache_rc();
+
+    for (id, kind, strike, delta) in [
+        (call, OptionKind::Call, 75000, 0.20),
+        (put, OptionKind::Put, 65000, -0.20),
+        (
+            InstrumentId::from("BTC-USD-260327-71000-C.OKX"),
+            OptionKind::Call,
+            71000,
+            0.42,
+        ),
+        (
+            InstrumentId::from("BTC-USD-260327-68000-C.OKX"),
+            OptionKind::Call,
+            68000,
+            0.20,
+        ),
+        (
+            InstrumentId::from("BTC-USD-260327-72000-P.OKX"),
+            OptionKind::Put,
+            72000,
+            -0.20,
+        ),
+    ] {
+        let mut leg = crypto_option_btc_deribit(3, 1, Price::from("0.001"), Quantity::from("0.1"));
+        leg.id = id;
+        leg.option_kind = kind;
+        leg.strike_price = Price::from(strike.to_string().as_str());
+        leg.settlement_currency = hedge.settlement_currency;
+        leg.is_inverse = inverse;
+        if inverse {
+            leg.multiplier = Quantity::from("0.01");
+        }
+
+        cache
+            .borrow_mut()
+            .add_instrument(InstrumentAny::CryptoOption(leg))
+            .unwrap();
+        cache.borrow_mut().add_option_greeks(leg_greeks(id, delta));
+    }
+
+    cache
+        .borrow_mut()
+        .add_instrument(InstrumentAny::CryptoPerpetual(hedge))
+        .unwrap();
+    let (handler, commands) = get_typed_into_message_saving_handler::<TradingCommand>(None);
+    msgbus::register_trading_command_endpoint(
+        MessagingSwitchboard::risk_engine_queue_execute(),
+        handler,
+    );
+    select_from_cache(&mut strategy);
+    assert_eq!(strategy.subscribed_greeks, [call, put]);
+    strategy.on_option_greeks(&leg_greeks(call, 0.20)).unwrap();
+    strategy.on_option_greeks(&leg_greeks(put, -0.20)).unwrap();
+    assert!(commands.get_messages().is_empty());
+
+    for (id, order_id) in [(call, "O-CALL"), (put, "O-PUT")] {
+        let fill = OrderFilledSpec::builder()
+            .strategy_id(strategy.strategy_id().unwrap())
+            .instrument_id(id)
+            .client_order_id(ClientOrderId::from(order_id))
+            .order_side(OrderSide::Sell)
+            .last_qty(Quantity::from(1))
+            .build();
+        strategy.on_order_filled(&fill);
+    }
+
+    assert_eq!(strategy.portfolio_delta(), 0.0);
+    let mut adjusted = leg_greeks(call, 0.95);
+    adjusted.convention = GreeksConvention::PriceAdjusted;
+    strategy.on_option_greeks(&adjusted).unwrap();
+    assert_eq!(strategy.portfolio_delta(), 0.0);
+    let mut drift = leg_greeks(call, 0.80);
+    drift.underlying_price = Some(100_000.0);
+    if inverse {
+        strategy.on_option_greeks(&drift).unwrap();
+        assert!(commands.get_messages().is_empty());
+    }
+
+    strategy
+        .on_quote(&quote_tick(hedge_id, "99999.0", "100001.0"))
+        .unwrap();
+    strategy.on_option_greeks(&drift).unwrap();
+    strategy.on_option_greeks(&drift).unwrap();
+    let messages = commands.get_messages();
+
+    let [TradingCommand::SubmitOrder(cmd)] = messages.as_slice() else {
+        panic!("Expected a single hedge, received {messages:?}")
+    };
+
+    assert_eq!(cmd.instrument_id, hedge_id);
+    assert_eq!(cmd.order_init.order_side, OrderSide::Buy);
+    assert_eq!(cmd.order_init.order_type, OrderType::Market);
+    assert_eq!(cmd.order_init.quantity, Quantity::from(expected_qty));
+    assert!(strategy.hedge_pending);
+    let fill = OrderFilledSpec::builder()
+        .strategy_id(cmd.strategy_id)
+        .instrument_id(hedge_id)
+        .client_order_id(cmd.client_order_id)
+        .order_side(OrderSide::Buy)
+        .last_qty(cmd.order_init.quantity)
+        .last_px(Price::from("100001.0"))
+        .build();
+    cache
+        .borrow_mut()
+        .replace_order(&filled_order(&fill))
+        .unwrap();
+    strategy.on_order_filled(&fill);
+    assert!(!strategy.hedge_pending);
+    assert!(strategy.portfolio_delta().abs() < 1e-12);
+}
+
+#[rstest]
+fn test_iv_entry_keeps_volatility_separate_from_premium() {
+    let mut strategy = create_selected_strategy();
+    strategy.config.iv_param_key = "order_iv".to_string();
+    register_strategy(&mut strategy);
+    let call = strategy.call_instrument_id.unwrap();
+    let put = strategy.put_instrument_id.unwrap();
+    let cache = strategy.core.cache_rc();
+    let (handler, commands) = get_typed_into_message_saving_handler::<TradingCommand>(None);
+    msgbus::register_trading_command_endpoint(
+        MessagingSwitchboard::risk_engine_queue_execute(),
+        handler,
+    );
+
+    for (id, kind, bid, ask, delta, iv) in [
+        (call, OptionKind::Call, "100", "105", 0.19, 0.55),
+        (put, OptionKind::Put, "200", "205", -0.22, 0.61),
+    ] {
+        let mut leg = crypto_option_btc_deribit(0, 1, Price::from("5"), Quantity::from("0.1"));
+        leg.id = id;
+        leg.option_kind = kind;
+        cache
+            .borrow_mut()
+            .add_instrument(InstrumentAny::CryptoOption(leg))
+            .unwrap();
+        strategy.on_quote(&quote_tick(id, bid, ask)).unwrap();
+        let mut greeks = leg_greeks(id, delta);
+        greeks.mark_iv = Some(iv);
+        strategy.on_option_greeks(&greeks).unwrap();
+    }
+
+    let messages = commands.get_messages();
+    assert_eq!(messages.len(), 2);
+
+    for (cmd, id, price, iv) in [
+        (&messages[0], call, "105", "0.55"),
+        (&messages[1], put, "205", "0.61"),
+    ] {
+        let TradingCommand::SubmitOrder(cmd) = cmd else {
+            panic!("Expected limit order")
+        };
+
+        assert_eq!(cmd.instrument_id, id);
+        assert_eq!(cmd.order_init.order_side, OrderSide::Sell);
+        assert_eq!(cmd.order_init.order_type, OrderType::Limit);
+        assert_eq!(cmd.order_init.price, Some(Price::from(price)));
+        assert_eq!(cmd.order_init.price.unwrap().precision, 0);
+        assert_eq!(cmd.params.as_ref().unwrap().get_str("order_iv"), Some(iv));
+    }
+}
+
+#[rstest]
+#[case(false, "804.1")]
+#[case(true, "0.013")]
+fn test_premium_fallback_waits_for_positive_prices_on_both_legs(
+    #[case] inverse: bool,
+    #[case] expected_put: &str,
+) {
+    let mut strategy = create_selected_strategy();
+    strategy.config.entry_premium_offset_ticks = Some(1);
+    register_strategy(&mut strategy);
+    let call = strategy.call_instrument_id.unwrap();
+    let put = strategy.put_instrument_id.unwrap();
+    let cache = strategy.core.cache_rc();
+    let (handler, commands) = get_typed_into_message_saving_handler::<TradingCommand>(None);
+    msgbus::register_trading_command_endpoint(
+        MessagingSwitchboard::risk_engine_queue_execute(),
+        handler,
+    );
+
+    for (id, kind) in [(call, OptionKind::Call), (put, OptionKind::Put)] {
+        let tick = if inverse && kind == OptionKind::Put {
+            Price::from("0.001")
+        } else {
+            Price::from("0.1")
+        };
+
+        let mut leg = crypto_option_btc_deribit(tick.precision, 1, tick, Quantity::from("0.1"));
+        leg.is_inverse = inverse;
+        leg.id = id;
+        leg.option_kind = kind;
+        leg.strike_price = Price::from("70000");
+        leg.expiration_ns = UnixNanos::from(86_400_000_000_000);
+        cache
+            .borrow_mut()
+            .add_instrument(InstrumentAny::CryptoOption(leg))
+            .unwrap();
+    }
+
+    let mut greeks = leg_greeks(call, 0.19);
+    greeks.underlying_price = Some(100.0);
+    strategy.on_option_greeks(&greeks).unwrap();
+    strategy.on_option_greeks(&leg_greeks(put, -0.21)).unwrap();
+    assert!(commands.get_messages().is_empty());
+    assert!(!strategy.entry_attempted);
+    strategy.on_quote(&quote_tick(call, "9.9", "10.0")).unwrap();
+    let messages = commands.get_messages();
+
+    let [
+        TradingCommand::SubmitOrder(first),
+        TradingCommand::SubmitOrder(second),
+    ] = messages.as_slice()
+    else {
+        panic!("Expected both premium orders")
+    };
+
+    assert_eq!(first.instrument_id, call);
+    assert_eq!(first.order_init.price, Some(Price::from("10.1")));
+    assert_eq!(second.instrument_id, put);
+    assert_eq!(second.order_init.price, Some(Price::from(expected_put)));
+    assert_eq!(first.params, None);
+    assert_eq!(second.params, None);
+}
+
+fn start_strategy_with_positions() -> (DeltaNeutralVol, [Position; 3]) {
+    let mut strategy = create_strategy();
+    register_strategy(&mut strategy);
+    let (call, put) = selection_options("65000");
 
     let instruments = [
         InstrumentAny::CryptoOption(call),
@@ -1346,11 +1869,13 @@ fn start_strategy_with_positions() -> (DeltaNeutralVol, [Position; 3]) {
         }
     }
 
-    strategy
-        .core
-        .clock_mut()
-        .register_default_handler(TimeEventCallback::from(|_: TimeEvent| {}));
-    DataActor::on_start(&mut strategy).unwrap();
+    cache
+        .borrow_mut()
+        .add_option_greeks(leg_greeks(instruments[0].id(), 0.20));
+    cache
+        .borrow_mut()
+        .add_option_greeks(leg_greeks(instruments[1].id(), -0.20));
+    select_from_cache(&mut strategy);
     (strategy, own_positions.try_into().unwrap())
 }
 
@@ -1416,6 +1941,50 @@ fn test_fill_void_ignores_other_strategy_fills_in_shared_venue_position() {
         strategy.order_filled_qty[&own_fill.client_order_id],
         0.into()
     );
+}
+
+#[rstest]
+fn test_rejected_hedge_is_not_retried_at_option_expiry() {
+    let (mut strategy, positions) = start_strategy_with_positions();
+    let call = positions[0].instrument_id;
+    let put = positions[1].instrument_id;
+    let expiry = strategy
+        .cache()
+        .instrument(&call)
+        .unwrap()
+        .expiration_ns()
+        .unwrap();
+    let (handler, commands) = get_typed_into_message_saving_handler::<TradingCommand>(None);
+    msgbus::register_trading_command_endpoint(
+        MessagingSwitchboard::risk_engine_queue_execute(),
+        handler,
+    );
+
+    set_strategy_time(&mut strategy, expiry - DurationNanos::new(1));
+    strategy.on_option_greeks(&leg_greeks(call, 0.20)).unwrap();
+    strategy.on_option_greeks(&leg_greeks(put, -0.20)).unwrap();
+    let messages = commands.get_messages();
+
+    let [TradingCommand::SubmitOrder(hedge)] = messages.as_slice() else {
+        panic!("Expected a hedge before expiry, received {messages:?}")
+    };
+
+    assert_eq!(hedge.instrument_id, positions[2].instrument_id);
+    let mut rejection = make_order_rejected(hedge.instrument_id);
+    rejection.client_order_id = hedge.client_order_id;
+    strategy.on_order_rejected(rejection);
+    assert!(strategy.should_rehedge());
+    assert!(!strategy.hedge_pending);
+
+    set_strategy_time(&mut strategy, expiry);
+    let timer = TimeEvent::new(Ustr::from("delta_rehedge"), UUID4::new(), expiry, expiry);
+    DataActor::on_time_event(&mut strategy, &timer).unwrap();
+    set_strategy_time(&mut strategy, expiry + DurationNanos::new(1));
+    strategy.on_option_greeks(&leg_greeks(call, 0.30)).unwrap();
+
+    assert_eq!(commands.get_messages().len(), 1);
+    assert!(!strategy.should_rehedge());
+    assert!(!strategy.hedge_pending);
 }
 
 #[rstest]

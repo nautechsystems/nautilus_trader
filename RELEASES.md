@@ -4,6 +4,8 @@ Released on TBD (UTC).
 
 ### Enhancements
 
+- Added a Deribit delta-neutral example for linear BTC options and the USDC perpetual
+
 ### Breaking Changes
 
 - Removed Hyperliquid `WsDispatchState::buffer_submission_rejection`. Route reports via `dispatch_order_event`
@@ -27,6 +29,7 @@ Released on TBD (UTC).
 - Fixed execution algorithm resets that retained stale spawn IDs or discarded state set by reset hooks
 - Fixed Binance Futures algo order rejections dropping the venue reason
 - Fixed Binance Spot OCO list-status decoding after the SBE schema `3:6` rollout
+- Fixed `DeltaNeutralVol` strike selection, option entry pricing, and inverse hedge sizing
 - Fixed Hyperliquid partial IOC cancellation and bracket exits after partial entry fills (#5892), thanks @imbolc
 - Fixed Polymarket public trade ID collisions by numbering each occurrence of the same trade hash
 
@@ -59,6 +62,8 @@ Released on TBD (UTC).
 - Upgraded `uvicorn` package (test) to v0.56.0
 
 ### Documentation Updates
+
+- Added a delta-neutral options tutorial for Bybit, Deribit, Derive, and OKX with execution off by default
 
 ### Deprecations
 

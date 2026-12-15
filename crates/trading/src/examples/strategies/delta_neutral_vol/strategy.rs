@@ -19,14 +19,22 @@ use std::fmt::Debug;
 
 use ahash::AHashMap;
 use anyhow::Context;
-use nautilus_common::{actor::DataActor, timer::TimeEvent};
-use nautilus_core::{DurationNanos, params::Params};
+use nautilus_common::{
+    actor::{DataActor, DataActorNative},
+    timer::TimeEvent,
+};
+use nautilus_core::{
+    DurationNanos, UnixNanos,
+    correctness::{check_non_negative_f64, check_positive_u64},
+    params::Params,
+};
 use nautilus_model::{
     data::{
-        QuoteTick, black_scholes::compute_greeks, greeks::OPTION_PRICING_YEAR,
+        QuoteTick,
+        greeks::{OPTION_PRICING_YEAR, black_scholes_greeks_exact},
         option_chain::OptionGreeks,
     },
-    enums::{OptionKind, OrderSide, TimeInForce},
+    enums::{GreeksConvention, OptionKind, OrderSide, PriceType, TimeInForce},
     events::{
         OrderCanceled, OrderDenied, OrderEventAny, OrderExpired, OrderFillVoided, OrderFilled,
         OrderRejected,
@@ -34,9 +42,9 @@ use nautilus_model::{
     identifiers::{ClientId, ClientOrderId, InstrumentId},
     instruments::Instrument,
     orders::{Order, OrderAny},
-    types::{Price, Quantity, fixed::MAX_FLOAT_PRECISION},
+    types::{Price, Quantity},
 };
-use rust_decimal::{Decimal, RoundingStrategy, prelude::ToPrimitive};
+use rust_decimal::{Decimal, RoundingStrategy};
 use serde_json::json;
 use ustr::Ustr;
 
@@ -46,20 +54,23 @@ use crate::{
     strategy::{Strategy, StrategyCore},
 };
 
+const SELECTION_TIMER: &str = "delta_select";
+const SELECTION_INTERVAL: DurationNanos = DurationNanos::from_secs(10);
 const REHEDGE_TIMER: &str = "delta_rehedge";
 
 /// Delta-neutral short volatility hedger.
 ///
 /// Tracks a short OTM call and put (strangle) on a configurable option
 /// family and delta-hedges the net Greek exposure with the underlying
-/// perpetual swap. Rehedges when portfolio delta exceeds a threshold
-/// or on a periodic timer.
+/// perpetual swap. Checks the delta threshold on each Greeks
+/// update and on a periodic timer.
 pub struct DeltaNeutralVol {
     pub(super) core: StrategyCore,
     pub(super) config: DeltaNeutralVolConfig,
     pub(super) call_instrument_id: Option<InstrumentId>,
     pub(super) put_instrument_id: Option<InstrumentId>,
     pub(super) subscribed_greeks: Vec<InstrumentId>,
+    series_expiry: Option<UnixNanos>,
     pub(super) call_delta: f64,
     pub(super) put_delta: f64,
     pub(super) call_mark_iv: Option<f64>,
@@ -70,6 +81,9 @@ pub struct DeltaNeutralVol {
     pub(super) put_greeks: Option<OptionGreeks>,
     pub(super) call_delta_ready: bool,
     pub(super) put_delta_ready: bool,
+    call_multiplier: f64,
+    put_multiplier: f64,
+    hedge_delta: f64,
     pub(super) call_position: Decimal,
     pub(super) put_position: Decimal,
     pub(super) hedge_position: Decimal,
@@ -87,6 +101,7 @@ impl DeltaNeutralVol {
             call_instrument_id: None,
             put_instrument_id: None,
             subscribed_greeks: Vec::new(),
+            series_expiry: None,
             call_delta: 0.0,
             put_delta: 0.0,
             call_mark_iv: None,
@@ -97,6 +112,9 @@ impl DeltaNeutralVol {
             put_greeks: None,
             call_delta_ready: false,
             put_delta_ready: false,
+            call_multiplier: 1.0,
+            put_multiplier: 1.0,
+            hedge_delta: 1.0,
             call_position: Decimal::ZERO,
             put_position: Decimal::ZERO,
             hedge_position: Decimal::ZERO,
@@ -107,16 +125,18 @@ impl DeltaNeutralVol {
         }
     }
 
-    /// Computes the net portfolio delta across option legs and hedge position.
+    /// Returns net option and hedge delta in units of the underlying.
     #[must_use]
     pub fn portfolio_delta(&self) -> f64 {
         let call = self.call_position.as_f64();
         let put = self.put_position.as_f64();
         let hedge = self.hedge_position.as_f64();
-        self.call_delta * call + self.put_delta * put + hedge
+        self.call_delta * call * self.call_multiplier
+            + self.put_delta * put * self.put_multiplier
+            + hedge * self.hedge_delta
     }
 
-    /// Returns `true` when both greeks legs have been initialized.
+    /// Returns `true` after both legs receive Black-Scholes Greeks.
     #[must_use]
     pub fn greeks_initialized(&self) -> bool {
         self.call_instrument_id.is_some()
@@ -125,79 +145,44 @@ impl DeltaNeutralVol {
             && self.put_delta_ready
     }
 
-    /// Returns `true` when portfolio delta exceeds the rehedge threshold.
+    /// Returns `true` when portfolio delta exceeds the rehedge threshold before option expiry.
     #[must_use]
     pub fn should_rehedge(&self) -> bool {
         self.greeks_initialized()
+            && self.hedge_delta > 0.0
             && self.portfolio_delta().abs() > self.config.rehedge_delta_threshold
+            && self
+                .series_expiry
+                .is_none_or(|expiry| self.clock().timestamp_ns() < expiry)
     }
 
-    /// Returns `true` when strangle entry can proceed.
+    /// Returns `true` when the strategy can attempt to price both entry orders.
     #[must_use]
     pub fn should_enter_strangle(&self) -> bool {
         self.config.enter_strangle
             && self.greeks_initialized()
-            && self.entry_price_data_ready()
+            && !self.entry_attempted
             && self.call_position.is_zero()
             && self.put_position.is_zero()
-            && !self.entry_attempted
+            && self.entry_price_data_ready()
             && !self.has_working_entry_orders()
     }
 
-    /// Returns `true` when the configured entry pricing mode has enough data.
+    /// Returns `true` when both legs have quotes or IV inputs for the configured pricing mode.
     #[must_use]
     pub fn entry_price_data_ready(&self) -> bool {
-        if self.config.entry_premium_offset_ticks.is_some() {
-            let Some(call_id) = self.call_instrument_id else {
-                return false;
-            };
-            let Some(put_id) = self.put_instrument_id else {
-                return false;
-            };
-
-            return self.premium_entry_data_ready(call_id, self.call_quote, self.call_greeks)
-                && self.premium_entry_data_ready(put_id, self.put_quote, self.put_greeks);
+        if self.config.entry_premium_offset_ticks.is_none() {
+            return self.call_mark_iv.is_some() && self.put_mark_iv.is_some();
         }
 
-        self.call_mark_iv.is_some() && self.put_mark_iv.is_some()
-    }
-
-    fn premium_entry_data_ready(
-        &self,
-        instrument_id: InstrumentId,
-        quote: Option<QuoteTick>,
-        greeks: Option<OptionGreeks>,
-    ) -> bool {
-        if quote.is_some_and(|q| q.ask_price.is_positive()) {
-            return true;
-        }
-
-        let Some(greeks) = greeks else {
-            return false;
+        let ready = |quote: Option<QuoteTick>, greeks: Option<OptionGreeks>| {
+            quote.is_some_and(|q| q.ask_price.is_positive())
+                || greeks.is_some_and(|g| {
+                    g.underlying_price.is_some_and(|p| p > 0.0) && premium_iv(&g).is_some()
+                })
         };
 
-        self.premium_from_greeks_ready(instrument_id, greeks)
-    }
-
-    fn premium_from_greeks_ready(&self, instrument_id: InstrumentId, greeks: OptionGreeks) -> bool {
-        let Some(underlying_price) = greeks.underlying_price else {
-            return false;
-        };
-        let Some(vol) = greeks.ask_iv.filter(|v| *v > 0.0).or(greeks.mark_iv) else {
-            return false;
-        };
-        let has_option_terms = {
-            let cache = self.cache();
-            let Some(instrument) = cache.instrument(&instrument_id) else {
-                return false;
-            };
-
-            instrument.strike_price().is_some()
-                && instrument.expiration_ns().is_some()
-                && instrument.option_kind().is_some()
-        };
-
-        underlying_price > 0.0 && vol > 0.0 && has_option_terms
+        ready(self.call_quote, self.call_greeks) && ready(self.put_quote, self.put_greeks)
     }
 
     /// Returns `true` when any open or in-flight orders exist on the option legs.
@@ -230,178 +215,80 @@ impl DeltaNeutralVol {
         let tif = self.config.entry_time_in_force;
         let client_id = self.config.client_id;
 
-        if let Some(offset_ticks) = self.config.entry_premium_offset_ticks {
-            let call_price =
-                self.entry_premium_price(call_id, self.call_quote, self.call_greeks)?;
-            let put_price = self.entry_premium_price(put_id, self.put_quote, self.put_greeks)?;
+        let Some((call_price, call_iv)) = self.entry_terms(
+            call_id,
+            self.call_quote,
+            self.call_greeks,
+            self.call_mark_iv,
+        )?
+        else {
+            return Ok(());
+        };
 
-            log::info!(
-                "Entering strangle: SELL {contracts} x {call_id} @ premium={call_price} \
-                 + SELL {contracts} x {put_id} @ premium={put_price} \
-                 (ask_offset_ticks={offset_ticks})",
-            );
+        let Some((put_price, put_iv)) =
+            self.entry_terms(put_id, self.put_quote, self.put_greeks, self.put_mark_iv)?
+        else {
+            return Ok(());
+        };
 
-            self.submit_entry_order(call_id, contracts, call_price, tif, client_id, None)?;
-            self.submit_entry_order(put_id, contracts, put_price, tif, client_id, None)?;
-        } else {
-            let call_iv = self.call_mark_iv.unwrap();
-            let put_iv = self.put_mark_iv.unwrap();
-            let offset = self.config.entry_iv_offset;
-            let call_entry_iv = call_iv - offset;
-            let put_entry_iv = put_iv - offset;
+        log::info!(
+            "Entering strangle: SELL {contracts} x {call_id} @ {call_price} + SELL {contracts} x {put_id} @ {put_price}"
+        );
 
-            log::info!(
-                "Entering strangle: SELL {contracts} x {call_id} @ iv={call_entry_iv:.4} \
-                 + SELL {contracts} x {put_id} @ iv={put_entry_iv:.4} (offset={offset})",
-            );
-
-            let call_params = Params::new(
-                [(
-                    self.config.iv_param_key.clone(),
-                    json!(call_entry_iv.to_string()),
-                )]
-                .into(),
-            );
-
-            self.submit_entry_order(
-                call_id,
-                contracts,
-                Price::new(call_entry_iv, 4),
-                tif,
-                client_id,
-                Some(call_params),
-            )?;
-
-            let put_params = Params::new(
-                [(
-                    self.config.iv_param_key.clone(),
-                    json!(put_entry_iv.to_string()),
-                )]
-                .into(),
-            );
-
-            self.submit_entry_order(
-                put_id,
-                contracts,
-                Price::new(put_entry_iv, 4),
-                tif,
-                client_id,
-                Some(put_params),
-            )?;
+        if let Some(ticks) = self.config.entry_premium_offset_ticks {
+            log::info!("Entry premium offset (ticks): {ticks}");
         }
 
+        self.submit_entry_order(call_id, contracts, call_price, tif, client_id, call_iv)?;
+        self.submit_entry_order(put_id, contracts, put_price, tif, client_id, put_iv)?;
         self.entry_attempted = true;
-
         Ok(())
     }
 
-    fn entry_premium_price(
+    fn entry_terms(
         &self,
         instrument_id: InstrumentId,
         quote: Option<QuoteTick>,
         greeks: Option<OptionGreeks>,
-    ) -> anyhow::Result<Price> {
-        if let Some(quote) = quote
-            && quote.ask_price.is_positive()
-        {
-            return self.offset_entry_price(instrument_id, quote.ask_price.as_decimal());
-        }
-
-        let greeks = greeks.with_context(|| {
-            format!("missing quote and Greeks for premium entry on {instrument_id}")
-        })?;
-        let base_price = self.entry_premium_from_greeks(instrument_id, greeks)?;
-
-        self.offset_entry_price(instrument_id, Decimal::try_from(base_price)?)
-    }
-
-    fn offset_entry_price(
-        &self,
-        instrument_id: InstrumentId,
-        base_price: Decimal,
-    ) -> anyhow::Result<Price> {
-        let offset_ticks = self
-            .config
-            .entry_premium_offset_ticks
-            .context("missing premium entry offset")?;
-
+        mark_iv: Option<f64>,
+    ) -> anyhow::Result<Option<(Price, Option<f64>)>> {
         let cache = self.cache();
         let instrument = cache.try_instrument(&instrument_id)?;
-        instrument
-            .next_price_from_decimal(OrderSide::Sell, base_price, offset_ticks)
-            .with_context(|| {
-                format!(
-                    "failed to offset premium for {instrument_id}: price={base_price}, ticks={offset_ticks}"
-                )
-            })
-    }
-
-    fn entry_premium_from_greeks(
-        &self,
-        instrument_id: InstrumentId,
-        greeks: OptionGreeks,
-    ) -> anyhow::Result<f64> {
-        let (strike, expiration_ns, is_call) = {
-            let cache = self.cache();
-            let instrument = cache.try_instrument(&instrument_id)?;
-            let strike = instrument
-                .strike_price()
-                .with_context(|| format!("missing strike for {instrument_id}"))?;
-            let strike = strike
-                .as_decimal()
-                .to_f32()
-                .expect("Decimal strike fits f32");
-            let expiration_ns = instrument
-                .expiration_ns()
-                .with_context(|| format!("missing expiry for {instrument_id}"))?;
-            let option_kind = instrument
-                .option_kind()
-                .with_context(|| format!("missing option kind for {instrument_id}"))?;
-            let is_call = matches!(option_kind, OptionKind::Call);
-
-            (strike, expiration_ns, is_call)
+        let now = self.clock().timestamp_ns();
+        let Some(expiry) = instrument.expiration_ns().filter(|t| *t > now) else {
+            return Ok(None);
         };
-        let now_ns = self.clock().timestamp_ns();
 
-        if expiration_ns <= now_ns {
-            anyhow::bail!("Cannot price premium entry for expired instrument {instrument_id}");
-        }
+        let offset = self.config.entry_premium_offset_ticks;
+        let iv = if offset.is_none() {
+            let Some(iv) = mark_iv
+                .map(|v| v - self.config.entry_iv_offset)
+                .filter(|v| v.is_finite() && *v > 0.0)
+            else {
+                return Ok(None);
+            };
 
-        let underlying_price = greeks
-            .underlying_price
-            .with_context(|| format!("missing underlying price for {instrument_id}"))?;
-        let (vol_source, vol) = greeks
-            .ask_iv
-            .filter(|v| *v > 0.0)
-            .map(|v| ("ask_iv", v))
-            .or_else(|| greeks.mark_iv.filter(|v| *v > 0.0).map(|v| ("mark_iv", v)))
-            .with_context(|| format!("missing positive IV for {instrument_id}"))?;
-        let years_to_expiry =
-            (expiration_ns - now_ns).as_secs_f64() / OPTION_PRICING_YEAR.as_secs_f64();
-        let price = compute_greeks(
-            underlying_price as f32,
-            strike,
-            years_to_expiry as f32,
-            0.0,
-            0.0,
-            vol as f32,
-            is_call,
-        )
-        .price as f64;
+            Some(iv)
+        } else {
+            None
+        };
 
-        if !price.is_finite() || price <= 0.0 {
-            anyhow::bail!(
-                "Computed non-positive premium for {instrument_id}: price={price}, \
-                 underlying={underlying_price}, strike={strike}, {vol_source}={vol}"
-            );
-        }
+        let Some(premium) = quote
+            .filter(|q| q.ask_price.is_positive())
+            .map(|q| q.ask_price.as_decimal())
+            .or_else(|| model_premium(&instrument, &greeks?, iv, expiry - now))
+        else {
+            return Ok(None);
+        };
 
-        log::info!(
-            "Premium quote unavailable for {instrument_id}; using {vol_source}={vol:.4}, \
-             underlying={underlying_price:.2}, strike={strike:.2}, t={years_to_expiry:.6}"
-        );
+        let Some(price) = instrument
+            .next_price_from_decimal(OrderSide::Sell, premium, offset.unwrap_or_default())
+            .filter(|p| p.is_positive())
+        else {
+            return Ok(None);
+        };
 
-        Ok(price)
+        Ok(Some((price, iv)))
     }
 
     fn submit_entry_order(
@@ -411,8 +298,17 @@ impl DeltaNeutralVol {
         price: Price,
         tif: TimeInForce,
         client_id: ClientId,
-        params: Option<Params>,
+        iv: Option<f64>,
     ) -> anyhow::Result<()> {
+        let params = iv.map(|iv| {
+            let key = &self.config.iv_param_key;
+            log::info!(
+                "{instrument_id}: {key}={iv}, iv_offset={}",
+                self.config.entry_iv_offset
+            );
+            Params::new([(key.clone(), json!(iv.to_string()))].into())
+        });
+
         let order = self.order().limit(
             instrument_id,
             OrderSide::Sell,
@@ -436,49 +332,49 @@ impl DeltaNeutralVol {
     }
 
     fn check_rehedge(&mut self) -> anyhow::Result<()> {
-        let delta = self.portfolio_delta();
-
         if !self.should_rehedge() {
             return Ok(());
         }
 
-        if self.hedge_pending {
+        let hedge_id = self.config.hedge_instrument_id;
+
+        // Reconciliation can reopen a hedge after its final fill cleared the pending flag
+        if self.hedge_pending
+            || self.cache().orders_open_count(
+                None,
+                Some(&hedge_id),
+                self.strategy_id().as_ref(),
+                None,
+                None,
+            ) > 0
+        {
             log::info!("Hedge order already pending, skipping rehedge");
             return Ok(());
         }
 
-        let hedge_qty = delta.abs();
+        let delta = self.portfolio_delta();
         let side = if delta > 0.0 {
             OrderSide::Sell
         } else {
             OrderSide::Buy
         };
 
-        let hedge_id = self.config.hedge_instrument_id;
-        let size_precision = {
-            let cache = self.cache();
-            cache
-                .instrument(&hedge_id)
-                .map_or(2, |i| i.size_precision())
-        };
+        let instrument = self.cache().try_instrument(&hedge_id)?;
+        let increment = instrument.size_increment().as_decimal();
+        let quantity = Decimal::from_f64_retain(delta.abs() / self.hedge_delta)
+            .context("Hedge delta exceeds the decimal range")?;
+        let steps = quantity
+            .checked_div(increment)
+            .context("Hedge size exceeds the decimal range")?
+            .round_dp_with_strategy(0, RoundingStrategy::MidpointAwayFromZero);
+        let hedge_quantity =
+            Quantity::from_decimal_dp(steps * increment, instrument.size_precision())?;
 
-        // A delta above the float threshold can still round to zero at the size precision.
-        let hedge_quantity = if size_precision <= MAX_FLOAT_PRECISION {
-            Quantity::new_checked(hedge_qty, size_precision)?
-        } else {
-            let rounded = Decimal::from_f64_retain(hedge_qty)
-                .context("Hedge delta exceeds the decimal range")?
-                .round_dp_with_strategy(
-                    u32::from(size_precision),
-                    RoundingStrategy::MidpointAwayFromZero,
-                );
-            Quantity::from_decimal_dp(rounded, size_precision)?
-        };
-
-        if hedge_quantity.is_zero() {
-            log::debug!(
-                "Rehedge delta {hedge_qty} rounds to zero at size precision {size_precision}, skipping"
-            );
+        if hedge_quantity.is_zero()
+            || instrument
+                .min_quantity()
+                .is_some_and(|min| hedge_quantity < min)
+        {
             return Ok(());
         }
 
@@ -641,136 +537,81 @@ impl Debug for DeltaNeutralVol {
 
 impl DataActor for DeltaNeutralVol {
     fn on_start(&mut self) -> anyhow::Result<()> {
-        let hedge_id = self.config.hedge_instrument_id;
-
-        let Some([(call_id, call_strike), (put_id, put_strike)]) = self.select_legs(hedge_id)
-        else {
-            return Ok(());
-        };
-
-        let premium_entry =
-            self.config.enter_strangle && self.config.entry_premium_offset_ticks.is_some();
-
-        let call_position = self.cached_position(call_id);
-        let put_position = self.cached_position(put_id);
-        let hedge_position = self.cached_position(hedge_id);
-        self.call_instrument_id = Some(call_id);
-        self.put_instrument_id = Some(put_id);
-
-        log::info!("Selected call: {call_id} (strike={call_strike})");
-        log::info!("Selected put: {put_id} (strike={put_strike})");
-        log::info!(
-            "Strangle: {} contracts per leg, hedge on {}",
-            self.config.contracts,
-            self.config.hedge_instrument_id,
-        );
-
-        let strategy_id = self.strategy_id().expect("Registered strategy has an ID");
-        self.call_position = call_position;
-        self.put_position = put_position;
-        self.hedge_position = hedge_position;
-        self.order_filled_qty = {
-            let cache = self.cache();
-            [call_id, put_id, hedge_id]
-                .iter()
-                .flat_map(|id| cache.orders(None, Some(id), Some(&strategy_id), None, None))
-                .map(|order| (order.client_order_id(), order.filled_qty().as_decimal()))
-                .collect()
-        };
-
-        if !self.call_position.is_zero()
-            || !self.put_position.is_zero()
-            || !self.hedge_position.is_zero()
-        {
-            log::info!(
-                "Hydrated positions: call={}, put={}, hedge={}",
-                self.call_position,
-                self.put_position,
-                self.hedge_position,
-            );
-        }
-
-        let client_id = self.config.client_id;
-
-        self.subscribe_option_greeks(call_id, Some(client_id), None);
-        self.subscribed_greeks.push(call_id);
-
-        self.subscribe_option_greeks(put_id, Some(client_id), None);
-        self.subscribed_greeks.push(put_id);
-
-        if premium_entry {
-            self.subscribe_quotes(call_id, Some(client_id), None);
-            self.subscribe_quotes(put_id, Some(client_id), None);
-        }
-
-        self.subscribe_quotes(self.config.hedge_instrument_id, None, None);
-
-        let interval_ns = DurationNanos::try_from_secs(self.config.rehedge_interval_secs)?;
-        self.clock()
-            .set_timer_ns(REHEDGE_TIMER, interval_ns, None, None, None, None, None)?;
-
-        log::info!(
-            "Rehedge timer set: every {}s, threshold={}",
-            self.config.rehedge_interval_secs,
+        check_positive_u64(self.config.rehedge_interval_secs, "rehedge_interval_secs")?;
+        check_non_negative_f64(
             self.config.rehedge_delta_threshold,
-        );
+            "rehedge_delta_threshold",
+        )?;
 
         if self.config.enter_strangle {
-            if let Some(offset_ticks) = self.config.entry_premium_offset_ticks {
-                log::info!(
-                    "Strangle entry enabled: SELL {} x {call_id} (call) + SELL {} x {put_id} \
-                     (put) once premium data arrives (ask_offset_ticks={offset_ticks})",
-                    self.config.contracts,
-                    self.config.contracts,
-                );
-            } else {
-                log::info!(
-                    "Strangle entry enabled: SELL {} x {call_id} (call) + SELL {} x {put_id} \
-                     (put) once Greeks arrive (iv_offset={})",
-                    self.config.contracts,
-                    self.config.contracts,
-                    self.config.entry_iv_offset,
-                );
-            }
-        } else {
-            log::info!(
-                "Strangle entry disabled: hedging externally-held positions only. \
-                 Monitoring {call_id} (call) + {put_id} (put)",
-            );
+            check_positive_u64(self.config.contracts, "contracts")?;
         }
 
+        let hedge_id = self.config.hedge_instrument_id;
+        DataActor::on_reset(self)?;
+        let hedge = self.cache().try_instrument(&hedge_id)?;
+        self.hedge_delta = if hedge.is_inverse() {
+            0.0
+        } else {
+            hedge.multiplier().as_f64()
+        };
+
+        log::info!(
+            "Strangle: enter_strangle={}, quantity={} per leg, hedge on {hedge_id}, threshold={}, interval={}s",
+            self.config.enter_strangle,
+            self.config.contracts,
+            self.config.rehedge_delta_threshold,
+            self.config.rehedge_interval_secs,
+        );
+        self.subscribe_candidates(&hedge);
+        anyhow::ensure!(
+            !self.subscribed_greeks.is_empty(),
+            "No live options for {} matching {hedge_id}",
+            self.config.option_family
+        );
+        let client_id = self.config.client_id;
+        self.subscribe_quotes(hedge_id, Some(client_id), None);
+        self.clock().set_timer_ns(
+            SELECTION_TIMER,
+            SELECTION_INTERVAL,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )?;
         Ok(())
     }
 
     fn on_stop(&mut self) -> anyhow::Result<()> {
-        self.clock().cancel_timer(REHEDGE_TIMER);
+        for timer in [SELECTION_TIMER, REHEDGE_TIMER] {
+            if self.clock().timer_exists(timer) {
+                self.clock().cancel_timer(timer);
+            }
+        }
 
         let ids: Vec<InstrumentId> = std::mem::take(&mut self.subscribed_greeks);
         let client_id = self.config.client_id;
-
-        for instrument_id in ids {
-            self.unsubscribe_option_greeks(instrument_id, Some(client_id), None);
+        if !ids.is_empty() {
+            self.unsubscribe_option_greeks(ids, Some(client_id), Some(greeks_params()));
         }
 
-        let premium_entry_active =
-            self.config.enter_strangle && self.config.entry_premium_offset_ticks.is_some();
-
         if let Some(call_id) = self.call_instrument_id {
-            if premium_entry_active {
+            if self.config.enter_strangle {
                 self.unsubscribe_quotes(call_id, Some(client_id), None);
             }
             self.cancel_all_orders(call_id, None, None, true, None)?;
         }
 
         if let Some(put_id) = self.put_instrument_id {
-            if premium_entry_active {
+            if self.config.enter_strangle {
                 self.unsubscribe_quotes(put_id, Some(client_id), None);
             }
             self.cancel_all_orders(put_id, None, None, true, None)?;
         }
 
         let hedge_id = self.config.hedge_instrument_id;
-        self.unsubscribe_quotes(hedge_id, None, None);
+        self.unsubscribe_quotes(hedge_id, Some(client_id), None);
         self.cancel_all_orders(hedge_id, None, None, true, None)?;
         self.hedge_pending = false;
 
@@ -780,6 +621,10 @@ impl DataActor for DeltaNeutralVol {
     }
 
     fn on_option_greeks(&mut self, greeks: &OptionGreeks) -> anyhow::Result<()> {
+        if greeks.convention != GreeksConvention::BlackScholes || !greeks.greeks.delta.is_finite() {
+            return Ok(());
+        }
+
         if Some(greeks.instrument_id) == self.call_instrument_id {
             self.call_greeks = Some(*greeks);
             self.call_delta = greeks.greeks.delta;
@@ -796,43 +641,48 @@ impl DataActor for DeltaNeutralVol {
             if let Some(iv) = greeks.mark_iv {
                 self.put_mark_iv = Some(iv);
             }
+        } else {
+            return Ok(());
         }
 
         let portfolio_delta = self.portfolio_delta();
 
         log::info!(
             "Greeks update: {} delta={:.4} | portfolio_delta={portfolio_delta:.4} \
-             (call={:.4}*{}, put={:.4}*{}, hedge={})",
+             (call={}, put={}, hedge={})",
             greeks.instrument_id,
             greeks.greeks.delta,
-            self.call_delta,
             self.call_position,
-            self.put_delta,
             self.put_position,
             self.hedge_position,
         );
 
         self.enter_strangle()?;
-        self.check_rehedge()?;
-
-        Ok(())
+        self.check_rehedge()
     }
 
     fn on_quote(&mut self, quote: &QuoteTick) -> anyhow::Result<()> {
+        if quote.instrument_id == self.config.hedge_instrument_id {
+            let cache = DataActorNative::try_cache_ref(&self.core)?;
+            let hedge = cache.try_instrument(&quote.instrument_id)?;
+            if !hedge.is_inverse() {
+                return Ok(());
+            }
+
+            self.hedge_delta = if quote.bid_price.is_positive() && quote.ask_price.is_positive() {
+                hedge.multiplier().as_f64() / quote.extract_price(PriceType::Mid)?.as_f64()
+            } else {
+                0.0
+            };
+
+            return Ok(());
+        }
+
         let (entry_quote, leg) = if Some(quote.instrument_id) == self.call_instrument_id {
             (&mut self.call_quote, "Call")
         } else if Some(quote.instrument_id) == self.put_instrument_id {
             (&mut self.put_quote, "Put")
         } else {
-            if quote.instrument_id == self.config.hedge_instrument_id {
-                log::debug!(
-                    "Hedge quote: bid={} ask={} on {}",
-                    quote.bid_price,
-                    quote.ask_price,
-                    quote.instrument_id,
-                );
-            }
-
             return Ok(());
         };
 
@@ -847,6 +697,10 @@ impl DataActor for DeltaNeutralVol {
     }
 
     fn on_time_event(&mut self, event: &TimeEvent) -> anyhow::Result<()> {
+        if event.name == SELECTION_TIMER && self.call_instrument_id.is_none() {
+            return self.select_legs();
+        }
+
         if event.name == REHEDGE_TIMER {
             let order_ids_purged: Vec<_> = {
                 let cache = self.cache();
@@ -871,6 +725,7 @@ impl DataActor for DeltaNeutralVol {
         self.call_instrument_id = None;
         self.put_instrument_id = None;
         self.subscribed_greeks.clear();
+        self.series_expiry = None;
         self.call_delta = 0.0;
         self.put_delta = 0.0;
         self.call_mark_iv = None;
@@ -881,6 +736,9 @@ impl DataActor for DeltaNeutralVol {
         self.put_greeks = None;
         self.call_delta_ready = false;
         self.put_delta_ready = false;
+        self.call_multiplier = 1.0;
+        self.put_multiplier = 1.0;
+        self.hedge_delta = 1.0;
         self.call_position = Decimal::ZERO;
         self.put_position = Decimal::ZERO;
         self.hedge_position = Decimal::ZERO;
@@ -909,109 +767,243 @@ fn later_fill_qty(order: &OrderAny, voided: &OrderFillVoided) -> Decimal {
         .sum()
 }
 
-type OptionLeg = (InstrumentId, Price, u64);
+fn model_premium(
+    instrument: &impl Instrument,
+    greeks: &OptionGreeks,
+    entry_iv: Option<f64>,
+    time_to_expiry: DurationNanos,
+) -> Option<Decimal> {
+    let underlying = greeks.underlying_price.filter(|p| *p > 0.0)?;
+    let (source, vol) = entry_iv
+        .map(|v| ("entry_iv", v))
+        .or_else(|| premium_iv(greeks))?;
+    let strike = instrument.strike_price()?.as_f64();
+    let is_call = instrument.option_kind()? == OptionKind::Call;
+    let years = time_to_expiry.as_secs_f64() / OPTION_PRICING_YEAR.as_secs_f64();
+    let price = black_scholes_greeks_exact(underlying, 0.0, 0.0, vol, is_call, strike, years).price;
+    let premium = if instrument.is_inverse() {
+        price / underlying
+    } else {
+        price
+    };
+
+    let premium = Decimal::try_from(premium)
+        .ok()
+        .filter(|p| *p > Decimal::ZERO)?;
+    log::info!(
+        "Model premium for {}: {premium} ({source}={vol}, underlying={underlying}, strike={strike}, years={years})",
+        instrument.id()
+    );
+    Some(premium)
+}
+
+fn premium_iv(greeks: &OptionGreeks) -> Option<(&'static str, f64)> {
+    [("ask_iv", greeks.ask_iv), ("mark_iv", greeks.mark_iv)]
+        .into_iter()
+        .find_map(|(source, iv)| {
+            iv.filter(|v| v.is_finite() && *v > 0.0)
+                .map(|v| (source, v))
+        })
+}
+
+fn greeks_params() -> Params {
+    Params::new(
+        [(
+            "greeks_convention".to_string(),
+            json!(GreeksConvention::BlackScholes.to_string()),
+        )]
+        .into(),
+    )
+}
 
 impl DeltaNeutralVol {
-    fn select_legs(&self, hedge_id: InstrumentId) -> Option<[(InstrumentId, Price); 2]> {
-        let [mut calls, mut puts] = self.option_candidates(hedge_id);
-        if calls.is_empty() || puts.is_empty() {
-            log::warn!(
-                "Insufficient options found for family '{}': {} calls, {} puts",
-                self.config.option_family,
-                calls.len(),
-                puts.len(),
+    fn subscribe_candidates(&mut self, hedge: &impl Instrument) {
+        let (expiry, ids) = self.option_candidates(hedge);
+        self.series_expiry = expiry;
+        let expired = std::mem::replace(&mut self.subscribed_greeks, ids);
+        let client_id = self.config.client_id;
+
+        // Keep shared option-family channels active across expiries
+        if !self.subscribed_greeks.is_empty() {
+            log::info!(
+                "Collecting Black-Scholes Greeks for {} options",
+                self.subscribed_greeks.len()
             );
-            return None;
-        }
-
-        if self.config.expiry_filter.is_none() {
-            let nearest = calls
-                .iter()
-                .chain(puts.iter())
-                .map(|(_, _, exp)| *exp)
-                .min()
-                .unwrap();
-            calls.retain(|(_, _, exp)| *exp == nearest);
-            puts.retain(|(_, _, exp)| *exp == nearest);
-        }
-
-        if calls.is_empty() || puts.is_empty() {
-            log::warn!(
-                "Nearest expiry has incomplete chain: {} calls, {} puts",
-                calls.len(),
-                puts.len(),
+            self.subscribe_option_greeks(
+                self.subscribed_greeks.clone(),
+                Some(client_id),
+                Some(greeks_params()),
             );
-            return None;
         }
 
-        log::info!(
-            "Found {} calls and {} puts for family '{}'",
-            calls.len(),
-            puts.len(),
-            self.config.option_family,
-        );
-
-        // Strike price approximates delta ordering: higher strikes have
-        // lower call delta, lower strikes have more negative put delta.
-        // A production strategy would subscribe to all greeks first,
-        // then select strikes once actual deltas arrive.
-        calls.sort_by_key(|(_, strike, _)| *strike);
-        puts.sort_by_key(|(_, strike, _)| *strike);
-
-        // Select call at ~80th percentile strike (OTM, ~0.20 delta)
-        let call_idx = ((1.0 - self.config.target_call_delta) * calls.len() as f64) as usize;
-        let call_idx = call_idx.min(calls.len() - 1);
-        let (call_id, call_strike, _) = calls[call_idx];
-
-        // Select put at ~20th percentile strike (OTM, ~-0.20 delta)
-        let put_idx = (self.config.target_put_delta.abs() * puts.len() as f64) as usize;
-        let put_idx = put_idx.min(puts.len() - 1);
-        let (put_id, put_strike, _) = puts[put_idx];
-
-        Some([(call_id, call_strike), (put_id, put_strike)])
+        if !expired.is_empty() {
+            self.unsubscribe_option_greeks(expired, Some(client_id), Some(greeks_params()));
+        }
     }
 
-    fn option_candidates(&self, hedge_id: InstrumentId) -> [Vec<OptionLeg>; 2] {
-        let venue = hedge_id.venue;
+    fn option_candidates(&self, hedge: &impl Instrument) -> (Option<UnixNanos>, Vec<InstrumentId>) {
         let underlying = Ustr::from(&self.config.option_family);
-        let now_ns = self.clock().timestamp_ns().as_u64();
+        let now = self.clock().timestamp_ns();
+        let cache = self.core.cache_ref();
+        let instruments = cache.instruments(&hedge.id().venue, Some(&underlying));
+        let mut options = Vec::new();
 
-        let mut calls: Vec<OptionLeg> = Vec::new();
-        let mut puts: Vec<OptionLeg> = Vec::new();
-
-        let cache = self.cache();
-        let instruments = cache.instruments(&venue, Some(&underlying));
-        for inst in &instruments {
-            let Some(expiry_ns) = inst.expiration_ns() else {
+        for inst in instruments {
+            let Some(expiry) = inst.expiration_ns() else {
                 continue;
             };
 
-            if expiry_ns.as_u64() <= now_ns {
+            if expiry <= now
+                || inst.option_kind().is_none()
+                || inst.settlement_currency() != hedge.settlement_currency()
+                || self
+                    .config
+                    .expiry_filter
+                    .as_ref()
+                    .is_some_and(|filter| !inst.symbol().as_str().contains(filter))
+            {
                 continue;
             }
 
-            if let Some(ref filter) = self.config.expiry_filter {
-                let symbol = inst.symbol().inner();
-                if !symbol.as_str().contains(filter.as_str()) {
-                    continue;
-                }
-            }
-
-            let Some(strike) = inst.strike_price() else {
-                continue;
-            };
-
-            match inst.option_kind() {
-                Some(OptionKind::Call) => {
-                    calls.push((inst.id(), strike, expiry_ns.as_u64()));
-                }
-                Some(OptionKind::Put) => {
-                    puts.push((inst.id(), strike, expiry_ns.as_u64()));
-                }
-                None => {}
-            }
+            options.push((expiry, inst.id()));
         }
 
-        [calls, puts]
+        let nearest = options.iter().map(|(expiry, _)| *expiry).min();
+        let mut ids: Vec<_> = options
+            .into_iter()
+            .filter_map(|(expiry, id)| (Some(expiry) == nearest).then_some(id))
+            .collect();
+        ids.sort_unstable();
+        (nearest, ids)
+    }
+
+    fn closest_leg(&self, kind: OptionKind, target: f64) -> Option<(OptionGreeks, Price, f64)> {
+        let cache = self.core.cache_ref();
+        let now = self.clock().timestamp_ns();
+        let cutoff = now.saturating_sub(SELECTION_INTERVAL);
+        self.subscribed_greeks
+            .iter()
+            .filter_map(|id| {
+                let greeks = cache.option_greeks(id)?;
+                let instrument = cache.instrument(id)?;
+                let strike = instrument.strike_price()?;
+                let underlying = greeks.underlying_price?;
+                let delta = greeks.greeks.delta;
+                let otm = match kind {
+                    OptionKind::Call => strike.as_f64() > underlying && delta > 0.0 && delta < 1.0,
+                    OptionKind::Put => strike.as_f64() < underlying && delta < 0.0 && delta > -1.0,
+                };
+
+                if !otm
+                    || underlying <= 0.0
+                    || greeks.convention != GreeksConvention::BlackScholes
+                    || instrument.option_kind() != Some(kind)
+                    || instrument.expiration_ns()? <= now
+                    || greeks.ts_event.min(greeks.ts_init) < cutoff
+                {
+                    return None;
+                }
+
+                Some((greeks, strike, instrument.multiplier().as_f64()))
+            })
+            .min_by(|(a, ..), (b, ..)| {
+                (a.greeks.delta - target)
+                    .abs()
+                    .total_cmp(&(b.greeks.delta - target).abs())
+            })
+            .map(|(greeks, strike, multiplier)| (*greeks, strike, multiplier))
+    }
+
+    fn select_legs(&mut self) -> anyhow::Result<()> {
+        let (Some((call, call_strike, call_multiplier)), Some((put, put_strike, put_multiplier))) = (
+            self.closest_leg(OptionKind::Call, self.config.target_call_delta),
+            self.closest_leg(OptionKind::Put, self.config.target_put_delta),
+        ) else {
+            if self
+                .series_expiry
+                .is_none_or(|t| t <= self.clock().timestamp_ns())
+            {
+                let hedge = self
+                    .cache()
+                    .try_instrument(&self.config.hedge_instrument_id)?;
+                self.subscribe_candidates(&hedge);
+            }
+
+            log::info!("Waiting for OTM call and put Greeks");
+            return Ok(());
+        };
+
+        if call_strike <= put_strike {
+            log::info!("Waiting for a call strike above the put strike");
+            return Ok(());
+        }
+
+        let call_id = call.instrument_id;
+        let put_id = put.instrument_id;
+        let hedge_id = self.config.hedge_instrument_id;
+        let client_id = self.config.client_id;
+        self.clock().cancel_timer(SELECTION_TIMER);
+        let mut unused = std::mem::replace(&mut self.subscribed_greeks, vec![call_id, put_id]);
+        unused.retain(|id| *id != call_id && *id != put_id);
+        if !unused.is_empty() {
+            self.unsubscribe_option_greeks(unused, Some(client_id), Some(greeks_params()));
+        }
+
+        self.call_instrument_id = Some(call_id);
+        self.put_instrument_id = Some(put_id);
+        self.call_multiplier = call_multiplier;
+        self.put_multiplier = put_multiplier;
+        log::info!(
+            "Selected call: {call_id} (strike={call_strike}) delta={:.4} underlying={}",
+            call.greeks.delta,
+            call.underlying_price.unwrap()
+        );
+        log::info!(
+            "Selected put: {put_id} (strike={put_strike}) delta={:.4} underlying={}",
+            put.greeks.delta,
+            put.underlying_price.unwrap()
+        );
+        self.hydrate_positions(call_id, put_id, hedge_id);
+        if self.config.enter_strangle {
+            self.subscribe_quotes(call_id, Some(client_id), None);
+            self.subscribe_quotes(put_id, Some(client_id), None);
+        }
+
+        let interval = DurationNanos::try_from_secs(self.config.rehedge_interval_secs)?;
+        self.clock()
+            .set_timer_ns(REHEDGE_TIMER, interval, None, None, None, None, None)?;
+        Ok(())
+    }
+
+    fn hydrate_positions(
+        &mut self,
+        call_id: InstrumentId,
+        put_id: InstrumentId,
+        hedge_id: InstrumentId,
+    ) {
+        let strategy_id = self.strategy_id().expect("Registered strategy has an ID");
+        self.call_position = self.cached_position(call_id);
+        self.put_position = self.cached_position(put_id);
+        self.hedge_position = self.cached_position(hedge_id);
+        self.order_filled_qty = {
+            let cache = self.cache();
+            [call_id, put_id, hedge_id]
+                .iter()
+                .flat_map(|id| cache.orders(None, Some(id), Some(&strategy_id), None, None))
+                .map(|order| (order.client_order_id(), order.filled_qty().as_decimal()))
+                .collect()
+        };
+
+        if !self.call_position.is_zero()
+            || !self.put_position.is_zero()
+            || !self.hedge_position.is_zero()
+        {
+            log::info!(
+                "Hydrated positions: call={}, put={}, hedge={}",
+                self.call_position,
+                self.put_position,
+                self.hedge_position,
+            );
+        }
     }
 }
