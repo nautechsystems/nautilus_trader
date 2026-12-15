@@ -94,6 +94,7 @@ use crate::{
         error::{
             BINANCE_ORDER_RATE_LIMIT_CODE, BINANCE_RATE_LIMIT_STATUS, is_retryable_http_status,
         },
+        execution::order_to_modify,
         failure::{classify_spot_http_failure, classify_venue_failure, sanitize_reason},
         instruments::BinanceInstrumentSelector,
         parse::{
@@ -536,7 +537,8 @@ impl BinanceSpotExecutionClient {
             let http_client = self.http_client.clone();
             self.spawn_task("cancel_order_ws", async move {
                 let mut params = params;
-                http_client
+
+                let _ = http_client
                     .inner()
                     .resolve_cancel_order(&mut params)
                     .await
@@ -581,11 +583,12 @@ impl BinanceSpotExecutionClient {
         } else {
             let http_client = self.http_client.clone();
             let dispatch_state = self.dispatch_state.clone();
+            let lifecycle_lock = self.lifecycle_lock.clone();
             log::debug!("WS trading not active, falling back to HTTP for cancel_order");
 
             self.spawn_task("cancel_order_http", async move {
                 let result = http_client
-                    .cancel_order(
+                    .cancel_order_responses(
                         command.instrument_id,
                         if prefer_client_order_id { None } else { command.venue_order_id },
                         Some(command.client_order_id),
@@ -593,23 +596,17 @@ impl BinanceSpotExecutionClient {
                     .await;
 
                 match result {
-                    Ok(venue_order_id) => {
-                        dispatch_state.cleanup_terminal(command.client_order_id);
-                        let ts_now = clock.get_time_ns();
-                        let canceled_event = OrderCanceled::new(
-                            trader_id,
-                            command.strategy_id,
-                            command.instrument_id,
-                            command.client_order_id,
-                            UUID4::new(),
-                            ts_now,
-                            ts_now,
-                            false,
-                            Some(venue_order_id),
-                            Some(account_id),
-                            None,
-                        );
-                        event_emitter.send_order_event(OrderEventAny::Canceled(canceled_event));
+                    Ok((venue_order_id, order_list)) => {
+                        let untracked = dispatch_http_cancel(
+                            &command,
+                            venue_order_id,
+                            order_list,
+                            &event_emitter,
+                            &dispatch_state,
+                            &lifecycle_lock,
+                            clock.get_time_ns(),
+                        )?;
+                        reconcile_canceled_list_orders(untracked, &http_client, &event_emitter).await;
                     }
                     Err(e) => {
                         let failure = e.downcast_ref::<BinanceSpotHttpError>().map_or_else(
@@ -1845,30 +1842,31 @@ impl ExecutionClient for BinanceSpotExecutionClient {
             .order(&cmd.client_order_id)
             .map(|o| o.clone());
 
-        let Some(order) = order else {
-            log::warn!(
-                "Cannot modify order {}: not found in cache",
-                cmd.client_order_id
-            );
-            let ts_init = self.clock.get_time_ns();
+        let order = match order_to_modify(order, &cmd) {
+            Ok(order) => order,
+            Err(reason) => {
+                log::warn!("Cannot modify order {}: {reason}", cmd.client_order_id);
+                let ts_init = self.clock.get_time_ns();
 
-            let mut rejected_event = OrderModifyDenied::new(
-                self.core.trader_id,
-                cmd.strategy_id,
-                cmd.instrument_id,
-                cmd.client_order_id,
-                "Order not found in cache for modify".into(),
-                UUID4::new(),
-                ts_init, // no venue timestamp, rejected locally
-                ts_init,
-                cmd.venue_order_id,
-                Some(self.core.account_id),
-            );
-            rejected_event.causation_id = Some(cmd.command_id);
+                let mut rejected_event = OrderModifyDenied::new(
+                    self.core.trader_id,
+                    cmd.strategy_id,
+                    cmd.instrument_id,
+                    cmd.client_order_id,
+                    reason.into(),
+                    UUID4::new(),
+                    ts_init, // no venue timestamp, rejected locally
+                    ts_init,
+                    cmd.venue_order_id,
+                    Some(self.core.account_id),
+                );
 
-            self.emitter
-                .send_order_event(OrderEventAny::ModifyDenied(rejected_event));
-            return Ok(());
+                rejected_event.causation_id = Some(cmd.command_id);
+
+                self.emitter
+                    .send_order_event(OrderEventAny::ModifyDenied(rejected_event));
+                return Ok(());
+            }
         };
 
         let event_emitter = self.emitter.clone();
@@ -2146,7 +2144,8 @@ impl ExecutionClient for BinanceSpotExecutionClient {
 
             for canceled_order in canceled_orders {
                 let client_order_id = canceled_order.client_order_id;
-                if canceled_order.order_list {
+
+                if canceled_order.order_list_id.is_some() {
                     dispatch_order_list_canceled(
                         &canceled_order,
                         &event_emitter,
@@ -2791,20 +2790,33 @@ fn dispatch_ws_trading_message(
         }
         BinanceSpotWsTradingMessage::CancelReplaceAccepted {
             request_id,
-            cancel_response,
             new_order_response,
+            ..
         } => {
             dispatch_state.pending_requests.remove(&request_id);
             dispatch_state
                 .cancel_replace_request_ids
                 .remove(&request_id);
             log::debug!(
-                "WS cancel-replace accepted: request_id={request_id}, \
-                 canceled_id={}, new_id={}",
-                cancel_response.order_id,
+                "WS cancel-replace accepted: request_id={request_id}, new_id={}",
                 new_order_response.order_id,
             );
-            // OrderUpdated event is synthesized from UDS executionReport (Replaced)
+        }
+        BinanceSpotWsTradingMessage::CancelReplaceListAccepted {
+            request_id,
+            cancel_response,
+            new_order_response,
+        } => {
+            let untracked = dispatch_cancel_replace_accepted(
+                &request_id,
+                new_order_response.order_id,
+                &new_order_response.client_order_id,
+                cancel_response,
+                emitter,
+                dispatch_state,
+                clock.get_time_ns(),
+            );
+            spawn_cancel_list_reconciliation(untracked, http_client, emitter, task_spawner);
         }
         BinanceSpotWsTradingMessage::CancelReplaceRejected {
             request_id,
@@ -2898,20 +2910,13 @@ fn dispatch_ws_trading_message(
 
             match prepare_cancel_all_orders(responses) {
                 Ok(canceled_orders) => {
-                    let ts_init = clock.get_time_ns();
-
-                    for canceled_order in canceled_orders
-                        .iter()
-                        .filter(|canceled_order| canceled_order.order_list)
-                    {
-                        dispatch_order_list_canceled(
-                            canceled_order,
-                            emitter,
-                            account_id,
-                            dispatch_state,
-                            ts_init,
-                        );
-                    }
+                    let _ = dispatch_order_list_cancels(
+                        &canceled_orders,
+                        emitter,
+                        account_id,
+                        dispatch_state,
+                        clock.get_time_ns(),
+                    );
                 }
                 Err(e) => log::error!(
                     "Ignoring invalid WS cancel-all response {request_id} to avoid false terminal events: {e}"
@@ -3003,17 +3008,140 @@ fn dispatch_ws_trading_message(
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug)]
 struct PreparedCancelOrder {
     venue_order_id: VenueOrderId,
     transaction_time: i64,
     client_order_id: ClientOrderId,
     instrument_id: InstrumentId,
-    order_list: bool,
+    order_list_id: Option<i64>,
+}
+
+fn dispatch_cancel_replace_accepted(
+    request_id: &str,
+    new_order_id: i64,
+    new_client_order_id: &str,
+    response: BinanceCancelOrderListResponse,
+    emitter: &ExecutionEventEmitter,
+    state: &WsDispatchState,
+    ts_init: UnixNanos,
+) -> Vec<PreparedCancelOrder> {
+    let pending = state.pending_requests.remove(request_id);
+    state.cancel_replace_request_ids.remove(request_id);
+    log::debug!("WS cancel-replace accepted: request_id={request_id}, new_id={new_order_id}");
+
+    let Some((_, pending)) = pending else {
+        return Vec::new();
+    };
+
+    let Ok(target) = decode_client_order_id(new_client_order_id, BINANCE_NAUTILUS_SPOT_BROKER_ID)
+    else {
+        log::warn!(
+            "Ignoring WS cancel-replace list response {request_id} with an invalid replacement client ID"
+        );
+        return Vec::new();
+    };
+
+    let canceled =
+        match prepare_cancel_all_orders([BinanceCancelOpenOrdersResponse::OrderList(response)]) {
+            Ok(canceled) => canceled,
+            Err(e) => {
+                log::warn!("Ignoring invalid WS cancel-replace list response {request_id}: {e}");
+                return Vec::new();
+            }
+        };
+
+    if !canceled.iter().any(|order| {
+        order.client_order_id == target
+            && pending.client_order_id == target
+            && pending
+                .venue_order_id
+                .is_none_or(|id| order.venue_order_id == id)
+    }) {
+        log::warn!(
+            "Ignoring WS cancel-replace list response {request_id} without the requested order"
+        );
+        return Vec::new();
+    }
+
+    // The user stream supplies the replacement update for the requested leg.
+    dispatch_order_list_cancels(
+        canceled
+            .iter()
+            .filter(|order| order.client_order_id != target),
+        emitter,
+        emitter.account_id(),
+        state,
+        ts_init,
+    )
+}
+
+fn dispatch_http_cancel(
+    command: &CancelOrder,
+    venue_order_id: VenueOrderId,
+    order_list: Option<BinanceCancelOrderListResponse>,
+    emitter: &ExecutionEventEmitter,
+    state: &WsDispatchState,
+    lifecycle_lock: &Mutex<()>,
+    ts_init: UnixNanos,
+) -> anyhow::Result<Vec<PreparedCancelOrder>> {
+    let _guard = order_list.as_ref().map(|_| lifecycle_lock.lock());
+    let client_order_id = command.client_order_id;
+    let account_id = emitter.account_id();
+
+    let untracked = if let Some(response) = order_list {
+        let canceled_orders =
+            prepare_cancel_all_orders([BinanceCancelOpenOrdersResponse::OrderList(response)])?;
+        anyhow::ensure!(
+            canceled_orders.iter().any(|order| {
+                order.client_order_id == client_order_id
+                    && order.venue_order_id == venue_order_id
+                    && order.instrument_id == command.instrument_id
+            }),
+            "Spot order-list cancellation did not match the requested order {client_order_id}",
+        );
+
+        let untracked =
+            dispatch_order_list_cancels(&canceled_orders, emitter, account_id, state, ts_init);
+        let untracked = untracked
+            .into_iter()
+            .filter(|order| order.venue_order_id != venue_order_id)
+            .collect();
+
+        if state.is_terminal(&client_order_id)
+            || state.order_identities.contains_key(&client_order_id)
+        {
+            return Ok(untracked);
+        }
+
+        state.mark_terminal(client_order_id);
+        untracked
+    } else {
+        Vec::new()
+    };
+
+    state.cleanup_terminal(client_order_id);
+
+    let canceled = OrderCanceled::new(
+        emitter.trader_id(),
+        command.strategy_id,
+        command.instrument_id,
+        client_order_id,
+        UUID4::new(),
+        ts_init,
+        ts_init,
+        false,
+        Some(venue_order_id),
+        Some(account_id),
+        None,
+    );
+
+    emitter.send_order_event(OrderEventAny::Canceled(canceled));
+    Ok(untracked)
 }
 
 fn prepare_cancel_all_orders(
-    responses: Vec<BinanceCancelOpenOrdersResponse>,
+    responses: impl IntoIterator<Item = BinanceCancelOpenOrdersResponse>,
 ) -> anyhow::Result<Vec<PreparedCancelOrder>> {
     let mut prepared = Vec::new();
     let mut order_ids = AHashSet::new();
@@ -3023,7 +3151,7 @@ fn prepare_cancel_all_orders(
         match response {
             BinanceCancelOpenOrdersResponse::Order(response) => prepare_cancel_order(
                 &response,
-                false,
+                None,
                 &mut order_ids,
                 &mut client_order_ids,
                 &mut prepared,
@@ -3106,7 +3234,13 @@ fn prepare_cancel_order_list(
             "order-list report {} does not match its order identity",
             report.order_id,
         );
-        prepare_cancel_order(&report, true, order_ids, client_order_ids, prepared)?;
+        prepare_cancel_order(
+            &report,
+            Some(response.order_list_id),
+            order_ids,
+            client_order_ids,
+            prepared,
+        )?;
     }
 
     anyhow::ensure!(
@@ -3120,7 +3254,7 @@ fn prepare_cancel_order_list(
 
 fn prepare_cancel_order(
     response: &BinanceCancelOrderResponse,
-    order_list: bool,
+    order_list_id: Option<i64>,
     order_ids: &mut AHashSet<(InstrumentId, i64)>,
     client_order_ids: &mut AHashSet<ClientOrderId>,
     prepared: &mut Vec<PreparedCancelOrder>,
@@ -3157,7 +3291,7 @@ fn prepare_cancel_order(
         transaction_time: response.transact_time,
         client_order_id,
         instrument_id,
-        order_list,
+        order_list_id,
     });
     Ok(())
 }
@@ -3300,6 +3434,90 @@ fn reject_spot_list_child(
     emitter.send_order_event(OrderEventAny::Rejected(rejected));
 }
 
+fn dispatch_order_list_cancels<'a>(
+    orders: impl IntoIterator<Item = &'a PreparedCancelOrder>,
+    emitter: &ExecutionEventEmitter,
+    account_id: AccountId,
+    state: &WsDispatchState,
+    ts_init: UnixNanos,
+) -> Vec<PreparedCancelOrder> {
+    let mut untracked = Vec::new();
+
+    for order in orders
+        .into_iter()
+        .filter(|order| order.order_list_id.is_some())
+    {
+        if state.is_terminal(&order.client_order_id) {
+            continue;
+        }
+
+        if state.order_identities.contains_key(&order.client_order_id) {
+            dispatch_order_list_canceled(order, emitter, account_id, state, ts_init);
+        } else {
+            untracked.push(*order);
+        }
+    }
+
+    untracked
+}
+
+fn spawn_cancel_list_reconciliation(
+    orders: Vec<PreparedCancelOrder>,
+    http_client: &BinanceSpotHttpClient,
+    emitter: &ExecutionEventEmitter,
+    task_spawner: &TaskSpawner,
+) {
+    if orders.is_empty() {
+        return;
+    }
+
+    let http_client = http_client.clone();
+    let emitter = emitter.clone();
+
+    if let Err(e) = task_spawner.spawn(async move {
+        reconcile_canceled_list_orders(orders, &http_client, &emitter).await;
+    }) {
+        log::warn!("Skipping Spot list cancellation reconciliation during shutdown: {e}");
+    }
+}
+
+async fn reconcile_canceled_list_orders(
+    orders: Vec<PreparedCancelOrder>,
+    http_client: &BinanceSpotHttpClient,
+    emitter: &ExecutionEventEmitter,
+) {
+    for order in orders {
+        let result = http_client
+            .request_order_status_report_with_list_id(
+                emitter.account_id(),
+                order.instrument_id,
+                Some(order.venue_order_id),
+                None,
+            )
+            .await;
+
+        match result {
+            Ok(Some((mut report, order_list_id)))
+                if order_list_id == order.order_list_id
+                    && report.venue_order_id == order.venue_order_id
+                    && report.order_status == OrderStatus::Canceled =>
+            {
+                // Binance can replace the client ID on cancel. The list reply has the original ID.
+                report.client_order_id = Some(order.client_order_id);
+                emitter.send_order_status_report(report);
+            }
+            Ok(_) => log::warn!(
+                "Could not confirm the Spot list cancellation for {} through reconciliation",
+                order.client_order_id,
+            ),
+            Err(e) => log::warn!(
+                "Failed to reconcile Spot list cancellation for {}: {e}",
+                order.client_order_id,
+            ),
+        }
+    }
+}
+
 fn dispatch_order_list_canceled(
     canceled_order: &PreparedCancelOrder,
     emitter: &ExecutionEventEmitter,
@@ -3308,6 +3526,22 @@ fn dispatch_order_list_canceled(
     ts_init: UnixNanos,
 ) {
     let client_order_id = canceled_order.client_order_id;
+
+    if state
+        .current_venue_order_id(&client_order_id)
+        .is_some_and(|venue_order_id| canceled_order.venue_order_id != venue_order_id)
+        || state
+            .order_lists
+            .get(&client_order_id)
+            .is_some_and(|identity| {
+                canceled_order.order_list_id != Some(identity.order_list_id)
+                    || canceled_order.venue_order_id != identity.venue_order_id
+            })
+    {
+        log::warn!("Ignoring cancellation with conflicting list identity for {client_order_id}");
+        return;
+    }
+
     let identity = state
         .order_identities
         .remove_if(&client_order_id, |_, identity| {
@@ -5820,6 +6054,211 @@ mod tests {
     }
 
     #[rstest]
+    #[case::matching_target("111", true)]
+    #[case::mismatched_target("222", false)]
+    fn test_ws_cancel_replace_list_ack_cancels_only_siblings(
+        #[case] expected_venue_id: &str,
+        #[case] valid: bool,
+    ) {
+        let clock = get_atomic_clock_realtime();
+        let (emitter, mut rx) = create_test_emitter(clock);
+        let instrument_id = InstrumentId::from("BTCUSDT.BINANCE");
+        let target = ClientOrderId::from("replace-target");
+        let sibling = ClientOrderId::from("cancel-sibling");
+        let state = create_tracked_dispatch_state(target, instrument_id);
+        let sibling_identity = state.order_identities.get(&target).unwrap().value().clone();
+        state.order_identities.insert(sibling, sibling_identity);
+        state.insert_accepted(sibling);
+        state.pending_requests.insert(
+            "replace-request".to_string(),
+            PendingRequest {
+                command_id: None,
+                client_order_id: target,
+                venue_order_id: Some(VenueOrderId::from(expected_venue_id)),
+                operation: PendingOperation::Modify,
+            },
+        );
+
+        state.begin_replace(target, VenueOrderId::from("111"));
+
+        let BinanceCancelOpenOrdersResponse::OrderList(response) =
+            create_cancel_order_list_response(&[(target, 111), (sibling, 222)])
+        else {
+            panic!("Expected order list fixture");
+        };
+
+        let untracked = dispatch_cancel_replace_accepted(
+            "replace-request",
+            333,
+            target.as_str(),
+            response.clone(),
+            &emitter,
+            &state,
+            clock.get_time_ns(),
+        );
+        let duplicate = dispatch_cancel_replace_accepted(
+            "replace-request",
+            333,
+            target.as_str(),
+            response,
+            &emitter,
+            &state,
+            clock.get_time_ns(),
+        );
+
+        let events: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+        if valid {
+            let [ExecutionEvent::Order(OrderEventAny::Canceled(event))] = events.as_slice() else {
+                panic!("Expected one sibling cancellation, received {events:?}");
+            };
+
+            assert_eq!(event.client_order_id, sibling);
+            assert_eq!(event.venue_order_id, Some(VenueOrderId::from("222")));
+        } else {
+            assert!(events.is_empty());
+        }
+
+        assert!(untracked.is_empty());
+        assert!(duplicate.is_empty());
+        assert!(state.order_identities.contains_key(&target));
+        assert!(!state.is_terminal(&target));
+        assert_eq!(state.is_terminal(&sibling), valid);
+        assert!(state.pending_requests.is_empty());
+    }
+
+    #[rstest]
+    #[case::matching(Some(44), "111", true)]
+    #[case::conflicting_list(Some(45), "111", false)]
+    #[case::conflicting_list_child(Some(44), "222", false)]
+    #[case::conflicting_current_order(None, "222", false)]
+    fn test_dispatch_order_list_canceled_checks_tracked_identity(
+        #[case] order_list_id: Option<i64>,
+        #[case] venue_order_id: &str,
+        #[case] matches: bool,
+    ) {
+        let clock = get_atomic_clock_realtime();
+        let (emitter, mut rx) = create_test_emitter(clock);
+        let instrument_id = InstrumentId::from("BTCUSDT.BINANCE");
+        let client_order_id = ClientOrderId::from("cancel-sibling");
+        let state = create_tracked_dispatch_state(client_order_id, instrument_id);
+        if let Some(order_list_id) = order_list_id {
+            state.order_lists.insert(
+                client_order_id,
+                OrderListIdentity {
+                    order_list_id,
+                    venue_order_id: VenueOrderId::from(venue_order_id),
+                    execution_report_seen: true,
+                },
+            );
+        } else {
+            assert_eq!(
+                state.record_order_update(
+                    client_order_id,
+                    VenueOrderId::from(venue_order_id),
+                    Quantity::from("1"),
+                    Price::from("10"),
+                    None,
+                ),
+                Some(true),
+            );
+        }
+
+        let prepared = prepare_cancel_all_orders([create_cancel_order_list_response(&[(
+            client_order_id,
+            111,
+        )])])
+        .unwrap();
+
+        dispatch_order_list_canceled(
+            &prepared[0],
+            &emitter,
+            emitter.account_id(),
+            &state,
+            clock.get_time_ns(),
+        );
+
+        let events: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+        if matches {
+            let [ExecutionEvent::Order(OrderEventAny::Canceled(event))] = events.as_slice() else {
+                panic!("Expected one sibling cancellation, received {events:?}");
+            };
+
+            assert_eq!(event.client_order_id, client_order_id);
+            assert_eq!(event.venue_order_id, Some(VenueOrderId::from("111")));
+        } else {
+            assert!(events.is_empty());
+        }
+
+        assert_eq!(state.is_terminal(&client_order_id), matches);
+        assert_eq!(
+            state.order_identities.contains_key(&client_order_id),
+            !matches
+        );
+        assert_eq!(
+            state.order_lists.contains_key(&client_order_id),
+            order_list_id.is_some() && !matches
+        );
+    }
+
+    #[rstest]
+    fn test_dispatch_http_cancel_list_does_not_fall_back_after_identity_rejection() {
+        let clock = get_atomic_clock_realtime();
+        let (emitter, mut rx) = create_test_emitter(clock);
+        let instrument_id = InstrumentId::from("BTCUSDT.BINANCE");
+        let client_order_id = ClientOrderId::from("cancel-target");
+        let state = create_tracked_dispatch_state(client_order_id, instrument_id);
+        let venue_order_id = VenueOrderId::from("111");
+        state.order_lists.insert(
+            client_order_id,
+            OrderListIdentity {
+                order_list_id: 45,
+                venue_order_id,
+                execution_report_seen: true,
+            },
+        );
+
+        let command = CancelOrder::new(
+            emitter.trader_id(),
+            Some(*BINANCE_CLIENT_ID),
+            state
+                .order_identities
+                .get(&client_order_id)
+                .unwrap()
+                .strategy_id,
+            instrument_id,
+            client_order_id,
+            Some(venue_order_id),
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+            None,
+        );
+
+        let BinanceCancelOpenOrdersResponse::OrderList(response) =
+            create_cancel_order_list_response(&[(client_order_id, 111)])
+        else {
+            panic!("Expected order list fixture");
+        };
+
+        let untracked = dispatch_http_cancel(
+            &command,
+            venue_order_id,
+            Some(response),
+            &emitter,
+            &state,
+            &Mutex::new(()),
+            clock.get_time_ns(),
+        )
+        .unwrap();
+
+        assert!(untracked.is_empty());
+        assert!(rx.try_recv().is_err());
+        assert!(!state.is_terminal(&client_order_id));
+        assert!(state.order_identities.contains_key(&client_order_id));
+        assert!(state.order_lists.contains_key(&client_order_id));
+    }
+
+    #[rstest]
     fn test_prepare_cancel_order_list_rejects_mismatched_child_without_events() {
         let clock = get_atomic_clock_realtime();
         let (_emitter, mut rx) = create_test_emitter(clock);
@@ -7697,6 +8136,199 @@ mod tests {
         }
 
         panic!("timed out waiting for spawned Binance Spot execution tasks");
+    }
+
+    #[rstest]
+    #[case::tracked_target(true, true, "BTCUSDT", 20, 1929, "21")]
+    #[case::untracked_target(false, true, "BTCUSDT", 20, 1929, "21")]
+    #[case::untracked_sibling(true, false, "BTCUSDT", 20, 1929, "21")]
+    #[case::wrong_order_in_status_report(true, false, "BTCUSDT", 29, 1929, "21")]
+    #[case::wrong_symbol_in_status_report(true, false, "ETHUSDT", 20, 1929, "21")]
+    #[case::wrong_list_in_status_report(true, false, "BTCUSDT", 20, 1928, "21")]
+    #[case::conflicting_untracked_target(false, true, "BTCUSDT", 20, 1929, "20")]
+    #[tokio::test]
+    async fn test_http_cancel_list_child_dispatches_both_cancellations(
+        #[case] tracked_target: bool,
+        #[case] tracked_sibling: bool,
+        #[case] status_symbol: &'static str,
+        #[case] status_order_id: i64,
+        #[case] status_list_id: i64,
+        #[case] cancel_venue_id: &str,
+    ) {
+        let instrument_id = InstrumentId::from("BTCUSDT.BINANCE");
+        let first = ClientOrderId::from("first-child");
+        let second = ClientOrderId::from("second-child");
+        let strategy_id = StrategyId::from("TEST-STRATEGY");
+        let identity_conflicts = cancel_venue_id != "21";
+        let fixture =
+            include_str!("../../test_data/spot/http_json/cancel_open_orders_response.json");
+        let responses: Vec<serde_json::Value> = serde_json::from_str(fixture).unwrap();
+        let mut response = responses[2].clone();
+
+        for (index, client_id) in [first, second].iter().enumerate() {
+            let wire_id = encode_broker_id(client_id, BINANCE_NAUTILUS_SPOT_BROKER_ID);
+            response["orders"][index]["clientOrderId"] = serde_json::json!(wire_id);
+            response["orderReports"][index]["origClientOrderId"] = serde_json::json!(wire_id);
+        }
+
+        let mut status: serde_json::Value = serde_json::from_str(include_str!(
+            "../../test_data/spot/http_json/order_response.json"
+        ))
+        .unwrap();
+        status["symbol"] = serde_json::json!(status_symbol);
+        status["orderId"] = serde_json::json!(status_order_id);
+        status["orderListId"] = serde_json::json!(status_list_id);
+        status["clientOrderId"] = serde_json::json!("binance-generated-cancel-id");
+        status["status"] = serde_json::json!("CANCELED");
+        let status_requests = Arc::new(AtomicUsize::new(0));
+        let hits = status_requests.clone();
+
+        let app = axum::Router::new().route(
+            "/api/v3/order",
+            axum::routing::delete(move || async move { axum::Json(response) }).get(
+                move |axum::extract::Query(query): axum::extract::Query<
+                    std::collections::HashMap<String, String>,
+                >| async move {
+                    hits.fetch_add(1, Ordering::Relaxed);
+                    assert_eq!(query["symbol"], "BTCUSDT");
+
+                    if !identity_conflicts {
+                        assert_eq!(query["orderId"], "20");
+                    }
+
+                    axum::Json(status)
+                },
+            ),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let (mut client, _) = test_execution_client(url.clone());
+        client.http_client = BinanceSpotHttpClient::new_with_json_responses(
+            BinanceEnvironment::Live,
+            get_atomic_clock_realtime(),
+            Some("key".into()),
+            Some("secret".into()),
+            Some(url),
+            None,
+            None,
+            None,
+            true,
+        )
+        .unwrap();
+        client
+            .http_client
+            .cache_instrument(nautilus_model::instruments::stubs::currency_pair_btcusdt().into());
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        client.emitter.set_sender(tx);
+        for client_order_id in [
+            tracked_sibling.then_some(first),
+            tracked_target.then_some(second),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            client.dispatch_state.order_identities.insert(
+                client_order_id,
+                OrderIdentity {
+                    instrument_id,
+                    strategy_id,
+                    order_side: OrderSide::Sell,
+                    order_type: OrderType::Limit,
+                    price: None,
+                    quantity: Quantity::from("1"),
+                    is_quote_quantity: false,
+                    venue_position_id: None,
+                },
+            );
+        }
+
+        client
+            .cancel_order(CancelOrder::new(
+                TraderId::from("TESTER-001"),
+                Some(*BINANCE_CLIENT_ID),
+                strategy_id,
+                instrument_id,
+                second,
+                Some(VenueOrderId::from(cancel_venue_id)),
+                UUID4::new(),
+                UnixNanos::default(),
+                None,
+                None,
+            ))
+            .unwrap();
+        wait_for_spawned_tasks(&client).await;
+        server.abort();
+
+        let events: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+
+        if identity_conflicts {
+            assert!(events.is_empty(), "Unexpected events: {events:?}");
+            assert_eq!(status_requests.load(Ordering::Relaxed), 0);
+            assert!(!client.dispatch_state.is_terminal(&first));
+            assert!(!client.dispatch_state.is_terminal(&second));
+            return;
+        }
+
+        let canceled: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event {
+                ExecutionEvent::Order(OrderEventAny::Canceled(event)) => Some((
+                    event.client_order_id,
+                    event.venue_order_id,
+                    event.strategy_id,
+                )),
+                _ => None,
+            })
+            .collect();
+
+        let mut expected = vec![(second, Some(VenueOrderId::from("21")), strategy_id)];
+        if tracked_sibling {
+            expected.insert(0, (first, Some(VenueOrderId::from("20")), strategy_id));
+        }
+
+        assert_eq!(canceled, expected);
+        assert_eq!(
+            status_requests.load(Ordering::Relaxed),
+            usize::from(!tracked_sibling)
+        );
+
+        let reports: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event {
+                ExecutionEvent::Report(ExecutionReport::Order(report)) => Some((
+                    report.client_order_id,
+                    report.venue_order_id,
+                    report.instrument_id,
+                    report.order_status,
+                    report.quantity,
+                    report.filled_qty,
+                )),
+                _ => None,
+            })
+            .collect();
+
+        if !tracked_sibling
+            && status_symbol == "BTCUSDT"
+            && status_order_id == 20
+            && status_list_id == 1929
+        {
+            assert_eq!(
+                reports,
+                [(
+                    Some(first),
+                    VenueOrderId::from("20"),
+                    instrument_id,
+                    OrderStatus::Canceled,
+                    Quantity::from("1.0"),
+                    Quantity::from("0.0")
+                )]
+            );
+        } else {
+            assert!(reports.is_empty());
+        }
     }
 
     struct MockVenueHits {

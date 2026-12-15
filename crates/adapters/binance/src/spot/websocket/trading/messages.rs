@@ -29,7 +29,8 @@ use super::user_data::{
 };
 use crate::spot::http::{
     models::{
-        BinanceCancelOpenOrdersResponse, BinanceCancelOrderResponse, BinanceNewOrderResponse,
+        BinanceCancelOpenOrdersResponse, BinanceCancelOrderListResponse,
+        BinanceCancelOrderResponse, BinanceNewOrderResponse,
     },
     query::{CancelOrderParams, CancelReplaceOrderParams, NewOrderParams},
 };
@@ -139,6 +140,15 @@ pub enum BinanceSpotWsTradingMessage {
         /// Cancel response.
         cancel_response: BinanceCancelOrderResponse,
         /// New order response.
+        new_order_response: BinanceNewOrderResponse,
+    },
+    /// Cancel-replace accepted after canceling an order list.
+    CancelReplaceListAccepted {
+        /// Request ID for correlation.
+        request_id: String,
+        /// Canceled list and its child reports.
+        cancel_response: BinanceCancelOrderListResponse,
+        /// Replacement order response.
         new_order_response: BinanceNewOrderResponse,
     },
     /// Cancel-replace rejected.

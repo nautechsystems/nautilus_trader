@@ -68,12 +68,13 @@ pub(crate) struct DepthUpdate {
     pub(crate) first_update_id: u64,
     pub(crate) final_update_id: u64,
     pub(crate) prev_final_update_id: Option<u64>,
+    pub(crate) ts_event: UnixNanos,
     pub(crate) deltas: Option<OrderBookDeltas>,
 }
 
 /// A REST depth snapshot ready to seed a book.
 ///
-/// Snapshot deltas without a venue event time take the first replayed diff's event time.
+/// Snapshot deltas without a venue event time use a buffered diff's timestamp.
 /// Replayed diffs take the snapshot's `ts_init` when their own is earlier.
 #[derive(Debug)]
 pub(crate) struct DepthSnapshot {
@@ -234,11 +235,15 @@ impl BookSyncTracker {
             .filter_map(|index| updates[index].deltas.take())
             .collect::<Vec<_>>();
         let mut snapshot_deltas = snapshot.deltas;
-
         if !snapshot.has_event_time
-            && let Some(first) = replay.first()
+            && let Some(ts_event) = replay.first().map(|deltas| deltas.ts_event).or_else(|| {
+                updates
+                    .back()
+                    .map(|update| update.ts_event)
+                    .filter(|ts_event| *ts_event < snapshot_deltas.ts_event)
+            })
         {
-            set_event_time(&mut snapshot_deltas, first.ts_event);
+            set_event_time(&mut snapshot_deltas, ts_event);
         }
 
         // Buffered diffs can predate the snapshot response but only apply once it is accepted, so
@@ -447,6 +452,7 @@ mod tests {
             first_update_id,
             final_update_id,
             prev_final_update_id: None,
+            ts_event: UnixNanos::from(final_update_id * 1_000),
             deltas: Some(diff_deltas(final_update_id)),
         }
     }
@@ -460,6 +466,7 @@ mod tests {
             first_update_id,
             final_update_id,
             prev_final_update_id: Some(prev_final_update_id),
+            ts_event: UnixNanos::from(final_update_id * 1_000),
             deltas: Some(diff_deltas(final_update_id)),
         }
     }
@@ -672,6 +679,39 @@ mod tests {
                 .windows(2)
                 .all(|pair| pair[0].ts_init <= pair[1].ts_init)
         );
+    }
+
+    #[rstest]
+    #[case::with_levels(false)]
+    #[case::empty_diff(true)]
+    fn untimed_snapshot_without_replay_uses_last_buffered_event_time(#[case] empty: bool) {
+        let (tracker, mut rx) = tracker(DepthSequencing::Spot);
+        tracker.subscribe(instrument_id());
+        let recovery = tracker
+            .handle_update(instrument_id(), spot_update(99, 99))
+            .unwrap();
+        let mut latest = spot_update(100, 100);
+        if empty {
+            latest.deltas = None;
+        }
+
+        tracker.handle_update(instrument_id(), latest);
+        let mut depth_snapshot = snapshot(100, false);
+        set_event_time(&mut depth_snapshot.deltas, UnixNanos::from(102_000_u64));
+
+        accept(&tracker, &recovery, depth_snapshot).unwrap();
+        tracker.handle_update(instrument_id(), spot_update(101, 101));
+
+        let received = received(&mut rx);
+        assert_eq!(sequences(&received), vec![100, 101]);
+        assert_eq!(received[0].ts_event, UnixNanos::from(100_000_u64));
+        assert!(
+            received[0]
+                .deltas
+                .iter()
+                .all(|delta| delta.ts_event == received[0].ts_event)
+        );
+        assert_eq!(received[1].ts_event, UnixNanos::from(101_000_u64));
     }
 
     #[rstest]

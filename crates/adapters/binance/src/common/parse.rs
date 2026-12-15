@@ -486,6 +486,14 @@ pub(crate) fn parse_coinm_instrument_with_fees(
     ts_event: UnixNanos,
     ts_init: UnixNanos,
 ) -> anyhow::Result<InstrumentAny> {
+    if symbol.contract_status != Some(BinanceContractStatus::Trading) {
+        anyhow::bail!(
+            "Symbol '{}' is not trading (status: {:?})",
+            symbol.symbol,
+            symbol.contract_status
+        );
+    }
+
     let is_perpetual = symbol.contract_type == CONTRACT_TYPE_PERPETUAL;
     let is_delivery = matches!(
         symbol.contract_type.as_str(),
@@ -497,14 +505,6 @@ pub(crate) fn parse_coinm_instrument_with_fees(
             "Unsupported COIN-M contract type '{}' for symbol '{}'",
             symbol.contract_type,
             symbol.symbol,
-        );
-    }
-
-    if symbol.contract_status != Some(BinanceContractStatus::Trading) {
-        anyhow::bail!(
-            "Symbol '{}' is not trading (status: {:?})",
-            symbol.symbol,
-            symbol.contract_status
         );
     }
 
@@ -2529,7 +2529,8 @@ mod tests {
         let usdm_err = parse_usdm_instrument(&usdm, ts, ts).unwrap_err();
 
         let mut coinm = sample_coinm_symbol();
-        coinm.contract_status = Some(BinanceContractStatus::TradingHalt);
+        coinm.contract_status = Some(BinanceContractStatus::Delivering);
+        coinm.contract_type = "CURRENT_QUARTER DELIVERING".to_string();
         let coinm_err = parse_coinm_instrument(&coinm, ts, ts).unwrap_err();
 
         for error in [&sbe_err, &json_err, &usdm_err, &coinm_err] {

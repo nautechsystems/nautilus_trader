@@ -40,8 +40,8 @@ use nautilus_common::{
             SubscribeBookDeltas, SubscribeBookDepth, SubscribeCustomData, SubscribeInstrument,
             SubscribeInstruments, SubscribeQuotes, SubscribeTrades, TradesResponse,
             UnsubscribeBars, UnsubscribeBookDeltas, UnsubscribeBookDepth, UnsubscribeCustomData,
-            UnsubscribeQuotes, UnsubscribeTrades, subscribe::SubscribeInstrumentStatus,
-            unsubscribe::UnsubscribeInstrumentStatus,
+            UnsubscribeInstrument, UnsubscribeInstruments, UnsubscribeQuotes, UnsubscribeTrades,
+            subscribe::SubscribeInstrumentStatus, unsubscribe::UnsubscribeInstrumentStatus,
         },
     },
 };
@@ -89,7 +89,10 @@ use crate::{
         credential::resolve_credentials,
         enums::{BinanceEnvironment, BinanceProductType},
         http_weights::depth_weight_spot as depth_request_weight,
-        parse::{bar_spec_to_binance_interval, quote_to_l1_deltas},
+        parse::{
+            bar_spec_to_binance_interval, parse_micros_or_init, parse_millis_or_init,
+            quote_to_l1_deltas,
+        },
         status::{InstrumentStatusCache, publish_refreshed_instruments},
         urls::{get_http_base_url_with_us, get_ws_base_url_with_us},
         websocket::{chain_command, send_book_snapshot},
@@ -644,6 +647,16 @@ impl BinanceSpotDataClient {
                                 first_update_id: event.first_book_update_id as u64,
                                 final_update_id: event.last_book_update_id as u64,
                                 prev_final_update_id: None,
+                                ts_event: deltas.as_ref().map_or_else(
+                                    || {
+                                        parse_micros_or_init(
+                                            event.event_time_us,
+                                            "Spot SBE depth diff event time",
+                                            ts_init,
+                                        )
+                                    },
+                                    |deltas| deltas.ts_event,
+                                ),
                                 deltas,
                             };
 
@@ -745,6 +758,16 @@ impl BinanceSpotDataClient {
                                 first_update_id: event.first_update_id,
                                 final_update_id: event.final_update_id,
                                 prev_final_update_id: None,
+                                ts_event: deltas.as_ref().map_or_else(
+                                    || {
+                                        parse_millis_or_init(
+                                            event.event_time,
+                                            "Spot JSON depth event time",
+                                            ts_init,
+                                        )
+                                    },
+                                    |deltas| deltas.ts_event,
+                                ),
                                 deltas,
                             };
 
@@ -980,7 +1003,7 @@ fn parse_spot_depth_snapshot(
     let total_levels = depth.bids.len() + depth.asks.len();
     let mut deltas = Vec::with_capacity(total_levels + 1);
 
-    // REST snapshots carry no event time; book sync stamps the first replayed diff's time
+    // REST snapshots carry no event time, so book sync can use a buffered diff's timestamp
     deltas.push(OrderBookDelta::clear(
         instrument_id,
         sequence,
@@ -1365,6 +1388,14 @@ impl DataClient for BinanceSpotDataClient {
 
     fn subscribe_instrument(&mut self, _cmd: SubscribeInstrument) -> anyhow::Result<()> {
         log::debug!("subscribe_instrument: Binance instruments are fetched via HTTP on connect");
+        Ok(())
+    }
+
+    fn unsubscribe_instruments(&mut self, _cmd: &UnsubscribeInstruments) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    fn unsubscribe_instrument(&mut self, _cmd: &UnsubscribeInstrument) -> anyhow::Result<()> {
         Ok(())
     }
 

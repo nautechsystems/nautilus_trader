@@ -120,6 +120,7 @@ use crate::{
             BinanceEnvironment, BinanceFuturesOrderType, BinancePositionSide, BinancePriceMatch,
             BinanceProductType, BinanceSide, BinanceTimeInForce, BinanceWorkingType,
         },
+        execution::order_to_modify,
         failure::{classify_futures_batch_failure, classify_futures_http_failure, sanitize_reason},
         instruments::{BinanceInstrumentSelector, CONTRACT_TYPE_INFO_KEY},
         symbol::{format_binance_symbol, format_instrument_id},
@@ -2980,31 +2981,31 @@ impl ExecutionClient for BinanceFuturesExecutionClient {
             cache.order(&cmd.client_order_id).map(|o| o.clone())
         };
 
-        let Some(order) = order else {
-            log::warn!(
-                "Cannot modify order {}: not found in cache",
-                cmd.client_order_id
-            );
-            let ts_init = self.clock.get_time_ns();
+        let order = match order_to_modify(order, &cmd) {
+            Ok(order) => order,
+            Err(reason) => {
+                log::warn!("Cannot modify order {}: {reason}", cmd.client_order_id);
+                let ts_init = self.clock.get_time_ns();
 
-            let mut rejected = OrderModifyDenied::new(
-                self.core.trader_id,
-                cmd.strategy_id,
-                cmd.instrument_id,
-                cmd.client_order_id,
-                "Order not found in cache for modify".into(),
-                UUID4::new(),
-                ts_init, // no venue timestamp, rejected locally
-                ts_init,
-                cmd.venue_order_id,
-                Some(self.core.account_id),
-            );
+                let mut rejected = OrderModifyDenied::new(
+                    self.core.trader_id,
+                    cmd.strategy_id,
+                    cmd.instrument_id,
+                    cmd.client_order_id,
+                    reason.into(),
+                    UUID4::new(),
+                    ts_init, // no venue timestamp, rejected locally
+                    ts_init,
+                    cmd.venue_order_id,
+                    Some(self.core.account_id),
+                );
 
-            rejected.causation_id = Some(cmd.command_id);
+                rejected.causation_id = Some(cmd.command_id);
 
-            self.emitter
-                .send_order_event(OrderEventAny::ModifyDenied(rejected));
-            return Ok(());
+                self.emitter
+                    .send_order_event(OrderEventAny::ModifyDenied(rejected));
+                return Ok(());
+            }
         };
 
         let http_client = self.http_client.clone();

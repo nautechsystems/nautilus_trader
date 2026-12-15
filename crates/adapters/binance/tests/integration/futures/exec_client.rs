@@ -5353,6 +5353,47 @@ async fn test_cancel_order_http_local_venue_order_id_parse_failure_falls_back_to
 
 #[rstest]
 #[tokio::test]
+async fn test_modify_stop_trigger_is_denied_before_sending() {
+    let (client, mut rx, cache, request_count) =
+        connected_client_with_command_responses(CommandResponses::default()).await;
+    let client_order_id = ClientOrderId::new("modify-stop-trigger");
+    add_accepted_stop_market_order_to_cache(
+        &cache,
+        test_instrument_id(),
+        client_order_id,
+        test_strategy_id(),
+        OrderSide::Sell,
+        VenueOrderId::from("12345"),
+    );
+    let mut command = modify_order_command(client_order_id);
+    command.quantity = None;
+    command.price = None;
+    command.trigger_price = Some(Price::from("44900.00"));
+    let command_id = command.command_id;
+
+    client.modify_order(command).unwrap();
+
+    let event = recv_until(&mut rx, |event| {
+        matches!(event, ExecutionEvent::Order(OrderEventAny::ModifyDenied(_)))
+    })
+    .await;
+
+    let ExecutionEvent::Order(OrderEventAny::ModifyDenied(event)) = event else {
+        panic!("Expected ModifyDenied event, was {event:?}");
+    };
+
+    assert_eq!(event.client_order_id, client_order_id);
+    assert_eq!(event.venue_order_id, Some(VenueOrderId::from("12345")));
+    assert_eq!(event.causation_id, Some(command_id));
+    assert_eq!(
+        event.reason.as_str(),
+        "Binance does not support modifying trigger prices in place"
+    );
+    assert_eq!(request_count.load(Ordering::Relaxed), 0);
+}
+
+#[rstest]
+#[tokio::test]
 async fn test_ambiguous_modify_failure_does_not_emit_modify_rejected() {
     let (client, mut rx, cache, request_count) =
         connected_client_with_command_responses(CommandResponses {

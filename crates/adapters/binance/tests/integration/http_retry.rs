@@ -954,11 +954,19 @@ fn order_cooldown_response(
                 serde_json::json!({"algoId":42,"clientAlgoId":"cancel-algo","code":"200","msg":"success"})
             }
         },
+        "order" if product == BinanceProductType::Spot && method == Method::GET => {
+            let query: HashMap<String, String> =
+                serde_urlencoded::from_str(uri.query().unwrap()).unwrap();
+            let mut order: serde_json::Value = serde_json::from_str(include_str!(
+                "../../test_data/spot/http_json/order_response.json"
+            ))
+            .unwrap();
+            order["symbol"] = query["symbol"].clone().into();
+            order["clientOrderId"] = query["origClientOrderId"].clone().into();
+            order
+        }
         _ => {
             let response = match (product, method) {
-                (BinanceProductType::Spot, Method::GET) => {
-                    include_str!("../../test_data/spot/http_json/order_response.json")
-                }
                 (BinanceProductType::Spot, _) => {
                     include_str!("../../test_data/spot/http_json/cancel_order_response.json")
                 }

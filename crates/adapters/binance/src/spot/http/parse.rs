@@ -553,10 +553,10 @@ pub fn decode_cancel_replace(buf: &[u8]) -> Result<BinanceNewOrderResponse, SbeD
 
 pub(crate) fn decode_cancel_replace_orders(
     buf: &[u8],
-) -> Result<(BinanceCancelOrderResponse, BinanceNewOrderResponse), SbeDecodeError> {
+) -> Result<(BinanceCancelOpenOrdersResponse, BinanceNewOrderResponse), SbeDecodeError> {
     let (cancellation, replacement) = decode_cancel_replace_payloads(buf)?;
     Ok((
-        decode_cancel_order(cancellation)?,
+        decode_cancel_order_or_list(cancellation)?,
         decode_new_order_full(replacement)?,
     ))
 }
@@ -1408,7 +1408,7 @@ fn decode_notional_market_flag(cursor: &mut SbeCursor<'_>) -> Result<bool, SbeDe
 }
 
 #[cfg(test)]
-mod tests {
+pub(in crate::spot) mod tests {
     use rstest::rstest;
 
     use super::*;
@@ -2915,6 +2915,33 @@ mod tests {
     }
 
     #[rstest]
+    fn test_decode_cancel_replace_preserves_order_list_cancellation() {
+        let cancellation = create_cancel_order_list_response_buffer();
+        let replacement = build_new_order_full_buffer(ExpiryReason::NullVal);
+        let mut buf = create_header(
+            2,
+            CANCEL_REPLACE_TEMPLATE_ID,
+            SBE_SCHEMA_ID,
+            SBE_SCHEMA_VERSION,
+        )
+        .to_vec();
+        let success = CancelReplaceStatus::Success as u8;
+        buf.extend_from_slice(&[success, success]);
+        buf.extend_from_slice(&(cancellation.len() as u16).to_le_bytes());
+        buf.extend_from_slice(&cancellation);
+        buf.extend_from_slice(&(replacement.len() as u32).to_le_bytes());
+        buf.extend_from_slice(&replacement);
+
+        let decoded = decode_cancel_replace_orders(&buf).unwrap();
+
+        assert_eq!(
+            decoded.0,
+            decode_cancel_order_or_list(&cancellation).unwrap()
+        );
+        assert_eq!(decoded.1, decode_new_order_full(&replacement).unwrap());
+    }
+
+    #[rstest]
     fn test_decode_cancel_open_orders_valid() {
         let response_one = create_cancel_order_response_buffer(111, "ETHUSDT", "orig-1", "new-1");
         let response_two = create_cancel_order_response_buffer(222, "BTCUSDT", "orig-2", "new-2");
@@ -3138,7 +3165,7 @@ mod tests {
         bytes
     }
 
-    fn create_cancel_order_list_response_buffer() -> Vec<u8> {
+    pub(in crate::spot) fn create_cancel_order_list_response_buffer() -> Vec<u8> {
         const REPORT_BLOCK_LENGTH: usize = 135;
 
         let mut buf = Vec::new();

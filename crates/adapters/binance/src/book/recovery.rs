@@ -164,6 +164,7 @@ mod tests {
             first_update_id: update_id,
             final_update_id: update_id,
             prev_final_update_id: None,
+            ts_event: UnixNanos::default(),
             deltas: None,
         }
     }

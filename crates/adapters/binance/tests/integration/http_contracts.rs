@@ -302,6 +302,10 @@ async fn test_encoded_order_cancel_resolves_historical_identity(
             };
 
             let mut value: serde_json::Value = serde_json::from_str(fixture).unwrap();
+            if product == BinanceProductType::Spot && method == Method::GET {
+                value["symbol"] = query["symbol"].clone().into();
+            }
+
             value[order_key] = if current { 101 } else { 202 }.into();
             value[if algo {
                 "clientAlgoId"
