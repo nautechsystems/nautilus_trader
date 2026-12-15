@@ -1571,11 +1571,7 @@ impl BacktestEngine {
         self.kernel.clock.borrow_mut().reset();
         self.kernel.reset_run_state();
 
-        let trader_reset = {
-            let mut trader = self.kernel.trader.borrow_mut();
-            trader.reset_backtest_state().and_then(|()| trader.reset())
-        };
-
+        let trader_reset = self.kernel.trader.borrow_mut().reset_backtest();
         if let Err(e) = &trader_reset {
             log::error!("Error resetting trader: {e:?}");
         }
@@ -3166,7 +3162,8 @@ mod tests {
             Actor, DataActor, DataActorCore,
             data_actor::DataActorConfig,
             registry::{
-                DetachedCallback, register_actor, reserve_actor_detached, try_get_actor_unchecked,
+                ActorEntry, DetachedCallback, register_actor, reserve_actor_detached,
+                try_get_actor_unchecked,
             },
         },
         component::{register_component_actor, reset_component},
@@ -7840,9 +7837,19 @@ mod tests {
         struct SpawnAlgorithm {
             core: ExecutionAlgorithmCore,
             ids: Rc<RefCell<Vec<ClientOrderId>>>,
+            reset_probe_id: ClientOrderId,
         }
 
-        impl DataActor for SpawnAlgorithm {}
+        impl DataActor for SpawnAlgorithm {
+            fn on_reset(&mut self) -> anyhow::Result<()> {
+                let sequence = self.core.spawn_sequence(&self.reset_probe_id);
+                anyhow::ensure!(
+                    sequence == Some(1),
+                    "Expected first probe spawn, found {sequence:?}"
+                );
+                Ok(())
+            }
+        }
 
         nautilus_execution_algorithm!(SpawnAlgorithm, {
             fn on_order(&mut self, mut order: OrderAny) -> anyhow::Result<()> {
@@ -7864,6 +7871,8 @@ mod tests {
             core: StrategyCore,
             instrument_id: InstrumentId,
             algorithm_id: ExecAlgorithmId,
+            primary_id: ClientOrderId,
+            reset_probe_id: ClientOrderId,
         }
 
         nautilus_strategy!(AlgorithmStrategy);
@@ -7885,12 +7894,29 @@ mod tests {
                     Some(self.algorithm_id),
                     None,
                     None,
-                    Some(ClientOrderId::from("RESET-PRIMARY")),
+                    Some(self.primary_id),
                 );
                 self.submit_order(order, None, None, None)
             }
+
+            fn on_reset(&mut self) -> anyhow::Result<()> {
+                let entry = ActorEntry::<SpawnAlgorithm>::find(&self.algorithm_id.inner()).unwrap();
+                entry.step(|algo| {
+                    let sequence = algo.core.spawn_sequence(&self.primary_id);
+                    anyhow::ensure!(
+                        sequence.is_none(),
+                        "Found a stale spawn sequence: {sequence:?}"
+                    );
+                    let _ = algo.core.spawn_client_order_id(&self.reset_probe_id);
+                    Ok(())
+                })??;
+
+                Ok(())
+            }
         }
 
+        let primary_id = ClientOrderId::from("RESET-PRIMARY");
+        let reset_probe_id = ClientOrderId::from("RESET-PROBE");
         let mut engine = create_engine();
         let instrument = InstrumentAny::CryptoPerpetual(crypto_perpetual_ethusdt());
         engine.add_instrument(&instrument).unwrap();
@@ -7903,6 +7929,7 @@ mod tests {
                     ..Default::default()
                 }),
                 ids: Rc::clone(&ids),
+                reset_probe_id,
             })
             .unwrap();
 
@@ -7914,6 +7941,8 @@ mod tests {
                 }),
                 instrument_id: instrument.id(),
                 algorithm_id,
+                primary_id,
+                reset_probe_id,
             })
             .unwrap();
 

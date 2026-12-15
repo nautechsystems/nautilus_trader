@@ -23,6 +23,7 @@ Released on TBD (UTC).
 - Fixed R2 publishing to keep the newest complete `develop` build and exclude partial uploads from the wheel index
 - Fixed Python `LiveNode.add_strategy_from_config()` ignoring `oms_type` (#5910), thanks for reporting @Tickwhiz
 - Fixed Redis cache loads failing after an interrupted currency write (#5886), thanks @zhaow-de
+- Fixed execution algorithm resets that retained stale spawn IDs or discarded state set by reset hooks
 - Fixed Hyperliquid partial IOC cancellation and bracket exits after partial entry fills (#5892), thanks @imbolc
 - Fixed Polymarket public trade ID collisions by numbering each occurrence of the same trade hash
 

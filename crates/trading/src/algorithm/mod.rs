@@ -35,7 +35,12 @@
 //! 5. Spawned orders are submitted through the `RiskEngine`.
 //! 6. The algorithm receives fill events and manages remaining quantity.
 
-use std::fmt::{Debug, Display};
+use std::{
+    cell::Cell,
+    fmt::{Debug, Display},
+    mem::DropGuard,
+    ptr,
+};
 
 pub mod config;
 pub mod core;
@@ -45,8 +50,13 @@ pub use core::{ExecutionAlgorithmCore, ExecutionAlgorithmNative, StrategyEventHa
 
 pub use config::{ExecutionAlgorithmConfig, ImportableExecutionAlgorithmConfig};
 use nautilus_common::{
-    actor::{DataActor, DataActorNative, data_actor::deliver, registry::ActorEntry},
-    enums::ComponentState,
+    actor::{
+        DataActor, DataActorNative,
+        data_actor::deliver,
+        registry::{ActorEntry, actor_lifecycle_generation},
+    },
+    component::{component_state, reset_component},
+    enums::{ComponentState, ComponentTrigger},
     logging::{CMD, EVT, RECV, SEND},
     messages::execution::{CancelOrder, ModifyOrder, SubmitOrder, TradingCommand},
     msgbus::{self, MessagingSwitchboard, TypedHandler},
@@ -72,6 +82,17 @@ pub use twap::{TwapAlgorithm, TwapAlgorithmConfig};
 use ustr::Ustr;
 
 use crate::algorithm::core::SpawnReduction;
+
+thread_local! {
+    static PREPARED_RESET: Cell<Option<PreparedReset>> = const { Cell::new(None) };
+}
+
+#[derive(Clone, Copy)]
+struct PreparedReset {
+    id: Ustr,
+    core: *const ExecutionAlgorithmCore,
+    generation: u64,
+}
 
 /// Core trait for implementing execution algorithms in NautilusTrader.
 ///
@@ -1591,6 +1612,10 @@ pub trait ExecutionAlgorithm: DataActor {
 
     /// Called when the algorithm is reset.
     ///
+    /// The default implementation unsubscribes from strategy events and resets the algorithm core.
+    /// When the trader resets the algorithm, it clears this state before invoking the hook.
+    /// Forwarding to the default during that reset preserves state set by the hook.
+    ///
     /// # Errors
     ///
     /// Returns an error if reset fails.
@@ -1598,8 +1623,7 @@ pub trait ExecutionAlgorithm: DataActor {
     where
         Self: ExecutionAlgorithmNative,
     {
-        self.unsubscribe_all_strategy_events();
-        ExecutionAlgorithmNative::exec_algorithm_core_mut(self).reset();
+        reset_state_if_needed(self);
         Ok(())
     }
 
@@ -1727,6 +1751,71 @@ impl Display for EmulatedOrderSubmissionError {
 }
 
 impl std::error::Error for EmulatedOrderSubmissionError {}
+
+/// Resets a wired algorithm, reusing early preparation from the same lifecycle generation.
+///
+/// Pass the generation at which backtest reset cleared the algorithm's state, if available.
+/// The reset hook can forward to the default without clearing that state again.
+///
+/// # Errors
+///
+/// Returns an error if the algorithm cannot be accessed or its component reset fails.
+#[doc(hidden)]
+pub fn reset_registered<T>(id: Ustr, prepared_generation: Option<u64>) -> anyhow::Result<()>
+where
+    T: ExecutionAlgorithm + ExecutionAlgorithmNative + Debug + 'static,
+{
+    component_state(&id)?.transition(&ComponentTrigger::Reset)?;
+
+    let Some(entry) = ActorEntry::<T>::find(&id) else {
+        anyhow::bail!("Execution algorithm {id} not found while resetting");
+    };
+
+    let state_prepared = prepared_generation
+        .is_some_and(|generation| actor_lifecycle_generation(&id) == Some(generation));
+
+    let core = if state_prepared {
+        entry.read(|algo| ptr::from_ref(algo.exec_algorithm_core()))?
+    } else {
+        entry.step(|algo| {
+            reset_state(algo);
+            ptr::from_ref(algo.exec_algorithm_core())
+        })?
+    };
+
+    let Some(generation) = actor_lifecycle_generation(&id) else {
+        anyhow::bail!("Execution algorithm {id} not found while resetting");
+    };
+
+    let prepared = PreparedReset {
+        id,
+        core,
+        // Starting the reset advances the actor's lifecycle generation once
+        generation: generation + 1,
+    };
+
+    let previous = PREPARED_RESET.replace(Some(prepared));
+    let _restore = DropGuard::new(previous, |previous| PREPARED_RESET.set(previous));
+    reset_component(&id)
+}
+
+/// Unsubscribes the algorithm from strategy events and resets its core.
+#[doc(hidden)]
+pub fn reset_state<T: ExecutionAlgorithm + ExecutionAlgorithmNative + ?Sized>(algo: &mut T) {
+    algo.unsubscribe_all_strategy_events();
+    algo.exec_algorithm_core_mut().reset();
+}
+
+fn reset_state_if_needed<T: ExecutionAlgorithm + ExecutionAlgorithmNative + ?Sized>(algo: &mut T) {
+    if PREPARED_RESET.get().is_some_and(|prepared| {
+        prepared.core == ptr::from_ref(algo.exec_algorithm_core())
+            && actor_lifecycle_generation(&prepared.id) == Some(prepared.generation)
+    }) {
+        return;
+    }
+
+    reset_state(algo);
+}
 
 // The primary orders of a submit command, which the algorithm receives through a hook
 #[derive(Debug)]
@@ -3334,16 +3423,15 @@ mod tests {
         let mut algo = create_test_algorithm();
         let strategy_id = StrategyId::from("STRAT-001");
         let primary_id = ClientOrderId::new("O-001");
-
         let _ = algo.core.spawn_client_order_id(&primary_id);
-        algo.core.add_subscribed_strategy(strategy_id);
+        algo.subscribe_to_strategy_events(strategy_id);
 
-        assert!(algo.core.spawn_sequence(&primary_id).is_some());
+        assert_eq!(algo.core.spawn_sequence(&primary_id), Some(1));
         assert!(algo.core.is_strategy_subscribed(&strategy_id));
 
         ExecutionAlgorithm::on_reset(&mut algo).unwrap();
 
-        assert!(algo.core.spawn_sequence(&primary_id).is_none());
+        assert_eq!(algo.core.spawn_sequence(&primary_id), None);
         assert!(!algo.core.is_strategy_subscribed(&strategy_id));
     }
 

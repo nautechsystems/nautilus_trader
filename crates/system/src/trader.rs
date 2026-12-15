@@ -33,7 +33,7 @@ use nautilus_common::{
     actor::{
         DataActor, DataActorNative, callback_failure,
         data_actor::deliver,
-        registry::{ActorAccessError, ActorEntry, deregister_actor},
+        registry::{ActorAccessError, ActorEntry, actor_lifecycle_generation, deregister_actor},
     },
     cache::Cache,
     clock::Clock,
@@ -65,6 +65,7 @@ use nautilus_model::{
 use nautilus_portfolio::portfolio::Portfolio;
 use nautilus_trading::{
     ExecutionAlgorithm, ExecutionAlgorithmNative,
+    algorithm::{reset_registered, reset_state},
     strategy::{Strategy, StrategyNative, route_time_event},
 };
 use ustr::Ustr;
@@ -83,14 +84,17 @@ pub(crate) enum StrategyCommand {
 }
 
 type ExecutionAlgorithmSubscriptionFn = Box<dyn FnMut() -> anyhow::Result<()>>;
-type PersistedComponentState = IndexMap<String, Vec<u8>>;
+type ExecutionAlgorithmResetFn = fn(Ustr, Option<u64>) -> anyhow::Result<()>;
 type BacktestResetFn = fn(Ustr) -> anyhow::Result<()>;
+
+type PersistedComponentState = IndexMap<String, Vec<u8>>;
 type ComponentStateLoadFn = fn(Ustr, PersistedComponentState) -> anyhow::Result<()>;
 type ComponentStateSaveFn = fn(Ustr) -> anyhow::Result<PersistedComponentState>;
 
-struct BacktestResetCallbacks {
-    check: Option<BacktestResetFn>,
-    reset: BacktestResetFn,
+struct ResetCallbacks {
+    check_backtest: Option<BacktestResetFn>,
+    reset_backtest: BacktestResetFn,
+    reset_algorithm: Option<ExecutionAlgorithmResetFn>,
 }
 
 #[derive(Clone, Copy)]
@@ -150,7 +154,7 @@ pub struct Trader {
     /// Component clocks for individual components.
     pub(crate) clocks: IndexMap<ComponentId, Rc<RefCell<dyn Clock>>>,
     clocks_snapshot: OnceCell<ComponentClockSnapshot>,
-    backtest_reset_callbacks: IndexMap<ComponentId, BacktestResetCallbacks>,
+    reset_callbacks: IndexMap<ComponentId, ResetCallbacks>,
     /// Timestamp when the trader was created.
     ts_created: UnixNanos,
     /// Timestamp when the trader was last started.
@@ -198,7 +202,7 @@ impl Trader {
             exec_algorithm_cleanup_fns: AHashMap::new(),
             clocks: IndexMap::new(),
             clocks_snapshot: OnceCell::new(),
-            backtest_reset_callbacks: IndexMap::new(),
+            reset_callbacks: IndexMap::new(),
             ts_created,
             ts_started: None,
             ts_stopped: None,
@@ -575,11 +579,12 @@ impl Trader {
         let stop_fn = Box::new(move |abort| Self::prepare_strategy_stop::<T>(actor_id, abort));
         self.strategy_stop_fns.insert(strategy_id, stop_fn);
 
-        self.backtest_reset_callbacks.insert(
+        self.reset_callbacks.insert(
             ComponentId::from(strategy_id),
-            BacktestResetCallbacks {
-                check: Some(Self::check_backtest_strategy_reset::<T>),
-                reset: Self::reset_backtest_strategy::<T>,
+            ResetCallbacks {
+                check_backtest: Some(Self::check_backtest_strategy_reset::<T>),
+                reset_backtest: Self::reset_backtest_strategy::<T>,
+                reset_algorithm: None,
             },
         );
 
@@ -932,11 +937,12 @@ impl Trader {
             .insert(exec_algorithm_id, restore_fn);
         self.exec_algorithm_cleanup_fns
             .insert(exec_algorithm_id, cleanup_fn);
-        self.backtest_reset_callbacks.insert(
+        self.reset_callbacks.insert(
             ComponentId::from(exec_algorithm_id),
-            BacktestResetCallbacks {
-                check: None,
-                reset: Self::reset_backtest_exec_algorithm::<T>,
+            ResetCallbacks {
+                check_backtest: None,
+                reset_backtest: Self::reset_backtest_exec_algorithm::<T>,
+                reset_algorithm: Some(reset_registered::<T>),
             },
         );
 
@@ -981,10 +987,7 @@ impl Trader {
             anyhow::bail!("Execution algorithm {id} not found while resetting backtest state");
         };
 
-        entry.step(|algorithm| {
-            algorithm.unsubscribe_all_strategy_events();
-            algorithm.exec_algorithm_core_mut().reset();
-        })?;
+        entry.step(reset_state)?;
 
         Ok(())
     }
@@ -1416,9 +1419,9 @@ impl Trader {
             drop(Self::clock_for_reset(*component_id, clock)?);
         }
 
-        for (id, callbacks) in &self.backtest_reset_callbacks {
+        for (id, callbacks) in &self.reset_callbacks {
             Self::check_backtest_component_borrow(id.inner())?;
-            if let Some(check) = callbacks.check {
+            if let Some(check) = callbacks.check_backtest {
                 check(id.inner())?;
             }
         }
@@ -1428,19 +1431,30 @@ impl Trader {
 
     /// Clears framework-owned backtest state before component reset hooks run.
     ///
-    /// Call after stopping the trader and clearing the order cache.
+    /// Call after stopping the trader and clearing the order cache. To clear state and run the
+    /// hooks in one operation, call `reset_backtest`.
     ///
     /// # Errors
     ///
     /// Returns an error if a component, clock, or order factory cannot be accessed.
     pub fn reset_backtest_state(&self) -> anyhow::Result<()> {
+        self.prepare_backtest_state(|_| {})
+    }
+
+    fn prepare_backtest_state(
+        &self,
+        mut algorithm_prepared: impl FnMut(ComponentId),
+    ) -> anyhow::Result<()> {
         for (component_id, clock) in &self.clocks {
             Self::clock_for_reset(*component_id, clock)?.reset();
         }
 
-        for (id, callbacks) in &self.backtest_reset_callbacks {
+        for (id, callbacks) in &self.reset_callbacks {
             Self::check_backtest_component_borrow(id.inner())?;
-            (callbacks.reset)(id.inner())?;
+            (callbacks.reset_backtest)(id.inner())?;
+            if callbacks.reset_algorithm.is_some() {
+                algorithm_prepared(*id);
+            }
         }
 
         Ok(())
@@ -1469,6 +1483,36 @@ impl Trader {
     ///
     /// Returns an error if any component fails to reset.
     pub fn reset_components(&mut self) -> anyhow::Result<()> {
+        self.reset_components_with_prepared_state(&AHashMap::new())
+    }
+
+    /// Resets the trader for a backtest replay.
+    ///
+    /// Call after stopping the trader and clearing the order cache. The trader clears execution
+    /// algorithm state before any component reset hooks run. A separate reset during a hook
+    /// invalidates the early preparation for that algorithm.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if framework state cannot be cleared or the trader's reset fails.
+    #[doc(hidden)]
+    pub fn reset_backtest(&mut self) -> anyhow::Result<()> {
+        let mut prepared_algorithms = AHashMap::new();
+        self.prepare_backtest_state(|id| {
+            if let Some(generation) = actor_lifecycle_generation(&id.inner()) {
+                prepared_algorithms.insert(id, generation);
+            }
+        })?;
+
+        self.transition_state(ComponentTrigger::Reset)?;
+        self.on_reset(&prepared_algorithms)?;
+        self.transition_state(ComponentTrigger::ResetCompleted)
+    }
+
+    fn reset_components_with_prepared_state(
+        &self,
+        prepared_algorithms: &AHashMap<ComponentId, u64>,
+    ) -> anyhow::Result<()> {
         for actor_id in &self.actor_ids {
             log::debug!("Resetting actor {actor_id}");
             reset_component(&actor_id.inner())?;
@@ -1479,10 +1523,19 @@ impl Trader {
             reset_component(&strategy_id.inner())?;
         }
 
-        for exec_algorithm_id in self.exec_algorithm_ids.clone() {
+        for exec_algorithm_id in &self.exec_algorithm_ids {
             log::debug!("Resetting execution algorithm {exec_algorithm_id}");
-            self.cleanup_exec_algorithm_subscriptions(exec_algorithm_id)?;
-            reset_component(&exec_algorithm_id.inner())?;
+            let id = ComponentId::from(*exec_algorithm_id);
+            let reset_algorithm = self
+                .reset_callbacks
+                .get(&id)
+                .and_then(|c| c.reset_algorithm);
+
+            if let Some(reset) = reset_algorithm {
+                reset(id.inner(), prepared_algorithms.get(&id).copied())?;
+            } else {
+                reset_component(&id.inner())?;
+            }
         }
 
         Ok(())
@@ -1841,7 +1894,7 @@ impl Trader {
     /// path rejects a component ID this trader already tracks before it mutates anything.
     pub(crate) fn release_component(&mut self, component_id: ComponentId) {
         self.release_component_clock(component_id);
-        self.backtest_reset_callbacks.shift_remove(&component_id);
+        self.reset_callbacks.shift_remove(&component_id);
 
         let id = component_id.inner();
         deregister_component(&id);
@@ -2051,8 +2104,8 @@ impl Trader {
         Ok(())
     }
 
-    fn on_reset(&mut self) -> anyhow::Result<()> {
-        self.reset_components()?;
+    fn on_reset(&mut self, prepared_algorithms: &AHashMap<ComponentId, u64>) -> anyhow::Result<()> {
+        self.reset_components_with_prepared_state(prepared_algorithms)?;
 
         self.ts_started = None;
         self.ts_stopped = None;
@@ -2111,7 +2164,7 @@ impl Component for Trader {
     }
 
     fn on_reset(&mut self) -> anyhow::Result<()> {
-        Self::on_reset(self)
+        Self::on_reset(self, &AHashMap::new())
     }
 
     fn on_dispose(&mut self) -> anyhow::Result<()> {
@@ -2222,7 +2275,7 @@ mod tests {
     use nautilus_testkit::cache::TestCacheDatabaseControl;
     #[cfg(feature = "python")]
     use nautilus_trading::python::{
-        algorithm::PyExecutionAlgorithm,
+        algorithm::{PyExecutionAlgorithm, PyExecutionAlgorithmInner},
         strategy::{PyStrategy, PyStrategyInner},
     };
     use nautilus_trading::{
@@ -2234,7 +2287,7 @@ mod tests {
     use pyo3::{
         ffi::c_str,
         prelude::*,
-        types::{PyDict, PyModule},
+        types::{PyCFunction, PyDict, PyModule},
     };
     use rstest::rstest;
 
@@ -3833,6 +3886,312 @@ mod tests {
         trader.clear_exec_algorithms().unwrap();
         assert!(trader.exec_algorithm_restore_fns.is_empty());
         assert!(trader.exec_algorithm_cleanup_fns.is_empty());
+    }
+
+    #[rstest]
+    #[case::components_author_only(false, false)]
+    #[case::components_forward_default(false, true)]
+    #[case::backtest_author_only(true, false)]
+    #[case::backtest_forward_default(true, true)]
+    fn test_exec_algorithm_reset_prepares_state_once(
+        #[case] backtest: bool,
+        #[case] forward_default: bool,
+    ) {
+        #[derive(Debug)]
+        struct ResetAlgorithm {
+            core: ExecutionAlgorithmCore,
+            primary_id: ClientOrderId,
+            strategy_id: StrategyId,
+            reset_calls: usize,
+            forward_default: bool,
+        }
+
+        impl DataActor for ResetAlgorithm {
+            fn on_reset(&mut self) -> anyhow::Result<()> {
+                let sequence = self.core.spawn_sequence(&self.primary_id);
+                anyhow::ensure!(
+                    sequence.is_none(),
+                    "Found a stale spawn sequence: {sequence:?}"
+                );
+                anyhow::ensure!(
+                    !self.core.is_strategy_subscribed(&self.strategy_id),
+                    "Found a stale strategy subscription"
+                );
+                self.reset_calls += 1;
+
+                let child_id = self.core.spawn_client_order_id(&self.primary_id);
+                anyhow::ensure!(
+                    child_id == ClientOrderId::from("RESET-PRIMARY-E1"),
+                    "Expected the first child order ID, found {child_id}"
+                );
+
+                if self.forward_default {
+                    ExecutionAlgorithm::on_reset(self)?;
+                    ExecutionAlgorithm::on_reset(self)?;
+                }
+
+                Ok(())
+            }
+        }
+
+        nautilus_execution_algorithm!(ResetAlgorithm, {
+            fn on_order(&mut self, _order: OrderAny) -> anyhow::Result<()> {
+                Ok(())
+            }
+        });
+
+        let (bus, cache, portfolio, _data_engine, _risk_engine, _exec_engine, clock_factory) =
+            create_trader_components();
+        set_message_bus(bus);
+
+        let mut trader = Trader::new(
+            TraderId::test_default(),
+            UUID4::new(),
+            Environment::Backtest,
+            clock_factory,
+            cache,
+            portfolio,
+        );
+
+        trader.initialize().unwrap();
+
+        let id = ExecAlgorithmId::from("ResetAlgorithm");
+        let primary_id = ClientOrderId::from("RESET-PRIMARY");
+        let strategy_id = StrategyId::from("RESET-001");
+
+        let mut algorithm = ResetAlgorithm {
+            core: ExecutionAlgorithmCore::new(ExecutionAlgorithmConfig {
+                exec_algorithm_id: Some(id),
+                ..Default::default()
+            }),
+            primary_id,
+            strategy_id,
+            reset_calls: 0,
+            forward_default,
+        };
+
+        let _ = algorithm.core.spawn_client_order_id(&primary_id);
+        let _ = algorithm.core.spawn_client_order_id(&primary_id);
+        algorithm.subscribe_to_strategy_events(strategy_id);
+        trader.add_exec_algorithm(algorithm).unwrap();
+
+        let order = OrderEventAny::Accepted(OrderAccepted::test_default());
+        let position = PositionEvent::PositionAdjusted(PositionAdjusted::new(
+            TraderId::test_default(),
+            strategy_id,
+            InstrumentId::test_default(),
+            PositionId::from("RESET-POSITION"),
+            AccountId::test_default(),
+            PositionAdjustmentType::Funding,
+            None,
+            None,
+            None,
+            UUID4::new(),
+            0.into(),
+            0.into(),
+        ));
+
+        let _queued = QueuedCallbackScope::enter();
+
+        let assert_subscribed = |expected| {
+            msgbus::publish_order_event(get_event_order_topic(strategy_id), &order);
+            assert_eq!(drain_callbacks(0), Ok(expected));
+            assert_eq!(drain_callbacks(1), Ok(false));
+
+            msgbus::publish_position_event(get_event_position_topic(strategy_id), &position);
+            assert_eq!(drain_callbacks(0), Ok(expected));
+            assert_eq!(drain_callbacks(1), Ok(false));
+        };
+
+        assert_subscribed(true);
+
+        if backtest {
+            trader.reset_backtest().unwrap();
+        } else {
+            trader.reset_components().unwrap();
+        }
+
+        let entry = ActorEntry::<ResetAlgorithm>::find(&id.inner()).unwrap();
+        let state = entry
+            .read(|algo| (algo.reset_calls, algo.core.spawn_sequence(&primary_id)))
+            .unwrap();
+        assert_eq!(state, (1, Some(1)));
+        assert_subscribed(false);
+    }
+
+    #[cfg(feature = "python")]
+    #[rstest]
+    #[case::standalone(None, false, false)]
+    #[case::components(Some(false), false, false)]
+    #[case::backtest(Some(true), false, false)]
+    #[case::reset_from_finalizer(Some(false), true, false)]
+    #[case::backtest_with_intervening_reset(Some(true), false, true)]
+    fn test_python_exec_algorithm_reset_clears_state_before_hook(
+        #[case] backtest: Option<bool>,
+        #[case] reset_from_finalizer: bool,
+        #[case] intervening_reset: bool,
+    ) {
+        Python::initialize();
+        let (_bus, cache, portfolio, _data_engine, _risk_engine, _exec_engine, clock_factory) =
+            create_trader_components();
+
+        let mut trader = Trader::new(
+            TraderId::test_default(),
+            UUID4::new(),
+            Environment::Backtest,
+            clock_factory,
+            cache,
+            portfolio,
+        );
+
+        trader.initialize().unwrap();
+
+        Python::attach(|py| {
+            let globals = PyDict::new(py);
+            globals
+                .set_item("ExecutionAlgorithm", py.get_type::<PyExecutionAlgorithm>())
+                .unwrap();
+            globals
+                .set_item("Strategy", py.get_type::<PyStrategy>())
+                .unwrap();
+            py.run(
+                c_str!(
+                    r"
+class ResetAlgorithm(ExecutionAlgorithm):
+    def on_reset(self):
+        self.calls.append(self.probe())
+
+class ResetObserver(Strategy):
+    def on_reset(self):
+        if self.reset_algorithm:
+            algorithm.reset()
+        self.observe()
+
+class ResetFinalizer:
+    def __call__(self, _value):
+        pass
+
+    def __del__(self):
+        try:
+            algorithm.seed_reset_state()
+            algorithm.reset()
+        except Exception as error:
+            finalizer_errors.append(str(error))
+
+algorithm = ResetAlgorithm()
+algorithm.calls = []
+finalizer_errors = []
+"
+                ),
+                Some(&globals),
+                None,
+            )
+            .unwrap();
+            let algorithm = globals.get_item("algorithm").unwrap().unwrap();
+            let native = algorithm
+                .extract::<PyRef<PyExecutionAlgorithm>>()
+                .unwrap()
+                .clone();
+            let id = trader
+                .add_py_execution_algorithm_instance(native)
+                .unwrap()
+                .inner();
+            let primary_id = ClientOrderId::from("PY-RESET-PRIMARY");
+            let strategy_id = StrategyId::from("PY-RESET-001");
+            let entry = ActorEntry::<PyExecutionAlgorithmInner>::find(&id).unwrap();
+            entry
+                .step(|algo| {
+                    let _ = algo
+                        .exec_algorithm_core_mut()
+                        .spawn_client_order_id(&primary_id);
+                    algo.subscribe_to_strategy_events(strategy_id);
+                })
+                .unwrap();
+
+            let probe = PyCFunction::new_closure(py, None, None, move |_, _| {
+                ActorEntry::<PyExecutionAlgorithmInner>::find(&id)
+                    .unwrap()
+                    .step(|algo| {
+                        let core = algo.exec_algorithm_core();
+
+                        (
+                            core.spawn_sequence(&primary_id),
+                            core.is_strategy_subscribed(&strategy_id),
+                        )
+                    })
+                    .unwrap()
+            })
+            .unwrap();
+
+            algorithm.setattr("probe", probe).unwrap();
+
+            if backtest == Some(true) || reset_from_finalizer {
+                let observe = PyCFunction::new_closure(py, None, None, move |_, _| {
+                    ActorEntry::<PyExecutionAlgorithmInner>::find(&id)
+                        .unwrap()
+                        .step(|algo| {
+                            let core = algo.exec_algorithm_core_mut();
+                            assert_eq!(core.spawn_sequence(&primary_id), None);
+                            assert!(!core.is_strategy_subscribed(&strategy_id));
+                            let _ = core.spawn_client_order_id(&primary_id);
+                            algo.subscribe_to_strategy_events(strategy_id);
+                        })
+                        .unwrap();
+                })
+                .unwrap();
+
+                if reset_from_finalizer {
+                    algorithm.setattr("seed_reset_state", observe).unwrap();
+                    py.run(
+                        c_str!("algorithm.subscribe_topic('algorithm.reset', ResetFinalizer())"),
+                        Some(&globals),
+                        None,
+                    )
+                    .unwrap();
+                } else {
+                    let observer = globals
+                        .get_item("ResetObserver")
+                        .unwrap()
+                        .unwrap()
+                        .call0()
+                        .unwrap();
+                    observer.setattr("observe", observe).unwrap();
+                    observer
+                        .setattr("reset_algorithm", intervening_reset)
+                        .unwrap();
+                    trader
+                        .add_python_strategy_instance(&observer.unbind())
+                        .unwrap();
+                }
+            }
+
+            let _queued = QueuedCallbackScope::enter();
+
+            match backtest {
+                None => {
+                    algorithm.call_method0("reset").unwrap();
+                }
+                Some(false) => trader.reset_components().unwrap(),
+                Some(true) => trader.reset_backtest().unwrap(),
+            }
+
+            let calls = algorithm.getattr("calls").unwrap();
+            let observed_early_reset = backtest == Some(true) && !intervening_reset;
+            let mut expected = vec![(observed_early_reset.then_some(1), observed_early_reset)];
+            if reset_from_finalizer || intervening_reset {
+                expected.push((None, false));
+            }
+
+            assert_eq!(
+                calls.extract::<Vec<(Option<u32>, bool)>>().unwrap(),
+                expected
+            );
+            let finalizer_errors = globals.get_item("finalizer_errors").unwrap().unwrap();
+            assert_eq!(
+                finalizer_errors.extract::<Vec<String>>().unwrap(),
+                Vec::<String>::new()
+            );
+        });
     }
 
     #[rstest]
