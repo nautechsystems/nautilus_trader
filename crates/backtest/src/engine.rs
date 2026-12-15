@@ -78,7 +78,7 @@ use nautilus_system::trader::Trader;
 use nautilus_system::{config::NautilusKernelConfig, kernel::NautilusKernel};
 use nautilus_trading::{
     ExecutionAlgorithm, ExecutionAlgorithmNative,
-    strategy::{Strategy, StrategyNative},
+    strategy::{MarketExitStopErrors, Strategy, StrategyNative},
 };
 
 use crate::{
@@ -750,7 +750,8 @@ impl BacktestEngine {
     ///
     /// # Errors
     ///
-    /// Returns an error if the backtest encounters an unrecoverable state.
+    /// Returns an error if the backtest encounters an unrecoverable state or a trader component
+    /// fails to stop. A managed stop failure ends a streaming run and triggers finalization.
     /// Callback dispatch failures abort the run and stop the trader and engines, including when
     /// a failure is already latched before entry. An account rejecting a fill's balance update,
     /// such as a cash balance going negative without borrowing, also aborts the run.
@@ -765,21 +766,23 @@ impl BacktestEngine {
         run_config_id: Option<String>,
         streaming: bool,
     ) -> anyhow::Result<()> {
-        self.with_queued_callbacks(|engine| engine.run_batch(start, end, run_config_id, streaming))
+        self.with_queued_callbacks(|engine, stop_errors| {
+            engine.run_batch(start, end, run_config_id, streaming, stop_errors)
+        })
     }
 
     fn with_queued_callbacks(
         &mut self,
-        operation: impl FnOnce(&mut Self) -> anyhow::Result<()>,
+        operation: impl FnOnce(&mut Self, &MarketExitStopErrors) -> anyhow::Result<()>,
     ) -> anyhow::Result<()> {
         if self.panicked {
             return Err(CallbackDispatchError::RuntimeUnwound.into());
         }
 
         let _delivery = QueuedCallbackScope::enter();
-
-        match catch_unwind(AssertUnwindSafe(|| operation(self))) {
-            Ok(result) => result,
+        let stop_errors = MarketExitStopErrors::enter();
+        match catch_unwind(AssertUnwindSafe(|| operation(self, &stop_errors))) {
+            Ok(result) => stop_errors.finish(result),
             Err(panic) => {
                 self.panicked = true;
                 logging_clock_set_realtime_mode();
@@ -796,6 +799,7 @@ impl BacktestEngine {
         end: Option<UnixNanos>,
         run_config_id: Option<String>,
         streaming: bool,
+        stop_errors: &MarketExitStopErrors,
     ) -> anyhow::Result<()> {
         if let Some(error) = actor::callback_failure() {
             self.abort_run();
@@ -834,7 +838,7 @@ impl BacktestEngine {
             {
                 self.abort_run();
             } else {
-                return Err(self.settle_error_callbacks(e));
+                return Err(self.settle_replay_error(e, stop_errors));
             }
             return Err(match callback_error {
                 Some(callback_error) if !e.is::<CallbackDispatchError>() => {
@@ -845,13 +849,13 @@ impl BacktestEngine {
             });
         }
 
-        // Finalize on non-streaming runs, or when a shutdown was triggered
-        // at any point during the run (including the trailing settle, module,
-        // and flush callbacks that execute after the main data loop) so the
-        // trader and engines actually stop.
-        // Streaming batches retain commands deferred by other instruments,
-        // and end() performs the unrestricted drain after all batches are loaded.
-        if !streaming || self.force_stop || self.kernel.is_shutdown_requested() {
+        // Streaming batches retain deferred commands until finalization. A shutdown request
+        // or managed stop failure ends replay and drains those commands before returning.
+        if !streaming
+            || self.force_stop
+            || self.kernel.is_shutdown_requested()
+            || stop_errors.has_errors()
+        {
             self.finish_run()?;
         }
 
@@ -1325,14 +1329,15 @@ impl BacktestEngine {
     ///
     /// # Errors
     ///
-    /// Returns an error if callback dispatch or ownership cleanup fails, an account rejects a
-    /// fill's balance update, collecting component state fails, the cache backing reports a DeFi
-    /// currency integrity error, a simulation module cannot produce its diagnostics, or a value
-    /// used in liquidation or portfolio analysis exceeds the supported float precision. Callback
-    /// errors and balance rejections trigger abort cleanup. Unsupported liquidation precision
-    /// and a catalog read timeout also require a reset.
+    /// Returns an error if a trader component fails to stop, callback dispatch or ownership
+    /// cleanup fails, an account rejects a fill's balance update, collecting component state
+    /// fails, the cache backing reports a DeFi currency integrity error, a simulation module
+    /// cannot produce its diagnostics, or a value used in liquidation or portfolio analysis
+    /// exceeds the supported float precision. Callback errors and balance rejections trigger
+    /// abort cleanup. Unsupported liquidation precision and a catalog read timeout also
+    /// require a reset.
     pub fn end(&mut self) -> anyhow::Result<()> {
-        self.with_queued_callbacks(Self::finish_run)
+        self.with_queued_callbacks(|engine, _| engine.finish_run())
     }
 
     fn finish_run(&mut self) -> anyhow::Result<()> {
@@ -1364,6 +1369,27 @@ impl BacktestEngine {
         if let Err(dispatch_error) = Self::drain_callbacks() {
             self.abort_run();
             let message = format!("Callback dispatch failed: {dispatch_error}; {error:#}");
+            return error.context(message);
+        }
+
+        error
+    }
+
+    fn settle_replay_error(
+        &mut self,
+        error: anyhow::Error,
+        stop_errors: &MarketExitStopErrors,
+    ) -> anyhow::Error {
+        let error = self.settle_error_callbacks(error);
+        if self.run_finished.is_some() || !stop_errors.has_errors() {
+            return error;
+        }
+
+        self.force_stop = true;
+
+        if let Err(finalization_error) = self.finish_run() {
+            let message =
+                format!("{error:#}\nBacktest finalization failed: {finalization_error:#}");
             return error.context(message);
         }
 
@@ -1411,7 +1437,7 @@ impl BacktestEngine {
         let mut ts_now = self.kernel.clock.borrow().timestamp_ns();
         self.settle_venues(ts_now, SettlementScope::All)?;
 
-        self.kernel.stop_trader();
+        let stop_result = self.kernel.try_stop_trader();
 
         // Settle residual on_stop commands before stopping engines. Venue modules are
         // not re-run; process_modules is once per timestamp.
@@ -1474,7 +1500,7 @@ impl BacktestEngine {
         save_result?;
         diagnostics_result?;
         streaming_result?;
-        analysis_result
+        analysis_result.and(stop_result)
     }
 
     /// Returns registered strategies whose state resolves to `Running` after the end sequence.
@@ -6707,6 +6733,64 @@ mod tests {
         assert!(engine.kernel.is_event_store_replay_configured());
         assert!(engine.kernel.is_event_store_replay());
         assert!(!engine.kernel.trader.borrow().is_running());
+    }
+
+    #[rstest]
+    fn test_managed_native_stop_failure_is_scoped_to_finalization() {
+        #[derive(Debug)]
+        struct FailingStopStrategy {
+            core: StrategyCore,
+        }
+
+        impl DataActor for FailingStopStrategy {
+            fn on_stop(&mut self) -> anyhow::Result<()> {
+                anyhow::bail!("Native stop hook failed")
+            }
+        }
+
+        nautilus_strategy!(FailingStopStrategy);
+
+        let mut engine = create_engine();
+        let strategy_id = StrategyId::from("FAIL-STOP-001");
+        let exit_time = UnixNanos::new(1_000_000);
+
+        let config = StrategyConfig {
+            strategy_id: Some(strategy_id),
+            manage_stop: true,
+            market_exit_interval_ms: 1,
+            ..Default::default()
+        };
+
+        engine
+            .add_strategy(FailingStopStrategy {
+                core: StrategyCore::new(config),
+            })
+            .unwrap();
+
+        engine
+            .run(Some(0.into()), Some(exit_time), None, true)
+            .unwrap();
+        engine
+            .kernel
+            .trader
+            .borrow_mut()
+            .stop_strategy(&strategy_id)
+            .unwrap();
+
+        let error = engine.end().unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "FAIL-STOP-001 Failed to stop after market exit: Native stop hook failed"
+        );
+        assert!(engine.run_finished().is_some());
+        assert_eq!(engine.backtest_end(), Some(exit_time));
+        assert_eq!(
+            component_state(&strategy_id.inner()).unwrap(),
+            ComponentState::Stopping,
+        );
+        assert!(engine.kernel.trader.borrow().is_stopped());
+
+        engine.end().unwrap();
     }
 
     #[rstest]

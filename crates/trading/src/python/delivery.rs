@@ -45,7 +45,7 @@ use nautilus_model::{
 };
 use pyo3::{IntoPyObjectExt, prelude::*};
 
-use crate::strategy::{log_market_exit_stop, log_market_exit_stop_failure};
+use crate::strategy::{log_market_exit_stop, report_market_exit_stop_failure};
 
 // The state and maintenance a Python component gives to its deliveries
 pub(super) trait Backend: DataActor + HookOwner + Debug + 'static {
@@ -164,7 +164,7 @@ impl<B: Backend> DetachedCallback<B> for Callback {
             }
             (Self::Data { .. }, Invocation::Stop(actor_id)) => {
                 if let Err(e) = stop_component(&actor_id.inner()) {
-                    log_market_exit_stop_failure(actor_id, &e);
+                    report_market_exit_stop_failure(actor_id, &e);
                 }
             }
             (Self::Event { event, .. }, Invocation::Hook { call, logger }) => {

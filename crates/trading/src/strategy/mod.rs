@@ -23,7 +23,12 @@ pub mod core;
 pub(crate) mod stubs;
 
 pub use core::{StrategyCore, StrategyNative};
-use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::{
+    cell::RefCell,
+    marker::PhantomData,
+    panic::{AssertUnwindSafe, catch_unwind},
+    rc::Rc,
+};
 
 use ahash::AHashSet;
 pub use api::{OrderApi, PortfolioApi};
@@ -1768,7 +1773,7 @@ pub trait Strategy: DataActor {
         if should_stop {
             log_market_exit_stop(actor_id);
             if let Err(e) = Component::stop(self) {
-                log_market_exit_stop_failure(actor_id, &e);
+                report_market_exit_stop_failure(actor_id, &e);
             }
         }
 
@@ -2440,8 +2445,73 @@ pub(crate) fn log_market_exit_stop(actor_id: ActorId) {
     log::info!("{actor_id} Market exit complete, stopping strategy");
 }
 
-pub(crate) fn log_market_exit_stop_failure(actor_id: ActorId, e: &anyhow::Error) {
+pub(crate) fn report_market_exit_stop_failure(actor_id: ActorId, e: &anyhow::Error) {
     log::error!("{actor_id} Failed to stop: {e}");
+    MARKET_EXIT_STOP_ERRORS.with_borrow_mut(|errors| {
+        if let Some(errors) = errors {
+            errors.push(format!(
+                "{actor_id} Failed to stop after market exit: {e:#}"
+            ));
+        }
+    });
+}
+
+thread_local! {
+    static MARKET_EXIT_STOP_ERRORS: RefCell<Option<Vec<String>>> = const { RefCell::new(None) };
+}
+
+/// Collects failures from stops that complete after market exit on the current thread.
+#[doc(hidden)]
+#[derive(Debug)]
+#[must_use]
+pub struct MarketExitStopErrors {
+    previous: Option<Vec<String>>,
+    owning_thread: PhantomData<Rc<()>>,
+}
+
+impl MarketExitStopErrors {
+    /// Starts collecting errors until the scope is dropped.
+    pub fn enter() -> Self {
+        Self {
+            previous: MARKET_EXIT_STOP_ERRORS.replace(Some(Vec::new())),
+            owning_thread: PhantomData,
+        }
+    }
+
+    /// Returns whether a deferred stop has failed in this scope.
+    #[must_use]
+    pub fn has_errors(&self) -> bool {
+        MARKET_EXIT_STOP_ERRORS
+            .with_borrow(|errors| errors.as_ref().is_some_and(|errors| !errors.is_empty()))
+    }
+
+    /// Adds the collected errors to the result of the operation.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation or a deferred stop failed.
+    pub fn finish(self, result: anyhow::Result<()>) -> anyhow::Result<()> {
+        let errors = MARKET_EXIT_STOP_ERRORS.take().unwrap_or_default();
+        if errors.is_empty() {
+            return result;
+        }
+
+        let errors = errors.join("\n");
+
+        match result {
+            Ok(()) => anyhow::bail!("{errors}"),
+            Err(e) => {
+                let message = format!("{e:#}\n{errors}");
+                Err(e.context(message))
+            }
+        }
+    }
+}
+
+impl Drop for MarketExitStopErrors {
+    fn drop(&mut self) {
+        MARKET_EXIT_STOP_ERRORS.replace(self.previous.take());
+    }
 }
 
 pub(super) fn submit_order_native<T>(
