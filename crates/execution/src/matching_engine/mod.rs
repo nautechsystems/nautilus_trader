@@ -5323,7 +5323,20 @@ impl OrderMatchingEngine {
             reduce_only_filled = Some(total_filled);
         }
 
+        // A fill's contingency can cancel the resting order, which must then stop filling
+        let client_order_id = order.client_order_id();
+        let resting = self.core.order_exists(client_order_id);
+        let canceled = |engine: &Self| {
+            resting
+                && !engine.core.order_exists(client_order_id)
+                && engine.engine_filled_qty(order) < order.quantity()
+        };
+
         for &(fill_px, fill_qty) in fills {
+            if canceled(self) {
+                return Ok(());
+            }
+
             let Some(mut fill_px) = self.normalize_fill_price(fill_px, order.client_order_id())
             else {
                 continue;
@@ -5450,7 +5463,7 @@ impl OrderMatchingEngine {
         }
 
         let filled_in_loop = total_filled > initial_total_filled;
-        if initial_market_to_limit && filled_in_loop {
+        if (initial_market_to_limit && filled_in_loop) || canceled(self) {
             return Ok(());
         }
 
@@ -5875,8 +5888,51 @@ impl OrderMatchingEngine {
         reduce_only_order_ids.sort_unstable();
         reduce_only_order_ids.dedup();
         self.sync_reduce_only_orders(order, position, &reduce_only_order_ids)?;
+        self.cancel_oto_parent_without_exits(order);
 
         Ok(())
+    }
+
+    // Once a reduce-only exit fill leaves an OTO parent without working exits, the parent's
+    // next fill would open a position without exits, so cancel its remainder
+    fn cancel_oto_parent_without_exits(&mut self, exit: &OrderAny) {
+        if !self.config.support_contingent_orders
+            || !self.config.use_reduce_only
+            || !exit.is_reduce_only()
+        {
+            return;
+        }
+
+        let Some(parent) = exit
+            .parent_order_id()
+            .and_then(|id| self.order_snapshot(id))
+        else {
+            return;
+        };
+
+        // A fill-or-kill parent fills in full within this match, so it has no remainder to cancel
+        if parent.contingency_type() != Some(ContingencyType::Oto)
+            || parent.time_in_force() == TimeInForce::Fok
+            || !self.core.order_exists(parent.client_order_id())
+        {
+            return;
+        }
+
+        // Exits awaiting release, emulated, or on another instrument still count as working
+        let exits_closed = parent.linked_order_ids().is_some_and(|ids| {
+            ids.iter().all(|id| {
+                self.order_snapshot(*id).is_some_and(|child| {
+                    self.contingent_order_is_closed(&child)
+                        || (child.instrument_id() == self.instrument.id()
+                            && child.is_open()
+                            && !self.core.order_exists(*id))
+                })
+            })
+        });
+
+        if exits_closed {
+            self.cancel_order(&parent, Some(false));
+        }
     }
 
     fn process_fill_contingencies(
