@@ -956,7 +956,7 @@ async fn test_reconnect_forwards_reconnected_after_resubscribe() {
         .expect("stream closed before Reconnected");
     assert!(
         matches!(event, NautilusWsMessage::Reconnected),
-        "expected Reconnected after resubscribe commands were queued, was {event:?}"
+        "expected Reconnected after resubscribe, was {event:?}"
     );
 
     client.disconnect().await.expect("close failed");
@@ -1653,58 +1653,6 @@ async fn test_unsubscribed_channel_not_resubscribed_after_disconnect() {
     );
 
     client.disconnect().await.expect("close failed");
-}
-
-#[rstest]
-#[tokio::test]
-async fn test_unsubscribe_during_reconnect_does_not_reach_replacement_socket() {
-    let state = Arc::new(TestServerState::default());
-    let addr = start_ws_server(state.clone()).await;
-    let ws_url = format!("ws://{addr}/ws");
-    let mut client = connect_client(&ws_url, None).await;
-    client.connect().await.unwrap();
-    let btc = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
-    client.subscribe_trades(btc).await.unwrap();
-    client.subscribe_quotes(btc).await.unwrap();
-
-    wait_until_async(
-        || async { state.subscriptions.lock().await.len() == 2 },
-        Duration::from_secs(2),
-    )
-    .await;
-
-    state.delay_next_upgrade(Duration::from_millis(500));
-    assert!(client.request_reconnect());
-    client.unsubscribe_quotes(btc).await.unwrap();
-    client
-        .subscribe_book_with_options(
-            InstrumentId::from("SOL-USD-PERP.HYPERLIQUID"),
-            Some(5),
-            Some(2),
-        )
-        .await
-        .unwrap();
-    state.subscriptions.lock().await.clear();
-
-    wait_until_async(
-        || async {
-            let subscriptions = state.subscriptions.lock().await;
-            subscriptions.iter().any(|(t, _)| t == "trades")
-                && subscriptions.iter().any(|(t, _)| t == "l2Book")
-        },
-        Duration::from_secs(5),
-    )
-    .await;
-
-    let subscriptions = state.subscriptions.lock().await;
-    assert!(subscriptions.iter().all(|(t, _)| t != "bbo"));
-    for (_, book) in subscriptions.iter().filter(|(t, _)| t == "l2Book") {
-        assert_eq!(book["nSigFigs"], 5);
-        assert_eq!(book["mantissa"], 2);
-    }
-    assert!(state.unsubscriptions.lock().await.is_empty());
-    drop(subscriptions);
-    client.disconnect().await.unwrap();
 }
 
 #[rstest]

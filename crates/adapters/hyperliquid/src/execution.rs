@@ -5468,10 +5468,7 @@ mod tests {
     use std::{
         cell::{Cell, RefCell},
         rc::Rc,
-        sync::{
-            Arc,
-            atomic::{AtomicBool, Ordering},
-        },
+        sync::Arc,
         time::Duration,
     };
 
@@ -5526,7 +5523,7 @@ mod tests {
         reports::{FillReport, OrderStatusReport},
         types::{AccountBalance, Currency, Money, Price, Quantity},
     };
-    use nautilus_network::websocket::TransportBackend;
+    use nautilus_network::{RECONNECTED, websocket::TransportBackend};
     use rstest::rstest;
     use rust_decimal::Decimal;
     use serde_json::{Value, json};
@@ -9397,13 +9394,9 @@ mod tests {
             .unwrap();
         let ts_start = UnixNanos::from_millis(time);
         let clock: &'static AtomicTime = Box::leak(Box::new(AtomicTime::new(false, ts_start)));
-        let reconnected = Arc::new(AtomicBool::new(false));
         let app = Router::new()
             .route("/info", post(bootstrap_info))
-            .route(
-                "/ws",
-                get(move |upgrade| bootstrap_ws(upgrade, Arc::clone(&reconnected))),
-            )
+            .route("/ws", get(bootstrap_ws))
             .with_state(clock);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
@@ -9444,7 +9437,7 @@ mod tests {
         client.start().unwrap();
         client.start_ws_stream().await.unwrap();
 
-        let fill = tokio::time::timeout(Duration::from_secs(5), async {
+        let fill = tokio::time::timeout(Duration::from_secs(2), async {
             loop {
                 let event = receiver
                     .recv()
@@ -9495,8 +9488,10 @@ mod tests {
         Json(response)
     }
 
-    async fn bootstrap_ws(upgrade: WebSocketUpgrade, reconnected: Arc<AtomicBool>) -> Response {
-        upgrade.on_upgrade(move |mut socket| async move {
+    async fn bootstrap_ws(upgrade: WebSocketUpgrade) -> Response {
+        upgrade.on_upgrade(|mut socket| async move {
+            let mut reconnected = false;
+
             while let Some(Ok(Message::Text(text))) = socket.next().await {
                 let request: Value = serde_json::from_str(&text).unwrap();
                 if request["method"] != "subscribe" {
@@ -9513,10 +9508,12 @@ mod tests {
                     .await
                     .unwrap();
 
-                if subscription["type"] == "userEvents" && !reconnected.swap(true, Ordering::SeqCst)
-                {
-                    socket.send(Message::Close(None)).await.unwrap();
-                    break;
+                if !reconnected && subscription["type"] == "userEvents" {
+                    reconnected = true;
+                    socket
+                        .send(Message::Text(RECONNECTED.into()))
+                        .await
+                        .unwrap();
                 }
             }
         })

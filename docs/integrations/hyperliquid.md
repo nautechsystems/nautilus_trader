@@ -1883,7 +1883,7 @@ Existing HTTP timeouts, retries, and rate-limit waits apply.
 ## Connection management
 
 WebSocket disconnects trigger automatic reconnect with exponential backoff from 250 ms to 5 seconds.
-Reconnect queues all active subscriptions and then forwards `Reconnected`. Order books rebuild from
+Reconnect resends all active subscriptions and then forwards `Reconnected`. Order books rebuild from
 snapshots; each waits up to `book_snapshot_timeout_secs` before [recovery](#order-book-recovery) starts.
 No manual intervention is required.
 
