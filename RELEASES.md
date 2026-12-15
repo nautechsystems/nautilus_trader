@@ -32,6 +32,7 @@ Released on TBD (UTC).
 - Fixed `DeltaNeutralVol` strike selection, option entry pricing, and inverse hedge sizing
 - Fixed Hyperliquid partial IOC cancellation and bracket exits after partial entry fills (#5892), thanks @imbolc
 - Fixed Polymarket public trade ID collisions by numbering each occurrence of the same trade hash
+- Fixed Polymarket NEX taker fills failing on 32-byte hex trade IDs (#5918), thanks for reporting @Welith
 
 ### Internal Improvements
 

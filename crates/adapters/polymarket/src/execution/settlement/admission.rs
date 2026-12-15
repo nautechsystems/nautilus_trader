@@ -48,8 +48,9 @@ use crate::{
     },
     execution::{
         parse::{
-            composite_trade_id_value, compute_commission, compute_commission_unrounded,
-            determine_order_side, instrument_fee_exponent, instrument_taker_fee, parse_timestamp,
+            checked_taker_trade_id, composite_trade_id_value, compute_commission,
+            compute_commission_unrounded, determine_order_side, instrument_fee_exponent,
+            instrument_taker_fee, parse_timestamp,
         },
         reconciliation::{
             checked_venue_order_id, validate_instrument_binding, validate_price_evidence,
@@ -392,7 +393,8 @@ fn admit_taker_leg(
     validate_instrument_binding(instrument, trade.market, trade.outcome)?;
 
     let venue_order_id = checked_venue_order_id(trade.taker_order_id, "taker trade")?;
-    let trade_id = checked_trade_id(trade.id, "taker trade")?;
+    let trade_id = checked_taker_trade_id(trade.id, venue_order_id)
+        .with_context(|| format!("taker trade has invalid trade ID {:?}", trade.id))?;
     let order_side = OrderSide::from(trade.side);
 
     let (last_qty, last_px, commission, taker_fee_basis) = if failed {
@@ -969,6 +971,32 @@ mod tests {
             } else {
                 OrderSide::Buy
             }
+        );
+    }
+
+    #[rstest]
+    fn taker_nex_trade_id_uses_one_composite(#[values(false, true)] rest: bool) {
+        let instruments = instruments_with_protocol("v2");
+        let mut trade = multilevel_trade(false, false);
+        trade.id = "0x18f111d20c52b5175062b50475d9668371bbc5f6572e656d2be3ccb8d09ecd10".to_string();
+        trade.taker_order_id =
+            "0x1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef12".to_string();
+        let report: PolymarketTradeReport =
+            serde_json::from_value(serde_json::to_value(&trade).unwrap()).unwrap();
+
+        let evidence = if rest {
+            TradeEvidence::Rest(&report)
+        } else {
+            TradeEvidence::Stream(&trade)
+        };
+
+        let admitted = admit_trade_evidence(evidence, &context(&instruments)).unwrap();
+
+        assert_eq!(admitted.venue_trade_id, trade.id);
+        assert_eq!(admitted.legs.len(), 1);
+        assert_eq!(
+            admitted.legs[0].trade_id,
+            TradeId::from("0x18f111d20c52b5175062b5047-abcdef12")
         );
     }
 
