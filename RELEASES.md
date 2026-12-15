@@ -24,6 +24,8 @@ Released on TBD (UTC).
 - Fixed Python `LiveNode.add_strategy_from_config()` ignoring `oms_type` (#5910), thanks for reporting @Tickwhiz
 - Fixed Redis cache loads failing after an interrupted currency write (#5886), thanks @zhaow-de
 - Fixed execution algorithm resets that retained stale spawn IDs or discarded state set by reset hooks
+- Fixed Binance Futures algo order rejections dropping the venue reason
+- Fixed Binance Spot OCO list-status decoding after the SBE schema `3:6` rollout
 - Fixed Hyperliquid partial IOC cancellation and bracket exits after partial entry fills (#5892), thanks @imbolc
 - Fixed Polymarket public trade ID collisions by numbering each occurrence of the same trade hash
 

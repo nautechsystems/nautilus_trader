@@ -266,8 +266,9 @@ pub fn decode_list_status(data: &[u8]) -> anyhow::Result<BinanceSpotListStatus> 
         schema_id == crate::spot::sbe::spot::SBE_SCHEMA_ID,
         "Wrong list status schema ID: {schema_id}"
     );
+    // Binance serves 3:6 on connections requesting 3:5. The list status layout is identical.
     anyhow::ensure!(
-        version <= crate::spot::sbe::spot::SBE_SCHEMA_VERSION,
+        version <= 6,
         "Unsupported list status schema version: {version}"
     );
 
@@ -1031,11 +1032,15 @@ mod tests {
     #[rstest]
     #[case::executing(false)]
     #[case::rejected(true)]
-    fn test_decode_list_status_exact_fixture(#[case] rejected: bool) {
+    fn test_decode_list_status_exact_fixture(
+        #[case] rejected: bool,
+        #[values(5_u16, 6)] version: u16,
+    ) {
         let name = if rejected { "rejected" } else { "executing" };
-        let data = crate::common::testing::load_fixture_bytes(&format!(
+        let mut data = crate::common::testing::load_fixture_bytes(&format!(
             "spot/user_data_sbe/list_status_{name}.sbe"
         ));
+        data[6..8].copy_from_slice(&version.to_le_bytes());
         let msg = decode_list_status(&data).unwrap();
         assert_eq!(
             msg,
@@ -1098,7 +1103,7 @@ mod tests {
     #[rstest]
     #[case::template(2, 607_u16)]
     #[case::schema(4, 2)]
-    #[case::version(6, 6)]
+    #[case::version(6, 7)]
     #[case::block(0, 28)]
     #[case::child_block(37, 7)]
     #[case::empty_group(39, 0)]

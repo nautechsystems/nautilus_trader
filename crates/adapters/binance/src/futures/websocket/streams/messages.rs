@@ -1059,6 +1059,9 @@ pub struct AlgoOrderUpdateData {
     /// Self-trade prevention mode.
     #[serde(rename = "V", default)]
     pub stp_mode: Option<BinanceSelfTradePreventionMode>,
+    /// Venue reason for an algo order failure.
+    #[serde(rename = "rm", default)]
+    pub reject_reason: Option<String>,
 }
 
 /// Listen key expired event.

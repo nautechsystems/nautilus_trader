@@ -61,6 +61,7 @@ use crate::{
         dispatch::{DEDUP_CAPACITY, OrderIdentity, WsDispatchState, ensure_accepted_emitted},
         encoder::decode_client_order_id,
         enums::{BinanceAlgoStatus, BinanceOrderStatus, BinancePositionSide, BinanceProductType},
+        failure::sanitize_reason,
         parse::{
             parse_millis_or_init, parse_price_at_precision, parse_quantity_at_precision,
             parse_required_decimal, parse_required_price_at_precision,
@@ -1681,13 +1682,17 @@ pub(crate) fn dispatch_algo_update(
         BinanceAlgoStatus::Rejected => {
             triggered_algo_ids.remove(&client_order_id);
             cleanup_terminal_algo_order(dispatch_state, algo_data, instrument_id, client_order_id);
-
             if let Some(identity) = identity {
+                let reason = algo_data.reject_reason.as_deref().map(sanitize_reason);
+                let reason = reason
+                    .as_deref()
+                    .filter(|reason| !reason.is_empty())
+                    .unwrap_or("REJECTED");
                 emitter.emit_order_rejected_event(
                     identity.strategy_id,
                     identity.instrument_id,
                     client_order_id,
-                    "REJECTED",
+                    reason,
                     ts_init,
                     false,
                 );
@@ -4078,6 +4083,59 @@ mod tests {
             state.register_cancels(std::iter::once(target));
             assert_eq!(state.cancels_unresolved.contains(&cid), unresolved);
         }
+    }
+
+    #[rstest]
+    #[case::venue_reason(Some("Reduce Only reject"), "Reduce Only reject")]
+    #[case::multiline_reason(Some("Reduce Only\nreject"), "Reduce Only reject")]
+    #[case::whitespace_reason(Some("\t\n "), "REJECTED")]
+    #[case::empty_reason(Some(""), "REJECTED")]
+    #[case::missing_reason(None, "REJECTED")]
+    fn test_dispatch_algo_update_rejected_emits_reason(
+        #[case] venue_reason: Option<&str>,
+        #[case] expected_reason: &str,
+    ) {
+        let clock = get_atomic_clock_realtime();
+        let mut payload: serde_json::Value = load_user_data_fixture("algo_update_new.json");
+        let client_order_id = ClientOrderId::from("TEST-ALGO");
+        let instrument_id = InstrumentId::from("BNBUSDT-PERP.BINANCE");
+        let account_id = AccountId::from("BINANCE-001");
+        payload["o"]["caid"] = client_order_id.to_string().into();
+        payload["o"]["X"] = "REJECTED".into();
+        if let Some(reason) = venue_reason {
+            payload["o"]["rm"] = reason.into();
+        } else {
+            payload["o"].as_object_mut().unwrap().remove("rm");
+        }
+
+        let msg = serde_json::from_value(payload).unwrap();
+        let (emitter, mut rx) = create_test_emitter(clock);
+        let http_client = create_test_http_client(clock);
+        let dispatch_state = create_tracked_dispatch_state(client_order_id, instrument_id);
+        let triggered_algo_ids = Arc::new(AtomicSet::new());
+
+        dispatch_algo_update(
+            &msg,
+            &emitter,
+            &http_client,
+            account_id,
+            BinanceProductType::UsdM,
+            clock,
+            &dispatch_state,
+            &triggered_algo_ids,
+            false,
+        );
+
+        let events = collect_events(&mut rx);
+
+        let [ExecutionEvent::Order(OrderEventAny::Rejected(event))] = events.as_slice() else {
+            panic!("Expected one OrderRejected event, received {events:?}");
+        };
+
+        assert_eq!(event.reason.as_str(), expected_reason);
+        assert_eq!(event.client_order_id, client_order_id);
+        assert_eq!(event.instrument_id, instrument_id);
+        assert_eq!(event.account_id, account_id);
     }
 
     #[rstest]
