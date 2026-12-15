@@ -168,6 +168,11 @@ impl BookStreamRegistry {
         self.streams.get(coin).map(|entry| entry.options)
     }
 
+    /// Removes a coin's tracked stream entry without sending an unsubscribe.
+    pub(crate) fn remove(&self, coin: &Ustr) {
+        self.streams.remove(coin);
+    }
+
     /// Clears all tracked streams.
     ///
     /// Called on connect: a fresh socket has no venue-side subscriptions, so
