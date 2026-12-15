@@ -276,8 +276,9 @@ pub(super) fn dispatch_tap_publish(topic: MStr<Topic>, message: &dyn Any) {
     }
 }
 
+/// Records a send before a caller dispatches the message directly to its handler.
 #[inline]
-pub(super) fn dispatch_tap_send(endpoint: MStr<Endpoint>, message: &dyn Any) {
+pub fn dispatch_tap_send(endpoint: MStr<Endpoint>, message: &dyn Any) {
     let tap = BUS_TAP.with(|slot| slot.borrow().clone());
     if let Some(tap) = tap {
         tap.on_send(endpoint, message);

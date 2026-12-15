@@ -25,6 +25,8 @@ Released on TBD (UTC).
 - Fixed TLS socket frames getting stuck under backpressure during sends and reconnect replay
 - Fixed R2 publishing to keep the newest complete `develop` build and exclude partial uploads from the wheel index
 - Fixed Python `LiveNode.add_strategy_from_config()` ignoring `oms_type` (#5910), thanks for reporting @Tickwhiz
+- Fixed double-counting fills for orders pending cancellation at startup (#5908), thanks for reporting @Tickwhiz
+- Fixed replay adding exposure for NETTING fills already in a position snapshot by clearing their `position_id`
 - Fixed Redis cache loads failing after an interrupted currency write (#5886), thanks @zhaow-de
 - Fixed execution algorithm resets that retained stale spawn IDs or discarded state set by reset hooks
 - Fixed Binance Futures algo order rejections dropping the venue reason

@@ -64,10 +64,11 @@ pub use ids::{
 };
 pub(crate) use orders::needs_external_order_price_placeholder;
 pub use orders::{
-    create_incremental_inferred_fill, create_inferred_fill_for_qty, create_reconciliation_rejected,
-    create_reconciliation_triggered, generate_external_order_status_events,
-    generate_external_order_status_events_with_commission, generate_reconciliation_order_events,
-    generate_reconciliation_order_pre_fill_events, generate_reconciliation_order_snapshot_events,
+    SnapshotFills, create_incremental_inferred_fill, create_inferred_fill_for_qty,
+    create_reconciliation_rejected, create_reconciliation_triggered,
+    generate_external_order_status_events, generate_external_order_status_events_with_commission,
+    generate_reconciliation_order_events, generate_reconciliation_order_pre_fill_events,
+    generate_reconciliation_order_snapshot_events,
     generate_reconciliation_order_snapshot_events_with_commission,
     incremental_inferred_fill_price_and_liquidity, inferred_fill_price_and_liquidity,
     initialize_external_order_price, preserve_order_amendment, reconcile_fill_report,
@@ -76,13 +77,12 @@ pub use orders::{
 pub use positions::{
     bound_inverse_reconciliation_price, calculate_reconciliation_price,
     check_position_reconciliation, fill_precedes_snapshot_reconciled_position,
-    inverse_reconciliation_price_ceiling, mark_lifecycle_replacement_fill, position_prices_match,
-    process_mass_status_for_reconciliation,
+    inverse_reconciliation_price_ceiling, is_synthetic_position_fill,
+    mark_lifecycle_replacement_fill, position_prices_match, process_mass_status_for_reconciliation,
     process_mass_status_for_reconciliation_without_synthetic_reports,
 };
 pub(crate) use positions::{
-    fill_precedes_reconciled_position, is_lifecycle_replacement_fill, is_synthetic_position_fill,
-    snapshot_covering_fill,
+    fill_precedes_reconciled_position, is_lifecycle_replacement_fill, snapshot_covering_fill,
 };
 pub use types::ReconciliationResult;
 

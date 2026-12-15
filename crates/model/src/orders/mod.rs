@@ -1513,7 +1513,7 @@ impl OrderCore {
                 filled = filled.saturating_add(effective);
                 trade_ids.push(fill.trade_id);
                 last_trade_id = Some(fill.trade_id);
-                position_id = fill.position_id;
+                position_id = fill.position_id.or(position_id);
                 liquidity_side = Some(fill.liquidity_side);
             }
 
@@ -1628,7 +1628,7 @@ impl OrderCore {
             self.venue_order_id = Some(event.venue_order_id);
         }
 
-        self.position_id = event.position_id;
+        self.position_id = event.position_id.or(self.position_id);
         self.trade_ids.push(event.trade_id);
         self.last_trade_id = Some(event.trade_id);
         self.liquidity_side = Some(event.liquidity_side);
@@ -1790,23 +1790,31 @@ impl OrderCore {
     }
 
     fn fill_totals_from_events(&self) -> FillTotals {
-        let corrections = self.fill_corrections(None);
-        let prices = self.accounting_prices();
         let mut totals = FillTotals::default();
-
-        for fill in self.quantity_fills() {
-            let removed = Self::removed_fill_qty(fill, corrections.get(&fill.trade_id).copied());
-            let effective = (fill.last_qty - removed).as_decimal();
-            if !effective.is_zero() {
-                let price = prices
-                    .get(&fill.trade_id)
-                    .copied()
-                    .unwrap_or(fill.last_px.as_decimal());
-                totals.add(effective, price);
-            }
+        for (_, quantity, price) in self.effective_fills() {
+            totals.add(quantity.as_decimal(), price);
         }
 
         totals
+    }
+
+    fn effective_fills(&self) -> impl Iterator<Item = (UnixNanos, Quantity, Decimal)> + '_ {
+        let corrections = self.fill_corrections(None);
+        let prices = self.accounting_prices();
+
+        self.quantity_fills().into_iter().filter_map(move |fill| {
+            let removed = Self::removed_fill_qty(fill, corrections.get(&fill.trade_id).copied());
+            let effective = fill.last_qty - removed;
+            if effective.is_zero() {
+                return None;
+            }
+
+            let price = prices
+                .get(&fill.trade_id)
+                .copied()
+                .unwrap_or(fill.last_px.as_decimal());
+            Some((fill.ts_event, effective, price))
+        })
     }
 
     fn quantity_fills(&self) -> Vec<&OrderFilled> {
@@ -2248,6 +2256,46 @@ mod tests {
 
     // The initialized and accepted events complete the shortest indexed history
     const INDEXED_PADDING: usize = FILL_INDEX_MIN_EVENTS - 2;
+
+    #[rstest]
+    fn test_fill_totals_through_uses_corrected_trades_by_execution_time() {
+        let mut order = market_order_with_fills(OrderSide::Buy, Quantity::from(20), &[]);
+        let earlier = OrderFilledSpec::builder()
+            .trade_id(TradeId::from("T-1"))
+            .last_qty(Quantity::from(4))
+            .last_px(Price::from("1.00"))
+            .ts_event(UnixNanos::from(10))
+            .build();
+        let later = OrderFilledSpec::builder()
+            .trade_id(TradeId::from("T-2"))
+            .last_qty(Quantity::from(2))
+            .last_px(Price::from("3.00"))
+            .ts_event(UnixNanos::from(20))
+            .build();
+        let mut repriced = earlier.clone();
+        repriced.last_px = Price::from("2.00");
+        repriced.ts_event = UnixNanos::from(30);
+        let void = matching_fill_void(&earlier, Quantity::from(2), None);
+
+        order.apply(OrderEventAny::Filled(later)).unwrap();
+        order.apply(OrderEventAny::Filled(earlier)).unwrap();
+        order.apply(OrderEventAny::Filled(repriced)).unwrap();
+        order.apply(OrderEventAny::FillVoided(void)).unwrap();
+        let order = order.into_any();
+
+        assert_eq!(
+            order.fill_totals_through(UnixNanos::from(9)),
+            (Quantity::from(0), None)
+        );
+        assert_eq!(
+            order.fill_totals_through(UnixNanos::from(10)),
+            (Quantity::from(2), Some(dec!(2)))
+        );
+        assert_eq!(
+            order.fill_totals_through(UnixNanos::from(20)),
+            (Quantity::from(4), Some(dec!(2.5)))
+        );
+    }
 
     #[rstest]
     fn test_fill_totals_survive_corrections_and_restoration(
