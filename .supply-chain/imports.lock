@@ -97,8 +97,8 @@ user-login = "cuviper"
 user-name = "Josh Stone"
 
 [[publisher.indexmap]]
-version = "2.14.0"
-when = "2026-04-09"
+version = "2.15.0"
+when = "2026-12-12"
 user-id = 539
 user-login = "cuviper"
 user-name = "Josh Stone"

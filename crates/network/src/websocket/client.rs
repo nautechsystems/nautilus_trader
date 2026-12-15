@@ -69,9 +69,9 @@ use futures_util::{SinkExt, StreamExt};
 use http::HeaderName;
 use nautilus_core::string::secret::REDACTED;
 use nautilus_cryptography::providers::install_cryptographic_provider;
-use parking_lot::RwLock;
 #[cfg(all(feature = "transport-sockudo", not(feature = "turmoil")))]
-use rustls::ClientConfig;
+use nautilus_cryptography::tls::create_tls_config;
+use parking_lot::RwLock;
 #[cfg(feature = "transport-sockudo")]
 use sockudo_ws::{
     Config as SockudoConfig, Http1, Role, Stream as SockudoStream,
@@ -804,12 +804,7 @@ impl WebSocketClientInner {
 
         #[cfg(not(feature = "turmoil"))]
         if target.is_tls {
-            let mut root_store = rustls::RootCertStore::empty();
-            root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-            let config = ClientConfig::builder()
-                .with_root_certificates(root_store)
-                .with_no_client_auth();
-            let connector = TlsConnector::from(std::sync::Arc::new(config));
+            let connector = TlsConnector::from(create_tls_config());
             let domain = rustls::pki_types::ServerName::try_from(target.host.clone())
                 .map_err(|e| TransportError::Tls(format!("Invalid DNS name: {e}")))?;
             let tls_stream = connector

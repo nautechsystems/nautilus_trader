@@ -29,6 +29,7 @@ use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use bytes::Bytes;
 use futures_util::FutureExt;
 use http::Method;
+use nautilus_cryptography::providers::cryptographic_provider;
 use rstest::rstest;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -1294,13 +1295,14 @@ fn run_tls_child(test: &str, envs: &[(&str, Option<&str>)]) -> String {
 #[cfg(all(unix, not(target_os = "android"), not(target_vendor = "apple")))]
 fn tls_server_config() -> Option<Arc<rustls::ServerConfig>> {
     let directory = std::path::PathBuf::from(std::env::var_os(TLS_CHILD)?);
-    nautilus_cryptography::providers::install_cryptographic_provider();
     let cert =
         rustls::pki_types::CertificateDer::from(std::fs::read(directory.join("cert.der")).unwrap());
     let key = rustls::pki_types::PrivatePkcs8KeyDer::from(
         std::fs::read(directory.join("key.der")).unwrap(),
     );
-    let mut config = rustls::ServerConfig::builder()
+    let mut config = rustls::ServerConfig::builder_with_provider(cryptographic_provider())
+        .with_safe_default_protocol_versions()
+        .unwrap()
         .with_no_client_auth()
         .with_single_cert(vec![cert], key.into())
         .unwrap();
@@ -1992,11 +1994,16 @@ async fn certs_dir_presents_client_certificate_over_https(
         .unwrap();
     let mut roots = rustls::RootCertStore::empty();
     roots.add(client_cert.der().clone()).unwrap();
-    let verifier = rustls::server::WebPkiClientVerifier::builder(Arc::new(roots))
-        .build()
-        .unwrap();
+    let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
+        Arc::new(roots),
+        cryptographic_provider(),
+    )
+    .build()
+    .unwrap();
     let key = rustls::pki_types::PrivatePkcs8KeyDer::from(server_key.serialize_der());
-    let mut config = rustls::ServerConfig::builder()
+    let mut config = rustls::ServerConfig::builder_with_provider(cryptographic_provider())
+        .with_safe_default_protocol_versions()
+        .unwrap()
         .with_client_cert_verifier(verifier)
         .with_single_cert(vec![server_cert.der().clone()], key.into())
         .unwrap();

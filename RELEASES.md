@@ -33,6 +33,7 @@ Released on TBD (UTC).
 - Upgraded `cargo-hack` tool to v0.6.48
 - Upgraded `cargo-llvm-cov` tool to v0.9.4
 - Upgraded `cargo-vet` tool to v0.10.4
+- Upgraded `Miri` and `Rust nightly` tools to v1.102.0-nightly (2026-12-12)
 - Upgraded `prek` tool to v0.6.1
 - Upgraded `socket-cli` tool to v1.23.0
 - Upgraded `uv` tool to v0.13.13
@@ -42,11 +43,17 @@ Released on TBD (UTC).
 - Upgraded `uv` pre-commit hook to v0.13.13
 - Upgraded `ahash` crate to v0.8.17
 - Upgraded `alloy` crate to v2.8.0
+- Upgraded `aws-lc-rs` crate to v1.20.0
 - Upgraded `hyper` crate to v1.13.1
 - Upgraded `hyper-util` crate to v0.1.22
+- Upgraded `indexmap` crate to v2.15.0
 - Upgraded `rand` crate to v0.10.5
 - Upgraded `rcgen` crate to v0.14.12
+- Upgraded `rustls` crate to v0.23.49
 - Upgraded `serde` crate to v1.0.230
+- Upgraded `socket2` crate to v0.6.7
+- Upgraded `tokio` crate to v1.54.2
+- Upgraded `uvicorn` package (test) to v0.56.0
 
 ### Documentation Updates
 

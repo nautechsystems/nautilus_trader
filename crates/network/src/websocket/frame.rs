@@ -195,7 +195,7 @@ mod tests {
         atomic::{AtomicBool, Ordering},
     };
 
-    use nautilus_cryptography::providers::install_cryptographic_provider;
+    use nautilus_cryptography::providers::cryptographic_provider;
     use rcgen::generate_simple_self_signed;
     use rstest::rstest;
     use rustls::{ClientConfig, RootCertStore, ServerConfig, pki_types::PrivatePkcs8KeyDer};
@@ -300,11 +300,12 @@ mod tests {
 
     #[tokio::test]
     async fn test_frame_activity_observes_decrypted_tls_bytes() {
-        install_cryptographic_provider();
         let generated = generate_simple_self_signed(vec!["localhost".into()]).unwrap();
         let cert = generated.cert.der().clone();
         let key = PrivatePkcs8KeyDer::from(generated.signing_key.serialize_der());
-        let config = ServerConfig::builder()
+        let config = ServerConfig::builder_with_provider(cryptographic_provider())
+            .with_safe_default_protocol_versions()
+            .unwrap()
             .with_no_client_auth()
             .with_single_cert(vec![cert.clone()], key.into())
             .unwrap();
@@ -312,7 +313,9 @@ mod tests {
         roots.add(cert).unwrap();
 
         let connector = Arc::new(
-            ClientConfig::builder()
+            ClientConfig::builder_with_provider(cryptographic_provider())
+                .with_safe_default_protocol_versions()
+                .unwrap()
                 .with_root_certificates(roots)
                 .with_no_client_auth(),
         );
