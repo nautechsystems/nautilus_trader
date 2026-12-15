@@ -42,7 +42,10 @@ use nautilus_live::{ExecutionEventEmitter, testing::ExecutionHarness};
 use nautilus_model::{
     accounts::{AccountAny, MarginAccount},
     enums::{AccountType, LiquiditySide, OrderSide, OrderStatus, OrderType},
-    events::{AccountState, OrderEventAny, order::spec::OrderPendingUpdateSpec},
+    events::{
+        AccountState, OrderEventAny, OrderEventType,
+        order::spec::{OrderPendingCancelSpec, OrderPendingUpdateSpec},
+    },
     identifiers::{ClientOrderId, InstrumentId, StrategyId, Symbol, TradeId, VenueOrderId},
     instruments::{Instrument, InstrumentAny, crypto_perpetual::CryptoPerpetual},
     orders::{Order, OrderAny, OrderTestBuilder, stubs::TestOrderEventStubs},
@@ -172,6 +175,27 @@ fn make_fills_delta_with_qty(
             fee_currency: Some("USD".to_string()),
         }],
     }
+}
+
+/// Drains order events as their types, with the order quantity of an update and the last quantity
+/// of a fill.
+fn drain_order_quantities(
+    rx: &mut tokio::sync::mpsc::UnboundedReceiver<ExecutionEvent>,
+) -> Vec<(OrderEventType, Option<Quantity>)> {
+    drain_events(rx)
+        .into_iter()
+        .map(|event| match event {
+            ExecutionEvent::Order(event) => {
+                let quantity = match &event {
+                    OrderEventAny::Updated(updated) => Some(updated.quantity),
+                    OrderEventAny::Filled(filled) => Some(filled.last_qty),
+                    _ => None,
+                };
+                (event.event_type(), quantity)
+            }
+            other => panic!("expected an order event, received {other:?}"),
+        })
+        .collect()
 }
 
 #[rstest]
@@ -1295,15 +1319,17 @@ fn test_futures_fills_delta_terminal_cleanup_on_full_fill() {
 }
 
 #[rstest]
-#[case::absent("0.0001", None, true)]
-#[case::zero("0.0001", Some(Decimal::ZERO), true)]
-#[case::below_size_precision("0.0001", Some(dec!(0.00001)), true)]
-#[case::negative("0.0001", Some(dec!(-0.0001)), true)]
-#[case::open("0.0001", Some(dec!(0.0001)), false)]
-#[case::zero_below_tracked_size("0.0002", Some(Decimal::ZERO), false)]
+#[case::absent("0.0001", None, None, true)]
+#[case::zero("0.0001", Some(Decimal::ZERO), None, true)]
+#[case::below_size_precision("0.0001", Some(dec!(0.00001)), None, true)]
+#[case::negative("0.0001", Some(dec!(-0.0001)), None, true)]
+#[case::open("0.0001", Some(dec!(0.0001)), Some("0.0002"), false)]
+#[case::open_below_tracked_size("0.0002", Some(dec!(0.0003)), None, false)]
+#[case::zero_below_tracked_size("0.0002", Some(Decimal::ZERO), None, false)]
 fn test_futures_fill_closes_at_the_tracked_size_unless_the_venue_reports_quantity_open(
     #[case] tracked_quantity: &str,
     #[case] remaining: Option<Decimal>,
+    #[case] raised_quantity: Option<&str>,
     #[case] closes: bool,
 ) {
     let (emitter, mut rx) = test_emitter();
@@ -1316,18 +1342,14 @@ fn test_futures_fill_closes_at_the_tracked_size_unless_the_venue_reports_quantit
 
     dispatch_fills(&fills, &state, &emitter, &instruments, &venue_client_map);
 
-    let events = drain_events(&mut rx);
+    let mut expected = vec![(OrderEventType::Accepted, None)];
 
-    let [
-        ExecutionEvent::Order(OrderEventAny::Accepted(_)),
-        ExecutionEvent::Order(OrderEventAny::Filled(filled)),
-    ] = events.as_slice()
-    else {
-        panic!("expected Accepted then Filled, was {events:?}");
-    };
+    if let Some(quantity) = raised_quantity {
+        expected.push((OrderEventType::Updated, Some(Quantity::from(quantity))));
+    }
+    expected.push((OrderEventType::Filled, Some(Quantity::from("0.0001"))));
 
-    assert_eq!(filled.client_order_id, cid);
-    assert_eq!(filled.last_qty, Quantity::from("0.0001"));
+    assert_eq!(drain_order_quantities(&mut rx), expected);
     assert_eq!(state.filled_orders.contains(&cid), closes);
     assert_eq!(state.lookup_identity(&cid).is_none(), closes);
 }
@@ -1361,19 +1383,15 @@ fn test_futures_fills_past_a_stale_tracked_size_close_the_order_when_none_remain
 
     dispatch_fills(&last, &state, &emitter, &instruments, &venue_client_map);
 
-    let events = drain_events(&mut rx);
-
-    let [
-        ExecutionEvent::Order(OrderEventAny::Accepted(_)),
-        ExecutionEvent::Order(OrderEventAny::Filled(first_filled)),
-        ExecutionEvent::Order(OrderEventAny::Filled(last_filled)),
-    ] = events.as_slice()
-    else {
-        panic!("expected Accepted then two fills, was {events:?}");
-    };
-
-    assert_eq!(first_filled.last_qty, Quantity::from("0.0002"));
-    assert_eq!(last_filled.last_qty, Quantity::from("0.0001"));
+    assert_eq!(
+        drain_order_quantities(&mut rx),
+        [
+            (OrderEventType::Accepted, None),
+            (OrderEventType::Updated, Some(Quantity::from("0.0003"))),
+            (OrderEventType::Filled, Some(Quantity::from("0.0002"))),
+            (OrderEventType::Filled, Some(Quantity::from("0.0001"))),
+        ],
+    );
     assert!(state.filled_orders.contains(&cid));
     assert!(state.lookup_identity(&cid).is_none());
 }
@@ -1401,7 +1419,13 @@ fn test_futures_cancel_deferred_past_a_stale_tracked_size_waits_for_every_fill(
     );
     dispatch_delta(&removal, &state, &emitter, &instruments, &venue_client_map);
 
-    assert!(drain_events(&mut rx).is_empty());
+    assert_eq!(
+        drain_order_quantities(&mut rx),
+        [
+            (OrderEventType::Accepted, None),
+            (OrderEventType::Updated, Some(Quantity::from("0.0003"))),
+        ],
+    );
 
     for (trade_id, remaining) in [
         ("trade-upsized-cancel-1", first_remaining),
@@ -1412,19 +1436,14 @@ fn test_futures_cancel_deferred_past_a_stale_tracked_size_waits_for_every_fill(
         dispatch_fills(&fills, &state, &emitter, &instruments, &venue_client_map);
     }
 
-    let events = drain_events(&mut rx);
-
-    let [
-        ExecutionEvent::Order(OrderEventAny::Accepted(_)),
-        ExecutionEvent::Order(OrderEventAny::Filled(_)),
-        ExecutionEvent::Order(OrderEventAny::Filled(_)),
-        ExecutionEvent::Order(OrderEventAny::Canceled(canceled)),
-    ] = events.as_slice()
-    else {
-        panic!("expected Accepted, two fills, then Canceled, was {events:?}");
-    };
-
-    assert_eq!(canceled.client_order_id, cid);
+    assert_eq!(
+        drain_order_quantities(&mut rx),
+        [
+            (OrderEventType::Filled, Some(Quantity::from("0.0001"))),
+            (OrderEventType::Filled, Some(Quantity::from("0.0001"))),
+            (OrderEventType::Canceled, None),
+        ],
+    );
     assert!(!state.filled_orders.contains(&cid));
     assert!(state.lookup_identity(&cid).is_none());
     assert!(state.pending_removal(&cid).is_none());
@@ -2963,6 +2982,7 @@ fn test_futures_partial_fill_update_without_a_valid_echo_fills_a_linked_tracked_
 fn test_futures_delta_without_an_echo_for_a_stale_link_skips_a_tracked_order_reusing_its_id(
     #[values(true, false)] tracked_placed: bool,
     #[values(false, true)] previously_tracked: bool,
+    #[values(false, true)] is_cancel: bool,
 ) {
     let (emitter, mut rx) = test_emitter();
     let state = Arc::new(WsDispatchState::new());
@@ -3011,10 +3031,14 @@ fn test_futures_delta_without_an_echo_for_a_stale_link_skips_a_tracked_order_reu
     assert_eq!(venue_client_map.load().get("v-external"), Some(&cid));
 
     let delta = make_open_orders_delta(
-        false,
-        Some("edited_by_user"),
-        dec!(0.0021),
-        Decimal::ZERO,
+        is_cancel,
+        Some(if is_cancel {
+            "cancelled_by_user"
+        } else {
+            "edited_by_user"
+        }),
+        dec!(0.0011),
+        dec!(0.001),
         None,
         "v-external",
     );
@@ -3028,8 +3052,28 @@ fn test_futures_delta_without_an_echo_for_a_stale_link_skips_a_tracked_order_reu
 
     assert_eq!(report.client_order_id, None);
     assert_eq!(report.venue_order_id, VenueOrderId::from("v-external"));
-    assert!(state.lookup_identity(&cid).is_some());
+    assert_eq!(
+        state
+            .lookup_identity(&cid)
+            .map(|identity| identity.quantity),
+        Some(Quantity::from("0.002")),
+    );
     assert!(state.pending_removal(&cid).is_none());
+
+    let mut fills = make_fills_delta_with_qty(
+        Some("uuid-reused"),
+        "v-local",
+        "trade-reused-id",
+        dec!(0.002),
+    );
+    fills.fills[0].remaining_order_qty = Some(Decimal::ZERO);
+    dispatch_fills(&fills, &state, &emitter, &instruments, &venue_client_map);
+
+    assert_eq!(
+        drain_order_quantities(&mut rx).last(),
+        Some(&(OrderEventType::Filled, Some(Quantity::from("0.002")))),
+    );
+    assert!(state.filled_orders.contains(&cid));
 }
 
 #[rstest]
@@ -3330,10 +3374,17 @@ struct UnlinkedOrderFixture {
     rx: tokio::sync::mpsc::UnboundedReceiver<ExecutionEvent>,
     instruments: Arc<AtomicMap<InstrumentId, InstrumentAny>>,
     venue_client_map: Arc<AtomicMap<String, ClientOrderId>>,
+    venue_time: i64,
+    limit_price: Option<Decimal>,
 }
 
 impl UnlinkedOrderFixture {
     fn new(quantity: Decimal) -> Self {
+        Self::with_limit_price(quantity, Some(dec!(70000)))
+    }
+
+    /// Without a limit price the order is a stop-market order.
+    fn with_limit_price(quantity: Decimal, limit_price: Option<Decimal>) -> Self {
         let instrument = make_futures_perpetual();
         let (emitter, rx) = test_emitter();
         let harness = ExecutionHarness::new(
@@ -3354,15 +3405,25 @@ impl UnlinkedOrderFixture {
             UnixNanos::default(),
             None,
         );
-        let order = OrderTestBuilder::new(OrderType::Limit)
+        let mut order = OrderTestBuilder::new(if limit_price.is_some() {
+            OrderType::Limit
+        } else {
+            OrderType::StopMarket
+        });
+        order
             .trader_id(emitter.trader_id())
             .strategy_id(StrategyId::from("EXEC_TESTER-001"))
             .instrument_id(instrument.id())
             .client_order_id(ClientOrderId::new(UNLINKED_CLIENT_ORDER_ID))
             .side(OrderSide::Buy)
-            .quantity(Quantity::from(quantity.to_string().as_str()))
-            .price(Price::from("70000.0"))
-            .build();
+            .quantity(Quantity::from(quantity.to_string().as_str()));
+
+        if let Some(price) = limit_price {
+            order.price(Price::from_decimal_dp(price, 1).unwrap());
+        } else {
+            order.trigger_price(Price::from("70000.0"));
+        }
+        let order = order.build();
         let submitted = TestOrderEventStubs::submitted(&order, account_id());
         {
             let mut cache = harness.cache().borrow_mut();
@@ -3381,6 +3442,8 @@ impl UnlinkedOrderFixture {
             rx,
             instruments: instruments_with(instrument),
             venue_client_map: empty_string_map(),
+            venue_time: 0,
+            limit_price,
         };
         let cid = register_tracked_identity(
             &fixture.state,
@@ -3408,9 +3471,42 @@ impl UnlinkedOrderFixture {
         fixture
     }
 
+    /// Sets the venue time of the frames that follow.
+    fn at(&mut self, venue_time: i64) -> &mut Self {
+        self.venue_time = venue_time;
+        self
+    }
+
+    /// Dispatches a working update without a client order ID, which goes to reconciliation.
+    fn report(&mut self, open: Decimal, filled: Decimal) {
+        self.delta(&make_open_orders_delta(
+            false,
+            None,
+            open,
+            filled,
+            None,
+            UNLINKED_VENUE_ORDER_ID,
+        ));
+    }
+
+    /// Dispatches an edit that echoes the client order ID, which updates the tracked order.
+    fn echoed_edit(&mut self, open: Decimal, filled: Decimal) {
+        self.delta(&make_open_orders_delta(
+            false,
+            Some("edited_by_user"),
+            open,
+            filled,
+            Some(UNLINKED_CLIENT_ORDER_ID),
+            UNLINKED_VENUE_ORDER_ID,
+        ));
+    }
+
     fn delta(&mut self, delta: &KrakenFuturesOpenOrdersDelta) {
+        let mut delta = delta.clone();
+        delta.order.last_update_time = self.venue_time;
+        delta.order.limit_price = self.limit_price;
         dispatch_delta(
-            delta,
+            &delta,
             &self.state,
             &self.emitter,
             &self.instruments,
@@ -3419,14 +3515,15 @@ impl UnlinkedOrderFixture {
         self.replay();
     }
 
-    fn fill(&mut self, trade_id: &str, qty: Decimal, remaining: Decimal) {
+    fn fill(&mut self, trade_id: &str, qty: Decimal, remaining: impl Into<Option<Decimal>>) {
         let mut fills = make_fills_delta_with_qty(
             Some(UNLINKED_CLIENT_ORDER_ID),
             UNLINKED_VENUE_ORDER_ID,
             trade_id,
             qty,
         );
-        fills.fills[0].remaining_order_qty = Some(remaining);
+        fills.fills[0].time = self.venue_time;
+        fills.fills[0].remaining_order_qty = remaining.into();
         dispatch_fills(
             &fills,
             &self.state,
@@ -3435,6 +3532,33 @@ impl UnlinkedOrderFixture {
             &self.venue_client_map,
         );
         self.replay();
+    }
+
+    /// Leaves the engine order awaiting the venue's answer to a cancel or a modify command.
+    fn pend_command(&self, is_cancel: bool) {
+        let order = self.order();
+        let pending = if is_cancel {
+            OrderEventAny::PendingCancel(
+                OrderPendingCancelSpec::builder()
+                    .trader_id(order.trader_id())
+                    .strategy_id(order.strategy_id())
+                    .instrument_id(order.instrument_id())
+                    .client_order_id(order.client_order_id())
+                    .account_id(account_id())
+                    .build(),
+            )
+        } else {
+            OrderEventAny::PendingUpdate(
+                OrderPendingUpdateSpec::builder()
+                    .trader_id(order.trader_id())
+                    .strategy_id(order.strategy_id())
+                    .instrument_id(order.instrument_id())
+                    .client_order_id(order.client_order_id())
+                    .account_id(account_id())
+                    .build(),
+            )
+        };
+        self.harness.exec_engine().borrow_mut().process(&pending);
     }
 
     fn replay(&mut self) {
@@ -3456,6 +3580,21 @@ impl UnlinkedOrderFixture {
             .order(&ClientOrderId::new(UNLINKED_CLIENT_ORDER_ID))
             .unwrap()
             .clone()
+    }
+
+    fn assert_order(&self, status: OrderStatus, quantity: &str, filled_qty: &str) {
+        let order = self.order();
+
+        assert_eq!(
+            (order.status(), order.quantity(), order.filled_qty()),
+            (status, Quantity::from(quantity), Quantity::from(filled_qty)),
+        );
+    }
+
+    fn is_dispatch_closed(&self) -> bool {
+        let client_order_id = ClientOrderId::new(UNLINKED_CLIENT_ORDER_ID);
+        self.state.filled_orders.contains(&client_order_id)
+            && self.state.lookup_identity(&client_order_id).is_none()
     }
 }
 
@@ -3562,21 +3701,582 @@ fn test_futures_unlinked_order_infers_a_fill_the_stream_missed() {
     assert!(order.trade_ids().contains(&&TradeId::new("trade-missed-3")));
 }
 
-/// A fill a status report already stated, by leaving at least its remaining quantity open or by
-/// reporting the order canceled, is counted without an event. A fill whose remaining quantity
-/// does not place it among the stated fills is emitted.
+/// A fill that completes an order at its tracked size while the venue shows more open raises the
+/// order's size first, so the engine keeps the order working and applies its later fills.
 #[rstest]
-#[case::working_at_reported_open(false, Some(dec!(0.0001)), false)]
-#[case::working_below_reported_open(false, Some(Decimal::ZERO), true)]
-#[case::working_above_total(false, Some(dec!(0.0005)), true)]
-#[case::working_absent(false, None, true)]
-#[case::canceled_open(true, Some(dec!(0.0001)), false)]
-#[case::canceled_zero(true, Some(Decimal::ZERO), false)]
-#[case::canceled_absent(true, None, false)]
-fn test_futures_fill_a_status_report_stated_emits_nothing(
+fn test_futures_fill_ahead_of_the_upsize_update_keeps_the_order_working(
+    #[values("report", "echo", "lost")] update: &str,
+    #[values(0, 10)] time_step: i64,
+) {
+    let mut fixture = UnlinkedOrderFixture::new(dec!(0.0002));
+
+    fixture
+        .at(time_step)
+        .fill("trade-ahead-1", dec!(0.0002), dec!(0.0002));
+    fixture.assert_order(OrderStatus::PartiallyFilled, "0.0004", "0.0002");
+
+    match update {
+        "report" => fixture.report(dec!(0.0002), dec!(0.0002)),
+        "echo" => fixture.echoed_edit(dec!(0.0002), dec!(0.0002)),
+        _ => {}
+    }
+    fixture.assert_order(OrderStatus::PartiallyFilled, "0.0004", "0.0002");
+
+    fixture
+        .at(2 * time_step)
+        .fill("trade-ahead-2", dec!(0.0001), dec!(0.0001));
+    fixture.assert_order(OrderStatus::PartiallyFilled, "0.0004", "0.0003");
+
+    fixture
+        .at(3 * time_step)
+        .fill("trade-ahead-3", dec!(0.0001), Decimal::ZERO);
+    fixture.assert_order(OrderStatus::Filled, "0.0004", "0.0004");
+    assert!(fixture.is_dispatch_closed());
+}
+
+/// A single fill larger than the tracked size raises it, so the engine does not refuse the fill
+/// as an overfill.
+#[rstest]
+#[case::working(dec!(0.0001), OrderStatus::PartiallyFilled, "0.0004")]
+#[case::complete(Decimal::ZERO, OrderStatus::Filled, "0.0003")]
+fn test_futures_fill_past_the_tracked_size_applies_ahead_of_the_upsize_update(
+    #[case] remaining: Decimal,
+    #[case] status: OrderStatus,
+    #[case] quantity: &str,
+) {
+    let mut fixture = UnlinkedOrderFixture::new(dec!(0.0002));
+
+    fixture.fill("trade-past", dec!(0.0003), remaining);
+
+    fixture.assert_order(status, quantity, "0.0003");
+    assert_eq!(fixture.is_dispatch_closed(), remaining.is_zero());
+}
+
+/// The latest execution states the open quantity of an order upsized after an earlier fill, which
+/// left less open.
+#[rstest]
+fn test_futures_fill_ahead_of_the_upsize_update_raises_a_partly_filled_order() {
+    let mut fixture = UnlinkedOrderFixture::new(dec!(0.0002));
+    fixture
+        .at(10)
+        .fill("trade-partly-1", dec!(0.0001), dec!(0.0001));
+    fixture.assert_order(OrderStatus::PartiallyFilled, "0.0002", "0.0001");
+
+    fixture
+        .at(20)
+        .fill("trade-partly-2", dec!(0.0001), dec!(0.0002));
+    fixture.assert_order(OrderStatus::PartiallyFilled, "0.0004", "0.0002");
+
+    fixture.at(10).report(dec!(0.0001), dec!(0.0001));
+    fixture.at(15).report(dec!(0.0003), dec!(0.0001));
+    fixture.at(20).report(dec!(0.0002), dec!(0.0002));
+    fixture.assert_order(OrderStatus::PartiallyFilled, "0.0004", "0.0002");
+
+    fixture
+        .at(30)
+        .fill("trade-partly-3", dec!(0.0001), dec!(0.0001));
+    fixture.assert_order(OrderStatus::PartiallyFilled, "0.0004", "0.0003");
+
+    fixture
+        .at(40)
+        .fill("trade-partly-4", dec!(0.0001), Decimal::ZERO);
+    fixture.assert_order(OrderStatus::Filled, "0.0004", "0.0004");
+}
+
+/// No update follows the fill that completes an order, so a size reduction that arrives after that
+/// fill still reaches reconciliation.
+#[rstest]
+fn test_futures_reduction_behind_the_completing_fill_reaches_reconciliation() {
+    let mut fixture = UnlinkedOrderFixture::new(dec!(0.0002));
+    fixture
+        .at(20)
+        .fill("trade-reduced", dec!(0.0001), Decimal::ZERO);
+    fixture.assert_order(OrderStatus::PartiallyFilled, "0.0002", "0.0001");
+
+    fixture.at(10).report(dec!(0.0001), Decimal::ZERO);
+
+    fixture.assert_order(OrderStatus::Filled, "0.0001", "0.0001");
+}
+
+#[derive(Clone, Copy, Debug)]
+enum VenueFrame {
+    /// Working update without a client order ID: venue time, open and filled quantity.
+    Report(i64, i64, i64),
+    /// Fill: venue time, quantity and remaining open quantity.
+    Fill(i64, i64, i64),
+}
+
+use VenueFrame::{Fill, Report};
+
+/// The engine ends at the venue's size and filled quantity when the two feeds interleave. The
+/// quantities are ten size increments each, since reconciliation tolerates a difference of one
+/// increment between the reported and the recorded fills.
+#[rstest]
+#[case::upsize_behind_a_fill(
+    2,
+    &[Fill(20, 1, 3), Report(10, 4, 0), Fill(30, 1, 2), Fill(40, 1, 1), Fill(50, 1, 0)],
+    (OrderStatus::Filled, 4, 4),
+)]
+#[case::upsize_behind_a_fill_then_one_fill_past_the_size(
+    2,
+    &[Fill(20, 1, 3), Report(10, 4, 0), Fill(30, 3, 0)],
+    (OrderStatus::Filled, 4, 4),
+)]
+#[case::two_upsizes_behind_a_fill(
+    2,
+    &[
+        Report(10, 4, 0),
+        Fill(30, 2, 4),
+        Report(20, 6, 0),
+        Fill(40, 2, 2),
+        Report(30, 4, 2),
+        Report(40, 2, 4),
+        Fill(50, 2, 0),
+    ],
+    (OrderStatus::Filled, 6, 6),
+)]
+#[case::upsize_behind_the_fill_after_a_reported_fill(
+    8,
+    &[
+        Report(10, 6, 2),
+        Fill(10, 2, 6),
+        Fill(20, 2, 6),
+        Report(15, 8, 2),
+        Fill(30, 4, 2),
+        Fill(40, 2, 0),
+    ],
+    (OrderStatus::Filled, 10, 10),
+)]
+#[case::old_size_behind_the_raise(
+    2,
+    &[Fill(10, 1, 1), Fill(20, 1, 2), Report(10, 1, 1), Fill(40, 1, 0), Fill(30, 1, 1)],
+    (OrderStatus::Filled, 4, 4),
+)]
+#[case::upsize_in_the_millisecond_of_a_reported_fill(
+    4,
+    &[Report(10, 1, 3), Report(10, 2, 3), Fill(10, 3, 1)],
+    (OrderStatus::PartiallyFilled, 5, 3),
+)]
+#[case::two_reports_before_their_fills_newest_first(
+    4,
+    &[Report(10, 3, 1), Report(20, 2, 2), Fill(20, 1, 2), Fill(10, 1, 3)],
+    (OrderStatus::PartiallyFilled, 4, 2),
+)]
+#[case::report_between_its_fills_newest_first(
+    6,
+    &[Report(10, 4, 2), Fill(20, 1, 3), Report(15, 4, 2), Fill(10, 2, 4)],
+    (OrderStatus::PartiallyFilled, 6, 3),
+)]
+#[case::upsize_behind_the_last_fill_newest_first(
+    2,
+    &[Fill(30, 1, 0), Report(10, 4, 0), Fill(20, 3, 1)],
+    (OrderStatus::Filled, 4, 4),
+)]
+#[case::upsize_behind_the_last_fill_before_a_reported_fill(
+    4,
+    &[
+        Report(10, 2, 2),
+        Fill(40, 1, 0),
+        Report(20, 4, 2),
+        Fill(10, 2, 2),
+        Fill(30, 3, 1),
+    ],
+    (OrderStatus::Filled, 6, 6),
+)]
+#[case::upsize_in_the_millisecond_of_a_reported_fill_behind_the_last_fill(
+    4,
+    &[Report(10, 1, 3), Fill(20, 3, 0), Report(10, 3, 3), Fill(10, 3, 1)],
+    (OrderStatus::Filled, 6, 6),
+)]
+#[case::fill_in_the_millisecond_after_a_report_behind_the_last_fill(
+    6,
+    &[Fill(30, 2, 0), Report(20, 3, 3), Fill(20, 1, 2)],
+    (OrderStatus::PartiallyFilled, 6, 4),
+)]
+fn test_futures_interleaved_feeds_end_at_the_venue_state(
+    #[case] placed: i64,
+    #[case] frames: &[VenueFrame],
+    #[case] expected: (OrderStatus, i64, i64),
+) {
+    let units = |value: i64| Decimal::new(value * 10, 4);
+    let mut fixture = UnlinkedOrderFixture::new(units(placed));
+
+    for (index, frame) in frames.iter().enumerate() {
+        match *frame {
+            Report(venue_time, open, filled) => {
+                fixture.at(venue_time).report(units(open), units(filled));
+            }
+            Fill(venue_time, qty, remaining) => fixture.at(venue_time).fill(
+                &format!("trade-interleaved-{index}"),
+                units(qty),
+                units(remaining),
+            ),
+        }
+    }
+
+    let (status, quantity, filled_qty) = expected;
+    fixture.assert_order(
+        status,
+        &units(quantity).to_string(),
+        &units(filled_qty).to_string(),
+    );
+    assert_eq!(fixture.is_dispatch_closed(), status == OrderStatus::Filled);
+}
+
+/// The raised size also applies while the engine awaits the venue's answer to its own command.
+#[rstest]
+fn test_futures_fill_ahead_of_the_upsize_update_applies_during_a_pending_command(
+    #[values(true, false)] is_cancel: bool,
+) {
+    let mut fixture = UnlinkedOrderFixture::new(dec!(0.0002));
+    fixture.pend_command(is_cancel);
+
+    assert_eq!(
+        fixture.order().status(),
+        if is_cancel {
+            OrderStatus::PendingCancel
+        } else {
+            OrderStatus::PendingUpdate
+        },
+    );
+
+    fixture
+        .at(10)
+        .fill("trade-pending-1", dec!(0.0002), dec!(0.0002));
+
+    if is_cancel {
+        fixture.assert_order(OrderStatus::PendingCancel, "0.0004", "0.0002");
+        fixture.at(20).delta(&make_open_orders_delta(
+            true,
+            Some("cancelled_by_user"),
+            dec!(0.0002),
+            dec!(0.0002),
+            Some(UNLINKED_CLIENT_ORDER_ID),
+            UNLINKED_VENUE_ORDER_ID,
+        ));
+        fixture.assert_order(OrderStatus::Canceled, "0.0004", "0.0002");
+    } else {
+        fixture.assert_order(OrderStatus::PartiallyFilled, "0.0004", "0.0002");
+        fixture.echoed_edit(dec!(0.0002), dec!(0.0002));
+        fixture
+            .at(20)
+            .fill("trade-pending-2", dec!(0.0002), Decimal::ZERO);
+        fixture.assert_order(OrderStatus::Filled, "0.0004", "0.0004");
+    }
+}
+
+/// The engine counts every fill a deferred cancellation reports past the order's size, whatever
+/// the fills report open, and then cancels the order.
+#[rstest]
+#[case::venue_open(Some(dec!(0.0020)), Some(dec!(0.0010)))]
+#[case::venue_zero(Some(Decimal::ZERO), Some(Decimal::ZERO))]
+#[case::absent(None, None)]
+fn test_futures_fills_of_a_canceled_upsized_order_apply_before_the_cancellation(
+    #[case] first_remaining: Option<Decimal>,
+    #[case] last_remaining: Option<Decimal>,
+) {
+    let mut fixture = UnlinkedOrderFixture::new(dec!(0.0010));
+
+    fixture.at(30).delta(&make_open_orders_delta(
+        true,
+        Some("cancelled_by_user"),
+        dec!(0.0010),
+        dec!(0.0020),
+        Some(UNLINKED_CLIENT_ORDER_ID),
+        UNLINKED_VENUE_ORDER_ID,
+    ));
+    fixture
+        .at(10)
+        .fill("trade-removed-1", dec!(0.0010), first_remaining);
+    fixture.assert_order(OrderStatus::PartiallyFilled, "0.0030", "0.0010");
+
+    fixture
+        .at(20)
+        .fill("trade-removed-2", dec!(0.0010), last_remaining);
+    fixture.assert_order(OrderStatus::Canceled, "0.0030", "0.0020");
+}
+
+/// The open quantity on a fill older than the latest update is stale, so it neither undoes a
+/// reduction to the filled quantity nor keeps the order open.
+#[rstest]
+fn test_futures_fill_behind_a_reduction_to_the_filled_quantity_completes_the_order(
+    #[values(true, false)] echoed: bool,
+) {
+    let mut fixture = UnlinkedOrderFixture::new(dec!(0.0040));
+    fixture.at(20);
+
+    if echoed {
+        fixture.echoed_edit(Decimal::ZERO, dec!(0.0020));
+    } else {
+        fixture.report(Decimal::ZERO, dec!(0.0020));
+    }
+    fixture
+        .at(10)
+        .fill("trade-reduced-late", dec!(0.0020), dec!(0.0020));
+
+    fixture.assert_order(OrderStatus::Filled, "0.0020", "0.0020");
+    assert!(fixture.is_dispatch_closed());
+}
+
+/// Reconciliation does not resize an order pending cancel, so dispatch applies a size whose
+/// reported fills the engine would refuse at the old one.
+#[rstest]
+fn test_futures_fills_reported_past_the_size_apply_during_a_pending_cancel() {
+    let mut fixture = UnlinkedOrderFixture::new(dec!(0.0020));
+    fixture.pend_command(true);
+
+    fixture.at(30).report(dec!(0.0010), dec!(0.0030));
+
+    assert_eq!(
+        (fixture.order().quantity(), fixture.order().filled_qty()),
+        (Quantity::from("0.0040"), Quantity::from("0.0030")),
+    );
+
+    fixture
+        .at(20)
+        .fill("trade-canceling-1", dec!(0.0020), dec!(0.0020));
+    fixture
+        .at(30)
+        .fill("trade-canceling-2", dec!(0.0010), dec!(0.0010));
+    fixture.at(40).delta(&make_open_orders_delta(
+        true,
+        Some("cancelled_by_user"),
+        dec!(0.0010),
+        dec!(0.0030),
+        Some(UNLINKED_CLIENT_ORDER_ID),
+        UNLINKED_VENUE_ORDER_ID,
+    ));
+
+    fixture.assert_order(OrderStatus::Canceled, "0.0040", "0.0030");
+}
+
+/// Kraken can deliver the fills of one order out of execution order. The open quantity on a late
+/// frame is stale, so it neither raises the order's size nor keeps the order open.
+#[rstest]
+#[case::newest_first([2, 1, 0])]
+#[case::newest_then_execution_order([2, 0, 1])]
+#[case::oldest_last([1, 2, 0])]
+fn test_futures_fills_out_of_execution_order_complete_the_order_at_its_size(
+    #[case] delivery: [usize; 3],
+    #[values(0, 10)] time_step: i64,
+) {
+    let mut fixture = UnlinkedOrderFixture::new(dec!(0.0004));
+    let executions = [
+        ("trade-order-1", dec!(0.0001), dec!(0.0003)),
+        ("trade-order-2", dec!(0.0001), dec!(0.0002)),
+        ("trade-order-3", dec!(0.0002), Decimal::ZERO),
+    ];
+
+    for index in delivery {
+        let (trade_id, qty, remaining) = executions[index];
+        fixture
+            .at(time_step * index as i64)
+            .fill(trade_id, qty, remaining);
+    }
+
+    fixture.assert_order(OrderStatus::Filled, "0.0004", "0.0004");
+    assert!(fixture.is_dispatch_closed());
+}
+
+/// A fill that executed after a status report counts, even if an upsize no update has shown yet
+/// leaves it the same open quantity as the fill the report states. Only the venue time tells the
+/// two apart when the stream missed the first.
+#[rstest]
+#[case::frame_first("before_report", 10)]
+#[case::frame_first_same_time("before_report", 0)]
+#[case::report_first("after_report", 10)]
+#[case::report_first_same_time("after_report", 0)]
+#[case::frame_missed("missed", 10)]
+fn test_futures_fill_after_an_unseen_upsize_counts_beside_the_reported_fill(
+    #[case] first_frame: &str,
+    #[case] time_step: i64,
+) {
+    let mut fixture = UnlinkedOrderFixture::new(dec!(0.0004));
+    fixture.at(time_step);
+
+    if first_frame == "before_report" {
+        fixture.fill("trade-hidden-1", dec!(0.0001), dec!(0.0003));
+    }
+    fixture.report(dec!(0.0003), dec!(0.0001));
+
+    if first_frame == "after_report" {
+        fixture.fill("trade-hidden-1", dec!(0.0001), dec!(0.0003));
+    }
+    fixture.assert_order(OrderStatus::PartiallyFilled, "0.0004", "0.0001");
+
+    fixture
+        .at(2 * time_step)
+        .fill("trade-hidden-2", dec!(0.0001), dec!(0.0003));
+    fixture.assert_order(OrderStatus::PartiallyFilled, "0.0004", "0.0002");
+
+    fixture.report(dec!(0.0003), dec!(0.0002));
+    fixture.assert_order(OrderStatus::PartiallyFilled, "0.0005", "0.0002");
+
+    fixture
+        .at(3 * time_step)
+        .fill("trade-hidden-3", dec!(0.0003), Decimal::ZERO);
+    fixture.assert_order(OrderStatus::Filled, "0.0005", "0.0005");
+}
+
+/// An edit that echoes the client order ID between a status report and the frame of a fill the
+/// report states leaves that fill counted once, and the order's later fills still count.
+#[rstest]
+#[case::upsize(dec!(0.0004), dec!(0.0002), "0.0005")]
+#[case::downsize(dec!(0.0006), dec!(0.0001), "0.0004")]
+#[case::same_size(dec!(0.0004), dec!(0.0001), "0.0004")]
+fn test_futures_reported_fill_counts_once_through_an_echoed_edit(
+    #[case] placed: Decimal,
+    #[case] open_after_edit: Decimal,
+    #[case] quantity: &str,
+    #[values(0, 10)] time_step: i64,
+) {
+    let mut fixture = UnlinkedOrderFixture::new(placed);
+    let reported_open = placed - dec!(0.0003);
+    fixture
+        .at(time_step)
+        .fill("trade-edit-1", dec!(0.0002), placed - dec!(0.0002));
+    fixture
+        .at(2 * time_step)
+        .report(reported_open, dec!(0.0003));
+    fixture
+        .at(3 * time_step)
+        .echoed_edit(open_after_edit, dec!(0.0003));
+    fixture.assert_order(OrderStatus::PartiallyFilled, quantity, "0.0003");
+
+    fixture
+        .at(2 * time_step)
+        .fill("trade-edit-2", dec!(0.0001), reported_open);
+    fixture.assert_order(OrderStatus::PartiallyFilled, quantity, "0.0003");
+
+    fixture
+        .at(4 * time_step)
+        .fill("trade-edit-3", open_after_edit, Decimal::ZERO);
+    fixture.assert_order(OrderStatus::Filled, quantity, quantity);
+    assert!(fixture.is_dispatch_closed());
+}
+
+/// The inferred quantity of fills the stream missed does not absorb a fill that executed after
+/// the report, whether an edit that echoes the client order ID resizes the order or an upsize has
+/// not arrived yet.
+#[rstest]
+#[case::upsize(dec!(0.0004), Some((20, dec!(0.0003), dec!(0.0003))), "0.0006")]
+#[case::downsize(dec!(0.0006), Some((30, dec!(0.0001), dec!(0.0004))), "0.0005")]
+#[case::unseen_upsize(dec!(0.0004), None, "0.0006")]
+fn test_futures_fill_after_missed_fills_and_a_resize_counts(
+    #[case] placed: Decimal,
+    #[case] echoed_edit: Option<(i64, Decimal, Decimal)>,
+    #[case] quantity: &str,
+) {
+    let mut fixture = UnlinkedOrderFixture::new(placed);
+    fixture.at(10).report(placed - dec!(0.0003), dec!(0.0003));
+
+    if let Some((venue_time, open, filled)) = echoed_edit {
+        fixture.at(venue_time).echoed_edit(open, filled);
+    }
+
+    fixture
+        .at(25)
+        .fill("trade-after-gap", dec!(0.0001), dec!(0.0002));
+
+    fixture.assert_order(OrderStatus::PartiallyFilled, quantity, "0.0004");
+}
+
+/// A fill counts for the part reconciliation did not infer when a later fill arrived before the
+/// report and hid that part from it.
+#[rstest]
+fn test_futures_reported_fill_counts_the_part_reconciliation_did_not_infer() {
+    let mut fixture = UnlinkedOrderFixture::new(dec!(0.0004));
+    fixture
+        .at(20)
+        .fill("trade-part-2", dec!(0.0001), dec!(0.0001));
+    fixture.at(10).report(dec!(0.0002), dec!(0.0002));
+    fixture.assert_order(OrderStatus::PartiallyFilled, "0.0004", "0.0002");
+
+    fixture
+        .at(10)
+        .fill("trade-part-1", dec!(0.0002), dec!(0.0002));
+
+    fixture.assert_order(OrderStatus::PartiallyFilled, "0.0004", "0.0003");
+}
+
+/// Reconciliation cannot infer a fill of an order without a price, so the fill's frame applies.
+#[rstest]
+fn test_futures_reported_fill_without_a_price_counts_from_its_frame() {
+    let mut fixture = UnlinkedOrderFixture::with_limit_price(dec!(0.0004), None);
+    fixture
+        .at(10)
+        .fill("trade-unpriced-1", dec!(0.0002), dec!(0.0002));
+    fixture.at(20).report(dec!(0.0001), dec!(0.0003));
+    fixture.assert_order(OrderStatus::PartiallyFilled, "0.0004", "0.0002");
+
+    fixture.fill("trade-unpriced-2", dec!(0.0001), dec!(0.0001));
+
+    fixture.assert_order(OrderStatus::PartiallyFilled, "0.0004", "0.0003");
+}
+
+/// Dispatch tracks the size a status report states, so the fill that completes the order at that
+/// size closes it, and a fill short of that size does not restate it.
+#[rstest]
+#[case::downsize(dec!(0.0001), "0.0002", dec!(0.0001))]
+#[case::upsize(dec!(0.0005), "0.0006", dec!(0.0003))]
+fn test_futures_reported_size_completes_the_order(
+    #[case] reported_open: Decimal,
+    #[case] quantity: &str,
+    #[case] next_fill: Decimal,
+) {
+    let mut fixture = UnlinkedOrderFixture::new(dec!(0.0004));
+    fixture
+        .at(10)
+        .fill("trade-size-1", dec!(0.0001), dec!(0.0003));
+    fixture.at(20).report(reported_open, dec!(0.0001));
+    fixture
+        .at(30)
+        .fill("trade-size-2", next_fill, reported_open - next_fill);
+
+    if next_fill < reported_open {
+        fixture.assert_order(OrderStatus::PartiallyFilled, quantity, "0.0004");
+        fixture
+            .at(40)
+            .fill("trade-size-3", reported_open - next_fill, Decimal::ZERO);
+    }
+
+    fixture.assert_order(OrderStatus::Filled, quantity, quantity);
+    assert!(fixture.is_dispatch_closed());
+
+    let order = fixture.order();
+    let updates = order
+        .events()
+        .into_iter()
+        .filter(|event| matches!(event, OrderEventAny::Updated(_)))
+        .count();
+
+    assert_eq!(updates, 1);
+}
+
+/// A fill that executed by the venue time of a status report emits nothing for the quantity
+/// reconciliation inferred from it. The report's open quantity places a fill of the same
+/// millisecond, and a cancellation covers every fill.
+#[rstest]
+#[case::before(false, 9, Some(dec!(0.0001)), false, None)]
+#[case::before_below_reported_open(false, 9, Some(Decimal::ZERO), false, None)]
+#[case::before_absent(false, 9, None, false, None)]
+#[case::same_time_at_reported_open(false, 10, Some(dec!(0.0001)), false, None)]
+#[case::same_time_above_reported_open(false, 10, Some(dec!(0.0002)), false, None)]
+#[case::same_time_below_reported_open(false, 10, Some(Decimal::ZERO), true, None)]
+#[case::same_time_absent(false, 10, None, false, None)]
+#[case::after_at_reported_open(false, 11, Some(dec!(0.0001)), true, Some("0.0005"))]
+#[case::after_below_reported_open(false, 11, Some(Decimal::ZERO), true, None)]
+#[case::after_absent(false, 11, None, true, None)]
+#[case::canceled_before(true, 9, Some(dec!(0.0001)), false, None)]
+#[case::canceled_same_time_zero(true, 10, Some(Decimal::ZERO), false, None)]
+#[case::canceled_after(true, 11, Some(Decimal::ZERO), false, None)]
+#[case::canceled_absent(true, 11, None, false, None)]
+fn test_futures_fill_a_status_report_covers_emits_nothing(
     #[case] is_cancel: bool,
+    #[case] fill_time: i64,
     #[case] remaining: Option<Decimal>,
     #[case] emitted: bool,
+    #[case] raised_quantity: Option<&str>,
 ) {
     let (emitter, mut rx) = test_emitter();
     let state = WsDispatchState::new();
@@ -3588,19 +4288,20 @@ fn test_futures_fill_a_status_report_stated_emits_nothing(
         &mut rx,
         &instruments,
         &venue_client_map,
-        "uuid-stated",
-        "v-stated",
+        "uuid-covered",
+        "v-covered",
         dec!(0.0004),
     );
     state.delta_snapshots.get_mut(&cid).unwrap().venue_order_id = None;
-    let report = make_open_orders_delta(
+    let mut report = make_open_orders_delta(
         is_cancel,
         is_cancel.then_some("cancelled_by_user"),
         dec!(0.0001),
         dec!(0.0003),
         None,
-        "v-stated",
+        "v-covered",
     );
+    report.order.last_update_time = 10;
     dispatch_delta(&report, &state, &emitter, &instruments, &venue_client_map);
 
     assert!(matches!(
@@ -3608,41 +4309,32 @@ fn test_futures_fill_a_status_report_stated_emits_nothing(
         [ExecutionEvent::Report(ExecutionReport::Order(_))]
     ));
 
-    let mut fills = make_fills_delta(Some("uuid-stated"), "v-stated", "trade-stated");
+    let mut fills = make_fills_delta(Some("uuid-covered"), "v-covered", "trade-covered");
+    fills.fills[0].time = fill_time;
     fills.fills[0].remaining_order_qty = remaining;
     dispatch_fills(&fills, &state, &emitter, &instruments, &venue_client_map);
 
-    let events = drain_events(&mut rx);
+    let mut expected = vec![];
 
-    if emitted {
-        let [ExecutionEvent::Order(OrderEventAny::Filled(filled))] = events.as_slice() else {
-            panic!("expected OrderFilled, was {events:?}");
-        };
-
-        assert_eq!(filled.client_order_id, cid);
-    } else {
-        assert!(events.is_empty(), "expected no events, was {events:?}");
+    if let Some(quantity) = raised_quantity {
+        expected.push((OrderEventType::Updated, Some(Quantity::from(quantity))));
     }
 
+    if emitted {
+        expected.push((OrderEventType::Filled, Some(Quantity::from("0.0001"))));
+    }
+
+    assert_eq!(drain_order_quantities(&mut rx), expected);
     assert_eq!(
         state.previous_filled_qty(&cid),
         Some(Quantity::from("0.0001"))
     );
 }
 
-/// A size change that echoes the client order ID reaches the engine without a status report, so
-/// a fill whose frame follows it is emitted, whether its remaining quantity places it among the
-/// fills an earlier report stated against the earlier size or not.
+/// What an update reported for a canceled order does not cover the fills of a later order that
+/// reuses its client order ID.
 #[rstest]
-#[case::upsize(dec!(0.0004), dec!(0.0001), dec!(0.0003), dec!(0.0003), dec!(0.0003))]
-#[case::downsize(dec!(0.0006), dec!(0.0003), dec!(0.0003), dec!(0.0001), dec!(0.0004))]
-fn test_futures_fill_after_an_echoed_resize_is_not_stated_by_an_earlier_report(
-    #[case] placed: Decimal,
-    #[case] reported_open: Decimal,
-    #[case] reported_filled: Decimal,
-    #[case] resized_open: Decimal,
-    #[case] resized_filled: Decimal,
-) {
+fn test_futures_fill_of_an_order_reusing_an_id_is_emitted_after_a_reported_cancellation() {
     let (emitter, mut rx) = test_emitter();
     let state = WsDispatchState::new();
     let instruments = instruments_with(make_futures_perpetual());
@@ -3653,53 +4345,111 @@ fn test_futures_fill_after_an_echoed_resize_is_not_stated_by_an_earlier_report(
         &mut rx,
         &instruments,
         &venue_client_map,
-        "uuid-echoed-resize",
-        "v-echoed-resize",
-        placed,
+        "uuid-resubmitted",
+        "v-canceled",
+        dec!(0.0004),
     );
-    state.delta_snapshots.get_mut(&cid).unwrap().venue_order_id = None;
-    let report = make_open_orders_delta(
-        false,
+    let removal = make_open_orders_delta(
+        true,
+        Some("cancelled_by_user"),
+        dec!(0.0001),
+        dec!(0.0003),
         None,
-        reported_open,
-        reported_filled,
-        None,
-        "v-echoed-resize",
+        "v-canceled",
     );
-    let resize = make_open_orders_delta(
-        false,
-        Some("edited_by_user"),
-        resized_open,
-        resized_filled,
-        Some("uuid-echoed-resize"),
-        "v-echoed-resize",
-    );
-    dispatch_delta(&report, &state, &emitter, &instruments, &venue_client_map);
-    dispatch_delta(&resize, &state, &emitter, &instruments, &venue_client_map);
+    dispatch_delta(&removal, &state, &emitter, &instruments, &venue_client_map);
 
     assert!(matches!(
         drain_events(&mut rx).as_slice(),
-        [
-            ExecutionEvent::Report(ExecutionReport::Order(_)),
-            ExecutionEvent::Order(OrderEventAny::Updated(_)),
-        ]
+        [ExecutionEvent::Report(ExecutionReport::Order(_))]
     ));
 
-    let mut fills = make_fills_delta(
-        Some("uuid-echoed-resize"),
-        "v-echoed-resize",
-        "trade-echoed",
-    );
-    fills.fills[0].remaining_order_qty = Some(dec!(0.0002));
+    register_tracked_identity(&state, "uuid-resubmitted", "0.0004");
+    let fills = make_fills_delta(Some("uuid-resubmitted"), "v-resubmitted", "trade-reused");
     dispatch_fills(&fills, &state, &emitter, &instruments, &venue_client_map);
 
-    let events = drain_events(&mut rx);
+    assert_eq!(
+        drain_order_quantities(&mut rx).last(),
+        Some(&(OrderEventType::Filled, Some(Quantity::from("0.0001")))),
+    );
+    assert_eq!(
+        state.previous_filled_qty(&cid),
+        Some(Quantity::from("0.0001"))
+    );
+}
 
-    let [ExecutionEvent::Order(OrderEventAny::Filled(filled))] = events.as_slice() else {
-        panic!("expected OrderFilled, was {events:?}");
-    };
+/// A later order that reuses the client order ID of a canceled one counts only its own fills, so
+/// it keeps its size and completes at it.
+#[rstest]
+fn test_futures_order_reusing_an_id_keeps_its_size_after_a_partly_filled_order() {
+    let (emitter, mut rx) = test_emitter();
+    let state = WsDispatchState::new();
+    let instruments = instruments_with(make_futures_perpetual());
+    let venue_client_map = empty_string_map();
+    let cid = place_linked_tracked_order(
+        &state,
+        &emitter,
+        &mut rx,
+        &instruments,
+        &venue_client_map,
+        "uuid-resubmitted",
+        "v-canceled",
+        dec!(0.0004),
+    );
+    let mut fills = make_fills_delta(Some("uuid-resubmitted"), "v-canceled", "trade-canceled");
+    fills.fills[0].qty = dec!(0.0002);
+    fills.fills[0].remaining_order_qty = Some(dec!(0.0002));
+    dispatch_fills(&fills, &state, &emitter, &instruments, &venue_client_map);
+    let removal = make_open_orders_delta(
+        true,
+        Some("cancelled_by_user"),
+        dec!(0.0002),
+        dec!(0.0002),
+        None,
+        "v-canceled",
+    );
+    dispatch_delta(&removal, &state, &emitter, &instruments, &venue_client_map);
+    drain_events(&mut rx);
 
-    assert_eq!(filled.client_order_id, cid);
+    register_tracked_identity(&state, "uuid-resubmitted", "0.0004");
+
+    for (trade_id, remaining) in [
+        ("trade-resubmitted-1", dec!(0.0002)),
+        ("trade-resubmitted-2", Decimal::ZERO),
+    ] {
+        let mut fills = make_fills_delta(Some("uuid-resubmitted"), "v-resubmitted", trade_id);
+        fills.fills[0].qty = dec!(0.0002);
+        fills.fills[0].remaining_order_qty = Some(remaining);
+        dispatch_fills(&fills, &state, &emitter, &instruments, &venue_client_map);
+    }
+
+    let events: Vec<_> = drain_order_quantities(&mut rx)
+        .into_iter()
+        .filter(|event| event.0 != OrderEventType::Accepted)
+        .collect();
+    assert_eq!(
+        events,
+        [
+            (OrderEventType::Filled, Some(Quantity::from("0.0002"))),
+            (OrderEventType::Filled, Some(Quantity::from("0.0002"))),
+        ],
+    );
+    assert!(state.filled_orders.contains(&cid));
+}
+
+/// A fill whose own update echoed the client order ID is still covered by a resize without one in
+/// the same millisecond, which reports more open than the fill left.
+#[rstest]
+fn test_futures_fill_counts_once_when_its_echoed_update_shares_a_millisecond_with_a_resize() {
+    let mut fixture = UnlinkedOrderFixture::new(dec!(0.0040));
+    fixture.at(10);
+    fixture.echoed_edit(dec!(0.0010), dec!(0.0030));
+    fixture.report(dec!(0.0030), dec!(0.0030));
+    fixture.assert_order(OrderStatus::PartiallyFilled, "0.0060", "0.0030");
+
+    fixture.fill("trade-shared-time", dec!(0.0030), dec!(0.0010));
+
+    fixture.assert_order(OrderStatus::PartiallyFilled, "0.0060", "0.0030");
 }
 
 /// A status report that fails to parse never reaches reconciliation, so it states no fill.

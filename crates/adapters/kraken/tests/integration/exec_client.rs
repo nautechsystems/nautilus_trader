@@ -17032,6 +17032,7 @@ async fn test_futures_fills_after_a_reconnect_reach_an_upsize_without_echo() {
         .add_order(order.clone(), None, None, false)
         .unwrap();
     client.submit_order(submit_order_command(&order)).unwrap();
+    wait_for_count(&state.submit_request_count, 1).await;
     state
         .ws_message_tx
         .send(fills_snapshot.to_string())

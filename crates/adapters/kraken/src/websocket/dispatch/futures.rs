@@ -137,7 +137,6 @@ pub(crate) fn open_orders_delta_with_fills_ready(
     // Cancel-only messages need both cached fields for the external fallback
     order_instrument_map.insert(delta.order.order_id.clone(), instrument.id());
     venue_order_qty.insert(delta.order.order_id.clone(), qty);
-    state.forget_reported_fills_on_resize(&delta.order.order_id, qty);
 
     let echoed_id = delta
         .order
@@ -180,6 +179,7 @@ pub(crate) fn open_orders_delta_with_fills_ready(
         if delta.is_cancel {
             cancel_tracked(
                 delta,
+                qty,
                 client_order_id,
                 venue_order_id,
                 &identity,
@@ -231,20 +231,53 @@ pub(crate) fn open_orders_delta_with_fills_ready(
                 report = report.with_client_order_id(cid);
             }
 
-            // Reconciliation infers the fills a tracked order's report states ahead of the stream
-            if let Some(client_order_id) = venue_client_map
+            let tracked_id = venue_client_map
                 .load()
                 .get(delta.order.order_id.as_str())
                 .copied()
-                && state.order_identities.contains_key(&client_order_id)
+                .filter(|cid| state.tracks_venue_order(cid, venue_order_id));
+
+            if let Some(client_order_id) = tracked_id
+                && let Some(identity) = state.lookup_identity(&client_order_id)
             {
-                state.record_reported_fills(
-                    &delta.order.order_id,
-                    client_order_id,
-                    report.quantity,
-                    report.filled_qty,
-                    delta.is_cancel,
-                );
+                let is_superseded = !delta.is_cancel
+                    && report.filled_qty
+                        < state.accounted_filled_qty(&client_order_id, instrument.size_precision());
+
+                // The engine takes a size whose fills are within one size increment of its own, and
+                // the update for the fill that left the order open follows with its full state
+                if is_superseded && state.has_open_qty(&client_order_id) {
+                    log::debug!(
+                        "Skipping open_orders delta older than a counted fill: \
+                         cid={client_order_id}, order_id={}",
+                        delta.order.order_id,
+                    );
+                    return;
+                }
+
+                if !delta.is_cancel && !is_superseded {
+                    // Reconciliation does not resize an order pending cancel, and the engine
+                    // refuses fills past its size
+                    if report.filled_qty > identity.quantity {
+                        send_order_quantity(
+                            report.quantity,
+                            client_order_id,
+                            venue_order_id,
+                            &identity,
+                            emitter,
+                            account_id,
+                            report.ts_last,
+                            ts_init,
+                        );
+                    }
+                    state.update_identity_quantity(&client_order_id, report.quantity);
+                    state.record_open_qty(
+                        client_order_id,
+                        report.ts_last,
+                        Some(report.quantity.saturating_sub(report.filled_qty)),
+                    );
+                }
+                state.record_reported_fills(client_order_id, &report);
             }
             emitter.send_order_status_report(report);
         }
@@ -335,6 +368,11 @@ fn delta_tracked(
     }
 
     state.record_delta_snapshot(client_order_id, snapshot);
+    state.record_open_qty(
+        client_order_id,
+        ts_event,
+        Some(qty.saturating_sub(new_filled)),
+    );
 
     if !already_accepted {
         // First delta seen for this order: the placement Accepted is enough
@@ -399,6 +437,7 @@ fn delta_tracked(
 #[expect(clippy::too_many_arguments)]
 fn cancel_tracked(
     delta: &KrakenFuturesOpenOrdersDelta,
+    qty: Quantity,
     client_order_id: ClientOrderId,
     venue_order_id: VenueOrderId,
     identity: &OrderIdentity,
@@ -426,6 +465,31 @@ fn cancel_tracked(
             "Deferring cancellation for {client_order_id}: filled={recorded_filled}, \
              venue_filled={venue_filled}",
         );
+
+        // The engine refuses fills past its size, and no later update raises it
+        if venue_filled > identity.quantity {
+            ensure_accepted_emitted(
+                client_order_id,
+                venue_order_id,
+                account_id,
+                identity,
+                state,
+                emitter,
+                ts_event,
+                ts_init,
+            );
+            send_order_quantity(
+                qty,
+                client_order_id,
+                venue_order_id,
+                identity,
+                emitter,
+                account_id,
+                ts_event,
+                ts_init,
+            );
+            state.update_identity_quantity(&client_order_id, qty);
+        }
         state.insert_pending_removal(
             client_order_id,
             PendingRemoval {
@@ -677,15 +741,27 @@ fn single_fill(
                 return;
             }
 
-            let remaining = fill_remaining_qty(fill, instrument.size_precision());
+            let previous = state
+                .previous_filled_qty(&client_order_id)
+                .unwrap_or_else(|| Quantity::zero(instrument.size_precision()));
+            let cumulative = previous + report.last_qty;
+            state.record_filled_qty(client_order_id, cumulative);
 
-            if state.report_states_fill(&fill.order_id, remaining) {
+            let remaining = fill_remaining_qty(fill, instrument.size_precision());
+            let inferred = state.take_inferred_qty(&client_order_id, &report, remaining);
+            let remaining = state.record_open_qty(client_order_id, report.ts_event, remaining);
+            let mut quantity = identity.quantity;
+
+            if inferred.is_positive() {
                 log::warn!(
-                    "Fill {} for {client_order_id} was already inferred from a status report, \
-                     skipping its trade ID and commission",
+                    "Reconciliation already inferred {inferred} of fill {} for {client_order_id} \
+                     from a status report, skipping that quantity",
                     report.trade_id,
                 );
-            } else {
+            }
+
+            if report.last_qty > inferred {
+                report.last_qty = report.last_qty - inferred;
                 ensure_accepted_emitted(
                     client_order_id,
                     report.venue_order_id,
@@ -696,6 +772,24 @@ fn single_fill(
                     report.ts_event,
                     ts_init,
                 );
+
+                let accounted =
+                    state.accounted_filled_qty(&client_order_id, instrument.size_precision());
+
+                if let Some(raised) = raised_order_qty(quantity, accounted, remaining) {
+                    quantity = raised;
+                    state.update_identity_quantity(&client_order_id, quantity);
+                    send_order_quantity(
+                        quantity,
+                        client_order_id,
+                        report.venue_order_id,
+                        &identity,
+                        emitter,
+                        account_id,
+                        report.ts_event,
+                        ts_init,
+                    );
+                }
                 let filled = fill_report_to_order_filled(
                     &report,
                     emitter.trader_id(),
@@ -706,29 +800,14 @@ fn single_fill(
                 emitter.send_order_event(OrderEventAny::Filled(filled));
             }
 
-            // Update cumulative filled and cleanup on terminal fill.
-            let previous = state
-                .previous_filled_qty(&client_order_id)
-                .unwrap_or_else(|| Quantity::zero(instrument.size_precision()));
-            let cumulative = previous + report.last_qty;
-            state.record_filled_qty(client_order_id, cumulative);
-
-            // A cancellation that reports more filled than the tracked size proves that size stale
-            let pending = state.pending_removal(&client_order_id);
-            let stale_size = pending
-                .as_ref()
-                .is_some_and(|pending| pending.venue_filled > identity.quantity);
-
-            if cumulative >= identity.quantity
-                && !stale_size
-                && !remaining.is_some_and(|remaining| remaining.is_positive())
+            if cumulative >= quantity && !remaining.is_some_and(|remaining| remaining.is_positive())
             {
                 state.insert_filled(client_order_id);
                 state.cleanup_terminal(&client_order_id);
                 return;
             }
 
-            if let Some(pending) = pending
+            if let Some(pending) = state.pending_removal(&client_order_id)
                 && cumulative >= pending.venue_filled
             {
                 state.remove_pending_removal(&client_order_id);
@@ -766,14 +845,59 @@ fn single_fill(
 
 /// Returns the quantity the fill reports still open on its order, if valid.
 ///
-/// An amendment that reaches dispatch only as a status report leaves the tracked quantity at its
-/// earlier size, so a fill reaching that size closes the order only if this quantity is not
-/// positive. A zero, absent or invalid remaining defers to the tracked quantity: the venue figure
-/// only keeps an order open, since Kraken does not document what it reports for an order canceled
-/// while a fill is in flight.
+/// A zero, absent or invalid remaining defers to the tracked quantity: the venue figure only keeps
+/// an order open, since Kraken does not document what it reports for an order canceled while a fill
+/// is in flight.
 fn fill_remaining_qty(fill: &KrakenFuturesFill, size_precision: u8) -> Option<Quantity> {
     fill.remaining_order_qty
         .and_then(|remaining| Quantity::from_decimal_dp(remaining, size_precision).ok())
+}
+
+/// Returns the size a fill proves for an order it would otherwise complete at the tracked quantity.
+///
+/// A fill can arrive before the update that raises its order's size, and the engine does not reopen
+/// an order it has filled. The quantity filled and the quantity the latest execution left open are a
+/// lower bound of the new size, since dispatch does not see a fill the stream missed until an
+/// update reports it.
+fn raised_order_qty(
+    quantity: Quantity,
+    filled: Quantity,
+    remaining: Option<Quantity>,
+) -> Option<Quantity> {
+    let proven = filled + remaining?;
+
+    (filled >= quantity && proven > quantity).then_some(proven)
+}
+
+#[expect(clippy::too_many_arguments)]
+fn send_order_quantity(
+    quantity: Quantity,
+    client_order_id: ClientOrderId,
+    venue_order_id: VenueOrderId,
+    identity: &OrderIdentity,
+    emitter: &ExecutionEventEmitter,
+    account_id: AccountId,
+    ts_event: UnixNanos,
+    ts_init: UnixNanos,
+) {
+    let updated = OrderUpdated::new(
+        emitter.trader_id(),
+        identity.strategy_id,
+        identity.instrument_id,
+        client_order_id,
+        quantity,
+        UUID4::new(),
+        ts_event,
+        ts_init,
+        false,
+        Some(venue_order_id),
+        Some(account_id),
+        None,
+        None,
+        None,
+        false,
+    );
+    emitter.send_order_event(OrderEventAny::Updated(updated));
 }
 
 #[inline]

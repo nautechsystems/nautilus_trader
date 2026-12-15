@@ -664,24 +664,33 @@ Orders linked before a reconnect also reconcile updates without a client order I
 reconciliation can account for missed fills. This also applies after a working update without
 a client order ID that reduces the order size or leaves no open quantity.
 
-Reconciliation infers the fills such an update reports for a tracked order. When a fill frame
-arrives after an update that already reported its fill, the adapter counts the fill without an
-`OrderFilled`, so the engine keeps the inferred fill without the venue trade ID and commission. The
-adapter places the fill at the reported total size less its `remaining_order_qty`, and treats every
-fill after a reported cancellation as reported. A frame that arrives before the update is applied,
-and the update then infers nothing for it. A frame without `remaining_order_qty`, or one that
-arrives after a later size change of the order, is applied, so a fill the update reported can count
-twice.
+Reconciliation infers the fills such an update reports for a tracked order. When the frame of a
+fill the update reported arrives later, the adapter counts the fill without an `OrderFilled` for the
+inferred quantity, so the engine keeps the inferred fill without the venue trade ID and commission.
+An update reports the fills whose `time` is at or before its `last_update_time`, and a reported
+cancellation covers every fill. For a fill in the same millisecond as the update, the adapter
+compares the fill's `remaining_order_qty` with the lowest open quantity reported in that millisecond.
+Reconciliation cannot infer a fill for an order without a limit price, so the adapter applies that
+fill from its frame.
+
+Reconciliation also keeps the size of an order pending cancel. The adapter emits an `OrderUpdated`
+first when such an update reports more filled than that size, so the engine accepts the fills.
 
 The fills stream supplies terminal full fills, so the adapter skips `full_fill` removals. For other
 tracked cancellations, a full `is_cancel=true` delta closes the order only after that stream accounts
 for the delta's cumulative filled quantity. Cancellation cannot overtake those fills.
 
-A fill that brings a tracked order to its tracked size closes the order unless the fill's
-`remaining_order_qty` shows quantity still open. An amendment without a client order ID that goes
-through reconciliation leaves the tracked size unchanged, so a larger order stays open until a fill
-reports nothing remaining. A deferred cancellation that reports more filled than the tracked size
-also keeps the order open, and closes it as canceled once the fills stream accounts for that quantity.
+A fill that brings a tracked order to its tracked size closes the order unless the latest execution's
+`remaining_order_qty` shows quantity still open. A `remaining_order_qty` older than the latest order
+update does not count. An update that raises the order size can arrive after such a fill, so the
+adapter then emits an `OrderUpdated` with the filled quantity plus the quantity still open before the
+`OrderFilled`, and the engine keeps the order working. A deferred cancellation that reports more filled
+than the tracked size also emits an `OrderUpdated` with the order's size, and closes the order as
+canceled once the fills stream accounts for that quantity.
+
+While that stream is ahead of the order updates, an update without a client order ID can report less
+filled than the adapter has counted. The adapter skips it if the latest execution left quantity open,
+because the update for that execution follows with the order's current size and filled quantity.
 
 Untracked cancellations produce status reports, except for skipped `partial_fill` removals:
 

@@ -52,7 +52,7 @@ use nautilus_common::cache::fifo::FifoCacheMap;
 use nautilus_core::{AtomicMap, UUID4, UnixNanos};
 use nautilus_live::ExecutionEventEmitter;
 use nautilus_model::{
-    enums::{OrderSide, OrderType},
+    enums::{OrderSide, OrderStatus, OrderType},
     events::{OrderAccepted, OrderEventAny, OrderFilled},
     identifiers::{
         AccountId, ClientOrderId, InstrumentId, StrategyId, TradeId, TraderId, VenueOrderId,
@@ -87,17 +87,17 @@ pub struct PendingRemoval {
     pub ts_event: UnixNanos,
 }
 
-/// What status reports for a tracked Futures order told reconciliation, which infers fills from
-/// them.
+/// What the status reports for a tracked Futures order left for its fill frames to settle.
 #[derive(Clone, Copy, Debug)]
 struct ReportedFills {
-    client_order_id: ClientOrderId,
-    /// Total order quantity the reports stated.
-    quantity: Quantity,
-    /// Highest cumulative filled quantity reported.
-    filled: Quantity,
-    /// Whether a reported cancellation made `filled` final.
-    is_terminal: bool,
+    /// Quantity reconciliation inferred whose fill frames have not arrived.
+    inferred: Quantity,
+    /// Lowest open quantity reported at `ts_last`.
+    open: Quantity,
+    /// Venue time of the latest report.
+    ts_last: UnixNanos,
+    /// Whether a reported cancellation made the filled quantity final.
+    is_canceled: bool,
 }
 
 /// Snapshot of the mutable fields seen on a tracked `OpenOrdersDelta`.
@@ -107,7 +107,10 @@ struct ReportedFills {
 /// and no-op deltas (nothing changed) when a follow-up delta arrives.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DeltaSnapshot {
+    /// Venue order the delta confirmed as the tracked order's, until the link is cleared.
     pub venue_order_id: Option<VenueOrderId>,
+    /// Venue order the delta was for, kept when the link is cleared.
+    pub(crate) last_venue_order_id: VenueOrderId,
     pub qty: Quantity,
     pub filled: Quantity,
     pub limit_price: Option<Decimal>,
@@ -124,6 +127,7 @@ impl DeltaSnapshot {
     ) -> Self {
         Self {
             venue_order_id: Some(venue_order_id),
+            last_venue_order_id: venue_order_id,
             qty,
             filled,
             limit_price,
@@ -315,10 +319,12 @@ pub struct WsDispatchState {
     /// populated by the futures delta side of dispatch and resolved by the
     /// fill side.
     pub pending_removals: DashMap<ClientOrderId, PendingRemoval>,
-    /// Fills stated by status reports sent to reconciliation for tracked Futures orders, keyed by
-    /// venue `order_id`, until the order leaves dispatch. Bounded by `DEDUP_CAPACITY` as a safety
-    /// net.
-    reported_fills: DashMap<String, ReportedFills>,
+    /// What the status reports sent to reconciliation left for the fill frames of tracked Futures
+    /// orders to settle.
+    reported_fills: DashMap<ClientOrderId, ReportedFills>,
+    /// Venue time and open quantity of the latest fill or working update seen per tracked Futures
+    /// order.
+    latest_open: DashMap<ClientOrderId, (UnixNanos, Quantity)>,
     /// Trade IDs for which an `OrderFilled` event has been emitted.
     ///
     /// Bounded FIFO dedup: when capacity is reached, the oldest entry is
@@ -393,6 +399,7 @@ impl Default for WsDispatchState {
             order_filled_qty: DashMap::new(),
             pending_removals: DashMap::new(),
             reported_fills: DashMap::new(),
+            latest_open: DashMap::new(),
             emitted_trades: Mutex::new(IndexSet::with_capacity(DEDUP_CAPACITY)),
             spot_order_shapes: Mutex::new(FifoCacheMap::new()),
             unlinked_closes: Mutex::new(FifoCacheMap::new()),
@@ -415,6 +422,9 @@ impl WsDispatchState {
     /// submission time, before any WebSocket events for the order can arrive.
     pub fn register_identity(&self, client_order_id: ClientOrderId, identity: OrderIdentity) {
         self.delta_snapshots.remove(&client_order_id);
+        self.order_filled_qty.remove(&client_order_id);
+        self.reported_fills.remove(&client_order_id);
+        self.latest_open.remove(&client_order_id);
         self.order_identities.insert(client_order_id, identity);
     }
 
@@ -711,8 +721,8 @@ impl WsDispatchState {
         self.pending_removals.remove(client_order_id);
         self.restored_orders.remove(client_order_id);
         self.sent_prices.remove(client_order_id);
-        self.reported_fills
-            .retain(|_, reported| reported.client_order_id != *client_order_id);
+        self.reported_fills.remove(client_order_id);
+        self.latest_open.remove(client_order_id);
     }
 
     /// Records cumulative filled quantity for a tracked order. Used by the
@@ -746,60 +756,127 @@ impl WsDispatchState {
         self.pending_removals.remove(client_order_id);
     }
 
-    /// Records the quantities of a status report sent to reconciliation for a tracked order.
+    /// Records a status report sent to reconciliation for a tracked Futures order.
+    ///
+    /// Reconciliation infers the reported fills that neither a fill frame nor an earlier report has
+    /// counted. It has no price to infer them at for an order without a limit price, and Kraken
+    /// states the limit price in every update of an order that has one.
     pub(crate) fn record_reported_fills(
         &self,
-        venue_order_id: &str,
         client_order_id: ClientOrderId,
-        quantity: Quantity,
-        filled: Quantity,
-        is_terminal: bool,
+        report: &OrderStatusReport,
     ) {
-        self.evict_map_if_full(&self.reported_fills);
-        self.reported_fills
-            .entry(venue_order_id.to_string())
-            .and_modify(|reported| {
-                reported.client_order_id = client_order_id;
-                reported.quantity = quantity;
-                reported.filled = reported.filled.max(filled);
-                reported.is_terminal |= is_terminal;
-            })
+        let none = Quantity::zero(report.filled_qty.precision);
+        let mut open = report.quantity.saturating_sub(report.filled_qty);
+
+        // The fill's own update can reach dispatch instead, when it echoes the client order ID
+        if let Some(latest) = self.latest_open.get(&client_order_id)
+            && latest.0 == report.ts_last
+        {
+            open = open.min(latest.1);
+        }
+        let counted = self.previous_filled_qty(&client_order_id).unwrap_or(none);
+        let mut reported = self
+            .reported_fills
+            .entry(client_order_id)
             .or_insert(ReportedFills {
-                client_order_id,
-                quantity,
-                filled,
-                is_terminal,
+                inferred: none,
+                open,
+                ts_last: report.ts_last,
+                is_canceled: false,
             });
+
+        if report.price.is_some() && report.filled_qty > counted {
+            reported.inferred = reported.inferred.max(report.filled_qty - counted);
+        }
+
+        // An upsize in the millisecond of a fill reports more open than the fill left
+        reported.open = if report.ts_last == reported.ts_last {
+            reported.open.min(open)
+        } else {
+            open
+        };
+        reported.ts_last = report.ts_last;
+        reported.is_canceled |= report.order_status == OrderStatus::Canceled;
     }
 
-    /// Forgets the fills status reports stated for a venue order whose total quantity changed,
-    /// since its later fills report their remaining quantity against another size.
-    pub(crate) fn forget_reported_fills_on_resize(&self, venue_order_id: &str, quantity: Quantity) {
-        self.reported_fills
-            .remove_if(venue_order_id, |_, reported| reported.quantity != quantity);
-    }
-
-    /// Returns whether a status report sent to reconciliation already stated a fill of the venue
-    /// order that leaves `remaining` open.
+    /// Takes the part of a fill that reconciliation already inferred from a status report.
     ///
-    /// The fill's cumulative position is the reported total quantity less `remaining`. A fill
-    /// without `remaining`, or a stated fill whose frame arrives after a later size change of its
-    /// order, is not placed. Every fill after a reported cancellation is stated, since the
-    /// cancellation's filled quantity is final.
-    pub(crate) fn report_states_fill(
+    /// A report covers the fills executed up to its venue time, and every fill once it reports the
+    /// order canceled. Executions can share a millisecond with the report, which then covers those
+    /// that leave at least its open quantity.
+    pub(crate) fn take_inferred_qty(
         &self,
-        venue_order_id: &str,
+        client_order_id: &ClientOrderId,
+        fill: &FillReport,
         remaining: Option<Quantity>,
-    ) -> bool {
+    ) -> Quantity {
+        let none = Quantity::zero(fill.last_qty.precision);
+        let Some(mut reported) = self.reported_fills.get_mut(client_order_id) else {
+            return none;
+        };
+
+        let is_covered = reported.is_canceled
+            || fill.ts_event < reported.ts_last
+            || (fill.ts_event == reported.ts_last
+                && remaining.is_none_or(|remaining| remaining >= reported.open));
+
+        if !is_covered {
+            return none;
+        }
+
+        let inferred = reported.inferred.min(fill.last_qty);
+        reported.inferred = reported.inferred - inferred;
+        inferred
+    }
+
+    /// Returns the filled quantity dispatch accounts for on a tracked Futures order: the fill
+    /// frames counted, plus the quantity reconciliation inferred whose frames have not arrived.
+    pub(crate) fn accounted_filled_qty(
+        &self,
+        client_order_id: &ClientOrderId,
+        size_precision: u8,
+    ) -> Quantity {
+        let counted = self
+            .previous_filled_qty(client_order_id)
+            .unwrap_or_else(|| Quantity::zero(size_precision));
+
         self.reported_fills
-            .get(venue_order_id)
-            .is_some_and(|reported| {
-                reported.is_terminal
-                    || remaining.is_some_and(|remaining| {
-                        remaining <= reported.quantity
-                            && reported.quantity - remaining <= reported.filled
-                    })
-            })
+            .get(client_order_id)
+            .map_or(counted, |reported| counted + reported.inferred)
+    }
+
+    /// Returns whether the latest fill or working update seen left a tracked Futures order open.
+    pub(crate) fn has_open_qty(&self, client_order_id: &ClientOrderId) -> bool {
+        self.latest_open
+            .get(client_order_id)
+            .is_some_and(|latest| latest.1.is_positive())
+    }
+
+    /// Records the quantity a fill or a working update left open on a tracked Futures order, and
+    /// returns what the latest of them left open, or `None` if this one does not report it.
+    ///
+    /// Kraken can deliver the fills of one order out of execution order and after a newer update,
+    /// so a late frame can report quantity open that a later fill or reduction removed.
+    pub(crate) fn record_open_qty(
+        &self,
+        client_order_id: ClientOrderId,
+        ts_event: UnixNanos,
+        open: Option<Quantity>,
+    ) -> Option<Quantity> {
+        let open = open?;
+        let mut latest = self
+            .latest_open
+            .entry(client_order_id)
+            .or_insert((ts_event, open));
+
+        if ts_event > latest.0 {
+            *latest = (ts_event, open);
+        } else if ts_event == latest.0 {
+            latest.1 = latest.1.min(open);
+        }
+
+        Some(latest.1)
     }
 
     /// Records the latest delta snapshot for a tracked order. Used by the
@@ -815,6 +892,18 @@ impl WsDispatchState {
         client_order_id: &ClientOrderId,
     ) -> Option<DeltaSnapshot> {
         self.delta_snapshots.get(client_order_id).map(|r| *r)
+    }
+
+    /// Returns whether the latest tracked delta for the order was for the given venue order. A
+    /// venue order keeps its cached client order ID after a later order reuses that ID.
+    pub(crate) fn tracks_venue_order(
+        &self,
+        client_order_id: &ClientOrderId,
+        venue_order_id: VenueOrderId,
+    ) -> bool {
+        self.delta_snapshots
+            .get(client_order_id)
+            .is_some_and(|snapshot| snapshot.last_venue_order_id == venue_order_id)
     }
 
     pub(crate) fn invalidate_delta_links(&self) {
