@@ -18,6 +18,7 @@
 pub mod config;
 pub mod ids_generator;
 pub mod inflight;
+pub mod liquidation;
 pub mod orders;
 
 mod book;
@@ -2383,6 +2384,18 @@ impl OrderMatchingEngine {
         cancel_open_orders: bool,
         settlement_currency: Currency,
     ) {
+        self.liquidate_account_positions(ts_now, cancel_open_orders, settlement_currency, None);
+    }
+
+    /// Liquidates open positions as [`Self::liquidate_open_positions`] does, closing only those
+    /// held by `account_id` when given.
+    fn liquidate_account_positions(
+        &mut self,
+        ts_now: UnixNanos,
+        cancel_open_orders: bool,
+        settlement_currency: Currency,
+        account_id: Option<AccountId>,
+    ) {
         // Only liquidate positions settled in the breached currency.
         if self.instrument.settlement_currency() != settlement_currency {
             return;
@@ -2414,7 +2427,7 @@ impl OrderMatchingEngine {
         )> = {
             let cache = self.cache.borrow();
             cache
-                .positions_open(None, Some(&instrument_id), None, None, None)
+                .positions_open(None, Some(&instrument_id), None, account_id.as_ref(), None)
                 .into_iter()
                 .filter_map(|pos| {
                     OrderCore::closing_side(pos.side).map(|closing_side| {

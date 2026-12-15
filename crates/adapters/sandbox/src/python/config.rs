@@ -70,6 +70,9 @@ impl SandboxExecutionClientConfig {
         oto_full_trigger = false,
         price_protection_points = None,
         order_priority_reset_policy = OrderPriorityResetPolicy::PriceChange,
+        liquidation_enabled = false,
+        liquidation_trigger_ratio = 1.0,
+        liquidation_cancel_open_orders = true,
     ))]
     #[expect(clippy::too_many_arguments)]
     fn py_new(
@@ -101,6 +104,9 @@ impl SandboxExecutionClientConfig {
         oto_full_trigger: bool,
         price_protection_points: Option<u32>,
         order_priority_reset_policy: OrderPriorityResetPolicy,
+        liquidation_enabled: bool,
+        liquidation_trigger_ratio: f64,
+        liquidation_cancel_open_orders: bool,
     ) -> PyResult<Self> {
         // Generate the default account ID from the venue
         let account_id =
@@ -151,6 +157,9 @@ impl SandboxExecutionClientConfig {
             oto_full_trigger,
             price_protection_points: price_protection_points.unwrap_or(0),
             order_priority_reset_policy,
+            liquidation_enabled,
+            liquidation_trigger_ratio,
+            liquidation_cancel_open_orders,
         };
 
         config.validate().map_err(config_error_to_pyvalue_err)?;
@@ -307,5 +316,20 @@ impl SandboxExecutionClientConfig {
     #[getter]
     fn price_protection_points(&self) -> u32 {
         self.price_protection_points
+    }
+
+    #[getter]
+    fn liquidation_enabled(&self) -> bool {
+        self.liquidation_enabled
+    }
+
+    #[getter]
+    fn liquidation_trigger_ratio(&self) -> f64 {
+        self.liquidation_trigger_ratio
+    }
+
+    #[getter]
+    fn liquidation_cancel_open_orders(&self) -> bool {
+        self.liquidation_cancel_open_orders
     }
 }

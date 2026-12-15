@@ -19,7 +19,7 @@ use std::{
     cell::{Cell, RefCell},
     collections::BinaryHeap,
     fmt::Debug,
-    rc::Rc,
+    rc::{Rc, Weak},
 };
 
 use ahash::{AHashMap, AHashSet};
@@ -40,8 +40,8 @@ use nautilus_common::{
         },
     },
     msgbus::{
-        self, InstrumentSubscription, MStr, MessagingSwitchboard, Pattern, TypedHandler,
-        switchboard::get_instruments_pattern, typed_handler::ShareableMessageHandler,
+        self, InstrumentSubscription, MStr, MessageBus, MessagingSwitchboard, Pattern,
+        TypedHandler, switchboard::get_instruments_pattern, typed_handler::ShareableMessageHandler,
     },
     timer::{TimeEvent, TimeEventCallback},
 };
@@ -51,6 +51,7 @@ use nautilus_execution::{
     matching_engine::{
         OrderMatchingEngine,
         inflight::InflightOrders,
+        liquidation::LiquidationRatio,
         orders::{MatchingOrders, OtoCommand},
     },
     models::{fee::FeeModelHandle, fill::FillModelHandle, latency::LatencyModel},
@@ -58,11 +59,14 @@ use nautilus_execution::{
 use nautilus_model::{
     accounts::AccountAny,
     data::{
-        Bar, InstrumentClose, InstrumentStatus, OrderBookDeltas, OrderBookDepth, QuoteTick,
-        TradeTick,
+        Bar, InstrumentClose, InstrumentStatus, MarkPriceUpdate, OrderBookDeltas, OrderBookDepth,
+        QuoteTick, TradeTick,
     },
     enums::{OmsType, TriggerType},
-    events::{OrderCancelDenied, OrderEventAny, OrderModifyDenied, OrderRejected, PositionEvent},
+    events::{
+        AccountState, OrderCancelDenied, OrderEventAny, OrderModifyDenied, OrderRejected,
+        PositionEvent,
+    },
     identifiers::{AccountId, ClientId, ClientOrderId, InstrumentId, Venue},
     instruments::{Instrument, InstrumentAny},
     orders::{Order, OrderAny},
@@ -99,6 +103,7 @@ pub struct SandboxExecutionClient {
     inner: Rc<RefCell<SandboxInner>>,
     instrument_subscription: Option<InstrumentSubscription>,
     handlers: RefCell<Option<RegisteredHandlers>>,
+    applied_fill_subscription: Option<AppliedFillSubscription>,
     /// Set by `reset`, so the next `connect` reports the starting balances whatever account
     /// the shared cache still holds.
     reset_pending: Cell<bool>,
@@ -121,6 +126,55 @@ struct RegisteredHandlers {
     close_handler: ShareableMessageHandler,
     position_pattern: MStr<Pattern>,
     position_handler: TypedHandler<PositionEvent>,
+    liquidation: Option<LiquidationHandlers>,
+}
+
+struct LiquidationHandlers {
+    mark_price_pattern: MStr<Pattern>,
+    mark_price_handler: TypedHandler<MarkPriceUpdate>,
+    account_pattern: MStr<Pattern>,
+    account_handler: TypedHandler<AccountState>,
+}
+
+/// Removes fills from the unapplied set once the execution engine applies or declines them.
+///
+/// Held for the life of the client, as fills in flight at `stop` are applied after it.
+struct AppliedFillSubscription {
+    bus: Weak<RefCell<MessageBus>>,
+    handler: TypedHandler<OrderEventAny>,
+}
+
+impl AppliedFillSubscription {
+    // The execution engine publishes each fill on one of these
+    const PATTERNS: [&str; 2] = ["events.order.*", "events.order_fill_declined.*"];
+
+    fn new(unapplied_fills: Rc<RefCell<AHashSet<UUID4>>>) -> Self {
+        let handler = TypedHandler::from(move |event: &OrderEventAny| {
+            if let OrderEventAny::Filled(fill) = event {
+                unapplied_fills.borrow_mut().remove(&fill.event_id);
+            }
+        });
+
+        for pattern in Self::PATTERNS {
+            msgbus::subscribe_order_events(pattern.into(), handler.clone(), Some(10));
+        }
+
+        Self {
+            bus: Rc::downgrade(&msgbus::get_message_bus()),
+            handler,
+        }
+    }
+}
+
+impl Drop for AppliedFillSubscription {
+    fn drop(&mut self) {
+        // The bus can already be gone when its thread exits
+        if self.bus.upgrade().is_some() {
+            for pattern in Self::PATTERNS {
+                msgbus::unsubscribe_order_events(pattern.into(), &self.handler);
+            }
+        }
+    }
 }
 
 impl Debug for SandboxExecutionClient {
@@ -146,7 +200,7 @@ impl SandboxExecutionClient {
     ///
     /// # Errors
     ///
-    /// Returns an error if starting balances repeat a currency or `config.fee_model` is `None`.
+    /// Returns an error if the configuration is invalid or `config.fee_model` is `None`.
     /// A deliberate fee choice, including an explicit zero-fee model, is required.
     pub fn new(
         core: ExecutionClientCore,
@@ -172,7 +226,7 @@ impl SandboxExecutionClient {
     ///
     /// # Errors
     ///
-    /// Returns an error if starting balances repeat a currency.
+    /// Returns an error if the configuration is invalid.
     pub fn new_with_fee_model(
         core: ExecutionClientCore,
         config: SandboxExecutionClientConfig,
@@ -192,6 +246,10 @@ impl SandboxExecutionClient {
             .clone()
             .map_or_default(FillModelHandle::from);
 
+        let liquidation_ratio = (config.liquidation_enabled && !config.frozen_account)
+            .then(|| LiquidationRatio::new(config.liquidation_trigger_ratio))
+            .transpose()?;
+
         let inner = Rc::new_cyclic(|weak: &std::rc::Weak<RefCell<SandboxInner>>| {
             RefCell::new(SandboxInner {
                 clock: clock.clone(),
@@ -208,6 +266,9 @@ impl SandboxExecutionClient {
                 inflight_orders: InflightOrders::default(),
                 matching_orders: MatchingOrders::default(),
                 inbound_seq: 0,
+                liquidation_ratio,
+                liquidation_settled: false,
+                unapplied_fills: Rc::default(),
                 client_id: core.client_id,
                 account_id: core.account_id,
                 self_weak: WeakCell::from(weak.clone()),
@@ -230,6 +291,7 @@ impl SandboxExecutionClient {
             inner,
             instrument_subscription: None,
             handlers: RefCell::new(None),
+            applied_fill_subscription: None,
             reset_pending: Cell::new(false),
         })
     }
@@ -334,8 +396,9 @@ impl SandboxExecutionClient {
         };
 
         let position_handler = {
+            let inner = inner_weak.clone();
             TypedHandler::from(move |event: &PositionEvent| {
-                if let Some(inner_rc) = inner_weak.upgrade() {
+                if let Some(inner_rc) = inner.upgrade() {
                     SandboxInner::on_position_event(&inner_rc, event);
                 }
             })
@@ -359,6 +422,40 @@ impl SandboxExecutionClient {
         msgbus::subscribe_instrument_close(close_pattern, close_handler.clone(), Some(10));
         msgbus::subscribe_position_events(position_pattern, position_handler.clone(), Some(10));
 
+        let liquidation = self.inner.borrow().liquidation_ratio.is_some().then(|| {
+            let mark_price_pattern: MStr<Pattern> = format!("data.mark_prices.{venue}.*").into();
+            let account_pattern: MStr<Pattern> =
+                format!("events.account.{}", self.core.borrow().account_id).into();
+
+            let mark_price_handler = {
+                let inner = inner_weak.clone();
+                TypedHandler::from(move |_: &MarkPriceUpdate| {
+                    if let Some(inner_rc) = inner.upgrade() {
+                        SandboxInner::on_mark_price(&inner_rc);
+                    }
+                })
+            };
+
+            let account_handler = {
+                let inner = inner_weak.clone();
+                TypedHandler::from(move |_: &AccountState| {
+                    if let Some(inner_rc) = inner.upgrade() {
+                        SandboxInner::on_account_state(&inner_rc);
+                    }
+                })
+            };
+
+            msgbus::subscribe_mark_prices(mark_price_pattern, mark_price_handler.clone(), Some(10));
+            msgbus::subscribe_account_state(account_pattern, account_handler.clone(), Some(10));
+
+            LiquidationHandlers {
+                mark_price_pattern,
+                mark_price_handler,
+                account_pattern,
+                account_handler,
+            }
+        });
+
         *self.handlers.borrow_mut() = Some(RegisteredHandlers {
             deltas_pattern,
             deltas_handler,
@@ -376,6 +473,7 @@ impl SandboxExecutionClient {
             close_handler,
             position_pattern,
             position_handler,
+            liquidation,
         });
 
         log::debug!(
@@ -397,6 +495,17 @@ impl SandboxExecutionClient {
                 handlers.position_pattern,
                 &handlers.position_handler,
             );
+
+            if let Some(handlers) = handlers.liquidation {
+                msgbus::unsubscribe_mark_prices(
+                    handlers.mark_price_pattern,
+                    &handlers.mark_price_handler,
+                );
+                msgbus::unsubscribe_account_state(
+                    handlers.account_pattern,
+                    &handlers.account_handler,
+                );
+            }
 
             log::debug!(
                 "Sandbox deregistered message handlers for venue={}",
@@ -616,6 +725,7 @@ impl SandboxExecutionClient {
         }
 
         inner.awaiting_market_data.clear();
+        inner.unapplied_fills.borrow_mut().clear();
 
         inner.balances.clear();
         for money in &self.config.starting_balances {
@@ -852,8 +962,28 @@ impl ExecutionClient for SandboxExecutionClient {
             self.ensure_reset_orders_cleared()?;
         }
 
+        let unapplied_fills = {
+            let mut inner = self.inner.borrow_mut();
+            inner.liquidation_settled = false;
+            inner
+                .liquidation_ratio
+                .is_some()
+                .then(|| inner.unapplied_fills.clone())
+        };
+
+        if let Some(unapplied_fills) = &unapplied_fills {
+            self.applied_fill_subscription
+                .get_or_insert_with(|| AppliedFillSubscription::new(unapplied_fills.clone()));
+        }
+
         if let Some(sender) = try_get_exec_event_sender() {
             let handler: Rc<dyn Fn(OrderEventAny)> = Rc::new(move |event: OrderEventAny| {
+                if let Some(unapplied_fills) = &unapplied_fills
+                    && let OrderEventAny::Filled(fill) = &event
+                {
+                    unapplied_fills.borrow_mut().insert(fill.event_id);
+                }
+
                 if let Err(e) = sender.send(ExecutionEvent::Order(event)) {
                     log::warn!("Failed to send order event: {e}");
                 }
@@ -1205,6 +1335,14 @@ struct SandboxInner {
     /// Monotonic sequence providing FIFO tie-breaking for deferred commands sharing a due time, so
     /// no queued command can be overtaken by one enqueued after it.
     inbound_seq: u64,
+    /// The trigger ratio when liquidation is enabled for an account which is not frozen.
+    liquidation_ratio: Option<LiquidationRatio>,
+    /// Whether the last check found no breach. Until then only market data triggers a check, as
+    /// an unfilled liquidation order also updates the account and would trigger itself again.
+    liquidation_settled: bool,
+    /// Fills sent to the execution channel which the cached account does not reflect yet; shared
+    /// with the event handler and tracked only when liquidation is enabled.
+    unapplied_fills: Rc<RefCell<AHashSet<UUID4>>>,
     client_id: ClientId,
     account_id: AccountId,
     self_weak: WeakCell<Self>,
@@ -1864,6 +2002,61 @@ impl SandboxInner {
         unresolved
     }
 
+    /// Closes the account's positions in each settlement currency which breaches the trigger ratio.
+    fn check_liquidation(&mut self) {
+        let Some(ratio) = &self.liquidation_ratio else {
+            return;
+        };
+
+        if !self.unapplied_fills.borrow().is_empty() {
+            return;
+        }
+
+        let plan = {
+            let cache = self.cache.borrow();
+            let Some(account) = cache.account(&self.account_id) else {
+                return;
+            };
+
+            let AccountAny::Margin(account) = &*account else {
+                return;
+            };
+            ratio.plan(&cache, account)
+        };
+
+        let plan = match plan {
+            Ok(plan) => plan,
+            Err(e) => {
+                log::error!("Cannot check liquidation for {}: {e}", self.account_id);
+                return;
+            }
+        };
+
+        self.liquidation_settled = plan.triggers.is_empty();
+        if self.liquidation_settled {
+            return;
+        }
+
+        let ts_now = self.clock.borrow().timestamp_ns();
+        let mut engines: Vec<_> = self.matching_engines.values_mut().collect();
+        engines.sort_unstable_by_key(|engine| engine.instrument.id());
+        plan.execute(
+            &mut engines,
+            ts_now,
+            self.config.liquidation_cancel_open_orders,
+            Some(self.account_id),
+        );
+
+        self.drain_oto_commands();
+    }
+
+    // Book updates do not move the valuation price, but can bring the liquidity a close needs
+    fn retry_liquidation(&mut self) {
+        if !self.liquidation_settled {
+            self.check_liquidation();
+        }
+    }
+
     fn drain_oto_commands(&mut self) {
         while let Some(command) = self.matching_orders.pop_command() {
             let instrument_id = command.instrument_id();
@@ -2106,22 +2299,30 @@ impl SandboxInner {
 
     fn on_quote_tick(inner: &Rc<RefCell<Self>>, quote: &QuoteTick) {
         Self::drain_inbound(inner);
-        inner.borrow_mut().process_quote_tick(quote);
+        let mut inner = inner.borrow_mut();
+        inner.process_quote_tick(quote);
+        inner.check_liquidation();
     }
 
     fn on_trade_tick(inner: &Rc<RefCell<Self>>, trade: &TradeTick) {
         Self::drain_inbound(inner);
-        inner.borrow_mut().process_trade_tick(trade);
+        let mut inner = inner.borrow_mut();
+        inner.process_trade_tick(trade);
+        inner.check_liquidation();
     }
 
     fn on_bar(inner: &Rc<RefCell<Self>>, bar: &Bar) {
         Self::drain_inbound(inner);
-        inner.borrow_mut().process_bar(bar);
+        let mut inner = inner.borrow_mut();
+        inner.process_bar(bar);
+        inner.check_liquidation();
     }
 
     fn on_order_book_deltas(inner: &Rc<RefCell<Self>>, deltas: &OrderBookDeltas) {
         Self::drain_inbound(inner);
-        inner.borrow_mut().process_order_book_deltas(deltas);
+        let mut inner = inner.borrow_mut();
+        inner.process_order_book_deltas(deltas);
+        inner.retry_liquidation();
     }
 
     fn on_order_book_depth(inner: &WeakCell<Self>, venue: Venue, depth: &OrderBookDepth) {
@@ -2134,7 +2335,26 @@ impl SandboxInner {
         };
 
         Self::drain_inbound(&inner_rc);
-        inner_rc.borrow_mut().process_order_book_depth(depth);
+        let mut inner = inner_rc.borrow_mut();
+        inner.process_order_book_depth(depth);
+        inner.retry_liquidation();
+    }
+
+    fn on_mark_price(inner: &Rc<RefCell<Self>>) {
+        Self::drain_inbound(inner);
+        inner.borrow_mut().check_liquidation();
+    }
+
+    // The portfolio publishes the account once a fill is reflected in its positions and margins
+    fn on_account_state(inner: &Rc<RefCell<Self>>) {
+        let Ok(mut inner) = inner.try_borrow_mut() else {
+            log::debug!("Skipping sandbox liquidation check due to active borrow");
+            return;
+        };
+
+        if inner.liquidation_settled {
+            inner.check_liquidation();
+        }
     }
 
     fn on_instrument_status(inner: &Rc<RefCell<Self>>, status: &InstrumentStatus) {
@@ -2415,4 +2635,22 @@ fn bar_matches_instrument_precision(bar: &Bar, instrument: &InstrumentAny) -> bo
         && bar.low.precision == price_precision
         && bar.close.precision == price_precision
         && bar.volume.precision == size_precision
+}
+
+#[cfg(test)]
+mod tests {
+    use rstest::rstest;
+
+    use super::*;
+
+    #[rstest]
+    fn test_applied_fill_subscription_releases_handler_on_drop() {
+        let unapplied_fills = Rc::new(RefCell::new(AHashSet::new()));
+        let released = Rc::downgrade(&unapplied_fills);
+
+        let subscription = AppliedFillSubscription::new(unapplied_fills);
+        drop(subscription);
+
+        assert!(released.upgrade().is_none());
+    }
 }

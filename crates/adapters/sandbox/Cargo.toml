@@ -66,6 +66,7 @@ pyo3 = { workspace = true, optional = true }
 pyo3-stub-gen = { workspace = true, optional = true }
 
 [dev-dependencies]
+nautilus-backtest = { workspace = true }
 nautilus-data = { workspace = true }
 nautilus-databento = { workspace = true }
 nautilus-live = { workspace = true }

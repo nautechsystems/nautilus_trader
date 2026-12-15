@@ -169,6 +169,21 @@ config = SandboxExecutionClientConfig(
 The sandbox `venue` must match the data client's instrument venue, and the
 strategy must subscribe to trades (and L2/L3 deltas when using depth).
 
+### Sandbox liquidation
+
+Set `liquidation_enabled=True` to close a margin account's positions when equity in a settlement currency
+falls to or below its maintenance margin multiplied by `liquidation_trigger_ratio` (default `1.0`). The
+check and the closing orders are the same as for a backtest venue with these options. Liquidation is off
+by default and does not apply to frozen accounts.
+
+The sandbox checks the account when quotes, trades, bars, or mark prices arrive for the venue, and after
+a fill updates the account. A backtest checks once per timestamp, after all data and orders at that
+timestamp settle, so results can differ when several events share a timestamp. If the book cannot fill a
+closing order completely, the sandbox tries again on the next market data.
+
+For each instrument that settles in that currency, open orders are canceled before its positions are
+closed. Set `liquidation_cancel_open_orders=False` to keep them.
+
 ### Queue lifecycle
 
 1. On acceptance, a LIMIT order snapshots same-side displayed size at its price.

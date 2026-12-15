@@ -16,7 +16,7 @@
 //! Configuration for sandbox execution client.
 
 use ahash::AHashMap;
-use nautilus_common::config::{ConfigResult, check_unique_values};
+use nautilus_common::config::{ConfigError, ConfigResult, check_unique_values};
 use nautilus_execution::{
     matching_engine::config::{OrderMatchingEngineConfig, OrderPriorityResetPolicy},
     models::{fee::FeeModelAny, fill::FillModelAny, latency::LatencyModelAny},
@@ -155,21 +155,44 @@ pub struct SandboxExecutionClientConfig {
     /// The queue-priority reset policy for successful modify commands.
     #[builder(default)]
     pub order_priority_reset_policy: OrderPriorityResetPolicy,
+    /// If positions are liquidated when maintenance margin is breached.
+    #[builder(default)]
+    pub liquidation_enabled: bool,
+    /// The equity-to-maintenance-margin ratio at or below which liquidation triggers.
+    /// The comparison uses the ratio's shortest round-trip decimal representation.
+    #[builder(default = 1.0)]
+    pub liquidation_trigger_ratio: f64,
+    /// If open orders are canceled before liquidating positions.
+    #[builder(default = true)]
+    pub liquidation_cancel_open_orders: bool,
 }
 
 impl SandboxExecutionClientConfig {
-    /// Validates that starting balances use distinct currencies.
+    /// Validates the starting balances and liquidation trigger ratio.
     ///
     /// # Errors
     ///
-    /// Returns an error if a starting-balance currency repeats.
+    /// Returns an error if a starting-balance currency repeats, or if
+    /// `liquidation_trigger_ratio` is not positive and finite.
     pub fn validate(&self) -> ConfigResult<()> {
         let currencies: Vec<_> = self
             .starting_balances
             .iter()
             .map(|balance| balance.currency)
             .collect();
-        check_unique_values("starting_balances", &currencies)
+        check_unique_values("starting_balances", &currencies)?;
+
+        if !self.liquidation_trigger_ratio.is_finite() || self.liquidation_trigger_ratio <= 0.0 {
+            return Err(ConfigError::range(
+                "liquidation_trigger_ratio",
+                format!(
+                    "must be a positive finite value, was {}",
+                    self.liquidation_trigger_ratio
+                ),
+            ));
+        }
+
+        Ok(())
     }
 
     /// Creates an [`OrderMatchingEngineConfig`] from this sandbox config.
@@ -321,7 +344,6 @@ where
 
 #[cfg(test)]
 mod tests {
-    use nautilus_common::config::ConfigError;
     use nautilus_core::DurationNanos;
     use nautilus_execution::models::{
         fee::{FeeModelAny, ProbabilityPriceFeeModel},
@@ -360,6 +382,9 @@ mod tests {
         assert!(!config.use_market_order_acks);
         assert!(!config.oto_full_trigger);
         assert_eq!(config.price_protection_points, 0);
+        assert!(!config.liquidation_enabled);
+        assert_eq!(config.liquidation_trigger_ratio, 1.0);
+        assert!(config.liquidation_cancel_open_orders);
     }
 
     #[rstest]
@@ -502,5 +527,29 @@ mod tests {
 
         assert_eq!(config.validate(), expected);
         assert_eq!(config.starting_balances, starting_balances);
+    }
+
+    #[rstest]
+    #[case::positive(1.2, true)]
+    #[case::zero(0.0, false)]
+    #[case::negative(-1.0, false)]
+    #[case::nan(f64::NAN, false)]
+    #[case::infinite(f64::INFINITY, false)]
+    fn test_liquidation_trigger_ratio_range(#[case] ratio: f64, #[case] valid: bool) {
+        let config = SandboxExecutionClientConfig {
+            liquidation_trigger_ratio: ratio,
+            ..Default::default()
+        };
+
+        let expected = if valid {
+            Ok(())
+        } else {
+            Err(ConfigError::range(
+                "liquidation_trigger_ratio",
+                format!("must be a positive finite value, was {ratio}"),
+            ))
+        };
+
+        assert_eq!(config.validate(), expected);
     }
 }

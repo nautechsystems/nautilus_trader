@@ -1212,6 +1212,7 @@ dependencies = [
  "nautilus-core",
  "nautilus-model",
  "rand 0.10.5",
+ "ruint",
  "rust_decimal",
  "rust_decimal_macros",
  "serde",
