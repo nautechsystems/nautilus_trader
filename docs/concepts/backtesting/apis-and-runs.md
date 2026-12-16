@@ -256,6 +256,10 @@ config = BacktestEngineConfig(shutdown_on_error=True)
 The backtest loop observes the request, stops the trader and engines, and returns results collected
 up to that point. It does not abort the process.
 
+When the first accepted shutdown command provides a reason, read it from
+`engine.get_result().summary.get("shutdown.reason")`. For an error-triggered shutdown, the reason
+includes the error message and any traceback, even when logging is bypassed.
+
 With `shutdown_on_error=True`:
 
 - Rust logger error records still request shutdown when component filters or `bypass_logging=True`

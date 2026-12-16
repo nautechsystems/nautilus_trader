@@ -128,6 +128,7 @@ pub struct NautilusKernel {
     /// The UNIX timestamp (nanoseconds) when the kernel was last shutdown.
     pub ts_shutdown: Option<UnixNanos>,
     shutdown_requested: Rc<Cell<bool>>,
+    shutdown_reason: Rc<RefCell<Option<String>>>,
     event_store: Option<Box<dyn KernelEventStore>>,
     event_store_replay: bool,
     state_save_armed: bool,
@@ -467,7 +468,12 @@ impl NautilusKernel {
         OrderEmulator::register_msgbus_handlers(&order_emulator.emulator());
 
         let shutdown_requested = Rc::new(Cell::new(false));
-        Self::register_shutdown_handler(config.trader_id(), shutdown_requested.clone());
+        let shutdown_reason = Rc::new(RefCell::new(None));
+        Self::register_shutdown_handler(
+            config.trader_id(),
+            shutdown_requested.clone(),
+            shutdown_reason.clone(),
+        );
 
         let trader = Rc::new(RefCell::new(Trader::new(
             config.trader_id(),
@@ -507,6 +513,7 @@ impl NautilusKernel {
             ts_started: None,
             ts_shutdown: None,
             shutdown_requested,
+            shutdown_reason,
             event_store_replay: false,
             state_save_armed: false,
             #[cfg(feature = "streaming")]
@@ -514,7 +521,11 @@ impl NautilusKernel {
         })
     }
 
-    fn register_shutdown_handler(trader_id: TraderId, shutdown_requested: Rc<Cell<bool>>) {
+    fn register_shutdown_handler(
+        trader_id: TraderId,
+        shutdown_requested: Rc<Cell<bool>>,
+        shutdown_reason: Rc<RefCell<Option<String>>>,
+    ) {
         let handler = ShareableMessageHandler::from_typed(move |cmd: &ShutdownSystem| {
             if cmd.trader_id != trader_id {
                 log::warn!("Received {cmd} not for this trader {trader_id}, ignoring");
@@ -527,6 +538,7 @@ impl NautilusKernel {
             }
 
             log::info!("Received {cmd}, requesting shutdown");
+            shutdown_reason.replace(cmd.reason.clone());
             shutdown_requested.set(true);
         });
         let topic = MessagingSwitchboard::shutdown_system_topic();
@@ -660,12 +672,19 @@ impl NautilusKernel {
         self.shutdown_requested.get()
     }
 
-    /// Clears the shutdown flag.
+    /// Returns the reason supplied by the first accepted shutdown command for this run.
+    #[must_use]
+    pub fn shutdown_reason(&self) -> Option<String> {
+        self.shutdown_reason.borrow().clone()
+    }
+
+    /// Clears the shutdown flag and reason.
     ///
     /// Call this before starting a fresh run so a prior `ShutdownSystem`
     /// command does not abort it.
     pub fn reset_shutdown_flag(&self) {
         self.shutdown_requested.set(false);
+        self.shutdown_reason.replace(None);
     }
 
     /// Returns a shared handle to the shutdown flag for async runtimes
@@ -1323,11 +1342,11 @@ mod tests {
     fn test_shutdown_system_idempotent() {
         let kernel = NautilusKernelBuilder::default().build().unwrap();
 
-        let make_cmd = || {
+        let make_cmd = |reason: Option<&str>| {
             ShutdownSystem::new(
                 kernel.trader_id(),
                 Ustr::from("TestComponent"),
-                None,
+                reason.map(str::to_owned),
                 UUID4::new(),
                 kernel.generate_timestamp_ns(),
                 None, // correlation_id
@@ -1335,17 +1354,21 @@ mod tests {
         };
 
         let topic = MessagingSwitchboard::shutdown_system_topic();
-        msgbus::publish_any(topic, make_cmd().as_any());
+        msgbus::publish_any(topic, make_cmd(Some("first request")).as_any());
         assert!(kernel.is_shutdown_requested());
+        assert_eq!(kernel.shutdown_reason().as_deref(), Some("first request"));
 
-        msgbus::publish_any(topic, make_cmd().as_any());
+        msgbus::publish_any(topic, make_cmd(Some("second request")).as_any());
         assert!(kernel.is_shutdown_requested());
+        assert_eq!(kernel.shutdown_reason().as_deref(), Some("first request"));
 
         kernel.reset_shutdown_flag();
         assert!(!kernel.is_shutdown_requested());
+        assert_eq!(kernel.shutdown_reason(), None);
 
-        msgbus::publish_any(topic, make_cmd().as_any());
+        msgbus::publish_any(topic, make_cmd(None).as_any());
         assert!(kernel.is_shutdown_requested());
+        assert_eq!(kernel.shutdown_reason(), None);
     }
 
     #[rstest]
@@ -1355,7 +1378,7 @@ mod tests {
         let command = ShutdownSystem::new(
             TraderId::from("OTHER-TRADER"),
             Ustr::from("TestComponent"),
-            None,
+            Some("other trader's reason".to_string()),
             UUID4::new(),
             kernel.generate_timestamp_ns(),
             None, // correlation_id
@@ -1366,6 +1389,7 @@ mod tests {
             command.as_any(),
         );
         assert!(!kernel.is_shutdown_requested());
+        assert_eq!(kernel.shutdown_reason(), None);
     }
 }
 

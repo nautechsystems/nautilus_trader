@@ -94,6 +94,7 @@ from nautilus_trader.trading import ImportableControllerConfig
 from nautilus_trader.trading import ImportableExecutionAlgorithmConfig
 from nautilus_trader.trading import ImportableStrategyConfig
 from nautilus_trader.trading import OrderBookImbalanceConfig
+from nautilus_trader.trading import Strategy
 from tests.providers import TestInstrumentProvider
 from tests.unit.common.actor import ActorLifecycleController
 from tests.unit.common.actor import ConfiguredIdProbeStrategy
@@ -1233,6 +1234,71 @@ def test_importable_strategy_processes_bars_trades_and_reference_data() -> None:
     assert result.total_positions >= 1
     assert result.summary["positions.open"] == "0"
     engine.dispose()
+
+
+@pytest.mark.parametrize("shutdown_on_error", [False, True], ids=["continue", "shutdown"])
+def test_strategy_callback_shutdown_reason(shutdown_on_error: bool) -> None:
+    """
+    Report the callback traceback on shutdown with logging bypassed.
+    """
+    instrument = TestInstrumentProvider.audusd_sim()
+
+    bar_type = BarType(
+        instrument.id,
+        BarSpecification(1, BarAggregation.MINUTE, PriceType.LAST),
+        AggregationSource.EXTERNAL,
+    )
+
+    bars = _audusd_bars(instrument, bar_type, count=6)
+    seen = []
+
+    class RaisingStrategy(Strategy):
+        def on_start(self) -> None:
+            self.subscribe_bars(bar_type)
+
+        def on_bar(self, bar: Bar) -> None:
+            seen.append(bar.ts_init)
+            if bar.ts_init == bars[2].ts_init:
+                raise RuntimeError("strategy hook failed")
+
+    engine = BacktestEngine(
+        BacktestEngineConfig(
+            bypass_logging=True,
+            run_analysis=False,
+            shutdown_on_error=shutdown_on_error,
+        ),
+    )
+
+    try:
+        engine.add_venue(
+            venue=instrument.id.venue,
+            oms_type=OmsType.NETTING,
+            account_type=AccountType.MARGIN,
+            starting_balances=[Money(1_000_000.0, USD)],
+            base_currency=USD,
+            fee_model=MakerTakerFeeModel(maker_rate=Decimal(0), taker_rate=Decimal(0)),
+        )
+        engine.add_instrument(instrument)
+        strategy = RaisingStrategy()
+        engine.add_strategy(strategy)
+        engine.add_data(bars)
+        engine.run()
+
+        result = engine.get_result()
+        expected_bars = bars[:3] if shutdown_on_error else bars
+        assert seen == [bar.ts_init for bar in expected_bars]
+        assert result.iterations == len(expected_bars)
+        if shutdown_on_error:
+            reason = result.summary["shutdown.reason"]
+            assert "Python on_bar failed:\nTraceback (most recent call last):" in reason
+            assert reason.rstrip().endswith("RuntimeError: strategy hook failed")
+        else:
+            assert "shutdown.reason" not in result.summary
+
+        engine.reset()
+        assert "shutdown.reason" not in engine.get_result().summary
+    finally:
+        engine.dispose()
 
 
 def test_importable_strategy_reruns_after_reset_and_report_generation() -> None:

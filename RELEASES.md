@@ -5,6 +5,7 @@ Released on TBD (UTC).
 ### Enhancements
 
 - Added portable bindings for `Strategy::modify_order`, `ExecutionAlgorithm::spawn_limit`, and `ExecutionAlgorithm::submit_order`
+- Added `shutdown.reason` to backtest result summaries (#5913), thanks for reporting @luk911
 - Added a Deribit delta-neutral example for linear BTC options and the USDC perpetual
 
 ### Breaking Changes

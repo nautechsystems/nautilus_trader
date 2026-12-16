@@ -96,6 +96,7 @@ use crate::{
 
 const CALLBACK_DRAIN_BUDGET: usize = 1024;
 const SKIPPED_PRECISION_MISMATCH: &str = "execution.skipped_precision_mismatch";
+const SHUTDOWN_REASON: &str = "shutdown.reason";
 #[cfg(feature = "streaming")]
 const CATALOG_READ_TIMEOUT: Duration = Duration::from_secs(120);
 
@@ -1882,6 +1883,7 @@ impl BacktestEngine {
         }
 
         let mut result = self.try_get_result()?;
+        result.summary.remove(SHUTDOWN_REASON);
 
         // Keep the execution diagnostic out of the canonical v1 projection
         result.summary.remove(SKIPPED_PRECISION_MISMATCH);
@@ -2047,6 +2049,10 @@ impl BacktestEngine {
         let skipped = self.skipped_precision_mismatch();
         if skipped > 0 {
             summary.insert(SKIPPED_PRECISION_MISMATCH.to_string(), skipped.to_string());
+        }
+
+        if let Some(reason) = self.kernel.shutdown_reason() {
+            summary.insert(SHUTDOWN_REASON.to_string(), reason);
         }
 
         let mut venues: Vec<Venue> = self.venues.keys().copied().collect();
@@ -3200,6 +3206,7 @@ mod tests {
                 BatchModifyOrders, CancelAllOrders, ModifyOrder, QueryAccount, SubmitOrder,
                 TradingCommand,
             },
+            system::ShutdownSystem,
         },
         msgbus::{
             self, MessagingSwitchboard, ShareableMessageHandler, TypedHandler, TypedIntoHandler,
@@ -3530,6 +3537,29 @@ mod tests {
         engine.kernel.shutdown_flag().set(shutdown);
 
         assert_eq!(engine.canonical_run_outcome(balance_error), expected);
+    }
+
+    #[rstest]
+    fn test_shutdown_reason_is_excluded_from_canonical_summary() {
+        let engine = create_engine();
+        let reason = "Traceback from /machine-specific/strategy.py";
+
+        let command = ShutdownSystem::new(
+            engine.trader_id(),
+            "TestComponent".into(),
+            Some(reason.to_string()),
+            UUID4::new(),
+            UnixNanos::from(1),
+            None,
+        );
+
+        let topic = MessagingSwitchboard::shutdown_system_topic();
+        msgbus::publish_any(topic, command.as_any());
+
+        let result = engine.get_result();
+        let canonical = engine.get_canonical_result().unwrap();
+        assert_eq!(result.summary[SHUTDOWN_REASON], reason);
+        assert_eq!(canonical.as_value()["summary"].get(SHUTDOWN_REASON), None);
     }
 
     #[rstest]
