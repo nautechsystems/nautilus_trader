@@ -178,11 +178,40 @@ by default and does not apply to frozen accounts.
 
 The sandbox checks the account when quotes, trades, bars, or mark prices arrive for the venue, and after
 a fill updates the account. A backtest checks once per timestamp, after all data and orders at that
-timestamp settle, so results can differ when several events share a timestamp. If the book cannot fill a
-closing order completely, the sandbox tries again on the next market data.
+timestamp settle. Results can differ when several events share a timestamp: for example, when two bars
+close together, the sandbox can liquidate a hedged account after the first of them.
+
+Positions are valued at the mark price, then the quote, the last trade, and the last bar close. The
+sandbox leaves out quotes, trades, and bars which are late, have a mismatched precision, come from
+requested history, or arrived before a restart. Only a position opened by an order starts from the cached
+quote and trade which that order fills against. `trade_execution=False` and `bar_execution=False` do not
+exclude trades and bars from valuation. A price has no age limit, so keep the mark price feed running once
+it has started. If a position has no price, for example with only order book data, its settlement currency
+is not checked, and the sandbox logs a warning once.
+
+After a restart, the sandbox closes a position only once the order book of its instrument changes. The
+same applies if the book could not fill a closing order completely.
 
 For each instrument that settles in that currency, open orders are canceled before its positions are
-closed. Set `liquidation_cancel_open_orders=False` to keep them.
+closed. Set `liquidation_cancel_open_orders=False` to keep them. Orders which have not reached the
+matching engine remain, such as orders delayed by a latency model or held by the order emulator, and can
+open a position again.
+
+Liquidation needs the cached positions to show what an account holds and is worth. The sandbox logs a
+warning and does not liquidate an account in any of these cases:
+
+- **Base currency**: the account has a `base_currency` and holds a position which settles in another
+  currency, because its margin converts to the base currency while the position does not. Leave
+  `base_currency` unset to trade such instruments. A backtest venue never liquidates those positions.
+- **Futures-style options**: the account holds one, because the sandbox does not settle their variation.
+- **Shared positions**: fills of the account and another one reached the same position. A NETTING position
+  ID combines instrument and strategy, not account, so use a separate strategy for each account. The
+  sandbox rejects an order, with its whole order list, which would fill into an open position of another
+  account. Orders already resting or a client without liquidation can still do so. Liquidation then
+  resumes once each account has closed what it filled. The sandbox accepts orders which do that, but
+  cannot recognize a position which another account closed or flipped before a restart.
+- **Shared accounts**: more than one execution client uses the account. Set a different `account_id` for
+  each client.
 
 ### Queue lifecycle
 

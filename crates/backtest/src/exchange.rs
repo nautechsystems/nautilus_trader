@@ -1984,17 +1984,25 @@ impl SimulatedExchange {
         };
 
         let cache = self.cache.borrow();
-        ratio.plan(&cache, &margin_account).map(Some)
+        let plan = ratio.plan(&cache, &cache, &margin_account)?;
+
+        for reason in &plan.skipped {
+            log::warn!("{reason}");
+        }
+
+        Ok(Some(plan))
     }
 
     pub(crate) fn execute_liquidations(&mut self, plan: LiquidationPlan, ts_now: UnixNanos) {
-        let mut engines: Vec<_> = self.matching_engines.values_mut().collect();
-        plan.execute(
-            &mut engines,
-            ts_now,
-            self.liquidation_cancel_open_orders,
-            None,
-        );
+        if !plan.triggers.is_empty() {
+            let mut engines: Vec<_> = self.matching_engines.values_mut().collect();
+            plan.execute(
+                &mut engines,
+                ts_now,
+                self.liquidation_cancel_open_orders,
+                None,
+            );
+        }
 
         self.drain_oto_commands();
     }

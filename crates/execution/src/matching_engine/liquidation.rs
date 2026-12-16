@@ -44,6 +44,8 @@ pub struct LiquidationPlan {
     pub account_id: AccountId,
     /// The breached currencies, in account balance order.
     pub triggers: Vec<LiquidationTrigger>,
+    /// Why each currency was skipped whose open positions cannot all be valued.
+    pub skipped: Vec<String>,
     ratio: f64,
 }
 
@@ -133,7 +135,8 @@ impl LiquidationRatio {
 
     /// Returns the settlement currencies of `account` which breach this ratio.
     ///
-    /// A currency is skipped until all of its open positions can be valued.
+    /// A currency is skipped until all of its open positions can be valued. Mark prices come from
+    /// `cache`, and quotes, trades, and bars from `market_data`, which can be the same cache.
     ///
     /// # Errors
     ///
@@ -142,7 +145,12 @@ impl LiquidationRatio {
         clippy::useless_conversion,
         reason = "i128::from widens MoneyRaw in standard-precision builds"
     )]
-    pub fn plan(&self, cache: &Cache, account: &MarginAccount) -> anyhow::Result<LiquidationPlan> {
+    pub fn plan(
+        &self,
+        cache: &Cache,
+        market_data: &Cache,
+        account: &MarginAccount,
+    ) -> anyhow::Result<LiquidationPlan> {
         let account_id = account.id();
         let currencies: Vec<Currency> = account.currencies();
 
@@ -162,6 +170,7 @@ impl LiquidationRatio {
         }
 
         let mut triggers = Vec::new();
+        let mut skipped = Vec::new();
 
         for currency in currencies {
             let Some(indices) = positions_by_currency.get(&currency) else {
@@ -180,8 +189,15 @@ impl LiquidationRatio {
                     )
                 })?;
 
-            let Some(adjustment) =
-                liquidation_equity_adjustment(cache, account, currency, &open_positions, indices)?
+            let Some(adjustment) = liquidation_equity_adjustment(
+                cache,
+                market_data,
+                account,
+                currency,
+                &open_positions,
+                indices,
+                &mut skipped,
+            )?
             else {
                 continue; // defer until all positions are priced
             };
@@ -217,6 +233,7 @@ impl LiquidationRatio {
         Ok(LiquidationPlan {
             account_id,
             triggers,
+            skipped,
             ratio: self.value,
         })
     }
@@ -244,10 +261,12 @@ impl LiquidationRatio {
 )]
 fn liquidation_equity_adjustment(
     cache: &Cache,
+    market_data: &Cache,
     account: &MarginAccount,
     currency: Currency,
     positions: &[Position],
     indices: &[usize],
+    skipped: &mut Vec<String>,
 ) -> anyhow::Result<Option<i128>> {
     let mut adjustment = 0_i128;
     let mut bar_types = None;
@@ -271,13 +290,18 @@ fn liquidation_equity_adjustment(
             continue;
         }
 
-        let Some(value) = liquidation_position_value(
+        let value = match liquidation_position_value(
             cache,
+            market_data,
             position,
             account.calculate_account_state,
             &mut bar_types,
-        ) else {
-            return Ok(None);
+        ) {
+            Ok(value) => value,
+            Err(reason) => {
+                skipped.push(reason);
+                return Ok(None);
+            }
         };
 
         check_float_precision(value.currency.precision).map_err(|e| {
@@ -299,8 +323,14 @@ fn liquidation_equity_adjustment(
             })?;
     }
 
-    let Some(option_variation) =
-        liquidation_option_variation(cache, account, currency, &option_positions, &mut bar_types)?
+    let Some(option_variation) = liquidation_option_variation(
+        cache,
+        market_data,
+        account,
+        currency,
+        &option_positions,
+        &mut bar_types,
+    )?
     else {
         return Ok(None);
     };
@@ -321,6 +351,7 @@ fn liquidation_equity_adjustment(
 )]
 fn liquidation_option_variation(
     cache: &Cache,
+    market_data: &Cache,
     account: &MarginAccount,
     currency: Currency,
     positions: &AHashMap<InstrumentId, Vec<&Position>>,
@@ -340,7 +371,7 @@ fn liquidation_option_variation(
         let positions = positions.get(&instrument_id).into_iter().flatten().copied();
 
         let Some(pnl) = variation.pending_equity(instrument, positions, |position| {
-            liquidation_price(cache, &instrument_id, position.side, bar_types)
+            liquidation_price(cache, market_data, &instrument_id, position.side, bar_types)
         })?
         else {
             return Ok(None);
@@ -355,25 +386,28 @@ fn liquidation_option_variation(
 }
 
 // Values a position for the liquidation check with the portfolio's price fallback: mark price,
-// then the side-appropriate quote, then the last trade, then the most recent bar close.
+// then the side-appropriate quote, then the last trade, then the most recent bar close. Returns the
+// reason when it cannot.
 fn liquidation_position_value(
     cache: &Cache,
+    market_data: &Cache,
     position: &Position,
     calculated_account: bool,
     bar_types: &mut Option<AHashMap<InstrumentId, Vec<BarType>>>,
-) -> Option<Money> {
+) -> Result<Money, String> {
     if position.side == PositionSide::Flat {
-        return Some(Money::zero(position.settlement_currency));
+        return Ok(Money::zero(position.settlement_currency));
     }
 
     let instrument_id = &position.instrument_id;
 
-    let Some(price) = liquidation_price(cache, instrument_id, position.side, bar_types) else {
-        log::warn!(
+    let Some(price) =
+        liquidation_price(cache, market_data, instrument_id, position.side, bar_types)
+    else {
+        return Err(format!(
             "Cannot value {} for liquidation, no mark, quote, trade or bar for {instrument_id}",
             position.id,
-        );
-        return None;
+        ));
     };
 
     let value = if calculated_account && position.instrument_class.is_premium_based() {
@@ -388,15 +422,12 @@ fn liquidation_position_value(
         position.try_unrealized_pnl(price).map_err(Into::into)
     };
 
-    value
-        .inspect_err(|e| {
-            log::warn!("Cannot value {} for liquidation: {e}", position.id);
-        })
-        .ok()
+    value.map_err(|e| format!("Cannot value {} for liquidation: {e}", position.id))
 }
 
 fn liquidation_price(
     cache: &Cache,
+    market_data: &Cache,
     instrument_id: &InstrumentId,
     side: PositionSide,
     bar_types: &mut Option<AHashMap<InstrumentId, Vec<BarType>>>,
@@ -417,7 +448,7 @@ fn liquidation_price(
         !price.is_sentinel() && (price.as_decimal() > Decimal::ZERO || allows_non_positive())
     };
     let quote_price = || {
-        cache.quote(instrument_id).and_then(|quote| {
+        market_data.quote(instrument_id).and_then(|quote| {
             let (price, size) = match price_type {
                 PriceType::Bid => (quote.bid_price, quote.bid_size),
                 _ => (quote.ask_price, quote.ask_size),
@@ -440,12 +471,12 @@ fn liquidation_price(
     // In a backtest `ts_init` is the bar close for open- and close-stamped bars alike
     let bar_close = || {
         // Index once per currency valuation, before any liquidation callbacks can change the cache
-        let bar_types = bar_types.get_or_insert_with(|| liquidation_bar_types(cache));
+        let bar_types = bar_types.get_or_insert_with(|| liquidation_bar_types(market_data));
         bar_types
             .get(instrument_id)
             .into_iter()
             .flatten()
-            .filter_map(|bar_type| cache.bar(bar_type))
+            .filter_map(|bar_type| market_data.bar(bar_type))
             .filter(|bar| is_valid(&bar.close))
             .min_by_key(|bar| (Reverse(bar.ts_init), bar_rank(bar), bar.bar_type))
             .map(|bar| bar.close)
@@ -455,7 +486,11 @@ fn liquidation_price(
         .price(instrument_id, PriceType::Mark)
         .filter(is_valid)
         .or_else(quote_price)
-        .or_else(|| cache.price(instrument_id, PriceType::Last).filter(is_valid))
+        .or_else(|| {
+            market_data
+                .price(instrument_id, PriceType::Last)
+                .filter(is_valid)
+        })
         .or_else(bar_close)
 }
 
@@ -605,7 +640,8 @@ mod tests {
         }
 
         let mut bar_types = None;
-        let actual = liquidation_position_value(&cache, &position, false, &mut bar_types);
+        let actual =
+            liquidation_position_value(&cache, &cache, &position, false, &mut bar_types).ok();
 
         let expected = has_fallback.then(|| {
             let amount = dec!(-10) * instrument.multiplier().as_decimal();
@@ -679,7 +715,7 @@ mod tests {
         let actual: Vec<_> = positions
             .iter()
             .map(|(position, _)| {
-                liquidation_position_value(&cache, position, false, &mut bar_types)
+                liquidation_position_value(&cache, &cache, position, false, &mut bar_types).ok()
             })
             .collect();
         let expected: Vec<_> = positions
@@ -763,8 +799,16 @@ mod tests {
         )]
         let expected = i128::from(Money::from(expected).raw());
         let indices: Vec<_> = (0..positions.len()).collect();
-        let pnl = liquidation_equity_adjustment(&cache, &account, currency, &positions, &indices)
-            .unwrap();
+        let pnl = liquidation_equity_adjustment(
+            &cache,
+            &cache,
+            &account,
+            currency,
+            &positions,
+            &indices,
+            &mut Vec::new(),
+        )
+        .unwrap();
         assert_eq!(pnl, Some(expected));
     }
 
