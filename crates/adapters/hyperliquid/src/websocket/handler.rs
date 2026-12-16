@@ -349,6 +349,13 @@ impl FeedHandler {
         self.signal.load(Ordering::Relaxed)
     }
 
+    // Resolves once the last observed socket is gone
+    async fn socket_dropped(&self, client: &WebSocketClient) {
+        while !client.is_reconnecting() && client.connection_epoch() == self.observed_epoch {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }
+
     async fn send_with_retry(&self, payload: String) -> anyhow::Result<()> {
         if let Some(client) = &self.client {
             let rate_key = self.rate_limits.message_key();
@@ -359,9 +366,17 @@ impl FeedHandler {
                         let payload = payload.clone();
                         async move {
                             let keys = Some(std::slice::from_ref(&rate_key));
-                            client
-                                .send_text_on_connection(payload, keys, self.observed_epoch)
-                                .await
+                            let epoch = self.observed_epoch;
+                            let send = client.send_text_on_connection(payload, keys, epoch);
+
+                            let result = tokio::select! {
+                                biased;
+                                // Waiting for the next socket would hold up every queued command
+                                () = self.socket_dropped(client) => Ok(()),
+                                result = send => result,
+                            };
+
+                            result
                                 .or_else(|e| match e {
                                     // Reconnect replay restores whatever is still subscribed
                                     SendError::ConnectionChanged => Ok(()),

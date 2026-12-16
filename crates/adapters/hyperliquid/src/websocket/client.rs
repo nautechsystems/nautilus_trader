@@ -3016,7 +3016,7 @@ pub(crate) mod tests {
     use futures_util::StreamExt;
     use nautilus_live::{SocketReconnectRegistry, SocketReconnectRequestOutcome};
     use nautilus_model::{identifiers::ClientId, instruments::stubs::crypto_perpetual_ethusdt};
-    use nautilus_network::mode::ReconnectRequestOutcome;
+    use nautilus_network::{mode::ReconnectRequestOutcome, ratelimiter::quota::Quota};
     use nautilus_testkit::connection::race_command_with_publication;
     use rstest::rstest;
     use ustr::Ustr;
@@ -3462,25 +3462,40 @@ pub(crate) mod tests {
         let (connected, mut socket) = tokio::join!(client.connect(), accept());
         connected.unwrap();
         client.subscribe_trades(old_id).await.unwrap();
+        client.subscribe_mark_prices(old_id).await.unwrap();
         client
             .subscribe_book_with_options(old_id, Some(5), Some(2))
             .await
             .unwrap();
-        socket.by_ref().take(2).count().await;
+        socket.by_ref().take(3).count().await;
 
-        // Taken while the socket is down: replay must leave out the trades and restore the book
+        // A slow quota leaves replay partway through when its socket drops
+        client.rate_limits.messages.add_quota_for_key(
+            client.rate_limits.message_key(),
+            Quota::with_period(Duration::from_millis(50)).unwrap(),
+        );
         assert!(client.request_reconnect());
-        client.unsubscribe_trades(old_id).await.unwrap();
         socket = accept().await;
         socket.next().await.unwrap().unwrap();
         assert!(client.request_reconnect());
-        client.resubscribe_book(old_id).await.unwrap();
 
-        // Commands race the reconnect notice, so fillers let it win before the ones below
-        (0..64).for_each(|_| client.cache_spot_fill_coins(AHashMap::new()));
+        // Commands race the reconnect notice, so fillers let it win over any still queued
+        let fill = || (0..64).for_each(|_| client.cache_spot_fill_coins(AHashMap::new()));
+
+        // The next replay must leave out the trades and mark prices and restore the book
+        client.unsubscribe_trades(old_id).await.unwrap();
+        fill();
+        client.unsubscribe_mark_prices(old_id).await.unwrap();
+
+        // A book write waits for the next socket, so the commands below are still queued by then
         let (cancel, gate) = (CancellationToken::new(), SnapshotGate::default());
-        let replace = client.resubscribe_book_gated(old_id, cancel.clone(), gate.clone());
-        assert!(futures_util::FutureExt::now_or_never(replace).is_none());
+        let replace = || {
+            let write = client.resubscribe_book_gated(old_id, cancel.clone(), gate.clone());
+            assert!(futures_util::FutureExt::now_or_never(write).is_none());
+        };
+        replace();
+        fill();
+        replace();
         client.unsubscribe_book(old_id).await.unwrap();
         client.subscribe_trades(new_id).await.unwrap();
         let (written, socket) = tokio::join!(
