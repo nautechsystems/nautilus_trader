@@ -486,6 +486,52 @@ def on_data_response(self, response):
     self.request_trades(instrument_id=self.config.instrument_ids)
 ```
 
+#### Live bars during bar requests
+
+A `request_bars` call with `params={"update_subscriptions": True}` holds the actor's live bars of
+each time bar type it names until the request completes. Use a client that serves historical bars.
+A warmup request to an external streaming client returns an error. When the request completes, the
+actor receives in this order:
+
+1. Registered indicators and `on_historical_bars` receive the response bars.
+1. `on_data_response` receives the envelope, with `failure_reason` set when the request failed. A
+   Python `callback` follows it.
+1. Registered indicators and `on_bar` receive the held bars in publication order.
+
+Each response bar that reached every registered indicator drops one held bar with the same bar type
+and `ts_event`, its live copy. Each hold tracks the most recent 10,000 distinct historical timestamps
+in the order they were first seen. A live copy can replay after its timestamp is evicted. If an
+indicator fails partway through the response bars, the live copies of that bar and the bars after
+it are delivered. Pending requests for the same bar type share its hold until the last request
+completes. Unsubscribing from the bar
+type or a composite bar type built on it drops the held bars not yet delivered, including from
+`on_data_response` or a callback that runs before them. Reset, disposal, fault, and
+`release_subscriptions` drop the hold. A held bar that arrived before the actor's last lifecycle
+transition, such as a stop and resume, reaches registered indicators but not `on_bar`. A request
+opened from `on_data_response` holds only the live bars that arrive after it; the bars the
+completing request released are still delivered.
+
+Bars in a hold follow publication order, including bars published by another subscriber during
+delivery. Bars of the same type published during replay follow the released bars. Holds for distinct
+bar types complete independently, so one can replay while another is still waiting for history.
+Live data outside a hold follows the normal delivery rules. This includes non-time bars and data
+for which the actor has no opt-in request pending. With queued delivery, callbacks already queued when the
+request completes run first. Each replayed bar counts against the callback drain budget.
+
+If 10,000 live bars of one bar type arrive before its requests complete, about seven days of
+one-minute bars, every request holding it fails before the held bars arrive, even when its
+successful response is already queued. Live bars of that bar type that arrive while the failure
+waits to run are dropped. The failure can wait for a queue drain or for a synchronous history step
+to finish. With synchronous delivery, a request that tries to join a full hold returns an error.
+If a synchronous request completes during bar publication, an earlier bar whose delivery to the
+actor is still pending follows the replay. This also applies when a nested publication fills the
+hold. History that arrives later for a failed request is ignored.
+
+With synchronous delivery, an indicator or history hook can deliver the final response for the
+request it is processing. Live copies of bars from the outer response can then replay even if
+every indicator receives the historical copies. In Python, if the nested response fills the hold,
+`on_data_response` can report the overflow before the outer `on_historical_bars` hook returns.
+
 #### Python callbacks and joins
 
 Python actors and strategies accept an optional `callback` on historical request methods.

@@ -219,6 +219,10 @@ pub(crate) struct ResponseScope {
 }
 
 impl ResponseScope {
+    pub(crate) fn is_outermost(&self) -> bool {
+        self.depth.as_ref().is_some_and(|depth| depth.get() == 1)
+    }
+
     pub(crate) fn leave(&mut self) {
         if let Some(depth) = self.depth.take() {
             depth.set(depth.get() - 1);
