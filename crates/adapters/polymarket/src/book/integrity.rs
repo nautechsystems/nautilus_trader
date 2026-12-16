@@ -37,6 +37,7 @@ pub(crate) struct BookIntegrity {
     published_timestamp: Option<UnixNanos>,
     withheld: Withheld,
     snapshot_verified: bool,
+    snapshot_unsequenced_timestamp: Option<UnixNanos>,
     expected_tick: Option<ExpectedTick>,
     pub(crate) position: Option<BookPosition>,
     pub(crate) sequence_recovering: bool,
@@ -79,6 +80,10 @@ impl BookIntegrity {
 
     pub(crate) fn is_retired_epoch(&self, epoch: Option<Uuid>) -> bool {
         epoch.is_some_and(|epoch| self.retired_epochs.contains(&epoch))
+    }
+
+    pub(crate) fn has_publisher(&self) -> bool {
+        self.publisher_epoch.is_some()
     }
 
     pub(crate) fn discard_retired_changes(&self, changes: &mut Vec<&PolymarketQuote>) {
@@ -182,6 +187,13 @@ impl BookIntegrity {
 
     pub(crate) fn is_stale(&self, timestamp: UnixNanos) -> bool {
         timestamp < self.latest_timestamp
+    }
+
+    pub(crate) fn is_covered_by_unsequenced_snapshot(&self, timestamp: UnixNanos) -> bool {
+        self.position.is_none()
+            && self
+                .snapshot_unsequenced_timestamp
+                .is_some_and(|snapshot| timestamp < snapshot)
     }
 
     pub(crate) fn is_stale_snapshot(
@@ -420,6 +432,7 @@ impl BookIntegrity {
 
         self.record_publication(timestamp);
         self.snapshot_verified = verified;
+        self.snapshot_unsequenced_timestamp = position.is_none().then_some(timestamp);
 
         if let Some((epoch, _)) = position {
             self.observe_epoch(epoch);

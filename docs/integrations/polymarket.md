@@ -2587,18 +2587,20 @@ snapshots and `price_change` entries can carry a publisher UUID `epoch` and an i
 Mirrored outcomes share the market counter. The adapter tracks a separate cursor for each asset.
 
 - An accepted sequenced snapshot sets the cursor. After a cached, unsequenced subscription snapshot,
-  the adapter adopts the first sequenced update. If the adapter already knows the publisher, a
-  change of epoch still requires recovery.
+  the adapter drops sequenced updates older than that snapshot before it adopts a cursor. The first
+  accepted sequenced update sets the cursor. If the adapter already knows the publisher, a change
+  of epoch still requires recovery.
 - The book path drops updates at or below the cursor and snapshots with a lower `seq` in the same epoch.
 - The adapter tracks superseded publisher epochs for each asset until reconnect or unsubscribe.
   It drops individual updates and snapshots from those publishers. Cached snapshots and tick
   reseeds retain the publisher history. A publisher change clears the superseded publisher's
   recovery evidence and retains the publication, tick, and unknown-publisher timestamp bounds.
 - A gap, an `epoch` change on an incremental update, or a missing `seq` on a frame with an `epoch`
-  gates the affected book. A new sequenced update older than the timestamp mark also gates the
-  book, including when it is the first update after a cached snapshot. After cursor adoption,
-  an unsequenced update requires recovery. If a new level fails validation or application, the
-  adapter gates the book before publishing any part of that batch.
+  gates the affected book. A sequenced update older than the timestamp mark also gates the book
+  unless the accepted unsequenced snapshot already covers it. This can include the first update
+  after a cached snapshot when newer recovery evidence sets the timestamp mark. After cursor
+  adoption, an unsequenced update requires recovery. If a new level fails validation or application,
+  the adapter gates the book before publishing any part of that batch.
 - After a sequenced update is withheld, a snapshot can establish freshness with a newer timestamp,
   a sequence that covers the withheld position in its epoch, or a verified hash that matches the
   withheld update. The last published book and any CLOB tick confirmation still bound the timestamp.

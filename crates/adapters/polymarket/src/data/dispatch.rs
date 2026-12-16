@@ -116,9 +116,9 @@ use crate::{
             PolymarketTickSizeChange, PolymarketTrade, PolymarketWsMessage,
         },
         parse::{
-            parse_book_deltas, parse_book_snapshot, parse_price, parse_quote_from_best_bid_ask,
-            parse_quote_from_price_change, parse_quote_from_snapshot, parse_timestamp_ms,
-            parse_trade, verify_book_snapshot_hash,
+            parse_book_deltas, parse_book_snapshot, parse_price, parse_quantity,
+            parse_quote_from_best_bid_ask, parse_quote_from_price_change,
+            parse_quote_from_snapshot, parse_timestamp_ms, parse_trade, verify_book_snapshot_hash,
         },
     },
 };
@@ -1635,7 +1635,15 @@ fn handle_sequenced_book_changes(
     let subscriptions = &ctx.subscriptions;
     let now = Instant::now();
     let stale = state.is_stale(ts_event);
-    let selected = select_sequenced_changes(changes, state);
+
+    let snapshot_covers =
+        !state.sequence_recovering && state.is_covered_by_unsequenced_snapshot(ts_event);
+
+    if snapshot_covers && can_drop_before_observing_publisher(meta, changes, state) {
+        return false;
+    }
+
+    let selected = select_sequenced_changes(changes, state, true);
 
     if changes.is_empty() {
         return false;
@@ -1646,6 +1654,7 @@ fn handle_sequenced_book_changes(
     } else {
         match selected {
             Ok(None) if !subscriptions.book_sync.book_gated(instrument_id) => return false,
+            Ok(_) if snapshot_covers && can_parse_book_levels(meta, changes) => return false,
             Ok(position) if !stale => position,
             _ => None,
         }
@@ -1693,9 +1702,31 @@ fn handle_sequenced_book_changes(
     outcome == BookSequenceOutcome::Recover
 }
 
+fn can_drop_before_observing_publisher(
+    meta: TokenMeta,
+    changes: &[&PolymarketQuote],
+    state: &mut BookIntegrity,
+) -> bool {
+    if state.has_publisher() {
+        return false;
+    }
+
+    let mut preview = changes.to_vec();
+    select_sequenced_changes(&mut preview, state, false).is_ok()
+        && can_parse_book_levels(meta, &preview)
+}
+
+fn can_parse_book_levels(meta: TokenMeta, changes: &[&PolymarketQuote]) -> bool {
+    changes.iter().all(|change| {
+        parse_price(&change.price, meta.price_precision).is_ok()
+            && parse_quantity(&change.size, meta.size_precision).is_ok()
+    })
+}
+
 fn select_sequenced_changes(
     changes: &mut Vec<&PolymarketQuote>,
     state: &mut BookIntegrity,
+    observe_epochs: bool,
 ) -> Result<Option<BookPosition>, ()> {
     let mut position = state.position;
     let mut gap = false;
@@ -1705,7 +1736,7 @@ fn select_sequenced_changes(
             return false;
         }
 
-        if let Some(epoch) = change.epoch {
+        if observe_epochs && let Some(epoch) = change.epoch {
             publisher_changed |= state.observe_epoch(epoch);
         }
 
@@ -15165,6 +15196,172 @@ mod tests {
             "epoch": NEX_EPOCH,
             "seq": seq,
         })
+    }
+
+    #[rstest]
+    #[case::stale("1700000000020", false, 44, "1700000000040", false)]
+    #[case::equal("1700000000030", true, 43, "1700000000040", false)]
+    #[case::fresh("1700000000035", true, 43, "1700000000040", false)]
+    #[case::stale_after_cursor("1700000000035", true, 43, "1700000000020", true)]
+    fn nex_change_older_than_unsequenced_snapshot_is_ignored(
+        #[case] seq42_ts: &str,
+        #[case] expect_seq42: bool,
+        #[case] next_seq: u64,
+        #[case] next_ts: &str,
+        #[case] expect_recovery: bool,
+        #[values(false, true)] effective: bool,
+    ) {
+        let (ctx, mut data_rx, instrument_id, snapshot) = integrity_context(effective);
+        let asset = snapshot.asset_id.as_str();
+        collect_delta_batches(&mut data_rx);
+
+        let change = |seq: u64, price: &str, size: &str, timestamp: &str| {
+            serde_json::json!({
+                "event_type": "price_change",
+                "market": snapshot.market,
+                "timestamp": timestamp,
+                "price_changes": [nex_change(asset, price, size, "BUY", seq)],
+            })
+        };
+
+        dispatch_nex(&ctx, &change(41, "0.50", "19", "1700000000010"));
+        assert_eq!(collect_delta_batches(&mut data_rx).len(), 1);
+
+        let mut newer = snapshot.clone();
+        newer.bids = vec![level("0.5", "19")];
+        newer.timestamp = "1700000000030".to_string();
+        hash_snapshot(&mut newer);
+        handle_market_message(MarketWsMessage::Book(newer), &ctx);
+        collect_delta_batches(&mut data_rx);
+        assert!(!ctx.subscriptions.book_sync.book_gated(instrument_id));
+
+        dispatch_nex(&ctx, &change(42, "0.50", "21", seq42_ts));
+        assert!(!ctx.subscriptions.book_sync.book_gated(instrument_id));
+        assert_eq!(
+            collect_delta_batches(&mut data_rx).len(),
+            usize::from(expect_seq42),
+        );
+        assert_eq!(
+            ctx.subscriptions
+                .order_books
+                .get(&instrument_id)
+                .unwrap()
+                .best_bid_size(),
+            Some(Quantity::from(if expect_seq42 { "21.00" } else { "19.00" })),
+        );
+
+        dispatch_nex(&ctx, &change(next_seq, "0.50", "25", next_ts));
+        assert_eq!(
+            ctx.subscriptions.book_sync.book_gated(instrument_id),
+            expect_recovery,
+        );
+        assert_eq!(
+            collect_delta_batches(&mut data_rx).len(),
+            usize::from(!expect_recovery),
+        );
+    }
+
+    #[rstest]
+    fn nex_change_covered_by_snapshot_does_not_establish_publisher(
+        #[values(false, true)] effective: bool,
+        #[values("0.50", "0.504")] stale_price: &str,
+    ) {
+        let (ctx, mut data_rx, instrument_id, snapshot) = integrity_context(effective);
+        let asset = snapshot.asset_id.as_str();
+        collect_delta_batches(&mut data_rx);
+
+        let mut newer = snapshot.clone();
+        newer.timestamp = "1700000000030".to_string();
+        hash_snapshot(&mut newer);
+        handle_market_message(MarketWsMessage::Book(newer), &ctx);
+        collect_delta_batches(&mut data_rx);
+
+        let change = |epoch: &str, seq: u64, price: &str, timestamp: &str| {
+            let mut change = nex_change(asset, price, "21", "BUY", seq);
+            change["epoch"] = epoch.into();
+            serde_json::json!({
+                "event_type": "price_change",
+                "market": snapshot.market,
+                "timestamp": timestamp,
+                "price_changes": [change],
+            })
+        };
+
+        dispatch_nex(&ctx, &change(NEX_EPOCH, 42, stale_price, "1700000000020"));
+        assert!(!ctx.subscriptions.book_sync.book_gated(instrument_id));
+        assert!(collect_delta_batches(&mut data_rx).is_empty());
+
+        dispatch_nex(&ctx, &change(NEX_NEXT_EPOCH, 44, "0.50", "1700000000040"));
+        assert!(!ctx.subscriptions.book_sync.book_gated(instrument_id));
+        assert_eq!(collect_delta_batches(&mut data_rx).len(), 1);
+    }
+
+    #[rstest]
+    #[case::invalid_price("bad price", "21")]
+    #[case::invalid_size("0.50", "bad size")]
+    fn nex_change_covered_by_snapshot_preserves_malformed_level_recovery(
+        #[case] price: &str,
+        #[case] size: &str,
+        #[values(false, true)] publisher_known: bool,
+        #[values(false, true)] effective: bool,
+    ) {
+        let (ctx, mut data_rx, instrument_id, mut snapshot) = integrity_context(effective);
+        let asset = snapshot.asset_id;
+        let market = snapshot.market;
+
+        let change = |seq, price, size, timestamp| {
+            serde_json::json!({
+                "event_type": "price_change",
+                "market": market,
+                "timestamp": timestamp,
+                "price_changes": [nex_change(asset.as_str(), price, size, "BUY", seq)],
+            })
+        };
+
+        if publisher_known {
+            dispatch_nex(&ctx, &change(41, "0.50", "19", "1700000000010"));
+        }
+
+        snapshot.timestamp = "1700000000030".to_string();
+        hash_snapshot(&mut snapshot);
+        handle_market_message(MarketWsMessage::Book(snapshot), &ctx);
+        collect_delta_batches(&mut data_rx);
+
+        dispatch_nex(&ctx, &change(42, price, size, "1700000000020"));
+
+        assert!(ctx.subscriptions.book_sync.book_gated(instrument_id));
+        assert!(collect_delta_batches(&mut data_rx).is_empty());
+    }
+
+    #[rstest]
+    fn nex_change_covered_by_snapshot_preserves_sequence_gap(
+        #[values(false, true)] effective: bool,
+    ) {
+        let (ctx, mut data_rx, instrument_id, snapshot) = integrity_context(effective);
+        let asset = snapshot.asset_id.as_str();
+        collect_delta_batches(&mut data_rx);
+
+        let mut newer = snapshot.clone();
+        newer.timestamp = "1700000000030".to_string();
+        hash_snapshot(&mut newer);
+        handle_market_message(MarketWsMessage::Book(newer), &ctx);
+        collect_delta_batches(&mut data_rx);
+
+        dispatch_nex(
+            &ctx,
+            &serde_json::json!({
+                "event_type": "price_change",
+                "market": snapshot.market,
+                "timestamp": "1700000000020",
+                "price_changes": [
+                    nex_change(asset, "0.50", "21", "BUY", 42),
+                    nex_change(asset, "0.50", "25", "BUY", 44),
+                ],
+            }),
+        );
+
+        assert!(ctx.subscriptions.book_sync.book_gated(instrument_id));
+        assert!(collect_delta_batches(&mut data_rx).is_empty());
     }
 
     #[rstest]
