@@ -276,8 +276,14 @@ The adapter denies in-place trigger price changes locally and emits `OrderModify
 To change the trigger price, cancel the conditional order and wait for confirmation
 before submitting its replacement.
 
-Canceling a Spot OCO leg cancels the whole list. When a cancel-replace request targets a
-Spot OCO leg, the replacement is a standalone order if Binance accepts it.
+Spot price and quantity changes cancel the active venue order before submitting a replacement.
+The replacement quantity is the requested total minus confirmed fills across all venue orders
+for the logical order, including fills during cancellation. A price-only change keeps the
+existing total quantity. After a confirmed cancel, the order closes as canceled if the remaining
+quantity is zero or the replacement is definitively rejected.
+
+Canceling or modifying a Spot OCO leg cancels the whole list. A modify submits any remaining
+quantity for the selected leg as a standalone order.
 
 ### Batch operations
 
@@ -329,6 +335,10 @@ response. Retrying could create a duplicate order or apply a second amendment.
   `OrderModifyDenied`. A definitive venue rejection emits the matching rejection event.
 - An ambiguous transport result remains inflight and is resolved by the private stream or REST
   reconciliation. The adapter does not emit a false rejection while the venue outcome is unknown.
+- If the cancel result of a Spot modify is ambiguous, the adapter queries the original order.
+  A confirmed cancel closes the order without a replacement. If placement is ambiguous, the
+  adapter looks up the replacement by client order ID. The modification remains pending while
+  venue evidence is inconclusive.
 - A Futures algo cancel may fall back from the pre-trigger algo endpoint to the regular-order endpoint. This
   changes endpoint after the order triggers. It does not resend the same cancel to the same endpoint.
 - Strategy code must not resubmit a command while its result is ambiguous. Wait for reconciliation
@@ -444,6 +454,10 @@ formula does not account for contract size. Configure `default_taker_fee` on
 | Query order history  | ✓    | ✓            | ✓            | Historical order data.         |
 | Order status updates | ✓    | ✓            | ✓            | Real-time order state changes. |
 | Trade history        | ✓    | ✓            | ✓            | Execution and fill reports.    |
+
+When a Spot order query reports more filled quantity than the local order has recorded, the
+adapter fetches the venue trades. The trade records supply the trade IDs and commissions used for
+order and position accounting. Reconciliation waits for trade records before booking missing fills.
 
 #### Startup recovery
 
@@ -721,8 +735,8 @@ historical unprefixed IDs. When an existing-order operation has a short-tag ID b
 ID, the adapter queries both its encoded form and the historical unprefixed form. If these identify
 separate orders, it rejects the operation as ambiguous.
 
-Modifications and cancellations use the recovered venue order ID. Spot cancel-replace retains the
-existing wire client order ID when replacing the same logical order, including orders submitted
+Modifications and cancellations use the recovered venue order ID. Spot replacements reuse the
+existing wire client order ID, including for orders submitted
 with a historical unprefixed ID. These lookups also apply when the mutation uses WebSocket transport.
 
 ### Decoding client order IDs
@@ -1355,8 +1369,9 @@ the order-count buckets:
 | Spot                       | 1,200/minute   | 10/second, 100,000/day       |
 | Futures (USD-M and COIN-M) | 2,400/minute   | 300/10 seconds, 1,200/minute |
 
-The order-count buckets cover submit, OCO submit, batch submit, algo submit, Spot cancel-replace, and
-USD-M modify and batch modify. Cancellations and COIN-M modifications use the request bucket alone.
+The order-count buckets cover submit (including Spot replacement placement), OCO submit, batch
+submit, algo submit, and USD-M modify and batch modify. Cancellations and COIN-M modifications
+use the request bucket alone.
 Non-order authenticated requests, such as leverage and margin-type changes and listen-key keepalives,
 also use the request bucket alone. Mutations are rejected as `NotSent` when an applicable bucket is empty.
 Futures data and execution clients share the request bucket for matching configurations.
@@ -1390,6 +1405,8 @@ WebSocket requests do not use this REST cooldown.
 
 Submit, modify, and cancel commands blocked by a shared cooldown or local quota are classified as `NotSent`.
 The execution client emits the corresponding rejection event for single orders and tracked batch children.
+If the local REST cooldown or quota blocks Spot replacement placement after a confirmed cancel,
+the order closes as canceled.
 Cancel-all failures are logged without per-order rejection events. Check order status after a failed
 cancel-all. Blocked commands are not queued for later transmission or retried automatically.
 Preparatory order-identity reads also fail fast and do not retry.
