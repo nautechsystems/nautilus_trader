@@ -93,7 +93,7 @@ use nautilus_model::{
     },
     instruments::{Instrument, InstrumentAny},
     orders::{Order, OrderAny, TRIGGERABLE_ORDER_TYPES},
-    position::{Position, PositionReplayEvent},
+    position::{Position, PositionFillVoid, PositionReplayEvent},
     reports::{ExecutionMassStatus, FillReport, OrderStatusReport, PositionStatusReport},
     types::{Money, Quantity},
 };
@@ -6289,6 +6289,7 @@ fn position_fill_report_matches(
                 .or_insert_with(|| position_fill_report_indexes(position))
                 .get(&report.trade_id);
             position_fill_report_totals(
+                cache,
                 position,
                 report,
                 client_order_id,
@@ -6300,6 +6301,7 @@ fn position_fill_report_matches(
             )
         } else {
             position_fill_report_totals(
+                cache,
                 position,
                 report,
                 client_order_id,
@@ -6351,12 +6353,13 @@ fn position_fill_report_matches(
         fill.reconciliation
             && fill.position_id.is_none()
             && fill.last_qty == report.last_qty
+            && fill.last_px == report.last_px
             && fill.commission == Some(report.commission)
-            && fill_matches_report(fill, report, client_order_id)
+            && fill_matches_report_identity(fill, report, client_order_id)
     })
 }
 
-fn fill_matches_report(
+fn fill_matches_report_identity(
     fill: &OrderFilled,
     report: &FillReport,
     client_order_id: Option<ClientOrderId>,
@@ -6366,7 +6369,6 @@ fn fill_matches_report(
         && fill.venue_order_id == report.venue_order_id
         && fill.trade_id == report.trade_id
         && fill.order_side == report.order_side
-        && fill.last_px == report.last_px
         && fill.liquidity_side == report.liquidity_side
         && client_order_id.is_none_or(|id| fill.client_order_id == id)
 }
@@ -6408,58 +6410,134 @@ fn position_fill_report_indexes(position: &Position) -> IndexMap<TradeId, Vec<us
 }
 
 fn position_fill_report_totals<'a>(
+    cache: &Cache,
     position: &Position,
     report: &FillReport,
     client_order_id: Option<ClientOrderId>,
-    apply_voids: bool,
+    is_flip: bool,
     replay: impl Iterator<Item = &'a PositionReplayEvent>,
 ) -> Option<(Quantity, Money)> {
-    let mut fills = replay.filter_map(|event| match event {
-        PositionReplayEvent::Filled(fill)
-            if fill.position_id == Some(position.id)
-                && fill_matches_report(fill, report, client_order_id) =>
+    let zero = (
+        Quantity::zero(report.last_qty.precision),
+        Money::zero(report.commission.currency),
+    );
+    let (mut quantity, mut commission) = zero;
+    let mut source = None;
+    let mut latest_px = None;
+
+    for event in replay {
+        let PositionReplayEvent::Filled(fill) = event else {
+            continue;
+        };
+
+        if fill.position_id != Some(position.id)
+            || fill.trade_id != report.trade_id
+            || fill.venue_order_id != report.venue_order_id
+            || client_order_id.is_some_and(|id| fill.client_order_id != id)
         {
-            Some(fill)
+            continue;
         }
+
+        let first = *source.get_or_insert(fill);
+
+        if !fill_matches_report_identity(fill, report, Some(first.client_order_id)) {
+            return None;
+        }
+
+        // A price change restates the trade without adding another fragment
+        if latest_px
+            .replace(fill.last_px)
+            .is_some_and(|px| px != fill.last_px)
+        {
+            continue;
+        }
+
+        let fee = fill.commission?;
+
+        if fee.currency != commission.currency {
+            return None;
+        }
+
+        quantity = quantity.checked_add(fill.last_qty)?;
+        commission = commission.checked_add(fee)?;
+    }
+
+    let Some(source) = source else {
+        return Some(zero);
+    };
+
+    // Preserve the original execution without pairing its quantity with a restated price
+    if !is_flip && source.last_px == report.last_px && quantity == report.last_qty {
+        return Some((quantity, commission));
+    }
+
+    if latest_px != Some(report.last_px) {
+        return Some(zero);
+    }
+
+    let Some(correction) = position.fill_voids.iter().rev().find(|correction| {
+        correction.event.trade_id == source.trade_id
+            && correction.event.venue_order_id == source.venue_order_id
+            && correction.event.client_order_id == source.client_order_id
+    }) else {
+        return Some((quantity, commission));
+    };
+
+    if !is_flip
+        && !order_confirms_fill_void(cache, report, source, correction, (quantity, commission))
+    {
+        return None;
+    }
+
+    quantity = quantity.checked_sub(correction.voided_qty)?;
+
+    if let Some(voided) = correction.commission_voided {
+        if voided.currency != commission.currency {
+            return None;
+        }
+
+        commission = commission.checked_sub(voided)?;
+    }
+
+    Some((quantity, commission))
+}
+
+fn order_confirms_fill_void(
+    cache: &Cache,
+    report: &FillReport,
+    source: &OrderFilled,
+    correction: &PositionFillVoid,
+    (quantity, commission): (Quantity, Money),
+) -> bool {
+    let Some(order) = cache.order_ref(&source.client_order_id) else {
+        return false;
+    };
+
+    let mut events = order.events_ref().iter();
+    let Some(original) = events.find_map(|event| match event {
+        OrderEventAny::Filled(fill) if fill.trade_id == source.trade_id => Some(fill),
+        _ => None,
+    }) else {
+        return false;
+    };
+
+    let latest = events.rev().find_map(|event| match event {
+        OrderEventAny::FillVoided(void) if void.trade_id == source.trade_id => Some(void),
         _ => None,
     });
 
-    let (mut position_quantity, mut position_commission) = fills.try_fold(
-        (
-            Quantity::zero(report.last_qty.precision),
-            Money::zero(report.commission.currency),
-        ),
-        |(quantity, commission), fill| {
-            let fill_commission = fill.commission?;
-            if fill_commission.currency != report.commission.currency {
-                return None;
-            }
-
-            Some((
-                quantity.checked_add(fill.last_qty)?,
-                commission.checked_add(fill_commission)?,
-            ))
-        },
-    )?;
-
-    if apply_voids
-        && let Some(correction) = position.fill_voids.iter().rev().find(|correction| {
-            correction.event.trade_id == report.trade_id
-                && correction.event.venue_order_id == report.venue_order_id
-                && client_order_id.is_none_or(|id| correction.event.client_order_id == id)
+    // A split can retain the original fill as the cause of its opening fragment
+    (source.event_id == original.event_id || source.causation_id == Some(original.event_id))
+        && fill_matches_report_identity(original, report, Some(source.client_order_id))
+        && original.last_px == source.last_px
+        && original.last_qty == quantity
+        && original.commission == Some(commission)
+        && latest.is_some_and(|void| {
+            // A change to working leaves alone does not create another position allocation
+            void.voided_qty == correction.voided_qty
+                && void.commission_voided.filter(|fee| !fee.is_zero())
+                    == correction.commission_voided
         })
-    {
-        let corrected_quantity = position_quantity.checked_sub(correction.voided_qty)?;
-        let corrected_commission = position_commission.checked_sub(
-            correction
-                .commission_voided
-                .unwrap_or(Money::zero(report.commission.currency)),
-        )?;
-        position_quantity = corrected_quantity;
-        position_commission = corrected_commission;
-    }
-
-    Some((position_quantity, position_commission))
 }
 
 #[cfg(test)]
@@ -10020,7 +10098,10 @@ mod tests {
 
     #[cfg(feature = "node")]
     mod node {
-        use nautilus_model::events::order::spec::OrderFillVoidedSpec;
+        use nautilus_model::{
+            accounts::stubs::margin_account,
+            events::{account::stubs::margin_account_state, order::spec::OrderFillVoidedSpec},
+        };
 
         use super::*;
         use crate::execution::client::LiveExecutionClient;
@@ -10575,7 +10656,219 @@ mod tests {
             }
         }
 
+        #[rstest]
+        #[case::reopened("0.00 USDT", &[("0.500", Some("0.00 USDT"), true)], "1.500", "0.00 USDT")]
+        #[case::cumulative(
+            "0.13 USDT",
+            &[("0.500", None, true), ("1.000", None, true)],
+            "1.000",
+            "0.13 USDT",
+        )]
+        #[case::reduced_fee(
+            "0.13 USDT",
+            &[("0.500", Some("0.03 USDT"), true)],
+            "1.500",
+            "0.10 USDT",
+        )]
+        #[case::unchanged_fee("0.13 USDT", &[("0.500", None, true)], "1.500", "0.13 USDT")]
+        #[case::revised_fee(
+            "0.13 USDT",
+            &[("0.500", Some("0.03 USDT"), true), ("0.500", Some("0.08 USDT"), true)],
+            "1.500",
+            "0.05 USDT",
+        )]
+        #[case::closed_remainder(
+            "0.13 USDT",
+            &[("0.500", None, true), ("0.500", None, false)],
+            "1.500",
+            "0.13 USDT",
+        )]
+        fn test_position_fill_reports_contained_prefix_matches_applied_void(
+            #[values(OmsType::Netting, OmsType::Hedging)] oms_type: OmsType,
+            #[case] original_fee: &str,
+            #[case] revisions: &[(&str, Option<&str>, bool)],
+            #[case] quantity: &str,
+            #[case] commission: &str,
+        ) {
+            let (manager, cache, mut report, mut order) =
+                position_history_with_order(oms_type, "2.000", original_fee);
+            let position_id = report.venue_position_id.unwrap();
+
+            if oms_type == OmsType::Netting {
+                report.venue_position_id = None;
+            }
+
+            let original = report.clone();
+            let fill = cache.borrow().position(&position_id).unwrap().events[0].clone();
+            order
+                .apply(TestOrderEventStubs::submitted(&order, fill.account_id))
+                .unwrap();
+            order
+                .apply(TestOrderEventStubs::accepted(
+                    &order,
+                    fill.account_id,
+                    fill.venue_order_id,
+                ))
+                .unwrap();
+            order.apply(OrderEventAny::Filled(fill.clone())).unwrap();
+
+            {
+                let mut cache = cache.borrow_mut();
+                let mut state = margin_account_state();
+                state.account_id = fill.account_id;
+                cache
+                    .add_account(AccountAny::Margin(margin_account(state)))
+                    .unwrap();
+                cache
+                    .add_instrument(InstrumentAny::CryptoPerpetual(crypto_perpetual_ethusdt()))
+                    .unwrap();
+                cache
+                    .add_order(order, Some(position_id), None, false)
+                    .unwrap();
+            }
+
+            let mut engine = ExecutionEngine::new(manager.clock.clone(), cache.clone(), None);
+
+            for (i, &(qty, fee, reopened)) in revisions.iter().enumerate() {
+                let qty = Quantity::from(qty);
+                let fee = fee.map(Money::from);
+                let void = OrderFillVoidedSpec::builder()
+                    .trader_id(fill.trader_id)
+                    .strategy_id(fill.strategy_id)
+                    .instrument_id(fill.instrument_id)
+                    .client_order_id(fill.client_order_id)
+                    .venue_order_id(fill.venue_order_id)
+                    .account_id(fill.account_id)
+                    .trade_id(fill.trade_id)
+                    .correction_id(format!("REVISION-{i}").as_str().into())
+                    .voided_qty(qty)
+                    .last_px(fill.last_px)
+                    .currency(fill.currency)
+                    .position_id(position_id)
+                    .maybe_commission_voided(fee)
+                    .is_reopened(reopened)
+                    .event_id(UUID4::new())
+                    .build();
+                engine.process(&OrderEventAny::FillVoided(void));
+            }
+
+            let order = cache.borrow().order_owned(&fill.client_order_id).unwrap();
+
+            report.last_qty = Quantity::from(quantity);
+            report.commission = Money::from(commission);
+            assert_eq!(order.filled_qty(), report.last_qty);
+
+            if revisions.last().unwrap().2 {
+                assert_eq!(order.status(), OrderStatus::PartiallyFilled);
+                assert_eq!(order.leaves_qty(), original.last_qty - report.last_qty);
+            } else {
+                assert_eq!(order.status(), OrderStatus::Voided);
+                assert!(order.leaves_qty().is_zero());
+            }
+
+            assert_eq!(
+                cache.borrow().position(&position_id).unwrap().quantity,
+                report.last_qty
+            );
+
+            let mut wrong_fee = report.clone();
+            wrong_fee.commission = Money::from("0.09 USDT");
+            assert!(manager.position_contains_fill_report(&original));
+            assert!(manager.position_contains_fill_report(&report));
+            assert!(!manager.position_contains_fill_report(&wrong_fee));
+            assert_eq!(
+                manager.position_fill_reports_contained_prefix(&[
+                    original.clone(),
+                    report.clone(),
+                    wrong_fee
+                ]),
+                2
+            );
+
+            // Only the remaining quantity traded at the restated price
+            if order.is_open() {
+                let mut restated = fill;
+                restated.event_id = UUID4::new();
+                restated.last_px = Price::from("3101.00");
+                restated.last_qty = report.last_qty;
+                report.last_px = restated.last_px;
+                engine.process(&OrderEventAny::Filled(restated));
+
+                let mut wrong_quantity = original.clone();
+                wrong_quantity.last_px = report.last_px;
+                assert!(manager.position_contains_fill_report(&original));
+                assert!(manager.position_contains_fill_report(&report));
+                assert!(!manager.position_contains_fill_report(&wrong_quantity));
+                assert_eq!(
+                    manager
+                        .position_fill_reports_contained_prefix(&[report.clone(), wrong_quantity]),
+                    1
+                );
+            }
+
+            {
+                let mut cache = cache.borrow_mut();
+                let mut position = cache.position_mut(&position_id).unwrap();
+                let PositionReplayEvent::Filled(source) = &mut position.replay_events[0] else {
+                    unreachable!()
+                };
+                source.event_id = UUID4::new();
+            }
+
+            assert!(!manager.position_contains_fill_report(&report));
+            assert_eq!(
+                manager.position_fill_reports_contained_prefix(&[report.clone(), report]),
+                0
+            );
+        }
+
+        #[rstest]
+        fn test_position_fill_reports_contained_prefix_counts_restated_price_once(
+            #[values(OmsType::Netting, OmsType::Hedging)] oms_type: OmsType,
+        ) {
+            let (manager, cache, mut report, _) =
+                position_history_with_order(oms_type, "2.000", "0.13 USDT");
+            let position_id = report.venue_position_id.take().unwrap();
+            let mut intermediate = report.clone();
+            intermediate.last_px = Price::from("3101.00");
+
+            {
+                let mut cache = cache.borrow_mut();
+                let mut position = cache.position_mut(&position_id).unwrap();
+                let mut fill = position.events[0].clone();
+
+                for price in [intermediate.last_px, report.last_px] {
+                    fill.event_id = UUID4::new();
+                    fill.last_px = price;
+                    position.try_apply(&fill).unwrap();
+                }
+
+                assert_eq!(position.quantity, report.last_qty);
+            }
+
+            let mut doubled = report.clone();
+            doubled.last_qty = Quantity::from("4.000");
+            doubled.commission = Money::from("0.26 USDT");
+            assert!(manager.position_contains_fill_report(&report));
+            assert!(!manager.position_contains_fill_report(&intermediate));
+            assert!(!manager.position_contains_fill_report(&doubled));
+            assert_eq!(
+                manager.position_fill_reports_contained_prefix(&[report, intermediate, doubled]),
+                1
+            );
+        }
+
         fn position_history_fixture() -> (ExecutionManager, Rc<RefCell<Cache>>, FillReport) {
+            let (manager, cache, report, _) =
+                position_history_with_order(OmsType::Hedging, "10.000", "0.13 USDT");
+            (manager, cache, report)
+        }
+
+        fn position_history_with_order(
+            oms_type: OmsType,
+            order_qty: &str,
+            commission: &str,
+        ) -> (ExecutionManager, Rc<RefCell<Cache>>, FillReport, OrderAny) {
             let cache = Rc::new(RefCell::new(Cache::default()));
             let manager = ExecutionManager::new(
                 Rc::new(RefCell::new(VirtualClock::new())),
@@ -10588,7 +10881,7 @@ mod tests {
                 .instrument_id(instrument.id())
                 .client_order_id(ClientOrderId::from("O-HISTORY"))
                 .side(OrderSide::Buy)
-                .quantity(Quantity::from("10.000"))
+                .quantity(Quantity::from(order_qty))
                 .build();
             let position_id = PositionId::from("P-HISTORY");
             let event = TestOrderEventStubs::filled(
@@ -10599,7 +10892,7 @@ mod tests {
                 Some(Price::from("3100.00")),
                 Some(Quantity::from("2.000")),
                 Some(LiquiditySide::Taker),
-                Some(Money::from("0.13 USDT")),
+                Some(Money::from(commission)),
                 None,
                 Some(AccountId::from("TEST-001")),
             );
@@ -10628,9 +10921,9 @@ mod tests {
             let position = Position::new(&instrument, fill);
             cache
                 .borrow_mut()
-                .add_position(&position, OmsType::Hedging)
+                .add_position(&position, oms_type)
                 .unwrap();
-            (manager, cache, report)
+            (manager, cache, report, order)
         }
 
         #[rstest]
