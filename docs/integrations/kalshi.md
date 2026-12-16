@@ -461,10 +461,12 @@ parameters. Ticker quotes remain independent of book subscriptions.
 - **Deltas**: Signed venue size changes become absolute level sizes with `Add`, `Update`, or
   `Delete` actions. Malformed payloads and invalid levels or timestamps suppress the affected book
   until recovery.
-- **SID-wide failures**: A missing market identity invalidates every book on the SID. Protocol or
-  command errors on any channel also pause every demanded book.
+- **SID-wide failures**: A missing market identity invalidates every book on the SID.
+  Connection-wide protocol or command errors pause every demanded book.
 - **Managed rejection exception**: A correlated nonterminal managed `get_snapshot` rejection reaches
   only that book's recovery and leaves the confirmed subscription active.
+- **Ticker rejection exception**: A correlated nonterminal `ticker` subscribe rejection fails only
+  that topic and leaves healthy books processing deltas.
 
 #### Recovery
 
