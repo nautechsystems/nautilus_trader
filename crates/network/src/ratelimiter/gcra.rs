@@ -115,6 +115,12 @@ impl Gcra {
         Self { t, tau }
     }
 
+    pub(super) fn burst_size(&self) -> u32 {
+        Quota::from_gcra_parameters(self.t, self.tau)
+            .burst_size()
+            .get()
+    }
+
     /// Computes and returns a new ratelimiter state if none exists yet.
     fn starting_state(&self, t0: Nanos) -> Nanos {
         t0 + self.t

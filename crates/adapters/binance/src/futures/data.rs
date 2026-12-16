@@ -43,8 +43,9 @@ use nautilus_common::{
             SubscribeInstruments, SubscribeMarkPrices, SubscribeQuotes, SubscribeTrades,
             TradesResponse, UnsubscribeBars, UnsubscribeBookDeltas, UnsubscribeBookDepth,
             UnsubscribeCustomData, UnsubscribeFundingRates, UnsubscribeIndexPrices,
-            UnsubscribeMarkPrices, UnsubscribeQuotes, UnsubscribeTrades,
-            subscribe::SubscribeInstrumentStatus, unsubscribe::UnsubscribeInstrumentStatus,
+            UnsubscribeInstrument, UnsubscribeInstruments, UnsubscribeMarkPrices,
+            UnsubscribeQuotes, UnsubscribeTrades, subscribe::SubscribeInstrumentStatus,
+            unsubscribe::UnsubscribeInstrumentStatus,
         },
     },
 };
@@ -935,6 +936,16 @@ impl BinanceFuturesDataClient {
                         first_update_id: depth_msg.first_update_id,
                         final_update_id: depth_msg.final_update_id,
                         prev_final_update_id: Some(depth_msg.prev_final_update_id),
+                        ts_event: deltas.as_ref().map_or_else(
+                            || {
+                                parse_millis_or_init(
+                                    depth_msg.event_time,
+                                    "Futures depth event time",
+                                    ts_init,
+                                )
+                            },
+                            |deltas| deltas.ts_event,
+                        ),
                         deltas,
                     };
 
@@ -1744,6 +1755,14 @@ impl DataClient for BinanceFuturesDataClient {
         log::debug!(
             "subscribe_instrument: Binance Futures instruments are fetched via HTTP on connect"
         );
+        Ok(())
+    }
+
+    fn unsubscribe_instruments(&mut self, _cmd: &UnsubscribeInstruments) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    fn unsubscribe_instrument(&mut self, _cmd: &UnsubscribeInstrument) -> anyhow::Result<()> {
         Ok(())
     }
 

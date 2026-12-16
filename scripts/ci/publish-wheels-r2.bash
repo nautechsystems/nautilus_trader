@@ -4,15 +4,18 @@ set -euo pipefail
 script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 work_dir="$(mktemp -d)"
 trap 'rm -rf "$work_dir"' EXIT
-skip_file="${work_dir}/skip"
+export PUBLISH_WHEELS_SKIP_FILE="${work_dir}/skip"
+index_file="${PUBLISH_WHEELS_INDEX_FILE:?PUBLISH_WHEELS_INDEX_FILE is required}"
+rm -f "${index_file}.etag"
 
-PUBLISH_WHEELS_SKIP_FILE="$skip_file" bash "${script_dir}/publish-wheels-r2-upload-new-wheels.sh"
-if [[ -e "$skip_file" ]]; then
+bash "${script_dir}/publish-wheels-r2-upload-new-wheels.sh"
+if [[ -e "$PUBLISH_WHEELS_SKIP_FILE" ]]; then
   exit 0
 fi
-bash "${script_dir}/publish-wheels-r2-remove-old-wheels.sh" plan
-bash "${script_dir}/publish-wheels-generate-index.sh"
-bash "${script_dir}/publish-wheels-r2-upload-index.sh"
+bash "${script_dir}/publish-wheels-r2-upload-index.sh" --plan-retention
+if [[ -e "$PUBLISH_WHEELS_SKIP_FILE" ]]; then
+  exit 0
+fi
 bash "${script_dir}/publish-wheels-r2-verify-files.sh"
 bash "${script_dir}/publish-wheels-r2-remove-old-wheels.sh" apply
 

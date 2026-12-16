@@ -601,7 +601,9 @@ pub(crate) fn snapshot_covering_fill<'a>(
         .find(|fill| ts_event < fill.ts_event && is_synthetic_position_fill(cache, fill))
 }
 
-pub(crate) fn is_synthetic_position_fill(cache: &Cache, fill: &OrderFilled) -> bool {
+/// Returns whether the fill belongs to a synthetic position correction.
+#[must_use]
+pub fn is_synthetic_position_fill(cache: &Cache, fill: &OrderFilled) -> bool {
     cache.order(&fill.client_order_id).is_some_and(|order| {
         order.tags().is_some_and(|tags| {
             tags.iter()

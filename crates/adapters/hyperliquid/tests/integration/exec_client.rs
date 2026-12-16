@@ -3311,6 +3311,327 @@ async fn test_reconnect_follow_up_recovers_retained_window_after_lagging_initial
 
 #[rstest]
 #[tokio::test(flavor = "multi_thread")]
+async fn test_overdue_partial_entry_cancel_submits_staged_exits() {
+    let state = TestServerState::default();
+    let addr = start_mock_server(state.clone()).await;
+    let (mut client, mut rx, cache) = create_test_execution_client(addr);
+    add_test_account_to_cache(&cache, AccountId::from("HYPERLIQUID-001"));
+    client.start().unwrap();
+    client.connect().await.unwrap();
+
+    let (cmd, parent_id, take_profit_id, stop_loss_id) = add_normal_tpsl_bracket(&cache);
+    client.submit_order_list(cmd).unwrap();
+    wait_until_async(
+        || async { client.pending_tasks_all_finished() },
+        Duration::from_secs(5),
+    )
+    .await;
+
+    let ts_ms = get_atomic_clock_realtime().get_time_ns().as_millis();
+    let mut canceled = historical_order("ETH", 12345);
+    canceled["order"]["limitPx"] = json!("3000.0");
+    canceled["order"]["origSz"] = json!("1.0");
+    canceled["order"]["sz"] = json!("0.60");
+    canceled["order"]["cloid"] = json!(Cloid::from_client_order_id(parent_id).to_hex());
+    canceled["statusTimestamp"] = json!(ts_ms);
+    state
+        .stream_frames
+        .send(order_updates_frame(&[canceled]))
+        .unwrap();
+
+    let events = recv_order_events_until(&mut rx, |event| {
+        matches!(event, OrderEventAny::Canceled(cancel) if cancel.client_order_id == parent_id)
+    })
+    .await;
+    let [
+        OrderEventAny::Submitted(submitted),
+        OrderEventAny::Accepted(accepted),
+        OrderEventAny::Canceled(canceled),
+    ] = events.as_slice()
+    else {
+        panic!("expected parent submission, acceptance, and fallback cancellation: {events:?}");
+    };
+
+    wait_until_async(
+        || async { *state.exchange_request_count.lock().await == 2 },
+        Duration::from_secs(5),
+    )
+    .await;
+    let action = state.last_exchange_action.lock().await.clone().unwrap();
+    let orders = action["orders"].as_array().unwrap();
+    let exits: Vec<_> = orders
+        .iter()
+        .map(|order| (&order["c"], &order["r"]))
+        .collect();
+    assert_eq!(submitted.client_order_id, parent_id);
+    assert_eq!(accepted.client_order_id, parent_id);
+    assert_eq!(
+        canceled.reason,
+        Some(Ustr::from("Unfilled remainder canceled"))
+    );
+    assert_eq!(
+        exits,
+        vec![
+            (
+                &json!(Cloid::from_client_order_id(take_profit_id).to_hex()),
+                &json!(true)
+            ),
+            (
+                &json!(Cloid::from_client_order_id(stop_loss_id).to_hex()),
+                &json!(true)
+            ),
+        ],
+    );
+    client.disconnect().await.unwrap();
+}
+
+#[rstest]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_reconnect_follow_up_fill_precedes_resumed_partial_cancel() {
+    // A partial cancel streamed after a reconnect waits for the follow-up read, even when that
+    // read outlasts the pending-cancel timeout.
+    let state = TestServerState::default();
+    let addr = start_mock_server(state.clone()).await;
+    let registry = SocketReconnectRegistry::default();
+    let (mut client, mut rx, cache) = registry.scope(|| create_test_execution_client(addr));
+    add_test_account_to_cache(&cache, AccountId::from("HYPERLIQUID-001"));
+    client.start().unwrap();
+    client.connect().await.unwrap();
+    let order = submit_resting_limit_order(&client, &mut rx, &cache, "O-RECONNECT-PARTIAL").await;
+    let ts_ms = get_atomic_clock_realtime().get_time_ns().as_millis();
+    let (canceled, fill) = partial_cancel_and_fill(order.client_order_id(), ts_ms);
+
+    *state.frame_after_user_events_ack.lock().await = Some(order_updates_frame(&[canceled]));
+    state.pause_next_user_fills.store(true, Ordering::Release);
+    request_user_streams_reconnect(&registry);
+    tokio::time::timeout(Duration::from_secs(10), state.info_started.notified())
+        .await
+        .unwrap();
+
+    // Arm the follow-up pause before letting the empty initial read succeed
+    state.pause_next_user_fills.store(true, Ordering::Release);
+    state.info_release.notify_one();
+    tokio::time::timeout(Duration::from_secs(10), state.info_started.notified())
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    *state.user_fills_response.lock().await = Some(json!([fill]));
+    state.info_release.notify_one();
+    let events =
+        recv_order_events_until(&mut rx, |event| matches!(event, OrderEventAny::Canceled(_))).await;
+
+    let [
+        OrderEventAny::Accepted(_),
+        OrderEventAny::Filled(filled),
+        OrderEventAny::Canceled(canceled),
+    ] = events.as_slice()
+    else {
+        panic!("expected the fill before the cancel: {events:?}");
+    };
+    assert_eq!(
+        filled.last_qty.as_decimal(),
+        rust_decimal_macros::dec!(0.00004)
+    );
+    assert_eq!(canceled.client_order_id, order.client_order_id());
+
+    client.disconnect().await.unwrap();
+}
+
+#[rstest]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_partial_cancel_waits_out_stream_outage() {
+    // A partial cancel waits while the stream is down, so reconnect recovery replays its fill first
+    let state = TestServerState::default();
+    let addr = start_mock_server(state.clone()).await;
+    let registry = SocketReconnectRegistry::default();
+    let (mut client, mut rx, cache) = registry.scope(|| create_test_execution_client(addr));
+    add_test_account_to_cache(&cache, AccountId::from("HYPERLIQUID-001"));
+    client.start().unwrap();
+    client.connect().await.unwrap();
+    let order = submit_resting_limit_order(&client, &mut rx, &cache, "O-OUTAGE-PARTIAL").await;
+    let ts_ms = get_atomic_clock_realtime().get_time_ns().as_millis();
+    let (mut canceled, mut fill) = partial_cancel_and_fill(order.client_order_id(), ts_ms);
+    canceled["order"]["timestamp"] = json!(ts_ms - 120_000);
+    fill["time"] = json!(ts_ms - 60_000);
+
+    state
+        .stream_frames
+        .send(order_updates_frame(&[
+            canceled,
+            external_canceled_order(998, ts_ms),
+        ]))
+        .unwrap();
+    let parked = recv_order_report(&mut rx, "998").await;
+    state.reject_ws_connections.store(true, Ordering::Relaxed);
+    request_user_streams_reconnect(&registry);
+    // Keep the stream down past the pending-cancel timeout
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    let mut unrelated = user_fill("BTC", 888);
+    unrelated["time"] = json!(ts_ms - 60_001);
+    *state.user_fills_response.lock().await = Some(json!([unrelated, fill]));
+    state.reject_ws_connections.store(false, Ordering::Relaxed);
+    let events = tokio::time::timeout(Duration::from_secs(15), async {
+        let mut events = Vec::new();
+
+        loop {
+            match rx.recv().await.unwrap() {
+                ExecutionEvent::Order(event) => {
+                    let canceled = matches!(event, OrderEventAny::Canceled(_));
+                    events.push(event);
+                    if canceled {
+                        break events;
+                    }
+                }
+                ExecutionEvent::Report(ExecutionReport::Fill(fill)) => {
+                    panic!("unexpected unrelated fill in the recovery window: {fill:?}");
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("expected the fill and cancel after reconnect");
+
+    let [OrderEventAny::Filled(filled), OrderEventAny::Canceled(_)] = events.as_slice() else {
+        panic!("expected the fill before the cancel: {events:?}");
+    };
+    let [OrderEventAny::Accepted(accepted)] = parked.as_slice() else {
+        panic!("expected acceptance when the cancel was parked: {parked:?}");
+    };
+    assert_eq!(accepted.client_order_id, order.client_order_id());
+    assert_eq!(accepted.venue_order_id, VenueOrderId::from("12345"));
+    assert_eq!(
+        filled.last_qty.as_decimal(),
+        rust_decimal_macros::dec!(0.00004)
+    );
+
+    client.disconnect().await.unwrap();
+}
+
+#[rstest]
+#[case(false)]
+#[case(true)]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_explicit_reconnect_recovers_parked_cancel_fill(#[case] orders_unavailable: bool) {
+    let state = TestServerState::default();
+    let addr = start_mock_server(state.clone()).await;
+    let (mut client, mut rx, cache) = create_test_execution_client(addr);
+    add_test_account_to_cache(&cache, AccountId::from("HYPERLIQUID-001"));
+    client.start().unwrap();
+    client.connect().await.unwrap();
+    let order = submit_resting_limit_order(&client, &mut rx, &cache, "O-EXPLICIT-RECONNECT").await;
+    let ts_ms = get_atomic_clock_realtime().get_time_ns().as_millis();
+    let (canceled, mut fill) = partial_cancel_and_fill(order.client_order_id(), ts_ms);
+    state
+        .stream_frames
+        .send(order_updates_frame(&[
+            canceled,
+            external_canceled_order(998, ts_ms),
+        ]))
+        .unwrap();
+    let before_disconnect = recv_order_report(&mut rx, "998").await;
+    client.disconnect().await.unwrap();
+
+    fill["cloid"] = Value::Null;
+    *state.user_fills_response.lock().await = Some(json!([fill]));
+    if orders_unavailable {
+        state
+            .fail_historical_orders_count
+            .store(1, Ordering::Release);
+    }
+    client.connect().await.unwrap();
+    let events =
+        recv_order_events_until(&mut rx, |event| matches!(event, OrderEventAny::Canceled(_))).await;
+
+    let [
+        OrderEventAny::Filled(filled),
+        OrderEventAny::Canceled(canceled),
+    ] = events.as_slice()
+    else {
+        panic!("expected the recovered fill before the cancel: {events:?}");
+    };
+    let [OrderEventAny::Accepted(accepted)] = before_disconnect.as_slice() else {
+        panic!("expected acceptance before disconnect: {before_disconnect:?}");
+    };
+    assert_eq!(accepted.client_order_id, order.client_order_id());
+    assert_eq!(accepted.venue_order_id, VenueOrderId::from("12345"));
+    assert_eq!(filled.client_order_id, order.client_order_id());
+    assert_eq!(filled.last_qty, Quantity::from("0.00004"));
+    assert_eq!(canceled.client_order_id, order.client_order_id());
+    assert_eq!(
+        state.fail_historical_orders_count.load(Ordering::Acquire),
+        0
+    );
+    client.disconnect().await.unwrap();
+}
+
+#[rstest]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_explicit_reconnect_closes_parked_cancel_after_failed_fill_history() {
+    let state = TestServerState::default();
+    let addr = start_mock_server(state.clone()).await;
+    let (mut client, mut rx, cache) = create_test_execution_client(addr);
+    add_test_account_to_cache(&cache, AccountId::from("HYPERLIQUID-001"));
+    client.start().unwrap();
+    client.connect().await.unwrap();
+    let order = submit_resting_limit_order(&client, &mut rx, &cache, "O-RECONNECT-NO-FILLS").await;
+    let ts_ms = get_atomic_clock_realtime().get_time_ns().as_millis();
+    let (canceled, fill) = partial_cancel_and_fill(order.client_order_id(), ts_ms);
+    state
+        .stream_frames
+        .send(order_updates_frame(&[
+            canceled.clone(),
+            external_canceled_order(998, ts_ms),
+        ]))
+        .unwrap();
+    recv_order_report(&mut rx, "998").await;
+    client.disconnect().await.unwrap();
+
+    state.fail_user_fills_count.store(1, Ordering::Release);
+    client.connect().await.unwrap();
+    let events =
+        recv_order_events_until(&mut rx, |event| matches!(event, OrderEventAny::Canceled(_))).await;
+
+    state
+        .stream_frames
+        .send(json!({"channel": "user", "data": {"fills": [fill]}}))
+        .unwrap();
+    let late_fill = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            match rx.recv().await.unwrap() {
+                ExecutionEvent::Report(ExecutionReport::Fill(fill)) => break fill,
+                ExecutionEvent::Order(event) => panic!("unexpected lifecycle event: {event:?}"),
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("expected the late fill to reach reconciliation");
+
+    state
+        .stream_frames
+        .send(order_updates_frame(&[
+            canceled,
+            external_canceled_order(999, ts_ms),
+        ]))
+        .unwrap();
+    let replay = recv_order_report(&mut rx, "999").await;
+
+    let [OrderEventAny::Canceled(canceled)] = events.as_slice() else {
+        panic!("expected one cancellation after history failed: {events:?}");
+    };
+    let venue_order_id = VenueOrderId::from("12345");
+    assert_eq!(state.fail_user_fills_count.load(Ordering::Acquire), 0);
+    assert_eq!(canceled.client_order_id, order.client_order_id());
+    assert_eq!(canceled.venue_order_id, Some(venue_order_id));
+    assert_eq!(late_fill.venue_order_id, venue_order_id);
+    assert_eq!(late_fill.last_qty, Quantity::from("0.00004"));
+    assert!(replay.is_empty());
+    client.disconnect().await.unwrap();
+}
+
+#[rstest]
+#[tokio::test(flavor = "multi_thread")]
 async fn test_reconnect_older_follow_up_preserves_newer_failed_window() {
     let state = TestServerState::default();
     let addr = start_mock_server(state.clone()).await;
@@ -4569,6 +4890,24 @@ fn external_canceled_order(oid: u64, ts_ms: u64) -> Value {
     order["status"] = json!("canceled");
     order["statusTimestamp"] = json!(ts_ms);
     order
+}
+
+// The resting test order's cancel after a partial fill, and that fill
+fn partial_cancel_and_fill(client_order_id: ClientOrderId, ts_ms: u64) -> (Value, Value) {
+    let cloid = Cloid::from_client_order_id(client_order_id).to_hex();
+    let mut canceled = historical_order("BTC", 12345);
+    canceled["order"]["limitPx"] = json!("56730.0");
+    canceled["order"]["origSz"] = json!("0.0001");
+    canceled["order"]["sz"] = json!("0.00006");
+    canceled["order"]["cloid"] = json!(cloid);
+    canceled["status"] = json!("canceled");
+    canceled["statusTimestamp"] = json!(ts_ms);
+    let mut fill = user_fill("BTC", 12345);
+    fill["px"] = json!("56730.0");
+    fill["sz"] = json!("0.00004");
+    fill["time"] = json!(ts_ms);
+    fill["cloid"] = json!(cloid);
+    (canceled, fill)
 }
 
 // Returns the order events emitted before the report

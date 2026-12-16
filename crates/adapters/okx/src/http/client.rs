@@ -7251,6 +7251,10 @@ impl OKXHttpClient {
     /// Spot `StopMarket` and `MarketIfTouched` buys use `conditional` orders with explicit
     /// base (`quote_quantity=false`) or quote (`true`) sizing. Spot trailing buys require
     /// quote sizing. Other algo orders require base size or derivative contracts.
+    /// Reduce-only stop and touched orders on swaps and futures use `conditional` orders when
+    /// `position_side` is `None` (net mode). Amend `conditional` stops with `new_sl_*` and
+    /// touched orders with `new_tp_*` in [`Self::amend_algo_order_with_domain_types`].
+    ///
     /// Cash-spot triggers support last price only; cross/isolated feeds depend on the account mode
     /// and algo type.
     /// Trailing orders reject mark/index feeds.
@@ -7296,6 +7300,7 @@ impl OKXHttpClient {
             callback_ratio,
             callback_spread,
             activation_price,
+            None,
         )?;
         self.place_algo_order(request).await
     }
@@ -7318,6 +7323,7 @@ impl OKXHttpClient {
         callback_ratio: Option<String>,
         callback_spread: Option<String>,
         activation_price: Option<Price>,
+        advance_ord_type: Option<OKXAdvanceOrderType>,
     ) -> Result<OKXPlaceAlgoOrderRequest, OKXHttpError> {
         if !matches!(order_side, OrderSide::Buy | OrderSide::Sell) {
             return Err(OKXHttpError::ValidationError(
@@ -7349,7 +7355,23 @@ impl OKXHttpClient {
             None
         };
 
-        let uses_conditional_leg = close_fraction.is_some() || tgt_ccy.is_some();
+        let sized_reduce_only = reduce_only == Some(true)
+            && position_side.is_none()
+            && advance_ord_type.is_none()
+            && matches!(
+                instrument_type,
+                OKXInstrumentType::Swap | OKXInstrumentType::Futures
+            )
+            && matches!(
+                order_type,
+                OrderType::StopMarket
+                    | OrderType::StopLimit
+                    | OrderType::MarketIfTouched
+                    | OrderType::LimitIfTouched
+            );
+        let uses_conditional_leg =
+            close_fraction.is_some() || tgt_ccy.is_some() || sized_reduce_only;
+
         let ord_type = if uses_conditional_leg {
             OKXAlgoOrderType::Conditional
         } else {
@@ -7390,7 +7412,7 @@ impl OKXHttpClient {
             callback_spread,
             active_px: activation_price.map(|p| p.to_string()),
             ccy,
-            advance_ord_type: None,
+            advance_ord_type,
             adv_chase_params: Vec::new(),
         };
 
@@ -7430,7 +7452,7 @@ impl OKXHttpClient {
 
         let order_px = request.order_px.take().ok_or_else(|| {
             OKXHttpError::ValidationError(format!(
-                "OKX {order_type:?} close_fraction orders require limit_price"
+                "OKX {order_type:?} conditional orders require limit_price"
             ))
         })?;
 

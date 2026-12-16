@@ -114,13 +114,12 @@ Manages order lifecycle and execution:
 - Routes trading commands to the appropriate execution clients.
 - Tracks order and position states.
 - Coordinates with risk management systems.
-- Handles execution reports and fills from venues.
-- Applies reconciliation events and reconciles individual venue reports.
+- Applies order events from `ReportReconciler`, live clients, and simulated exchanges.
 
 For live execution, `ExecutionManager` tracks reconciliation state and coordinates individual
 reconciliation operations. `LiveNode` owns recurring checks, deadlines, and cancellation. See the
 [reconciliation component diagram](execution/reconciliation.md#component-responsibilities)
-for their ownership and dependencies.
+for the path from venue reports to order and position updates.
 
 #### `RiskEngine`
 

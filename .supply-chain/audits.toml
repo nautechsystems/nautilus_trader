@@ -2249,6 +2249,13 @@ criteria = "safe-to-deploy"
 delta = "1.18.2 -> 1.19.0"
 notes = "Reviewed the published Rust wrapper delta. Adds AES OFB/CFB8/CFB1 with checked IVs and bounded byte-to-bit conversion, an explicit self-test API, reference-counted signing-key clones, and configurable RSA-PSS salt lengths with checked arithmetic; existing PSS parameters retain digest-length salts. Keccak-256 is gated behind unstable and non-FIPS builds. Decryption rejects mismatched contexts before entering FFI. The HMAC and RSA PKCS#1 signing paths used here retain their behavior. The sys dependency is audited separately. No new runtime network, filesystem, process, or credential behavior. All 10 nautilus-cryptography unit tests pass."
 
+[[audits.aws-lc-rs]]
+who = "Nautech Systems <info@nautechsystems.io>"
+criteria = "safe-to-deploy"
+delta = "1.19.0 -> 1.20.0"
+importable = false
+notes = "Reviewed the published non-FIPS wrapper delta. AEAD append uses capacity-bounded output slices; AES schedules and HMAC contexts are initialized and cleansed in place. RSA, ECDSA, and ML-DSA changes validate algorithm parameters and key types before FFI calls. Build metadata still comes from the selected sys crate, which has a separate audit."
+
 [[audits.aws-lc-sys]]
 who = "Nautech Systems <info@nautechsystems.io>"
 criteria = "safe-to-deploy"
@@ -2285,6 +2292,13 @@ criteria = "safe-to-deploy"
 delta = "0.46.0 -> 0.47.0"
 importable = false
 notes = "Reviewed the build-script and generated-binding delta and bundled AWS-LC 5.11.0 to 5.12.0 libcrypto changes for this workspace's non-FIPS feature graph. Changes harden ASN.1 allocation, TLS-CBC buffer reset, RSA-PSS restrictions, fork reseeding, OCSP validation, certificate cache invalidation, and blocked SPKI checks. HPKE buffers move to a cleansed heap allocation with matching regenerated FFI layouts. Compiler probes share cc caches; system-library version floors become feature-dependent. The enabled Windows x86_64 prebuilt-NASM fallback is included: all 26 packaged COFF objects match 0.46.0 byte-for-byte after normalizing COFF timestamps and the aws_lc_0_46_0 to aws_lc_0_47_0 symbol prefix. SSL, OpenSSL-provider, and FIPS configurations are outside this audit scope. No new build download, network destination, or credential behavior; existing local compiler execution remains. All 10 nautilus-cryptography unit tests pass."
+
+[[audits.aws-lc-sys]]
+who = "Nautech Systems <info@nautechsystems.io>"
+criteria = "safe-to-deploy"
+delta = "0.47.0 -> 0.48.0"
+importable = false
+notes = "Reviewed the published non-FIPS build scripts, bindings, and bundled libcrypto changes from AWS-LC 5.12.0 to 5.16.0. The builders use local toolchain discovery, compiler probes, and target-specific environment handling. Native changes include X.509 validation, key and buffer handling, and CPU feature detection. All 26 packaged Windows NASM objects match the prior revision after normalizing COFF timestamps and the symbol prefix. SSL, OpenSSL provider, and FIPS configurations are outside the review scope."
 
 [[audits.base32]]
 who = "Nautech Systems <info@nautechsystems.io>"
@@ -4441,6 +4455,12 @@ delta = "0.1.16 -> 0.1.17"
 importable = false
 notes = "The Windows compiler lookup returns absence on failed conversions or missing path components. The COM initialization flags and registry access masks are unchanged apart from equivalent types."
 
+[[audits.find-msvc-tools]]
+who = "Nautech Systems <info@nautechsystems.io>"
+criteria = "safe-to-deploy"
+delta = "0.1.17 -> 0.1.18"
+notes = "Reviewed the published Windows toolchain discovery delta. Registry enumeration stops on error or exhaustion, and regenerated Win32 declarations retain the local COM and registry calls. The explicit GetProcAddress binding retains the pointer-sized return type on ARM Windows."
+
 [[audits.fixed-cache]]
 who = "Nautech Systems <info@nautechsystems.io>"
 criteria = "safe-to-deploy"
@@ -6286,6 +6306,12 @@ criteria = "safe-to-deploy"
 delta = "0.23.46 -> 0.23.48"
 notes = "Reviewed the checksum-verified published delta. Checks TLS 1.3 early-data and QUIC handshake boundaries, validates QUIC ticket limits and initial suites, and surfaces exhausted record keys. The AWS-LC provider prefers X25519MLKEM768, then P-384. No new runtime dependencies, build-script changes, or unsafe code."
 
+[[audits.rustls]]
+who = "Nautech Systems <info@nautechsystems.io>"
+criteria = "safe-to-deploy"
+delta = "0.23.48 -> 0.23.49"
+notes = "Reviewed the published handshake and provider delta. TLS 1.3 clients can offer a post-quantum and a classical share together, and servers rank mutually supported groups by security. A retry may drop its PSK offer while the remaining retry validation stays in place. The patch adds no dependencies, unsafe blocks, or build-script changes."
+
 [[audits.rustls-native-certs]]
 who = "Nautech Systems <info@nautechsystems.io>"
 criteria = "safe-to-deploy"
@@ -6597,6 +6623,12 @@ who = "Nautech Systems <info@nautechsystems.io>"
 criteria = "safe-to-deploy"
 delta = "1.1.1 -> 1.1.2"
 notes = "Tightens Snappy header validation and safely handles short literal-length fields near the end of input. No new unsafe, build script, filesystem, network, or process behavior."
+
+[[audits.socket2]]
+who = "Nautech Systems <info@nautechsystems.io>"
+criteria = "safe-to-deploy"
+delta = "0.6.5 -> 0.6.7"
+notes = "Reviewed the published Unix and Windows changes to socket address lengths, message headers, and socket options. New operations use explicit caller-owned sockets and addresses. Linux, macOS, and Windows keepalive behavior used by this workspace retains the existing options."
 
 [[audits.sockudo-ws]]
 who = "Nautech Systems <info@nautechsystems.io>"
@@ -6936,6 +6968,13 @@ criteria = "safe-to-deploy"
 delta = "1.53.3 -> 1.54.1"
 importable = false
 notes = "Reviewed the published changelog and native runtime delta, including scheduler injection locking, blocking-worker shutdown, I/O readiness ticks and shutdown state, file-operation failure recovery, cooperative copying, Notify ordering, semaphore permits, and timer deadline handling. Version 1.54.1 restores runtime handles in timers. This review covers the enabled Linux feature graph, not Emscripten, alternate platform backends, or tokio_unstable features. No new automatic network destination or credential handling."
+
+[[audits.tokio]]
+who = "Nautech Systems <info@nautechsystems.io>"
+criteria = "safe-to-deploy"
+delta = "1.54.1 -> 1.54.2"
+importable = false
+notes = "Reviewed the published runtime panic-handling delta. Join-waker state is cleaned up even when the waker panics, and the current-thread driver is restored on unwind. Dropping a panicking panic payload aborts instead of unwinding through task cleanup. The workspace does not enable the unstable io_uring path."
 
 [[audits.tokio-macros]]
 who = "Nautech Systems <info@nautechsystems.io>"

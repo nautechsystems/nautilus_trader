@@ -689,13 +689,7 @@ impl BinanceSpotWsTradingHandler {
                 Self::decode_cancel_order(request_id, &result_data)
             }
             BinanceSpotWsTradingRequestMeta::CancelReplaceOrder => {
-                let (cancel_response, new_order_response) =
-                    parse::decode_cancel_replace_orders(&result_data)?;
-                Ok(BinanceSpotWsTradingMessage::CancelReplaceAccepted {
-                    request_id,
-                    cancel_response,
-                    new_order_response,
-                })
+                Self::decode_cancel_replace(request_id, &result_data)
             }
             BinanceSpotWsTradingRequestMeta::CancelAllOrders => {
                 let responses = parse::decode_cancel_open_orders(&result_data)?;
@@ -735,6 +729,29 @@ impl BinanceSpotWsTradingHandler {
                 })
             }
         }
+    }
+
+    fn decode_cancel_replace(
+        request_id: String,
+        result_data: &[u8],
+    ) -> Result<BinanceSpotWsTradingMessage, BinanceWsApiError> {
+        let (cancellation, new_order_response) = parse::decode_cancel_replace_orders(result_data)?;
+        Ok(match cancellation {
+            BinanceCancelOpenOrdersResponse::Order(cancel_response) => {
+                BinanceSpotWsTradingMessage::CancelReplaceAccepted {
+                    request_id,
+                    cancel_response,
+                    new_order_response,
+                }
+            }
+            BinanceCancelOpenOrdersResponse::OrderList(cancel_response) => {
+                BinanceSpotWsTradingMessage::CancelReplaceListAccepted {
+                    request_id,
+                    cancel_response,
+                    new_order_response,
+                }
+            }
+        })
     }
 
     /// Parses the `WebSocketResponse` SBE envelope.
@@ -1118,7 +1135,9 @@ mod tests {
     }
 
     #[rstest]
-    fn test_cancel_replace_response_decodes_both_orders() {
+    #[case::single_order(false)]
+    #[case::order_list(true)]
+    fn test_cancel_replace_response_decodes_both_orders(#[case] list: bool) {
         let (_cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
         let (_raw_tx, raw_rx) = tokio::sync::mpsc::unbounded_channel();
         let (out_tx, _out_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -1139,9 +1158,15 @@ mod tests {
             "../../../../test_data/spot/user_data_sbe/mainnet/web_socket_response_2.sbe"
         );
         let (request_id, _, replacement) = handler.parse_envelope(placed).unwrap();
-        let (_, _, cancellation) = handler.parse_envelope(canceled).unwrap();
+
+        let cancellation = if list {
+            parse::tests::create_cancel_order_list_response_buffer()
+        } else {
+            handler.parse_envelope(canceled).unwrap().2
+        };
+
         let expected_new = parse::decode_new_order_full(&replacement).unwrap();
-        let expected_cancel = parse::decode_cancel_order(&cancellation).unwrap();
+        let expected_cancel = parse::decode_cancel_order_or_list(&cancellation).unwrap();
         let mut payload = Vec::new();
 
         for field in [
@@ -1168,14 +1193,26 @@ mod tests {
         );
 
         let decoded = handler.decode_ws_api_response(&response).unwrap();
-
-        let BinanceSpotWsTradingMessage::CancelReplaceAccepted {
-            request_id: actual_id,
-            cancel_response,
-            new_order_response,
-        } = decoded
-        else {
-            panic!("Expected cancel-replace acceptance");
+        let (actual_id, cancel_response, new_order_response) = match decoded {
+            BinanceSpotWsTradingMessage::CancelReplaceAccepted {
+                request_id,
+                cancel_response,
+                new_order_response,
+            } => (
+                request_id,
+                BinanceCancelOpenOrdersResponse::Order(cancel_response),
+                new_order_response,
+            ),
+            BinanceSpotWsTradingMessage::CancelReplaceListAccepted {
+                request_id,
+                cancel_response,
+                new_order_response,
+            } => (
+                request_id,
+                BinanceCancelOpenOrdersResponse::OrderList(cancel_response),
+                new_order_response,
+            ),
+            other => panic!("Expected cancel-replace acceptance, received {other:?}"),
         };
         assert_eq!(actual_id, request_id);
         assert_eq!(cancel_response, expected_cancel);

@@ -348,7 +348,7 @@ jobs:
     # yamllint disable rule:line-length
     services: &python-build-services
       redis:
-        image: ghcr.io/nautechsystems/redis:8.10.2-alpine3.23@sha256:16b124a2d3eacd620d917ead6fd26cbf1f1d7117fa94122398971931cfe2d403
+        image: ghcr.io/nautechsystems/redis:8.10.5-alpine3.23@sha256:2c4ca846a3dba625c0050b7ed19d57617b46eb9bb48305d6ca7db666b59cd06c
         credentials:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
@@ -360,7 +360,7 @@ jobs:
           --health-timeout 5s
           --health-retries 5
       postgres:
-        image: ghcr.io/nautechsystems/postgres:18.6-alpine3.23@sha256:dd504ba15d335bb17f83ed48a75899501be82726126a691f597fb91e1e505373
+        image: ghcr.io/nautechsystems/postgres:18.7-alpine3.23@sha256:e3e4bb0e8e79a27c00ae2e3c9af7893fab214df6d98b145ad8e3623fe060496e
         credentials:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
@@ -580,7 +580,7 @@ jobs:
     # yamllint disable rule:line-length
     services:
       redis:
-        image: ghcr.io/nautechsystems/redis:8.10.2-alpine3.23@sha256:16b124a2d3eacd620d917ead6fd26cbf1f1d7117fa94122398971931cfe2d403
+        image: ghcr.io/nautechsystems/redis:8.10.5-alpine3.23@sha256:2c4ca846a3dba625c0050b7ed19d57617b46eb9bb48305d6ca7db666b59cd06c
         credentials:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
@@ -592,7 +592,7 @@ jobs:
           --health-timeout 5s
           --health-retries 5
       postgres:
-        image: ghcr.io/nautechsystems/postgres:18.6-alpine3.23@sha256:dd504ba15d335bb17f83ed48a75899501be82726126a691f597fb91e1e505373
+        image: ghcr.io/nautechsystems/postgres:18.7-alpine3.23@sha256:e3e4bb0e8e79a27c00ae2e3c9af7893fab214df6d98b145ad8e3623fe060496e
         credentials:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
@@ -1649,13 +1649,10 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Common setup
-        uses: $/.github/actions/common-setup
-        with:
-          python-version: "3.13"
-          build-type: "release"
-          uv-cache-enabled: "false"
-          rust-cache-enabled: "false"
+      - name: Install pinned Rust toolchain
+        run: |
+          toolchain="$(bash scripts/rust-toolchain.sh)"
+          rustup toolchain install "$toolchain" --profile minimal --no-self-update
 
       - name: Check Cargo crate publish plan
         run: bash scripts/ci/publish-cargo-crates.sh --check

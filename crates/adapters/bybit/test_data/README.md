@@ -26,3 +26,15 @@ on 2026-12-05 with an open ETHUSDT linear position and an open ETH option positi
 fixtures come from `GET /v5/position/list` with a symbol filter and clear the pagination cursor.
 The private `position` updates replace their envelope IDs. The REST rows and the option update
 preserve empty `positionIM` and `positionMM` values. The linear update preserves `"0"` for both.
+
+## Unified account transaction log
+
+[`http_get_transaction_log.json`](http_get_transaction_log.json) and
+[`http_get_transaction_log_last_page.json`](http_get_transaction_log_last_page.json) are synthetic,
+shaped as the documented response of `GET /v5/account/transaction-log`, and form two pages, newest
+first. The first page holds a transfer in, a maker trade with a fee rebate and a funding settlement
+received on a short, with a next-page cursor. The last page holds a funding settlement paid on the
+short, a transfer out and the opening transfer in, with an empty cursor. Each entry's `change`
+equals `cashFlow + funding - fee`, each settlement's `funding` equals
+`-abs(size) * tradePrice * feeRate`, and each `cashBalance` is the older balance plus `change`.
+Fields Bybit leaves empty for an entry type stay empty strings.

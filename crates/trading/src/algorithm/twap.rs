@@ -51,6 +51,7 @@ use ustr::Ustr;
 
 use super::{
     ExecutionAlgorithm, ExecutionAlgorithmConfig, ExecutionAlgorithmCore, ExecutionAlgorithmNative,
+    reset_state_if_needed,
 };
 use crate::nautilus_execution_algorithm;
 
@@ -317,8 +318,7 @@ nautilus_execution_algorithm!(TwapAlgorithm, {
     }
 
     fn on_reset(&mut self) -> anyhow::Result<()> {
-        self.unsubscribe_all_strategy_events();
-        ExecutionAlgorithmNative::exec_algorithm_core_mut(self).reset();
+        reset_state_if_needed(self);
         self.scheduled_orders.clear();
         Ok(())
     }
@@ -1155,8 +1155,12 @@ mod tests {
     #[rstest]
     fn test_twap_reset_clears_scheduled_sizes() {
         let mut algo = create_twap_algorithm();
+        let primary_id = ClientOrderId::new("O-001");
+        let strategy_id = StrategyId::from("STRAT-001");
+        let _ = algo.core.spawn_client_order_id(&primary_id);
+        algo.subscribe_to_strategy_events(strategy_id);
         algo.scheduled_orders.insert(
-            ClientOrderId::new("O-001"),
+            primary_id,
             TwapSchedule {
                 remaining_sizes: vec![Quantity::from("1.0")],
                 interval: Duration::from_secs(1),
@@ -1178,6 +1182,8 @@ mod tests {
         DataActor::on_reset(&mut algo).unwrap();
 
         assert!(algo.scheduled_orders.is_empty());
+        assert_eq!(algo.core.spawn_sequence(&primary_id), None);
+        assert!(!algo.core.is_strategy_subscribed(&strategy_id));
     }
 
     #[rstest]

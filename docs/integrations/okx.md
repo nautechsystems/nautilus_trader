@@ -1140,8 +1140,9 @@ The low-level Rust HTTP client exposes the venue request fields directly.
 #### Algo sizing
 
 Spot `STOP_MARKET` and `MARKET_IF_TOUCHED` buys use OKX `conditional` orders with explicit
-`tgtCcy` for `cash`, `cross`, and `isolated`. Stop buys use the stop-loss leg; touched buys use the
-take-profit leg.
+`tgtCcy` for `cash`, `cross`, and `isolated`. On net-mode swaps and futures, reduce-only stop and
+touched orders also use `conditional` unless `chase_params` is set. Stop orders use the stop-loss
+leg and touched orders use the take-profit leg.
 
 | Spot algo order                          | Base quantity                  | Quote quantity                  |
 | ---------------------------------------- | ------------------------------ | ------------------------------- |
@@ -1185,8 +1186,8 @@ The [limits on amendments after restart](#modifying-conditional-orders) also app
 `modify_order` amends pending stop and touched orders through HTTP `amend-algos`.
 
 - **Preserved terms**: Omitted prices and the trigger source stay unchanged.
-- **Full-position exits**: With `close_fraction`, stop orders amend stop-loss terms. Touched orders amend
-  take-profit terms.
+- **OKX `conditional` orders**: Amend stop orders with stop-loss fields and touched orders with
+  take-profit fields.
 - **Confirmation**: The algo stream must confirm changed terms before `OrderUpdated` is emitted.
   An acknowledgment alone does not emit an update.
 

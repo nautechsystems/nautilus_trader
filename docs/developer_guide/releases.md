@@ -285,6 +285,8 @@ Wrong trusted-publishing repositories and checksum or sparse-index mismatches al
   `bash scripts/ci/check-crates-io-trusted-publishing.sh`
 - [ ] Run `make check-features` locally on the final release candidate
 - [ ] Run `make check-docsrs` locally on the final release candidate
+- [ ] For runtime changes that affect live callback scheduling, fan-out, or storage, run the
+  [live callback soak test](testing.md#live-callback-soak-tests)
 - [ ] Ensure all CI checks pass on `develop`
 
 ### Release

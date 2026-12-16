@@ -36,6 +36,7 @@ pub(crate) mod access;
 mod dispatch;
 mod requests;
 mod storage;
+mod warmup_buffer;
 
 #[cfg(test)]
 pub(crate) mod tests;
@@ -51,6 +52,8 @@ pub(crate) use dispatch::{SendChainContext, collect_command_contexts};
 pub(crate) use requests::ResponseScope;
 #[doc(hidden)]
 pub use storage::Payload as CallbackPayload;
+#[cfg(feature = "python")]
+pub(crate) use warmup_buffer::{BarReplay, BarWarmupBuffer};
 
 pub use crate::component::Component;
 

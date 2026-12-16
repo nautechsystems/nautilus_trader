@@ -1437,9 +1437,9 @@ succeed or fail.
 ### Taker fill prices
 
 When a taker trade includes a complete `maker_orders` collection, the adapter combines the
-executions into one taker fill with the original trade ID. It derives the fill price from the
-quantity-weighted average of the executions rather than applying the top-level trade price to
-the whole quantity. The same calculation applies to REST fill reports and user WebSocket fills.
+executions into one taker fill using its [trade ID](#trade-id-derivation). It derives the fill price
+from the quantity-weighted average of the executions. The same calculation applies to REST fill
+reports and user WebSocket fills.
 
 Same-token matches use the maker price directly. For complementary outcomes in the same binary
 market, a maker price `p` corresponds to a taker price of `1 - p`: BUY No can match BUY Yes through
@@ -1579,24 +1579,25 @@ while disconnected, so after a reconnect the adapter reads from REST:
   `FAILED` voids it. Reports touching these trades fail until the read returns.
 - **Trades matched while disconnected**: the adapter reads each open order it submitted or restored from the
   cache, and each order whose submit was in flight and succeeds after the reconnect. It reads the order and
-  the account's trades in its market. It applies each unseen trade exactly once with the REST values. It
-  leaves the order status to the WebSocket and reconciliation. Orders adopted from the venue are not read.
-  Their fills arrive through reconciliation.
+  the account's trades in its market. It applies each unseen trade exactly once with the REST values.
+  The WebSocket and reconciliation drive order status. Fills on orders adopted from the venue
+  arrive through reconciliation.
 
 The adapter reads at most 10 orders per resolution pass, retrying each with backoff capped at 30
 seconds. Reports touching an order fail until none of its trades is provisional and confirmed trades
 cover the venue's matched quantity. Reading stops after 10 minutes without that evidence, which also
 lifts the report gate.
 
-On connect, the adapter rebuilds applied fills and voids from the cached order events, so a replayed
-trade does not produce a second fill. Those rebuilt fills are not read again.
+On connect, the adapter reconstructs applied fills and voids from cached order events. The restored
+application state lets the adapter recognize a replayed fill and prevent a duplicate.
 
 #### Unbound fills
 
-Maker fills reconstructed from reconciliation reports can lack the original venue trade ID: their
-composite leg IDs are not reversible. The adapter retains their observed application state as unbound
-legs until a validated user WebSocket trade update or targeted terminal REST result matches the leg IDs.
-A missing venue trade ID alone does not fault or disconnect the client.
+Maker fills and NEX taker fills reconstructed from reports can carry only
+[composite leg IDs](#trade-id-derivation). An accepted NEX taker fill report supplies the venue
+trade ID for its leg, including a matching fill restored from cache. Otherwise, the adapter keeps
+an applied fill unbound until a validated user WebSocket trade update or targeted terminal REST
+result matches its leg ID. A missing venue trade ID alone does not fault or disconnect the client.
 
 Retaining an unbound leg does not establish venue settlement or authorize another fill or void. The
 normal settlement and fault rules apply when venue evidence arrives.
@@ -1647,14 +1648,19 @@ count toward this limit.
 
 ### Trade ID derivation
 
-Polymarket does not publish a trade ID on `last_trade_price` market-data events.
-The adapter derives a deterministic `TradeId` from the asset ID, side, price,
-size, and timestamp via the Rust `determine_trade_id` function using FNV-1a.
+Public `last_trade_price` events carry no venue trade ID. The adapter hashes the asset ID, side,
+price, size, and venue timestamp, then appends a zero-based occurrence number for that hash.
+For a repeated hash, the same data client assigns suffixes `-0`, `-1`, and so on, including when
+the venue resends a message. Each data client keeps one counter per observed hash across WebSocket
+reconnects and clears them when it disconnects. Gateways that observe the same occurrences for a
+hash assign the same IDs. Playing back stored ticks preserves their assigned IDs.
 
 Execution fills use the same IDs in REST reconciliation and the user WebSocket, so fills deduplicate
 across sources and replays:
 
-- **Taker fills**: Use the venue's trade `id`.
+- **Taker fills**: A NEX trade ID with 64 hex digits and a `0x` prefix uses a composite of the
+  trade ID and the taker venue order ID. Other venue trade IDs must fit within 36 characters and
+  keep their original value.
 - **Maker fills**: Combine the venue trade ID with the maker venue order ID, because one trade can
   fill several of the user's resting orders.
 
@@ -2195,12 +2201,9 @@ Duplicate delivery, failed settlement, and delayed REST snapshots require differ
 
 #### Duplicate fills
 
-The adapter tracks each venue trade ID and emits each of the account's fills at most once, so a
-replayed trade message does not emit again. Individual execution fills use the venue trade ID for
-takers and a composite of trade ID and maker order ID for makers. REST and WebSocket use the same
-fill identifiers, so replaying the same fill does not add its quantity again. See [trade ID
-derivation](#trade-id-derivation) and [fill recovery and
-deduplication](#fill-recovery-and-deduplication).
+The adapter tracks each venue trade ID and emits each fill at most once. REST and WebSocket use
+the same [fill identifiers](#trade-id-derivation), so replaying a fill does not add its quantity again.
+See [fill recovery and deduplication](#fill-recovery-and-deduplication).
 
 #### Failed settlement
 
@@ -2584,18 +2587,20 @@ snapshots and `price_change` entries can carry a publisher UUID `epoch` and an i
 Mirrored outcomes share the market counter. The adapter tracks a separate cursor for each asset.
 
 - An accepted sequenced snapshot sets the cursor. After a cached, unsequenced subscription snapshot,
-  the adapter adopts the first sequenced update. If the adapter already knows the publisher, a
-  change of epoch still requires recovery.
+  the adapter drops sequenced updates older than that snapshot before it adopts a cursor. The first
+  accepted sequenced update sets the cursor. If the adapter already knows the publisher, a change
+  of epoch still requires recovery.
 - The book path drops updates at or below the cursor and snapshots with a lower `seq` in the same epoch.
 - The adapter tracks superseded publisher epochs for each asset until reconnect or unsubscribe.
   It drops individual updates and snapshots from those publishers. Cached snapshots and tick
   reseeds retain the publisher history. A publisher change clears the superseded publisher's
   recovery evidence and retains the publication, tick, and unknown-publisher timestamp bounds.
 - A gap, an `epoch` change on an incremental update, or a missing `seq` on a frame with an `epoch`
-  gates the affected book. A new sequenced update older than the timestamp mark also gates the
-  book, including when it is the first update after a cached snapshot. After cursor adoption,
-  an unsequenced update requires recovery. If a new level fails validation or application, the
-  adapter gates the book before publishing any part of that batch.
+  gates the affected book. A sequenced update older than the timestamp mark also gates the book
+  unless the accepted unsequenced snapshot already covers it. This can include the first update
+  after a cached snapshot when newer recovery evidence sets the timestamp mark. After cursor
+  adoption, an unsequenced update requires recovery. If a new level fails validation or application,
+  the adapter gates the book before publishing any part of that batch.
 - After a sequenced update is withheld, a snapshot can establish freshness with a newer timestamp,
   a sequence that covers the withheld position in its epoch, or a verified hash that matches the
   withheld update. The last published book and any CLOB tick confirmation still bound the timestamp.

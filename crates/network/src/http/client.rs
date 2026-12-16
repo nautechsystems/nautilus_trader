@@ -289,8 +289,8 @@ impl HttpClient {
     ///
     /// # Errors
     ///
-    /// Returns an error if the timeout exceeds the monotonic clock range, the request cannot be sent,
-    /// or it times out.
+    /// Returns an error if a rate-limit key repeats beyond its burst capacity, the timeout exceeds
+    /// the monotonic clock range, the request cannot be sent, or it times out.
     ///
     /// # Examples
     ///
@@ -320,7 +320,8 @@ impl HttpClient {
     ///
     /// # Errors
     ///
-    /// Returns an error if unable to send the request or if it times out.
+    /// Returns an error if a rate-limit key repeats beyond its burst capacity, the request cannot
+    /// be sent, or it times out.
     #[expect(clippy::too_many_arguments)]
     pub async fn request_with_secret_body(
         &self,
@@ -333,7 +334,7 @@ impl HttpClient {
         keys: Option<Vec<String>>,
     ) -> Result<HttpResponse, HttpClientError> {
         let keys = keys.map(into_ustr_vec);
-        self.await_rate_limits(keys.as_deref()).await;
+        self.await_rate_limits(keys.as_deref()).await?;
 
         self.client
             .send_request_with_secret_body(method, url, params, headers, body, timeout_secs)
@@ -347,7 +348,8 @@ impl HttpClient {
     ///
     /// # Errors
     ///
-    /// Returns an error if unable to send request or times out.
+    /// Returns an error if a rate-limit key repeats beyond its burst capacity, the request cannot
+    /// be sent, or it times out.
     #[expect(clippy::too_many_arguments)]
     pub async fn request_with_params<P: serde::Serialize>(
         &self,
@@ -360,7 +362,7 @@ impl HttpClient {
         keys: Option<Vec<String>>,
     ) -> Result<HttpResponse, HttpClientError> {
         let keys = keys.map(into_ustr_vec);
-        self.await_rate_limits(keys.as_deref()).await;
+        self.await_rate_limits(keys.as_deref()).await?;
 
         self.client
             .send_request_with_query(method, url, params, headers, body, timeout_secs)
@@ -458,7 +460,8 @@ impl HttpClient {
     ///
     /// # Errors
     ///
-    /// Returns an error if unable to send the request or the request times out.
+    /// Returns an error if a rate-limit key repeats beyond its burst capacity, the request cannot
+    /// be sent, or it times out.
     #[expect(clippy::too_many_arguments)]
     pub async fn request_with_ustr_keys(
         &self,
@@ -470,7 +473,7 @@ impl HttpClient {
         timeout_secs: Option<u64>,
         keys: Option<Vec<Ustr>>,
     ) -> Result<HttpResponse, HttpClientError> {
-        self.await_rate_limits(keys.as_deref()).await;
+        self.await_rate_limits(keys.as_deref()).await?;
 
         self.client
             .send_request(method, url, params, headers, body, timeout_secs)
@@ -483,15 +486,23 @@ impl HttpClient {
     /// Dropping a pending future consumes no quota. Callers must bound the wait when needed.
     /// The next request must omit rate-limit keys to avoid consuming quota twice.
     /// Passing no keys acquires no quota.
-    pub async fn await_rate_limits(&self, keys: Option<&[Ustr]>) {
-        RateLimiter::await_limiters_ready(&self.rate_limiters, keys).await;
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a rate-limit key repeats beyond its burst capacity in any configured
+    /// limiter.
+    pub async fn await_rate_limits(&self, keys: Option<&[Ustr]>) -> Result<(), HttpClientError> {
+        RateLimiter::await_limiters_ready(&self.rate_limiters, keys)
+            .await
+            .map_err(|e| HttpClientError::Error(e.to_string()))
     }
 
     /// Sends an HTTP GET request.
     ///
     /// # Errors
     ///
-    /// Returns an error if unable to send request or times out.
+    /// Returns an error if a rate-limit key repeats beyond its burst capacity, the request cannot
+    /// be sent, or it times out.
     pub async fn get(
         &self,
         url: String,
@@ -508,7 +519,8 @@ impl HttpClient {
     ///
     /// # Errors
     ///
-    /// Returns an error if unable to send request or times out.
+    /// Returns an error if a rate-limit key repeats beyond its burst capacity, the request cannot
+    /// be sent, or it times out.
     pub async fn post(
         &self,
         url: String,
@@ -526,7 +538,8 @@ impl HttpClient {
     ///
     /// # Errors
     ///
-    /// Returns an error if unable to send request or times out.
+    /// Returns an error if a rate-limit key repeats beyond its burst capacity, the request cannot
+    /// be sent, or it times out.
     pub async fn patch(
         &self,
         url: String,
@@ -552,7 +565,8 @@ impl HttpClient {
     ///
     /// # Errors
     ///
-    /// Returns an error if unable to send request or times out.
+    /// Returns an error if a rate-limit key repeats beyond its burst capacity, the request cannot
+    /// be sent, or it times out.
     pub async fn delete(
         &self,
         url: String,
@@ -2913,13 +2927,14 @@ mod tests {
 mod rate_limit_tests {
     use std::{num::NonZeroU32, sync::Arc, time::Duration};
 
+    use futures_util::FutureExt;
     #[cfg(all(feature = "simulation", madsim))]
     use madsim::task as test_task;
     #[cfg(not(all(feature = "simulation", madsim)))]
     use tokio::task as test_task;
     use ustr::Ustr;
 
-    use super::HttpClient;
+    use super::{HttpClient, HttpClientError, Method};
     use crate::ratelimiter::{RateLimiter, quota::Quota};
 
     #[tokio::test]
@@ -2943,10 +2958,35 @@ mod rate_limit_tests {
 
         client
             .await_rate_limits(Some(&[request_key, order_key]))
-            .await;
+            .await
+            .unwrap();
 
         assert!(request_limiter.check_key(&request_key).is_err());
         assert!(order_limiter.check_key(&order_key).is_err());
+    }
+
+    #[cfg_attr(not(all(feature = "simulation", madsim)), tokio::test)]
+    #[cfg_attr(all(feature = "simulation", madsim), madsim::test)]
+    async fn test_http_request_rejects_weight_above_burst_before_transport() {
+        let key = Ustr::from("requests");
+        let quota = Quota::with_period(Duration::from_secs(1)).unwrap();
+        let client = HttpClient::builder().default_quota(quota).build().unwrap();
+        let error = client
+            .request_with_ustr_keys(
+                Method::GET,
+                "invalid URL".to_string(),
+                None,
+                None,
+                None,
+                None,
+                Some(vec![key; 2]),
+            )
+            .now_or_never()
+            .expect("admission should complete on the first poll")
+            .unwrap_err();
+
+        assert!(matches!(error, HttpClientError::Error(message)
+            if message == "Rate limit reservation weight 2 exceeds burst capacity 1"));
     }
 
     #[cfg_attr(
@@ -2970,7 +3010,9 @@ mod rate_limit_tests {
             None,
             vec![(
                 order_key,
-                Quota::with_period(Duration::from_secs(10)).unwrap(),
+                Quota::with_period(Duration::from_secs(10))
+                    .unwrap()
+                    .allow_burst(NonZeroU32::new(2).unwrap()),
             )],
         ));
         order_limiter.check_key(&order_key).unwrap();
@@ -2985,8 +3027,9 @@ mod rate_limit_tests {
 
         let request = test_task::spawn(async move {
             client
-                .await_rate_limits(Some(&[global_key, order_key]))
-                .await;
+                .await_rate_limits(Some(&[global_key, order_key, order_key]))
+                .await
+                .unwrap();
         });
 
         test_task::yield_now().await;

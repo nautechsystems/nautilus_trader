@@ -72,8 +72,9 @@ use super::{
         BybitSubApiKeyInfo, BybitSubApiKeysResponse, BybitSubMember, BybitSubMembersPagedResponse,
         BybitSubMembersResponse, BybitSwitchModeResponse, BybitTickerData, BybitTickerOption,
         BybitTickersOptionResponse, BybitTradeHistoryResponse, BybitTradesResponse,
-        BybitUpdateMasterApiResponse, BybitUpdateSubApiResponse, BybitWalletBalanceResponse,
-        BybitWithdrawResponse, BybitWithdrawalRecord, BybitWithdrawalRecordsResponse,
+        BybitTransactionLog, BybitTransactionLogResponse, BybitUpdateMasterApiResponse,
+        BybitUpdateSubApiResponse, BybitWalletBalanceResponse, BybitWithdrawResponse,
+        BybitWithdrawalRecord, BybitWithdrawalRecordsResponse,
     },
     query::{
         BybitAmendOrderParamsBuilder, BybitBatchAmendOrderEntryBuilder,
@@ -88,8 +89,8 @@ use super::{
         BybitSetLeverageParamsBuilder, BybitSetMarginModeParamsBuilder, BybitSetTradingStopParams,
         BybitSubApiKeysParams, BybitSubMembersPageParams, BybitSwitchModeParamsBuilder,
         BybitTickersParams, BybitTradeHistoryParams, BybitTradesParams, BybitTradesParamsBuilder,
-        BybitUpdateMasterApiParams, BybitUpdateSubApiParams, BybitWalletBalanceParams,
-        BybitWithdrawParams, BybitWithdrawalRecordsParams,
+        BybitTransactionLogParams, BybitUpdateMasterApiParams, BybitUpdateSubApiParams,
+        BybitWalletBalanceParams, BybitWithdrawParams, BybitWithdrawalRecordsParams,
     },
     reconciliation::{ReportRead, instrument_in_scope, millis_in_window},
 };
@@ -161,6 +162,17 @@ struct CursorWalk {
 }
 
 impl CursorWalk {
+    /// Starts a walk at a caller-supplied cursor, so a first page that returns that cursor again
+    /// is rejected as not advancing instead of being fetched twice.
+    fn starting_at(cursor: Option<&str>) -> Self {
+        let mut walk = Self::default();
+        if let Some(cursor) = cursor.filter(|cursor| !cursor.is_empty()) {
+            walk.followed.insert(cursor.to_string());
+            walk.last = Some(cursor.to_string());
+        }
+        walk
+    }
+
     /// Returns the cursor to follow next, or `None` when the walk is complete.
     ///
     /// # Errors
@@ -1929,6 +1941,68 @@ impl BybitRawHttpClient {
         }
 
         Ok(records)
+    }
+
+    /// Fetches one page of the unified account transaction log.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if:
+    /// - Credentials are missing.
+    /// - The request fails.
+    /// - The response cannot be parsed.
+    ///
+    /// # References
+    ///
+    /// - <https://bybit-exchange.github.io/docs/v5/account/transaction-log>
+    pub async fn get_transaction_log(
+        &self,
+        params: &BybitTransactionLogParams,
+    ) -> Result<BybitTransactionLogResponse, BybitHttpError> {
+        self.send_request(
+            Method::GET,
+            "/v5/account/transaction-log",
+            Some(params),
+            None,
+            true,
+        )
+        .await
+    }
+
+    /// Fetches every page of the transaction log matching `params` and returns the flattened
+    /// entries in the order Bybit returns them. Walks the cursor until Bybit signals end-of-pages.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if any page request fails, the response cannot be parsed, or the cursor
+    /// stops advancing or repeats. A cursor in `params` is the starting page, so a response that
+    /// returns it again counts as not advancing.
+    pub async fn fetch_all_transaction_log(
+        &self,
+        params: &BybitTransactionLogParams,
+    ) -> Result<Vec<BybitTransactionLog>, BybitHttpError> {
+        let mut params = params.clone();
+        let mut entries = Vec::new();
+        let mut cursor_walk = CursorWalk::starting_at(params.cursor.as_deref());
+
+        loop {
+            let mut page = self.get_transaction_log(&params).await?;
+            entries.append(&mut page.result.list);
+
+            let next = cursor_walk
+                .advance(
+                    "/v5/account/transaction-log",
+                    page.result.next_page_cursor.take(),
+                )
+                .map_err(|e| BybitHttpError::ValidationError(e.to_string()))?;
+
+            match next {
+                Some(c) => params.cursor = Some(c),
+                None => break,
+            }
+        }
+
+        Ok(entries)
     }
 
     /// Fetches tickers for market data.
@@ -4584,6 +4658,31 @@ impl BybitHttpClient {
 
         let response = self.inner.get_fee_rate(&params).await?;
         Ok(response.result.list)
+    }
+
+    /// Requests every entry of the unified account transaction log matching `params`, across all
+    /// pages.
+    ///
+    /// The log records wallet movements that fills do not carry, such as funding settlements and
+    /// transfers. Times are UNIX milliseconds. Without a start and end Bybit returns the last 24
+    /// hours; with one of them, the 24 hours from the start or up to the end; with both, the window
+    /// must not exceed 7 days. The limit is the page size (1 to 50), and every page is fetched.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if:
+    /// - The request fails.
+    /// - Parsing fails.
+    /// - The pagination cursor stops advancing or repeats.
+    ///
+    /// # References
+    ///
+    /// <https://bybit-exchange.github.io/docs/v5/account/transaction-log>
+    pub async fn request_transaction_log(
+        &self,
+        params: &BybitTransactionLogParams,
+    ) -> anyhow::Result<Vec<BybitTransactionLog>> {
+        Ok(self.inner.fetch_all_transaction_log(params).await?)
     }
 
     /// Requests the current account state for the specified account type.

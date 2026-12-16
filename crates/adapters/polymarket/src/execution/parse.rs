@@ -18,7 +18,7 @@
 use anyhow::Context;
 use jiff::Timestamp;
 use nautilus_core::{
-    UUID4, UnixNanos,
+    STACKSTR_CAPACITY, UUID4, UnixNanos,
     datetime::{NANOSECONDS_IN_MILLISECOND, NANOSECONDS_IN_SECOND},
 };
 use nautilus_model::{
@@ -45,6 +45,9 @@ use crate::{
     },
     http::models::{ClobBookLevel, PolymarketOpenOrder, PolymarketTradeReport},
 };
+
+const COMPOSITE_ORDER_SUFFIX_LEN: usize = 8;
+const COMPOSITE_TRADE_PREFIX_LEN: usize = STACKSTR_CAPACITY - COMPOSITE_ORDER_SUFFIX_LEN - 1;
 
 /// Converts a [`PolymarketLiquiditySide`] to a Nautilus [`LiquiditySide`].
 pub const fn parse_liquidity_side(side: PolymarketLiquiditySide) -> LiquiditySide {
@@ -109,14 +112,51 @@ pub fn make_composite_trade_id(trade_id: &str, venue_order_id: &str) -> TradeId 
 }
 
 pub(super) fn composite_trade_id_value(trade_id: &str, venue_order_id: &str) -> String {
-    let prefix_len = trade_id.len().min(27);
-    let suffix_len = venue_order_id.len().min(8);
+    let prefix_len = trade_id.len().min(COMPOSITE_TRADE_PREFIX_LEN);
+    let suffix_len = venue_order_id.len().min(COMPOSITE_ORDER_SUFFIX_LEN);
     let suffix_start = venue_order_id.len().saturating_sub(suffix_len);
     format!(
         "{}-{}",
         &trade_id[..prefix_len],
         &venue_order_id[suffix_start..]
     )
+}
+
+pub(super) fn checked_taker_trade_id(
+    trade_id: &str,
+    venue_order_id: VenueOrderId,
+) -> anyhow::Result<TradeId> {
+    if let Some(hex) = trade_id.strip_prefix("0x")
+        && hex.len() == 64
+        && hex.bytes().all(|byte| byte.is_ascii_hexdigit())
+    {
+        let order_id = venue_order_id.as_str();
+        // The discarded order ID prefix can contain a NUL byte
+        anyhow::ensure!(
+            !order_id.as_bytes().contains(&0),
+            "taker order ID contains an interior NUL byte",
+        );
+        return Ok(TradeId::new_checked(composite_trade_id_value(
+            trade_id, order_id,
+        ))?);
+    }
+
+    Ok(TradeId::new_checked(trade_id)?)
+}
+
+pub(super) fn is_composite_taker_trade_id(trade_id: TradeId) -> bool {
+    let Some((prefix, suffix)) = trade_id
+        .as_str()
+        .split_at_checked(COMPOSITE_TRADE_PREFIX_LEN)
+    else {
+        return false;
+    };
+
+    suffix.len() > 1
+        && suffix.starts_with('-')
+        && prefix
+            .strip_prefix("0x")
+            .is_some_and(|hex| hex.bytes().all(|byte| byte.is_ascii_hexdigit()))
 }
 
 /// Parses a [`PolymarketOpenOrder`] into an [`OrderStatusReport`].
@@ -223,22 +263,17 @@ pub(crate) fn parse_expiration_nanos(value: &str) -> Option<u64> {
     secs.checked_mul(NANOSECONDS_IN_SECOND)
 }
 
-// panics-doc-ok (transitive via validating identifier constructors)
 /// Parses a [`PolymarketTradeReport`] into a [`FillReport`].
 ///
-/// Produces one fill report for the overall trade. The `trade_id` is
-/// derived from the Polymarket trade ID. Commission is computed from the
+/// Produces one fill report for the overall trade. A 32-byte `0x`-prefixed hex venue trade ID
+/// uses a composite of the trade and taker order IDs. Commission is computed from the
 /// instrument's effective taker fee rate, fee exponent, and fill notional.
 ///
 /// # Errors
 ///
-/// Returns an error if the price or quantity cannot be represented by its domain type,
-/// fee inputs are invalid, fee arithmetic overflows, or commission cannot be represented
-/// as [`Money`].
-///
-/// # Panics
-///
-/// Panics if the trade identifiers are invalid.
+/// Returns an error if an identifier is invalid, the price or quantity cannot be represented
+/// by its domain type, fee inputs are invalid, fee arithmetic overflows, or commission cannot
+/// be represented as [`Money`].
 #[expect(clippy::too_many_arguments)]
 pub fn parse_fill_report(
     trade: &PolymarketTradeReport,
@@ -252,14 +287,16 @@ pub fn parse_fill_report(
     fee_exponent: Decimal,
     ts_init: UnixNanos,
 ) -> anyhow::Result<FillReport> {
+    let venue_order_id = VenueOrderId::new_checked(trade.taker_order_id.as_str())?;
+    let trade_id = checked_taker_trade_id(trade.id.as_str(), venue_order_id)?;
     parse_validated_fill_report(
         trade,
         TakerFillParseContext {
             instrument_id,
             account_id,
             client_order_id,
-            venue_order_id: VenueOrderId::from(trade.taker_order_id.as_str()),
-            trade_id: TradeId::from(trade.id.as_str()),
+            venue_order_id,
+            trade_id,
             price_precision,
             size_precision,
             currency,
@@ -2234,11 +2271,17 @@ mod tests {
     }
 
     #[rstest]
-    fn test_parse_fill_report_from_fixture() {
+    #[case::legacy("trade-0xabcdef1234", "trade-0xabcdef1234")]
+    #[case::nex(
+        "0x18f111d20c52b5175062b50475d9668371bbc5f6572e656d2be3ccb8d09ecd10",
+        "0x18f111d20c52b5175062b5047-abcdef12"
+    )]
+    fn test_parse_fill_report_from_fixture(#[case] trade_id: &str, #[case] expected: &str) {
         let path = "test_data/http_trade_report.json";
         let content = std::fs::read_to_string(path).expect("Failed to read test data");
-        let trade: PolymarketTradeReport =
+        let mut trade: PolymarketTradeReport =
             serde_json::from_str(&content).expect("Failed to parse test data");
+        trade.id = trade_id.to_string();
 
         let instrument_id = InstrumentId::from("TEST-TOKEN.POLYMARKET");
         let account_id = AccountId::from("POLYMARKET-001");
@@ -2260,6 +2303,7 @@ mod tests {
 
         assert_eq!(report.account_id, account_id);
         assert_eq!(report.instrument_id, instrument_id);
+        assert_eq!(report.trade_id, TradeId::from(expected));
         assert_eq!(report.order_side, OrderSide::Buy);
         assert_eq!(report.liquidity_side, LiquiditySide::Taker);
         assert_eq!(report.commission.as_decimal(), dec!(0.0));
@@ -2450,6 +2494,19 @@ mod tests {
         let venue_order_id = "b".repeat(20);
         let result = make_composite_trade_id(&trade_id, &venue_order_id);
         assert!(result.as_str().len() <= 36);
+    }
+
+    #[rstest]
+    fn test_checked_taker_trade_id_rejects_nul_outside_composite_suffix() {
+        let trade_id = "0x18f111d20c52b5175062b50475d9668371bbc5f6572e656d2be3ccb8d09ecd10";
+        let venue_order_id = VenueOrderId::from("taker\0abcdef12");
+
+        let error = checked_taker_trade_id(trade_id, venue_order_id).unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            "taker order ID contains an interior NUL byte"
+        );
     }
 
     #[rstest]

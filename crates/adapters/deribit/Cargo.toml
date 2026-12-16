@@ -22,7 +22,11 @@ crate-type = ["rlib"]
 [features]
 default = ["high-precision"]
 arrow = ["dep:arrow", "nautilus-serialization"]
-examples = ["nautilus-live/node", "nautilus-network/transport-sockudo"]
+examples = [
+  "nautilus-live/node",
+  "nautilus-network/transport-sockudo",
+  "nautilus-trading/examples",
+]
 extension-module = [
   "nautilus-common/extension-module",
   "nautilus-core/extension-module",
@@ -140,6 +144,13 @@ test = false
 [[example]]
 name = "deribit-data-tester"
 path = "examples/node_data_tester.rs"
+required-features = ["examples"]
+doc = false
+
+# Run with `cargo run -p nautilus-deribit --example deribit-delta-neutral --features examples`
+[[example]]
+name = "deribit-delta-neutral"
+path = "examples/node_delta_neutral.rs"
 required-features = ["examples"]
 doc = false
 

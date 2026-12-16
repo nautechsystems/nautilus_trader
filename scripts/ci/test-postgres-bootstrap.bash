@@ -24,8 +24,8 @@ cleanup() {
 
 if command -v docker > /dev/null 2>&1; then
   trap cleanup EXIT
-  postgres_image="public.ecr.aws/docker/library/postgres:18.6-alpine3.23@sha256:"
-  postgres_image+="dec395d8c09c45609d6deb5c2388a07882d64fa59b1d98c1895792e085f57888"
+  postgres_image="public.ecr.aws/docker/library/postgres:18.7-alpine3.23@sha256:"
+  postgres_image+="339a86bf416979bb4d3d2e30a1f9e096e7302564faff4151b804cf53463059d5"
   if ! docker image inspect "$postgres_image" > /dev/null 2>&1; then
     bash scripts/ci/docker-pull-retry.sh "$postgres_image" 3
   fi

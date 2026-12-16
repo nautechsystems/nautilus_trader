@@ -1218,7 +1218,9 @@ the entry alone and holds the TP/SL children locally until the entry's first fil
 
 - **Before the first fill**: The children stay `INITIALIZED` and have no venue order, so venue
   open orders and status reports do not include them.
-- **First entry fill**: The adapter submits the children in one batch.
+- **First entry fill**: The adapter submits the children in one batch. If the entry's terminal
+  order update confirms a fill, the adapter submits the children when the entry closes, even if
+  the fill report arrives later.
 - **Entry closed without a fill**: A canceled, rejected, or expired entry emits `OrderCanceled`
   for each held child.
 - **Cancel of a held child**: The adapter emits `OrderCanceled` without a venue request.
@@ -1323,9 +1325,13 @@ The adapter preserves this venue rejection as `OrderRejected`. It does not synth
 cancels only the unfilled remainder.
 
 For tracked orders, a terminal rejection after a partial fill closes the unfilled remainder
-with `OrderCanceled`. If the status reports fills that have not arrived, the adapter waits
-for those fills before closing the order. Unique fills received after closure still reconcile
-with their venue quantities and commissions.
+with `OrderCanceled`. If a cancellation or rejection reports fills that have not arrived, the
+adapter waits five seconds for those fills before closing the order. It processes WebSocket
+updates already queued at the deadline before closing the order. The wait extends while the
+WebSocket is disconnected and while reconnect recovery replays missed fills.
+If the follow-up order history request fails, the adapter still tries to recover fills for
+orders waiting to close. The timeout can close the order if recovery returns an error.
+Unique fills received after closure still reconcile with their venue quantities and commissions.
 :::
 
 ### Execution instructions

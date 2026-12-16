@@ -23,7 +23,7 @@ use ahash::AHashMap;
 use nautilus_common::{cache::Cache, clock::Clock, messages::execution::SubmitOrder};
 use nautilus_core::UUID4;
 use nautilus_model::{
-    enums::{ContingencyType, OrderStatus},
+    enums::{ContingencyType, OmsType, OrderStatus},
     events::{
         OrderCanceled, OrderEvent, OrderEventAny, OrderExpired, OrderFilled, OrderRejected,
         OrderUpdated,
@@ -31,10 +31,13 @@ use nautilus_model::{
     identifiers::{ClientId, ClientOrderId, PositionId},
     instruments::Instrument,
     orders::{Order, OrderAny},
+    position::Position,
     types::Quantity,
 };
+use ustr::Ustr;
 
 use super::OrderManagerAction;
+use crate::reconciliation::SNAPSHOT_COVERING_FILL_ID;
 
 struct OuoResize {
     requested: Quantity,
@@ -372,6 +375,7 @@ impl OrderManager {
                 }
 
                 let position_id = filled.position_id.or(cached_position_id);
+                let sizing_position_id = position_id.or_else(|| self.snapshot_position_id(&order));
                 let client_id = self
                     .cache
                     .borrow()
@@ -417,6 +421,19 @@ impl OrderManager {
                         continue;
                     }
 
+                    // An EXTERNAL correction can size a strategy's child without owning it
+                    let position_id = position_id.or_else(|| {
+                        sizing_position_id.filter(|id| {
+                            self.cache
+                                .borrow()
+                                .position_ref(id)
+                                .is_some_and(|position| {
+                                    position.strategy_id == child_order.strategy_id()
+                                        && position.instrument_id == child_order.instrument_id()
+                                })
+                        })
+                    });
+
                     if self.active_local && child_order.position_id().is_none() {
                         child_order.set_position_id(position_id);
                     }
@@ -425,7 +442,7 @@ impl OrderManager {
                         &order,
                         &child_order,
                         parent_filled_qty,
-                        position_id,
+                        sizing_position_id,
                     ) else {
                         continue;
                     };
@@ -814,6 +831,80 @@ impl OrderManager {
                         .find_map(|spawn_order| spawn_order.position_id())
                 })
             })
+            .or_else(|| self.snapshot_position_id(order))
+    }
+
+    fn has_snapshot_fill(parent: &OrderAny) -> bool {
+        let key = Ustr::from(SNAPSHOT_COVERING_FILL_ID);
+        parent.events_ref().iter().any(|event| {
+            matches!(event, OrderEventAny::Filled(fill)
+                if fill.position_id.is_none() && fill.info.as_ref().is_some_and(|info| info.contains_key(&key)))
+        })
+    }
+
+    pub(crate) fn snapshot_position_id(&self, parent: &OrderAny) -> Option<PositionId> {
+        if !Self::has_snapshot_fill(parent) {
+            return None;
+        }
+
+        let cache = self.cache.borrow();
+        cache
+            .positions_open_refs(
+                None,
+                Some(&parent.instrument_id()),
+                None,
+                parent.account_id().as_ref(),
+                None,
+            )
+            .iter()
+            .find(|position| {
+                cache.oms_type(&position.id) == Some(OmsType::Netting)
+                    && Self::parent_matches_position(position, parent)
+            })
+            .map(|position| position.id)
+    }
+
+    pub(crate) fn parent_matches_position(position: &Position, parent: &OrderAny) -> bool {
+        let parent_id = parent.client_order_id();
+
+        if parent.position_id().is_some()
+            && position
+                .events
+                .iter()
+                .any(|fill| fill.client_order_id == parent_id)
+        {
+            return true;
+        }
+
+        let key = Ustr::from(SNAPSHOT_COVERING_FILL_ID);
+        let active_trades = parent.trade_ids();
+        let mut has_coverage_record = false;
+        let mut has_legacy_fill = false;
+
+        for event in parent.events_ref() {
+            if let OrderEventAny::Filled(fill) = event
+                && fill.reconciliation
+                && fill.position_id.is_none_or(|id| id == position.id)
+                && fill.account_id == position.account_id
+                && fill.instrument_id == position.instrument_id
+                && active_trades.contains(&&fill.trade_id)
+            {
+                if let Some(covering_id) = fill.info.as_ref().and_then(|info| info.get(&key)) {
+                    has_coverage_record = true;
+
+                    if position.events.iter().any(|position_fill| {
+                        position_fill.event_id.as_str() == covering_id.as_str()
+                    }) {
+                        return true;
+                    }
+                } else if fill.position_id.is_some() {
+                    has_legacy_fill = true;
+                }
+            }
+        }
+
+        // Older projected fills carry no cover ID, so preserve recovery for an open position
+        !has_coverage_record && has_legacy_fill
     }
 
     fn position_adjusted_oto_quantity(
@@ -824,6 +915,10 @@ impl OrderManager {
         position_id: Option<PositionId>,
     ) -> Option<Quantity> {
         let Some(position_id) = position_id else {
+            if child_order.is_reduce_only() && Self::has_snapshot_fill(parent_order) {
+                return Some(Quantity::zero(filled_qty.precision));
+            }
+
             return Some(filled_qty);
         };
 

@@ -65,11 +65,12 @@ For task-oriented data recipes, see the [how-to guides](../how_to/):
 
 ## Options
 
-| Tutorial                                                                | Description                                    | Language | Data requirement |
-| :---------------------------------------------------------------------- | :--------------------------------------------- | :------- | :--------------- |
-| [Options Data and Greeks (Bybit)](options_data_bybit)                   | Stream Greeks and option chain snapshots.      | Rust     | Live API         |
-| [Delta-Neutral Options Strategy (Bybit)](delta_neutral_options_bybit)   | Short strangle with perpetual delta hedging.   | Rust     | Live API         |
-| [Delta-Neutral Options Strategy (Derive)](delta_neutral_options_derive) | Derive ETH strangle hedger with premium entry. | Rust     | Live API         |
+| Tutorial                                                                | Description                                     | Language | Data requirement |
+| :---------------------------------------------------------------------- | :---------------------------------------------- | :------- | :--------------- |
+| [Options Data and Greeks (Bybit)](options_data_bybit)                   | Stream Greeks and option chain snapshots.       | Rust     | Live API         |
+| [Delta-Neutral Options Strategy](delta_neutral_options)                 | Select options and test a hedge on four venues. | Rust     | Testnet or demo  |
+| [Delta-Neutral Options Strategy (Bybit)](delta_neutral_options_bybit)   | Price BTC options in implied volatility.        | Rust     | Public testnet   |
+| [Delta-Neutral Options Strategy (Derive)](delta_neutral_options_derive) | Price ETH options in USDC with sparse quotes.   | Rust     | Public testnet   |
 
 [backtest_fx_bars]: https://github.com/nautechsystems/nautilus_trader/blob/develop/docs/tutorials/backtest_fx_bars.py
 [backtest_orderbook_binance]: https://github.com/nautechsystems/nautilus_trader/blob/develop/docs/tutorials/backtest_orderbook_binance.py

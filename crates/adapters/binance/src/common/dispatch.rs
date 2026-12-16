@@ -415,6 +415,12 @@ impl WsDispatchState {
             .and_then(|ids| (ids.current != ids.algo).then_some(ids.current))
     }
 
+    pub(crate) fn current_venue_order_id(&self, cid: &ClientOrderId) -> Option<VenueOrderId> {
+        self.order_updates
+            .get(cid)
+            .map(|binding| binding.current.venue_order_id)
+    }
+
     /// Returns `None` for a superseded venue order ID.
     ///
     /// Otherwise, returns `Some(true)` for the first update or a changed venue order ID,

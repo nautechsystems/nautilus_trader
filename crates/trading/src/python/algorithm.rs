@@ -508,12 +508,6 @@ impl ExecutionAlgorithm for PyExecutionAlgorithmInner {
         Ok(())
     }
 
-    fn on_reset(&mut self) -> anyhow::Result<()> {
-        self.unsubscribe_all_strategy_events();
-        self.core.reset();
-        Ok(())
-    }
-
     fn on_time_event(&mut self, _event: &TimeEvent) -> anyhow::Result<()> {
         Ok(())
     }

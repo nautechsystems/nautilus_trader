@@ -201,6 +201,21 @@ pub fn get_actor(id: &Ustr) -> Option<Rc<UnsafeCell<dyn Actor>>> {
     with_actor_registry(|registry| registry.get(id))
 }
 
+/// Returns the actor's lifecycle generation, or `None` if `id` is unregistered.
+///
+/// Each component state transition advances the generation.
+#[doc(hidden)]
+#[must_use]
+pub fn actor_lifecycle_generation(id: &Ustr) -> Option<u64> {
+    with_actor_registry(|registry| {
+        registry
+            .actors
+            .borrow()
+            .get(id)
+            .map(|entry| entry.lifecycle.get())
+    })
+}
+
 /// Removes the actor with `id` from the registry.
 ///
 /// Only the exact ID is removed, so unrelated actors sharing the thread-local registry are

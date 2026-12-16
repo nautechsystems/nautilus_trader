@@ -36,7 +36,8 @@ use std::{
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use nautilus_core::{consts::NAUTILUS_USER_AGENT, string::secret::REDACTED};
-use rustls::{ClientConfig, RootCertStore, pki_types::ServerName};
+use nautilus_cryptography::tls::create_tls_config;
+use rustls::pki_types::ServerName;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio_rustls::{TlsConnector, client::TlsStream};
 use url::Url;
@@ -466,14 +467,7 @@ async fn wrap_tls<S>(stream: S, server_name: &str) -> Result<TlsStream<S>, Trans
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let mut root_store = RootCertStore::empty();
-    root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-
-    let config = ClientConfig::builder()
-        .with_root_certificates(root_store)
-        .with_no_client_auth();
-
-    let connector = TlsConnector::from(std::sync::Arc::new(config));
+    let connector = TlsConnector::from(create_tls_config());
     let domain = ServerName::try_from(server_name.to_string())
         .map_err(|e| TransportError::Tls(format!("invalid DNS name '{server_name}': {e}")))?;
 

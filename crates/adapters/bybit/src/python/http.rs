@@ -34,8 +34,8 @@ use ustr::Ustr;
 use crate::{
     common::{
         enums::{
-            BybitMarginMode, BybitOpenOnly, BybitOrderFilter, BybitPositionIdx, BybitPositionMode,
-            BybitProductType,
+            BybitAccountType, BybitMarginMode, BybitOpenOnly, BybitOrderFilter, BybitPositionIdx,
+            BybitPositionMode, BybitProductType,
         },
         parse::{parse_bbo_level, parse_bbo_side_type, parse_smp_type},
     },
@@ -43,7 +43,7 @@ use crate::{
         client::{BybitHttpClient, BybitRawHttpClient},
         error::BybitHttpError,
         models::BybitOrderCursorList,
-        query::BybitNativeTpSlParams as RustNativeTpSlParams,
+        query::{BybitNativeTpSlParams as RustNativeTpSlParams, BybitTransactionLogParams},
     },
     python::params::BybitNativeTpSlParams,
 };
@@ -1130,6 +1130,70 @@ impl BybitHttpClient {
                     .map(|rate| Py::new(py, rate))
                     .collect();
                 let pylist = PyList::new(py, py_fee_rates?)?.into_any().unbind();
+                Ok(pylist)
+            })
+        })
+    }
+
+    /// Requests every entry of the unified account transaction log matching `params`, across all
+    /// pages.
+    ///
+    /// The log records wallet movements that fills do not carry, such as funding settlements and
+    /// transfers. Times are UNIX milliseconds. Without a start and end Bybit returns the last 24
+    /// hours; with one of them, the 24 hours from the start or up to the end; with both, the window
+    /// must not exceed 7 days. The limit is the page size (1 to 50), and every page is fetched.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if:
+    /// - The request fails.
+    /// - Parsing fails.
+    /// - The pagination cursor stops advancing or repeats.
+    ///
+    /// # References
+    ///
+    /// <https://bybit-exchange.github.io/docs/v5/account/transaction-log>
+    #[pyo3(name = "request_transaction_log")]
+    #[pyo3(signature = (account_type=None, product_type=None, currency=None, base_coin=None, transaction_type=None, start=None, end=None, limit=None))]
+    #[expect(clippy::too_many_arguments)]
+    fn py_request_transaction_log<'py>(
+        &self,
+        py: Python<'py>,
+        account_type: Option<BybitAccountType>,
+        product_type: Option<BybitProductType>,
+        currency: Option<String>,
+        base_coin: Option<String>,
+        transaction_type: Option<String>,
+        start: Option<i64>,
+        end: Option<i64>,
+        limit: Option<u32>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let client = self.clone();
+        let params = BybitTransactionLogParams {
+            account_type,
+            category: product_type,
+            currency,
+            base_coin,
+            transaction_type,
+            trans_sub_type: None,
+            start_time: start,
+            end_time: end,
+            limit,
+            cursor: None,
+        };
+
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let entries = client
+                .request_transaction_log(&params)
+                .await
+                .map_err(to_pyvalue_err)?;
+
+            Python::attach(|py| {
+                let py_entries: PyResult<Vec<_>> = entries
+                    .into_iter()
+                    .map(|entry| Py::new(py, entry))
+                    .collect();
+                let pylist = PyList::new(py, py_entries?)?.into_any().unbind();
                 Ok(pylist)
             })
         })

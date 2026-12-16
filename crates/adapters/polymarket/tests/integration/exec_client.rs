@@ -6518,7 +6518,56 @@ async fn test_generate_fill_reports_keeps_distinct_maker_legs_with_long_provider
 }
 
 #[rstest]
+#[tokio::test]
+async fn test_generate_fill_reports_normalizes_nex_taker_trade_id() {
+    let order_id = "0x1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef12";
+    let state = TestServerState::default();
+    let mut trades = recovery_trades_response(order_id, "10.0000", "0.5000");
+    trades["data"][0]["id"] =
+        json!("0x18f111d20c52b5175062b50475d9668371bbc5f6572e656d2be3ccb8d09ecd10");
+    *state.trades_response_override.lock().await = Some(trades);
+    let addr = start_mock_server(state).await;
+    let (mut client, _rx, cache) = create_test_execution_client(addr);
+
+    let instrument_id = InstrumentId::from("TEST-TOKEN.POLYMARKET");
+    add_instrument_to_cache_with_size_precision(&cache, instrument_id, 4);
+    let instrument = cache.borrow().instrument(&instrument_id).unwrap().clone();
+    client.on_instrument(instrument);
+
+    let venue_order_id = VenueOrderId::from(order_id);
+
+    let reports = client
+        .generate_fill_reports(GenerateFillReports {
+            command_id: UUID4::new(),
+            ts_init: UnixNanos::default(),
+            instrument_id: Some(instrument_id),
+            venue_order_id: Some(venue_order_id),
+            start: None,
+            end: None,
+            params: None,
+            log_receipt_level: LogLevel::Info,
+            correlation_id: None,
+            causation_id: None,
+        })
+        .await
+        .unwrap();
+
+    assert_eq!(reports.len(), 1);
+    assert_eq!(reports[0].venue_order_id, venue_order_id);
+    assert_eq!(
+        reports[0].trade_id,
+        TradeId::from("0x18f111d20c52b5175062b5047-abcdef12")
+    );
+}
+
+#[rstest]
 #[case::taker_trade_id(false, "ttttttttttttttttttttttttttttttttttttt", None, "trade ID")]
+#[case::taker_non_hex_nex_id(
+    false,
+    "0x18f111d20c52b5175062b50475d9668371bbc5f6572e656d2be3ccb8d09ecd1g",
+    None,
+    "trade ID"
+)]
 #[case::maker_order_id(true, "maker-trade", Some("invalid-🦀-order"), "venue order ID")]
 #[case::maker_order_id_nul(true, "maker-trade", Some("maker\0id"), "trade ID")]
 #[case::maker_trade_id(true, "invalid-🦀-trade", None, "trade ID source")]

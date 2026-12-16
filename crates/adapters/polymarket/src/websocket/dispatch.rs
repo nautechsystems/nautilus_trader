@@ -5569,19 +5569,48 @@ mod tests {
     }
 
     #[rstest]
-    fn test_apply_stream_gap_order_evidence_applies_only_unseen_trades() {
+    #[case::confirmed(PolymarketTradeStatus::Confirmed, false)]
+    #[case::failed(PolymarketTradeStatus::Failed, false)]
+    #[case::failed_with_pending_trade(PolymarketTradeStatus::Failed, true)]
+    fn test_apply_stream_gap_order_evidence_applies_only_unseen_trades(
+        #[values(false, true)] nex: bool,
+        #[case] seen_status: PolymarketTradeStatus,
+        #[case] has_pending_trade: bool,
+    ) {
         let mut order: PolymarketOpenOrder =
             serde_json::from_str(include_str!("../../test_data/http_open_order.json"))
                 .expect("REST open order fixture");
         order.status = PolymarketOrderStatus::Canceled;
         order.original_size = dec!(100);
-        order.size_matched = dec!(50);
-        let seen: PolymarketTradeReport =
+
+        order.size_matched = match seen_status {
+            PolymarketTradeStatus::Confirmed => dec!(50),
+            _ => dec!(25),
+        };
+
+        let mut seen: PolymarketTradeReport =
             serde_json::from_str(include_str!("../../test_data/http_trade_report.json"))
                 .expect("REST trade fixture");
         let mut unseen = seen.clone();
         unseen.id = "trade-0xunseen".to_string();
-        let trades = vec![seen.clone(), unseen.clone()];
+        seen.status = seen_status;
+        let seen_trade_id = if nex {
+            seen.id =
+                "0x18f111d20c52b5175062b50475d9668371bbc5f6572e656d2be3ccb8d09ecd10".to_string();
+            TradeId::from("0x18f111d20c52b5175062b5047-abcdef12")
+        } else {
+            TradeId::from(seen.id.as_str())
+        };
+
+        let mut trades = vec![seen.clone(), unseen.clone()];
+
+        if has_pending_trade {
+            let mut pending = unseen.clone();
+            pending.id = "trade-retrying".to_string();
+            pending.status = PolymarketTradeStatus::Retrying;
+            trades.push(pending);
+        }
+
         let ws_trade: PolymarketUserTrade = load("ws_user_trade.json");
         let instrument = instrument_for_trade(&ws_trade);
         let token_instruments = AtomicMap::new();
@@ -5613,15 +5642,17 @@ mod tests {
         let settlement = SettlementRegistry::new(AccountId::from("POLY-001"));
         settlement.begin_session();
 
-        // A fill rebuilt from the cache at a snapped quantity that REST would contradict
-        settlement.hydrate_fill(&OrderFilled::new(
+        // The tracker includes a stream fill. Reconciliation applied the seen trade separately
+        fill_tracker.record_fill(&venue_order_id, Quantity::from("50.0000"));
+
+        let observed = OrderFilled::new(
             TraderId::from("TESTER-001"),
             StrategyId::from("S-001"),
             instrument.id(),
             client_order_id,
             venue_order_id,
             AccountId::from("POLY-001"),
-            TradeId::from(seen.id.as_str()),
+            seen_trade_id,
             OrderSide::Buy,
             OrderType::Limit,
             Quantity::from("24.9900"),
@@ -5631,11 +5662,17 @@ mod tests {
             UUID4::new(),
             UnixNanos::from(1_u64),
             UnixNanos::from(1_u64),
-            false,
+            true,
             None,
             None,
             None,
-        ));
+        );
+
+        if seen_status == PolymarketTradeStatus::Confirmed {
+            settlement.hydrate_fill(&observed);
+        } else {
+            assert!(settlement.observe_fill_applied(&observed).is_none());
+        }
 
         let ctx = WsDispatchContext {
             signer_type: PolymarketSignerType::Owner,
@@ -5656,29 +5693,40 @@ mod tests {
         let applied =
             apply_stream_gap_order_evidence(venue_order_id, &order, &trades, &ctx, &mut state);
 
-        let mut events = Vec::new();
-        while let Ok(event) = receiver.try_recv() {
-            events.push(event);
-        }
+        let replayed =
+            apply_stream_gap_order_evidence(venue_order_id, &order, &trades, &ctx, &mut state);
 
-        let ExecutionEvent::Order(OrderEventAny::Filled(filled)) = &events[0] else {
-            panic!("expected the unseen trade's fill, was {:?}", events[0]);
+        let expected_qty = if has_pending_trade {
+            Quantity::from("50.0000")
+        } else {
+            let event = receiver.try_recv().unwrap();
+
+            let ExecutionEvent::Order(OrderEventAny::Filled(filled)) = event else {
+                panic!("expected the unseen trade's fill, was {event:?}");
+            };
+
+            assert_eq!(filled.client_order_id, client_order_id);
+            assert_eq!(filled.venue_order_id, venue_order_id);
+            assert_eq!(filled.trade_id, TradeId::from(unseen.id.as_str()));
+            assert_eq!(filled.last_qty.as_decimal(), dec!(25));
+            assert_eq!(filled.last_px.as_decimal(), dec!(0.5));
+            Quantity::from("75.0000")
         };
 
-        assert!(applied);
-        assert_eq!(events.len(), 1);
-        assert_eq!(filled.client_order_id, client_order_id);
-        assert_eq!(filled.venue_order_id, venue_order_id);
-        assert_eq!(filled.trade_id, TradeId::from(unseen.id.as_str()));
-        assert_eq!(filled.last_qty.as_decimal(), dec!(25));
-        assert_eq!(filled.last_px.as_decimal(), dec!(0.5));
+        assert_eq!(applied, !has_pending_trade);
+        assert_eq!(replayed, !has_pending_trade);
+        assert_eq!(
+            fill_tracker.get_cumulative_filled(&venue_order_id),
+            Some(expected_qty)
+        );
+        assert!(receiver.try_recv().is_err());
         assert_eq!(
             settlement_state(&settlement, &unseen.id),
-            Some(SettlementState::RestConfirmed)
+            (!has_pending_trade).then_some(SettlementState::RestConfirmed),
         );
         assert_eq!(
             settlement_state(&settlement, &seen.id),
-            Some(SettlementState::Provisional)
+            (!nex).then_some(SettlementState::Provisional),
         );
         assert!(trade_hard_fault(&settlement, &seen.id).is_none());
     }

@@ -27,7 +27,7 @@ use std::hint::black_box;
 
 use ahash::AHashMap;
 use common::{fixtures, instrument_cache, instrument_precisions, yes_instrument};
-use criterion::{Criterion, Throughput, criterion_group, criterion_main};
+use criterion::{BatchSize, Criterion, Throughput, criterion_group, criterion_main};
 use nautilus_core::UnixNanos;
 use nautilus_model::{
     data::OrderBookDeltas,
@@ -45,7 +45,7 @@ use nautilus_polymarket::{
         parse::{
             parse_book_deltas, parse_book_snapshot, parse_quote_from_best_bid_ask,
             parse_quote_from_price_change, parse_quote_from_snapshot, parse_timestamp_ms,
-            parse_trade_tick,
+            parse_trade,
         },
     },
 };
@@ -364,18 +364,29 @@ fn bench_trades(c: &mut Criterion) {
     let mut group = c.benchmark_group("inbound_pipeline");
     group.throughput(Throughput::Elements(1));
     group.bench_function("trades", |b| {
-        b.iter(|| {
-            let msg = MarketWsMessage::parse(black_box(fixtures::MARKET_LAST_TRADE)).unwrap();
+        b.iter_batched_ref(
+            || AHashMap::with_capacity(1),
+            |trade_id_suffixes| {
+                let msg = MarketWsMessage::parse(black_box(fixtures::MARKET_LAST_TRADE)).unwrap();
 
-            let MarketWsMessage::LastTradePrice(trade) = msg else {
-                unreachable!()
-            };
+                let MarketWsMessage::LastTradePrice(trade) = msg else {
+                    unreachable!()
+                };
 
-            let instrument = instruments.get(&trade.asset_id).unwrap();
-            let tick =
-                parse_trade_tick(&trade, instrument.id(), px_prec, sz_prec, ts_init).unwrap();
-            black_box(tick);
-        });
+                let instrument = instruments.get(&trade.asset_id).unwrap();
+                let tick = parse_trade(
+                    &trade,
+                    instrument.id(),
+                    px_prec,
+                    sz_prec,
+                    trade_id_suffixes,
+                    ts_init,
+                )
+                .unwrap();
+                black_box(tick);
+            },
+            BatchSize::SmallInput,
+        );
     });
 
     group.finish();

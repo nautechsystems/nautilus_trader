@@ -1632,6 +1632,43 @@ fn test_clock_api_handlers_reject_invalid_time_inputs() {
 }
 
 #[rstest]
+fn test_clock_api_preserves_timer_handler_error() {
+    let expected = ComponentAccessError::NotRegistered {
+        resource: "clock",
+        operation: "set_timer_ns",
+    };
+
+    let clock = ClockApi::from_handlers(
+        || unreachable!(),
+        |_, _, _, _| unreachable!(),
+        |_, _, _, _, _, _, _| Err(expected.into()),
+        || unreachable!(),
+        || unreachable!(),
+        |_| unreachable!(),
+        |_| unreachable!(),
+        |_| unreachable!(),
+        || unreachable!(),
+    );
+
+    let error = clock
+        .set_timer_ns(
+            "interval",
+            DurationNanos::from_millis(250),
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap_err();
+
+    assert_eq!(
+        error.downcast_ref::<ComponentAccessError>(),
+        Some(&expected)
+    );
+}
+
+#[rstest]
 fn test_clock_api_new_uses_native_backing(test_clock: VirtualClock) {
     let clock = RefCell::new(test_clock);
     let api = ClockApi::new(&clock);

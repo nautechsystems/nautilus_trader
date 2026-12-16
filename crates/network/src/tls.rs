@@ -35,9 +35,10 @@ use std::{
 use anyhow::Context;
 use aws_lc_rs::digest::{SHA256, digest};
 use nautilus_core::hex;
-use nautilus_cryptography::{providers::install_cryptographic_provider, tls::create_tls_config};
+use nautilus_cryptography::{providers::cryptographic_provider, tls::create_tls_config};
 use rustls::{
     ClientConfig,
+    crypto::CryptoProvider,
     pki_types::{
         CertificateDer, PrivateKeyDer, PrivatePkcs1KeyDer, PrivatePkcs8KeyDer, PrivateSec1KeyDer,
         ServerName,
@@ -109,7 +110,7 @@ pub(crate) fn create_tls_config_from_certs_dir(
     certs_dir: &Path,
     require_client_auth: bool,
 ) -> anyhow::Result<rustls::ClientConfig> {
-    install_cryptographic_provider();
+    let provider = cryptographic_provider();
 
     if !certs_dir.is_dir() {
         anyhow::bail!(
@@ -141,7 +142,7 @@ pub(crate) fn create_tls_config_from_certs_dir(
 
     let client_auth = match client_key {
         Some(key) if !all_certs.is_empty() => {
-            let chain = take_client_cert_chain(&mut all_certs, &key);
+            let chain = take_client_cert_chain(&mut all_certs, &key, &provider);
             if chain.is_none() {
                 log::warn!(
                     "Private key found but no matching client certificate in {}",
@@ -167,7 +168,11 @@ pub(crate) fn create_tls_config_from_certs_dir(
         }
     }
 
-    let builder = rustls::ClientConfig::builder().with_root_certificates(root_store);
+    let builder = ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .expect("rustls provider supports the default TLS protocol versions")
+        .with_root_certificates(root_store);
+
     if let Some((cert, key)) = client_auth {
         return Ok(builder.with_client_auth_cert(cert, key)?);
     }
@@ -271,9 +276,12 @@ fn read_pem_items<T: PemObject>(path: &Path) -> anyhow::Result<Vec<T>> {
 fn take_client_cert_chain(
     all_certs: &mut Vec<(PathBuf, Vec<CertificateDer<'static>>)>,
     key: &PrivateKeyDer<'static>,
+    provider: &Arc<CryptoProvider>,
 ) -> Option<Vec<CertificateDer<'static>>> {
     let index = all_certs.iter().position(|(_, chain)| {
-        ClientConfig::builder()
+        ClientConfig::builder_with_provider(Arc::clone(provider))
+            .with_safe_default_protocol_versions()
+            .expect("rustls provider supports the default TLS protocol versions")
             .with_root_certificates(rustls::RootCertStore::empty())
             .with_client_auth_cert(chain.clone(), key.clone_key())
             .is_ok()
@@ -376,14 +384,17 @@ zhxL/14wqaVBwUW6/RNRr9hz6MkFFC8Uced5obScy8kOI0bMbeIC4ftNGG9pUdms
 
     #[tokio::test]
     async fn test_tcp_tls_wraps_stream_and_transfers_data() {
-        install_cryptographic_provider();
         let server_identity = generate_identity();
         let mut roots = rustls::RootCertStore::empty();
         roots.add(server_identity.cert_der.clone()).unwrap();
-        let client_config = rustls::ClientConfig::builder()
+        let client_config = ClientConfig::builder_with_provider(cryptographic_provider())
+            .with_safe_default_protocol_versions()
+            .unwrap()
             .with_root_certificates(roots)
             .with_no_client_auth();
-        let server_config = rustls::ServerConfig::builder()
+        let server_config = rustls::ServerConfig::builder_with_provider(cryptographic_provider())
+            .with_safe_default_protocol_versions()
+            .unwrap()
             .with_no_client_auth()
             .with_single_cert(
                 vec![server_identity.cert_der],
@@ -871,15 +882,20 @@ zhxL/14wqaVBwUW6/RNRr9hz6MkFFC8Uced5obScy8kOI0bMbeIC4ftNGG9pUdms
         client_identity: Option<&TestIdentity>,
         server_identity: TestIdentity,
     ) {
-        let server_builder = rustls::ServerConfig::builder();
+        let server_builder = rustls::ServerConfig::builder_with_provider(cryptographic_provider())
+            .with_safe_default_protocol_versions()
+            .unwrap();
 
         let server_builder = match client_identity {
             Some(client_identity) => {
                 let mut client_roots = rustls::RootCertStore::empty();
                 client_roots.add(client_identity.cert_der.clone()).unwrap();
-                let verifier = WebPkiClientVerifier::builder(Arc::new(client_roots))
-                    .build()
-                    .unwrap();
+                let verifier = WebPkiClientVerifier::builder_with_provider(
+                    Arc::new(client_roots),
+                    cryptographic_provider(),
+                )
+                .build()
+                .unwrap();
                 server_builder.with_client_cert_verifier(verifier)
             }
             None => server_builder.with_no_client_auth(),

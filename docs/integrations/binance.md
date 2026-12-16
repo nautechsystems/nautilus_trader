@@ -272,6 +272,13 @@ then warns and sends `GTC`, while Nautilus cancels the order at its local expiry
 | Bracket Orders     | -    | -            | -            | *Planned*. Currently denied at submission.  |
 | Iceberg Orders     | ✓    | -            | -            | Spot `icebergQty` from `display_qty`.       |
 
+The adapter denies in-place trigger price changes locally and emits `OrderModifyDenied`.
+To change the trigger price, cancel the conditional order and wait for confirmation
+before submitting its replacement.
+
+Canceling a Spot OCO leg cancels the whole list. When a cancel-replace request targets a
+Spot OCO leg, the replacement is a standalone order if Binance accepts it.
+
 ### Batch operations
 
 | Operation    | Spot | USDT Futures | Coin Futures | Notes                                   |
@@ -848,7 +855,9 @@ Synchronization starts at the first diff after a subscription or data WebSocket 
 1. The remaining diffs must continue from the snapshot. Otherwise another snapshot is requested.
 1. The snapshot is sent to the `DataEngine`, followed by the remaining buffered diffs. A buffered
    diff received before the snapshot takes the snapshot's `ts_init`, so replayed diffs never sort
-   before the snapshot.
+   before the snapshot. A Spot REST snapshot uses the first replayed diff's event time.
+   If no diff is replayed, the snapshot uses the latest buffered diff's event time when it
+   precedes local receipt time.
 1. Each later diff is validated against the previous one before it is sent.
 
 Each diff must continue from the snapshot or the previous diff:

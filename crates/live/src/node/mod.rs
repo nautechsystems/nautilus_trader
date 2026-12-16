@@ -1300,7 +1300,10 @@ impl LiveNode {
             buffer_time_and_execution(&mut self.pending, &mut receivers);
             buffer_system(&mut self.pending, &mut receivers);
             runner.flush_pending_data_once();
-            self.pending.drain();
+            self.pending.drain(|event| {
+                self.exec_manager
+                    .dispatch_exec_event(event, &self.kernel.exec_engine);
+            });
         } else {
             buffer_execution_events(&mut self.pending, &mut receivers, false);
 
@@ -1322,7 +1325,8 @@ impl LiveNode {
                 ExecutionEvent::Data(_) => self.pending.defer_exec_event(event, rooted),
                 // The engine publishes raw startup reports before deduplicating fills
                 ExecutionEvent::Report(ExecutionReport::Fill(_)) => {
-                    AsyncRunner::handle_exec_event(event);
+                    self.exec_manager
+                        .dispatch_exec_event(event, &self.kernel.exec_engine);
                 }
                 event => self.process_exec_event(event),
             });
@@ -1331,10 +1335,18 @@ impl LiveNode {
 
     fn drain_startup_channels(&mut self) -> Result<(), actor::CallbackDispatchError> {
         let mut receivers = RunnerReceivers::for_startup(&mut self.runner, &self.handle);
-        Self::drain_receivers(&mut receivers, self.pending.exec_evts.drain(..), || {
-            while drain_callback_batch()? {}
-            Ok(())
-        })
+        Self::drain_receivers(
+            &mut receivers,
+            self.pending.exec_evts.drain(..),
+            |event| {
+                self.exec_manager
+                    .dispatch_exec_event(event, &self.kernel.exec_engine);
+            },
+            || {
+                while drain_callback_batch()? {}
+                Ok(())
+            },
+        )
     }
 
     async fn run_until_shutdown(
@@ -1808,7 +1820,12 @@ impl LiveNode {
 
         let stop_result = self.finalize_stop().await;
 
-        let final_dispatch = dispatch_result.and_then(|()| Self::drain_final_channels(receivers));
+        let final_dispatch = dispatch_result.and_then(|()| {
+            Self::drain_final_channels(receivers, |event| {
+                self.exec_manager
+                    .dispatch_exec_event(event, &self.kernel.exec_engine);
+            })
+        });
 
         // Disconnection and the final pass can latch a failure after the clients disconnect
         self.stop_strategies_after_dispatch_failure();
@@ -2004,7 +2021,8 @@ impl LiveNode {
                     .record_position_activity(fill.instrument_id, fill.account_id);
             }
 
-            self.kernel.exec_engine.borrow_mut().process(event);
+            self.exec_manager
+                .process_order_event(event, &self.kernel.exec_engine);
             self.exec_manager
                 .confirm_submission_outcome(&event.client_order_id());
 
@@ -2082,17 +2100,15 @@ impl LiveNode {
     /// `OrderFilled` to the recent-fills dedup cache only once it is present on
     /// its canonical order.
     ///
-    /// The fill candidate is captured from `&evt` BEFORE the value is moved into
-    /// [`AsyncRunner::handle_exec_event`]; the gated commit runs AFTER dispatch,
-    /// so a fill the execution engine rejects (unknown order, invalid
-    /// transition) is never marked and its later `Fill` report stays eligible.
+    /// Rejected fills stay eligible for a later fill report.
     fn dispatch_exec_event_and_commit_fill(&mut self, evt: ExecutionEvent) {
         let recent_fill_candidate = match &evt {
             ExecutionEvent::Order(OrderEventAny::Filled(fill)) => Some(fill.clone()),
             _ => None,
         };
 
-        AsyncRunner::handle_exec_event(evt);
+        self.exec_manager
+            .dispatch_exec_event(evt, &self.kernel.exec_engine);
 
         if let Some(fill) = &recent_fill_candidate {
             self.exec_manager.commit_recent_fill_if_applied(fill);
@@ -2260,7 +2276,10 @@ impl LiveNode {
         buffer_pending(&mut self.pending, &mut receivers);
         self.pending.data_cmds.clear();
         self.pending.exec_cmds.clear();
-        self.pending.drain();
+        self.pending.drain(|event| {
+            self.exec_manager
+                .dispatch_exec_event(event, &self.kernel.exec_engine);
+        });
 
         if let Some(mut ingress) = self.external_msgbus.take() {
             ingress.close();
@@ -2306,7 +2325,10 @@ impl LiveNode {
         self.pending.system_events.clear();
         self.pending.system_commands.clear();
         let mut receivers = RunnerReceivers::for_startup(&mut self.runner, &self.handle);
-        Self::drain_channels(&mut receivers, self.pending.exec_evts.drain(..));
+        Self::drain_channels(&mut receivers, self.pending.exec_evts.drain(..), |event| {
+            self.exec_manager
+                .dispatch_exec_event(event, &self.kernel.exec_engine);
+        });
     }
 
     async fn abort_started_trader(&mut self, reason: &str, integrated: bool) -> anyhow::Result<()> {
@@ -2555,8 +2577,9 @@ impl LiveNode {
 
     fn drain_final_channels(
         receivers: &mut RunnerReceivers<'_>,
+        dispatch: impl FnMut(ExecutionEvent),
     ) -> Result<(), actor::CallbackDispatchError> {
-        Self::drain_receivers(receivers, std::iter::empty(), || {
+        Self::drain_receivers(receivers, std::iter::empty(), dispatch, || {
             while drain_callback_batch()? {}
             Ok(())
         })
@@ -2565,18 +2588,17 @@ impl LiveNode {
     fn drain_channels(
         receivers: &mut RunnerReceivers<'_>,
         deferred: impl ExactSizeIterator<Item = DispatchMessage<ExecutionEvent>>,
+        dispatch: impl FnMut(ExecutionEvent),
     ) {
-        let Ok(()) =
-            Self::drain_receivers(
-                receivers,
-                deferred,
-                || Ok::<_, std::convert::Infallible>(()),
-            );
+        let Ok(()) = Self::drain_receivers(receivers, deferred, dispatch, || {
+            Ok::<_, std::convert::Infallible>(())
+        });
     }
 
     fn drain_receivers<E>(
         receivers: &mut RunnerReceivers<'_>,
         deferred_exec_events: impl ExactSizeIterator<Item = DispatchMessage<ExecutionEvent>>,
+        mut dispatch: impl FnMut(ExecutionEvent),
         mut settle: impl FnMut() -> Result<(), E>,
     ) -> Result<(), E> {
         let metrics = receivers.metrics;
@@ -2628,7 +2650,7 @@ impl LiveNode {
 
         let queued_exec_events = std::iter::from_fn(|| receivers.exec_evt.try_recv().ok());
         for evt in deferred_exec_events.chain(queued_exec_events) {
-            AsyncRunner::dispatch_exec_event(evt);
+            evt.dispatch(&mut dispatch);
             after_message()?;
         }
 
@@ -2940,7 +2962,7 @@ impl LiveNode {
     ///   contains a requested claim.
     /// - The strategy configures one or more external order instrument IDs and the cache is already
     ///   borrowed.
-    /// - The strategy configures an OMS type override and the execution engine is already borrowed.
+    /// - The strategy's OMS override needs updating and the cache is already borrowed.
     pub fn add_strategy<T>(&mut self, mut strategy: T) -> anyhow::Result<()>
     where
         T: Strategy + StrategyNative + DataActorNative + Component + Debug + 'static,
@@ -2957,39 +2979,12 @@ impl LiveNode {
             .trader
             .borrow()
             .prepare_strategy_for_registration(&mut strategy)?;
-        let oms_type = StrategyNative::strategy_core(&strategy).config.oms_type;
         let instrument_ids = strategy.external_order_instrument_ids().unwrap_or_default();
         if !instrument_ids.is_empty() {
             self.register_external_order_claims(strategy_id, &instrument_ids)?;
         }
 
-        let mut exec_engine = match oms_type
-            .map(|_| {
-                self.kernel
-                    .exec_engine
-                    .try_borrow_mut()
-                    .map_err(|e| anyhow::anyhow!("Cannot register OMS type: {e}"))
-            })
-            .transpose()
-        {
-            Ok(exec_engine) => exec_engine,
-            Err(e) => {
-                if !instrument_ids.is_empty()
-                    && let Err(rollback_error) =
-                        self.rollback_external_order_claims(strategy_id, &instrument_ids)
-                {
-                    anyhow::bail!(
-                        "{e}; failed to roll back external order claims for {strategy_id}: {rollback_error}"
-                    );
-                }
-
-                return Err(e);
-            }
-        };
-
         if let Err(add_error) = self.kernel.trader.borrow_mut().add_strategy(strategy) {
-            drop(exec_engine);
-
             if !instrument_ids.is_empty()
                 && let Err(rollback_error) =
                     self.rollback_external_order_claims(strategy_id, &instrument_ids)
@@ -3000,12 +2995,6 @@ impl LiveNode {
             }
 
             return Err(add_error);
-        }
-
-        if let Some(exec_engine) = &mut exec_engine
-            && let Some(oms_type) = oms_type
-        {
-            exec_engine.register_oms_type(strategy_id, oms_type);
         }
 
         Ok(())
@@ -3378,7 +3367,7 @@ fn flush_pending_data(
 /// A failed connection can leave messages queued when its future resolves.
 fn flush_all_pending(pending: &mut PendingEvents, receivers: &mut RunnerReceivers<'_>) {
     buffer_pending(pending, receivers);
-    pending.drain();
+    pending.drain(AsyncRunner::handle_exec_event);
 }
 
 fn buffer_pending(pending: &mut PendingEvents, receivers: &mut RunnerReceivers<'_>) {
@@ -3500,7 +3489,7 @@ impl PendingEvents {
     }
 
     /// Drains all remaining pending events.
-    fn drain(&mut self) {
+    fn drain(&mut self, mut dispatch: impl FnMut(ExecutionEvent)) {
         let total = self.data_evts.len()
             + self.data_cmds.len()
             + self.exec_evts.len()
@@ -3526,7 +3515,7 @@ impl PendingEvents {
         }
 
         for evt in self.exec_evts.drain(..) {
-            evt.dispatch(AsyncRunner::handle_exec_event);
+            evt.dispatch(&mut dispatch);
         }
 
         for cmd in self.exec_cmds.drain(..) {
@@ -6552,6 +6541,193 @@ mod tests {
             cache.orders_total_count(None, Some(&key.0), None, Some(&key.1), None),
             2
         );
+    }
+
+    fn pending_cancel_position_fixture() -> (LiveNode, FillReport) {
+        let (mut node, mut position, mut trade) =
+            position_fill_test_fixture("PendingCancelPositionPoll", Quantity::from("1.0"));
+        let instrument = InstrumentAny::CurrencyPair(currency_pair_btcusdt());
+        let id = ClientOrderId::from("O-PENDING");
+        trade.client_order_id = Some(id);
+        trade.venue_order_id = VenueOrderId::from("V-PENDING");
+        trade.instrument_id = instrument.id();
+        position.instrument_id = instrument.id();
+        node.kernel
+            .cache
+            .borrow_mut()
+            .add_instrument(instrument)
+            .unwrap();
+        let engine = node.kernel.exec_engine.clone();
+        engine
+            .borrow_mut()
+            .register_oms_type(StrategyId::external(), OmsType::Netting);
+        let client_id = ClientId::from("POSITION-FILLS");
+
+        let client = StubExecutionClient::new(
+            client_id,
+            trade.account_id,
+            trade.instrument_id.venue,
+            OmsType::Netting,
+            None,
+        );
+
+        engine
+            .borrow_mut()
+            .register_client(Box::new(LiveExecutionClient::new(Box::new(client))))
+            .unwrap();
+
+        let mut status = ExecutionMassStatus::new(
+            client_id,
+            trade.account_id,
+            trade.instrument_id.venue,
+            trade.ts_init,
+            None,
+        );
+
+        let report = OrderStatusReport::new(
+            trade.account_id,
+            trade.instrument_id,
+            Some(id),
+            trade.venue_order_id,
+            OrderSide::Buy.into(),
+            OrderType::Limit,
+            TimeInForce::Gtc,
+            OrderStatus::PendingCancel,
+            Quantity::from("10.0"),
+            trade.last_qty,
+            trade.ts_event,
+            trade.ts_event,
+            trade.ts_init,
+            None,
+        )
+        .with_price(trade.last_px)
+        .with_avg_px(dec!(100));
+        let mut other = report.clone();
+        other.client_order_id = Some(ClientOrderId::from("O-OTHER"));
+        other.venue_order_id = VenueOrderId::from("V-OTHER");
+        other.order_status = OrderStatus::Filled;
+        other.quantity = other.filled_qty;
+        let mut first = trade.clone();
+        first.client_order_id = other.client_order_id;
+        first.venue_order_id = other.venue_order_id;
+        first.trade_id = TradeId::from("T-OTHER");
+        status.add_order_reports(vec![report, other]);
+        status.add_fill_reports(vec![first]);
+        status.add_position_reports(vec![position]);
+        status.set_report_window(Some(UnixNanos::from(1)), false);
+        node.exec_manager
+            .reconcile_execution_mass_status(&status, &engine);
+        (node, trade)
+    }
+
+    #[rstest]
+    fn test_pending_cancel_streamed_fill_capture(#[values(false, true)] rejected: bool) {
+        use nautilus_common::msgbus::{BusTap, Endpoint, MStr, Topic};
+
+        #[derive(Default)]
+        struct Capture(RefCell<Vec<(bool, UUID4, Option<PositionId>)>>);
+
+        impl BusTap for Capture {
+            fn on_send(&self, endpoint: MStr<Endpoint>, message: &dyn std::any::Any) {
+                if endpoint == MessagingSwitchboard::exec_engine_process()
+                    && let Some(OrderEventAny::Filled(fill)) = message.downcast_ref()
+                {
+                    self.0
+                        .borrow_mut()
+                        .push((true, fill.event_id, fill.position_id));
+                }
+            }
+
+            fn on_publish(&self, _: MStr<Topic>, message: &dyn std::any::Any) {
+                if let Some(OrderEventAny::Filled(fill)) = message.downcast_ref() {
+                    self.0
+                        .borrow_mut()
+                        .push((false, fill.event_id, fill.position_id));
+                }
+            }
+        }
+
+        let (mut node, trade) = pending_cancel_position_fixture();
+        let cache = node.kernel.cache.borrow();
+        let order = cache.order_owned(&trade.client_order_id.unwrap()).unwrap();
+        let instrument = cache.instrument(&trade.instrument_id).unwrap();
+        let raw_id = PositionId::from("RAW");
+
+        let OrderEventAny::Filled(mut fill) = OrderFilledTestBuilder::new(&order, instrument)
+            .last_qty(trade.last_qty)
+            .last_px(trade.last_px)
+            .position_id(raw_id)
+            .ts_event(trade.ts_event)
+            .build()
+        else {
+            unreachable!()
+        };
+
+        drop(cache);
+        fill.reconciliation = true;
+        if rejected {
+            fill.last_qty = Quantity::zero(3);
+        }
+
+        let id = fill.event_id;
+        let capture = Rc::new(Capture::default());
+        msgbus::set_bus_tap(capture.clone());
+        node.process_exec_event(ExecutionEvent::Order(OrderEventAny::Filled(fill)));
+        msgbus::clear_bus_tap();
+
+        assert_eq!(
+            *capture.0.borrow(),
+            [(rejected, id, rejected.then_some(raw_id))]
+        );
+    }
+
+    #[rstest]
+    fn test_pending_cancel_position_poll_records_trade_once() {
+        let (mut node, mut trade) = pending_cancel_position_fixture();
+        let id = trade.client_order_id.unwrap();
+        let key = (trade.instrument_id, trade.account_id);
+        let revision = node.exec_manager.position_activity_revision(&key);
+        let mut recent = trade.clone();
+        recent.trade_id = TradeId::from("T-RECENT");
+        recent.ts_event = UnixNanos::from(2_000);
+        trade.commission = Money::from("1.25 USDT");
+        let reports = [trade, recent];
+
+        let current = PositionStatusReport::new(
+            key.1,
+            key.0,
+            PositionSide::Long,
+            Quantity::from("3.0"),
+            UnixNanos::from(3_000),
+            UnixNanos::from(3_000),
+            None,
+            None,
+            Some(dec!(100)),
+        );
+
+        for _ in 0..2 {
+            let quantity = position_quantity_after_check(&mut node, &current, &reports);
+            let cache = node.kernel.cache.borrow();
+            let order = cache.order(&id).unwrap();
+            assert_eq!(quantity, current.quantity);
+            assert_eq!(order.filled_qty(), Quantity::from("2.0"));
+            assert_eq!(
+                order.trade_ids(),
+                vec![&reports[0].trade_id, &reports[1].trade_id]
+            );
+            assert_eq!(
+                order.commissions().get(&Currency::USDT()),
+                Some(&reports[0].commission)
+            );
+            assert_eq!(
+                node.exec_manager.position_activity_revision(&key),
+                revision + 2
+            );
+        }
+
+        let mut mismatch = reports[0].clone();
+        mismatch.commission = Money::from("0.25 USDT");
+        assert!(!node.exec_manager.position_contains_fill_report(&mismatch));
     }
 
     #[rstest]
@@ -10023,16 +10199,19 @@ mod tests {
         nautilus_common::runner::get_time_event_sender().send(TimeEventMessage::new(event, timer));
 
         let mut channels = runner.take_channels();
-        LiveNode::drain_final_channels(&mut RunnerReceivers {
-            time_evt: &mut channels.time_evt_rx,
-            system_evt: &mut channels.system_evt_rx,
-            system_cmd: &mut channels.system_cmd_rx,
-            exec_evt: &mut channels.exec_evt_rx,
-            exec_cmd: &mut channels.exec_cmd_rx,
-            data_evt: &mut channels.data_evt_rx,
-            data_cmd: &mut channels.data_cmd_rx,
-            metrics: &RunnerMetrics::default(),
-        })
+        LiveNode::drain_final_channels(
+            &mut RunnerReceivers {
+                time_evt: &mut channels.time_evt_rx,
+                system_evt: &mut channels.system_evt_rx,
+                system_cmd: &mut channels.system_cmd_rx,
+                exec_evt: &mut channels.exec_evt_rx,
+                exec_cmd: &mut channels.exec_cmd_rx,
+                data_evt: &mut channels.data_evt_rx,
+                data_cmd: &mut channels.data_cmd_rx,
+                metrics: &RunnerMetrics::default(),
+            },
+            AsyncRunner::handle_exec_event,
+        )
         .unwrap();
 
         assert_eq!(*trace.borrow(), ["callback", "timer"]);
@@ -10104,7 +10283,11 @@ mod tests {
                 metrics: &handle.metrics,
             };
 
-            LiveNode::drain_channels(&mut receivers, std::iter::empty());
+            LiveNode::drain_channels(
+                &mut receivers,
+                std::iter::empty(),
+                AsyncRunner::handle_exec_event,
+            );
         } else {
             let drained = runner.poll_pending(&handle.metrics, std::iter::empty(), |event| {
                 let PendingRunnerEvent::TimeEvent(event) = event else {
@@ -11933,7 +12116,7 @@ mod tests {
                 .into(),
             );
 
-            pending.drain();
+            pending.drain(AsyncRunner::handle_exec_event);
 
             assert!(pending.is_empty());
             assert_eq!(risk_commands.borrow().len(), 1);

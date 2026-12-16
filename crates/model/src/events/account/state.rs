@@ -133,6 +133,16 @@ impl AccountState {
         self
     }
 
+    /// Returns the currencies this account state references: those of its balances and margins, and
+    /// its base currency.
+    pub fn currencies(&self) -> impl Iterator<Item = Currency> + '_ {
+        self.balances
+            .iter()
+            .map(|balance| balance.currency)
+            .chain(self.margins.iter().map(|margin| margin.currency))
+            .chain(self.base_currency)
+    }
+
     /// Returns `true` if this account state has the same balances and margins as another.
     ///
     /// This compares all balances and margins for equality, returning `true` only if

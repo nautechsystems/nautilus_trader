@@ -453,10 +453,15 @@ impl BinanceRawPapiHttpClient {
         };
 
         let keys = self.rate_limit_keys(&method, path, &query, use_order_quota);
-        self.backoff
+
+        if !self
+            .backoff
             .admit(&self.client, keys, use_order_quota, method == Method::GET)
             .await
-            .map_err(|()| BinancePapiHttpError::RateLimitBlocked)?;
+            .map_err(|e| BinancePapiHttpError::ValidationError(e.to_string()))?
+        {
+            return Err(BinancePapiHttpError::RateLimitBlocked);
+        }
 
         if let Some(cred) = credential {
             if !query.is_empty() {

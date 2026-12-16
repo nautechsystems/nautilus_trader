@@ -52,7 +52,8 @@ use nautilus_bybit::{
         models::BybitInstrumentLinearResponse,
         query::{
             BybitFeeRateParams, BybitInstrumentsInfoParamsBuilder, BybitNativeTpSlParams,
-            BybitPositionListParamsBuilder, BybitWalletBalanceParams, BybitWithdrawParamsBuilder,
+            BybitPositionListParamsBuilder, BybitTransactionLogParamsBuilder,
+            BybitWalletBalanceParams, BybitWithdrawParamsBuilder,
             BybitWithdrawalRecordsParamsBuilder,
         },
     },
@@ -71,6 +72,8 @@ use nautilus_model::{
     types::{Currency, Money, Price, Quantity},
 };
 use nautilus_network::http::HttpClient;
+#[cfg(feature = "python")]
+use pyo3::{prelude::*, types::PyDict};
 use rstest::rstest;
 use rust_decimal_macros::dec;
 use serde_json::{Value, json};
@@ -6848,5 +6851,320 @@ async fn test_state_changing_http_commands_are_sent_once() {
     assert!(
         counts.get("/v5/market/time").copied().unwrap_or(0) > 1,
         "a read must still retry, counts={counts:?}"
+    );
+}
+
+/// The `nextPageCursor` of `http_get_transaction_log.json`, already percent-encoded by Bybit.
+const TRANSACTION_LOG_CURSOR: &str = "1001%3A1%2C1001%3A1";
+
+#[derive(Clone, Default)]
+struct TransactionLogServerState {
+    queries: Arc<tokio::sync::Mutex<Vec<String>>>,
+    repeat_cursor: Arc<AtomicBool>,
+    echo_first_cursor: Arc<AtomicBool>,
+    lowercase_cursor: Arc<AtomicBool>,
+}
+
+impl TransactionLogServerState {
+    /// The cursor this server issues on its first page.
+    fn issued_cursor(&self) -> String {
+        if self.lowercase_cursor.load(Ordering::Relaxed) {
+            TRANSACTION_LOG_CURSOR.to_lowercase()
+        } else {
+            TRANSACTION_LOG_CURSOR.to_string()
+        }
+    }
+}
+
+async fn handle_transaction_log(
+    State(state): State<TransactionLogServerState>,
+    uri: axum::http::Uri,
+    headers: axum::http::HeaderMap,
+) -> Response {
+    if let Some(r) = require_bybit_auth(&headers) {
+        return r;
+    }
+    let query = uri.query().unwrap_or_default().to_string();
+    let request_count = {
+        let mut queries = state.queries.lock().await;
+        queries.push(query.clone());
+        queries.len()
+    };
+    let has_cursor = query.contains("cursor=");
+    if has_cursor && !query.contains(&format!("cursor={}", state.issued_cursor())) {
+        // The token must go on the wire exactly as issued; any other form names no page
+        return Json(json!({
+            "retCode": 10001,
+            "retMsg": "params error: cursor",
+            "result": {},
+            "retExtInfo": {},
+            "time": 1_765_451_500_000_i64
+        }))
+        .into_response();
+    }
+    let serve_first_page = !has_cursor
+        || state.repeat_cursor.load(Ordering::Relaxed)
+        || (state.echo_first_cursor.load(Ordering::Relaxed) && request_count == 1);
+
+    if serve_first_page {
+        let mut first_page = load_test_data("http_get_transaction_log.json");
+        first_page["result"]["nextPageCursor"] = json!(state.issued_cursor());
+        return Json(first_page).into_response();
+    }
+
+    Json(load_test_data("http_get_transaction_log_last_page.json")).into_response()
+}
+
+async fn start_transaction_log_server() -> (SocketAddr, TransactionLogServerState) {
+    let state = TransactionLogServerState::default();
+    let router = Router::new()
+        .route("/v5/market/time", get(handle_get_server_time))
+        .route("/v5/account/transaction-log", get(handle_transaction_log))
+        .with_state(state.clone());
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    wait_for_server(addr, "/v5/market/time").await;
+    (addr, state)
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_fetch_all_transaction_log_walks_cursor() {
+    let (addr, state) = start_transaction_log_server().await;
+    let client = user_raw_test_client(format!("http://{addr}"));
+
+    let params = BybitTransactionLogParamsBuilder::default()
+        .account_type(BybitAccountType::Unified)
+        .category(BybitProductType::Linear)
+        .currency("USDT".to_string())
+        .start_time(1_765_396_800_000)
+        .end_time(1_765_452_000_000)
+        .limit(3)
+        .build()
+        .unwrap();
+    let entries = client.fetch_all_transaction_log(&params).await.unwrap();
+
+    let ids: Vec<&str> = entries.iter().map(|e| e.id.as_str()).collect();
+    assert_eq!(
+        ids,
+        [
+            "2b6e1a20-0000-4000-8000-000000000003",
+            "2b6e1a20-0000-4000-8000-000000000002",
+            "2b6e1a20-0000-4000-8000-000000000001",
+            "2b6e1a20-0000-4000-8000-000000000001",
+            "2b6e1a20-0000-4000-8000-00000000000b",
+            "2b6e1a20-0000-4000-8000-00000000000a",
+        ]
+    );
+    // Newest first across both pages, each with the type and signed change Bybit reported
+    let movements: Vec<_> = entries
+        .iter()
+        .map(|e| (e.transaction_type.as_str(), e.change))
+        .collect();
+    assert_eq!(
+        movements,
+        [
+            ("TRANSFER_IN", Some(dec!(100))),
+            ("TRADE", Some(dec!(-1.4925))),
+            ("SETTLEMENT", Some(dec!(0.01234567))),
+            ("SETTLEMENT", Some(dec!(-0.0025))),
+            ("TRANSFER_OUT", Some(dec!(-24.9975))),
+            ("TRANSFER_IN", Some(dec!(10025))),
+        ]
+    );
+    // Funding received on the first page, paid on the second
+    assert_eq!(entries[2].funding, Some(dec!(0.01234567)));
+    assert_eq!(entries[3].funding, Some(dec!(-0.0025)));
+    // Each balance is the older balance plus the entry's change, across the page boundary
+    for pair in entries.windows(2) {
+        let (newer, older) = (&pair[0], &pair[1]);
+        assert_eq!(
+            newer.cash_balance,
+            Some(older.cash_balance.unwrap() + newer.change.unwrap()),
+            "{} at {}",
+            newer.transaction_type,
+            newer.transaction_time,
+        );
+    }
+    assert_eq!(entries[5].cash_balance, Some(dec!(10025)));
+
+    let log = state.queries.lock().await.clone();
+    assert_eq!(log.len(), 2, "expected exactly two page requests: {log:?}");
+    for query in &log {
+        for filter in [
+            "accountType=UNIFIED",
+            "category=linear",
+            "currency=USDT",
+            "startTime=1765396800000",
+            "endTime=1765452000000",
+            "limit=3",
+        ] {
+            assert!(query.contains(filter), "{filter} lost: {log:?}");
+        }
+    }
+    assert!(
+        !log[0].contains("cursor="),
+        "first page must not carry a cursor: {log:?}"
+    );
+    assert!(
+        log[1].contains(&format!("cursor={TRANSACTION_LOG_CURSOR}")),
+        "second page must carry the cursor as Bybit returned it: {log:?}"
+    );
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_fetch_all_transaction_log_rejects_echo_of_starting_cursor() {
+    let (addr, state) = start_transaction_log_server().await;
+    state.echo_first_cursor.store(true, Ordering::Relaxed);
+    let client = user_raw_test_client(format!("http://{addr}"));
+
+    let params = BybitTransactionLogParamsBuilder::default()
+        .cursor(TRANSACTION_LOG_CURSOR.to_string())
+        .build()
+        .unwrap();
+    let result = client.fetch_all_transaction_log(&params).await;
+
+    let err = result.unwrap_err();
+    assert!(err.to_string().contains("did not advance"), "{err}");
+    assert_eq!(state.queries.lock().await.len(), 1);
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_fetch_all_transaction_log_refuses_a_cursor_it_would_alter() {
+    let (addr, state) = start_transaction_log_server().await;
+    state.lowercase_cursor.store(true, Ordering::Relaxed);
+    let client = user_raw_test_client(format!("http://{addr}"));
+
+    let params = BybitTransactionLogParamsBuilder::default().build().unwrap();
+    let result = client.fetch_all_transaction_log(&params).await;
+
+    let err = result.unwrap_err();
+    assert!(err.to_string().contains("page cursor"), "{err}");
+    let log = state.queries.lock().await.clone();
+    assert_eq!(
+        log.len(),
+        1,
+        "no request may carry a rewritten cursor: {log:?}"
+    );
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_fetch_all_transaction_log_refuses_an_equivalent_of_the_starting_cursor() {
+    let (addr, state) = start_transaction_log_server().await;
+    state.echo_first_cursor.store(true, Ordering::Relaxed);
+    state.lowercase_cursor.store(true, Ordering::Relaxed);
+    let client = user_raw_test_client(format!("http://{addr}"));
+
+    // The seed differs from the issued token only in escape case: both name the same page
+    let params = BybitTransactionLogParamsBuilder::default()
+        .cursor(TRANSACTION_LOG_CURSOR.to_lowercase())
+        .build()
+        .unwrap();
+    let result = client.fetch_all_transaction_log(&params).await;
+
+    assert!(result.is_err(), "{result:?}");
+    assert_eq!(state.queries.lock().await.len(), 0);
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_fetch_all_transaction_log_rejects_repeated_cursor() {
+    let (addr, state) = start_transaction_log_server().await;
+    state.repeat_cursor.store(true, Ordering::Relaxed);
+    let client = user_raw_test_client(format!("http://{addr}"));
+
+    let params = BybitTransactionLogParamsBuilder::default().build().unwrap();
+    let result = tokio::time::timeout(
+        Duration::from_secs(5),
+        client.fetch_all_transaction_log(&params),
+    )
+    .await
+    .expect("pagination did not stop on a repeated cursor");
+
+    let err = result.unwrap_err();
+    assert!(err.to_string().contains("did not advance"), "{err}");
+    assert_eq!(state.queries.lock().await.len(), 2);
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_request_transaction_log_returns_every_page() {
+    let (addr, state) = start_transaction_log_server().await;
+    let client = user_test_client(format!("http://{addr}"));
+
+    let params = BybitTransactionLogParamsBuilder::default()
+        .currency("USDT".to_string())
+        .build()
+        .unwrap();
+    let entries = client.request_transaction_log(&params).await.unwrap();
+
+    assert_eq!(entries.len(), 6);
+    assert!(entries.iter().all(|e| e.currency == "USDT"));
+    let log = state.queries.lock().await.clone();
+    assert_eq!(log.len(), 2);
+    assert!(log.iter().all(|q| q.contains("currency=USDT")), "{log:?}");
+}
+
+#[cfg(feature = "python")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_python_request_transaction_log() {
+    let (addr, state) = start_transaction_log_server().await;
+    let client = user_test_client(format!("http://{addr}"));
+
+    Python::initialize();
+    Python::attach(|py| {
+        let globals = PyDict::new(py);
+        globals
+            .set_item("client", Py::new(py, client).unwrap())
+            .unwrap();
+        globals
+            .set_item("account_type", BybitAccountType::Unified)
+            .unwrap();
+        globals
+            .set_item("product_type", BybitProductType::Linear)
+            .unwrap();
+        py.run(
+            c"import asyncio
+from decimal import Decimal
+
+async def check():
+    entries = await asyncio.wait_for(
+        client.request_transaction_log(
+            account_type=account_type,
+            product_type=product_type,
+            currency='USDT',
+            base_coin='ETH',
+            transaction_type='SETTLEMENT',
+            start=1765396800000,
+            end=1765452000000,
+            limit=3,
+        ),
+        timeout=5,
+    )
+    assert all(isinstance(entry.change, Decimal) for entry in entries)
+    assert [entry.change for entry in entries] == [
+        Decimal(value) for value in ('100', '-1.4925', '0.01234567', '-0.0025', '-24.9975', '10025')
+    ]
+
+asyncio.run(check())",
+            Some(&globals),
+            None,
+        )
+        .unwrap();
+    });
+
+    let query = "accountType=UNIFIED&category=linear&currency=USDT&baseCoin=ETH&type=SETTLEMENT&startTime=1765396800000&endTime=1765452000000&limit=3";
+    let log = state.queries.lock().await;
+    assert_eq!(
+        *log,
+        [
+            query.to_string(),
+            format!("{query}&cursor={TRANSACTION_LOG_CURSOR}")
+        ]
     );
 }

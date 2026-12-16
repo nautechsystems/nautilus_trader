@@ -25,8 +25,8 @@ use crate::strategy::StrategyConfig;
 /// Configuration for the delta-neutral short volatility hedger.
 ///
 /// Tracks a short OTM call and put (strangle) and delta-hedges with the
-/// underlying perpetual swap. Rehedges when portfolio delta exceeds a
-/// configurable threshold or on a periodic timer.
+/// underlying perpetual swap. Checks the delta threshold on each Greeks
+/// update and on a periodic timer.
 #[derive(Clone, Debug, bon::Builder)]
 #[cfg_attr(
     feature = "python",
@@ -44,41 +44,41 @@ pub struct DeltaNeutralVolConfig {
         ..Default::default()
     })]
     pub base: StrategyConfig,
-    /// Option instrument family (e.g. "BTC-USD").
+    /// Underlying currency code, such as `BTC`.
     pub option_family: String,
     /// Hedge instrument ID (e.g. BTC-USD-SWAP.OKX).
     pub hedge_instrument_id: InstrumentId,
     /// Data and execution client ID (e.g. "OKX").
     pub client_id: ClientId,
-    /// Target call delta used by the startup strike heuristic.
+    /// Target call delta for the nearest eligible expiry.
     #[builder(default = 0.20)]
     pub target_call_delta: f64,
-    /// Target put delta used by the startup strike heuristic.
+    /// Target put delta for the nearest eligible expiry.
     #[builder(default = -0.20)]
     pub target_put_delta: f64,
-    /// Number of option contracts per leg.
+    /// Order quantity per leg in the venue's option quantity units.
     #[builder(default = 1)]
     pub contracts: u64,
-    /// Portfolio delta threshold that triggers a rehedge.
+    /// Absolute delta threshold in units of the underlying.
     #[builder(default = 0.5)]
     pub rehedge_delta_threshold: f64,
     /// Periodic rehedge check interval in seconds.
     #[builder(default = 30)]
     pub rehedge_interval_secs: u64,
-    /// Optional expiry date filter (e.g. "260327").
+    /// Optional substring of the instrument symbol, such as `260327`.
     pub expiry_filter: Option<String>,
-    /// Place strangle entry orders when Greeks are first initialized.
+    /// Place strangle entry orders once both legs have Greeks and valid prices.
     /// When false the strategy only hedges externally-entered positions.
     #[builder(default = true)]
     pub enter_strangle: bool,
-    /// Implied volatility offset subtracted from mark IV for entry limit
-    /// price. A value of 0.02 sells 2 vol points below mark (more aggressive).
+    /// Offset subtracted from mark IV for the entry IV parameter.
+    /// A value of 0.02 sells two volatility points below mark.
     #[builder(default = 0.0)]
     pub entry_iv_offset: f64,
     /// Time-in-force for strangle entry orders.
     #[builder(default = TimeInForce::Gtc)]
     pub entry_time_in_force: TimeInForce,
-    /// Tick offset from the option ask used for premium-priced entry orders.
+    /// Tick offset from the ask or model premium for premium-priced entry orders.
     /// When set, the strategy does not pass IV params to the adapter.
     pub entry_premium_offset_ticks: Option<i32>,
     /// Param key for implied volatility passed to `submit_order`.
