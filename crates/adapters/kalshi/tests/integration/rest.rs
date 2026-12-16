@@ -17,6 +17,7 @@ use std::{process::Command, sync::Arc, time::Duration};
 
 use aws_lc_rs::signature::{ED25519, UnparsedPublicKey};
 use base64::prelude::*;
+use nautilus_core::time::wall_clock_now;
 use nautilus_kalshi::{
     common::enums::{
         CandlestickInterval, MarketStatusFilter, MveHistoricalFilter, OrderStatusFilter,
@@ -643,11 +644,18 @@ fn batch_cancel_request() -> BatchCancelRequest {
 }
 
 pub(super) fn test_client(address: std::net::SocketAddr) -> KalshiHttpClient {
+    test_client_with_timeout(address, 1)
+}
+
+fn test_client_with_timeout(
+    address: std::net::SocketAddr,
+    http_timeout_secs: u64,
+) -> KalshiHttpClient {
     KalshiHttpClient::new_authenticated(&KalshiDataClientConfig {
         api_key_id: Some("auth-test-id".into()),
         private_key: Some(keys::ed25519_pkcs8().into()),
         base_url_http: Some(format!("http://{address}/custom/prefix/../v3").into()),
-        http_timeout_secs: 1,
+        http_timeout_secs,
         ..Default::default()
     })
     .unwrap()
@@ -1310,19 +1318,8 @@ async fn position_pages_preserve_both_lists_and_bound_progress(
 pub(super) async fn reply(listener: &TcpListener, status: u16, body: Value) -> String {
     let (mut stream, _) = listener.accept().await.unwrap();
     let headers = peer::read_headers(&mut stream).await;
-    let length = header(&headers, "content-length")
-        .unwrap_or("0")
-        .parse::<usize>()
-        .unwrap();
-    let mut bytes = vec![0; length];
-    stream.read_exact(&mut bytes).await.unwrap();
-    let body = serde_json::to_string(&body).unwrap();
-    let response = format!(
-        "HTTP/1.1 {status} Response\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-        body.len()
-    );
-    stream.write_all(response.as_bytes()).await.unwrap();
-    stream.flush().await.unwrap();
+    discard_body(&mut stream, &headers).await;
+    write_http_response(&mut stream, status, None, &body).await;
     headers
 }
 
@@ -2054,6 +2051,574 @@ async fn expired_grant_discovery_enters_bounded_fallback() {
     }))
     .await
     .unwrap();
+}
+
+struct AdvertisedHttpDate {
+    header: String,
+    /// Instant on the test runtime clock when the parsed delay elapses.
+    deadline: time::Instant,
+    remaining: Duration,
+    /// Exact whole second encoded in `header`.
+    target: jiff::Timestamp,
+}
+
+/// HTTP-date `Retry-After` generated immediately before the failed response.
+///
+/// `p` is the current subsecond offset in nanoseconds. The function requests
+/// at most one sleep: `50ms - p` when `p < 50ms`, nothing when
+/// `50ms <= p <= 500ms`, and `1050ms - p` when `p > 500ms`. That request is
+/// at most 550ms. After the sleep, if any, the runtime `Instant` is sampled
+/// first and `wall_clock_now()` immediately afterward. The target is that
+/// sampled whole second plus three seconds. The preferred window leaves
+/// 2.500-2.950s, so truncating to a whole second loses at least 500ms. A late
+/// wake serves this sampled date and does not sleep again.
+async fn advertised_http_date() -> AdvertisedHttpDate {
+    let phase = jiff::Timestamp::try_from(wall_clock_now()).expect("wall clock");
+    let subsec = u32::try_from(phase.subsec_nanosecond()).unwrap_or(0);
+    let resume_ns = if subsec < 50_000_000 {
+        50_000_000 - subsec
+    } else if subsec <= 500_000_000 {
+        0
+    } else {
+        1_050_000_000 - subsec
+    };
+
+    if resume_ns > 0 {
+        assert!(
+            resume_ns <= 550_000_000,
+            "HTTP-date alignment wait {resume_ns}ns exceeds 550ms"
+        );
+        time::sleep(Duration::from_nanos(u64::from(resume_ns))).await;
+    }
+
+    // Instant first, so the deadline is not late relative to the wall remainder.
+    // This pair is the served date even when the sleep woke outside 50-500ms.
+    let runtime = time::Instant::now();
+    let wall = jiff::Timestamp::try_from(wall_clock_now()).expect("wall clock");
+    let target = jiff::Timestamp::from_second(wall.as_second())
+        .unwrap()
+        .checked_add(jiff::SignedDuration::from_secs(3))
+        .unwrap();
+    let delay = target.duration_since(wall);
+    assert!(
+        !delay.is_negative(),
+        "HTTP-date target {target} is not after {wall}"
+    );
+    let remaining = delay.unsigned_abs();
+    let header = jiff::fmt::rfc2822::DateTimePrinter::new()
+        .timestamp_to_rfc9110_string(&target)
+        .unwrap();
+    AdvertisedHttpDate {
+        header,
+        deadline: runtime.checked_add(remaining).expect("deadline"),
+        remaining,
+        target,
+    }
+}
+
+fn assert_advertised_http_date(advertised: &AdvertisedHttpDate) {
+    let parsed = jiff::fmt::rfc2822::DateTimeParser::new()
+        .parse_timestamp(&advertised.header)
+        .expect("advertised HTTP date");
+    assert_eq!(
+        parsed, advertised.target,
+        "header must keep the exact whole-second deadline"
+    );
+    assert!(
+        advertised.remaining > Duration::from_millis(250),
+        "HTTP-date delay {:?} does not exceed the 250ms backoff",
+        advertised.remaining
+    );
+    assert!(
+        advertised.remaining < Duration::from_secs(4),
+        "HTTP-date delay {:?} does not fit the 11s elapsed budget",
+        advertised.remaining
+    );
+    // On-time wakes land in 2.500-2.950s. A late wake must not fail for missing
+    // that phase; madsim is the deterministic configuration that requires it.
+    #[cfg(all(feature = "simulation", madsim))]
+    {
+        assert!(
+            advertised.remaining >= Duration::from_millis(2_500)
+                && advertised.remaining <= Duration::from_millis(2_950),
+            "HTTP-date remaining {:?} is outside the 2.500-2.950s window",
+            advertised.remaining
+        );
+        assert!(
+            advertised.remaining.saturating_sub(Duration::from_secs(2))
+                >= Duration::from_millis(500),
+            "truncating {:?} to a whole second loses less than 500ms",
+            advertised.remaining
+        );
+    }
+}
+
+/// Serves quota discovery, then each scripted read. Gaps are measured from the previous
+/// response flush to the next accept, which is the retry wait plus one local round trip.
+async fn serve_scripted_reads(
+    listener: &TcpListener,
+    address: std::net::SocketAddr,
+    attempts: Vec<(u16, Option<String>)>,
+    completion: tokio::sync::oneshot::Receiver<()>,
+) -> Vec<Duration> {
+    quota_discovery(listener).await;
+    let mut gaps = Vec::new();
+    let mut responded_at = None;
+
+    for (status, retry_after) in attempts {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let arrived = time::Instant::now();
+        if let Some(sent) = responded_at {
+            gaps.push(arrived.saturating_duration_since(sent));
+        }
+        let headers = peer::read_headers(&mut stream).await;
+        assert!(
+            headers.starts_with("GET /custom/v3/markets/trades"),
+            "{headers}"
+        );
+        discard_body(&mut stream, &headers).await;
+        let payload = if (200..300).contains(&status) {
+            fixture("trades")
+        } else {
+            quota_fixture("rate_limit")
+        };
+        write_http_response(&mut stream, status, retry_after.as_deref(), &payload).await;
+        responded_at = Some(time::Instant::now());
+    }
+    peer::assert_no_connection(listener, address, async {
+        completion.await.unwrap();
+    })
+    .await;
+    gaps
+}
+
+const SIM_RETRY_TOLERANCE: Duration = Duration::from_millis(50);
+
+fn assert_gap(
+    gap: Duration,
+    expected_ms: u64,
+    minimum_ms: u64,
+    tokio_maximum_ms: Option<u64>,
+    label: &str,
+) {
+    let minimum = Duration::from_millis(minimum_ms);
+    assert!(
+        gap >= minimum,
+        "{label} gap {gap:?} was shorter than {minimum:?}"
+    );
+
+    let maximum = if cfg!(all(feature = "simulation", madsim)) {
+        Some(Duration::from_millis(expected_ms) + SIM_RETRY_TOLERANCE)
+    } else {
+        tokio_maximum_ms.map(Duration::from_millis)
+    };
+
+    if let Some(maximum) = maximum {
+        assert!(
+            gap < maximum,
+            "{label} gap {gap:?} was at least {maximum:?}"
+        );
+    }
+}
+
+#[rstest]
+#[case(429, "1", 1_000, 1_000, None)]
+#[case(503, "1", 1_000, 1_000, None)]
+#[case(429, "0", 250, 200, Some(900))]
+#[cfg_attr(all(feature = "simulation", madsim), madsim::test)]
+#[cfg_attr(not(all(feature = "simulation", madsim)), tokio::test)]
+async fn retry_after_seconds_holds_the_read_for_the_greater_delay(
+    #[case] status: u16,
+    #[case] retry_after: &str,
+    #[case] expected_ms: u64,
+    #[case] minimum_ms: u64,
+    #[case] tokio_maximum_ms: Option<u64>,
+) {
+    Box::pin(time::timeout(Duration::from_secs(8), async move {
+        let (listener, address) = peer::bind_peer(18223).await;
+        let (completed, completion) = tokio::sync::oneshot::channel();
+        let header = Some(retry_after.to_owned());
+
+        let server = task::spawn(async move {
+            serve_scripted_reads(
+                &listener,
+                address,
+                vec![(status, header), (200, None)],
+                completion,
+            )
+            .await
+        });
+
+        test_client(address)
+            .get_trades(&TradesQuery::default())
+            .await
+            .expect("read succeeds after the delayed retry");
+        completed.send(()).unwrap();
+        let gaps = server.await.unwrap();
+        assert_eq!(gaps.len(), 1, "one retry followed the first response");
+        assert_gap(
+            gaps[0],
+            expected_ms,
+            minimum_ms,
+            tokio_maximum_ms,
+            "seconds Retry-After",
+        );
+    }))
+    .await
+    .unwrap();
+}
+
+#[rstest]
+#[case::http_429(429, "rate_limit")]
+#[case::http_503(503, "rate_limit")]
+#[case::venue_429(429, "rate_limit_code")]
+#[cfg_attr(all(feature = "simulation", madsim), madsim::test)]
+#[cfg_attr(not(all(feature = "simulation", madsim)), tokio::test)]
+async fn retry_after_http_date_holds_the_read(
+    #[case] status: u16,
+    #[case] error_fixture: &'static str,
+) {
+    // One alignment request is at most 550ms. With 360ms lateness the in-flight
+    // GET is held at most 0.910s, inside the 3s HTTP timeout. Discovery is
+    // refreshed first, so the 11s elapsed budget covers the read only.
+    // Two attempts plus the header delay are at most 9s. The 30s outer timeout
+    // covers two discovery requests, that 11s budget, and the 10s connection probe.
+    Box::pin(time::timeout(Duration::from_secs(30), async move {
+        let (listener, address) = peer::bind_peer(18224).await;
+        let (completed, completion) = tokio::sync::oneshot::channel();
+
+        let server = task::spawn(async move {
+            quota_discovery(&listener).await;
+
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let headers = peer::read_headers(&mut stream).await;
+            assert!(
+                headers.starts_with("GET /custom/v3/markets/trades"),
+                "{headers}"
+            );
+            discard_body(&mut stream, &headers).await;
+            let advertised = advertised_http_date().await;
+            assert_advertised_http_date(&advertised);
+            write_http_response(
+                &mut stream,
+                status,
+                Some(&advertised.header),
+                &quota_fixture(error_fixture),
+            )
+            .await;
+
+            let (mut retry, _) = listener.accept().await.unwrap();
+            let arrived = time::Instant::now();
+            assert!(
+                arrived >= advertised.deadline,
+                "retry arrived {:?} before the advertised HTTP-date deadline (remaining {:?})",
+                advertised.deadline.saturating_duration_since(arrived),
+                advertised.remaining
+            );
+            #[cfg(all(feature = "simulation", madsim))]
+            assert!(
+                arrived < advertised.deadline + SIM_RETRY_TOLERANCE,
+                "retry arrived {:?} after the advertised HTTP-date deadline",
+                arrived.saturating_duration_since(advertised.deadline)
+            );
+            let retry_headers = peer::read_headers(&mut retry).await;
+            assert!(
+                retry_headers.starts_with("GET /custom/v3/markets/trades"),
+                "{retry_headers}"
+            );
+            discard_body(&mut retry, &retry_headers).await;
+            write_http_response(&mut retry, 200, None, &fixture("trades")).await;
+
+            peer::assert_no_connection(&listener, address, async {
+                completion.await.unwrap();
+            })
+            .await;
+        });
+
+        let client = test_client_with_timeout(address, 3);
+        client.refresh_quota().await.unwrap();
+        client
+            .get_trades(&TradesQuery::default())
+            .await
+            .expect("read succeeds after exactly one HTTP-date retry");
+        completed.send(()).unwrap();
+        server.await.unwrap();
+    }))
+    .await
+    .unwrap();
+}
+
+async fn discard_body<S>(stream: &mut S, headers: &str)
+where
+    S: AsyncReadExt + Unpin,
+{
+    let length = header(headers, "content-length")
+        .unwrap_or("0")
+        .parse::<usize>()
+        .unwrap();
+
+    if length > 0 {
+        let mut body = vec![0; length];
+        stream.read_exact(&mut body).await.unwrap();
+    }
+}
+
+async fn write_http_response<S>(
+    stream: &mut S,
+    status: u16,
+    retry_after: Option<&str>,
+    body: &Value,
+) where
+    S: AsyncWriteExt + Unpin,
+{
+    let payload = serde_json::to_string(body).unwrap();
+    let retry_line = retry_after.map_or_default(|value| format!("Retry-After: {value}\r\n"));
+    let response = format!(
+        "HTTP/1.1 {status} Response\r\n{retry_line}Content-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+        payload.len()
+    );
+    stream.write_all(response.as_bytes()).await.unwrap();
+    stream.flush().await.unwrap();
+}
+
+#[rstest]
+#[case(429, None)]
+#[case(503, None)]
+#[case(429, Some("not-a-date"))]
+#[case(503, Some("not-a-date"))]
+#[cfg_attr(all(feature = "simulation", madsim), madsim::test)]
+#[cfg_attr(not(all(feature = "simulation", madsim)), tokio::test)]
+async fn missing_or_malformed_retry_after_keeps_backoff_and_two_retries(
+    #[case] status: u16,
+    #[case] retry_after: Option<&str>,
+) {
+    Box::pin(time::timeout(Duration::from_secs(8), async move {
+        let (listener, address) = peer::bind_peer(18225).await;
+        let (completed, completion) = tokio::sync::oneshot::channel();
+        let header = retry_after.map(str::to_owned);
+
+        let server = task::spawn(async move {
+            serve_scripted_reads(
+                &listener,
+                address,
+                vec![
+                    (status, header.clone()),
+                    (status, header.clone()),
+                    (status, header),
+                ],
+                completion,
+            )
+            .await
+        });
+
+        let error = test_client(address)
+            .get_trades(&TradesQuery::default())
+            .await
+            .unwrap_err();
+        completed.send(()).unwrap();
+        let gaps = server.await.unwrap();
+        assert_eq!(gaps.len(), 2, "initial attempt plus the two-retry limit");
+        assert_gap(gaps[0], 250, 200, Some(900), "first backoff");
+        assert_gap(gaps[1], 500, 400, Some(1_200), "second backoff");
+        assert!(error.is_retryable());
+        match error {
+            KalshiHttpError::Http { evidence, .. } | KalshiHttpError::Venue { evidence, .. } => {
+                assert_eq!(evidence.retry_after.as_deref(), retry_after);
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
+    }))
+    .await
+    .unwrap();
+}
+
+#[rstest]
+#[case(None)]
+#[case(Some("not-a-date"))]
+#[cfg_attr(all(feature = "simulation", madsim), madsim::test)]
+#[cfg_attr(not(all(feature = "simulation", madsim)), tokio::test)]
+async fn later_attempt_without_a_usable_retry_after_falls_back_to_backoff(
+    #[case] later: Option<&str>,
+) {
+    Box::pin(time::timeout(Duration::from_secs(8), async move {
+        let (listener, address) = peer::bind_peer(18226).await;
+        let (completed, completion) = tokio::sync::oneshot::channel();
+        let later_header = later.map(str::to_owned);
+
+        let server = task::spawn(async move {
+            serve_scripted_reads(
+                &listener,
+                address,
+                vec![
+                    (429, Some("2".to_owned())),
+                    (503, later_header),
+                    (200, None),
+                ],
+                completion,
+            )
+            .await
+        });
+
+        test_client(address)
+            .get_trades(&TradesQuery::default())
+            .await
+            .expect("third read succeeds");
+        completed.send(()).unwrap();
+        let gaps = server.await.unwrap();
+        assert_eq!(gaps.len(), 2);
+        assert_gap(gaps[0], 2_000, 2_000, None, "first response Retry-After");
+        assert_gap(gaps[1], 500, 400, Some(1_500), "later response backoff");
+    }))
+    .await
+    .unwrap();
+}
+
+#[cfg_attr(all(feature = "simulation", madsim), madsim::test)]
+#[cfg_attr(not(all(feature = "simulation", madsim)), tokio::test)]
+async fn retry_after_longer_than_the_elapsed_budget_sends_no_further_read() {
+    Box::pin(time::timeout(Duration::from_secs(3), async {
+        let (listener, address) = peer::bind_peer(18227).await;
+        let (completed, completion) = tokio::sync::oneshot::channel();
+
+        let server = task::spawn(async move {
+            serve_scripted_reads(
+                &listener,
+                address,
+                vec![(429, Some("6".to_owned()))],
+                completion,
+            )
+            .await
+        });
+
+        let error = test_client(address)
+            .get_trades(&TradesQuery::default())
+            .await
+            .unwrap_err();
+        completed.send(()).unwrap();
+        let gaps = server.await.unwrap();
+        assert!(
+            gaps.is_empty(),
+            "budget rejection sent a further read: {gaps:?}"
+        );
+
+        match error {
+            KalshiHttpError::Http { status, evidence }
+            | KalshiHttpError::Venue { status, evidence } => {
+                assert_eq!(status, 429);
+                assert_eq!(evidence.retry_after.as_deref(), Some("6"));
+            }
+            other => panic!("over-budget Retry-After returned an unexpected error {other:?}"),
+        }
+    }))
+    .await
+    .expect("over-budget Retry-After returned promptly");
+}
+
+#[cfg_attr(all(feature = "simulation", madsim), madsim::test)]
+#[cfg_attr(not(all(feature = "simulation", madsim)), tokio::test)]
+async fn cancellation_during_retry_after_sends_no_further_read() {
+    Box::pin(time::timeout(Duration::from_secs(5), async {
+        let (listener, address) = peer::bind_peer(18228).await;
+        let (completed, completion) = tokio::sync::oneshot::channel();
+        let (flushed_tx, flushed_rx) = tokio::sync::oneshot::channel();
+        let client = test_client(address);
+        let cancel = client.clone();
+
+        let server = task::spawn(async move {
+            quota_discovery(&listener).await;
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let headers = peer::read_headers(&mut stream).await;
+            assert!(headers.starts_with("GET /custom/v3/markets/trades"));
+            discard_body(&mut stream, &headers).await;
+            write_http_response(&mut stream, 429, Some("2"), &quota_fixture("rate_limit")).await;
+            flushed_tx.send(time::Instant::now()).unwrap();
+            // Past the 250ms backoff, still inside the 2s header wait.
+            time::sleep(Duration::from_millis(400)).await;
+            cancel.cancel();
+            peer::assert_no_connection(&listener, address, async {
+                completion.await.unwrap();
+            })
+            .await;
+        });
+
+        let error = client
+            .get_trades(&TradesQuery::default())
+            .await
+            .unwrap_err();
+        let flushed = flushed_rx.await.unwrap();
+        assert!(
+            flushed.elapsed() < Duration::from_millis(1_500),
+            "cancellation left the Retry-After wait running for {:?}",
+            flushed.elapsed()
+        );
+        completed.send(()).unwrap();
+        server.await.unwrap();
+        assert!(matches!(
+            error,
+            KalshiHttpError::Canceled { dispatched: true }
+        ));
+    }))
+    .await
+    .unwrap();
+}
+
+#[cfg_attr(all(feature = "simulation", madsim), madsim::test)]
+#[cfg_attr(not(all(feature = "simulation", madsim)), tokio::test)]
+async fn write_429_with_retry_after_is_not_delayed_or_retried() {
+    // Recognized 429 (`too many requests`) with Retry-After: 2. That delay
+    // fits the 5s elapsed budget from http_timeout_secs = 1, so a write
+    // admitted to the read retry path waits and sends another POST.
+    Box::pin(time::timeout(Duration::from_secs(5), async {
+        let (listener, address) = peer::bind_peer(18229).await;
+        let (completed, completion) = tokio::sync::oneshot::channel();
+        let (flushed_tx, flushed_rx) = tokio::sync::oneshot::channel();
+
+        let server = task::spawn(async move {
+            quota_discovery(&listener).await;
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let headers = peer::read_headers(&mut stream).await;
+            assert!(headers.starts_with("POST "), "{headers}");
+            discard_body(&mut stream, &headers).await;
+            write_http_response(&mut stream, 429, Some("2"), &quota_fixture("rate_limit")).await;
+            flushed_tx.send(time::Instant::now()).unwrap();
+            peer::assert_no_connection(&listener, address, async {
+                completion.await.unwrap();
+            })
+            .await;
+        });
+
+        let client = test_client(address);
+        let started = time::Instant::now();
+        let error = call(&client, "create", 0).await.unwrap_err();
+        let flushed = flushed_rx.await.unwrap();
+        assert!(
+            flushed.elapsed() < Duration::from_secs(1),
+            "write 429 returned {:?} after the response flush",
+            flushed.elapsed()
+        );
+        // Discovery counts against the budget and is excluded from the
+        // completion check above. A 2s delay is admitted only while strictly
+        // more than 2s of the 5s budget remains.
+        let remaining =
+            Duration::from_millis(5_000).saturating_sub(flushed.saturating_duration_since(started));
+        assert!(
+            remaining > Duration::from_secs(2),
+            "remaining elapsed budget {remaining:?} cannot fit a 2s read retry"
+        );
+        completed.send(()).unwrap();
+        server.await.unwrap();
+        assert!(!error.is_definitely_not_sent());
+        match error {
+            KalshiHttpError::Http { status, evidence }
+            | KalshiHttpError::Venue { status, evidence } => {
+                assert_eq!(status, 429);
+                assert_eq!(evidence.retry_after.as_deref(), Some("2"));
+            }
+            other => panic!("unexpected write error: {other:?}"),
+        }
+    }))
+    .await
+    .expect("write Retry-After was not waited out");
 }
 
 const DST_TRANSCRIPT: &str = "NAUTILUS_KALSHI_DST_TRANSCRIPT";

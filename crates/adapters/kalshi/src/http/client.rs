@@ -22,14 +22,19 @@ use std::{
         Arc, LazyLock, Mutex,
         atomic::{AtomicBool, Ordering},
     },
+    time::Duration,
 };
 
+use jiff::Timestamp;
 use nautilus_common::config::ConfigError;
-use nautilus_core::{string::secret::SecretString, time::get_atomic_clock_realtime};
+use nautilus_core::{
+    string::secret::SecretString,
+    time::{get_atomic_clock_realtime, wall_clock_now},
+};
 use nautilus_network::{
     http::{
         HttpClient, HttpClientError, HttpRedirectPolicy, HttpResponse, Method, StatusCode,
-        create_standard_nautilus_headers,
+        create_standard_nautilus_headers, parse_retry_after,
     },
     retry::{RetryConfig, RetryError, RetryManager},
 };
@@ -1355,6 +1360,7 @@ impl KalshiHttpClient {
                     },
                 },
             )
+            .retry_delay(&read_retry_after)
             .cancellation_token(&self.cancellation)
             .execute()
             .await;
@@ -1551,6 +1557,21 @@ impl KalshiHttpClient {
 }
 
 type QuotaOwners = HashMap<(String, Vec<u8>), Arc<KalshiQuota>>;
+
+/// Minimum delay from this attempt's retained `Retry-After` header.
+///
+/// `None` means the header is absent or malformed, or the wall clock cannot be
+/// converted, so `RetryManager` keeps its backoff.
+fn read_retry_after(error: &KalshiHttpError) -> Option<Duration> {
+    let value = match error {
+        KalshiHttpError::Http { evidence, .. } | KalshiHttpError::Venue { evidence, .. } => {
+            evidence.retry_after.as_deref()?
+        }
+        _ => return None,
+    };
+    let now = Timestamp::try_from(wall_clock_now()).ok()?;
+    parse_retry_after(value, now)
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Operation {
@@ -1927,5 +1948,110 @@ mod tests {
             .unwrap();
         assert_eq!(response.status.as_u16(), 200);
         peer.await.unwrap();
+    }
+
+    fn evidence(retry_after: Option<&str>) -> super::super::error::ResponseEvidence {
+        super::super::error::ResponseEvidence {
+            body: r#"{"error":"too many requests"}"#.to_owned().into(),
+            venue: None,
+            retry_after: retry_after.map(str::to_owned),
+            request_id: None,
+        }
+    }
+
+    #[rstest]
+    #[case(429)]
+    #[case(503)]
+    fn read_retry_after_parses_only_the_current_error_header(#[case] status: u16) {
+        let seconds = KalshiHttpError::Http {
+            status,
+            evidence: Box::new(evidence(Some("1"))),
+        };
+        assert_eq!(
+            read_retry_after(&seconds),
+            Some(std::time::Duration::from_secs(1)),
+            "seconds header"
+        );
+
+        let venue = KalshiHttpError::Venue {
+            status,
+            evidence: Box::new(evidence(Some("2"))),
+        };
+        assert_eq!(
+            read_retry_after(&venue),
+            Some(std::time::Duration::from_secs(2))
+        );
+
+        assert_eq!(
+            read_retry_after(&KalshiHttpError::Http {
+                status,
+                evidence: Box::new(evidence(None)),
+            }),
+            None,
+            "missing header"
+        );
+        assert_eq!(
+            read_retry_after(&KalshiHttpError::Venue {
+                status,
+                evidence: Box::new(evidence(Some("not-a-date"))),
+            }),
+            None,
+            "malformed header"
+        );
+        assert_eq!(
+            read_retry_after(&KalshiHttpError::Network("down".into())),
+            None
+        );
+
+        // Mid-second target so a whole-second truncation falls outside the
+        // sample window. The comparison itself still accepts a correct delay
+        // when the before/after samples cross a one-second boundary.
+        let target = fractional_http_date_target();
+        let date = jiff::fmt::rfc2822::DateTimePrinter::new()
+            .timestamp_to_rfc9110_string(&target)
+            .unwrap();
+        let before = jiff::Timestamp::now();
+        let parsed = read_retry_after(&KalshiHttpError::Http {
+            status,
+            evidence: Box::new(evidence(Some(&date))),
+        })
+        .expect("shared parser accepts an HTTP date");
+        let after = jiff::Timestamp::now();
+        let lower = remaining_until(target, after);
+        let upper = remaining_until(target, before);
+        assert!(
+            lower <= parsed && parsed <= upper,
+            "HTTP date delay {parsed:?} from {date} fell outside [{lower:?}, {upper:?}]"
+        );
+    }
+
+    /// `max(0, target - now)`, preserving the fractional part `parse_retry_after` keeps.
+    fn remaining_until(target: jiff::Timestamp, now: jiff::Timestamp) -> Duration {
+        let delay = target.duration_since(now);
+        if delay.is_negative() {
+            Duration::ZERO
+        } else {
+            delay.unsigned_abs()
+        }
+    }
+
+    /// Exact whole-second HTTP-date target with about 1.2-1.8s remaining.
+    fn fractional_http_date_target() -> jiff::Timestamp {
+        loop {
+            let now = jiff::Timestamp::now();
+            let subsec = u32::try_from(now.subsec_nanosecond()).unwrap_or(0);
+            if (200_000_000..800_000_000).contains(&subsec) {
+                return jiff::Timestamp::from_second(now.as_second())
+                    .unwrap()
+                    .checked_add(jiff::SignedDuration::from_secs(2))
+                    .unwrap();
+            }
+            let resume_ns = if subsec < 200_000_000 {
+                200_000_000 - subsec
+            } else {
+                1_000_000_000 - subsec + 200_000_000
+            };
+            std::thread::sleep(Duration::from_nanos(u64::from(resume_ns)));
+        }
     }
 }
