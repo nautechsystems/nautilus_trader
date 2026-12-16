@@ -186,19 +186,23 @@ artifact identity. A profile share selects a target; it never establishes an ela
 | ---------- | --------------------------------------- | -----------------------: | -------------------------------------- | ---------------------- |
 | 2026-08-29 | Redundant L1 deletion                   |                  0.6843% | 20.32% median reduction                | Retained               |
 | 2026-08-29 | L1 level and order-map allocation reuse |                    1.56% | 7.42% median reduction                 | Retained               |
-| 2026-08-29 | Same-price L1 B-tree node reuse         |             7.178740975% | All pairs within the baseline spread   | Removed                |
+| 2026-08-29 | Same-price L1 B-tree node reuse         |             7.178740975% | All pairs within the baseline spread   | Rejected               |
 | 2026-08-29 | Trade ID stack formatting               |             4.478442932% | 16.351% median reduction               | Retained               |
-| 2026-08-30 | Same-ID L1 order-map value replacement  |             5.266290514% | 5.004521922% median reduction          | Removed                |
+| 2026-08-30 | Same-ID L1 order-map value replacement  |             5.266290514% | 5.004521922% median reduction          | Rejected               |
 | 2026-08-30 | Empty command-queue fast path           |             6.326209262% | 4.712818562% estimated removable share | Not implemented        |
 | 2026-08-30 | Shared-host measurement controls        |     50% spread reduction | Neither candidate protocol qualified   | Existing controls kept |
 | 2026-08-30 | Pending queue snapshot                  |                   3.790% | 10.302% median reduction               | Retained               |
 | 2026-08-30 | Current-HEAD target search              |            10.872622191% | No eligible target                     | No candidate           |
 | 2026-09-04 | Typed batch input                       |    Per-row baseline band | Typed within legacy round bands        | Retained               |
-| 2026-11-02 | L1 cache map ahash swap                 |             3.241947562% | 4.27% median regression                | Removed                |
+| 2026-11-02 | L1 cache map ahash swap                 |             3.241947562% | 4.27% median regression                | Rejected               |
 | 2026-11-02 | Empty command-queue fast path           |            13.510776671% | 0.932517798% estimated removable share | Not implemented        |
 | 2026-11-28 | L1, depth, and queue-position updates   |   Disjoint session bands | 18.08% less preloaded replay time      | Retained               |
 | 2026-11-29 | Idle matching, L1 cache, and data setup |   Disjoint session bands | 28.13% less preloaded replay time      | Retained               |
 | 2026-12-02 | Synthetic bar trade IDs                 |   Disjoint session bands | 9.63% less preloaded replay time       | Retained               |
+| 2026-12-16 | Typed message dispatch                  |   Disjoint primary bands | 7.16% less preloaded replay time       | Retained               |
+| 2026-12-16 | Replay cursor lookup                    |       1.36% typed spread | 3.07% more typed replay time           | Rejected               |
+| 2026-12-16 | L2 depth level reuse                    |    0.84% L2 delta spread | 2.21% more L2 delta replay time        | Rejected               |
+| 2026-12-16 | Simulated L1 queue updates              |      1.25% replay spread | 4.66% more high-precision replay time  | Rejected               |
 
 ### 2026-08-29: L1 replacement
 
@@ -1155,6 +1159,105 @@ cases='canonical/(run_preloaded|load_build_run)/'
 cases+='|data_routes/(bar_bid_ask/2000|(bar_last|depth|l2_deltas)/1000)$'
 cases+='|run/(market_data_replay(_4_streams_2_instruments)?|passive_limit_orders)/20000$'
 ```
+
+### 2026-12-16: Typed message dispatch
+
+Typed publication leaves the empty 64-slot inline handler buffer in thread-local storage and moves
+the heap allocation when the buffer has spilled. The baseline for timing and profiling was
+`a552931a0fddbc6077289a9db2c1dfcf33de2323`. In preloaded legacy replay, one-millisecond `gprofng`
+profiles attributed 3.47% of run CPU to copy routines under quote and bar dispatch at baseline and
+1.16% with the change. Both shares include bar payload copies.
+
+Rust 1.100.1 built the standard-precision `bench-lto` binaries. The Threadripper 9980X ran Linux
+7.0.0-44-generic. Each run used CPU 36 under the `performance` governor, disabled ASLR per process,
+and set `RAYON_NUM_THREADS=1`. CPU 36's SMT sibling averaged 99.71% idle during engine timing.
+
+Each result is the median of three Criterion session medians. Pairs alternated execution order and
+used a 1-second warm-up, a 2-second measurement target, and 15 samples. Baseline spread is the range
+of its three session medians as a percentage of its median.
+
+| Workload                        | Baseline  | Candidate | Reduction | Baseline spread |
+| ------------------------------- | --------: | --------: | --------: | --------------: |
+| Preloaded replay, legacy        |  6.327 ms |  5.874 ms |     7.16% |           0.35% |
+| Preloaded replay, typed         |  6.664 ms |  6.365 ms |     4.49% |           1.16% |
+| Full replay, legacy             | 11.023 ms | 10.564 ms |     4.16% |           1.17% |
+| Full replay, typed              | 11.045 ms | 10.706 ms |     3.07% |           1.32% |
+| Preloaded passive orders, typed | 16.734 ms | 15.673 ms |     6.34% |           2.32% |
+| Four-stream replay              |  6.789 ms |  6.167 ms |     9.16% |           2.19% |
+| L2 deltas                       |  0.341 ms |  0.317 ms |     7.00% |           1.38% |
+| Quote, one handler              |   47.0 ns |   19.7 ns |    58.15% |           7.61% |
+| Quote, 128 handlers             |  270.7 ns |  260.7 ns |     3.71% |           1.68% |
+| Quote, nested fanout to 128     |  399.7 ns |  358.3 ns |    10.38% |           0.74% |
+
+The comparison covered 25 engine cases and three quote dispatch cases. Session ranges were disjoint
+for nine of the 16 canonical cases, including both preloaded replay cases. For preloaded legacy bar
+EMA cross and the depth route, the medians differed by 0.01% and 0.19%, within baseline spread.
+
+Full legacy passive orders and the 20,000-event passive-order case initially took 1.26% and 1.18%
+longer at the median, with mixed pair directions. Three further pairs used a 2-second warm-up, a
+4-second target, and 25 samples. The medians fell 5.93% and 0.69%, against baseline spreads of
+3.90% and 1.38%, respectively.
+
+Baseline and candidate produced byte-identical
+[result and reference exports](../../../docs/developer_guide/benchmarking.md#canonical-backtest-workloads)
+for 13 standard-precision workloads and eight high-precision workloads.
+
+| Executable identity | Baseline                                                           | Candidate                                                          |
+| ------------------- | ------------------------------------------------------------------ | ------------------------------------------------------------------ |
+| Engine SHA-256      | `a4d5af6a1723f9c1d8a2fdf6651074c2f5ac5084c166ecd2bbd1222ed8909831` | `8adac2537d533e4b3ea9096ce10f872c77277b7456a6c5b0896b5dfe325b60d9` |
+| Engine ELF build ID | `14113f0da850af8c42093721da31f38eff8cd0a7`                         | `482273750c443aea5d43f526c4068f6b73fd6bb9`                         |
+| Msgbus SHA-256      | `b400a695831c7351e24eb9c4dc1fb09a86aac32ba7ca7b1452dcb135e85f572d` | `83b4f4395a3db416678a59a50764ecf8341778cace30730d4a13ce467c043739` |
+| Msgbus ELF build ID | `51bd07fea335cbcd05b5db643d691b485a418d26`                         | `33f8de18a9e48066a3d37c0f2594da7c8823b58a`                         |
+
+Use the [November 28 comparison procedure](#2026-11-28-l1-replacement-depth-snapshots-and-queue-position-updates)
+with the CPU controls above and separate Cargo target directories. Set `TEST_DATA_ROOT_PATH` to the
+absolute repository root containing the fixtures. For quote dispatch, copy the candidate's
+`crates/common/benches/msgbus.rs` into the baseline tree before building both with
+`--package nautilus-common --bench msgbus` and the same profile. Use the quote filter with the saved
+`msgbus` executables and the passive filter for the longer confirmation pairs.
+
+```bash
+cases='canonical/(run_preloaded|load_build_run)/'
+cases+='|data_routes/(bar_bid_ask/2000|(bar_last|depth|l2_deltas)/1000)$'
+cases+='|run/(market_data_replay(_4_streams_2_instruments)?|passive_limit_orders|alternating_market_orders)/20000$'
+cases+='|position_history/accumulating_market_orders/4000$'
+quote_cases='^Message bus dispatch/publish_quote$|^Message bus quote fanout/(reentrant|steady)$'
+passive_cases='canonical/load_build_run/passive_limit_orders$|/run/passive_limit_orders/20000$'
+```
+
+### 2026-12-16: Rejected replay optimizations
+
+The iterator and dispatch trials use the original [typed dispatch baseline](#2026-12-16-typed-message-dispatch).
+The depth and queue trials each use the build with typed dispatch as their baseline. Percentages compare
+median elapsed times across alternating `bench-lto` sessions.
+
+**Replay iterator.** Direct access to the sole cursor in an `IndexMap` cuts single-stream replay time
+by 5.49% for 20,000 events but increases preloaded typed replay time by 3.07%. Typed replay takes
+5.03% longer when the merge heap stores cursor slots and 2.03% longer when the iterator reads the
+first hash map entry for a single stream.
+
+**Typed dispatch.** Moving a spilled handler buffer into a local `SmallVec` slows steady publication to
+128 subscribers by 11.78%. Returning the `SmallVec` directly from the thread-local borrow avoids that
+slowdown but increases preloaded typed replay time by 3.26%.
+
+**L2 depth snapshots.** All three ways of reusing `BookLevel` order maps cut replay time for 1,000
+snapshots but slow delta processing. The last two populate vacant levels before normal order insertion.
+
+| Order map reuse                | Depth time reduction | Control time increase        |
+| ------------------------------ | -------------------: | ---------------------------- |
+| Shared insertion callback      |               33.67% | 5.58% on managed JSON deltas |
+| Prefill with `or_insert_with`  |               32.11% | 1.41% on native L2 deltas    |
+| Insert through `Entry::Vacant` |               34.54% | 2.21% on native L2 deltas    |
+
+**Simulated L1 queues.** A single ordered pass over pending orders alone leaves canonical passive replay
+within noise. Updating only tracked quantities in place slows the 20,000-event passive case by 1.83%.
+Combining both changes cuts matching time by 57.26% for 1,000 quotes with 256 tracked orders.
+Standard-precision preloaded passive replay takes 2.93% less time with legacy input and 4.02% less
+with typed input.
+
+High-precision replay without orders takes 4.66% longer with legacy input and 3.36% longer with typed
+input, against baseline spreads of 1.25% and 0.51%. All five pairs show the slowdown. The profiles
+do not establish its cause.
 
 ## v1.231.0 and v2 comparison
 

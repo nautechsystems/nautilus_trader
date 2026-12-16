@@ -63,6 +63,7 @@ Released on TBD (UTC).
 
 ### Internal Improvements
 
+- Optimized typed message publication
 - Upgraded `cargo-deny` tool to v0.22.3
 - Upgraded `cargo-hack` tool to v0.6.48
 - Upgraded `cargo-llvm-cov` tool to v0.9.4

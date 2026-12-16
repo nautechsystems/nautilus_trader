@@ -36,10 +36,10 @@ use nautilus_common::{
     messages::execution::{QueryAccount, TradingCommand},
     msgbus::{
         BusMessage, BusPayloadType, Endpoint, Handler, MStr, MessageBus, MessageBusConfig,
-        MessageBusExternalEgress, Pattern, Topic, TypedHandler, get_message_bus,
-        process_external_typed_message, publish_any, publish_quote, register_any, send_any,
-        send_any_value, set_message_bus, subscribe_quotes, typed_handler::shareable_handler,
-        typed_router::TopicRouter,
+        MessageBusExternalEgress, Pattern, Topic, TypedHandler, exact_subscriber_count_quotes,
+        get_message_bus, process_external_typed_message, publish_any, publish_quote, register_any,
+        send_any, send_any_value, set_message_bus, subscribe_quotes,
+        typed_handler::shareable_handler, typed_router::TopicRouter,
     },
 };
 use nautilus_core::{UUID4, UnixNanos};
@@ -843,6 +843,52 @@ fn bench_subscribe_with_cached_topics(c: &mut Criterion) {
     group.finish();
 }
 
+fn bench_quote_fanout(c: &mut Criterion) {
+    let bus = Rc::new(RefCell::new(MessageBus::default()));
+    set_message_bus(Rc::clone(&bus));
+    let fanout_topic: MStr<Topic> = "data.quotes.SIM.FANOUT".into();
+    let outer_topic: MStr<Topic> = "data.quotes.SIM.OUTER".into();
+    let subscriber_count = 128;
+    for index in 0..subscriber_count {
+        subscribe_quotes(
+            fanout_topic.into(),
+            TypedHandler::new(NoopTypedHandler {
+                id: Ustr::from(&format!("fanout-handler-{index}")),
+            }),
+            None,
+        );
+    }
+
+    subscribe_quotes(
+        outer_topic.into(),
+        TypedHandler::from_with_id("fanout-forwarder", move |quote| {
+            publish_quote(fanout_topic, quote);
+        }),
+        None,
+    );
+
+    assert_eq!(
+        exact_subscriber_count_quotes(fanout_topic),
+        subscriber_count
+    );
+    let quote = QuoteTick::default();
+    publish_quote(outer_topic, &quote);
+    assert_eq!(bus.borrow().pub_count(), 2);
+
+    let mut group = c.benchmark_group("Message bus quote fanout");
+
+    group.bench_function("reentrant", |b| {
+        b.iter(|| publish_quote(black_box(outer_topic), black_box(&quote)));
+    });
+
+    group.bench_function("steady", |b| {
+        publish_quote(fanout_topic, &quote);
+        b.iter(|| publish_quote(black_box(fanout_topic), black_box(&quote)));
+    });
+
+    group.finish();
+}
+
 criterion_group!(
     benches,
     bench_noop_dispatch,
@@ -857,5 +903,7 @@ criterion_group!(
     bench_mixed_topics,
     bench_refcell_overhead,
     bench_subscribe_with_cached_topics,
+    // Spill the persistent quote buffer after the other publication benchmarks
+    bench_quote_fanout,
 );
 criterion_main!(benches);
