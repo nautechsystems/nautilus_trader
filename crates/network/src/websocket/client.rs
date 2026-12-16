@@ -1684,9 +1684,16 @@ impl WebSocketClientInner {
                 }
 
                 match read_result {
+                    Ok(Some(Ok(Message::Text(_) | Message::Binary(_))))
+                        if idle_timeout_exceeded(idle_timeout, || {
+                            last_frame_time.duration_since(last_data_time)
+                        }) =>
+                    {
+                        break;
+                    }
                     Ok(Some(Ok(Message::Binary(data)))) => {
                         log::trace!("Received message <binary> {} bytes", data.len());
-                        last_data_time = dst::time::Instant::now();
+                        last_data_time = last_frame_time;
 
                         if !read_fence.can_deliver(&connection_state) {
                             log::debug!(
@@ -1702,7 +1709,7 @@ impl WebSocketClientInner {
                     }
                     Ok(Some(Ok(Message::Text(data)))) => {
                         log::trace!("Received text frame ({} bytes)", data.len());
-                        last_data_time = dst::time::Instant::now();
+                        last_data_time = last_frame_time;
 
                         if !read_fence.can_deliver(&connection_state) {
                             log::debug!(
@@ -1734,7 +1741,7 @@ impl WebSocketClientInner {
                             handler.handle(connection_epoch, ping_data.to_vec());
                         }
 
-                        if idle_timeout_exceeded(last_data_time, idle_timeout) {
+                        if idle_timeout_exceeded(idle_timeout, || last_data_time.elapsed()) {
                             break;
                         }
                     }
@@ -1742,7 +1749,7 @@ impl WebSocketClientInner {
                         log::trace!("Received pong");
                         // Do not reset last_data_time: pongs are keep-alive replies (not data)
 
-                        if idle_timeout_exceeded(last_data_time, idle_timeout) {
+                        if idle_timeout_exceeded(idle_timeout, || last_data_time.elapsed()) {
                             break;
                         }
                     }
@@ -1781,7 +1788,7 @@ impl WebSocketClientInner {
                             break;
                         }
 
-                        if idle_timeout_exceeded(last_data_time, idle_timeout) {
+                        if idle_timeout_exceeded(idle_timeout, || last_data_time.elapsed()) {
                             break;
                         }
                     }
@@ -2340,11 +2347,11 @@ fn heartbeat_timeout_exceeded(
 }
 
 fn idle_timeout_exceeded(
-    last_data_time: dst::time::Instant,
     idle_timeout: Option<Duration>,
+    elapsed: impl FnOnce() -> Duration,
 ) -> bool {
     if let Some(timeout) = idle_timeout {
-        let idle_duration = last_data_time.elapsed();
+        let idle_duration = elapsed();
         if idle_duration >= timeout {
             log::warn!(
                 "Read idle timeout: no data received for {:.1}s",
@@ -8378,6 +8385,80 @@ mod rust_tests {
         // (documented behavior - stream mode clients close instead of reconnecting)
 
         server.abort();
+    }
+
+    #[rstest]
+    #[case::tungstenite(TransportBackend::Tungstenite)]
+    #[cfg_attr(
+        feature = "transport-sockudo",
+        case::sockudo(TransportBackend::Sockudo)
+    )]
+    #[tokio::test(start_paused = true)]
+    async fn test_idle_timeout_rejects_late_data(
+        #[case] backend: TransportBackend,
+        #[values(WsMessage::Text("data".into()), WsMessage::Binary(vec![1, 2, 3].into()))]
+        message: WsMessage,
+        #[values(5, 7)] gap_ms: u64,
+    ) {
+        let (client_io, server_io) = tokio::io::duplex(1024);
+        let url = "ws://localhost/";
+
+        let connect = async {
+            let limits = InboundConfig::default();
+
+            match backend {
+                TransportBackend::Tungstenite => {
+                    let request = tungstenite_request(url, vec![]).unwrap();
+                    WebSocketClientInner::finish_tungstenite_handshake(request, client_io, limits)
+                        .await
+                }
+                #[cfg(feature = "transport-sockudo")]
+                TransportBackend::Sockudo => {
+                    let target = SockudoTarget::parse(url).unwrap();
+                    WebSocketClientInner::finish_sockudo_handshake(client_io, &target, &[], limits)
+                        .await
+                }
+                #[cfg(not(feature = "transport-sockudo"))]
+                TransportBackend::Sockudo => unreachable!(),
+            }
+        };
+
+        let (client, server) = tokio::join!(connect, accept_async(server_io));
+        let (_writer, reader) = client.unwrap();
+        let mut server = server.unwrap();
+        let (handler, mut rx) = channel_message_handler();
+        let read_task = WebSocketClientInner::spawn_message_handler_task(
+            Arc::new(AtomicU8::new(ConnectionMode::Active.as_u8())),
+            Arc::new(tokio::sync::Notify::new()),
+            ReadSessionFence::new(),
+            reader,
+            0,
+            Some(&IncomingHandler::Message(handler)),
+            None,
+            None,
+            None,
+            Some(5),
+            None,
+            None,
+        );
+
+        for _ in 0..3 {
+            tokio::time::advance(Duration::from_millis(4)).await;
+            server.send(message.clone()).await.unwrap();
+            let delivered = tokio::time::timeout(TEST_TIMEOUT, rx.recv())
+                .await
+                .expect("in-window message should reach the handler");
+            assert_eq!(delivered, Some(message.clone()));
+        }
+
+        tokio::time::advance(Duration::from_millis(gap_ms)).await;
+        server.send(message).await.unwrap();
+
+        let delivered = tokio::time::timeout(Duration::from_millis(1), rx.recv())
+            .await
+            .expect("reader should stop before the next periodic check");
+        assert_eq!(delivered, None);
+        read_task.await.unwrap();
     }
 
     #[rstest]
