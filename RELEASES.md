@@ -22,6 +22,7 @@ Released on TBD (UTC).
 
 ### Fixes
 
+- Fixed `WebSocketClientInner::reconnect` leaving handler-mode clients without a reader
 - Fixed WebSocket idle timeouts failing to trigger when data arrives at or after the deadline
 - Fixed HTTP and WebSocket rate-limit waits hanging when a key repeats beyond its burst capacity
 - Fixed TLS socket frames getting stuck under backpressure during sends and reconnect replay
