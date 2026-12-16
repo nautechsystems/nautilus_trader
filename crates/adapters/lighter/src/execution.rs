@@ -11204,7 +11204,9 @@ fn finish_order_reports(
         }
 
         let report = dispatch.translate_order_cloid(report);
-        if is_unowned_child_cancel(dispatch, client_order_index, &report) {
+        if is_unowned_child_cancel(dispatch, client_order_index, &report)
+            || is_unowned_inactive_child_cancel(&report, pending_cloid)
+        {
             continue;
         }
 
@@ -11256,15 +11258,26 @@ fn is_unowned_child_cancel(
     client_order_index: i64,
     report: &OrderStatusReport,
 ) -> bool {
-    // Unactivated children carry no reconstructible quantity after their parent is canceled
-    report.order_status == OrderStatus::Canceled
+    is_zero_qty_child_cancel(report)
         && report.cancel_reason.as_deref() == LighterOrderStatus::CanceledChild.as_cancel_reason()
-        && report.parent_order_id.is_some()
-        && report.quantity.is_zero()
-        && report.filled_qty.is_zero()
         && dispatch
             .resolve_client_order_index_for_venue(client_order_index, report.venue_order_id)
             .is_none()
+}
+
+fn is_unowned_inactive_child_cancel(
+    report: &OrderStatusReport,
+    owner: Option<ClientOrderId>,
+) -> bool {
+    // Inactive orders can report an unactivated child as canceled without a reason
+    owner.is_none() && report.cancel_reason.is_none() && is_zero_qty_child_cancel(report)
+}
+
+fn is_zero_qty_child_cancel(report: &OrderStatusReport) -> bool {
+    report.order_status == OrderStatus::Canceled
+        && report.parent_order_id.is_some()
+        && report.quantity.is_zero()
+        && report.filled_qty.is_zero()
 }
 
 fn finish_fill_reports(
@@ -18307,7 +18320,11 @@ mod tests {
     #[rstest]
     #[case::normal_index(42)]
     #[case::zero_index(0)]
-    fn unowned_child_cancel_preserves_known_children(#[case] index: i64) {
+    fn unowned_child_cancel_preserves_known_children(
+        #[case] index: i64,
+        #[values(LighterOrderStatus::CanceledChild, LighterOrderStatus::Canceled)]
+        status: LighterOrderStatus,
+    ) {
         let (client, cache, _rx) = create_execution_client();
         let instrument = register_test_instrument(&client, &cache);
         let orders = test_native_group(
@@ -18317,7 +18334,7 @@ mod tests {
         let child = orders[1].clone();
         let venue = VenueOrderId::from("281477004");
         cache_accepted_order(&cache, child.clone(), venue, Some(client_id()));
-        let mut raw = reconciliation_raw_order(index, venue, LighterOrderStatus::CanceledChild);
+        let mut raw = reconciliation_raw_order(index, venue, status);
         raw.order_type = LighterOrderKind::StopLossLimit;
         raw.initial_base_amount = Decimal::ZERO;
         raw.remaining_base_amount = Decimal::ZERO;
@@ -18359,6 +18376,10 @@ mod tests {
         assert_eq!(reports[0].venue_order_id, venue);
         assert_eq!(reports[0].order_status, OrderStatus::Canceled);
         assert_eq!(
+            reports[0].cancel_reason.as_deref(),
+            status.as_cancel_reason()
+        );
+        assert_eq!(
             client
                 .dispatch
                 .resolve_client_order_index_for_venue(index, venue),
@@ -18394,7 +18415,7 @@ mod tests {
             VenueOrderId::from("281477003"),
         ];
 
-        let history = native_group_canceled_orders(&orders, &venues);
+        let mut history = native_group_canceled_orders(&orders, &venues);
         for (i, (order, raw)) in orders.iter().zip(&history).enumerate() {
             cache_accepted_order(&cache, order.clone(), venues[i], Some(client_id()));
             let cached = cache
@@ -18472,6 +18493,28 @@ mod tests {
                 Some(TEST_ACCOUNT_INDEX_I64),
                 UnixNanos::from(3),
             );
+        }
+
+        for (index, venue, sibling, kind) in [
+            (45, "281477005", "281477006", LighterOrderKind::StopLoss),
+            (46, "281477006", "281477005", LighterOrderKind::TakeProfit),
+        ] {
+            let mut raw = reconciliation_raw_order(
+                index,
+                VenueOrderId::from(venue),
+                LighterOrderStatus::Canceled,
+            );
+            raw.order_type = kind;
+            raw.time_in_force = LighterOrderTimeInForce::ImmediateOrCancel;
+            raw.trigger_status = LighterTriggerStatus::ParentOrder;
+            raw.reduce_only = true;
+            raw.initial_base_amount = Decimal::ZERO;
+            raw.remaining_base_amount = Decimal::ZERO;
+            raw.base_size = 0;
+            raw.parent_order_index = 281_477_004;
+            raw.parent_order_id = "281477004".to_string();
+            raw.to_cancel_order_id_0 = sibling.to_string();
+            history.push(raw);
         }
 
         let app = Router::new()
