@@ -1092,7 +1092,10 @@ impl Cache {
         }
 
         self.instruments.remove(&instrument_id);
-        self.synthetics.remove(&instrument_id);
+        if self.synthetics.contains_key(&instrument_id) {
+            self.synthetics_mut().remove(&instrument_id);
+        }
+
         self.books.remove(&instrument_id);
         self.own_books.remove(&instrument_id);
         self.quotes.remove(&instrument_id);

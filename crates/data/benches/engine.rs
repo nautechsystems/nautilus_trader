@@ -35,12 +35,14 @@ use std::{
     rc::Rc,
 };
 
-use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
+use criterion::{BatchSize, BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 use nautilus_common::{
     cache::Cache,
     clock::{Clock, VirtualClock},
     enums::SerializationEncoding,
-    messages::data::{SubscribeBookDeltas, SubscribeBookDepth, SubscribeCommand},
+    messages::data::{
+        SubscribeBookDeltas, SubscribeBookDepth, SubscribeCommand, SubscribeQuotes, SubscribeTrades,
+    },
     msgbus::{
         self, BusMessage, BusMessageSource, BusPayloadType, MStr, MessageBus,
         MessageBusExternalEgress, Topic, TypedHandler, get_message_bus, publish_deltas,
@@ -60,7 +62,8 @@ use nautilus_model::{
         trade::TradeTick,
     },
     enums::{AggressorSide, BookAction, BookType, OrderSide, RecordFlag},
-    identifiers::{InstrumentId, TradeId},
+    identifiers::{InstrumentId, Symbol, TradeId, Venue},
+    instruments::SyntheticInstrument,
     orderbook::OrderBook,
     types::{Price, Quantity},
 };
@@ -111,6 +114,180 @@ fn build_engine_with_config(config: Option<DataEngineConfig>) -> Rc<RefCell<Data
     let engine = Rc::new(RefCell::new(DataEngine::new(clock, cache, config)));
     DataEngine::register_msgbus_handlers(&engine);
     engine
+}
+
+fn subscribe_synthetic(
+    engine: &mut DataEngine,
+    id: InstrumentId,
+    quotes: bool,
+    seen: Rc<Cell<usize>>,
+) {
+    let venue = Some(Venue::synthetic());
+
+    let command = if quotes {
+        let handler = TypedHandler::from(move |tick: &QuoteTick| {
+            black_box(tick);
+            seen.set(seen.get() + 1);
+        });
+
+        subscribe_quotes(get_quotes_topic(id).into(), handler, None);
+        SubscribeCommand::Quotes(SubscribeQuotes::new(
+            id,
+            None,
+            venue,
+            UUID4::new(),
+            0.into(),
+            None,
+            None,
+        ))
+    } else {
+        let handler = TypedHandler::from(move |tick: &TradeTick| {
+            black_box(tick);
+            seen.set(seen.get() + 1);
+        });
+
+        subscribe_trades(get_trades_topic(id).into(), handler, None);
+        SubscribeCommand::Trades(SubscribeTrades::new(
+            id,
+            None,
+            venue,
+            UUID4::new(),
+            0.into(),
+            None,
+            None,
+        ))
+    };
+
+    engine.execute_subscribe(command).unwrap();
+}
+
+fn bench_synthetic_feeds(c: &mut Criterion) {
+    for (name, quotes) in [("quotes", true), ("trades", false)] {
+        let mut group = c.benchmark_group(format!("synthetic/{name}"));
+        group.throughput(Throughput::Elements(1));
+        for (count, legs) in [(0, 2), (1, 2), (10, 2), (100, 2), (1, 8)] {
+            bench_synthetic_fanout(&mut group, quotes, count, legs);
+        }
+
+        group.finish();
+    }
+}
+
+fn bench_synthetic_fanout(
+    group: &mut criterion::BenchmarkGroup<'_, criterion::measurement::WallTime>,
+    quotes: bool,
+    count: usize,
+    legs: usize,
+) {
+    let tick = |instrument_id| {
+        if quotes {
+            Data::Quote(QuoteTick::new(
+                instrument_id,
+                Price::from("100"),
+                Price::from("101"),
+                Quantity::from(1),
+                Quantity::from(1),
+                0.into(),
+                0.into(),
+            ))
+        } else {
+            Data::Trade(TradeTick {
+                instrument_id,
+                ..sample_trade()
+            })
+        }
+    };
+
+    let engine = build_engine();
+    let mut engine = engine.borrow_mut();
+    let cache = Rc::clone(engine.cache());
+    let seen = Rc::new(Cell::new(0));
+    let components: Vec<_> = (0..legs)
+        .map(|i| InstrumentId::from(format!("C{i}.SIM").as_str()))
+        .collect();
+
+    for &id in &components {
+        engine.process_data(tick(id));
+    }
+
+    let sum = components
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(" + ");
+
+    let (case, formula) = if legs == 2 {
+        ("fanout", format!("({sum}) / 2"))
+    } else {
+        ("local_sum_8", format!("total = {sum}; total / {legs}"))
+    };
+
+    let definition = |i, components: &[InstrumentId], formula: &str| {
+        SyntheticInstrument::builder()
+            .symbol(Symbol::from(format!("S{i}").as_str()))
+            .price_precision(5)
+            .components(components.to_vec())
+            .formula(formula)
+            .ts_event(0.into())
+            .ts_init(0.into())
+            .build()
+            .unwrap()
+    };
+
+    for i in 0..count {
+        let synthetic = definition(i, &components, &formula);
+        let id = synthetic.id;
+        cache.borrow_mut().add_synthetic(synthetic).unwrap();
+        subscribe_synthetic(&mut engine, id, quotes, Rc::clone(&seen));
+    }
+
+    let update = tick(components[0]);
+    engine.process_data(update.clone());
+    assert_eq!(seen.get(), count);
+    group.bench_function(BenchmarkId::new(case, count), |b| {
+        b.iter(|| engine.process_data(black_box(update.clone())));
+    });
+
+    if count != 100 {
+        return;
+    }
+
+    let unrelated = tick(InstrumentId::from("OTHER.SIM"));
+    seen.set(0);
+    engine.process_data(unrelated.clone());
+    assert_eq!(seen.get(), 0);
+    group.bench_function("unrelated", |b| {
+        b.iter(|| engine.process_data(black_box(unrelated.clone())));
+    });
+
+    let original = definition(0, &components, &formula);
+    let changed = [components[0], InstrumentId::from("NEW.SIM")];
+
+    for (case, replacement) in [
+        (
+            "after_formula_update",
+            definition(0, &components, &format!("({sum}) * 0.5")),
+        ),
+        (
+            "after_component_update",
+            definition(0, &changed, "(C0.SIM + NEW.SIM) / 2"),
+        ),
+    ] {
+        let mut alternate = false;
+        group.bench_function(case, |b| {
+            b.iter_batched(
+                || {
+                    alternate = !alternate;
+                    let next = if alternate { &replacement } else { &original };
+                    cache.borrow_mut().add_synthetic(next.clone()).unwrap();
+                },
+                |()| engine.process_data(black_box(unrelated.clone())),
+                BatchSize::PerIteration,
+            );
+        });
+
+        assert_eq!(seen.get(), 0);
+    }
 }
 
 fn bench_process_trade(c: &mut Criterion) {
@@ -510,6 +687,7 @@ impl MessageBusExternalEgress for CapturingEgress {
 
 criterion_group!(
     benches,
+    bench_synthetic_feeds,
     bench_process_trade,
     bench_process_trade_batch,
     bench_process_delta,

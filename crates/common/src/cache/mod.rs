@@ -141,6 +141,7 @@ pub struct Cache {
     instruments: AHashMap<InstrumentId, InstrumentAny>,
     instrument_closes: AHashMap<InstrumentId, InstrumentClose>,
     synthetics: AHashMap<InstrumentId, SyntheticInstrument>,
+    synthetics_revision: u64,
     books: AHashMap<InstrumentId, OrderBook>,
     own_books: AHashMap<InstrumentId, OwnOrderBook>,
     quotes: AHashMap<InstrumentId, BoundedVecDeque<QuoteTick>>,
@@ -262,6 +263,7 @@ impl Cache {
             instruments: AHashMap::new(),
             instrument_closes: AHashMap::new(),
             synthetics: AHashMap::new(),
+            synthetics_revision: 0,
             books: AHashMap::new(),
             own_books: AHashMap::new(),
             quotes: AHashMap::new(),
@@ -704,7 +706,7 @@ impl Cache {
         self.currencies = cache_map.currencies;
         self.instruments = cache_map.instruments;
         self.instrument_closes = cache_map.instrument_closes;
-        self.synthetics = cache_map.synthetics;
+        *self.synthetics_mut() = cache_map.synthetics;
         self.greeks = cache_map.greeks;
         self.yield_curves = cache_map.yield_curves;
         self.accounts = cache_map
@@ -773,7 +775,7 @@ impl Cache {
     ///
     /// Returns an error if loading synthetic instruments cache fails.
     pub async fn cache_synthetics(&mut self) -> anyhow::Result<()> {
-        self.synthetics = match &mut self.database {
+        *self.synthetics_mut() = match &mut self.database {
             Some(db) => db.load_synthetics().await?,
             None => AHashMap::new(),
         };
@@ -1259,7 +1261,8 @@ impl Cache {
 
         let synthetic = database.load_synthetic_sync(instrument_id)?;
         if let Some(synthetic) = &synthetic {
-            self.synthetics.insert(synthetic.id, synthetic.clone());
+            self.synthetics_mut()
+                .insert(synthetic.id, synthetic.clone());
         }
 
         Ok(synthetic)
@@ -1914,7 +1917,7 @@ impl Cache {
             self.defi.clear_currencies();
             self.currencies.clear();
             self.instruments.clear();
-            self.synthetics.clear();
+            self.synthetics_mut().clear();
         }
 
         #[cfg(feature = "defi")]
@@ -2615,8 +2618,20 @@ impl Cache {
             )?;
         }
 
-        self.synthetics.insert(synthetic.id, synthetic);
+        if let Some(current) = self.synthetics.get_mut(&synthetic.id)
+            && current.components == synthetic.components
+        {
+            *current = synthetic;
+        } else {
+            self.synthetics_mut().insert(synthetic.id, synthetic);
+        }
+
         Ok(())
+    }
+
+    fn synthetics_mut(&mut self) -> &mut AHashMap<InstrumentId, SyntheticInstrument> {
+        self.synthetics_revision += 1;
+        &mut self.synthetics
     }
 
     /// Persists the currencies an account references, so a restart can restore them.
@@ -7838,6 +7853,14 @@ impl Cache {
     #[must_use]
     pub fn synthetic_ids(&self) -> Vec<&InstrumentId> {
         self.synthetics.keys().collect()
+    }
+
+    /// Returns the revision used to refresh synthetic component routing.
+    ///
+    /// Replacing a definition with the same components preserves the revision.
+    #[must_use]
+    pub const fn synthetics_revision(&self) -> u64 {
+        self.synthetics_revision
     }
 
     /// Returns references to all synthetic instruments contained in the cache.

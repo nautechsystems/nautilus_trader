@@ -1,31 +1,24 @@
 # Synthetics
 
-**Synthetic instruments** are locally defined instruments whose prices derive from other instruments.
-They can combine components from one venue or many venues and expose the result as a standard
-Nautilus instrument with the synthetic venue code `SYNTH`.
+A **synthetic instrument** uses a formula to combine prices from instruments on one or more venues.
+Nautilus calculates the price locally and assigns the instrument an ID of the form `{symbol}.SYNTH`.
 
-Synthetic instruments are useful for:
-
-- Enabling `DataActor` and `Strategy` components to subscribe to quote or trade feeds.
-- Triggering emulated orders from derived prices.
-- Constructing bars from synthetic quotes or trades.
+A `DataActor` or `Strategy` can subscribe to synthetic quotes and trades. You can also build bars
+from these ticks or use synthetic prices to trigger emulated orders.
 
 :::info
-Synthetic instruments cannot be traded directly. They exist locally within the platform and serve
-as analytical tools. In the future, Nautilus may support trading component instruments based
-on synthetic instrument behavior.
+You can use synthetic instruments for analysis, but you cannot trade them directly.
+Nautilus may support trading their components based on synthetic prices in the future.
 :::
 
 ## Formula language
 
-Each synthetic instrument defines a derivation formula. Nautilus evaluates this formula with
-its built-in numeric expression engine and converts the final numeric result to the synthetic
-`Price`.
+Nautilus evaluates the formula with its built-in expression engine and converts the numeric result
+to a `Price`.
 
 ### Supported syntax
 
-Formulas can reference component `InstrumentId` values directly, including IDs that contain `/`
-and `-`.
+Use each component's raw `InstrumentId`, including any `/` or `-` characters.
 
 | Construct           | Example                                        | Notes                                                                 |
 | ------------------- | ---------------------------------------------- | --------------------------------------------------------------------- |
@@ -40,15 +33,13 @@ and `-`.
 | Local assignment    | `spread = a - b; spread / 2`                   | Statements run from left to right. The formula must end with a value. |
 | Comments            | `// line`, `/* block */`                       | Comments are ignored.                                                 |
 
-:::note
-New formulas should use raw `InstrumentId` values. For backward compatibility, formulas that replace `-` with
-`_` in component IDs stay accepted.
-:::
+An exact ID takes precedence over a numeric literal or a legacy alias. If a component has the ID
+`1.2`, the formula `1.2` returns its price.
+
+Legacy aliases replace `-` with `_`. The compiler rejects ambiguous aliases. For example, if both
+`A-B_C.SIM` and `A_B-C.SIM` are components, use their raw IDs instead of the shared alias `A_B_C.SIM`.
 
 ### Operator precedence
-
-The expression engine evaluates operators in the following order, from highest precedence to
-lowest precedence:
 
 | Level   | Operators            | Notes                                                        |
 | ------- | -------------------- | ------------------------------------------------------------ |
@@ -92,8 +83,8 @@ statement the value you want the synthetic to produce.
 
 ### Limits
 
-The expression engine enforces the following compile-time limits. Formulas that exceed them
-produce a clear error at construction time.
+The expression engine checks these limits when you create an instrument or change its formula.
+[Quote prices](#quote-prices) have a separate limit on the number of combinations evaluated per tick.
 
 | Limit           | Value | Description                                                                                     |
 | --------------- | ----- | ----------------------------------------------------------------------------------------------- |
@@ -121,67 +112,115 @@ formula = "spread = BTCUSDT.BINANCE - ETHUSDT.BINANCE; spread / 2"
 formula = "if(BTCUSDT.BINANCE > ETHUSDT.BINANCE, BTCUSDT.BINANCE, ETHUSDT.BINANCE)"
 ```
 
+## Quote prices
+
+The synthetic bid and ask are the lowest and highest formula results across all combinations of
+component bids and asks. Nautilus rounds both to the synthetic's price precision.
+
+For example, if `A.SIM` quotes `100/101` and `B.SIM` quotes `50/54`, the spread `A.SIM - B.SIM`
+quotes `46/51`. Its bid is `100 - 54` and its ask is `101 - 50`.
+
+Each combination uses one side per component, even for repeated references. Prices inside a
+component's spread never enter the calculation.
+
+Nautilus needs only **two evaluations** when it can tell whether increasing each component's price
+raises or lowers the result. It recognizes addition, subtraction, negation, and scaling by positive
+literals, as in `2 * A.SIM - B.SIM / 3` or `total = A.SIM + B.SIM; total / 2`.
+
+Otherwise, Nautilus checks **all combinations**, including for ratios of components, function calls,
+and conditionals. This calculation allows up to eight referenced components with unequal bid and ask
+prices (256 combinations). Components with equal bids and asks do not count toward the limit.
+
+Nautilus logs an error and skips the quote if it exceeds the limit or any evaluation produces an
+invalid price. The limit does not apply to trades.
+
 ## Creating a synthetic instrument
 
-Before creating a synthetic instrument, ensure all component instruments exist in the cache. Subscribe to each
-component's quote or trade feed as well as the synthetic's. Synthetic quotes derive only from component
-quotes, and synthetic trades only from component trades.
+Make sure the cache contains all component instruments. In your actor or strategy, subscribe to
+quotes or trades for both the synthetic and each component.
 
-When a component tick arrives, the engine combines it with the latest cached prices of the other components to
-calculate the synthetic price. Until **each component has produced at least one tick**, the synthetic
-publishes nothing.
-
-The following example creates a synthetic instrument with an actor or strategy. This synthetic
-represents a simple spread between Bitcoin and Ethereum spot prices on Binance. It assumes that
-`BTCUSDT.BINANCE` and `ETHUSDT.BINANCE` already exist in the cache.
+This example subscribes to quotes for the spread between Bitcoin and Ethereum spot prices on Binance.
 
 ```python
+from nautilus_trader.model import InstrumentId
+from nautilus_trader.model import Symbol
 from nautilus_trader.model import SyntheticInstrument
 
-btcusdt_binance_id = InstrumentId.from_str("BTCUSDT.BINANCE")
-ethusdt_binance_id = InstrumentId.from_str("ETHUSDT.BINANCE")
+btc = InstrumentId.from_str("BTCUSDT.BINANCE")
+eth = InstrumentId.from_str("ETHUSDT.BINANCE")
 
 synthetic = SyntheticInstrument(
     symbol=Symbol("BTC-ETH:BINANCE"),
     price_precision=8,
-    components=[
-        btcusdt_binance_id,
-        ethusdt_binance_id,
-    ],
-    formula=f"{btcusdt_binance_id} - {ethusdt_binance_id}",
+    components=[btc, eth],
+    formula=f"{btc} - {eth}",
     ts_event=self.clock.timestamp_ns(),
     ts_init=self.clock.timestamp_ns(),
 )
 
 self._synthetic_id = synthetic.id
 self.add_synthetic(synthetic)
+self.subscribe_quotes(synthetic.components)
 self.subscribe_quotes(self._synthetic_id)
 ```
 
 :::note
-The synthetic `instrument_id` in the example above is `{symbol}.SYNTH`, which produces
-`BTC-ETH:BINANCE.SYNTH`.
+The synthetic instrument ID is `BTC-ETH:BINANCE.SYNTH`.
 :::
+
+Nautilus waits for a quote from every component. On each update, it combines the incoming quote
+with the latest cached quotes for the other components. Synthetic trades follow the same rule
+using only trade ticks.
 
 ## Updating formulas
 
-You can update a synthetic formula at any time.
+After you call `update_synthetic`, active quote and trade subscriptions use the new formula on the
+next component tick.
 
 ```python
 synthetic = self.cache.synthetic(self._synthetic_id)
-
-new_formula = "(BTCUSDT.BINANCE + ETHUSDT.BINANCE) / 2"
-synthetic.change_formula(new_formula)
-
+synthetic.change_formula("(BTCUSDT.BINANCE + ETHUSDT.BINANCE) / 2")
 self.update_synthetic(synthetic)
 ```
 
+To change components, build a new `SyntheticInstrument` with the same symbol and pass it to
+`update_synthetic`. Subscribe to the new component feeds. Ticks from removed components no longer
+trigger updates.
+
+### Migrating stored formulas
+
+**Before upgrading**, check stored formulas for [ambiguous aliases](#supported-syntax). Nautilus
+recompiles formulas when it restores the cache from Redis or PostgreSQL. One ambiguous alias can
+prevent the entire cache from loading, including orders and positions.
+
+1. On the previous version, replace each ambiguous alias with the intended raw component ID.
+   Earlier versions selected the first matching component in the list.
+1. Call `change_formula` and `update_synthetic` as above to save each corrected formula.
+1. Reload the cache on the previous version and verify the stored formulas before upgrading.
+
+## Synthetic bars
+
+Synthetic bars and any source bars require internal aggregation. For example,
+`BTC-ETH:BINANCE.SYNTH-10-TICK-BID-INTERNAL` groups ten synthetic bid prices per bar.
+Synthetic quotes and trades have unit size, so each tick contributes one unit of volume.
+
+Renko bars keep their initial brick size. If you change the synthetic's price precision, unsubscribe
+all consumers from that bar type, then resubscribe to use the new price increment.
+
+PostgreSQL cannot store synthetic bars because the bar table requires a native instrument record.
+With `save_market_data=True`, writes fail, but Nautilus still publishes and caches the bars in memory.
+
 ## Trigger instrument IDs
 
-You can trigger emulated orders from synthetic prices. In the following example, a synthetic
-instrument releases an emulated order once the synthetic price reaches the trigger condition.
+Set `trigger_instrument_id` to the synthetic ID to release an emulated order when the synthetic
+price meets the trigger condition. The order itself targets `ETHUSDT.BINANCE`.
 
 ```python
+from nautilus_trader.model import OrderSide
+from nautilus_trader.model import Price
+from nautilus_trader.model import Quantity
+from nautilus_trader.model import TriggerType
+
 order = self.order_factory.limit(
     instrument_id=InstrumentId.from_str("ETHUSDT.BINANCE"),
     order_side=OrderSide.BUY,
@@ -196,9 +235,9 @@ self.submit_order(order)
 
 ## Performance
 
-Formulas compile once at construction time and evaluate on each incoming component price tick. The expression
-engine uses a zero-allocation `f64` stack for evaluation, adding negligible overhead to the tick-processing
-path.
+Nautilus compiles a formula when you create the instrument or change the formula. The expression
+engine uses a fixed `f64` stack for each evaluation. The evaluation benchmarks below measure a
+single calculation. A [synthetic quote](#quote-prices) can require up to 256 evaluations.
 
 Measured on Apple M4 Pro, rustc 1.94.1, release profile (opt-level 3):
 
@@ -232,9 +271,9 @@ Measured on Apple M4 Pro, rustc 1.94.1, release profile (opt-level 3):
 
 ## Error handling
 
-Nautilus validates synthetic instruments at each boundary. Formula compilation rejects unknown symbols, type
-errors, and capacity overflows. Evaluation rejects wrong input counts and non-finite prices (NaN, Infinity)
-before they reach the formula.
+Compilation rejects unknown symbols, ambiguous aliases, type errors, and formulas that exceed the
+[compile-time limits](#limits). Evaluation rejects incorrect input counts and non-finite prices.
+See [Quote prices](#quote-prices) for when Nautilus skips a quote.
 
 See the
 [`SyntheticInstrument` API Reference](/docs/python-api-latest/model/instruments.html#nautilus_trader.model.SyntheticInstrument)

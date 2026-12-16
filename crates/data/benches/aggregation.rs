@@ -160,13 +160,16 @@ fn bench_bar_update(c: &mut Criterion) {
 
     let mut group = c.benchmark_group("bar_aggregation");
     group.throughput(Throughput::Elements(N_UPDATES));
-
-    for (name, adjusted) in [("tick_update", false), ("tick_spread", true)] {
+    for (name, step, adjusted) in [
+        ("tick_update", 100, false),
+        ("tick_close", 1, false),
+        ("tick_spread", 100, true),
+    ] {
         group.bench_function(name, |b| {
             b.iter_batched_ref(
                 || {
                     let mut aggregator = TickBarAggregator::new(
-                        bar_type(BarAggregation::Tick, 100),
+                        bar_type(BarAggregation::Tick, step),
                         PRICE_PRECISION,
                         SIZE_PRECISION,
                         |bar| {

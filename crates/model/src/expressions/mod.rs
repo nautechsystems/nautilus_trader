@@ -30,7 +30,7 @@ use ahash::AHashMap;
 
 pub(crate) use self::{
     error::{ExpressionError, Result},
-    eval::CompiledExpression,
+    eval::{CompiledExpression, QuotePlan},
 };
 
 /// The type produced by a compiled expression: numeric, boolean, or empty.
@@ -73,6 +73,8 @@ pub(crate) struct Bindings {
 pub(super) struct SpecialBinding {
     name: Box<str>,
     slot: usize,
+    alias: bool,
+    ambiguous: bool,
 }
 
 impl Bindings {
@@ -85,14 +87,11 @@ impl Bindings {
     ///
     /// Returns an error if the same binding name is assigned to multiple input slots.
     pub(crate) fn add(&mut self, slot: usize, name: &str) -> Result<()> {
-        self.add_name(slot, name)
+        self.add_name(slot, name, false)
     }
 
-    /// # Errors
-    ///
-    /// Returns an error if the same alias name is assigned to multiple input slots.
     pub(crate) fn add_alias(&mut self, slot: usize, alias: &str) -> Result<()> {
-        self.add_name(slot, alias)
+        self.add_name(slot, alias, true)
     }
 
     #[must_use]
@@ -108,7 +107,7 @@ impl Bindings {
         self.special.get(&first).map(Vec::as_slice)
     }
 
-    fn add_name(&mut self, slot: usize, name: &str) -> Result<()> {
+    fn add_name(&mut self, slot: usize, name: &str, alias: bool) -> Result<()> {
         self.max_slot_plus_one = self.max_slot_plus_one.max(slot + 1);
 
         if is_plain_identifier(name) {
@@ -133,7 +132,12 @@ impl Bindings {
         };
 
         let entries = self.special.entry(first).or_default();
-        if let Some(existing) = entries.iter().find(|entry| entry.name.as_ref() == name) {
+        if let Some(existing) = entries.iter_mut().find(|entry| entry.name.as_ref() == name) {
+            if alias {
+                existing.ambiguous |= existing.alias && existing.slot != slot;
+                return Ok(());
+            }
+
             if existing.slot != slot {
                 return Err(ExpressionError::DuplicateBinding {
                     name: name.to_string(),
@@ -148,6 +152,8 @@ impl Bindings {
         entries.push(SpecialBinding {
             name: name.into(),
             slot,
+            alias,
+            ambiguous: false,
         });
 
         entries.sort_unstable_by(|left, right| {
