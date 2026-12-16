@@ -518,6 +518,7 @@ impl HyperliquidWebSocketClient {
                         );
                         subscriptions.reset_after_reconnect();
                         resubscribe_all(&mut handler).await;
+                        handler.complete_lost_books();
 
                         if handler.send(NautilusWsMessage::Reconnected).is_err() {
                             if handler.is_stopped() {
@@ -2650,12 +2651,18 @@ impl HyperliquidWebSocketClient {
         command: impl FnOnce(SubscriptionRequest) -> HandlerCommand,
     ) -> anyhow::Result<()> {
         let key = crate::websocket::handler::subscription_to_key(&subscription);
+
+        // Queued first, so a release cannot free the slot once it is found reserved
+        self.rate_limits.queue_subscription(self.client_id, &key);
         let reserved = self
             .rate_limits
             .reserve_subscription(self.client_id, &subscription)
+            .inspect_err(|_| self.rate_limits.dequeue_subscription(self.client_id, &key))
             .map_err(anyhow::Error::msg)?;
 
         if let Err(e) = cmd_tx.send(command(subscription)) {
+            self.rate_limits.dequeue_subscription(self.client_id, &key);
+
             if reserved {
                 self.rate_limits.release_subscription(self.client_id, &key);
             }
@@ -3440,88 +3447,101 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn reconnect_replays_before_queued_commands() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = Some(format!("ws://{}", listener.local_addr().unwrap()));
+        let env = HyperliquidEnvironment::Testnet;
+
+        let mut client =
+            HyperliquidWebSocketClient::new(url, env, None, TransportBackend::default(), None);
+        let old = crypto_perpetual_ethusdt();
+        let mut new = old.clone();
+        (new.id, new.raw_symbol) = ("BTCUSDT.HYPERLIQUID".into(), "BTC".into());
+        let (old_id, new_id) = (old.id, new.id);
+        client.cache_instruments([old, new].map(InstrumentAny::CryptoPerpetual).to_vec());
 
         let accept = async || {
             let (socket, _) = listener.accept().await.unwrap();
             tokio_tungstenite::accept_async(socket).await.unwrap()
         };
 
-        let mut client = HyperliquidWebSocketClient::new(
-            Some(format!("ws://{}", listener.local_addr().unwrap())),
-            HyperliquidEnvironment::Testnet,
-            None,
-            TransportBackend::default(),
-            None,
-        );
-        let old = crypto_perpetual_ethusdt();
-        let mut new = old.clone();
-        new.id = "BTCUSDT.HYPERLIQUID".into();
-        new.raw_symbol = "BTC".into();
-        let (old_id, new_id) = (old.id, new.id);
-        client.cache_instruments([old, new].map(InstrumentAny::CryptoPerpetual).to_vec());
-        let (connected, mut socket) = tokio::join!(client.connect(), accept());
-        connected.unwrap();
+        let ((), mut socket) = tokio::join!(async { client.connect().await.unwrap() }, accept());
         client.subscribe_trades(old_id).await.unwrap();
         client.subscribe_mark_prices(old_id).await.unwrap();
-        client
-            .subscribe_book_with_options(old_id, Some(5), Some(2))
-            .await
-            .unwrap();
+        let book = client.subscribe_book_with_options(old_id, Some(5), Some(2));
+        book.await.unwrap();
         socket.by_ref().take(3).count().await;
 
         // A slow quota leaves replay partway through when its socket drops
-        client.rate_limits.messages.add_quota_for_key(
-            client.rate_limits.message_key(),
-            Quota::with_period(Duration::from_millis(50)).unwrap(),
-        );
+        let route = &client.rate_limits;
+        let quota = Quota::with_period(Duration::from_millis(50)).unwrap();
+        route.messages.add_quota_for_key(route.message_key(), quota);
         assert!(client.request_reconnect());
+
+        // This write misses its socket, so it completes once a whole replay has gone out
+        let (cancel, gate) = (CancellationToken::new(), SnapshotGate::default());
+        gate.lock().close();
+        let replace = || client.resubscribe_book_gated(old_id, cancel.clone(), gate.clone());
+        let mut replayed = std::pin::pin!(replace());
+        assert!(futures_util::poll!(replayed.as_mut()).is_pending());
         socket = accept().await;
         socket.next().await.unwrap().unwrap();
         assert!(client.request_reconnect());
 
-        // Commands race the reconnect notice, so fillers let it win over any still queued
-        let fill = || (0..64).for_each(|_| client.cache_spot_fill_coins(AHashMap::new()));
-
-        // The next replay must leave out the trades and mark prices and restore the book
+        // No socket comes up before the next `accept`, so none of these may wait for one
+        assert!(futures_util::FutureExt::now_or_never(replace()).is_none());
         client.unsubscribe_trades(old_id).await.unwrap();
-        fill();
         client.unsubscribe_mark_prices(old_id).await.unwrap();
+        let settled = || async { client.subscriptions.pending_unsubscribe_topics().len() == 2 };
+        nautilus_common::testing::wait_until_async(settled, Duration::from_secs(5)).await;
 
-        // A book write waits for the next socket, so the commands below are still queued by then
-        let (cancel, gate) = (CancellationToken::new(), SnapshotGate::default());
-        let replace = || {
-            let write = client.resubscribe_book_gated(old_id, cancel.clone(), gate.clone());
-            assert!(futures_util::FutureExt::now_or_never(write).is_none());
-        };
-        replace();
-        fill();
-        replace();
+        // Commands from here on stay queued until `replayed` shows replay has gone out
+        let (queued_tx, mut queued_rx) = tokio::sync::mpsc::unbounded_channel();
+        let handler_tx = std::mem::replace(&mut *client.cmd_tx.write().await, queued_tx);
+        assert!(futures_util::FutureExt::now_or_never(replace()).is_none());
         client.unsubscribe_book(old_id).await.unwrap();
+        client.subscribe_trades(old_id).await.unwrap();
         client.subscribe_trades(new_id).await.unwrap();
-        let (written, socket) = tokio::join!(
-            client.subscribe_book_gated(new_id, None, None, cancel, gate),
-            accept()
-        );
-        written.unwrap();
+        let book = client.subscribe_book_gated(new_id, None, None, cancel.clone(), gate.clone());
+        let mut written = std::pin::pin!(book);
+        assert!(futures_util::poll!(written.as_mut()).is_pending());
+        socket = accept().await;
+        replayed.await.unwrap();
+        assert!(!gate.lock().is_closed());
+
+        // A release must leave a slot alone while a subscribe for it is queued
+        let frees_slot = |topic| {
+            route.release_subscription(client.client_id, topic);
+            let subscription = subscription_from_topic(topic).unwrap();
+            route.reserve_subscription(client.client_id, &subscription) == Ok(true)
+        };
+
+        assert!(!frees_slot("trades:ETHUSDT"));
+
+        while let Ok(command) = queued_rx.try_recv() {
+            handler_tx.send(command).unwrap();
+        }
+
+        written.await.unwrap();
+        assert!(frees_slot("trades:ETHUSDT"));
+        assert!(frees_slot("l2Book:BTC"));
 
         // Any repeated subscribe is already queued ahead of this one
+        *client.cmd_tx.write().await = handler_tx;
         client.subscribe_quotes(new_id).await.unwrap();
         let frames: Vec<_> = socket
             .map(|frame| frame.unwrap().into_text().unwrap().to_string())
             .take_while(|frame| std::future::ready(!frame.contains("bbo")))
             .collect()
             .await;
-        assert_eq!(
-            frames,
-            [
-                r#"{"method":"subscribe","subscription":{"type":"l2Book","coin":"ETHUSDT"}}"#,
-                r#"{"method":"unsubscribe","subscription":{"type":"l2Book","coin":"ETHUSDT"}}"#,
-                r#"{"method":"subscribe","subscription":{"type":"l2Book","coin":"ETHUSDT"}}"#,
-                r#"{"method":"unsubscribe","subscription":{"type":"l2Book","coin":"ETHUSDT"}}"#,
-                r#"{"method":"subscribe","subscription":{"type":"trades","coin":"BTC"}}"#,
-                r#"{"method":"subscribe","subscription":{"type":"l2Book","coin":"BTC"}}"#,
-            ]
-        );
+        let expected = [
+            r#"{"method":"subscribe","subscription":{"type":"l2Book","coin":"ETHUSDT"}}"#,
+            r#"{"method":"unsubscribe","subscription":{"type":"l2Book","coin":"ETHUSDT"}}"#,
+            r#"{"method":"subscribe","subscription":{"type":"l2Book","coin":"ETHUSDT"}}"#,
+            r#"{"method":"unsubscribe","subscription":{"type":"l2Book","coin":"ETHUSDT"}}"#,
+            r#"{"method":"subscribe","subscription":{"type":"trades","coin":"ETHUSDT"}}"#,
+            r#"{"method":"subscribe","subscription":{"type":"trades","coin":"BTC"}}"#,
+            r#"{"method":"subscribe","subscription":{"type":"l2Book","coin":"BTC"}}"#,
+        ];
+        assert_eq!(frames, expected);
     }
 
     #[tokio::test]

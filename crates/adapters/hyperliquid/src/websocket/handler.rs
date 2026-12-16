@@ -104,6 +104,7 @@ pub enum HandlerCommand {
     Resubscribe { subscription: SubscriptionRequest },
     /// Writes a book subscription on the current connection, opening `gate` once written.
     ///
+    /// A write lost with that connection completes once reconnect replay has sent the book.
     /// With `replace`, sends the unsubscribe first so the venue restarts the stream with a
     /// snapshot. The write always runs, since the stream registry already counts it; `cancel`
     /// only keeps the gate closed.
@@ -242,6 +243,8 @@ impl AllMidsDataTypeCache {
     }
 }
 
+type BookCompletion = tokio::sync::oneshot::Sender<Result<(), HyperliquidWsError>>;
+
 pub(super) struct FeedHandler {
     clock: &'static AtomicTime,
     signal: Arc<AtomicBool>,
@@ -256,6 +259,7 @@ pub(super) struct FeedHandler {
     account_id: Option<AccountId>,
     subscriptions: SubscriptionState,
     sent: AHashMap<String, SubscriptionRequest>,
+    lost_books: Vec<(CancellationToken, SnapshotGate, BookCompletion)>,
     all_mids_data_types: AllMidsDataTypeCache,
     post_router: Arc<PostRouter>,
     rate_limits: Arc<WebSocketRateLimits>,
@@ -314,6 +318,7 @@ impl FeedHandler {
             account_id,
             subscriptions,
             sent: AHashMap::new(),
+            lost_books: Vec::new(),
             all_mids_data_types: AllMidsDataTypeCache::default(),
             post_router,
             rate_limits,
@@ -349,10 +354,22 @@ impl FeedHandler {
         self.signal.load(Ordering::Relaxed)
     }
 
-    // Resolves once the last observed socket is gone
-    async fn socket_dropped(&self, client: &WebSocketClient) {
-        while !client.is_reconnecting() && client.connection_epoch() == self.observed_epoch {
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    // Gives up with the observed socket, so no command waits for the next or gets ahead of replay
+    async fn send_on_observed_socket(
+        &self,
+        client: &WebSocketClient,
+        payload: String,
+        keys: Option<&[Ustr]>,
+        epoch: u64,
+    ) -> Result<(), SendError> {
+        tokio::select! {
+            biased;
+            () = async {
+                while !client.is_reconnecting() && client.connection_epoch() == self.observed_epoch {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            } => Err(SendError::ConnectionChanged),
+            result = client.send_text_on_connection(payload, keys, epoch) => result,
         }
     }
 
@@ -366,17 +383,8 @@ impl FeedHandler {
                         let payload = payload.clone();
                         async move {
                             let keys = Some(std::slice::from_ref(&rate_key));
-                            let epoch = self.observed_epoch;
-                            let send = client.send_text_on_connection(payload, keys, epoch);
-
-                            let result = tokio::select! {
-                                biased;
-                                // Waiting for the next socket would hold up every queued command
-                                () = self.socket_dropped(client) => Ok(()),
-                                result = send => result,
-                            };
-
-                            result
+                            self.send_on_observed_socket(client, payload, keys, self.observed_epoch)
+                                .await
                                 .or_else(|e| match e {
                                     // Reconnect replay restores whatever is still subscribed
                                     SendError::ConnectionChanged => Ok(()),
@@ -442,6 +450,10 @@ impl FeedHandler {
                             return None;
                         }
                         HandlerCommand::Subscribe { subscriptions } => {
+                            for key in subscriptions.iter().map(subscription_to_key) {
+                                self.rate_limits.dequeue_subscription(self.client_id, &key);
+                            }
+
                             self.subscribe(subscriptions).await;
                         }
                         HandlerCommand::Unsubscribe { subscriptions } => {
@@ -462,6 +474,11 @@ impl FeedHandler {
                             // the write could leave a stream that depth shares unsubscribed; a
                             // later queued unsubscribe settles the final state instead.
                             let result = self.write_book(subscription, replace).await;
+
+                            if result.as_ref().is_err_and(is_book_left_to_replay) {
+                                self.lost_books.push((cancel, gate, completion));
+                                continue;
+                            }
 
                             if result.is_ok() && !cancel.is_cancelled() {
                                 gate.open();
@@ -938,8 +955,8 @@ impl FeedHandler {
         let payload = serialize_request(request)?;
         let compact = self.prepare_compact_request(request);
         let result = match &self.client {
-            Some(client) => client
-                .send_text_on_connection(payload, rate_keys, epoch)
+            Some(client) => self
+                .send_on_observed_socket(client, payload, rate_keys, epoch)
                 .await
                 .map_err(HyperliquidWsError::from),
             None => Err(HyperliquidWsError::ClientError(
@@ -974,6 +991,7 @@ impl FeedHandler {
             };
             self.send_book_request(&request, rate_keys, epoch).await?;
         } else {
+            self.rate_limits.dequeue_subscription(self.client_id, &key);
             self.subscriptions.mark_subscribe(&key);
 
             if let Err(e) = self
@@ -993,6 +1011,20 @@ impl FeedHandler {
         }
 
         Ok(())
+    }
+
+    pub(super) fn complete_lost_books(&mut self) {
+        // A socket that dropped during replay leaves them to the next one
+        if self.client.as_ref().is_some_and(|client| {
+            client.is_active() && client.connection_epoch() == self.observed_epoch
+        }) {
+            for (cancel, gate, completion) in self.lost_books.drain(..) {
+                if !cancel.is_cancelled() {
+                    gate.open();
+                }
+                let _ = completion.send(Ok(()));
+            }
+        }
     }
 
     async fn unsubscribe(&mut self, subscriptions: Vec<SubscriptionRequest>) {
@@ -2053,6 +2085,16 @@ where
     }
 
     send().await
+}
+
+// A reconnect follows each of these, and its replay sends the book instead
+fn is_book_left_to_replay(error: &HyperliquidWsError) -> bool {
+    matches!(
+        error,
+        HyperliquidWsError::TransportSend(
+            SendError::ConnectionChanged | SendError::BrokenPipe(_) | SendError::WriteTimeout
+        )
+    )
 }
 
 fn should_retry_post_send(error: &PostSendError) -> bool {
@@ -3435,6 +3477,15 @@ pub(super) mod tests {
             should_retry_post_send(&PostSendError::Transport(error)),
             expected
         );
+    }
+
+    #[rstest]
+    #[case(SendError::ConnectionChanged, true)]
+    #[case(SendError::BrokenPipe("transport failed".to_string()), true)]
+    #[case(SendError::WriteTimeout, true)]
+    #[case(SendError::Closed, false)]
+    fn lost_book_write_is_left_to_replay(#[case] error: SendError, #[case] expected: bool) {
+        assert_eq!(super::is_book_left_to_replay(&error.into()), expected);
     }
 
     #[tokio::test]

@@ -956,7 +956,7 @@ async fn test_reconnect_forwards_reconnected_after_resubscribe() {
         .expect("stream closed before Reconnected");
     assert!(
         matches!(event, NautilusWsMessage::Reconnected),
-        "expected Reconnected after resubscribe, was {event:?}"
+        "expected Reconnected after resubscribe commands were queued, was {event:?}"
     );
 
     client.disconnect().await.expect("close failed");

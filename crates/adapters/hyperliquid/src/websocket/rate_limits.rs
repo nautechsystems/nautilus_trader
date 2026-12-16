@@ -60,6 +60,7 @@ impl Debug for WebSocketRateLimits {
 #[derive(Debug, Default)]
 struct SubscriptionCounts {
     clients: AHashMap<u64, AHashMap<String, Option<String>>>,
+    queued: Vec<(u64, String)>,
     user_references: AHashMap<String, usize>,
     total: usize,
 }
@@ -150,8 +151,29 @@ impl WebSocketRateLimits {
         Ok(true)
     }
 
+    pub(super) fn queue_subscription(&self, client_id: u64, key: &str) {
+        let entry = (client_id, key.to_string());
+        self.subscriptions.lock().queued.push(entry);
+    }
+
+    pub(super) fn dequeue_subscription(&self, client_id: u64, key: &str) {
+        let queued = &mut self.subscriptions.lock().queued;
+        let mut topics = queued.iter();
+
+        if let Some(index) = topics.position(|(id, topic)| *id == client_id && topic == key) {
+            queued.swap_remove(index);
+        }
+    }
+
     pub(super) fn release_subscription(&self, client_id: u64, key: &str) {
         let mut counts = self.subscriptions.lock();
+        let mut queued = counts.queued.iter();
+
+        // A queued subscribe was admitted on this slot
+        if queued.any(|(id, topic)| *id == client_id && topic == key) {
+            return;
+        }
+
         let removed = counts
             .clients
             .get_mut(&client_id)
@@ -183,6 +205,7 @@ impl WebSocketRateLimits {
 
     pub(super) fn release_client(&self, client_id: u64) {
         let mut counts = self.subscriptions.lock();
+        counts.queued.retain(|(id, _)| *id != client_id);
         let Some(subscriptions) = counts.clients.remove(&client_id) else {
             return;
         };
