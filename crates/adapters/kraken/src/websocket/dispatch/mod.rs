@@ -50,6 +50,7 @@ use dashmap::{DashMap, DashSet, mapref::entry::Entry};
 use indexmap::IndexSet;
 use nautilus_common::cache::fifo::FifoCacheMap;
 use nautilus_core::{AtomicMap, UUID4, UnixNanos};
+use nautilus_execution::reconciliation::is_inferred_reconciliation_trade_id_format;
 use nautilus_live::ExecutionEventEmitter;
 use nautilus_model::{
     enums::{OrderSide, OrderStatus, OrderType},
@@ -90,14 +91,73 @@ pub struct PendingRemoval {
 /// What the status reports for a tracked Futures order left for its fill frames to settle.
 #[derive(Clone, Copy, Debug)]
 struct ReportedFills {
-    /// Quantity reconciliation inferred whose fill frames have not arrived.
+    /// Quantity reconciliation inferred whose fill frames have not arrived, including the
+    /// `unconfirmed` quantity.
     inferred: Quantity,
+    /// Quantity a report sent to reconciliation states that the engine has yet to infer.
+    unconfirmed: Quantity,
     /// Lowest open quantity reported at `ts_last`.
     open: Quantity,
     /// Venue time of the latest report.
     ts_last: UnixNanos,
     /// Whether a reported cancellation made the filled quantity final.
     is_canceled: bool,
+    /// Whether reconciliation closed the engine's order, which infers no fills from a working
+    /// report after that.
+    is_closed: bool,
+}
+
+impl ReportedFills {
+    fn new(size_precision: u8) -> Self {
+        let none = Quantity::zero(size_precision);
+        Self {
+            inferred: none,
+            unconfirmed: none,
+            open: none,
+            ts_last: UnixNanos::default(),
+            is_canceled: false,
+            is_closed: false,
+        }
+    }
+
+    /// Records a fill the engine inferred, which is more than `unconfirmed` when the engine
+    /// reconciled a report dispatch did not send.
+    fn record_inferred(&mut self, qty: Quantity, ts_event: UnixNanos) {
+        let confirmed = qty.min(self.unconfirmed);
+        self.unconfirmed = self.unconfirmed - confirmed;
+
+        if qty == confirmed {
+            return;
+        }
+
+        self.inferred = self.inferred + (qty - confirmed);
+
+        // The event does not state the open quantity, so the report covers its whole millisecond
+        self.ts_last = self.ts_last.max(ts_event);
+        self.open = Quantity::zero(self.open.precision);
+    }
+
+    /// Records that reconciliation closed the engine's order.
+    ///
+    /// The engine then infers nothing from a working report it has yet to process, while it still
+    /// infers the fills a cancellation report states.
+    fn close(&mut self, client_order_id: &ClientOrderId) {
+        self.is_closed = true;
+
+        if self.is_canceled {
+            return;
+        }
+
+        if self.unconfirmed > self.inferred {
+            log::warn!(
+                "Reconciliation closed {client_order_id} before inferring {} of the fills already \
+                 skipped for it",
+                self.unconfirmed - self.inferred,
+            );
+        }
+        self.inferred = self.inferred - self.unconfirmed.min(self.inferred);
+        self.unconfirmed = Quantity::zero(self.unconfirmed.precision);
+    }
 }
 
 /// Snapshot of the mutable fields seen on a tracked `OpenOrdersDelta`.
@@ -780,14 +840,20 @@ impl WsDispatchState {
             .reported_fills
             .entry(client_order_id)
             .or_insert(ReportedFills {
-                inferred: none,
                 open,
                 ts_last: report.ts_last,
-                is_canceled: false,
+                ..ReportedFills::new(none.precision)
             });
+        let is_canceled = report.order_status == OrderStatus::Canceled;
+        let stated = counted + reported.inferred;
 
-        if report.price.is_some() && report.filled_qty > counted {
-            reported.inferred = reported.inferred.max(report.filled_qty - counted);
+        if report.price.is_some()
+            && report.filled_qty > stated
+            && (is_canceled || !reported.is_closed)
+        {
+            let inferred = report.filled_qty - stated;
+            reported.inferred = reported.inferred + inferred;
+            reported.unconfirmed = reported.unconfirmed + inferred;
         }
 
         // An upsize in the millisecond of a fill reports more open than the fill left
@@ -797,7 +863,44 @@ impl WsDispatchState {
             open
         };
         reported.ts_last = report.ts_last;
-        reported.is_canceled |= report.order_status == OrderStatus::Canceled;
+        reported.is_canceled |= is_canceled;
+    }
+
+    /// Follows the engine's order for a tracked Futures order: its size, the fills reconciliation
+    /// inferred for it and its closure.
+    ///
+    /// Reconciliation also applies reports dispatch does not send, such as an open-order check, and
+    /// cancels an order whose cancel timed out. A fill it applies under a venue trade ID needs no
+    /// record here, since the engine drops the fill's own frame as a duplicate.
+    pub fn observe_order_event(&self, event: &OrderEventAny) {
+        let client_order_id = event.client_order_id();
+        let Some(identity) = self.lookup_identity(&client_order_id) else {
+            return;
+        };
+
+        let reported = || {
+            self.reported_fills
+                .entry(client_order_id)
+                .or_insert_with(|| ReportedFills::new(identity.quantity.precision))
+        };
+
+        match event {
+            // An event of dispatch's own restores the size after an older report the engine
+            // applied just before it
+            OrderEventAny::Updated(event) => {
+                self.update_identity_quantity(&client_order_id, event.quantity);
+            }
+            OrderEventAny::Filled(event)
+                if event.reconciliation
+                    && is_inferred_reconciliation_trade_id_format(&event.trade_id) =>
+            {
+                reported().record_inferred(event.last_qty, event.ts_event);
+            }
+            OrderEventAny::Canceled(_) | OrderEventAny::Expired(_) => {
+                reported().close(&client_order_id);
+            }
+            _ => {}
+        }
     }
 
     /// Takes the part of a fill that reconciliation already inferred from a status report.
@@ -1201,6 +1304,23 @@ mod tests {
         let state = WsDispatchState::new();
         let cid = ClientOrderId::new("not-tracked");
         assert!(state.lookup_identity(&cid).is_none());
+    }
+
+    #[rstest]
+    #[case::behind_the_latest_report(30, 40)]
+    #[case::ahead_of_the_latest_report(50, 50)]
+    fn test_inferred_fill_keeps_the_latest_report_time(
+        #[case] ts_event: u64,
+        #[case] expected: u64,
+    ) {
+        let mut reported = ReportedFills {
+            ts_last: UnixNanos::from(40),
+            ..ReportedFills::new(4)
+        };
+
+        reported.record_inferred(Quantity::from("0.0010"), UnixNanos::from(ts_event));
+
+        assert_eq!(reported.ts_last, UnixNanos::from(expected));
     }
 
     #[rstest]

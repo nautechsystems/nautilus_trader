@@ -673,8 +673,16 @@ compares the fill's `remaining_order_qty` with the lowest open quantity reported
 Reconciliation cannot infer a fill for an order without a limit price, so the adapter applies that
 fill from its frame.
 
-Reconciliation also keeps the size of an order pending cancel. The adapter emits an `OrderUpdated`
-first when such an update reports more filled than that size, so the engine accepts the fills.
+An open-order check or an order query can also resize a tracked order or infer its fills. The
+adapter follows the order events the engine applies, so the frame of a fill inferred this way counts
+once as well, and the order's tracked size matches the engine's. The engine infers nothing from a
+working update once reconciliation has closed the order, for example after a cancel that timed out.
+The adapter then emits an `OrderFilled` when the fill's frame arrives, and the order stays canceled
+unless that fill completes it.
+
+Reconciliation does not resize an order pending cancel. The adapter emits an `OrderUpdated` first when
+such an update raises the size and reports at least the earlier size filled, so the engine accepts the
+fills and keeps the order open.
 
 The fills stream supplies terminal full fills, so the adapter skips `full_fill` removals. For other
 tracked cancellations, a full `is_cancel=true` delta closes the order only after that stream accounts

@@ -35,7 +35,7 @@ use nautilus_common::{
         GenerateOrderStatusReport, GenerateOrderStatusReports, GeneratePositionStatusReports,
         ModifyOrder, QueryAccount, QueryOrder, SubmitOrder, SubmitOrderList,
     },
-    msgbus::{InstrumentSubscription, TypedHandler, switchboard::get_instruments_pattern},
+    msgbus::{self, InstrumentSubscription, TypedHandler, switchboard::get_instruments_pattern},
 };
 use nautilus_core::{
     AtomicMap, DurationNanos, Params, UUID4, UnixNanos,
@@ -48,7 +48,7 @@ use nautilus_live::{
 use nautilus_model::{
     accounts::AccountAny,
     enums::{AccountType, OmsType, OrderSide, OrderStatus, OrderType},
-    events::OrderDeniedReason,
+    events::{OrderDeniedReason, OrderEventAny},
     identifiers::{
         AccountId, ClientId, ClientOrderId, InstrumentId, StrategyId, TradeId, Venue, VenueOrderId,
     },
@@ -92,6 +92,7 @@ use crate::{
 };
 
 const FUTURES_BATCH_CANCEL_LIMIT: usize = 50;
+const ORDER_EVENTS_PATTERN: &str = "events.order.*";
 
 /// Maximum order IDs per `/orders/status` request for Kraken Futures API.
 const FUTURES_ORDERS_STATUS_LIMIT: usize = 50;
@@ -100,6 +101,16 @@ const FUTURES_ORDERS_STATUS_LIMIT: usize = 50;
 /// which stamps its placement, kept short so an older order whose client order ID shortens alike
 /// stays withheld.
 const ORDERS_STATUS_CLOCK_SKEW: DurationNanos = DurationNanos::from_secs(5);
+
+/// Subscription to the order events of the engine, removed on drop.
+#[derive(Debug)]
+struct OrderEventSubscription(TypedHandler<OrderEventAny>);
+
+impl Drop for OrderEventSubscription {
+    fn drop(&mut self) {
+        msgbus::unsubscribe_order_events(ORDER_EVENTS_PATTERN.into(), &self.0);
+    }
+}
 
 /// Kraken Futures execution client.
 ///
@@ -115,6 +126,7 @@ pub struct KrakenFuturesExecutionClient {
     http: KrakenFuturesHttpClient,
     ws: KrakenFuturesWebSocketClient,
     instrument_subscription: Option<InstrumentSubscription>,
+    order_event_subscription: Option<OrderEventSubscription>,
     cancellation_token: CancellationToken,
     session_tasks: TaskGroup,
     pending_tasks: TaskGroup,
@@ -195,6 +207,7 @@ impl KrakenFuturesExecutionClient {
             http,
             ws,
             instrument_subscription: None,
+            order_event_subscription: None,
             cancellation_token,
             session_tasks,
             pending_tasks,
@@ -650,6 +663,19 @@ impl KrakenFuturesExecutionClient {
         ));
     }
 
+    /// Follows the events the engine applies, which the dispatch task cannot read from the cache.
+    ///
+    /// Replaces any earlier subscription, so that each event counts once.
+    fn subscribe_order_events(&mut self) {
+        let state = Arc::clone(&self.ws_dispatch_state);
+        let handler = TypedHandler::from(move |event: &OrderEventAny| {
+            state.observe_order_event(event);
+        });
+
+        msgbus::subscribe_order_events(ORDER_EVENTS_PATTERN.into(), handler.clone(), Some(10));
+        self.order_event_subscription = Some(OrderEventSubscription(handler));
+    }
+
     fn apply_instrument(
         http: &KrakenFuturesHttpClient,
         instruments: &AtomicMap<InstrumentId, InstrumentAny>,
@@ -733,6 +759,7 @@ impl ExecutionClient for KrakenFuturesExecutionClient {
 
     fn stop(&mut self) -> anyhow::Result<()> {
         self.instrument_subscription.take();
+        self.order_event_subscription.take();
 
         if self.core.is_stopped() {
             return Ok(());
@@ -750,6 +777,7 @@ impl ExecutionClient for KrakenFuturesExecutionClient {
 
     async fn connect(&mut self) -> anyhow::Result<()> {
         self.subscribe_instruments();
+        self.subscribe_order_events();
 
         if self.core.is_connected() && self.session_tasks.is_open() && self.pending_tasks.is_open()
         {

@@ -256,9 +256,12 @@ pub(crate) fn open_orders_delta_with_fills_ready(
                 }
 
                 if !delta.is_cancel && !is_superseded {
-                    // Reconciliation does not resize an order pending cancel, and the engine
-                    // refuses fills past its size
-                    if report.filled_qty > identity.quantity {
+                    let is_raised = report.quantity > identity.quantity;
+                    let reaches_size = report.filled_qty >= identity.quantity;
+
+                    // Reconciliation does not resize an order pending cancel or closed, whose
+                    // fills complete it at its size and are refused past it
+                    if is_raised && reaches_size {
                         send_order_quantity(
                             report.quantity,
                             client_order_id,
@@ -270,7 +273,12 @@ pub(crate) fn open_orders_delta_with_fills_ready(
                             ts_init,
                         );
                     }
-                    state.update_identity_quantity(&client_order_id, report.quantity);
+
+                    // Any other raise counts once reconciliation applies it, so that a fill that
+                    // reaches the engine's size first still raises it
+                    if !is_raised || reaches_size {
+                        state.update_identity_quantity(&client_order_id, report.quantity);
+                    }
                     state.record_open_qty(
                         client_order_id,
                         report.ts_last,

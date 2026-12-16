@@ -23,7 +23,10 @@
 
 use std::sync::Arc;
 
-use nautilus_common::messages::{ExecutionEvent, ExecutionReport};
+use nautilus_common::{
+    messages::{ExecutionEvent, ExecutionReport},
+    msgbus::{self, TypedHandler},
+};
 use nautilus_core::{AtomicMap, UUID4, UnixNanos};
 use nautilus_kraken::{
     common::{
@@ -41,14 +44,15 @@ use nautilus_kraken::{
 use nautilus_live::{ExecutionEventEmitter, testing::ExecutionHarness};
 use nautilus_model::{
     accounts::{AccountAny, MarginAccount},
-    enums::{AccountType, LiquiditySide, OrderSide, OrderStatus, OrderType},
+    enums::{AccountType, LiquiditySide, OrderSide, OrderStatus, OrderType, TimeInForce},
     events::{
         AccountState, OrderEventAny, OrderEventType,
-        order::spec::{OrderPendingCancelSpec, OrderPendingUpdateSpec},
+        order::spec::{OrderCanceledSpec, OrderPendingCancelSpec, OrderPendingUpdateSpec},
     },
     identifiers::{ClientOrderId, InstrumentId, StrategyId, Symbol, TradeId, VenueOrderId},
     instruments::{Instrument, InstrumentAny, crypto_perpetual::CryptoPerpetual},
     orders::{Order, OrderAny, OrderTestBuilder, stubs::TestOrderEventStubs},
+    reports::{FillReport, OrderStatusReport},
     types::{AccountBalance, Currency, Money, Price, Quantity},
 };
 use rstest::rstest;
@@ -3366,16 +3370,18 @@ const UNLINKED_CLIENT_ORDER_ID: &str = "uuid-unlinked";
 const UNLINKED_VENUE_ORDER_ID: &str = "v-unlinked";
 
 /// A tracked limit buy at 70,000 whose venue link a reconnect cleared, dispatched into an engine
-/// harness with a margin account.
+/// harness with a margin account. Dispatch follows the events of the engine, as in the client.
 struct UnlinkedOrderFixture {
     harness: ExecutionHarness,
-    state: WsDispatchState,
+    state: Arc<WsDispatchState>,
     emitter: ExecutionEventEmitter,
     rx: tokio::sync::mpsc::UnboundedReceiver<ExecutionEvent>,
     instruments: Arc<AtomicMap<InstrumentId, InstrumentAny>>,
     venue_client_map: Arc<AtomicMap<String, ClientOrderId>>,
     venue_time: i64,
     limit_price: Option<Decimal>,
+    /// Whether the engine has yet to process what dispatch sends.
+    is_engine_behind: bool,
 }
 
 impl UnlinkedOrderFixture {
@@ -3435,15 +3441,24 @@ impl UnlinkedOrderFixture {
                 .unwrap();
             cache.update_order(&submitted).unwrap();
         }
+        let state = Arc::new(WsDispatchState::new());
+        let observer = Arc::clone(&state);
+        msgbus::subscribe_order_events(
+            "events.order.*".into(),
+            TypedHandler::from(move |event: &OrderEventAny| observer.observe_order_event(event)),
+            Some(10),
+        );
+
         let mut fixture = Self {
             harness,
-            state: WsDispatchState::new(),
+            state,
             emitter,
             rx,
             instruments: instruments_with(instrument),
             venue_client_map: empty_string_map(),
             venue_time: 0,
             limit_price,
+            is_engine_behind: false,
         };
         let cid = register_tracked_identity(
             &fixture.state,
@@ -3561,7 +3576,113 @@ impl UnlinkedOrderFixture {
         self.harness.exec_engine().borrow_mut().process(&pending);
     }
 
+    /// Cancels the engine order as the in-flight check does when a cancel command times out.
+    fn time_out_cancel(&self) {
+        self.pend_command(true);
+
+        let order = self.order();
+        let canceled = OrderCanceledSpec::builder()
+            .trader_id(order.trader_id())
+            .strategy_id(order.strategy_id())
+            .instrument_id(order.instrument_id())
+            .client_order_id(order.client_order_id())
+            .reconciliation(true)
+            .account_id(account_id())
+            .build();
+        self.harness
+            .exec_engine()
+            .borrow_mut()
+            .process(&OrderEventAny::Canceled(canceled));
+    }
+
+    /// Reconciles the order as a check reads it, which dispatch does not see.
+    fn check_order(&self, status: OrderStatus, open: Decimal, filled: Decimal) {
+        let quantity = |value: Decimal| Quantity::from_decimal_dp(value, 4).unwrap();
+        let ts_last = UnixNanos::from_millis(self.venue_time as u64);
+        let report = OrderStatusReport::new(
+            account_id(),
+            InstrumentId::from(FUTURES_INSTRUMENT_ID),
+            Some(ClientOrderId::new(UNLINKED_CLIENT_ORDER_ID)),
+            VenueOrderId::new(UNLINKED_VENUE_ORDER_ID),
+            Some(OrderSide::Buy),
+            OrderType::Limit,
+            TimeInForce::Gtc,
+            status,
+            quantity(open + filled),
+            quantity(filled),
+            UnixNanos::default(),
+            ts_last,
+            ts_last,
+            None,
+        )
+        .with_price(Price::from("70000.0"));
+        self.harness
+            .exec_engine()
+            .borrow_mut()
+            .reconcile_execution_report(&ExecutionReport::Order(Box::new(report)));
+    }
+
+    fn play(&mut self, steps: &[Step]) {
+        let units = |value: i64| Decimal::new(value * 10, 4);
+
+        for (index, step) in steps.iter().enumerate() {
+            match *step {
+                Report(venue_time, open, filled) => {
+                    self.at(venue_time).report(units(open), units(filled));
+                }
+                Edit(venue_time, open, filled) => {
+                    self.at(venue_time).echoed_edit(units(open), units(filled));
+                }
+                Cancel(venue_time, open, filled) => {
+                    self.at(venue_time).delta(&make_open_orders_delta(
+                        true,
+                        Some("cancelled_by_user"),
+                        units(open),
+                        units(filled),
+                        None,
+                        UNLINKED_VENUE_ORDER_ID,
+                    ));
+                }
+                Fill(venue_time, qty, remaining) => self.at(venue_time).fill(
+                    &format!("trade-interleaved-{index}"),
+                    units(qty),
+                    units(remaining),
+                ),
+                Check(venue_time, open, filled) => {
+                    let status = if filled == 0 {
+                        OrderStatus::Accepted
+                    } else {
+                        OrderStatus::PartiallyFilled
+                    };
+                    self.at(venue_time)
+                        .check_order(status, units(open), units(filled));
+                }
+                CheckCanceled(venue_time, open, filled) => self.at(venue_time).check_order(
+                    OrderStatus::Canceled,
+                    units(open),
+                    units(filled),
+                ),
+                PendCancel => self.pend_command(true),
+                TimeOutCancel => self.time_out_cancel(),
+                EngineBehind => self.is_engine_behind = true,
+                EngineCatchesUp => {
+                    self.is_engine_behind = false;
+                    self.replay();
+                }
+            }
+        }
+    }
+
+    fn assert_units(&self, (status, quantity, filled_qty): (OrderStatus, i64, i64)) {
+        let units = |value: i64| Decimal::new(value * 10, 4).to_string();
+        self.assert_order(status, &units(quantity), &units(filled_qty));
+    }
+
     fn replay(&mut self) {
+        if self.is_engine_behind {
+            return;
+        }
+
         let mut engine = self.harness.exec_engine().borrow_mut();
 
         for event in drain_events(&mut self.rx) {
@@ -3798,19 +3919,39 @@ fn test_futures_reduction_behind_the_completing_fill_reaches_reconciliation() {
     fixture.assert_order(OrderStatus::Filled, "0.0001", "0.0001");
 }
 
+/// A step of an order's life. The quantities are ten size increments each, since reconciliation
+/// tolerates a difference of one increment between the reported and the recorded fills.
 #[derive(Clone, Copy, Debug)]
-enum VenueFrame {
+enum Step {
     /// Working update without a client order ID: venue time, open and filled quantity.
     Report(i64, i64, i64),
+    /// Edit that echoes the client order ID: venue time, open and filled quantity.
+    Edit(i64, i64, i64),
+    /// Cancellation without a client order ID: venue time, open and filled quantity.
+    Cancel(i64, i64, i64),
     /// Fill: venue time, quantity and remaining open quantity.
     Fill(i64, i64, i64),
+    /// Open-order check, which dispatch does not see: venue time, open and filled quantity.
+    Check(i64, i64, i64),
+    /// Check that finds the order canceled: venue time, open and filled quantity.
+    CheckCanceled(i64, i64, i64),
+    /// The engine awaits the venue's answer to a cancel command.
+    PendCancel,
+    /// The engine cancels the order after its cancel command times out.
+    TimeOutCancel,
+    /// The engine stops processing what dispatch sends, which a check and a timeout overtake.
+    EngineBehind,
+    /// The engine processes what dispatch sent.
+    EngineCatchesUp,
 }
 
-use VenueFrame::{Fill, Report};
+use Step::{
+    Cancel, Check, CheckCanceled, Edit, EngineBehind, EngineCatchesUp, Fill, PendCancel, Report,
+    TimeOutCancel,
+};
 
-/// The engine ends at the venue's size and filled quantity when the two feeds interleave. The
-/// quantities are ten size increments each, since reconciliation tolerates a difference of one
-/// increment between the reported and the recorded fills.
+/// The engine ends at the venue's size and filled quantity when the two feeds interleave, whether
+/// or not it keeps up with dispatch.
 #[rstest]
 #[case::upsize_behind_a_fill(
     2,
@@ -3893,34 +4034,369 @@ use VenueFrame::{Fill, Report};
     &[Fill(30, 2, 0), Report(20, 3, 3), Fill(20, 1, 2)],
     (OrderStatus::PartiallyFilled, 6, 4),
 )]
+#[case::reported_fills_behind_their_report_while_the_engine_is_behind(
+    4,
+    &[
+        EngineBehind,
+        Report(20, 2, 2),
+        Fill(10, 1, 3),
+        Fill(20, 1, 2),
+        EngineCatchesUp,
+        Report(30, 1, 3),
+        Fill(30, 1, 1),
+    ],
+    (OrderStatus::PartiallyFilled, 4, 3),
+)]
+#[case::upsize_behind_a_fill_after_an_edit_undid_an_update_while_the_engine_was_behind(
+    1,
+    &[
+        EngineBehind,
+        Report(10, 5, 0),
+        Edit(20, 2, 0),
+        EngineCatchesUp,
+        Fill(40, 2, 2),
+        Fill(50, 1, 1),
+    ],
+    (OrderStatus::PartiallyFilled, 4, 3),
+)]
+#[case::last_fill_behind_a_reduction_while_the_engine_is_behind(
+    6,
+    &[
+        EngineBehind,
+        Fill(10, 1, 5),
+        Report(20, 3, 1),
+        Fill(30, 3, 0),
+        EngineCatchesUp,
+    ],
+    (OrderStatus::Filled, 4, 4),
+)]
 fn test_futures_interleaved_feeds_end_at_the_venue_state(
     #[case] placed: i64,
-    #[case] frames: &[VenueFrame],
+    #[case] steps: &[Step],
     #[case] expected: (OrderStatus, i64, i64),
 ) {
-    let units = |value: i64| Decimal::new(value * 10, 4);
-    let mut fixture = UnlinkedOrderFixture::new(units(placed));
+    let mut fixture = UnlinkedOrderFixture::new(Decimal::new(placed * 10, 4));
 
-    for (index, frame) in frames.iter().enumerate() {
-        match *frame {
-            Report(venue_time, open, filled) => {
-                fixture.at(venue_time).report(units(open), units(filled));
-            }
-            Fill(venue_time, qty, remaining) => fixture.at(venue_time).fill(
-                &format!("trade-interleaved-{index}"),
-                units(qty),
-                units(remaining),
-            ),
-        }
-    }
+    fixture.play(steps);
 
-    let (status, quantity, filled_qty) = expected;
-    fixture.assert_order(
-        status,
-        &units(quantity).to_string(),
-        &units(filled_qty).to_string(),
+    fixture.assert_units(expected);
+    assert_eq!(
+        fixture.is_dispatch_closed(),
+        expected.0 == OrderStatus::Filled
     );
-    assert_eq!(fixture.is_dispatch_closed(), status == OrderStatus::Filled);
+}
+
+/// An update older than a counted fill does not set the size, since an amendment whose update has
+/// yet to arrive can have raised it again, so a fill past the stated size still counts.
+#[rstest]
+fn test_futures_fill_past_the_size_of_a_superseded_update_counts() {
+    let mut fixture = UnlinkedOrderFixture::new(dec!(0.0060));
+
+    fixture.play(&[
+        Fill(60, 1, 0),
+        Report(10, 4, 0),
+        Fill(30, 1, 4),
+        Fill(40, 1, 3),
+        Fill(50, 1, 2),
+        Fill(55, 1, 1),
+    ]);
+
+    assert_eq!(fixture.order().filled_qty(), Quantity::from("0.0050"));
+}
+
+/// The engine ends at the venue's size and filled quantity when an open-order check reconciles
+/// fills or a size dispatch has not seen. Each fill counts once, and a fill that neither the check
+/// nor the stream delivered is still inferred from a later update.
+#[rstest]
+#[case::fills_short_of_the_size(
+    2,
+    &[Check(20, 4, 2), Fill(30, 1, 3), Fill(40, 1, 2)],
+    (OrderStatus::PartiallyFilled, 6, 4),
+)]
+#[case::fills_to_the_size(
+    2,
+    &[Check(20, 4, 2), Fill(30, 1, 3), Fill(40, 1, 2), Fill(50, 2, 0)],
+    (OrderStatus::Filled, 6, 6),
+)]
+#[case::unseen_upsize_after_the_check(
+    4,
+    &[Check(20, 2, 2), Fill(30, 1, 3), Fill(40, 1, 2)],
+    (OrderStatus::PartiallyFilled, 6, 4),
+)]
+#[case::unseen_upsize_after_the_check_during_a_pending_cancel(
+    4,
+    &[PendCancel, Check(20, 4, 2), Fill(30, 1, 3), Fill(40, 1, 2)],
+    (OrderStatus::PendingCancel, 6, 4),
+)]
+#[case::checked_fills_arrive_late(
+    2,
+    &[Check(20, 4, 2), Fill(10, 1, 5), Fill(20, 1, 4), Fill(30, 1, 3)],
+    (OrderStatus::PartiallyFilled, 6, 3),
+)]
+#[case::one_checked_fill_arrived_first(
+    2,
+    &[Fill(10, 1, 5), Check(20, 4, 2), Fill(20, 1, 4), Fill(30, 1, 3)],
+    (OrderStatus::PartiallyFilled, 6, 3),
+)]
+#[case::checked_fill_after_an_earlier_update(
+    2,
+    &[Report(10, 5, 1), Fill(10, 1, 5), Check(20, 3, 3), Fill(20, 2, 3), Fill(30, 1, 2)],
+    (OrderStatus::PartiallyFilled, 6, 4),
+)]
+#[case::earlier_update_behind_the_check(
+    2,
+    &[Check(20, 4, 2), Report(10, 5, 1), Fill(10, 1, 5), Fill(20, 1, 4), Fill(30, 1, 3)],
+    (OrderStatus::PartiallyFilled, 6, 3),
+)]
+#[case::missed_fill_after_the_check(
+    2,
+    &[Check(20, 4, 2), Fill(30, 1, 3), Report(40, 2, 4), Fill(50, 1, 1)],
+    (OrderStatus::PartiallyFilled, 6, 5),
+)]
+#[case::check_behind_an_upsize(
+    2,
+    &[Report(10, 6, 0), Check(5, 4, 0), Fill(30, 3, 3), Fill(40, 1, 2)],
+    (OrderStatus::PartiallyFilled, 6, 4),
+)]
+#[case::check_ahead_of_a_dispatched_fill(
+    2,
+    &[
+        EngineBehind,
+        Fill(30, 1, 3),
+        Check(20, 4, 2),
+        EngineCatchesUp,
+        Fill(40, 1, 2),
+        Fill(50, 1, 1),
+    ],
+    (OrderStatus::PartiallyFilled, 6, 5),
+)]
+#[case::check_ahead_of_its_dispatched_report(
+    2,
+    &[
+        EngineBehind,
+        Report(20, 4, 2),
+        Check(20, 4, 2),
+        EngineCatchesUp,
+        Fill(30, 1, 3),
+        Fill(40, 1, 2),
+    ],
+    (OrderStatus::PartiallyFilled, 6, 4),
+)]
+fn test_futures_fills_around_an_open_order_check_end_at_the_venue_state(
+    #[case] placed: i64,
+    #[case] steps: &[Step],
+    #[case] expected: (OrderStatus, i64, i64),
+) {
+    let mut fixture = UnlinkedOrderFixture::new(Decimal::new(placed * 10, 4));
+
+    fixture.play(steps);
+
+    fixture.assert_units(expected);
+}
+
+/// The fills of an order the engine canceled after a cancel timeout count once each. A partial fill
+/// leaves the order canceled at the venue's size, and only its last fill completes it.
+#[rstest]
+#[case::partial_fill(
+    2,
+    &[TimeOutCancel, Report(20, 1, 1), Fill(20, 1, 1)],
+    (OrderStatus::Canceled, 2, 1),
+)]
+#[case::partial_fill_ahead_of_its_update(
+    2,
+    &[TimeOutCancel, Fill(20, 1, 1), Report(20, 1, 1)],
+    (OrderStatus::Canceled, 2, 1),
+)]
+#[case::last_fill(
+    2,
+    &[TimeOutCancel, Report(20, 1, 1), Fill(20, 1, 1), Fill(30, 1, 0)],
+    (OrderStatus::Filled, 2, 2),
+)]
+#[case::two_updates_ahead_of_their_fills(
+    4,
+    &[
+        TimeOutCancel,
+        Report(20, 3, 1),
+        Report(30, 2, 2),
+        Fill(20, 1, 3),
+        Fill(30, 1, 2),
+    ],
+    (OrderStatus::Canceled, 4, 2),
+)]
+#[case::upsize_after_the_timeout(
+    2,
+    &[
+        TimeOutCancel,
+        Report(20, 6, 0),
+        Fill(30, 1, 5),
+        Fill(40, 1, 4),
+        Fill(50, 1, 3),
+    ],
+    (OrderStatus::Canceled, 6, 3),
+)]
+#[case::fill_inferred_before_the_timeout(
+    2,
+    &[Report(20, 1, 1), TimeOutCancel, Fill(20, 1, 1)],
+    (OrderStatus::Canceled, 2, 1),
+)]
+#[case::update_behind_the_timeout(
+    2,
+    &[
+        EngineBehind,
+        Report(20, 1, 1),
+        TimeOutCancel,
+        Fill(20, 1, 1),
+        EngineCatchesUp,
+    ],
+    (OrderStatus::Canceled, 2, 1),
+)]
+#[case::check_after_an_update_behind_the_timeout(
+    2,
+    &[
+        EngineBehind,
+        Report(20, 1, 1),
+        TimeOutCancel,
+        CheckCanceled(30, 1, 1),
+        Fill(20, 1, 1),
+        EngineCatchesUp,
+    ],
+    (OrderStatus::Canceled, 2, 1),
+)]
+#[case::cancellation_after_the_timeout(
+    2,
+    &[
+        TimeOutCancel,
+        EngineBehind,
+        Cancel(30, 1, 1),
+        Fill(20, 1, 1),
+        EngineCatchesUp,
+    ],
+    (OrderStatus::Canceled, 2, 1),
+)]
+#[case::cancellation_behind_the_timeout(
+    2,
+    &[
+        EngineBehind,
+        Cancel(30, 1, 1),
+        TimeOutCancel,
+        Fill(20, 1, 1),
+        EngineCatchesUp,
+    ],
+    (OrderStatus::Canceled, 2, 1),
+)]
+fn test_futures_fills_after_a_timed_out_cancel_end_at_the_venue_state(
+    #[case] placed: i64,
+    #[case] steps: &[Step],
+    #[case] expected: (OrderStatus, i64, i64),
+) {
+    let mut fixture = UnlinkedOrderFixture::new(Decimal::new(placed * 10, 4));
+
+    fixture.play(steps);
+
+    fixture.assert_units(expected);
+}
+
+/// Reconciliation does not resize an order pending cancel, so an upsize reported without a client
+/// order ID reaches the engine once, before a fill that would complete or overfill the old size.
+#[rstest]
+#[case::reported_fills_past_the_old_size(
+    2,
+    &[
+        PendCancel,
+        Report(10, 4, 1),
+        Fill(10, 1, 4),
+        Report(30, 3, 3),
+        Fill(20, 1, 4),
+        Fill(30, 1, 3),
+        Fill(40, 1, 2),
+    ],
+    (OrderStatus::PendingCancel, 6, 4),
+)]
+#[case::reported_fills_at_the_old_size(
+    1,
+    &[PendCancel, Report(10, 3, 1), Fill(10, 1, 3)],
+    (OrderStatus::PendingCancel, 4, 1),
+)]
+#[case::missed_fill_after_the_update_while_the_engine_is_behind(
+    4,
+    &[PendCancel, EngineBehind, Report(20, 4, 4), Fill(40, 1, 2), EngineCatchesUp],
+    (OrderStatus::PendingCancel, 8, 5),
+)]
+fn test_futures_upsize_during_a_pending_cancel_keeps_the_order_open(
+    #[case] placed: i64,
+    #[case] steps: &[Step],
+    #[case] expected: (OrderStatus, i64, i64),
+) {
+    let mut fixture = UnlinkedOrderFixture::new(Decimal::new(placed * 10, 4));
+
+    fixture.play(steps);
+
+    fixture.assert_units(expected);
+    let order = fixture.order();
+    let updates = order
+        .events()
+        .iter()
+        .filter(|event| matches!(event, OrderEventAny::Updated(_)))
+        .count();
+    assert_eq!(updates, 1);
+}
+
+/// A fill reconciled under its venue trade ID settles no other fill: the frame of an earlier one
+/// still counts, and its own frame counts nothing more.
+#[rstest]
+fn test_futures_reconciled_trade_leaves_the_frame_of_an_earlier_fill_to_count() {
+    let mut fixture = UnlinkedOrderFixture::new(dec!(0.0060));
+    let ts_event = UnixNanos::from_millis(20);
+    let report = FillReport::new(
+        account_id(),
+        InstrumentId::from(FUTURES_INSTRUMENT_ID),
+        VenueOrderId::new(UNLINKED_VENUE_ORDER_ID),
+        TradeId::new("trade-reconciled-2"),
+        OrderSide::Buy,
+        Quantity::from("0.0010"),
+        Price::from("70000.0"),
+        Money::from("0 USD"),
+        LiquiditySide::Maker,
+        Some(ClientOrderId::new(UNLINKED_CLIENT_ORDER_ID)),
+        None,
+        ts_event,
+        ts_event,
+        None,
+    );
+    fixture
+        .harness
+        .exec_engine()
+        .borrow_mut()
+        .reconcile_execution_report(&ExecutionReport::Fill(Box::new(report)));
+    fixture.assert_order(OrderStatus::PartiallyFilled, "0.0060", "0.0010");
+
+    fixture
+        .at(10)
+        .fill("trade-reconciled-1", dec!(0.0010), dec!(0.0050));
+    fixture
+        .at(20)
+        .fill("trade-reconciled-2", dec!(0.0010), dec!(0.0040));
+
+    fixture.assert_order(OrderStatus::PartiallyFilled, "0.0060", "0.0020");
+}
+
+/// Fills whose venue trade IDs have the format of an inferred one count each.
+#[rstest]
+fn test_futures_fills_under_name_based_trade_ids_count_each() {
+    let mut fixture = UnlinkedOrderFixture::new(dec!(0.0060));
+
+    fixture.at(10).fill(
+        "886313e1-3b8a-5372-9b90-0c9aee199e5d",
+        dec!(0.0010),
+        dec!(0.0050),
+    );
+    fixture.at(10).fill(
+        "cfbff0d1-9375-5685-968c-48ce8b15ae17",
+        dec!(0.0010),
+        dec!(0.0040),
+    );
+
+    fixture.assert_order(OrderStatus::PartiallyFilled, "0.0060", "0.0020");
 }
 
 /// The raised size also applies while the engine awaits the venue's answer to its own command.

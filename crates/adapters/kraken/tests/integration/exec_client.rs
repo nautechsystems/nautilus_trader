@@ -60,11 +60,17 @@ use nautilus_kraken::{
     common::{
         consts::{KRAKEN_CLIENT_ID, KRAKEN_VENUE},
         enums::{KrakenEnvironment, KrakenOrderType, KrakenProductType},
-        parse::{parse_spot_instrument, parse_tokenized_instrument, truncate_cl_ord_id},
+        parse::{
+            parse_futures_instrument, parse_spot_instrument, parse_tokenized_instrument,
+            truncate_cl_ord_id,
+        },
     },
     config::{KrakenDataClientConfig, KrakenExecutionClientConfig},
     execution::{KrakenFuturesExecutionClient, KrakenSpotExecutionClient},
-    http::spot::models::{AssetPairInfo, AssetPairsResponse, KrakenResponse},
+    http::{
+        futures::models::FuturesInstrumentsResponse,
+        spot::models::{AssetPairInfo, AssetPairsResponse, KrakenResponse},
+    },
     websocket::{
         dispatch::{OrderIdentity, WsDispatchState},
         spot_v2::{
@@ -75,6 +81,7 @@ use nautilus_kraken::{
 };
 use nautilus_live::{
     ExecutionClientCore,
+    execution::submission::SubmissionRecoveryPolicy,
     manager::{ExecutionManager, ExecutionManagerConfig},
     testing::{
         ExecutionHarness, RoutedKind,
@@ -17111,6 +17118,264 @@ async fn test_futures_fills_after_a_reconnect_reach_an_upsize_without_echo() {
     assert_eq!(first.last_qty, Quantity::from("2"));
     assert_eq!(last.client_order_id, client_order_id);
     assert_eq!(last.last_qty, Quantity::from("1"));
+}
+
+/// A working `PI_XBTUSD` buy of 2 at 50,000, submitted through a started client whose engine
+/// processes what the client sends.
+struct FuturesEngineFixture {
+    harness: ExecutionHarness,
+    state: TestServerState,
+    client_order_id: ClientOrderId,
+    venue_order_id: VenueOrderId,
+}
+
+impl FuturesEngineFixture {
+    async fn new(single_cancel: SingleCancelResponse, reconnects: bool) -> Self {
+        let (addr, state) = start_test_server().await.unwrap();
+        state.command_responses.lock().await.single_cancel = single_cancel;
+
+        let instruments: FuturesInstrumentsResponse =
+            serde_json::from_str(&load_test_data("http_futures_instruments.json")).unwrap();
+        let definition = instruments
+            .instruments
+            .iter()
+            .find(|definition| definition.symbol == "PI_XBTUSD")
+            .unwrap();
+        let instrument =
+            parse_futures_instrument(definition, UnixNanos::default(), UnixNanos::default())
+                .unwrap();
+        // The client follows the message bus the harness registers
+        let harness = ExecutionHarness::new(
+            test_trader_id(),
+            *KRAKEN_CLIENT_ID,
+            test_account_id(),
+            instrument,
+        );
+        add_test_account_to_cache(harness.cache());
+
+        let core = ExecutionClientCore::new(
+            test_trader_id(),
+            *KRAKEN_CLIENT_ID,
+            *KRAKEN_VENUE,
+            OmsType::Netting,
+            test_account_id(),
+            AccountType::Margin,
+            None,
+            harness.cache().clone(),
+        );
+        let mut client =
+            KrakenFuturesExecutionClient::new(core, create_test_exec_config(addr)).unwrap();
+        client.start().unwrap();
+        client.connect().await.unwrap();
+
+        if reconnects {
+            client.disconnect().await.unwrap();
+            client.connect().await.unwrap();
+        }
+
+        let client_order_id = ClientOrderId::new("engine-order");
+        let venue_order_id = VenueOrderId::new("F-ENGINE-ORDER");
+        let order = OrderTestBuilder::new(OrderType::Limit)
+            .trader_id(test_trader_id())
+            .strategy_id(test_strategy_id())
+            .instrument_id(test_instrument_id())
+            .client_order_id(client_order_id)
+            .side(OrderSide::Buy)
+            .quantity(Quantity::from("2"))
+            .price(Price::from("50000"))
+            .build();
+        harness
+            .cache()
+            .borrow_mut()
+            .add_order(order.clone(), None, Some(*KRAKEN_CLIENT_ID), false)
+            .unwrap();
+        client.submit_order(submit_order_command(&order)).unwrap();
+        harness.register_client(Box::new(client)).unwrap();
+        wait_for_count(&state.submit_request_count, 1).await;
+        state
+            .ws_message_tx
+            .send(r#"{"feed":"fills_snapshot","fills":[]}"#.to_string())
+            .unwrap();
+
+        let mut fixture = Self {
+            harness,
+            state,
+            client_order_id,
+            venue_order_id,
+        };
+        fixture.send_order(Some(client_order_id), 1, 2, 0);
+        assert!(fixture.pump_until(OrderStatus::Accepted, 2, 0).await);
+
+        fixture
+    }
+
+    /// Pushes an order update at `venue_time`, which goes to reconciliation without `echoed_id`.
+    fn send_order(
+        &self,
+        echoed_id: Option<ClientOrderId>,
+        venue_time: i64,
+        open: i64,
+        filled: i64,
+    ) {
+        let mut delta: Value =
+            serde_json::from_str(&load_test_data("ws_futures_open_orders_delta.json")).unwrap();
+        let order = &mut delta["order"];
+        order["qty"] = json!(open);
+        order["filled"] = json!(filled);
+        order["limit_price"] = json!(50000);
+        order["direction"] = json!(0);
+        order["last_update_time"] = json!(venue_time);
+        order["order_id"] = json!(self.venue_order_id.as_str());
+
+        if let Some(client_order_id) = echoed_id {
+            order["cli_ord_id"] = json!(client_order_id.as_str());
+        } else {
+            order.as_object_mut().unwrap().remove("cli_ord_id");
+            delta["reason"] = Value::Null;
+        }
+        self.state.ws_message_tx.send(delta.to_string()).unwrap();
+    }
+
+    fn send_fill(&self, fill_id: &str, venue_time: i64, qty: i64, remaining: i64) {
+        let mut fills: Value =
+            serde_json::from_str(&load_test_data("ws_futures_fills_delta.json")).unwrap();
+        let fill = &mut fills["fills"][0];
+        fill["instrument"] = json!("PI_XBTUSD");
+        fill["time"] = json!(venue_time);
+        fill["qty"] = json!(qty);
+        fill["remaining_order_qty"] = json!(remaining);
+        fill["price"] = json!(50000);
+        fill["fill_id"] = json!(fill_id);
+        fill["order_id"] = json!(self.venue_order_id.as_str());
+        fill["cli_ord_id"] = json!(self.client_order_id.as_str());
+        self.state.ws_message_tx.send(fills.to_string()).unwrap();
+    }
+
+    fn order(&self) -> OrderAny {
+        self.harness
+            .cache()
+            .borrow()
+            .order(&self.client_order_id)
+            .unwrap()
+            .clone()
+    }
+
+    /// Routes events into the engine until the order reaches the state, or for five seconds.
+    async fn pump_until(&mut self, status: OrderStatus, quantity: u64, filled_qty: u64) -> bool {
+        let client_order_id = self.client_order_id;
+        self.harness
+            .pump_until(Duration::from_secs(5), |cache| {
+                cache.order(&client_order_id).is_some_and(|order| {
+                    order.status() == status
+                        && order.quantity() == Quantity::from(quantity)
+                        && order.filled_qty() == Quantity::from(filled_qty)
+                })
+            })
+            .await
+    }
+}
+
+/// An order query that reconciles an upsize and fills the stream missed leaves the order open at
+/// the venue's size through the fills that follow, until the last one completes it. The client
+/// counts the reconciled fills once however often it connects.
+#[rstest]
+#[tokio::test]
+async fn test_futures_fills_after_an_order_query_keep_the_upsized_order_open(
+    #[values(false, true)] reconnects: bool,
+) {
+    let mut fixture = FuturesEngineFixture::new(SingleCancelResponse::Success, reconnects).await;
+    let queried_at = 1_680_876_930_250;
+    *fixture.state.futures_open_orders_json.lock().await = Some(
+        futures_half_filled_open_order_json("F-ENGINE-ORDER")
+            .replace("\"unfilledSize\":500.0", "\"unfilledSize\":4.0")
+            .replace("\"filledSize\":500.0", "\"filledSize\":2.0"),
+    );
+
+    fixture
+        .harness
+        .exec_engine()
+        .borrow()
+        .get_client(&KRAKEN_CLIENT_ID)
+        .unwrap()
+        .query_order(QueryOrder::new(
+            test_trader_id(),
+            None,
+            test_strategy_id(),
+            test_instrument_id(),
+            fixture.client_order_id,
+            Some(fixture.venue_order_id),
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+            None,
+        ))
+        .unwrap();
+    assert!(fixture.pump_until(OrderStatus::PartiallyFilled, 6, 2).await);
+
+    fixture.send_fill("engine-fill-3", queried_at + 1, 1, 3);
+    fixture.send_fill("engine-fill-4", queried_at + 2, 1, 2);
+    assert!(
+        fixture.pump_until(OrderStatus::PartiallyFilled, 6, 4).await,
+        "{:?}",
+        fixture.order(),
+    );
+
+    fixture.send_fill("engine-fill-5", queried_at + 3, 2, 0);
+    assert!(
+        fixture.pump_until(OrderStatus::Filled, 6, 6).await,
+        "{:?}",
+        fixture.order(),
+    );
+}
+
+/// A fill of an order whose cancel timed out counts from its own frame, although an update
+/// without a client order ID stated it first, and leaves the order canceled while it is partial.
+#[rstest]
+#[tokio::test]
+async fn test_futures_fill_after_a_cancel_timeout_counts_on_the_canceled_order() {
+    let mut fixture =
+        FuturesEngineFixture::new(SingleCancelResponse::AmbiguousFailure, false).await;
+    let mut manager = spot_manager(
+        &fixture.harness,
+        ExecutionManagerConfig {
+            inflight_threshold_ms: 0,
+            inflight_max_retries: 1,
+            submission_recovery_policy: SubmissionRecoveryPolicy::ResolveLocally,
+            ..Default::default()
+        },
+    );
+    fixture.harness.cancel_via_execution(&fixture.order());
+    wait_for_count(&fixture.state.cancel_request_count, 1).await;
+    manager.register_inflight(fixture.client_order_id, UUID4::new());
+    tokio::time::sleep(Duration::from_millis(5)).await;
+
+    let timeout = manager.check_inflight_orders();
+
+    let [canceled @ OrderEventAny::Canceled(_)] = timeout.events.as_slice() else {
+        panic!("expected a cancellation, was {:?}", timeout.events);
+    };
+    fixture.harness.exec_engine().borrow_mut().process(canceled);
+    assert_eq!(fixture.order().status(), OrderStatus::Canceled);
+
+    // A reconnect clears the link, so the update goes to reconciliation
+    fixture
+        .state
+        .ws_message_tx
+        .send(WS_DROP.to_string())
+        .unwrap();
+    wait_for_count(&fixture.state.ws_connection_count, 2).await;
+    fixture.send_order(None, 10, 1, 1);
+    fixture.send_fill("engine-fill-1", 10, 1, 1);
+
+    assert!(
+        fixture.pump_until(OrderStatus::Canceled, 2, 1).await,
+        "{:?}",
+        fixture.order(),
+    );
+    assert_eq!(
+        fixture.order().trade_ids(),
+        [&TradeId::new("engine-fill-1")]
+    );
 }
 
 #[rstest]
