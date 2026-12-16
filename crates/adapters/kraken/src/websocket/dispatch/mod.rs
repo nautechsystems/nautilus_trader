@@ -48,7 +48,7 @@ use std::{
 use ahash::AHashMap;
 use dashmap::{DashMap, DashSet, mapref::entry::Entry};
 use indexmap::IndexSet;
-use nautilus_common::cache::fifo::FifoCacheMap;
+use nautilus_common::cache::fifo::{FifoCache, FifoCacheMap};
 use nautilus_core::{AtomicMap, UUID4, UnixNanos};
 use nautilus_live::ExecutionEventEmitter;
 use nautilus_model::{
@@ -218,11 +218,15 @@ impl StartupReadState {
 pub struct WsDispatchState {
     /// Tracked orders keyed by full Nautilus [`ClientOrderId`].
     pub order_identities: DashMap<ClientOrderId, OrderIdentity>,
-    /// Client order IDs for which an `OrderAccepted` event has been emitted,
-    /// including restored orders the cache holds as accepted.
+    /// Client order IDs of tracked orders for which an `OrderAccepted` event
+    /// has been emitted, including restored orders the cache holds as accepted.
+    ///
+    /// Not bounded, since an accepted order's amendments dispatch as updates
+    /// only while it is marked. `cleanup_terminal` removes the order's entry.
     pub emitted_accepted: DashSet<ClientOrderId>,
-    /// Client order IDs for which an `OrderTriggered` event has been emitted,
-    /// including restored orders the cache holds as triggered.
+    /// Client order IDs of tracked orders for which an `OrderTriggered` event
+    /// has been emitted, including restored orders the cache holds as
+    /// triggered. Held as long as `emitted_accepted`.
     emitted_triggered: DashSet<ClientOrderId>,
     /// Client order IDs that have reached the filled terminal state.
     pub filled_orders: DashSet<ClientOrderId>,
@@ -277,6 +281,15 @@ pub struct WsDispatchState {
     /// order ID, so a frame of another venue order that echoes the order's `cl_ord_id` is told
     /// apart from the order's own. Bounded by `DEDUP_CAPACITY` as a safety net.
     restored_venue_order_ids: DashMap<ClientOrderId, VenueOrderId>,
+    /// Venue order IDs of the Spot orders that closed under each client order ID, so a frame of a
+    /// venue order that reuses the ID is told apart from a late frame of a closed one. Beyond
+    /// `DEDUP_CAPACITY` client order IDs the oldest entry is evicted.
+    closed_venue_order_ids: Mutex<FifoCacheMap<ClientOrderId, Vec<String>, DEDUP_CAPACITY>>,
+    /// Client order IDs this client last submitted for an order dispatch does not track, so a frame
+    /// of that order keeps an ID that an earlier order closed under. An entry outlives its order,
+    /// since the ID can be submitted again before the earlier order's last frame arrives. Beyond
+    /// `DEDUP_CAPACITY` the oldest submission is evicted.
+    untracked_submissions: Mutex<FifoCache<ClientOrderId, DEDUP_CAPACITY>>,
     /// Client order IDs of the orders restored at the latest connect, until they leave dispatch.
     /// Bounded by `DEDUP_CAPACITY` as a safety net.
     restored_orders: DashSet<ClientOrderId>,
@@ -372,6 +385,8 @@ impl Default for WsDispatchState {
             order_symbol_cache: DashMap::new(),
             order_client_id_cache: DashMap::new(),
             restored_venue_order_ids: DashMap::new(),
+            closed_venue_order_ids: Mutex::new(FifoCacheMap::new()),
+            untracked_submissions: Mutex::new(FifoCache::new()),
             restored_orders: DashSet::default(),
             sent_prices: DashMap::new(),
             delta_snapshots: DashMap::new(),
@@ -399,6 +414,7 @@ impl WsDispatchState {
     /// submission time, before any WebSocket events for the order can arrive.
     pub fn register_identity(&self, client_order_id: ClientOrderId, identity: OrderIdentity) {
         self.delta_snapshots.remove(&client_order_id);
+        self.untracked_submissions.lock().remove(&client_order_id);
         self.order_identities.insert(client_order_id, identity);
     }
 
@@ -492,14 +508,12 @@ impl WsDispatchState {
     /// which allowed concurrent emitters to both observe `false` from
     /// `contains` and then both insert + emit duplicate `OrderAccepted` events.
     pub fn insert_accepted(&self, cid: ClientOrderId) -> bool {
-        self.evict_if_full(&self.emitted_accepted);
         self.emitted_accepted.insert(cid)
     }
 
     /// Atomically marks an `OrderTriggered` event as emitted for this order, returning whether it
     /// was newly marked.
     pub(crate) fn insert_triggered(&self, cid: ClientOrderId) -> bool {
-        self.evict_if_full(&self.emitted_triggered);
         self.emitted_triggered.insert(cid)
     }
 
@@ -605,6 +619,47 @@ impl WsDispatchState {
         self.restored_venue_order_ids
             .get(cid)
             .is_some_and(|venue_order_id| venue_order_id.as_str() != order_id)
+    }
+
+    /// Records the venue order ID that a Spot order closed at.
+    pub(crate) fn record_closed_venue_order_id(
+        &self,
+        client_order_id: ClientOrderId,
+        order_id: &str,
+    ) {
+        let mut closed = self.closed_venue_order_ids.lock();
+        let mut order_ids = closed.remove(&client_order_id).unwrap_or_default();
+
+        if !order_ids.iter().any(|id| id == order_id) {
+            order_ids.push(order_id.to_string());
+        }
+        closed.insert(client_order_id, order_ids);
+    }
+
+    /// Records a submission of this client for an order dispatch does not track.
+    pub(crate) fn record_untracked_submission(&self, client_order_id: ClientOrderId) {
+        let mut submissions = self.untracked_submissions.lock();
+        submissions.remove(&client_order_id);
+        submissions.add(client_order_id);
+    }
+
+    /// Returns whether the latest submission of this client under a client order ID is an order
+    /// dispatch still tracks or never tracked.
+    pub(crate) fn is_submitted(&self, client_order_id: &ClientOrderId) -> bool {
+        self.order_identities.contains_key(client_order_id)
+            || self.untracked_submissions.lock().contains(client_order_id)
+    }
+
+    /// Returns whether orders closed under `cid`, none of them at the venue order ID `order_id`.
+    pub(crate) fn is_closed_at_other_venue_order(
+        &self,
+        cid: &ClientOrderId,
+        order_id: &str,
+    ) -> bool {
+        self.closed_venue_order_ids
+            .lock()
+            .get(cid)
+            .is_some_and(|order_ids| order_ids.iter().all(|id| id != order_id))
     }
 
     /// Records the Kraken order type of a venue `order_id` if not already present.
@@ -1165,6 +1220,41 @@ mod tests {
             set.contains(&overflow),
             "the overflow entry was inserted after eviction",
         );
+    }
+
+    /// A client order ID that closes again counts as the latest, however long ago it first closed.
+    #[rstest]
+    fn test_closed_venue_order_ids_evict_the_earliest_close() {
+        let state = WsDispatchState::new();
+        let cid = ClientOrderId::new("O-REUSED");
+        state.record_closed_venue_order_id(cid, "V-1");
+
+        for i in 1..DEDUP_CAPACITY {
+            state.record_closed_venue_order_id(ClientOrderId::new(format!("O-{i}")), "V-OTHER");
+        }
+        state.record_closed_venue_order_id(cid, "V-2");
+        state.record_closed_venue_order_id(ClientOrderId::new("O-LATEST"), "V-OTHER");
+
+        assert!(state.is_closed_at_other_venue_order(&cid, "V-3"));
+        assert!(!state.is_closed_at_other_venue_order(&cid, "V-1"));
+        assert!(!state.is_closed_at_other_venue_order(&ClientOrderId::new("O-1"), "V-3"));
+    }
+
+    /// A client order ID submitted again counts as the latest, however long ago it was first used.
+    #[rstest]
+    fn test_untracked_submissions_evict_the_earliest_submission() {
+        let state = WsDispatchState::new();
+        let cid = ClientOrderId::new("O-REUSED");
+        state.record_untracked_submission(cid);
+
+        for i in 1..DEDUP_CAPACITY {
+            state.record_untracked_submission(ClientOrderId::new(format!("O-{i}")));
+        }
+        state.record_untracked_submission(cid);
+        state.record_untracked_submission(ClientOrderId::new("O-LATEST"));
+
+        assert!(state.is_submitted(&cid));
+        assert!(!state.is_submitted(&ClientOrderId::new("O-1")));
     }
 
     /// Beyond capacity the shape cache evicts only its oldest entry, not every shape it holds.

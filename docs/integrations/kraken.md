@@ -746,6 +746,13 @@ resolves them through the order's venue order ID, which the order's REST reply o
 its `cl_ord_id` links to the order. The link lasts until the order's `filled`, `canceled`, or
 `expired` frame, however many orders the account places meanwhile.
 
+Kraken requires a `cl_ord_id` to be unique only among open orders, so a new venue order can reuse
+the ID of an order that has closed, shortened or not. Unless this client submitted the new order, its
+frames report without the client order ID, so its fills apply to the order holding its own venue order
+ID and leave the closed order alone. The client remembers the latest 10,000 client order IDs that
+closed. It does not track its own quote-quantity orders, so an order reusing the ID of one still
+reports under that ID.
+
 The per-call `params={"use_ws_trade": False}` override forces a single
 command through REST regardless of the configured default. Set it on
 `SubmitOrder`, `ModifyOrder`, `CancelOrder`, `SubmitOrderList`, or

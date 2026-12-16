@@ -2766,6 +2766,52 @@ fn test_futures_update_without_a_valid_echo_applies_to_a_linked_tracked_order(
     }
 }
 
+/// An edit of an accepted order dispatches as its update however many other orders dispatch accepts
+/// meanwhile.
+#[rstest]
+fn test_futures_edit_updates_an_order_past_acceptance_capacity(
+    #[values(Some("uuid-capacity"), None)] echo: Option<&str>,
+) {
+    const DEDUP_CAPACITY: usize = 10_000;
+
+    let (emitter, mut rx) = test_emitter();
+    let state = Arc::new(WsDispatchState::new());
+    let instruments = instruments_with(make_futures_perpetual());
+    let venue_client_map = empty_string_map();
+    let cid = place_linked_tracked_order(
+        &state,
+        &emitter,
+        &mut rx,
+        &instruments,
+        &venue_client_map,
+        "uuid-capacity",
+        "v-capacity",
+        dec!(0.0001),
+    );
+
+    for i in 0..DEDUP_CAPACITY {
+        state.insert_accepted(ClientOrderId::new(format!("uuid-{i}")));
+    }
+    let edit = make_open_orders_delta(
+        false,
+        Some("edited_by_user"),
+        dec!(0.0002),
+        Decimal::ZERO,
+        echo,
+        "v-capacity",
+    );
+    dispatch_delta(&edit, &state, &emitter, &instruments, &venue_client_map);
+
+    let events = drain_events(&mut rx);
+    let [ExecutionEvent::Order(OrderEventAny::Updated(updated))] = events.as_slice() else {
+        panic!("expected the update, was {events:?}");
+    };
+    assert_eq!(
+        (updated.client_order_id, updated.quantity),
+        (cid, Quantity::from("0.0002")),
+    );
+}
+
 #[rstest]
 fn test_futures_partial_fill_update_without_a_valid_echo_fills_a_linked_tracked_order_once(
     #[values(None, Some(""), Some("   "), Some("ordre-\u{e9}t\u{e9}"))] echo: Option<&str>,
