@@ -352,10 +352,10 @@ memory-safety, resource, state-transition, and diagnostic boundaries defined bel
   operational logs.
 - **Identity binding**: Bind order, account, client, venue, and strategy identities to each command and event.
   Untrusted identifiers cannot select another account or client.
-- **Startup identity compatibility**: Missing or conflicting cached client origins can warn and reconcile
-  under documented compatibility rules.
-- **Origin preservation**: Preserve an existing origin. Never apply the compatibility exception to a new
-  command.
+- **Startup identity**: A missing cached client origin warns and reconciles for compatibility. A conflicting
+  origin stops node startup before reconciliation applies the reporting client's mass status.
+- **Origin preservation**: Preserve an existing origin. Never apply the startup compatibility exception
+  to a new command.
 - **Recovery**: Preserve command and trade identities. Missing or incomplete local state must not cause a
   state-changing command to replay.
 - **Duplicate fills**: With a retained trade ID, a repeat cannot add quantity. A price correction can restate

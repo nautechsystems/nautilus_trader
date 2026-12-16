@@ -13,6 +13,7 @@
 //  limitations under the License.
 // -------------------------------------------------------------------------------------------------
 
+use nautilus_common::msgbus::ShareableMessageHandler;
 use nautilus_execution::{
     engine::config::ExecutionEngineConfig,
     order_manager::{OrderManagerAction, manager::OrderManager},
@@ -40,6 +41,71 @@ async fn test_reconcile_mass_status_with_empty_reports() {
         .reconcile_execution_mass_status(&mass_status, &ctx.exec_engine);
 
     assert!(result.events.is_empty());
+}
+
+#[rstest]
+#[case::unknown_client(
+    ClientId::from("UNKNOWN"),
+    "Cannot reconcile ExecutionMassStatus from unknown client UNKNOWN"
+)]
+#[case::client_removed_during_raw_publish(
+    test_client_id(),
+    "Execution client BINANCE disappeared during startup reconciliation"
+)]
+#[tokio::test]
+async fn test_try_reconcile_mass_status_rejects_unavailable_client(
+    #[case] reporting_client_id: ClientId,
+    #[case] expected_error: &str,
+) {
+    let mut ctx = TestContext::new();
+    let venue_order_id = VenueOrderId::from("V-UNAVAILABLE-CLIENT");
+    let client_order_id = ClientOrderId::from(venue_order_id.as_str());
+    ctx.add_instrument(test_instrument());
+
+    let mut mass_status = ExecutionMassStatus::new(
+        reporting_client_id,
+        test_account_id(),
+        test_venue(),
+        UnixNanos::default(),
+        None,
+    );
+
+    mass_status.add_order_reports(vec![create_order_report(
+        None,
+        venue_order_id,
+        test_instrument_id(),
+        OrderStatus::Accepted,
+        Quantity::from("1.0"),
+        Quantity::zero(0),
+    )]);
+
+    let engine = ctx.exec_engine.clone();
+    let handler = ShareableMessageHandler::from_typed(move |_: &OrderStatusReport| {
+        engine
+            .borrow_mut()
+            .deregister_client(test_client_id())
+            .unwrap();
+    });
+
+    let raw_pattern: msgbus::MStr<msgbus::Pattern> =
+        MessagingSwitchboard::reconciliation_raw_order_status_report_topic().into();
+    msgbus::subscribe_any(raw_pattern, handler.clone(), None);
+
+    let result = ctx
+        .manager
+        .try_reconcile_execution_mass_status(&mass_status, &ctx.exec_engine);
+
+    msgbus::unsubscribe_any(raw_pattern, &handler);
+    let error = result.expect_err("an unavailable reporting client should fail reconciliation");
+    assert_eq!(error.to_string(), expected_error);
+    assert!(ctx.get_order(&client_order_id).is_none());
+    assert_eq!(
+        ctx.exec_engine
+            .borrow()
+            .get_client(&test_client_id())
+            .is_some(),
+        reporting_client_id != test_client_id(),
+    );
 }
 
 #[tokio::test]
@@ -164,7 +230,18 @@ fn test_external_pending_cancel_binds_order_before_later_reports(
 }
 
 #[rstest]
-fn test_pending_cancel_does_not_bind_to_another_accounts_cached_order() {
+#[case::matching_origin(test_client_id(), None)]
+#[case::conflicting_origin(
+    ClientId::from("OTHER"),
+    Some(
+        "Found 1 cached order(s) with an execution client origin conflicting with \
+          mass status client BINANCE (O-ACCOUNT-A -> OTHER)"
+    )
+)]
+fn test_pending_cancel_does_not_bind_to_another_accounts_cached_order(
+    #[case] cached_client_id: ClientId,
+    #[case] expected_error: Option<&str>,
+) {
     let mut ctx = TestContext::new();
     let instrument_id = test_instrument_id();
     ctx.add_instrument(test_instrument());
@@ -180,9 +257,23 @@ fn test_pending_cancel_does_not_bind_to_another_accounts_cached_order() {
         Quantity::from("3.000"),
         Quantity::zero(3),
     );
-    let initial = create_mass_status(vec![report.clone()], vec![]);
+
+    if cached_client_id != test_client_id() {
+        ctx.exec_engine
+            .borrow_mut()
+            .register_client(Box::new(MockExecutionClient::for_venue(
+                cached_client_id,
+                test_venue(),
+                Vec::new(),
+            )))
+            .unwrap();
+    }
+
+    let mut initial = create_mass_status(vec![report.clone()], vec![]);
+    initial.client_id = cached_client_id;
     ctx.manager
-        .reconcile_execution_mass_status(&initial, &ctx.exec_engine);
+        .try_reconcile_execution_mass_status(&initial, &ctx.exec_engine)
+        .unwrap();
 
     report.account_id = foreign_account;
     report.client_order_id = Some(foreign_order_id);
@@ -208,15 +299,25 @@ fn test_pending_cancel_does_not_bind_to_another_accounts_cached_order() {
     snapshot.add_fill_reports(vec![fill]);
     let result = ctx
         .manager
-        .reconcile_execution_mass_status(&snapshot, &ctx.exec_engine);
+        .try_reconcile_execution_mass_status(&snapshot, &ctx.exec_engine);
+
+    if let Some(expected_error) = expected_error {
+        assert_eq!(result.unwrap_err().to_string(), expected_error);
+    } else {
+        let result = result.unwrap();
+        assert!(result.events.is_empty(), "{:?}", result.events);
+    }
 
     let order = ctx.get_order(&client_order_id).unwrap();
-    assert!(result.events.is_empty(), "{:?}", result.events);
     assert_eq!(order.account_id(), Some(test_account_id()));
     assert_eq!(order.status(), OrderStatus::Accepted);
     assert_eq!(order.filled_qty(), Quantity::zero(3));
     assert!(order.trade_ids().is_empty());
     assert!(ctx.get_order(&foreign_order_id).is_none());
+    assert_eq!(
+        ctx.cache.borrow().client_id(&client_order_id),
+        Some(&cached_client_id)
+    );
 }
 
 #[rstest]
@@ -2349,16 +2450,17 @@ async fn test_reconcile_mass_status_rejects_external_order_with_zero_quantity() 
 }
 
 #[rstest]
-#[case(None, true)]
-#[case(None, false)]
-#[case(Some("BINANCE"), true)]
-#[case(Some("BINANCE"), false)]
-#[case(Some("OTHER"), true)]
-#[case(Some("OTHER"), false)]
+#[case::missing_by_client_id(None, true, OrderStatus::Canceled)]
+#[case::missing_by_venue_id(None, false, OrderStatus::Canceled)]
+#[case::matching_by_client_id(Some("BINANCE"), true, OrderStatus::Canceled)]
+#[case::matching_by_venue_id(Some("BINANCE"), false, OrderStatus::Canceled)]
+#[case::conflict_by_client_id(Some("OTHER"), true, OrderStatus::Accepted)]
+#[case::conflict_by_venue_id(Some("OTHER"), false, OrderStatus::Accepted)]
 #[tokio::test]
-async fn test_reconcile_mass_status_warns_on_untrusted_cached_client_origin(
+async fn test_reconcile_mass_status_checks_cached_order_origin(
     #[case] cached_client_id: Option<&str>,
     #[case] report_has_client_order_id: bool,
+    #[case] expected_status: OrderStatus,
 ) {
     let mut ctx = TestContext::new();
     let instrument_id = test_instrument_id();
@@ -2416,11 +2518,14 @@ async fn test_reconcile_mass_status_warns_on_untrusted_cached_client_origin(
 
     msgbus::unsubscribe_any(raw_pattern, &raw_handler);
 
-    assert_eq!(result.events.len(), 1);
+    assert_eq!(
+        result.events.len(),
+        usize::from(expected_status == OrderStatus::Canceled)
+    );
     assert!(result.external_orders.is_empty());
     assert_eq!(
         ctx.get_order(&client_order_id).unwrap().status(),
-        OrderStatus::Canceled
+        expected_status
     );
     assert_eq!(raw_saver.get_messages().len(), 1);
     assert_eq!(
@@ -2430,7 +2535,7 @@ async fn test_reconcile_mass_status_warns_on_untrusted_cached_client_origin(
 }
 
 #[tokio::test]
-async fn test_reconcile_mass_status_warns_on_venue_only_fill_from_other_client() {
+async fn test_reconcile_mass_status_rejects_venue_only_fill_from_other_client() {
     let mut ctx = TestContext::new();
     let instrument_id = test_instrument_id();
     let client_order_id = ClientOrderId::from("O-CACHED-FILL-SOURCE");
@@ -2492,13 +2597,13 @@ async fn test_reconcile_mass_status_warns_on_venue_only_fill_from_other_client()
 
     msgbus::unsubscribe_any(raw_pattern, &raw_handler);
 
-    assert_eq!(result.events.len(), 1);
-    assert!(matches!(result.events[0], OrderEventAny::Filled(_)));
+    assert!(result.events.is_empty());
     assert!(result.external_orders.is_empty());
     assert_eq!(raw_saver.get_messages().len(), 1);
     let cached_order = ctx.get_order(&client_order_id).unwrap();
-    assert_eq!(cached_order.status(), OrderStatus::Filled);
-    assert_eq!(cached_order.filled_qty(), Quantity::from("1.0"));
+    assert_eq!(cached_order.status(), OrderStatus::Accepted);
+    assert_eq!(cached_order.filled_qty(), Quantity::from("0.0"));
+    assert!(cached_order.trade_ids().is_empty());
 }
 
 #[tokio::test]

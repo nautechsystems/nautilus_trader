@@ -263,8 +263,8 @@ strategies from starting.
 When a report creates an external order, the active claim for its instrument determines which
 strategy manages it. Unclaimed orders use the `EXTERNAL` strategy. Cached orders keep their strategy.
 To identify the original submission, match its order identifiers to venue evidence from the expected
-account and execution client. For compatibility, startup reconciliation logs a deprecation warning
-and continues when a cached order's client origin conflicts with the client reporting it. See
+account and execution client. Node startup fails when an order or fill report identifies a cached order
+owned by a different execution client. See
 [External order creation](reconciliation.md#external-order-creation) and
 [Execution-client origins](reconciliation.md#execution-client-origins).
 

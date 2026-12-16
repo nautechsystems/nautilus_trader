@@ -813,6 +813,8 @@ impl ExecutionManager {
     /// Publishes raw reports before cache mutation and verifies each historical fill after dispatch.
     /// Returns processed events, external orders for client registration, and diagnostics for
     /// in-scope nonzero venue positions that remain inconsistent with the cache.
+    /// Logs conflicting cached execution client origins and returns an empty result without
+    /// applying the snapshot.
     ///
     /// Under queued callback delivery, runs one bounded callback pass after each collected report
     /// and each applied event, so one snapshot cannot exhaust callback storage. Settle pending
@@ -823,34 +825,59 @@ impl ExecutionManager {
         mass_status: &ExecutionMassStatus,
         exec_engine: &RefCell<ExecutionEngine>,
     ) -> ReconciliationResult {
-        if exec_engine
-            .borrow()
-            .get_client(&mass_status.client_id)
-            .is_none()
-        {
-            log::error!(
-                "Cannot reconcile ExecutionMassStatus from unknown client {}",
-                mass_status.client_id
-            );
-            return ReconciliationResult::default();
-        }
+        self.try_reconcile_execution_mass_status(mass_status, exec_engine)
+            .unwrap_or_else(|e| {
+                log::error!("{e:#}");
+                ReconciliationResult::default()
+            })
+    }
 
-        self.validate_mass_status_order_sources(mass_status);
+    /// Reconciles a mass snapshot and reports conflicting cached execution client origins.
+    ///
+    /// Publishes raw reports before validating cached origins.
+    ///
+    /// Follow the callback and borrow requirements of
+    /// [`Self::reconcile_execution_mass_status`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the reporting client is unavailable or an order or fill report
+    /// identifies a cached order owned by a different execution client. These checks run before
+    /// applying the snapshot.
+    pub fn try_reconcile_execution_mass_status(
+        &mut self,
+        mass_status: &ExecutionMassStatus,
+        exec_engine: &RefCell<ExecutionEngine>,
+    ) -> anyhow::Result<ReconciliationResult> {
+        anyhow::ensure!(
+            exec_engine
+                .borrow()
+                .get_client(&mass_status.client_id)
+                .is_some(),
+            "Cannot reconcile ExecutionMassStatus from unknown client {}",
+            mass_status.client_id,
+        );
 
         Self::publish_raw_mass_status_reports(mass_status);
 
-        if exec_engine
-            .borrow()
-            .get_client(&mass_status.client_id)
-            .is_none()
-        {
-            log::error!(
-                "Execution client {} disappeared while publishing raw mass status reports",
-                mass_status.client_id
-            );
-            return ReconciliationResult::default();
-        }
+        anyhow::ensure!(
+            exec_engine
+                .borrow()
+                .get_client(&mass_status.client_id)
+                .is_some(),
+            "Execution client {} disappeared during startup reconciliation",
+            mass_status.client_id,
+        );
 
+        self.validate_mass_status_order_sources(mass_status)?;
+        Ok(self.apply_mass_status(mass_status, exec_engine))
+    }
+
+    fn apply_mass_status(
+        &mut self,
+        mass_status: &ExecutionMassStatus,
+        exec_engine: &RefCell<ExecutionEngine>,
+    ) -> ReconciliationResult {
         let venue = mass_status.venue;
         let order_count = mass_status.order_reports().len();
         let fill_count: usize = mass_status.fill_reports().values().map(Vec::len).sum();
@@ -2208,10 +2235,10 @@ impl ExecutionManager {
         })
     }
 
-    /// Validates cached order origins against the mass status client, logging a warning for each
-    /// kind of violation. Never fails: orders persisted before origin tracking or materialized at
-    /// runtime lack origins legitimately, so reconciliation proceeds regardless.
-    fn validate_mass_status_order_sources(&self, mass_status: &ExecutionMassStatus) {
+    fn validate_mass_status_order_sources(
+        &self,
+        mass_status: &ExecutionMassStatus,
+    ) -> anyhow::Result<()> {
         let cache = self.cache.borrow();
         let mut checked_client_order_ids = IndexSet::new();
         let mut missing_origins: Vec<ClientOrderId> = Vec::new();
@@ -2250,6 +2277,20 @@ impl ExecutionManager {
             }
         }
 
+        if !mismatched_origins.is_empty() {
+            let samples = format_log_samples(&mismatched_origins, |(client_order_id, cached)| {
+                format!("{client_order_id} -> {cached}")
+            });
+
+            anyhow::bail!(
+                "Found {} cached order(s) with an execution client origin conflicting with \
+                 mass status client {} ({})",
+                mismatched_origins.len(),
+                mass_status.client_id,
+                samples,
+            );
+        }
+
         if !missing_origins.is_empty() {
             let samples = format_log_samples(&missing_origins, ToString::to_string);
 
@@ -2263,21 +2304,7 @@ impl ExecutionManager {
             );
         }
 
-        if !mismatched_origins.is_empty() {
-            let samples = format_log_samples(&mismatched_origins, |(client_order_id, cached)| {
-                format!("{client_order_id} -> {cached}")
-            });
-
-            log::warn!(
-                "Found {} cached order(s) with an execution client origin conflicting with \
-                 mass status client {} ({}): continuing reconciliation for compatibility; \
-                 this conflict will become a startup error in a future release, verify cached \
-                 order ownership and execution client configuration",
-                mismatched_origins.len(),
-                mass_status.client_id,
-                samples,
-            );
-        }
+        Ok(())
     }
 
     /// Checks inflight orders and returns resolution events and intermediate venue queries.

@@ -3755,17 +3755,17 @@ pub(crate) mod serial_tests {
     }
 
     #[rstest]
+    #[case::matching_origin(Some("SOURCE-CLIENT"))]
     #[case::missing_origin(None)]
-    #[case::conflicting_origin(Some("OTHER"))]
     #[tokio::test]
-    async fn test_startup_mass_status_warns_on_untrusted_cached_order_origin(
+    async fn test_startup_mass_status_reconciles_matching_or_missing_cached_order_origin(
         #[case] cached_client_id: Option<&str>,
     ) {
         let source_client_id = ClientId::from("SOURCE-CLIENT");
         let source_account_id = AccountId::from("BLOCKING-REPORT-001");
         let source_venue = Venue::from("SOURCE");
-        let client_order_id = ClientOrderId::from("O-UNTRUSTED-SOURCE");
-        let venue_order_id = VenueOrderId::from("V-UNTRUSTED-SOURCE");
+        let client_order_id = ClientOrderId::from("O-CACHED-SOURCE");
+        let venue_order_id = VenueOrderId::from("V-CACHED-SOURCE");
         let state = StartupMassStatusClientState::default();
 
         let mut mass_status = ExecutionMassStatus::new(
@@ -3784,7 +3784,7 @@ pub(crate) mod serial_tests {
         )]);
         *state.mass_status.lock() = Some(mass_status);
         let mut node = live_node_with_available_mass_status(
-            "StartupMassStatusUntrustedOriginNode",
+            "StartupMassStatusCachedOriginNode",
             state.clone(),
             source_client_id,
             source_account_id,
@@ -3797,10 +3797,9 @@ pub(crate) mod serial_tests {
             cached_client_id.map(ClientId::from),
         );
 
-        node.start()
-            .await
-            .expect("untrusted cached order origin should warn, not abort startup");
+        node.start().await.unwrap();
 
+        assert_eq!(node.state(), NodeState::Running);
         assert!(state.registered_external_orders.lock().is_empty());
 
         {
@@ -3817,6 +3816,154 @@ pub(crate) mod serial_tests {
         }
 
         node.stop().await.unwrap();
+        node.dispose();
+    }
+
+    #[rstest]
+    #[case::order_by_client_id(false, true, false)]
+    #[case::order_by_venue_id(false, false, false)]
+    #[case::fill_by_client_id(true, true, false)]
+    #[case::fill_by_venue_id(true, false, false)]
+    #[case::order_claimed_during_raw_publish(false, true, true)]
+    #[tokio::test]
+    async fn test_startup_mass_status_rejects_conflicting_cached_order_origin(
+        #[case] fill_report: bool,
+        #[case] lookup_by_client_id: bool,
+        #[case] claim_during_raw_publish: bool,
+    ) {
+        let source_client_id = ClientId::from("SOURCE-CLIENT");
+        let other_client_id = ClientId::from("OTHER-CLIENT");
+        let account_id = AccountId::from("BLOCKING-REPORT-001");
+        let venue = Venue::from("SOURCE");
+        let client_order_id = ClientOrderId::from("O-CONFLICT");
+        let venue_order_id = VenueOrderId::from("V-CONFLICT");
+        let valid_client_order_id = ClientOrderId::from("O-MATCH");
+        let valid_venue_order_id = VenueOrderId::from("V-MATCH");
+        let state = StartupMassStatusClientState::default();
+
+        let reporting_venue_order_id = if lookup_by_client_id {
+            VenueOrderId::from("V-WITHOUT-INDEX")
+        } else {
+            venue_order_id
+        };
+
+        let reported_client_order_id = lookup_by_client_id.then_some(client_order_id);
+
+        let mut mass_status = ExecutionMassStatus::new(
+            source_client_id,
+            account_id,
+            venue,
+            UnixNanos::default(),
+            None,
+        );
+
+        mass_status.add_order_reports(vec![test_order_report(
+            account_id,
+            valid_client_order_id,
+            valid_venue_order_id,
+            OrderStatus::Canceled,
+        )]);
+
+        if fill_report {
+            let mut fill = reconciliation_fill_report(
+                client_order_id,
+                reporting_venue_order_id,
+                TradeId::from("T-CONFLICT"),
+                Price::from("100.0"),
+                Money::zero(Currency::USDT()),
+                UnixNanos::from(2_000_000),
+            );
+            fill.client_order_id = reported_client_order_id;
+            mass_status.add_fill_reports(vec![fill]);
+        } else {
+            let mut report = test_order_report(
+                account_id,
+                client_order_id,
+                reporting_venue_order_id,
+                OrderStatus::Canceled,
+            );
+            report.client_order_id = reported_client_order_id;
+            mass_status.add_order_reports(vec![report]);
+        }
+
+        *state.mass_status.lock() = Some(mass_status);
+        let mut node = live_node_with_available_mass_status(
+            "StartupMassStatusConflictingOriginNode",
+            state.clone(),
+            source_client_id,
+            account_id,
+            venue,
+        );
+        add_accepted_test_order_with_origin(
+            &node,
+            client_order_id,
+            venue_order_id,
+            (!claim_during_raw_publish).then_some(other_client_id),
+        );
+        add_accepted_test_order(
+            &node,
+            valid_client_order_id,
+            valid_venue_order_id,
+            source_client_id,
+        );
+        let trace = Rc::new(RefCell::new(Vec::new()));
+        node.add_strategy(StartupDeliveryStrategy {
+            core: StrategyCore::new(StrategyConfig::default()),
+            external_order_instrument_ids: Vec::new(),
+            trace: trace.clone(),
+        })
+        .unwrap();
+
+        let raw_pattern: msgbus::MStr<msgbus::Pattern> =
+            MessagingSwitchboard::reconciliation_raw_order_status_report_topic().into();
+
+        let handler = claim_during_raw_publish.then(|| {
+            let cache = node.kernel().cache();
+
+            let handler = ShareableMessageHandler::from_typed(move |report: &OrderStatusReport| {
+                if report.client_order_id == Some(client_order_id) {
+                    cache
+                        .borrow_mut()
+                        .claim_order_clients(&[(client_order_id, other_client_id)])
+                        .unwrap();
+                }
+            });
+
+            msgbus::subscribe_any(raw_pattern, handler.clone(), None);
+            handler
+        });
+
+        let result = node.start().await;
+
+        if let Some(handler) = handler {
+            msgbus::unsubscribe_any(raw_pattern, &handler);
+        }
+
+        let error = result.expect_err("conflicting cached order origin should abort startup");
+        assert_eq!(
+            error.to_string(),
+            "Found 1 cached order(s) with an execution client origin conflicting with \
+             mass status client SOURCE-CLIENT (O-CONFLICT -> OTHER-CLIENT)",
+        );
+        assert_eq!(node.state(), NodeState::Stopped);
+        assert!(trace.borrow().is_empty());
+        assert!(state.registered_external_orders.lock().is_empty());
+
+        {
+            let cache = node.kernel().cache();
+            let cache = cache.borrow();
+            for (id, owner) in [
+                (client_order_id, other_client_id),
+                (valid_client_order_id, source_client_id),
+            ] {
+                let order = cache.order(&id).unwrap();
+                assert_eq!(order.status(), OrderStatus::Accepted);
+                assert_eq!(order.filled_qty(), Quantity::from("0.0"));
+                assert_eq!(order.events().len(), 3);
+                assert_eq!(cache.client_id(&id).copied(), Some(owner));
+            }
+        }
+
         node.dispose();
     }
 

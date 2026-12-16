@@ -959,7 +959,7 @@ impl LiveNode {
 
         let result = self
             .exec_manager
-            .reconcile_execution_mass_status(mass_status, &self.kernel.exec_engine);
+            .try_reconcile_execution_mass_status(mass_status, &self.kernel.exec_engine)?;
 
         anyhow::ensure!(
             self.kernel
