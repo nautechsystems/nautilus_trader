@@ -9681,10 +9681,17 @@ fn test_query_order_rest_and_ws_fill_identity_agree() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn test_external_filled_status_waits_for_ws_fills() {
+async fn external_order_engine(
+    remaining_sz: &str,
+) -> (
+    ExecutionEngine,
+    Rc<RefCell<Cache>>,
+    OrderStatusReport,
+    Vec<FillReport>,
+) {
     let state = query_recovery_state().await;
-    let status = state.order_status_response.lock().await.clone().unwrap();
+    let mut status = state.order_status_response.lock().await.clone().unwrap();
+    status["order"]["order"]["sz"] = json!(remaining_sz);
     let (client, _rx, cache) = create_test_execution_client(start_mock_server(state).await);
     let account_id = AccountId::from("HYPERLIQUID-001");
     add_test_account_to_cache(&cache, account_id);
@@ -9702,17 +9709,68 @@ async fn test_external_filled_status_waits_for_ws_fills() {
         UnixNanos::default(),
     )
     .unwrap();
+    let fills = serde_json::from_value::<Vec<WsFillData>>(query_recovery_fills())
+        .unwrap()
+        .iter()
+        .map(|fill| {
+            parse_ws_fill_report(fill, &instrument, account_id, UnixNanos::default()).unwrap()
+        })
+        .collect();
+
+    (engine, cache, report, fills)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_external_filled_status_waits_for_ws_fills() {
+    let (mut engine, cache, report, fills) = external_order_engine("0").await;
+
     engine.reconcile_order_status_report(&report);
 
-    for raw in query_recovery_fills().as_array().unwrap() {
-        let fill = serde_json::from_value(raw.clone()).unwrap();
-        let fill = parse_ws_fill_report(&fill, &instrument, account_id, UnixNanos::default());
-        engine.reconcile_fill_report(&fill.unwrap());
+    for fill in &fills {
+        engine.reconcile_fill_report(fill);
     }
 
+    assert_query_recovery_cache(
+        &cache.borrow(),
+        ClientOrderId::from("900029"),
+        &[Money::from("0.008 USDC")],
+        [
+            (Money::from("0.010 USDC"), Currency::USD()),
+            (Money::from("-0.002 USDC"), Currency::USD()),
+        ],
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_external_partial_ioc_closes_on_repeated_cancel() {
+    let (mut engine, cache, report, fills) = external_order_engine("0.0006").await;
+    let coid = ClientOrderId::from("900029");
+    let status = || cache.borrow().order(&coid).unwrap().status();
+
+    // The venue labels this order `filled`, with the canceled remainder in `sz`
+    assert_eq!(report.order_status, OrderStatus::Canceled);
+    engine.reconcile_order_status_report(&report);
+    assert_eq!(status(), OrderStatus::Accepted);
+
+    engine.reconcile_fill_report(&fills[0]);
+    assert_eq!(status(), OrderStatus::PartiallyFilled);
+
+    engine.reconcile_order_status_report(&report);
+    assert_eq!(status(), OrderStatus::Canceled);
+
     let cache = cache.borrow();
-    let order = cache.order(&ClientOrderId::from("900029")).unwrap();
-    assert_eq!(order.avg_px(), Some(dec!(90600)));
+    let order = cache.order(&coid).unwrap();
+    assert_eq!(order.quantity(), Quantity::from("0.00100"));
+    assert_eq!(order.filled_qty(), Quantity::from("0.00040"));
+    assert_eq!(order.avg_px(), Some(dec!(90000)));
+    assert_eq!(order.trade_ids(), vec![&fills[0].trade_id]);
+    assert_eq!(
+        order.commissions().get(&Currency::USDC()),
+        Some(&Money::from("0.010 USDC"))
+    );
+    let positions = cache.positions_open(None, None, None, None, None);
+    assert_eq!(positions.len(), 1);
+    assert_eq!(positions[0].quantity, Quantity::from("0.00040"));
 }
 
 #[rstest]

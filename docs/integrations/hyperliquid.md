@@ -475,7 +475,15 @@ cached perpetual instruments:
 #### Fill reconciliation
 
 Order reconciliation does not infer executions from order status. Missing fills and dependent status
-transitions wait for venue fills.
+transitions wait for venue fills. If fill history is unavailable or incomplete, the order can stay open
+locally after the venue closes it.
+
+For orders the adapter does not track (external orders, quote-denominated orders, and most orders
+reloaded after a restart), a cancellation reported before its fills is discarded, not held. A partially
+filled IOC order can therefore stay `PartiallyFilled` after all its fills arrive, until reconciliation
+processes another report of the cancellation. Open-order checks, `QueryOrder`, and startup reconciliation
+request that report. Open-order checks are off by default; set
+`LiveExecutionEngineConfig.open_check_interval_secs` to enable them.
 
 ### Differences from standard perpetuals
 
