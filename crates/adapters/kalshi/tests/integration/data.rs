@@ -1545,6 +1545,118 @@ async fn lifecycle_notifications_filter_global_markets_and_preserve_newer_stream
 }
 
 #[rstest::rstest]
+#[case::same_sid(Some(("event_finalized", 5)), 0)]
+#[case::contiguous(Some(("market_lifecycle_v2", 5)), 0)]
+#[case::genuine_gap(None, 1)]
+#[case::wrong_channel_sid(Some(("event_finalized", 6)), 1)]
+#[tokio::test]
+async fn event_finalized_preserves_lifecycle_sequence(
+    #[case] middle: Option<(&str, u64)>,
+    #[case] expected_refreshes: usize,
+) {
+    tokio::time::timeout(Duration::from_secs(8), async {
+        let mut peer = Peer::new().await;
+        peer.confirm.store(false, Ordering::SeqCst);
+        let id = ids()[0];
+        let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
+        let mut client = KalshiDataClient::new(
+            *KALSHI_CLIENT_ID,
+            peer.config.clone(),
+            vec![id],
+            sender.into(),
+        )
+        .unwrap();
+        client.subscribe_quotes(quotes(id)).unwrap();
+
+        {
+            let connect = client.connect();
+            tokio::pin!(connect);
+
+            for _ in 0..2 {
+                let command = tokio::select! {
+                    result = &mut connect => panic!("connected before subscription acknowledgments: {result:?}"),
+                    command = peer.command() => command,
+                };
+                let channel = command["params"]["channels"][0].as_str().unwrap();
+                let sid = match channel {
+                    "market_lifecycle_v2" => 5,
+                    "ticker" => 6,
+                    _ => panic!("unexpected subscription: {command}"),
+                };
+                let acknowledgment = serde_json::json!({
+                    "type": "subscribed", "id": command["id"],
+                    "msg": {"channel": channel, "sid": sid},
+                });
+                peer.actions.send(("raw".into(), acknowledgment)).unwrap();
+            }
+            connect.await.unwrap();
+        }
+
+        assert_eq!(definition(&mut events).await.id, id);
+        while events.try_recv().is_ok() {}
+        let baseline = peer.request_paths.lock().unwrap().len();
+
+        let seed = serde_json::json!({
+            "type": "market_lifecycle_v2", "sid": 5, "seq": 10,
+            "msg": {
+                "market_ticker": "KXBTCD-26MAY2018-T10000",
+                "event_type": "settled", "settled_ts": 1_669_149_841,
+            },
+        });
+        let next = serde_json::json!({
+            "type": "market_lifecycle_v2", "sid": 5, "seq": 12,
+            "msg": {"market_ticker": "KXBTCD-27MAY2018-T10000", "event_type": "activated"},
+        });
+        peer.actions.send(("raw".into(), seed)).unwrap();
+
+        if let Some((kind, sid)) = middle {
+            let frame = if kind == "event_finalized" {
+                let mut frame: Value =
+                    serde_json::from_str(include_str!("../../test_data/event_finalized.json"))
+                        .unwrap();
+                frame["sid"] = sid.into();
+                frame
+            } else {
+                let mut frame = next.clone();
+                frame["seq"] = 11.into();
+                frame
+            };
+            peer.actions.send(("raw".into(), frame)).unwrap();
+        }
+        peer.actions.send(("raw".into(), next)).unwrap();
+
+        let frames: Value =
+            serde_json::from_str(include_str!("../../test_data/market_data.json")).unwrap();
+        let ticker = serde_json::json!({
+            "type": "ticker", "sid": 6, "seq": 1, "msg": frames["ticker"],
+        });
+        peer.actions.send(("raw".into(), ticker)).unwrap();
+        loop {
+            match events.recv().await.unwrap() {
+                DataEvent::Data(Data::Quote(quote)) => {
+                    assert_eq!(quote.instrument_id, id);
+                    break;
+                }
+                DataEvent::Data(Data::Instrument(_)) => {}
+                event => panic!("unexpected event before quote: {event:?}"),
+            }
+        }
+
+        // The REST request can arrive after the quote because recovery runs asynchronously
+        let _ = tokio::time::timeout(Duration::from_secs(1), peer.wait_requests(baseline + 1)).await;
+        let market_path = format!("/trade-api/v2/markets/{}", id.symbol);
+        let refreshes = peer.request_paths.lock().unwrap()[baseline..]
+            .iter()
+            .filter(|path| path.as_str() == market_path)
+            .count();
+        client.disconnect().await.unwrap();
+        assert_eq!(refreshes, expected_refreshes, "lifecycle recovery refreshes");
+    })
+    .await
+    .unwrap();
+}
+
+#[rstest::rstest]
 #[case::sequence_gap(false)]
 #[case::reconnect(true)]
 #[tokio::test]
