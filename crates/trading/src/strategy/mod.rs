@@ -350,11 +350,17 @@ pub trait Strategy: DataActor {
 
     /// Modifies an order.
     ///
+    /// A supplied quantity counts as an update while the order is pending update,
+    /// even when the quantity is unchanged. For a closed or pending-cancel order,
+    /// an otherwise valid modification returns `Ok(())` without sending a command.
+    ///
     /// # Errors
     ///
-    /// Returns an error if the strategy is not registered, no supplied value changes,
-    /// or order modification fails. A supplied quantity counts as an update while
-    /// the order is pending update, even when the quantity is unchanged.
+    /// Returns an error if:
+    /// - The strategy is not registered or the order is absent from the cache.
+    /// - The order type does not support a supplied limit or trigger price.
+    /// - No supplied value counts as an update.
+    /// - Order modification fails.
     fn modify_order(
         &mut self,
         client_order_id: ClientOrderId,
@@ -365,102 +371,16 @@ pub trait Strategy: DataActor {
         params: Option<Params>,
     ) -> anyhow::Result<()>
     where
-        Self: StrategyNative,
+        Self: StrategyBinding,
     {
-        let (trader_id, strategy_id) = {
-            let core = StrategyNative::strategy_core_mut(self);
-            (registered_trader_id(core)?, registered_strategy_id(core)?)
-        };
-
-        let params = params.filter(|params| !params.is_empty());
-
-        // TODO: Snapshot the order from the cache. See `cancel_order` for the rationale.
-        let order = StrategyNative::strategy_core_mut(self)
-            .cache_rc()
-            .borrow()
-            .try_order_owned(&client_order_id)
-            .map_err(|e| anyhow::anyhow!("Cannot modify order: {e}"))?;
-
-        let mut updating = false;
-
-        if quantity.is_some_and(|q| q != order.quantity() || order.is_pending_update()) {
-            updating = true;
-        }
-
-        if let Some(price) = price {
-            if !LIMIT_ORDER_TYPES.contains(&order.order_type()) {
-                anyhow::bail!("{} orders do not have a LIMIT price", order.order_type());
-            }
-
-            if Some(price) != order.price() {
-                updating = true;
-            }
-        }
-
-        if let Some(trigger_price) = trigger_price {
-            if !has_trigger_price(order.order_type()) {
-                anyhow::bail!(
-                    "{} orders do not have a STOP trigger price",
-                    order.order_type()
-                );
-            }
-
-            if Some(trigger_price) != order.trigger_price() {
-                updating = true;
-            }
-        }
-
-        if !updating {
-            anyhow::bail!(
-                "Cannot create command ModifyOrder: quantity, price, and trigger were either None \
-                or the same as existing values"
-            );
-        }
-
-        if order.is_closed() || order.is_pending_cancel() {
-            log::warn!(
-                "Cannot create command ModifyOrder: state is {:?}, {order:?}",
-                order.status()
-            );
-            return Ok(());
-        }
-
-        let command_id = UUID4::new();
-
-        if !self.mark_order_pending_update(&order, command_id)? {
-            return Ok(());
-        }
-
-        let command = ModifyOrder::new(
-            trader_id,
-            client_id,
-            strategy_id,
-            order.instrument_id(),
-            order.client_order_id(),
-            order.venue_order_id(),
+        self.binding_modify_order(
+            client_order_id,
             quantity,
             price,
             trigger_price,
-            command_id,
-            StrategyNative::strategy_core_mut(self)
-                .clock_mut()
-                .timestamp_ns(),
+            client_id,
             params,
-            None, // correlation_id
-        );
-
-        if order.emulation_trigger().is_some() || order.is_emulated() {
-            send_emulator_command(TradingCommand::ModifyOrder(command));
-        } else if let Some(algo_id) = order
-            .exec_algorithm_id()
-            .filter(|_| order.is_active_local())
-        {
-            let endpoint = format!("{algo_id}.execute");
-            msgbus::send_any(endpoint.into(), &TradingCommand::ModifyOrder(command));
-        } else {
-            send_risk_command(TradingCommand::ModifyOrder(command));
-        }
-        Ok(())
+        )
     }
 
     /// Batch modifies multiple orders for the same instrument.
@@ -2089,6 +2009,125 @@ pub trait Strategy: DataActor {
                 log::error!("Failed to set GTD expiry timer for {client_order_id}: {e}");
             }
         }
+    }
+}
+
+impl<T> StrategyBinding for T
+where
+    T: Strategy + StrategyNative + ?Sized,
+{
+    fn binding_submit_order(
+        &mut self,
+        order: OrderAny,
+        position_id: Option<PositionId>,
+        client_id: Option<ClientId>,
+        params: Option<Params>,
+    ) -> anyhow::Result<()> {
+        submit_order_native(self, &order, position_id, client_id, params)
+    }
+
+    fn binding_modify_order(
+        &mut self,
+        client_order_id: ClientOrderId,
+        quantity: Option<Quantity>,
+        price: Option<Price>,
+        trigger_price: Option<Price>,
+        client_id: Option<ClientId>,
+        params: Option<Params>,
+    ) -> anyhow::Result<()> {
+        let (trader_id, strategy_id) = {
+            let core = StrategyNative::strategy_core_mut(self);
+            (registered_trader_id(core)?, registered_strategy_id(core)?)
+        };
+
+        let params = params.filter(|params| !params.is_empty());
+
+        // TODO: Snapshot the order from the cache. See `cancel_order` for the rationale.
+        let order = StrategyNative::strategy_core_mut(self)
+            .cache_rc()
+            .borrow()
+            .try_order_owned(&client_order_id)
+            .map_err(|e| anyhow::anyhow!("Cannot modify order: {e}"))?;
+
+        let mut updating = false;
+        if quantity.is_some_and(|q| q != order.quantity() || order.is_pending_update()) {
+            updating = true;
+        }
+
+        if let Some(price) = price {
+            if !LIMIT_ORDER_TYPES.contains(&order.order_type()) {
+                anyhow::bail!("{} orders do not have a LIMIT price", order.order_type());
+            }
+
+            if Some(price) != order.price() {
+                updating = true;
+            }
+        }
+
+        if let Some(trigger_price) = trigger_price {
+            if !has_trigger_price(order.order_type()) {
+                anyhow::bail!(
+                    "{} orders do not have a STOP trigger price",
+                    order.order_type()
+                );
+            }
+
+            if Some(trigger_price) != order.trigger_price() {
+                updating = true;
+            }
+        }
+
+        if !updating {
+            anyhow::bail!(
+                "Cannot create command ModifyOrder: quantity, price, and trigger were either None \
+                or the same as existing values"
+            );
+        }
+
+        if order.is_closed() || order.is_pending_cancel() {
+            log::warn!(
+                "Cannot create command ModifyOrder: state is {:?}, {order:?}",
+                order.status()
+            );
+            return Ok(());
+        }
+
+        let command_id = UUID4::new();
+        if !self.mark_order_pending_update(&order, command_id)? {
+            return Ok(());
+        }
+
+        let command = ModifyOrder::new(
+            trader_id,
+            client_id,
+            strategy_id,
+            order.instrument_id(),
+            order.client_order_id(),
+            order.venue_order_id(),
+            quantity,
+            price,
+            trigger_price,
+            command_id,
+            StrategyNative::strategy_core_mut(self)
+                .clock_mut()
+                .timestamp_ns(),
+            params,
+            None, // correlation_id
+        );
+
+        if order.emulation_trigger().is_some() || order.is_emulated() {
+            send_emulator_command(TradingCommand::ModifyOrder(command));
+        } else if let Some(algo_id) = order
+            .exec_algorithm_id()
+            .filter(|_| order.is_active_local())
+        {
+            let endpoint = format!("{algo_id}.execute");
+            msgbus::send_any(endpoint.into(), &TradingCommand::ModifyOrder(command));
+        } else {
+            send_risk_command(TradingCommand::ModifyOrder(command));
+        }
+
+        Ok(())
     }
 }
 
@@ -5235,25 +5274,34 @@ mod tests {
         ));
         add_order_to_cache(&strategy, &order);
 
+        let quantity = Some(Quantity::from(200_000));
+        let client_id = Some(ClientId::from("ROUTE-4"));
+        let params = Some(Params::new([("priority".to_string(), 7.into())].into()));
+
         strategy
             .modify_order(
                 order.client_order_id(),
-                Some(Quantity::from(200_000)),
+                quantity,
                 None,
                 None,
-                None,
-                None,
+                client_id,
+                params.clone(),
             )
             .unwrap();
 
         let risk_messages = risk_messages.get_messages();
         let exec_messages = exec_messages.get_messages();
 
-        assert_eq!(risk_messages.len(), 1);
-        assert!(matches!(
-            risk_messages.first(),
-            Some(TradingCommand::ModifyOrder(_))
-        ));
+        let [TradingCommand::ModifyOrder(command)] = risk_messages.as_slice() else {
+            panic!("expected one ModifyOrder command, was {risk_messages:?}");
+        };
+
+        assert_eq!(command.client_order_id, order.client_order_id());
+        assert_eq!(command.quantity, quantity);
+        assert_eq!(command.price, None);
+        assert_eq!(command.trigger_price, None);
+        assert_eq!(command.client_id, client_id);
+        assert_eq!(command.params, params);
         assert!(exec_messages.is_empty());
     }
 
