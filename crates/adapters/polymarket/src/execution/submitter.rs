@@ -43,6 +43,7 @@ use thiserror::Error;
 
 use super::{
     collateral::CollateralLocks,
+    fill_tracker::OrderFillTrackerMap,
     order_builder::{PolymarketOrderBuilder, signed_base_quantity},
     parse::{
         InvalidMarketPriceError, calculate_market_price, market_buy_fee_fraction_bound,
@@ -266,9 +267,13 @@ impl OrderSubmitter {
 
                     async move {
                         let result = http_client
-                            .post_order_guarded(&poly_order, order_type, false, || {
-                                self.ensure_submission_allowed()
-                            })
+                            .post_order_guarded(
+                                &poly_order,
+                                order_type,
+                                false,
+                                Error::from_status_code,
+                                || self.ensure_submission_allowed(),
+                            )
                             .await;
 
                         if result.as_ref().is_err_and(Error::is_submit_outcome_unknown) {
@@ -571,9 +576,34 @@ impl OrderSubmitter {
         })
     }
 
+    fn limit_submit_error(
+        &self,
+        submission: &SignedLimitOrderSubmission,
+        standalone_tracker: Option<&OrderFillTrackerMap>,
+        status: u16,
+        body: &[u8],
+    ) -> Error {
+        // A batch remainder and a replacement also use POST /order.
+        if let Some(tracker) = standalone_tracker
+            && submission.order_type == PolymarketOrderType::FAK
+            && !submission.post_only
+            && status == 503
+            && is_post_only_mode_rejection(body)
+        {
+            let id = &submission.expected_venue_order_id;
+            if tracker.has_submit_evidence(id) || self.settlement.has_submit_evidence(id) {
+                // Stop retrying and let unknown-submit recovery drain the stream evidence.
+                return Error::decode("post-only mode rejection conflicts with venue evidence");
+            }
+            return Error::exchange(POST_ONLY_MODE_REASON);
+        }
+        Error::from_status_code(status, body)
+    }
+
     pub(crate) async fn post_limit_order_submission(
         &self,
         submission: SignedLimitOrderSubmission,
+        standalone_tracker: Option<&OrderFillTrackerMap>,
     ) -> crate::http::error::Result<OrderResponse> {
         let http_client = self.http_client.clone();
         let saw_unknown_outcome = Arc::new(AtomicBool::new(false));
@@ -593,6 +623,14 @@ impl OrderSubmitter {
                                 &submission.order,
                                 submission.order_type,
                                 submission.post_only,
+                                |status, body| {
+                                    self.limit_submit_error(
+                                        &submission,
+                                        standalone_tracker,
+                                        status,
+                                        body,
+                                    )
+                                },
                                 || self.ensure_submission_allowed(),
                             )
                             .await;
@@ -868,6 +906,22 @@ fn is_fok_unfilled(reason: &str) -> bool {
         && reason.contains("FOK orders are fully filled or killed")
 }
 
+const POST_ONLY_MODE_REASON: &str = "post-only mode: only post-only orders and cancels are allowed";
+
+// Match before error sanitization, which can turn a proxy HTML title into a venue reason.
+fn is_post_only_mode_rejection(body: &[u8]) -> bool {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Rejection<'a> {
+        #[serde(alias = "errorMsg")]
+        error: &'a str,
+    }
+
+    body == POST_ONLY_MODE_REASON.as_bytes()
+        || serde_json::from_slice::<Rejection>(body)
+            .is_ok_and(|rejection| rejection.error == POST_ONLY_MODE_REASON)
+}
+
 const FAK_UNFILLED_REASON: &str = concat!(
     "no orders found to match with FAK order. ",
     "FAK orders are partially filled or killed if no match is found.",
@@ -909,6 +963,16 @@ mod tests {
         },
         signing::eip712::OrderSigner,
     };
+
+    #[rstest]
+    #[case::plain(POST_ONLY_MODE_REASON.to_string(), true)]
+    #[case::error_msg(serde_json::json!({"errorMsg": POST_ONLY_MODE_REASON}).to_string(), true)]
+    #[case::conflicting_id(serde_json::json!({"error": POST_ONLY_MODE_REASON, "orderID": "0x123"}).to_string(), false)]
+    #[case::proxy(format!("<html><title>{POST_ONLY_MODE_REASON}</title></html>"), false)]
+    #[case::trailing_space(format!("{POST_ONLY_MODE_REASON} "), false)]
+    fn test_post_only_mode_requires_exact_reason(#[case] body: String, #[case] expected: bool) {
+        assert_eq!(is_post_only_mode_rejection(body.as_bytes()), expected);
+    }
 
     #[rstest]
     fn test_plan_market_buy_uses_book_tick_and_fee_bound() {
@@ -1245,7 +1309,9 @@ mod tests {
                     .post_limit_order_submissions(vec![submission.clone(), submission])
                     .await?;
             } else {
-                submitter.post_limit_order_submission(submission).await?;
+                submitter
+                    .post_limit_order_submission(submission, None)
+                    .await?;
             }
         }
 

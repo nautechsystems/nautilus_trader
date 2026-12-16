@@ -86,6 +86,14 @@ impl OrderFillTrackerMap {
         self.inner.lock().orders.insert(venue_order_id, state);
     }
 
+    /// A stream event can arrive before the submit response registers the signed order.
+    pub(super) fn has_submit_evidence(&self, id: &VenueOrderId) -> bool {
+        let inner = self.inner.lock();
+        inner.orders.get(id).is_some()
+            || inner.pending_fills.contains_key(id)
+            || inner.pending_reports.contains_key(id)
+    }
+
     /// Returns true if the order has been registered (accepted).
     pub(crate) fn contains(&self, venue_order_id: &VenueOrderId) -> bool {
         self.inner.lock().orders.get(venue_order_id).is_some()

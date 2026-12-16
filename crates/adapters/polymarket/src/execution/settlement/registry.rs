@@ -665,13 +665,32 @@ impl SettlementRegistry {
             .is_some_and(|record| record.hard_fault.is_some())
     }
 
+    /// Check for conflicting evidence even if a trade has already left the fill tracker.
+    pub(crate) fn has_submit_evidence(&self, id: &VenueOrderId) -> bool {
+        let inner = self.inner.lock();
+        !inner.live
+            || inner.uncertain_orders.contains_key(id)
+            || inner
+                .open_orders
+                .values()
+                .any(|(order_id, _)| order_id == id)
+            || inner
+                .unbound_legs
+                .values()
+                .any(|leg| &leg.venue_order_id == id)
+            || inner.records.values().any(|record| {
+                record_touches_order(record, id)
+                    || (record.legs.is_empty() && record.is_unresolved())
+            })
+    }
+
     /// Returns whether a hard-faulted trade touches this order.
     ///
     /// The scan includes terminal REST legs when the faulting transition stored them. A missing
     /// record does not block.
     pub(crate) fn blocks_terminal_bookkeeping(&self, venue_order_id: &VenueOrderId) -> bool {
         self.inner.lock().records.values().any(|record| {
-            record.hard_fault.is_some() && faulted_record_touches_order(record, venue_order_id)
+            record.hard_fault.is_some() && record_touches_order(record, venue_order_id)
         })
     }
 
@@ -687,7 +706,7 @@ impl SettlementRegistry {
         let mut quantity = Decimal::ZERO;
 
         for record in inner.records.values() {
-            if record.hard_fault.is_some() && faulted_record_touches_order(record, venue_order_id) {
+            if record.hard_fault.is_some() && record_touches_order(record, venue_order_id) {
                 return None;
             }
 
@@ -1703,7 +1722,7 @@ impl RetainedFailedFill {
     }
 }
 
-fn faulted_record_touches_order(record: &SettlementRecord, venue_order_id: &VenueOrderId) -> bool {
+fn record_touches_order(record: &SettlementRecord, venue_order_id: &VenueOrderId) -> bool {
     record
         .legs
         .iter()

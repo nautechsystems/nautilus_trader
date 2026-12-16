@@ -822,6 +822,60 @@ async fn external_fill_is_parsed_by_mass_status_reconciliation() {
 
 #[rstest]
 #[tokio::test]
+async fn post_only_mode_503_preserves_earlier_websocket_fill() {
+    let mut h = harness::Harness::build().await;
+    h.mock_state.order_request_gate.enable();
+    *h.mock_state.order_response_status.lock().await = StatusCode::SERVICE_UNAVAILABLE;
+    *h.mock_state.order_response.lock().await = Some(json!({
+        "error": "post-only mode: only post-only orders and cancels are allowed"
+    }));
+    let order = OrderTestBuilder::new(OrderType::Limit)
+        .trader_id(TraderId::from(harness::TRADER_ID))
+        .strategy_id(StrategyId::from(harness::STRATEGY_ID))
+        .instrument_id(h.instrument_id())
+        .client_order_id(ClientOrderId::from("O-FAK-STREAM-FIRST"))
+        .side(OrderSide::Buy)
+        .price(Price::from("0.5000"))
+        .quantity(Quantity::from("100.0000"))
+        .time_in_force(TimeInForce::Ioc)
+        .build();
+    h.submit_via_risk(&order);
+    wait_until_async(
+        || async { h.mock_state.order_request_gate.started() == 1 },
+        DEADLINE,
+    )
+    .await;
+
+    let body = h.mock_state.last_body.lock().await.clone().unwrap();
+    let signed = serde_json::from_value(body["order"].clone()).unwrap();
+    let hash = nautilus_polymarket::signing::eip712::order_hash(&signed, false).unwrap();
+    let mut trade = user_trade("ws_user_trade_full.json", "CONFIRMED");
+    trade["taker_order_id"] = json!(format!("{hash:#x}"));
+    h.mock_state.send_user(trade).await;
+    wait_for_unresolved_mass_status(&h).await.unwrap();
+    h.mock_state.order_request_gate.release();
+
+    assert!(
+        h.pump_until(DEADLINE, |cache| order_reached(
+            cache,
+            &order,
+            OrderStatus::Filled
+        ))
+        .await
+    );
+    let cached = cached_order(&h, &order);
+    assert_eq!(
+        event_count(&cached, |e| matches!(e, OrderEventAny::Filled(_))),
+        1
+    );
+    assert_eq!(
+        event_count(&cached, |e| matches!(e, OrderEventAny::Rejected(_))),
+        0
+    );
+}
+
+#[rstest]
+#[tokio::test]
 async fn submit_venue_error_rejects_and_stays_out_of_book() {
     let mut h = harness::Harness::build().await;
     *h.mock_state.order_response.lock().await = Some(crate::mock_venue::load_json(

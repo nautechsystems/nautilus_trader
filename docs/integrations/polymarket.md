@@ -1214,6 +1214,11 @@ configured backoff. After retries are exhausted, submit classification is:
 | 5xx                                  | Yes     | Remains `Submitted` | The command may already have been applied.                                                                                           |
 | 400, 401, 403, 404                   | No      | `OrderRejected`     | Non-retryable client or API error.                                                                                                   |
 
+A standalone, non-post-only IOC limit order (FAK) has one exception. If HTTP 503 returns exactly
+`post-only mode: only post-only orders and cancels are allowed`, the adapter stops retrying and emits
+`OrderRejected` with `due_post_only=false`. An earlier unknown attempt or conflicting venue evidence
+keeps the order in reconciliation. This exception does not apply to order lists or replacements.
+
 A malformed successful submit response also remains unknown and enters reconciliation instead of
 becoming a terminal rejection.
 

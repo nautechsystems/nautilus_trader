@@ -286,6 +286,7 @@ impl PolymarketClobHttpClient {
         path: &'static str,
         body_bytes: Vec<u8>,
         cost: u32,
+        classify_error: impl FnOnce(u16, &[u8]) -> Error,
         guard: impl Fn() -> Result<()>,
     ) -> Result<T> {
         self.send_trading(
@@ -295,6 +296,7 @@ impl PolymarketClobHttpClient {
             TradingBucket::Order,
             cost,
             |_| 0,
+            classify_error,
             guard,
         )
         .await
@@ -313,6 +315,7 @@ impl PolymarketClobHttpClient {
             TradingBucket::Cancel,
             cost,
             |_| 0,
+            Error::from_status_code,
             || Ok(()),
         )
         .await
@@ -330,6 +333,7 @@ impl PolymarketClobHttpClient {
             TradingBucket::Cancel,
             1,
             canceled_count,
+            Error::from_status_code,
             || Ok(()),
         )
         .await
@@ -347,6 +351,7 @@ impl PolymarketClobHttpClient {
         bucket: TradingBucket,
         cost: u32,
         post_response_cost: impl FnOnce(&T) -> u32,
+        classify_error: impl FnOnce(u16, &[u8]) -> Error,
         guard: impl Fn() -> Result<()>,
     ) -> Result<T> {
         guard()?;
@@ -395,10 +400,7 @@ impl PolymarketClobHttpClient {
                     rate_limit_headers.has_signer_headers(),
                 ))
             } else {
-                Err(Error::from_status_code(
-                    response.status.as_u16(),
-                    &response.body,
-                ))
+                Err(classify_error(response.status.as_u16(), &response.body))
             }
         }
     }
@@ -615,8 +617,14 @@ impl PolymarketClobHttpClient {
         order_type: PolymarketOrderType,
         post_only: bool,
     ) -> Result<OrderResponse> {
-        self.post_order_guarded(order, order_type, post_only, || Ok(()))
-            .await
+        self.post_order_guarded(
+            order,
+            order_type,
+            post_only,
+            Error::from_status_code,
+            || Ok(()),
+        )
+        .await
     }
 
     pub(crate) async fn post_order_guarded(
@@ -624,6 +632,7 @@ impl PolymarketClobHttpClient {
         order: &PolymarketOrder,
         order_type: PolymarketOrderType,
         post_only: bool,
+        classify_error: impl FnOnce(u16, &[u8]) -> Error,
         guard: impl Fn() -> Result<()>,
     ) -> Result<OrderResponse> {
         let body = PostOrderBody {
@@ -634,7 +643,8 @@ impl PolymarketClobHttpClient {
         };
 
         let body_bytes = serde_json::to_vec(&body).map_err(Error::Serde)?;
-        self.send_post(PATH_POST_ORDER, body_bytes, 1, guard).await
+        self.send_post(PATH_POST_ORDER, body_bytes, 1, classify_error, guard)
+            .await
     }
 
     /// Submits a batch of signed orders to the exchange.
@@ -666,8 +676,14 @@ impl PolymarketClobHttpClient {
 
         let body_bytes = serde_json::to_vec(&entries).map_err(Error::Serde)?;
         let cost = batch_cost(PATH_POST_ORDERS, entries.len())?;
-        self.send_post(PATH_POST_ORDERS, body_bytes, cost, guard)
-            .await
+        self.send_post(
+            PATH_POST_ORDERS,
+            body_bytes,
+            cost,
+            Error::from_status_code,
+            guard,
+        )
+        .await
     }
 
     /// Cancels a single order by ID.

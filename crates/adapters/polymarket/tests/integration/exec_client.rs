@@ -17305,6 +17305,87 @@ async fn test_submit_order_fak_no_match_rejects_immediately(#[values("v1", "v2")
     assert_no_execution_event(&mut rx).await;
 }
 
+const POST_ONLY_MODE_REASON: &str = "post-only mode: only post-only orders and cancels are allowed";
+
+#[rstest]
+#[case::fak(TimeInForce::Ioc, POST_ONLY_MODE_REASON, 0, false, true)]
+#[case::singleton_list(TimeInForce::Ioc, POST_ONLY_MODE_REASON, 0, true, false)]
+#[case::earlier_unknown(TimeInForce::Ioc, POST_ONLY_MODE_REASON, 1, false, false)]
+#[case::unavailable(TimeInForce::Ioc, "service unavailable", 0, false, false)]
+#[case::near_match(
+    TimeInForce::Ioc,
+    "post-only mode: only post-only orders and cancels are allowed.",
+    0,
+    false,
+    false
+)]
+#[case::post_only(TimeInForce::Gtc, POST_ONLY_MODE_REASON, 0, false, false)]
+#[case::fok(TimeInForce::Fok, POST_ONLY_MODE_REASON, 0, false, false)]
+#[tokio::test]
+async fn test_limit_submit_post_only_mode_503(
+    #[case] tif: TimeInForce,
+    #[case] reason: &str,
+    #[case] earlier_failures: usize,
+    #[case] list: bool,
+    #[case] rejected: bool,
+) {
+    let state = TestServerState::default();
+    *state.order_post_500_remaining.lock().await = earlier_failures;
+    *state.order_response_status.lock().await = StatusCode::SERVICE_UNAVAILABLE;
+    *state.order_response.lock().await = Some(json!({"error": reason}));
+    let addr = start_mock_server(state.clone()).await;
+    let (mut client, mut rx, cache) = create_test_execution_client_with_retries(addr, 1);
+    client.start().unwrap();
+
+    let instrument_id = InstrumentId::from("TEST-TOKEN.POLYMARKET");
+    add_instrument_to_cache(&cache, instrument_id);
+    let order = make_limit_order(
+        "O-POST-ONLY-MODE",
+        instrument_id,
+        OrderSide::Buy,
+        false,
+        false,
+        tif == TimeInForce::Gtc,
+        tif,
+    );
+    cache
+        .borrow_mut()
+        .add_order(order.clone(), None, None, false)
+        .unwrap();
+    if list {
+        client
+            .submit_order_list(make_submit_order_list_cmd(instrument_id, &[order]))
+            .unwrap();
+    } else {
+        client
+            .submit_order(make_submit_cmd(&order, instrument_id))
+            .unwrap();
+    }
+    assert_order_event(recv_execution_event(&mut rx).await, "Submitted");
+
+    if rejected {
+        let event = assert_order_event(recv_execution_event(&mut rx).await, "Rejected");
+        let OrderEventAny::Rejected(event) = event else {
+            unreachable!()
+        };
+        assert_eq!(event.reason, reason);
+        assert!(!event.due_post_only);
+        assert_eq!(*state.order_post_count.lock().await, 1);
+    } else {
+        wait_until_async(
+            || async { *state.order_post_count.lock().await == 2 },
+            Duration::from_secs(5),
+        )
+        .await;
+        assert_no_execution_event(&mut rx).await;
+        let error = client.generate_mass_status(None).await.unwrap_err();
+        assert!(
+            error.to_string().contains("unknown submit outcome"),
+            "{error}"
+        );
+    }
+}
+
 #[rstest]
 #[case::base(false)]
 #[case::collateral(true)]
