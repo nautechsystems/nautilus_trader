@@ -426,9 +426,10 @@ fills still follow the [bounded history safety](reconciliation_startup.md#bounde
 Adapters parse reconciliation reports using the instrument, so each instrument a report references must
 already be loaded. Adapters do not fetch missing instruments from the venue during reconciliation.
 
-Instrument scope comes from the adapter's provider config rather than the engine.
-`InstrumentProviderConfig.load_ids` decides which instruments the adapter holds, while
-`reconciliation_instrument_ids` filters reports only after the adapter has produced them.
+`InstrumentProviderConfig.load_ids` controls which instruments the adapter loads.
+The execution manager filters reports by `reconciliation_instrument_ids`. At startup, the node
+also passes the list to execution clients. [Lighter](../../integrations/lighter.md#startup-position-checks)
+applies it during report collection.
 
 Reports for instruments outside an explicit `load_ids` scope are expected and dropped at debug level. Thus, a
 node scoped to one instrument stays quiet about the rest of the venue. An in-scope instrument that does not

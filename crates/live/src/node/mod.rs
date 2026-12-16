@@ -853,6 +853,13 @@ impl LiveNode {
             .exec_engine
             .reconciliation_lookback_mins
             .map(u64::from);
+        let instrument_ids: Vec<_> = self
+            .exec_manager
+            .config()
+            .reconciliation_instrument_ids
+            .iter()
+            .copied()
+            .collect();
 
         let timeout = self.config.timeout_reconciliation;
         let start = dst::time::Instant::now();
@@ -884,7 +891,8 @@ impl LiveNode {
             let client = Box::new(client);
             let client = ExecutionClientAdapter::new(client);
 
-            let mass_status_query = client.generate_mass_status(lookback_mins);
+            let mass_status_query =
+                client.generate_startup_mass_status(lookback_mins, &instrument_ids);
 
             let mass_status_result = dst::time::timeout(remaining, mass_status_query)
             .await
@@ -3931,6 +3939,20 @@ mod tests {
                     Ok(Vec::new())
                 }
             }
+        }
+
+        async fn generate_startup_mass_status(
+            &self,
+            lookback_mins: Option<u64>,
+            instrument_ids: &[InstrumentId],
+        ) -> anyhow::Result<Option<ExecutionMassStatus>> {
+            if let FillReportClientOutcome::Startup { trace, .. } = &self.outcome {
+                trace
+                    .borrow_mut()
+                    .extend(instrument_ids.iter().map(ToString::to_string));
+            }
+
+            self.generate_mass_status(lookback_mins).await
         }
 
         async fn generate_fill_reports(
@@ -11389,11 +11411,15 @@ mod tests {
 
     fn startup_node_with_gated_client(
         gate: tokio::sync::oneshot::Receiver<()>,
+        instrument_ids: &[InstrumentId],
     ) -> (LiveNode, Rc<RefCell<Vec<String>>>) {
-        let config = LiveNodeConfig {
+        let mut config = LiveNodeConfig {
             delay_post_stop: Duration::ZERO,
             ..Default::default()
         };
+
+        config.exec_engine.reconciliation_instrument_ids = (!instrument_ids.is_empty())
+            .then(|| instrument_ids.iter().map(ToString::to_string).collect());
 
         let mut node = LiveNode::build("StartupExecution".to_string(), Some(config)).unwrap();
         let trace = Rc::new(RefCell::new(Vec::new()));
@@ -11423,7 +11449,7 @@ mod tests {
     fn startup_execution_node(
         gate: tokio::sync::oneshot::Receiver<()>,
     ) -> (LiveNode, Rc<RefCell<Vec<String>>>) {
-        let (node, trace) = startup_node_with_gated_client(gate);
+        let (node, trace) = startup_node_with_gated_client(gate, &[]);
         let orders = trace.clone();
         msgbus::register_order_event_endpoint(
             MessagingSwitchboard::exec_engine_process(),
@@ -11445,6 +11471,27 @@ mod tests {
         );
 
         (node, trace)
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn test_startup_passes_configured_reconciliation_instruments() {
+        let (_release, gate) = tokio::sync::oneshot::channel();
+
+        let scope = [
+            InstrumentId::from("ETH-PERP.VENUE"),
+            InstrumentId::from("BTC-PERP.VENUE"),
+        ];
+
+        let (mut node, trace) = startup_node_with_gated_client(gate, &scope);
+
+        node.perform_startup_reconciliation().await.unwrap();
+
+        assert_eq!(
+            *trace.borrow(),
+            ["ETH-PERP.VENUE", "BTC-PERP.VENUE", "query"]
+        );
+        node.dispose();
     }
 
     #[rstest]
@@ -11648,7 +11695,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn test_standalone_startup_retry_applies_fill_after_queued_instrument() {
         let (release, gate) = tokio::sync::oneshot::channel();
-        let (mut node, _) = startup_node_with_gated_client(gate);
+        let (mut node, _) = startup_node_with_gated_client(gate, &[]);
         node.config.timeout_connection = Duration::from_secs(1);
         node.config.exec_engine.reconciliation = false;
 

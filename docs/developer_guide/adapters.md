@@ -1495,9 +1495,10 @@ instrument would withhold every other record it returned, so record incompletene
 - Emit an explicit flat report only when coverage proves the venue has no position. Do not omit the
   row and expect the engine to infer flat.
 
-`reconciliation_instrument_ids` filters reports after the execution engine receives them, so it
-cannot prevent a resolution failure inside an adapter. Keep the adapter's scope in its instrument
-provider configuration.
+The execution manager filters reports by `reconciliation_instrument_ids` after receiving them.
+At startup, the node also passes the list to `ExecutionClient::generate_startup_mass_status`.
+Adapters can apply the scope during report collection. An empty list includes all instruments.
+Use the instrument provider configuration to control which instruments the adapter loads.
 
 #### Load account instruments during connect
 

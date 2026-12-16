@@ -35,13 +35,15 @@ use std::{
 use ahash::{AHashMap, AHashSet, RandomState};
 use anyhow::Context;
 use dashmap::{DashMap, DashSet, mapref::entry::Entry, try_result::TryResult};
-use nautilus_common::messages::execution::ModifyOrder;
+use nautilus_common::{cache::fifo::FifoCacheMap, messages::execution::ModifyOrder};
 use nautilus_core::{
     AtomicTime, UUID4, UnixNanos,
     datetime::{MILLISECONDS_IN_SECOND, NANOSECONDS_IN_MILLISECOND, SECONDS_IN_DAY},
     string::secret::SecretString,
 };
-use nautilus_execution::reconciliation::inferred_reconciliation_trade_ids;
+use nautilus_execution::reconciliation::{
+    inferred_reconciliation_trade_ids, is_inferred_reconciliation_trade_id_format,
+};
 use nautilus_model::{
     enums::{ContingencyType, OrderSide, OrderStatus, OrderType, TimeInForce},
     events::{AccountState, OrderEventAny, OrderFilled},
@@ -582,9 +584,9 @@ impl OrderIdentity {
 
 pub(crate) fn fills_for_order<'a>(
     report: &'a OrderStatusReport,
-    fills: &'a [FillReport],
+    fills: impl IntoIterator<Item = &'a FillReport>,
 ) -> impl Iterator<Item = &'a FillReport> {
-    fills.iter().filter(|fill| {
+    fills.into_iter().filter(move |fill| {
         fill.venue_order_id == report.venue_order_id
             && fill.account_id == report.account_id
             && fill.instrument_id == report.instrument_id
@@ -865,11 +867,48 @@ impl RetiredOrderCache {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) enum TradeDedupSource {
     Live,
+    LiveUnowned(UnownedTrade),
     Reconciliation,
 }
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct UnownedTrade {
+    pub(crate) fill: Arc<FillReport>,
+    pub(crate) paired_status: Option<Arc<OrderStatusReport>>,
+    pub(crate) position_before: Option<Decimal>,
+}
+
+impl UnownedTrade {
+    pub(crate) fn signed_qty(&self) -> Decimal {
+        fill_signed_qty(&self.fill)
+    }
+}
+
+pub(crate) fn fill_signed_qty(fill: &FillReport) -> Decimal {
+    let qty = fill.last_qty.as_decimal();
+    match fill.order_side {
+        OrderSide::Buy => qty,
+        OrderSide::Sell => -qty,
+    }
+}
+
+impl TradeDedupSource {
+    pub(crate) fn is_live(&self) -> bool {
+        !matches!(self, Self::Reconciliation)
+    }
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct UnownedOrder {
+    pub(crate) native_qty: Decimal,
+    pub(crate) booked_qty: Decimal,
+    pub(crate) pending_status: Option<Arc<OrderStatusReport>>,
+}
+
+type UnownedOrderKey = (VenueOrderId, InstrumentId, Option<OrderSide>);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PendingOrderAction {
@@ -1048,8 +1087,14 @@ impl TradeDedupCache {
 
     fn insert(&self, trade_id: TradeId, source: TradeDedupSource) -> Option<TradeDedupSource> {
         let mut inner = self.inner.lock();
-        if let Some((existing, _)) = inner.entries.get(&trade_id) {
-            return Some(*existing);
+        if let Some((existing, _)) = inner.entries.get_mut(&trade_id) {
+            if matches!(source, TradeDedupSource::Reconciliation)
+                && matches!(existing, TradeDedupSource::LiveUnowned(_))
+            {
+                return Some(std::mem::replace(existing, TradeDedupSource::Live));
+            }
+
+            return Some(existing.clone());
         }
 
         let seq = inner.next_seq;
@@ -1126,6 +1171,9 @@ pub(crate) struct WsDispatchState {
     order_restorations: Arc<DashMap<VenueOrderId, OrderAny>>,
     create_registry: Arc<Mutex<()>>,
     seen_trade_ids: Arc<TradeDedupCache>,
+    pub(crate) unowned_orders:
+        Arc<Mutex<FifoCacheMap<UnownedOrderKey, UnownedOrder, REPLAY_CACHE_CAPACITY>>>,
+    pub(crate) startup_evidence_changed: Arc<tokio::sync::Notify>,
     triggered_emitted: Arc<DashSet<ClientOrderId>>,
     order_snapshots: Arc<DashMap<ClientOrderId, OrderShapeSnapshot>>,
     pub(crate) order_events: Arc<Mutex<AHashMap<ClientOrderId, DeferredOrderEvents>>>,
@@ -1347,6 +1395,8 @@ impl WsDispatchState {
             order_restorations: Arc::new(DashMap::new()),
             create_registry: Arc::new(Mutex::new(())),
             seen_trade_ids: Arc::new(TradeDedupCache::new(REPLAY_CACHE_CAPACITY)),
+            unowned_orders: Arc::new(Mutex::new(FifoCacheMap::new())),
+            startup_evidence_changed: Arc::new(tokio::sync::Notify::new()),
             triggered_emitted: Arc::new(DashSet::new()),
             order_snapshots: Arc::new(DashMap::new()),
             order_events: Arc::new(Mutex::new(AHashMap::new())),
@@ -2379,9 +2429,47 @@ impl WsDispatchState {
     /// First-time check for a trade id: returns `true` if `trade_id` is new
     /// and inserts it, returns `false` if it was already routed.
     pub(crate) fn mark_trade_seen(&self, trade_id: TradeId) -> bool {
-        self.seen_trade_ids
+        let inserted = self
+            .seen_trade_ids
             .insert(trade_id, TradeDedupSource::Live)
-            .is_none()
+            .is_none();
+
+        if inserted {
+            self.startup_evidence_changed.notify_waiters();
+        }
+
+        inserted
+    }
+
+    pub(crate) fn mark_unowned_trade_seen(
+        &self,
+        fill: &FillReport,
+        paired_status: Option<Arc<OrderStatusReport>>,
+        position_before: Option<Decimal>,
+    ) {
+        self.seen_trade_ids.insert(
+            fill.trade_id,
+            TradeDedupSource::LiveUnowned(UnownedTrade {
+                fill: Arc::new(fill.clone()),
+                paired_status,
+                position_before,
+            }),
+        );
+
+        self.startup_evidence_changed.notify_waiters();
+    }
+
+    pub(crate) fn unowned_live_trades(&self) -> Vec<(TradeId, UnownedTrade)> {
+        self.seen_trade_ids
+            .inner
+            .lock()
+            .entries
+            .iter()
+            .filter_map(|(trade_id, (source, _))| match source {
+                TradeDedupSource::LiveUnowned(trade) => Some((*trade_id, trade.clone())),
+                _ => None,
+            })
+            .collect()
     }
 
     pub(crate) fn trade_source(&self, trade_id: TradeId) -> Option<TradeDedupSource> {
@@ -2390,7 +2478,7 @@ impl WsDispatchState {
             .lock()
             .entries
             .get(&trade_id)
-            .map(|(source, _)| *source)
+            .map(|(source, _)| source.clone())
     }
 
     /// Record a reconciliation fill and return its prior delivery source.
@@ -2472,8 +2560,56 @@ impl WsDispatchState {
         self.order_restorations.clear();
 
         for order in orders {
-            self.seed_order_restoration(order);
+            if order.strategy_id().is_external() {
+                self.seed_unowned_order(&order);
+            } else {
+                self.seed_order_restoration(order);
+            }
         }
+    }
+
+    fn seed_unowned_order(&self, order: &OrderAny) {
+        let Some(venue_order_id) = order.venue_order_id() else {
+            return;
+        };
+
+        let trade_ids = order.trade_ids();
+
+        let key = (
+            venue_order_id,
+            order.instrument_id(),
+            Some(order.order_side()),
+        );
+
+        let mut orders = self.unowned_orders.lock();
+        if orders.contains_key(&key) {
+            return;
+        }
+
+        let has_inferred = trade_ids
+            .iter()
+            .any(|id| is_inferred_reconciliation_trade_id_format(id));
+
+        for trade_id in trade_ids
+            .into_iter()
+            .filter(|id| !is_inferred_reconciliation_trade_id_format(id))
+        {
+            self.mark_trade_reconciled(*trade_id);
+        }
+
+        let booked_qty = order.filled_qty().as_decimal();
+        orders.insert(
+            key,
+            UnownedOrder {
+                native_qty: if has_inferred {
+                    Decimal::ZERO
+                } else {
+                    booked_qty
+                },
+                booked_qty,
+                pending_status: None,
+            },
+        );
     }
 
     pub(crate) fn seed_order_restoration(&self, order: OrderAny) {
@@ -3057,6 +3193,7 @@ impl WsDispatchState {
         let mut snapshot = self.position_snapshot.lock();
         let removed = replace_position_reports(&mut snapshot.reports, reports, retained);
         snapshot.skipped_market_ids = Some(skipped_market_ids.iter().copied().collect());
+        self.startup_evidence_changed.notify_waiters();
         removed
     }
 
@@ -3071,6 +3208,7 @@ impl WsDispatchState {
     ) -> Vec<InstrumentId> {
         let mut snapshot = self.position_snapshot.lock();
         let removed = update_position_reports(&mut snapshot.reports, reports, closed);
+
         if let Some(skipped) = snapshot.skipped_market_ids.as_mut() {
             for market_id in covered_market_ids {
                 skipped.remove(market_id);
@@ -3079,6 +3217,7 @@ impl WsDispatchState {
             skipped.extend(skipped_market_ids.iter().copied());
         }
 
+        self.startup_evidence_changed.notify_waiters();
         removed
     }
 

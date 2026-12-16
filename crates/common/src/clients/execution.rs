@@ -484,6 +484,21 @@ pub trait ExecutionClient {
         .await
     }
 
+    /// Generates startup mass status with the configured reconciliation instrument scope.
+    ///
+    /// An empty scope includes all instruments. By default, the client generates its usual
+    /// mass status and the execution manager applies the scope to the reports.
+    ///
+    /// # Errors
+    /// Returns an error if status generation fails.
+    async fn generate_startup_mass_status(
+        &self,
+        lookback_mins: Option<u64>,
+        _instrument_ids: &[InstrumentId],
+    ) -> anyhow::Result<Option<ExecutionMassStatus>> {
+        self.generate_mass_status(lookback_mins).await
+    }
+
     /// Registers an external order for tracking by the execution client.
     ///
     /// This is called after reconciliation creates an external order, allowing the

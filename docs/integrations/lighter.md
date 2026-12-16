@@ -1206,6 +1206,31 @@ provide [all available account trade history](https://t.me/lighter_api_updates/1
 
 #### Startup position checks
 
+When `reconciliation_instrument_ids` names specific instruments, Lighter limits startup order
+queries to those instruments and filters account-wide trade history and position snapshots to
+match. An empty list includes all instruments.
+
+When an external order's WebSocket status arrives before its trades, Lighter keeps the order details
+and applies the trades before the status. A status can advance the cumulative filled quantity once
+native trades account for that quantity.
+
+Startup mass status can include queued WebSocket trades when matching order reports and the venue
+position confirm their effect. Other queued trades stay on the live stream, and mass status marks
+the reports incomplete. It retains unrelated REST orders and fills. It can also reuse an earlier
+snapshot when the venue evidence establishes the position before the queued trades.
+
+The adapter waits briefly when a new REST-only fill lacks matching order or position evidence.
+It also waits for missing trades when a REST `Filled` report describes an external order accepted
+within covered trade history or when a new `PartiallyFilled` report advances a cached working
+order. If a queued trade matches a canceled or expired order, the adapter waits for native fills
+to account for the order's cumulative filled quantity. The adapter checks an older external order's
+trade history for missing fills outside the lookback when the order reaches `Filled` during startup
+or a queued trade matches a `PartiallyFilled` report.
+Mass-status collection fails if the evidence is still incomplete when the wait expires.
+
+Without queued trade evidence, an older order that remains partially filled or ends canceled can
+still be underfilled when earlier trades fall outside the lookback.
+
 Opening a position at strategy startup can briefly warn `cached=0, venue=N` if `account_all_positions`
 arrives milliseconds before its fill is processed. Applying the fill resolves the mismatch without
 generating reconciliation orders.
@@ -1609,6 +1634,8 @@ notices are ignored. Normal subscription replay, [nonce recovery](#nonce-recover
 [account stream readiness](#account-stream-readiness) apply.
 
 The old stream stops before its replacement is ready. Fresh snapshots restore stream state.
+An external order status that increases the filled quantity waits for matching trades.
+A trade missed during reconnect can leave the cached order underfilled or open.
 Set `open_check_interval_secs` to enable
 [periodic open-order checks](../concepts/execution/reconciliation.md#order-consistency-checks) and recover
 terminal order updates missed during the gap. In open-only mode, the checks skip missing orders whose
@@ -1774,8 +1801,9 @@ let robinhood_exec_config = LighterExecutionClientConfig::builder()
 These execution configs use their deployment and environment's [credential variables](#api-credentials).
 Explicit credential fields override them.
 
-Set `LiveExecutionEngineConfig.reconciliation_instrument_ids` to scope reconciliation and
-`reconciliation_lookback_mins` to bound inactive-order and fill replay.
+Set `LiveExecutionEngineConfig.reconciliation_instrument_ids` to
+[scope reconciliation](#startup-position-checks) and `reconciliation_lookback_mins` to bound
+inactive-order and fill replay.
 
 ## Official documentation
 
