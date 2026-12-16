@@ -301,6 +301,7 @@ impl PolymarketExecutionClient {
                         &fill_tracker,
                         &settlement,
                         &order_contexts,
+                        &ws_dispatch_state,
                         &pending_cancels,
                     ) {
                         execute_deferred_cancel(
@@ -360,6 +361,7 @@ impl PolymarketExecutionClient {
                             &fill_tracker,
                             &settlement,
                             &order_contexts,
+                            &ws_dispatch_state,
                             &pending_submits,
                             &pending_cancels,
                         ) {
@@ -670,6 +672,7 @@ impl PolymarketExecutionClient {
                                         &fill_tracker,
                                         &settlement,
                                         &order_contexts,
+                                        &ws_dispatch_state,
                                         &pending_submits,
                                         &pending_cancels,
                                     ) {

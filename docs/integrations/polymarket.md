@@ -188,6 +188,17 @@ The command grants approvals only. It does not revoke approvals for contracts th
 Treat revocation as a separate on-chain operation. Before submitting it, confirm that no remaining redemption
 or settlement flow needs the legacy approval.
 
+For Polymarket Protocol V2 markets, grant the maximum pUSD allowance to `ExchangeV3`
+and approve it as a `PositionManager` operator:
+
+```bash
+cargo run -p nautilus-polymarket --features allowances --bin polymarket-set-allowances -- --v2-pusd-max
+```
+
+The [December 29, 2026 maintenance window](https://docs.polymarket.com/changelog/predictions)
+ends support for partial pUSD allowances. The maximum approval authorizes the exchange to spend
+pUSD without an allowance cap. Use this option only from the EOA that holds the funds.
+
 ### Setting smart-wallet allowances
 
 Do not use the command without arguments for a smart-wallet funder: it approves the EOA's assets.
@@ -197,8 +208,10 @@ Use Polymarket's [wallet and authentication flow](https://docs.polymarket.com/tr
 to submit the approvals from the account wallet. Deposit Wallet approvals use an ordered `WALLET`
 batch authorized by the signer and submitted through the Relayer.
 
-V2 trading requires an `ExchangeV3` pUSD allowance covering BUY spend plus fees and `PositionManager`
-operator permission for SELL. CTF approvals do not grant V2 permissions.
+V2 trading requires an `ExchangeV3` pUSD allowance for BUY spend and fees and `PositionManager`
+operator permission for SELL. For a Deposit Wallet, verify the full `uint256` maximum in the
+`ExchangeV3` entry of the [CLOB allowance map](#refreshing-and-verifying-allowances).
+CTF approvals do not grant V2 permissions.
 
 :::warning
 The Relayer requires unlimited ExchangeV3 approvals and rejects the adapter's bounded ExchangeV3
@@ -210,7 +223,8 @@ if the client is recreated. Follow [submission recovery](#recover-an-unknown-sub
 restarting; a restart does not cancel a signed batch.
 :::
 
-The allowance command accepts an explicit pUSD limit:
+The allowance command can set a fixed EOA limit until the
+[December 29, 2026 maintenance window](https://docs.polymarket.com/changelog/predictions):
 
 ```bash
 cargo run -p nautilus-polymarket --features allowances --bin polymarket-set-allowances -- --v2-pusd-limit 5
@@ -2259,13 +2273,14 @@ microshares of drift between the registered and filled quantities. Every fill ke
 Truncation is fixed in absolute share terms, so for underfill the adapter uses
 `DUST_SNAP_THRESHOLD_DEC = 0.01` shares. A shortfall at or above that threshold remains a real partial fill.
 
-| Direction | Source                                         | Adapter behavior                             |
-| --------- | ---------------------------------------------- | -------------------------------------------- |
-| Overfill  | BUY filled below its limit, or quote drift     | Raise the BUY order quantity to the fill     |
-| Underfill | Signed or venue quantity truncation (`< 0.01`) | Normalize atomic FOK; cancel a FAK remainder |
+| Direction | Source                                         | Adapter behavior                                      |
+| --------- | ---------------------------------------------- | ----------------------------------------------------- |
+| Overfill  | BUY filled below its limit, or quote drift     | Raise the BUY order quantity to the fill              |
+| Underfill | Signed or venue quantity truncation (`< 0.01`) | Lower order quantity to the fill on terminal evidence |
 
 A hard-faulted trade that touches the order withholds that normalization and the FAK remainder
-cancellation. See [Settlement faults](#settlement-faults).
+cancellation inferred from settlement confirmation or a REST underfill.
+See [Settlement faults](#settlement-faults).
 
 See [BUY overfills](#buy-overfills) for how a BUY can receive more shares than it signed.
 
@@ -2346,22 +2361,26 @@ venue commission, when `generate_missing_orders` is enabled.
 ### Terminal order handling
 
 [Terminal quantity normalization](#terminal-quantity-normalization) starts from a `MATCHED` order
-update for resting orders, or directly from the confirming taker trade for atomic FOK orders. It
-emits only a reconciliation `OrderUpdated` that lowers the order quantity to the cumulative venue fill.
-Positions, balances, and commissions stay unchanged.
+update for resting orders, a NEX taker `PLACEMENT` with status `MATCHED`, or a confirming legacy
+FOK trade. The reconciliation `OrderUpdated` lowers the order quantity to the cumulative venue
+fill. Positions, balances, and commissions stay unchanged.
 
-IOC maps to venue FAK. Once a taker trade confirms, every positive difference between the
-submitted share quantity and the cumulative filled quantity is an unfilled remainder which the venue
-has killed. The adapter therefore emits `OrderCanceled` after the real fills instead of normalizing
-quantity or leaving the order partially filled. REST reports apply the same rule when a `MATCHED`
-FAK has `size_matched < original_size`; REST reports both fields in shares.
+IOC maps to venue FAK. The source of the cancellation depends on the evidence.
+
+- **NEX user feed**. A `CANCELLATION` with status `MATCHED` closes the unfilled remainder. Later
+  fills still apply without a second cancellation for a tracked order. A NEX trade confirmation
+  alone cannot close the order because another trade for that order can still arrive.
+- **Legacy user feed**. A confirmed taker trade can close a FAK remainder. See
+  [trade ID derivation](#trade-id-derivation) for the distinction between NEX and legacy trade IDs.
+- **REST**. The adapter infers `Canceled` for a `MATCHED` FAK with `size_matched < original_size`.
+  Both fields are in shares.
 
 When a confirmed trade arrives before the submit response, the same handling runs after buffered
 fills drain. A buffered `Canceled`, `Expired`, or `Rejected` report takes precedence.
 
-A hard-faulted trade that touches the order withholds this handling, including after buffered fills drain.
-Healthy confirmation emits the update or the cancellation once. A later drain or the same evidence does not
-emit it again. See [Settlement faults](#settlement-faults).
+A hard-faulted trade that touches the order withholds terminal quantity normalization and
+cancellation inferred from confirmation or a REST underfill. An explicit venue cancellation still
+applies. See [Settlement faults](#settlement-faults).
 
 ### Commissions and tracking scope
 
@@ -2384,9 +2403,9 @@ The unit of `original_size` on a user-channel `order` message depends on the ord
   externally-managed resting order.
 - **SELL**: Shares. A SELL signs shares as its maker amount and needs no conversion.
 
-The venue reports a filled `FAK` or `FOK` order through `trade` messages, without an `order`
-message. This includes a partial `FAK` fill and a match after a venue delay. A `FOK` BUY that the
-venue accepts and then kills unfilled produces a `CANCELLATION` `order` message.
+NEX publishes an `order` message for every accepted order, including `FAK` and `FOK` orders
+that never rest. If a delayed NEX FOK cannot fill when released, the order message is
+`CANCELLATION` with status `CANCELED`. Legacy fills can arrive through `trade` messages alone.
 
 Locally submitted quote-sized limit BUYs use the share quantity derived during signing as their
 authoritative fill-tracker quantity.
@@ -3180,8 +3199,9 @@ not retry a quarantined trade.
 
 #### Terminal quantity normalization
 
-For a tracked resting order, the adapter lowers the order quantity to its actual fills when the
-`MATCHED` update and settlement evidence agree:
+For a tracked resting order or a tracked NEX taker order, the adapter lowers the order quantity to
+its actual fills when the `MATCHED` order update and settlement evidence agree. A NEX taker
+requires a `PLACEMENT` update.
 
 - With a populated `associate_trades` list, every listed trade must confirm.
 - With an absent, null, or empty list, confirmed maker or taker fills for that venue order ID must

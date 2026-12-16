@@ -52,7 +52,10 @@ use super::{
         SettlementState, UncertainOrder, UncertainOrderKind,
     },
 };
-use crate::{common::enums::PolymarketTradeStatus, execution::parse::is_composite_taker_trade_id};
+use crate::{
+    common::enums::PolymarketTradeStatus,
+    execution::parse::{is_composite_taker_trade_id, is_nex_trade_id},
+};
 
 #[derive(Default)]
 pub(crate) struct CollectedFillReports {
@@ -672,6 +675,26 @@ impl SettlementRegistry {
     pub(crate) fn blocks_terminal_bookkeeping(&self, venue_order_id: &VenueOrderId) -> bool {
         self.inner.lock().records.values().any(|record| {
             record.hard_fault.is_some() && faulted_record_touches_order(record, venue_order_id)
+        })
+    }
+
+    pub(crate) fn confirms_legacy_taker_fill(
+        &self,
+        venue_order_id: VenueOrderId,
+        quantity: Decimal,
+    ) -> bool {
+        self.inner.lock().records.iter().any(|(id, record)| {
+            record.hard_fault.is_none()
+                && matches!(
+                    record.settlement,
+                    SettlementState::StreamConfirmed | SettlementState::RestConfirmed
+                )
+                && record.legs.iter().any(|leg| {
+                    leg.venue_order_id == venue_order_id
+                        && leg.liquidity_side == LiquiditySide::Taker
+                        && leg.last_qty.as_decimal() == quantity
+                })
+                && !is_nex_trade_id(id)
         })
     }
 

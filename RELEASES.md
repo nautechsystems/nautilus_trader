@@ -7,6 +7,7 @@ Released on TBD (UTC).
 - Added portable bindings for `Strategy::modify_order`, `ExecutionAlgorithm::spawn_limit`, and `ExecutionAlgorithm::submit_order`
 - Added `shutdown.reason` to backtest result summaries (#5913), thanks for reporting @luk911
 - Added a Deribit delta-neutral example for linear BTC options and the USDC perpetual
+- Added Polymarket `--v2-pusd-max` for maximum V2 pUSD approvals from an EOA
 
 ### Breaking Changes
 
@@ -58,6 +59,7 @@ Released on TBD (UTC).
 - Fixed Binance instrument unsubscribe warnings
 - Fixed Binance sending unsupported trigger price amendments to the venue
 - Fixed Binance COIN-M instrument loading warnings for contracts in delivery
+- Fixed Polymarket NEX remainder cancels, duplicate cancel events, and FOK quantity rounding
 
 ### Internal Improvements
 

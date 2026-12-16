@@ -36,6 +36,7 @@ use super::{
     cancellations::execute_deferred_cancel,
     context::OrderContextRegistry,
     fill_tracker::{BufferedFill, OrderFillTrackerMap},
+    parse::is_nex_trade_id,
     pending::{PendingCancelTracker, PendingSubmitTracker},
     reconciliation::{cap_order_report_filled_qty, validate_client_bound_order_quantity},
     reports::get_pusd_currency,
@@ -94,6 +95,7 @@ pub(super) fn handle_batch_order_responses(
                 fill_tracker,
                 settlement,
                 order_contexts,
+                ws_dispatch_state,
                 pending_cancels,
             );
 
@@ -109,6 +111,7 @@ pub(super) fn handle_batch_order_responses(
                 fill_tracker,
                 settlement,
                 order_contexts,
+                ws_dispatch_state,
                 pending_submits,
                 pending_cancels,
             );
@@ -362,6 +365,7 @@ pub(super) async fn handle_single_order_response(
                 fill_tracker,
                 settlement,
                 order_contexts,
+                ws_dispatch_state,
                 pending_cancels,
             ) {
                 execute_deferred_cancel(
@@ -404,6 +408,7 @@ pub(super) async fn handle_single_order_response(
                     fill_tracker,
                     settlement,
                     order_contexts,
+                    ws_dispatch_state,
                     pending_submits,
                     pending_cancels,
                 ) {
@@ -436,6 +441,7 @@ pub(super) fn handle_unknown_submit_result(
     fill_tracker: &Arc<OrderFillTrackerMap>,
     settlement: &SettlementRegistry,
     order_contexts: &OrderContextRegistry,
+    ws_dispatch_state: &Mutex<WsDispatchState>,
     pending_submits: &PendingSubmitTracker,
     pending_cancels: &PendingCancelTracker,
 ) -> Option<VenueOrderId> {
@@ -445,6 +451,7 @@ pub(super) fn handle_unknown_submit_result(
         expected_venue_order_id
     );
 
+    let _ws_dispatch = ws_dispatch_state.lock();
     order_contexts.recover_context(expected_venue_order_id, OrderContext::from(order));
     pending_submits.insert(expected_venue_order_id, order.client_order_id());
 
@@ -600,6 +607,7 @@ pub(super) fn handle_order_response(
     fill_tracker: &Arc<OrderFillTrackerMap>,
     settlement: &SettlementRegistry,
     order_contexts: &OrderContextRegistry,
+    ws_dispatch_state: &Mutex<WsDispatchState>,
     pending_cancels: &PendingCancelTracker,
 ) -> Option<VenueOrderId> {
     if let Some(reason) = immediate_rejection_reason(&response, order.time_in_force()) {
@@ -635,6 +643,8 @@ pub(super) fn handle_order_response(
     let decision = order_response_decision(response.status);
     let ts_now = clock.get_time_ns();
 
+    // Placement handling must see either the pending order or all drained fills
+    let _ws_dispatch = ws_dispatch_state.lock();
     order_contexts.recover_context(venue_order_id, OrderContext::from(order));
     settlement.note_order_accepted(
         expected_venue_order_id,
@@ -820,8 +830,17 @@ fn emit_drained_activity(
     emitter: &ExecutionEventEmitter,
     clock: &'static AtomicTime,
 ) {
+    let reported_match = reports
+        .iter()
+        .find(|report| report.order_status == OrderStatus::Filled)
+        .map(|report| report.filled_qty);
+
+    let has_fills = !fills.is_empty();
+    let mut nex_fill = false;
+
     let batch_blocks = fills.iter().any(|fill| {
         fill.correction.as_ref().is_some_and(|metadata| {
+            nex_fill |= is_nex_trade_id(&metadata.venue_trade_id);
             !settlement.authorizes_terminal_bookkeeping(&metadata.venue_trade_id)
         })
     });
@@ -831,12 +850,8 @@ fn emit_drained_activity(
     }
 
     for report in reports {
-        emit_drained_order_report(order, report, emitter);
+        emit_drained_order_report(order, report, fill_tracker, emitter);
     }
-
-    let has_filled = reports
-        .iter()
-        .any(|report| report.order_status == OrderStatus::Filled);
 
     let has_unfilled_terminal = reports.iter().any(|report| {
         matches!(
@@ -847,7 +862,12 @@ fn emit_drained_activity(
 
     let context = OrderContext::from(order);
     let is_taker_terminal = matches!(context.time_in_force, TimeInForce::Fok | TimeInForce::Ioc);
-    if batch_blocks || has_unfilled_terminal || (!has_filled && !is_taker_terminal) {
+    let legacy_fill = has_fills && !nex_fill;
+    let empty_fok_drain = !has_fills && context.time_in_force == TimeInForce::Fok;
+    let has_terminal_evidence =
+        reported_match.is_some() || (is_taker_terminal && legacy_fill) || empty_fok_drain;
+
+    if batch_blocks || has_unfilled_terminal || !has_terminal_evidence {
         return;
     }
 
@@ -855,9 +875,14 @@ fn emit_drained_activity(
         return;
     }
 
-    if context.time_in_force == TimeInForce::Fok || has_filled {
-        if let Some(quantity) = fill_tracker.check_terminal_quantity_normalization(&venue_order_id)
-        {
+    if context.time_in_force == TimeInForce::Fok || reported_match.is_some() {
+        if let Some(quantity) = normalize_drained_quantity(
+            venue_order_id,
+            reported_match,
+            legacy_fill,
+            fill_tracker,
+            settlement,
+        ) {
             emit_terminal_quantity_update(order, venue_order_id, quantity, emitter, clock);
         }
     } else if context.time_in_force == TimeInForce::Ioc
@@ -869,6 +894,26 @@ fn emit_drained_activity(
         );
         emitter.emit_order_canceled(order, Some(venue_order_id), clock.get_time_ns());
     }
+}
+
+fn normalize_drained_quantity(
+    venue_order_id: VenueOrderId,
+    reported_match: Option<Quantity>,
+    legacy_fill: bool,
+    fill_tracker: &OrderFillTrackerMap,
+    settlement: &SettlementRegistry,
+) -> Option<Quantity> {
+    fill_tracker.check_terminal_quantity_normalization_if(&venue_order_id, |filled| {
+        match reported_match {
+            _ if legacy_fill => true,
+            Some(matched) => {
+                matched == filled
+                    && settlement.terminal_confirmed_fill_quantity(&venue_order_id)
+                        == Some(filled.as_decimal())
+            }
+            None => settlement.confirms_legacy_taker_fill(venue_order_id, filled.as_decimal()),
+        }
+    })
 }
 
 /// Emits an `OrderUpdated` raising the order quantity to the actual BUY fill, before the fill.
@@ -946,10 +991,11 @@ fn emit_terminal_quantity_update(
 fn emit_drained_order_report(
     order: &OrderAny,
     report: &OrderStatusReport,
+    fill_tracker: &OrderFillTrackerMap,
     emitter: &ExecutionEventEmitter,
 ) {
     match report.order_status {
-        OrderStatus::Canceled => {
+        OrderStatus::Canceled if !fill_tracker.is_fully_filled(&report.venue_order_id) => {
             emitter.emit_order_canceled(order, Some(report.venue_order_id), report.ts_last);
         }
         OrderStatus::Expired => {
@@ -1996,6 +2042,7 @@ mod tests {
                 &tracker,
                 &settlement,
                 &registry,
+                &state,
                 &pending_cancels,
             ),
             Some(false) => handle_unknown_submit_result(
@@ -2008,6 +2055,7 @@ mod tests {
                 &tracker,
                 &settlement,
                 &registry,
+                &state,
                 &PendingSubmitTracker::default(),
                 &pending_cancels,
             ),
@@ -2350,6 +2398,7 @@ mod tests {
             &fill_tracker,
             &settlement,
             &order_contexts,
+            &Mutex::default(),
             &pending_cancels,
         );
 
@@ -2407,6 +2456,7 @@ mod tests {
             &fill_tracker,
             &settlement,
             &order_contexts,
+            &Mutex::default(),
             &pending_cancels,
         );
 
@@ -2444,6 +2494,7 @@ mod tests {
             &fill_tracker,
             &settlement,
             &order_contexts,
+            &Mutex::default(),
             &pending_cancels,
         );
 
@@ -2487,6 +2538,7 @@ mod tests {
                 &fill_tracker,
                 &settlement,
                 &order_contexts,
+                &Mutex::default(),
                 &pending_cancels,
             );
 
@@ -2549,6 +2601,7 @@ mod tests {
             &fill_tracker,
             &settlement,
             &order_contexts,
+            &Mutex::default(),
             &pending_cancels,
         );
 
@@ -3051,6 +3104,7 @@ mod tests {
                 &fill_tracker,
                 &settlement,
                 &order_contexts,
+                &Mutex::default(),
                 &pending_submits,
                 &pending_cancels,
             )
@@ -3156,6 +3210,7 @@ mod tests {
                 &fill_tracker,
                 &settlement,
                 &order_contexts,
+                &Mutex::default(),
                 &pending_submits,
                 &pending_cancels,
             )
@@ -3202,7 +3257,15 @@ mod tests {
     }
 
     #[rstest]
-    fn test_unknown_submit_cancels_ioc_remainder_when_trade_confirms_before_fill_drain() {
+    #[case::legacy("trade-confirmed-before-drain-order", OrderStatus::Canceled)]
+    #[case::nex(
+        "0x18f111d20c52b5175062b50475d9668371bbc5f6572e656d2be3ccb8d09ecd10",
+        OrderStatus::PartiallyFilled
+    )]
+    fn test_unknown_ioc_submit_drains_confirmed_fill(
+        #[case] venue_trade_id: &str,
+        #[case] expected_status: OrderStatus,
+    ) {
         let instrument = test_instrument();
         let instrument_id = instrument.id();
         let account_id = AccountId::from("POLY-001");
@@ -3229,7 +3292,6 @@ mod tests {
 
         let fill_tracker = Arc::new(OrderFillTrackerMap::new());
         let settlement = SettlementRegistry::new(AccountId::from("POLY-001"));
-        let venue_trade_id = "trade-confirmed-before-drain-order";
         assert!(
             fill_tracker
                 .accept_or_buffer_fill(
@@ -3281,6 +3343,7 @@ mod tests {
                 &fill_tracker,
                 &settlement,
                 &order_contexts,
+                &Mutex::default(),
                 &pending_submits,
                 &pending_cancels,
             )
@@ -3303,21 +3366,26 @@ mod tests {
             other => panic!("expected filled event, was {other:?}"),
         };
 
-        let canceled = match receiver.try_recv().expect("expected IOC cancellation") {
-            ExecutionEvent::Order(event @ OrderEventAny::Canceled(_)) => event,
-            other => panic!("expected canceled event, was {other:?}"),
-        };
-
         order.apply(accepted).unwrap();
         order.apply(venue_fill).unwrap();
-        assert_eq!(order.status(), OrderStatus::PartiallyFilled);
-        order.apply(canceled).unwrap();
 
-        assert_eq!(order.status(), OrderStatus::Canceled);
+        if expected_status == OrderStatus::Canceled {
+            let canceled = match receiver.try_recv().expect("expected IOC cancellation") {
+                ExecutionEvent::Order(event @ OrderEventAny::Canceled(_)) => event,
+                other => panic!("expected canceled event, was {other:?}"),
+            };
+
+            order.apply(canceled).unwrap();
+        }
+
+        assert_eq!(order.status(), expected_status);
         assert_eq!(order.quantity(), submitted_qty);
         assert_eq!(order.filled_qty(), venue_fill_qty);
         assert_eq!(order.trade_ids().len(), 1);
-        assert!(!fill_tracker.contains(&venue_order_id));
+        assert_eq!(
+            fill_tracker.get_cumulative_filled(&venue_order_id),
+            (expected_status == OrderStatus::PartiallyFilled).then_some(venue_fill_qty)
+        );
         assert!(receiver.try_recv().is_err());
 
         emit_drained_activity(
@@ -3334,7 +3402,27 @@ mod tests {
     }
 
     #[rstest]
-    fn test_drained_fok_dust_normalizes_once() {
+    #[case::legacy("trade-fok-drain", None, true)]
+    #[case::nex(
+        "0x18f111d20c52b5175062b50475d9668371bbc5f6572e656d2be3ccb8d09ecd10",
+        None,
+        false
+    )]
+    #[case::nex_incomplete_placement(
+        "0x18f111d20c52b5175062b50475d9668371bbc5f6572e656d2be3ccb8d09ecd10",
+        Some("5.202910"),
+        false
+    )]
+    #[case::nex_complete_placement(
+        "0x18f111d20c52b5175062b50475d9668371bbc5f6572e656d2be3ccb8d09ecd10",
+        Some("5.202897"),
+        true
+    )]
+    fn test_drained_fok_dust_normalizes_only_with_terminal_evidence(
+        #[case] venue_trade_id: &str,
+        #[case] placement_fill: Option<&str>,
+        #[case] normalizes: bool,
+    ) {
         let instrument = test_instrument();
         let instrument_id = instrument.id();
         let venue_order_id = VenueOrderId::from("0xfok-drain");
@@ -3360,14 +3448,15 @@ mod tests {
         let settlement = SettlementRegistry::new(AccountId::from("POLY-001"));
         settlement.begin_session();
         settlement.note_order_submitted(venue_order_id);
-        let venue_trade_id = "trade-fok-drain";
+
+        let trade_id = TradeId::from("trade-1");
 
         let _ = settlement.admit_stream_trade(&AdmittedTrade {
             venue_trade_id: venue_trade_id.to_string(),
             status: PolymarketTradeStatus::Confirmed,
             legs: vec![AdmittedLeg {
                 venue_order_id,
-                trade_id: TradeId::from("trade-1"),
+                trade_id,
                 instrument_id,
                 order_side: OrderSide::Buy,
                 liquidity_side: LiquiditySide::Taker,
@@ -3396,8 +3485,45 @@ mod tests {
                 )
                 .is_some()
         );
+        settlement.note_leg_enqueued(&trade_id);
         let clock = nautilus_core::time::get_atomic_clock_realtime();
 
+        let reports = [OrderStatusReport::new(
+            AccountId::from("POLY-001"),
+            instrument_id,
+            Some(order.client_order_id()),
+            venue_order_id,
+            OrderSide::Buy.into(),
+            OrderType::Limit,
+            TimeInForce::Fok,
+            OrderStatus::Filled,
+            submitted_qty,
+            placement_fill.map_or(submitted_qty, Quantity::from),
+            UnixNanos::from(900_u64),
+            UnixNanos::from(900_u64),
+            UnixNanos::from(900_u64),
+            None,
+        )];
+
+        emit_drained_activity(
+            &order,
+            venue_order_id,
+            Vec::new(),
+            &reports[..usize::from(placement_fill.is_some())],
+            &fill_tracker,
+            &settlement,
+            &emitter,
+            clock,
+        );
+
+        if normalizes {
+            assert!(matches!(
+                receiver.try_recv(),
+                Ok(ExecutionEvent::Order(OrderEventAny::Updated(event)))
+                    if event.quantity == venue_fill_qty && event.reconciliation
+            ));
+        }
+
         emit_drained_activity(
             &order,
             venue_order_id,
@@ -3409,26 +3535,11 @@ mod tests {
             clock,
         );
 
-        let updated = match receiver.try_recv().expect("FOK normalization") {
-            ExecutionEvent::Order(OrderEventAny::Updated(event)) => event,
-            other => panic!("expected quantity normalization, was {other:?}"),
-        };
-
-        emit_drained_activity(
-            &order,
-            venue_order_id,
-            Vec::new(),
-            &[],
-            &fill_tracker,
-            &settlement,
-            &emitter,
-            clock,
-        );
-
-        assert_eq!(updated.quantity, venue_fill_qty);
-        assert!(updated.reconciliation);
         assert!(receiver.try_recv().is_err());
-        assert!(!fill_tracker.contains(&venue_order_id));
+        assert_eq!(
+            fill_tracker.get_cumulative_filled(&venue_order_id),
+            (!normalizes).then_some(venue_fill_qty)
+        );
     }
 
     #[rstest]
@@ -3575,6 +3686,7 @@ mod tests {
             &fill_tracker,
             &settlement,
             &order_contexts,
+            &Mutex::default(),
             &pending_submits,
             &pending_cancels,
         );
@@ -3627,7 +3739,7 @@ mod tests {
 
         report.cancel_reason = Some("  invalid post-only order:\norder crosses book  ".to_string());
 
-        emit_drained_order_report(&order, &report, &emitter);
+        emit_drained_order_report(&order, &report, &OrderFillTrackerMap::new(), &emitter);
 
         match receiver.try_recv().expect("expected rejected event") {
             ExecutionEvent::Order(OrderEventAny::Rejected(event)) => {
@@ -3709,6 +3821,7 @@ mod tests {
                 &fill_tracker,
                 &settlement,
                 &order_contexts,
+                &Mutex::default(),
                 &pending_submits,
                 &pending_cancels,
             )
@@ -3788,6 +3901,7 @@ mod tests {
                 &fill_tracker,
                 &settlement,
                 &order_contexts,
+                &Mutex::default(),
                 &pending_submits,
                 &pending_cancels,
             )
@@ -3907,6 +4021,7 @@ mod tests {
             &fill_tracker,
             &settlement,
             &order_contexts,
+            &Mutex::default(),
             &pending_cancels,
         );
 
@@ -4029,6 +4144,7 @@ mod tests {
                 &fill_tracker,
                 &settlement,
                 &order_contexts,
+                &Mutex::default(),
                 &pending_cancels,
             )
             .is_none()
@@ -4181,6 +4297,7 @@ mod tests {
                 &fill_tracker,
                 &settlement,
                 &order_contexts,
+                &Mutex::default(),
                 &pending_cancels,
             )
             .is_none()
@@ -4308,6 +4425,7 @@ mod tests {
             &fill_tracker,
             &settlement,
             &order_contexts,
+            &Mutex::default(),
             &pending_cancels,
         );
 
@@ -4380,6 +4498,7 @@ mod tests {
                 &fill_tracker,
                 &settlement,
                 &order_contexts,
+                &Mutex::default(),
                 &pending_cancels,
             )
             .is_none()
@@ -4428,6 +4547,7 @@ mod tests {
                 &fill_tracker,
                 &settlement,
                 &order_contexts,
+                &Mutex::default(),
                 &pending_cancels,
             )
             .is_none()
@@ -4481,6 +4601,7 @@ mod tests {
                 &fill_tracker,
                 &settlement,
                 &order_contexts,
+                &Mutex::default(),
                 &pending_cancels,
             )
             .is_none()
