@@ -47,6 +47,7 @@ Released on TBD (UTC).
 - Fixed active synthetic quote and trade feeds ignoring formula and component updates
 - Fixed internal bar aggregation failing to start for synthetic instruments
 - Fixed synthetic formulas treating numeric component IDs as constants
+- Fixed historical data requests with `skip_catalog_data` failing on catalog coverage lookup errors
 - Fixed `BacktestNode` build failures from changed instrument definitions at different `ts_init` values
 - Fixed backtest venue validation and instrument setup to use the same explicit bar types as replay
 - Fixed premature and double rounding when deserializing decimals in scientific notation
