@@ -384,6 +384,15 @@ impl BarWarmupBuffer {
         })))
     }
 
+    /// Returns whether released bars await a queued replay.
+    pub(crate) fn replay_queued(&self) -> bool {
+        let state = self.0.borrow();
+        state
+            .released
+            .front()
+            .is_some_and(|bar| bar.id <= state.replayed_through)
+    }
+
     pub(crate) fn take_replay(&self, replay: &BarReplay) -> Option<(Bar, bool)> {
         let mut state = self.0.borrow_mut();
         let bar = state

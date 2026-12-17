@@ -10341,6 +10341,134 @@ def released(first, last):
             );
         });
     }
+
+    // Joins `request_ids` with a callback that appends `('join', True)` to `events`
+    fn join_python_warmup(
+        py: Python<'_>,
+        actor: &Py<PyDataActor>,
+        events: &Bound<'_, PyAny>,
+        request_ids: Vec<String>,
+    ) {
+        let events = events.clone().unbind();
+        let callback = PyCFunction::new_closure(py, None, None, move |args, _| {
+            events
+                .bind(args.py())
+                .call_method1("append", (("join", true),))?;
+            PyResult::Ok(())
+        })
+        .unwrap();
+        let kwargs = PyDict::new(py);
+        kwargs.set_item("callback", callback).unwrap();
+        actor
+            .bind(py)
+            .call_method("request_join", (request_ids,), Some(&kwargs))
+            .unwrap();
+    }
+
+    #[rstest]
+    fn test_python_update_subscriptions_bar_join_notifies_after_held_bars(
+        #[values(false, true)] queued: bool,
+        clock: Rc<RefCell<VirtualClock>>,
+        cache: Rc<RefCell<Cache>>,
+        trader_id: TraderId,
+        bar_type: BarType,
+    ) {
+        Python::initialize();
+        Python::attach(|py| {
+            let (actor, _module, events) =
+                start_python_bar_warmup(py, clock, cache, trader_id, bar_type);
+            let child = request_python_warmup_bars(py, &actor, bar_type);
+            join_python_warmup(py, &actor, &events, vec![child.to_string()]);
+
+            respond(queued, || {
+                msgbus::publish_bar(get_bars_topic(bar_type), &python_warmup_bar(bar_type, 4));
+                msgbus::send_response_envelope(&DataResponseEnvelope::terminal(child, None));
+            });
+
+            assert_eq!(
+                events.repr().unwrap().to_string(),
+                "[('response', True, None), ('indicator', 4), ('live', 4), \
+                 ('response', True, None), ('join', True)]"
+            );
+        });
+    }
+
+    #[rstest]
+    fn test_python_update_subscriptions_bar_queued_replay_takes_one_callback_per_bar(
+        clock: Rc<RefCell<VirtualClock>>,
+        cache: Rc<RefCell<Cache>>,
+        trader_id: TraderId,
+        bar_type: BarType,
+    ) {
+        Python::initialize();
+        Python::attach(|py| {
+            let (actor, _module, events) =
+                start_python_bar_warmup(py, clock, cache, trader_id, bar_type);
+            let request_id = request_python_warmup_bars(py, &actor, bar_type);
+            let queued_delivery = QueuedCallbackScope::enter();
+
+            msgbus::publish_bar(get_bars_topic(bar_type), &python_warmup_bar(bar_type, 4));
+            msgbus::send_response_envelope(&DataResponseEnvelope::terminal(request_id, None));
+            let drained = drain_callbacks(2);
+            drop(queued_delivery);
+
+            assert_eq!(drained, Ok(false));
+            assert_eq!(
+                events.repr().unwrap().to_string(),
+                "[('response', True, None), ('indicator', 4), ('live', 4)]"
+            );
+        });
+    }
+
+    #[rstest]
+    #[case::registered_while_replay_pending(
+        "registered",
+        "[('response', True, None), ('indicator', 4), ('live', 4), ('response', True, None), \
+         ('join', True)]"
+    )]
+    #[case::replay_cancelled_by_unsubscribe(
+        "cancelled",
+        "[('response', True, None), ('response', True, None), ('join', True)]"
+    )]
+    fn test_python_update_subscriptions_bar_queued_join_waits_for_replay(
+        #[case] scenario: &str,
+        #[case] expected: &str,
+        clock: Rc<RefCell<VirtualClock>>,
+        cache: Rc<RefCell<Cache>>,
+        trader_id: TraderId,
+        bar_type: BarType,
+    ) {
+        Python::initialize();
+        Python::attach(|py| {
+            let (actor, _module, events) =
+                start_python_bar_warmup(py, clock, cache, trader_id, bar_type);
+            let child = request_python_warmup_bars(py, &actor, bar_type);
+            if scenario == "cancelled" {
+                join_python_warmup(py, &actor, &events, vec![child.to_string()]);
+            }
+            let queued_delivery = QueuedCallbackScope::enter();
+
+            msgbus::publish_bar(get_bars_topic(bar_type), &python_warmup_bar(bar_type, 4));
+            msgbus::send_response_envelope(&DataResponseEnvelope::terminal(child, None));
+            let first = drain_callbacks(1);
+
+            if scenario == "registered" {
+                join_python_warmup(py, &actor, &events, vec![child.to_string()]);
+            } else {
+                actor
+                    .bind(py)
+                    .call_method1("unsubscribe_bars", (bar_type,))
+                    .unwrap();
+            }
+            let rest = drain_callbacks(64);
+            drop(queued_delivery);
+
+            assert_eq!(first, Ok(true));
+            assert_eq!(rest, Ok(false));
+            assert_eq!(events.repr().unwrap().to_string(), expected);
+        });
+    }
+
     #[rstest]
     fn test_python_update_subscriptions_bar_synchronous_request_rejects_full_hold(
         clock: Rc<RefCell<VirtualClock>>,

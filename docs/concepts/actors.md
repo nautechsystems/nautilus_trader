@@ -497,6 +497,7 @@ actor receives in this order:
 1. `on_data_response` receives the envelope, with `failure_reason` set when the request failed. A
    Python `callback` follows it.
 1. Registered indicators and `on_bar` receive the held bars in publication order.
+1. Completion groups that the request made ready notify.
 
 Each response bar that reached every registered indicator drops one held bar with the same bar type
 and `ts_event`, its live copy. Each hold tracks the most recent 10,000 distinct historical timestamps
@@ -516,7 +517,8 @@ delivery. Bars of the same type published during replay follow the released bars
 bar types complete independently, so one can replay while another is still waiting for history.
 Live data outside a hold follows the normal delivery rules. This includes non-time bars and data
 for which the actor has no opt-in request pending. With queued delivery, callbacks already queued when the
-request completes run first. Each replayed bar counts against the callback drain budget.
+request completes run first. Each replayed bar counts against the callback drain budget. Until the
+replay ends, ready completion groups wait, including groups of completed requests created meanwhile.
 
 If 10,000 live bars of one bar type arrive before its requests complete, about seven days of
 one-minute bars, every request holding it fails before the held bars arrive, even when its
@@ -563,8 +565,9 @@ def _on_history_complete(self, request_id):
 A join follows the completion-group rules below and returns its own string ID. It coordinates
 completion while each child retains its payload delivery; it does not merge or replay the data.
 `request_join` and `is_pending_request` accept string IDs or `UUID4` objects. A join of completed
-children can invoke its callback before `request_join` returns. Use the callback argument to identify
-it, or supply a previously stored `request_id` to recognize it in `on_data_response`.
+children can invoke its callback before `request_join` returns, unless held bars await a queued
+replay. Use the callback argument to identify it, or supply a previously stored `request_id` to
+recognize it in `on_data_response`.
 
 Inspect historical requests on the actor or strategy:
 
@@ -585,7 +588,8 @@ Its `failure_reason` identifies the first failed child in the supplied order, or
 
 Groups notify after the active response hook returns. Groups made ready by the same child notify in
 registration order. A group whose children have already completed can notify before `request_group`
-returns. Store and supply a group UUID before the call if the hook needs to recognize that event:
+returns, unless held bars await a queued replay. Store and supply a group UUID before the call if
+the hook needs to recognize that event:
 
 ```rust
 use nautilus_core::UUID4;

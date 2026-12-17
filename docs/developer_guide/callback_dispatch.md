@@ -847,9 +847,10 @@ they can overtake a pending delivery.
   A driver must not run a complete handler first and then replay the hooks it recorded:
   - **Historical responses**: Run any typed payload hook first, then recheck the request before recording
     completion. Run `on_data_response` for each still-current envelope, recheck the request scope before
-    the optional terminal callback, then drain ready groups. A response of several instruments is one
-    payload step: it calls `on_instrument` for each instrument without a recheck between the calls, as
-    the synchronous handler does.
+    the optional terminal callback, then drain ready groups. Ready groups wait while held warmup bars
+    await a queued replay, and notify after it. A response of several instruments is one payload step:
+    it calls `on_instrument` for each instrument without a recheck between the calls, as the
+    synchronous handler does.
   - **Order events**: Run the specific hook before preparing `on_order_event`. The specific hook can make
     the aggregate hook ineligible.
 - **Facade and lifecycle exclusion**: A Python facade method and a registry lifecycle call must hold the
@@ -1051,11 +1052,13 @@ the slot before it copies the event. Delivery then depends on the route:
   1. **Request callback**: For a terminal envelope, call the callback if the request state is still
      current. The driver keeps the callback until its delivery ends.
   1. **Groups**: While the request state is still current, deliver each completion group that became
-     ready: `on_data_response`, then its callback under the same check.
+     ready: `on_data_response`, then its callback under the same check. While held warmup bars await
+     a queued replay, queue this step behind the replay instead.
 
   A queued response finds its request by ID at delivery. If a reset clears the request and a later request
   or group reuses its ID before the drain, the response reaches the later one. In both delivery modes,
-  `request_join` and `request_group` deliver a group that is already complete before they return. A group
+  `request_join` and `request_group` deliver a group that is already complete before they return.
+  While held warmup bars await a queued replay, the group notifies after that replay instead. A group
   that a response hook creates waits until that response ends.
 - **Unsupported payloads**: If the driver of the destination backend cannot carry the payload type,
   admission logs an error and drops the event.
