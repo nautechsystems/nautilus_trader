@@ -13,8 +13,25 @@
 //  limitations under the License.
 // -------------------------------------------------------------------------------------------------
 
-use nautilus_common::messages::{DataEvent, ExecutionEvent, ExecutionReport, data::DataCommand};
+use std::{any::Any, cell::RefCell, rc::Rc};
+
+use nautilus_common::{
+    actor::{
+        self, Actor, CallbackDispatchError,
+        registry::{DetachedCallback, reserve_actor_detached},
+    },
+    messages::{
+        DataEvent, ExecutionEvent, ExecutionReport, data::DataCommand, execution::TradingCommand,
+    },
+    msgbus::{self, MessagingSwitchboard, ShareableMessageHandler},
+    runner::TradingCommandMessage,
+};
 use nautilus_core::UnixNanos;
+use nautilus_model::{
+    events::{OrderAcceptedBatch, order::spec::OrderAcceptedSpec},
+    identifiers::{ClientOrderId, TraderId},
+};
+use ustr::Ustr;
 
 pub(super) fn stub_data_event() -> DataEvent {
     use nautilus_model::instruments::{InstrumentAny, stubs::crypto_perpetual_ethusdt};
@@ -61,4 +78,98 @@ pub(super) fn stub_exec_event() -> ExecutionEvent {
         UnixNanos::default(),
         None,
     ))))
+}
+
+const TURN_ACTOR_ID: &str = "TURN-ACTOR";
+const TURN_FAILURE_TOPIC: &str = "turn.failure";
+
+#[derive(Debug)]
+pub(super) struct TurnActor;
+
+impl Actor for TurnActor {
+    fn id(&self) -> Ustr {
+        Ustr::from(TURN_ACTOR_ID)
+    }
+
+    fn handle(&mut self, _msg: &dyn Any) {}
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
+// Stands in for a queued author callback and records what it observes when delivered
+struct TurnCallback {
+    observe: Option<Box<dyn FnOnce() -> String>>,
+    trace: Rc<RefCell<Vec<String>>>,
+}
+
+impl DetachedCallback<TurnActor> for TurnCallback {
+    type Invocation = Box<dyn FnOnce() -> String>;
+
+    fn prepare(&mut self, _actor: &mut TurnActor, _current: bool) -> Option<Self::Invocation> {
+        self.observe.take()
+    }
+
+    fn invoke(&mut self, observe: Self::Invocation, _is_current: impl Fn() -> bool) {
+        self.trace.borrow_mut().push(observe());
+    }
+}
+
+pub(super) fn queue_turn_callback(
+    trace: &Rc<RefCell<Vec<String>>>,
+    observe: impl FnOnce() -> String + 'static,
+) {
+    reserve_actor_detached::<TurnActor, TurnCallback>(Ustr::from(TURN_ACTOR_ID), 0)
+        .expect("callback admission")
+        .commit(TurnCallback {
+            observe: Some(Box::new(observe)),
+            trace: trace.clone(),
+        });
+}
+
+// Latches a callback dispatch failure from inside a subscriber
+pub(super) fn latch_publication_failure() {
+    msgbus::subscribe_any(
+        TURN_FAILURE_TOPIC.into(),
+        ShareableMessageHandler::from_any(|_: &dyn Any| panic!("simulated subscriber failure")),
+        None,
+    );
+    let result = std::panic::catch_unwind(|| msgbus::publish_any(TURN_FAILURE_TOPIC.into(), &0));
+
+    assert!(result.is_err());
+    assert_eq!(
+        actor::callback_failure(),
+        Some(CallbackDispatchError::PublicationUnwound)
+    );
+}
+
+pub(super) fn stub_trading_command_message() -> TradingCommandMessage {
+    use nautilus_common::messages::execution::query::QueryAccount;
+    use nautilus_core::{UUID4, UnixNanos};
+    use nautilus_model::identifiers::AccountId;
+
+    TradingCommandMessage::new(
+        MessagingSwitchboard::exec_engine_execute(),
+        TradingCommand::QueryAccount(QueryAccount::new(
+            TraderId::from("TESTER-001"),
+            None,
+            AccountId::from("TEST-001"),
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+            None, // correlation_id
+        )),
+    )
+}
+
+pub(super) fn stub_accepted_batch_event() -> ExecutionEvent {
+    ExecutionEvent::OrderAcceptedBatch(OrderAcceptedBatch::new(vec![
+        OrderAcceptedSpec::builder()
+            .client_order_id(ClientOrderId::from("O-017"))
+            .build(),
+        OrderAcceptedSpec::builder()
+            .client_order_id(ClientOrderId::from("O-023"))
+            .build(),
+    ]))
 }

@@ -1079,19 +1079,61 @@ mod tests {
 
     use futures_util::FutureExt;
     use nautilus_common::{
-        clients::ExecutionReportTask, messages::execution::GeneratePositionStatusReports,
+        clients::ExecutionReportTask,
+        messages::execution::{
+            GenerateOrderStatusReports, GeneratePositionStatusReports, TradingCommand,
+        },
+        msgbus::{self, MessagingSwitchboard, TypedHandler, TypedIntoHandler},
     };
     use nautilus_core::{Params, UnixNanos};
+    use nautilus_execution::{
+        engine::{ExecutionEngine, stubs::StubExecutionClient},
+        reconciliation::{RECONCILIATION_ORDER_TAG, create_inferred_fill_for_qty},
+    };
     use nautilus_model::{
         accounts::AccountAny,
-        enums::{LiquiditySide, OmsType, OrderSide, PositionSide},
-        identifiers::{AccountId, InstrumentId, TradeId, Venue, VenueOrderId},
-        types::{AccountBalance, MarginBalance, Money, Price, Quantity},
+        enums::{
+            LiquiditySide, OmsType, OrderSide, OrderStatus, OrderType, PositionSide, TimeInForce,
+        },
+        events::{
+            OrderEventAny,
+            order::{OrderEventType, spec::OrderUpdatedSpec},
+        },
+        identifiers::{
+            AccountId, InstrumentId, PositionId, StrategyId, TradeId, Venue, VenueOrderId,
+        },
+        instruments::{
+            Instrument, InstrumentAny,
+            stubs::{crypto_perpetual_ethusdt, currency_pair_btcusdt},
+        },
+        orders::{
+            Order, OrderTestBuilder,
+            stubs::{OrderFilledTestBuilder, TestOrderEventStubs},
+        },
+        position::PositionReplayEvent,
+        reports::ExecutionMassStatus,
+        types::{AccountBalance, Currency, MarginBalance, Money, Price, Quantity},
     };
     use proptest::prelude::*;
     use rstest::{fixture, rstest};
+    use rust_decimal::Decimal;
+    use rust_decimal_macros::dec;
+    use ustr::Ustr;
 
-    use super::*;
+    use super::{
+        super::{
+            LiveNodeConfig,
+            tests::{
+                advance_clock, insert_accepted_limit_order_in_node, position_fill_test_fixture,
+                position_fill_test_fixture_with_threshold, venue_evidence_node_with_config,
+            },
+        },
+        *,
+    };
+    use crate::{
+        config::LiveExecutionEngineConfig,
+        execution::{manager::ReportClientCoverage, submission::SubmissionRecoveryPolicy},
+    };
 
     #[rstest]
     #[case::start(1_000, Some(1_000), Some(2_000), true)]
@@ -1654,5 +1696,2283 @@ mod tests {
             self.state.commands.borrow_mut().push(cmd);
             self.collection(vec![position_trade()]).await
         }
+    }
+
+    #[derive(Debug)]
+    enum FillReportClientOutcome {
+        Reports(Vec<FillReport>),
+        Failure,
+    }
+
+    #[derive(Debug)]
+    struct FillReportClient {
+        client_id: ClientId,
+        account_id: AccountId,
+        venue: Venue,
+        outcome: FillReportClientOutcome,
+        commands: Rc<RefCell<Vec<GenerateFillReports>>>,
+    }
+
+    #[async_trait::async_trait(?Send)]
+    impl ExecutionClient for FillReportClient {
+        fn is_connected(&self) -> bool {
+            true
+        }
+
+        fn client_id(&self) -> ClientId {
+            self.client_id
+        }
+
+        fn account_id(&self) -> AccountId {
+            self.account_id
+        }
+
+        fn venue(&self) -> Venue {
+            self.venue
+        }
+
+        fn oms_type(&self) -> OmsType {
+            OmsType::Netting
+        }
+
+        fn get_account(&self) -> Option<AccountAny> {
+            None
+        }
+
+        fn generate_account_state(
+            &self,
+            _balances: Vec<AccountBalance>,
+            _margins: Vec<MarginBalance>,
+            _reported: bool,
+            _ts_event: UnixNanos,
+            _info: Option<Params>,
+        ) -> anyhow::Result<()> {
+            Ok(())
+        }
+
+        fn start(&mut self) -> anyhow::Result<()> {
+            Ok(())
+        }
+
+        fn stop(&mut self) -> anyhow::Result<()> {
+            Ok(())
+        }
+
+        async fn generate_order_status_reports(
+            &self,
+            _cmd: &GenerateOrderStatusReports,
+        ) -> anyhow::Result<Vec<OrderStatusReport>> {
+            match self.outcome {
+                FillReportClientOutcome::Failure => anyhow::bail!("order reports unavailable"),
+                FillReportClientOutcome::Reports(_) => Ok(Vec::new()),
+            }
+        }
+
+        async fn generate_position_status_reports(
+            &self,
+            _cmd: &GeneratePositionStatusReports,
+        ) -> anyhow::Result<Vec<PositionStatusReport>> {
+            match self.outcome {
+                FillReportClientOutcome::Failure => anyhow::bail!("position reports unavailable"),
+                FillReportClientOutcome::Reports(_) => Ok(Vec::new()),
+            }
+        }
+
+        async fn generate_fill_reports(
+            &self,
+            cmd: GenerateFillReports,
+        ) -> anyhow::Result<Vec<FillReport>> {
+            self.commands.borrow_mut().push(cmd);
+
+            match &self.outcome {
+                FillReportClientOutcome::Reports(reports) => Ok(reports.clone()),
+                FillReportClientOutcome::Failure => anyhow::bail!("fill reports unavailable"),
+            }
+        }
+    }
+
+    #[cfg_attr(
+        not(all(feature = "simulation", madsim)),
+        tokio::test(start_paused = true)
+    )]
+    #[cfg_attr(all(feature = "simulation", madsim), madsim::test)]
+    async fn test_reconciliation_check_due_uses_monotonic_elapsed_time() {
+        let last = dst::time::Instant::now();
+        let interval = Duration::from_millis(100);
+
+        assert!(!reconciliation_check_due(last, last, Duration::ZERO));
+        assert!(!reconciliation_check_due(last, last, interval));
+
+        advance_clock(Duration::from_millis(99)).await;
+        let before_interval = dst::time::Instant::now();
+        assert!(!reconciliation_check_due(before_interval, last, interval));
+
+        advance_clock(Duration::from_millis(1)).await;
+        let at_interval = dst::time::Instant::now();
+        assert!(reconciliation_check_due(at_interval, last, interval));
+
+        assert!(!reconciliation_check_due(last, at_interval, interval));
+    }
+
+    #[cfg_attr(
+        not(all(feature = "simulation", madsim)),
+        tokio::test(start_paused = true)
+    )]
+    #[cfg_attr(all(feature = "simulation", madsim), madsim::test)]
+    async fn test_run_reconciliation_checks_does_not_publish_open_order_queries() {
+        let config = LiveNodeConfig {
+            exec_engine: LiveExecutionEngineConfig {
+                reconciliation: true,
+                open_check_interval_secs: Some(1.0),
+                position_check_interval_secs: Some(1.0),
+                max_single_order_queries_per_cycle: 5,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let mut node =
+            LiveNode::build("ReconciliationFallbackNode".to_string(), Some(config)).unwrap();
+        let client_id = ClientId::from("TEST-QUERY");
+        let account_id = AccountId::from("TEST-QUERY-001");
+
+        let trading_commands = Rc::new(RefCell::new(Vec::new()));
+        msgbus::register_trading_command_endpoint(
+            MessagingSwitchboard::exec_engine_execute(),
+            TypedIntoHandler::from({
+                let trading_commands = trading_commands.clone();
+                move |command: TradingCommand| {
+                    trading_commands.borrow_mut().push(command);
+                }
+            }),
+        );
+
+        let venue_order_id = VenueOrderId::from("V-NODE-QUERY-001");
+        let instrument = crypto_perpetual_ethusdt();
+        let instrument_id = instrument.id();
+        let client_order_id = ClientOrderId::from("O-NODE-QUERY-001");
+
+        node.kernel
+            .cache
+            .borrow_mut()
+            .add_instrument(InstrumentAny::CryptoPerpetual(instrument))
+            .unwrap();
+        insert_accepted_limit_order_in_node(
+            &node,
+            account_id,
+            client_id,
+            instrument_id,
+            client_order_id,
+            venue_order_id,
+        );
+
+        let last = dst::time::Instant::now();
+        advance_clock(Duration::from_nanos(1)).await;
+        let now = dst::time::Instant::now();
+        let mut last_inflight_check = last;
+        let mut last_open_check = last;
+        let mut last_position_check = last;
+        let mut order_report_task = None;
+        let mut position_report_task = None;
+
+        node.run_reconciliation_checks(
+            now,
+            ReconciliationCheckIntervals {
+                inflight: Duration::ZERO,
+                open: Duration::from_nanos(1),
+                position: Duration::ZERO,
+            },
+            &mut ReconciliationCheckState {
+                last_inflight_check: &mut last_inflight_check,
+                last_open_check: &mut last_open_check,
+                last_position_check: &mut last_position_check,
+                order_report_task: &mut order_report_task,
+                position_report_task: &mut position_report_task,
+            },
+        );
+
+        let commands = trading_commands.borrow();
+
+        assert!(commands.is_empty());
+        assert!(order_report_task.is_none());
+        assert!(position_report_task.is_none());
+
+        ExecutionEngine::register_msgbus_handlers(&node.kernel.exec_engine);
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn test_recurring_report_failure_preserves_client_coverage(
+        #[values(false, true)] positions: bool,
+        #[values(false, true)] failure_first: bool,
+    ) {
+        let mut node = LiveNode::build("ReportFailureNode".to_string(), None).unwrap();
+        let failed_id = ClientId::from("FAILED");
+        let healthy_id = ClientId::from("HEALTHY");
+
+        for (client_id, outcome) in [
+            (failed_id, FillReportClientOutcome::Failure),
+            (healthy_id, FillReportClientOutcome::Reports(Vec::new())),
+        ] {
+            node.exec_clients
+                .push(LiveExecutionClient::new(Box::new(FillReportClient {
+                    client_id,
+                    account_id: AccountId::from("TEST-001"),
+                    venue: Venue::from("BINANCE"),
+                    outcome,
+                    commands: Rc::new(RefCell::new(Vec::new())),
+                })));
+        }
+
+        if !failure_first {
+            node.exec_clients.reverse();
+        }
+
+        let last = dst::time::Instant::now();
+        let now = last + Duration::from_secs(1);
+        let mut last_inflight = last;
+        let mut last_open = last;
+        let mut last_position = last;
+        let mut order_report_task = None;
+        let mut position_task = None;
+
+        node.run_reconciliation_checks(
+            now,
+            ReconciliationCheckIntervals {
+                inflight: Duration::ZERO,
+                open: if positions {
+                    Duration::ZERO
+                } else {
+                    Duration::from_secs(1)
+                },
+                position: if positions {
+                    Duration::from_secs(1)
+                } else {
+                    Duration::ZERO
+                },
+            },
+            &mut ReconciliationCheckState {
+                last_inflight_check: &mut last_inflight,
+                last_open_check: &mut last_open,
+                last_position_check: &mut last_position,
+                order_report_task: &mut order_report_task,
+                position_report_task: &mut position_task,
+            },
+        );
+
+        let (queried_clients, failed_clients) = if positions {
+            let ReportTaskOutcome::Completed(PositionReportTaskResult::Positions(result)) =
+                position_task.unwrap().future.await
+            else {
+                panic!("position collection should complete despite one client failure");
+            };
+
+            let result = result.finish();
+            assert!(result.reports.is_empty());
+            assert!(order_report_task.is_none());
+            (result.queried_clients, result.failed_clients)
+        } else {
+            let Some(OrderReportTask::Open(future)) = order_report_task else {
+                panic!("expected an open-order task");
+            };
+
+            let ReportTaskOutcome::Completed(result) = future.await else {
+                panic!("order collection should complete despite one client failure");
+            };
+
+            let result = result.finish();
+
+            assert!(result.reports.is_empty());
+            assert!(position_task.is_none());
+            (result.queried_clients, result.failed_clients)
+        };
+
+        assert_eq!(queried_clients, IndexSet::from([failed_id, healthy_id]));
+        assert_eq!(failed_clients, IndexSet::from([failed_id]));
+    }
+
+    #[rstest]
+    #[case::inflight(true, false)]
+    #[case::open(false, false)]
+    #[case::positions(false, true)]
+    #[tokio::test]
+    async fn test_reconciliation_shutdown_preserves_pending_checks(
+        #[case] inflight: bool,
+        #[case] positions: bool,
+    ) {
+        let mut node = LiveNode::build("ShutdownChecksNode".to_string(), None).unwrap();
+        node.handle.set_shutting_down();
+        let last = dst::time::Instant::now();
+        let now = last + Duration::from_secs(1);
+        let mut last_inflight = last;
+        let mut last_open = last;
+        let mut last_position = last;
+        let mut order_report_task = None;
+        let mut position_task = None;
+
+        node.run_reconciliation_checks(
+            now,
+            ReconciliationCheckIntervals {
+                inflight: if inflight {
+                    Duration::from_secs(1)
+                } else {
+                    Duration::ZERO
+                },
+                open: if !inflight && !positions {
+                    Duration::from_secs(1)
+                } else {
+                    Duration::ZERO
+                },
+                position: if positions {
+                    Duration::from_secs(1)
+                } else {
+                    Duration::ZERO
+                },
+            },
+            &mut ReconciliationCheckState {
+                last_inflight_check: &mut last_inflight,
+                last_open_check: &mut last_open,
+                last_position_check: &mut last_position,
+                order_report_task: &mut order_report_task,
+                position_report_task: &mut position_task,
+            },
+        );
+
+        assert_eq!(
+            (last_inflight, last_open, last_position),
+            (last, last, last)
+        );
+        assert!(order_report_task.is_none());
+        assert!(position_task.is_none());
+    }
+
+    #[rstest]
+    #[cfg_attr(
+        not(all(feature = "simulation", madsim)),
+        tokio::test(start_paused = true)
+    )]
+    #[cfg_attr(all(feature = "simulation", madsim), madsim::test)]
+    async fn test_reconciliation_defers_inflight_timeout_until_execution_prefix_dispatches() {
+        let config = LiveExecutionEngineConfig {
+            inflight_check_threshold_ms: 0,
+            inflight_check_retries: 1,
+            submission_recovery_policy: SubmissionRecoveryPolicy::ResolveLocally,
+            ..Default::default()
+        };
+
+        let (mut node, order, _) = venue_evidence_node_with_config(config, OrderType::Limit, true);
+        let id = order.client_order_id();
+        let last = dst::time::Instant::now();
+        let mut last_inflight = last;
+        let mut last_open = last;
+        let mut last_position = last;
+
+        let result = OrderReportResult::Targeted {
+            planned_client_order_ids: Vec::new(),
+            results: Vec::new(),
+        };
+
+        let mut order_report_task = Some(OrderReportTask::Pending {
+            result,
+            exec_events_remaining: 1,
+        });
+
+        let mut position_report_task = None;
+        advance_clock(Duration::from_millis(1)).await;
+
+        node.run_reconciliation_checks(
+            dst::time::Instant::now(),
+            ReconciliationCheckIntervals {
+                inflight: Duration::from_millis(1),
+                open: Duration::ZERO,
+                position: Duration::ZERO,
+            },
+            &mut ReconciliationCheckState {
+                last_inflight_check: &mut last_inflight,
+                last_open_check: &mut last_open,
+                last_position_check: &mut last_position,
+                order_report_task: &mut order_report_task,
+                position_report_task: &mut position_report_task,
+            },
+        );
+
+        let acceptance = TestOrderEventStubs::accepted(
+            &order,
+            AccountId::from("TEST-001"),
+            VenueOrderId::from("V-VENUE-EVIDENCE"),
+        );
+        node.process_exec_event(ExecutionEvent::Order(acceptance));
+
+        let order = node.kernel.cache.borrow().order_owned(&id).unwrap();
+        let events = order
+            .events()
+            .into_iter()
+            .map(OrderEventAny::event_type)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            events,
+            [
+                OrderEventType::Initialized,
+                OrderEventType::Submitted,
+                OrderEventType::Accepted,
+            ],
+        );
+    }
+
+    async fn collect_position_fills(
+        query: PositionFillReportQuery,
+        outcome: FillReportClientOutcome,
+    ) -> IndexMap<InstrumentAccountKey, Vec<FillReport>> {
+        let commands = Rc::new(RefCell::new(Vec::new()));
+
+        let client = LiveExecutionClient::new(Box::new(FillReportClient {
+            client_id: query.client_id,
+            account_id: query.key.1,
+            venue: query.key.0.venue,
+            outcome,
+            commands: commands.clone(),
+        }));
+
+        let command = query.command.clone();
+        let result = request_position_fill_reports(vec![client], vec![query])
+            .await
+            .finish();
+
+        assert_eq!(*commands.borrow(), [command]);
+        result
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn test_request_position_fill_reports_keeps_failed_query_unsuccessful(
+        position_fill_report_and_query: (FillReport, PositionFillReportQuery),
+    ) {
+        let (_, query) = position_fill_report_and_query;
+        let result = collect_position_fills(query, FillReportClientOutcome::Failure).await;
+        assert!(result.is_empty());
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn test_request_position_fill_reports_accepts_scoped_response(
+        position_fill_report_and_query: (FillReport, PositionFillReportQuery),
+    ) {
+        let (mut report_b, query) = position_fill_report_and_query;
+        let key = query.key;
+        report_b.trade_id = TradeId::from("T-POSITION-FILLS-B");
+        let mut report_a = report_b.clone();
+        report_a.trade_id = TradeId::from("T-POSITION-FILLS-A");
+        let mut report_c = report_b.clone();
+        report_c.trade_id = TradeId::from("T-POSITION-FILLS-C");
+        report_c.ts_event = UnixNanos::from(1_250);
+
+        let outcome = FillReportClientOutcome::Reports(vec![
+            report_b.clone(),
+            report_c.clone(),
+            report_a.clone(),
+        ]);
+        let result = collect_position_fills(query, outcome).await;
+
+        assert_eq!(
+            result,
+            IndexMap::from([(key, vec![report_c, report_a, report_b])])
+        );
+    }
+
+    #[rstest]
+    #[case::account("OTHER-001", "ETHUSDT-PERP.BINANCE", "1.0")]
+    #[case::instrument("POSITION-FILLS-001", "BTCUSDT-PERP.BINANCE", "1.0")]
+    #[case::zero_quantity("POSITION-FILLS-001", "ETHUSDT-PERP.BINANCE", "0.0")]
+    #[tokio::test]
+    async fn test_request_position_fill_reports_rejects_out_of_scope_response(
+        #[case] report_account: &str,
+        #[case] report_instrument: &str,
+        #[case] quantity: &str,
+        position_fill_report_and_query: (FillReport, PositionFillReportQuery),
+    ) {
+        let (mut report, query) = position_fill_report_and_query;
+        report.account_id = AccountId::from(report_account);
+        report.instrument_id = InstrumentId::from(report_instrument);
+        report.last_qty = Quantity::from(quantity);
+        let result =
+            collect_position_fills(query, FillReportClientOutcome::Reports(vec![report])).await;
+        assert!(result.is_empty());
+    }
+
+    #[rstest]
+    #[case(999)]
+    #[case(2_001)]
+    #[tokio::test]
+    async fn test_request_position_fill_reports_filters_time_window_superset(
+        #[case] ts_event: u64,
+        position_fill_report_and_query: (FillReport, PositionFillReportQuery),
+    ) {
+        let (mut report, query) = position_fill_report_and_query;
+        let key = query.key;
+        report.ts_event = UnixNanos::from(ts_event);
+        let result =
+            collect_position_fills(query, FillReportClientOutcome::Reports(vec![report])).await;
+        assert_eq!(result, IndexMap::from([(key, Vec::new())]));
+    }
+
+    #[rstest]
+    #[case::query_error(false)]
+    #[case::missing_client(true)]
+    #[tokio::test]
+    async fn test_position_fill_collection_discards_partial_failure(
+        #[case] missing_client: bool,
+        #[values(false, true)] failure_first: bool,
+        position_fill_report_and_query: (FillReport, PositionFillReportQuery),
+    ) {
+        let (report, query) = position_fill_report_and_query;
+        let failed_client_id = ClientId::from("FAILED-FILLS");
+        let healthy_key = (report.instrument_id, AccountId::from("HEALTHY-001"));
+        let mut healthy_report = report.clone();
+        healthy_report.account_id = healthy_key.1;
+        let healthy_client_id = ClientId::from("HEALTHY-FILLS");
+        let empty_key = (report.instrument_id, AccountId::from("EMPTY-001"));
+        let empty_client_id = ClientId::from("EMPTY-FILLS");
+        let mut clients = vec![
+            LiveExecutionClient::new(Box::new(FillReportClient {
+                client_id: query.client_id,
+                account_id: query.key.1,
+                venue: query.key.0.venue,
+                outcome: FillReportClientOutcome::Reports(vec![report]),
+                commands: Rc::new(RefCell::new(Vec::new())),
+            })),
+            LiveExecutionClient::new(Box::new(FillReportClient {
+                client_id: healthy_client_id,
+                account_id: healthy_key.1,
+                venue: healthy_key.0.venue,
+                outcome: FillReportClientOutcome::Reports(vec![healthy_report.clone()]),
+                commands: Rc::new(RefCell::new(Vec::new())),
+            })),
+            LiveExecutionClient::new(Box::new(FillReportClient {
+                client_id: empty_client_id,
+                account_id: empty_key.1,
+                venue: empty_key.0.venue,
+                outcome: FillReportClientOutcome::Reports(Vec::new()),
+                commands: Rc::new(RefCell::new(Vec::new())),
+            })),
+        ];
+
+        if !missing_client {
+            clients.push(LiveExecutionClient::new(Box::new(FillReportClient {
+                client_id: failed_client_id,
+                account_id: query.key.1,
+                venue: query.key.0.venue,
+                outcome: FillReportClientOutcome::Failure,
+                commands: Rc::new(RefCell::new(Vec::new())),
+            })));
+        }
+
+        let failed_query = PositionFillReportQuery {
+            client_id: failed_client_id,
+            key: query.key,
+            command: query.command.clone(),
+        };
+
+        let healthy_query = PositionFillReportQuery {
+            key: healthy_key,
+            client_id: healthy_client_id,
+            command: query.command.clone(),
+        };
+
+        let empty_query = PositionFillReportQuery {
+            key: empty_key,
+            client_id: empty_client_id,
+            command: query.command.clone(),
+        };
+
+        let mut queries = vec![query, failed_query];
+        if failure_first {
+            queries.reverse();
+        }
+
+        queries.insert(0, empty_query);
+        queries.push(healthy_query);
+
+        let result = request_position_fill_reports(clients, queries)
+            .await
+            .finish();
+
+        assert_eq!(
+            result.keys().copied().collect::<Vec<_>>(),
+            vec![empty_key, healthy_key]
+        );
+        assert_eq!(
+            result,
+            IndexMap::from([(empty_key, Vec::new()), (healthy_key, vec![healthy_report])])
+        );
+    }
+
+    #[rstest]
+    #[case::same_economics("metadata", true)]
+    #[case::venue_order("venue_order", false)]
+    #[case::side("side", false)]
+    #[case::quantity("quantity", false)]
+    #[case::price("price", false)]
+    #[case::commission("commission", false)]
+    #[case::liquidity("liquidity", false)]
+    #[case::average("average", false)]
+    #[case::event_time("event_time", false)]
+    #[case::client_order("client_order", false)]
+    #[case::position("position", false)]
+    #[tokio::test]
+    async fn test_position_fill_collection_validates_duplicate_economics(
+        #[case] changed: &str,
+        #[case] accepted: bool,
+        position_fill_report_and_query: (FillReport, PositionFillReportQuery),
+    ) {
+        let (report, query) = position_fill_report_and_query;
+        let mut duplicate = report.clone();
+
+        match changed {
+            "metadata" => {
+                duplicate.report_id = UUID4::new();
+                duplicate.ts_init = UnixNanos::from(3_000);
+            }
+            "venue_order" => duplicate.venue_order_id = VenueOrderId::from("OTHER-ORDER"),
+            "side" => duplicate.order_side = OrderSide::Sell,
+            "quantity" => duplicate.last_qty = Quantity::from("2.0"),
+            "price" => duplicate.last_px = Price::from("101.0"),
+            "commission" => duplicate.commission = Money::from("0.25 USDT"),
+            "liquidity" => duplicate.liquidity_side = LiquiditySide::Maker,
+            "average" => duplicate.avg_px = Some(dec!(100.5)),
+            "event_time" => duplicate.ts_event = UnixNanos::from(1_501),
+            "client_order" => duplicate.client_order_id = None,
+            "position" => duplicate.venue_position_id = Some(PositionId::from("OTHER-POSITION")),
+            _ => unreachable!(),
+        }
+
+        let key = query.key;
+
+        let outcome = FillReportClientOutcome::Reports(vec![report.clone(), duplicate]);
+        let result = collect_position_fills(query, outcome).await;
+
+        if accepted {
+            assert_eq!(result, IndexMap::from([(key, vec![report])]));
+        } else {
+            assert!(result.is_empty());
+        }
+    }
+
+    #[fixture]
+    fn position_fill_report_and_query() -> (FillReport, PositionFillReportQuery) {
+        let account_id = AccountId::from("POSITION-FILLS-001");
+        let instrument_id = crypto_perpetual_ethusdt().id();
+
+        let report = FillReport::new(
+            account_id,
+            instrument_id,
+            VenueOrderId::from("V-POSITION-FILLS"),
+            TradeId::from("T-POSITION-FILLS"),
+            OrderSide::Buy,
+            Quantity::from("1.0"),
+            Price::from("100.0"),
+            Money::from("0.10 USDT"),
+            LiquiditySide::Taker,
+            Some(ClientOrderId::from("O-POSITION-FILLS")),
+            None,
+            UnixNanos::from(1_500),
+            UnixNanos::from(2_000),
+            None,
+        );
+
+        let query = PositionFillReportQuery {
+            key: (instrument_id, account_id),
+            client_id: ClientId::from("POSITION-FILLS"),
+            command: GenerateFillReports::new(
+                UUID4::new(),
+                UnixNanos::from(2_000),
+                Some(instrument_id),
+                None,
+                Some(UnixNanos::from(1_000)),
+                Some(UnixNanos::from(2_000)),
+                None,
+                None,
+            ),
+        };
+
+        (report, query)
+    }
+
+    #[rstest]
+    #[case::failed_query(false)]
+    #[case::local_activity(true)]
+    fn test_position_fallback_preserves_deferred_venue_only_retries(#[case] local_activity: bool) {
+        let (mut node, report, _) =
+            position_fill_test_fixture("PositionRetryRetentionNode", Quantity::from("1.0"));
+        let active_key = (report.instrument_id, report.account_id);
+        let deferred_key = (report.instrument_id, AccountId::from("SECOND-001"));
+        let deferred_reports = vec![
+            PositionStatusReport::new(
+                deferred_key.1,
+                deferred_key.0,
+                PositionSide::Long,
+                Quantity::from("2.0"),
+                UnixNanos::from(1_000),
+                UnixNanos::from(1_000),
+                None,
+                None,
+                Some(dec!(100.0)),
+            ),
+            PositionStatusReport::new(
+                deferred_key.1,
+                deferred_key.0,
+                PositionSide::Short,
+                Quantity::from("1.0"),
+                UnixNanos::from(1_000),
+                UnixNanos::from(1_000),
+                None,
+                None,
+                Some(dec!(100.0)),
+            ),
+        ];
+        let mut check = node
+            .exec_manager
+            .prepare_position_report_check(UUID4::new(), &[]);
+        check.client_coverage.clear();
+        let events = node.exec_manager.reconcile_position_reports(
+            &check,
+            deferred_reports.clone(),
+            &IndexSet::new(),
+            &IndexSet::new(),
+        );
+        assert!(events.is_empty());
+        assert_eq!(
+            node.exec_manager.position_recon_retry_count(&deferred_key),
+            1
+        );
+
+        let mut position_result = position_report_result(&node, report);
+        position_result.reports.extend(deferred_reports);
+        position_result.check.client_coverage.insert(
+            deferred_key,
+            ReportClientCoverage::Resolved(IndexSet::from([ClientId::from("SECOND")])),
+        );
+        position_result
+            .check
+            .activity_revisions
+            .insert(deferred_key, 0);
+        position_result
+            .queried_clients
+            .insert(ClientId::from("SECOND"));
+        let mut reports = IndexMap::from([(active_key, Vec::new())]);
+        if local_activity {
+            reports.insert(deferred_key, Vec::new());
+            node.exec_manager
+                .record_position_activity(deferred_key.0, deferred_key.1);
+        }
+
+        node.handle_position_fill_report_result(PositionFillReportResult {
+            position_result,
+            reports,
+        });
+
+        assert_eq!(
+            node.exec_manager.position_recon_retry_count(&deferred_key),
+            1
+        );
+
+        {
+            let cache = node.kernel.cache.borrow();
+            let positions =
+                cache.positions_open(None, Some(&active_key.0), None, Some(&active_key.1), None);
+            assert_eq!(
+                positions
+                    .iter()
+                    .map(|position| position.quantity)
+                    .collect::<Vec<_>>(),
+                vec![Quantity::from("1.0"), Quantity::from("1.0")],
+            );
+            assert_eq!(
+                cache
+                    .positions_open(
+                        None,
+                        Some(&deferred_key.0),
+                        None,
+                        Some(&deferred_key.1),
+                        None,
+                    )
+                    .len(),
+                0
+            );
+        }
+
+        let mut fresh_check = node
+            .exec_manager
+            .prepare_position_report_check(UUID4::new(), &[]);
+        node.exec_manager.plan_position_fill_reports(
+            &mut fresh_check,
+            &[],
+            &IndexSet::new(),
+            &IndexSet::new(),
+            &[],
+        );
+
+        assert_eq!(
+            node.exec_manager.position_recon_retry_count(&deferred_key),
+            0
+        );
+    }
+
+    #[rstest]
+    fn test_position_fill_report_result_applies_authoritative_fill_without_synthetic_order() {
+        let (mut node, venue_report, fill_report) =
+            position_fill_test_fixture("AuthoritativePositionFillNode", Quantity::from("1.0"));
+        let key = (venue_report.instrument_id, venue_report.account_id);
+        let revision = node.exec_manager.position_activity_revision(&key);
+        let position_result = position_report_result(&node, venue_report);
+
+        node.handle_position_fill_report_result(PositionFillReportResult {
+            position_result,
+            reports: IndexMap::from([(key, vec![fill_report.clone()])]),
+        });
+
+        let cache = node.kernel.cache.borrow();
+        let positions = cache.positions_open(None, Some(&key.0), None, Some(&key.1), None);
+        assert_eq!(
+            positions
+                .iter()
+                .map(|position| position.quantity)
+                .sum::<Quantity>(),
+            Quantity::from("2.0")
+        );
+        assert_eq!(
+            cache.orders_total_count(None, Some(&key.0), None, Some(&key.1), None),
+            1
+        );
+        drop(positions);
+        drop(cache);
+        assert!(
+            node.exec_manager
+                .position_contains_fill_report(&fill_report)
+        );
+        assert_eq!(
+            node.exec_manager.position_activity_revision(&key),
+            revision + 1
+        );
+    }
+
+    #[rstest]
+    #[case::cached(false)]
+    #[case::purged(true)]
+    fn test_position_fill_report_placeholder_duplicate_does_not_block_next_fill(
+        #[case] purged: bool,
+    ) {
+        let (mut node, venue_report, first) =
+            position_fill_test_fixture("PositionPlaceholderNode", Quantity::from("0.5"));
+        let key = (first.instrument_id, first.account_id);
+        let mut halfway = venue_report.clone();
+        halfway.quantity = Quantity::from("1.5");
+        halfway.signed_decimal_qty = dec!(1.5);
+        let halfway_qty =
+            position_quantity_after_check(&mut node, &halfway, std::slice::from_ref(&first));
+        assert_eq!(halfway_qty, Quantity::from("1.5"));
+
+        if purged {
+            node.exec_manager.mark_fill_processed(
+                first.account_id,
+                first.instrument_id,
+                first.trade_id,
+            );
+            let client_order_id = first.client_order_id.unwrap();
+            let order = node
+                .kernel
+                .cache
+                .borrow()
+                .order_owned(&client_order_id)
+                .unwrap();
+            let canceled =
+                TestOrderEventStubs::canceled(&order, first.account_id, Some(first.venue_order_id));
+            node.process_reconciliation_events(&[canceled]);
+            let mut cache = node.kernel.cache.borrow_mut();
+            cache.purge_order(client_order_id, false).unwrap();
+            assert!(!cache.order_exists(&client_order_id));
+            assert_eq!(cache.client_order_id(&first.venue_order_id), None);
+            assert!(node.exec_manager.is_fill_recently_processed(
+                first.account_id,
+                first.instrument_id,
+                first.trade_id,
+            ));
+        }
+
+        let mut duplicate = first.clone();
+        duplicate.client_order_id = Some(ClientOrderId::from(first.venue_order_id.as_str()));
+        let mut second = first;
+        second.trade_id = TradeId::from("T-POSITION-AFTER-PLACEHOLDER");
+        second.ts_event = UnixNanos::from(1_001);
+        let revision = node.exec_manager.position_activity_revision(&key);
+        let quantity =
+            position_quantity_after_check(&mut node, &venue_report, &[duplicate, second.clone()]);
+
+        assert_eq!(quantity, Quantity::from("2.0"));
+        assert!(node.exec_manager.position_contains_fill_report(&second));
+        assert_eq!(
+            node.exec_manager.position_activity_revision(&key),
+            revision + 1
+        );
+    }
+
+    #[rstest]
+    fn test_position_fill_report_applies_historical_venue_fill_after_purge() {
+        let (mut node, venue_report, mut historical_fill) =
+            position_fill_test_fixture("PositionHistoricalFillNode", Quantity::from("0.5"));
+        let client_order_id = historical_fill.client_order_id.unwrap();
+        let historical_venue_order_id = historical_fill.venue_order_id;
+        let current_venue_order_id = VenueOrderId::from("V-POSITION-FILLS-REPLACED");
+        let key = (historical_fill.instrument_id, historical_fill.account_id);
+
+        let order = node
+            .kernel
+            .cache
+            .borrow()
+            .order_owned(&client_order_id)
+            .unwrap();
+        let updated = OrderUpdatedSpec::builder()
+            .trader_id(order.trader_id())
+            .strategy_id(order.strategy_id())
+            .instrument_id(order.instrument_id())
+            .client_order_id(client_order_id)
+            .quantity(order.quantity())
+            .venue_order_id(current_venue_order_id)
+            .account_id(historical_fill.account_id)
+            .build();
+        let canceled = TestOrderEventStubs::canceled(
+            &order,
+            historical_fill.account_id,
+            Some(current_venue_order_id),
+        );
+        node.process_reconciliation_events(&[OrderEventAny::Updated(updated), canceled]);
+
+        {
+            let mut cache = node.kernel.cache.borrow_mut();
+            assert_eq!(
+                cache.order(&client_order_id).unwrap().status(),
+                OrderStatus::Canceled
+            );
+            assert_eq!(
+                cache.client_order_id(&historical_venue_order_id),
+                Some(&client_order_id)
+            );
+            cache.purge_order(client_order_id, false).unwrap();
+            assert!(!cache.order_exists(&client_order_id));
+            assert_eq!(cache.client_order_id(&historical_venue_order_id), None);
+        }
+
+        historical_fill.client_order_id = None;
+        let mut current_fill = historical_fill.clone();
+        current_fill.venue_order_id = current_venue_order_id;
+        current_fill.trade_id = TradeId::from("T-POSITION-REPLACEMENT");
+        current_fill.ts_event = UnixNanos::from(1_001);
+        let revision = node.exec_manager.position_activity_revision(&key);
+        let quantity = position_quantity_after_check(
+            &mut node,
+            &venue_report,
+            &[historical_fill.clone(), current_fill.clone()],
+        );
+
+        assert_eq!(quantity, Quantity::from("2.0"));
+        assert!(
+            node.exec_manager
+                .position_contains_fill_report(&historical_fill)
+        );
+        assert!(
+            node.exec_manager
+                .position_contains_fill_report(&current_fill)
+        );
+        assert_eq!(
+            node.exec_manager.position_activity_revision(&key),
+            revision + 2
+        );
+        let cache = node.kernel.cache.borrow();
+        let order = cache.order(&client_order_id).unwrap();
+        assert_eq!(order.status(), OrderStatus::Canceled);
+        assert_eq!(order.venue_order_id(), Some(current_venue_order_id));
+        assert_eq!(order.filled_qty(), Quantity::from("2.0"));
+        assert_eq!(cache.orders_total_count(None, None, None, None, None), 1);
+    }
+
+    #[rstest]
+    fn test_position_fill_prefix_rechecks_history_after_dispatch_callback() {
+        let (mut node, venue_report, mut first) =
+            position_fill_test_fixture("PositionPrefixCallbackNode", Quantity::from("0.5"));
+        first.commission = Money::from("0.13 USDT");
+        let key = (first.instrument_id, first.account_id);
+        let client_order_id = first.client_order_id.unwrap();
+        let position_result = position_report_result(&node, venue_report.clone());
+        node.handle_position_fill_report_result(PositionFillReportResult {
+            position_result,
+            reports: IndexMap::from([(key, vec![first.clone()])]),
+        });
+
+        let mut second = first.clone();
+        second.trade_id = TradeId::from("T-PREFIX-SECOND");
+        second.last_qty = Quantity::from("0.75");
+        second.commission = Money::from("0.29 USDT");
+        let mut third = first.clone();
+        third.trade_id = TradeId::from("T-PREFIX-THIRD");
+        third.last_qty = Quantity::from("0.25");
+        third.commission = Money::from("0.07 USDT");
+        let revision = node.exec_manager.position_activity_revision(&key);
+        let received = Rc::new(RefCell::new(Vec::new()));
+        let cache = node.kernel.cache.clone();
+        let callback_received = received.clone();
+        let second_trade_id = second.trade_id;
+
+        let handler = TypedHandler::from(move |event: &OrderEventAny| {
+            let OrderEventAny::Filled(fill) = event else {
+                return;
+            };
+
+            callback_received.borrow_mut().push(fill.trade_id);
+
+            if fill.trade_id == second_trade_id {
+                let mut cache = cache.borrow_mut();
+                let position_id = *cache.position_id(&fill.client_order_id).unwrap();
+                let mut position = cache.position_mut(&position_id).unwrap();
+                position.replay_events.retain(|event| !matches!(event, PositionReplayEvent::Filled(fill) if fill.trade_id == second_trade_id));
+            }
+        });
+
+        let strategy_id = node
+            .kernel
+            .cache
+            .borrow()
+            .order(&client_order_id)
+            .unwrap()
+            .strategy_id();
+        let topic = nautilus_common::msgbus::switchboard::get_event_order_topic(strategy_id);
+        msgbus::subscribe_order_events(topic.into(), handler.clone(), None);
+        let position_result = position_report_result(&node, venue_report);
+        node.handle_position_fill_report_result(PositionFillReportResult {
+            position_result,
+            reports: IndexMap::from([(
+                key,
+                vec![first.clone(), first.clone(), second.clone(), third.clone()],
+            )]),
+        });
+
+        msgbus::unsubscribe_order_events(topic.into(), &handler);
+        let cache = node.kernel.cache.borrow();
+        let order = cache.order(&client_order_id).unwrap();
+        let position_id = cache.position_id(&client_order_id).unwrap();
+        let position = cache.position_ref(position_id).unwrap();
+
+        assert_eq!(*received.borrow(), vec![second.trade_id]);
+        assert_eq!(order.filled_qty(), Quantity::from("2.25"));
+        assert_eq!(order.events().len(), 6);
+        assert_eq!(
+            order.trade_ids(),
+            vec![
+                &TradeId::from("T-POSITION-INITIAL"),
+                &first.trade_id,
+                &second.trade_id
+            ]
+        );
+        assert_eq!(
+            order.commissions().values().copied().collect::<Vec<_>>(),
+            vec![Money::from("0.42 USDT")]
+        );
+        assert_eq!(position.quantity, Quantity::from("2.25"));
+        assert_eq!(position.commissions(), vec![Money::from("0.42 USDT")]);
+        assert_eq!(position.replay_events.len(), 2);
+        assert_eq!(
+            cache.orders_total_count(None, Some(&key.0), None, Some(&key.1), None),
+            1
+        );
+        assert_eq!(
+            node.exec_manager.position_activity_revision(&key),
+            revision + 1
+        );
+        assert!(node.exec_manager.position_contains_fill_report(&first));
+        assert!(!node.exec_manager.position_contains_fill_report(&second));
+        assert!(!node.exec_manager.position_contains_fill_report(&third));
+        assert!(
+            !node
+                .exec_manager
+                .is_fill_recently_processed(key.1, key.0, second.trade_id)
+        );
+        assert!(
+            !node
+                .exec_manager
+                .is_fill_recently_processed(key.1, key.0, third.trade_id)
+        );
+    }
+
+    #[rstest]
+    fn test_position_fill_report_match_ignores_adapter_timestamp_source() {
+        let (mut node, venue_report, fill_report) =
+            position_fill_test_fixture("PositionFillTimestampNode", Quantity::from("1.0"));
+        let key = (venue_report.instrument_id, venue_report.account_id);
+        let position_result = position_report_result(&node, venue_report);
+
+        node.handle_position_fill_report_result(PositionFillReportResult {
+            position_result,
+            reports: IndexMap::from([(key, vec![fill_report.clone()])]),
+        });
+
+        let mut rest_report = fill_report;
+        rest_report.ts_event = UnixNanos::from(2_000);
+
+        assert!(
+            node.exec_manager
+                .position_contains_fill_report(&rest_report)
+        );
+    }
+
+    #[rstest]
+    fn test_position_fill_report_result_falls_back_when_order_contains_inferred_fill() {
+        let (mut node, venue_report, fill_report) =
+            position_fill_test_fixture("InferredPositionFillNode", Quantity::from("1.0"));
+        let key = (venue_report.instrument_id, venue_report.account_id);
+        let client_order_id = fill_report.client_order_id.unwrap();
+        apply_inferred_position_fill(&mut node, &fill_report);
+
+        let venue_report = PositionStatusReport::new(
+            key.1,
+            key.0,
+            PositionSide::Long,
+            Quantity::from("3.0"),
+            venue_report.ts_last,
+            venue_report.ts_init,
+            None,
+            None,
+            venue_report.avg_px_open,
+        );
+
+        let mut later_fill_report = fill_report.clone();
+        later_fill_report.trade_id = TradeId::from("T-POSITION-AUTHORITATIVE-LATER");
+        later_fill_report.ts_event = UnixNanos::from(1_001);
+        let position_result = position_report_result(&node, venue_report);
+
+        node.handle_position_fill_report_result(PositionFillReportResult {
+            position_result,
+            reports: IndexMap::from([(key, vec![fill_report.clone(), later_fill_report.clone()])]),
+        });
+
+        let cache = node.kernel.cache.borrow();
+        let order = cache.order(&client_order_id).unwrap();
+        let positions = cache.positions_open(None, Some(&key.0), None, Some(&key.1), None);
+        assert_eq!(order.filled_qty(), Quantity::from("2.0"));
+        assert!(!order.trade_ids().contains(&&fill_report.trade_id));
+        assert!(!order.trade_ids().contains(&&later_fill_report.trade_id));
+        assert_eq!(
+            positions
+                .iter()
+                .map(|position| position.quantity)
+                .sum::<Quantity>(),
+            Quantity::from("3.0")
+        );
+        assert_eq!(
+            cache.orders_total_count(None, Some(&key.0), None, Some(&key.1), None),
+            2
+        );
+    }
+
+    fn pending_cancel_position_fixture() -> (LiveNode, FillReport) {
+        let (mut node, mut position, mut trade) =
+            position_fill_test_fixture("PendingCancelPositionPoll", Quantity::from("1.0"));
+        let instrument = InstrumentAny::CurrencyPair(currency_pair_btcusdt());
+        let id = ClientOrderId::from("O-PENDING");
+        trade.client_order_id = Some(id);
+        trade.venue_order_id = VenueOrderId::from("V-PENDING");
+        trade.instrument_id = instrument.id();
+        position.instrument_id = instrument.id();
+        node.kernel
+            .cache
+            .borrow_mut()
+            .add_instrument(instrument)
+            .unwrap();
+        let engine = node.kernel.exec_engine.clone();
+        engine
+            .borrow_mut()
+            .register_oms_type(StrategyId::external(), OmsType::Netting);
+        let client_id = ClientId::from("POSITION-FILLS");
+
+        let client = StubExecutionClient::new(
+            client_id,
+            trade.account_id,
+            trade.instrument_id.venue,
+            OmsType::Netting,
+            None,
+        );
+
+        engine
+            .borrow_mut()
+            .register_client(Box::new(LiveExecutionClient::new(Box::new(client))))
+            .unwrap();
+
+        let mut status = ExecutionMassStatus::new(
+            client_id,
+            trade.account_id,
+            trade.instrument_id.venue,
+            trade.ts_init,
+            None,
+        );
+
+        let report = OrderStatusReport::new(
+            trade.account_id,
+            trade.instrument_id,
+            Some(id),
+            trade.venue_order_id,
+            OrderSide::Buy.into(),
+            OrderType::Limit,
+            TimeInForce::Gtc,
+            OrderStatus::PendingCancel,
+            Quantity::from("10.0"),
+            trade.last_qty,
+            trade.ts_event,
+            trade.ts_event,
+            trade.ts_init,
+            None,
+        )
+        .with_price(trade.last_px)
+        .with_avg_px(dec!(100));
+        let mut other = report.clone();
+        other.client_order_id = Some(ClientOrderId::from("O-OTHER"));
+        other.venue_order_id = VenueOrderId::from("V-OTHER");
+        other.order_status = OrderStatus::Filled;
+        other.quantity = other.filled_qty;
+        let mut first = trade.clone();
+        first.client_order_id = other.client_order_id;
+        first.venue_order_id = other.venue_order_id;
+        first.trade_id = TradeId::from("T-OTHER");
+        status.add_order_reports(vec![report, other]);
+        status.add_fill_reports(vec![first]);
+        status.add_position_reports(vec![position]);
+        status.set_report_window(Some(UnixNanos::from(1)), false);
+        node.exec_manager
+            .reconcile_execution_mass_status(&status, &engine);
+        (node, trade)
+    }
+
+    #[rstest]
+    fn test_pending_cancel_streamed_fill_capture(#[values(false, true)] rejected: bool) {
+        use nautilus_common::msgbus::{BusTap, Endpoint, MStr, Topic};
+
+        #[derive(Default)]
+        struct Capture(RefCell<Vec<(bool, UUID4, Option<PositionId>)>>);
+
+        impl BusTap for Capture {
+            fn on_send(&self, endpoint: MStr<Endpoint>, message: &dyn std::any::Any) {
+                if endpoint == MessagingSwitchboard::exec_engine_process()
+                    && let Some(OrderEventAny::Filled(fill)) = message.downcast_ref()
+                {
+                    self.0
+                        .borrow_mut()
+                        .push((true, fill.event_id, fill.position_id));
+                }
+            }
+
+            fn on_publish(&self, _: MStr<Topic>, message: &dyn std::any::Any) {
+                if let Some(OrderEventAny::Filled(fill)) = message.downcast_ref() {
+                    self.0
+                        .borrow_mut()
+                        .push((false, fill.event_id, fill.position_id));
+                }
+            }
+        }
+
+        let (mut node, trade) = pending_cancel_position_fixture();
+        let cache = node.kernel.cache.borrow();
+        let order = cache.order_owned(&trade.client_order_id.unwrap()).unwrap();
+        let instrument = cache.instrument(&trade.instrument_id).unwrap();
+        let raw_id = PositionId::from("RAW");
+
+        let OrderEventAny::Filled(mut fill) = OrderFilledTestBuilder::new(&order, instrument)
+            .last_qty(trade.last_qty)
+            .last_px(trade.last_px)
+            .position_id(raw_id)
+            .ts_event(trade.ts_event)
+            .build()
+        else {
+            unreachable!()
+        };
+
+        drop(cache);
+        fill.reconciliation = true;
+        if rejected {
+            fill.last_qty = Quantity::zero(3);
+        }
+
+        let id = fill.event_id;
+        let capture = Rc::new(Capture::default());
+        msgbus::set_bus_tap(capture.clone());
+        node.process_exec_event(ExecutionEvent::Order(OrderEventAny::Filled(fill)));
+        msgbus::clear_bus_tap();
+
+        assert_eq!(
+            *capture.0.borrow(),
+            [(rejected, id, rejected.then_some(raw_id))]
+        );
+    }
+
+    #[rstest]
+    fn test_pending_cancel_position_poll_records_trade_once() {
+        let (mut node, mut trade) = pending_cancel_position_fixture();
+        let id = trade.client_order_id.unwrap();
+        let key = (trade.instrument_id, trade.account_id);
+        let revision = node.exec_manager.position_activity_revision(&key);
+        let mut recent = trade.clone();
+        recent.trade_id = TradeId::from("T-RECENT");
+        recent.ts_event = UnixNanos::from(2_000);
+        trade.commission = Money::from("1.25 USDT");
+        let reports = [trade, recent];
+
+        let current = PositionStatusReport::new(
+            key.1,
+            key.0,
+            PositionSide::Long,
+            Quantity::from("3.0"),
+            UnixNanos::from(3_000),
+            UnixNanos::from(3_000),
+            None,
+            None,
+            Some(dec!(100)),
+        );
+
+        for _ in 0..2 {
+            let quantity = position_quantity_after_check(&mut node, &current, &reports);
+            let cache = node.kernel.cache.borrow();
+            let order = cache.order(&id).unwrap();
+            assert_eq!(quantity, current.quantity);
+            assert_eq!(order.filled_qty(), Quantity::from("2.0"));
+            assert_eq!(
+                order.trade_ids(),
+                vec![&reports[0].trade_id, &reports[1].trade_id]
+            );
+            assert_eq!(
+                order.commissions().get(&Currency::USDT()),
+                Some(&reports[0].commission)
+            );
+            assert_eq!(
+                node.exec_manager.position_activity_revision(&key),
+                revision + 2
+            );
+        }
+
+        let mut mismatch = reports[0].clone();
+        mismatch.commission = Money::from("0.25 USDT");
+        assert!(!node.exec_manager.position_contains_fill_report(&mismatch));
+    }
+
+    #[rstest]
+    fn test_position_fill_report_result_falls_back_when_reconciled_position_includes_fill() {
+        let (mut node, _, _) =
+            position_fill_test_fixture("ReconciledPositionFillNode", Quantity::from("1.0"));
+        let account_id = AccountId::from("TEST-001");
+        let instrument = InstrumentAny::CurrencyPair(currency_pair_btcusdt());
+        let key = (instrument.id(), account_id);
+        let commission = Money::zero(instrument.quote_currency());
+        node.kernel
+            .cache
+            .borrow_mut()
+            .add_instrument(instrument.clone())
+            .unwrap();
+
+        let order = OrderTestBuilder::new(OrderType::Market)
+            .strategy_id(StrategyId::external())
+            .instrument_id(instrument.id())
+            .client_order_id(ClientOrderId::from("O-RECONCILED"))
+            .quantity(Quantity::from("1.000000"))
+            .tags(vec![Ustr::from(RECONCILIATION_ORDER_TAG)])
+            .build();
+        let submitted = TestOrderEventStubs::submitted(&order, account_id);
+        let accepted =
+            TestOrderEventStubs::accepted(&order, account_id, VenueOrderId::from("V-RECONCILED"));
+        node.kernel
+            .cache
+            .borrow_mut()
+            .add_order(
+                order.clone(),
+                None,
+                Some(ClientId::from("POSITION-FILLS")),
+                false,
+            )
+            .unwrap();
+        node.process_reconciliation_events(&[submitted, accepted]);
+        let order = node
+            .kernel
+            .cache
+            .borrow()
+            .order_owned(&order.client_order_id())
+            .unwrap();
+        let opening_fill = TestOrderEventStubs::filled(
+            &order,
+            &instrument,
+            Some(TradeId::from("T-RECONCILED")),
+            None,
+            Some(Price::from("100.00")),
+            Some(Quantity::from("1.000000")),
+            Some(LiquiditySide::Taker),
+            Some(commission),
+            Some(UnixNanos::from(2_000)),
+            Some(account_id),
+        );
+        node.process_reconciliation_events(&[opening_fill]);
+
+        // A real fill between the position report query and reconciliation stays off the position
+        let held_fill_report = FillReport::new(
+            account_id,
+            instrument.id(),
+            VenueOrderId::from("V-HELD"),
+            TradeId::from("T-HELD"),
+            OrderSide::Buy,
+            Quantity::from("1.000000"),
+            Price::from("100.00"),
+            commission,
+            LiquiditySide::Taker,
+            None,
+            None,
+            UnixNanos::from(1_000),
+            UnixNanos::from(1_000),
+            None,
+        );
+
+        node.kernel
+            .exec_engine
+            .borrow_mut()
+            .reconcile_fill_report(&held_fill_report);
+
+        let venue_report = PositionStatusReport::new(
+            account_id,
+            instrument.id(),
+            PositionSide::Long,
+            Quantity::from("2.000000"),
+            UnixNanos::from(3_000),
+            UnixNanos::from(3_000),
+            None,
+            None,
+            Some(dec!(100.00)),
+        );
+
+        let position_result = position_report_result(&node, venue_report);
+
+        node.handle_position_fill_report_result(PositionFillReportResult {
+            position_result,
+            reports: IndexMap::from([(key, vec![held_fill_report.clone()])]),
+        });
+
+        let cache = node.kernel.cache.borrow();
+        let held_order = cache.order(&ClientOrderId::from("V-HELD")).unwrap();
+        let positions = cache.positions_open(None, Some(&key.0), None, Some(&key.1), None);
+        assert_eq!(held_order.filled_qty(), Quantity::from("1.000000"));
+        assert_eq!(
+            positions
+                .iter()
+                .map(|position| position.quantity)
+                .sum::<Quantity>(),
+            Quantity::from("2.000000")
+        );
+        assert!(
+            positions
+                .iter()
+                .all(|position| !position.trade_ids.contains(&held_fill_report.trade_id))
+        );
+    }
+
+    #[rstest]
+    fn test_position_fill_report_validates_hedge_identity_before_inferred_fallback() {
+        let (mut node, _, mut fill_report) =
+            position_fill_test_fixture("InferredHedgeIdentityNode", Quantity::from("1.0"));
+        apply_inferred_position_fill(&mut node, &fill_report);
+        let conflicting_position_id = PositionId::from("P-POSITION-CONFLICT");
+        fill_report.venue_position_id = Some(conflicting_position_id);
+
+        let error = node
+            .exec_manager
+            .prepare_position_fill_report(&mut fill_report, &[])
+            .unwrap_err();
+
+        assert!(
+            error.to_string().contains(&format!(
+                "position ID {conflicting_position_id} conflicts with cached order position"
+            )),
+            "{error:#}"
+        );
+    }
+
+    #[rstest]
+    #[case::not_applied_exactly("100.0", "O-POSITION-FILLS")]
+    #[case::preparation_error("1.0", "O-POSITION-CONFLICT")]
+    fn test_position_fill_report_result_falls_back_after_unapplied_fill_expires(
+        #[case] authoritative_qty: &str,
+        #[case] client_order_id: &str,
+    ) {
+        let (mut node, venue_report, mut fill_report) = position_fill_test_fixture(
+            "UnappliedPositionFillNode",
+            Quantity::from(authoritative_qty),
+        );
+        fill_report.client_order_id = Some(ClientOrderId::from(client_order_id));
+        let reports = [fill_report.clone()];
+        let quantities = (0..2)
+            .map(|_| position_quantity_after_check(&mut node, &venue_report, &reports))
+            .collect::<Vec<_>>();
+
+        assert_eq!(
+            quantities,
+            vec![Quantity::from("1.0"), Quantity::from("2.0")]
+        );
+        assert!(
+            !node
+                .exec_manager
+                .position_contains_fill_report(&fill_report)
+        );
+    }
+
+    #[rstest]
+    fn test_position_fill_report_result_expires_one_unapplied_fill_per_check() {
+        let (mut node, venue_report, fill_report) =
+            position_fill_test_fixture("UnappliedPositionFillsNode", Quantity::from("100.0"));
+        let mut later_fill_report = fill_report.clone();
+        later_fill_report.trade_id = TradeId::from("T-POSITION-AUTHORITATIVE-LATER");
+        later_fill_report.ts_event = UnixNanos::from(1_001);
+        let reports = [fill_report.clone(), later_fill_report.clone()];
+        let quantities = (0..3)
+            .map(|_| position_quantity_after_check(&mut node, &venue_report, &reports))
+            .collect::<Vec<_>>();
+
+        assert_eq!(
+            quantities,
+            vec![
+                Quantity::from("1.0"),
+                Quantity::from("1.0"),
+                Quantity::from("2.0"),
+            ]
+        );
+        assert!(
+            !node
+                .exec_manager
+                .position_contains_fill_report(&fill_report)
+        );
+        assert!(
+            !node
+                .exec_manager
+                .position_contains_fill_report(&later_fill_report)
+        );
+    }
+
+    #[rstest]
+    #[case::within_grace(60_000, true)]
+    #[case::after_grace(0, false)]
+    fn test_position_fill_report_result_retries_refused_fill_only_within_grace(
+        #[case] position_check_threshold_ms: u32,
+        #[case] expected_applied: bool,
+    ) {
+        let (mut node, venue_report, fill_report) = position_fill_test_fixture_with_threshold(
+            "TransientPositionFillNode",
+            Quantity::from("1.0"),
+            position_check_threshold_ms,
+        );
+        let mut conflicting_report = fill_report.clone();
+        conflicting_report.client_order_id = Some(ClientOrderId::from("O-POSITION-CONFLICT"));
+
+        let quantities = [conflicting_report, fill_report.clone()]
+            .into_iter()
+            .map(|report| position_quantity_after_check(&mut node, &venue_report, &[report]))
+            .collect::<Vec<_>>();
+
+        assert_eq!(
+            quantities,
+            vec![Quantity::from("1.0"), Quantity::from("2.0")]
+        );
+        assert_eq!(
+            node.exec_manager
+                .position_contains_fill_report(&fill_report),
+            expected_applied
+        );
+    }
+
+    #[rstest]
+    fn test_position_fill_report_result_synthesizes_only_residual_after_fresh_report() {
+        let (mut node, venue_report, fill_report) =
+            position_fill_test_fixture("ResidualPositionFillNode", Quantity::from("0.5"));
+        let key = (venue_report.instrument_id, venue_report.account_id);
+        let first_result = position_report_result(&node, venue_report.clone());
+
+        node.handle_position_fill_report_result(PositionFillReportResult {
+            position_result: first_result,
+            reports: IndexMap::from([(key, vec![fill_report])]),
+        });
+
+        let fresh_result = position_report_result(&node, venue_report);
+        node.handle_position_fill_report_result(PositionFillReportResult {
+            position_result: fresh_result,
+            reports: IndexMap::from([(key, Vec::new())]),
+        });
+
+        let cache = node.kernel.cache.borrow();
+        let positions = cache.positions_open(None, Some(&key.0), None, Some(&key.1), None);
+        assert_eq!(
+            positions
+                .iter()
+                .map(|position| position.quantity)
+                .sum::<Quantity>(),
+            Quantity::from("2.0")
+        );
+        assert_eq!(
+            cache.orders_total_count(None, Some(&key.0), None, Some(&key.1), None),
+            2
+        );
+    }
+
+    #[rstest]
+    #[case::below_limit(63)]
+    #[case::at_limit(64)]
+    #[case::above_limit(65)]
+    fn test_position_fill_dispatch_limit_resumes_without_duplicate_economics(#[case] count: usize) {
+        let (mut node, venue_report, fill_report) =
+            position_fill_test_fixture("PositionFillLimitNode", Quantity::from("0.1"));
+        let expected_quantity = dec!(1) + Decimal::new(i64::try_from(count).unwrap(), 1);
+
+        let venue_report = PositionStatusReport::new(
+            venue_report.account_id,
+            venue_report.instrument_id,
+            PositionSide::Long,
+            Quantity::from_decimal_dp(expected_quantity, 1).unwrap(),
+            venue_report.ts_last,
+            venue_report.ts_init,
+            None,
+            None,
+            venue_report.avg_px_open,
+        );
+
+        let key = (venue_report.instrument_id, venue_report.account_id);
+        let client_order_id = fill_report.client_order_id.unwrap();
+
+        let reports = (0..count)
+            .map(|index| {
+                let mut report = fill_report.clone();
+                report.trade_id = TradeId::from(format!("T-LIMIT-{index:03}"));
+                report.ts_event = UnixNanos::from(1_000 + index as u64);
+                report
+            })
+            .collect::<Vec<_>>();
+
+        let position_result = position_report_result(&node, venue_report.clone());
+
+        node.handle_position_fill_report_result(PositionFillReportResult {
+            position_result,
+            reports: IndexMap::from([(key, reports.clone())]),
+        });
+
+        {
+            let cache = node.kernel.cache.borrow();
+            let order = cache.order(&client_order_id).unwrap();
+            let applied = count.min(64);
+            assert_eq!(
+                order.filled_qty().as_decimal(),
+                dec!(1) + Decimal::new(i64::try_from(applied).unwrap(), 1)
+            );
+            assert_eq!(order.trade_ids().len(), applied + 1);
+
+            for (index, report) in reports.iter().enumerate() {
+                assert_eq!(
+                    order.trade_ids().contains(&&report.trade_id),
+                    index < applied
+                );
+            }
+
+            assert_eq!(
+                cache.orders_total_count(None, Some(&key.0), None, Some(&key.1), None),
+                1
+            );
+        }
+
+        // A fresh cycle replays the full response; only the deferred fill may change exposure
+        let position_result = position_report_result(&node, venue_report);
+        node.handle_position_fill_report_result(PositionFillReportResult {
+            position_result,
+            reports: IndexMap::from([(key, reports)]),
+        });
+
+        let cache = node.kernel.cache.borrow();
+        let order = cache.order(&client_order_id).unwrap();
+        let positions = cache.positions_open(None, Some(&key.0), None, Some(&key.1), None);
+        assert_eq!(order.filled_qty().as_decimal(), expected_quantity);
+        assert_eq!(order.trade_ids().len(), count + 1);
+        assert_eq!(positions.len(), 1);
+        assert_eq!(positions[0].quantity.as_decimal(), expected_quantity);
+        assert_eq!(positions[0].side, PositionSide::Long);
+        assert_eq!(
+            cache.orders_total_count(None, Some(&key.0), None, Some(&key.1), None),
+            1
+        );
+    }
+
+    #[rstest]
+    #[case::client_order(0)]
+    #[case::venue_order(1)]
+    #[case::side(2)]
+    #[case::position(3)]
+    fn test_position_fill_conflict_blocks_remaining_fills_and_fallback(#[case] conflict: u8) {
+        let (mut node, venue_report, valid_report) =
+            position_fill_test_fixture("ConflictingPositionFillNode", Quantity::from("1.0"));
+        let key = (venue_report.instrument_id, venue_report.account_id);
+        let client_order_id = valid_report.client_order_id.unwrap();
+        let revision = node.exec_manager.position_activity_revision(&key);
+        let position_result = position_report_result(&node, venue_report);
+        let mut conflicting_report = valid_report.clone();
+        conflicting_report.trade_id = TradeId::from("T-CONFLICTING-FILL");
+        match conflict {
+            0 => conflicting_report.client_order_id = Some(ClientOrderId::from("O-CONFLICT")),
+            1 => conflicting_report.venue_order_id = VenueOrderId::from("V-CONFLICT"),
+            2 => conflicting_report.order_side = OrderSide::Sell,
+            3 => conflicting_report.venue_position_id = Some(PositionId::from("P-CONFLICT")),
+            _ => unreachable!(),
+        }
+
+        node.handle_position_fill_report_result(PositionFillReportResult {
+            position_result,
+            reports: IndexMap::from([(key, vec![conflicting_report, valid_report])]),
+        });
+
+        let cache = node.kernel.cache.borrow();
+        let order = cache.order(&client_order_id).unwrap();
+        let positions = cache.positions_open(None, Some(&key.0), None, Some(&key.1), None);
+        assert_eq!(order.filled_qty(), Quantity::from("1.0"));
+        assert_eq!(
+            order.trade_ids(),
+            vec![&TradeId::from("T-POSITION-INITIAL")]
+        );
+        assert_eq!(positions.len(), 1);
+        assert_eq!(positions[0].quantity, Quantity::from("1.0"));
+        assert_eq!(
+            cache.orders_total_count(None, Some(&key.0), None, Some(&key.1), None),
+            1
+        );
+        assert_eq!(node.exec_manager.position_activity_revision(&key), revision);
+    }
+
+    #[rstest]
+    fn test_position_fill_report_failure_does_not_trigger_synthetic_fallback() {
+        let (mut node, venue_report, _) =
+            position_fill_test_fixture("FailedPositionFillNode", Quantity::from("1.0"));
+        let key = (venue_report.instrument_id, venue_report.account_id);
+        let position_result = position_report_result(&node, venue_report);
+
+        node.handle_position_fill_report_result(PositionFillReportResult {
+            position_result,
+            reports: IndexMap::new(),
+        });
+
+        let cache = node.kernel.cache.borrow();
+        let positions = cache.positions_open(None, Some(&key.0), None, Some(&key.1), None);
+        assert_eq!(positions.len(), 1);
+        assert_eq!(positions[0].quantity, Quantity::from("1.0"));
+        assert_eq!(
+            cache.orders_total_count(None, Some(&key.0), None, Some(&key.1), None),
+            1
+        );
+    }
+
+    #[rstest]
+    fn test_position_fill_report_result_falls_back_for_unattributable_hedge_fill() {
+        let (mut node, mut venue_report, mut fill_report) =
+            position_fill_test_fixture("UnattributedHedgeFillNode", Quantity::from("1.0"));
+        node.kernel
+            .exec_engine
+            .borrow_mut()
+            .register_oms_type(StrategyId::from("EXTERNAL"), OmsType::Hedging);
+        let key = (venue_report.instrument_id, venue_report.account_id);
+
+        let position_id = {
+            let cache = node.kernel.cache.borrow();
+            let positions = cache.positions_open(None, Some(&key.0), None, Some(&key.1), None);
+            assert_eq!(positions.len(), 1);
+            positions[0].id
+        };
+
+        venue_report.venue_position_id = Some(position_id);
+        fill_report.client_order_id = None;
+        fill_report.venue_order_id = VenueOrderId::from("V-POSITION-EXTERNAL");
+        let position_result = position_report_result(&node, venue_report);
+
+        node.handle_position_fill_report_result(PositionFillReportResult {
+            position_result,
+            reports: IndexMap::from([(key, vec![fill_report.clone()])]),
+        });
+
+        let cache = node.kernel.cache.borrow();
+        let positions = cache.positions_open(None, Some(&key.0), None, Some(&key.1), None);
+        assert_eq!(positions.len(), 1);
+        assert_eq!(positions[0].id, position_id);
+        assert_eq!(positions[0].quantity, Quantity::from("2.0"));
+        assert_eq!(
+            cache.orders_total_count(None, Some(&key.0), None, Some(&key.1), None),
+            2
+        );
+        drop(positions);
+        drop(cache);
+        assert!(
+            !node
+                .exec_manager
+                .position_contains_fill_report(&fill_report)
+        );
+    }
+
+    #[rstest]
+    fn test_bundled_fill_report_invalidates_prepared_position_reconciliation() {
+        let (mut node, venue_report, fill_report) =
+            position_fill_test_fixture("BundledPositionActivityNode", Quantity::from("1.0"));
+        let key = (venue_report.instrument_id, venue_report.account_id);
+        let client_order_id = fill_report.client_order_id.unwrap();
+        let position_result = position_report_result(&node, venue_report);
+        let revision = node.exec_manager.position_activity_revision(&key);
+
+        let order_report = OrderStatusReport::new(
+            key.1,
+            key.0,
+            Some(client_order_id),
+            fill_report.venue_order_id,
+            OrderSide::Buy.into(),
+            OrderType::Limit,
+            TimeInForce::Gtc,
+            OrderStatus::PartiallyFilled,
+            Quantity::from("10.0"),
+            Quantity::from("2.0"),
+            UnixNanos::from(1_000),
+            UnixNanos::from(1_000),
+            UnixNanos::from(2_000),
+            None,
+        );
+
+        let event = ExecutionEvent::Report(ExecutionReport::OrderWithFills(
+            Box::new(order_report),
+            vec![fill_report.clone()],
+        ));
+
+        assert_eq!(
+            node.observe_exec_event_before_dispatch(&event),
+            Some(vec![client_order_id])
+        );
+
+        assert_eq!(
+            node.exec_manager.position_activity_revision(&key),
+            revision + 1
+        );
+        assert!(
+            !node
+                .exec_manager
+                .position_report_check_is_current(&position_result.check, &key)
+        );
+
+        node.handle_position_fill_report_result(PositionFillReportResult {
+            position_result,
+            reports: IndexMap::from([(key, vec![fill_report.clone()])]),
+        });
+
+        let cache = node.kernel.cache.borrow();
+        let order = cache.order(&client_order_id).unwrap();
+        let positions = cache.positions_open(None, Some(&key.0), None, Some(&key.1), None);
+        assert_eq!(order.filled_qty(), Quantity::from("1.0"));
+        assert!(!order.trade_ids().contains(&&fill_report.trade_id));
+        assert_eq!(positions.len(), 1);
+        assert_eq!(positions[0].quantity, Quantity::from("1.0"));
+        assert_eq!(positions[0].side, PositionSide::Long);
+        assert_eq!(
+            cache.orders_total_count(None, Some(&key.0), None, Some(&key.1), None),
+            1
+        );
+    }
+
+    #[rstest]
+    fn test_position_fill_report_result_defers_after_local_position_activity() {
+        let (mut node, venue_report, fill_report) =
+            position_fill_test_fixture("StalePositionFillNode", Quantity::from("1.0"));
+        let key = (venue_report.instrument_id, venue_report.account_id);
+        let position_result = position_report_result(&node, venue_report);
+        node.exec_manager.record_position_activity(key.0, key.1);
+
+        node.handle_position_fill_report_result(PositionFillReportResult {
+            position_result,
+            reports: IndexMap::from([(key, vec![fill_report.clone()])]),
+        });
+
+        let cache = node.kernel.cache.borrow();
+        let positions = cache.positions_open(None, Some(&key.0), None, Some(&key.1), None);
+        assert_eq!(positions.len(), 1);
+        assert_eq!(positions[0].quantity, Quantity::from("1.0"));
+        assert_eq!(
+            cache.orders_total_count(None, Some(&key.0), None, Some(&key.1), None),
+            1
+        );
+        drop(positions);
+        drop(cache);
+        assert!(
+            !node
+                .exec_manager
+                .position_contains_fill_report(&fill_report)
+        );
+    }
+
+    fn apply_inferred_position_fill(node: &mut LiveNode, fill_report: &FillReport) {
+        let client_order_id = fill_report.client_order_id.unwrap();
+        let instrument = InstrumentAny::CryptoPerpetual(crypto_perpetual_ethusdt());
+        let order = node
+            .kernel
+            .cache
+            .borrow()
+            .order_owned(&client_order_id)
+            .unwrap();
+        let order_report = OrderStatusReport::new(
+            fill_report.account_id,
+            fill_report.instrument_id,
+            Some(client_order_id),
+            fill_report.venue_order_id,
+            OrderSide::Buy.into(),
+            OrderType::Limit,
+            TimeInForce::Gtc,
+            OrderStatus::PartiallyFilled,
+            Quantity::from("10.0"),
+            Quantity::from("2.0"),
+            UnixNanos::from(1_000),
+            UnixNanos::from(1_000),
+            UnixNanos::from(1_000),
+            None,
+        )
+        .with_avg_px(dec!(100.0));
+        let inferred = create_inferred_fill_for_qty(
+            &order,
+            &order_report,
+            &fill_report.account_id,
+            &instrument,
+            Quantity::from("1.0"),
+            UnixNanos::from(1_000),
+            None,
+        )
+        .unwrap();
+
+        node.process_reconciliation_events(&[inferred]);
+    }
+
+    #[rstest]
+    #[case::rejected(false, "10.0", "10.0", "1.0")]
+    #[case::dust(true, "9.004", "10.004", "10.004")]
+    #[case::price_improvement(true, "12.5", "13.5", "13.5")]
+    fn test_position_check_overfill_raises_before_fill_when_client_allows(
+        #[case] allow: bool,
+        #[case] fill_qty: &str,
+        #[case] expected_qty: &str,
+        #[case] expected_filled: &str,
+    ) {
+        let (mut node, venue_report, mut fill_report) =
+            position_fill_test_fixture("PositionOverfillRaise", Quantity::from(fill_qty));
+        fill_report.commission = Money::from("1.25 USDT");
+        let key = (fill_report.instrument_id, fill_report.account_id);
+
+        let client = StubExecutionClient::new(
+            ClientId::from("POSITION-FILLS"),
+            AccountId::from("TEST-001"),
+            fill_report.instrument_id.venue,
+            OmsType::Netting,
+            None,
+        );
+
+        let client = if allow {
+            client.with_allows_reconciliation_overfill()
+        } else {
+            client
+        };
+
+        node.kernel
+            .exec_engine
+            .borrow_mut()
+            .register_client(Box::new(LiveExecutionClient::new(Box::new(client))))
+            .unwrap();
+
+        let position_result = position_report_result(&node, venue_report);
+        node.handle_position_fill_report_result(PositionFillReportResult {
+            position_result,
+            reports: IndexMap::from([(key, vec![fill_report.clone()])]),
+        });
+
+        let order = node
+            .kernel
+            .cache
+            .borrow()
+            .order_owned(&ClientOrderId::from("O-POSITION-FILLS"))
+            .unwrap();
+        assert_eq!(order.quantity(), Quantity::from(expected_qty));
+        assert_eq!(order.filled_qty(), Quantity::from(expected_filled));
+        let applied = order
+            .trade_ids()
+            .iter()
+            .any(|trade_id| trade_id.as_str() == "T-POSITION-AUTHORITATIVE");
+        assert_eq!(applied, allow);
+        let revision = node.exec_manager.position_activity_revision(&key);
+
+        if !allow {
+            return;
+        }
+
+        assert_eq!(revision, 2);
+
+        {
+            let cache = node.kernel.cache.borrow();
+            let positions = cache.positions_open(None, Some(&key.0), None, Some(&key.1), None);
+            assert_eq!(positions.len(), 1);
+            assert_eq!(positions[0].quantity, Quantity::from(expected_qty));
+            assert_eq!(positions[0].commissions(), vec![Money::from("1.25 USDT")]);
+            assert_eq!(positions[0].trade_ids.len(), 2);
+        }
+
+        let replay_report = position_report_result(
+            &node,
+            PositionStatusReport::new(
+                key.1,
+                key.0,
+                PositionSide::Long,
+                Quantity::from(expected_qty),
+                UnixNanos::from(2_000),
+                UnixNanos::from(2_000),
+                None,
+                None,
+                Some(dec!(100.0)),
+            ),
+        );
+        node.handle_position_fill_report_result(PositionFillReportResult {
+            position_result: replay_report,
+            reports: IndexMap::from([(key, vec![fill_report])]),
+        });
+
+        let order = node
+            .kernel
+            .cache
+            .borrow()
+            .order_owned(&ClientOrderId::from("O-POSITION-FILLS"))
+            .unwrap();
+        assert_eq!(order.quantity(), Quantity::from(expected_qty));
+        assert_eq!(order.filled_qty(), Quantity::from(expected_filled));
+        assert_eq!(node.exec_manager.position_activity_revision(&key), revision);
+    }
+
+    #[rstest]
+    fn test_position_check_applies_fitting_fill_then_overfill_in_one_cycle() {
+        let (mut node, venue_report, mut overfill) =
+            position_fill_test_fixture("PositionSplitOverfill", Quantity::from("2.0"));
+        overfill.commission = Money::from("0.20 USDT");
+        let key = (overfill.instrument_id, overfill.account_id);
+        let client = StubExecutionClient::new(
+            ClientId::from("POSITION-FILLS"),
+            AccountId::from("TEST-001"),
+            overfill.instrument_id.venue,
+            OmsType::Netting,
+            None,
+        )
+        .with_allows_reconciliation_overfill();
+        node.kernel
+            .exec_engine
+            .borrow_mut()
+            .register_client(Box::new(LiveExecutionClient::new(Box::new(client))))
+            .unwrap();
+
+        let mut fitting = overfill.clone();
+        fitting.trade_id = TradeId::from("T-POSITION-FITTING");
+        fitting.last_qty = Quantity::from("8.0");
+        fitting.commission = Money::from("0.80 USDT");
+        let position_result = position_report_result(&node, venue_report);
+        node.handle_position_fill_report_result(PositionFillReportResult {
+            position_result,
+            reports: IndexMap::from([(key, vec![fitting, overfill])]),
+        });
+
+        let order = node
+            .kernel
+            .cache
+            .borrow()
+            .order_owned(&ClientOrderId::from("O-POSITION-FILLS"))
+            .unwrap();
+        assert_eq!(order.quantity(), Quantity::from("11.0"));
+        assert_eq!(order.filled_qty(), Quantity::from("11.0"));
+        assert_eq!(order.trade_ids().len(), 3);
+        assert_eq!(node.exec_manager.position_activity_revision(&key), 3);
+
+        {
+            let cache = node.kernel.cache.borrow();
+            let positions = cache.positions_open(None, Some(&key.0), None, Some(&key.1), None);
+            assert_eq!(positions.len(), 1);
+            assert_eq!(positions[0].quantity, Quantity::from("11.0"));
+            assert_eq!(positions[0].commissions(), vec![Money::from("1.00 USDT")]);
+        }
+    }
+
+    #[rstest]
+    fn test_position_check_second_overfill_does_not_raise_filled_order() {
+        let (mut node, venue_report, mut first) =
+            position_fill_test_fixture("PositionSecondOverfill", Quantity::from("12.0"));
+        first.commission = Money::from("1.20 USDT");
+        let key = (first.instrument_id, first.account_id);
+        let client = StubExecutionClient::new(
+            ClientId::from("POSITION-FILLS"),
+            AccountId::from("TEST-001"),
+            first.instrument_id.venue,
+            OmsType::Netting,
+            None,
+        )
+        .with_allows_reconciliation_overfill();
+        node.kernel
+            .exec_engine
+            .borrow_mut()
+            .register_client(Box::new(LiveExecutionClient::new(Box::new(client))))
+            .unwrap();
+
+        let mut second = first.clone();
+        second.trade_id = TradeId::from("T-POSITION-LATER");
+        second.last_qty = Quantity::from("1.0");
+        second.commission = Money::from("0.10 USDT");
+        second.ts_event = UnixNanos::from(1_001);
+        let position_result = position_report_result(&node, venue_report);
+        node.handle_position_fill_report_result(PositionFillReportResult {
+            position_result,
+            reports: IndexMap::from([(key, vec![first, second])]),
+        });
+
+        let order = node
+            .kernel
+            .cache
+            .borrow()
+            .order_owned(&ClientOrderId::from("O-POSITION-FILLS"))
+            .unwrap();
+        assert_eq!(order.quantity(), Quantity::from("13.0"));
+        assert_eq!(order.filled_qty(), Quantity::from("13.0"));
+        assert_eq!(order.status(), OrderStatus::Filled);
+        assert_eq!(order.trade_ids().len(), 2);
+        assert!(
+            order
+                .trade_ids()
+                .iter()
+                .all(|trade_id| trade_id.as_str() != "T-POSITION-LATER")
+        );
+
+        {
+            let cache = node.kernel.cache.borrow();
+            let positions = cache.positions_open(None, Some(&key.0), None, Some(&key.1), None);
+            assert_eq!(positions.len(), 1);
+            assert_eq!(positions[0].quantity, Quantity::from("13.0"));
+            assert_eq!(positions[0].commissions(), vec![Money::from("1.20 USDT")]);
+        }
+    }
+
+    #[rstest]
+    fn test_allow_overfills_applies_fill_without_raising_quantity() {
+        let config = LiveNodeConfig {
+            exec_engine: LiveExecutionEngineConfig {
+                reconciliation: true,
+                allow_overfills: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let node = LiveNode::build("AllowOverfillNoRaise".to_string(), Some(config)).unwrap();
+        let account_id = AccountId::from("TEST-001");
+        let client_id = ClientId::from("POSITION-FILLS");
+        let client_order_id = ClientOrderId::from("O-ALLOW");
+        let venue_order_id = VenueOrderId::from("V-ALLOW");
+        let instrument = InstrumentAny::CryptoPerpetual(crypto_perpetual_ethusdt());
+        node.kernel
+            .cache
+            .borrow_mut()
+            .add_instrument(instrument.clone())
+            .unwrap();
+        insert_accepted_limit_order_in_node(
+            &node,
+            account_id,
+            client_id,
+            instrument.id(),
+            client_order_id,
+            venue_order_id,
+        );
+        let client = StubExecutionClient::new(
+            client_id,
+            account_id,
+            instrument.id().venue,
+            OmsType::Netting,
+            None,
+        )
+        .with_allows_reconciliation_overfill();
+        node.kernel
+            .exec_engine
+            .borrow_mut()
+            .register_client(Box::new(LiveExecutionClient::new(Box::new(client))))
+            .unwrap();
+
+        let fill = FillReport::new(
+            account_id,
+            instrument.id(),
+            venue_order_id,
+            TradeId::from("T-ALLOW"),
+            OrderSide::Buy,
+            Quantity::from("12.0"),
+            Price::from("100.0"),
+            Money::from("1.00 USDT"),
+            LiquiditySide::Taker,
+            Some(client_order_id),
+            None,
+            UnixNanos::from(1_000),
+            UnixNanos::from(1_000),
+            None,
+        );
+
+        node.kernel
+            .exec_engine
+            .borrow_mut()
+            .reconcile_fill_report(&fill);
+
+        let order = node
+            .kernel
+            .cache
+            .borrow()
+            .order_owned(&client_order_id)
+            .unwrap();
+        assert_eq!(order.quantity(), Quantity::from("10.0"));
+        assert_eq!(order.filled_qty(), Quantity::from("12.0"));
+        assert_eq!(order.trade_ids().len(), 1);
+    }
+
+    fn position_report_result(
+        node: &LiveNode,
+        report: PositionStatusReport,
+    ) -> PositionReportResult {
+        let client_id = ClientId::from("POSITION-FILLS");
+        let key = (report.instrument_id, report.account_id);
+        let mut check = node
+            .exec_manager
+            .prepare_position_report_check(UUID4::new(), &[]);
+        check.client_coverage.insert(
+            key,
+            ReportClientCoverage::Resolved(IndexSet::from([client_id])),
+        );
+
+        PositionReportResult {
+            check,
+            reports: vec![report],
+            queried_clients: IndexSet::from([client_id]),
+            failed_clients: IndexSet::new(),
+        }
+    }
+
+    fn position_quantity_after_check(
+        node: &mut LiveNode,
+        venue_report: &PositionStatusReport,
+        reports: &[FillReport],
+    ) -> Quantity {
+        let key = (venue_report.instrument_id, venue_report.account_id);
+        let position_result = position_report_result(node, venue_report.clone());
+        node.handle_position_fill_report_result(PositionFillReportResult {
+            position_result,
+            reports: IndexMap::from([(key, reports.to_vec())]),
+        });
+
+        node.kernel
+            .cache
+            .borrow()
+            .positions_open(None, Some(&key.0), None, Some(&key.1), None)
+            .iter()
+            .map(|position| position.quantity)
+            .sum()
     }
 }
