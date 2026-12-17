@@ -824,14 +824,10 @@ impl FeedHandler {
     }
 
     fn confirm_unsubscribe(&self, key: &str) {
-        let was_pending = self
-            .subscriptions
-            .pending_unsubscribe_topics()
-            .iter()
-            .any(|topic| topic == key);
+        let pending = self.subscriptions.pending_unsubscribe_topics();
         self.subscriptions.confirm_unsubscribe(key);
 
-        if was_pending {
+        if pending.iter().any(|t| t == key) {
             self.rate_limits.release_subscription(self.client_id, key);
         }
     }
@@ -3028,36 +3024,30 @@ pub(super) mod tests {
         let (raw_tx, raw_rx) = tokio::sync::mpsc::unbounded_channel();
         handler.raw_rx = raw_rx;
 
-        let l2 = |coin: &str| SubscriptionRequest::L2 {
-            coin: coin.into(),
+        let btc = SubscriptionRequest::L2 {
+            coin: "BTC".into(),
             n_sig_figs: None,
             mantissa: None,
         };
-        let (btc, eth) = (l2("BTC"), l2("ETH"));
         let trades = SubscriptionRequest::Trades { coin: "BTC".into() };
+        let unsub = HyperliquidWsRequest::Unsubscribe {
+            subscription: btc.clone(),
+        };
         let cid = handler.client_id;
         let subs = handler.subscriptions.clone();
         let limits = Arc::clone(&handler.rate_limits);
         let reserve = |s: &_| limits.reserve_subscription(cid, s).unwrap();
-        let sub_req = |s: &SubscriptionRequest| HyperliquidWsRequest::Subscribe {
-            subscription: s.clone(),
-        };
-        let unsub_req = |s: &SubscriptionRequest| HyperliquidWsRequest::Unsubscribe {
-            subscription: s.clone(),
-        };
 
-        subs.mark_subscribe("l2:ETH");
-        handler.prepare_compact_request(&sub_req(&eth));
-        handler.confirm_compact_request(&eth, "subscribe");
-
-        assert!(reserve(&btc));
-        assert!(reserve(&trades));
+        handler.compact_books.entry("ETH".into()).or_default();
+        assert!(reserve(&btc) && reserve(&trades));
         subs.mark_subscribe("l2:BTC");
         subs.mark_unsubscribe("trades:BTC");
 
         // Simulates write_book(replace=true) when the server rejects the unsubscribe
-        handler.prepare_compact_request(&unsub_req(&btc));
-        handler.prepare_compact_request(&sub_req(&btc));
+        handler.prepare_compact_request(&unsub);
+        handler.prepare_compact_request(&HyperliquidWsRequest::Subscribe {
+            subscription: btc.clone(),
+        });
 
         for frame in [
             r#"{"channel":"error","data":"Invalid subscription: {\"type\":\"trades\",\"coin\":\"BTC\"}"}"#,
@@ -3069,10 +3059,11 @@ pub(super) mod tests {
             raw_tx.send((0, Message::Text(frame.into()))).unwrap();
         }
 
+        let next = tokio::time::timeout(Duration::from_secs(1), handler.next())
+            .await
+            .unwrap();
         assert!(matches!(
-            tokio::time::timeout(Duration::from_secs(1), handler.next())
-                .await
-                .unwrap(),
+            next,
             Some(NautilusWsMessage::CompactBook {
                 is_snapshot: true,
                 ..
@@ -3085,7 +3076,7 @@ pub(super) mod tests {
 
         // Plain compact unsubscribe receiving Already unsubscribed cleans up state and slot
         subs.mark_unsubscribe("l2:BTC");
-        handler.prepare_compact_request(&unsub_req(&btc));
+        handler.prepare_compact_request(&unsub);
         let err =
             r#"{"channel":"error","data":"Already unsubscribed: {\"type\":\"l2\",\"c\":\"BTC\"}"}"#;
         raw_tx.send((0, Message::Text(err.into()))).unwrap();
@@ -3112,18 +3103,9 @@ pub(super) mod tests {
         #[case] expected: bool,
     ) {
         let mut handler = compact_handler();
-        let sub = SubscriptionRequest::L2 {
-            coin: "BTC".into(),
-            n_sig_figs: None,
-            mantissa: None,
-        };
-        handler.subscriptions.mark_subscribe("l2:BTC");
-        handler.prepare_compact_request(&HyperliquidWsRequest::Subscribe {
-            subscription: sub.clone(),
-        });
-
-        if !pending {
-            handler.confirm_compact_request(&sub, "subscribe");
+        let stream = handler.compact_books.entry("BTC".into()).or_default();
+        if pending {
+            stream.pending.push_back((true, 1));
         }
 
         handler.handle_ws_error(error);
