@@ -164,7 +164,7 @@ pub fn create_position_reconciliation_venue_order_id(
 ///
 /// Returns an error if candidate order history cannot be replayed.
 pub fn inferred_reconciliation_trade_ids(order: &OrderAny) -> anyhow::Result<Vec<TradeId>> {
-    let events = order.events();
+    let events = order.events_ref();
     let trade_ids = order.trade_ids();
 
     let is_candidate = |fill: &OrderFilled| {
@@ -184,7 +184,7 @@ pub fn inferred_reconciliation_trade_ids(order: &OrderAny) -> anyhow::Result<Vec
         return Ok(Vec::new());
     };
 
-    let mut projected = OrderAny::from_events(vec![(*first).clone()]).map_err(|e| {
+    let mut projected = OrderAny::from_events(vec![first.clone()]).map_err(|e| {
         anyhow::anyhow!(
             "cannot replay order {} for inferred fill detection: {e}",
             order.client_order_id(),
@@ -194,7 +194,7 @@ pub fn inferred_reconciliation_trade_ids(order: &OrderAny) -> anyhow::Result<Vec
     let mut inferred_trade_ids = Vec::new();
 
     for event in remaining {
-        projected.apply((*event).clone()).map_err(|e| {
+        projected.apply(event.clone()).map_err(|e| {
             anyhow::anyhow!(
                 "cannot replay order {} for inferred fill detection: {e}",
                 order.client_order_id(),
