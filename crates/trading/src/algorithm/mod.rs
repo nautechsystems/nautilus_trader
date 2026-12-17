@@ -52,6 +52,8 @@ pub use core::{ExecutionAlgorithmCore, ExecutionAlgorithmNative, StrategyEventHa
 
 use binding::ExecutionAlgorithmBinding;
 pub use config::{ExecutionAlgorithmConfig, ImportableExecutionAlgorithmConfig};
+#[cfg(feature = "python")]
+use nautilus_common::{actor::DataActorCore, python::actor::PyDataActorInner};
 use nautilus_common::{
     actor::{
         DataActor, DataActorNative,
@@ -133,12 +135,21 @@ pub trait ExecutionAlgorithm: DataActor {
         ExecutionAlgorithmNative::exec_algorithm_core(self).exec_algorithm_id
     }
 
+    /// Checks for scheduled work that cannot run after trader shutdown.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the algorithm has unfinished work.
+    fn check_shutdown(&self) -> anyhow::Result<()> {
+        Ok(())
+    }
+
     /// Executes a trading command.
     ///
     /// This is the main entry point for commands routed to the algorithm.
     /// Dispatches to the appropriate handler based on command type.
     ///
-    /// Commands are only processed when the algorithm is in `Running` state.
+    /// A registered algorithm outside `Running` denies submits, modifications, and cancellations.
     ///
     /// # Errors
     ///
@@ -148,7 +159,7 @@ pub trait ExecutionAlgorithm: DataActor {
         Self: ExecutionAlgorithmNative,
         Self: 'static + std::fmt::Debug + Sized,
     {
-        match begin_execute(self, command)? {
+        match with_denials(|events| begin_execute(self, command, events))? {
             Some(Primary::Order(order)) => self.on_order(order),
             Some(Primary::List(order_list, orders)) => self.on_order_list(order_list, orders),
             None => Ok(()),
@@ -169,7 +180,15 @@ pub trait ExecutionAlgorithm: DataActor {
     where
         Self: ExecutionAlgorithmNative + Debug + Sized + 'static,
     {
-        entry.step(|algo| algo.execute(command))?
+        with_denials(|events| {
+            entry.step(|algo| {
+                if DataActorNative::core(algo.exec_algorithm_core()).is_running() {
+                    algo.execute(command)
+                } else {
+                    begin_execute(algo, command, events).map(|_| ())
+                }
+            })?
+        })
     }
 
     /// Called when a primary order is received for execution.
@@ -219,52 +238,7 @@ pub trait ExecutionAlgorithm: DataActor {
         Self: ExecutionAlgorithmNative,
     {
         let core = ExecutionAlgorithmNative::exec_algorithm_core_mut(self);
-        registered_trader_id(core)?;
-        let ts_now = core.clock_mut().timestamp_ns();
-        let event = OrderEventAny::Denied(OrderDenied::new(
-            order.trader_id(),
-            order.strategy_id(),
-            order.instrument_id(),
-            order.client_order_id(),
-            reason,
-            UUID4::new(),
-            ts_now,
-            ts_now,
-        ));
-
-        let publish_initialized = {
-            let cache_rc = core.cache_rc();
-            let mut cache = cache_rc.borrow_mut();
-
-            if cache
-                .order(&order.client_order_id())
-                .is_some_and(|cached_order| cached_order.is_closed())
-            {
-                return Ok(());
-            }
-
-            let publish_initialized = if cache.order_exists(&order.client_order_id()) {
-                false
-            } else {
-                cache.add_order(order.clone(), None, None, false)?;
-                true
-            };
-
-            cache.update_order(&event)?;
-            publish_initialized
-        };
-
-        if publish_initialized {
-            publish_order_initialized(order);
-        }
-        publish_order_event(&event);
-
-        // A denied order never executes, so its stored submit params are dropped here
-        // rather than waiting for an execution completion that will never arrive.
-        ExecutionAlgorithmNative::exec_algorithm_core_mut(self)
-            .remove_submit_params(&order.client_order_id());
-
-        Ok(())
+        with_denials(|events| deny_primary(core, order, reason, None, events))
     }
 
     /// Handles a cancel order command for algorithm-managed orders.
@@ -291,11 +265,14 @@ pub trait ExecutionAlgorithm: DataActor {
         };
 
         let Some(order) = order else {
-            return deny_cancel_command(
-                ExecutionAlgorithmNative::exec_algorithm_core_mut(self),
-                &command,
-                "Order not found in cache",
-            );
+            return with_denials(|events| {
+                deny_cancel_command(
+                    ExecutionAlgorithmNative::exec_algorithm_core_mut(self),
+                    &command,
+                    "Order not found in cache",
+                    events,
+                )
+            });
         };
 
         if is_pending_cancel {
@@ -303,11 +280,14 @@ pub trait ExecutionAlgorithm: DataActor {
         }
 
         if order.is_closed() {
-            return deny_cancel_command(
-                ExecutionAlgorithmNative::exec_algorithm_core_mut(self),
-                &command,
-                "Order already closed",
-            );
+            return with_denials(|events| {
+                deny_cancel_command(
+                    ExecutionAlgorithmNative::exec_algorithm_core_mut(self),
+                    &command,
+                    "Order already closed",
+                    events,
+                )
+            });
         }
 
         let event = OrderEventAny::Canceled(self.generate_order_canceled(&order));
@@ -365,7 +345,7 @@ pub trait ExecutionAlgorithm: DataActor {
             }
         };
 
-        deny_modify_command(core, &command, reason)
+        with_denials(|events| deny_modify_command(core, &command, reason, events))
     }
 
     /// Generates an `OrderCanceled` event for an order.
@@ -1886,6 +1866,7 @@ pub(crate) enum Primary {
 pub(crate) fn begin_execute<T>(
     algo: &mut T,
     command: TradingCommand,
+    events: &mut Vec<OrderEventAny>,
 ) -> anyhow::Result<Option<Primary>>
 where
     T: ExecutionAlgorithm + ExecutionAlgorithmNative + Debug + 'static,
@@ -1897,6 +1878,10 @@ where
     }
 
     if DataActorNative::core(core).state() != ComponentState::Running {
+        if DataActorNative::core(core).is_registered() {
+            deny_inactive_command(core, command, events)?;
+        }
+
         return Ok(None);
     }
 
@@ -2171,10 +2156,174 @@ fn charge_spawn_reduction(
     }
 }
 
+trait DenialContext: DataActorNative {
+    fn discard_submit_params(&mut self, id: ClientOrderId);
+}
+
+impl DenialContext for ExecutionAlgorithmCore {
+    fn discard_submit_params(&mut self, id: ClientOrderId) {
+        self.remove_submit_params(&id);
+    }
+}
+
+#[cfg(feature = "python")]
+impl DenialContext for DataActorCore {
+    fn discard_submit_params(&mut self, _id: ClientOrderId) {}
+}
+
+// Synchronous subscribers can route another command to the same algorithm
+pub(crate) fn with_denials<T>(
+    apply: impl FnOnce(&mut Vec<OrderEventAny>) -> anyhow::Result<T>,
+) -> anyhow::Result<T> {
+    let mut events = Vec::new();
+    let result = apply(&mut events);
+
+    for event in events {
+        publish_order_event(&event);
+    }
+
+    result
+}
+
+/// Denies a command routed to an inactive Python data actor registered as an execution algorithm.
+///
+/// # Errors
+///
+/// Returns an error if the denial cannot be applied to the cached order.
+#[cfg(feature = "python")]
+pub fn deny_inactive_actor_command(
+    entry: &ActorEntry<PyDataActorInner>,
+    command: TradingCommand,
+) -> anyhow::Result<()> {
+    with_denials(|events| {
+        entry.step(|actor| deny_inactive_command(actor.core_mut(), command, events))?
+    })
+}
+
+fn deny_inactive_command(
+    core: &mut impl DenialContext,
+    command: TradingCommand,
+    events: &mut Vec<OrderEventAny>,
+) -> anyhow::Result<()> {
+    let reason = "Execution algorithm is not running";
+
+    match command {
+        TradingCommand::SubmitOrder(cmd) => {
+            deny_submit_command(core, cmd.order_init, cmd.command_id, reason.into(), events)?;
+        }
+        TradingCommand::SubmitOrderList(cmd) => {
+            let mut result = Ok(());
+            for init in cmd.order_inits {
+                result = result.and(deny_submit_command(
+                    core,
+                    init,
+                    cmd.command_id,
+                    reason.into(),
+                    events,
+                ));
+            }
+
+            result?;
+        }
+        TradingCommand::ModifyOrder(cmd) => deny_modify_command(core, &cmd, reason, events)?,
+        TradingCommand::CancelOrder(cmd) => deny_cancel_command(core, &cmd, reason, events)?,
+        _ => log::warn!("Unhandled command type: {command}"),
+    }
+
+    Ok(())
+}
+
+fn deny_submit_command(
+    core: &mut impl DenialContext,
+    init: OrderInitialized,
+    command_id: UUID4,
+    reason: Ustr,
+    events: &mut Vec<OrderEventAny>,
+) -> anyhow::Result<()> {
+    let cached = core
+        .cache_ref()
+        .order(&init.client_order_id)
+        .map(|order| order.clone());
+
+    let order = match cached {
+        Some(order)
+            if matches!(
+                order.status(),
+                OrderStatus::Initialized | OrderStatus::Released
+            ) =>
+        {
+            order
+        }
+        Some(_) => return Ok(()),
+        None => OrderAny::try_from(init)?,
+    };
+
+    deny_primary(core, &order, reason, Some(command_id), events)
+}
+
+fn deny_primary(
+    core: &mut impl DenialContext,
+    order: &OrderAny,
+    reason: Ustr,
+    cause: Option<UUID4>,
+    events: &mut Vec<OrderEventAny>,
+) -> anyhow::Result<()> {
+    registered_trader_id(core)?;
+    let ts_now = core.clock_mut().timestamp_ns();
+
+    let mut event = OrderDenied::new(
+        order.trader_id(),
+        order.strategy_id(),
+        order.instrument_id(),
+        order.client_order_id(),
+        reason,
+        UUID4::new(),
+        ts_now,
+        ts_now,
+    );
+
+    event.causation_id = cause;
+    let event = OrderEventAny::Denied(event);
+
+    let publish_initialized = {
+        let cache_rc = core.cache_rc();
+        let mut cache = cache_rc.borrow_mut();
+        if cache
+            .order(&order.client_order_id())
+            .is_some_and(|cached_order| cached_order.is_closed())
+        {
+            return Ok(());
+        }
+
+        let publish_initialized = if cache.order_exists(&order.client_order_id()) {
+            false
+        } else {
+            cache.add_order(order.clone(), None, None, false)?;
+            true
+        };
+
+        cache.update_order(&event)?;
+        publish_initialized
+    };
+
+    if publish_initialized {
+        events.push(OrderEventAny::Initialized(order.init_event().clone()));
+    }
+
+    events.push(event);
+
+    // A denied order never executes, so its stored submit params are dropped here
+    // rather than waiting for an execution completion that will never arrive.
+    core.discard_submit_params(order.client_order_id());
+
+    Ok(())
+}
+
 fn deny_modify_command(
-    core: &mut ExecutionAlgorithmCore,
+    core: &mut impl DenialContext,
     command: &ModifyOrder,
     reason: &str,
+    events: &mut Vec<OrderEventAny>,
 ) -> anyhow::Result<()> {
     registered_trader_id(core)?;
     let ts_now = core.clock_mut().timestamp_ns();
@@ -2206,13 +2355,14 @@ fn deny_modify_command(
     );
     event.causation_id = Some(command.command_id);
     let event = OrderEventAny::ModifyDenied(event);
-    apply_command_denied(core, &event)
+    apply_command_denied(core, event, events)
 }
 
 fn deny_cancel_command(
-    core: &mut ExecutionAlgorithmCore,
+    core: &mut impl DenialContext,
     command: &CancelOrder,
     reason: &str,
+    events: &mut Vec<OrderEventAny>,
 ) -> anyhow::Result<()> {
     registered_trader_id(core)?;
     let ts_now = core.clock_mut().timestamp_ns();
@@ -2241,18 +2391,19 @@ fn deny_cancel_command(
         order.as_ref().and_then(Order::account_id),
     );
     event.causation_id = Some(command.command_id);
-    apply_command_denied(core, &OrderEventAny::CancelDenied(event))
+    apply_command_denied(core, OrderEventAny::CancelDenied(event), events)
 }
 
 fn apply_command_denied(
-    core: &ExecutionAlgorithmCore,
-    event: &OrderEventAny,
+    core: &impl DataActorNative,
+    event: OrderEventAny,
+    events: &mut Vec<OrderEventAny>,
 ) -> anyhow::Result<()> {
     if core.cache_ref().order_exists(&event.client_order_id()) {
-        core.cache_rc().borrow_mut().update_order(event)?;
+        core.cache_rc().borrow_mut().update_order(&event)?;
     }
 
-    publish_order_event(event);
+    events.push(event);
     Ok(())
 }
 
@@ -2278,7 +2429,7 @@ fn publish_order_event(event: &OrderEventAny) {
     msgbus::publish_order_event(topic, event);
 }
 
-fn registered_trader_id(core: &ExecutionAlgorithmCore) -> anyhow::Result<TraderId> {
+fn registered_trader_id(core: &impl DataActorNative) -> anyhow::Result<TraderId> {
     DataActorNative::core(core)
         .trader_id()
         .ok_or_else(|| anyhow::anyhow!("ExecutionAlgorithm not registered: trader_id is not set"))
@@ -4878,6 +5029,137 @@ mod tests {
         algo.execute(TradingCommand::ModifyOrder(command)).unwrap();
 
         assert_eq!(algo.modify_client_order_ids, vec![client_order_id]);
+    }
+
+    #[rstest]
+    fn test_stopped_algorithm_denies_commands() {
+        use nautilus_common::messages::execution::SubmitOrderList;
+        use nautilus_model::identifiers::OrderListId;
+
+        let mut algo = create_test_algorithm();
+        register_algorithm(&mut algo);
+        algo.transition_state(ComponentTrigger::Stop).unwrap();
+        algo.transition_state(ComponentTrigger::StopCompleted)
+            .unwrap();
+        let strategy = StrategyId::from("Inactive-001");
+
+        let [held, single, first, last] = ["O-HELD", "O-SINGLE", "O-FIRST", "O-LAST"].map(|id| {
+            let id = ClientOrderId::from(id);
+            let order = OrderTestBuilder::new(OrderType::Market)
+                .strategy_id(strategy)
+                .instrument_id(InstrumentId::from("BTC/USDT.BINANCE"))
+                .client_order_id(id)
+                .quantity(Quantity::from(3))
+                .exec_algorithm_id(algo.id())
+                .exec_spawn_id(id)
+                .build();
+            algo.core
+                .cache_rc()
+                .borrow_mut()
+                .add_order(order.clone(), None, None, false)
+                .unwrap();
+            order
+        });
+
+        let (handler, events) = subscribe_order_topic(strategy);
+        let trader = held.trader_id();
+        let instrument = held.instrument_id();
+        let id = held.client_order_id();
+        let [modify, cancel, submit, list] = std::array::from_fn(|_| UUID4::new());
+        algo.execute(TradingCommand::ModifyOrder(ModifyOrder::new(
+            trader,
+            None,
+            strategy,
+            instrument,
+            id,
+            None,
+            Some(Quantity::from(2)),
+            None,
+            None,
+            modify,
+            0.into(),
+            None,
+            None,
+        )))
+        .unwrap();
+        algo.execute(TradingCommand::CancelOrder(CancelOrder::new(
+            trader,
+            None,
+            strategy,
+            instrument,
+            id,
+            None,
+            cancel,
+            0.into(),
+            None,
+            None,
+        )))
+        .unwrap();
+        algo.execute(TradingCommand::SubmitOrder(SubmitOrder::from_order(
+            &single,
+            trader,
+            None,
+            None,
+            submit,
+            0.into(),
+        )))
+        .unwrap();
+        let members = [&first, &single, &last];
+
+        let order_list = OrderList::new(
+            OrderListId::from("OL-001"),
+            instrument,
+            strategy,
+            members.map(|o| o.client_order_id()).to_vec(),
+            0.into(),
+        );
+
+        algo.execute(TradingCommand::SubmitOrderList(SubmitOrderList::new(
+            trader,
+            None,
+            strategy,
+            order_list,
+            members.map(|o| o.init_event().clone()).to_vec(),
+            Some(algo.id()),
+            None,
+            None,
+            list,
+            0.into(),
+            None,
+        )))
+        .unwrap();
+        msgbus::unsubscribe_order_events(format!("events.order.{strategy}").into(), &handler);
+        assert!(algo.order_client_ids.is_empty());
+        let events = events.borrow();
+
+        let [
+            OrderEventAny::ModifyDenied(m),
+            OrderEventAny::CancelDenied(c),
+            OrderEventAny::Denied(s),
+            OrderEventAny::Denied(f),
+            OrderEventAny::Denied(l),
+        ] = events.as_slice()
+        else {
+            panic!("Unexpected events: {events:?}");
+        };
+
+        assert_eq!((m.client_order_id, m.causation_id), (id, Some(modify)));
+        assert_eq!((c.client_order_id, c.causation_id), (id, Some(cancel)));
+        assert_eq!(m.reason, "Execution algorithm is not running");
+        assert_eq!(c.reason, m.reason);
+        let cache = algo.core.cache_ref();
+        let held = cache.order(&id).unwrap();
+        assert_eq!(held.status(), OrderStatus::Initialized);
+        assert_eq!(held.quantity(), Quantity::from(3));
+
+        for (event, order, cause) in [(s, single, submit), (f, first, list), (l, last, list)] {
+            assert_eq!(event.client_order_id, order.client_order_id());
+            assert_eq!(event.causation_id, Some(cause));
+            assert_eq!(event.reason, m.reason);
+            let cached = cache.order(&event.client_order_id).unwrap();
+            assert_eq!(cached.status(), OrderStatus::Denied);
+            assert_eq!(cached.event_count(), 2);
+        }
     }
 
     #[rstest]

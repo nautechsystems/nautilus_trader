@@ -728,16 +728,16 @@ A strategy whose stop waits for a market exit needs queued deliveries to complet
 node does not wait for one:
 
 - **Failure before shutdown**: The trader stop starts no market exit and stops each strategy at once.
-- **Failure during a market exit**: The node stops the strategies again before it disconnects the
+- **Failure during a market exit**: The node forces pending strategies to stop before disconnecting
   clients.
-- **Failure during disconnection or the final pass**: The node stops the strategies after the final
-  pass, with the clients disconnected.
+- **Failure during disconnection or the final pass**: The trader has already finished its stop
+  sequence. The node doesn't repeat it.
 
 The stop does not complete an interrupted market exit or confirm its cancel and close requests, so
 orders and positions can remain open at the venue.
 
-A loop drain that exits on a non-latching `Active` error does not trigger this stop. A strategy whose
-stop waits for a market exit can then stay running when the node has stopped.
+If a loop drain exits on a non-latching `Active` error, the node still finishes trader shutdown
+before disconnecting clients. It reports any managed stops still pending at that point.
 
 Reconciliation event processing runs one bounded pass after each event, once the event's submission
 confirmation and fill-deduplication bookkeeping finish. A reconciliation batch is one loop operation:

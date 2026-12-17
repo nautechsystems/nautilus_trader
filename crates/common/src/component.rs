@@ -577,13 +577,7 @@ impl ComponentRegistry {
 
     /// Marks a component as borrowed. Returns false if already borrowed.
     fn try_borrow(&self, id: Ustr) -> bool {
-        let mut borrows = self.borrows.borrow_mut();
-        if borrows.contains(&id) {
-            false
-        } else {
-            borrows.insert(id);
-            true
-        }
+        self.borrows.borrow_mut().insert(id)
     }
 
     /// Releases a borrow on a component.
@@ -600,12 +594,6 @@ struct BorrowGuard {
     id: Ustr,
 }
 
-impl BorrowGuard {
-    fn new(id: Ustr) -> Self {
-        Self { id }
-    }
-}
-
 impl Drop for BorrowGuard {
     fn drop(&mut self) {
         with_component_registry(|registry| registry.release_borrow(&self.id));
@@ -614,6 +602,17 @@ impl Drop for BorrowGuard {
 
 pub fn with_component_registry<R>(f: impl FnOnce(&ComponentRegistry) -> R) -> R {
     COMPONENT_REGISTRY.with(f)
+}
+
+/// Runs `f` with the component ID marked as borrowed on the current thread.
+///
+/// The callback receives `true` if this call acquired the borrow. If an outer call
+/// already holds it, the callback receives `false` and the outer borrow stays in place.
+#[doc(hidden)]
+pub fn with_component_borrow<R>(id: Ustr, f: impl FnOnce(bool) -> R) -> R {
+    let guard =
+        with_component_registry(|registry| registry.try_borrow(id)).then(|| BorrowGuard { id });
+    f(guard.is_some())
 }
 
 /// Registers a component.
@@ -660,25 +659,7 @@ where
 /// - The component is already borrowed.
 /// - `start()` fails.
 pub fn start_component(id: &Ustr) -> anyhow::Result<()> {
-    let component_ref = with_component_registry(|registry| {
-        let component_ref = registry
-            .get(id)
-            .ok_or_else(|| anyhow::anyhow!("Component '{id}' not found in global registry"))?;
-
-        if !registry.try_borrow(*id) {
-            anyhow::bail!(
-                "Component '{id}' is already mutably borrowed. \
-                 This would create aliasing mutable references (undefined behavior)."
-            );
-        }
-
-        Ok::<_, anyhow::Error>(component_ref)
-    })?;
-
-    let _guard = BorrowGuard::new(*id);
-
-    // SAFETY: Borrow tracking ensures exclusive access
-    unsafe { run_lifecycle(&component_ref, Lifecycle::Start) }
+    run_registered_lifecycle(id, Lifecycle::Start)
 }
 
 /// Returns the state of a component in the global registry.
@@ -689,32 +670,17 @@ pub fn start_component(id: &Ustr) -> anyhow::Result<()> {
 /// - The component is not found.
 /// - The component is already borrowed.
 pub fn component_state(id: &Ustr) -> anyhow::Result<ComponentState> {
-    let component_ref = with_component_registry(|registry| {
-        let component_ref = registry
-            .get(id)
-            .ok_or_else(|| anyhow::anyhow!("Component '{id}' not found in global registry"))?;
+    with_registered_component(id, |component| {
+        // SAFETY: Borrow tracking ensures there is no concurrent mutable lifecycle access.
+        let state = unsafe { read(component, |component| component.state()) }.ok_or(
+            ComponentAccessError::ReadConflict {
+                resource: "component",
+                operation: "component_state",
+            },
+        )?;
 
-        if !registry.try_borrow(*id) {
-            anyhow::bail!(
-                "Component '{id}' is already mutably borrowed. \
-                 This would create aliasing mutable references (undefined behavior)."
-            );
-        }
-
-        Ok::<_, anyhow::Error>(component_ref)
-    })?;
-
-    let _guard = BorrowGuard::new(*id);
-
-    // SAFETY: Borrow tracking ensures there is no concurrent mutable lifecycle access.
-    let state = unsafe { read(&component_ref, |component| component.state()) }.ok_or(
-        ComponentAccessError::ReadConflict {
-            resource: "component",
-            operation: "component_state",
-        },
-    )?;
-
-    Ok(state)
+        Ok(state)
+    })
 }
 
 /// Safely calls `stop()` on a component in the global registry.
@@ -726,25 +692,7 @@ pub fn component_state(id: &Ustr) -> anyhow::Result<ComponentState> {
 /// - The component is already borrowed.
 /// - `stop()` fails.
 pub fn stop_component(id: &Ustr) -> anyhow::Result<()> {
-    let component_ref = with_component_registry(|registry| {
-        let component_ref = registry
-            .get(id)
-            .ok_or_else(|| anyhow::anyhow!("Component '{id}' not found in global registry"))?;
-
-        if !registry.try_borrow(*id) {
-            anyhow::bail!(
-                "Component '{id}' is already mutably borrowed. \
-                 This would create aliasing mutable references (undefined behavior)."
-            );
-        }
-
-        Ok::<_, anyhow::Error>(component_ref)
-    })?;
-
-    let _guard = BorrowGuard::new(*id);
-
-    // SAFETY: Borrow tracking ensures exclusive access
-    unsafe { run_lifecycle(&component_ref, Lifecycle::Stop) }
+    run_registered_lifecycle(id, Lifecycle::Stop)
 }
 
 /// Safely calls `reset()` on a component in the global registry.
@@ -756,25 +704,7 @@ pub fn stop_component(id: &Ustr) -> anyhow::Result<()> {
 /// - The component is already borrowed.
 /// - `reset()` fails.
 pub fn reset_component(id: &Ustr) -> anyhow::Result<()> {
-    let component_ref = with_component_registry(|registry| {
-        let component_ref = registry
-            .get(id)
-            .ok_or_else(|| anyhow::anyhow!("Component '{id}' not found in global registry"))?;
-
-        if !registry.try_borrow(*id) {
-            anyhow::bail!(
-                "Component '{id}' is already mutably borrowed. \
-                 This would create aliasing mutable references (undefined behavior)."
-            );
-        }
-
-        Ok::<_, anyhow::Error>(component_ref)
-    })?;
-
-    let _guard = BorrowGuard::new(*id);
-
-    // SAFETY: Borrow tracking ensures exclusive access
-    unsafe { run_lifecycle(&component_ref, Lifecycle::Reset) }
+    run_registered_lifecycle(id, Lifecycle::Reset)
 }
 
 /// Safely calls `dispose()` on a component in the global registry.
@@ -786,25 +716,32 @@ pub fn reset_component(id: &Ustr) -> anyhow::Result<()> {
 /// - The component is already borrowed.
 /// - `dispose()` fails.
 pub fn dispose_component(id: &Ustr) -> anyhow::Result<()> {
-    let component_ref = with_component_registry(|registry| {
-        let component_ref = registry
-            .get(id)
-            .ok_or_else(|| anyhow::anyhow!("Component '{id}' not found in global registry"))?;
+    run_registered_lifecycle(id, Lifecycle::Dispose)
+}
 
-        if !registry.try_borrow(*id) {
+fn run_registered_lifecycle(id: &Ustr, operation: Lifecycle) -> anyhow::Result<()> {
+    with_registered_component(id, |component| {
+        // SAFETY: Borrow tracking ensures exclusive access
+        unsafe { run_lifecycle(component, operation) }
+    })
+}
+
+fn with_registered_component<R>(
+    id: &Ustr,
+    f: impl FnOnce(&Rc<UnsafeCell<dyn Component>>) -> anyhow::Result<R>,
+) -> anyhow::Result<R> {
+    let component = get_component(id)
+        .ok_or_else(|| anyhow::anyhow!("Component '{id}' not found in global registry"))?;
+    with_component_borrow(*id, |acquired| {
+        if !acquired {
             anyhow::bail!(
                 "Component '{id}' is already mutably borrowed. \
                  This would create aliasing mutable references (undefined behavior)."
             );
         }
 
-        Ok::<_, anyhow::Error>(component_ref)
-    })?;
-
-    let _guard = BorrowGuard::new(*id);
-
-    // SAFETY: Borrow tracking ensures exclusive access
-    unsafe { run_lifecycle(&component_ref, Lifecycle::Dispose) }
+        f(&component)
+    })
 }
 
 /// Runs `operation` on `component` in steps, holding no access to it while a detached hook runs.
@@ -869,33 +806,18 @@ pub unsafe fn run_lifecycle(
 /// - The component is not found.
 /// - The component is already borrowed.
 pub fn release_component_subscriptions(id: &Ustr) -> anyhow::Result<()> {
-    let component_ref = with_component_registry(|registry| {
-        let component_ref = registry
-            .get(id)
-            .ok_or_else(|| anyhow::anyhow!("Component '{id}' not found in global registry"))?;
+    with_registered_component(id, |component| {
+        // SAFETY: Borrow tracking ensures exclusive access. The retired values are destroyed after
+        // the access of the step ends.
+        unsafe { step(component, |component| component.retire_subscriptions()) }.ok_or(
+            ComponentAccessError::WriteConflict {
+                resource: "component",
+                operation: "release_subscriptions",
+            },
+        )?;
 
-        if !registry.try_borrow(*id) {
-            anyhow::bail!(
-                "Component '{id}' is already mutably borrowed. \
-                 This would create aliasing mutable references (undefined behavior)."
-            );
-        }
-
-        Ok::<_, anyhow::Error>(component_ref)
-    })?;
-
-    let _guard = BorrowGuard::new(*id);
-
-    // SAFETY: Borrow tracking ensures exclusive access. The retired values are destroyed after
-    // the access of the step ends.
-    unsafe { step(&component_ref, |component| component.retire_subscriptions()) }.ok_or(
-        ComponentAccessError::WriteConflict {
-            resource: "component",
-            operation: "release_subscriptions",
-        },
-    )?;
-
-    Ok(())
+        Ok(())
+    })
 }
 
 /// Returns a component from the global registry by ID.

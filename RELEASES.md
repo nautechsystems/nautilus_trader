@@ -15,6 +15,9 @@ Released on TBD (UTC).
 - Renamed Polymarket `parse_trade_tick` to `parse_trade`
 - Changed `RateLimiter::await_keys_ready` to return `Result`. Handle `BurstCapacityError`
 - Changed `HttpClient::await_rate_limits` to return `Result`. Handle `HttpClientError`
+- Changed shutdown to stop strategies before execution algorithms and actors
+- Changed shutdown to return an error for unfinished TWAP schedules or managed stops that miss the deadline
+- Changed `LiveNode` shutdown to report an error if trading commands remain queued when the grace period ends
 - Changed `StrategyBinding` to require `binding_modify_order`. Implement it when supplying a custom binding
 - Changed synthetic formulas to reject ambiguous `_` aliases. Save raw IDs in stored formulas before upgrading
 - Changed synthetic quotes to skip exhaustive evaluation above 256 bid/ask combinations. Use fewer components
@@ -29,6 +32,7 @@ Released on TBD (UTC).
 
 ### Fixes
 
+- Fixed execution algorithms silently dropping commands during strategy startup and shutdown
 - Fixed `WebSocketClientInner::reconnect` leaving handler-mode clients without a reader
 - Fixed WebSocket idle timeouts failing to trigger when data arrives at or after the deadline
 - Fixed HTTP and WebSocket rate-limit waits hanging when a key repeats beyond its burst capacity

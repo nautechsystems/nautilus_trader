@@ -36,7 +36,9 @@ use nautilus_common::{
     },
     cache::Cache,
     clock::Clock,
-    component::{Component, DetachedHook, Lifecycle, run_lifecycle, with_component_registry},
+    component::{
+        Component, DetachedHook, Lifecycle, run_lifecycle, stop_component, with_component_registry,
+    },
     enums::ComponentState,
     messages::{
         data::{
@@ -1053,11 +1055,23 @@ impl PyStrategy {
         entry: &ActorEntry<PyStrategyInner>,
         component: &Rc<UnsafeCell<dyn Component>>,
     ) -> PyResult<()> {
-        if PyStrategyInner::run_stop(entry).map_err(to_pyruntime_err)? {
-            Self::run(component, Lifecycle::Stop)
-        } else {
-            Ok(())
+        if !PyStrategyInner::run_stop(entry).map_err(to_pyruntime_err)? {
+            return Ok(());
         }
+
+        let (id, state) = entry
+            .read(|strategy| (strategy.component_id().inner(), strategy.state()))
+            .map_err(to_pyruntime_err)?;
+
+        // A detached on_start already holds the registry borrow
+        if state != ComponentState::Starting
+            && nautilus_common::component::get_component(&id)
+                .is_some_and(|registered| Rc::ptr_eq(&registered, component))
+        {
+            return stop_component(&id).map_err(to_pyruntime_err);
+        }
+
+        Self::run(component, Lifecycle::Stop)
     }
 }
 
@@ -6057,6 +6071,27 @@ class IndicatorEventStrategy:
     }
 
     #[rstest::rstest]
+    fn test_python_stop_from_registered_start_runs_hook() {
+        pyo3::Python::initialize();
+        Python::attach(|py| {
+            let (instance, strategy) = create_registered_tracking_strategy(py);
+            strategy.register_in_global_registries().unwrap();
+            let id = strategy.inner().unwrap().component_id().inner();
+            let wrapper = Py::new(py, strategy).unwrap();
+            instance
+                .bind(py)
+                .setattr("on_start", wrapper.bind(py).getattr("stop").unwrap())
+                .unwrap();
+
+            let result = nautilus_common::component::start_component(&id);
+
+            assert_eq!(python_method_call_count(&instance, py, "on_stop"), 1);
+            assert!(wrapper.borrow(py).py_is_stopped().unwrap());
+            assert!(result.is_err());
+        });
+    }
+
+    #[rstest::rstest]
     fn test_python_stop_stops_immediately_when_manage_stop_disabled() {
         pyo3::Python::initialize();
         Python::attach(|py| {
@@ -8151,6 +8186,8 @@ class EntryStrategy(Strategy):
 
     def on_stop(self):
         self.record("on_stop")
+        if self.action == "post_degrade_stop":
+            self.events.append(f"guarded={self.guarded()}")
         if self.action == "fail_stop":
             raise RuntimeError("stop hook failure")
         if self.action == "latch_stop":
@@ -8196,8 +8233,10 @@ class EntryStrategy(Strategy):
             self.stop()
         if self.action == "resume":
             self.resume()
-        if self.action == "post_degrade":
+        if self.action in ("post_degrade", "post_degrade_stop"):
             self.degrade()
+        if self.action == "post_degrade_stop":
+            self.stop()
         if self.action == "reregister":
             self.reregister()
 "#
@@ -8593,6 +8632,12 @@ class OwnerIndicator:
         "post_market_exit access=free exiting=False",
         "on_stop access=free exiting=False",
     ])]
+    #[case::hook_degrades_and_stops("post_degrade_stop", None, ComponentState::Stopped, &[
+        "on_start access=free exiting=False",
+        "post_market_exit access=free exiting=False",
+        "on_stop access=free exiting=False",
+        "guarded=True",
+    ])]
     #[case::hook_stops_first("stop", None, ComponentState::Stopped, &[
         "on_start access=free exiting=False",
         "post_market_exit access=free exiting=False",
@@ -8683,7 +8728,33 @@ class OwnerIndicator:
 
             instance.setattr("latch", latch).unwrap();
             let strategy = instance.cast::<PyStrategy>().unwrap();
+            if action == "post_degrade_stop" {
+                manage_stop(&instance);
+
+                let guarded = PyCFunction::new_closure(py, None, None, move |_, _| {
+                    nautilus_common::component::with_component_registry(|registry| {
+                        registry.is_borrowed(&actor_id)
+                    })
+                })
+                .unwrap();
+
+                instance.setattr("guarded", guarded).unwrap();
+            }
+
             let clock = arm_market_exit_timer(&strategy.borrow(), true);
+
+            let completed = Rc::new(std::cell::Cell::new(0));
+            let count = completed.clone();
+            strategy
+                .borrow()
+                .inner_mut()
+                .unwrap()
+                .core
+                .replace_stop_dependencies(Some(Rc::new(move |id| {
+                    assert_eq!(id.unwrap().inner(), actor_id);
+                    count.set(count.get() + 1);
+                    Ok(())
+                })));
 
             let queued_delivery = QueuedCallbackScope::enter();
             let dispatched = dispatch_time_events(&clock, UnixNanos::from(1));
@@ -8697,6 +8768,11 @@ class OwnerIndicator:
             assert_eq!(admitted, ComponentState::Running);
             assert_eq!(pending, failure.map_or(Ok(false), Err));
             assert_eq!(latched, failure);
+
+            if matches!(action, "stop" | "none" | "fail_stop" | "post_degrade_stop") {
+                assert_eq!(completed.get(), 1);
+            }
+
             assert_eq!(recorded_events(&instance), expected);
             assert_eq!(entry_strategy_state(&instance), (state, false, false));
         });

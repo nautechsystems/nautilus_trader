@@ -128,10 +128,13 @@ use nautilus_model::{
 use nautilus_network::mode::ReconnectRequestOutcome;
 #[cfg(feature = "python")]
 use nautilus_system::trader::Trader;
-use nautilus_system::{config::NautilusKernelConfig, kernel::NautilusKernel};
+use nautilus_system::{
+    config::NautilusKernelConfig,
+    kernel::{NautilusKernel, TraderShutdown},
+};
 use nautilus_trading::{
     ExecutionAlgorithm, ExecutionAlgorithmNative,
-    strategy::{Strategy, StrategyNative},
+    strategy::{MarketExitStopErrors, Strategy, StrategyNative},
 };
 use tabled::{builder::Builder, settings::Style};
 
@@ -497,16 +500,21 @@ impl LiveNode {
         #[cfg(not(feature = "plugin"))]
         let controller_stop_result: anyhow::Result<()> = Ok(());
 
-        self.kernel.stop_trader();
+        let shutdown = self.kernel.begin_trader_shutdown();
         let deadline = self.post_stop_deadline();
         let residual_events = self.process_runner_until(deadline).await;
         if residual_events > 0 {
             log::debug!("Processed {residual_events} residual events during shutdown");
         }
 
-        let stop_result = self.finalize_stop().await;
-        self.drain_runner_pending();
+        let errors = self.finish_trader_shutdown(None, shutdown);
+        let stop_result = self.finalize_stop(errors).await;
 
+        if actor::callback_failure().is_none() {
+            self.drain_runner_pending();
+        }
+
+        let stop_result = Self::shutdown_result(drain_callback_batch().map(|_| ()), stop_result);
         match (controller_stop_result, stop_result) {
             (Ok(()), Ok(())) => Ok(()),
             (Err(controller_err), Ok(())) => Err(controller_err),
@@ -549,10 +557,15 @@ impl LiveNode {
         let mut processed = 0;
 
         loop {
+            let Ok(pending) = drain_callbacks().await else {
+                break;
+            };
+
             tokio::select! {
                 biased;
 
-                () = dst::time::sleep_until(deadline) => break,
+                () = wait_for_shutdown_deadline(deadline) => break,
+                () = std::future::ready(()), if pending => {},
                 event = runner.recv(|| deferred_exec_events.pop_front()) => {
                     let Some(event) = event else {
                         dst::time::sleep_until(deadline).await;
@@ -1478,12 +1491,15 @@ impl LiveNode {
         let mut skip_time = false;
         let mut skip_data = false;
 
+        let errors = MarketExitStopErrors::enter();
+        let mut shutdown = None;
+
         let dispatch_result = loop {
             let callbacks_pending = match drain_runner_callbacks(metrics, metrics_start).await {
                 Ok(pending) => pending,
                 Err(e) => {
                     if self.state() == NodeState::Running {
-                        self.initiate_shutdown();
+                        shutdown = Some(self.initiate_shutdown());
                     }
 
                     log::warn!(
@@ -1505,21 +1521,20 @@ impl LiveNode {
                 biased;
 
                 () = &mut stop_signal, if is_running => {
-                    self.initiate_shutdown();
+                    shutdown = Some(self.initiate_shutdown());
                 }
                 _ = stop_check_timer.tick(), if is_running => {
                     if self.handle.should_stop() {
                         log::info!("Received stop signal from handle");
-                        self.initiate_shutdown();
+                        shutdown = Some(self.initiate_shutdown());
                     } else if self.kernel.is_shutdown_requested() {
                         log::info!("Received ShutdownSystem command, shutting down");
-                        self.initiate_shutdown();
+                        shutdown = Some(self.initiate_shutdown());
                     }
                 }
                 () = async {
                     match shutdown_deadline {
-                        Some(deadline) if dst::time::Instant::now() >= deadline => {}
-                        Some(deadline) => dst::time::sleep_until(deadline).await,
+                        Some(deadline) => wait_for_shutdown_deadline(deadline).await,
                         None => std::future::pending::<()>().await,
                     }
                 }, if self.state() == NodeState::ShuttingDown => {
@@ -1813,8 +1828,6 @@ impl LiveNode {
             log::debug!("Processed {residual_events} residual events during shutdown");
         }
 
-        self.stop_strategies_after_dispatch_failure();
-
         let exec_events_queued = receivers.exec_evt.len();
         self.cancel_report_tasks(
             order_report_task,
@@ -1826,7 +1839,13 @@ impl LiveNode {
         drop(external_msgbus_rx.take());
         let _ = self.kernel.cache().borrow().check_residuals();
 
-        let stop_result = self.finalize_stop().await;
+        let shutdown = shutdown.unwrap_or_else(|| self.kernel.begin_trader_shutdown());
+        let mut stop_errors = self.finish_trader_shutdown(Some(receivers), shutdown);
+        if let Err(e) = errors.finish(Ok(())) {
+            stop_errors.push(format!("{e:#}"));
+        }
+
+        let stop_result = self.finalize_stop(stop_errors).await;
 
         let final_dispatch = dispatch_result.and_then(|()| {
             Self::drain_final_channels(receivers, |event| {
@@ -1834,9 +1853,6 @@ impl LiveNode {
                     .dispatch_exec_event(event, &self.kernel.exec_engine);
             })
         });
-
-        // Disconnection and the final pass can latch a failure after the clients disconnect
-        self.stop_strategies_after_dispatch_failure();
 
         log::info!("Event loop stopped");
         Self::shutdown_result(final_dispatch, stop_result)
@@ -2305,7 +2321,7 @@ impl LiveNode {
         log::info!("{reason}, aborting startup");
         self.handle.set_shutting_down();
 
-        match (startup, self.finalize_stop().await) {
+        match (startup, self.finalize_stop(Vec::new()).await) {
             (Ok(()), result) => result,
             (Err(e), Ok(())) => Err(e),
             (Err(e), Err(finalize_err)) => {
@@ -2368,7 +2384,9 @@ impl LiveNode {
             log::debug!("Processed {residual_events} residual events during shutdown");
         }
 
-        let finalize_result = self.finalize_stop().await;
+        let mut errors = Vec::new();
+        self.check_pending_commands(None, &mut errors);
+        let finalize_result = self.finalize_stop(errors).await;
 
         let final_dispatch = residual_result.and_then(|_| {
             if integrated {
@@ -2413,7 +2431,7 @@ impl LiveNode {
             tokio::select! {
                 biased;
 
-                () = dst::time::sleep_until(deadline) => break,
+                () = wait_for_shutdown_deadline(deadline) => break,
                 () = std::future::ready(()), if settle_callbacks => {
                     settle_callbacks = drain_callbacks().await?;
                     continue;
@@ -2454,7 +2472,7 @@ impl LiveNode {
         log::info!("Trader startup failed, aborting startup");
         self.handle.set_shutting_down();
         let stop_result = self.kernel.stop_trader_after_start_failure();
-        let finalize_result = self.finalize_stop().await;
+        let finalize_result = self.finalize_stop(Vec::new()).await;
         match (stop_result, finalize_result) {
             (Ok(()), Ok(())) => Err(start_err),
             (Err(stop_err), Ok(())) => anyhow::bail!(
@@ -2472,25 +2490,47 @@ impl LiveNode {
         }
     }
 
-    fn initiate_shutdown(&mut self) {
+    fn initiate_shutdown(&mut self) -> TraderShutdown {
         #[cfg(feature = "plugin")]
         if let Err(e) = self.plugins.stop_controllers() {
             log::error!("Error stopping plug-in controllers: {e}");
         }
 
-        self.kernel.stop_trader();
+        let result = self.kernel.begin_trader_shutdown();
         self.shutdown_deadline = Some(self.post_stop_deadline());
         self.handle.set_shutting_down();
+        result
     }
 
-    // A stop deferred behind a market exit cannot complete after a fatal dispatch failure
-    fn stop_strategies_after_dispatch_failure(&self) {
-        if actor::callback_failure().is_none() || !self.kernel.trader.borrow().is_stopped() {
-            return;
+    fn finish_trader_shutdown(
+        &mut self,
+        receivers: Option<&RunnerReceivers<'_>>,
+        shutdown: TraderShutdown,
+    ) -> Vec<String> {
+        let mut errors = Vec::new();
+        if let Err(e) = self.kernel.finish_trader_shutdown(shutdown, true) {
+            errors.push(e.to_string());
         }
 
-        if let Err(e) = self.kernel.trader.borrow_mut().stop_components() {
-            log::error!("Failed to stop components after callback dispatch failure: {e}");
+        self.check_pending_commands(receivers, &mut errors);
+        errors
+    }
+
+    fn check_pending_commands(
+        &mut self,
+        receivers: Option<&RunnerReceivers<'_>>,
+        errors: &mut Vec<String>,
+    ) {
+        let pending = match receivers {
+            Some(receivers) => !receivers.exec_cmd.is_empty(),
+            None => self
+                .runner
+                .as_mut()
+                .is_some_and(|runner| !runner.channels_mut().exec_cmd_rx.is_empty()),
+        };
+
+        if pending && actor::callback_failure().is_none() {
+            errors.push("Trading commands remain at the shutdown deadline".to_string());
         }
     }
 
@@ -2509,13 +2549,12 @@ impl LiveNode {
         }
     }
 
-    async fn finalize_stop(&mut self) -> anyhow::Result<()> {
+    async fn finalize_stop(&mut self, mut errors: Vec<String>) -> anyhow::Result<()> {
         // Capture recovery at the grace-period boundary, before disconnection can queue more
         // evidence. A later drain must not turn incomplete recovery into a successful shutdown.
         let unresolved_submissions = self.exec_manager.unresolved_submission_ids();
         self.close_external_ingress();
 
-        let mut errors = Vec::new();
         let now = dst::time::Instant::now();
 
         let deadline = match live_deadline(
@@ -3210,6 +3249,20 @@ where
         () = stop_signal => None,
         result = future => Some(result),
     }
+}
+
+async fn wait_for_shutdown_deadline(deadline: dst::time::Instant) {
+    let mut timer = std::pin::pin!(dst::time::sleep_until(deadline));
+
+    // A command can wake the loop after the deadline but before the next timer tick
+    std::future::poll_fn(|cx| {
+        if dst::time::Instant::now() >= deadline {
+            std::task::Poll::Ready(())
+        } else {
+            timer.as_mut().poll(cx)
+        }
+    })
+    .await;
 }
 
 async fn live_timeout_at<F: std::future::Future>(
@@ -11571,6 +11624,160 @@ mod tests {
     }
 
     #[rstest]
+    #[case::zero_grace(false, false, Duration::ZERO, NodeState::Stopped)]
+    #[case::during_grace(false, false, Duration::from_millis(50), NodeState::ShuttingDown)]
+    #[case::hosted_stop_error(true, false, Duration::ZERO, NodeState::Stopped)]
+    #[case::standalone_startup(false, true, Duration::ZERO, NodeState::Stopped)]
+    #[case::hosted_startup(true, true, Duration::ZERO, NodeState::Stopped)]
+    #[tokio::test(start_paused = true)]
+    async fn test_stop_respects_command_deadline(
+        #[case] hosted: bool,
+        #[case] stop_on_start: bool,
+        #[case] delay_post_stop: Duration,
+        #[case] dispatch_state: NodeState,
+    ) {
+        #[derive(Debug)]
+        struct StopStrategy {
+            core: StrategyCore,
+            fail_stop: bool,
+            stop_on_start: Option<LiveNodeHandle>,
+        }
+
+        nautilus_strategy!(StopStrategy);
+
+        impl DataActor for StopStrategy {
+            fn on_start(&mut self) -> anyhow::Result<()> {
+                if let Some(handle) = &self.stop_on_start {
+                    handle.stop();
+                }
+
+                Ok(())
+            }
+
+            fn on_stop(&mut self) -> anyhow::Result<()> {
+                nautilus_common::runner::get_trading_cmd_sender()
+                    .execute(stub_trading_command_message());
+                anyhow::ensure!(!self.fail_stop, "stop failed");
+                Ok(())
+            }
+        }
+
+        let mut node = LiveNode::build(
+            "StopCommands".to_string(),
+            Some(LiveNodeConfig {
+                delay_post_stop,
+                exec_engine: crate::config::LiveExecutionEngineConfig {
+                    reconciliation: false,
+                    ..Default::default()
+                },
+                ..Default::default()
+            }),
+        )
+        .unwrap();
+
+        node.add_strategy(StopStrategy {
+            core: StrategyCore::new(StrategyConfig {
+                strategy_id: Some(StrategyId::from("STOP-001")),
+                ..Default::default()
+            }),
+            fail_stop: hosted && !stop_on_start,
+            stop_on_start: stop_on_start.then(|| node.handle()),
+        })
+        .unwrap();
+
+        let states = Rc::new(RefCell::new(Vec::new()));
+        let observed = states.clone();
+        let handle = node.handle();
+        msgbus::register_trading_command_endpoint(
+            MessagingSwitchboard::exec_engine_execute(),
+            TypedIntoHandler::from(move |_: TradingCommand| {
+                observed.borrow_mut().push(handle.state());
+            }),
+        );
+
+        tokio::time::advance(Duration::from_micros(1)).await;
+
+        let result = if stop_on_start {
+            if hosted {
+                node.run_with_mode(NodeRunMode::Hosted).await
+            } else {
+                node.start().await
+            }
+        } else if hosted {
+            let handle = node.handle();
+            let stop = async {
+                while !handle.is_running() {
+                    tokio::task::yield_now().await;
+                }
+
+                handle.stop();
+            };
+
+            let (result, ()) = tokio::join!(node.run_with_mode(NodeRunMode::Hosted), stop);
+            result
+        } else {
+            node.start().await.unwrap();
+            nautilus_common::runner::get_trading_cmd_sender()
+                .execute(stub_trading_command_message());
+            node.stop().await
+        };
+
+        assert_eq!(
+            *states.borrow(),
+            vec![dispatch_state; if hosted || stop_on_start { 1 } else { 2 }]
+        );
+
+        if stop_on_start {
+            assert_eq!(
+                result.unwrap_err().to_string(),
+                "Failed to finalize startup abort: Trading commands remain at the shutdown deadline"
+            );
+        } else if hosted {
+            assert_eq!(
+                result.unwrap_err().to_string(),
+                "Failed to stop trader components: strategy STOP-001: stop failed; \
+                 Trading commands remain at the shutdown deadline"
+            );
+        } else if delay_post_stop.is_zero() {
+            assert_eq!(
+                result.unwrap_err().to_string(),
+                "Trading commands remain at the shutdown deadline"
+            );
+        } else {
+            result.unwrap();
+        }
+
+        node.dispose();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_stop_respects_command_deadline_on_wake() {
+        let mut node = LiveNode::build(
+            "PendingStop".to_string(),
+            Some(LiveNodeConfig {
+                delay_post_stop: Duration::from_micros(100),
+                ..Default::default()
+            }),
+        )
+        .unwrap();
+
+        node.start().await.unwrap();
+        msgbus::register_trading_command_endpoint(
+            MessagingSwitchboard::exec_engine_execute(),
+            TypedIntoHandler::from(|_: TradingCommand| {}),
+        );
+        let mut stop = Box::pin(node.stop());
+        assert!(futures_util::poll!(&mut stop).is_pending());
+        tokio::time::advance(Duration::from_micros(101)).await;
+        nautilus_common::runner::get_trading_cmd_sender().execute(stub_trading_command_message());
+        assert_eq!(
+            stop.await.unwrap_err().to_string(),
+            "Trading commands remain at the shutdown deadline"
+        );
+        node.dispose();
+    }
+
+    #[rstest]
     #[tokio::test]
     async fn test_standalone_startup_defers_timers_and_commands(
         #[values(false, true)] fail_reconciliation: bool,
@@ -11616,7 +11823,10 @@ mod tests {
             );
         } else {
             result.unwrap();
-            node.stop().await.unwrap();
+            assert_eq!(
+                node.stop().await.unwrap_err().to_string(),
+                "Trading commands remain at the shutdown deadline"
+            );
             assert_eq!(*observed.borrow(), ["timer", "command"]);
         }
 
@@ -15712,7 +15922,7 @@ mod tests {
                 .execute(DataCommand::Subscribe(active));
             assert_eq!(subscribes.get_messages().len(), 1);
 
-            node.finalize_stop().await.unwrap();
+            node.finalize_stop(Vec::new()).await.unwrap();
             let blocked = subscribe(InstrumentId::from("EUR/USD.SIM"));
             let sender = nautilus_common::runner::get_data_cmd_sender();
             sender.execute(DataCommand::Subscribe(blocked.clone()));
@@ -15895,7 +16105,7 @@ mod tests {
             }
             drop(collection);
             node.exec_clients = vec![client.clone()];
-            let failure = node.finalize_stop().await.unwrap_err();
+            let failure = node.finalize_stop(Vec::new()).await.unwrap_err();
             let disconnected = node.kernel.check_engines_disconnected();
 
             // The report worker runs on a separate runtime, so bound its cleanup in real time
@@ -16661,7 +16871,15 @@ mod tests {
             let failure = actor::callback_failure();
             node.dispose();
 
-            assert_eq!(error.to_string(), "Callback publication unwound");
+            let expected = if failure_point == "final_pass" {
+                "Callback publication unwound; Failed to stop trader components: \
+                 strategy SHUTDOWN-001 did not stop before the shutdown deadline; \
+                 strategy MANAGED-002 did not stop before the shutdown deadline"
+            } else {
+                "Callback publication unwound"
+            };
+
+            assert_eq!(error.to_string(), expected);
             assert_eq!(
                 error.downcast_ref::<CallbackDispatchError>(),
                 Some(&CallbackDispatchError::PublicationUnwound)
@@ -16676,8 +16894,7 @@ mod tests {
                 trace_after_run,
                 match failure_point {
                     "running" => vec!["stop"],
-                    "exiting" => vec!["market_exit", "stop"],
-                    _ => vec!["market_exit", "stop after disconnect"],
+                    _ => vec!["market_exit", "stop"],
                 }
             );
             assert_eq!(*trace.borrow(), trace_after_run);

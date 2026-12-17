@@ -276,7 +276,7 @@ impl PyDataActorInner {
         }
 
         if self.core.state() != ComponentState::Running {
-            return Ok(None);
+            return Ok(Some(Primary::Inactive));
         }
 
         match command {
@@ -759,7 +759,12 @@ impl PyDataActor {
     }
 }
 
-pub fn register_python_exec_algorithm_endpoint(exec_algorithm_id: ExecAlgorithmId) {
+/// Registers a Python data actor as an execution algorithm. Inactive actors route
+/// commands to the trading layer for denial without invoking Python hooks.
+pub fn register_python_exec_algorithm_endpoint(
+    exec_algorithm_id: ExecAlgorithmId,
+    deny: fn(&ActorEntry<PyDataActorInner>, TradingCommand) -> anyhow::Result<()>,
+) {
     let actor_id = exec_algorithm_id.inner();
     let endpoint: Ustr = format!("{exec_algorithm_id}.execute").into();
 
@@ -769,7 +774,7 @@ pub fn register_python_exec_algorithm_endpoint(exec_algorithm_id: ExecAlgorithmI
             return;
         };
 
-        if let Err(e) = execute_exec_algorithm_command(&entry, command) {
+        if let Err(e) = execute_exec_algorithm_command(&entry, command, deny) {
             log::error!("Error executing command on Python algorithm {actor_id}: {e}");
         }
     });
@@ -783,6 +788,7 @@ pub fn register_python_exec_algorithm_endpoint(exec_algorithm_id: ExecAlgorithmI
     reason = "the value moves once, from the command step to the hook"
 )]
 enum Primary {
+    Inactive,
     Order(OrderAny),
     List(OrderList, Vec<OrderAny>),
 }
@@ -791,26 +797,24 @@ enum Primary {
 fn execute_exec_algorithm_command(
     entry: &ActorEntry<PyDataActorInner>,
     command: &TradingCommand,
+    deny: fn(&ActorEntry<PyDataActorInner>, TradingCommand) -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
     let (primary, order_call, list_call) = entry.step(|actor| {
         let primary = actor.begin_exec_algorithm_command(command);
         (primary, actor.hook("on_order"), actor.hook("on_order_list"))
     })?;
 
-    let (Some(primary), Some(order_call), Some(list_call)) = (primary?, order_call, list_call)
-    else {
-        return Ok(());
-    };
-
-    match primary {
-        Primary::Order(order) => call_on_order(order_call, order),
-        Primary::List(order_list, orders) => {
+    match (primary?, order_call, list_call) {
+        (Some(Primary::Inactive), _, _) => deny(entry, command.clone()),
+        (Some(Primary::Order(order)), Some(order_call), _) => call_on_order(order_call, order),
+        (Some(Primary::List(order_list, orders)), Some(order_call), Some(list_call)) => {
             let has_list_hook = try_invoke(list_call.clone(), |py, instance, name| {
                 instance.bind(py).hasattr(name)
             })?;
 
             call_order_list_hooks(&order_call, list_call, order_list, orders, has_list_hook)
         }
+        _ => Ok(()),
     }
 }
 
@@ -9606,7 +9610,11 @@ class OwnerIndicator:
             let queued_delivery = QueuedCallbackScope::enter();
 
             let entry = ActorEntry::<PyDataActorInner>::find(&id).unwrap();
-            let result = execute_exec_algorithm_command(&entry, &command);
+
+            let result = execute_exec_algorithm_command(&entry, &command, |_, _| {
+                panic!("running algorithm denied a command")
+            });
+
             drop(queued_delivery);
 
             let error = result.err().map(|e| e.to_string());

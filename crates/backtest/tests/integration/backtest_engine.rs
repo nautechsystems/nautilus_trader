@@ -78,7 +78,7 @@ use nautilus_model::{
     },
     events::{
         AccountState, OrderAccepted, OrderEventAny, OrderEventType, OrderFilled, OrderInitialized,
-        OrderModifyRejected, OrderSubmitted, OrderUpdated, PositionOpened,
+        OrderModifyRejected, OrderSubmitted, OrderUpdated, PositionClosed, PositionOpened,
     },
     identifiers::{
         AccountId, ActorId, ClientId, ClientOrderId, ExecAlgorithmId, InstrumentId, PositionId,
@@ -856,6 +856,7 @@ struct TwapOrderStrategy {
     quantity: Quantity,
     horizon_secs: u64,
     submitted: bool,
+    submit_on_stop: bool,
 }
 
 impl TwapOrderStrategy {
@@ -877,6 +878,7 @@ impl TwapOrderStrategy {
             quantity,
             horizon_secs,
             submitted: false,
+            submit_on_stop: false,
         }
     }
 }
@@ -896,30 +898,44 @@ impl DataActor for TwapOrderStrategy {
     }
 
     fn on_quote(&mut self, _quote: &QuoteTick) -> anyhow::Result<()> {
-        if !self.submitted {
-            self.submitted = true;
-            let mut params = IndexMap::new();
-            params.insert(
-                Ustr::from("horizon_secs"),
-                Ustr::from(self.horizon_secs.to_string().as_str()),
-            );
-            params.insert(Ustr::from("interval_secs"), Ustr::from("1.0"));
+        if self.submit_on_stop || self.submitted {
+            return Ok(());
+        }
 
-            let order = self.order().market(
-                self.instrument_id,
-                OrderSide::Buy,
-                self.quantity,
-                None,
-                None,
-                None,
-                Some(self.exec_algorithm_id),
-                Some(params),
-                None,
-                None,
-            );
-            self.submit_order(order, None, None, None)?;
+        self.submit_primary()
+    }
+
+    fn on_stop(&mut self) -> anyhow::Result<()> {
+        if self.submit_on_stop {
+            self.submit_primary()?;
         }
         Ok(())
+    }
+}
+
+impl TwapOrderStrategy {
+    fn submit_primary(&mut self) -> anyhow::Result<()> {
+        self.submitted = true;
+        let mut params = IndexMap::new();
+        params.insert(
+            Ustr::from("horizon_secs"),
+            Ustr::from(self.horizon_secs.to_string().as_str()),
+        );
+        params.insert(Ustr::from("interval_secs"), Ustr::from("1.0"));
+
+        let order = self.order().market(
+            self.instrument_id,
+            OrderSide::Buy,
+            self.quantity,
+            None,
+            None,
+            None,
+            Some(self.exec_algorithm_id),
+            Some(params),
+            None,
+            None,
+        );
+        self.submit_order(order, None, None, None)
     }
 }
 
@@ -2555,7 +2571,10 @@ fn test_run_processes_scheduled_funding_settlement(crypto_perpetual_ethusdt: Cry
 }
 
 #[rstest]
-fn test_funding_settlement_generates_one_account_state(crypto_perpetual_ethusdt: CryptoPerpetual) {
+fn test_funding_settlement_generates_one_account_state(
+    crypto_perpetual_ethusdt: CryptoPerpetual,
+    #[values(false, true)] shutdown_at_boundary: bool,
+) {
     // Same setup as `test_run_processes_scheduled_funding_settlement`, so the balance after the
     // funding payment matches the one asserted there
     let mut engine = create_engine_with_fee_model(
@@ -2572,7 +2591,7 @@ fn test_funding_settlement_generates_one_account_state(crypto_perpetual_ethusdt:
         .unwrap();
 
     let settlement_ns = UnixNanos::from(4_000_000_000);
-    let data = vec![
+    let mut data = vec![
         quote(instrument_id, "1000.00", "1001.00", 1_000_000_000),
         quote(instrument_id, "1000.00", "1001.00", 2_000_000_000),
         Data::MarkPrice(MarkPriceUpdate::new(
@@ -2589,8 +2608,21 @@ fn test_funding_settlement_generates_one_account_state(crypto_perpetual_ethusdt:
             UnixNanos::from(3_000_000_000),
             UnixNanos::from(3_000_000_000),
         )),
-        quote(instrument_id, "1000.00", "1001.00", 5_000_000_000),
     ];
+
+    if shutdown_at_boundary {
+        let mut stop = ShutdownOnTick::new(instrument_id, 3);
+        stop.core.change_order_id_tag("002").unwrap();
+        engine.add_strategy(stop).unwrap();
+        data.push(quote(
+            instrument_id,
+            "1000.00",
+            "1001.00",
+            settlement_ns.as_u64(),
+        ));
+    }
+
+    data.push(quote(instrument_id, "1000.00", "1001.00", 5_000_000_000));
     engine.add_data(data, None, true, true).unwrap();
     let published = Rc::new(RefCell::new(Vec::<AccountState>::new()));
     let handler = TypedHandler::from({
@@ -2600,6 +2632,10 @@ fn test_funding_settlement_generates_one_account_state(crypto_perpetual_ethusdt:
     msgbus::subscribe_account_state("events.account.*".into(), handler, None);
     engine.run(None, None, None, false).unwrap();
 
+    if shutdown_at_boundary {
+        assert_eq!(engine.backtest_end(), Some(settlement_ns));
+    }
+
     let cache = engine.kernel().cache.borrow();
     let positions = cache.positions_open(None, Some(&instrument_id), None, None, None);
     let [position] = positions.as_slice() else {
@@ -2608,6 +2644,9 @@ fn test_funding_settlement_generates_one_account_state(crypto_perpetual_ethusdt:
     let [adjustment] = position.adjustments.as_slice() else {
         panic!("expected one position adjustment");
     };
+
+    assert_eq!(adjustment.ts_event, settlement_ns);
+    assert_eq!(adjustment.pnl_change, Some(Money::from("-1 USDT")));
     assert_eq!(adjustment.adjustment_type, PositionAdjustmentType::Funding);
 
     let account = cache.account(&position.account_id).unwrap();
@@ -4459,6 +4498,123 @@ fn test_ema_cross_strategy_generates_orders(crypto_perpetual_ethusdt: CryptoPerp
     );
 }
 
+fn engine_with_unfinished_twap(
+    crypto_perpetual_ethusdt: CryptoPerpetual,
+    on_stop: bool,
+) -> (BacktestEngine, InstrumentId, ExecAlgorithmId) {
+    let mut engine = create_engine();
+    let instrument = InstrumentAny::CryptoPerpetual(crypto_perpetual_ethusdt);
+    let instrument_id = instrument.id();
+    let algorithm_id = ExecAlgorithmId::from("TWAP-001");
+    engine.add_instrument(&instrument).unwrap();
+    engine
+        .add_exec_algorithm(TwapAlgorithm::new(TwapAlgorithmConfig {
+            exec_algorithm_id: Some(algorithm_id),
+            ..Default::default()
+        }))
+        .unwrap();
+
+    let mut strategy =
+        TwapOrderStrategy::new(instrument_id, algorithm_id, Quantity::from("0.100"), 4);
+    strategy.submit_on_stop = on_stop;
+    engine.add_strategy(strategy).unwrap();
+    engine
+        .add_data(
+            vec![quote(instrument_id, "1000.00", "1000.00", 1_000_000_000)],
+            None,
+            true,
+            true,
+        )
+        .unwrap();
+
+    (engine, instrument_id, algorithm_id)
+}
+
+#[rstest]
+fn test_reset_after_panic_with_unfinished_twap(crypto_perpetual_ethusdt: CryptoPerpetual) {
+    let (mut engine, _, _) = engine_with_unfinished_twap(crypto_perpetual_ethusdt, false);
+    engine
+        .run(None, Some(1_000_000_002.into()), None, true)
+        .unwrap();
+    let timer = TimeEventCallback::RustLocal(Rc::new(|_| panic!("timer panic")));
+    engine
+        .kernel()
+        .clock
+        .borrow_mut()
+        .set_time_alert_ns("panic", 1_000_000_001.into(), Some(timer), None)
+        .unwrap();
+    let panic =
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| engine.end())).unwrap_err();
+    assert_eq!(panic.downcast_ref::<&str>(), Some(&"timer panic"));
+    engine.reset().unwrap();
+    engine.run(None, None, None, true).unwrap();
+    assert_eq!(engine.get_result().iterations, 1);
+}
+
+#[rstest]
+#[case::normal(true, false)]
+#[case::already_stopped(false, false)]
+#[case::startup_abort(true, true)]
+fn test_shutdown_reports_unfinished_twap(
+    crypto_perpetual_ethusdt: CryptoPerpetual,
+    #[case] on_stop: bool,
+    #[case] abort: bool,
+) {
+    let (mut engine, instrument_id, algorithm_id) =
+        engine_with_unfinished_twap(crypto_perpetual_ethusdt, on_stop);
+    engine.run(None, None, None, true).unwrap();
+    let error = if abort {
+        engine
+            .kernel_mut()
+            .stop_trader_after_start_failure()
+            .unwrap_err()
+    } else {
+        if !on_stop {
+            nautilus_common::component::stop_component(&algorithm_id.inner()).unwrap();
+        }
+
+        engine.end().unwrap_err()
+    };
+
+    let prefix = if abort {
+        "Failed to stop one or more trader components after startup failure"
+    } else {
+        "Failed to stop trader components"
+    };
+
+    let cache = engine.kernel().cache.borrow();
+    let orders = cache.orders(None, Some(&instrument_id), None, None, None);
+    assert_eq!(orders.len(), 2);
+    let primary = orders
+        .iter()
+        .find(|o| o.exec_spawn_id() == Some(o.client_order_id()))
+        .unwrap();
+    assert_eq!(primary.quantity(), Quantity::from("0.075"));
+    assert_eq!(primary.status(), OrderStatus::Initialized);
+    assert_eq!(
+        error.to_string(),
+        format!(
+            "{prefix}: execution algorithm TWAP-001: Unfinished TWAP schedules: {} remaining quantity=0.075",
+            primary.client_order_id()
+        )
+    );
+    let child = orders
+        .iter()
+        .find(|o| o.client_order_id() != primary.client_order_id())
+        .unwrap();
+    assert_eq!(child.exec_spawn_id(), Some(primary.client_order_id()));
+    assert_eq!(child.quantity(), Quantity::from("0.025"));
+
+    if !abort {
+        assert_eq!(child.status(), OrderStatus::Filled);
+    }
+
+    assert_eq!(
+        nautilus_common::component::component_state(&algorithm_id.inner()).unwrap(),
+        ComponentState::Stopped
+    );
+}
+
 #[rstest]
 fn test_twap_exec_algorithm_routes_and_slices_order(crypto_perpetual_ethusdt: CryptoPerpetual) {
     let mut engine = create_engine();
@@ -4725,7 +4881,14 @@ impl ShutdownBeforeFutureTimer {
     }
 }
 
-nautilus_strategy!(ShutdownBeforeFutureTimer);
+nautilus_strategy!(ShutdownBeforeFutureTimer, {
+    fn on_market_exit(&mut self) {
+        let timer_ts = self.timer_ts;
+        self.clock()
+            .set_time_alert_ns("exit_alert", timer_ts.into(), None, None)
+            .unwrap();
+    }
+});
 
 impl Debug for ShutdownBeforeFutureTimer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -4751,14 +4914,18 @@ impl DataActor for ShutdownBeforeFutureTimer {
         Ok(())
     }
 
-    fn on_time_event(&mut self, _event: &TimeEvent) -> anyhow::Result<()> {
-        self.timer_count.set(self.timer_count.get() + 1);
+    fn on_time_event(&mut self, event: &TimeEvent) -> anyhow::Result<()> {
+        if matches!(event.name.as_str(), "future_timer" | "exit_alert") {
+            self.timer_count.set(self.timer_count.get() + 1);
+        }
+
         Ok(())
     }
 }
 
 #[rstest]
 fn test_non_streaming_shutdown_does_not_fire_future_timers(
+    #[values(false, true)] managed: bool,
     crypto_perpetual_ethusdt: CryptoPerpetual,
 ) {
     let mut engine = create_engine();
@@ -4766,15 +4933,30 @@ fn test_non_streaming_shutdown_does_not_fire_future_timers(
     let instrument_id = instrument.id();
     engine.add_instrument(&instrument).unwrap();
 
-    let timer_count = std::rc::Rc::new(Cell::new(0));
+    engine.add_actor(EmptyActor::new()).unwrap();
+    let kernel_count = Rc::new(Cell::new(0));
+    let fired = kernel_count.clone();
+    let alert = TimeEventCallback::RustLocal(Rc::new(move |_| fired.set(fired.get() + 1)));
     engine
-        .add_strategy(ShutdownBeforeFutureTimer::new(
-            instrument_id,
-            2,
-            2_500_000_000,
-            timer_count.clone(),
-        ))
+        .kernel()
+        .clock
+        .borrow_mut()
+        .set_time_alert_ns("data_alert", 2_500_000_000.into(), Some(alert), None)
         .unwrap();
+    let actor_count = Rc::new(Cell::new(0));
+    let fired = actor_count.clone();
+    let alert = TimeEventCallback::RustLocal(Rc::new(move |_| fired.set(fired.get() + 1)));
+    engine.kernel().trader.borrow().get_component_clocks()[0]
+        .borrow_mut()
+        .set_time_alert_ns("actor_alert", 2_500_000_000.into(), Some(alert), None)
+        .unwrap();
+
+    let timer_count = std::rc::Rc::new(Cell::new(0));
+    let mut strategy =
+        ShutdownBeforeFutureTimer::new(instrument_id, 2, 2_500_000_000, timer_count.clone());
+    strategy.core.config.manage_stop = managed;
+    strategy.core.config.market_exit_interval_ms = 1_000;
+    engine.add_strategy(strategy).unwrap();
 
     let batch = vec![
         quote(instrument_id, "1000.00", "1000.10", 1_000_000_000),
@@ -4791,8 +4973,8 @@ fn test_non_streaming_shutdown_does_not_fire_future_timers(
         "Run must stop on the shutdown tick",
     );
     assert_eq!(
-        timer_count.get(),
-        0,
+        (timer_count.get(), actor_count.get(), kernel_count.get()),
+        (0, 0, 0),
         "Future timer must not fire after shutdown in a non-streaming run",
     );
 }
@@ -4849,7 +5031,7 @@ impl DataActor for ShutdownFromTimer {
         self.clock()
             .set_time_alert_ns("shutdown_timer", shutdown_ts.into(), None, None)?;
         self.clock()
-            .set_time_alert_ns("later_timer", later_ts.into(), None, None)?;
+            .set_time_alert_ns("zz_later_timer", later_ts.into(), None, None)?;
         Ok(())
     }
 
@@ -4862,7 +5044,7 @@ impl DataActor for ShutdownFromTimer {
         if event.name == "shutdown_timer" {
             self.shutdown_fired.set(self.shutdown_fired.get() + 1);
             self.shutdown_system(Some("shutdown from timer".to_string()));
-        } else if event.name == "later_timer" {
+        } else if event.name == "zz_later_timer" {
             self.later_fired.set(self.later_fired.get() + 1);
         }
         Ok(())
@@ -5003,6 +5185,7 @@ fn test_shutdown_handler_scheduling_new_alert_does_not_fire_it(
 
 #[rstest]
 fn test_shutdown_from_timer_during_flush_does_not_fire_later_timers(
+    #[values(false, true)] managed: bool,
     crypto_perpetual_ethusdt: CryptoPerpetual,
 ) {
     // A timer-triggered shutdown must drop later alerts queued for the same flush
@@ -5014,22 +5197,33 @@ fn test_shutdown_from_timer_during_flush_does_not_fire_later_timers(
     let shutdown_fired = std::rc::Rc::new(Cell::new(0));
     let later_fired = std::rc::Rc::new(Cell::new(0));
     let quote_count = std::rc::Rc::new(Cell::new(0));
-    engine
-        .add_strategy(ShutdownFromTimer::new(
-            instrument_id,
-            2_500_000_000,
-            2_800_000_000,
-            shutdown_fired.clone(),
-            later_fired.clone(),
-            quote_count.clone(),
-        ))
-        .unwrap();
 
-    let batch = vec![
+    let mut strategy = ShutdownFromTimer::new(
+        instrument_id,
+        2_500_000_000,
+        if managed {
+            2_500_000_000
+        } else {
+            2_800_000_000
+        },
+        shutdown_fired.clone(),
+        later_fired.clone(),
+        quote_count.clone(),
+    );
+
+    strategy.core.config.manage_stop = managed;
+    strategy.core.config.market_exit_interval_ms = 1_000;
+    engine.add_strategy(strategy).unwrap();
+
+    let mut batch = vec![
         quote(instrument_id, "1000.00", "1000.10", 1_000_000_000),
         quote(instrument_id, "1001.00", "1001.10", 2_000_000_000),
-        quote(instrument_id, "1002.00", "1002.10", 3_000_000_000),
     ];
+
+    if !managed {
+        batch.push(quote(instrument_id, "1002.00", "1002.10", 3_000_000_000));
+    }
+
     engine.add_data(batch, None, true, true).unwrap();
 
     engine.run(None, None, None, false).unwrap();
@@ -5051,8 +5245,11 @@ fn test_shutdown_from_timer_during_flush_does_not_fire_later_timers(
     );
     assert_eq!(
         engine.kernel().clock.borrow().timestamp_ns().as_u64(),
-        2_500_000_000,
-        "Engine clock must anchor at the shutdown timer ts, not the skipped data ts",
+        if managed {
+            3_000_000_000
+        } else {
+            2_500_000_000
+        },
     );
 }
 
@@ -8725,6 +8922,7 @@ struct CloseOnStop {
     instrument_id: InstrumentId,
     trade_size: Quantity,
     opened: bool,
+    finalize_on_close: bool,
 }
 
 impl CloseOnStop {
@@ -8739,11 +8937,18 @@ impl CloseOnStop {
             instrument_id,
             trade_size,
             opened: false,
+            finalize_on_close: false,
         }
     }
 }
 
-nautilus_strategy!(CloseOnStop);
+nautilus_strategy!(CloseOnStop, {
+    fn on_position_closed(&mut self, _event: PositionClosed) {
+        if self.finalize_on_close && self.is_exiting() {
+            self.finalize_market_exit();
+        }
+    }
+});
 
 impl Debug for CloseOnStop {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -8785,7 +8990,10 @@ impl DataActor for CloseOnStop {
 }
 
 #[rstest]
-fn test_close_all_positions_in_on_stop_is_processed(crypto_perpetual_ethusdt: CryptoPerpetual) {
+fn test_close_all_positions_in_on_stop_is_processed(
+    crypto_perpetual_ethusdt: CryptoPerpetual,
+    #[values(false, true)] finalize_on_close: bool,
+) {
     // Regression test for: closing orders emitted in on_stop() must be dispatched,
     // matched, and filled before the engine returns. Without the fix, the SubmitOrder
     // sits in the trading command queue and the position remains open at run end.
@@ -8794,9 +9002,10 @@ fn test_close_all_positions_in_on_stop_is_processed(crypto_perpetual_ethusdt: Cr
     let instrument_id = instrument.id();
     engine.add_instrument(&instrument).unwrap();
 
-    engine
-        .add_strategy(CloseOnStop::new(instrument_id, Quantity::from("1.000")))
-        .unwrap();
+    let mut strategy = CloseOnStop::new(instrument_id, Quantity::from("1.000"));
+    strategy.core.config.manage_stop = finalize_on_close;
+    strategy.finalize_on_close = finalize_on_close;
+    engine.add_strategy(strategy).unwrap();
 
     let quotes = vec![
         quote(instrument_id, "1000.00", "1001.00", 1_000_000_000),
@@ -8828,6 +9037,7 @@ fn test_close_all_positions_in_on_stop_is_processed(crypto_perpetual_ethusdt: Cr
         "position must report is_closed() after run end",
     );
 
+    assert_eq!(engine.backtest_end(), Some(3_000_000_000.into()));
     let bt_result = engine.get_result();
     assert_eq!(
         bt_result.total_orders, 2,
@@ -9603,15 +9813,10 @@ fn test_streaming_end_settles_due_open_before_on_stop(crypto_perpetual_ethusdt: 
     assert_eq!(engine.get_result().total_orders, 2);
 }
 
-#[rstest]
-fn test_close_all_positions_in_on_stop_is_processed_with_latency(
+fn create_engine_with_latency(
     crypto_perpetual_ethusdt: CryptoPerpetual,
-) {
-    // Regression for issue #4062 follow-up: with a LatencyModel, the close orders
-    // emitted in on_stop land in the venue's inflight queue with timestamps past
-    // the final tick. The shutdown path must advance the clock to those arrival
-    // timestamps so the commands settle before the engines stop.
-    let config = BacktestEngineConfig::default();
+    config: BacktestEngineConfig,
+) -> (BacktestEngine, InstrumentId) {
     let mut engine = BacktestEngine::new(config).unwrap();
     let venue_config = SimulatedVenueConfig::builder()
         .venue(Venue::from("BINANCE"))
@@ -9633,6 +9838,83 @@ fn test_close_all_positions_in_on_stop_is_processed_with_latency(
     let instrument = InstrumentAny::CryptoPerpetual(crypto_perpetual_ethusdt);
     let instrument_id = instrument.id();
     engine.add_instrument(&instrument).unwrap();
+
+    (engine, instrument_id)
+}
+
+#[rstest]
+#[case::completed(1_500, 10_000, 4_000_000_000, 4_500_000_000)]
+#[case::deadline(11_000, 10_000, 4_000_000_000, 13_000_000_000)]
+#[case::in_flight(2_000, 250, 4_250_000_000, 4_250_000_000)]
+fn test_managed_stop_with_delayed_close(
+    crypto_perpetual_ethusdt: CryptoPerpetual,
+    #[values(false, true)] early_shutdown: bool,
+    #[case] interval_ms: u64,
+    #[case] grace_ms: u64,
+    #[case] expected_close: u64,
+    #[case] expected_end: u64,
+) {
+    let config = BacktestEngineConfig {
+        delay_post_stop: std::time::Duration::from_millis(grace_ms),
+        ..Default::default()
+    };
+
+    let (mut engine, instrument_id) = create_engine_with_latency(crypto_perpetual_ethusdt, config);
+    let mut strategy = CloseOnStop::new(instrument_id, Quantity::from("1.000"));
+    strategy.core.config.manage_stop = true;
+    strategy.core.config.market_exit_interval_ms = interval_ms;
+    engine.add_strategy(strategy).unwrap();
+
+    if early_shutdown {
+        let mut stop = ShutdownOnTick::new(instrument_id, 3);
+        stop.core.change_order_id_tag("002").unwrap();
+        engine.add_strategy(stop).unwrap();
+    }
+
+    let quotes = vec![
+        quote(instrument_id, "1000.00", "1001.00", 1_000_000_000),
+        quote(instrument_id, "1000.00", "1001.00", 2_000_000_000),
+        Data::FundingRate(FundingRateUpdate::new(
+            instrument_id,
+            "0.001".parse().unwrap(),
+            Some(480),
+            Some(3_500_000_000.into()),
+            2_500_000_000.into(),
+            2_500_000_000.into(),
+        )),
+        quote(instrument_id, "1000.00", "1001.00", 3_000_000_000),
+    ];
+    engine.add_data(quotes, None, true, true).unwrap();
+    let result = engine.run(None, None, None, false);
+
+    if interval_ms > grace_ms {
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "Failed to stop trader components: strategy CLOSE-ON-STOP-001 did not stop before the shutdown deadline"
+        );
+    } else {
+        result.unwrap();
+        engine.end().unwrap();
+    }
+
+    let cache = engine.kernel().cache.borrow();
+    let closed = cache.positions_closed(None, Some(&instrument_id), None, None, None);
+    assert_eq!(closed.len(), 1);
+    assert_eq!(closed[0].ts_closed, Some(expected_close.into()));
+    assert!(closed[0].adjustments.is_empty());
+    assert_eq!(engine.backtest_end(), Some(expected_end.into()));
+}
+
+#[rstest]
+fn test_close_all_positions_in_on_stop_is_processed_with_latency(
+    crypto_perpetual_ethusdt: CryptoPerpetual,
+) {
+    // Regression for issue #4062 follow-up: with a LatencyModel, the close orders
+    // emitted in on_stop land in the venue's inflight queue with timestamps past
+    // the final tick. The shutdown path must advance the clock to those arrival
+    // timestamps so the commands settle before the engines stop.
+    let (mut engine, instrument_id) =
+        create_engine_with_latency(crypto_perpetual_ethusdt, BacktestEngineConfig::default());
 
     engine
         .add_strategy(CloseOnStop::new(instrument_id, Quantity::from("1.000")))

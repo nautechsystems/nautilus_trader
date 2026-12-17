@@ -81,6 +81,7 @@ use nautilus_persistence::{
 };
 use nautilus_portfolio::portfolio::Portfolio;
 use nautilus_risk::engine::RiskEngine;
+use nautilus_trading::strategy::MarketExitStopErrors;
 use ustr::Ustr;
 
 use crate::{
@@ -90,6 +91,14 @@ use crate::{
     event_store::{EventStoreFactory, KernelEventStore, RegisteredComponents},
     trader::Trader,
 };
+
+/// Keeps immediate and deferred stop errors together until shutdown finishes.
+#[must_use]
+#[derive(Debug)]
+pub struct TraderShutdown {
+    initial: anyhow::Result<()>,
+    exits: MarketExitStopErrors,
+}
 
 /// Core Nautilus system kernel.
 ///
@@ -927,7 +936,9 @@ impl NautilusKernel {
 
     /// Starts graceful trader shutdown and returns the outcome of the initial stop.
     ///
-    /// The caller must process residual events before stopping the engines.
+    /// Process residual events before calling [`Self::finalize_stop`]. Failures during
+    /// that interval are logged. To collect them, use [`Self::begin_trader_shutdown`]
+    /// and [`Self::finish_trader_shutdown`] instead.
     ///
     /// # Errors
     ///
@@ -945,6 +956,50 @@ impl NautilusKernel {
             .borrow_mut()
             .stop()
             .inspect_err(|e| log::error!("Error stopping trader: {e}"))
+    }
+
+    /// Starts strategy shutdown. Pass the returned scope to [`Self::finish_trader_shutdown`]
+    /// after processing pending market exits on this thread.
+    pub fn begin_trader_shutdown(&mut self) -> TraderShutdown {
+        disarm_shutdown_on_error();
+        let exits = MarketExitStopErrors::enter();
+
+        let initial = if self.trader.borrow().is_running() {
+            Trader::begin_shutdown(&self.trader)
+        } else {
+            Ok(())
+        };
+
+        TraderShutdown { initial, exits }
+    }
+
+    /// Ends pending exits and stops remaining execution algorithms and actors.
+    ///
+    /// Set `deadline_elapsed` when the grace period expired. An earlier abort still stops
+    /// pending strategies without reporting a timeout.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if an immediate or deferred stop fails, a market exit misses the
+    /// deadline, or an execution algorithm reports unfinished work.
+    pub fn finish_trader_shutdown(
+        &mut self,
+        shutdown: TraderShutdown,
+        deadline_elapsed: bool,
+    ) -> anyhow::Result<()> {
+        let finish = if matches!(
+            self.trader.borrow().state(),
+            ComponentState::Stopping | ComponentState::Stopped
+        ) {
+            Trader::finish_shutdown(&self.trader, deadline_elapsed)
+        } else {
+            Ok(())
+        };
+
+        shutdown.exits.finish(match (shutdown.initial, finish) {
+            (Err(start), Err(finish)) => Err(anyhow::anyhow!("{start:#}; {finish:#}")),
+            (start, finish) => start.and(finish),
+        })
     }
 
     /// Stops a partially started trader without deferring managed strategy shutdown.
@@ -976,8 +1031,9 @@ impl NautilusKernel {
     ///
     /// # Errors
     ///
-    /// Returns an error if collecting component state fails, the backing reports a DeFi currency
-    /// integrity error, or flushing the streaming writer fails.
+    /// Returns an error if a managed stop misses the deadline, a component fails to stop,
+    /// state collection fails, the backing reports a DeFi currency integrity error, or the
+    /// streaming writer fails to flush.
     #[allow(unknown_lints)]
     #[expect(
         clippy::unused_async,
@@ -986,6 +1042,12 @@ impl NautilusKernel {
     )]
     pub async fn finalize_stop(&mut self) -> anyhow::Result<()> {
         disarm_shutdown_on_error();
+
+        let stop_result = if self.trader.borrow().is_stopped() {
+            Trader::finish_shutdown(&self.trader, true)
+        } else {
+            Ok(())
+        };
 
         // Execution and data clients are stopped by their engines via `stop_engines` below
 
@@ -1002,8 +1064,14 @@ impl NautilusKernel {
         }
         self.ts_shutdown = Some(ts_shutdown);
         log::info!("Stopped");
-        save_result?;
-        self.flush_streaming_writer()
+        let result = save_result.and_then(|()| self.flush_streaming_writer());
+        match (result, stop_result) {
+            (Err(e), Err(stop)) => {
+                let message = format!("{e:#}; {stop:#}");
+                Err(e.context(message))
+            }
+            (result, stop) => result.and(stop),
+        }
     }
 
     /// Collects actor and strategy state at most once for the current trader run and attempts
@@ -1081,7 +1149,12 @@ impl NautilusKernel {
 
         let trader_state = self.trader.borrow().state();
         match trader_state {
-            ComponentState::Running => self.stop_trader(),
+            ComponentState::Running | ComponentState::Stopping | ComponentState::Stopped => {
+                let shutdown = self.begin_trader_shutdown();
+                if let Err(e) = self.finish_trader_shutdown(shutdown, false) {
+                    log::error!("Failed to complete trader shutdown: {e}");
+                }
+            }
             ComponentState::Starting => {
                 if let Err(e) = self.stop_trader_after_start_failure() {
                     log::error!("Error stopping partial trader start during disposal: {e:?}");
@@ -1917,8 +1990,8 @@ mod lifecycle_tests {
                 "strategy.on_load",
                 "actor.on_start",
                 "strategy.on_start",
-                "actor.on_stop",
                 "strategy.on_stop",
+                "actor.on_stop",
                 "actor.on_save",
                 "actor.update:STATE-ACTOR",
                 "strategy.on_save",
@@ -1929,6 +2002,44 @@ mod lifecycle_tests {
         );
         assert_eq!(control.actor_state(&actor_id), Some(actor_save));
         assert_eq!(control.strategy_state(&strategy_id), Some(strategy_save));
+    }
+
+    #[rstest]
+    fn test_finalize_stop_finishes_pending_strategy_before_actor() {
+        use nautilus_common::component::component_state;
+        use nautilus_trading::StrategyNative;
+
+        let actor_id = ActorId::from("EXIT-ACTOR");
+        let strategy_id = StrategyId::from("EXIT-001");
+        let control = TestCacheDatabaseControl::default();
+        let mut kernel = NautilusKernelBuilder::default().build().unwrap();
+        let actor = StateActor::new(actor_id, control.clone(), IndexMap::new());
+        let mut strategy = StateStrategy::new(strategy_id, control.clone(), IndexMap::new());
+        strategy.strategy_core_mut().config.manage_stop = true;
+        add_state_components(&kernel, &control, actor, strategy);
+        kernel.start();
+        kernel.start_trader().unwrap();
+        kernel.stop_trader();
+        assert_eq!(
+            component_state(&actor_id.inner()).unwrap(),
+            ComponentState::Running
+        );
+
+        let error = finalize(&mut kernel).unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            "Failed to stop trader components: strategy EXIT-001 did not stop before the shutdown deadline"
+        );
+        assert_eq!(
+            component_state(&strategy_id.inner()).unwrap(),
+            ComponentState::Stopped
+        );
+        assert_eq!(
+            component_state(&actor_id.inner()).unwrap(),
+            ComponentState::Stopped
+        );
+        finalize(&mut kernel).unwrap();
     }
 
     #[rstest]
@@ -1953,8 +2064,8 @@ mod lifecycle_tests {
                 "components.registered",
                 "actor.on_start",
                 "strategy.on_start",
-                "actor.on_stop",
                 "strategy.on_stop",
+                "actor.on_stop",
             ]
         );
     }
@@ -1985,8 +2096,8 @@ mod lifecycle_tests {
                 "strategy.load:EMPTY-STATE-STRATEGY-001",
                 "actor.on_start",
                 "strategy.on_start",
-                "actor.on_stop",
                 "strategy.on_stop",
+                "actor.on_stop",
                 "actor.on_save",
                 "actor.update:EMPTY-STATE-ACTOR",
                 "strategy.on_save",
@@ -2042,8 +2153,8 @@ mod lifecycle_tests {
                 "strategy.load:FAIL-SAVE-STRATEGY-001",
                 "actor.on_start",
                 "strategy.on_start",
-                "actor.on_stop",
                 "strategy.on_stop",
+                "actor.on_stop",
                 "actor.on_save",
                 "strategy.on_save",
                 "event_store.seal",
@@ -2116,8 +2227,8 @@ mod lifecycle_tests {
                 "strategy.load:FAIL-UPDATE-STRATEGY-001",
                 "actor.on_start",
                 "strategy.on_start",
-                "actor.on_stop",
                 "strategy.on_stop",
+                "actor.on_stop",
                 "actor.on_save",
                 "actor.update:FAIL-UPDATE-ACTOR",
                 "strategy.on_save",
@@ -2158,8 +2269,8 @@ mod lifecycle_tests {
                 "strategy.load:PARTIAL-STRATEGY-001",
                 "actor.on_start",
                 "strategy.on_start",
-                "actor.on_stop",
                 "strategy.on_stop",
+                "actor.on_stop",
                 "actor.on_save",
                 "actor.update:PARTIAL-ACTOR",
                 "strategy.on_save",
@@ -2203,8 +2314,8 @@ mod lifecycle_tests {
                 "strategy.load:FORCED-STRATEGY-001",
                 "actor.on_start",
                 "strategy.on_start",
-                "actor.on_stop",
                 "strategy.on_stop",
+                "actor.on_stop",
                 "actor.on_save",
                 "actor.update:FORCED-ACTOR",
                 "strategy.on_save",

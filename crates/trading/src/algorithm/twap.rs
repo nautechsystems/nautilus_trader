@@ -115,6 +115,28 @@ impl DataActor for TwapAlgorithm {
 }
 
 nautilus_execution_algorithm!(TwapAlgorithm, {
+    fn check_shutdown(&self) -> anyhow::Result<()> {
+        if self.scheduled_orders.is_empty() {
+            return Ok(());
+        }
+
+        let cache = self.core.try_cache_ref()?;
+        let mut pending = Vec::new();
+        for (id, schedule) in &self.scheduled_orders {
+            if !schedule.remaining_sizes.is_empty()
+                && !cache.order(id).is_some_and(|order| order.is_closed())
+            {
+                let remaining: Quantity = schedule.remaining_sizes.iter().sum();
+                pending.push(format!("{id} remaining quantity={remaining}"));
+            }
+        }
+        if !pending.is_empty() {
+            pending.sort_unstable();
+            anyhow::bail!("Unfinished TWAP schedules: {}", pending.join(", "));
+        }
+        Ok(())
+    }
+
     fn on_order(&mut self, order: OrderAny) -> anyhow::Result<()> {
         let primary_id = order.client_order_id();
 
@@ -623,7 +645,7 @@ mod tests {
     use nautilus_common::{
         cache::Cache,
         clock::{Clock, VirtualClock},
-        component::Component,
+        component::{Component, ComponentAccessError},
         enums::ComponentTrigger,
         messages::execution::{ModifyOrder, SubmitOrder, TradingCommand},
         msgbus::{self, MessagingSwitchboard, TypedHandler},
@@ -2010,6 +2032,25 @@ mod tests {
         let primary_id = order.client_order_id();
 
         algo.on_order(order).unwrap();
+
+        let cache = algo.core.cache_rc();
+        let borrow = cache.borrow_mut();
+        assert_eq!(
+            algo.check_shutdown()
+                .unwrap_err()
+                .downcast::<ComponentAccessError>()
+                .unwrap(),
+            ComponentAccessError::ReadConflict {
+                resource: "cache",
+                operation: "cache_ref"
+            }
+        );
+        drop(borrow);
+
+        assert_eq!(
+            algo.check_shutdown().unwrap_err().to_string(),
+            format!("Unfinished TWAP schedules: {primary_id} remaining quantity=0.667")
+        );
 
         // Verify timer is set
         assert!(
