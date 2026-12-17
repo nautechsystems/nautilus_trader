@@ -18,6 +18,7 @@ Exercises Python data clients through the live engines.
 
 import asyncio
 import gc
+import json
 import subprocess
 import sys
 import threading
@@ -30,10 +31,12 @@ from pathlib import Path
 import pytest
 
 from nautilus_trader.common import Environment
+from nautilus_trader.config import DataCatalogConfig
 from nautilus_trader.config import DataClientConfig
 from nautilus_trader.config import ExecutionClientConfig
 from nautilus_trader.config import ImportableFactoryConfig
 from nautilus_trader.config import LiveNodeConfig
+from nautilus_trader.config import StreamingConfig
 from nautilus_trader.infrastructure import RedisCacheConfig
 from nautilus_trader.live import LiveExecutionEngineConfig
 from nautilus_trader.live import LiveNode
@@ -65,6 +68,7 @@ from nautilus_trader.model import LiquiditySide
 from nautilus_trader.model import MarketStatusAction
 from nautilus_trader.model import MarkPriceUpdate
 from nautilus_trader.model import Money
+from nautilus_trader.model import NautilusDataType
 from nautilus_trader.model import OmsType
 from nautilus_trader.model import OrderBookDelta
 from nautilus_trader.model import OrderBookDeltas
@@ -80,6 +84,7 @@ from nautilus_trader.model import TraderId
 from nautilus_trader.model import TradeTick
 from nautilus_trader.model import Venue
 from nautilus_trader.model import VenueOrderId
+from nautilus_trader.persistence import ParquetDataCatalog
 from nautilus_trader.trading import Strategy
 
 
@@ -546,6 +551,86 @@ def test_python_factory_quote_reaches_engine_cache_and_strategy(launch) -> None:
         client.cache.instrument(INSTRUMENT_ID)
     with pytest.raises(RuntimeError, match="not bound"):
         client._handle_data(expected)
+
+
+@pytest.mark.parametrize("overlap", [False, True], ids=["promoted", "refused"])
+def test_live_dispose_reports_final_promotion_result(tmp_path, overlap) -> None:
+    """
+    Promote staged live quotes at disposal and retain any refused rows for recovery.
+    """
+    catalog_path = tmp_path / "catalog"
+    writer_path = tmp_path / "staging"
+    catalog_path.mkdir()
+    catalog = ParquetDataCatalog(str(catalog_path))
+
+    if overlap:
+        seed_quotes = [
+            QuoteTick(
+                instrument_id=INSTRUMENT_ID,
+                bid_price=Price.from_str("1.12340"),
+                ask_price=Price.from_str("1.12350"),
+                bid_size=Quantity.from_str("3"),
+                ask_size=Quantity.from_str("5"),
+                ts_event=ts,
+                ts_init=ts,
+            )
+            for ts in (10, 40)
+        ]
+        catalog.write_quotes(seed_quotes)
+
+    node = LiveNode.build(
+        "PYTHON",
+        LiveNodeConfig(
+            environment=Environment.LIVE,
+            exec_engine=LiveExecutionEngineConfig(reconciliation=False),
+            timeout_connection_secs=2,
+            timeout_portfolio_secs=0,
+            delay_post_stop_secs=0,
+            timeout_disconnection_secs=1,
+            data_clients={"PYTHON": Config(label="streaming")},
+            streaming=StreamingConfig(
+                writer_path=str(writer_path),
+                catalog=DataCatalogConfig(str(catalog_path)),
+                data_types=[NautilusDataType.QuoteTick],
+            ),
+        ),
+        data_factories={"PYTHON": Factory},
+    )
+    consumer = Consumer()
+    node.add_strategy(consumer)
+    cache = node.cache
+    run_id = str(node.instance_id)
+    run_dir = writer_path / "live" / run_id
+
+    async def run():
+        async with asyncio.timeout(5):
+            await node.run_async()
+
+    asyncio.run(run())
+    (quote,) = consumer.quotes
+    assert cache.quote(INSTRUMENT_ID) == quote
+
+    if overlap:
+        with pytest.raises(RuntimeError, match=r"would create non-disjoint intervals") as exc:
+            node.dispose()
+    else:
+        node.dispose()
+
+    refused = list(run_dir.glob("quotes/*.feather.refused"))
+    manifest = json.loads((run_dir / "_nautilus_run_manifest.json").read_bytes())
+    assert consumer.is_disposed() is True
+    assert cache.quote(INSTRUMENT_ID) is None
+
+    if overlap:
+        (source,) = refused
+        assert source.relative_to(writer_path).as_posix() in str(exc.value)
+        assert manifest["status"] == "failed"
+        assert catalog.query_quotes() == seed_quotes
+        assert ParquetDataCatalog(str(writer_path)).read_live_run(run_id) == [quote]
+    else:
+        assert refused == []
+        assert manifest["status"] == "promoted"
+        assert catalog.query_quotes() == [quote]
 
 
 @pytest.mark.parametrize(

@@ -528,9 +528,13 @@ impl LiveNode {
     /// Discards any retained runner messages and attempts callback cleanup. Logs latched callback
     /// failures and cleanup rejection; externally retained work can prevent clearing.
     pub fn dispose(&mut self) {
+        let _ = self.try_dispose();
+    }
+
+    pub(crate) fn try_dispose(&mut self) -> anyhow::Result<()> {
         self.close_external_ingress();
         self.handle.set_stopped();
-        self.kernel.dispose();
+        let close_result = self.kernel.try_dispose();
         drop(self.runner.take());
         self.pending = PendingEvents::default();
 
@@ -541,6 +545,8 @@ impl LiveNode {
         if let Err(e) = actor::clear_callbacks() {
             log::error!("Failed to clear callback dispatch during disposal: {e}");
         }
+
+        close_result
     }
 
     async fn process_runner_until(&mut self, deadline: dst::time::Instant) -> usize {

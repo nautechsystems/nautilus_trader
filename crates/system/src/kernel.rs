@@ -1144,6 +1144,16 @@ impl NautilusKernel {
 
     /// Disposes of the Nautilus system kernel, releasing resources.
     pub fn dispose(&mut self) {
+        let _ = self.try_dispose();
+    }
+
+    /// Disposes of the Nautilus system kernel and releases its resources.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if [`Self::close_streaming_writer`] fails. The kernel releases its remaining
+    /// resources before returning the error.
+    pub fn try_dispose(&mut self) -> anyhow::Result<()> {
         disarm_shutdown_on_error();
         log::info!("Disposing");
 
@@ -1196,7 +1206,8 @@ impl NautilusKernel {
             event_store.seal(ts_dispose);
         }
 
-        if let Err(e) = self.close_streaming_writer() {
+        let close_result = self.close_streaming_writer();
+        if let Err(e) = &close_result {
             log::warn!("{e}");
         }
 
@@ -1208,6 +1219,7 @@ impl NautilusKernel {
         get_message_bus().borrow_mut().dispose();
 
         log::info!("Disposed");
+        close_result
     }
 
     /// Reopens the configured streaming writer after [`Self::close_streaming_writer`].
