@@ -86,7 +86,8 @@ use self::{
     settlement::Registration,
     snapshot::{
         collect_fills, collect_orders, collect_positions_current, collect_recovery_snapshot,
-        collect_snapshot_at, load_definition, timestamp, validate_definition, validate_order_scope,
+        collect_resting_orders, collect_snapshot_at, load_definition, timestamp,
+        validate_definition, validate_order_scope,
     },
     stream::{PrivateStream, PrivateStreamCommand},
 };
@@ -1367,13 +1368,15 @@ impl ExecutionClient for KalshiExecutionClient {
         }
 
         let ts_init = self.clock.get_time_ns();
-        let records = collect_orders(
-            &self.http,
-            &self.config.account_query(),
-            cmd.instrument_id.as_ref().map(|id| id.symbol.as_str()),
-            max_pages,
-        )
-        .await?;
+        let account = self.config.account_query();
+        let ticker = cmd.instrument_id.as_ref().map(|id| id.symbol.as_str());
+
+        let records = if cmd.open_only {
+            collect_resting_orders(&self.http, &account, ticker, max_pages).await?
+        } else {
+            collect_orders(&self.http, &account, ticker, max_pages).await?
+        };
+
         let mut reports = Vec::new();
         let mut omitted = 0;
 
