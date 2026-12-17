@@ -60,11 +60,11 @@ use crate::{
         },
         models::{
             LighterAccountDetail, LighterAccountsResponse, LighterApiKeys, LighterCandle,
-            LighterCandles, LighterFunding, LighterFundings, LighterMakerOnlyApiKeys,
-            LighterNextNonce, LighterOrderBook, LighterOrderBookDetails, LighterOrderBookOrders,
-            LighterOrderBooks, LighterOrders, LighterResultCode, LighterSendTxBatchRequest,
-            LighterSendTxBatchResponse, LighterSendTxRequest, LighterSendTxResponse, LighterTrade,
-            LighterTrades, LighterTx,
+            LighterCandles, LighterEvents, LighterFunding, LighterFundings,
+            LighterMakerOnlyApiKeys, LighterNextNonce, LighterOrderBook, LighterOrderBookDetails,
+            LighterOrderBookOrders, LighterOrderBooks, LighterOrders, LighterResultCode,
+            LighterSendTxBatchRequest, LighterSendTxBatchResponse, LighterSendTxRequest,
+            LighterSendTxResponse, LighterTrade, LighterTrades, LighterTx,
         },
         parse::{
             parse_candle_bar, parse_funding_rate_update,
@@ -74,10 +74,10 @@ use crate::{
         query::{
             LighterAccountActiveOrdersQuery, LighterAccountInactiveOrdersQuery,
             LighterAccountLookup, LighterAccountOrdersQuery, LighterAccountQuery,
-            LighterCandlesQuery, LighterFundingsQuery, LighterMakerOnlyApiKeysQuery,
-            LighterNextNonceQuery, LighterOrderBookDetailsQuery, LighterOrderBookOrdersQuery,
-            LighterOrderBooksQuery, LighterRecentTradesQuery, LighterTradesQuery, LighterTxLookup,
-            LighterTxQuery, validate_client_order_indexes,
+            LighterCandlesQuery, LighterEventsQuery, LighterFundingsQuery,
+            LighterMakerOnlyApiKeysQuery, LighterNextNonceQuery, LighterOrderBookDetailsQuery,
+            LighterOrderBookOrdersQuery, LighterOrderBooksQuery, LighterRecentTradesQuery,
+            LighterTradesQuery, LighterTxLookup, LighterTxQuery, validate_client_order_indexes,
         },
     },
 };
@@ -89,6 +89,7 @@ const ENDPOINT_ACCOUNT_INACTIVE_ORDERS: &str = "/api/v1/accountInactiveOrders";
 const ENDPOINT_ACCOUNT_ORDERS: &str = "/api/v1/accountOrders";
 const ENDPOINT_API_KEYS: &str = "/api/v1/apikeys";
 const ENDPOINT_CANDLES: &str = "/api/v1/candles";
+const ENDPOINT_EVENTS: &str = "/api/v1/events";
 const ENDPOINT_FUNDINGS: &str = "/api/v1/fundings";
 const ENDPOINT_MAKER_ONLY_API_KEYS: &str = "/api/v1/getMakerOnlyApiKeys";
 const ENDPOINT_NEXT_NONCE: &str = "/api/v1/nextNonce";
@@ -146,6 +147,7 @@ impl_lighter_response_check!(
     LighterAccountsResponse,
     LighterApiKeys,
     LighterCandles,
+    LighterEvents,
     LighterFundings,
     LighterMakerOnlyApiKeys,
     LighterNextNonce,
@@ -265,6 +267,15 @@ impl LighterRawHttpClient {
     /// shorter backoff than [`create_http_retry_manager`] produces.
     pub fn set_retry_manager(&mut self, retry_manager: RetryManager<LighterHttpError>) {
         self.retry_manager = retry_manager;
+    }
+
+    /// Fetches a page of binary options event and book metadata.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the request fails or the response is invalid.
+    pub async fn get_events(&self, query: &LighterEventsQuery) -> LighterHttpResult<LighterEvents> {
+        self.send_get_request(ENDPOINT_EVENTS, Some(query)).await
     }
 
     /// Calls `GET /api/v1/orderBooks`.
@@ -805,7 +816,7 @@ fn multipart_form_bytes(fields: &[(&str, String)]) -> Vec<u8> {
 /// Domain HTTP client for Lighter REST operations.
 ///
 /// This client wraps [`LighterRawHttpClient`] and converts selected endpoint responses into
-/// Nautilus domain data. Market metadata calls also populate the shared [`MarketRegistry`].
+/// Nautilus domain data. Order-book discovery populates the shared [`MarketRegistry`].
 #[derive(Clone, Debug)]
 pub struct LighterHttpClient {
     pub(crate) inner: Arc<LighterRawHttpClient>,
@@ -882,6 +893,17 @@ impl LighterHttpClient {
         Arc::get_mut(&mut self.inner)
             .expect("cannot override URL: raw client is shared")
             .set_base_url(base_url);
+    }
+
+    /// Fetches a page of binary options event and book metadata.
+    ///
+    /// Returns venue models directly without registering the books.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the request fails or the response is invalid.
+    pub async fn get_events(&self, query: &LighterEventsQuery) -> LighterHttpResult<LighterEvents> {
+        self.inner.get_events(query).await
     }
 
     /// Calls `GET /api/v1/orderBooks` and registers returned markets.

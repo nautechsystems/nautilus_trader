@@ -19,7 +19,7 @@ use std::{collections::BTreeMap, str::FromStr};
 
 use nautilus_core::serialization::{
     deserialize_decimal, deserialize_decimal_from_str, deserialize_decimal_or_zero,
-    deserialize_optional_decimal, deserialize_optional_decimal_from_str,
+    deserialize_decimal_token, deserialize_optional_decimal, deserialize_optional_decimal_from_str,
     deserialize_optional_decimal_token,
 };
 use rust_decimal::Decimal;
@@ -27,10 +27,13 @@ use serde::{Deserialize, Serialize, Serializer, de};
 use ustr::Ustr;
 use zeroize::ZeroizeOnDrop;
 
-use crate::common::enums::{
-    LighterCandleResolution, LighterFundingResolution, LighterMarketStatus, LighterOrderKind,
-    LighterOrderSide, LighterOrderStatus, LighterOrderTimeInForce, LighterPositionMarginMode,
-    LighterProductType, LighterTradeType, LighterTriggerStatus, LighterTxStatus,
+use crate::{
+    common::enums::{
+        LighterCandleResolution, LighterFundingResolution, LighterMarketStatus, LighterOrderKind,
+        LighterOrderSide, LighterOrderStatus, LighterOrderTimeInForce, LighterPositionMarginMode,
+        LighterProductType, LighterTradeType, LighterTriggerStatus, LighterTxStatus,
+    },
+    http::query::LighterEventKind,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -151,16 +154,74 @@ pub struct LighterTx {
     pub verified_at: Option<i64>,
 }
 
+/// Shares held on one side of a binary options market.
+///
+/// A sign of `1` represents Yes, and `-1` represents No.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LighterBinaryOptionPosition {
+    pub market_id: i64,
+    #[serde(deserialize_with = "deserialize_binary_option_sign")]
+    pub sign: i8,
+    #[serde(deserialize_with = "deserialize_decimal_from_str")]
+    pub size: Decimal,
+    #[serde(deserialize_with = "deserialize_decimal_from_str")]
+    pub entry_quote: Decimal,
+    #[serde(deserialize_with = "deserialize_decimal_from_str")]
+    pub avg_entry_price: Decimal,
+}
+
+fn deserialize_binary_option_sign<'de, D>(deserializer: D) -> Result<i8, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let sign = i8::deserialize(deserializer)?;
+    match sign {
+        -1 | 1 => Ok(sign),
+        _ => Err(de::Error::invalid_value(
+            de::Unexpected::Signed(i64::from(sign)),
+            &"-1 or 1",
+        )),
+    }
+}
+
+/// Binary options positions decoded from an account payload.
+///
+/// An invalid payload produces `Malformed` with the entire field value.
+/// A null collection is invalid. A null single-market position decodes as `Positions(None)`.
+/// An absent field produces `None` on the containing account model.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum LighterBinaryOptionPositions<T> {
+    Positions(T),
+    Malformed(serde_json::Value),
+}
+
+impl<T> LighterBinaryOptionPositions<T> {
+    pub(crate) fn deserialize_present<'de, D>(deserializer: D) -> Result<Option<Self>, D::Error>
+    where
+        T: Deserialize<'de>,
+        D: serde::Deserializer<'de>,
+    {
+        Self::deserialize(deserializer).map(Some)
+    }
+}
+
 /// One account row from `GET /api/v1/account`.
 ///
-/// Models only the fields the adapter consumes; the venue response carries
-/// many more, which are ignored on deserialization.
+/// Exposes account identity, status, and optional binary options positions.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ZeroizeOnDrop)]
 pub struct LighterAccountDetail {
     pub account_index: u64,
     pub account_type: u8,
     pub status: i32,
     pub l1_address: String,
+    #[zeroize(skip)]
+    #[serde(
+        default,
+        deserialize_with = "LighterBinaryOptionPositions::deserialize_present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub bo_positions: Option<LighterBinaryOptionPositions<Vec<LighterBinaryOptionPosition>>>,
 }
 
 /// Response payload of `GET /api/v1/account`.
@@ -361,6 +422,83 @@ pub struct LighterOrderBook {
     pub settlement_type: Option<i32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub start_timestamp: Option<i64>,
+}
+
+/// A page of binary options events returned by `GET /api/v1/events`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct LighterEvents {
+    pub code: i32,
+    pub message: Option<String>,
+    /// Cursor for the next page. Zero or absence marks the final page.
+    pub next_cursor: Option<i64>,
+    #[serde(default, deserialize_with = "deserialize_null_vec")]
+    pub events: Vec<LighterEvent>,
+}
+
+/// An event and the binary options books that trade on its outcomes.
+///
+/// `created_at`, `start_at`, and `end_at` are Unix milliseconds.
+/// `metadata` carries deployer-specific keys and nested values.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct LighterEvent {
+    pub event_id: i64,
+    pub title: String,
+    pub description: String,
+    pub creator_account_index: i64,
+    pub created_at: i64,
+    pub tag: String,
+    pub event_kind: LighterEventKind,
+    pub recurrence_period_seconds: u64,
+    pub start_at: i64,
+    pub end_at: i64,
+    pub metadata: serde_json::Value,
+    #[serde(default, deserialize_with = "deserialize_null_vec")]
+    pub order_books: Vec<LighterBinaryOptionBook>,
+    #[serde(deserialize_with = "deserialize_decimal_token")]
+    pub lifetime_quote_token_volume: Decimal,
+}
+
+/// Trading configuration and statistics for an outcome book.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct LighterBinaryOptionBook {
+    #[serde(flatten)]
+    pub order_book: LighterOrderBook,
+    pub size_decimals: u8,
+    pub price_decimals: u8,
+    pub stats: LighterBinaryOptionMarketStats,
+}
+
+/// Statistics shared by event books and the `bo_market_stats` stream.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct LighterBinaryOptionMarketStats {
+    pub symbol: Ustr,
+    pub market_id: i64,
+    #[serde(default, deserialize_with = "deserialize_optional_decimal_from_str")]
+    pub mid_price: Option<Decimal>,
+    #[serde(default, deserialize_with = "deserialize_optional_decimal_from_str")]
+    pub best_ask_price: Option<Decimal>,
+    #[serde(default, deserialize_with = "deserialize_optional_decimal_from_str")]
+    pub best_bid_price: Option<Decimal>,
+    #[serde(deserialize_with = "deserialize_decimal_from_str")]
+    pub last_trade_price: Decimal,
+    #[serde(deserialize_with = "deserialize_decimal_token")]
+    pub daily_base_token_volume: Decimal,
+    #[serde(deserialize_with = "deserialize_decimal_token")]
+    pub daily_quote_token_volume: Decimal,
+    #[serde(deserialize_with = "deserialize_decimal_token")]
+    pub daily_price_low: Decimal,
+    #[serde(deserialize_with = "deserialize_decimal_token")]
+    pub daily_price_high: Decimal,
+    #[serde(deserialize_with = "deserialize_decimal_token")]
+    pub daily_price_change: Decimal,
+    #[serde(deserialize_with = "deserialize_decimal_token")]
+    pub lifetime_quote_token_volume: Decimal,
+    #[serde(default, deserialize_with = "deserialize_optional_decimal_token")]
+    pub lifetime_base_token_volume: Option<Decimal>,
+    #[serde(deserialize_with = "deserialize_decimal_from_str")]
+    pub open_interest: Decimal,
+    pub status: LighterMarketStatus,
+    pub outcome: i32,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -869,6 +1007,188 @@ mod tests {
         include_str!("../../test_data/http_send_tx_batch_with_headroom.json");
     const HTTP_SEND_TX_BATCH_LEGACY: &str =
         include_str!("../../test_data/http_send_tx_batch_legacy.json");
+
+    #[rstest]
+    fn test_binary_option_events_decode_multiple_books_and_recurrence() {
+        let page: LighterEvents = serde_json::from_str(include_str!(
+            "../../test_data/http_binary_option_events.json"
+        ))
+        .unwrap();
+
+        let [one_off, recurrent] = page.events.as_slice() else {
+            panic!("expected two events");
+        };
+
+        let [first, second] = one_off.order_books.as_slice() else {
+            panic!("expected two books for the one-off event");
+        };
+
+        let [recurring_book] = recurrent.order_books.as_slice() else {
+            panic!("expected one book for the recurrent event");
+        };
+
+        let encoded = serde_json::to_string(&page).unwrap();
+        let round_trip: LighterEvents = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(round_trip, page);
+
+        assert_eq!(page.code, 200);
+        assert_eq!(page.next_cursor, Some(41));
+        assert_eq!(one_off.event_id, 92);
+        assert_eq!(one_off.event_kind, LighterEventKind::OneOff);
+        assert_eq!(one_off.creator_account_index, 11);
+        assert_eq!(one_off.created_at, 1_797_468_323_173);
+        assert_eq!(one_off.start_at, 1_797_468_254_121);
+        assert_eq!(one_off.end_at, 1_797_503_400_000);
+        assert_eq!(
+            one_off.metadata,
+            serde_json::json!({
+                "outcomes": [{"market_id": 4331, "label": "A"}, {"market_id": 4332, "label": "B"}],
+                "operator": {"name": "Example"},
+                "future": {"unknown": [null, true, 9_007_199_254_740_993_i64]}
+            })
+        );
+        assert_eq!(one_off.recurrence_period_seconds, 0);
+        assert_eq!(first.order_book.market_id, 4331);
+        assert_eq!(second.order_book.market_id, 4332);
+        assert_eq!(first.size_decimals, 3);
+        assert_eq!(first.price_decimals, 3);
+        let book = &first.order_book;
+        assert_eq!(book.market_type, LighterProductType::BinaryOptions);
+        assert_eq!(book.supported_size_decimals, 3);
+        assert_eq!(book.supported_price_decimals, 3);
+        assert_eq!(book.supported_quote_decimals, 6);
+        assert_eq!(book.created_at.as_deref(), Some("1797468290104"));
+        assert_eq!(book.start_timestamp, Some(1_797_468_254_121));
+        assert_eq!(book.end_timestamp, Some(1_797_503_400_000));
+        assert_eq!(book.taker_fee, dec!(2.5000));
+        assert_eq!(book.maker_fee, dec!(0.0000));
+        assert_eq!(book.is_taker_fee_enabled, Some(true));
+        assert_eq!(book.is_maker_fee_enabled, Some(false));
+        assert_eq!(book.min_base_amount, dec!(0.001));
+        assert_eq!(book.min_quote_amount, dec!(1.000000));
+        assert_eq!(book.order_quote_limit, dec!(100.000000));
+        assert_eq!(book.open_interest_limit, Some(dec!(500.000)));
+        assert_eq!(book.operator_account_index, Some(17));
+        assert_eq!(book.fee_collector_account_index, Some(23));
+        assert_eq!(book.market_deployer.as_deref(), Some("example"));
+        assert_eq!(book.status, LighterMarketStatus::Settled);
+        assert_eq!(book.is_frozen, Some(true));
+        assert_eq!(book.settlement_cap, Some(1000));
+        assert_eq!(book.settlement_type, Some(0));
+        assert_eq!(book.settlement_price, Some(1000));
+        assert_eq!(book.default_price, Some(500));
+        assert_eq!(book.outcome, Some(2));
+        assert_eq!(
+            first.stats,
+            LighterBinaryOptionMarketStats {
+                symbol: Ustr::from("EXAMPLE-A"),
+                market_id: 4331,
+                mid_price: Some(dec!(0.345)),
+                best_ask_price: Some(dec!(0.349)),
+                best_bid_price: Some(dec!(0.341)),
+                last_trade_price: dec!(0.351),
+                daily_base_token_volume: dec!(19.875),
+                daily_quote_token_volume: dec!(10000000000.000002),
+                daily_price_low: dec!(0.125),
+                daily_price_high: dec!(0.875),
+                daily_price_change: dec!(-0.25),
+                lifetime_quote_token_volume: dec!(21.625),
+                lifetime_base_token_volume: Some(dec!(0)),
+                open_interest: dec!(37.250),
+                status: LighterMarketStatus::Settled,
+                outcome: 2,
+            }
+        );
+        assert_eq!(recurrent.event_id, 13780);
+        assert_eq!(recurrent.event_kind, LighterEventKind::Recurrent);
+        assert_eq!(recurrent.recurrence_period_seconds, 900);
+        assert_eq!(recurrent.start_at, 1_797_489_900_000);
+        assert_eq!(recurrent.end_at, 1_797_490_800_000);
+        assert_eq!(
+            recurrent.lifetime_quote_token_volume,
+            dec!(49000000000.000004)
+        );
+        assert_eq!(recurring_book.order_book.market_id, 17815);
+        assert_eq!(
+            recurring_book.order_book.start_timestamp,
+            Some(1_797_482_700_000)
+        );
+        assert_eq!(
+            recurring_book.stats.lifetime_base_token_volume,
+            Some(dec!(568.7))
+        );
+    }
+
+    #[rstest]
+    #[case::missing(false)]
+    #[case::null(true)]
+    fn test_binary_option_event_allows_no_books(#[case] null: bool) {
+        let mut page: serde_json::Value = serde_json::from_str(include_str!(
+            "../../test_data/http_binary_option_events.json"
+        ))
+        .unwrap();
+        let event = page["events"][0].as_object_mut().unwrap();
+        if null {
+            event.insert("order_books".to_string(), serde_json::Value::Null);
+        } else {
+            event.remove("order_books");
+        }
+
+        let decoded: LighterEvents = serde_json::from_value(page).unwrap();
+
+        assert!(decoded.events[0].order_books.is_empty());
+        assert_eq!(decoded.events[1].order_books[0].order_book.market_id, 17815);
+    }
+
+    #[rstest]
+    fn test_binary_option_rest_positions_distinguish_missing_empty_and_malformed() {
+        let mut account = serde_json::json!({
+            "account_index": 7,
+            "account_type": 1,
+            "status": 0,
+            "l1_address": "0x0000000000000000000000000000000000000001"
+        });
+        let missing: LighterAccountDetail = serde_json::from_value(account.clone()).unwrap();
+
+        account["bo_positions"] = serde_json::json!([]);
+        let empty: LighterAccountDetail = serde_json::from_value(account.clone()).unwrap();
+
+        account["bo_positions"] = serde_json::Value::Null;
+        let malformed: LighterAccountDetail = serde_json::from_value(account.clone()).unwrap();
+
+        account["bo_positions"] = serde_json::json!([{
+            "market_id": 4206,
+            "sign": 1,
+            "size": "123.4567",
+            "entry_quote": "31.278904",
+            "avg_entry_price": "0.253"
+        }]);
+        let populated: LighterAccountDetail = serde_json::from_value(account).unwrap();
+
+        assert_eq!(missing.bo_positions, None);
+        assert_eq!(
+            empty.bo_positions,
+            Some(LighterBinaryOptionPositions::Positions(vec![]))
+        );
+        assert_eq!(
+            malformed.bo_positions,
+            Some(LighterBinaryOptionPositions::Malformed(
+                serde_json::Value::Null
+            ))
+        );
+        assert_eq!(
+            populated.bo_positions,
+            Some(LighterBinaryOptionPositions::Positions(vec![
+                LighterBinaryOptionPosition {
+                    market_id: 4206,
+                    sign: 1,
+                    size: dec!(123.4567),
+                    entry_quote: dec!(31.278904),
+                    avg_entry_price: dec!(0.253),
+                }
+            ]))
+        );
+    }
 
     #[rstest]
     fn test_tx_retains_lifecycle_metadata() {

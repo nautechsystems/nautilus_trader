@@ -59,6 +59,71 @@ pub struct LighterOrderBookDetailsQuery {
     pub filter: Option<LighterOrderBookFilter>,
 }
 
+/// Filters and pagination for `GET /api/v1/events`.
+///
+/// The venue accepts up to 50 positive IDs in either `event_ids` or `market_ids`.
+/// `start_from` includes and `start_before` excludes events with matching `start_at` values.
+/// Both time bounds use Unix milliseconds.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, Builder)]
+#[builder(setter(strip_option), default)]
+pub struct LighterEventsQuery {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tag: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub active: Option<bool>,
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        serialize_with = "serialize_ids",
+        deserialize_with = "deserialize_ids"
+    )]
+    pub event_ids: Vec<i64>,
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        serialize_with = "serialize_ids",
+        deserialize_with = "deserialize_ids"
+    )]
+    pub market_ids: Vec<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub creator_account_index: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub event_kind: Option<LighterEventKind>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub start_from: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub start_before: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sort: Option<LighterEventSortBy>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub order: Option<LighterEventSortDirection>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u16>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LighterEventKind {
+    OneOff,
+    Recurrent,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LighterEventSortBy {
+    Id,
+    StartAt,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LighterEventSortDirection {
+    Asc,
+    Desc,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Builder)]
 pub struct LighterOrderBookOrdersQuery {
     pub market_id: i64,
@@ -290,6 +355,8 @@ pub enum LighterOrderMarketType {
     All,
     Perp,
     Spot,
+    #[serde(rename = "bo")]
+    BinaryOptions,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, AsRefStr, EnumString)]
@@ -430,6 +497,13 @@ where
     S: serde::Serializer,
 {
     validate_client_order_indexes(values).map_err(serde::ser::Error::custom)?;
+    serialize_ids(values, serializer)
+}
+
+fn serialize_ids<S>(values: &[i64], serializer: S) -> Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
     let joined = values
         .iter()
         .map(i64::to_string)
@@ -442,14 +516,20 @@ fn deserialize_client_order_indexes<'de, D>(deserializer: D) -> Result<Vec<i64>,
 where
     D: serde::Deserializer<'de>,
 {
-    let value = String::deserialize(deserializer)?;
-    let values = value
+    let values = deserialize_ids(deserializer)?;
+    validate_client_order_indexes(&values).map_err(serde::de::Error::custom)?;
+    Ok(values)
+}
+
+fn deserialize_ids<'de, D>(deserializer: D) -> Result<Vec<i64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    String::deserialize(deserializer)?
         .split(',')
         .map(str::parse::<i64>)
         .collect::<Result<Vec<_>, _>>()
-        .map_err(serde::de::Error::custom)?;
-    validate_client_order_indexes(&values).map_err(serde::de::Error::custom)?;
-    Ok(values)
+        .map_err(serde::de::Error::custom)
 }
 
 pub(crate) fn validate_client_order_indexes(values: &[i64]) -> Result<(), String> {
@@ -469,6 +549,63 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
+
+    #[rstest]
+    fn test_binary_option_events_query_serializes_filters_and_pagination() {
+        let query = LighterEventsQuery {
+            tag: Some("eth-updown-15m".to_string()),
+            active: Some(false),
+            event_ids: vec![11, 27],
+            creator_account_index: Some(13),
+            event_kind: Some(LighterEventKind::Recurrent),
+            start_from: Some(1_792_436_400_000),
+            start_before: Some(1_792_451_700_000),
+            sort: Some(LighterEventSortBy::StartAt),
+            order: Some(LighterEventSortDirection::Asc),
+            cursor: Some(704),
+            limit: Some(25),
+            ..Default::default()
+        };
+
+        let wire = serde_json::to_value(&query).unwrap();
+
+        assert_eq!(
+            wire,
+            serde_json::json!({
+                "tag": "eth-updown-15m",
+                "active": false,
+                "event_ids": "11,27",
+                "creator_account_index": 13,
+                "event_kind": "recurrent",
+                "start_from": 1_792_436_400_000_i64,
+                "start_before": 1_792_451_700_000_i64,
+                "sort": "start_at",
+                "order": "asc",
+                "cursor": 704,
+                "limit": 25
+            })
+        );
+        assert_eq!(
+            serde_json::from_value::<LighterEventsQuery>(wire).unwrap(),
+            query
+        );
+        assert_eq!(
+            serde_json::to_value(LighterEventsQuery {
+                market_ids: vec![42_018, 31_422],
+                ..Default::default()
+            })
+            .unwrap(),
+            serde_json::json!({"market_ids": "42018,31422"})
+        );
+    }
+
+    #[rstest]
+    fn test_binary_option_order_market_type_serializes_to_bo() {
+        assert_eq!(
+            serde_json::to_value(LighterOrderMarketType::BinaryOptions).unwrap(),
+            serde_json::json!("bo")
+        );
+    }
 
     #[rstest]
     fn test_order_books_query_serializes_filter() {

@@ -1343,10 +1343,14 @@ impl FeedHandler {
         self.handle_frame(frame, ts_init)
     }
 
-    // Account frames are typed only with an execution context; height has no typed consumer
+    // Account execution streams produce reports only with an execution context
     fn forwards_raw(&self, frame: &LighterWsFrame) -> bool {
         match frame {
-            LighterWsFrame::Height { .. } => true,
+            LighterWsFrame::Height { .. }
+            | LighterWsFrame::AccountAllSnapshot { .. }
+            | LighterWsFrame::AccountAll { .. }
+            | LighterWsFrame::AccountMarketSnapshot { .. }
+            | LighterWsFrame::AccountMarket { .. } => true,
             LighterWsFrame::AccountOrders { .. }
             | LighterWsFrame::AccountAllOrders { .. }
             | LighterWsFrame::AccountTx { .. }
@@ -1484,7 +1488,12 @@ impl FeedHandler {
                 ref candles,
                 ..
             } => self.handle_candles(channel, candles, ts_init),
-            LighterWsFrame::Shutdown { .. } | LighterWsFrame::Height { .. } => Vec::new(),
+            LighterWsFrame::Shutdown { .. }
+            | LighterWsFrame::Height { .. }
+            | LighterWsFrame::AccountAllSnapshot { .. }
+            | LighterWsFrame::AccountAll { .. }
+            | LighterWsFrame::AccountMarketSnapshot { .. }
+            | LighterWsFrame::AccountMarket { .. } => Vec::new(),
         }
     }
 
@@ -4543,6 +4552,26 @@ mod tests {
 
         let NautilusWsMessage::Raw(value) = &messages[0] else {
             panic!("expected raw frame, was {:?}", messages[0]);
+        };
+
+        assert_eq!(value, &original);
+    }
+
+    #[rstest]
+    #[case::account_all(
+        r#"{"type":"update/account_all","channel":"account_all:7","bo_positions":{},"account":7}"#
+    )]
+    #[case::account_market_snapshot(r#"{"type":"subscribed/account_market","channel":"account_market:4206:7","bo_position":null,"account":7}"#)]
+    #[case::account_market(r#"{"type":"update/account_market","channel":"account_market:4206:7","bo_position":null,"account":7}"#)]
+    fn test_binary_option_wire_frames_forward_original_payload(#[case] text: &str) {
+        let mut handler = make_handler_with_account();
+        let frame: LighterWsFrame = serde_json::from_str(text).unwrap();
+        let original: serde_json::Value = serde_json::from_str(text).unwrap();
+
+        let messages = handler.route_frame(frame, text, UnixNanos::from(11));
+
+        let [NautilusWsMessage::Raw(value)] = messages.as_slice() else {
+            panic!("expected a single raw frame");
         };
 
         assert_eq!(value, &original);

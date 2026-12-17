@@ -7,6 +7,7 @@ Released on TBD (UTC).
 - Added portable bindings for `Strategy::modify_order`, `ExecutionAlgorithm::spawn_limit`, and `ExecutionAlgorithm::submit_order`
 - Added `shutdown.reason` to backtest result summaries (#5913), thanks for reporting @luk911
 - Added a Deribit delta-neutral example for linear BTC options and the USDC perpetual
+- Added Lighter Core binary options REST event queries and typed REST and WebSocket wire models
 - Added Polymarket `--v2-pusd-max` for maximum V2 pUSD approvals from an EOA
 
 ### Breaking Changes
@@ -27,6 +28,9 @@ Released on TBD (UTC).
 - Changed live startup and `ExecutionManager` to reject origin conflicts. Check cached IDs and config, thanks @Tickwhiz
 - Changed Polymarket `parse_trade` and `determine_trade_id`. Pass a mutable suffix map per trade stream
 - Changed Binance Spot `BinanceSpotWsTradingMessage`. Handle `CancelReplaceListAccepted` and `RequestNotSent` in exhaustive matches
+- Changed Lighter `LighterWsFrame`. Handle new variants and match `Positions` or `Malformed` for `bo_positions`
+- Changed Lighter `LighterOrderMarketType`. Handle the `BinaryOptions` variant in exhaustive matches
+- Changed Lighter `LighterAccountDetail`. Set `bo_positions: None` when no payload is available
 
 ### Security
 

@@ -93,10 +93,12 @@ Capability matrices describe adapter support. *Not supported by Lighter* identif
 | Dated futures     | -         | -       | *Not supported by Lighter*.                               |
 | Options           | -         | -       | *Not currently implemented*; venue API available.         |
 
-Lighter provides a [binary options API](https://apidocs.lighter.xyz/docs/binary-options-trading-and-fees).
-The adapter does not discover or map binary-options instruments; its binary-options trading and
-settlement support remain unverified. Shared transaction formats and 64-bit market IDs do not
-establish support. The adapter also skips unfamiliar market types in venue metadata.
+The Rust HTTP clients expose Lighter Core [binary options event discovery](https://docs.lighter.xyz/developers/binary-options/discover-markets)
+through `get_events`, which returns paginated venue models. REST and WebSocket models decode binary
+options account positions, and `LighterBinaryOptionMarketStatsFrame` decodes binary options market
+statistics directly from JSON. Nautilus
+instrument mapping, data feeds, order routing, and settlement support are limited to supported products
+in the table. The adapter skips unsupported and unfamiliar market types in venue metadata.
 
 ## Limitations
 
@@ -1160,10 +1162,11 @@ before signing.
   to request exclusion of that order's fills on the corresponding side. The client forwards the IDs
   and returns the venue's trades. Lighter Core mainnet tests returned the same trades with or without
   the IDs, including with aggregation.
-- **Active and inactive orders.** `market_type` accepts `all`, `perp`, or `spot`.
+- **Active and inactive orders.** `market_type` accepts `all`, `perp`, or `spot`. Lighter Core mainnet
+  also accepts `bo` through `LighterOrderMarketType::BinaryOptions`.
 - **Accounts.** Pass `next_cursor` as `cursor` in the next `LighterAccountQuery`. `active_only` hides
   market rows with saved leverage and margin settings and no open position. `LighterAccountDetail`
-  exposes only account identity and status, independent of the filter. [Accounts API](https://docs.lighter.xyz/api/account/account)
+  exposes account identity, status, and optional binary options positions. [Accounts API](https://docs.lighter.xyz/api/account/account)
 
 Authenticated inactive-order and fill pagination rejects repeated cursors and stops after 1,000 pages.
 Fill reconciliation is repeatable across calls and suppresses fills already emitted by WebSocket.
@@ -1297,8 +1300,10 @@ as flat only with current coverage. Unmapped or malformed rows leave mass status
 Incremental `update/account_all_positions` frames replace nonzero positions, flatten explicit zeros,
 and retain omitted markets. Empty updates retain all positions.
 
-Snapshots and updates retain binary-options positions (`bo_positions`) as JSON. Nautilus perpetual
-position reports use the `positions` map.
+Snapshots and updates decode `bo_positions` separately from the `positions` map used for perpetual
+position reports. An omitted field yields `None`, and a valid empty map yields `Positions` with
+no entries. If the collection is null or any entry fails to decode, `Malformed` retains the entire
+JSON field. In a single-market `account_market` frame, a null `bo_position` decodes as `Positions(None)`.
 
 | Feature                 | Perpetuals | Spot | Notes                                                       |
 | ----------------------- | ---------- | ---- | ----------------------------------------------------------- |

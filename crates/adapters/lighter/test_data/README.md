@@ -9,6 +9,11 @@
   exact public endpoint response was not available without auth or was blocked for unauthenticated
   access during fixture collection.
 - `http_rate_limit_synthetic.json` is a constructed rate-limit response for retry-delay tests.
+- `http_binary_option_events.json` combines one-off multi-book Testnet and recurrent Mainnet
+  `events` captures from 2026-12-17. Event descriptions, account IDs, selected statistics, metadata,
+  and the page cursor use synthetic values to exercise field mapping and exact decimal decoding.
+- `http_binary_option_trades.json` combines Mainnet `trades` captures from 2026-12-17 for a normal
+  binary options trade and a settlement. Account IDs and transaction hashes use synthetic values.
 - `http_candles_unadjusted.json` uses synthetic uppercase OHLC values to test decimal precision.
 - `http_tx.json` uses synthetic values to test documented REST transaction lifecycle metadata.
 - `signing_cancel_all_tx_oracle.json` records immediate, scheduled, and abort-scheduled cancellation
