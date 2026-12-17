@@ -2271,7 +2271,7 @@ pub(super) mod tests {
         RECONNECTED,
         error::SendError,
         retry::{RetryConfig, RetryError, RetryManager},
-        websocket::SubscriptionState,
+        websocket::{SubscriptionState, WebSocketConfig, channel_epoch_message_handler},
     };
     use parking_lot::Mutex;
     use rstest::rstest;
@@ -3316,6 +3316,41 @@ pub(super) mod tests {
             "a cancelled write still runs",
         );
         assert!(cancelled_gate.lock().is_closed());
+    }
+
+    #[tokio::test]
+    async fn book_write_before_reconnect_notice_is_left_to_replay() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+
+        let accept = async || {
+            let (socket, _) = listener.accept().await.unwrap();
+            tokio_tungstenite::accept_async(socket).await.unwrap()
+        };
+
+        let connect = super::WebSocketClient::epoch_builder()
+            .config(WebSocketConfig::builder().url(url).build().unwrap())
+            .epoch_handler(channel_epoch_message_handler().0)
+            .connect();
+        let (client, _socket) = tokio::join!(connect, accept());
+        let client = client.unwrap();
+        assert!(client.request_reconnect());
+        let _socket = accept().await;
+        let replaced = || async { client.is_active() && client.connection_epoch() == 1 };
+        nautilus_common::testing::wait_until_async(replaced, Duration::from_secs(5)).await;
+
+        // The new socket is live, but the handler has not seen its reconnect notice
+        let mut handler = compact_handler();
+        handler.client = Some(client);
+
+        let book = SubscriptionRequest::L2Book {
+            coin: Ustr::from("BTC"),
+            n_sig_figs: None,
+            mantissa: None,
+        };
+
+        let result = handler.write_book(book, true).await;
+        assert!(result.is_err_and(|e| super::is_book_left_to_replay(&e)));
     }
 
     fn retry_manager_with_backoff() -> RetryManager<PostSendError> {
