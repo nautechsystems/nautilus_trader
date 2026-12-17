@@ -370,13 +370,14 @@ global Rust state conflicts. Use `make pytest` rather than invoking pytest direc
 `PYTEST_XDIST_AUTO_NUM_WORKERS` to change the worker count, for example
 `make pytest PYTEST_XDIST_AUTO_NUM_WORKERS=8`.
 
-To run on Python 3.15, first set the
-[environment variables](environment_setup.md#1-install-dependencies) that exclude documentation dependencies.
+To select Python 3.15, [set `UV_PYTHON=3.15`](environment_setup.md#1-install-dependencies) before
+running `make pytest`. The test target syncs development and test dependencies without the docs group.
 
-Local `make pytest` runs use the debug extension from `make build-debug`. CI tests a release wheel. Do not
-probe Rust panic paths in process in `python/tests/` with `pytest.raises(BaseException)` or similar broad
-catches. These tests can appear to pass against the debug build and abort the interpreter against the release
-wheel.
+Local `make pytest` runs use the debug extension from `make build-debug`. The `build` workflow tests
+a `ci-pr-wheel` build for untrusted pull requests and a release wheel otherwise. Release builds
+abort on panic. Do not probe Rust panic paths in process in `python/tests/` with
+`pytest.raises(BaseException)` or similarly broad catches. Such tests can pass in a debug build
+and abort the interpreter against a release wheel.
 
 For abort-prone PyO3 or FFI methods, verify the Python signature and parameter names, or isolate the
 call in a subprocess.
@@ -477,9 +478,12 @@ make cargo-test EXTRA_FEATURES="nautilus-common/sbe hypersync"
 # Legacy shorthand for hypersync
 make cargo-test HYPERSYNC=true
 
-# Test specific crate with features
-make cargo-test-crate-nautilus-serialization FEATURES="sbe"
+# Run the serialization library tests with SBE as the only requested feature
+CARGO_BUILD_JOBS=4 NEXTEST_TEST_THREADS=2 cargo nextest run --locked -p nautilus-serialization --lib --features sbe
 ```
+
+`make cargo-test-crate-nautilus-serialization` runs the library tests with the feature list from
+`scripts/crate-test-features.sh`. The target ignores `FEATURES`.
 
 ### IDE integration
 
@@ -607,9 +611,9 @@ existing types are tested, so new types can follow the same pattern.
 | DataActor subscribe    | `crates/common/src/actor/tests.rs`          | Actor subscribes and receives data via typed publish.      |
 | DataActor unsubscribe  | `crates/common/src/actor/tests.rs`          | Actor stops receiving data after unsubscribe.              |
 | PyO3 actor dispatch    | `crates/common/src/python/actor.rs`         | Rust handler dispatches to Python `on_*` method.           |
-| Python Actor subscribe | `python/tests/unit/common/test_actor.py`    | Python actor subscribes. Command count increments.         |
-| Python Actor unsub     | `python/tests/unit/common/test_actor.py`    | Python actor unsubscribes. Subscription list clears.       |
-| Adapter live tests     | `docs/developer_guide/spec_data_testing.md` | Live data acceptance tests (DataTester).                   |
+| Python Actor subscribe | `python/tests/unit/common/test_actor.py`    | Subscribe signatures and registration requirements.        |
+| Python Actor unsub     | `python/tests/unit/common/test_actor.py`    | Unsubscribe signatures and registration requirements.      |
+| Adapter live tests     | `docs/developer_guide/spec_data_testing.md` | Live tests with DataTester or a custom actor.              |
 
 ### Coverage per data type
 
@@ -630,11 +634,12 @@ Use this as a checklist when adding a new type.
 | `InstrumentStatus`  | ✓      | ✓            | ✓             | ✓              | ✓            |
 | `InstrumentClose`   | ✓      | ✓            | ✓             | ✓              | ✓            |
 | `OptionGreeks`      | ✓      | ✓            | ✓             | ✓              | ✓            |
-| `OptionChainSlice`  | -      | ✓            | ✓             | ✓              | ✓            |
+| `OptionChainSlice`  | ✓      | ✓            | ✓             | ✓              | ✓            |
 | `CustomData`        | ✓      | ✓            | ✓             | ✓              | -            |
 
-`OptionChainSlice` is assembled by the DataEngine's `OptionChainManager` from per-instrument
-greeks and quote subscriptions. It does not have its own engine subscribe command.
+The DataEngine handles `SubscribeOptionChain` and `UnsubscribeOptionChain`. Its `OptionChainManager`
+assembles `OptionChainSlice` from per-instrument greeks and quotes. See the engine tests in
+`crates/data/tests/integration/engine/option_chain.rs`.
 
 ### Adding a new data type
 
@@ -651,17 +656,24 @@ When introducing a new data type, add tests at each layer:
    - Use the typed publish function (`msgbus::publish_<type>`), not `publish_any`,
      for types that use `TypedHandler` routing.
 
-1. **PyO3 actor dispatch** (`crates/common/src/python/actor.rs`):
-   - Add `dispatch_on_<type>` method that calls `py_self.call_method1("on_<type>", ...)`.
-   - Add `on_<type>` in the `DataActor` trait impl that calls the dispatch method.
-   - Add `#[pyo3(name = "on_<type>")]` method in the `#[pymethods]` block.
-   - Add `on_<type>` to `RustTestDataActor` wrapper and the inline Python test class.
-   - Add handler test and dispatch test.
+1. **PyO3 actor dispatch** (`crates/common/src/python/`):
+   - Register the payload, callback name, and Python conversion in `data_events!` in `delivery.rs`.
+   - In `actor.rs`, implement `on_<type>` on `PyDataActorInner` with `call_data_hook` and expose
+     the callback on `PyDataActor` with `#[pyo3(name = "on_<type>")]`.
+   - Add `"on_<type>"` to `TrackingActor.TRACKED_METHODS` in the inline Python test class.
+   - Extend `test_python_dispatch_typed_callback_matrix` for direct `on_<type>` calls and
+     `test_default_callback_during_exclusive_borrow` for the default callback.
+   - Extend `test_detached_data_event_runs_its_hook_without_actor_access` for both delivery modes.
+     Synchronous delivery calls `handle_<type>`. Queued Python delivery bypasses that handler
+     and dispatches through `DataDelivery`.
 
 1. **Python Actor** (`python/tests/unit/common/test_actor.py`):
-   - Add `test_subscribe_<type>` and `test_unsubscribe_<type>` tests.
-   - Assert `actor.subscribed_<type>()` returns expected entries after subscribe and
-     is empty after unsubscribe.
+   - Add the payload to the `sample_objects` fixture. Pair the callback name with its sample key
+     in `TYPED_CALLBACKS` and add the signature to `DATA_CALLBACK_SIGNATURES`.
+   - Add both subscription methods to `REGISTRATION_REQUIRED_SIGNATURES` and
+     `_subscription_registration_cases()`. Check that each method rejects an unregistered actor.
+   - In a registered actor test, verify that the callback receives the published value after
+     subscription and stops receiving it after unsubscription.
 
 1. **Documentation**: Add entries to `actors.md` callback table, `strategies.md` handler
    signatures, `adapters.md` subscribe method stubs, and `spec_data_testing.md` test cards.

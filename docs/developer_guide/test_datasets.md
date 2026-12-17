@@ -324,9 +324,9 @@ NAUTILUS_DATA_DIR="$PWD/test_data/local" \
 
 ## Legacy datasets
 
-These datasets predate this policy and use raw vendor formats (CSV/CSV.gz)
-without `metadata.json`. They remain valid for existing tests. New datasets
-should follow the Parquet standard above.
+The legacy CSV fixtures predate this policy, retain the raw vendor format, and lack `metadata.json`.
+They remain valid for existing tests. The table also lists the curated and migrated Parquet
+fixtures. Use the Parquet standard above for new datasets.
 
 | Dataset                    | Source   | Format           | Location            | Status   |
 | -------------------------- | -------- | ---------------- | ------------------- | -------- |
@@ -334,8 +334,8 @@ should follow the Parquet standard above.
 | ITCH AAPL L3 deltas        | NASDAQ   | Parquet (large)  | `test_data/large/`  | Curated  |
 | HISTDATA EURUSD.SIM quotes | HISTDATA | Parquet (large)  | `test_data/large/`  | Migrated |
 | Tardis Deribit L2          | Tardis   | CSV (checked in) | `test_data/tardis/` | Legacy   |
-| Tardis Binance snapshots   | Tardis   | CSV.gz (large)   | `test_data/large/`  | Legacy   |
-| Tardis Bitmex trades       | Tardis   | CSV.gz (large)   | `test_data/large/`  | Legacy   |
+| Tardis Binance snapshots   | Tardis   | CSV (checked in) | `test_data/tardis/` | Legacy   |
+| Tardis BitMEX trades       | Tardis   | CSV (checked in) | `test_data/tardis/` | Legacy   |
 
 The former `nautechsystems/nautilus_data` catalog maps to the HISTDATA EURUSD.SIM Parquet
 files above. Raw HISTDATA CSV files remain user-fetched.

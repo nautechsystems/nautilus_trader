@@ -28,7 +28,10 @@ Before running data tests:
 **Python node setup**:
 
 Use `nautilus_trader.live.LiveNode`. Call `LiveNode.builder(...)` when you need to
-register adapter client factories before the node is built.
+register adapter client factories before the node is built. Use the tester's `ClientId` value
+as the registration name. Custom Python clients require an explicit name. With a native factory,
+`add_data_client(None, adapter_data_client_factory, data_client_config)` uses the factory name.
+If you specify a tester `client_id`, its value must match the resolved name.
 
 ```python
 from nautilus_trader.common import Environment
@@ -40,7 +43,7 @@ from nautilus_trader.testkit import DataTesterConfig
 node = (
     LiveNode.builder("TESTER-001", TraderId("TESTER-001"), Environment.SANDBOX)
     .with_data_engine_config(LiveDataEngineConfig(time_bars_build_with_no_updates=False))
-    .add_data_client(None, adapter_data_client_factory, data_client_config)
+    .add_data_client(client_id.value, adapter_data_client_factory, data_client_config)
     .build()
 )
 
@@ -50,7 +53,7 @@ tester_config = DataTesterConfig(
     subscribe_quotes=True,
 )
 node.add_builtin_actor("DataTester", tester_config)
-# Register remaining components, then start or run
+# Register remaining components, then call node.run() or await node.run_async()
 ```
 
 **Rust node setup** (reference: `crates/adapters/{adapter}/examples/node_data_tester.rs`):
@@ -317,7 +320,7 @@ Verify instrument loading and subscription before testing market data streams.
 | ------------------ | --------------------------------------------------------------------------------------------- |
 | **Prerequisite**   | Adapter connected.                                                                            |
 | **Action**         | DataTester requests all instruments for the venue on start.                                   |
-| **Event sequence** | `on_instruments` callback receives instrument list.                                           |
+| **Event sequence** | The actor calls `on_instrument` once per instrument in the response.                          |
 | **Pass criteria**  | At least one instrument received. Each has valid symbol, price precision, and size increment. |
 | **Skip when**      | Never.                                                                                        |
 
@@ -371,18 +374,24 @@ DataTesterConfig::builder()
 
 ### TC-D03: Load specific instrument
 
-| Field              | Value                                                                                  |
-| ------------------ | -------------------------------------------------------------------------------------- |
-| **Prerequisite**   | Adapter connected.                                                                     |
-| **Action**         | Load a specific instrument by `InstrumentId` via the instrument provider.              |
-| **Event sequence** | Instrument available in cache after load.                                              |
-| **Pass criteria**  | Instrument loaded with correct ID, price precision, size increment, and trading rules. |
-| **Skip when**      | Never.                                                                                 |
+| Field              | Value                                                                                   |
+| ------------------ | --------------------------------------------------------------------------------------- |
+| **Prerequisite**   | Adapter connected. Target instrument absent from the provider store and engine cache.   |
+| **Action**         | Load a specific instrument by `InstrumentId` via the instrument provider.               |
+| **Event sequence** | The provider stores the instrument. The data client sends it to the engine for caching. |
+| **Pass criteria**  | Instrument loaded with correct ID, price precision, size increment, and trading rules.  |
+| **Skip when**      | Never.                                                                                  |
 
 **Considerations**:
 
-- This tests the instrument provider's `load` / `load_async` method directly.
-- Verify the instrument is cached and available via `self.cache.instrument(instrument_id)`.
+- In Python, call `await provider.load_async(instrument_id)` or await the task that a client-bound
+  provider returns from `load(instrument_id)`.
+- In Rust, follow the adapter's provider API. The shared `InstrumentProvider` trait uses
+  `provider.load(&instrument_id, None).await?`. Coinbase takes a venue product ID instead,
+  as in `provider.load(product_id).await?` for a `&str`.
+- Check the provider's own store after the load completes.
+- To check the engine cache, have the data client send the instrument to the engine. After the
+  engine processes it, verify that `self.cache.instrument(instrument_id)` returns the instrument.
 
 ---
 
@@ -508,7 +517,7 @@ DataTesterConfig::builder()
 | ------------------ | ------------------------------------------------------------- |
 | **Prerequisite**   | Adapter connected, instrument loaded.                         |
 | **Action**         | DataTester requests a one-time order book snapshot.           |
-| **Event sequence** | Book snapshot received via historical data callback.          |
+| **Event sequence** | The actor receives the snapshot in `on_book`.                 |
 | **Pass criteria**  | Snapshot contains bid/ask levels with valid prices and sizes. |
 | **Skip when**      | Adapter does not support book snapshot requests.              |
 
@@ -1038,7 +1047,7 @@ DataTesterConfig::builder()
 | Field              | Value                                                               |
 | ------------------ | ------------------------------------------------------------------- |
 | **Prerequisite**   | Adapter connected, option instruments loaded for the series.        |
-| **Action**         | DataTester subscribes to option chain snapshots for a series.       |
+| **Action**         | A custom actor subscribes to option chain snapshots for a series.   |
 | **Event sequence** | `OptionChainSlice` snapshots received in `on_option_chain`.         |
 | **Pass criteria**  | Chain snapshot contains greeks for instruments matching the series. |
 | **Skip when**      | Adapter does not support option chain subscriptions.                |
@@ -1049,8 +1058,8 @@ DataTesterConfig::builder()
   quote and greeks subscriptions internally.
 - Dynamic strike ranges require an ATM price before instrument subscriptions begin. The
   DataEngine requests an initial reference price and otherwise waits for live option Greeks.
-- Not yet configurable via `DataTesterConfig`. Requires manual actor setup with `subscribe_option_chain` and
-  an `OptionSeriesId`.
+- `DataTesterConfig` has no option chain setting. Call `subscribe_option_chain` with the
+  `OptionSeriesId` and strike range from your actor.
 
 ---
 

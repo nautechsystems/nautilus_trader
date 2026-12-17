@@ -229,7 +229,12 @@ The project maintains two version numbers:
 | `python/pyproject.toml`  | Python package |
 | `Cargo.toml` (workspace) | Rust crates    |
 
-These are bumped independently. The Python version drives the `v<python-version>` release tag. Versions ending
+The crate and Python package versions change independently. Keep `NAUTILUS_VERSION` in
+`crates/core/build.rs` equal to the version checked into `python/pyproject.toml`, including any
+prerelease suffix. Run `make check-package-version` before building the extension. The check
+allows build suffixes, so also verify that the prerelease suffix matches exactly.
+
+The Python version drives the `v<python-version>` release tag. Versions ending
 in `aN`, `bN`, or `rcN` create a GitHub pre-release. Final versions create a normal release.
 
 ## Crates.io publishing
@@ -280,7 +285,7 @@ Wrong trusted-publishing repositories and checksum or sparse-index mismatches al
 ### Pre-release (on `develop`)
 
 - [ ] Finalize `RELEASES.md`: review all items, remove empty sections
-- [ ] Ensure versions are set in `python/pyproject.toml` and the `Cargo.toml` workspace
+- [ ] Check the Python package and workspace crate [versions](#versioning) and run `make check-package-version`
 - [ ] Ensure crates.io Trusted Publishing is configured for every crate that CI publishes:
   `bash scripts/ci/check-crates-io-trusted-publishing.sh`
 - [ ] Run `make check-features` locally on the final release candidate
@@ -317,7 +322,8 @@ Wrong trusted-publishing repositories and checksum or sparse-index mismatches al
 - [ ] Update the release date in `RELEASES.md` for the published version
 - [ ] Add horizontal separator `---` below the completed release
 - [ ] Add the next version template at the top of `RELEASES.md` (see below)
-- [ ] Bump `python/pyproject.toml` version to the next release number
+- [ ] Set the next release version in `python/pyproject.toml` and `NAUTILUS_VERSION` in `crates/core/build.rs`
+- [ ] Run `make check-package-version`
 - [ ] Bump crate versions in tutorial and how-to `Cargo.toml` snippets
   (`docs/concepts/rust.md`, `docs/how_to/run_rust_backtest.md`,
   `docs/how_to/run_rust_live_trading.md`)
