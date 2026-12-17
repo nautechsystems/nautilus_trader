@@ -591,6 +591,11 @@ impl UnixNanos {
             return f64_seconds_to_nanos(float_value).map(Self);
         }
 
+        Self::parse_iso8601(s)
+    }
+
+    #[inline]
+    pub(crate) fn parse_iso8601(s: &str) -> Result<Self, String> {
         // The legacy parser accepted upper/lowercase `T` and a space separator, but not RFC 9557
         // annotations. Preserve that input contract instead of adopting Jiff's broader grammar.
         let is_compatible_rfc3339 = matches!(s.as_bytes().get(10), Some(b'T' | b't' | b' '))

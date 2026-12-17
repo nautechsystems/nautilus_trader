@@ -48,6 +48,9 @@ Released on TBD (UTC).
 - Fixed internal bar aggregation failing to start for synthetic instruments
 - Fixed synthetic formulas treating numeric component IDs as constants
 - Fixed `BacktestNode` build failures from changed instrument definitions at different `ts_init` values
+- Fixed premature and double rounding when deserializing decimals in scientific notation
+- Fixed `YieldCurve::get_rate` returning the previous tenor's rate for closely spaced tenors
+- Fixed `iso8601_to_unix_nanos` accepting numeric strings as Unix timestamps
 - Fixed Binance Futures algo order rejections dropping the venue reason
 - Fixed Binance Spot OCO list-status decoding after the SBE schema `3:6` rollout
 - Fixed `DeltaNeutralVol` strike selection, option entry pricing, and inverse hedge sizing
