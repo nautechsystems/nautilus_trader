@@ -384,28 +384,12 @@ impl<'a> ReportReconciler<'a> {
                     return;
                 };
 
-                let ts_now = self.engine.clock.borrow().timestamp_ns();
-
-                let accepted = OrderAccepted::new(
-                    order.trader_id(),
-                    order.strategy_id(),
-                    order.instrument_id(),
-                    order.client_order_id(),
+                self.accept_external_order(
+                    order,
                     report.venue_order_id,
                     report.account_id,
-                    UUID4::new(),
                     report.ts_event,
-                    ts_now,
-                    true, // reconciliation
-                );
-
-                self.process(&OrderEventAny::Accepted(accepted));
-                self.engine
-                    .cache
-                    .borrow()
-                    .order(&order.client_order_id())
-                    .map(|o| o.clone())
-                    .unwrap_or(order)
+                )
             }
         };
 
@@ -503,8 +487,7 @@ impl<'a> ReportReconciler<'a> {
                 self.engine
                     .cache
                     .borrow()
-                    .order(&order.client_order_id())
-                    .map(|o| o.clone())
+                    .order_owned(&order.client_order_id())
                     .unwrap_or(order)
             }
             None => {
@@ -620,7 +603,7 @@ impl<'a> ReportReconciler<'a> {
             });
 
         order.is_some_and(|order| {
-            order.events().into_iter().any(|event| match event {
+            order.events_ref().iter().any(|event| match event {
                 OrderEventAny::Filled(fill) => fill.ts_init >= ts_snapshot,
                 OrderEventAny::FillVoided(void) => void.ts_init >= ts_snapshot,
                 _ => false,
@@ -673,8 +656,7 @@ impl<'a> ReportReconciler<'a> {
         self.engine
             .cache
             .borrow()
-            .order(&order.client_order_id())
-            .map(|order| order.clone())
+            .order_owned(&order.client_order_id())
     }
 
     fn accept_external_order_from_status(
@@ -685,6 +667,22 @@ impl<'a> ReportReconciler<'a> {
         let order = self
             .engine
             .materialize_external_order_from_status(report, has_fills)?;
+        let order = self.accept_external_order(
+            order,
+            report.venue_order_id,
+            report.account_id,
+            report.ts_accepted,
+        );
+        Some(order)
+    }
+
+    fn accept_external_order(
+        &mut self,
+        order: OrderAny,
+        venue_order_id: VenueOrderId,
+        account_id: AccountId,
+        ts_event: UnixNanos,
+    ) -> OrderAny {
         let ts_now = self.engine.clock.borrow().timestamp_ns();
 
         let accepted = OrderAccepted::new(
@@ -692,22 +690,20 @@ impl<'a> ReportReconciler<'a> {
             order.strategy_id(),
             order.instrument_id(),
             order.client_order_id(),
-            report.venue_order_id,
-            report.account_id,
+            venue_order_id,
+            account_id,
             UUID4::new(),
-            report.ts_accepted,
+            ts_event,
             ts_now,
             true,
         );
 
         self.process(&OrderEventAny::Accepted(accepted));
-        Some(
-            self.engine
-                .cache
-                .borrow()
-                .order_owned(&order.client_order_id())
-                .unwrap_or(order),
-        )
+        self.engine
+            .cache
+            .borrow()
+            .order_owned(&order.client_order_id())
+            .unwrap_or(order)
     }
 
     fn create_external_order(
