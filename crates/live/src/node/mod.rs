@@ -112,10 +112,7 @@ use nautilus_common::{
     msgbus::{self, BusMessage, MessagingSwitchboard},
     runner::{SystemChannel, TimeEventMessage, TradingCommandMessage},
 };
-use nautilus_core::{
-    UUID4,
-    datetime::{mins_to_secs, secs_to_nanos_unchecked},
-};
+use nautilus_core::{UUID4, datetime::secs_to_nanos_unchecked};
 use nautilus_execution::client::ExecutionClientAdapter;
 #[cfg(test)]
 use nautilus_model::reports::OrderStatusReport;
@@ -1155,31 +1152,21 @@ impl LiveNode {
         }
 
         if self.kernel.is_event_store_replay_configured() {
-            self.abort_startup("Event-store replay did not start", Ok(()))
-                .await?;
-            return Ok(());
+            return self
+                .abort_startup("Event-store replay did not start", Ok(()))
+                .await;
         }
 
         let integrated = ingress.is_some();
 
-        if let Some(ingress) = ingress.as_mut() {
-            match self.take_external_ingress_receiver() {
-                Ok(receiver) => ingress.receiver = receiver,
-                Err(e) => {
-                    return self
-                        .abort_live_startup(
-                            "External message bus ingress failed to start",
-                            Err(e),
-                            integrated,
-                        )
-                        .await;
-                }
-            }
-
-            // A cancelled standalone start may have deferred custom data
-            for event in std::mem::take(&mut self.pending.exec_evts) {
-                self.pending.push_exec_event(event, true);
-            }
+        if let Err(e) = self.prepare_startup_ingress(ingress.as_deref_mut()) {
+            return self
+                .abort_live_startup(
+                    "External message bus ingress failed to start",
+                    Err(e),
+                    integrated,
+                )
+                .await;
         }
 
         let Some(data_result) = complete_before_signal(
@@ -1191,9 +1178,7 @@ impl LiveNode {
             return self.abort_interrupted_startup(ingress).await;
         };
 
-        if let Some(ingress) = ingress.as_ref() {
-            self.finish_external_ingress_connection(ingress.receiver.as_ref());
-        }
+        self.finish_external_ingress_connection(ingress.as_deref());
 
         let deadline = match data_result {
             Ok(deadline) => deadline,
@@ -1262,12 +1247,13 @@ impl LiveNode {
             .abort_reason()
             .or_else(|| self.startup_abort_reason())
         {
-            let result = self.abort_startup(reason, Ok(())).await;
-            if integrated && result.is_ok() {
+            self.abort_startup(reason, Ok(())).await?;
+
+            if integrated {
                 self.drain_aborted_startup();
             }
 
-            return result;
+            return Ok(());
         }
 
         let Some(result) =
@@ -1287,16 +1273,7 @@ impl LiveNode {
             return self.abort_live_startup(reason, Ok(()), integrated).await;
         }
 
-        if let Err(e) = self.start_trader_and_controllers() {
-            self.pending.system_events.clear();
-            self.pending.system_commands.clear();
-            let result = self.abort_after_trader_start_failure(e).await;
-            return if integrated {
-                Self::shutdown_result(self.drain_startup_channels(), result)
-            } else {
-                result
-            };
-        }
+        self.start_trader_and_controllers(integrated).await?;
 
         let (events, commands) = standalone_system.unwrap_or_else(|| {
             (
@@ -1432,28 +1409,21 @@ impl LiveNode {
             (dur, recon_start + dur)
         };
 
+        let make_purge_schedule = |minutes: Option<u32>| {
+            let interval = minutes
+                .filter(|&m| m > 0)
+                .map(|m| Duration::from_mins(u64::from(m)));
+            make_schedule(interval)
+        };
+
         let (recon_interval, mut recon_next) = make_schedule(recon_min_interval);
 
-        let (purge_orders_interval, mut purge_orders_next) = make_schedule(
-            exec_config
-                .purge_closed_orders_interval_mins
-                .filter(|&m| m > 0)
-                .map(|m| Duration::from_secs(mins_to_secs(u64::from(m)))),
-        );
-
-        let (purge_positions_interval, mut purge_positions_next) = make_schedule(
-            exec_config
-                .purge_closed_positions_interval_mins
-                .filter(|&m| m > 0)
-                .map(|m| Duration::from_secs(mins_to_secs(u64::from(m)))),
-        );
-
-        let (purge_account_interval, mut purge_account_next) = make_schedule(
-            exec_config
-                .purge_account_events_interval_mins
-                .filter(|&m| m > 0)
-                .map(|m| Duration::from_secs(mins_to_secs(u64::from(m)))),
-        );
+        let (purge_orders_interval, mut purge_orders_next) =
+            make_purge_schedule(exec_config.purge_closed_orders_interval_mins);
+        let (purge_positions_interval, mut purge_positions_next) =
+            make_purge_schedule(exec_config.purge_closed_positions_interval_mins);
+        let (purge_account_interval, mut purge_account_next) =
+            make_purge_schedule(exec_config.purge_account_events_interval_mins);
 
         let (own_books_interval, mut own_books_next) = make_schedule(
             exec_config
@@ -1603,16 +1573,7 @@ impl LiveNode {
                 // starvation). See module docs for design rationale.
                 _ = maintenance_timer.tick(), if is_running => {
                     let maintenance_start = dst::time::Instant::now();
-                    metrics.publish_queue_depths(
-                        RunnerChannelQueueDepths::from_receivers(
-                            receivers.time_evt,
-                            receivers.exec_evt,
-                            receivers.exec_cmd,
-                            receivers.data_evt,
-                            receivers.data_cmd,
-                        ),
-                        metrics_start.elapsed(),
-                    );
+                    metrics.publish_queue_depths(receivers.queue_depths(), metrics_start.elapsed());
 
                     if let Some(queue_monitor) = queue_monitor.as_mut() {
                         let transitions = queue_monitor.evaluate(metrics.snapshot());
@@ -1961,16 +1922,26 @@ impl LiveNode {
         Ok(())
     }
 
-    fn take_external_ingress_receiver(
+    fn prepare_startup_ingress(
         &mut self,
-    ) -> anyhow::Result<Option<tokio::sync::mpsc::Receiver<BusMessage>>> {
-        let Some(external_ingress) = self.external_msgbus.as_mut() else {
-            return Ok(None);
+        ingress: Option<&mut StartupIngress>,
+    ) -> anyhow::Result<()> {
+        let Some(ingress) = ingress else {
+            return Ok(());
         };
 
-        let receiver = external_ingress.take_receiver()?;
-        log::info!("External message bus ingress started");
-        Ok(Some(receiver))
+        if let Some(external_ingress) = self.external_msgbus.as_mut() {
+            let receiver = external_ingress.take_receiver()?;
+            log::info!("External message bus ingress started");
+            ingress.receiver = Some(receiver);
+        }
+
+        // A cancelled standalone start may have deferred custom data
+        for event in std::mem::take(&mut self.pending.exec_evts) {
+            self.pending.push_exec_event(event, true);
+        }
+
+        Ok(())
     }
 
     fn republish_external_msgbus_message(message: &BusMessage) {
@@ -2004,11 +1975,8 @@ impl LiveNode {
         }
     }
 
-    fn finish_external_ingress_connection(
-        &mut self,
-        receiver: Option<&tokio::sync::mpsc::Receiver<BusMessage>>,
-    ) {
-        if receiver.is_none()
+    fn finish_external_ingress_connection(&mut self, startup: Option<&StartupIngress>) {
+        if startup.is_some_and(|ingress| ingress.receiver.is_none())
             && let Some(mut ingress) = self.external_msgbus.take_if(|ingress| !ingress.is_closed())
         {
             ingress.close();
@@ -2235,11 +2203,23 @@ impl LiveNode {
         }
     }
 
-    fn start_trader_and_controllers(&mut self) -> anyhow::Result<()> {
-        self.kernel.start_trader()?;
+    async fn start_trader_and_controllers(&mut self, integrated: bool) -> anyhow::Result<()> {
+        let result = self.kernel.start_trader();
         #[cfg(feature = "plugin")]
-        self.plugins.start_controllers()?;
-        Ok(())
+        let result = result.and_then(|()| self.plugins.start_controllers());
+
+        let Err(e) = result else {
+            return Ok(());
+        };
+
+        self.pending.system_events.clear();
+        self.pending.system_commands.clear();
+        let result = self.abort_after_trader_start_failure(e).await;
+        if integrated {
+            Self::shutdown_result(self.drain_startup_channels(), result)
+        } else {
+            result
+        }
     }
 
     async fn finish_startup_trader(&mut self, integrated: bool) -> anyhow::Result<()> {
@@ -3393,6 +3373,16 @@ impl<'a> RunnerReceivers<'a> {
             metrics,
         }
     }
+
+    fn queue_depths(&self) -> RunnerChannelQueueDepths {
+        RunnerChannelQueueDepths {
+            time_events: self.time_evt.len(),
+            exec_events: self.exec_evt.len(),
+            exec_commands: self.exec_cmd.len(),
+            data_events: self.data_evt.len(),
+            data_commands: self.data_cmd.len(),
+        }
+    }
 }
 
 /// Flushes data events and commands from both `pending` and the channel receivers
@@ -3653,6 +3643,7 @@ mod tests {
         sync::{Arc, atomic::Ordering},
     };
 
+    use anyhow::Context;
     use bytes::Bytes;
     use indexmap::IndexSet;
     use log::{Level, LevelFilter, Log, Metadata, Record};
@@ -3679,9 +3670,9 @@ mod tests {
             },
         },
         msgbus::{
-            self, BusMessage, BusPayloadType, MessageBusConfig, MessagingSwitchboard,
-            ShareableMessageHandler, TypedHandler, TypedIntoHandler,
-            switchboard::get_event_order_topic,
+            self, BusMessage, BusPayloadType, MessageBusConfig, MessageBusExternalIngress,
+            MessageBusExternalReceiver, MessagingSwitchboard, ShareableMessageHandler,
+            TypedHandler, TypedIntoHandler, switchboard::get_event_order_topic,
         },
         nautilus_actor,
         runner::{SyncTradingCommandSender, TradingCommandSender},
@@ -4329,6 +4320,58 @@ mod tests {
 
         assert!(receiver.is_none());
         assert!(pending.is_empty());
+    }
+
+    struct StartupIngressProbe {
+        receiver: Option<MessageBusExternalReceiver>,
+        closed: Rc<Cell<bool>>,
+    }
+
+    impl MessageBusExternalIngress for StartupIngressProbe {
+        fn is_closed(&self) -> bool {
+            self.closed.get()
+        }
+
+        fn take_receiver(&mut self) -> anyhow::Result<MessageBusExternalReceiver> {
+            self.receiver.take().context("receiver already taken")
+        }
+
+        fn close(&mut self) {
+            self.closed.set(true);
+        }
+    }
+
+    #[rstest]
+    #[case::standalone(false, false)]
+    #[case::connected(true, false)]
+    #[case::disconnected(true, true)]
+    fn test_startup_ingress_closes_only_on_receiver_loss(
+        #[case] integrated: bool,
+        #[case] disconnected: bool,
+    ) {
+        let (sender, receiver) = tokio::sync::mpsc::channel(1);
+        let closed = Rc::new(Cell::new(false));
+
+        let ingress = StartupIngressProbe {
+            receiver: Some(receiver),
+            closed: closed.clone(),
+        };
+
+        let mut node = LiveNodeBuilder::from_config(LiveNodeConfig::default())
+            .unwrap()
+            .with_external_ingress(Box::new(ingress))
+            .build()
+            .unwrap();
+        let mut startup = integrated.then(StartupIngress::default);
+        node.prepare_startup_ingress(startup.as_mut()).unwrap();
+        if disconnected {
+            drop(startup.as_mut().unwrap().receiver.take());
+        }
+
+        node.finish_external_ingress_connection(startup.as_ref());
+
+        assert_eq!(sender.is_closed(), disconnected);
+        assert_eq!(closed.get(), disconnected);
     }
 
     #[rstest]
@@ -6927,6 +6970,60 @@ mod tests {
     }
 
     #[rstest]
+    fn test_runner_metrics_queue_depths_use_receiver_lengths() {
+        let (time_tx, time_evt_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (_, system_evt_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (_, system_cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (exec_evt_tx, exec_evt_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (exec_cmd_tx, exec_cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (data_evt_tx, data_evt_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (data_cmd_tx, data_cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+
+        let mut channels = AsyncRunnerChannels {
+            time_evt_rx,
+            system_evt_rx,
+            system_cmd_rx,
+            exec_evt_rx,
+            exec_cmd_rx,
+            data_evt_rx,
+            data_cmd_rx,
+        };
+
+        let metrics = RunnerMetrics::default();
+
+        time_tx.send(stub_time_event_handler().into()).unwrap();
+
+        for _ in 0..2 {
+            exec_evt_tx.send(stub_account_event().into()).unwrap();
+        }
+
+        for _ in 0..3 {
+            exec_cmd_tx
+                .send(stub_trading_command_message().into())
+                .unwrap();
+        }
+
+        for _ in 0..4 {
+            data_evt_tx.send(stub_data_event().into()).unwrap();
+        }
+
+        for _ in 0..5 {
+            data_cmd_tx.send(stub_data_command().into()).unwrap();
+        }
+
+        let receivers = RunnerReceivers::new(&mut channels, &metrics);
+        metrics.publish_queue_depths(receivers.queue_depths(), Duration::from_nanos(25));
+        let snapshot = metrics.snapshot();
+
+        assert_eq!(snapshot.time_events.queue_depth, 1);
+        assert_eq!(snapshot.exec_events.queue_depth, 2);
+        assert_eq!(snapshot.exec_commands.queue_depth, 3);
+        assert_eq!(snapshot.data_events.queue_depth, 4);
+        assert_eq!(snapshot.data_commands.queue_depth, 5);
+        assert_eq!(snapshot.elapsed_ns, 25);
+    }
+
+    #[rstest]
     fn test_record_runner_dispatch_updates_selected_channel() {
         let metrics = RunnerMetrics::default();
         let dispatch_start = dst::time::Instant::now();
@@ -7435,6 +7532,46 @@ mod tests {
         }
 
         assert_eq!(*trace.borrow(), ["report"]);
+        node.dispose();
+    }
+
+    #[derive(Debug)]
+    struct FailingStartActor {
+        core: DataActorCore,
+    }
+
+    nautilus_actor!(FailingStartActor);
+
+    impl DataActor for FailingStartActor {
+        fn on_start(&mut self) -> anyhow::Result<()> {
+            get_data_event_sender().send(stub_data_event()).unwrap();
+            anyhow::bail!("actor startup failed")
+        }
+    }
+
+    #[rstest]
+    #[case::standalone(false, 0)]
+    #[case::hosted(true, 1)]
+    #[tokio::test]
+    async fn test_trader_start_failure_drains_data_only_in_run(
+        #[case] hosted: bool,
+        #[case] expected_count: u64,
+    ) {
+        let mut node = LiveNode::build("FailedTraderStart".to_string(), None).unwrap();
+        node.add_actor(FailingStartActor {
+            core: DataActorCore::new(DataActorConfig::default()),
+        })
+        .unwrap();
+
+        let result = if hosted {
+            node.run_with_mode(NodeRunMode::Hosted).await
+        } else {
+            node.start().await
+        };
+
+        let error = result.unwrap_err();
+        assert!(error.to_string().contains("actor startup failed"));
+        assert_eq!(node.kernel.data_engine().data_count(), expected_count);
         node.dispose();
     }
 

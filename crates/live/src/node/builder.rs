@@ -149,22 +149,7 @@ impl LiveNodeBuilder {
             ..Default::default()
         };
 
-        Ok(Self {
-            name: "LiveNode".to_string(),
-            config,
-            data_client_factories: HashMap::new(),
-            exec_client_factories: HashMap::new(),
-            data_client_configs: HashMap::new(),
-            exec_client_configs: HashMap::new(),
-            data_client_routing: HashMap::new(),
-            exec_client_routing: HashMap::new(),
-            event_store_factory: None,
-            clock_factory: None,
-            cache_database_factory: None,
-            external_msgbus_factory: None,
-            external_msgbus_egress: None,
-            external_msgbus_ingress: None,
-        })
+        Ok(Self::from_validated_config(config))
     }
 
     /// Creates a new [`LiveNodeBuilder`] from an existing [`LiveNodeConfig`].
@@ -175,7 +160,11 @@ impl LiveNodeBuilder {
     pub fn from_config(config: LiveNodeConfig) -> anyhow::Result<Self> {
         validate_live_environment(config.environment)?;
 
-        Ok(Self {
+        Ok(Self::from_validated_config(config))
+    }
+
+    fn from_validated_config(config: LiveNodeConfig) -> Self {
+        Self {
             name: "LiveNode".to_string(),
             config,
             data_client_factories: HashMap::new(),
@@ -190,7 +179,7 @@ impl LiveNodeBuilder {
             external_msgbus_factory: None,
             external_msgbus_egress: None,
             external_msgbus_ingress: None,
-        })
+        }
     }
 
     /// Returns the name for the node.

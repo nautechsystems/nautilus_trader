@@ -568,17 +568,17 @@ impl From<&LiveExecutionEngineConfig> for ExecutionManagerConfig {
     fn from(config: &LiveExecutionEngineConfig) -> Self {
         let filtered_client_order_ids: IndexSet<ClientOrderId> = config
             .filtered_client_order_ids
-            .clone()
+            .as_deref()
             .unwrap_or_default()
-            .into_iter()
+            .iter()
             .map(|value| ClientOrderId::from(value.as_str()))
             .collect();
 
         let reconciliation_instrument_ids: IndexSet<InstrumentId> = config
             .reconciliation_instrument_ids
-            .clone()
+            .as_deref()
             .unwrap_or_default()
-            .into_iter()
+            .iter()
             .map(InstrumentId::from)
             .collect();
 
