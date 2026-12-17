@@ -7,6 +7,7 @@ Released on TBD (UTC).
 - Added portable bindings for `Strategy::modify_order`, `ExecutionAlgorithm::spawn_limit`, and `ExecutionAlgorithm::submit_order`
 - Added `shutdown.reason` to backtest result summaries (#5913), thanks for reporting @luk911
 - Added a Deribit delta-neutral example for linear BTC options and the USDC perpetual
+- Added Polymarket `--v2-pusd-max` for maximum V2 pUSD approvals from an EOA
 
 ### Breaking Changes
 
@@ -14,10 +15,16 @@ Released on TBD (UTC).
 - Renamed Polymarket `parse_trade_tick` to `parse_trade`
 - Changed `RateLimiter::await_keys_ready` to return `Result`. Handle `BurstCapacityError`
 - Changed `HttpClient::await_rate_limits` to return `Result`. Handle `HttpClientError`
+- Changed shutdown to stop strategies before execution algorithms and actors
+- Changed shutdown to return an error for unfinished TWAP schedules or managed stops that miss the deadline
+- Changed `LiveNode` shutdown to report an error if trading commands remain queued when the grace period ends
 - Changed `StrategyBinding` to require `binding_modify_order`. Implement it when supplying a custom binding
+- Changed synthetic formulas to reject ambiguous `_` aliases. Save raw IDs in stored formulas before upgrading
+- Changed synthetic quotes to skip exhaustive evaluation above 256 bid/ask combinations. Use fewer components
 - Changed Redis account and instrument writes. Allow `MULTI` and `EXEC`. Grant `SET` on currency keys
 - Changed Redis `DatabaseCommand` literals. Set `currencies` to the currency definitions the payload references
 - Changed Redis `DatabaseOperation::Defi` references to `Vec<Currency>`. Pass currency definitions
+- Changed live startup and `ExecutionManager` to reject origin conflicts. Check cached IDs and config, thanks @Tickwhiz
 - Changed Polymarket `parse_trade` and `determine_trade_id`. Pass a mutable suffix map per trade stream
 - Changed Binance Spot `BinanceSpotWsTradingMessage`. Handle `CancelReplaceListAccepted` and `RequestNotSent` in exhaustive matches
 
@@ -25,23 +32,38 @@ Released on TBD (UTC).
 
 ### Fixes
 
+- Fixed execution algorithms silently dropping commands during strategy startup and shutdown
 - Fixed `WebSocketClientInner::reconnect` leaving handler-mode clients without a reader
 - Fixed WebSocket idle timeouts failing to trigger when data arrives at or after the deadline
 - Fixed HTTP and WebSocket rate-limit waits hanging when a key repeats beyond its burst capacity
 - Fixed TLS socket frames getting stuck under backpressure during sends and reconnect replay
 - Fixed R2 publishing to keep the newest complete `develop` build and exclude partial uploads from the wheel index
 - Fixed Python `LiveNode.add_strategy_from_config()` ignoring `oms_type` (#5910), thanks for reporting @Tickwhiz
+- Fixed Python `LiveNode.dispose()` ignoring writer close errors, including failed catalog promotion
 - Fixed double-counting fills for orders pending cancellation at startup (#5908), thanks for reporting @Tickwhiz
 - Fixed replay adding exposure for NETTING fills already in a position snapshot by clearing their `position_id`
 - Fixed Redis cache loads failing after an interrupted currency write (#5886), thanks @zhaow-de
 - Fixed execution algorithm resets that retained stale spawn IDs or discarded state set by reset hooks
+- Fixed synthetic bid and ask prices for formulas such as spreads and ratios
+- Fixed active synthetic quote and trade feeds ignoring formula and component updates
+- Fixed internal bar aggregation failing to start for synthetic instruments
+- Fixed synthetic formulas treating numeric component IDs as constants
+- Fixed historical data requests with `skip_catalog_data` failing on catalog coverage lookup errors
+- Fixed `BacktestNode` build failures from changed instrument definitions at different `ts_init` values
+- Fixed backtest venue validation and instrument setup to use the same explicit bar types as replay
+- Fixed premature and double rounding when deserializing decimals in scientific notation
+- Fixed `YieldCurve::get_rate` returning the previous tenor's rate for closely spaced tenors
+- Fixed `iso8601_to_unix_nanos` accepting numeric strings as Unix timestamps
 - Fixed Binance Futures algo order rejections dropping the venue reason
 - Fixed Binance Spot OCO list-status decoding after the SBE schema `3:6` rollout
 - Fixed `DeltaNeutralVol` strike selection, option entry pricing, and inverse hedge sizing
 - Fixed Hyperliquid partial IOC cancellation and bracket exits after partial entry fills (#5892), thanks @imbolc
 - Fixed duplicate fills and lost venue trade IDs and fees for Lighter orders filled during mass-status collection
+- Fixed Lighter reconciliation errors for untracked zero-quantity child orders canceled without a reason
+- Fixed Lighter WebSocket reports clearing another order's pending cancel when client order IDs collide
 - Fixed rejected OKX reduce-only stop and touched orders in net mode (#5932), thanks for reporting @luka7110-sketch
 - Fixed Polymarket public trade ID collisions by numbering each occurrence of the same trade hash
+- Fixed failed Polymarket data requests remaining pending (#5883), thanks for reporting @SaneSanders
 - Fixed Polymarket NEX taker fills failing on 32-byte hex trade IDs (#5918), thanks for reporting @Welith
 - Fixed Binance Spot REST cancels and WebSocket cancel-replace failing to decode order-list replies
 - Fixed Binance Spot losing trade IDs and fees when status precedes fills, thanks for reporting @oxarbitrage
@@ -50,9 +72,12 @@ Released on TBD (UTC).
 - Fixed Binance instrument unsubscribe warnings
 - Fixed Binance sending unsupported trigger price amendments to the venue
 - Fixed Binance COIN-M instrument loading warnings for contracts in delivery
+- Fixed Polymarket NEX remainder cancels, duplicate cancel events, and FOK quantity rounding
+- Fixed Polymarket IOC limit orders staying submitted during venue post-only mode (#5943), thanks @SoYuCry
 
 ### Internal Improvements
 
+- Optimized typed message publication
 - Upgraded `cargo-deny` tool to v0.22.3
 - Upgraded `cargo-hack` tool to v0.6.48
 - Upgraded `cargo-llvm-cov` tool to v0.9.4

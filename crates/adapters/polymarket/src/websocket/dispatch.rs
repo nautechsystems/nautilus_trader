@@ -73,8 +73,8 @@ use super::{
 use crate::{
     common::{
         enums::{
-            PolymarketOrderSide, PolymarketOrderStatus, PolymarketOrderType, PolymarketSignerType,
-            PolymarketTradeStatus,
+            PolymarketEventType, PolymarketOrderSide, PolymarketOrderStatus, PolymarketOrderType,
+            PolymarketSignerType, PolymarketTradeStatus,
         },
         parse::parse_decimal_exact,
     },
@@ -82,7 +82,7 @@ use crate::{
         context::OrderContextRegistry,
         fill_tracker::{BufferedFill, FillCorrectionMetadata, OrderFillTrackerMap},
         get_pusd_currency, is_post_only_crossing,
-        parse::parse_order_status_report,
+        parse::{is_nex_trade_id, parse_order_status_report, resolve_order_status},
         pending::PendingSubmitTracker,
         reconciliation::admit_selected_trade,
         settlement::{
@@ -481,9 +481,27 @@ impl WsDispatchState {
             return false;
         }
 
+        self.pending_terminal_orders.remove(&report.venue_order_id);
         self.terminal_cancel_reports
             .insert(report.venue_order_id, report.clone());
         true
+    }
+
+    fn suppress_order_cancel(
+        &mut self,
+        report: &OrderStatusReport,
+        venue_status: PolymarketOrderStatus,
+    ) -> bool {
+        let venue_order_id = report.venue_order_id;
+
+        if venue_status == PolymarketOrderStatus::Matched
+            && report.order_status == OrderStatus::Canceled
+            && self.terminal_cancel_reports.contains_key(&venue_order_id)
+        {
+            return true;
+        }
+
+        self.record_terminal_cancel_report(report) && self.suppress_modify_cancel(venue_order_id)
     }
 
     pub(crate) fn record_reconciled_fill(
@@ -766,8 +784,7 @@ fn dispatch_order_update(
     // Track cancel reports so we can re-emit them after late-arriving fills.
     // Saved regardless of acceptance state so that cancels arriving during
     // the HTTP round-trip are available once the order is later accepted.
-    let suppress_cancel = state.record_terminal_cancel_report(&report)
-        && state.suppress_modify_cancel(venue_order_id);
+    let suppress_cancel = state.suppress_order_cancel(&report, status.status);
 
     // Tracked own orders route through order events; externally-managed orders
     // (no captured context) buffer until accepted or fall back to reports.
@@ -791,7 +808,7 @@ fn dispatch_order_update(
     }
 
     if suppress_cancel {
-        log::debug!("Suppressing stale cancel for modified venue leg {venue_order_id}");
+        log::debug!("Suppressing repeated or superseded cancel for {venue_order_id}");
         return;
     }
 
@@ -827,11 +844,19 @@ fn note_pending_terminal_order(
     ts_event: UnixNanos,
     state: &mut WsDispatchState,
 ) {
+    if state.terminal_cancel_reports.contains_key(&venue_order_id) {
+        return;
+    }
+
     let trade_ids = order.associate_trades.as_deref().unwrap_or_default();
     let matched_qty = if trade_ids.is_empty() {
         let matched_qty = parse_decimal_exact(&order.size_matched).unwrap_or_default();
+
+        let can_normalize = order.event_type == PolymarketEventType::Placement
+            || matches!(time_in_force, Some(TimeInForce::Gtc | TimeInForce::Gtd));
+
         if matched_qty <= Decimal::ZERO
-            || !matches!(time_in_force, Some(TimeInForce::Gtc | TimeInForce::Gtd))
+            || !can_normalize
             || state
                 .pending_terminal_orders
                 .get(&venue_order_id)
@@ -1066,12 +1091,7 @@ fn emit_quantity_normalization_if_ready(
     }
 }
 
-/// Emits the terminal order event for a taker order once its trade confirms.
-///
-/// Taker fills receive no order-channel `MATCHED` update. FOK is atomic, so a sub-cent quantity
-/// difference can be normalized. IOC maps to FAK, so every positive remainder was killed by the
-/// venue and must close as `Canceled` without changing the venue-reported fill quantity. A hard
-/// fault withdraws that authority and does not consume the tracker's one emission.
+/// Closes a taker order from its legacy confirmation or a complete REST order read.
 fn emit_taker_terminal_status(
     venue_order_id: VenueOrderId,
     ctx: &WsDispatchContext<'_>,
@@ -1541,7 +1561,7 @@ fn apply_authorized_leg(
             }
         }
 
-        reemit_terminal_cancel(venue_order_id, state, ctx);
+        reemit_terminal_cancel(venue_order_id, venue_trade_id, state, ctx);
     }
 
     emit_promoted_ws_reports(venue_order_id, promoted_reports, ctx, state);
@@ -1557,7 +1577,8 @@ fn confirm_trade_bookkeeping(
 ) {
     for leg in &admitted.legs {
         emit_quantity_normalization_if_ready(leg.venue_order_id, ctx, state);
-        if leg.liquidity_side == LiquiditySide::Taker {
+        if leg.liquidity_side == LiquiditySide::Taker && !is_nex_trade_id(&admitted.venue_trade_id)
+        {
             emit_taker_terminal_status(leg.venue_order_id, ctx, ts_event);
         }
     }
@@ -1602,9 +1623,11 @@ fn emit_promoted_ws_reports(
 ///
 /// Skips re-emission when the fill tracker shows the order is fully filled,
 /// because `Filled` is already terminal and a spurious cancel would fail
-/// the `Filled -> Canceled` state transition.
+/// the `Filled -> Canceled` state transition. Core preserves the canceled status
+/// when a late partial NEX fill applies to a tracked order.
 fn reemit_terminal_cancel(
     venue_order_id: VenueOrderId,
+    venue_trade_id: &str,
     state: &WsDispatchState,
     ctx: &WsDispatchContext<'_>,
 ) {
@@ -1628,18 +1651,19 @@ fn reemit_terminal_cancel(
         });
 
     if let Some(cancel_ts) = cancel_ts {
-        log::debug!("Re-emitting cancel for {venue_order_id} after fill to restore terminal state");
-
         match ctx.order_contexts.get(&venue_order_id) {
             Some(context) => {
-                if state
+                let status = state
                     .terminal_cancel_reports
                     .get(&venue_order_id)
-                    .is_some_and(|report| report.order_status == OrderStatus::Expired)
-                {
-                    emit_order_expired(&context, venue_order_id, cancel_ts, ctx);
-                } else {
-                    emit_order_canceled(&context, venue_order_id, cancel_ts, ctx);
+                    .map(|report| report.order_status);
+
+                match status {
+                    Some(OrderStatus::Expired) => {
+                        emit_order_expired(&context, venue_order_id, cancel_ts, ctx);
+                    }
+                    Some(OrderStatus::Canceled) if is_nex_trade_id(venue_trade_id) => {}
+                    _ => emit_order_canceled(&context, venue_order_id, cancel_ts, ctx),
                 }
             }
             None => {
@@ -1661,12 +1685,16 @@ fn build_ws_order_status_report(
     ts_init: UnixNanos,
 ) -> anyhow::Result<OrderStatusReport> {
     let venue_order_id = VenueOrderId::from(order.id.as_str());
-    let order_status = gtd_expiry_status(
-        crate::execution::parse::resolve_order_status(status.status, order.event_type),
-        order_type,
-        order.expiration.as_deref(),
-        ts_event,
-    );
+    let mut order_status = resolve_order_status(status.status, order.event_type);
+    if status.status != PolymarketOrderStatus::Matched {
+        order_status = gtd_expiry_status(
+            order_status,
+            order_type,
+            order.expiration.as_deref(),
+            ts_event,
+        );
+    }
+
     let order_side = OrderSide::from(order.side);
     let time_in_force = TimeInForce::from(order_type);
     let size_precision = instrument.size_precision();
@@ -1803,7 +1831,7 @@ fn emit_tracked_order_status(
         OrderStatus::PartiallyFilled | OrderStatus::Filled => {
             ensure_accepted(context, venue_order_id, ts_event, ctx);
         }
-        OrderStatus::Canceled => {
+        OrderStatus::Canceled if !ctx.fill_tracker.is_fully_filled(&venue_order_id) => {
             ensure_accepted(context, venue_order_id, ts_event, ctx);
             emit_order_canceled(context, venue_order_id, ts_event, ctx);
         }
@@ -3050,7 +3078,7 @@ mod tests {
             user_api_key: "test-key",
         };
 
-        reemit_terminal_cancel(venue_order_id, &state, &ctx);
+        reemit_terminal_cancel(venue_order_id, "legacy-trade", &state, &ctx);
 
         match receiver.try_recv().expect("expected expired event") {
             ExecutionEvent::Order(OrderEventAny::Expired(event)) => {
@@ -6412,9 +6440,19 @@ mod tests {
     }
 
     #[rstest]
-    fn test_cancel_reemitted_after_fill_for_canceled_order() {
-        let cancel_order: PolymarketUserOrder = load("ws_user_order_cancellation.json");
-        let trade: PolymarketUserTrade = load("ws_user_trade.json");
+    #[case::legacy(false)]
+    #[case::nex_partial_match(true)]
+    fn test_late_fill_on_canceled_order(#[case] matched: bool) {
+        let mut trade: PolymarketUserTrade = load("ws_user_trade.json");
+        let mut cancel_order: PolymarketUserOrder = load("ws_user_order_cancellation.json");
+
+        if matched {
+            trade.id =
+                "0x18f111d20c52b5175062b50475d9668371bbc5f6572e656d2be3ccb8d09ecd10".to_string();
+            cancel_order.status.as_mut().unwrap().status = PolymarketOrderStatus::Matched;
+            cancel_order.size_matched.clone_from(&trade.size);
+        }
+
         let instrument = instrument_for_trade(&trade);
 
         let token_instruments = AtomicMap::new();
@@ -6462,7 +6500,11 @@ mod tests {
         let mut state = WsDispatchState::default();
 
         // Step 1: Dispatch cancel (simulates message A from the bug)
-        dispatch_user_message(&UserWsMessage::Order(cancel_order), &ctx, &mut state);
+        dispatch_user_message(
+            &UserWsMessage::Order(cancel_order.clone()),
+            &ctx,
+            &mut state,
+        );
         let cancel_event = receiver.try_recv().expect("Expected canceled event");
         match &cancel_event {
             ExecutionEvent::Order(OrderEventAny::Canceled(c)) => {
@@ -6474,7 +6516,6 @@ mod tests {
         // Step 2: Dispatch trade fill (simulates trade arriving after cancel)
         dispatch_user_message(&UserWsMessage::Trade(trade), &ctx, &mut state);
 
-        // Should get: filled event, then re-emitted canceled event
         let fill_event = receiver.try_recv().expect("Expected filled event");
         match &fill_event {
             ExecutionEvent::Order(OrderEventAny::Filled(f)) => {
@@ -6483,16 +6524,18 @@ mod tests {
             other => panic!("Expected filled event, was {other:?}"),
         }
 
-        let reemitted_cancel = receiver
-            .try_recv()
-            .expect("Expected re-emitted canceled event");
-
-        match &reemitted_cancel {
-            ExecutionEvent::Order(OrderEventAny::Canceled(c)) => {
-                assert_eq!(c.venue_order_id, Some(venue_order_id));
-            }
-            other => panic!("Expected canceled event, was {other:?}"),
+        if matched {
+            dispatch_user_message(&UserWsMessage::Order(cancel_order), &ctx, &mut state);
+        } else {
+            assert!(matches!(
+                receiver.try_recv(),
+                Ok(ExecutionEvent::Order(OrderEventAny::Canceled(event)))
+                    if event.venue_order_id == Some(venue_order_id)
+            ));
         }
+
+        assert!(state.pending_terminal_orders.is_empty());
+        assert!(receiver.try_recv().is_err());
     }
 
     #[rstest]
@@ -7552,8 +7595,10 @@ mod tests {
     }
 
     #[rstest]
-    fn test_cancel_not_reemitted_when_fill_completes_order() {
-        let cancel_order: PolymarketUserOrder = load("ws_user_order_cancellation.json");
+    #[case::legacy_cancel_first(true)]
+    #[case::nex_fill_first(false)]
+    fn test_cancel_does_not_close_filled_order(#[case] cancel_first: bool) {
+        let mut cancel_order: PolymarketUserOrder = load("ws_user_order_cancellation.json");
         let trade: PolymarketUserTrade = load("ws_user_trade.json");
         let instrument = instrument_for_trade(&trade);
 
@@ -7606,18 +7651,33 @@ mod tests {
 
         let mut state = WsDispatchState::default();
 
-        // Cancel then fill that completes the order
-        dispatch_user_message(&UserWsMessage::Order(cancel_order), &ctx, &mut state);
-        let _cancel = receiver.try_recv().expect("Expected canceled event");
+        if cancel_first {
+            dispatch_user_message(
+                &UserWsMessage::Order(cancel_order.clone()),
+                &ctx,
+                &mut state,
+            );
+            assert!(matches!(
+                receiver.try_recv(),
+                Ok(ExecutionEvent::Order(OrderEventAny::Canceled(cancel)))
+                    if cancel.venue_order_id == Some(venue_order_id)
+            ));
+        }
 
         dispatch_user_message(&UserWsMessage::Trade(trade), &ctx, &mut state);
-        let _fill = receiver.try_recv().expect("Expected filled event");
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(ExecutionEvent::Order(OrderEventAny::Filled(fill)))
+                if fill.venue_order_id == venue_order_id && fill.last_qty.as_decimal() == dec!(25)
+        ));
 
-        // Channel should be empty: no re-emitted cancel for a fully-filled order
-        assert!(
-            receiver.try_recv().is_err(),
-            "Should not re-emit cancel when fill completes the order"
-        );
+        if !cancel_first {
+            cancel_order.status.as_mut().unwrap().status = PolymarketOrderStatus::Matched;
+            cancel_order.size_matched = "25".to_string();
+            dispatch_user_message(&UserWsMessage::Order(cancel_order), &ctx, &mut state);
+        }
+
+        assert!(receiver.try_recv().is_err());
     }
 
     #[rstest]
@@ -8165,8 +8225,7 @@ mod tests {
         OrderSide::Buy,
         "5.202910",
         "5.202897",
-        false,
-        true
+        OrderStatus::Canceled
     )]
     #[case(
         TimeInForce::Fok,
@@ -8174,8 +8233,7 @@ mod tests {
         OrderSide::Buy,
         "5.202910",
         "5.202897",
-        true,
-        false
+        OrderStatus::Filled
     )]
     #[case(
         TimeInForce::Ioc,
@@ -8183,8 +8241,7 @@ mod tests {
         OrderSide::Buy,
         "30",
         "20",
-        false,
-        true
+        OrderStatus::Canceled
     )]
     #[case(
         TimeInForce::Ioc,
@@ -8192,8 +8249,7 @@ mod tests {
         OrderSide::Sell,
         "5.202910",
         "5.202897",
-        false,
-        true
+        OrderStatus::Canceled
     )]
     #[case(
         TimeInForce::Gtc,
@@ -8201,8 +8257,7 @@ mod tests {
         OrderSide::Buy,
         "5.202910",
         "5.202897",
-        false,
-        false
+        OrderStatus::PartiallyFilled
     )]
     fn test_taker_terminal_status_on_trade_confirm(
         #[case] time_in_force: TimeInForce,
@@ -8210,12 +8265,9 @@ mod tests {
         #[case] order_side: OrderSide,
         #[case] submitted_qty: &str,
         #[case] fill_qty: &str,
-        #[case] expect_normalization: bool,
-        #[case] expect_cancel: bool,
+        #[case] legacy_status: OrderStatus,
+        #[values(false, true)] nex: bool,
     ) {
-        // Takers receive no MATCHED order update. FOK is atomic, so a dust
-        // difference normalizes the registered quantity. IOC maps to FAK, so
-        // a positive remainder closes as Canceled without changing the fill.
         use crate::common::enums::{
             PolymarketEventType, PolymarketOrderSide, PolymarketOutcome, PolymarketTradeStatus,
         };
@@ -8293,7 +8345,12 @@ mod tests {
             asset_id,
             bucket_index: 0,
             fee_rate_bps: "0".to_string(),
-            id: "trade-one-shot-dust".to_string(),
+            id: if nex {
+                "0x18f111d20c52b5175062b50475d9668371bbc5f6572e656d2be3ccb8d09ecd10"
+            } else {
+                "trade-one-shot-dust"
+            }
+            .to_string(),
             last_update: "1700000001".to_string(),
             maker_address: Ustr::from("0xmaker"),
             maker_orders: vec![],
@@ -8317,7 +8374,7 @@ mod tests {
             event_type: PolymarketEventType::Trade,
         };
 
-        dispatch_user_message(&UserWsMessage::Trade(trade), &ctx, &mut state);
+        dispatch_user_message(&UserWsMessage::Trade(trade.clone()), &ctx, &mut state);
 
         let event = receiver.try_recv().expect("expected the venue fill event");
         match event {
@@ -8334,53 +8391,152 @@ mod tests {
             other => panic!("expected filled event, was {other:?}"),
         }
 
-        if expect_normalization {
-            let event = receiver.try_recv().expect("expected quantity update");
-            match event {
-                ExecutionEvent::Order(OrderEventAny::Updated(updated)) => {
-                    assert_eq!(
-                        updated.quantity,
-                        Quantity::new(5.202897, instrument.size_precision()),
-                    );
-                    assert_eq!(updated.venue_order_id, Some(venue_order_id));
-                    assert!(updated.reconciliation);
-                }
-                other => panic!("expected updated event, was {other:?}"),
-            }
-
-            assert!(
-                fill_tracker
-                    .get_cumulative_filled(&venue_order_id)
-                    .is_none(),
-                "order must be settled and removed from the tracker",
-            );
-        } else if expect_cancel {
-            let event = receiver.try_recv().expect("expected IOC cancellation");
-            match event {
-                ExecutionEvent::Order(OrderEventAny::Canceled(canceled)) => {
-                    assert_eq!(canceled.venue_order_id, Some(venue_order_id));
-                }
-                other => panic!("expected canceled event, was {other:?}"),
-            }
-
-            assert!(
-                fill_tracker
-                    .get_cumulative_filled(&venue_order_id)
-                    .is_none(),
-                "canceled IOC must be settled and removed from the tracker",
-            );
+        let expected_status = if nex {
+            OrderStatus::PartiallyFilled
         } else {
-            assert!(
-                receiver.try_recv().is_err(),
-                "resting order must not receive a terminal event",
-            );
-            assert!(
-                fill_tracker
-                    .get_cumulative_filled(&venue_order_id)
-                    .is_some(),
-                "ineligible order must stay tracked with open leaves",
-            );
+            legacy_status
+        };
+
+        match expected_status {
+            OrderStatus::Filled => {
+                let event = receiver.try_recv().expect("expected quantity update");
+                match event {
+                    ExecutionEvent::Order(OrderEventAny::Updated(updated)) => {
+                        assert_eq!(
+                            updated.quantity,
+                            Quantity::new(5.202897, instrument.size_precision()),
+                        );
+                        assert_eq!(updated.venue_order_id, Some(venue_order_id));
+                        assert!(updated.reconciliation);
+                    }
+                    other => panic!("expected updated event, was {other:?}"),
+                }
+
+                assert!(
+                    fill_tracker
+                        .get_cumulative_filled(&venue_order_id)
+                        .is_none(),
+                    "order must be settled and removed from the tracker",
+                );
+            }
+            OrderStatus::Canceled => {
+                let event = receiver.try_recv().expect("expected IOC cancellation");
+                match event {
+                    ExecutionEvent::Order(OrderEventAny::Canceled(canceled)) => {
+                        assert_eq!(canceled.venue_order_id, Some(venue_order_id));
+                    }
+                    other => panic!("expected canceled event, was {other:?}"),
+                }
+
+                assert!(
+                    fill_tracker
+                        .get_cumulative_filled(&venue_order_id)
+                        .is_none(),
+                    "canceled IOC must be settled and removed from the tracker",
+                );
+            }
+            OrderStatus::PartiallyFilled => {
+                assert!(receiver.try_recv().is_err());
+                assert_eq!(
+                    fill_tracker
+                        .get_cumulative_filled(&venue_order_id)
+                        .unwrap()
+                        .as_decimal(),
+                    Decimal::from_str_exact(fill_qty).unwrap(),
+                );
+            }
+            other => panic!("unexpected test case status: {other:?}"),
         }
+
+        match (nex, time_in_force, submitted_qty) {
+            (true, TimeInForce::Ioc, "30") => {
+                assert_nex_ioc_cancel_with_late_fill(
+                    trade,
+                    venue_order_id,
+                    &ctx,
+                    &mut state,
+                    &mut receiver,
+                );
+            }
+            (true, TimeInForce::Fok, _) => {
+                let mut order: PolymarketUserOrder = load("ws_user_order_placement.json");
+                order.asset_id = trade.asset_id;
+                order.id = venue_order_id.to_string();
+                order.order_type = Some(PolymarketOrderType::FOK);
+                order.original_size = "5.010402".to_string();
+                order.price.clone_from(&trade.price);
+                order.size_matched.clone_from(&trade.size);
+                order.status.as_mut().unwrap().status = PolymarketOrderStatus::Matched;
+
+                note_pending_terminal_order(
+                    &order,
+                    None,
+                    venue_order_id,
+                    UnixNanos::from(1_703_875_200_000_000_000_u64),
+                    &mut state,
+                );
+                emit_quantity_normalization_if_ready(venue_order_id, &ctx, &mut state);
+                assert!(matches!(
+                    receiver.try_recv(),
+                    Ok(ExecutionEvent::Order(OrderEventAny::Updated(updated)))
+                        if updated.venue_order_id == Some(venue_order_id)
+                            && updated.quantity.as_decimal() == dec!(5.202897)
+                            && updated.reconciliation
+                ));
+                assert_eq!(fill_tracker.get_cumulative_filled(&venue_order_id), None);
+                assert!(receiver.try_recv().is_err());
+            }
+            _ => {}
+        }
+    }
+
+    fn assert_nex_ioc_cancel_with_late_fill(
+        trade: PolymarketUserTrade,
+        venue_order_id: VenueOrderId,
+        ctx: &WsDispatchContext<'_>,
+        state: &mut WsDispatchState,
+        receiver: &mut tokio::sync::mpsc::UnboundedReceiver<ExecutionEvent>,
+    ) {
+        let mut order: PolymarketUserOrder = load("ws_user_order_cancellation.json");
+        order.asset_id = trade.asset_id;
+        order.id = venue_order_id.to_string();
+        order.order_type = Some(PolymarketOrderType::FAK);
+        order.original_size = "28.89".to_string();
+        order.price.clone_from(&trade.price);
+        order.size_matched = "25".to_string();
+        order.status.as_mut().unwrap().status = PolymarketOrderStatus::Matched;
+
+        dispatch_user_message(&UserWsMessage::Order(order), ctx, state);
+        let canceled = receiver
+            .try_recv()
+            .expect("expected NEX order cancellation");
+        assert!(matches!(
+            canceled,
+            ExecutionEvent::Order(OrderEventAny::Canceled(cancel))
+                if cancel.venue_order_id == Some(venue_order_id)
+        ));
+
+        let mut second = trade;
+        second.id =
+            "0x28f111d20c52b5175062b50475d9668371bbc5f6572e656d2be3ccb8d09ecd10".to_string();
+        second.size = "5".to_string();
+        dispatch_user_message(&UserWsMessage::Trade(second), ctx, state);
+
+        let fill = receiver.try_recv().expect("expected the second venue fill");
+        assert!(matches!(
+            fill,
+            ExecutionEvent::Order(OrderEventAny::Filled(fill))
+                if fill.venue_order_id == venue_order_id
+                    && fill.last_qty.as_decimal() == dec!(5)
+        ));
+        assert_eq!(
+            ctx.fill_tracker
+                .get_cumulative_filled(&venue_order_id)
+                .unwrap()
+                .as_decimal(),
+            dec!(25)
+        );
+        assert!(receiver.try_recv().is_err());
     }
 
     #[rstest]

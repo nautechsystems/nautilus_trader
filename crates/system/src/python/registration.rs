@@ -451,7 +451,10 @@ impl Trader {
         self.add_exec_algorithm_id_for_lifecycle(exec_algorithm_id)?;
 
         // Registered once tracking has succeeded, so a rolled back attempt leaves no endpoint
-        register_python_exec_algorithm_endpoint(exec_algorithm_id);
+        register_python_exec_algorithm_endpoint(
+            exec_algorithm_id,
+            nautilus_trading::algorithm::deny_inactive_actor_command,
+        );
 
         Ok(())
     }

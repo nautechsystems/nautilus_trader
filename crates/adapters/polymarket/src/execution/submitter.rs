@@ -59,7 +59,7 @@ use crate::{
     },
     http::{
         clob::PolymarketClobHttpClient,
-        error::{Error, Result as HttpResult, sanitize_error_text},
+        error::{Error, Result as HttpResult, sanitize_error_text, standalone_ioc_submit_error},
         models::{ClobBookLevel, ClobMarketOrderBook, PolymarketOpenOrder, PolymarketOrder},
         query::{CancelMarketOrdersParams, CancelResponse, OrderResponse},
     },
@@ -266,9 +266,13 @@ impl OrderSubmitter {
 
                     async move {
                         let result = http_client
-                            .post_order_guarded(&poly_order, order_type, false, || {
-                                self.ensure_submission_allowed()
-                            })
+                            .post_order_guarded(
+                                &poly_order,
+                                order_type,
+                                false,
+                                Error::from_status_code,
+                                || self.ensure_submission_allowed(),
+                            )
                             .await;
 
                         if result.as_ref().is_err_and(Error::is_submit_outcome_unknown) {
@@ -574,9 +578,19 @@ impl OrderSubmitter {
     pub(crate) async fn post_limit_order_submission(
         &self,
         submission: SignedLimitOrderSubmission,
+        standalone: bool,
     ) -> crate::http::error::Result<OrderResponse> {
         let http_client = self.http_client.clone();
         let saw_unknown_outcome = Arc::new(AtomicBool::new(false));
+
+        let classify_error = if standalone
+            && submission.order_type == PolymarketOrderType::FAK
+            && !submission.post_only
+        {
+            standalone_ioc_submit_error
+        } else {
+            Error::from_status_code
+        };
 
         let result = self
             .retry_manager
@@ -593,6 +607,7 @@ impl OrderSubmitter {
                                 &submission.order,
                                 submission.order_type,
                                 submission.post_only,
+                                classify_error,
                                 || self.ensure_submission_allowed(),
                             )
                             .await;
@@ -1245,7 +1260,9 @@ mod tests {
                     .post_limit_order_submissions(vec![submission.clone(), submission])
                     .await?;
             } else {
-                submitter.post_limit_order_submission(submission).await?;
+                submitter
+                    .post_limit_order_submission(submission, true)
+                    .await?;
             }
         }
 

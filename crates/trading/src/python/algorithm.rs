@@ -83,7 +83,7 @@ use crate::{
     algorithm::{
         EmulatedOrderSubmissionError, ExecutionAlgorithm, ExecutionAlgorithmConfig,
         ExecutionAlgorithmCore, ExecutionAlgorithmNative, ImportableExecutionAlgorithmConfig,
-        Primary, begin_execute, maintain_order_event, maintain_position_event,
+        Primary, begin_execute, maintain_order_event, maintain_position_event, with_denials,
     },
     python::delivery::{Backend, Callback, Event, call_aggregate_hook, call_specific_hook},
 };
@@ -493,7 +493,7 @@ impl ExecutionAlgorithm for PyExecutionAlgorithmInner {
     }
 
     fn run_execute(entry: &ActorEntry<Self>, command: TradingCommand) -> anyhow::Result<()> {
-        match entry.step(|algo| begin_execute(algo, command))?? {
+        match with_denials(|events| entry.step(|algo| begin_execute(algo, command, events))?)? {
             Some(primary) => Self::call_primary_hook(entry, primary),
             None => Ok(()),
         }

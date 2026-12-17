@@ -1171,6 +1171,13 @@ Fill reconciliation is repeatable across calls and suppresses fills already emit
 Historical reports bind mapped client indexes only to matching venue order IDs, preventing reused
 indexes from merging unrelated lifecycles.
 
+Bulk order reports, mass status, and order reports emitted by `QueryOrder` or WebSocket omit
+[unactivated children](#child-activation-and-sizing) without a matching local order binding when
+Lighter reports a parent ID and a status of `canceled` or `canceled-child`. Both the order quantity
+and the filled quantity must be zero. `GenerateOrderStatusReport` can return a plain `canceled`
+child. Live targeted reconciliation applies that response only if the requested order is still
+in the cache.
+
 #### Report completeness
 
 Bounded mass status rounds the lookback start down to a whole second so that fills pair with Lighter's

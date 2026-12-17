@@ -19,7 +19,7 @@ use ahash::AHashMap;
 use indexmap::IndexMap;
 use nautilus_common::cache::fifo::FifoCacheMap;
 use nautilus_model::{
-    enums::OrderSide,
+    enums::{OrderSide, OrderStatus},
     events::OrderFilled,
     identifiers::{ClientOrderId, VenueOrderId},
     reports::{FillReport, OrderStatusReport},
@@ -89,6 +89,23 @@ impl OrderFillTrackerMap {
     /// Returns true if the order has been registered (accepted).
     pub(crate) fn contains(&self, venue_order_id: &VenueOrderId) -> bool {
         self.inner.lock().orders.get(venue_order_id).is_some()
+    }
+
+    pub(super) fn has_conflicting_submission_evidence(
+        &self,
+        venue_order_id: &VenueOrderId,
+    ) -> bool {
+        let inner = self.inner.lock();
+        inner.orders.get(venue_order_id).is_some()
+            || inner.pending_fills.contains_key(venue_order_id)
+            || inner
+                .pending_reports
+                .get(venue_order_id)
+                .is_some_and(|reports| {
+                    reports.iter().any(|report| {
+                        report.order_status != OrderStatus::Rejected || !report.filled_qty.is_zero()
+                    })
+                })
     }
 
     /// Returns true if the order has received any fills or been removed (settled).
@@ -484,7 +501,7 @@ fn reverse_fill_in(
 mod tests {
     use nautilus_core::{UUID4, UnixNanos};
     use nautilus_model::{
-        enums::LiquiditySide,
+        enums::{LiquiditySide, OrderType, TimeInForce},
         identifiers::{AccountId, InstrumentId, TradeId},
         types::{Currency, Money, Price},
     };
@@ -587,6 +604,44 @@ mod tests {
 
     fn pusd() -> Currency {
         Currency::pUSD()
+    }
+
+    #[rstest]
+    #[case::agreeing_rejection(OrderStatus::Rejected, "0", false)]
+    #[case::accepted(OrderStatus::Accepted, "0", true)]
+    #[case::rejection_with_fill(OrderStatus::Rejected, "1", true)]
+    fn test_buffered_report_conflicts_with_submit_refusal(
+        #[case] status: OrderStatus,
+        #[case] filled_qty: &str,
+        #[case] conflicts: bool,
+    ) {
+        let tracker = OrderFillTrackerMap::new();
+        let venue_order_id = VenueOrderId::from("V-PENDING");
+        let timestamp = UnixNanos::from(1_000_u64);
+
+        let report = OrderStatusReport::new(
+            AccountId::from("POLY-001"),
+            InstrumentId::from("TEST.POLYMARKET"),
+            None,
+            venue_order_id,
+            OrderSide::Buy.into(),
+            OrderType::Limit,
+            TimeInForce::Ioc,
+            status,
+            Quantity::from("10"),
+            Quantity::from(filled_qty),
+            timestamp,
+            timestamp,
+            timestamp,
+            None,
+        );
+
+        tracker.buffer_report_for_test(venue_order_id, report);
+
+        assert_eq!(
+            tracker.has_conflicting_submission_evidence(&venue_order_id),
+            conflicts
+        );
     }
 
     #[rstest]

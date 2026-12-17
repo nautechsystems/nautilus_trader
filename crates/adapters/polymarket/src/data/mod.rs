@@ -542,13 +542,11 @@ impl DataClient for PolymarketDataClient {
     }
 
     fn request_data(&self, request: RequestCustomData) -> anyhow::Result<()> {
-        request_data(self, request);
-        Ok(())
+        request_data(self, request)
     }
 
     fn request_instruments(&self, request: RequestInstruments) -> anyhow::Result<()> {
-        request_instruments(self, request);
-        Ok(())
+        request_instruments(self, request)
     }
 
     fn request_instrument(&self, request: RequestInstrument) -> anyhow::Result<()> {

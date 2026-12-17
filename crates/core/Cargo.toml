@@ -94,6 +94,11 @@ path = "benches/datetime.rs"
 harness = false
 
 [[bench]]
+name = "math"
+path = "benches/math.rs"
+harness = false
+
+[[bench]]
 name = "uuid"
 path = "benches/uuid.rs"
 harness = false

@@ -8312,6 +8312,25 @@ fn test_instruments_by_parent_filters_by_root(mut cache: Cache) {
 }
 
 #[rstest]
+fn test_cache_synthetics_formula_change_preserves_component_revision(mut cache: Cache) {
+    let mut synthetic = SyntheticInstrument::default();
+    let id = synthetic.id;
+    cache.add_synthetic(synthetic.clone()).unwrap();
+    let revision = cache.synthetics_revision();
+
+    synthetic
+        .change_formula("BTC.BINANCE - LTC.BINANCE")
+        .unwrap();
+    cache.add_synthetic(synthetic).unwrap();
+
+    assert_eq!(cache.synthetics_revision(), revision);
+    assert_eq!(
+        cache.synthetic(&id).unwrap().formula,
+        "BTC.BINANCE - LTC.BINANCE"
+    );
+}
+
+#[rstest]
 fn test_cache_synthetics_when_no_database(mut cache: Cache) {
     assert!(futures::executor::block_on(cache.cache_synthetics()).is_ok());
 }
@@ -13076,9 +13095,11 @@ fn test_purge_instrument_clears_synthetic_only() {
 
     assert!(cache.synthetic(&instrument_id).is_some());
 
+    assert_eq!(cache.synthetics_revision(), 1);
     cache.purge_instrument(instrument_id);
 
     assert!(cache.synthetic(&instrument_id).is_none());
+    assert_eq!(cache.synthetics_revision(), 2);
     assert!(cache.check_integrity());
 }
 
@@ -15532,6 +15553,8 @@ fn test_database_lazy_loads_cache_the_result() {
         .insert(instrument.id(), instrument.clone());
     database.synthetics.insert(synthetic.id, synthetic.clone());
     let mut cache = Cache::new(None, Some(Box::new(database)));
+    assert_eq!(cache.synthetics_revision(), 0);
+
     for _ in 0..2 {
         let loaded = cache.load_instrument(&instrument.id()).unwrap().unwrap();
         assert_eq!(
@@ -15545,6 +15568,7 @@ fn test_database_lazy_loads_cache_the_result() {
         );
     }
 
+    assert_eq!(cache.synthetics_revision(), 1);
     assert_eq!(calls.lock().instrument_loads, vec![instrument.id()]);
     assert_eq!(calls.lock().synthetic_loads, vec![synthetic.id]);
     assert!(cache.load_synthetic(&instrument.id()).is_err());

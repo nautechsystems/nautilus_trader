@@ -20,6 +20,104 @@ use nautilus_model::enums::BarIntervalType;
 use super::*;
 
 #[rstest]
+#[case("BID", "75.50", None)]
+#[case("LAST", "77.50", None)]
+#[case("BID", "75.50", Some("76.125"))]
+#[case("LAST", "77.50", Some("78.375"))]
+fn test_internal_synthetic_tick_bar(
+    stub_msgbus: Rc<RefCell<MessageBus>>,
+    #[case] source: &str,
+    #[case] open: &str,
+    #[case] close: Option<&str>,
+) {
+    let _ = stub_msgbus;
+    let cache = cache();
+    let mut engine = DataEngine::new(clock(), Rc::clone(&cache), None);
+    let (synthetic, a, b) = synthetic_index();
+    let id = synthetic.id;
+    cache.borrow_mut().add_synthetic(synthetic).unwrap();
+
+    let step = if close.is_some() { 2 } else { 1 };
+    let bar_type = BarType::from(format!("{id}-{step}-TICK-{source}-INTERNAL").as_str());
+
+    let command = SubscribeBars::new(
+        bar_type,
+        None,
+        Some(Venue::synthetic()),
+        UUID4::new(),
+        UnixNanos::default(),
+        None,
+        None,
+    );
+
+    engine
+        .execute_subscribe(SubscribeCommand::Bars(command))
+        .unwrap();
+
+    engine.process_data(Data::Quote(quote_tick(a, "100", "102", 1)));
+    engine.process_data(Data::Quote(quote_tick(b, "51", "55", 2)));
+    engine.process_data(Data::Trade(trade_tick(a, "101", "A", 3)));
+    engine.process_data(Data::Trade(trade_tick(b, "54", "B", 4)));
+
+    if close.is_some() {
+        let updated = SyntheticInstrument::builder()
+            .symbol(id.symbol)
+            .price_precision(3)
+            .components(vec![a, b])
+            .formula(&format!("({a} + {b}) / 2"))
+            .ts_event(5.into())
+            .ts_init(5.into())
+            .build()
+            .unwrap();
+        cache.borrow_mut().add_synthetic(updated).unwrap();
+        engine.process_data(Data::Quote(quote_tick(a, "101.25", "103.00", 6)));
+        engine.process_data(Data::Trade(trade_tick(a, "102.75", "C", 7)));
+    }
+
+    let bar = cache.borrow().bar(&bar_type).copied().unwrap();
+    let open = Price::from(open);
+    let close = close.map_or(open, Price::from);
+    let prices = [bar.open, bar.high, bar.low, bar.close];
+    assert_eq!(prices, [open, close, open, close]);
+    assert_eq!(prices.map(|p| p.precision), [close.precision; 4]);
+    assert_eq!(bar.volume, Quantity::from(step));
+    assert_eq!(bar.volume.precision, 0);
+}
+
+#[rstest]
+fn test_synthetic_composite_rejects_external_source(stub_msgbus: Rc<RefCell<MessageBus>>) {
+    let _ = stub_msgbus;
+    let cache = cache();
+    let mut engine = DataEngine::new(clock(), Rc::clone(&cache), None);
+    let (synthetic, _, _) = synthetic_index();
+    let id = synthetic.id;
+    cache.borrow_mut().add_synthetic(synthetic).unwrap();
+    let bar_type = BarType::from(format!("{id}-5-MINUTE-BID-INTERNAL@1-MINUTE-EXTERNAL").as_str());
+
+    let command = SubscribeBars::new(
+        bar_type,
+        None,
+        Some(Venue::synthetic()),
+        UUID4::new(),
+        UnixNanos::default(),
+        None,
+        None,
+    );
+
+    let result = engine.execute_subscribe(SubscribeCommand::Bars(command));
+
+    assert_eq!(engine.bar_aggregation_snapshots(id).count(), 0);
+    assert_eq!(
+        msgbus::exact_subscriber_count_bars(switchboard::get_bars_topic(bar_type.composite())),
+        0,
+    );
+    assert_eq!(
+        result.unwrap_err().to_string(),
+        "Cannot subscribe for externally aggregated synthetic instrument bar data"
+    );
+}
+
+#[rstest]
 #[case::five_to_fifteen(&["5-MINUTE-LAST-INTERNAL", "15-MINUTE-LAST-INTERNAL@5-MINUTE-INTERNAL"], 300, 3)]
 #[case::minute_to_hour(&["1-MINUTE-LAST-INTERNAL", "1-HOUR-LAST-INTERNAL@1-MINUTE-INTERNAL"], 60, 60)]
 #[case::minute_to_five(&["1-MINUTE-LAST-INTERNAL", "5-MINUTE-LAST-INTERNAL@1-MINUTE-INTERNAL"], 60, 5)]
@@ -432,6 +530,55 @@ fn test_request_scoped_bar_aggregator_older_history_inserted_before_newer_live_b
             UnixNanos::from(1_000),
         ],
     );
+}
+
+#[rstest]
+#[case("BID", DataEngine::subscribed_synthetic_quotes)]
+#[case("LAST", DataEngine::subscribed_synthetic_trades)]
+fn test_shared_synthetic_bars_release_source_after_final_subscriber(
+    stub_msgbus: Rc<RefCell<MessageBus>>,
+    #[case] source: &str,
+    #[case] subscribed: fn(&DataEngine) -> Vec<InstrumentId>,
+) {
+    let _ = stub_msgbus;
+    let cache = cache();
+    let mut engine = DataEngine::new(clock(), Rc::clone(&cache), None);
+    let (synthetic, _, _) = synthetic_index();
+    let id = synthetic.id;
+    cache.borrow_mut().add_synthetic(synthetic).unwrap();
+    let bar_type = BarType::from(format!("{id}-1-TICK-{source}-INTERNAL").as_str());
+    let topic = switchboard::get_bars_topic(bar_type);
+
+    let mut subscribe = |name| {
+        let handler = TypedHandler::from_with_id(name, |_: &Bar| {});
+        msgbus::subscribe_bars(topic.into(), handler.clone(), None);
+        let command = SubscribeCommand::Bars(SubscribeBars::new(
+            bar_type,
+            None,
+            Some(Venue::synthetic()),
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+            None,
+        ));
+        engine.execute_subscribe(command.clone()).unwrap();
+        (handler, command)
+    };
+
+    let (first, first_cmd) = subscribe("first");
+    let (second, second_cmd) = subscribe("second");
+
+    msgbus::unsubscribe_bars(topic.into(), &first);
+    let release = first_cmd.into_unsubscribe(UUID4::new(), 1.into(), None);
+    engine.execute_unsubscribe(&release).unwrap();
+    assert_eq!(engine.subscribed_bars(), vec![bar_type]);
+    assert_eq!(subscribed(&engine), vec![id]);
+
+    msgbus::unsubscribe_bars(topic.into(), &second);
+    let release = second_cmd.into_unsubscribe(UUID4::new(), 2.into(), None);
+    engine.execute_unsubscribe(&release).unwrap();
+    assert!(engine.subscribed_bars().is_empty());
+    assert!(subscribed(&engine).is_empty());
 }
 
 #[rstest]

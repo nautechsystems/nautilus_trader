@@ -18,7 +18,9 @@
 use std::{hint::black_box, str::FromStr};
 
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
-use nautilus_core::serialization::decimal;
+use nautilus_core::serialization::{
+    decimal, deserialize_decimal, deserialize_decimal_token_borrowed,
+};
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 use serde::{Deserialize, Deserializer, de::Error};
@@ -75,6 +77,53 @@ fn bench_decimal_types(c: &mut Criterion) {
 
         group.bench_with_input(BenchmarkId::new("new", name), &json, |b, j| {
             b.iter(|| serde_json::from_str::<New>(j).unwrap());
+        });
+    }
+
+    group.finish();
+}
+
+fn bench_scientific_decimal(c: &mut Criterion) {
+    let mut group = c.benchmark_group("decimal_scientific");
+
+    for (name, input, expected) in [
+        (
+            "exact",
+            "0.12345678901234567890123456789e1",
+            dec!(1.2345678901234567890123456789),
+        ),
+        (
+            "scale_limit",
+            "1.234567890123456789012345678912345e-1",
+            dec!(0.1234567890123456789012345679),
+        ),
+        (
+            "mantissa_limit",
+            "800000000000000000000000000049e-29",
+            dec!(8),
+        ),
+        (
+            "positive_exponent",
+            "0.123456789012345678901234567849e28",
+            dec!(1234567890123456789012345678.5),
+        ),
+    ] {
+        let quoted = serde_json::to_string(input).unwrap();
+        let visitor =
+            |s: &str| deserialize_decimal(&mut serde_json::Deserializer::from_str(s)).unwrap();
+
+        let token = |s: &str| {
+            deserialize_decimal_token_borrowed(&mut serde_json::Deserializer::from_str(s)).unwrap()
+        };
+
+        assert_eq!(visitor(&quoted), expected);
+        assert_eq!(token(input), expected);
+        group.bench_with_input(BenchmarkId::new("visitor", name), &quoted, |b, json| {
+            b.iter(|| visitor(black_box(json)));
+        });
+
+        group.bench_with_input(BenchmarkId::new("token", name), input, |b, json| {
+            b.iter(|| token(black_box(json)));
         });
     }
 
@@ -221,6 +270,7 @@ fn bench_decimal_parse_control(c: &mut Criterion) {
 criterion_group!(
     benches,
     bench_decimal_types,
+    bench_scientific_decimal,
     bench_realistic_batch,
     bench_exact_decimal,
     bench_decimal_tokens,

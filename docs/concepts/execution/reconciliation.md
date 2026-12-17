@@ -137,7 +137,8 @@ Without the `node` feature, use the same `ExecutionManager` for startup and subs
 Direct engine calls and the default message bus handlers bypass the manager's startup records.
 This can count a fill twice when a cancellation arrives.
 
-- At startup, call `reconcile_execution_mass_status`.
+- At startup, call `try_reconcile_execution_mass_status` and stop startup if it returns an error.
+  `reconcile_execution_mass_status` logs an origin conflict and returns an empty result.
 - Pass streamed reports to `reconcile_execution_report`.
 - Pass order events, including those from polling, to `process_order_event`.
 
@@ -168,12 +169,17 @@ The built-in cache backends attempt to enqueue a resolved origin for persistence
 Enqueue failures are logged without blocking transport. These writes are asynchronous, so enqueue order
 does not guarantee that the origin is durable before the order reaches the client.
 
-At startup, each client's mass status is checked against the cached origins. An order the client reports is
-expected to be bound to that same client.
+At startup, the node compares each client's order and fill reports with cached origins. It looks up
+cached orders by the client order ID and venue order ID in each report.
+The node validates origins before applying reconciliation filters or skipping pending-cancel reports
+for other accounts. A venue order ID collision across accounts can stop startup.
 
 - **Missing origin**: logs an aggregated warning and stays compatible with existing cache data.
-- **Conflicting origin**: logs an aggregated deprecation warning and reconciles for compatibility.
-  A future release rejects the conflict as a startup error.
+- **Conflicting origin**: stops node startup before applying the client's mass status. The error gives
+  the conflict count, the reporting client ID, and sample client order IDs with their cached client IDs.
+
+Check cached order ownership and execution client configuration before you restart. If you renamed
+an execution client, restore the cached client ID shown after `->` in the error.
 
 See the origin rows in [Startup scenarios](reconciliation_startup.md#startup-scenarios).
 

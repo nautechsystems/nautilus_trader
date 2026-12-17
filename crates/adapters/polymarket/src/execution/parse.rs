@@ -59,13 +59,18 @@ pub const fn parse_liquidity_side(side: PolymarketLiquiditySide) -> LiquiditySid
 
 /// Resolves the Nautilus order status from Polymarket status and event type.
 ///
-/// Venue-initiated cancellations arrive as `status=Invalid, event_type=Cancellation`
-/// (e.g. sport market resolution). These map to `Canceled`, not `Rejected`.
+/// A cancellation can report `Invalid` when the venue removes the order or `Matched`
+/// when the venue cancels its unfilled remainder.
 pub fn resolve_order_status(
     status: PolymarketOrderStatus,
     event_type: PolymarketEventType,
 ) -> OrderStatus {
-    if status == PolymarketOrderStatus::Invalid && event_type == PolymarketEventType::Cancellation {
+    if event_type == PolymarketEventType::Cancellation
+        && matches!(
+            status,
+            PolymarketOrderStatus::Invalid | PolymarketOrderStatus::Matched
+        )
+    {
         OrderStatus::Canceled
     } else {
         OrderStatus::from(status)
@@ -126,10 +131,7 @@ pub(super) fn checked_taker_trade_id(
     trade_id: &str,
     venue_order_id: VenueOrderId,
 ) -> anyhow::Result<TradeId> {
-    if let Some(hex) = trade_id.strip_prefix("0x")
-        && hex.len() == 64
-        && hex.bytes().all(|byte| byte.is_ascii_hexdigit())
-    {
+    if is_nex_trade_id(trade_id) {
         let order_id = venue_order_id.as_str();
         // The discarded order ID prefix can contain a NUL byte
         anyhow::ensure!(
@@ -142,6 +144,12 @@ pub(super) fn checked_taker_trade_id(
     }
 
     Ok(TradeId::new_checked(trade_id)?)
+}
+
+pub(crate) fn is_nex_trade_id(trade_id: &str) -> bool {
+    trade_id
+        .strip_prefix("0x")
+        .is_some_and(|hex| hex.len() == 64 && hex.bytes().all(|byte| byte.is_ascii_hexdigit()))
 }
 
 pub(super) fn is_composite_taker_trade_id(trade_id: TradeId) -> bool {

@@ -3313,7 +3313,12 @@ fn test_bar_list_prefills_each_catalog_start_independently(
 }
 
 #[cfg(feature = "streaming")]
-mod retained_intent {
+mod catalog_errors {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
     use nautilus_model::data::{DataBatch, NautilusDataType, NautilusRecordType};
     use nautilus_persistence::catalog::{
         session::DataBatchQueryResult,
@@ -3323,8 +3328,10 @@ mod retained_intent {
 
     use super::*;
 
-    #[derive(Debug)]
-    struct UnavailableCatalog;
+    #[derive(Debug, Default)]
+    struct UnavailableCatalog {
+        coverage_calls: Arc<AtomicUsize>,
+    }
 
     impl CatalogReader for UnavailableCatalog {
         fn reset_session(&mut self) {}
@@ -3346,6 +3353,17 @@ mod retained_intent {
             _: Option<usize>,
         ) -> anyhow::Result<DataBatchQueryResult> {
             unreachable!()
+        }
+
+        fn get_missing_intervals_for_request(
+            &mut self,
+            _: UnixNanos,
+            _: UnixNanos,
+            _: NautilusDataType,
+            _: Option<&str>,
+        ) -> anyhow::Result<Vec<(u64, u64)>> {
+            self.coverage_calls.fetch_add(1, Ordering::Relaxed);
+            anyhow::bail!("catalog coverage unavailable")
         }
 
         fn query_last_timestamp(
@@ -3392,6 +3410,87 @@ mod retained_intent {
     }
 
     #[rstest]
+    #[case::quotes(true)]
+    #[case::trades(false)]
+    fn test_single_request_with_unavailable_catalog(
+        #[case] quotes: bool,
+        #[values(None, Some(false), Some(true))] skip_catalog: Option<bool>,
+        stub_msgbus: Rc<RefCell<MessageBus>>,
+        clock: Rc<RefCell<VirtualClock>>,
+        cache: Rc<RefCell<Cache>>,
+        client_id: ClientId,
+        venue: Venue,
+    ) {
+        let _ = stub_msgbus;
+        let mut engine = DataEngine::new(data_engine_clock_at(10_000), Rc::clone(&cache), None);
+        let recorder = register_recording_client(&mut engine, clock, cache, client_id, venue);
+        let catalog = UnavailableCatalog::default();
+        let coverage_calls = Arc::clone(&catalog.coverage_calls);
+        engine.register_catalog(Box::new(catalog), None);
+
+        let instrument_id = InstrumentId::from("AUD/USD.SIM");
+        let start = Some(UnixNanos::from(1_000).to_datetime_utc());
+        let end = Some(UnixNanos::from(3_000).to_datetime_utc());
+        let params = skip_catalog.map(|skip| params_from_json(json!({"skip_catalog_data": skip})));
+
+        let request = if quotes {
+            RequestCommand::Quotes(RequestQuotes::new(
+                instrument_id,
+                start,
+                end,
+                None,
+                Some(client_id),
+                UUID4::new(),
+                UnixNanos::default(),
+                params,
+            ))
+        } else {
+            RequestCommand::Trades(RequestTrades::new(
+                instrument_id,
+                start,
+                end,
+                None,
+                Some(client_id),
+                UUID4::new(),
+                UnixNanos::default(),
+                params,
+            ))
+        };
+
+        let result = engine.execute_request(request);
+        let commands = recorder.borrow();
+
+        if skip_catalog == Some(true) {
+            result.unwrap();
+            assert_eq!(coverage_calls.load(Ordering::Relaxed), 0);
+
+            let [DataCommand::Request(dispatched)] = commands.as_slice() else {
+                panic!("expected one client request, received {commands:?}");
+            };
+
+            let (instrument_ids, client_start, client_end) = match (quotes, dispatched) {
+                (true, RequestCommand::Quotes(request)) => {
+                    (&request.instrument_ids, request.start, request.end)
+                }
+                (false, RequestCommand::Trades(request)) => {
+                    (&request.instrument_ids, request.start, request.end)
+                }
+                _ => panic!("unexpected request variant: {dispatched:?}"),
+            };
+
+            assert_eq!(instrument_ids, &[instrument_id]);
+            assert_eq!((client_start, client_end), (start, end));
+        } else {
+            assert_eq!(
+                result.unwrap_err().to_string(),
+                "catalog coverage unavailable"
+            );
+            assert_eq!(coverage_calls.load(Ordering::Relaxed), 1);
+            assert!(commands.is_empty());
+        }
+    }
+
+    #[rstest]
     #[case("Quotes")]
     #[case("Trades")]
     fn test_scalar_catalog_error_retains_intent_without_releasing_peer(
@@ -3409,7 +3508,7 @@ mod retained_intent {
             "params": {"route": 23, "start_ns": 29}});
         let original: SubscribeCommand = serde_json::from_value(json!({family: fields})).unwrap();
         engine.execute_subscribe(original.clone()).unwrap();
-        engine.register_catalog(Box::new(UnavailableCatalog), None);
+        engine.register_catalog(Box::<UnavailableCatalog>::default(), None);
         fields["command_id"] = json!(UUID4::new());
         fields["params"] = json!({"route": 31});
         let failed: SubscribeCommand = serde_json::from_value(json!({family: fields})).unwrap();

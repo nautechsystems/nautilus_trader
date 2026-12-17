@@ -1161,6 +1161,18 @@ impl PyLiveNode {
     ///
     /// Does nothing while a hosted run holds the node. The run returns the node when it finishes,
     /// so a `try`/`finally` cleanup that outlives the run disposes it as usual.
+    ///
+    /// Disposal attempts all teardown steps even if one fails. A stop error takes precedence over
+    /// a Python client cleanup error. If either occurs alongside a writer close error, the raised
+    /// exception carries the close error in `__cause__`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if:
+    /// - The node is busy servicing another call.
+    /// - Stopping the node fails.
+    /// - Closing the streaming writer fails.
+    /// - Cleaning up Python clients fails.
     #[pyo3(name = "dispose")]
     fn py_dispose(&self, py: Python<'_>) -> PyResult<()> {
         if self.is_consumed() {
@@ -1178,10 +1190,16 @@ impl PyLiveNode {
             log::error!("Failed to stop LiveNode during dispose: {err}");
         }
 
-        node.dispose();
+        let dispose_result = node.try_dispose().map_err(to_pyruntime_err);
         drop(node);
         let cleanup_result = self.clients.finish(py);
-        stop_result.and(cleanup_result)
+        let teardown_result = stop_result.and(cleanup_result);
+        if let (Err(teardown), Err(dispose)) = (&teardown_result, &dispose_result) {
+            dispose.set_cause(py, teardown.cause(py));
+            teardown.set_cause(py, Some(dispose.clone_ref(py)));
+        }
+
+        teardown_result.and(dispose_result)
     }
 
     /// Adds a constructed Python actor to the trader.
@@ -2784,7 +2802,7 @@ mod tests {
         },
         msgbus::{
             BusMessage, MessageBusBacking, MessageBusBackingFactory, MessageBusConfig,
-            MessagingSwitchboard, get_message_bus,
+            MessagingSwitchboard, get_message_bus, publish_quote, switchboard,
         },
         python::{
             actor::{PyDataActor, PyDataActorInner},
@@ -2798,7 +2816,7 @@ mod tests {
     use nautilus_core::{UUID4, UnixNanos};
     use nautilus_execution::engine::stubs::StubExecutionClient;
     use nautilus_model::{
-        data::{Bar, BarType},
+        data::{Bar, BarType, QuoteTick, stubs::quote_audusd},
         enums::{OmsType, OrderStatus, OrderType},
         identifiers::{
             AccountId, ActorId, ClientId, ExecAlgorithmId, InstrumentId, PositionId, StrategyId,
@@ -2808,6 +2826,8 @@ mod tests {
         orders::{Order, OrderTestBuilder},
         types::{Price, Quantity},
     };
+    use nautilus_persistence::backend::parquet::catalog::ParquetDataCatalog;
+    use nautilus_system::config::{DataCatalogConfig, RotationConfig, StreamingConfig};
     use nautilus_testkit::{
         cache::{TestCacheDatabase, TestCacheDatabaseControl},
         components::StateStrategy,
@@ -4922,13 +4942,18 @@ class InvalidOmsConfig:
     }
 
     #[rstest]
-    fn test_py_dispose_disposes_kernel_after_stop_error() {
+    #[case::stop_only(false)]
+    #[case::stop_and_close(true)]
+    fn test_py_dispose_disposes_kernel_after_stop_error(
+        #[case] overlap: bool,
+        quote_audusd: QuoteTick,
+    ) {
         Python::initialize();
 
         let dispose_count = Arc::new(AtomicUsize::new(0));
         let factory = TestDisconnectFailureDataClientFactory::new(dispose_count.clone());
         let config = TestDataClientConfig;
-        let node = LiveNode::builder(TraderId::from("TESTER-003"), Environment::Sandbox)
+        let mut builder = LiveNode::builder(TraderId::from("TESTER-003"), Environment::Sandbox)
             .unwrap()
             .with_reconciliation(false)
             .with_delay_post_stop_secs(0)
@@ -4939,10 +4964,39 @@ class InvalidOmsConfig:
                 Box::new(factory),
                 Box::new(config),
             )
-            .unwrap()
-            .build()
-            .map(PyLiveNode::new)
             .unwrap();
+        let directory = std::env::temp_dir().join(format!("nautilus-dispose-{}", UUID4::new()));
+        if overlap {
+            let catalog_path = directory.join("catalog");
+            std::fs::create_dir_all(&catalog_path).unwrap();
+            let catalog = ParquetDataCatalog::builder()
+                .uri(&catalog_path)
+                .build()
+                .unwrap();
+
+            let later_quote = QuoteTick {
+                ts_event: UnixNanos::from(3),
+                ts_init: UnixNanos::from(3),
+                ..quote_audusd
+            };
+
+            catalog
+                .write_to_parquet(&[quote_audusd, later_quote], None, None, None)
+                .unwrap();
+            builder = builder.with_streaming_config(StreamingConfig::new(
+                directory.to_string_lossy().into_owned(),
+                Some(DataCatalogConfig::new(
+                    catalog_path.to_string_lossy().into_owned(),
+                    None,
+                    None,
+                )),
+                1_000,
+                false,
+                RotationConfig::NoRotation,
+            ));
+        }
+
+        let node = builder.build().map(PyLiveNode::new).unwrap();
 
         let dispose_result = Python::attach(|py| {
             get_runtime()
@@ -4950,8 +5004,22 @@ class InvalidOmsConfig:
                 .expect("node should start");
             assert!(node.node_mut().unwrap().is_running());
 
+            if overlap {
+                let quote = QuoteTick {
+                    ts_event: UnixNanos::from(2),
+                    ts_init: UnixNanos::from(2),
+                    ..quote_audusd
+                };
+
+                publish_quote(switchboard::get_quotes_topic(quote.instrument_id), &quote);
+            }
+
             node.py_dispose(py)
         });
+
+        if overlap {
+            std::fs::remove_dir_all(directory).unwrap();
+        }
 
         let error = dispose_result.expect_err("dispose should return the stop error");
 
@@ -4961,6 +5029,21 @@ class InvalidOmsConfig:
                 .contains("Failed to disconnect data clients: TEST_DISCONNECT_FAILURE")
         );
         assert!(!error.to_string().contains("test disconnect failed"));
+        let cause = Python::attach(|py| error.cause(py));
+        if overlap {
+            let cause = cause.unwrap().to_string();
+            assert!(
+                cause.contains("Failed to close streaming writer"),
+                "{cause}"
+            );
+            assert!(
+                cause.contains("would create non-disjoint intervals"),
+                "{cause}"
+            );
+        } else {
+            assert!(cause.is_none());
+        }
+
         assert_eq!(dispose_count.load(Ordering::Relaxed), 1);
         assert!(!node.node_mut().unwrap().is_running());
     }

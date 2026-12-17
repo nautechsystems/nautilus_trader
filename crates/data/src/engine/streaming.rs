@@ -415,9 +415,8 @@ impl DataEngine {
         !self.catalogs.is_empty()
     }
 
-    // Bounds the request window, walks the catalogs to find one whose missing
-    // intervals differ from the full requested range, then fans the parent out via
-    // the pipeline with one catalog leg plus one client leg per missing interval.
+    // Bounds the request window, checks coverage when catalog reads are enabled,
+    // and plans one client leg per missing interval and an optional catalog leg.
     // With no catalog match and no resolvable client, the engine emits an empty
     // response keyed by the parent request ID.
     pub(super) fn dispatch_date_range_request(
@@ -466,31 +465,26 @@ impl DataEngine {
             );
         }
 
-        let catalog_start_dt = catalog_request_start(&req, start_dt);
-        let catalog_start_ns = datetime_to_unix_nanos_or_zero(catalog_start_dt);
-        let query_interval = vec![(start_ns.as_u64(), end_ns.as_u64())];
-        let coverage = self.catalog_coverage_for_request(
-            &key,
-            start_ns.as_u64(),
-            end_ns.as_u64(),
-            catalog_start_ns.as_u64(),
-        )?;
-
-        let (winning_catalog, mut missing_intervals) = match coverage {
-            Some(coverage) => (Some(coverage.catalog), coverage.missing),
-            None => (None, query_interval.clone()),
-        };
-
         let skip_catalog_data = request_params(&req)
             .and_then(|p| p.get_bool(PARAM_SKIP_CATALOG_DATA))
             .unwrap_or(false);
+        let catalog_start_dt = catalog_request_start(&req, start_dt);
 
-        // When `skip_catalog_data` is set the client must serve the full parent window;
-        // dropping the catalog leg without resetting the missing intervals would leave
-        // the catalog-covered range unanswered.
-        if skip_catalog_data {
-            missing_intervals = query_interval;
-        }
+        let coverage = if skip_catalog_data {
+            None
+        } else {
+            self.catalog_coverage_for_request(
+                &key,
+                start_ns.as_u64(),
+                end_ns.as_u64(),
+                datetime_to_unix_nanos_or_zero(catalog_start_dt).as_u64(),
+            )?
+        };
+
+        let (winning_catalog, mut missing_intervals) = match coverage {
+            Some(coverage) => (Some(coverage.catalog), coverage.missing),
+            None => (None, vec![(start_ns.as_u64(), end_ns.as_u64())]),
+        };
 
         let client_id = req.client_id().copied();
         let venue = req.venue().copied();
@@ -504,7 +498,7 @@ impl DataEngine {
 
         let mut plan = Vec::new();
 
-        if !skip_catalog_data && let Some(catalog) = winning_catalog {
+        if let Some(catalog) = winning_catalog {
             let request =
                 with_dates_for_pipeline(&req, Some(catalog_start_dt), Some(end_dt), now_ns);
             plan.push(RequestLeg::Catalog { request, catalog });

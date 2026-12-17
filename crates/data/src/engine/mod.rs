@@ -118,10 +118,7 @@ use nautilus_model::{
         OrderBookDeltas, OrderBookDepth, QuoteTick, TradeTick,
         option_chain::{OptionGreeks, StrikeRange},
     },
-    enums::{
-        AggregationSource, BarAggregation, BookType, InstrumentClass, MarketStatusAction,
-        PriceType, RecordFlag,
-    },
+    enums::{BarAggregation, BookType, InstrumentClass, MarketStatusAction, PriceType, RecordFlag},
     identifiers::{
         ClientId, GENERIC_SPREAD_ID_SEPARATOR, InstrumentId, OptionSeriesId, Venue,
         parse_generic_spread_id_legs,
@@ -147,6 +144,7 @@ use serde_json::Value;
 use spread_quote::SpreadQuoteState;
 #[cfg(feature = "streaming")]
 use streaming::{BacktestCatalogReads, CatalogMap};
+use synthetic::SyntheticFeeds;
 use time_range::{
     TimeRangePipelineState, has_time_range_pipeline_params, is_time_range_pipeline_variant,
 };
@@ -223,10 +221,8 @@ pub struct DataEngine {
     option_chain_bootstrapper: Option<Rc<OptionChainBootstrapper>>,
     pending_option_chain_requests: IndexMap<UUID4, PendingOptionChainRequest>,
     option_chain_greeks_bootstraps: AHashMap<(OptionSeriesId, UUID4), OptionChainGreeksBootstrap>,
-    synthetic_quote_feeds: AHashMap<InstrumentId, Vec<SyntheticInstrument>>,
-    synthetic_trade_feeds: AHashMap<InstrumentId, Vec<SyntheticInstrument>>,
-    subscribed_synthetic_quotes: AHashMap<InstrumentId, usize>,
-    subscribed_synthetic_trades: AHashMap<InstrumentId, usize>,
+    synthetic_quotes: SyntheticFeeds,
+    synthetic_trades: SyntheticFeeds,
     buffered_deltas_map: AHashMap<InstrumentId, OrderBookDeltas>,
     deltas_frame: Vec<OrderBookDelta>,
     command_count: u64,
@@ -309,10 +305,8 @@ impl DataEngine {
             option_chain_bootstrapper: None,
             pending_option_chain_requests: IndexMap::new(),
             option_chain_greeks_bootstraps: AHashMap::new(),
-            synthetic_quote_feeds: AHashMap::new(),
-            synthetic_trade_feeds: AHashMap::new(),
-            subscribed_synthetic_quotes: AHashMap::new(),
-            subscribed_synthetic_trades: AHashMap::new(),
+            synthetic_quotes: SyntheticFeeds::default(),
+            synthetic_trades: SyntheticFeeds::default(),
             buffered_deltas_map: AHashMap::new(),
             deltas_frame: Vec::new(),
             command_count: 0,
@@ -568,10 +562,8 @@ impl DataEngine {
 
         self.clear_book_state();
 
-        self.synthetic_quote_feeds.clear();
-        self.synthetic_trade_feeds.clear();
-        self.subscribed_synthetic_quotes.clear();
-        self.subscribed_synthetic_trades.clear();
+        self.synthetic_quotes = SyntheticFeeds::default();
+        self.synthetic_trades = SyntheticFeeds::default();
         self.subscriptions_external.clear();
 
         self.deferred_cmd_queue.borrow_mut().clear();
@@ -1534,9 +1526,9 @@ impl DataEngine {
         match self.quote_routing(&cmd.instrument_ids, cmd.params.as_ref())? {
             QuoteRouting::Client => Ok(false),
             QuoteRouting::Synthetic => {
-                for id in &cmd.instrument_ids {
-                    self.subscribe_synthetic_quotes(*id);
-                }
+                let cache = self.cache.borrow();
+                self.synthetic_quotes
+                    .subscribe(&cache, &cmd.instrument_ids, "QuoteTick");
 
                 Ok(true)
             }
@@ -1555,9 +1547,8 @@ impl DataEngine {
         match self.quote_routing(&cmd.instrument_ids, cmd.params.as_ref())? {
             QuoteRouting::Client => Ok(false),
             QuoteRouting::Synthetic => {
-                for id in &cmd.instrument_ids {
-                    self.unsubscribe_synthetic_quotes(*id);
-                }
+                self.synthetic_quotes
+                    .unsubscribe(&cmd.instrument_ids, "QuoteTick");
 
                 Ok(true)
             }
@@ -1577,9 +1568,9 @@ impl DataEngine {
             return false;
         }
 
-        for id in &cmd.instrument_ids {
-            self.subscribe_synthetic_trades(*id);
-        }
+        let cache = self.cache.borrow();
+        self.synthetic_trades
+            .subscribe(&cache, &cmd.instrument_ids, "TradeTick");
 
         true
     }
@@ -1589,9 +1580,8 @@ impl DataEngine {
             return false;
         }
 
-        for id in &cmd.instrument_ids {
-            self.unsubscribe_synthetic_trades(*id);
-        }
+        self.synthetic_trades
+            .unsubscribe(&cmd.instrument_ids, "TradeTick");
 
         true
     }

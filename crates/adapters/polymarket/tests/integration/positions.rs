@@ -58,6 +58,98 @@ const TEST_DEPOSIT_WALLET: &str = "0x1111111111111111111111111111111111111111";
 const CONDITION_ID: &str = "0xcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
 const CONDITION_ID_2: &str = "0xdddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd";
 
+#[cfg(feature = "allowances")]
+#[rstest]
+fn test_maximum_allowance_rejects_deposit_wallet_before_rpc() {
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_polymarket-set-allowances"))
+        .arg("--v2-pusd-max")
+        .env_clear()
+        .env("POLYMARKET_PK", TEST_PRIVATE_KEY)
+        .env("POLYMARKET_FUNDER", TEST_DEPOSIT_WALLET)
+        .env("POLYGON_RPC_URL", "invalid-rpc-url")
+        .output()
+        .unwrap();
+
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    assert_eq!(
+        String::from_utf8(output.stderr).unwrap().trim_end(),
+        "Error: \"Use Polymarket's wallet flow to grant maximum Deposit Wallet approvals\"",
+    );
+}
+
+#[cfg(feature = "allowances")]
+#[tokio::test]
+async fn test_maximum_allowance_encodes_eoa_approval() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let (requests, mut captured) = tokio::sync::mpsc::unbounded_channel();
+
+    let rpc = Router::new().route(
+        "/",
+        post(move |Json(request): Json<Value>| {
+            let requests = requests.clone();
+
+            async move {
+                let result = match request["method"].as_str() {
+                    Some("eth_chainId") => json!("0x89"),
+                    Some("eth_getTransactionCount") => json!("0x0"),
+                    Some("eth_gasPrice") => json!("0x1"),
+                    Some("eth_feeHistory") => json!({
+                        "oldestBlock": "0x1",
+                        "baseFeePerGas": ["0x1", "0x1"],
+                        "gasUsedRatio": [0.5],
+                        "reward": [["0x1"]],
+                    }),
+                    Some("eth_estimateGas") => {
+                        requests.send(request["params"][0].clone()).unwrap();
+                        return Json(json!({
+                            "jsonrpc": "2.0",
+                            "id": request["id"],
+                            "error": {"code": -32000, "message": "captured test approval"},
+                        }));
+                    }
+                    method => panic!("unexpected approval RPC method {method:?}"),
+                };
+
+                Json(json!({"jsonrpc": "2.0", "id": request["id"], "result": result}))
+            }
+        }),
+    );
+
+    let server = tokio::spawn(async move { axum::serve(listener, rpc).await.unwrap() });
+
+    let output = tokio::task::spawn_blocking(move || {
+        std::process::Command::new(env!("CARGO_BIN_EXE_polymarket-set-allowances"))
+            .arg("--v2-pusd-max")
+            .env_clear()
+            .env("POLYMARKET_PK", TEST_PRIVATE_KEY)
+            .env("POLYMARKET_FUNDER", TEST_SIGNER)
+            .env("POLYGON_RPC_URL", format!("http://{address}"))
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+
+    server.abort();
+
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(stderr.contains("captured test approval"), "{stderr}");
+    let call = captured.try_recv().unwrap();
+    assert_eq!(call["to"], format!("{POLYMARKET_COLLATERAL_TOKEN:#x}"));
+    let spender = format!("{EXCHANGE_V3:x}");
+    let input = call["input"].as_str().or_else(|| call["data"].as_str());
+    assert_eq!(
+        input.unwrap(),
+        format!(
+            "0x095ea7b3{spender:0>64}{:064x}",
+            alloy_primitives::U256::MAX
+        ),
+    );
+}
+
 #[derive(Clone)]
 struct TestServerState {
     wallet: Arc<tokio::sync::Mutex<String>>,

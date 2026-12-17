@@ -149,22 +149,7 @@ impl LiveNodeBuilder {
             ..Default::default()
         };
 
-        Ok(Self {
-            name: "LiveNode".to_string(),
-            config,
-            data_client_factories: HashMap::new(),
-            exec_client_factories: HashMap::new(),
-            data_client_configs: HashMap::new(),
-            exec_client_configs: HashMap::new(),
-            data_client_routing: HashMap::new(),
-            exec_client_routing: HashMap::new(),
-            event_store_factory: None,
-            clock_factory: None,
-            cache_database_factory: None,
-            external_msgbus_factory: None,
-            external_msgbus_egress: None,
-            external_msgbus_ingress: None,
-        })
+        Ok(Self::from_validated_config(config))
     }
 
     /// Creates a new [`LiveNodeBuilder`] from an existing [`LiveNodeConfig`].
@@ -175,7 +160,11 @@ impl LiveNodeBuilder {
     pub fn from_config(config: LiveNodeConfig) -> anyhow::Result<Self> {
         validate_live_environment(config.environment)?;
 
-        Ok(Self {
+        Ok(Self::from_validated_config(config))
+    }
+
+    fn from_validated_config(config: LiveNodeConfig) -> Self {
+        Self {
             name: "LiveNode".to_string(),
             config,
             data_client_factories: HashMap::new(),
@@ -190,7 +179,7 @@ impl LiveNodeBuilder {
             external_msgbus_factory: None,
             external_msgbus_egress: None,
             external_msgbus_ingress: None,
-        })
+        }
     }
 
     /// Returns the name for the node.
@@ -911,14 +900,51 @@ impl ExternalMessageBusIngress {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
+    use std::{collections::HashMap, time::Duration};
 
     use nautilus_common::enums::Environment;
+    use nautilus_core::UUID4;
     use nautilus_model::identifiers::TraderId;
     use nautilus_trading::ImportableControllerConfig;
     use rstest::rstest;
 
     use super::{LiveNode, LiveNodeBuilder, LiveNodeConfig};
+
+    #[rstest]
+    fn test_builder_preserves_node_config() {
+        let instance_id = UUID4::new();
+        let builder = LiveNode::builder(TraderId::from("TRADER-001"), Environment::Live)
+            .unwrap()
+            .with_name("TestNode")
+            .with_instance_id(instance_id)
+            .with_load_state(false)
+            .with_save_state(true)
+            .with_timeout_connection_secs(30)
+            .with_timeout_reconciliation_secs(60)
+            .with_reconciliation(false)
+            .with_reconciliation_lookback_mins(120)
+            .with_timeout_portfolio_secs(15)
+            .with_timeout_disconnection_secs(5)
+            .with_delay_post_stop_secs(3);
+
+        assert_eq!(builder.name(), "TestNode");
+
+        let node = builder.build().unwrap();
+
+        assert_eq!(node.instance_id(), instance_id);
+        assert!(!node.config.load_state);
+        assert!(node.config.save_state);
+        assert!(!node.config.exec_engine.reconciliation);
+        assert_eq!(
+            node.config.exec_engine.reconciliation_lookback_mins,
+            Some(120)
+        );
+        assert_eq!(node.config.timeout_disconnection, Duration::from_secs(5));
+        assert_eq!(node.config.delay_post_stop, Duration::from_secs(3));
+        assert_eq!(node.config.timeout_connection, Duration::from_secs(30));
+        assert_eq!(node.config.timeout_reconciliation, Duration::from_secs(60));
+        assert_eq!(node.config.timeout_portfolio, Duration::from_secs(15));
+    }
 
     #[rstest]
     fn test_with_controller_sets_config_controller() {

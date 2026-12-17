@@ -1383,7 +1383,7 @@ CI_BENCH_CRATES := nautilus-core nautilus-model nautilus-common \
 # CodSpeed excludes iai, iter_custom, with_filter, OS-dependent, and concurrent benchmarks
 CODSPEED_BENCH_CRATES := nautilus-core nautilus-model nautilus-common nautilus-execution
 CODSPEED_BENCH_TARGETS := \
-	datetime stack_str identifier_comparison decimal_deserialization hash_map hex \
+	datetime math stack_str identifier_comparison decimal_deserialization hash_map hex \
 	to_snake_case urlencoding \
 	greeks_criterion black_scholes_criterion fixed_precision_criterion \
 	f64_vs_decimal_to_price_quantity money_criterion price_criterion quantity_criterion \

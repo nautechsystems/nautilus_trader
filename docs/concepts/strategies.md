@@ -96,6 +96,14 @@ Lifecycle state changes trigger these handlers. Recommendations:
 - Use the `on_stop` method for cleanup tasks (for example, cancel open orders, close open positions,
   unsubscribe from data).
 
+The trader starts [execution algorithms](execution/algorithms.md#lifecycle) before `on_start`.
+During normal shutdown, it keeps them running through `on_stop`, even if a [managed market exit](#market-exit)
+delays that callback.
+
+Order handlers run only while the strategy is `RUNNING`. Don't rely on a callback to confirm a command
+sent from `on_stop`. During [live shutdown](live.md#submission-recovery-at-shutdown), dispatch to an
+algorithm doesn't guarantee delivery to the venue.
+
 ```python
 def on_start(self) -> None:
 def on_stop(self) -> None:
@@ -777,13 +785,14 @@ With this option, calling `stop()` first performs a market exit, then stops the 
 once flat or once `market_exit_max_attempts` is reached. Reaching the attempt limit can leave
 orders or positions outstanding.
 
-:::warning
-In a backtest, a managed stop requested at the end of the run cannot complete. `market_exit()` schedules its
-first completion check `market_exit_interval_ms` after the current time. This falls beyond the requested end,
-and the engine has already performed its final timer flush by then. No callback runs to observe that the exit
-is done. Thus, the strategy ends the run still `RUNNING` and is reported at `ERROR` even when it is already
-flat.
-:::
+At the end of a backtest, the engine advances simulated time to process component timers and
+delayed orders while a managed stop is pending. If the strategy hasn't stopped within
+`delay_post_stop`, the engine forces it to stop and reports a shutdown error. The engine processes any remaining
+delayed orders together at their latest arrival time, which can extend the backtest past that deadline.
+
+Market data replay ends at the cutoff. If shutdown crosses a funding payment or instrument expiry
+after that cutoff, the results may omit it. To include a scheduled event in your results, run the
+backtest through the event before requesting shutdown.
 
 Configuration options in `StrategyConfig`:
 

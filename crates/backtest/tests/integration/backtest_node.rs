@@ -60,17 +60,17 @@ use nautilus_data::engine::DataEngine;
 use nautilus_execution::models::fee::{FeeModelAny, MakerTakerFeeModel};
 use nautilus_model::{
     data::{
-        BarSpecification, BookOrder, Data, DataBatch, FundingRateUpdate, IndexPriceUpdate,
-        MarkPriceUpdate, NautilusDataType, NautilusRecordType, OptionGreekValues, OptionGreeks,
-        OrderBookDelta, OrderBookDeltas, QuoteTick, TradeTick,
+        Bar, BarSpecification, BarType, BookOrder, Data, DataBatch, FundingRateUpdate,
+        IndexPriceUpdate, MarkPriceUpdate, NautilusDataType, NautilusRecordType, OptionGreekValues,
+        OptionGreeks, OrderBookDelta, OrderBookDeltas, QuoteTick, TradeTick,
         stubs::{
             quote_ethusdt_binance, stub_bar, stub_delta, stub_depth10, stub_instrument_close,
             stub_instrument_status, stub_trade_ethusdt_buy,
         },
     },
     enums::{
-        AccountType, AggressorSide, BarAggregation, BookAction, BookType, GreeksConvention,
-        OmsType, OrderSide, PriceType, RecordFlag,
+        AccountType, AggregationSource, AggressorSide, BarAggregation, BookAction, BookType,
+        GreeksConvention, OmsType, OrderSide, PriceType, RecordFlag,
     },
     identifiers::{InstrumentId, StrategyId, TradeId},
     instruments::{CryptoPerpetual, Instrument, InstrumentAny, stubs::crypto_perpetual_ethusdt},
@@ -236,10 +236,25 @@ fn binance_venue_config() -> BacktestVenueConfig {
 }
 
 fn data_config(catalog_path: &str, instrument_id: InstrumentId) -> BacktestDataConfig {
+    catalog_data_config(
+        catalog_path,
+        instrument_id,
+        NautilusDataType::QuoteTick,
+        None,
+    )
+}
+
+fn catalog_data_config(
+    catalog_path: &str,
+    instrument_id: InstrumentId,
+    data_type: NautilusDataType,
+    start: Option<UnixNanos>,
+) -> BacktestDataConfig {
     BacktestDataConfig::builder()
-        .data_type(NautilusDataType::QuoteTick)
+        .data_type(data_type)
         .catalog(DataCatalogConfig::new(catalog_path.to_string(), None, None))
         .instrument_id(instrument_id)
+        .maybe_start_time(start)
         .build()
         .unwrap()
 }
@@ -541,6 +556,443 @@ fn test_node_rejects_empty_configs(#[case] use_builder: bool) {
     assert_eq!(
         result.unwrap_err().to_string(),
         "At least one run config is required",
+    );
+}
+
+#[fixture]
+fn instrument_versions(mut crypto_perpetual_ethusdt: CryptoPerpetual) -> [InstrumentAny; 2] {
+    crypto_perpetual_ethusdt.ts_event = 900.into();
+    crypto_perpetual_ethusdt.ts_init = 1_000.into();
+    let mut updated = crypto_perpetual_ethusdt.clone();
+    updated.price_increment = Price::from("0.05");
+    updated.ts_event = 1_900.into();
+    updated.ts_init = 2_000.into();
+
+    [
+        InstrumentAny::CryptoPerpetual(crypto_perpetual_ethusdt),
+        InstrumentAny::CryptoPerpetual(updated),
+    ]
+}
+
+fn create_instrument_catalog(instruments: Vec<InstrumentAny>) -> (TempDir, ParquetDataCatalog) {
+    let dir = TempDir::new().unwrap();
+    let catalog = ParquetDataCatalog::builder()
+        .uri(dir.path())
+        .build()
+        .unwrap();
+    catalog.write_instruments(instruments).unwrap();
+    (dir, catalog)
+}
+
+fn quote_at(instrument_id: InstrumentId, ts: u64) -> QuoteTick {
+    QuoteTick::new(
+        instrument_id,
+        Price::from("1000.00"),
+        Price::from("1001.00"),
+        Quantity::from("1.000"),
+        Quantity::from("1.000"),
+        ts.into(),
+        ts.into(),
+    )
+}
+
+fn observe_price_increments(
+    engine: &mut BacktestEngine,
+    instrument_id: InstrumentId,
+) -> Rc<RefCell<Vec<(u64, Price)>>> {
+    let cache = engine.kernel().cache();
+    let clock = engine.kernel().clock();
+    let observed = Rc::new(RefCell::new(Vec::new()));
+    let increments = Rc::clone(&observed);
+    engine.set_replay_observer(Some(Box::new(move || {
+        let cache = cache.borrow();
+        let increment = cache.instrument(&instrument_id).unwrap().price_increment();
+        increments
+            .borrow_mut()
+            .push((clock.borrow().timestamp_ns().as_u64(), increment));
+    })));
+
+    observed
+}
+
+#[rstest]
+#[case::ends_before_update(Some(1_250), Some(1_500), 1_250, false, &[(1_250, "0.01")])]
+#[case::spans_update(Some(1_250), Some(2_500), 1_250, true, &[(1_250, "0.01"), (2_000, "0.05"), (2_500, "0.05")])]
+#[case::inferred_before_update(None, Some(2_500), 1_250, true, &[(1_250, "0.01"), (2_000, "0.05"), (2_500, "0.05")])]
+#[case::inferred_after_update(None, None, 2_500, true, &[(2_500, "0.05")])]
+#[case::without_instrument_replay(Some(1_950), None, 1_250, false, &[(2_500, "0.01")])]
+#[case::starts_on_update(Some(2_000), None, 1_250, false, &[(2_500, "0.05")])]
+fn test_versioned_catalog_instruments(
+    instrument_versions: [InstrumentAny; 2],
+    #[values(None, Some(1))] chunk_size: Option<usize>,
+    #[case] start: Option<u64>,
+    #[case] end: Option<u64>,
+    #[case] data_start: u64,
+    #[case] replay_instruments: bool,
+    #[case] expected: &[(u64, &str)],
+) {
+    let instrument_id = instrument_versions[0].id();
+    let (dir, catalog) = create_instrument_catalog(instrument_versions.into());
+    let quotes = [1_250, 2_500].map(|ts| quote_at(instrument_id, ts));
+
+    let path = dir.path().to_str().unwrap();
+    let data_start = Some(data_start.into());
+    let mut data = Vec::new();
+    if replay_instruments {
+        data.push(catalog_data_config(
+            path,
+            instrument_id,
+            NautilusDataType::Instrument,
+            data_start,
+        ));
+    }
+
+    data.push(catalog_data_config(
+        path,
+        instrument_id,
+        NautilusDataType::QuoteTick,
+        data_start,
+    ));
+
+    let config = BacktestRunConfig::builder()
+        .venues(vec![binance_venue_config()])
+        .data(data)
+        .maybe_chunk_size(chunk_size)
+        .maybe_start(start.map(UnixNanos::from))
+        .maybe_end(end.map(UnixNanos::from))
+        .raise_exception(true)
+        .dispose_on_completion(false)
+        .build()
+        .unwrap();
+    let config_id = config.id().to_string();
+    let mut node = BacktestNode::new(vec![config]).unwrap();
+    node.build().unwrap();
+
+    let engine = node.get_engine_mut(&config_id).unwrap();
+    let build_increment = engine
+        .kernel()
+        .cache()
+        .borrow()
+        .instrument(&instrument_id)
+        .unwrap()
+        .price_increment();
+    let observed = observe_price_increments(engine, instrument_id);
+
+    catalog.write_to_parquet(&quotes, None, None, None).unwrap();
+    let results = node.run().unwrap();
+
+    assert_eq!(results.len(), 1);
+
+    let build_increment_expected = if start.is_some() {
+        expected[0].1
+    } else {
+        "0.01"
+    };
+
+    assert_eq!(build_increment, Price::from(build_increment_expected));
+    assert_eq!(
+        observed.borrow().as_slice(),
+        expected
+            .iter()
+            .map(|&(ts, increment)| (ts, Price::from(increment)))
+            .collect::<Vec<_>>(),
+    );
+}
+
+#[rstest]
+fn test_catalog_reselects_starting_definition_after_reset(
+    instrument_versions: [InstrumentAny; 2],
+    #[values(None, Some(1))] chunk_size: Option<usize>,
+) {
+    let [instrument, updated] = instrument_versions;
+    let instrument_id = instrument.id();
+    let (_dir, path) = create_catalog_with_quotes(&instrument, 1, 2_500);
+    let catalog = ParquetDataCatalog::builder().uri(&path).build().unwrap();
+    catalog.write_instruments(vec![updated]).unwrap();
+    let config = BacktestRunConfig::builder()
+        .venues(vec![binance_venue_config()])
+        .data(vec![data_config(&path, instrument_id)])
+        .maybe_chunk_size(chunk_size)
+        .raise_exception(true)
+        .dispose_on_completion(false)
+        .build()
+        .unwrap();
+    let config_id = config.id().to_string();
+    let mut node = BacktestNode::new(vec![config]).unwrap();
+    let first = node.run().unwrap();
+    let engine = node.get_engine_mut(&config_id).unwrap();
+    let cache = engine.kernel().cache();
+    let first_increment = cache
+        .borrow()
+        .instrument(&instrument_id)
+        .unwrap()
+        .price_increment();
+    engine.reset().unwrap();
+
+    catalog
+        .write_to_parquet(&[quote_at(instrument_id, 1_500)], None, None, None)
+        .unwrap();
+    let second = node.run().unwrap();
+    let second_increment = cache
+        .borrow()
+        .instrument(&instrument_id)
+        .unwrap()
+        .price_increment();
+
+    assert_eq!(first[0].backtest_start, Some(2_500.into()));
+    assert_eq!(first_increment, Price::from("0.05"));
+    assert_eq!(second[0].backtest_start, Some(1_500.into()));
+    assert_eq!(second_increment, Price::from("0.01"));
+}
+
+#[rstest]
+fn test_catalog_reselects_starting_definition_after_failed_startup(
+    instrument_versions: [InstrumentAny; 2],
+    #[values(None, Some(1))] chunk_size: Option<usize>,
+    #[values(false, true)] raise_exception: bool,
+) {
+    let instrument_id = instrument_versions[0].id();
+    let (dir, catalog) = create_instrument_catalog(instrument_versions.into());
+    let path = dir.path().to_str().unwrap();
+    let quote = quote_at(instrument_id, 2_500);
+    let catalog_quote = quote_at(instrument_id, if raise_exception { 3_000 } else { 2_500 });
+
+    catalog
+        .write_to_parquet(&[catalog_quote], None, None, None)
+        .unwrap();
+    let book = catalog_data_config(path, instrument_id, NautilusDataType::OrderBookDelta, None);
+    let config = BacktestRunConfig::builder()
+        .venues(vec![l2_venue_config()])
+        .data(vec![data_config(path, instrument_id), book])
+        .maybe_chunk_size(chunk_size)
+        .raise_exception(raise_exception)
+        .dispose_on_completion(false)
+        .build()
+        .unwrap();
+    let config_id = config.id().to_string();
+    let mut node = BacktestNode::new(vec![config]).unwrap();
+    node.build().unwrap();
+    if raise_exception {
+        node.get_engine_mut(&config_id)
+            .unwrap()
+            .add_data(vec![Data::Quote(quote)], None, true, true)
+            .unwrap();
+    }
+
+    let failed = node.run();
+    let engine = node.get_engine(&config_id).unwrap();
+    let failed_run_id = engine.run_id();
+    let cache = engine.kernel().cache();
+    let provisional_increment = cache
+        .borrow()
+        .instrument(&instrument_id)
+        .unwrap()
+        .price_increment();
+
+    let delta = book_delta(
+        instrument_id,
+        BookAction::Add,
+        OrderSide::Buy,
+        "1000.00",
+        RecordFlag::F_LAST as u8,
+        1,
+        1_500,
+    );
+    catalog
+        .write_to_parquet(&[delta], None, None, None)
+        .unwrap();
+
+    let retry = node.run().unwrap();
+    let retry_increment = cache
+        .borrow()
+        .instrument(&instrument_id)
+        .unwrap()
+        .price_increment();
+
+    assert_eq!(failed_run_id, None);
+    assert_eq!(provisional_increment, Price::from("0.01"));
+    assert_eq!(retry.len(), 1);
+    assert_eq!(retry[0].backtest_start, Some(1_500.into()));
+    assert_eq!(retry[0].iterations, if raise_exception { 3 } else { 2 });
+    assert_eq!(retry_increment, Price::from("0.01"));
+
+    let expected_quotes = if raise_exception {
+        vec![catalog_quote, quote]
+    } else {
+        vec![catalog_quote]
+    };
+
+    assert_eq!(cache.borrow().quotes(&instrument_id), Some(expected_quotes));
+
+    if raise_exception {
+        assert!(failed.unwrap_err().to_string().starts_with(&format!(
+            "No order book data found for instrument '{instrument_id}'",
+        )));
+    } else {
+        assert!(failed.unwrap().is_empty());
+    }
+}
+
+#[rstest]
+fn test_empty_catalog_retry_discards_failed_catalog_batch(
+    crypto_perpetual_ethusdt: CryptoPerpetual,
+) {
+    let instrument = InstrumentAny::CryptoPerpetual(crypto_perpetual_ethusdt);
+    let instrument_id = instrument.id();
+    let (_dir, path) = create_catalog_with_quotes(&instrument, 1, 2_500);
+    let mut catalog = ParquetDataCatalog::builder().uri(&path).build().unwrap();
+    let book = catalog_data_config(&path, instrument_id, NautilusDataType::OrderBookDelta, None);
+    let config = BacktestRunConfig::builder()
+        .venues(vec![l2_venue_config()])
+        .data(vec![data_config(&path, instrument_id), book])
+        .chunk_size(1)
+        .raise_exception(true)
+        .dispose_on_completion(false)
+        .build()
+        .unwrap();
+    let mut node = BacktestNode::new(vec![config]).unwrap();
+
+    let error = node.run().unwrap_err();
+    catalog
+        .delete_data_range(
+            &NautilusDataType::QuoteTick,
+            Some(instrument_id.to_string().as_str()),
+            None,
+            None,
+        )
+        .unwrap();
+    let results = node.run().unwrap();
+
+    assert!(error.to_string().starts_with(&format!(
+        "No order book data found for instrument '{instrument_id}'",
+    )));
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0].backtest_start, None);
+    assert_eq!(results[0].iterations, 0);
+}
+
+#[rstest]
+fn test_catalog_retry_after_later_chunk_fails(crypto_perpetual_ethusdt: CryptoPerpetual) {
+    let first = crypto_perpetual_ethusdt.clone();
+    let mut second = crypto_perpetual_ethusdt;
+    second.id = InstrumentId::from("BTCUSDT-PERP.BINANCE");
+    let (first_id, second_id) = (first.id, second.id);
+    let (dir, catalog) = create_instrument_catalog(vec![
+        InstrumentAny::CryptoPerpetual(first),
+        InstrumentAny::CryptoPerpetual(second),
+    ]);
+    let path = dir.path().to_str().unwrap();
+
+    let [first_book, second_book] = [first_id, second_id].map(|id| {
+        book_delta(
+            id,
+            BookAction::Add,
+            OrderSide::Buy,
+            "1000.00",
+            RecordFlag::F_LAST as u8,
+            1,
+            1_500,
+        )
+    });
+
+    let quote = quote_at(second_id, 2_500);
+    catalog
+        .write_to_parquet(&[first_book], None, None, None)
+        .unwrap();
+    catalog
+        .write_to_parquet(&[quote], None, None, None)
+        .unwrap();
+
+    let book = BacktestDataConfig::builder()
+        .data_type(NautilusDataType::OrderBookDelta)
+        .catalog(DataCatalogConfig::new(path.to_string(), None, None))
+        .instrument_ids(vec![first_id, second_id])
+        .build()
+        .unwrap();
+    let config = BacktestRunConfig::builder()
+        .venues(vec![l2_venue_config()])
+        .data(vec![book, data_config(path, second_id)])
+        .chunk_size(1)
+        .raise_exception(true)
+        .dispose_on_completion(false)
+        .build()
+        .unwrap();
+    let config_id = config.id().to_string();
+    let mut node = BacktestNode::new(vec![config]).unwrap();
+
+    let error = node.run().unwrap_err();
+    assert!(error.to_string().starts_with(&format!(
+        "No order book data found for instrument '{second_id}'",
+    )));
+    let engine = node.get_engine_mut(&config_id).unwrap();
+    assert_eq!(engine.backtest_start(), Some(1_500.into()));
+    engine.reset().unwrap();
+    let cache = engine.kernel().cache();
+    catalog
+        .write_to_parquet(&[second_book], None, None, None)
+        .unwrap();
+
+    let results = node.run().unwrap();
+
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0].iterations, 3);
+    assert_eq!(cache.borrow().quotes(&second_id), Some(vec![quote]));
+}
+
+#[rstest]
+fn test_standalone_instrument_query_keeps_pre_start_definition(
+    instrument_versions: [InstrumentAny; 2],
+) {
+    let instrument_id = instrument_versions[0].id();
+    let (dir, _catalog) = create_instrument_catalog(instrument_versions.into());
+    let data = catalog_data_config(
+        dir.path().to_str().unwrap(),
+        instrument_id,
+        NautilusDataType::Instrument,
+        None,
+    );
+
+    let rows =
+        BacktestNode::load_data_config(&data, Some(1_250.into()), Some(1_500.into())).unwrap();
+
+    let [Data::Instrument(definition)] = rows.as_slice() else {
+        panic!("Expected one instrument definition, received {rows:?}");
+    };
+
+    assert_eq!(definition.id(), instrument_id);
+    assert_eq!(
+        Instrument::ts_init(definition.as_ref()),
+        UnixNanos::from(1_000),
+    );
+    assert_eq!(definition.price_increment(), Price::from("0.01"));
+}
+
+#[rstest]
+fn test_catalog_rejects_conflicting_starting_definitions(
+    crypto_perpetual_ethusdt: CryptoPerpetual,
+) {
+    let instrument_id = crypto_perpetual_ethusdt.id;
+    let mut conflicting = crypto_perpetual_ethusdt.clone();
+    conflicting.price_increment = Price::from("0.05");
+    let (dir, _catalog) = create_instrument_catalog(vec![
+        InstrumentAny::CryptoPerpetual(crypto_perpetual_ethusdt),
+        InstrumentAny::CryptoPerpetual(conflicting),
+    ]);
+
+    let config = BacktestRunConfig::builder()
+        .venues(vec![binance_venue_config()])
+        .data(vec![data_config(
+            dir.path().to_str().unwrap(),
+            instrument_id,
+        )])
+        .raise_exception(true)
+        .build()
+        .unwrap();
+    let mut node = BacktestNode::new(vec![config]).unwrap();
+
+    assert_eq!(
+        node.build().unwrap_err().to_string(),
+        format!("Instrument {instrument_id} is already registered with a different definition"),
     );
 }
 
@@ -1613,8 +2065,17 @@ fn test_node_uses_extended_catalog_factories(
     crypto_perpetual_ethusdt: CryptoPerpetual,
     #[case] chunk_size: Option<usize>,
 ) {
+    let mut updated = crypto_perpetual_ethusdt.clone();
+    updated.ts_init = UnixNanos::from(2_000_000_000);
+    updated.price_increment = Price::from("0.05");
     let instrument = InstrumentAny::CryptoPerpetual(crypto_perpetual_ethusdt);
     let (_temp_dir, catalog_path) = create_catalog_with_quotes(&instrument, 5, 1_000_000_000);
+    ParquetDataCatalog::builder()
+        .uri(&catalog_path)
+        .build()
+        .unwrap()
+        .write_instruments(vec![InstrumentAny::CryptoPerpetual(updated)])
+        .unwrap();
 
     let expected_quotes =
         BacktestNode::load_data_config(&data_config(&catalog_path, instrument.id()), None, None)
@@ -1663,6 +2124,8 @@ fn test_node_uses_extended_catalog_factories(
         .unwrap();
 
     assert!(node.get_engines().is_empty());
+    node.build().unwrap();
+    assert_eq!(*connections.lock().unwrap(), vec!["indexed://quotes"]);
 
     let results = node.run().unwrap();
     let engine = node.get_engine(&run_id).unwrap();
@@ -1785,7 +2248,9 @@ fn test_load_data_config_with_time_bounds(crypto_perpetual_ethusdt: CryptoPerpet
 }
 
 #[rstest]
-fn test_data_config_query_identifiers_simple() {
+#[case::instrument_only(None)]
+#[case::with_bar_types(Some(vec!["BTC/USDT.BINANCE-1-MINUTE-LAST-EXTERNAL".to_string()]))]
+fn test_data_config_query_identifiers_simple(#[case] bar_types: Option<Vec<String>>) {
     let instrument_id = InstrumentId::from("ETH/USDT.BINANCE");
     let config = BacktestDataConfig::builder()
         .data_type(NautilusDataType::QuoteTick)
@@ -1795,15 +2260,19 @@ fn test_data_config_query_identifiers_simple() {
             None,
         ))
         .instrument_id(instrument_id)
+        .maybe_bar_types(bar_types)
         .build()
         .unwrap();
 
     let ids = config.query_identifiers().unwrap();
     assert_eq!(ids, vec!["ETH/USDT.BINANCE"]);
+    assert_eq!(config.get_instrument_ids().unwrap(), [instrument_id]);
 }
 
 #[rstest]
-fn test_data_config_query_identifiers_bar_with_spec() {
+#[case::bar_types_absent(None)]
+#[case::bar_types_empty(Some(vec![]))]
+fn test_data_config_query_identifiers_bar_with_spec(#[case] bar_types: Option<Vec<String>>) {
     let instrument_id = InstrumentId::from("ETH/USDT.BINANCE");
     let bar_spec = BarSpecification::new(1, BarAggregation::Minute, PriceType::Last);
 
@@ -1816,11 +2285,13 @@ fn test_data_config_query_identifiers_bar_with_spec() {
         ))
         .instrument_id(instrument_id)
         .bar_spec(bar_spec)
+        .maybe_bar_types(bar_types)
         .build()
         .unwrap();
 
     let ids = config.query_identifiers().unwrap();
     assert_eq!(ids, vec!["ETH/USDT.BINANCE-1-MINUTE-LAST-EXTERNAL"]);
+    assert_eq!(config.get_instrument_ids().unwrap(), [instrument_id]);
 }
 
 #[rstest]
@@ -1840,9 +2311,110 @@ fn test_data_config_query_identifiers_explicit_bar_types() {
         .unwrap();
 
     let ids = config.query_identifiers().unwrap();
-    assert_eq!(ids.len(), 2);
-    assert!(ids[0].contains("ETH/USDT"));
-    assert!(ids[1].contains("BTC/USDT"));
+    assert_eq!(
+        ids,
+        [
+            "ETH/USDT.BINANCE-1-MINUTE-LAST-EXTERNAL",
+            "BTC/USDT.BINANCE-1-MINUTE-LAST-EXTERNAL",
+        ],
+    );
+    assert_eq!(
+        config.get_instrument_ids().unwrap(),
+        [
+            InstrumentId::from("ETH/USDT.BINANCE"),
+            InstrumentId::from("BTC/USDT.BINANCE"),
+        ],
+    );
+}
+
+#[rstest]
+#[case::conflicting_instrument(Some("BTCUSDT-PERP.BINANCE"), None, true)]
+#[case::unconfigured_venue(Some("BTCUSD.BYBIT"), None, true)]
+#[case::empty_instruments(None, Some(vec![]), true)]
+#[case::bar_spec(Some("ETHUSDT-PERP.BINANCE"), None, false)]
+fn test_backtest_bar_instrument_selection(
+    crypto_perpetual_ethusdt: CryptoPerpetual,
+    #[case] instrument_id: Option<&str>,
+    #[case] instrument_ids: Option<Vec<InstrumentId>>,
+    #[case] explicit: bool,
+) {
+    let selected = crypto_perpetual_ethusdt;
+    let mut other = selected.clone();
+    other.id = InstrumentId::from("BTCUSDT-PERP.BINANCE");
+    let (selected_id, other_id) = (selected.id, other.id);
+    let (dir, catalog) = create_instrument_catalog(vec![
+        InstrumentAny::CryptoPerpetual(selected),
+        InstrumentAny::CryptoPerpetual(other),
+    ]);
+    let spec = BarSpecification::new(1, BarAggregation::Minute, PriceType::Last);
+    let other_spec = BarSpecification::new(5, BarAggregation::Minute, PriceType::Last);
+    let price = Price::from("1000.00");
+    let ts = UnixNanos::from(300_000_000_000);
+
+    let bars = [
+        (selected_id, spec),
+        (other_id, spec),
+        (selected_id, other_spec),
+    ]
+    .map(|(id, spec)| {
+        let bar_type = BarType::new(id, spec, AggregationSource::External);
+
+        Bar::new(
+            bar_type,
+            price,
+            price,
+            price,
+            price,
+            Quantity::from("1.000"),
+            ts,
+            ts,
+        )
+    });
+
+    for bar in &bars {
+        catalog
+            .write_to_parquet(std::slice::from_ref(bar), None, None, None)
+            .unwrap();
+    }
+
+    let bar_types = explicit.then(|| vec![bars[0].bar_type.to_string()]);
+    let data = BacktestDataConfig::builder()
+        .data_type(NautilusDataType::Bar)
+        .catalog(DataCatalogConfig::new(
+            dir.path().to_str().unwrap().to_string(),
+            None,
+            None,
+        ))
+        .maybe_instrument_id(instrument_id.map(InstrumentId::from))
+        .maybe_instrument_ids(instrument_ids)
+        .bar_spec(spec)
+        .maybe_bar_types(bar_types)
+        .build()
+        .unwrap();
+    let config = BacktestRunConfig::builder()
+        .venues(vec![binance_venue_config()])
+        .data(vec![data])
+        .raise_exception(true)
+        .dispose_on_completion(false)
+        .build()
+        .unwrap();
+    let config_id = config.id().to_string();
+    let mut node = BacktestNode::new(vec![config]).unwrap();
+    node.build().unwrap();
+    let cache = node.get_engine(&config_id).unwrap().kernel().cache();
+    let registered_ids: Vec<_> = cache
+        .borrow()
+        .instrument_ids(None)
+        .into_iter()
+        .copied()
+        .collect();
+
+    let results = node.run().unwrap();
+
+    assert_eq!(registered_ids, [selected_id]);
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0].iterations, 1);
+    assert_eq!(cache.borrow().bars(&bars[0].bar_type), Some(vec![bars[0]]));
 }
 
 #[rstest]
@@ -2229,7 +2801,9 @@ fn test_get_instrument_ids_from_composite_bar_types() {
 }
 
 #[rstest]
-fn test_get_instrument_ids_rejects_invalid_bar_types() {
+#[case::bar_types_only(None)]
+#[case::with_instrument(Some(InstrumentId::from("ETH/USDT.BINANCE")))]
+fn test_get_instrument_ids_rejects_invalid_bar_types(#[case] instrument_id: Option<InstrumentId>) {
     let config = BacktestDataConfig::builder()
         .data_type(NautilusDataType::Bar)
         .catalog(DataCatalogConfig::new(
@@ -2237,13 +2811,16 @@ fn test_get_instrument_ids_rejects_invalid_bar_types() {
             None,
             None,
         ))
+        .maybe_instrument_id(instrument_id)
         .bar_types(vec!["not-a-valid-bar-type".to_string()])
         .build()
         .unwrap();
 
-    let result = config.get_instrument_ids();
-    assert!(result.is_err());
-    assert!(result.unwrap_err().to_string().contains("Invalid bar type"));
+    let error = config.get_instrument_ids().unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "Invalid bar type string: 'not-a-valid-bar-type'"
+    );
 }
 
 #[rstest]
@@ -2282,7 +2859,10 @@ fn test_data_config_time_bounds_intersect_with_run_bounds(
 }
 
 #[rstest]
-fn test_empty_catalog_data_handled_gracefully(crypto_perpetual_ethusdt: CryptoPerpetual) {
+fn test_empty_catalog_data_handled_gracefully(
+    crypto_perpetual_ethusdt: CryptoPerpetual,
+    #[values(None, Some(1))] chunk_size: Option<usize>,
+) {
     let instrument = InstrumentAny::CryptoPerpetual(crypto_perpetual_ethusdt);
     let base_ts = 1_000_000_000_u64;
     let (_temp_dir, catalog_path) = create_catalog_with_quotes(&instrument, 5, base_ts);
@@ -2300,6 +2880,7 @@ fn test_empty_catalog_data_handled_gracefully(crypto_perpetual_ethusdt: CryptoPe
     let config = BacktestRunConfig::builder()
         .venues(vec![binance_venue_config()])
         .data(vec![data])
+        .maybe_chunk_size(chunk_size)
         .build()
         .unwrap();
 
@@ -2308,6 +2889,79 @@ fn test_empty_catalog_data_handled_gracefully(crypto_perpetual_ethusdt: CryptoPe
 
     assert_eq!(results.len(), 1);
     assert_eq!(results[0].iterations, 0);
+    assert_eq!(
+        results[0].backtest_start,
+        chunk_size.is_none().then_some(UnixNanos::default()),
+    );
+}
+
+#[rstest]
+#[case::inferred_versioned(None, 2_500, 2_000, "0.05")]
+#[case::bounded_single_definition(Some(2_250), 2_250, 1_000, "0.01")]
+fn test_empty_catalog_replays_preloaded_data(
+    instrument_versions: [InstrumentAny; 2],
+    #[values(None, Some(1))] chunk_size: Option<usize>,
+    #[case] start: Option<u64>,
+    #[case] expected_start: u64,
+    #[case] expected_definition_ts: u64,
+    #[case] expected_increment: &str,
+) {
+    let [first, second] = instrument_versions;
+    let instrument_id = first.id();
+
+    let definitions = if start.is_some() {
+        vec![first]
+    } else {
+        vec![first, second]
+    };
+
+    let (dir, _catalog) = create_instrument_catalog(definitions);
+    let data = catalog_data_config(
+        dir.path().to_str().unwrap(),
+        instrument_id,
+        NautilusDataType::Instrument,
+        Some(2_250.into()),
+    );
+    let config = BacktestRunConfig::builder()
+        .venues(vec![binance_venue_config()])
+        .data(vec![data])
+        .maybe_start(start.map(UnixNanos::from))
+        .end(2_750.into())
+        .maybe_chunk_size(chunk_size)
+        .raise_exception(true)
+        .dispose_on_completion(false)
+        .build()
+        .unwrap();
+    let config_id = config.id().to_string();
+    let mut node = BacktestNode::new(vec![config]).unwrap();
+    node.build().unwrap();
+    let engine = node.get_engine_mut(&config_id).unwrap();
+    let cache = engine.kernel().cache();
+
+    let quote = quote_at(instrument_id, 2_500);
+    engine
+        .add_data(vec![Data::Quote(quote)], None, true, false)
+        .unwrap();
+
+    let results = node.run().unwrap();
+
+    let [result] = results.as_slice() else {
+        panic!("Expected one run result, received {results:?}");
+    };
+
+    let cache = cache.borrow();
+    let definition = cache.instrument(&instrument_id).unwrap();
+    assert_eq!(result.backtest_start, Some(UnixNanos::from(expected_start)));
+    assert_eq!(result.iterations, 1);
+    assert_eq!(cache.quote(&instrument_id), Some(&quote));
+    assert_eq!(
+        Instrument::ts_init(definition),
+        UnixNanos::from(expected_definition_ts)
+    );
+    assert_eq!(
+        definition.price_increment(),
+        Price::from(expected_increment)
+    );
 }
 
 #[rstest]
@@ -2832,6 +3486,91 @@ fn test_run_replays_book_deltas_per_batching_setting(
     assert_eq!(
         book_deltas_callbacks(&received),
         expected_book_deltas_callbacks(&groups)
+    );
+}
+
+#[rstest]
+#[case::inferred_from_book(None, &[(2_500, "0.05")])]
+#[case::definition_before_book(Some(1_250), &[(2_000, "0.05"), (2_500, "0.05")])]
+fn test_catalog_versioned_instruments_with_book_replay(
+    instrument_versions: [InstrumentAny; 2],
+    #[values(None, Some(1))] chunk_size: Option<usize>,
+    #[case] start: Option<u64>,
+    #[case] expected: &[(u64, &str)],
+) {
+    let [instrument, updated] = instrument_versions;
+    let instrument_id = instrument.id();
+
+    let deltas = [
+        book_delta(
+            instrument_id,
+            BookAction::Add,
+            OrderSide::Buy,
+            "1000.00",
+            0,
+            1,
+            1_250,
+        ),
+        book_delta(
+            instrument_id,
+            BookAction::Add,
+            OrderSide::Sell,
+            "1000.10",
+            RecordFlag::F_LAST as u8,
+            2,
+            2_500,
+        ),
+    ];
+
+    let (_temp_dir, catalog_path) = create_catalog_with_deltas(&instrument, &[&deltas]);
+    ParquetDataCatalog::builder()
+        .uri(&catalog_path)
+        .build()
+        .unwrap()
+        .write_instruments(vec![updated])
+        .unwrap();
+    let mut data = vec![catalog_data_config(
+        &catalog_path,
+        instrument_id,
+        NautilusDataType::OrderBookDelta,
+        None,
+    )];
+
+    if start.is_some() {
+        data.push(catalog_data_config(
+            &catalog_path,
+            instrument_id,
+            NautilusDataType::Instrument,
+            None,
+        ));
+    }
+
+    let config = BacktestRunConfig::builder()
+        .venues(vec![l2_venue_config()])
+        .data(data)
+        .maybe_chunk_size(chunk_size)
+        .maybe_start(start.map(UnixNanos::from))
+        .raise_exception(true)
+        .build()
+        .unwrap();
+    let config_id = config.id().to_string();
+    let mut node = BacktestNode::new(vec![config]).unwrap();
+    node.build().unwrap();
+    let engine = node.get_engine_mut(&config_id).unwrap();
+    let observed = observe_price_increments(engine, instrument_id);
+
+    let results = node.run().unwrap();
+
+    assert_eq!(
+        results[0].backtest_start,
+        Some(start.unwrap_or(2_500).into())
+    );
+    assert_eq!(
+        observed.borrow().as_slice(),
+        expected
+            .iter()
+            .map(|&(ts, increment)| (ts, Price::from(increment)))
+            .collect::<Vec<_>>(),
     );
 }
 

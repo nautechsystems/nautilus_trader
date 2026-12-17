@@ -141,8 +141,12 @@ being imported again. The active deletion policy also applies when a restarted w
 identical source whose promotion is already recorded.
 
 Use explicit close and handle its error. Dropping a writer only provides best-effort cleanup and is
-not evidence of successful promotion. If a promotion fails, preserve its staged files and investigate
-the error before retrying. With `promote_on_close=False`, closing can intentionally leave a completed
+not evidence of successful promotion. Python `LiveNode.dispose()` reports streaming writer close
+errors after attempting teardown. If stopping the node or cleaning up Python clients also fails,
+inspect the exception's `__cause__` for the close error.
+
+If a promotion fails, preserve its staged files and investigate the error before retrying promotion.
+With `promote_on_close=False`, closing can intentionally leave a completed
 run staged for later conversion through `ParquetDataCatalog.convert_stream_to_data()`. Pass the
 run's `environment`, such as `Environment.LIVE`, to convert a run outside the default backtest
 folder.

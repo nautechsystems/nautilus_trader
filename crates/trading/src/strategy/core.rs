@@ -43,6 +43,10 @@ use super::{
     config::StrategyConfig,
 };
 
+/// Completes trader shutdown after the indicated strategy has stopped.
+#[doc(hidden)]
+pub type StopDependencies = Rc<dyn Fn(Option<ActorId>) -> anyhow::Result<()>>;
+
 /// The core component of a [`Strategy`](crate::strategy::Strategy), managing data, orders,
 /// and state.
 ///
@@ -68,6 +72,7 @@ pub struct StrategyCore {
     pub(crate) market_exit_attempts: u64,
     pub(crate) market_exit_timer_name: Ustr,
     pub(crate) market_exit_tag: Ustr,
+    stop_dependencies: Option<StopDependencies>,
 }
 
 impl Debug for StrategyCore {
@@ -192,6 +197,7 @@ impl StrategyCore {
             market_exit_attempts: 0,
             market_exit_timer_name,
             market_exit_tag: Ustr::from("MARKET_EXIT"),
+            stop_dependencies: None,
         })
     }
 
@@ -416,11 +422,30 @@ impl StrategyCore {
             .transpose()
     }
 
+    /// Replaces the callback that stops trader dependencies after market exit.
+    ///
+    /// Pass `None` to take the pending callback.
+    #[doc(hidden)]
+    pub fn replace_stop_dependencies(
+        &mut self,
+        dependencies: Option<StopDependencies>,
+    ) -> Option<StopDependencies> {
+        std::mem::replace(&mut self.stop_dependencies, dependencies)
+    }
+
     /// Resets the market exit state.
     pub fn reset_market_exit_state(&mut self) {
         self.is_exiting = false;
         self.pending_stop = false;
+        self.stop_dependencies = None;
         self.market_exit_attempts = 0;
+    }
+
+    /// Returns whether a timer belongs to user code.
+    #[must_use]
+    pub fn is_user_timer(&self, name: Ustr) -> bool {
+        !(self.is_exiting && name == self.market_exit_timer_name
+            || self.gtd_timers.values().any(|timer| *timer == name))
     }
 
     /// Cancels every strategy-managed good-till-date expiry and releases its order ID.

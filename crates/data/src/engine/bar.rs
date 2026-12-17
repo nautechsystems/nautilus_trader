@@ -28,19 +28,19 @@ use nautilus_model::{
 };
 
 use super::{
-    AggregationSource, BAR_AGGREGATOR_PRIORITY, BarAggregation, BarAggregator, BarBarHandler,
-    BarQuoteHandler, BarTradeHandler, DataCommand, DataEngine, DataResponse, Instrument,
-    InstrumentAny, PriceType, Rc, RefCell, RenkoBarAggregator, RequestBarAggregation,
-    RequestCommand, SubscribeQuotes, SubscribeTrades, TickBarAggregator,
-    TickImbalanceBarAggregator, TickRunsBarAggregator, TimeBarAggregator, UnsubscribeBars,
-    UnsubscribeCommand, UnsubscribeQuotes, UnsubscribeTrades, ValueBarAggregator,
-    ValueImbalanceBarAggregator, ValueRunsBarAggregator, VolumeBarAggregator,
+    BAR_AGGREGATOR_PRIORITY, BarAggregation, BarAggregator, BarBarHandler, BarQuoteHandler,
+    BarTradeHandler, DataCommand, DataEngine, DataResponse, Instrument, Price, PriceType, Rc,
+    RefCell, RenkoBarAggregator, RequestBarAggregation, RequestCommand, SubscribeQuotes,
+    SubscribeTrades, TickBarAggregator, TickImbalanceBarAggregator, TickRunsBarAggregator,
+    TimeBarAggregator, UnsubscribeBars, UnsubscribeCommand, UnsubscribeQuotes, UnsubscribeTrades,
+    ValueBarAggregator, ValueImbalanceBarAggregator, ValueRunsBarAggregator, VolumeBarAggregator,
     VolumeImbalanceBarAggregator, VolumeRunsBarAggregator,
     handlers::{Released, WarmupBuffer, WarmupData},
     log_error_on_cache_insert, process_engine_bar, request_bar_aggregation_from_params,
     request_params,
     requests::time_zone_from_params,
     switchboard,
+    synthetic::synthetic_size,
 };
 
 impl DataEngine {
@@ -440,15 +440,17 @@ impl DataEngine {
             .single_bar_type()
             .expect("native engine receives one bar type");
 
-        match bar_type.aggregation_source() {
-            AggregationSource::Internal => self.start_bar_aggregation(cmd)?,
-            AggregationSource::External => {
-                if bar_type.instrument_id().is_synthetic() {
-                    anyhow::bail!(
-                        "Cannot subscribe for externally aggregated synthetic instrument bar data"
-                    );
-                }
-            }
+        if bar_type.instrument_id().is_synthetic()
+            && (bar_type.is_externally_aggregated()
+                || bar_type.composite().is_externally_aggregated())
+        {
+            anyhow::bail!(
+                "Cannot subscribe for externally aggregated synthetic instrument bar data"
+            );
+        }
+
+        if bar_type.is_internally_aggregated() {
+            self.start_bar_aggregation(cmd)?;
         }
 
         Ok(())
@@ -557,8 +559,10 @@ impl DataEngine {
 
     fn create_bar_aggregator(
         &self,
-        instrument: &InstrumentAny,
         bar_type: BarType,
+        price_precision: u8,
+        size_precision: u8,
+        price_increment: Price,
         skip_first_non_full_bar: Option<bool>,
         time_zone: TimeZone,
     ) -> Box<dyn BarAggregator> {
@@ -571,10 +575,6 @@ impl DataEngine {
 
         let clock = Rc::clone(&self.clock);
         let config = self.config.clone();
-
-        let price_precision = instrument.price_precision();
-        let size_precision = instrument.size_precision();
-
         if bar_type.spec().is_time_aggregated() {
             let time_bars_origin_offset = config
                 .time_bars_origin_offset
@@ -655,7 +655,7 @@ impl DataEngine {
                     bar_type,
                     price_precision,
                     size_precision,
-                    instrument.price_increment(),
+                    price_increment,
                     handler,
                 )) as Box<dyn BarAggregator>,
                 other => unreachable!(
@@ -692,21 +692,35 @@ impl DataEngine {
             return Ok(());
         }
 
-        let instrument = {
+        let id = bar_type.instrument_id();
+
+        let (price_precision, size_precision, price_increment) = {
             let cache = self.cache.borrow();
-            cache
-                .instrument(&bar_type.instrument_id())
-                .ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "Cannot start bar aggregation: no instrument found for {}",
-                        bar_type.instrument_id(),
-                    )
-                })?
-                .clone()
+            if let Some(instrument) = cache.instrument(&id) {
+                (
+                    instrument.price_precision(),
+                    instrument.size_precision(),
+                    instrument.price_increment(),
+                )
+            } else if let Some(synthetic) = cache.synthetic(&id) {
+                (
+                    synthetic.price_precision,
+                    synthetic_size().precision,
+                    synthetic.price_increment,
+                )
+            } else {
+                anyhow::bail!("Cannot start bar aggregation: no instrument found for {id}");
+            }
         };
 
-        let aggregator =
-            self.create_bar_aggregator(&instrument, bar_type, skip_first_non_full_bar, time_zone);
+        let aggregator = self.create_bar_aggregator(
+            bar_type,
+            price_precision,
+            size_precision,
+            price_increment,
+            skip_first_non_full_bar,
+            time_zone,
+        );
         debug_assert_eq!(
             aggregator.bar_type(),
             key.0,
@@ -741,10 +755,12 @@ impl DataEngine {
             .is_some_and(|aggregator| aggregator.borrow().is_running())
             && self.bar_aggregator_handlers.contains_key(&key)
         {
-            if let Some(source_command) = self
-                .subscriptions_bar_aggregation
-                .get(&bar_type.standard())
-                .and_then(|subscription| subscription.source.clone())
+            // The aggregator owns one synthetic feed until its last subscriber leaves.
+            if !bar_type.instrument_id().is_synthetic()
+                && let Some(source_command) = self
+                    .subscriptions_bar_aggregation
+                    .get(&bar_type.standard())
+                    .and_then(|subscription| subscription.source.clone())
             {
                 self.execute(DataCommand::Subscribe(source_command));
             }

@@ -3978,6 +3978,133 @@ mod tests {
     }
 
     #[rstest]
+    #[case::instrument(false, "instrument request")]
+    #[case::instruments(true, "instruments request")]
+    #[tokio::test]
+    async fn instrument_requests_fail_when_cancellation_prevents_tick_recovery(
+        #[case] bulk: bool,
+        #[case] description: &str,
+    ) {
+        let (mut client, mut rx) =
+            gamma_recovery_client(&[0.01, 0.001, 0.001], Router::new()).await;
+        let coarse = Price::from("0.01");
+        assert_eq!(request_fixture_tick(&client, &mut rx).await, coarse);
+        assert_eq!(request_fixture_tick(&client, &mut rx).await, coarse);
+        client
+            .clock
+            .increment_time(DurationNanos::from_secs(601))
+            .unwrap();
+
+        client.cancellation_token.cancel();
+        let instrument_id = fixture_yes_instrument_id();
+
+        let request_id = if bulk {
+            let request_id = UUID4::new();
+            client
+                .request_instruments(RequestInstruments::new(
+                    None,
+                    None,
+                    Some(client.client_id),
+                    None,
+                    request_id,
+                    UnixNanos::default(),
+                    None,
+                ))
+                .unwrap();
+            request_id
+        } else {
+            request_fixture_instrument(&client, instrument_id)
+        };
+
+        let event = tokio::time::timeout(StdDuration::from_secs(3), rx.recv())
+            .await
+            .expect("instrument request must complete")
+            .expect("data channel must remain open");
+
+        let DataEvent::RequestFailed(failure) = event else {
+            panic!("expected failed instrument request, was {event:?}");
+        };
+
+        client.disconnect().await.unwrap();
+
+        assert_eq!(failure.request_id, request_id);
+        assert_eq!(
+            failure.reason,
+            format!("Polymarket {description} cancelled")
+        );
+        assert!(failure.response.is_none());
+        assert_eq!(
+            client.instruments.load()[&instrument_id].price_increment(),
+            coarse
+        );
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn instrument_request_fails_when_tick_recovery_is_cancelled() {
+        let (started_tx, mut started_rx) = tokio::sync::mpsc::unbounded_channel();
+        let release = Arc::new(tokio::sync::Notify::new());
+
+        let router = Router::new().route(
+            "/book",
+            get({
+                let release = release.clone();
+                move |RawQuery(query): RawQuery| {
+                    started_tx.send(query_param(query, "token_id")).unwrap();
+                    let release = release.clone();
+                    async move {
+                        release.notified().await;
+                        Json(serde_json::json!({"tick_size": "0.001", "timestamp": RECOVERY_BOOK_TIMESTAMP}))
+                    }
+                }
+            }),
+        );
+
+        let (mut client, mut rx) = gamma_recovery_client(&[0.01, 0.001, 0.001], router).await;
+        let coarse = Price::from("0.01");
+        assert_eq!(request_fixture_tick(&client, &mut rx).await, coarse);
+        assert_eq!(request_fixture_tick(&client, &mut rx).await, coarse);
+        client
+            .clock
+            .increment_time(DurationNanos::from_secs(601))
+            .unwrap();
+
+        let instrument_id = fixture_yes_instrument_id();
+        let request_id = request_fixture_instrument(&client, instrument_id);
+        let token = tokio::time::timeout(StdDuration::from_secs(3), started_rx.recv())
+            .await
+            .expect("tick lookup must start");
+        assert_eq!(token.flatten().as_deref(), Some(TEST_TOKEN_ID_YES));
+
+        // Isolate cancellation within recovery from the outer request task's cancellation
+        client.cancellation_token.cancel();
+        release.notify_one();
+
+        let events = collect_events_until(&mut rx, StdDuration::from_secs(3), |events| {
+            events
+                .iter()
+                .any(|event| matches!(event, DataEvent::RequestFailed(_) | DataEvent::Response(_)))
+        })
+        .await;
+
+        client.disconnect().await.unwrap();
+
+        let Some(DataEvent::RequestFailed(failure)) = events.last() else {
+            panic!("expected failed instrument request");
+        };
+
+        assert_eq!(failure.request_id, request_id);
+        assert_eq!(failure.reason, "Polymarket instrument request cancelled");
+        assert!(failure.response.is_none());
+        assert_eq!(
+            client.instruments.load()[&instrument_id].price_increment(),
+            coarse
+        );
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[rstest]
     #[case::active_book(true)]
     #[case::late_book(false)]
     #[tokio::test]
@@ -4789,6 +4916,49 @@ mod tests {
             assert_eq!(instrument.price_increment(), Price::from("0.005"));
             assert_eq!(instrument.price_increment().precision, 4);
         }
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn instrument_request_completes_when_live_tick_is_invalid() {
+        let market = gamma_market_recheck_fixture_value();
+
+        let state = ScriptedAutoLoadServerState::new(
+            vec![ScriptedAutoLoadReply::ok(serde_json::json!([market]))],
+            vec![],
+        );
+
+        let addr = start_scripted_auto_load_test_server(state).await;
+        let (mut client, mut data_rx) = create_test_client(addr);
+        client.instrument_update_state.lock().record_live_tick(
+            Ustr::from(TEST_TOKEN_ID_YES),
+            "-0.01".parse().expect("tick size"),
+            UnixNanos::from(1_700_000_001_000_000_000),
+        );
+
+        let instrument_id = fixture_yes_instrument_id();
+        let request_id = request_fixture_instrument(&client, instrument_id);
+        let event = tokio::time::timeout(StdDuration::from_secs(3), data_rx.recv())
+            .await
+            .expect("instrument request must complete")
+            .expect("data channel must remain open");
+
+        let DataEvent::RequestFailed(failure) = event else {
+            panic!("expected request failure, was {event:?}");
+        };
+
+        client.disconnect().await.unwrap();
+
+        assert_eq!(failure.request_id, request_id);
+        assert_eq!(
+            failure.reason,
+            format!(
+                "failed to apply live tick to instrument {instrument_id}: Tick size -0.01 must be positive"
+            )
+        );
+        assert!(failure.response.is_none());
+        assert!(!client.instruments.load().contains_key(&instrument_id));
+        assert!(data_rx.try_recv().is_err());
     }
 
     #[rstest]
@@ -7653,6 +7823,72 @@ mod tests {
 
         let closes = count_instrument_close_events(&events);
         assert_eq!(closes, 4);
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn request_data_fails_when_shutdown_interrupts_resolution_application() {
+        let condition_id = "0xCOND-REQ";
+        let market = make_gamma_market_value_with_outcome_prices(
+            condition_id,
+            "[\"301\",\"302\"]",
+            Some("[\"1\",\"0\"]"),
+            Some(true),
+            Some(false),
+        );
+
+        let state = TestServerState::default();
+        *state.gamma_response.lock().await = Some(serde_json::json!([market]));
+        let addr = start_mock_server(state).await;
+        let (mut client, mut data_rx) = create_test_client(addr);
+        let apply_mutex = client.resolve_watch_apply_mutex.clone();
+        let (locked_tx, locked_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+
+        let lock_task = tokio::task::spawn_blocking(move || {
+            let _guard = apply_mutex.lock();
+            locked_tx.send(()).unwrap();
+            let _ = release_rx.blocking_recv();
+        });
+
+        locked_rx.await.unwrap();
+        let params = Params::new([("condition_id".to_string(), condition_id.into())].into());
+        let data_type = DataType::new(RESOLVE_REQUEST_TYPE_NAME, None, None);
+        let request_id = UUID4::new();
+
+        let request = RequestCustomData::new(
+            client.client_id,
+            data_type,
+            None,
+            None,
+            None,
+            request_id,
+            UnixNanos::default(),
+            Some(params),
+        );
+
+        client.request_data(request).unwrap();
+        wait_until_async(
+            || async { client.pending_resolutions.contains_key(condition_id) },
+            StdDuration::from_secs(3),
+        )
+        .await;
+
+        client.stop().unwrap();
+        release_tx.send(()).unwrap();
+        lock_task.await.unwrap();
+        client.disconnect().await.unwrap();
+
+        let event = data_rx.try_recv().unwrap();
+
+        let DataEvent::RequestFailed(failure) = event else {
+            panic!("expected failed resolve request after shutdown, was {event:?}");
+        };
+
+        assert_eq!(failure.request_id, request_id);
+        assert_eq!(failure.reason, "Polymarket resolve request cancelled");
+        assert!(failure.response.is_none());
+        assert!(data_rx.try_recv().is_err());
     }
 
     #[rstest]

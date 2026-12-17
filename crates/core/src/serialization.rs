@@ -222,11 +222,11 @@ fn json_token_text(raw: &RawValue) -> serde_json::Result<Cow<'_, str>> {
 }
 
 fn parse_decimal_str<E: Error>(value: &str) -> Result<Decimal, E> {
-    let parsed = if value.contains('e') || value.contains('E') {
+    let parsed = if value.bytes().rev().any(|b| matches!(b, b'e' | b'E')) {
         if value.len() <= Decimal::MAX_SCALE as usize {
             Decimal::from_scientific(value)
         } else {
-            decimal::parse(value).or_else(|_| Decimal::from_scientific(value))
+            decimal::parse(value)
         }
     } else {
         Decimal::from_str(value)
@@ -238,20 +238,8 @@ fn parse_decimal_str<E: Error>(value: &str) -> Result<Decimal, E> {
     }
 }
 
-// Fractional digits beyond Decimal's maximum scale are sub-representable; round to the highest
-// scale that fits (venues quoting 18-decimal on-chain units emit such values)
+// Apply the exponent before parsing so Decimal rounds only once, at the final scale
 fn decimal_str_rounded(value: &str) -> Option<Decimal> {
-    for scale in (0..=Decimal::MAX_SCALE as usize).rev() {
-        let clamped = decimal_string_clamped_to_scale(value, scale)?;
-        if let Ok(decimal) = Decimal::from_str(&clamped) {
-            return Some(decimal);
-        }
-    }
-
-    None
-}
-
-fn decimal_string_clamped_to_scale(value: &str, max_scale: usize) -> Option<String> {
     let (coefficient, exponent) = match value.find(['e', 'E']) {
         Some(index) => {
             let exponent = value[index + 1..].parse::<i32>().ok()?;
@@ -266,13 +254,12 @@ fn decimal_string_clamped_to_scale(value: &str, max_scale: usize) -> Option<Stri
         _ => ("", coefficient),
     };
 
-    let (integer, fractional) = decimal_components(unsigned)?;
-    let digits = format!("{integer}{fractional}");
-    if decimal_digits_are_zero(&digits, "") {
-        return Some("0".to_string());
+    let (mut digits, point) = decimal_digits(unsigned)?;
+    if digits.bytes().all(|digit| digit == b'0') {
+        return Some(Decimal::ZERO);
     }
 
-    let point = i32::try_from(integer.len()).ok()?.checked_add(exponent)?;
+    let point = i32::try_from(point).ok()?.checked_add(exponent)?;
 
     // Decimal can hold at most 29 significant integer digits, and
     // `Decimal::from_str` below still rejects values above Decimal::MAX.
@@ -282,57 +269,47 @@ fn decimal_string_clamped_to_scale(value: &str, max_scale: usize) -> Option<Stri
         return None;
     }
 
-    let (integer, fractional) = if point <= 0 {
-        // Digits past the rounding position are leading zeros, so the cap
-        // cannot change the result; bounds allocation for absurd exponents.
+    let expanded = if point <= 0 {
+        // Zeros beyond the rounding digit cannot affect the result
         let zero_count = usize::try_from(point.checked_neg()?)
             .ok()?
-            .min(max_scale + 1);
-
-        (
-            "0".to_string(),
-            format!("{}{digits}", "0".repeat(zero_count)),
-        )
+            .min(Decimal::MAX_SCALE as usize + 1);
+        format!("{sign}0.{}{digits}", "0".repeat(zero_count))
     } else {
         let point = usize::try_from(point).ok()?;
         if point >= digits.len() {
-            (
-                format!("{}{}", digits, "0".repeat(point - digits.len())),
-                String::new(),
-            )
+            digits.extend(std::iter::repeat_n('0', point - digits.len()));
         } else {
-            (digits[..point].to_string(), digits[point..].to_string())
+            digits.insert(point, '.');
         }
+
+        digits.insert_str(0, sign);
+        digits
     };
 
-    let (integer, fractional) = round_decimal_components(integer, fractional, max_scale);
-    let sign = if sign == "-" && decimal_digits_are_zero(&integer, &fractional) {
-        ""
-    } else {
-        sign
-    };
-
-    if fractional.is_empty() {
-        Some(format!("{sign}{integer}"))
-    } else {
-        Some(format!("{sign}{integer}.{fractional}"))
-    }
+    Decimal::from_str(&expanded).ok()
 }
 
-fn decimal_components(value: &str) -> Option<(&str, &str)> {
-    let mut split = value.split('.');
-    let integer = split.next()?;
-    let fractional = split.next().unwrap_or("");
+// Returns the digits and the decimal point position before applying the exponent
+fn decimal_digits(value: &str) -> Option<(String, usize)> {
+    let mut digits = String::with_capacity(value.len());
+    let mut point = None;
 
-    if split.next().is_some()
-        || (integer.is_empty() && fractional.is_empty())
-        || !integer.chars().all(|c| c.is_ascii_digit())
-        || !fractional.chars().all(|c| c.is_ascii_digit())
-    {
+    for byte in value.bytes() {
+        match byte {
+            b'0'..=b'9' => digits.push(char::from(byte)),
+            b'.' if point.is_none() => point = Some(digits.len()),
+            b'_' if !digits.is_empty() => {}
+            _ => return None,
+        }
+    }
+
+    if digits.is_empty() {
         return None;
     }
 
-    Some((integer, fractional))
+    let point = point.unwrap_or(digits.len());
+    Some((digits, point))
 }
 
 fn decimal_integer_digits_exceed_max(digits: &str, point: i32) -> bool {
@@ -351,58 +328,6 @@ fn decimal_integer_digits_exceed_max(digits: &str, point: i32) -> bool {
     };
 
     point.saturating_sub(first_non_zero) > DECIMAL_MAX_INTEGER_DIGITS
-}
-
-fn round_decimal_components(
-    mut integer: String,
-    fractional: String,
-    max_scale: usize,
-) -> (String, String) {
-    if fractional.len() <= max_scale {
-        return (integer, fractional);
-    }
-
-    let mut rounded = fractional.as_bytes()[..max_scale].to_vec();
-    if fractional.as_bytes()[max_scale] >= b'5' {
-        increment_decimal_digits(&mut integer, &mut rounded);
-    }
-
-    (
-        integer,
-        String::from_utf8(rounded).expect("decimal digits are ASCII"),
-    )
-}
-
-fn increment_decimal_digits(integer: &mut String, fractional: &mut [u8]) {
-    for digit in fractional.iter_mut().rev() {
-        if *digit < b'9' {
-            *digit += 1;
-            return;
-        }
-
-        *digit = b'0';
-    }
-
-    let mut integer_digits = integer.as_bytes().to_vec();
-    for digit in integer_digits.iter_mut().rev() {
-        if *digit < b'9' {
-            *digit += 1;
-            *integer = String::from_utf8(integer_digits).expect("decimal digits are ASCII");
-            return;
-        }
-
-        *digit = b'0';
-    }
-
-    integer_digits.insert(0, b'1');
-    *integer = String::from_utf8(integer_digits).expect("decimal digits are ASCII");
-}
-
-fn decimal_digits_are_zero(integer: &str, fractional: &str) -> bool {
-    integer
-        .bytes()
-        .chain(fractional.bytes())
-        .all(|digit| digit == b'0')
 }
 
 /// Represents types which are serializable for JSON specifications.
@@ -1881,6 +1806,33 @@ mod tests {
         };
 
         assert_eq!(actual, Some(expected));
+    }
+
+    #[rstest]
+    #[case("0.000000000000000000000000000049000000000000000000000000001e28", dec!(0.49))]
+    #[case("0.123456789012345678901234567849e28", dec!(1234567890123456789012345678.5))]
+    #[case("800000000000000000000000000049e-29", dec!(8))]
+    #[case("-800000000000000000000000000049e-29", dec!(-8))]
+    #[case("1_0.0000000000000000000000000005e1", dec!(100.00000000000000000000000001))]
+    #[case("1_0e-29", dec!(0.0000000000000000000000000001))]
+    #[case("1_0e-30", Decimal::ZERO)]
+    fn test_deserialize_decimal_rounds_once_after_exponent(
+        #[case] value: &str,
+        #[case] expected: Decimal,
+    ) {
+        let json = format!(r#"{{"value":"{value}","optional_value":"{value}"}}"#);
+        let flexible: TestFlexibleDecimal = serde_json::from_str(&json).unwrap();
+        let token: TestDecimalToken = serde_json::from_str(&json).unwrap();
+        let borrowed: TestDecimalTokenBorrowed = serde_json::from_str(&json).unwrap();
+
+        for (required, optional) in [
+            (flexible.value, flexible.optional_value),
+            (token.value, token.optional_value),
+            (borrowed.value, borrowed.optional_value),
+        ] {
+            assert_eq!(required, expected);
+            assert_eq!(optional, Some(expected));
+        }
     }
 
     #[rstest]

@@ -80,6 +80,17 @@ impl Controller {
     ///
     /// Returns an error if the requested lifecycle operation fails.
     pub fn execute(&mut self, command: ControllerCommand) -> anyhow::Result<()> {
+        // Nested lifecycle commands can share an outer read borrow
+        let busy = match &command {
+            ControllerCommand::StartActor(_)
+            | ControllerCommand::StopActor(_)
+            | ControllerCommand::StartStrategy(_)
+            | ControllerCommand::ExitMarket(_) => self.trader.try_borrow().is_err(),
+            _ => self.trader.try_borrow_mut().is_err(),
+        };
+
+        anyhow::ensure!(!busy, "Trader is busy");
+
         match command {
             ControllerCommand::CreateActor(command) => self
                 .create_actor_from_config(&command.actor_config, command.start)
@@ -1410,6 +1421,7 @@ class FailingStrategy(CommandStrategy):
     #[rstest]
     fn test_controller_exit_market_allows_reentrant_controller_commands(
         #[values(false, true)] queued: bool,
+        #[values(false, true)] shutdown: bool,
     ) {
         let (trader, controller_id) = create_running_controller();
         let controller_actor_id = controller_id.inner();
@@ -1434,6 +1446,7 @@ class FailingStrategy(CommandStrategy):
                     ReentrantExitStrategy::new(
                         StrategyConfig {
                             strategy_id: Some(StrategyId::from("ReentrantStrategy-001")),
+                            manage_stop: shutdown,
                             order_id_tag: Some("001".to_string()),
                             ..Default::default()
                         },
@@ -1446,7 +1459,14 @@ class FailingStrategy(CommandStrategy):
 
         Controller::send(&start_strategy_command(strategy_id)).unwrap();
         let queued_delivery = queued.then(QueuedCallbackScope::enter);
-        let sent = Controller::send(&ControllerCommand::ExitMarket(strategy_id));
+
+        let sent = if shutdown {
+            Trader::begin_shutdown(&trader)
+        } else {
+            let _outer = trader.borrow();
+            Controller::send(&ControllerCommand::ExitMarket(strategy_id))
+        };
+
         drop(queued_delivery);
         sent.unwrap();
 
@@ -1459,6 +1479,12 @@ class FailingStrategy(CommandStrategy):
                 .unwrap()
                 .is_exiting()
         );
+
+        if shutdown {
+            Trader::finish_shutdown(&trader, false).unwrap();
+            trader.borrow_mut().dispose_components().unwrap();
+            return;
+        }
 
         Controller::send(&stop_strategy_command(strategy_id)).unwrap();
         Controller::send(&remove_strategy_command(strategy_id)).unwrap();

@@ -1117,13 +1117,11 @@ impl BacktestDataConfig {
     /// - For other types: use `instrument_id` or `instrument_ids`
     #[must_use]
     pub fn query_identifiers(&self) -> Option<Vec<String>> {
-        if self.data_type == NautilusDataType::Bar {
-            if let Some(bar_types) = &self.bar_types
-                && !bar_types.is_empty()
-            {
-                return Some(bar_types.clone());
-            }
+        if let Some(bar_types) = self.explicit_bar_types() {
+            return Some(bar_types.to_vec());
+        }
 
+        if self.data_type == NautilusDataType::Bar {
             // Construct from instrument_id + bar_spec
             if let Some(bar_spec) = &self.bar_spec {
                 if let Some(id) = self.instrument_id {
@@ -1158,34 +1156,42 @@ impl BacktestDataConfig {
         None
     }
 
-    /// Returns all instrument IDs referenced by this config.
+    /// Returns the instrument IDs selected by this config.
     ///
-    /// For `bar_types`, extracts the instrument ID from each bar type string.
+    /// For bar data, a nonempty `bar_types` list takes precedence over instrument selectors.
+    /// Each selected bar type contributes its instrument ID.
     ///
     /// # Errors
     ///
-    /// Returns an error if any bar type string cannot be parsed.
+    /// Returns an error if a selected bar type string cannot be parsed.
     pub fn get_instrument_ids(&self) -> anyhow::Result<Vec<InstrumentId>> {
-        if let Some(id) = self.instrument_id {
-            return Ok(vec![id]);
-        }
+        let bar_types = if let Some(bar_types) = self.explicit_bar_types() {
+            bar_types
+        } else {
+            if let Some(id) = self.instrument_id {
+                return Ok(vec![id]);
+            }
 
-        if let Some(ids) = &self.instrument_ids {
-            return Ok(ids.clone());
-        }
+            if let Some(ids) = &self.instrument_ids {
+                return Ok(ids.clone());
+            }
 
-        if let Some(bar_types) = &self.bar_types {
-            let ids = bar_types
-                .iter()
-                .map(|bt| {
-                    bt.parse::<BarType>()
-                        .map(|b| b.instrument_id())
-                        .map_err(|_| anyhow::anyhow!("Invalid bar type string: '{bt}'"))
-                })
-                .collect::<anyhow::Result<Vec<_>>>()?;
-            return Ok(ids);
-        }
-        Ok(Vec::new())
+            self.bar_types().unwrap_or_default()
+        };
+
+        bar_types
+            .iter()
+            .map(|bt| {
+                bt.parse::<BarType>()
+                    .map(|b| b.instrument_id())
+                    .map_err(|_| anyhow::anyhow!("Invalid bar type string: '{bt}'"))
+            })
+            .collect()
+    }
+
+    fn explicit_bar_types(&self) -> Option<&[String]> {
+        self.bar_types()
+            .filter(|bar_types| self.data_type == NautilusDataType::Bar && !bar_types.is_empty())
     }
 }
 

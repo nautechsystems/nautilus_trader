@@ -25,6 +25,7 @@ pub(crate) mod stubs;
 pub use core::{StrategyCore, StrategyNative};
 use std::{
     cell::RefCell,
+    fmt::Display,
     marker::PhantomData,
     panic::{AssertUnwindSafe, catch_unwind},
     rc::Rc,
@@ -39,7 +40,7 @@ use nautilus_common::{
         Actor, DataActor,
         registry::{ActorAccessError, ActorEntry},
     },
-    component::Component,
+    component::{Component, with_component_borrow},
     enums::ComponentState,
     logging::{CMD, EVT, RECV, SEND},
     messages::execution::{
@@ -1680,7 +1681,7 @@ pub trait Strategy: DataActor {
         Self: StrategyNative + Component,
     {
         let actor_id = StrategyNative::strategy_core(self).actor_id();
-        let should_stop = begin_market_exit_finalize(self);
+        let stop = begin_market_exit_finalize(self);
 
         let hook_result = catch_unwind(AssertUnwindSafe(|| {
             self.post_market_exit();
@@ -1690,11 +1691,12 @@ pub trait Strategy: DataActor {
             log::error!("{actor_id} Error in post_market_exit: {e:?}");
         }
 
-        if should_stop {
+        if let Some(stop) = stop {
             log_market_exit_stop(actor_id);
-            if let Err(e) = Component::stop(self) {
-                report_market_exit_stop_failure(actor_id, &e);
-            }
+
+            // An exit finalized from on_market_exit already holds the registry borrow
+            let result = with_component_borrow(actor_id.inner(), |_| Component::stop(self));
+            stop.finish(actor_id, result);
         }
 
         let core = StrategyNative::strategy_core_mut(self);
@@ -1724,9 +1726,7 @@ pub trait Strategy: DataActor {
             core.clock_mut().cancel_timer(timer_name.as_str());
         }
 
-        core.is_exiting = false;
-        core.pending_stop = false;
-        core.market_exit_attempts = 0;
+        core.reset_market_exit_state();
     }
 
     /// Stops the strategy with optional managed stop behavior.
@@ -1768,7 +1768,16 @@ pub trait Strategy: DataActor {
     where
         Self: StrategyNative + Actor + Sized,
     {
-        entry.step(|strategy| Strategy::stop(strategy))
+        entry.step(|strategy| {
+            let id = StrategyNative::strategy_core(strategy).actor_id().inner();
+            with_component_borrow(id, |acquired| {
+                if !acquired {
+                    return Err(ActorAccessError::Busy);
+                }
+
+                Ok(Strategy::stop(strategy))
+            })
+        })?
     }
 
     /// Denies an order by generating an `OrderDenied` event.
@@ -2471,13 +2480,31 @@ pub(crate) fn complete_stop<T: Strategy + StrategyNative + ?Sized>(
     false
 }
 
-// Returns whether a stop is pending; the caller runs `post_market_exit`, then that stop
+pub(crate) struct MarketExitStop(Option<core::StopDependencies>);
+
+impl MarketExitStop {
+    pub(crate) fn finish(self, actor_id: ActorId, result: anyhow::Result<()>) {
+        if let Err(e) = result {
+            report_market_exit_stop_failure(actor_id, &e);
+        }
+
+        if let Some(stop) = self.0
+            && let Err(e) = stop(Some(actor_id))
+        {
+            report_market_exit_stop_failure(actor_id, &e);
+        }
+    }
+}
+
 pub(crate) fn begin_market_exit_finalize<T: Strategy + StrategyNative + ?Sized>(
     strategy: &mut T,
-) -> bool {
-    let should_stop = StrategyNative::strategy_core(strategy).pending_stop;
+) -> Option<MarketExitStop> {
+    let core = StrategyNative::strategy_core_mut(strategy);
+    let stop = core
+        .pending_stop
+        .then(|| MarketExitStop(core.replace_stop_dependencies(None)));
     strategy.cancel_market_exit();
-    should_stop
+    stop
 }
 
 pub(crate) fn log_market_exit_stop(actor_id: ActorId) {
@@ -2486,13 +2513,9 @@ pub(crate) fn log_market_exit_stop(actor_id: ActorId) {
 
 pub(crate) fn report_market_exit_stop_failure(actor_id: ActorId, e: &anyhow::Error) {
     log::error!("{actor_id} Failed to stop: {e}");
-    MARKET_EXIT_STOP_ERRORS.with_borrow_mut(|errors| {
-        if let Some(errors) = errors {
-            errors.push(format!(
-                "{actor_id} Failed to stop after market exit: {e:#}"
-            ));
-        }
-    });
+    MarketExitStopErrors::record(format_args!(
+        "{actor_id} Failed to stop after market exit: {e:#}"
+    ));
 }
 
 thread_local! {
@@ -2515,6 +2538,15 @@ impl MarketExitStopErrors {
             previous: MARKET_EXIT_STOP_ERRORS.replace(Some(Vec::new())),
             owning_thread: PhantomData,
         }
+    }
+
+    /// Records a deferred stop failure for the active shutdown, if any.
+    pub fn record(error: impl Display) {
+        MARKET_EXIT_STOP_ERRORS.with_borrow_mut(|errors| {
+            if let Some(errors) = errors {
+                errors.push(format!("{error:#}"));
+            }
+        });
     }
 
     /// Returns whether a deferred stop has failed in this scope.

@@ -46,6 +46,7 @@ use nautilus_model::{
     reports::{ExecutionMassStatus, FillReport, OrderStatusReport},
     types::{AccountBalance, Currency, Money, Price, Quantity},
 };
+use nautilus_polymarket::signing::eip712::order_hash;
 use rstest::rstest;
 use rust_decimal::Decimal;
 use serde_json::{Value, json};
@@ -818,6 +819,69 @@ async fn external_fill_is_parsed_by_mass_status_reconciliation() {
     assert_eq!(report.avg_px, None);
     assert_eq!(report.ts_event, UnixNanos::from(1_704_067_200_000_000_000));
     assert_eq!(report.venue_position_id, None);
+}
+
+#[rstest]
+#[tokio::test]
+async fn post_only_mode_refusal_recovers_buffered_fill() {
+    let mut h = harness::Harness::build().await;
+    h.mock_state.order_request_gate.enable();
+    *h.mock_state.order_response_status.lock().await = StatusCode::SERVICE_UNAVAILABLE;
+    *h.mock_state.order_response.lock().await = Some(json!({
+        "error": "post-only mode: only post-only orders and cancels are allowed",
+        "code": "post_only_mode",
+    }));
+
+    let order = OrderTestBuilder::new(OrderType::Limit)
+        .trader_id(TraderId::from(harness::TRADER_ID))
+        .strategy_id(StrategyId::from(harness::STRATEGY_ID))
+        .instrument_id(h.instrument_id())
+        .client_order_id(ClientOrderId::from("O-IOC-BUFFERED-FILL"))
+        .side(OrderSide::Buy)
+        .price(Price::from("0.5000"))
+        .quantity(Quantity::from("100.0000"))
+        .time_in_force(TimeInForce::Ioc)
+        .build();
+    h.submit_via_risk(&order);
+    wait_until_async(
+        || async { h.mock_state.order_request_gate.started() == 1 },
+        DEADLINE,
+    )
+    .await;
+
+    let body = h.mock_state.last_body.lock().await.clone().unwrap();
+    let signed_order = serde_json::from_value(body["order"].clone()).unwrap();
+    let expected_id = format!("{:#x}", order_hash(&signed_order, false).unwrap());
+    let mut trade = user_trade("ws_user_trade_full.json", "CONFIRMED");
+    trade["taker_order_id"] = json!(expected_id);
+    h.mock_state.send_user(trade).await;
+    wait_for_unresolved_mass_status(&h).await.unwrap();
+
+    h.mock_state.order_request_gate.release();
+    assert!(
+        h.pump_until(DEADLINE, |cache| order_reached(
+            cache,
+            &order,
+            OrderStatus::Filled
+        ))
+        .await
+    );
+
+    let cached = cached_order(&h, &order);
+    assert_eq!(
+        cached.venue_order_id(),
+        Some(VenueOrderId::from(expected_id.as_str()))
+    );
+    assert_eq!(cached.filled_qty(), order.quantity());
+    assert_eq!(
+        event_count(&cached, |e| matches!(e, OrderEventAny::Filled(_))),
+        1
+    );
+    assert_eq!(
+        event_count(&cached, |e| matches!(e, OrderEventAny::Rejected(_))),
+        0
+    );
+    assert_eq!(*h.mock_state.order_post_count.lock().await, 1);
 }
 
 #[rstest]

@@ -40,14 +40,17 @@ struct AccumulatedTimeEventHandler {
     sequence: u64,
 }
 
+pub(crate) fn compare_time_handlers(left: &TimeEventHandler, right: &TimeEventHandler) -> Ordering {
+    left.event
+        .ts_event
+        .cmp(&right.event.ts_event)
+        .then_with(|| left.event.name.cmp(&right.event.name))
+        .then_with(|| left.event.ts_init.cmp(&right.event.ts_init))
+}
+
 impl AccumulatedTimeEventHandler {
     fn cmp_key(&self, other: &Self) -> Ordering {
-        self.handler
-            .event
-            .ts_event
-            .cmp(&other.handler.event.ts_event)
-            .then_with(|| self.handler.event.name.cmp(&other.handler.event.name))
-            .then_with(|| self.handler.event.ts_init.cmp(&other.handler.event.ts_init))
+        compare_time_handlers(&self.handler, &other.handler)
             .then_with(|| self.sequence.cmp(&other.sequence))
     }
 }
@@ -82,7 +85,7 @@ impl TimeEventAccumulator {
         }
     }
 
-    fn push(&mut self, handler: TimeEventHandler) {
+    pub(crate) fn push(&mut self, handler: TimeEventHandler) {
         let sequence = self.next_sequence;
         self.next_sequence = self
             .next_sequence

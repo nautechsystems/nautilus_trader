@@ -18799,6 +18799,86 @@ fn test_reconcile_rejected_external_order_reserves_its_synthetic_client_id(
 }
 
 #[rstest]
+fn test_reconcile_fill_fallback_defers_to_purged_venue_owner(
+    mut execution_engine: ExecutionEngine,
+) {
+    let instrument = audusd_sim();
+    let instrument_id = instrument.id();
+    let local_account = AccountId::test_default();
+    let venue_order_id = VenueOrderId::from("42");
+    let fallback = ClientOrderId::from(venue_order_id.as_str());
+    let quantity = Quantity::from(100_000);
+    let mut local = OrderTestBuilder::new(OrderType::Market)
+        .instrument_id(instrument_id)
+        .client_order_id(fallback)
+        .quantity(quantity)
+        .build();
+    local
+        .apply(TestOrderEventStubs::submitted(&local, local_account))
+        .unwrap();
+    local
+        .apply(TestOrderEventStubs::canceled(&local, local_account, None))
+        .unwrap();
+    assert_eq!(local.venue_order_id(), None);
+
+    {
+        let mut cache = execution_engine.cache().borrow_mut();
+        cache.add_account(CashAccount::default().into()).unwrap();
+        cache.add_instrument(instrument.into()).unwrap();
+        cache.add_order(local, None, None, false).unwrap();
+        cache.purge_order(fallback, false).unwrap();
+    }
+
+    let mut external = create_order_status_report(
+        None,
+        venue_order_id,
+        instrument_id,
+        OrderStatus::Rejected,
+        quantity,
+        Quantity::from(0),
+    );
+    external.account_id = AccountId::from("SIM-002");
+    execution_engine.reconcile_order_status_report(&external);
+
+    let external_cloid = {
+        let mut cache = execution_engine.cache().borrow_mut();
+        let id = *cache.client_order_id(&venue_order_id).unwrap();
+        assert_ne!(id, fallback);
+        cache.purge_order(id, false).unwrap();
+        id
+    };
+
+    let fill = create_fill_report_with_account(
+        local_account,
+        instrument_id,
+        Some(fallback),
+        venue_order_id,
+        TradeId::from("T-PURGED-VENUE-FALLBACK"),
+        quantity,
+        Price::from("1.00000"),
+    );
+    execution_engine.reconcile_fill_report(&fill);
+
+    {
+        let cache = execution_engine.cache().borrow();
+        assert!(!cache.order_exists(&fallback));
+        assert!(cache.position_for_order(&fallback).is_none());
+        assert_eq!(cache.client_order_id(&venue_order_id), None);
+    }
+
+    execution_engine.reconcile_order_status_report(&external);
+    let cache = execution_engine.cache().borrow();
+    let restored = cache.order(&external_cloid).unwrap();
+    assert_eq!(
+        cache.client_order_id(&venue_order_id),
+        Some(&external_cloid)
+    );
+    assert_eq!(restored.status(), OrderStatus::Rejected);
+    assert_eq!(restored.filled_qty(), Quantity::from(0));
+    assert!(restored.trade_ids().is_empty());
+}
+
+#[rstest]
 fn test_reconcile_void_restores_purged_order_without_instrument(
     mut execution_engine: ExecutionEngine,
 ) {

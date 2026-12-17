@@ -895,9 +895,9 @@ impl SimulatedExchange {
         if !self.message_queue.is_empty() {
             return true;
         }
-        self.inflight_queue
-            .peek()
-            .is_some_and(|inflight| inflight.timestamp <= ts_now)
+
+        self.next_inflight_command_ts()
+            .is_some_and(|ts| ts <= ts_now)
     }
 
     pub(crate) fn has_pending_commands_for_scope(
@@ -916,6 +916,11 @@ impl SimulatedExchange {
         self.inflight_queue
             .iter()
             .any(|inflight| inflight.timestamp <= ts_now && inflight.matches_scope(ts_now, scope))
+    }
+
+    #[must_use]
+    pub(crate) fn next_inflight_command_ts(&self) -> Option<UnixNanos> {
+        self.inflight_queue.peek().map(|command| command.timestamp)
     }
 
     /// Returns the latest arrival timestamp across all latency-deferred

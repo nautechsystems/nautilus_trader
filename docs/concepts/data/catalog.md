@@ -215,11 +215,15 @@ With the `streaming` feature enabled, register catalogs through `LiveNodeConfig.
 `DataCatalogConfig` entries. Historical requests read available catalog intervals and request missing
 intervals from the data client.
 
+For historical requests routed by catalog coverage, such as quote, trade, and bar requests, set
+`params={"skip_catalog_data": True}` to skip catalog coverage checks and reads. The data client
+receives the full time window.
+
 Quote and trade requests with an explicit `params["schema"]` bypass catalog reads and write-back.
 Source schemas can change sampling or trade IDs, but catalog keys do not distinguish them.
 
 Set `params={"update_catalog": True}` to write successful source responses back to the catalog.
-Use `"catalog_name"` to select a registered catalog explicitly.
+You can combine it with `skip_catalog_data`. Use `"catalog_name"` to select a registered catalog.
 
 Write-back requires a client that reports completion explicitly, such as Databento, OKX, or a Python adapter.
 OKX reports completion only for instrument requests whose fetches and parsing all succeeded, and for bar, trade, and
@@ -262,8 +266,9 @@ to support byte ranges.
 - One of `instrument_id`, `instrument_ids`, or `bar_types` is required.
 - `start_time` and `end_time` are optional UNIX nanosecond bounds.
 - `filter_expr` is an optional DataFusion SQL predicate.
-- For bars, `bar_spec` combines with the instrument ID to select an `EXTERNAL` bar type. Explicit
-  `bar_types` can select internal, external, or composite bars.
+- For bars, a nonempty `bar_types` list takes precedence over `instrument_id` and `instrument_ids`
+  for venue validation, instrument setup, and replay. It can select internal, external, or composite bars.
+  Otherwise, `bar_spec` combines with each selected instrument ID to select its `EXTERNAL` bar type.
 - `optimize_file_loading` registers whole directories when possible.
 - `batch_deltas` (default `True`) replays `OrderBookDelta` data as `OrderBookDeltas` batches closed
   by `F_LAST`. See [order book delta replay](../backtesting/apis-and-runs.md#order-book-delta-replay).
@@ -401,7 +406,9 @@ run_config = BacktestRunConfig(
 When a backtest runs, the `BacktestNode` processes each `BacktestDataConfig`:
 
 1. Create a `ParquetDataCatalog` from the configuration.
-1. Load the required instrument definitions while building the engine.
+1. Load instrument definitions while building the engine. See
+   [Instrument definition replay](../backtesting/apis-and-runs.md#instrument-definition-replay)
+   for how the node selects the starting definition.
 1. Build and run a DataFusion query from the configuration fields.
 1. Sort merged data by `ts_init` and add it to the backtest engine.
 

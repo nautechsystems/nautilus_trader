@@ -140,7 +140,7 @@ pub fn approval_plan() -> impl Iterator<Item = PolymarketApproval> {
         })
 }
 
-/// Returns the V2 trading approvals for an explicit pUSD limit in six-decimal base units.
+/// Returns the V2 trading approvals for a pUSD allowance in six-decimal base units.
 ///
 /// The asset holder submits these calls. The collateral limit must cover BUY spend plus fees.
 /// This plan grants neither Router nor `AutoRedeemer` permission.
@@ -1419,8 +1419,9 @@ mod tests {
     }
 
     #[rstest]
-    fn test_v2_approval_plan_uses_explicit_limit_and_position_manager() {
-        let amount = U256::from(12_345_678_u64);
+    #[case::limited(U256::from(12_345_678_u64))]
+    #[case::maximum(U256::MAX)]
+    fn test_v2_approval_plan_uses_allowance_and_position_manager(#[case] amount: U256) {
         assert_eq!(
             approval_plan_v2(amount),
             [

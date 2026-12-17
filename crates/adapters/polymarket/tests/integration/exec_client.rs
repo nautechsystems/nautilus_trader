@@ -17305,6 +17305,129 @@ async fn test_submit_order_fak_no_match_rejects_immediately(#[values("v1", "v2")
     assert_no_execution_event(&mut rx).await;
 }
 
+const POST_ONLY_MODE_REFUSAL: &str =
+    "post-only mode: only post-only orders and cancels are allowed";
+
+#[rstest]
+#[case::legacy(json!({"error": POST_ONLY_MODE_REFUSAL}))]
+#[case::structured(json!({
+    "error": POST_ONLY_MODE_REFUSAL,
+    "code": "post_only_mode",
+    "retry_after_seconds": 79,
+}))]
+#[tokio::test]
+async fn test_standalone_ioc_rejects_post_only_mode_refusal_without_retry(
+    #[case] body: serde_json::Value,
+) {
+    let state = TestServerState::default();
+    *state.order_response_status.lock().await = StatusCode::SERVICE_UNAVAILABLE;
+    *state.order_response.lock().await = Some(body);
+
+    let addr = start_mock_server(state.clone()).await;
+    let (mut client, mut rx, cache) = create_test_execution_client_with_retries(addr, 1);
+    client.start().unwrap();
+
+    let instrument_id = InstrumentId::from("TEST-TOKEN.POLYMARKET");
+    add_instrument_to_cache(&cache, instrument_id);
+    let order = make_limit_order(
+        "O-IOC-MODE-REFUSAL",
+        instrument_id,
+        OrderSide::Buy,
+        false,
+        false,
+        false,
+        TimeInForce::Ioc,
+    );
+    cache
+        .borrow_mut()
+        .add_order(order.clone(), None, None, false)
+        .unwrap();
+
+    client
+        .submit_order(make_submit_cmd(&order, instrument_id))
+        .unwrap();
+
+    assert_order_event(recv_execution_event(&mut rx).await, "Submitted");
+    let rejected = assert_order_event(recv_execution_event(&mut rx).await, "Rejected");
+
+    let OrderEventAny::Rejected(event) = rejected else {
+        unreachable!();
+    };
+
+    assert_eq!(event.client_order_id, order.client_order_id());
+    assert_eq!(event.reason, POST_ONLY_MODE_REFUSAL);
+    assert!(!event.due_post_only);
+    assert_eq!(*state.order_post_count.lock().await, 1);
+    assert_eq!(state.single_order_get_count.load(Ordering::Acquire), 0);
+}
+
+#[rstest]
+#[case::earlier_unknown(TimeInForce::Ioc, false, POST_ONLY_MODE_REFUSAL, 1, 2)]
+#[case::singleton_list(TimeInForce::Ioc, true, POST_ONLY_MODE_REFUSAL, 0, 3)]
+#[case::fok(TimeInForce::Fok, false, POST_ONLY_MODE_REFUSAL, 0, 3)]
+#[case::generic_503(TimeInForce::Ioc, false, "service unavailable", 0, 3)]
+#[tokio::test]
+async fn test_post_only_mode_503_preserves_unknown_submission(
+    #[case] time_in_force: TimeInForce,
+    #[case] order_list: bool,
+    #[case] reason: &str,
+    #[case] prior_failures: usize,
+    #[case] expected_posts: usize,
+) {
+    let state = TestServerState::default();
+    *state.order_post_500_remaining.lock().await = prior_failures;
+    *state.order_response_status.lock().await = StatusCode::SERVICE_UNAVAILABLE;
+    *state.order_response.lock().await = Some(json!({"error": reason}));
+
+    let addr = start_mock_server(state.clone()).await;
+    let (mut client, mut rx, cache) = create_test_execution_client_with_retries(addr, 2);
+    client.start().unwrap();
+
+    let instrument_id = InstrumentId::from("TEST-TOKEN.POLYMARKET");
+    add_instrument_to_cache(&cache, instrument_id);
+    let order = make_limit_order(
+        "O-503-UNKNOWN",
+        instrument_id,
+        OrderSide::Buy,
+        false,
+        false,
+        false,
+        time_in_force,
+    );
+    cache
+        .borrow_mut()
+        .add_order(order.clone(), None, None, false)
+        .unwrap();
+
+    if order_list {
+        client
+            .submit_order_list(make_submit_order_list_cmd(instrument_id, &[order]))
+            .unwrap();
+    } else {
+        client
+            .submit_order(make_submit_cmd(&order, instrument_id))
+            .unwrap();
+    }
+
+    assert_order_event(recv_execution_event(&mut rx).await, "Submitted");
+    wait_until_async(
+        || async {
+            client.generate_mass_status(None).await.is_err_and(|e| {
+                e.to_string()
+                    == "cannot generate mass status: 1 Polymarket order(s) have an unknown submit outcome"
+            })
+        },
+        Duration::from_secs(5),
+    )
+    .await;
+
+    assert!(matches!(
+        rx.try_recv(),
+        Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+    ));
+    assert_eq!(*state.order_post_count.lock().await, expected_posts);
+}
+
 #[rstest]
 #[case::base(false)]
 #[case::collateral(true)]

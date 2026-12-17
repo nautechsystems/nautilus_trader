@@ -449,7 +449,11 @@ impl BarBuilder {
         bar
     }
 
-    fn bar_forming(&self, mut prices: [Price; 4], ts_event: UnixNanos, ts_init: UnixNanos) -> Bar {
+    fn bar_prices(&self) -> Option<[Price; 4]> {
+        Some([self.open?, self.high?, self.low?, self.close?])
+    }
+
+    fn bar(&self, mut prices: [Price; 4], ts_event: UnixNanos, ts_init: UnixNanos) -> Bar {
         let precision = prices
             .iter()
             .fold(0, |precision, price| precision.max(price.precision));
@@ -458,19 +462,7 @@ impl BarBuilder {
             price.precision = precision;
         }
 
-        self.bar(prices, ts_event, ts_init)
-    }
-
-    fn bar_prices(&self) -> Option<[Price; 4]> {
-        Some([self.open?, self.high?, self.low?, self.close?])
-    }
-
-    fn bar(
-        &self,
-        [open, high, low, close]: [Price; 4],
-        ts_event: UnixNanos,
-        ts_init: UnixNanos,
-    ) -> Bar {
+        let [open, high, low, close] = prices;
         Bar::new(
             self.bar_type,
             open,
@@ -559,7 +551,7 @@ macro_rules! impl_core_bar_aggregator {
             fn bar_forming(&self) -> Option<Bar> {
                 let builder = &self.core.builder;
                 let prices = builder.bar_prices()?;
-                Some(builder.bar_forming(prices, builder.ts_last, builder.ts_last))
+                Some(builder.bar(prices, builder.ts_last, builder.ts_last))
             }
         }
     };
@@ -1195,10 +1187,17 @@ impl BarAggregator for ValueBarAggregator {
         }
 
         let step_value = Decimal::from(self.core.builder.bar_type.spec().step.get());
+
+        let precision = if bar.instrument_id().is_synthetic() {
+            bar.close.precision
+        } else {
+            self.core.builder.price_precision
+        };
+
         let average_price =
             ((bar.high.as_decimal() + bar.low.as_decimal() + bar.close.as_decimal())
                 / Decimal::from(3))
-            .round_dp(u32::from(self.core.builder.price_precision));
+            .round_dp(u32::from(precision));
         let mut volume_update = volume.as_decimal();
 
         while volume_update > Decimal::ZERO {
@@ -1561,7 +1560,7 @@ impl BarAggregator for RenkoBarAggregator {
             let open = self.last_close?;
             let close = builder.close?;
             let prices = [open, open.max(close), open.min(close), close];
-            Some(builder.bar_forming(prices, builder.ts_last, builder.ts_last))
+            Some(builder.bar(prices, builder.ts_last, builder.ts_last))
         }
     }
 
@@ -1630,15 +1629,13 @@ impl RenkoBarAggregator {
                 current_close - self.brick_size
             };
 
-            brick_close.precision = price.precision;
-
+            brick_close.precision = brick_close.precision.max(price.precision);
             let (brick_high, brick_low) = if rising {
                 (brick_close, current_close)
             } else {
                 (current_close, brick_close)
             };
 
-            self.core.builder.reset();
             self.core.builder.open = Some(current_close);
             self.core.builder.high = Some(brick_high);
             self.core.builder.low = Some(brick_low);
@@ -2139,7 +2136,7 @@ impl BarAggregator for TimeBarAggregator {
         let prices = builder.bar_prices()?;
         let close = self.next_close()?;
         let ts_event = self.bar_timestamp(close);
-        Some(builder.bar_forming(prices, ts_event, close))
+        Some(builder.bar(prices, ts_event, close))
     }
 
     fn is_running(&self) -> bool {
@@ -5793,6 +5790,31 @@ mod tests {
     }
 
     #[rstest]
+    fn test_value_bar_aggregator_uses_synthetic_source_precision() {
+        let bar_type = BarType::from("INDEX.SYNTH-1-VALUE-LAST-INTERNAL@1-TICK-INTERNAL");
+        let (handler, record) = recording_handler();
+        let mut aggregator = ValueBarAggregator::new(bar_type, 2, 0, record);
+        let price = Price::from("0.249");
+
+        for i in 1..=4 {
+            let ts = UnixNanos::from(i);
+            aggregator.handle_bar(Bar::new(
+                bar_type.composite(),
+                price,
+                price,
+                price,
+                price,
+                Quantity::from(1),
+                ts,
+                ts,
+            ));
+        }
+
+        assert!(handler.lock().is_empty());
+        assert_eq!(aggregator.get_cumulative_value(), Decimal::new(996, 3));
+    }
+
+    #[rstest]
     fn test_value_bar_aggregator_update_bar_conserves_volume_across_rounded_chunks(
         equity_aapl: Equity,
     ) {
@@ -6894,6 +6916,26 @@ mod tests {
         assert_eq!(bar2.high, Price::from("1.00020"));
         assert_eq!(bar2.low, Price::from("1.00010"));
         assert_eq!(bar2.close, Price::from("1.00020"));
+    }
+
+    #[rstest]
+    fn test_renko_preserves_brick_precision_when_tick_precision_decreases() {
+        let bar_type = BarType::from("INDEX.SYNTH-1-RENKO-LAST-INTERNAL");
+        let (handler, record) = recording_handler();
+        let mut aggregator = RenkoBarAggregator::new(bar_type, 3, 0, Price::from("0.001"), record);
+
+        aggregator.update(Price::from("100.008"), Quantity::from(1), 1.into());
+        aggregator.update(Price::from("100.01"), Quantity::from(1), 2.into());
+
+        let bars = handler.lock();
+        assert_eq!(bars.len(), 2);
+        assert_eq!(bars[1].open, Price::from("100.009"));
+        assert_eq!(bars[1].close, Price::from("100.010"));
+
+        for bar in bars.iter() {
+            let prices = [bar.open, bar.high, bar.low, bar.close];
+            assert_eq!(prices.map(|p| p.precision), [3; 4]);
+        }
     }
 
     #[rstest]

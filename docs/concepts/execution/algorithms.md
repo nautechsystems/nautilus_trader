@@ -7,6 +7,22 @@ orders.
 
 For the component and routing model, see [Execution](index.md#execution-flow).
 
+## Lifecycle
+
+The trader starts actors, execution algorithms, then strategies. Strategies can submit orders to
+algorithms from `on_start`. During normal shutdown, algorithms stay available through the last
+strategy's `on_stop`, including when a managed market exit delays that callback. The trader then
+stops algorithms and finally actors.
+
+### Inactive algorithms
+
+A registered algorithm that isn't running skips its execution hooks and reports denials as follows.
+
+- **Submit** emits `OrderDenied` if the order is absent from the cache or has status `INITIALIZED`
+  or `RELEASED`. The same rule applies to each order in a list.
+- **Modify** emits `OrderModifyDenied`.
+- **Cancel** emits `OrderCancelDenied` and leaves the order uncanceled.
+
 ## TWAP (time-weighted average price)
 
 TWAP spreads a primary order across regular intervals to reduce the market impact of submitting
@@ -52,7 +68,16 @@ For quote-quantity orders, TWAP rounds each slice to the decimal places of the s
 instead of down to the increment. It skips the remainder merge and the size grid and maximum
 quantity denials, because those instrument limits apply to base quantities.
 
+### Shutdown
+
+If a primary order still has unsent slices and hasn't closed when the trader shuts down, native TWAP
+reports a shutdown error with the primary order ID and remaining quantity. Shutdown doesn't accelerate
+the schedule or wait for venue fills.
+
 ## Custom execution algorithms
+
+Rust algorithms can implement `ExecutionAlgorithm::check_shutdown` to report unfinished work.
+The default implementation returns success.
 
 To define a Python execution algorithm, subclass `ExecutionAlgorithm` and implement
 `on_order(...)`:

@@ -568,17 +568,17 @@ impl From<&LiveExecutionEngineConfig> for ExecutionManagerConfig {
     fn from(config: &LiveExecutionEngineConfig) -> Self {
         let filtered_client_order_ids: IndexSet<ClientOrderId> = config
             .filtered_client_order_ids
-            .clone()
+            .as_deref()
             .unwrap_or_default()
-            .into_iter()
+            .iter()
             .map(|value| ClientOrderId::from(value.as_str()))
             .collect();
 
         let reconciliation_instrument_ids: IndexSet<InstrumentId> = config
             .reconciliation_instrument_ids
-            .clone()
+            .as_deref()
             .unwrap_or_default()
-            .into_iter()
+            .iter()
             .map(InstrumentId::from)
             .collect();
 
@@ -2391,5 +2391,38 @@ config = { strategy_id = "ExampleStrategy-001", threshold = 10 }
     fn live_node_config_default_has_no_event_store() {
         let config = LiveNodeConfig::default();
         assert!(config.event_store.is_none());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[rstest]
+    fn test_live_deadline_leaves_room_for_timer_rounding() {
+        let now = dst::time::Instant::now();
+        let mut duration = Duration::ZERO;
+        let mut step = Duration::MAX / 2;
+
+        // Find a duration within one millisecond of the platform's last representable deadline
+        while !step.is_zero() {
+            let candidate = duration + step;
+            if now.checked_add(candidate).is_some() {
+                duration = candidate;
+            }
+
+            step /= 2;
+        }
+
+        let deadline = now.checked_add(duration).unwrap();
+        let rounding = Duration::from_millis(1);
+        let near_limit = deadline.checked_sub(rounding).unwrap();
+        assert!(deadline.checked_add(rounding).is_none());
+        assert_eq!(
+            live_deadline(near_limit, rounding, "delay_post_stop")
+                .unwrap_err()
+                .to_string(),
+            "invalid LiveNodeConfig.delay_post_stop: duration exceeds the monotonic deadline range"
+        );
+        assert_eq!(
+            live_deadline(near_limit, Duration::ZERO, "delay_post_stop").unwrap(),
+            near_limit
+        );
     }
 }
