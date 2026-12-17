@@ -79,6 +79,7 @@ Released on TBD (UTC).
 
 - Optimized typed message publication
 - Optimized market data replay for backtests without simulation modules
+- Optimized order book snapshot export, market-by-order deletion, and price grouping
 - Upgraded `cargo-deny` tool to v0.22.3
 - Upgraded `cargo-hack` tool to v0.6.48
 - Upgraded `cargo-llvm-cov` tool to v0.9.4

@@ -2809,6 +2809,38 @@ fn test_book_group_with_depth_limit() {
 }
 
 #[rstest]
+fn test_book_group_completes_last_bucket_with_depth_limit() {
+    let instrument_id = InstrumentId::from("AAPL.XNAS");
+    let mut book = OrderBook::new(instrument_id, BookType::L2_MBP);
+
+    for (side, price, size) in [
+        (OrderSide::Buy, "100.90", 3),
+        (OrderSide::Buy, "100.40", 5),
+        (OrderSide::Buy, "99.90", 7),
+        (OrderSide::Sell, "101.10", 11),
+        (OrderSide::Sell, "101.80", 13),
+        (OrderSide::Sell, "102.10", 17),
+    ] {
+        let price = Price::from(price);
+        let size = Quantity::from(size);
+        let sequence = book.sequence + 1;
+        let order = BookOrder::new(side, price, size, sequence);
+        book.add(order, 0, sequence, sequence.into());
+    }
+
+    assert_eq!(book.group_bids(dec!(1), Some(0)), IndexMap::new());
+    assert_eq!(book.group_asks(dec!(1), Some(0)), IndexMap::new());
+    assert_eq!(
+        book.group_bids(dec!(1), Some(1)),
+        IndexMap::from([(dec!(100), dec!(8))])
+    );
+    assert_eq!(
+        book.group_asks(dec!(1), Some(1)),
+        IndexMap::from([(dec!(102), dec!(24))])
+    );
+}
+
+#[rstest]
 fn test_book_group_price_realistic() {
     let instrument_id = InstrumentId::from("ETHUSDT-PERP.BINANCE");
     let mut book = OrderBook::new(instrument_id, BookType::L2_MBP);
@@ -10455,6 +10487,73 @@ fn test_to_deltas_non_empty_book_has_f_last_on_last_order() {
     assert_eq!(deltas.deltas[2].action, BookAction::Add);
     assert!(RecordFlag::F_LAST.matches(deltas.deltas[2].flags));
     assert!(RecordFlag::F_SNAPSHOT.matches(deltas.deltas[2].flags));
+}
+
+#[rstest]
+fn test_to_deltas_preserves_price_time_priority_and_metadata() {
+    let instrument_id = InstrumentId::from("AAPL.XNAS");
+    let mut book = OrderBook::new(instrument_id, BookType::L3_MBO);
+
+    let orders = [
+        (OrderSide::Sell, "101.00", "4.0", 77),
+        (OrderSide::Buy, "99.99", "3.25", 12),
+        (OrderSide::Sell, "101.00", "6.25", 5),
+        (OrderSide::Buy, "100.25", "2.5", 91),
+        (OrderSide::Sell, "101.75", "7.0", 2),
+    ]
+    .map(|(side, price, size, id)| {
+        let price = Price::from(price);
+        let size = Quantity::from(size);
+        BookOrder::new(side, price, size, id)
+    });
+
+    for (index, order) in orders.into_iter().enumerate() {
+        let sequence = 8 + index as u64;
+        book.add(order, 0, sequence, 20.into());
+    }
+
+    let sequence = 12;
+    let ts_event = 40.into();
+    let ts_init = 41.into();
+    let snapshot = book.to_deltas(ts_event, ts_init);
+    let snapshot_flag = RecordFlag::F_SNAPSHOT as u8;
+    let last_flag = snapshot_flag | RecordFlag::F_LAST as u8;
+
+    let expected = [
+        (orders[3], snapshot_flag),
+        (orders[1], snapshot_flag),
+        (orders[0], snapshot_flag),
+        (orders[2], snapshot_flag),
+        (orders[4], last_flag),
+    ];
+
+    assert_eq!(snapshot.instrument_id, instrument_id);
+    assert_eq!(snapshot.sequence, sequence);
+    assert_eq!(snapshot.ts_event, ts_event);
+    assert_eq!(snapshot.ts_init, ts_init);
+    assert_eq!(snapshot.flags, last_flag);
+    assert_eq!(snapshot.deltas.len(), 1 + expected.len());
+    let clear = OrderBookDelta::clear(instrument_id, sequence, ts_event, ts_init);
+    assert_eq!(snapshot.deltas[0], clear);
+
+    for (delta, (order, flags)) in snapshot.deltas[1..].iter().zip(expected) {
+        let expected = OrderBookDelta::new(
+            instrument_id,
+            BookAction::Add,
+            order,
+            flags,
+            sequence,
+            ts_event,
+            ts_init,
+        );
+
+        assert_eq!(*delta, expected);
+        assert_eq!(delta.order.side, order.side);
+        assert_eq!(delta.order.price, order.price);
+        assert_eq!(delta.order.price.precision, order.price.precision);
+        assert_eq!(delta.order.size, order.size);
+        assert_eq!(delta.order.size.precision, order.size.precision);
+    }
 }
 
 fn make_delta(

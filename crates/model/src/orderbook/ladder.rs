@@ -21,13 +21,10 @@ use std::{
     fmt::{Debug, Display},
 };
 
-use nautilus_core::{
-    UnixNanos,
-    correctness::{CorrectnessError, CorrectnessResult},
-};
+use nautilus_core::correctness::{CorrectnessError, CorrectnessResult};
 
 use crate::{
-    data::order::{BookOrder, OrderId},
+    data::order::BookOrder,
     enums::{BookType, OrderSide, RecordFlag},
     orderbook::BookLevel,
     types::{Price, Quantity},
@@ -441,22 +438,15 @@ impl BookLadder {
     }
 
     /// Deletes an order from the ladder.
-    pub(crate) fn delete(&mut self, order: BookOrder, sequence: u64, ts_event: UnixNanos) {
-        self.remove_order(order.order_id, sequence, ts_event);
-    }
-
-    /// Removes an order by its ID from the ladder.
-    pub(crate) fn remove_order(&mut self, order_id: OrderId, sequence: u64, ts_event: UnixNanos) {
+    pub(crate) fn delete(&mut self, order: BookOrder) {
+        let order_id = order.order_id;
         if let Some(price) = self.cache.get(&order_id).copied()
             && let Some(level) = self.levels.get_mut(&price)
         {
-            // Check if order exists in level before modifying cache
-            if level.orders.contains_key(&order_id) {
-                let level_len_before = level.len();
+            let level_len_before = level.len();
 
-                // Now safe to remove from cache since we know order exists in level
+            if level.orders.shift_remove(&order_id).is_some() {
                 self.cache.remove(&order_id);
-                level.remove_by_id(order_id, sequence, ts_event);
 
                 debug_assert_eq!(
                     level.len(),
@@ -815,7 +805,7 @@ mod tests {
         let mut ladder = BookLadder::new(OrderSide::Buy, BookType::L3_MBO);
         let order = BookOrder::new(OrderSide::Buy, Price::from("10.00"), Quantity::from(20), 1);
 
-        ladder.delete(order, 0, 0.into());
+        ladder.delete(order);
 
         assert_eq!(ladder.len(), 0);
     }
@@ -835,11 +825,43 @@ mod tests {
         ladder.add(order, 0);
         let delete = BookOrder::new(side, Price::from(price), Quantity::from(delete_size), 1);
 
-        ladder.delete(delete, 0, 0.into());
+        ladder.delete(delete);
         assert_eq!(ladder.len(), 0);
         assert_eq!(ladder.sizes(), 0.0);
         assert_eq!(ladder.exposures(), 0.0);
         assert_eq!(ladder.top(), None);
+    }
+
+    #[rstest]
+    fn test_delete_order_preserves_fifo_and_cache_at_populated_level() {
+        let side = OrderSide::Buy;
+        let price = Price::from("10.00");
+        let book_price = BookPrice::new(price, side);
+        let mut ladder = BookLadder::new(side, BookType::L3_MBO);
+
+        let orders = [(50, 11), (8, 22), (19, 33), (3, 44)].map(|(id, size)| {
+            let size = Quantity::from(size);
+            BookOrder::new(side, price, size, id)
+        });
+
+        for order in orders {
+            ladder.add(order, 0);
+        }
+
+        ladder.delete(orders[1]);
+        ladder.delete(orders[1]);
+
+        let top = ladder.top().expect("level retains its other orders");
+        let retained = [orders[0], orders[2], orders[3]];
+        let fields = |order: &BookOrder| (order.order_id, order.side, order.price, order.size);
+        assert_eq!(ladder.len(), 1);
+        assert_eq!(top.price, book_price);
+        assert!(top.iter().map(fields).eq(retained.iter().map(fields)));
+        assert_eq!(ladder.cache.len(), retained.len());
+
+        for order in retained {
+            assert_eq!(ladder.cache.get(&order.order_id), Some(&book_price));
+        }
     }
 
     #[rstest]
@@ -1411,7 +1433,7 @@ mod tests {
 
         ladder.add(order1, 0);
         ladder.add(order2, 0);
-        ladder.delete(order2, 0, 0.into());
+        ladder.delete(order2);
 
         assert!(ladder.is_empty(), "Delete must not ghost the order");
         assert!(ladder.cache.is_empty());

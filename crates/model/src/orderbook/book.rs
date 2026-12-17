@@ -18,7 +18,7 @@
 use std::fmt::Display;
 
 use ahash::AHashSet;
-use indexmap::IndexMap;
+use indexmap::{IndexMap, map::Entry};
 use nautilus_core::{
     UnixNanos,
     correctness::{
@@ -188,8 +188,8 @@ impl OrderBook {
     pub fn delete(&mut self, order: BookOrder, flags: u8, sequence: u64, ts_event: UnixNanos) {
         let order = pre_process_order(self.book_type, order, flags);
         match order.side.expect("BookOrder side must be Buy or Sell") {
-            OrderSide::Buy => self.bids.delete(order, sequence, ts_event),
-            OrderSide::Sell => self.asks.delete(order, sequence, ts_event),
+            OrderSide::Buy => self.bids.delete(order),
+            OrderSide::Sell => self.asks.delete(order),
         }
 
         self.increment(sequence, ts_event, flags);
@@ -636,41 +636,26 @@ impl OrderBook {
     /// An `OrderBookDeltas` containing a snapshot of the current order book state.
     #[must_use]
     pub fn to_deltas(&self, ts_event: UnixNanos, ts_init: UnixNanos) -> OrderBookDeltas {
-        let mut deltas = Vec::new();
-
-        let total_orders = self.bids(None).map(BookLevel::len).sum::<usize>()
-            + self.asks(None).map(BookLevel::len).sum::<usize>();
-
-        // Set F_LAST on clear when book is empty so buffered consumers flush
-        let mut clear = OrderBookDelta::clear(self.instrument_id, self.sequence, ts_event, ts_init);
-        if total_orders == 0 {
-            clear.flags |= RecordFlag::F_LAST as u8;
-        }
-
+        let mut deltas = Vec::with_capacity(self.bids.cache.len() + self.asks.cache.len() + 1);
+        let clear = OrderBookDelta::clear(self.instrument_id, self.sequence, ts_event, ts_init);
         deltas.push(clear);
-
-        let mut order_count = 0;
 
         for level in self.bids(None).chain(self.asks(None)) {
             for order in level.iter() {
-                order_count += 1;
-
-                let flags = if order_count == total_orders {
-                    RecordFlag::F_SNAPSHOT as u8 | RecordFlag::F_LAST as u8
-                } else {
-                    RecordFlag::F_SNAPSHOT as u8
-                };
-
                 deltas.push(OrderBookDelta::new(
                     self.instrument_id,
                     BookAction::Add,
                     *order,
-                    flags,
+                    RecordFlag::F_SNAPSHOT as u8,
                     self.sequence,
                     ts_event,
                     ts_init,
                 ));
             }
+        }
+
+        if let Some(last) = deltas.last_mut() {
+            last.flags |= RecordFlag::F_LAST as u8;
         }
 
         OrderBookDeltas::new(self.instrument_id, deltas)
@@ -1591,14 +1576,15 @@ fn group_levels<'a>(
         };
 
         let size = level.size_decimal();
-        levels
-            .entry(grouped_price)
-            .and_modify(|total| *total += size)
-            .or_insert(size);
+        match levels.entry(grouped_price) {
+            Entry::Occupied(mut entry) => *entry.get_mut() += size,
+            Entry::Vacant(entry) => {
+                if entry.index() == depth {
+                    break;
+                }
 
-        if levels.len() > depth {
-            levels.pop();
-            break;
+                entry.insert(size);
+            }
         }
     }
 
