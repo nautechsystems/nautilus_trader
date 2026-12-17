@@ -43,6 +43,7 @@ Released on TBD (UTC).
 - Fixed active synthetic quote and trade feeds ignoring formula and component updates
 - Fixed internal bar aggregation failing to start for synthetic instruments
 - Fixed synthetic formulas treating numeric component IDs as constants
+- Fixed `BacktestNode` build failures from changed instrument definitions at different `ts_init` values
 - Fixed Binance Futures algo order rejections dropping the venue reason
 - Fixed Binance Spot OCO list-status decoding after the SBE schema `3:6` rollout
 - Fixed `DeltaNeutralVol` strike selection, option entry pricing, and inverse hedge sizing

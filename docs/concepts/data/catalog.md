@@ -401,7 +401,9 @@ run_config = BacktestRunConfig(
 When a backtest runs, the `BacktestNode` processes each `BacktestDataConfig`:
 
 1. Create a `ParquetDataCatalog` from the configuration.
-1. Load the required instrument definitions while building the engine.
+1. Load instrument definitions while building the engine. See
+   [Instrument definition replay](../backtesting/apis-and-runs.md#instrument-definition-replay)
+   for how the node selects the starting definition.
 1. Build and run a DataFusion query from the configuration fields.
 1. Sort merged data by `ts_init` and add it to the backtest engine.
 

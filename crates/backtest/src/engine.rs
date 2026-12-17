@@ -124,16 +124,10 @@ pub struct BacktestEngine {
     venues: IndexMap<Venue, Rc<RefCell<SimulatedExchange>>>,
     exec_clients: Vec<BacktestExecutionClient>,
     initial_instruments: Option<AHashMap<InstrumentId, InitialInstrument>>,
-    has_data: AHashSet<InstrumentId>,
-    has_book_data: AHashSet<InstrumentId>,
     has_book_processed: AHashSet<InstrumentId>,
     data_iterator: BacktestDataIterator,
+    replay_metadata: ReplayDataMetadata,
     replay_observer: Option<Box<dyn FnMut()>>,
-    data_len: usize,
-    data_stream_counter: usize,
-    ts_first: Option<UnixNanos>,
-    ts_last_data: Option<UnixNanos>,
-    sorted: bool,
     iteration: usize,
     force_stop: bool,
     panicked: bool,
@@ -200,16 +194,10 @@ impl BacktestEngine {
             venues: IndexMap::new(),
             exec_clients: Vec::new(),
             initial_instruments: None,
-            has_data: AHashSet::new(),
-            has_book_data: AHashSet::new(),
             has_book_processed: AHashSet::new(),
             data_iterator: BacktestDataIterator::new(),
+            replay_metadata: ReplayDataMetadata::default(),
             replay_observer: None,
-            data_len: 0,
-            data_stream_counter: 0,
-            ts_first: None,
-            ts_last_data: None,
-            sorted: true,
             iteration: 0,
             force_stop: false,
             panicked: false,
@@ -303,6 +291,15 @@ impl BacktestEngine {
     #[must_use]
     pub const fn backtest_end(&self) -> Option<UnixNanos> {
         self.backtest_end
+    }
+
+    #[cfg(feature = "streaming")]
+    pub(crate) const fn has_replay_data(&self) -> bool {
+        self.replay_metadata.len > 0
+    }
+
+    pub(crate) fn replay_start(&self, start: Option<UnixNanos>) -> UnixNanos {
+        start.unwrap_or_else(|| self.replay_metadata.ts_first.unwrap_or_default())
     }
 
     /// Sets a callback to run after each processed replay row.
@@ -457,6 +454,49 @@ impl BacktestEngine {
         Ok(())
     }
 
+    #[cfg(feature = "streaming")]
+    pub(crate) fn add_starting_instruments<'a>(
+        &mut self,
+        mut instruments: impl Iterator<Item = &'a InstrumentAny>,
+    ) -> anyhow::Result<()> {
+        // Preserve the cache-only catalog definitions for the next reset
+        let initial = self
+            .initial_instruments
+            .take()
+            .unwrap_or_else(|| self.snapshot_instruments());
+        let result = instruments.try_for_each(|instrument| self.add_instrument(instrument));
+        self.initial_instruments = Some(initial);
+        result
+    }
+
+    #[cfg(feature = "streaming")]
+    pub(crate) fn rollback_catalog_startup(&mut self) -> anyhow::Result<()> {
+        if self.initial_instruments.is_none() {
+            return Ok(());
+        }
+
+        for (&venue, exchange) in &self.venues {
+            let mut exchange = exchange.borrow_mut();
+            let mut removed_expirations: AHashSet<_> = exchange
+                .instrument_expirations()
+                .into_iter()
+                .map(|(_, expiry)| expiry)
+                .collect();
+            self.retain_starting_instruments(&mut exchange);
+
+            for (_, expiry) in exchange.instrument_expirations() {
+                removed_expirations.remove(&expiry);
+            }
+
+            for expiry in removed_expirations {
+                let name = Self::instrument_expiration_timer_name(venue, expiry);
+                self.kernel.clock.borrow_mut().cancel_timer(&name);
+            }
+        }
+
+        self.restore_starting_instruments()
+    }
+
     /// Adds data to the engine for replay during the backtest run.
     ///
     /// # Errors
@@ -483,7 +523,7 @@ impl BacktestEngine {
         let stream_name =
             self.register_added_data(data.iter().map(DataRef::from), client_id, validate)?;
         self.data_iterator.add_data(&stream_name, data, true);
-        self.sorted = sort;
+        self.replay_metadata.unsorted = !sort;
 
         Ok(())
     }
@@ -510,7 +550,7 @@ impl BacktestEngine {
             validate,
         )?;
         self.data_iterator.add_data_batch(&stream_name, data, true);
-        self.sorted = sort;
+        self.replay_metadata.unsorted = !sort;
 
         Ok(())
     }
@@ -550,29 +590,34 @@ impl BacktestEngine {
             self.register_data_instrument(item, &mut last_instrument);
         }
 
+        let metadata = &mut self.replay_metadata;
         if let Some(ts) = batch_min_ts
-            && self.ts_first.is_none_or(|t| ts < t)
+            && metadata.ts_first.is_none_or(|t| ts < t)
         {
-            self.ts_first = Some(ts);
+            metadata.ts_first = Some(ts);
         }
 
         if let Some(ts) = batch_max_ts
-            && self.ts_last_data.is_none_or(|t| ts > t)
+            && metadata.ts_last.is_none_or(|t| ts > t)
         {
-            self.ts_last_data = Some(ts);
+            metadata.ts_last = Some(ts);
         }
 
-        self.data_len += count;
-        let stream_name = format!("backtest_data_{}", self.data_stream_counter);
-        self.data_stream_counter += 1;
+        metadata.len += count;
+        let stream_name = Self::data_stream_name(metadata.stream_count);
+        metadata.stream_count += 1;
 
         log::info!(
             "Added {count} data element{} to BacktestEngine ({} total)",
             if count == 1 { "" } else { "s" },
-            self.data_len,
+            metadata.len,
         );
 
         Ok(stream_name)
+    }
+
+    fn data_stream_name(index: usize) -> String {
+        format!("backtest_data_{index}")
     }
 
     fn validate_added_data<'a>(
@@ -633,14 +678,21 @@ impl BacktestEngine {
         }
 
         let instr_id = item.instrument_id();
+
+        if matches!(item, DataRef::Instrument(_)) {
+            // Definition-only chunks do not require book data
+            self.add_market_data_client_if_not_exists(instr_id.venue);
+            return;
+        }
+
         if *last_instrument != Some(instr_id) {
-            self.has_data.insert(instr_id);
+            self.replay_metadata.has_data.insert(instr_id);
             self.add_market_data_client_if_not_exists(instr_id.venue);
             *last_instrument = Some(instr_id);
         }
 
         if item.is_order_book_data() {
-            self.has_book_data.insert(instr_id);
+            self.replay_metadata.has_book_data.insert(instr_id);
         }
     }
 
@@ -872,8 +924,8 @@ impl BacktestEngine {
     ) -> anyhow::Result<()> {
         self.validate_run_data()?;
 
-        let start_ns = start.unwrap_or_else(|| self.ts_first.unwrap_or_default());
-        let end_ns = end.unwrap_or_else(|| self.ts_last_data.unwrap_or(start_ns));
+        let start_ns = self.replay_start(start);
+        let end_ns = end.unwrap_or_else(|| self.replay_metadata.ts_last.unwrap_or(start_ns));
         anyhow::ensure!(start_ns <= end_ns, "start was > end");
 
         #[cfg(feature = "streaming")]
@@ -915,7 +967,7 @@ impl BacktestEngine {
 
     fn validate_run_data(&self) -> anyhow::Result<()> {
         anyhow::ensure!(
-            self.sorted,
+            !self.replay_metadata.unsorted,
             "Data has been added but not sorted, call `engine.sort_data()` or use \
              `engine.add_data(..., sort=true)` before running"
         );
@@ -928,8 +980,8 @@ impl BacktestEngine {
             }
 
             for instrument_id in exchange.instrument_ids() {
-                let has_data = self.has_data.contains(instrument_id);
-                let missing_book_data = !self.has_book_data.contains(instrument_id)
+                let has_data = self.replay_metadata.has_data.contains(instrument_id);
+                let missing_book_data = !self.replay_metadata.has_book_data.contains(instrument_id)
                     && !self.has_book_processed.contains(instrument_id);
 
                 if has_data && missing_book_data {
@@ -955,29 +1007,8 @@ impl BacktestEngine {
     ) -> anyhow::Result<()> {
         self.set_instrument_expiration_timers()?;
 
-        {
-            let cache = self.kernel.cache.borrow();
-            let instruments = cache
-                .instrument_ids(None)
-                .into_iter()
-                .filter_map(|id| {
-                    let definition = cache.instrument(id)?.clone();
-
-                    let venue_registered = self.venues.get(&id.venue).is_some_and(|exchange| {
-                        exchange.borrow().get_matching_engine(id).is_some()
-                    });
-
-                    Some((
-                        *id,
-                        InitialInstrument {
-                            definition,
-                            venue_registered,
-                        },
-                    ))
-                })
-                .collect();
-
-            self.initial_instruments = Some(instruments);
+        if self.initial_instruments.is_none() {
+            self.initial_instruments = Some(self.snapshot_instruments());
         }
 
         self.run_config_id = run_config_id;
@@ -1008,6 +1039,28 @@ impl BacktestEngine {
         // Start kernel, then stop before trader startup for event-store replay
         self.kernel.start();
         Ok(())
+    }
+
+    fn snapshot_instruments(&self) -> AHashMap<InstrumentId, InitialInstrument> {
+        let cache = self.kernel.cache.borrow();
+        cache
+            .instrument_ids(None)
+            .into_iter()
+            .filter_map(|id| {
+                let definition = cache.instrument(id)?.clone();
+                let venue_registered = self
+                    .venues
+                    .get(&id.venue)
+                    .is_some_and(|exchange| exchange.borrow().get_matching_engine(id).is_some());
+                Some((
+                    *id,
+                    InitialInstrument {
+                        definition,
+                        venue_registered,
+                    },
+                ))
+            })
+            .collect()
     }
 
     fn start_trader(&mut self) -> anyhow::Result<()> {
@@ -1579,13 +1632,7 @@ impl BacktestEngine {
         for exchange in self.venues.values() {
             let mut exchange = exchange.borrow_mut();
             result = result.and(exchange.reset());
-            if let Some(instruments) = &self.initial_instruments {
-                exchange.retain_instruments(|id| {
-                    instruments
-                        .get(id)
-                        .is_some_and(|instrument| instrument.venue_registered)
-                });
-            }
+            self.retain_starting_instruments(&mut exchange);
         }
         self.kernel.exec_engine.borrow_mut().reset();
         result = result.and(self.restore_starting_instruments());
@@ -1669,6 +1716,16 @@ impl BacktestEngine {
         result
     }
 
+    fn retain_starting_instruments(&self, exchange: &mut SimulatedExchange) {
+        if let Some(instruments) = &self.initial_instruments {
+            exchange.retain_instruments(|id| {
+                instruments
+                    .get(id)
+                    .is_some_and(|instrument| instrument.venue_registered)
+            });
+        }
+    }
+
     fn restore_starting_instruments(&mut self) -> anyhow::Result<()> {
         let Some(instruments) = &self.initial_instruments else {
             return Ok(());
@@ -1725,20 +1782,55 @@ impl BacktestEngine {
         // Each add call creates its own stream; the iterator merges streams by
         // replay timestamp across streams. Mark the engine as sorted so `run`
         // no longer rejects it.
-        self.sorted = true;
+        self.replay_metadata.unsorted = false;
         log::info!("Data sort requested (iterator merges streams by replay timestamp)");
     }
 
     /// Clear the engine's internal data stream. Does not clear instruments.
     pub fn clear_data(&mut self) {
-        self.has_data.clear();
-        self.has_book_data.clear();
+        let metadata = &mut self.replay_metadata;
+        metadata.has_data.clear();
+        metadata.has_book_data.clear();
         self.data_iterator = BacktestDataIterator::new();
-        self.data_len = 0;
-        self.data_stream_counter = 0;
-        self.ts_first = None;
-        self.ts_last_data = None;
-        self.sorted = true;
+        metadata.len = 0;
+        metadata.stream_count = 0;
+        metadata.ts_first = None;
+        metadata.ts_last = None;
+        metadata.unsorted = false;
+    }
+
+    #[cfg(feature = "streaming")]
+    pub(crate) fn checkpoint_replay_data(&self) -> ReplayDataMetadata {
+        self.replay_metadata.clone()
+    }
+
+    #[cfg(feature = "streaming")]
+    pub(crate) fn restore_replay_data(&mut self, checkpoint: ReplayDataMetadata) {
+        let added_streams = checkpoint.stream_count..self.replay_metadata.stream_count;
+        // A catalog read timeout may have already cleared the streams
+        if added_streams.is_empty() {
+            return;
+        }
+
+        for index in added_streams {
+            self.data_iterator
+                .remove_data(&Self::data_stream_name(index), true);
+        }
+
+        self.replay_metadata = checkpoint;
+    }
+
+    #[cfg(feature = "streaming")]
+    pub(crate) fn clear_replayed_chunk(&mut self, preloaded: &mut Option<ReplayDataMetadata>) {
+        if let Some(checkpoint) = preloaded
+            && !self.data_iterator.is_done()
+        {
+            // Remove the catalog chunk while retaining the caller's stream cursors
+            self.restore_replay_data(checkpoint.clone());
+        } else {
+            self.clear_data();
+            *preloaded = None;
+        }
     }
 
     /// Clear all actors from the engine's internal trader.
@@ -2909,7 +3001,7 @@ impl BacktestEngine {
         log::info!("Run config ID:  {config_id}");
         log::info!("Run ID:         {id}");
         log::info!("Backtest start: {start}");
-        log::info!("Data elements:  {}", self.data_len);
+        log::info!("Data elements:  {}", self.replay_metadata.len);
         log_info!("-----------------------------------------------------------------", color = LogColor::Cyan);
     }
 
@@ -3039,6 +3131,18 @@ impl BacktestEngine {
 enum ReplayMode {
     OneShot,
     Streaming,
+}
+
+#[cfg_attr(feature = "streaming", derive(Clone))]
+#[derive(Default)]
+pub(crate) struct ReplayDataMetadata {
+    has_data: AHashSet<InstrumentId>,
+    has_book_data: AHashSet<InstrumentId>,
+    len: usize,
+    stream_count: usize,
+    ts_first: Option<UnixNanos>,
+    ts_last: Option<UnixNanos>,
+    unsorted: bool,
 }
 
 struct InitialInstrument {
@@ -3228,6 +3332,8 @@ mod tests {
             latency::{LatencyModelHandle, StaticLatencyModel},
         },
     };
+    #[cfg(feature = "streaming")]
+    use nautilus_model::data::stubs::quote_ethusdt_binance;
     #[cfg(feature = "defi")]
     use nautilus_model::{
         accounts::{AccountAny, MarginAccount},
@@ -3931,6 +4037,27 @@ mod tests {
             .unwrap();
         engine.add_venue(venue_config).unwrap();
         engine
+    }
+
+    #[cfg(feature = "streaming")]
+    #[rstest]
+    fn test_restore_replay_data_removes_added_streams(quote_ethusdt_binance: QuoteTick) {
+        let mut engine = create_engine();
+        let original = quote_ethusdt_binance;
+        let mut added = original;
+        added.ts_init += DurationNanos::new(1);
+        engine
+            .add_data(vec![Data::Quote(original)], None, false, true)
+            .unwrap();
+        let checkpoint = engine.checkpoint_replay_data();
+        engine
+            .add_data(vec![Data::Quote(added)], None, false, true)
+            .unwrap();
+
+        engine.restore_replay_data(checkpoint);
+
+        assert_eq!(engine.data_iterator.next(), Some(Data::Quote(original)));
+        assert_eq!(engine.data_iterator.next(), None);
     }
 
     fn create_immediate_engine(instrument: &CryptoPerpetual) -> BacktestEngine {

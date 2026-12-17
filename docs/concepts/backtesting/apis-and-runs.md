@@ -206,6 +206,19 @@ streaming runs. The builder defaults to the built-in registry; `BacktestNode::ne
 The kernel uses its built-in factories for `BacktestEngineConfig.catalogs` and streaming output;
 the node's selected registry applies only to `BacktestDataConfig` loading.
 
+### Instrument definition replay
+
+- `BacktestNode` uses the latest catalog definition whose `ts_init` is at or before the run's
+  `start`. If all definitions are later, the node uses the earliest definition.
+- If `start` is `None`, `run()` uses the first replay event's `ts_init` to select the definition
+  before starting strategies. When the choice depends on replay data, `build()` exposes the
+  earliest definition in the cache for setup.
+- Definitions that differ only in event timestamps count as the same definition. Conflicting
+  definitions for the same instrument at the selected timestamp cause an error at registration.
+- To apply later definitions during replay, add a `BacktestDataConfig` with
+  `data_type=NautilusDataType.Instrument`. The node applies definitions within the run and data
+  config time bounds at their `ts_init`.
+
 ### Order book delta replay
 
 `BacktestNode` replays `OrderBookDelta` catalog data as `OrderBookDeltas` batches by default in both
@@ -288,6 +301,9 @@ see [shutdown semantics](execution-flow.md#shutdown-semantics).
 Reset restores the instrument definitions present at the start of the run and retains new
 registrations made with `add_instrument()`. It removes other definitions introduced during the run,
 including definitions from replayed data.
+
+For definitions selected from an inferred replay start, reset restores the provisional cache
+definition. The next `BacktestNode.run()` selects and registers the starting definition again.
 
 Sequential client order IDs and order list IDs repeat when the strategy creates them at the same
 simulated times and in the same order. Explicitly seeded [built-in fill models](fill-models.md)
