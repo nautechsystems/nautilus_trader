@@ -976,6 +976,10 @@ impl ExecutionClient for HyperliquidExecutionClient {
         self.core.oms_type
     }
 
+    fn requires_authoritative_fills(&self) -> bool {
+        true
+    }
+
     fn get_account(&self) -> Option<AccountAny> {
         self.core.cache().account_owned(&self.core.account_id)
     }

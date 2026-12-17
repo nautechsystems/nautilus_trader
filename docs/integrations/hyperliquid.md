@@ -450,7 +450,7 @@ Hyperliquid can report a reduce-only order as `filled` with nothing remaining on
 smaller than the order. During startup mass status or a single-order `orderStatus` lookup, the adapter
 clamps such an order to its total fills. Thus, it closes `Filled` at a quantity smaller than the submitted
 size. The clamp applies only when the `userFills` history is complete and under its 2,000-record limit.
-Otherwise the adapter keeps the venue's quantity, and reconciliation can infer the missing fill.
+Otherwise the adapter keeps the venue's quantity, and the order remains unresolved.
 
 For this clamp, a single-order lookup fetches `userFills` only for a reduce-only order reported `Filled`.
 `QueryOrder` and `GenerateOrderStatusReport` also read fill history for [eligible ordinary filled orders](#order-fill-recovery).
@@ -472,10 +472,18 @@ cached perpetual instruments:
   reporting the order as missing. The `GenerateOrderStatusReport` command does the same when its `orderStatus`
   fallback finds no order.
 
-#### Inferred-fill commissions
+#### Fill reconciliation
 
-Inferred `OrderFilled` events have `commission=None`; the adapter does not estimate their fees.
-Quantity and price still reconcile, but realized PnL for these fills excludes trading fees.
+Order reconciliation does not infer executions from order status. Missing fills and dependent status
+transitions wait for venue fills. If fill history is unavailable or incomplete, the order can stay open
+locally after the venue closes it.
+
+For orders the adapter does not track (external orders, quote-denominated orders, and most orders
+reloaded after a restart), a cancellation reported before its fills is discarded, not held. A partially
+filled IOC order can therefore stay `PartiallyFilled` after all its fills arrive, until reconciliation
+processes another report of the cancellation. Open-order checks, `QueryOrder`, and startup reconciliation
+request that report. Open-order checks are off by default; set
+`LiveExecutionEngineConfig.open_check_interval_secs` to enable them.
 
 ### Differences from standard perpetuals
 
@@ -1855,7 +1863,7 @@ returns valid commissions.
 
 Other fill-history failures fall back to the status alone. Examples include unavailable history,
 incomplete coverage, and rows for any order that the adapter cannot decode, resolve to an instrument,
-or convert to a report. Any inferred fill has no commission (see [Inferred-fill commissions](#inferred-fill-commissions)).
+or convert to a report. The order then waits for venue fills (see [Fill reconciliation](#fill-reconciliation)).
 
 ### Fees
 
