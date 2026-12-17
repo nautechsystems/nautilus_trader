@@ -3070,7 +3070,9 @@ pub(super) mod tests {
         }
 
         assert!(matches!(
-            handler.next().await,
+            tokio::time::timeout(Duration::from_secs(1), handler.next())
+                .await
+                .unwrap(),
             Some(NautilusWsMessage::CompactBook {
                 is_snapshot: true,
                 ..
@@ -3098,6 +3100,7 @@ pub(super) mod tests {
 
     #[rstest]
     #[case(r#"Already subscribed: {"type":"l2","c":"BTC"}"#, true, true)]
+    #[case(r#"Already subscribed: {"type":"l2","c":"BTC"}"#, false, false)]
     #[case(r#"Invalid subscription: {"type":"l2","c":"SOL"}"#, true, false)]
     #[case(r#"Error: {"type":"trades","coin":"BTC"}: bad"#, true, false)]
     #[case("Too many subscriptions", true, true)]
