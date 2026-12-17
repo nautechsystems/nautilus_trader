@@ -382,11 +382,16 @@ impl SimulatedExchange {
         anyhow::anyhow!(error)
     }
 
-    fn pre_process_modules(&mut self, data: &Data) -> anyhow::Result<()> {
+    fn pre_process_modules(&mut self, make_data: impl FnOnce() -> Data) -> anyhow::Result<()> {
         self.check_callback_error()?;
 
+        if !self.has_modules() {
+            return Ok(());
+        }
+
+        let data = make_data();
         for module_index in 0..self.modules.len() {
-            if let Err(e) = self.modules[module_index].pre_process(data) {
+            if let Err(e) = self.modules[module_index].pre_process(&data) {
                 return Err(self.store_module_error(module_index, "pre_process", &e));
             }
         }
@@ -1075,7 +1080,7 @@ impl SimulatedExchange {
     ///
     /// Returns an error if module pre-processing or matching engine processing fails.
     pub fn process_order_book_delta(&mut self, delta: OrderBookDelta) -> anyhow::Result<()> {
-        self.pre_process_modules(&Data::BookDelta(delta))?;
+        self.pre_process_modules(|| Data::from(delta))?;
         self.dispatch_market_data(delta.instrument_id, |matching_engine| {
             matching_engine.process_order_book_delta(&delta)?;
             Ok(())
@@ -1088,7 +1093,7 @@ impl SimulatedExchange {
     ///
     /// Returns an error if module pre-processing or matching engine processing fails.
     pub fn process_order_book_deltas(&mut self, deltas: &OrderBookDeltas) -> anyhow::Result<()> {
-        self.pre_process_modules(&Data::BookDeltas(Box::new(deltas.clone())))?;
+        self.pre_process_modules(|| Data::from(deltas.clone()))?;
         self.dispatch_market_data(deltas.instrument_id, |matching_engine| {
             matching_engine.process_order_book_deltas(deltas)?;
             Ok(())
@@ -1101,7 +1106,7 @@ impl SimulatedExchange {
     ///
     /// Returns an error if module pre-processing or matching engine processing fails.
     pub fn process_order_book_depth(&mut self, depth: &OrderBookDepth) -> anyhow::Result<()> {
-        self.pre_process_modules(&Data::BookDepth(Box::new(depth.clone())))?;
+        self.pre_process_modules(|| Data::from(depth.clone()))?;
         self.dispatch_market_data(depth.instrument_id, |matching_engine| {
             matching_engine.process_order_book_depth(depth)?;
             Ok(())
@@ -1114,7 +1119,7 @@ impl SimulatedExchange {
     ///
     /// Returns an error if module pre-processing or matching engine initialization fails.
     pub fn process_mark_price(&mut self, mark: &MarkPriceUpdate) -> anyhow::Result<()> {
-        self.pre_process_modules(&Data::MarkPrice(*mark))?;
+        self.pre_process_modules(|| Data::from(*mark))?;
         self.dispatch_market_data(mark.instrument_id, |matching_engine| {
             matching_engine.process_mark_price(mark);
             Ok(())
@@ -1127,7 +1132,7 @@ impl SimulatedExchange {
     ///
     /// Returns an error if module pre-processing or matching engine processing fails.
     pub fn process_quote_tick(&mut self, quote: &QuoteTick) -> anyhow::Result<()> {
-        self.pre_process_modules(&Data::Quote(*quote))?;
+        self.pre_process_modules(|| Data::from(*quote))?;
         self.dispatch_market_data(quote.instrument_id, |matching_engine| {
             matching_engine.process_quote_tick(quote);
             Ok(())
@@ -1140,7 +1145,7 @@ impl SimulatedExchange {
     ///
     /// Returns an error if module pre-processing or matching engine processing fails.
     pub fn process_trade_tick(&mut self, trade: &TradeTick) -> anyhow::Result<()> {
-        self.pre_process_modules(&Data::Trade(*trade))?;
+        self.pre_process_modules(|| Data::from(*trade))?;
         self.dispatch_market_data(trade.instrument_id, |matching_engine| {
             matching_engine.process_trade_tick(trade);
             Ok(())
@@ -1166,7 +1171,7 @@ impl SimulatedExchange {
             );
         }
 
-        self.pre_process_modules(&Data::Bar(bar))?;
+        self.pre_process_modules(|| Data::from(bar))?;
         self.dispatch_market_data(bar.instrument_id(), |matching_engine| {
             matching_engine.process_bar(&bar);
             Ok(())
@@ -1179,7 +1184,7 @@ impl SimulatedExchange {
     ///
     /// Returns an error if module pre-processing or matching engine processing fails.
     pub fn process_instrument_status(&mut self, status: InstrumentStatus) -> anyhow::Result<()> {
-        self.pre_process_modules(&Data::InstrumentStatus(status))?;
+        self.pre_process_modules(|| Data::from(status))?;
         self.dispatch_market_data(status.instrument_id, |matching_engine| {
             matching_engine.process_status(status.action);
             Ok(())
@@ -1193,7 +1198,7 @@ impl SimulatedExchange {
     /// Returns an error if module pre-processing, matching engine processing, or option
     /// variation settlement fails.
     pub fn process_instrument_close(&mut self, close: InstrumentClose) -> anyhow::Result<()> {
-        self.pre_process_modules(&Data::InstrumentClose(close))?;
+        self.pre_process_modules(|| Data::from(close))?;
         self.dispatch_market_data(close.instrument_id, |matching_engine| {
             matching_engine.process_instrument_close(close);
             Ok(())
@@ -1379,7 +1384,7 @@ impl SimulatedExchange {
         &mut self,
         funding_rate: FundingRateUpdate,
     ) -> anyhow::Result<Option<UnixNanos>> {
-        self.pre_process_modules(&Data::FundingRate(funding_rate))?;
+        self.pre_process_modules(|| Data::from(funding_rate))?;
 
         let Some(boundary) = Self::funding_boundary(&funding_rate) else {
             log::debug!(
@@ -3537,6 +3542,15 @@ mod tests {
         }
 
         SimulatedExchange::new(config, cache, clock).unwrap()
+    }
+
+    #[rstest]
+    fn test_pre_process_skips_payload_without_modules() {
+        let mut exchange = setup_exchange(Dispatch::Queued);
+
+        exchange
+            .pre_process_modules(|| panic!("constructing a payload without simulation modules"))
+            .unwrap();
     }
 
     #[rstest]

@@ -38,7 +38,9 @@ use nautilus_backtest::{
 use nautilus_common::{
     cache::Cache,
     clock::VirtualClock,
-    messages::execution::{CancelOrder, ModifyOrder, SubmitOrder, SubmitOrderList, TradingCommand},
+    messages::execution::{
+        CancelAllOrders, CancelOrder, ModifyOrder, SubmitOrder, SubmitOrderList, TradingCommand,
+    },
     msgbus::{
         self, MessagingSwitchboard, ShareableMessageHandler,
         stubs::{
@@ -63,8 +65,9 @@ use nautilus_model::enums::CurrencyType;
 use nautilus_model::{
     accounts::{Account, AccountAny, CashAccount, MarginAccount},
     data::{
-        Bar, BarType, BookOrder, Data, FundingRateUpdate, InstrumentStatus, MarkPriceUpdate,
-        OrderBookDelta, OrderBookDeltas, QuoteTick, TradeTick,
+        Bar, BarType, BookOrder, DEPTH_INLINE_LEN, Data, FundingRateUpdate, InstrumentStatus,
+        MarkPriceUpdate, OrderBookDelta, OrderBookDeltas, QuoteTick, TradeTick,
+        stubs::{stub_deltas, stub_depth, stub_depth10},
     },
     enums::{
         AccountType, AggressorSide, AssetClass, BookAction, BookType, ContingencyType,
@@ -81,10 +84,11 @@ use nautilus_model::{
         TradeId, TraderId, Venue, VenueOrderId,
     },
     instruments::{
-        CryptoOption, CryptoPerpetual, CurrencyPair, Instrument, InstrumentAny, OptionContract,
+        CryptoOption, CryptoPerpetual, CurrencyPair, Equity, Instrument, InstrumentAny,
+        OptionContract,
         stubs::{
             audusd_sim, btcusd_bybit, cfd_gold, crypto_perpetual_ethusdt, default_fx_ccy,
-            futures_contract_es, gbpusd_sim,
+            equity_aapl, futures_contract_es, gbpusd_sim,
         },
     },
     orders::{Order, OrderAny, OrderList, OrderTestBuilder, stubs::TestOrderEventStubs},
@@ -4611,6 +4615,7 @@ impl MockModuleCounts {
 
 struct MockSimulationModule {
     counts: MockModuleCounts,
+    expected_data: Option<serde_json::Value>,
 }
 
 #[derive(Default)]
@@ -4748,12 +4753,23 @@ impl SimulationModule for AdjustmentSimulationModule {
 
 impl MockSimulationModule {
     fn new(counts: MockModuleCounts) -> Self {
-        Self { counts }
+        Self {
+            counts,
+            expected_data: None,
+        }
     }
 }
 
 impl SimulationModule for MockSimulationModule {
-    fn pre_process(&self, _data: &Data) -> anyhow::Result<()> {
+    fn pre_process(&self, data: &Data) -> anyhow::Result<()> {
+        if let Some(expected_data) = &self.expected_data {
+            let received = serde_json::to_value(data)?;
+            anyhow::ensure!(
+                &received == expected_data,
+                "Expected simulation module payload {expected_data}, was {received}"
+            );
+        }
+
         self.counts
             .pre_process
             .set(self.counts.pre_process.get() + 1);
@@ -4861,6 +4877,86 @@ fn test_module_pre_process_called_on_quote(crypto_perpetual_ethusdt: CryptoPerpe
 
     assert_eq!(counts.pre_process.get(), 1);
     assert_eq!(counts.process.get(), 0);
+}
+
+#[rstest]
+#[case::deltas(Data::from(stub_deltas()))]
+#[case::depth(Data::from(stub_depth10()))]
+#[case::deep_book(Data::from(stub_depth(DEPTH_INLINE_LEN + 1)))]
+fn test_module_pre_process_receives_book_data(equity_aapl: Equity, #[case] data: Data) {
+    let counts = MockModuleCounts::new();
+
+    // Book-order equality compares IDs, so compare the complete serialized payload
+    let expected_data = serde_json::to_value(&data).unwrap();
+
+    let module = SimulationModuleHandle::new(MockSimulationModule {
+        counts: counts.clone(),
+        expected_data: Some(expected_data),
+    });
+
+    let exchange = get_exchange_with_modules(equity_aapl.id.venue, vec![module]);
+    let instrument = InstrumentAny::Equity(equity_aapl);
+    exchange.borrow_mut().add_instrument(instrument).unwrap();
+    match &data {
+        Data::BookDeltas(deltas) => exchange.borrow_mut().process_order_book_deltas(deltas),
+        Data::BookDepth(depth) => exchange.borrow_mut().process_order_book_depth(depth),
+        _ => unreachable!("expected book data"),
+    }
+    .unwrap();
+
+    assert_eq!(counts.pre_process.get(), 1);
+    assert_eq!(counts.process.get(), 0);
+}
+
+#[rstest]
+fn test_book_data_reports_latched_latency_error_without_modules(
+    equity_aapl: Equity,
+    stub_deltas: OrderBookDeltas,
+) {
+    let instrument_id = equity_aapl.id;
+    let exchange = get_exchange(
+        instrument_id.venue,
+        AccountType::Margin,
+        BookType::L2_MBP,
+        None,
+    );
+    let instrument = InstrumentAny::Equity(equity_aapl);
+    exchange.borrow_mut().add_instrument(instrument).unwrap();
+
+    let latency_model = StaticLatencyModel::new(
+        DurationNanos::new(1),
+        DurationNanos::default(),
+        DurationNanos::default(),
+        DurationNanos::default(),
+    );
+
+    let latency_model = LatencyModelHandle::new(latency_model);
+    exchange.borrow_mut().set_latency_model(latency_model);
+
+    let command = CancelAllOrders::new(
+        TraderId::test_default(),
+        None,
+        StrategyId::test_default(),
+        instrument_id,
+        None,
+        UUID4::default(),
+        UnixNanos::from(u64::MAX),
+        None,
+        None,
+    );
+
+    let command = TradingCommand::CancelAllOrders(command);
+    exchange.borrow_mut().send(command);
+
+    let error = exchange
+        .borrow_mut()
+        .process_order_book_deltas(&stub_deltas)
+        .unwrap_err();
+
+    assert_eq!(
+        error.to_string(),
+        "Simulation callback failure requires exchange reset: Latency model failed: Latency arrival timestamp exceeds u64 nanoseconds"
+    );
 }
 
 #[rstest]
