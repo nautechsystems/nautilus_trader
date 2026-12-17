@@ -57,7 +57,7 @@ Released on TBD (UTC).
 - Fixed `DeltaNeutralVol` strike selection, option entry pricing, and inverse hedge sizing
 - Fixed Hyperliquid partial IOC cancellation and bracket exits after partial entry fills (#5892), thanks @imbolc
 - Fixed duplicate fills and lost venue trade IDs and fees for Lighter orders filled during mass-status collection
-- Fixed Lighter startup errors for untracked zero-quantity child orders canceled without a reason
+- Fixed Lighter reconciliation errors for untracked zero-quantity child orders canceled without a reason
 - Fixed Lighter WebSocket reports clearing another order's pending cancel when client order IDs collide
 - Fixed rejected OKX reduce-only stop and touched orders in net mode (#5932), thanks for reporting @luka7110-sketch
 - Fixed Polymarket public trade ID collisions by numbering each occurrence of the same trade hash
