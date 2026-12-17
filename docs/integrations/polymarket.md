@@ -843,6 +843,18 @@ Implemented data hooks accept compatible instrument lists for subscribe and unsu
 - Uncached IDs enter the debounced Gamma loader.
 - The WebSocket pool sends per token; list delivery does not reduce venue messages.
 
+### Data request completion
+
+The following cases produce a [failed completion](../concepts/actors.md#historical-completion)
+with the original request ID:
+
+- An error in `request_instrument`, `request_instruments`, `request_book_snapshot`, or
+  `request_trades`.
+- Cancellation of one of those requests or a [manual resolution request](#manual-resolution-requests)
+  during graceful shutdown.
+
+The client rejects these requests once shutdown starts and accepts them again after reconnecting.
+
 ## Orders capability
 
 Polymarket supports the order types and instructions below.

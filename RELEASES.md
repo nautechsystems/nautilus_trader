@@ -63,6 +63,7 @@ Released on TBD (UTC).
 - Fixed Lighter WebSocket reports clearing another order's pending cancel when client order IDs collide
 - Fixed rejected OKX reduce-only stop and touched orders in net mode (#5932), thanks for reporting @luka7110-sketch
 - Fixed Polymarket public trade ID collisions by numbering each occurrence of the same trade hash
+- Fixed failed Polymarket data requests remaining pending (#5883), thanks for reporting @SaneSanders
 - Fixed Polymarket NEX taker fills failing on 32-byte hex trade IDs (#5918), thanks for reporting @Welith
 - Fixed Binance Spot REST cancels and WebSocket cancel-replace failing to decode order-list replies
 - Fixed Binance Spot losing trade IDs and fees when status precedes fills, thanks for reporting @oxarbitrage

@@ -13,24 +13,25 @@
 //  limitations under the License.
 // -------------------------------------------------------------------------------------------------
 
-use std::sync::Arc;
+use std::{future::Future, sync::Arc};
 
 use ahash::{AHashMap, AHashSet};
 use anyhow::Context;
 use nautilus_common::messages::{
     DataEvent, DataResponse,
     data::{
-        BookResponse, CustomDataResponse, InstrumentResponse, InstrumentsResponse,
-        RequestBookSnapshot, RequestCustomData, RequestInstrument, RequestInstruments,
-        RequestTrades, TradesResponse,
+        BookResponse, CustomDataResponse, DataRequestFailed, InstrumentResponse,
+        InstrumentsResponse, RequestBookSnapshot, RequestCustomData, RequestInstrument,
+        RequestInstruments, RequestTrades, TradesResponse,
     },
 };
-use nautilus_core::datetime::datetime_to_unix_nanos;
+use nautilus_core::{UUID4, datetime::datetime_to_unix_nanos};
 use nautilus_model::{
     data::CustomData,
     identifiers::InstrumentId,
     instruments::{Instrument, InstrumentAny},
 };
+use tokio_util::sync::CancellationToken;
 
 use super::{
     PolymarketDataClient,
@@ -55,13 +56,16 @@ use crate::{
     },
 };
 
-pub(super) fn request_data(client: &PolymarketDataClient, request: RequestCustomData) {
+pub(super) fn request_data(
+    client: &PolymarketDataClient,
+    request: RequestCustomData,
+) -> anyhow::Result<()> {
     if request.data_type.type_name() != RESOLVE_REQUEST_TYPE_NAME {
         log::debug!(
             "Ignoring unsupported custom data request type: {}",
             request.data_type.type_name()
         );
-        return;
+        return Ok(());
     }
 
     let RequestCustomData {
@@ -85,8 +89,9 @@ pub(super) fn request_data(client: &PolymarketDataClient, request: RequestCustom
     let max_wait_secs = client.config.resolve_poll_max_wait_secs.max(grace_secs);
     let clob_public_client = client.clob_public_client.clone();
     let resolve_ctx = client.resolution_context();
+    let description = "resolve request";
 
-    let future = async move {
+    spawn_request(client, request_id, description, async move {
         let mut summary = ResolveRequestSummary {
             requested_condition_ids: Vec::new(),
             fetched_markets: 0,
@@ -191,20 +196,21 @@ pub(super) fn request_data(client: &PolymarketDataClient, request: RequestCustom
             request_params,
         ));
 
+        ensure_request_active(&resolve_ctx.cancellation_token, description)?;
+
         if let Err(e) = sender.send(DataEvent::Response(response)) {
             log::error!("Failed to send resolve custom data response: {e}");
         }
-    };
 
-    if let Err(e) = client.tasks.spawn(future) {
-        log::debug!("Skipping Polymarket data task after shutdown began: {e}");
-    }
+        Ok(())
+    })
 }
 
-pub(super) fn request_instruments(client: &PolymarketDataClient, request: RequestInstruments) {
-    let Ok(recovery) = client.tick_recovery() else {
-        return;
-    };
+pub(super) fn request_instruments(
+    client: &PolymarketDataClient,
+    request: RequestInstruments,
+) -> anyhow::Result<()> {
+    let recovery = client.tick_recovery()?;
 
     let sender = client.data_sender.clone();
     let http = client.provider.http_client().clone();
@@ -222,8 +228,9 @@ pub(super) fn request_instruments(client: &PolymarketDataClient, request: Reques
     let end_nanos = datetime_to_unix_nanos(request.end);
     let params = request.params;
     let clock = client.clock;
+    let description = "instruments request";
 
-    let future = async move {
+    spawn_request(client, request_id, description, async move {
         let snapshot = Arc::clone(&instruments_cache.load());
 
         let instruments = if instrument_config.should_load_all() || instrument_config.has_load_ids()
@@ -235,13 +242,8 @@ pub(super) fn request_instruments(client: &PolymarketDataClient, request: Reques
                 .map(|rows| (rows, vec![]))
         };
 
-        let (mut candidates, explicit) = match instruments {
-            Ok(instruments) => instruments,
-            Err(e) => {
-                log::error!("Failed to fetch Polymarket instruments: {e}");
-                return;
-            }
-        };
+        let (mut candidates, explicit) =
+            instruments.context("failed to fetch Polymarket instruments")?;
 
         let checks = if publish {
             recovery.observe_batch(&snapshot, candidates.iter().chain(&explicit))
@@ -289,6 +291,7 @@ pub(super) fn request_instruments(client: &PolymarketDataClient, request: Reques
             }
         };
 
+        ensure_request_active(&recovery.ctx.cancellation_token, description)?;
         let now_ns = clock.get_time_ns();
 
         let cached_count = if !publish || update_state.retired {
@@ -341,11 +344,9 @@ pub(super) fn request_instruments(client: &PolymarketDataClient, request: Reques
         }
 
         recovery.schedule(checks);
-    };
 
-    if let Err(e) = client.tasks.spawn(future) {
-        log::debug!("Skipping Polymarket data task after shutdown began: {e}");
-    }
+        Ok(())
+    })
 }
 
 pub(super) fn request_instrument(
@@ -367,15 +368,10 @@ pub(super) fn request_instrument(
     let publish = start.is_none() && end.is_none();
     let params = request.params;
     let clock = client.clock;
+    let description = "instrument request";
 
-    let future = async move {
-        let condition_id = match extract_condition_id(&instrument_id) {
-            Ok(cid) => cid,
-            Err(e) => {
-                log::error!("Failed to extract condition_id for {instrument_id}: {e}");
-                return;
-            }
-        };
+    spawn_request(client, request_id, description, async move {
+        let condition_id = extract_condition_id(&instrument_id)?;
 
         let query_params = crate::http::query::GetGammaMarketsParams {
             condition_ids: Some(vec![condition_id]),
@@ -384,107 +380,91 @@ pub(super) fn request_instrument(
 
         let snapshot = Arc::clone(&instruments_cache.load());
 
-        let instrument = match http.request_instruments_by_params(query_params).await {
-            Ok(instruments) => instruments.into_iter().find(|i| i.id() == instrument_id),
-            Err(e) => {
-                log::error!("Failed to fetch instrument {instrument_id} from Gamma API: {e}");
-                return;
-            }
+        let inst = http
+            .request_instruments_by_params(query_params)
+            .await
+            .with_context(|| format!("failed to fetch instrument {instrument_id} from Gamma API"))?
+            .into_iter()
+            .find(|i| i.id() == instrument_id)
+            .with_context(|| format!("instrument {instrument_id} not found on Polymarket"))?;
+
+        let check = if publish {
+            recovery.observe_batch(&snapshot, [&inst]).pop()
+        } else {
+            None
         };
 
-        if let Some(inst) = instrument {
-            let check = if publish {
-                recovery.observe_batch(&snapshot, [&inst]).pop()
-            } else {
-                None
-            };
-
-            let inst = {
-                let update_state = instrument_update_state.lock();
-                let cached = instruments_cache.load();
-                let inst = instrument_response_definition(
-                    inst,
-                    &snapshot,
-                    &cached,
-                    &closed_condition_ids.lock(),
-                );
-
-                let inst = match update_state.compose_instrument(&inst, cached.get(&instrument_id))
-                {
-                    Ok(instrument) => instrument,
-                    Err(e) => {
-                        log::error!("Failed to apply live tick to instrument {instrument_id}: {e}");
-                        return;
-                    }
-                };
-
-                if publish
-                    && is_instrument_expired_and_not_reported_open(&inst, clock.get_time_ns())
-                {
-                    log::debug!(
-                        "Skipping expired instrument {instrument_id} during request_instrument cache update"
-                    );
-                } else if publish {
-                    apply_live_instrument_locked(
-                        &closed_condition_ids,
-                        &update_state,
-                        &instruments_cache,
-                        &token_meta,
-                        &inst,
-                        |instrument| {
-                            // Publish onto the data bus so other clients (e.g. the exec
-                            // client's token map) can update from the same fetch.
-                            if let Err(e) = sender.send(DataEvent::Data(instrument.clone().into()))
-                            {
-                                log::warn!("Failed to publish instrument {instrument_id}: {e}");
-                            }
-                        },
-                    );
-                }
-
-                inst
-            };
-
-            if let Some(check) = check {
-                recovery.check(check).await;
-            }
-
+        let inst = {
             let update_state = instrument_update_state.lock();
+            ensure_request_active(&recovery.ctx.cancellation_token, description)?;
             let cached = instruments_cache.load();
-            let terminal = closed_condition_ids.lock();
-            let inst = instrument_response_definition(inst, &snapshot, &cached, &terminal);
-            let inst = match update_state.compose_instrument(&inst, cached.get(&instrument_id)) {
-                Ok(instrument) => instrument,
-                Err(e) => {
-                    log::error!("Failed to apply live tick to instrument {instrument_id}: {e}");
-                    return;
-                }
-            };
-
-            let response = DataResponse::Instrument(Box::new(InstrumentResponse::new(
-                request_id,
-                client_id,
-                instrument_id,
+            let inst = instrument_response_definition(
                 inst,
-                datetime_to_unix_nanos(start),
-                datetime_to_unix_nanos(end),
-                clock.get_time_ns(),
-                params,
-            )));
+                &snapshot,
+                &cached,
+                &closed_condition_ids.lock(),
+            );
 
-            if let Err(e) = sender.send(DataEvent::Response(response)) {
-                log::error!("Failed to send instrument response: {e}");
+            let inst = update_state
+                .compose_instrument(&inst, cached.get(&instrument_id))
+                .with_context(|| {
+                    format!("failed to apply live tick to instrument {instrument_id}")
+                })?;
+
+            if publish && is_instrument_expired_and_not_reported_open(&inst, clock.get_time_ns()) {
+                log::debug!(
+                    "Skipping expired instrument {instrument_id} during request_instrument cache update"
+                );
+            } else if publish {
+                apply_live_instrument_locked(
+                    &closed_condition_ids,
+                    &update_state,
+                    &instruments_cache,
+                    &token_meta,
+                    &inst,
+                    |instrument| {
+                        // Publish the definition so execution can update its token map
+                        if let Err(e) = sender.send(DataEvent::Data(instrument.clone().into())) {
+                            log::warn!("Failed to publish instrument {instrument_id}: {e}");
+                        }
+                    },
+                );
             }
-        } else {
-            log::error!("Instrument {instrument_id} not found on Polymarket");
+
+            inst
+        };
+
+        if let Some(check) = check {
+            recovery.check(check).await;
         }
-    };
 
-    if let Err(e) = client.tasks.spawn(future) {
-        log::debug!("Skipping Polymarket data task after shutdown began: {e}");
-    }
+        let update_state = instrument_update_state.lock();
+        let cached = instruments_cache.load();
+        let terminal = closed_condition_ids.lock();
+        ensure_request_active(&recovery.ctx.cancellation_token, description)?;
+        let inst = instrument_response_definition(inst, &snapshot, &cached, &terminal);
+        let inst = update_state
+            .compose_instrument(&inst, cached.get(&instrument_id))
+            .with_context(|| format!("failed to apply live tick to instrument {instrument_id}"))?;
+        let start_nanos = datetime_to_unix_nanos(start);
+        let end_nanos = datetime_to_unix_nanos(end);
+        let response = DataResponse::Instrument(Box::new(InstrumentResponse::new(
+            request_id,
+            client_id,
+            instrument_id,
+            inst,
+            start_nanos,
+            end_nanos,
+            clock.get_time_ns(),
+            params,
+        )));
 
-    Ok(())
+        if let Err(e) = sender.send(DataEvent::Response(response)) {
+            log::error!("Failed to send instrument response: {e}");
+        }
+
+        Ok(())
+    })
 }
 
 pub(super) fn request_book_snapshot(
@@ -505,37 +485,31 @@ pub(super) fn request_book_snapshot(
     let params = request.params;
     let clock = client.clock;
 
-    let future = async move {
-        match clob_client
+    spawn_request(client, request_id, "book snapshot request", async move {
+        let book = clob_client
             .request_book_snapshot(instrument_id, &token_id, price_precision, size_precision)
             .await
-            .context("failed to request book snapshot from Polymarket")
-        {
-            Ok(book) => {
-                let response = DataResponse::Book(BookResponse::new(
-                    request_id,
-                    client_id,
-                    instrument_id,
-                    book,
-                    None,
-                    None,
-                    clock.get_time_ns(),
-                    params,
-                ));
+            .with_context(|| {
+                format!("failed to request Polymarket book snapshot for {instrument_id}")
+            })?;
 
-                if let Err(e) = sender.send(DataEvent::Response(response)) {
-                    log::error!("Failed to send book snapshot response: {e}");
-                }
-            }
-            Err(e) => log::error!("Book snapshot request failed: {e:?}"),
+        let response = DataResponse::Book(BookResponse::new(
+            request_id,
+            client_id,
+            instrument_id,
+            book,
+            None,
+            None,
+            clock.get_time_ns(),
+            params,
+        ));
+
+        if let Err(e) = sender.send(DataEvent::Response(response)) {
+            log::error!("Failed to send book snapshot response: {e}");
         }
-    };
 
-    if let Err(e) = client.tasks.spawn(future) {
-        log::debug!("Skipping Polymarket data task after shutdown began: {e}");
-    }
-
-    Ok(())
+        Ok(())
+    })
 }
 
 pub(super) fn request_trades(
@@ -560,8 +534,8 @@ pub(super) fn request_trades(
     let start_nanos = datetime_to_unix_nanos(request.start);
     let end_nanos = datetime_to_unix_nanos(request.end);
 
-    let future = async move {
-        match data_api_client
+    spawn_request(client, request_id, "trade request", async move {
+        let trades = data_api_client
             .request_trades(
                 instrument_id,
                 &condition_id,
@@ -573,33 +547,72 @@ pub(super) fn request_trades(
                 limit,
             )
             .await
-            .context("failed to request trades from Polymarket Data API")
-        {
-            Ok(trades) => {
-                let response = DataResponse::Trades(TradesResponse::new(
-                    request_id,
-                    client_id,
-                    instrument_id,
-                    trades,
-                    start_nanos,
-                    end_nanos,
-                    clock.get_time_ns(),
-                    params,
-                ));
+            .with_context(|| {
+                format!("failed to request trades for {instrument_id} from Polymarket Data API")
+            })?;
 
-                if let Err(e) = sender.send(DataEvent::Response(response)) {
-                    log::error!("Failed to send trades response: {e}");
-                }
-            }
-            Err(e) => log::error!("Trade request failed for {instrument_id}: {e:?}"),
+        let response = DataResponse::Trades(TradesResponse::new(
+            request_id,
+            client_id,
+            instrument_id,
+            trades,
+            start_nanos,
+            end_nanos,
+            clock.get_time_ns(),
+            params,
+        ));
+
+        if let Err(e) = sender.send(DataEvent::Response(response)) {
+            log::error!("Failed to send trades response: {e}");
         }
-    };
 
-    if let Err(e) = client.tasks.spawn(future) {
-        log::debug!("Skipping Polymarket data task after shutdown began: {e}");
+        Ok(())
+    })
+}
+
+fn spawn_request(
+    client: &PolymarketDataClient,
+    request_id: UUID4,
+    description: &'static str,
+    request: impl Future<Output = anyhow::Result<()>> + Send + 'static,
+) -> anyhow::Result<()> {
+    let tasks = client.tasks.spawner()?;
+    let cancelled = tasks.cancellation_token();
+    let sender = client.data_sender.clone();
+
+    tasks.spawn(async move {
+        let result = tokio::select! {
+            biased;
+            () = cancelled.cancelled() => Err(request_cancelled(description)),
+            result = request => result,
+        };
+
+        if let Err(e) = result {
+            let event = DataEvent::RequestFailed(DataRequestFailed {
+                request_id,
+                reason: format!("{e:#}"),
+                response: None,
+            });
+
+            if let Err(e) = sender.send(event) {
+                log::error!("Failed to complete {description} {request_id}: {e}");
+            }
+        }
+    })?;
+
+    Ok(())
+}
+
+fn ensure_request_active(token: &CancellationToken, description: &str) -> anyhow::Result<()> {
+    if token.is_cancelled() {
+        anyhow::bail!(request_cancelled(description));
     }
 
     Ok(())
+}
+
+fn request_cancelled(description: &str) -> anyhow::Error {
+    anyhow::anyhow!("Polymarket {description} cancelled")
 }
 
 fn instrument_response_definition(
