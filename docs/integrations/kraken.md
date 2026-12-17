@@ -752,9 +752,8 @@ Kraken requires a `cl_ord_id` to be unique only among open orders, so a new venu
 the ID of an order that has closed, shortened or not. Unless this client submitted the new order, its
 frames report without the client order ID until it closes, so its fills apply to the order holding its
 own venue order ID and leave the closed order alone. The client recognizes such an order by the latest
-10,000 client order IDs that closed and the latest 16 venue orders that closed under each. It does
-not track its own quote-quantity orders, so an order reusing the ID of one still reports under that
-ID.
+10,000 orders that closed since it started. It does not track its own quote-quantity orders, so an
+order reusing the ID of one still reports under that ID.
 
 The per-call `params={"use_ws_trade": False}` override forces a single
 command through REST regardless of the configured default. Set it on
