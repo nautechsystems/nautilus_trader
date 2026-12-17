@@ -464,6 +464,10 @@ impl HyperliquidWebSocketClient {
             );
 
             let resubscribe_all = async |handler: &mut FeedHandler| {
+                if !handler.is_observed_socket_live() {
+                    return;
+                }
+
                 let topics = subscriptions.all_topics();
                 if topics.is_empty() {
                     log::debug!("No active subscriptions to restore after reconnection");
@@ -476,6 +480,10 @@ impl HyperliquidWebSocketClient {
                 );
 
                 for topic in topics {
+                    if !handler.is_observed_socket_live() {
+                        break;
+                    }
+
                     match subscription_from_topic(&topic) {
                         Ok(mut subscription) => {
                             // Topic text cannot carry book precision options;
@@ -510,7 +518,6 @@ impl HyperliquidWebSocketClient {
             loop {
                 match handler.next().await {
                     Some(NautilusWsMessage::Reconnected) => {
-                        log::info!("WebSocket reconnected");
                         let pending_unsubscribe = subscriptions.pending_unsubscribe_topics();
                         rate_limits.release_subscriptions(
                             client_id,
@@ -518,7 +525,15 @@ impl HyperliquidWebSocketClient {
                         );
                         subscriptions.reset_after_reconnect();
                         resubscribe_all(&mut handler).await;
-                        handler.complete_lost_books();
+
+                        if !handler.complete_reconnect() {
+                            log::info!(
+                                "Replacement WebSocket dropped before replay completed; deferring reconnect notice"
+                            );
+                            continue;
+                        }
+
+                        log::info!("WebSocket reconnected");
 
                         if handler.send(NautilusWsMessage::Reconnected).is_err() {
                             if handler.is_stopped() {
@@ -3466,13 +3481,13 @@ pub(crate) mod tests {
         let ((), mut socket) = tokio::join!(async { client.connect().await.unwrap() }, accept());
         client.subscribe_trades(old_id).await.unwrap();
         client.subscribe_mark_prices(old_id).await.unwrap();
-        let book = client.subscribe_book_with_options(old_id, Some(5), Some(2));
-        book.await.unwrap();
+        client.subscribe_book(old_id).await.unwrap();
         socket.by_ref().take(3).count().await;
 
         // A slow quota leaves replay partway through when its socket drops
-        let route = &client.rate_limits;
-        let quota = Quota::with_period(Duration::from_millis(50)).unwrap();
+        let route = Arc::clone(&client.rate_limits);
+        let client_id = client.client_id;
+        let quota = Quota::with_period(Duration::from_secs(5)).unwrap();
         route.messages.add_quota_for_key(route.message_key(), quota);
         assert!(client.request_reconnect());
 
@@ -3480,7 +3495,7 @@ pub(crate) mod tests {
         let (cancel, gate) = (CancellationToken::new(), SnapshotGate::default());
         gate.lock().close();
         let replace = || client.resubscribe_book_gated(old_id, cancel.clone(), gate.clone());
-        let mut replayed = std::pin::pin!(replace());
+        let mut replayed = Box::pin(replace());
         assert!(futures_util::poll!(replayed.as_mut()).is_pending());
         socket = accept().await;
         socket.next().await.unwrap().unwrap();
@@ -3493,39 +3508,61 @@ pub(crate) mod tests {
         let settled = || async { client.subscriptions.pending_unsubscribe_topics().len() == 2 };
         nautilus_common::testing::wait_until_async(settled, Duration::from_secs(5)).await;
 
-        // Commands from here on stay queued until `replayed` shows replay has gone out
-        let (queued_tx, mut queued_rx) = tokio::sync::mpsc::unbounded_channel();
-        let handler_tx = std::mem::replace(&mut *client.cmd_tx.write().await, queued_tx);
+        // Dropping mid-replay must not publish `Reconnected` for the dead socket
+        assert_eq!(client.queued_events(), 0);
+
+        // Hold replay on the rate limiter after backoff finishes so queued commands stay in the
+        // handler's queue during replay
+        let (stream, _) = listener.accept().await.unwrap();
+        let slow = Quota::with_period(Duration::from_secs(2)).unwrap();
+        route.messages.add_quota_for_key(route.message_key(), slow);
+        assert!(route.messages.check_key(&route.message_key()).is_ok());
+        socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+
+        while !client.subscriptions.pending_unsubscribe_topics().is_empty() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "replay did not start"
+            );
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+
         assert!(futures_util::FutureExt::now_or_never(replace()).is_none());
         client.unsubscribe_book(old_id).await.unwrap();
         client.subscribe_trades(old_id).await.unwrap();
         client.subscribe_trades(new_id).await.unwrap();
         let book = client.subscribe_book_gated(new_id, None, None, cancel.clone(), gate.clone());
-        let mut written = std::pin::pin!(book);
+        let mut written = Box::pin(book);
         assert!(futures_util::poll!(written.as_mut()).is_pending());
-        socket = accept().await;
-        replayed.await.unwrap();
-        assert!(!gate.lock().is_closed());
+        assert!(futures_util::poll!(replayed.as_mut()).is_pending());
 
         // A release must leave a slot alone while a subscribe for it is queued
         let frees_slot = |topic| {
-            route.release_subscription(client.client_id, topic);
+            route.release_subscription(client_id, topic);
             let subscription = subscription_from_topic(topic).unwrap();
-            route.reserve_subscription(client.client_id, &subscription) == Ok(true)
+            route.reserve_subscription(client_id, &subscription) == Ok(true)
         };
 
         assert!(!frees_slot("trades:ETHUSDT"));
 
-        while let Ok(command) = queued_rx.try_recv() {
-            handler_tx.send(command).unwrap();
-        }
+        let fast = Quota::with_period(Duration::from_millis(1)).unwrap();
+        route.messages.add_quota_for_key(route.message_key(), fast);
+
+        replayed.await.unwrap();
+        assert!(!gate.lock().is_closed());
 
         written.await.unwrap();
+        assert!(matches!(
+            client.next_event_with_reconnect_epoch().await,
+            Some((NautilusWsMessage::Reconnected, Some(2)))
+        ));
+        assert_eq!(client.queued_events(), 0);
         assert!(frees_slot("trades:ETHUSDT"));
         assert!(frees_slot("l2Book:BTC"));
 
         // Any repeated subscribe is already queued ahead of this one
-        *client.cmd_tx.write().await = handler_tx;
         client.subscribe_quotes(new_id).await.unwrap();
         let frames: Vec<_> = socket
             .map(|frame| frame.unwrap().into_text().unwrap().to_string())
