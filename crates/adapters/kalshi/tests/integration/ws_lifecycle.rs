@@ -28,7 +28,7 @@ use nautilus_kalshi::{
         parse::decode_frame,
     },
 };
-use nautilus_network::dst::net::TcpStream;
+use nautilus_network::dst::net::{TcpListener, TcpStream};
 use rstest::rstest;
 use tokio_tungstenite::{
     WebSocketStream, accept_async, accept_hdr_async,
@@ -126,6 +126,121 @@ async fn until_ready(
             return;
         }
     }
+}
+
+async fn connect_book_peer(
+    client: &KalshiWebSocketClient,
+    listener: &TcpListener,
+    acknowledgment: &str,
+) -> WebSocketStream<TcpStream> {
+    let (connected, socket) = tokio::join!(client.connect(), async {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut socket = accept_async(stream).await.unwrap();
+        expect_command_at_id(&mut socket, "book_subscribe", 1).await;
+        send_frame_at_id(&mut socket, acknowledgment, 1).await;
+        socket
+    });
+    connected.unwrap();
+    socket
+}
+
+async fn expect_heartbeat_pong(socket: &mut WebSocketStream<TcpStream>) {
+    let payload = b"heartbeat".to_vec();
+    socket
+        .send(Message::Ping(payload.clone().into()))
+        .await
+        .unwrap();
+    assert_eq!(receive(socket).await, Message::Pong(payload.into()));
+}
+
+async fn elapse_until(deadline: time::Instant) {
+    tokio::time::pause();
+    time::sleep_until(deadline).await;
+    tokio::time::resume();
+}
+
+#[rstest]
+#[case::control_only(true)]
+#[case::data_only(false)]
+#[tokio::test]
+async fn inbound_frames_keep_websocket_active(#[case] send_ping: bool) {
+    time::timeout(Duration::from_secs(50), async {
+        let (listener, address) = bind_peer(0).await;
+        let (client, mut events) = KalshiWebSocketClient::new(config(address)).unwrap();
+        client.subscribe(book()).unwrap();
+        let mut socket = connect_book_peer(&client, &listener, "book_subscribed").await;
+        until_ready(&mut events, 0).await;
+
+        let start = time::Instant::now();
+
+        for cycle in 1..=4 {
+            elapse_until(start + Duration::from_secs(10 * cycle)).await;
+            assert!(client.is_active());
+
+            if send_ping {
+                expect_heartbeat_pong(&mut socket).await;
+            } else {
+                let wire = frame_at_sequence("valid_data", cycle);
+                let message = decode_frame(wire.as_bytes()).unwrap();
+                socket.send(Message::text(wire)).await.unwrap();
+                assert_eq!(
+                    event(&mut events).await,
+                    KalshiWsEvent::Message {
+                        generation: 0,
+                        message,
+                    }
+                );
+            }
+
+            assert!(client.is_active());
+        }
+
+        client.stop().await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn replacement_delivers_after_original_receive_deadline() {
+    time::timeout(Duration::from_secs(45), async {
+        let (listener, address) = bind_peer(0).await;
+        let (client, mut events) = KalshiWebSocketClient::new(config(address)).unwrap();
+        client.subscribe(book()).unwrap();
+        let original = connect_book_peer(&client, &listener, "book_subscribed").await;
+        until_ready(&mut events, 0).await;
+
+        let start = time::Instant::now();
+        elapse_until(start + Duration::from_secs(10)).await;
+        assert!(client.is_active());
+        client.stop().await.unwrap();
+        assert!(!client.is_active());
+        drop(original);
+
+        let mut replacement = connect_book_peer(&client, &listener, "book_resubscribed_3").await;
+        until_ready(&mut events, 1).await;
+        assert!(time::Instant::now() < start + Duration::from_secs(30));
+
+        for seconds in [20, 30] {
+            elapse_until(start + Duration::from_secs(seconds)).await;
+            expect_heartbeat_pong(&mut replacement).await;
+            assert!(client.is_active());
+        }
+
+        elapse_until(start + Duration::from_secs(31)).await;
+        send_frame(&mut replacement, "replayed_data").await;
+        assert_eq!(
+            event(&mut events).await,
+            KalshiWsEvent::Message {
+                generation: 1,
+                message: replayed_data(),
+            }
+        );
+        assert!(client.is_active());
+        client.stop().await.unwrap();
+    })
+    .await
+    .unwrap();
 }
 
 #[tokio::test]
