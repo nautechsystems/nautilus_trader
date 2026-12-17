@@ -18440,10 +18440,11 @@ mod tests {
     }
 
     #[rstest]
-    #[case::normal_index(42)]
-    #[case::zero_index(0)]
+    #[case::normal_index(Some(42))]
+    #[case::zero_index(Some(0))]
+    #[case::dispatch_only(None)]
     fn unowned_child_cancel_preserves_known_children(
-        #[case] index: i64,
+        #[case] cache_index: Option<i64>,
         #[values(LighterOrderStatus::CanceledChild, LighterOrderStatus::Canceled)]
         status: LighterOrderStatus,
     ) {
@@ -18453,9 +18454,24 @@ mod tests {
             instrument,
             LighterGroupingType::OneTriggersOneCancelsTheOther,
         );
-        let child = orders[1].clone();
+        let mut child = orders[1].clone();
+        let child_id = child.client_order_id();
         let venue = VenueOrderId::from("281477004");
-        cache_accepted_order(&cache, child.clone(), venue, Some(client_id()));
+        let index = if let Some(index) = cache_index {
+            cache_accepted_order(&cache, child.clone(), venue, Some(client_id()));
+            index
+        } else {
+            cache_order(&cache, child.clone());
+
+            // Keep the translated quantity at zero so the report reaches the ownership filter
+            child.set_quantity(Quantity::zero(4));
+            let index = client.dispatch.register_create_identity(&child).unwrap();
+            let identity = client.dispatch.order_identity(&child_id).unwrap();
+            assert!(identity.bind_confirmed_venue_order_id(venue));
+            assert_eq!(cache.borrow().client_order_id(&venue), None);
+            index
+        };
+
         let mut raw = reconciliation_raw_order(index, venue, status);
         raw.order_type = LighterOrderKind::StopLossLimit;
         raw.initial_base_amount = Decimal::ZERO;
@@ -18470,6 +18486,17 @@ mod tests {
             &client.dispatch,
         )
         .unwrap();
+
+        let mut swept_orders = Vec::new();
+
+        if cache_index.is_none() {
+            let mut echoed_index = report.clone();
+            echoed_index.venue_order_id = VenueOrderId::from("281477006");
+            echoed_index.report_id = UUID4::new();
+            swept_orders.push((index, echoed_index, None));
+        }
+
+        swept_orders.push((index, report, None));
 
         let cmd = GenerateOrderStatusReports::new(
             UUID4::new(),
@@ -18486,7 +18513,7 @@ mod tests {
             &client.core,
             &client.dispatch,
             OrderReportSweep {
-                orders: vec![(index, report, None)],
+                orders: swept_orders,
                 ..Default::default()
             },
             &cmd,
@@ -18494,29 +18521,29 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(reports.len(), 1);
-        assert_eq!(reports[0].venue_order_id, venue);
-        assert_eq!(reports[0].order_status, OrderStatus::Canceled);
-        assert_eq!(
-            reports[0].cancel_reason.as_deref(),
-            status.as_cancel_reason()
-        );
+        let [report] = reports.as_slice() else {
+            panic!("expected one owned child cancellation: {reports:?}");
+        };
+
+        assert_eq!(report.venue_order_id, venue);
+        assert_eq!(report.order_status, OrderStatus::Canceled);
+        let expected_reason = (status == LighterOrderStatus::CanceledChild).then_some("child");
+        assert_eq!(report.cancel_reason.as_deref(), expected_reason);
+        assert_eq!(report.filled_qty, Quantity::zero(4));
         assert_eq!(
             client
                 .dispatch
                 .resolve_client_order_index_for_venue(index, venue),
-            Some(child.client_order_id()),
+            Some(child_id),
         );
 
         if index != 0 {
-            assert_eq!(reports[0].quantity, child.quantity());
-            assert_eq!(reports[0].client_order_id, Some(child.client_order_id()));
+            let expected_qty = cache_index.map_or(Quantity::zero(4), |_| child.quantity());
+            assert_eq!(report.quantity, expected_qty);
+            assert_eq!(report.client_order_id, Some(child_id));
+            assert_eq!(report.parent_order_id, Some(orders[0].client_order_id()));
             assert_eq!(
-                reports[0].parent_order_id,
-                Some(orders[0].client_order_id())
-            );
-            assert_eq!(
-                reports[0].linked_order_ids,
+                report.linked_order_ids,
                 Some(vec![orders[2].client_order_id()])
             );
         }
