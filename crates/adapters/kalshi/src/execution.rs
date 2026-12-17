@@ -98,6 +98,7 @@ use crate::{
     config::{KalshiDataClientConfig, KalshiExecutionClientConfig},
     http::{
         client::KalshiHttpClient,
+        error::KalshiHttpError,
         models::{
             Field, Fill, MarketPosition, Order as VenueOrder, OrderStatus as VenueOrderStatus,
         },
@@ -1310,47 +1311,103 @@ impl ExecutionClient for KalshiExecutionClient {
             parse_ticker(id)?;
         }
 
-        let ts_init = self.clock.get_time_ns();
-        let records =
-            collect_orders(&self.http, &self.config.account_query(), None, max_pages).await?;
+        let (client_order_id, venue_order_id) = {
+            let cache = self.core.cache();
+            let client_order_id = cmd.client_order_id.or_else(|| {
+                cmd.venue_order_id
+                    .and_then(|id| cache.client_order_id(&id).copied())
+            });
+            let forward = client_order_id.and_then(|id| cache.venue_order_id(&id).copied());
+            let cached = client_order_id.and_then(|id| cache.order_ref(&id));
 
-        let mut matches = Vec::new();
+            anyhow::ensure!(
+                cached.as_deref().is_none_or(|order| {
+                    cmd.instrument_id
+                        .is_none_or(|id| id == order.instrument_id())
+                        && order
+                            .account_id()
+                            .is_none_or(|id| id == self.core.account_id)
+                }) && client_order_id
+                    .and_then(|id| cache.client_id(&id))
+                    .is_none_or(|id| *id == self.core.client_id),
+                "targeted order cache identity mismatch"
+            );
 
-        for value in records.values() {
-            let client_order_id = self.client_order_id(value)?;
-            if cmd
-                .venue_order_id
-                .is_some_and(|id| id.as_str() == value.order_id)
-                || cmd
-                    .client_order_id
-                    .is_some_and(|id| Some(id) == client_order_id)
-            {
-                matches.push((value, client_order_id));
+            let cached_venue = cached.as_deref().and_then(Order::venue_order_id);
+            let venue_order_id = cmd.venue_order_id.or(forward).or(cached_venue);
+
+            if let Some(venue) = venue_order_id {
+                anyhow::ensure!(
+                    forward.is_none_or(|id| id == venue)
+                        && cached_venue.is_none_or(|id| id == venue)
+                        && cache
+                            .client_order_id(&venue)
+                            .is_none_or(|id| Some(*id) == client_order_id),
+                    "targeted order cache identity mismatch"
+                );
             }
-        }
 
-        if matches.is_empty() {
-            return Ok(None);
-        }
+            (client_order_id, venue_order_id)
+        };
+
+        let ts_init = self.clock.get_time_ns();
+        let account = self.config.account_query();
+        let direct = if let Some(id) = venue_order_id {
+            match self.http.get_order(id.as_str()).await {
+                Ok(response) => {
+                    validate_order_scope(&response.order, &account, false)?;
+                    Some(response.order)
+                }
+                Err(
+                    KalshiHttpError::Status(404)
+                    | KalshiHttpError::Http { status: 404, .. }
+                    | KalshiHttpError::Venue { status: 404, .. },
+                ) => None,
+                Err(e) => return Err(e.into()),
+            }
+        } else {
+            None
+        };
+
+        let (value, actual_client) = if let Some(value) = direct {
+            let actual_client = self.client_order_id(&value)?;
+            (value, actual_client)
+        } else {
+            // Keep the fallback account-wide so a contradictory identity remains visible
+            let records = collect_orders(&self.http, &account, None, max_pages).await?;
+            let mut matched = None;
+
+            for value in records.into_values() {
+                let actual_client = self.client_order_id(&value)?;
+
+                if cmd
+                    .venue_order_id
+                    .is_some_and(|id| id.as_str() == value.order_id)
+                    || cmd
+                        .client_order_id
+                        .is_some_and(|id| Some(id) == actual_client)
+                {
+                    anyhow::ensure!(matched.is_none(), "targeted order identities are ambiguous");
+                    matched = Some((value, actual_client));
+                }
+            }
+
+            let Some(matched) = matched else {
+                return Ok(None);
+            };
+            matched
+        };
 
         anyhow::ensure!(
-            matches.len() == 1,
-            "targeted order identities are ambiguous"
-        );
-        let (value, client_order_id) = matches[0];
-        anyhow::ensure!(
-            cmd.venue_order_id
-                .is_none_or(|id| id.as_str() == value.order_id)
-                && cmd
-                    .client_order_id
-                    .is_none_or(|id| Some(id) == client_order_id)
+            venue_order_id.is_none_or(|id| id.as_str() == value.order_id)
+                && client_order_id.is_none_or(|id| Some(id) == actual_client)
                 && cmd.instrument_id.is_none_or(
                     |id| parse_instrument_id(&value.ticker).is_ok_and(|actual| actual == id)
                 ),
             "targeted order identity mismatch"
         );
         let report = self
-            .order_report(value, ts_init)
+            .order_report(&value, ts_init)
             .await?
             .context("order command metadata or canceled total is not authoritative")?;
         self.admit_reports(std::slice::from_ref(&report), &[], None)?;
