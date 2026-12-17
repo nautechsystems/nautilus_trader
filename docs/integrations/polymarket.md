@@ -1062,8 +1062,8 @@ orders per request (`BATCH_ORDER_LIMIT`). Larger lists are split into sequential
   based on Nautilus `time_in_force`.
 - `reduce_only` orders, quote-sized SELL orders, and `post_only` with market TIF (`IOC` or `FOK`)
   are denied before submission.
-- A single eligible order falls through to `POST /order` so it keeps the single-order retry semantics. The
-  batch path deliberately disables retry because the venue does not expose an idempotency key.
+- A single eligible order uses `POST /order` with retries. Batch requests have no venue idempotency key,
+  so the adapter sends them once.
 - If the batch response omits a leg, that order stays submitted for reconciliation. The adapter
   registers the signed order's expected hash so later WebSocket events and cancels still resolve to
   the local order. An omitted response cannot prove that the venue rejected the order.
@@ -1217,16 +1217,20 @@ normalized reason sets `OrderRejected.due_post_only=true`. Other post-only error
 
 #### Retry classification
 
-Retry-managed single-order submit and cancel requests retry HTTP 425, 429, and 5xx responses with the
-configured backoff. After retries are exhausted, submit classification is:
+Retry-managed single-order submit and cancel requests use the configured backoff for retryable responses.
 
 | HTTP status                          | Retried | Submit result       | Notes                                                                                                                                |
 | ------------------------------------ | ------- | ------------------- | ------------------------------------------------------------------------------------------------------------------------------------ |
 | 425                                  | Yes     | Remains `Submitted` | Too Early does not prove rejection.                                                                                                  |
 | 429 with CLOB signer-limiter headers | Yes     | `OrderRejected`     | Requires `Poly-RateLimit-Remaining`, `Poly-RateLimit-Reset`, or `Poly-RateLimit-Tier`. An earlier unknown attempt stays `Submitted`. |
 | 429 without those headers            | Yes     | Remains `Submitted` | Cloudflare or another hop may have seen the request.                                                                                 |
-| 5xx                                  | Yes     | Remains `Submitted` | The command may already have been applied.                                                                                           |
+| 503 post-only refusal                | No      | `OrderRejected`     | Applies to `SubmitOrder` IOC limits. Earlier unknown attempts or unresolved venue evidence trigger reconciliation.                   |
+| Other 5xx                            | Yes     | Remains `Submitted` | The command may already have been applied.                                                                                           |
 | 400, 401, 403, 404                   | No      | `OrderRejected`     | Non-retryable client or API error.                                                                                                   |
+
+The post-only refusal must say `post-only mode: only post-only orders and cancels are allowed` in
+plain text or in JSON `error` or `errorMsg`. JSON can also include the `post_only_mode` code and a
+retry delay. See Polymarket's [restricted trading modes](https://docs.polymarket.com/trading/matching-engine).
 
 A malformed successful submit response also remains unknown and enters reconciliation instead of
 becoming a terminal rejection.

@@ -69,6 +69,7 @@ Released on TBD (UTC).
 - Fixed Binance sending unsupported trigger price amendments to the venue
 - Fixed Binance COIN-M instrument loading warnings for contracts in delivery
 - Fixed Polymarket NEX remainder cancels, duplicate cancel events, and FOK quantity rounding
+- Fixed Polymarket IOC limit orders staying submitted during venue post-only mode (#5943), thanks @SoYuCry
 
 ### Internal Improvements
 

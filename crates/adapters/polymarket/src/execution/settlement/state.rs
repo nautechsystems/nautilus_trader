@@ -14,6 +14,7 @@
 
 //! Settlement record types for the Polymarket process-local settlement registry.
 
+use ahash::AHashSet;
 use nautilus_core::UnixNanos;
 use nautilus_model::{
     enums::{LiquiditySide, OrderSide},
@@ -175,6 +176,8 @@ pub(crate) struct SettlementRecord {
     pub venue_trade_id: String,
     pub settlement: SettlementState,
     pub legs: Vec<SettlementLeg>,
+    pub conflicting_order_ids: Option<AHashSet<VenueOrderId>>,
+    pub has_unattributed_evidence: bool,
     /// The stream session epoch in which this trade was first admitted.
     pub admitted_session: u64,
     /// Sticky hard fault reason; a hard-faulted trade admits no new discretionary effects.
@@ -193,10 +196,20 @@ impl SettlementRecord {
             venue_trade_id,
             settlement: SettlementState::Provisional,
             legs: Vec::new(),
+            conflicting_order_ids: None,
+            has_unattributed_evidence: false,
             admitted_session,
             hard_fault: None,
             terminal_rest_legs: None,
             refresh_requested: false,
+        }
+    }
+
+    pub(super) fn note_conflicting_orders(&mut self, legs: &[AdmittedLeg]) {
+        if !legs.is_empty() {
+            self.conflicting_order_ids
+                .get_or_insert_with(AHashSet::new)
+                .extend(legs.iter().map(|leg| leg.venue_order_id));
         }
     }
 

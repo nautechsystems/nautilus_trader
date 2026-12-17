@@ -49,7 +49,7 @@ use super::{
 };
 use crate::{
     http::{
-        error::{sanitize_error_text, strategy_rejection_reason},
+        error::{Error, POST_ONLY_MODE_REFUSAL, sanitize_error_text, strategy_rejection_reason},
         models::PolymarketOpenOrder,
         query::{OrderResponse, OrderResponseStatus},
     },
@@ -352,6 +352,28 @@ pub(super) async fn handle_single_order_response(
     pending_cancels: &PendingCancelTracker,
     account_id: AccountId,
 ) {
+    let result = match result {
+        Err(Error::Exchange(reason)) if reason == POST_ONLY_MODE_REFUSAL => {
+            let _ws_dispatch = ws_dispatch_state.lock();
+
+            if fill_tracker.has_conflicting_submission_evidence(&expected_venue_order_id)
+                || settlement.has_submission_evidence(
+                    &batch_order.order.client_order_id(),
+                    &expected_venue_order_id,
+                )
+            {
+                Err(Error::decode(
+                    "post-only mode refusal conflicts with venue evidence",
+                ))
+            } else {
+                fill_tracker.take_pending_reports(&expected_venue_order_id);
+                reject_submit_order(&batch_order.order, &reason, emitter, clock, pending_cancels);
+                return;
+            }
+        }
+        result => result,
+    };
+
     match result {
         Ok(response) => {
             let fok_order_id = fok_check_order_id(&response, batch_order.order.time_in_force());

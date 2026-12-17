@@ -75,7 +75,7 @@ use crate::{
 const POLYMARKET_SUPPORTED_ORDER_TYPES: &[OrderType] = &[OrderType::Market, OrderType::Limit];
 
 impl PolymarketExecutionClient {
-    pub(super) fn submit_limit_order(&self, order: OrderAny) {
+    pub(super) fn submit_limit_order(&self, order: OrderAny, standalone: bool) {
         if let Err(reason) = PolymarketOrderBuilder::validate_limit_order(&order) {
             self.emitter.emit_order_denied(&order, &reason.to_string());
             return;
@@ -127,7 +127,9 @@ impl PolymarketExecutionClient {
 
             pending_submits.insert(expected_venue_order_id, order.client_order_id());
 
-            let result = submitter.post_limit_order_submission(submission).await;
+            let result = submitter
+                .post_limit_order_submission(submission, standalone)
+                .await;
             handle_single_order_response(
                 result,
                 BatchLimitOrderContext {
@@ -456,7 +458,7 @@ impl PolymarketExecutionClient {
 
         match self.order_type_or_deny(&order) {
             Some(OrderType::Market) => self.submit_market_order(order),
-            Some(_) => self.submit_limit_order(order),
+            Some(_) => self.submit_limit_order(order, true),
             None => {}
         }
 
@@ -520,7 +522,7 @@ impl PolymarketExecutionClient {
 
         if batch_orders.len() == 1 {
             let (batch_order, _) = batch_orders.pop().expect("len checked");
-            self.submit_limit_order(batch_order.order);
+            self.submit_limit_order(batch_order.order, false);
             return;
         }
 
@@ -612,7 +614,7 @@ impl PolymarketExecutionClient {
                     let submission = submissions_chunk.pop().expect("len 1");
                     let (batch_order, expected_venue_order_id) = orders_chunk.pop().expect("len 1");
                     let result = Box::pin(complete_with_follow_ups(
-                        submitter.post_limit_order_submission(submission),
+                        submitter.post_limit_order_submission(submission, false),
                         &mut follow_ups,
                     ))
                     .await;
@@ -1413,7 +1415,7 @@ impl PolymarketExecutionClient {
                 return Ok(());
             }
 
-            match submitter.post_limit_order_submission(submission).await {
+            match submitter.post_limit_order_submission(submission, false).await {
                 Ok(response) => {
                     if let Some(reason) = immediate_rejection_reason(&response, order.time_in_force())
                     {
