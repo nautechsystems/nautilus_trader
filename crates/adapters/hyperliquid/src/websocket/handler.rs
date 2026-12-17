@@ -857,7 +857,7 @@ impl FeedHandler {
         };
 
         if invalidate {
-            // A rejection has no subscribe ACK to retire its pending operation
+            // A rejection has no ACK to retire its pending operation
             self.invalidate_compact_books();
         }
     }
