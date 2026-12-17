@@ -232,10 +232,12 @@ fn command_failure_from_spot_batch_item(
 fn command_failure_from_futures_batch_item(
     item: FuturesBatchSubmitItem,
 ) -> Result<(), CommandFailure> {
+    // A rejected order cannot take a fill, so a refusal beside an execution stays ambiguous
+    let refused = !item.status.has_execution() && is_futures_submit_rejection(&item.status.status);
     let status = item.status.status;
 
     if item.result != KrakenApiResult::Success {
-        return if is_futures_submit_rejection(&status) {
+        return if refused {
             Err(CommandFailure::venue_rejected(status))
         } else {
             Err(CommandFailure::ambiguous(format!(
@@ -246,9 +248,7 @@ fn command_failure_from_futures_batch_item(
 
     match status.as_str() {
         "placed" | "filled" => Ok(()),
-        reason if is_futures_submit_rejection(reason) => {
-            Err(CommandFailure::venue_rejected(reason))
-        }
+        reason if refused => Err(CommandFailure::venue_rejected(reason)),
         "" => Err(CommandFailure::ambiguous("Empty batch item status")),
         reason => Err(CommandFailure::ambiguous(format!(
             "Unknown batch item status: {reason}"
@@ -306,6 +306,7 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
+    use crate::http::futures::models::FuturesSendStatus;
 
     #[rstest]
     #[case::missing_credentials(
@@ -398,6 +399,81 @@ mod tests {
             command_failure_from_spot_cancel_error(error),
             CommandFailure::VenueRejected("EOrder:Rate limit exceeded".to_string())
         );
+    }
+
+    fn futures_batch_item(result: KrakenApiResult, status: &str) -> FuturesBatchSubmitItem {
+        FuturesBatchSubmitItem {
+            result,
+            status: FuturesSendStatus {
+                order_id: None,
+                order_tag: Some("0".to_string()),
+                status: status.to_string(),
+                order_events: None,
+                cli_ord_id: None,
+                received_time: None,
+            },
+        }
+    }
+
+    /// A futures batch item is rejected on the statuses that reject a single submission, whichever
+    /// result the batch reports.
+    #[rstest]
+    #[case::invalid_price("invalidPrice")]
+    #[case::invalid_side("invalidSide")]
+    #[case::self_fill("selfFill")]
+    #[case::market_suspended("marketSuspended")]
+    #[case::post_would_execute("postWouldExecute")]
+    fn test_futures_batch_item_rejects_its_order_on_a_refusal_status(
+        #[case] status: &str,
+        #[values(KrakenApiResult::Success, KrakenApiResult::Error)] result: KrakenApiResult,
+    ) {
+        assert_eq!(
+            command_failure_from_futures_batch_item(futures_batch_item(result, status)),
+            Err(CommandFailure::venue_rejected(status))
+        );
+    }
+
+    /// A futures batch item whose status states neither a placement nor a refusal leaves the
+    /// outcome ambiguous, and so does a placement under an error result.
+    #[rstest]
+    #[case::partially_filled(KrakenApiResult::Success, "partiallyFilled")]
+    #[case::undocumented(KrakenApiResult::Success, "processing")]
+    #[case::undocumented_with_an_error(KrakenApiResult::Error, "processing")]
+    #[case::placed_with_an_error(KrakenApiResult::Error, "placed")]
+    fn test_futures_batch_item_leaves_another_status_ambiguous(
+        #[case] result: KrakenApiResult,
+        #[case] status: &str,
+    ) {
+        let outcome = command_failure_from_futures_batch_item(futures_batch_item(result, status));
+
+        assert!(
+            matches!(outcome, Err(CommandFailure::Ambiguous(_))),
+            "{outcome:?}"
+        );
+    }
+
+    /// A refusal status beside an execution leaves the outcome ambiguous, since a rejected order
+    /// could not take the fill, while a placement beside one confirms the order.
+    #[rstest]
+    fn test_futures_batch_item_leaves_a_refusal_after_an_execution_ambiguous() {
+        let executed = |result, status| {
+            let mut item = futures_batch_item(result, status);
+            item.status.order_events = serde_json::from_value(serde_json::json!([
+                {"type": "EXECUTION", "executionId": "e1ec9f63", "price": 7244.5, "amount": 10},
+                {"type": "REJECT", "uid": "61ca5732"},
+            ]))
+            .unwrap();
+            command_failure_from_futures_batch_item(item)
+        };
+
+        for result in [KrakenApiResult::Success, KrakenApiResult::Error] {
+            let outcome = executed(result, "selfFill");
+            assert!(
+                matches!(outcome, Err(CommandFailure::Ambiguous(_))),
+                "{outcome:?}"
+            );
+        }
+        assert_eq!(executed(KrakenApiResult::Success, "placed"), Ok(()));
     }
 
     /// How a spot batch item settles its order.

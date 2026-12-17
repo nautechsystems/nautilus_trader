@@ -492,6 +492,46 @@ identifies one command UUID. Other chunks contain up to 50 orders.
 
 :::
 
+### Submission outcomes (Futures)
+
+Kraken Futures reports a single order's outcome in `sendStatus.status` and each batch order's in its
+`batchStatus` entry. `placed` and `filled` confirm the order. These statuses refuse it and emit
+`OrderRejected`:
+
+- **Order terms**: `invalidOrderType`, `invalidSide`, `invalidSize`, `invalidPrice`,
+  `outsidePriceCollar`, `wouldIncreasePriceDislocation`, `postWouldExecute`, `iocWouldNotExecute`,
+  `selfFill`, `wouldProcessAfterSpecifiedTime`.
+- **Client order ID**: `clientOrderIdAlreadyExist`, `clientOrderIdTooBig`, `clientOrderIdTooLong`,
+  `clientOrderIdInvalid`.
+- **Account and position**: `insufficientAvailableFunds`, `wouldCauseLiquidation`,
+  `maxPositionViolation`, `wouldNotReducePosition`, `reduceOnlyWouldIncreasePosition`,
+  `fixedLeverageTooHigh`, `tooManyOrders`, `tooManySmallOrders`,
+  `makerProtectionOrderLimitExceeded`, `invalidDomainConfiguration`.
+- **Market**: `marketSuspended`, `marketInactive`, `marketIsPostOnly`, `marketIsCancelOnly`,
+  `maxOpenInterestViolation`.
+
+An error response without a send status rejects a single order when its code refuses the request or
+the account: `invalidArgument`, `requiredArgumentMissing`, `Json Parse Error`, `notFound`,
+`marketUnavailable`, `cancelOnly`, `authenticationError`, `nonceBelowThreshold`, `nonceDuplicate`,
+`accountInactive`, `accountVerificationIncomplete`, `derivativesTermsNotAccepted`, or
+`investorTypeNotEligible`.
+
+These outcomes stay unconfirmed, so the adapter logs a warning and emits no event:
+
+- `placed` or `filled` in a response that reports an error.
+- A refusal whose `orderEvents` report an execution, since a rejected order cannot take the fill.
+- Any other status, such as `partiallyFilled` or one Kraken does not document.
+- Any other error code, including `apiLimitExceeded`, `Server Error`, `Unavailable`, and
+  `unknownError`, or none.
+- A batch answered with an error response that lists no orders, whatever its code.
+- A response with an HTTP error status, including the 403 Kraken documents for an account that may
+  not trade the contract.
+
+An unconfirmed order stays `SUBMITTED` until the private feeds or a reconciliation report settles it.
+The in-flight check cannot look it up, since the adapter queries an order by venue order ID. An order
+Kraken never placed therefore stays unresolved under the default `RetainUnresolved` policy. See
+[submission recovery](../concepts/execution/reconciliation.md#submission-recovery).
+
 ### Order modification
 
 A modify's quantity is the order's new total, fills included, which is how Kraken
@@ -560,8 +600,8 @@ These outcomes stay unconfirmed, so the adapter logs a warning and emits no even
 
 If no private update resolves such an edit, the in-flight check cancels the order locally once its
 retries run out, about 30 seconds on the default settings, even if the order still rests at Kraken.
-This classification covers responses served with HTTP 200, the only status Kraken Futures documents.
-A response with an HTTP error status stays unconfirmed whatever its body.
+This classification covers responses served with HTTP 200, the only status Kraken documents for an
+edit. A response with an HTTP error status stays unconfirmed whatever its body.
 
 ### Position management
 

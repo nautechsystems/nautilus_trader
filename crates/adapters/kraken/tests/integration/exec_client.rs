@@ -11820,6 +11820,134 @@ async fn test_futures_ioc_would_not_execute_submit_emits_rejected() {
     assert_eq!(state.submit_request_count.load(Ordering::Relaxed), 1);
 }
 
+/// A send response refusing the order emits `OrderRejected`, whether a send status or an error code
+/// states the refusal, and flags the rejection as due to post-only only for that status.
+#[rstest]
+#[case::status(
+    r#"{"result":"success","sendStatus":{"status":"invalidPrice","orderEvents":[]}}"#,
+    "invalidPrice",
+    false
+)]
+#[case::error_code(
+    r#"{"result":"error","serverTime":"2020-08-27T17:03:33.196Z","error":"cancelOnly"}"#,
+    "cancelOnly",
+    false
+)]
+#[case::post_only_under_an_error_result(
+    r#"{"result":"error","sendStatus":{"status":"postWouldExecute","orderEvents":[]}}"#,
+    "POST_ONLY_REJECTED",
+    true
+)]
+#[tokio::test]
+async fn test_futures_refused_submit_emits_rejected(
+    #[case] body: &'static str,
+    #[case] expected_reason: &str,
+    #[case] expected_due_post_only: bool,
+) {
+    let (client, mut rx, cache, state) =
+        connected_client_with_command_responses(CommandResponses {
+            submit: OrderCommandResponse::Body(body),
+            ..Default::default()
+        })
+        .await;
+    let client_order_id = ClientOrderId::new("futures-submit-refused-001");
+    let order = add_limit_order_to_cache(&cache, client_order_id);
+
+    client.submit_order(submit_order_command(&order)).unwrap();
+
+    match recv_until(&mut rx, |event| {
+        matches!(
+            event,
+            ExecutionEvent::Order(OrderEventAny::Rejected(event))
+                if event.client_order_id == client_order_id
+        )
+    })
+    .await
+    {
+        ExecutionEvent::Order(OrderEventAny::Rejected(event)) => {
+            assert!(event.reason.contains(expected_reason), "{}", event.reason);
+            assert_eq!(event.due_post_only, expected_due_post_only);
+        }
+        other => panic!("Expected OrderRejected event, was {other:?}"),
+    }
+    assert_eq!(state.submit_request_count.load(Ordering::Relaxed), 1);
+}
+
+/// A send response that does not establish whether the venue placed the order emits no
+/// `OrderRejected`, so the private feed can still accept the order.
+#[rstest]
+#[case::rate_limited(
+    r#"{"result":"error","serverTime":"2020-08-27T17:03:33.196Z","error":"apiLimitExceeded"}"#
+)]
+#[case::server_error(
+    r#"{"result":"error","serverTime":"2020-08-27T17:03:33.196Z","error":"Server Error"}"#
+)]
+#[case::placed_under_an_error_result(
+    r#"{"result":"error","sendStatus":{"status":"placed","order_id":"F-SUBMIT"}}"#
+)]
+#[tokio::test]
+async fn test_futures_unsettled_submit_is_resolved_by_later_stream_acceptance(
+    #[case] body: &'static str,
+) {
+    let (client, mut rx, cache, state) =
+        connected_client_with_command_responses(CommandResponses {
+            submit: OrderCommandResponse::Body(body),
+            ..Default::default()
+        })
+        .await;
+    let client_order_id = ClientOrderId::new("futures-submit-unsettled-001");
+    let order = add_limit_order_to_cache(&cache, client_order_id);
+
+    client.submit_order(submit_order_command(&order)).unwrap();
+    wait_for_count(&state.submit_request_count, 1).await;
+    assert_no_order_event_matching(&mut rx, |event| {
+        matches!(event, OrderEventAny::Rejected(event) if event.client_order_id == client_order_id)
+    })
+    .await;
+
+    state
+        .ws_message_tx
+        .send(
+            json!({
+                "feed": "open_orders",
+                "order": {
+                    "instrument": "PI_XBTUSD",
+                    "time": 1_567_702_877_410_i64,
+                    "last_update_time": 1_567_702_877_410_i64,
+                    "qty": 1,
+                    "filled": 0,
+                    "limit_price": 50_000,
+                    "stop_price": 0,
+                    "type": "limit",
+                    "order_id": "F-LATER-ACCEPT",
+                    "cli_ord_id": client_order_id.as_str(),
+                    "direction": 0,
+                    "reduce_only": false
+                },
+                "is_cancel": false,
+                "reason": "new_placed_order_by_user"
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+    let event = recv_until(&mut rx, |event| {
+        matches!(
+            event,
+            ExecutionEvent::Order(OrderEventAny::Accepted(event))
+                if event.client_order_id == client_order_id
+        )
+    })
+    .await;
+    let ExecutionEvent::Order(OrderEventAny::Accepted(accepted)) = event else {
+        panic!("Expected OrderAccepted event, was {event:?}");
+    };
+    assert_eq!(
+        accepted.venue_order_id,
+        VenueOrderId::from("F-LATER-ACCEPT")
+    );
+}
+
 /// Applies an `OrderSubmitted`, mirroring an order the venue may already hold while the cache
 /// still records it as submitted.
 fn mark_cached_order_submitted(cache: &Rc<RefCell<Cache>>, order: &OrderAny) {

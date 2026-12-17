@@ -1083,6 +1083,16 @@ pub struct FuturesSendStatus {
     pub received_time: Option<String>,
 }
 
+impl FuturesSendStatus {
+    /// Whether the order events report an execution of the order.
+    pub(crate) fn has_execution(&self) -> bool {
+        self.order_events
+            .iter()
+            .flatten()
+            .any(|event| event.event_type == KrakenFuturesOrderEventType::Execution)
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FuturesSendOrderEvent {
