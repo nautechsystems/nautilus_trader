@@ -262,8 +262,9 @@ to support byte ranges.
 - One of `instrument_id`, `instrument_ids`, or `bar_types` is required.
 - `start_time` and `end_time` are optional UNIX nanosecond bounds.
 - `filter_expr` is an optional DataFusion SQL predicate.
-- For bars, `bar_spec` combines with the instrument ID to select an `EXTERNAL` bar type. Explicit
-  `bar_types` can select internal, external, or composite bars.
+- For bars, a nonempty `bar_types` list takes precedence over `instrument_id` and `instrument_ids`
+  for venue validation, instrument setup, and replay. It can select internal, external, or composite bars.
+  Otherwise, `bar_spec` combines with each selected instrument ID to select its `EXTERNAL` bar type.
 - `optimize_file_loading` registers whole directories when possible.
 - `batch_deltas` (default `True`) replays `OrderBookDelta` data as `OrderBookDeltas` batches closed
   by `F_LAST`. See [order book delta replay](../backtesting/apis-and-runs.md#order-book-delta-replay).

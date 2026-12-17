@@ -60,17 +60,17 @@ use nautilus_data::engine::DataEngine;
 use nautilus_execution::models::fee::{FeeModelAny, MakerTakerFeeModel};
 use nautilus_model::{
     data::{
-        BarSpecification, BookOrder, Data, DataBatch, FundingRateUpdate, IndexPriceUpdate,
-        MarkPriceUpdate, NautilusDataType, NautilusRecordType, OptionGreekValues, OptionGreeks,
-        OrderBookDelta, OrderBookDeltas, QuoteTick, TradeTick,
+        Bar, BarSpecification, BarType, BookOrder, Data, DataBatch, FundingRateUpdate,
+        IndexPriceUpdate, MarkPriceUpdate, NautilusDataType, NautilusRecordType, OptionGreekValues,
+        OptionGreeks, OrderBookDelta, OrderBookDeltas, QuoteTick, TradeTick,
         stubs::{
             quote_ethusdt_binance, stub_bar, stub_delta, stub_depth10, stub_instrument_close,
             stub_instrument_status, stub_trade_ethusdt_buy,
         },
     },
     enums::{
-        AccountType, AggressorSide, BarAggregation, BookAction, BookType, GreeksConvention,
-        OmsType, OrderSide, PriceType, RecordFlag,
+        AccountType, AggregationSource, AggressorSide, BarAggregation, BookAction, BookType,
+        GreeksConvention, OmsType, OrderSide, PriceType, RecordFlag,
     },
     identifiers::{InstrumentId, StrategyId, TradeId},
     instruments::{CryptoPerpetual, Instrument, InstrumentAny, stubs::crypto_perpetual_ethusdt},
@@ -2248,7 +2248,9 @@ fn test_load_data_config_with_time_bounds(crypto_perpetual_ethusdt: CryptoPerpet
 }
 
 #[rstest]
-fn test_data_config_query_identifiers_simple() {
+#[case::instrument_only(None)]
+#[case::with_bar_types(Some(vec!["BTC/USDT.BINANCE-1-MINUTE-LAST-EXTERNAL".to_string()]))]
+fn test_data_config_query_identifiers_simple(#[case] bar_types: Option<Vec<String>>) {
     let instrument_id = InstrumentId::from("ETH/USDT.BINANCE");
     let config = BacktestDataConfig::builder()
         .data_type(NautilusDataType::QuoteTick)
@@ -2258,15 +2260,19 @@ fn test_data_config_query_identifiers_simple() {
             None,
         ))
         .instrument_id(instrument_id)
+        .maybe_bar_types(bar_types)
         .build()
         .unwrap();
 
     let ids = config.query_identifiers().unwrap();
     assert_eq!(ids, vec!["ETH/USDT.BINANCE"]);
+    assert_eq!(config.get_instrument_ids().unwrap(), [instrument_id]);
 }
 
 #[rstest]
-fn test_data_config_query_identifiers_bar_with_spec() {
+#[case::bar_types_absent(None)]
+#[case::bar_types_empty(Some(vec![]))]
+fn test_data_config_query_identifiers_bar_with_spec(#[case] bar_types: Option<Vec<String>>) {
     let instrument_id = InstrumentId::from("ETH/USDT.BINANCE");
     let bar_spec = BarSpecification::new(1, BarAggregation::Minute, PriceType::Last);
 
@@ -2279,11 +2285,13 @@ fn test_data_config_query_identifiers_bar_with_spec() {
         ))
         .instrument_id(instrument_id)
         .bar_spec(bar_spec)
+        .maybe_bar_types(bar_types)
         .build()
         .unwrap();
 
     let ids = config.query_identifiers().unwrap();
     assert_eq!(ids, vec!["ETH/USDT.BINANCE-1-MINUTE-LAST-EXTERNAL"]);
+    assert_eq!(config.get_instrument_ids().unwrap(), [instrument_id]);
 }
 
 #[rstest]
@@ -2303,9 +2311,110 @@ fn test_data_config_query_identifiers_explicit_bar_types() {
         .unwrap();
 
     let ids = config.query_identifiers().unwrap();
-    assert_eq!(ids.len(), 2);
-    assert!(ids[0].contains("ETH/USDT"));
-    assert!(ids[1].contains("BTC/USDT"));
+    assert_eq!(
+        ids,
+        [
+            "ETH/USDT.BINANCE-1-MINUTE-LAST-EXTERNAL",
+            "BTC/USDT.BINANCE-1-MINUTE-LAST-EXTERNAL",
+        ],
+    );
+    assert_eq!(
+        config.get_instrument_ids().unwrap(),
+        [
+            InstrumentId::from("ETH/USDT.BINANCE"),
+            InstrumentId::from("BTC/USDT.BINANCE"),
+        ],
+    );
+}
+
+#[rstest]
+#[case::conflicting_instrument(Some("BTCUSDT-PERP.BINANCE"), None, true)]
+#[case::unconfigured_venue(Some("BTCUSD.BYBIT"), None, true)]
+#[case::empty_instruments(None, Some(vec![]), true)]
+#[case::bar_spec(Some("ETHUSDT-PERP.BINANCE"), None, false)]
+fn test_backtest_bar_instrument_selection(
+    crypto_perpetual_ethusdt: CryptoPerpetual,
+    #[case] instrument_id: Option<&str>,
+    #[case] instrument_ids: Option<Vec<InstrumentId>>,
+    #[case] explicit: bool,
+) {
+    let selected = crypto_perpetual_ethusdt;
+    let mut other = selected.clone();
+    other.id = InstrumentId::from("BTCUSDT-PERP.BINANCE");
+    let (selected_id, other_id) = (selected.id, other.id);
+    let (dir, catalog) = create_instrument_catalog(vec![
+        InstrumentAny::CryptoPerpetual(selected),
+        InstrumentAny::CryptoPerpetual(other),
+    ]);
+    let spec = BarSpecification::new(1, BarAggregation::Minute, PriceType::Last);
+    let other_spec = BarSpecification::new(5, BarAggregation::Minute, PriceType::Last);
+    let price = Price::from("1000.00");
+    let ts = UnixNanos::from(300_000_000_000);
+
+    let bars = [
+        (selected_id, spec),
+        (other_id, spec),
+        (selected_id, other_spec),
+    ]
+    .map(|(id, spec)| {
+        let bar_type = BarType::new(id, spec, AggregationSource::External);
+
+        Bar::new(
+            bar_type,
+            price,
+            price,
+            price,
+            price,
+            Quantity::from("1.000"),
+            ts,
+            ts,
+        )
+    });
+
+    for bar in &bars {
+        catalog
+            .write_to_parquet(std::slice::from_ref(bar), None, None, None)
+            .unwrap();
+    }
+
+    let bar_types = explicit.then(|| vec![bars[0].bar_type.to_string()]);
+    let data = BacktestDataConfig::builder()
+        .data_type(NautilusDataType::Bar)
+        .catalog(DataCatalogConfig::new(
+            dir.path().to_str().unwrap().to_string(),
+            None,
+            None,
+        ))
+        .maybe_instrument_id(instrument_id.map(InstrumentId::from))
+        .maybe_instrument_ids(instrument_ids)
+        .bar_spec(spec)
+        .maybe_bar_types(bar_types)
+        .build()
+        .unwrap();
+    let config = BacktestRunConfig::builder()
+        .venues(vec![binance_venue_config()])
+        .data(vec![data])
+        .raise_exception(true)
+        .dispose_on_completion(false)
+        .build()
+        .unwrap();
+    let config_id = config.id().to_string();
+    let mut node = BacktestNode::new(vec![config]).unwrap();
+    node.build().unwrap();
+    let cache = node.get_engine(&config_id).unwrap().kernel().cache();
+    let registered_ids: Vec<_> = cache
+        .borrow()
+        .instrument_ids(None)
+        .into_iter()
+        .copied()
+        .collect();
+
+    let results = node.run().unwrap();
+
+    assert_eq!(registered_ids, [selected_id]);
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0].iterations, 1);
+    assert_eq!(cache.borrow().bars(&bars[0].bar_type), Some(vec![bars[0]]));
 }
 
 #[rstest]
@@ -2692,7 +2801,9 @@ fn test_get_instrument_ids_from_composite_bar_types() {
 }
 
 #[rstest]
-fn test_get_instrument_ids_rejects_invalid_bar_types() {
+#[case::bar_types_only(None)]
+#[case::with_instrument(Some(InstrumentId::from("ETH/USDT.BINANCE")))]
+fn test_get_instrument_ids_rejects_invalid_bar_types(#[case] instrument_id: Option<InstrumentId>) {
     let config = BacktestDataConfig::builder()
         .data_type(NautilusDataType::Bar)
         .catalog(DataCatalogConfig::new(
@@ -2700,13 +2811,16 @@ fn test_get_instrument_ids_rejects_invalid_bar_types() {
             None,
             None,
         ))
+        .maybe_instrument_id(instrument_id)
         .bar_types(vec!["not-a-valid-bar-type".to_string()])
         .build()
         .unwrap();
 
-    let result = config.get_instrument_ids();
-    assert!(result.is_err());
-    assert!(result.unwrap_err().to_string().contains("Invalid bar type"));
+    let error = config.get_instrument_ids().unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "Invalid bar type string: 'not-a-valid-bar-type'"
+    );
 }
 
 #[rstest]
