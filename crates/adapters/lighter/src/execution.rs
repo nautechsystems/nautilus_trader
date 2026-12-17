@@ -2287,13 +2287,13 @@ impl LighterExecutionClient {
                 )
             })?;
 
-        self.core.cache().try_order(&cmd.client_order_id)?;
+        let cache = self.core.cache();
+        let order = cache.try_order(&cmd.client_order_id)?;
 
         // Lighter cancel_order targets a single order by venue order_id.
-        // The map is populated on the first OrderStatusReport for the cloid.
         let voi = cmd
             .venue_order_id
-            .or_else(|| self.dispatch.lookup_venue_order_id(&cmd.client_order_id))
+            .or_else(|| self.order_venue_id_for_command(&order))
             .ok_or_else(|| {
                 anyhow::anyhow!(
                     "cannot cancel Lighter order {}: venue order_id not yet known \
@@ -2306,6 +2306,11 @@ impl LighterExecutionClient {
             .as_str()
             .parse()
             .with_context(|| format!("Lighter venue_order_id `{voi}` is not an integer index"))?;
+
+        {
+            let _events = self.dispatch.order_events.lock();
+            self.bind_cached_order_venue_id(&order, voi);
+        }
 
         Ok(CancelOrderPlan {
             command_id: Some(cmd.command_id),
@@ -2505,16 +2510,25 @@ impl LighterExecutionClient {
             .lock()
             .contains_key(&cmd.client_order_id);
 
-        let publication_pending = self
-            .dispatch
-            .order_identity(&cmd.client_order_id)
-            .is_some_and(|identity| {
-                identity
-                    .publication_pending(self.core.cache().order(&cmd.client_order_id).as_deref())
-            });
+        let identity = self.dispatch.order_identity(&cmd.client_order_id);
+
+        let publication_pending = identity.as_ref().is_some_and(|identity| {
+            identity.publication_pending(self.core.cache().order(&cmd.client_order_id).as_deref())
+        });
 
         if !terminal_pending && !publication_pending && self.dispatch.set_pending_modify_action(cmd)
         {
+            if identity.is_none() {
+                let cache = self.core.cache();
+                if let Some(order) = cache.order_ref(&cmd.client_order_id)
+                    && let Some(venue_order_id) = cmd
+                        .venue_order_id
+                        .or_else(|| self.order_venue_id_for_command(&order))
+                {
+                    self.bind_cached_order_venue_id(&order, venue_order_id);
+                }
+            }
+
             return true;
         }
 
@@ -2561,9 +2575,10 @@ impl LighterExecutionClient {
                 )
             })?;
 
+        let order = self.core.cache().try_order_owned(&cmd.client_order_id)?;
         let voi = cmd
             .venue_order_id
-            .or_else(|| self.dispatch.lookup_venue_order_id(&cmd.client_order_id))
+            .or_else(|| self.order_venue_id_for_command(&order))
             .ok_or_else(|| {
                 anyhow::anyhow!(
                     "cannot modify Lighter order {}: venue order_id not yet known \
@@ -2577,7 +2592,6 @@ impl LighterExecutionClient {
             .parse()
             .with_context(|| format!("Lighter venue_order_id `{voi}` is not an integer index"))?;
 
-        let order = self.core.cache().try_order_owned(&cmd.client_order_id)?;
         let instrument = self
             .core
             .cache()
@@ -2734,6 +2748,29 @@ impl LighterExecutionClient {
             trigger_price: trigger_price_ticks,
             order_version,
         })
+    }
+
+    fn order_venue_id_for_command(&self, order: &OrderAny) -> Option<VenueOrderId> {
+        let cloid = order.client_order_id();
+        let mapped = self.dispatch.lookup_venue_order_id(&cloid)?;
+        let confirmed = self
+            .dispatch
+            .order_identity(&cloid)
+            .and_then(|identity| identity.venue_order_id())
+            .or_else(|| order.venue_order_id());
+
+        Some(confirmed.unwrap_or(mapped))
+    }
+
+    fn bind_cached_order_venue_id(&self, order: &OrderAny, venue_order_id: VenueOrderId) {
+        let cloid = order.client_order_id();
+        if order.venue_order_id() == Some(venue_order_id)
+            && order.account_id() == Some(self.core.account_id)
+            && !order.is_closed()
+            && self.dispatch.order_identity(&cloid).is_none()
+        {
+            self.dispatch.venue_id_map.insert(cloid, venue_order_id);
+        }
     }
 
     /// Submit Lighter's native `UpdateLeverage` tx (`tx_type = 20`).
@@ -12483,47 +12520,115 @@ fn dispatch_unowned_order(
     account_id: AccountId,
     ts_init: UnixNanos,
 ) {
-    match parse_ws_order_status_report(order, instrument, account_id, ts_init) {
-        Ok(mut report) => {
-            report = dispatch.apply_order_contingencies(order, report);
-            report = dispatch.translate_order_cloid(report);
-            report = dispatch.preserve_pending_order_status(report);
-            if is_unowned_child_cancel(dispatch, order.client_order_index, &report) {
-                return;
-            }
-
-            if report
-                .client_order_id
-                .and_then(|id| dispatch.order_identity(&id))
-                .is_some_and(|identity| {
-                    !identity.report_fills_covered(&report, &[]) || identity.has_publication()
-                })
-            {
-                return;
-            }
-
-            if let Some(cloid) = &report.client_order_id {
-                dispatch.venue_id_map.insert(*cloid, report.venue_order_id);
-            }
-
-            if report.order_status.is_closed() {
-                evict_terminal_mappings(&report, &dispatch.venue_id_map);
-            }
-
-            log::debug!(
-                "Lighter OrderStatusReport: voi={} status={:?} cloid={:?}",
-                report.venue_order_id,
-                report.order_status,
-                report.client_order_id,
-            );
-            publish_unowned_status(report, dispatch, emitter);
-        }
+    let report = match parse_ws_order_status_report(order, instrument, account_id, ts_init) {
+        Ok(report) => report,
         Err(e) => {
             log::error!(
                 "Failed to parse Lighter order status report: error={e}, order_id={}",
                 order.order_id,
             );
+            return;
         }
+    };
+
+    if let Some(report) = prepare_unowned_order_report(order, report, dispatch) {
+        log::debug!(
+            "Lighter OrderStatusReport: voi={} status={:?} cloid={:?}",
+            report.venue_order_id,
+            report.order_status,
+            report.client_order_id,
+        );
+        publish_unowned_status(report, dispatch, emitter);
+    }
+}
+
+fn prepare_unowned_order_report(
+    order: &LighterOrder,
+    report: OrderStatusReport,
+    dispatch: &WsDispatchState,
+) -> Option<OrderStatusReport> {
+    let report = dispatch.apply_order_contingencies(order, report);
+    let mut report = dispatch.translate_order_cloid(report);
+    let (cloid, binding) = unowned_report_binding(&report, dispatch);
+    if matches!(binding, UnownedOrderBinding::Confirmed(_)) {
+        report.client_order_id = cloid;
+        report = dispatch.preserve_pending_order_status(report);
+    }
+
+    if is_unowned_child_cancel(dispatch, order.client_order_index, &report)
+        || matches!(&binding, UnownedOrderBinding::Confirmed(Some(identity))
+            if !identity.report_fills_covered(&report, &[]) || identity.has_publication())
+    {
+        return None;
+    }
+
+    if let Some(cloid) = report.client_order_id {
+        match binding {
+            UnownedOrderBinding::Conflicting => report.client_order_id = None,
+            _ if report.order_status.is_closed() => {
+                evict_terminal_mappings(&report, &dispatch.venue_id_map);
+            }
+            _ => {
+                dispatch
+                    .venue_id_map
+                    .entry(cloid)
+                    .or_insert(report.venue_order_id);
+            }
+        }
+    }
+
+    Some(report)
+}
+
+fn unowned_report_binding(
+    report: &OrderStatusReport,
+    dispatch: &WsDispatchState,
+) -> (Option<ClientOrderId>, UnownedOrderBinding) {
+    let venue_order_id = report.venue_order_id;
+    let fallback = ClientOrderId::new(venue_order_id.as_str());
+    let mut cloid = report.client_order_id;
+    if cloid.is_none_or(|cloid| cloid == fallback) {
+        cloid = dispatch
+            .pending_order_cloid_for_venue(venue_order_id)
+            .or(cloid)
+            .or_else(|| report.order_status.is_closed().then_some(fallback));
+    }
+
+    let binding = cloid.map_or(UnownedOrderBinding::Unbound, |cloid| {
+        unowned_order_binding(dispatch, cloid, venue_order_id)
+    });
+
+    (cloid, binding)
+}
+
+enum UnownedOrderBinding {
+    Confirmed(Option<OrderIdentity>),
+    Unbound,
+    Conflicting,
+}
+
+fn unowned_order_binding(
+    dispatch: &WsDispatchState,
+    cloid: ClientOrderId,
+    venue_order_id: VenueOrderId,
+) -> UnownedOrderBinding {
+    let identity = dispatch.order_identity(&cloid);
+    let bound_venue_id = match &identity {
+        Some(identity) => identity.venue_order_id(),
+        None => dispatch
+            .seeded_order_venue_id(cloid)
+            .or_else(|| dispatch.lookup_venue_order_id(&cloid)),
+    };
+
+    if bound_venue_id == Some(venue_order_id) {
+        UnownedOrderBinding::Confirmed(identity)
+    } else if identity.is_some()
+        || bound_venue_id.is_some()
+        || dispatch.pending_order_action(&cloid).is_some()
+    {
+        UnownedOrderBinding::Conflicting
+    } else {
+        UnownedOrderBinding::Unbound
     }
 }
 
@@ -12565,6 +12670,20 @@ fn retain_order_shape(report: &mut OrderStatusReport) {
     report.avg_px = None;
 }
 
+fn revalidate_unowned_report_cloid(
+    report: &mut Arc<OrderStatusReport>,
+    dispatch: &WsDispatchState,
+) {
+    if let Some(cloid) = report.client_order_id
+        && matches!(
+            unowned_order_binding(dispatch, cloid, report.venue_order_id),
+            UnownedOrderBinding::Conflicting,
+        )
+    {
+        Arc::make_mut(report).client_order_id = None;
+    }
+}
+
 fn publish_unowned_fill(
     fill: &FillReport,
     position_before: Option<Decimal>,
@@ -12590,8 +12709,9 @@ fn publish_unowned_fill(
     let native_qty = state.native_qty + fill.last_qty.as_decimal();
     let mut routed = None;
 
-    let paired_status = state.pending_status.clone();
-    let event = if let Some(pending) = &state.pending_status {
+    let event = if let Some(pending) = &mut state.pending_status {
+        revalidate_unowned_report_cloid(pending, dispatch);
+
         let covered = native_qty.max(state.booked_qty) >= pending.filled_qty.as_decimal();
         let mut status = Box::new(pending.as_ref().clone());
 
@@ -12607,6 +12727,7 @@ fn publish_unowned_fill(
     };
 
     emitter.try_send_execution_report(event)?;
+    let paired_status = state.pending_status.clone();
     dispatch.mark_unowned_trade_seen(fill, paired_status, position_before);
     state.native_qty = native_qty;
     if routed == Some(true) {
@@ -13742,10 +13863,11 @@ fn apply_unowned_fill_evidence(
     if state.pending_status.as_ref().is_some_and(|status| {
         status.filled_qty.as_decimal() <= state.native_qty.max(state.booked_qty)
     }) {
-        let status = state
+        let mut status = state
             .pending_status
             .take()
             .expect("covered order status exists");
+        revalidate_unowned_report_cloid(&mut status, dispatch);
         emitter.send_order_status_report(Arc::unwrap_or_clone(status));
     }
 }
@@ -23400,6 +23522,446 @@ mod tests {
     }
 
     #[rstest]
+    #[case::working_cancel(
+        LighterOrderStatus::Open,
+        PendingOrderAction::Cancel,
+        Some(OrderStatus::Accepted)
+    )]
+    #[case::working_modify(
+        LighterOrderStatus::Open,
+        PendingOrderAction::Modify,
+        Some(OrderStatus::Accepted)
+    )]
+    #[case::terminal_cancel(
+        LighterOrderStatus::Canceled,
+        PendingOrderAction::Cancel,
+        Some(OrderStatus::Canceled)
+    )]
+    #[case::terminal_modify(
+        LighterOrderStatus::Canceled,
+        PendingOrderAction::Modify,
+        Some(OrderStatus::Canceled)
+    )]
+    #[case::filtered_child(LighterOrderStatus::CanceledChild, PendingOrderAction::Cancel, None)]
+    fn unowned_order_report_keeps_distinct_order_pending_action(
+        #[case] status: LighterOrderStatus,
+        #[case] action: PendingOrderAction,
+        #[case] report_status: Option<OrderStatus>,
+    ) {
+        let mut rig = dispatcher_rig("UNOWNED-PENDING");
+        rig.cloid = ClientOrderId::new("281476929510110");
+        register_identity(&rig);
+        let mut raw = dispatcher_test_order(&rig, status);
+        let external_venue_id = VenueOrderId::new(&raw.order_id);
+        let local_venue_id = VenueOrderId::new("281476929510111");
+        let local = rig.dispatch.order_identity(&rig.cloid).unwrap();
+        assert!(local.bind_confirmed_venue_order_id(local_venue_id));
+        rig.dispatch.venue_id_map.insert(rig.cloid, local_venue_id);
+
+        if action == PendingOrderAction::Modify {
+            let command = ModifyOrder::new(
+                trader_id(),
+                Some(client_id()),
+                strategy_id(),
+                rig.instrument_id,
+                rig.cloid,
+                Some(local_venue_id),
+                Some(Quantity::from("0.0100")),
+                None,
+                None,
+                UUID4::new(),
+                UnixNanos::from(1),
+                None,
+                None,
+            );
+
+            assert!(rig.dispatch.set_pending_modify_action(&command));
+        } else {
+            rig.dispatch.set_pending_order_action(rig.cloid, action);
+            rig.dispatch
+                .set_pending_cancel_nonce(&rig.cloid, 3, 42, true);
+        }
+
+        if status == LighterOrderStatus::CanceledChild {
+            raw.order_type = LighterOrderKind::StopLossLimit;
+            raw.initial_base_amount = Decimal::ZERO;
+            raw.remaining_base_amount = Decimal::ZERO;
+            raw.parent_order_id = "281476929510109".to_string();
+        }
+
+        dispatch_lighter_order(
+            &raw,
+            &rig.dispatch,
+            &rig.emitter,
+            &rig.registry,
+            account_id(),
+            Some(TEST_ACCOUNT_INDEX_I64),
+            UnixNanos::from(2),
+        );
+
+        assert_eq!(rig.dispatch.pending_order_action(&rig.cloid), Some(action));
+        assert_eq!(
+            rig.dispatch.pending_cancel_nonce(&rig.cloid),
+            (action == PendingOrderAction::Cancel).then_some((3, 42)),
+        );
+        let events = drain_events(&mut rig.rx);
+        if let Some(status) = report_status {
+            let [ExecutionEvent::Report(EngineExecutionReport::Order(report))] = events.as_slice()
+            else {
+                panic!("expected one external order report, was {events:?}");
+            };
+
+            assert_eq!(report.venue_order_id, external_venue_id);
+            assert_eq!(report.order_status, status);
+            assert_eq!(report.client_order_id, None);
+        } else {
+            assert!(events.is_empty(), "unexpected reports: {events:?}");
+        }
+
+        assert_eq!(
+            rig.dispatch.lookup_venue_order_id(&rig.cloid),
+            Some(local_venue_id),
+        );
+    }
+
+    #[rstest]
+    fn buffered_unowned_order_report_checks_binding_when_fill_arrives() {
+        let mut rig = dispatcher_rig("BUFFERED-UNOWNED");
+        let mut raw = dispatcher_test_order(&rig, LighterOrderStatus::Canceled);
+        raw.filled_base_amount = Decimal::from_str("0.0025").unwrap();
+        raw.remaining_base_amount = Decimal::from_str("0.0025").unwrap();
+        let external_venue_id = VenueOrderId::new(&raw.order_id);
+        let local_venue_id = VenueOrderId::new("281476929510111");
+        let cloid = ClientOrderId::new(&raw.order_id);
+
+        dispatch_lighter_order(
+            &raw,
+            &rig.dispatch,
+            &rig.emitter,
+            &rig.registry,
+            account_id(),
+            Some(TEST_ACCOUNT_INDEX_I64),
+            UnixNanos::from(1),
+        );
+        assert!(drain_events(&mut rig.rx).is_empty());
+
+        rig.dispatch.venue_id_map.insert(cloid, local_venue_id);
+        rig.dispatch
+            .register_cancel_command(cloid, UUID4::new(), true);
+        let mut fill = reconciliation_fill_report(
+            rig.instrument_id,
+            raw.client_order_index,
+            external_venue_id,
+            "BUFFERED-EXTERNAL-FILL",
+        );
+        fill.last_qty = Quantity::from("0.0025");
+        fill.client_order_id = Some(cloid);
+
+        publish_unowned_fill(&fill, None, &rig.dispatch, &rig.emitter).unwrap();
+
+        let events = drain_events(&mut rig.rx);
+
+        let [ExecutionEvent::Report(EngineExecutionReport::OrderWithFills(report, fills))] =
+            events.as_slice()
+        else {
+            panic!("expected the external terminal order with its fill, was {events:?}");
+        };
+
+        assert_eq!(report.client_order_id, None);
+        assert_eq!(report.venue_order_id, external_venue_id);
+        assert_eq!(report.order_status, OrderStatus::Canceled);
+        assert_eq!(report.filled_qty, fill.last_qty);
+
+        let Some(TradeDedupSource::LiveUnowned(trade)) = rig.dispatch.trade_source(fill.trade_id)
+        else {
+            panic!("expected retained external fill evidence");
+        };
+
+        assert_eq!(trade.paired_status.as_ref().unwrap().client_order_id, None);
+        assert_eq!(fills, &[fill]);
+        assert_eq!(
+            rig.dispatch.pending_order_action(&cloid),
+            Some(PendingOrderAction::Cancel)
+        );
+        assert_eq!(
+            rig.dispatch.lookup_venue_order_id(&cloid),
+            Some(local_venue_id)
+        );
+    }
+
+    #[rstest]
+    fn buffered_unowned_order_report_checks_binding_when_fill_is_applied() {
+        let (client, cache, mut rx) = create_execution_client();
+        let instrument_id = register_test_instrument(&client, &cache);
+        let venue_id = VenueOrderId::new("281476929510110");
+        let mut raw = reconciliation_raw_order(42, venue_id, LighterOrderStatus::Canceled);
+        raw.filled_base_amount = Decimal::from_str("0.0025").unwrap();
+        raw.remaining_base_amount = Decimal::from_str("0.0025").unwrap();
+        dispatch_lighter_order(
+            &raw,
+            &client.dispatch,
+            &client.emitter,
+            &client.registry,
+            account_id(),
+            Some(TEST_ACCOUNT_INDEX_I64),
+            UnixNanos::from(1),
+        );
+        assert!(drain_events(&mut rx).is_empty());
+
+        let colliding_cloid = ClientOrderId::new(venue_id.as_str());
+        let local_venue_id = VenueOrderId::new("281476929510111");
+        client
+            .dispatch
+            .venue_id_map
+            .insert(colliding_cloid, local_venue_id);
+        client
+            .dispatch
+            .register_cancel_command(colliding_cloid, UUID4::new(), true);
+
+        let mut factory = test_order_factory();
+        let order = test_limit_order(&mut factory, instrument_id, "APPLIED-EXTERNAL");
+        let (_, cloid) = cache_accepted_order(&cache, order, venue_id, Some(client_id()));
+
+        let fill = OrderFilled::new(
+            trader_id(),
+            strategy_id(),
+            instrument_id,
+            cloid,
+            venue_id,
+            account_id(),
+            TradeId::new("BUFFERED-APPLIED-FILL"),
+            OrderSide::Buy,
+            OrderType::Limit,
+            Quantity::from("0.0025"),
+            Price::from("2352.74"),
+            Currency::from("USDC"),
+            LiquiditySide::Maker,
+            UUID4::new(),
+            UnixNanos::from(2),
+            UnixNanos::from(2),
+            true,
+            None,
+            Some(Money::from("0 USDC")),
+            None,
+        );
+
+        cache
+            .borrow_mut()
+            .update_order(&OrderEventAny::Filled(fill.clone()))
+            .unwrap();
+        on_applied_fill(&client.core, &client.dispatch, &client.emitter, &fill);
+
+        let events = drain_events(&mut rx);
+
+        let [ExecutionEvent::Report(EngineExecutionReport::Order(report))] = events.as_slice()
+        else {
+            panic!("expected one external order report, was {events:?}");
+        };
+
+        assert_eq!(report.venue_order_id, venue_id);
+        assert_eq!(report.client_order_id, None);
+        assert_eq!(report.filled_qty, fill.last_qty);
+        assert_eq!(report.order_status, OrderStatus::Canceled);
+        assert_eq!(
+            client.dispatch.pending_order_action(&colliding_cloid),
+            Some(PendingOrderAction::Cancel)
+        );
+    }
+
+    #[rstest]
+    #[case::working(
+        LighterOrderStatus::Open,
+        OrderStatus::PendingCancel,
+        Some(PendingOrderAction::Cancel),
+        true
+    )]
+    #[case::terminal(LighterOrderStatus::Canceled, OrderStatus::Canceled, None, true)]
+    #[case::terminal_without_cloid(
+        LighterOrderStatus::Canceled,
+        OrderStatus::Canceled,
+        None,
+        false
+    )]
+    fn cached_order_venue_binding_reconciles_pending_cancel_on_websocket(
+        #[case] status: LighterOrderStatus,
+        #[case] expected_status: OrderStatus,
+        #[case] expected_action: Option<PendingOrderAction>,
+        #[case] has_cloid: bool,
+        #[values(false, true)] distinct_cloid: bool,
+    ) {
+        let (client, cache, mut rx) = create_execution_client();
+        let instrument_id = register_test_instrument(&client, &cache);
+        let venue_id = VenueOrderId::new("281476929510110");
+
+        let index = if has_cloid { 42 } else { 0 };
+        let raw = reconciliation_raw_order(index, venue_id, status);
+        let other_venue_id = VenueOrderId::new("281476929510111");
+        let mut factory = test_order_factory();
+
+        let order = test_limit_order(
+            &mut factory,
+            instrument_id,
+            if distinct_cloid {
+                other_venue_id.as_str()
+            } else {
+                venue_id.as_str()
+            },
+        );
+
+        let cloid = order.client_order_id();
+        let command_id = UUID4::new();
+        cache_pending_cancel_order(&cache, order, venue_id, Some(command_id));
+
+        if distinct_cloid {
+            client.dispatch.venue_id_map.insert(cloid, other_venue_id);
+        }
+
+        let command = CancelOrder::new(
+            trader_id(),
+            Some(client_id()),
+            strategy_id(),
+            instrument_id,
+            cloid,
+            (!distinct_cloid).then_some(venue_id),
+            command_id,
+            UnixNanos::from(1),
+            None,
+            None,
+        );
+
+        let plan = client.prepare_cancel_order_plan(&command).unwrap();
+        client
+            .dispatch
+            .register_cancel_command(cloid, command_id, true);
+
+        if distinct_cloid {
+            let unrelated =
+                reconciliation_raw_order(42, other_venue_id, LighterOrderStatus::Canceled);
+            dispatch_lighter_order(
+                &unrelated,
+                &client.dispatch,
+                &client.emitter,
+                &client.registry,
+                account_id(),
+                Some(TEST_ACCOUNT_INDEX_I64),
+                UnixNanos::from(2),
+            );
+            let reports = drain_events(&mut rx);
+
+            let [ExecutionEvent::Report(EngineExecutionReport::Order(report))] = reports.as_slice()
+            else {
+                panic!("expected one unrelated order report, was {reports:?}");
+            };
+
+            assert_eq!(report.client_order_id, None);
+            assert_eq!(report.venue_order_id, other_venue_id);
+            assert_eq!(
+                client.dispatch.pending_order_action(&cloid),
+                Some(PendingOrderAction::Cancel)
+            );
+        }
+
+        dispatch_lighter_order(
+            &raw,
+            &client.dispatch,
+            &client.emitter,
+            &client.registry,
+            account_id(),
+            Some(TEST_ACCOUNT_INDEX_I64),
+            UnixNanos::from(2),
+        );
+
+        let events = drain_events(&mut rx);
+
+        let [ExecutionEvent::Report(EngineExecutionReport::Order(report))] = events.as_slice()
+        else {
+            panic!("expected one external order report, was {events:?}");
+        };
+
+        assert_eq!(plan.venue_order_id, Some(venue_id));
+        assert_eq!(report.client_order_id, Some(cloid));
+        assert_eq!(report.venue_order_id, venue_id);
+        assert_eq!(report.order_status, expected_status);
+        assert_eq!(
+            client.dispatch.pending_order_action(&cloid),
+            expected_action
+        );
+        assert_eq!(
+            client.dispatch.lookup_venue_order_id(&cloid),
+            expected_action.map(|_| venue_id)
+        );
+    }
+
+    #[rstest]
+    fn cached_order_venue_binding_preserves_pending_modify_on_websocket(
+        #[values(false, true)] distinct_cloid: bool,
+    ) {
+        let (client, cache, mut rx) = create_execution_client();
+        let instrument_id = register_test_instrument(&client, &cache);
+        let venue_id = VenueOrderId::new("281476929510110");
+        let raw = reconciliation_raw_order(42, venue_id, LighterOrderStatus::Open);
+        let mut factory = test_order_factory();
+
+        let order = test_limit_order(
+            &mut factory,
+            instrument_id,
+            if distinct_cloid {
+                "CACHE-BOUND-MODIFY"
+            } else {
+                venue_id.as_str()
+            },
+        );
+
+        let (_, cloid) = cache_accepted_order(&cache, order, venue_id, Some(client_id()));
+
+        let command = ModifyOrder::new(
+            trader_id(),
+            Some(client_id()),
+            strategy_id(),
+            instrument_id,
+            cloid,
+            Some(venue_id),
+            Some(Quantity::from("0.0220")),
+            Some(Price::from("2456.78")),
+            None,
+            UUID4::new(),
+            UnixNanos::from(1),
+            None,
+            None,
+        );
+
+        assert!(client.admit_modify_order(&command));
+        let plan = client.prepare_modify_order_plan(&command).unwrap();
+        dispatch_lighter_order(
+            &raw,
+            &client.dispatch,
+            &client.emitter,
+            &client.registry,
+            account_id(),
+            Some(TEST_ACCOUNT_INDEX_I64),
+            UnixNanos::from(2),
+        );
+
+        let events = drain_events(&mut rx);
+
+        let [ExecutionEvent::Report(EngineExecutionReport::Order(report))] = events.as_slice()
+        else {
+            panic!("expected one external order report, was {events:?}");
+        };
+
+        assert_eq!(plan.venue_order_id, Some(venue_id));
+        assert_eq!(report.client_order_id, Some(cloid));
+        assert_eq!(report.venue_order_id, venue_id);
+        assert_eq!(report.price, Some(Price::from("2352.74")));
+        assert_eq!(report.order_status, OrderStatus::PendingUpdate);
+        assert!(client.dispatch.has_pending_modify(&cloid));
+        assert_eq!(
+            client.dispatch.lookup_venue_order_id(&cloid),
+            Some(venue_id)
+        );
+    }
+
+    #[rstest]
     fn same_index_external_order_waits_for_create_submission_ownership() {
         let mut rig = dispatcher_rig("EPOCH-ORDER");
         register_unowned_identity(&rig);
@@ -23806,14 +24368,20 @@ mod tests {
     }
 
     #[rstest]
-    #[case(OrderType::Limit)]
-    #[case(OrderType::StopLimit)]
-    #[case(OrderType::StopMarket)]
+    #[case::limit(OrderType::Limit, false)]
+    #[case::stop_limit(OrderType::StopLimit, false)]
+    #[case::stop_market(OrderType::StopMarket, false)]
+    #[case::limit_after_collision(OrderType::Limit, true)]
     fn cached_order_restores_before_first_fill(
         #[case] kind: OrderType,
+        #[case] collision: bool,
         #[values(false, true)] retired: bool,
     ) {
         let mut rig = dispatcher_rig("CACHED-FIRST-FILL");
+        if collision {
+            rig.cloid = ClientOrderId::new("281476929510110");
+        }
+
         let trade = dispatcher_test_trade(&rig, true);
         rig.dispatch.forget_cloid(trade.bid_client_id);
         let venue = VenueOrderId::new(trade.bid_id_str.as_deref().unwrap());
@@ -23850,6 +24418,22 @@ mod tests {
             )))
             .unwrap();
         rig.dispatch.seed_order_restorations(vec![order.clone()]);
+        if collision {
+            let external_venue = VenueOrderId::new(rig.cloid.as_str());
+            let raw = reconciliation_raw_order(42, external_venue, LighterOrderStatus::Open);
+            dispatch_reduce_frame(&rig, &raw, false);
+            let reports = drain_events(&mut rig.rx);
+
+            let [ExecutionEvent::Report(EngineExecutionReport::Order(report))] = reports.as_slice()
+            else {
+                panic!("expected one external order report, was {reports:?}");
+            };
+
+            assert_eq!(report.client_order_id, None);
+            assert_eq!(report.venue_order_id, external_venue);
+            assert_eq!(rig.dispatch.lookup_venue_order_id(&rig.cloid), None);
+        }
+
         if retired {
             rig.dispatch
                 .restore_reconciled_order(&order, trade.bid_client_id, venue, true)
@@ -34071,14 +34655,40 @@ mod tests {
     }
 
     #[rstest]
-    #[case::late_native(false)]
-    #[case::booked_rest(true)]
+    #[case::late_native(false, false, false)]
+    #[case::late_native_with_collision(false, true, false)]
+    #[case::standalone_then_bundled_with_collision(false, true, true)]
+    #[case::booked_rest(true, false, false)]
     #[tokio::test(start_paused = true)]
-    async fn external_cancel_after_partial_fill_preserves_terminal(#[case] booked: bool) {
+    async fn external_cancel_after_partial_fill_preserves_terminal(
+        #[case] booked: bool,
+        #[case] collision: bool,
+        #[case] standalone_first: bool,
+    ) {
         let mut rig = dispatcher_rig("EXTERNAL-TERMINAL");
-        let (_, mut terminal, trade) = startup_sell_fill(&rig);
+        let (_, mut terminal, mut trade) = startup_sell_fill(&rig);
         terminal.status = LighterOrderStatus::Canceled;
         terminal.initial_base_amount = trade.size * Decimal::TWO;
+
+        let first = standalone_first.then(|| {
+            let index = 42;
+            terminal.client_order_index = index;
+            terminal.client_order_id = index.to_string();
+            trade.ask_client_id = index;
+            trade.ask_client_id_str = Some(index.to_string());
+
+            let mut first = trade.clone();
+            first.size = Decimal::from_str("0.0010").unwrap();
+            first.usd_amount = first.size * first.price;
+            trade.trade_id += 1;
+            trade.trade_id_str = Some(trade.trade_id.to_string());
+            trade.timestamp += 1;
+            trade.size -= first.size;
+            trade.usd_amount = trade.size * trade.price;
+            terminal.updated_at = trade.timestamp;
+            first
+        });
+
         let venue_order_id = VenueOrderId::new(&terminal.order_id);
         let trade_id = parse_lighter_trade_id(&trade).unwrap();
         let ts = UnixNanos::from_millis(trade.timestamp as u64);
@@ -34099,12 +34709,42 @@ mod tests {
             .borrow_mut()
             .add_account(AccountAny::Margin(test_margin_account()))
             .unwrap();
+
+        let colliding_cloid = ClientOrderId::new(venue_order_id.as_str());
+        let local_venue_id = VenueOrderId::new("281476929510119");
+
+        if collision {
+            let mut factory = test_order_factory();
+            let local = test_limit_order(&mut factory, rig.instrument_id, colliding_cloid.as_str());
+            cache_pending_cancel_order(&cache, local, local_venue_id, None);
+            rig.dispatch
+                .venue_id_map
+                .insert(colliding_cloid, local_venue_id);
+            rig.dispatch
+                .register_cancel_command(colliding_cloid, UUID4::new(), true);
+        }
+
         let clock: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(VirtualClock::default()));
         let engine = RefCell::new(ExecutionEngine::new(clock, cache.clone(), None));
         engine
             .borrow_mut()
             .register_client(Box::new(client))
             .unwrap();
+
+        if let Some(first) = &first {
+            replay_startup_trade(first, None, &rig.dispatch, &rig.emitter, &rig.registry, ts);
+            replay_startup_execution(
+                &mut rig,
+                &engine,
+                None,
+                parse_lighter_trade_id(first).unwrap(),
+            );
+            let cache = cache.borrow();
+            let cloid = cache.client_order_id(&venue_order_id).unwrap();
+            let order = cache.order(cloid).unwrap();
+            assert!(order.is_fill_report_order());
+            assert_eq!(order.filled_qty(), Quantity::from("0.0010"));
+        }
 
         if booked {
             let mut order =
@@ -34141,13 +34781,74 @@ mod tests {
             (!booked).then_some(OrderStatus::Canceled),
             trade_id,
         );
-        let cache = cache.borrow();
-        let order = cache
-            .order(cache.client_order_id(&venue_order_id).unwrap())
+
+        let assert_external_order = |cache: &Cache| {
+            let order = cache
+                .order(cache.client_order_id(&venue_order_id).unwrap())
+                .unwrap();
+            assert_eq!(order.filled_qty(), Quantity::from("0.0050"));
+
+            if let Some(first) = &first {
+                let actual: Vec<_> = order
+                    .events()
+                    .into_iter()
+                    .filter_map(|event| match event {
+                        OrderEventAny::Filled(fill) => {
+                            Some((fill.trade_id, fill.last_qty, fill.commission))
+                        }
+                        _ => None,
+                    })
+                    .collect();
+
+                let expected = [first, &trade].map(|trade| {
+                    let fill = parse_ws_fill_report(
+                        trade,
+                        TEST_ACCOUNT_INDEX_I64,
+                        &instrument,
+                        account_id(),
+                        ts,
+                    )
+                    .unwrap()
+                    .unwrap();
+                    (fill.trade_id, fill.last_qty, Some(fill.commission))
+                });
+
+                assert_eq!(actual, expected);
+            } else {
+                assert_eq!(order.status(), OrderStatus::Canceled);
+                assert_eq!(order.trade_ids(), vec![&trade_id]);
+            }
+
+            order.client_order_id()
+        };
+
+        let external_cloid = assert_external_order(&cache.borrow());
+
+        if collision {
+            let mut replay = parse_ws_fill_report(
+                &trade,
+                TEST_ACCOUNT_INDEX_I64,
+                &instrument,
+                account_id(),
+                ts,
+            )
+            .unwrap()
             .unwrap();
-        assert_eq!(order.status(), OrderStatus::Canceled);
-        assert_eq!(order.trade_ids(), vec![&trade_id]);
-        assert_eq!(order.filled_qty(), Quantity::from("0.0050"));
+            replay.client_order_id = Some(colliding_cloid);
+            engine.borrow_mut().reconcile_fill_report(&replay);
+            let cache = cache.borrow();
+            assert_eq!(assert_external_order(&cache), external_cloid);
+            let local = cache.order(&colliding_cloid).unwrap();
+            assert_ne!(external_cloid, colliding_cloid);
+            assert_eq!(local.venue_order_id(), Some(local_venue_id));
+            assert_eq!(local.status(), OrderStatus::PendingCancel);
+            assert_eq!(local.filled_qty(), Quantity::from("0.0000"));
+            assert!(local.trade_ids().is_empty());
+            assert_eq!(
+                rig.dispatch.pending_order_action(&colliding_cloid),
+                Some(PendingOrderAction::Cancel)
+            );
+        }
     }
 
     #[rstest]

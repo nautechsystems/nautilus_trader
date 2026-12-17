@@ -1921,6 +1921,7 @@ impl WsDispatchState {
         command_id: UUID4,
         emit_cancel_rejected: bool,
     ) {
+        let _events = self.order_events.lock();
         let action = PendingOrderAction::cancel(emit_cancel_rejected);
 
         let mut state =
@@ -2692,6 +2693,12 @@ impl WsDispatchState {
         })
     }
 
+    pub(crate) fn seeded_order_venue_id(&self, cloid: ClientOrderId) -> Option<VenueOrderId> {
+        self.order_restorations
+            .iter()
+            .find_map(|order| (order.client_order_id() == cloid).then_some(*order.key()))
+    }
+
     pub(crate) fn restore_cached_order(
         &self,
         venue_order_id: VenueOrderId,
@@ -3142,6 +3149,18 @@ impl WsDispatchState {
         self.venue_id_map.get(cloid).map(|e| *e.value())
     }
 
+    pub(crate) fn pending_order_cloid_for_venue(
+        &self,
+        venue_order_id: VenueOrderId,
+    ) -> Option<ClientOrderId> {
+        self.pending_order_actions.iter().find_map(|pending| {
+            let cloid = *pending.key();
+            (cloid.as_str() != venue_order_id.as_str()
+                && self.lookup_venue_order_id(&cloid) == Some(venue_order_id))
+            .then_some(cloid)
+        })
+    }
+
     /// Cache the most recent [`AccountState`] from the WS feed so
     /// `query_account` can serve a snapshot synchronously.
     pub(crate) fn cache_account_state(&self, state: AccountState) {
@@ -3300,7 +3319,7 @@ pub(crate) fn evict_terminal_mappings(
     venue_id_map: &Arc<DashMap<ClientOrderId, VenueOrderId>>,
 ) {
     if let Some(cloid) = &report.client_order_id {
-        venue_id_map.remove(cloid);
+        venue_id_map.remove_if(cloid, |_, venue_id| *venue_id == report.venue_order_id);
     }
 }
 

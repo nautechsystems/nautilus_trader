@@ -18,7 +18,7 @@
 use std::collections::hash_map::Entry;
 
 use ahash::{AHashMap, AHashSet};
-use nautilus_core::{DurationNanos, SharedCell, UnixNanos};
+use nautilus_core::{DurationNanos, SharedCell, UUID4, UnixNanos};
 use nautilus_model::{
     accounts::{Account, AccountAny},
     enums::ContingencyType,
@@ -574,6 +574,54 @@ impl Cache {
             "venue order ID {venue_order_id} belongs to another order",
         );
         Ok(order)
+    }
+
+    /// Resolves the client order ID to use for runtime reconciliation.
+    ///
+    /// A missing ID or an ID equal to the venue order ID defers to an existing venue binding.
+    /// Returns a new ID for an occupied fallback only if no live or retained order owns the
+    /// venue order ID.
+    #[must_use]
+    pub fn runtime_report_client_order_id(
+        &self,
+        client_order_id: Option<ClientOrderId>,
+        venue_order_id: VenueOrderId,
+        account_id: AccountId,
+        instrument_id: InstrumentId,
+    ) -> Option<ClientOrderId> {
+        if explicit_client_order_id(client_order_id, venue_order_id).is_some() {
+            return client_order_id;
+        }
+
+        if self.client_order_id(&venue_order_id).is_some()
+            || self.orders_purged.venue_ids.contains_key(&(
+                account_id,
+                instrument_id,
+                venue_order_id,
+            ))
+        {
+            return None;
+        }
+
+        let mut fallback = ClientOrderId::new(venue_order_id.as_str());
+        if !self.order_exists(&fallback) && !self.orders_purged.orders.contains_key(&fallback) {
+            return client_order_id;
+        }
+
+        if self
+            .orders_purged
+            .orders
+            .iter()
+            .any(|(_, retained)| retained.venue_order_ids.contains(&venue_order_id))
+        {
+            return None;
+        }
+
+        while self.order_exists(&fallback) || self.orders_purged.orders.contains_key(&fallback) {
+            fallback = ClientOrderId::new(UUID4::new().to_string());
+        }
+
+        Some(fallback)
     }
 
     /// Resolves a runtime report against orders currently in the cache.
