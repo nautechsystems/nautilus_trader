@@ -3660,8 +3660,9 @@ mod tests {
             order::{
                 OrderEventType,
                 spec::{
-                    OrderAcceptedSpec, OrderFilledSpec, OrderPendingCancelSpec,
-                    OrderPendingUpdateSpec, OrderSubmittedSpec, OrderUpdatedSpec,
+                    OrderAcceptedSpec, OrderFillVoidedSpec, OrderFilledSpec,
+                    OrderPendingCancelSpec, OrderPendingUpdateSpec, OrderSubmittedSpec,
+                    OrderUpdatedSpec,
                 },
             },
         },
@@ -6303,6 +6304,119 @@ mod tests {
 
         assert_eq!(quantity, Quantity::from("2.0"));
         assert!(node.exec_manager.position_contains_fill_report(&second));
+        assert_eq!(
+            node.exec_manager.position_activity_revision(&key),
+            revision + 1
+        );
+    }
+
+    #[rstest]
+    fn test_position_fill_report_intermediate_price_does_not_block_next_fill() {
+        let (mut node, venue_report, next) =
+            position_fill_test_fixture("PositionRestatedNode", Quantity::from("1.0"));
+        let key = (next.instrument_id, next.account_id);
+        let order = node
+            .kernel
+            .cache
+            .borrow()
+            .order_owned(&next.client_order_id.unwrap())
+            .unwrap();
+        let OrderEventAny::Filled(mut fill) = order.last_event().clone() else {
+            unreachable!();
+        };
+        let mut historical = next.clone();
+        historical.trade_id = fill.trade_id;
+        historical.last_px = Price::from("99.0");
+
+        for price in [historical.last_px, Price::from("98.0")] {
+            fill.event_id = UUID4::new();
+            fill.last_px = price;
+            node.process_reconciliation_events(&[OrderEventAny::Filled(fill.clone())]);
+        }
+
+        let revision = node.exec_manager.position_activity_revision(&key);
+        let quantity =
+            position_quantity_after_check(&mut node, &venue_report, &[historical, next.clone()]);
+
+        assert_eq!(quantity, Quantity::from("2.0"));
+        assert_eq!(
+            node.kernel
+                .cache
+                .borrow()
+                .order_ref(&next.client_order_id.unwrap())
+                .unwrap()
+                .avg_px(),
+            Some(dec!(99.0))
+        );
+        assert!(node.exec_manager.position_contains_fill_report(&next));
+        assert_eq!(
+            node.exec_manager.position_activity_revision(&key),
+            revision + 1
+        );
+    }
+
+    #[rstest]
+    fn test_position_fill_report_rechecks_corrected_fill_after_order_restore(
+        #[values(true, false)] with_client_order_id: bool,
+    ) {
+        let (mut node, venue_report, next) =
+            position_fill_test_fixture("PositionRestoredNode", Quantity::from("1.5"));
+        let client_order_id = next.client_order_id.unwrap();
+        let key = (next.instrument_id, next.account_id);
+        let order = node
+            .kernel
+            .cache
+            .borrow()
+            .order_owned(&client_order_id)
+            .unwrap();
+        let OrderEventAny::Filled(fill) = order.last_event() else {
+            unreachable!();
+        };
+        let void = OrderFillVoidedSpec::builder()
+            .trader_id(fill.trader_id)
+            .strategy_id(fill.strategy_id)
+            .instrument_id(fill.instrument_id)
+            .client_order_id(client_order_id)
+            .venue_order_id(fill.venue_order_id)
+            .account_id(fill.account_id)
+            .trade_id(fill.trade_id)
+            .order_side(fill.order_side)
+            .order_type(fill.order_type)
+            .last_px(fill.last_px)
+            .currency(fill.currency)
+            .maybe_position_id(order.position_id())
+            .voided_qty(Quantity::from("0.5"))
+            .is_reopened(true)
+            .event_id(UUID4::new())
+            .build();
+        let canceled =
+            TestOrderEventStubs::canceled(&order, next.account_id, Some(next.venue_order_id));
+        node.process_reconciliation_events(&[OrderEventAny::FillVoided(void), canceled]);
+        let mut corrected = next.clone();
+        corrected.trade_id = fill.trade_id;
+        corrected.last_qty = Quantity::from("0.5");
+        if !with_client_order_id {
+            corrected.client_order_id = None;
+        }
+
+        assert!(node.exec_manager.position_contains_fill_report(&corrected));
+        node.kernel
+            .cache
+            .borrow_mut()
+            .purge_order(client_order_id, false)
+            .unwrap();
+        assert!(!node.exec_manager.position_contains_fill_report(&corrected));
+
+        let revision = node.exec_manager.position_activity_revision(&key);
+        let quantity = position_quantity_after_check(
+            &mut node,
+            &venue_report,
+            &[corrected.clone(), next.clone()],
+        );
+
+        assert_eq!(quantity, Quantity::from("2.0"));
+        assert!(node.exec_manager.position_contains_fill_report(&corrected));
+        assert!(node.exec_manager.position_contains_fill_report(&next));
         assert_eq!(
             node.exec_manager.position_activity_revision(&key),
             revision + 1
