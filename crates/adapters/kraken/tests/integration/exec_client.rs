@@ -7103,9 +7103,12 @@ async fn test_spot_quote_quantity_order_reusing_a_closed_orders_id_reports_under
             .unwrap();
         order
     };
+    // A quote-quantity order's frames omit its base quantity
+    let order_qty = (!earlier_is_quote_quantity).then_some(10.0);
     let frame = |order_id: &str, exec_type: &str, order_status: &str, filled: f64| {
         external_btc_frame(json!({
             "order_id": order_id,
+            "order_qty": if order_id == RESTORED_VENUE_ORDER_ID { order_qty } else { None },
             "cl_ord_id": client_order_id.as_str(),
             "exec_type": exec_type,
             "order_status": order_status,
@@ -7147,6 +7150,7 @@ async fn test_spot_quote_quantity_order_reusing_a_closed_orders_id_reports_under
     wait_for_count(&state.submit_request_count, 2).await;
 
     for message in [
+        frame(RESTORED_VENUE_ORDER_ID, "trade", "filled", 10.0),
         frame(RESTORED_VENUE_ORDER_ID, close, close, 10.0),
         frame(REUSING_VENUE_ORDER_ID, "trade", "filled", 4.0),
     ] {
