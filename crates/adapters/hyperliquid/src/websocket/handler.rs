@@ -791,24 +791,28 @@ impl FeedHandler {
         }
     }
 
-    fn confirm_compact_request(&mut self, subscription: &SubscriptionRequest, method: &str) {
+    fn confirm_compact_request(
+        &mut self,
+        subscription: &SubscriptionRequest,
+        method: &str,
+    ) -> bool {
         let SubscriptionRequest::L2 { coin, .. } = subscription else {
-            return;
+            return false;
         };
         let Some(stream) = self.compact_books.get_mut(coin) else {
-            return;
+            return false;
         };
         let subscribe = match method {
             "subscribe" => true,
             "unsubscribe" => false,
-            _ => return,
+            _ => return false,
         };
         let Some(&(expected, generation)) = stream.pending.front() else {
-            return;
+            return false;
         };
 
         if subscribe != expected {
-            return;
+            return false;
         }
 
         stream.pending.pop_front();
@@ -821,6 +825,8 @@ impl FeedHandler {
         if !stream.desired && stream.pending.is_empty() {
             self.compact_books.remove(coin);
         }
+
+        true
     }
 
     fn confirm_unsubscribe(&self, key: &str) {
@@ -838,12 +844,17 @@ impl FeedHandler {
             SubscriptionRequest::deserialize(&mut de).ok()
         });
 
-        let invalidate = match subscription {
-            Some(sub) if data.starts_with("Already unsubscribed") => {
-                self.confirm_compact_request(&sub, "unsubscribe");
-                self.confirm_unsubscribe(&subscription_response_key(&sub, &self.subscriptions));
+        if data.starts_with("Already unsubscribed")
+            && let Some(sub) = &subscription
+        {
+            self.confirm_unsubscribe(&subscription_response_key(sub, &self.subscriptions));
+
+            if self.confirm_compact_request(sub, "unsubscribe") {
                 return;
             }
+        }
+
+        let invalidate = match subscription {
             Some(SubscriptionRequest::L2 { coin, .. }) => self
                 .compact_books
                 .get(&coin)
@@ -853,7 +864,7 @@ impl FeedHandler {
         };
 
         if invalidate {
-            // A rejection has no ACK to retire its pending operation
+            // Reconnect when an error leaves pending compact operations unretired
             self.invalidate_compact_books();
         }
     }
@@ -3018,8 +3029,10 @@ pub(super) mod tests {
     }
 
     #[rstest]
+    #[case::acked(true)]
+    #[case::missing_ack(false)]
     #[tokio::test]
-    async fn compact_already_unsubscribed_retires_pending_without_invalidating() {
+    async fn compact_already_unsubscribed_recovery(#[case] acked: bool) {
         let mut handler = compact_handler();
         let (raw_tx, raw_rx) = tokio::sync::mpsc::unbounded_channel();
         handler.raw_rx = raw_rx;
@@ -3030,24 +3043,32 @@ pub(super) mod tests {
             mantissa: None,
         };
         let trades = SubscriptionRequest::Trades { coin: "BTC".into() };
+        let sub = HyperliquidWsRequest::Subscribe {
+            subscription: btc.clone(),
+        };
         let unsub = HyperliquidWsRequest::Unsubscribe {
             subscription: btc.clone(),
         };
+        let eth = Ustr::from("ETH");
         let cid = handler.client_id;
         let subs = handler.subscriptions.clone();
         let limits = Arc::clone(&handler.rate_limits);
         let reserve = |s: &_| limits.reserve_subscription(cid, s).unwrap();
 
-        handler.compact_books.entry("ETH".into()).or_default();
+        handler.compact_books.entry(eth).or_default();
         assert!(reserve(&btc) && reserve(&trades));
         subs.mark_subscribe("l2:BTC");
         subs.mark_unsubscribe("trades:BTC");
 
-        // Simulates write_book(replace=true) when the server rejects the unsubscribe
+        // Initial subscribe, then write_book(replace=true) when the server rejects the unsubscribe
+        handler.prepare_compact_request(&sub);
+        if acked {
+            handler.confirm_compact_request(&btc, "subscribe");
+            subs.confirm_subscribe("l2:BTC");
+        }
+        subs.mark_failure("l2:BTC");
         handler.prepare_compact_request(&unsub);
-        handler.prepare_compact_request(&HyperliquidWsRequest::Subscribe {
-            subscription: btc.clone(),
-        });
+        handler.prepare_compact_request(&sub);
 
         for frame in [
             r#"{"channel":"error","data":"Invalid subscription: {\"type\":\"trades\",\"coin\":\"BTC\"}"}"#,
@@ -3058,21 +3079,31 @@ pub(super) mod tests {
         ] {
             raw_tx.send((0, Message::Text(frame.into()))).unwrap();
         }
+        let raw_tx = acked.then_some(raw_tx);
 
         let next = tokio::time::timeout(Duration::from_secs(1), handler.next())
             .await
             .unwrap();
-        assert!(matches!(
-            next,
-            Some(NautilusWsMessage::CompactBook {
-                is_snapshot: true,
-                ..
-            })
-        ));
-        assert!(handler.compact_books.contains_key(&Ustr::from("ETH")));
+        assert_eq!(next.is_none(), !acked);
+        if acked {
+            assert!(matches!(
+                next,
+                Some(NautilusWsMessage::CompactBook {
+                    is_snapshot: true,
+                    ..
+                })
+            ));
+        }
+        assert_eq!(handler.compact_books.is_empty(), !acked);
+        assert_eq!(handler.compact_books.contains_key(&eth), acked);
+        assert!(subs.is_subscribed(&Ustr::from("l2"), &Ustr::from("BTC")));
         assert!(subs.pending_unsubscribe_topics().is_empty());
         assert!(reserve(&trades));
         assert!(!reserve(&btc));
+
+        let Some(raw_tx) = raw_tx else {
+            return;
+        };
 
         // Plain compact unsubscribe receiving Already unsubscribed cleans up state and slot
         subs.mark_unsubscribe("l2:BTC");
@@ -3084,7 +3115,7 @@ pub(super) mod tests {
 
         assert!(handler.next().await.is_none());
         assert!(!handler.compact_books.contains_key(&Ustr::from("BTC")));
-        assert!(handler.compact_books.contains_key(&Ustr::from("ETH")));
+        assert!(handler.compact_books.contains_key(&eth));
         assert!(subs.pending_unsubscribe_topics().is_empty());
         assert!(reserve(&btc));
     }
@@ -3092,6 +3123,8 @@ pub(super) mod tests {
     #[rstest]
     #[case(r#"Already subscribed: {"type":"l2","c":"BTC"}"#, true, true)]
     #[case(r#"Already subscribed: {"type":"l2","c":"BTC"}"#, false, false)]
+    #[case(r#"Already unsubscribed: {"type":"l2","c":"BTC"}"#, true, true)]
+    #[case(r#"Already unsubscribed: {"type":"l2","c":"BTC"}"#, false, false)]
     #[case(r#"Invalid subscription: {"type":"l2","c":"SOL"}"#, true, false)]
     #[case(r#"Error: {"type":"trades","coin":"BTC"}: bad"#, true, false)]
     #[case("Too many subscriptions", true, true)]
