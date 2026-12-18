@@ -93,12 +93,28 @@ Capability matrices describe adapter support. *Not supported by Lighter* identif
 | Dated futures     | -         | -       | *Not supported by Lighter*.                               |
 | Options           | -         | -       | *Not currently implemented*; venue API available.         |
 
-The Rust HTTP clients expose Lighter Core [binary options event discovery](https://docs.lighter.xyz/developers/binary-options/discover-markets)
-through `get_events`, which returns paginated venue models. REST and WebSocket models decode binary
-options account positions, and `LighterBinaryOptionMarketStatsFrame` decodes binary options market
-statistics directly from JSON. Nautilus
-instrument mapping, data feeds, order routing, and settlement support are limited to supported products
-in the table. The adapter skips unsupported and unfamiliar market types in venue metadata.
+### Binary options
+
+Lighter Core binary options support opt-in event discovery and `BinaryOption` instrument mapping:
+
+- **Configuration**: Set `binary_options` with `LighterBinaryOptionsConfig` on `LighterDataClientConfig`
+  or `LighterExecutionClientConfig` (disabled by default; rejected on Robinhood Chain). See
+  [Binary options discovery options](#binary-options-discovery-options).
+- **Discovery and mapping**: Discovery paginates `GET /api/v1/events`, filters operator identity
+  separately from the event creator, and maps eligible discrete (`0`) and continuous (`1`) books with a
+  `1 USDC` full payout into YES-priced Nautilus `BinaryOption` instruments.
+- **Refresh and recovery**: Listing refreshes pick up new and rolling windows, while recovery lookups
+  fetch inactive or settled instruments on data-client `request_instrument` calls and for execution
+  account history.
+- **Low-level APIs**: `LighterRawHttpClient::get_events` and `LighterHttpClient::request_events` expose
+  venue event payloads, REST and WebSocket models decode binary options account positions, and
+  `LighterBinaryOptionMarketStatsFrame` decodes binary options market statistics from JSON.
+- **Live trading and data limits**: Binary-options-specific live feeds, order validation, position
+  reporting, and settlement lifecycle events are not implemented and remain unverified. Startup
+  mass-status reconciliation omits binary option orders and fills, and scoped position reports reject
+  binary option IDs, until position and settlement reconciliation are implemented. Generic book and
+  trade subscriptions and generic order dispatch accept registered IDs without binary-options-specific
+  handling. `orderBooks` and `orderBookDetails` skip `binary_options` and unfamiliar market types.
 
 ## Limitations
 
@@ -122,18 +138,21 @@ Lighter uses 64-bit `market_index` values. Existing markets keep their range-par
 [Robinhood's later upgrade](https://t.me/lighter_api_updates/184), new spot and perpetual markets take the
 next free index at or above `4095`.
 
-Product type comes only from `market_type`. The adapter loads `GET /api/v1/orderBookDetails` and maps
-venue symbols to Nautilus `InstrumentId` values.
+Product type comes only from `market_type`. Spot and perpetual markets load from
+`GET /api/v1/orderBookDetails`. Opt-in Lighter Core binary options load from `GET /api/v1/events`,
+formatting each `InstrumentId` from the trimmed, uppercased venue symbol, `market_id`, `-BO`, and the
+configured venue (`.LIGHTER` by default) while preserving the original venue symbol in `raw_symbol`.
 
-| Deployment product  | Nautilus symbol format                  | Example                            | Notes                    |
-| ------------------- | --------------------------------------- | ---------------------------------- | ------------------------ |
-| Lighter perpetual   | `{BASE}-PERP.LIGHTER`                   | `BTC-PERP.LIGHTER`                 | Raw venue symbol `BTC`.  |
-| Lighter spot        | `{BASE}/{QUOTE}-SPOT.LIGHTER`           | `ETH/USDC-SPOT.LIGHTER`            | Raw symbol `ETH/USDC`.   |
-| Robinhood perpetual | `{BASE}-PERP.LIGHTER_ROBINHOOD`         | `SNDK-PERP.LIGHTER_ROBINHOOD`      | Raw venue symbol `SNDK`. |
-| Robinhood spot      | `{BASE}/{QUOTE}-SPOT.LIGHTER_ROBINHOOD` | `SNDK/USDG-SPOT.LIGHTER_ROBINHOOD` | Raw symbol `SNDK/USDG`.  |
+| Deployment product    | Nautilus symbol format                  | Example                                      | Notes                                                                                   |
+| --------------------- | --------------------------------------- | -------------------------------------------- | --------------------------------------------------------------------------------------- |
+| Lighter perpetual     | `{BASE}-PERP.LIGHTER`                   | `BTC-PERP.LIGHTER`                           | Raw venue symbol `BTC`.                                                                 |
+| Lighter spot          | `{BASE}/{QUOTE}-SPOT.LIGHTER`           | `ETH/USDC-SPOT.LIGHTER`                      | Raw symbol `ETH/USDC`.                                                                  |
+| Lighter binary option | `{SYMBOL}-{MARKET_ID}-BO.LIGHTER`       | `ETH-UPDOWN-15M-1797489900-17815-BO.LIGHTER` | Opt-in on Core; raw symbol preserved; `market_id` disambiguates non-unique venue names. |
+| Robinhood perpetual   | `{BASE}-PERP.LIGHTER_ROBINHOOD`         | `SNDK-PERP.LIGHTER_ROBINHOOD`                | Raw venue symbol `SNDK`.                                                                |
+| Robinhood spot        | `{BASE}/{QUOTE}-SPOT.LIGHTER_ROBINHOOD` | `SNDK/USDG-SPOT.LIGHTER_ROBINHOOD`           | Raw symbol `SNDK/USDG`.                                                                 |
 
-The suffix separates spot and perpetual listings; outbound requests strip it and use the cached
-`market_index`. Spot symbols retain the venue pair.
+Suffixes separate perpetual (`-PERP`), spot (`-SPOT`), and binary option (`-{MARKET_ID}-BO`) listings;
+outbound requests strip them and use the cached `market_index`. Spot symbols retain the venue pair.
 
 ## Deployments and environments
 
@@ -344,7 +363,7 @@ if it is wrong. The Python binding does not prompt; review the active environmen
 
 | Data type            | Sub.         | Snapshot | Hist. | Nautilus type       | Notes                                                 |
 | -------------------- | ------------ | -------- | ----- | ------------------- | ----------------------------------------------------- |
-| Instrument metadata  | Cache replay | ✓        | -     | `InstrumentAny`     | Loaded from `orderBookDetails`.                       |
+| Instrument metadata  | Cache replay | ✓        | -     | `InstrumentAny`     | Loaded from `orderBookDetails` and opt-in `events`.   |
 | Order book deltas    | ✓            | ✓        | -     | `OrderBookDeltas`   | `L2_MBP`; history *Not supported by Lighter*.         |
 | Order book depth     | ✓            | -        | -     | `OrderBookDepth`    | Live top-10; REST *Not currently implemented*.        |
 | Order book snapshots | -            | ✓        | -     | `OrderBook`         | REST snapshot; aggregates up to 250 orders per side.  |
@@ -1737,23 +1756,24 @@ and the data client check field presence, including environment fallback; they d
 
 ### Data client configuration options
 
-| Option                             | Default   | Description                                                     |
-| ---------------------------------- | --------- | --------------------------------------------------------------- |
-| `environment`                      | `Mainnet` | `LighterEnvironment::Mainnet` or `Testnet`.                     |
-| `deployment`                       | `Lighter` | `LighterDeployment::Lighter` or `Robinhood`.                    |
-| `venue`                            | `None`    | Optional Nautilus venue override; defaults from `deployment`.   |
-| `account_index`                    | `None`    | Accepted for compatibility; public data calls ignore it.        |
-| `api_key_index`                    | `None`    | Accepted for compatibility; public data calls ignore it.        |
-| `private_key`                      | `None`    | Accepted for compatibility; public data calls ignore it.        |
-| `base_url_http`                    | `None`    | Optional REST URL override.                                     |
-| `base_url_ws`                      | `None`    | Optional WebSocket URL override.                                |
-| `proxy_url`                        | `None`    | Optional proxy URL for HTTP and WebSocket.                      |
-| `http_timeout_secs`                | `60`      | HTTP request timeout in seconds.                                |
-| `ws_timeout_secs`                  | `30`      | WebSocket connection and reconnection timeout.                  |
-| `update_instruments_interval_mins` | `60`      | Interval (minutes) between metadata refreshes. `0` disables it. |
-| `book_snapshot_timeout_secs`       | `10`      | Initial, reconnect, and recovery snapshot wait.                 |
-| `rest_quota_per_min`               | `None`    | REST quota override; unset or 0 keeps 60 req/min.               |
-| `transport_backend`                | Default   | WebSocket transport backend.                                    |
+| Option                             | Default   | Description                                                                            |
+| ---------------------------------- | --------- | -------------------------------------------------------------------------------------- |
+| `environment`                      | `Mainnet` | `LighterEnvironment::Mainnet` or `Testnet`.                                            |
+| `deployment`                       | `Lighter` | `LighterDeployment::Lighter` or `Robinhood`.                                           |
+| `venue`                            | `None`    | Optional Nautilus venue override; defaults from `deployment`.                          |
+| `account_index`                    | `None`    | Accepted for compatibility; public data calls ignore it.                               |
+| `api_key_index`                    | `None`    | Accepted for compatibility; public data calls ignore it.                               |
+| `private_key`                      | `None`    | Accepted for compatibility; public data calls ignore it.                               |
+| `base_url_http`                    | `None`    | Optional REST URL override.                                                            |
+| `base_url_ws`                      | `None`    | Optional WebSocket URL override.                                                       |
+| `proxy_url`                        | `None`    | Optional proxy URL for HTTP and WebSocket.                                             |
+| `http_timeout_secs`                | `60`      | HTTP request timeout in seconds.                                                       |
+| `ws_timeout_secs`                  | `30`      | WebSocket connection and reconnection timeout.                                         |
+| `update_instruments_interval_mins` | `60`      | Interval (minutes) between metadata refreshes. `0` disables it.                        |
+| `book_snapshot_timeout_secs`       | `10`      | Initial, reconnect, and recovery snapshot wait.                                        |
+| `rest_quota_per_min`               | `None`    | REST quota override; unset or 0 keeps 60 req/min.                                      |
+| `transport_backend`                | Default   | WebSocket transport backend.                                                           |
+| `binary_options`                   | `None`    | Opt-in `LighterBinaryOptionsConfig` for Lighter Core discovery; rejected on Robinhood. |
 
 ### Execution client configuration options
 
@@ -1777,6 +1797,33 @@ and the data client check field presence, including environment fallback; they d
 | `transport_backend`             | Default             | WebSocket transport backend.                                                                                                                        |
 | `use_gtd`                       | `true`              | Use venue-native GTD; false requires strategy `manage_gtd_expiry`. See [GTD policy](#gtd-policy).                                                   |
 | `scheduled_cancel_timeout_secs` | `None`              | Automatic account-wide cancellation timeout in seconds; `None` leaves the venue schedule untouched. See [cancellation](#account-wide-cancellation). |
+| `binary_options`                | `None`              | Opt-in `LighterBinaryOptionsConfig` for Lighter Core discovery and history recovery; rejected on Robinhood.                                         |
+
+### Binary options discovery options
+
+Configure `LighterBinaryOptionsConfig` on `LighterDataClientConfig` or `LighterExecutionClientConfig`
+to discover binary options on Lighter Core. Leaving `binary_options` unset makes no requests to
+`/api/v1/events`.
+
+| Option                   | Default      | Description                                                                            |
+| ------------------------ | ------------ | -------------------------------------------------------------------------------------- |
+| `creator_account_index`  | `None`       | Optional event creator account index sent to `GET /api/v1/events`.                     |
+| `operator_account_index` | `None`       | Optional book operator account index filtered client-side separately from creator.     |
+| `market_deployer`        | `None`       | Optional book `market_deployer` label filtered client-side.                            |
+| `tag`                    | `None`       | Optional event series or category tag sent to `GET /api/v1/events`.                    |
+| `event_kind`             | `None`       | Optional `LighterEventKind::OneOff` or `Recurrent` filter.                             |
+| `event_ids`              | `[]`         | Optional positive event IDs to look up; mutually exclusive with `market_ids`.          |
+| `market_ids`             | `[]`         | Optional positive market IDs to look up; mutually exclusive with `event_ids`.          |
+| `active`                 | `Some(true)` | Active-event filter for discovery; set `None` to include inactive and settled markets. |
+
+Validation requires unique IDs in `[1, i64::MAX]` for `event_ids` and `market_ids`, account indices in
+`[0, i64::MAX]`, and non-blank `tag` and `market_deployer` values when set.
+
+Recovery lookups (data-client `request_instrument` and batched execution account history recovery) query
+directly by `market_ids` without `active` or other discovery filters so settled, expired, or out-of-filter
+instruments remain recoverable. `LighterHttpClient::request_instrument` continues querying
+`orderBookDetails`. Include markets with unfilled open orders in `LighterBinaryOptionsConfig` so the
+execution client loads and publishes them during `connect` before execution queries and live dispatch.
 
 ### Configuration example
 

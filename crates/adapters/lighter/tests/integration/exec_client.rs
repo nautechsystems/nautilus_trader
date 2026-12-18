@@ -127,7 +127,7 @@ use crate::{
         credential::Credential,
         enums::{LighterDeployment, LighterEnvironment, LighterTxType},
     },
-    config::LighterExecutionClientConfig,
+    config::{LighterBinaryOptionsConfig, LighterExecutionClientConfig},
     execution::{ACKED_ORDER_LOOKUP_DELAY, BatchOrderPlan, LighterExecutionClient},
     http::client::{LighterHttpClient, LighterRawHttpClient},
     signing::{
@@ -138,7 +138,7 @@ use crate::{
             L2TxAttributes, ModifyOrderTxInfo, OrderInfo, TxContext, compute_tx_hash,
         },
     },
-    websocket::dispatch::{PendingOrderAction, PendingSendTx},
+    websocket::dispatch::{PendingOrderAction, PendingSendTx, UnownedOrder},
 };
 
 const PRIVATE_KEY_HEX: &str =
@@ -238,6 +238,10 @@ struct TestServerState {
     inactive_orders_response_release: Arc<tokio::sync::Notify>,
     trades_calls: Arc<AtomicUsize>,
     trades_queries: Arc<tokio::sync::Mutex<Vec<std::collections::HashMap<String, String>>>>,
+    events_calls: Arc<AtomicUsize>,
+    events_queries: Arc<tokio::sync::Mutex<Vec<std::collections::HashMap<String, String>>>>,
+    events_responses: Arc<tokio::sync::Mutex<VecDeque<Value>>>,
+    account_bo_positions: Arc<tokio::sync::Mutex<Option<Value>>>,
     active_orders_response: Arc<tokio::sync::Mutex<Option<Value>>>,
     account_orders_response: Arc<tokio::sync::Mutex<Option<Value>>>,
     active_orders_responses: Arc<tokio::sync::Mutex<VecDeque<Value>>>,
@@ -307,6 +311,10 @@ impl Default for TestServerState {
             inactive_orders_response_release: Arc::new(tokio::sync::Notify::new()),
             trades_calls: Arc::new(AtomicUsize::new(0)),
             trades_queries: Arc::new(tokio::sync::Mutex::new(Vec::new())),
+            events_calls: Arc::new(AtomicUsize::new(0)),
+            events_queries: Arc::new(tokio::sync::Mutex::new(Vec::new())),
+            events_responses: Arc::new(tokio::sync::Mutex::new(VecDeque::new())),
+            account_bo_positions: Arc::new(tokio::sync::Mutex::new(None)),
             active_orders_response: Arc::new(tokio::sync::Mutex::new(None)),
             account_orders_response: Arc::new(tokio::sync::Mutex::new(None)),
             active_orders_responses: Arc::new(tokio::sync::Mutex::new(VecDeque::new())),
@@ -373,11 +381,31 @@ async fn account(State(state): State<Arc<TestServerState>>) -> Response {
     let mut response = load_json("http_account.json");
     if let Some(account_type) = *state.account_type.lock().await {
         response["accounts"][0]["account_type"] = Value::from(account_type);
+        if let Some(bo_positions) = state.account_bo_positions.lock().await.clone() {
+            response["accounts"][0]["bo_positions"] = bo_positions;
+        }
     } else {
         response["accounts"] = Value::Array(Vec::new());
     }
 
     (StatusCode::OK, response.to_string()).into_response()
+}
+
+async fn events(
+    State(state): State<Arc<TestServerState>>,
+    Query(query): Query<std::collections::HashMap<String, String>>,
+) -> Response {
+    state.events_calls.fetch_add(1, Ordering::SeqCst);
+    state.events_queries.lock().await.push(query);
+
+    let body = state
+        .events_responses
+        .lock()
+        .await
+        .pop_front()
+        .unwrap_or_else(|| json!({"code": 200, "next_cursor": 0, "events": []}));
+
+    (StatusCode::OK, body.to_string()).into_response()
 }
 
 async fn api_keys(
@@ -930,6 +958,7 @@ async fn handle_socket(socket: WebSocket, state: Arc<TestServerState>) {
 fn build_router(state: Arc<TestServerState>) -> Router {
     Router::new()
         .route("/api/v1/orderBookDetails", get(order_book_details))
+        .route("/api/v1/events", get(events))
         .route("/api/v1/account", get(account))
         .route("/api/v1/apikeys", get(api_keys))
         .route("/api/v1/nextNonce", get(next_nonce))
@@ -1076,6 +1105,7 @@ fn build_config(addr: SocketAddr) -> LighterExecutionClientConfig {
         transport_backend: TransportBackend::default(),
         use_gtd: true,
         scheduled_cancel_timeout_secs: None,
+        binary_options: None,
     }
 }
 
@@ -15561,4 +15591,615 @@ async fn test_scheduled_cancel_timeout_preserves_order_nonce_on_wire() {
     client.disconnect().await.unwrap();
     assert!(client.pending_tasks_all_finished());
     assert_eq!(state.send_txs().await, frames);
+}
+
+#[tokio::test]
+async fn test_exec_disabled_discovery_and_robinhood_make_no_binary_endpoint_requests() {
+    let (addr, state) = start_server().await;
+
+    // Default disabled config makes no /events requests.
+    let (mut client, _rx, _cache) = build_client_with(build_config(addr));
+    client.connect().await.unwrap();
+    client.disconnect().await.unwrap();
+
+    // Robinhood Chain rejects opt-in binary options at construction.
+    let mut rh_opt_in = build_config(addr);
+    rh_opt_in.deployment = LighterDeployment::Robinhood;
+    rh_opt_in.account_id = AccountId::from("LIGHTER_ROBINHOOD-001");
+    rh_opt_in.binary_options = Some(LighterBinaryOptionsConfig::default());
+    let cache = Rc::new(RefCell::new(Cache::default()));
+
+    let core = ExecutionClientCore::new(
+        trader_id(),
+        ClientId::new("LIGHTER_ROBINHOOD"),
+        Venue::from("LIGHTER_ROBINHOOD"),
+        OmsType::Netting,
+        rh_opt_in.account_id,
+        AccountType::Margin,
+        None,
+        cache,
+    );
+
+    let err = LighterExecutionClient::new(core, rh_opt_in).unwrap_err();
+    assert!(err.to_string().contains("Lighter Core deployment"));
+
+    assert_eq!(state.events_calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_exec_discovers_binary_options_and_recovers_settled_instruments_for_account_history() {
+    let (addr, state) = start_server().await;
+    let events_fixture = load_json("http_binary_option_events.json");
+    let trades_fixture = load_json("http_binary_option_trades.json");
+
+    // Bootstrap active event (Up/Down market 17815).
+    let mut active_event = events_fixture["events"][1].clone();
+    active_event["order_books"][0]["status"] = json!("active");
+
+    // Settled multi-book event containing market 4331 (recovered via bo_positions at startup)
+    // and market 4332 (recovered during fill history sweep).
+    let settled_event = events_fixture["events"][0].clone();
+
+    {
+        let mut queue = state.events_responses.lock().await;
+        // 1. Bootstrap discovery (active=true)
+        queue.push_back(json!({"code": 200, "next_cursor": 0, "events": [active_event]}));
+        // 2. Startup recovery for bo_positions market 4331
+        queue.push_back(json!({"code": 200, "next_cursor": 92, "events": [settled_event.clone()]}));
+        // 3. Fill-history recovery for expired binary option trade on market 4332
+        queue.push_back(json!({"code": 200, "next_cursor": 92, "events": [settled_event]}));
+    }
+
+    *state.account_bo_positions.lock().await = Some(json!([
+        {
+            "market_id": 4331,
+            "sign": 1,
+            "size": "10.000",
+            "entry_quote": "4.500000",
+            "avg_entry_price": "0.450"
+        }
+    ]));
+
+    // No trades queued during connect so 4332 tests post-connect on-demand fill recovery.
+    *state.trades_response.lock().await = Some(json!({
+        "code": 200,
+        "next_cursor": "",
+        "trades": [],
+    }));
+    *state.account_orders_response.lock().await = Some(json!({
+        "code": 200,
+        "next_cursor": "",
+        "orders": [],
+    }));
+
+    let mut config = build_config(addr);
+    config.binary_options = Some(LighterBinaryOptionsConfig::default());
+    let (mut client, _rx, _cache) = build_client_with(config);
+    client.connect().await.unwrap();
+
+    // Active market discovered during bootstrap matches data-client identity and opts out of bulk position coverage.
+    let active_id = InstrumentId::from("ETH-UPDOWN-15M-1797489900-17815-BO.LIGHTER");
+    assert_eq!(client.registry.instrument_id(17815), Some(active_id));
+    assert!(!client.provides_bulk_position_coverage(active_id));
+    assert!(client.provides_bulk_position_coverage(InstrumentId::from("ETH-PERP.LIGHTER")));
+
+    // Settled market referenced by account bo_positions recovered at startup without polluting active_markets.
+    let pos_id = InstrumentId::from("EXAMPLE-A-4331-BO.LIGHTER");
+    assert_eq!(client.registry.instrument_id(4331), Some(pos_id));
+    assert!(!client.dispatch.active_markets.contains(&4331));
+
+    // Fill history arriving after connect references settled market 4332 -> recovered on demand.
+    assert_eq!(client.registry.instrument_id(4332), None);
+
+    let mut bo_trade = trades_fixture["trades"][0].clone();
+    bo_trade["market_id"] = json!(4332);
+    bo_trade["market_symbol"] = json!("EXAMPLE-B");
+    bo_trade["market_kind"] = json!("bo");
+    bo_trade["size"] = json!("5.000");
+    bo_trade["price"] = json!("0.425");
+    bo_trade["bid_account_id"] = json!(TEST_ACCOUNT_INDEX as i64);
+    bo_trade["ask_account_id"] = json!(999_999);
+    *state.trades_response.lock().await = Some(json!({
+        "code": 200,
+        "next_cursor": "",
+        "trades": [bo_trade],
+    }));
+
+    let fill_cmd = GenerateFillReports::new(
+        UUID4::new(),
+        UnixNanos::from(10),
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+    );
+
+    let fills = generate_fill_reports(&client, fill_cmd, true)
+        .await
+        .unwrap();
+
+    let trade_id = InstrumentId::from("EXAMPLE-B-4332-BO.LIGHTER");
+    assert_eq!(client.registry.instrument_id(4332), Some(trade_id));
+    assert_eq!(fills.len(), 1);
+    assert_eq!(fills[0].instrument_id, trade_id);
+    assert_eq!(fills[0].last_px, Price::from("0.425"));
+    assert_eq!(fills[0].last_qty, Quantity::from("5.000"));
+
+    let queries = state.events_queries.lock().await;
+    assert_eq!(queries.len(), 3);
+    assert_eq!(queries[0].get("active").map(String::as_str), Some("true"));
+    assert_eq!(
+        queries[1].get("market_ids").map(String::as_str),
+        Some("4331")
+    );
+    assert_eq!(queries[1].get("active"), None);
+    assert_eq!(
+        queries[2].get("market_ids").map(String::as_str),
+        Some("4332")
+    );
+    assert_eq!(queries[2].get("active"), None);
+
+    client.disconnect().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_exec_recovers_expired_binary_option_for_scoped_order_and_settlement_reports() {
+    let (addr, state) = start_server().await;
+    let events_fixture = load_json("http_binary_option_events.json");
+    let trades_fixture = load_json("http_binary_option_trades.json");
+    let settled_event = events_fixture["events"][0].clone();
+
+    {
+        let mut queue = state.events_responses.lock().await;
+        // 1. Bootstrap discovery returns no active binary options
+        queue.push_back(json!({"code": 200, "next_cursor": 0, "events": []}));
+        // 2. Scoped mismatch probe (WRONG-4331-BO) returns settled_event, must NOT pollute registry
+        queue.push_back(json!({"code": 200, "next_cursor": 92, "events": [settled_event.clone()]}));
+        // 3. Single-order report recovery for expired market 4331
+        queue.push_back(json!({"code": 200, "next_cursor": 92, "events": [settled_event.clone()]}));
+        // 4. Unscoped settlement-trade fill recovery for expired market 4332
+        queue.push_back(json!({"code": 200, "next_cursor": 92, "events": [settled_event]}));
+    }
+
+    *state.active_orders_response.lock().await = Some(json!({
+        "code": 200,
+        "orders": [],
+    }));
+    *state.account_orders_response.lock().await = Some(json!({
+        "code": 200,
+        "next_cursor": "",
+        "orders": [],
+    }));
+    *state.trades_response.lock().await = Some(json!({
+        "code": 200,
+        "next_cursor": "",
+        "trades": [],
+    }));
+
+    let mut config = build_config(addr);
+    config.binary_options = Some(LighterBinaryOptionsConfig::default());
+    let (mut client, _rx, _cache) = build_client_with(config);
+    client.connect().await.unwrap();
+
+    // Mismatched symbol ID fails without polluting registry.
+    let wrong_bo_id = InstrumentId::from("WRONG-4331-BO.LIGHTER");
+
+    let wrong_cmd = GenerateOrderStatusReports::new(
+        UUID4::new(),
+        UnixNanos::from(10),
+        true,
+        Some(wrong_bo_id),
+        None,
+        None,
+        None,
+        None,
+    );
+
+    assert!(
+        generate_order_status_reports(&client, &wrong_cmd, true)
+            .await
+            .is_err()
+    );
+    assert_eq!(client.registry.instrument_id(4331), None);
+
+    // Single-order status report recovers expired binary option 4331 before OrderReportLookup.
+    let order_bo_id = InstrumentId::from("EXAMPLE-A-4331-BO.LIGHTER");
+
+    let single_order_cmd = GenerateOrderStatusReport::new(
+        UUID4::new(),
+        UnixNanos::from(10),
+        Some(order_bo_id),
+        None,
+        Some(VenueOrderId::from("123456")),
+        None,
+        None,
+    );
+
+    let single_report = client
+        .generate_order_status_report(&single_order_cmd)
+        .await
+        .unwrap();
+    assert!(single_report.is_none());
+    assert_eq!(client.registry.instrument_id(4331), Some(order_bo_id));
+
+    // Captured market-settlement row (ask_id=0, bid_id=0) recovers market 4332 without emitting a bogus fill.
+    let mut settlement_trade = trades_fixture["trades"][1].clone();
+    settlement_trade["market_id"] = json!(4332);
+    settlement_trade["market_symbol"] = json!("EXAMPLE-B");
+    settlement_trade["ask_account_id"] = json!(TEST_ACCOUNT_INDEX as i64);
+    *state.trades_response.lock().await = Some(json!({
+        "code": 200,
+        "next_cursor": "",
+        "trades": [settlement_trade],
+    }));
+
+    // Out-of-window query must skip recovery and make no /events request.
+    let out_of_window_cmd = GenerateFillReports::new(
+        UUID4::new(),
+        UnixNanos::from(10),
+        None,
+        None,
+        Some(UnixNanos::from(1_800_000_000_000_000_000_u64)),
+        None,
+        None,
+        None,
+    );
+
+    let empty_fills = generate_fill_reports(&client, out_of_window_cmd, true)
+        .await
+        .unwrap();
+    assert!(empty_fills.is_empty());
+    assert_eq!(client.registry.instrument_id(4332), None);
+
+    // In-window query recovers settled market 4332 and excludes the zero-order-id settlement row from fills.
+    let settlement_bo_id = InstrumentId::from("EXAMPLE-B-4332-BO.LIGHTER");
+
+    let fill_cmd = GenerateFillReports::new(
+        UUID4::new(),
+        UnixNanos::from(10),
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+    );
+
+    let fills = generate_fill_reports(&client, fill_cmd, true)
+        .await
+        .unwrap();
+    assert_eq!(client.registry.instrument_id(4332), Some(settlement_bo_id));
+    assert!(fills.is_empty());
+
+    // Non-binary-option market-settlement rows remain preserved for perpetuals.
+    let mut perp_settlement = http_trade_fixture(910_099, 79);
+    perp_settlement["type"] = json!("market-settlement");
+    *state.trades_response.lock().await = Some(json!({
+        "code": 200,
+        "next_cursor": "",
+        "trades": [perp_settlement],
+    }));
+
+    let perp_fill_cmd = GenerateFillReports::new(
+        UUID4::new(),
+        UnixNanos::from(10),
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+    );
+
+    let perp_fills = generate_fill_reports(&client, perp_fill_cmd, true)
+        .await
+        .unwrap();
+    assert_eq!(perp_fills.len(), 1);
+    assert_eq!(perp_fills[0].instrument_id, eth_perp_id());
+
+    let queries = state.events_queries.lock().await;
+    assert_eq!(queries.len(), 4);
+    assert_eq!(
+        queries[2].get("market_ids").map(String::as_str),
+        Some("4331")
+    );
+    assert_eq!(queries[2].get("active"), None);
+    assert_eq!(
+        queries[3].get("market_ids").map(String::as_str),
+        Some("4332")
+    );
+    assert_eq!(queries[3].get("active"), None);
+
+    client.disconnect().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_exec_binary_option_startup_mass_status_position_rejection_and_recovery_resilience() {
+    let (addr, state) = start_server().await;
+    let events_fixture = load_json("http_binary_option_events.json");
+    let trades_fixture = load_json("http_binary_option_trades.json");
+    let settled_event = events_fixture["events"][0].clone();
+
+    {
+        let mut queue = state.events_responses.lock().await;
+        // 1. Bootstrap discovery returns no active binary options.
+        queue.push_back(json!({"code": 200, "next_cursor": 0, "events": []}));
+        // 2. Held bo_positions lookup fails with an error code; history probe must still run.
+        queue.push_back(json!({"code": 500, "message": "temporary events lookup error"}));
+        // 3. History trade probe recovers settled market 4332.
+        queue.push_back(json!({"code": 200, "next_cursor": 92, "events": [settled_event]}));
+    }
+
+    *state.account_bo_positions.lock().await = Some(json!([
+        {
+            "market_id": 4331,
+            "sign": 1,
+            "size": "10.000",
+            "entry_quote": "4.500000",
+            "avg_entry_price": "0.450"
+        }
+    ]));
+
+    let mut bo_trade = trades_fixture["trades"][0].clone();
+    bo_trade["market_id"] = json!(4332);
+    bo_trade["market_symbol"] = json!("EXAMPLE-B");
+    bo_trade["market_kind"] = json!("bo");
+    bo_trade["size"] = json!("5.000");
+    bo_trade["price"] = json!("0.425");
+    bo_trade["bid_account_id"] = json!(TEST_ACCOUNT_INDEX as i64);
+    bo_trade["ask_account_id"] = json!(999_999);
+    *state.trades_response.lock().await = Some(json!({
+        "code": 200,
+        "next_cursor": "",
+        "trades": [bo_trade],
+    }));
+    *state.account_orders_response.lock().await = Some(json!({
+        "code": 200,
+        "next_cursor": "",
+        "orders": [],
+    }));
+    *state.active_orders_response.lock().await = Some(json!({
+        "code": 200,
+        "orders": [],
+    }));
+
+    let mut config = build_config(addr);
+    config.binary_options = Some(LighterBinaryOptionsConfig::default());
+    let (mut client, _rx, _cache) = build_client_with(config);
+    client.connect().await.unwrap();
+
+    // Despite the held-market lookup failure on 4331, the trade history probe still recovered 4332.
+    let recovered_id = InstrumentId::from("EXAMPLE-B-4332-BO.LIGHTER");
+    assert_eq!(client.registry.instrument_id(4331), None);
+    assert_eq!(client.registry.instrument_id(4332), Some(recovered_id));
+
+    // Scoped binary option position queries are rejected on both direct and task entry points.
+    let pos_cmd = GeneratePositionStatusReports::new(
+        UUID4::new(),
+        UnixNanos::from(10),
+        Some(recovered_id),
+        None,
+        None,
+        None,
+        None,
+    );
+
+    let direct_err = client
+        .generate_position_status_reports(&pos_cmd)
+        .await
+        .expect_err("binary option position report must be rejected");
+    assert!(
+        direct_err
+            .to_string()
+            .contains("binary option position reports are not yet supported"),
+    );
+
+    let task = client
+        .generate_position_status_reports_task(&pos_cmd)
+        .expect("position report task should be returned");
+    let task_err = run_report_collection(task)
+        .await
+        .expect_err("binary option position report task must be rejected");
+    assert!(
+        task_err
+            .to_string()
+            .contains("binary option position reports are not yet supported"),
+    );
+
+    // Unbounded startup mass status omits binary option orders and fills so settled trades cannot
+    // synthesize phantom open positions before position/settlement reconciliation lands.
+    let mass = client
+        .generate_mass_status(None)
+        .await
+        .unwrap()
+        .expect("mass status should succeed");
+    assert!(mass.order_reports().is_empty());
+    assert!(mass.fill_reports().is_empty());
+
+    client.disconnect().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_exec_binary_option_multipage_connect_recovery_and_zero_startup_order_fanout() {
+    let (addr, state) = start_server().await;
+    let events_fixture = load_json("http_binary_option_events.json");
+    let trades_fixture = load_json("http_binary_option_trades.json");
+    let settled_event = events_fixture["events"][0].clone();
+
+    {
+        let mut queue = state.events_responses.lock().await;
+        // 1. Bootstrap discovery returns no active binary options.
+        queue.push_back(json!({"code": 200, "next_cursor": 0, "events": []}));
+        // 2. Connect recovery resolves market 4331 (page 1) and 4332 (page 2 of inactive orders).
+        queue.push_back(json!({"code": 200, "next_cursor": 92, "events": [settled_event]}));
+        // 3. Startup mass-status fill sweep encounters unrecoverable binary option market 4399.
+        queue.push_back(json!({"code": 200, "next_cursor": 0, "events": []}));
+    }
+
+    // Two pages of binary-option inactive orders during connect; market 4332 is exclusively on page 2.
+    let mut bo_order_page1 = http_order_fixture("8001", "1", "canceled", "0.000");
+    bo_order_page1["market_index"] = json!(4331);
+    let mut bo_order_page2 = http_order_fixture("8002", "2", "canceled", "0.000");
+    bo_order_page2["market_index"] = json!(4332);
+
+    {
+        let mut queue = state.inactive_orders_responses.lock().await;
+        queue.push_back(http_orders_payload(&[bo_order_page1], Some("bo-page-2")));
+        queue.push_back(http_orders_payload(&[bo_order_page2], None));
+    }
+
+    // Keep connect-time trades empty so market 4332 is proven exclusively via inactive-order page 2.
+    *state.trades_response.lock().await = Some(json!({
+        "code": 200,
+        "next_cursor": "",
+        "trades": [],
+    }));
+    *state.active_orders_response.lock().await = Some(json!({
+        "code": 200,
+        "orders": [],
+    }));
+    *state.inactive_orders_response.lock().await = Some(http_orders_payload(
+        &[http_order_fixture("7001", "71", "filled", "0.0050")],
+        None,
+    ));
+
+    let mut config = build_config(addr);
+    config.binary_options = Some(LighterBinaryOptionsConfig::default());
+    let (mut client, _rx, _cache) = build_client_with(config);
+    // Simulate a mixed account with an active perpetual market already known before connect.
+    client.dispatch.note_active_market(0);
+    client.connect().await.unwrap();
+
+    // Multi-page inactive order probe during connect recovered both page-1 (4331) and page-2 (4332).
+    assert_eq!(
+        client.registry.instrument_id(4331),
+        Some(InstrumentId::from("EXAMPLE-A-4331-BO.LIGHTER")),
+    );
+    assert_eq!(
+        client.registry.instrument_id(4332),
+        Some(InstrumentId::from("EXAMPLE-B-4332-BO.LIGHTER")),
+    );
+
+    // Mixed account trades for startup mass status: perpetual (0), recovered BO (4332), and
+    // unrecoverable BO (4399) whose /events lookup returns empty.
+    let mut bo_trade = trades_fixture["trades"][0].clone();
+    bo_trade["trade_id"] = json!(910_002);
+    bo_trade["market_id"] = json!(4332);
+    bo_trade["market_symbol"] = json!("EXAMPLE-B");
+    bo_trade["market_kind"] = json!("bo");
+    bo_trade["size"] = json!("5.000");
+    bo_trade["price"] = json!("0.425");
+    bo_trade["bid_account_id"] = json!(TEST_ACCOUNT_INDEX as i64);
+    bo_trade["ask_account_id"] = json!(999_999);
+
+    let mut unrecoverable_bo_trade = bo_trade.clone();
+    unrecoverable_bo_trade["trade_id"] = json!(910_003);
+    unrecoverable_bo_trade["market_id"] = json!(4399);
+    unrecoverable_bo_trade["market_symbol"] = json!("MISSING-BO");
+
+    let mut perp_trade = http_trade_fixture(910_001, 71);
+    perp_trade["bid_id"] = json!(7001);
+    perp_trade["bid_id_str"] = json!("7001");
+    perp_trade["size"] = json!("0.0050");
+    perp_trade["price"] = json!("2361.31");
+
+    *state.trades_response.lock().await = Some(json!({
+        "code": 200,
+        "next_cursor": "",
+        "trades": [perp_trade, bo_trade, unrecoverable_bo_trade],
+    }));
+
+    // Simulate a pending WebSocket Filled status for binary option 4332 arriving before its trade
+    // during startup; startup reconciliation must exclude it rather than waiting for native fills.
+    let bo_id = InstrumentId::from("EXAMPLE-B-4332-BO.LIGHTER");
+    let pending_bo_venue_id = VenueOrderId::from("99001");
+
+    let pending_bo_report = OrderStatusReport::new(
+        client.account_id(),
+        bo_id,
+        None,
+        pending_bo_venue_id,
+        Some(OrderSide::Buy),
+        OrderType::Limit,
+        TimeInForce::Gtc,
+        OrderStatus::Filled,
+        Quantity::from("5.000"),
+        Quantity::from("5.000"),
+        UnixNanos::from(u64::MAX - 1),
+        UnixNanos::from(u64::MAX - 1),
+        UnixNanos::from(u64::MAX - 1),
+        Some(UUID4::new()),
+    );
+
+    client.dispatch.unowned_orders.lock().insert(
+        (pending_bo_venue_id, bo_id, Some(OrderSide::Buy)),
+        UnownedOrder {
+            native_qty: Decimal::ZERO,
+            booked_qty: Decimal::ZERO,
+            pending_status: Some(Arc::new(pending_bo_report)),
+        },
+    );
+
+    // Reset REST order call counters before startup mass status.
+    state.active_orders_calls.store(0, Ordering::SeqCst);
+    state.inactive_orders_calls.store(0, Ordering::SeqCst);
+
+    let mass = client
+        .generate_mass_status(None)
+        .await
+        .unwrap()
+        .expect("mass status should succeed");
+
+    // Perpetual order and fill are retained despite unrecoverable BO 4399 and pending WS BO status.
+    let perp_id = eth_perp_id();
+    assert_eq!(mass.order_reports().len(), 1);
+    assert!(
+        mass.order_reports()
+            .values()
+            .all(|report| report.instrument_id == perp_id),
+    );
+    assert_eq!(mass.fill_reports().len(), 1);
+    assert!(
+        mass.fill_reports()
+            .values()
+            .flatten()
+            .all(|report| report.instrument_id == perp_id),
+    );
+
+    // Exactly one active-order request and one inactive-order request ran (market 0 only; zero for BO 4331/4332/4399).
+    assert_eq!(state.active_orders_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(state.inactive_orders_calls.load(Ordering::SeqCst), 1);
+
+    // Unscoped inactive-order seeding must also skip unregistered market_kind="bo" orders (4399).
+    client.dispatch.active_markets.clear();
+    let mut unregistered_bo_order = http_order_fixture("8099", "99", "canceled", "0.000");
+    unregistered_bo_order["market_index"] = json!(4399);
+    unregistered_bo_order["market_kind"] = json!("bo");
+    *state.inactive_orders_unscoped_response.lock().await = Some(http_orders_payload(
+        &[
+            unregistered_bo_order,
+            http_order_fixture("7001", "71", "filled", "0.0050"),
+        ],
+        None,
+    ));
+    *state.trades_response.lock().await = Some(json!({
+        "code": 200,
+        "next_cursor": "",
+        "trades": [],
+    }));
+    state.active_orders_calls.store(0, Ordering::SeqCst);
+    state.inactive_orders_calls.store(0, Ordering::SeqCst);
+
+    let seeded_mass = client
+        .generate_mass_status(None)
+        .await
+        .unwrap()
+        .expect("seeded mass status should succeed");
+    assert_eq!(seeded_mass.order_reports().len(), 1);
+    assert_eq!(state.active_orders_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(state.inactive_orders_calls.load(Ordering::SeqCst), 2);
+
+    client.disconnect().await.unwrap();
 }

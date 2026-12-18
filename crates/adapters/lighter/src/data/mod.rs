@@ -33,10 +33,10 @@ use nautilus_common::{
     messages::{
         DataEvent,
         data::{
-            BarsResponse, BookResponse, DataResponse, FundingRatesResponse, InstrumentResponse,
-            InstrumentsResponse, RequestBars, RequestBookDepth, RequestBookSnapshot,
-            RequestFundingRates, RequestInstrument, RequestInstruments, RequestQuotes,
-            RequestTrades, SubscribeBars, SubscribeBookDeltas, SubscribeBookDepth,
+            BarsResponse, BookResponse, DataRequestFailed, DataResponse, FundingRatesResponse,
+            InstrumentResponse, InstrumentsResponse, RequestBars, RequestBookDepth,
+            RequestBookSnapshot, RequestFundingRates, RequestInstrument, RequestInstruments,
+            RequestQuotes, RequestTrades, SubscribeBars, SubscribeBookDeltas, SubscribeBookDepth,
             SubscribeFundingRates, SubscribeIndexPrices, SubscribeInstrument,
             SubscribeInstrumentStatus, SubscribeMarkPrices, SubscribeQuotes, SubscribeTrades,
             TradesResponse, UnsubscribeBars, UnsubscribeBookDeltas, UnsubscribeBookDepth,
@@ -47,7 +47,7 @@ use nautilus_common::{
     },
 };
 use nautilus_core::{
-    AtomicMap, UnixNanos,
+    AtomicMap, UUID4, UnixNanos,
     datetime::datetime_to_unix_nanos,
     time::{AtomicTime, get_atomic_clock_realtime},
 };
@@ -66,13 +66,23 @@ use tokio_util::sync::CancellationToken;
 use crate::{
     common::{
         consts::DISCONNECT_TIMEOUT,
-        enums::{LighterCandleResolution, LighterMarketStatus},
+        enums::{
+            LighterCandleResolution, LighterDeployment, LighterMarketStatus, LighterProductType,
+        },
         rate_limit::resolve_quota,
-        symbol::MarketRegistry,
+        symbol::{
+            MarketRegistry, binary_option_market_id_from_instrument_id,
+            product_type_from_instrument_id,
+        },
     },
-    config::{LighterDataClientConfig, validate_proxy_url},
+    config::{
+        LighterBinaryOptionsConfig, LighterDataClientConfig,
+        validate_binary_options_for_deployment, validate_proxy_url,
+    },
     http::{
         client::{LighterHttpClient, LighterRawHttpClient},
+        error::LighterHttpError,
+        models::{LighterEvent, LighterOrderBookDetails},
         parse::parse_l2_order_book_snapshot,
         query::LighterOrderBookOrdersQuery,
     },
@@ -129,6 +139,7 @@ impl LighterDataClient {
     /// Returns an error if the proxy URL is invalid or the HTTP client fails to initialize.
     pub fn new(client_id: ClientId, config: LighterDataClientConfig) -> anyhow::Result<Self> {
         validate_proxy_url(config.proxy_url.as_ref())?;
+        validate_binary_options_for_deployment(config.deployment, config.binary_options.as_ref())?;
         let clock = get_atomic_clock_realtime();
         let data_sender = get_data_event_sender();
         let venue = config.resolved_venue();
@@ -188,6 +199,12 @@ impl LighterDataClient {
 
     fn venue(&self) -> Venue {
         self.config.resolved_venue()
+    }
+
+    fn binary_options_config(&self) -> Option<&LighterBinaryOptionsConfig> {
+        (self.config.deployment == LighterDeployment::Lighter)
+            .then_some(self.config.binary_options.as_ref())
+            .flatten()
     }
 
     /// Returns `true` when all credential fields are present in config or the selected environment.
@@ -330,11 +347,21 @@ impl LighterDataClient {
     }
 
     async fn bootstrap_instruments(&self) -> anyhow::Result<Vec<InstrumentAny>> {
-        let instruments_with_status = self
+        let mut instruments_with_status = self
             .http_client
             .request_instruments_with_status()
             .await
             .context("failed to fetch instruments during bootstrap")?;
+
+        if let Some(bo_config) = self.binary_options_config() {
+            let binary_options = self
+                .http_client
+                .request_binary_option_instruments_with_status(bo_config)
+                .await
+                .context("failed to fetch binary option instruments during bootstrap")?;
+            instruments_with_status.extend(binary_options);
+        }
+
         let instruments: Vec<InstrumentAny> = instruments_with_status
             .iter()
             .map(|(instrument, _)| instrument.clone())
@@ -548,6 +575,7 @@ impl LighterDataClient {
         let data_sender = self.data_sender.clone();
         let client_id = self.client_id;
         let clock = self.clock;
+        let binary_options = self.binary_options_config().cloned();
 
         let future = async move {
             loop {
@@ -567,7 +595,7 @@ impl LighterDataClient {
 
                         let Some(result) = await_instrument_refresh(
                             &cancellation,
-                            http_client.fetch_instrument_details(None),
+                            fetch_all_instrument_payloads(&http_client, binary_options.as_ref()),
                         ).await else {
                             log::debug!("Lighter instrument refresh task cancelled");
                             break;
@@ -578,7 +606,15 @@ impl LighterDataClient {
                             break;
                         }
 
-                        match result.and_then(|response| http_client.parse_instrument_details(&response, true)) {
+                        match result.and_then(|(details, events)| {
+                            parse_all_instrument_payloads(
+                                &http_client,
+                                &details,
+                                events.as_deref(),
+                                binary_options.as_ref(),
+                                true,
+                            )
+                        }) {
                             Ok(items) => {
                                 instruments_cache.rcu(|m| {
                                     for (instrument, _) in &items {
@@ -586,14 +622,10 @@ impl LighterDataClient {
                                     }
                                 });
 
-                                let ws_cache: Vec<(i64, InstrumentAny)> = items
-                                    .iter()
-                                    .filter_map(|(instrument, _)| {
-                                        registry
-                                            .market_index(&instrument.id())
-                                            .map(|idx| (idx, instrument.clone()))
-                                    })
-                                    .collect();
+                                let ws_cache = build_ws_instrument_cache(
+                                    &instruments_cache,
+                                    &registry,
+                                );
 
                                 if !ws_cache.is_empty() {
                                     ws_client.cache_instruments(ws_cache);
@@ -838,6 +870,150 @@ async fn await_instrument_refresh<T>(
         biased;
         () = cancellation.cancelled() => None,
         result = request => (!cancellation.is_cancelled()).then_some(result),
+    }
+}
+
+enum FetchedInstrumentPayload {
+    OrderBookDetails(LighterOrderBookDetails),
+    BinaryOptionEvents {
+        events: Vec<LighterEvent>,
+        config: LighterBinaryOptionsConfig,
+    },
+}
+
+async fn fetch_single_instrument_payload(
+    http_client: &LighterHttpClient,
+    registry: &MarketRegistry,
+    instrument_id: InstrumentId,
+    binary_options_enabled: bool,
+) -> Result<FetchedInstrumentPayload, LighterHttpError> {
+    if product_type_from_instrument_id(&instrument_id) != Some(LighterProductType::BinaryOptions) {
+        let details = http_client
+            .fetch_instrument_details(Some(instrument_id))
+            .await?;
+        return Ok(FetchedInstrumentPayload::OrderBookDetails(details));
+    }
+
+    if !binary_options_enabled {
+        return Err(LighterHttpError::Parse(
+            "binary options discovery is disabled".to_string(),
+        ));
+    }
+
+    if instrument_id.venue != registry.venue() {
+        return Err(LighterHttpError::Parse(format!(
+            "instrument {instrument_id} venue does not match {}",
+            registry.venue(),
+        )));
+    }
+
+    let market_id = registry
+        .market_index(&instrument_id)
+        .or_else(|| binary_option_market_id_from_instrument_id(&instrument_id))
+        .ok_or_else(|| {
+            LighterHttpError::Parse("unable to resolve binary option market_id".to_string())
+        })?;
+
+    let config =
+        LighterBinaryOptionsConfig::for_recovery_market_ids(&[market_id]).ok_or_else(|| {
+            LighterHttpError::Parse(format!("invalid binary option market_id {market_id}"))
+        })?;
+
+    let events = http_client.fetch_binary_option_events(&config).await?;
+
+    Ok(FetchedInstrumentPayload::BinaryOptionEvents { events, config })
+}
+
+fn parse_single_instrument_payload(
+    http_client: &LighterHttpClient,
+    registry: &MarketRegistry,
+    fetched: FetchedInstrumentPayload,
+    instrument_id: InstrumentId,
+    publish: bool,
+) -> Result<(InstrumentAny, LighterMarketStatus), LighterHttpError> {
+    match fetched {
+        FetchedInstrumentPayload::BinaryOptionEvents { events, config } => {
+            // Parse detached first so a mismatched symbol/venue never pollutes the live registry.
+            let matched = http_client
+                .parse_binary_option_events(&events, Some(&config), false)?
+                .into_iter()
+                .find(|(instrument, _)| instrument.id() == instrument_id)
+                .ok_or_else(|| {
+                    LighterHttpError::Parse(format!("instrument {instrument_id} not found"))
+                })?;
+
+            if publish
+                && let Some(market_id) = binary_option_market_id_from_instrument_id(&instrument_id)
+            {
+                let raw_symbol = matched.0.raw_symbol();
+                registry.insert(
+                    market_id,
+                    raw_symbol.as_str(),
+                    LighterProductType::BinaryOptions,
+                );
+            }
+
+            Ok(matched)
+        }
+        FetchedInstrumentPayload::OrderBookDetails(details) => {
+            http_client.parse_instrument_detail(details, instrument_id, publish)
+        }
+    }
+}
+
+async fn fetch_all_instrument_payloads(
+    http_client: &LighterHttpClient,
+    binary_options: Option<&LighterBinaryOptionsConfig>,
+) -> Result<(LighterOrderBookDetails, Option<Vec<LighterEvent>>), LighterHttpError> {
+    let details = http_client.fetch_instrument_details(None).await?;
+    let events = match binary_options {
+        Some(bo_config) => Some(http_client.fetch_binary_option_events(bo_config).await?),
+        None => None,
+    };
+
+    Ok((details, events))
+}
+
+fn parse_all_instrument_payloads(
+    http_client: &LighterHttpClient,
+    details: &LighterOrderBookDetails,
+    events: Option<&[LighterEvent]>,
+    binary_options: Option<&LighterBinaryOptionsConfig>,
+    apply: bool,
+) -> Result<Vec<(InstrumentAny, LighterMarketStatus)>, LighterHttpError> {
+    let mut instruments = http_client.parse_instrument_details(details, apply)?;
+    if let (Some(events), Some(bo_config)) = (events, binary_options) {
+        let binary = http_client.parse_binary_option_events(events, Some(bo_config), apply)?;
+        instruments.extend(binary);
+    }
+
+    Ok(instruments)
+}
+
+fn build_ws_instrument_cache(
+    instruments_cache: &AtomicMap<InstrumentId, InstrumentAny>,
+    registry: &MarketRegistry,
+) -> Vec<(i64, InstrumentAny)> {
+    instruments_cache
+        .load()
+        .values()
+        .filter_map(|instrument| {
+            registry
+                .market_index(&instrument.id())
+                .map(|idx| (idx, instrument.clone()))
+        })
+        .collect()
+}
+
+fn send_data_request_failed(sender: &EventSender<DataEvent>, request_id: UUID4, reason: String) {
+    let failure = DataEvent::RequestFailed(DataRequestFailed {
+        request_id,
+        reason,
+        response: None,
+    });
+
+    if let Err(e) = sender.send(failure) {
+        log::error!("Failed to send Lighter data request failure for {request_id}: {e}");
     }
 }
 
@@ -1482,23 +1658,31 @@ impl DataClient for LighterDataClient {
         let publish = request.start.is_none() && request.end.is_none();
         let params = request.params;
         let clock = self.clock;
+        let binary_options = self.binary_options_config().cloned();
 
         self.spawn_task(async move {
             let _refresh_guard = instrument_refresh_lock.lock().await;
 
-            let result = http.fetch_instrument_details(None).await;
+            let result = fetch_all_instrument_payloads(&http, binary_options.as_ref()).await;
             let _publish_guard = publish_lock.lock();
 
             if cancel.is_cancelled() {
                 return;
             }
 
-            let instruments_with_status = match result
-                .and_then(|response| http.parse_instrument_details(&response, publish))
-            {
+            let instruments_with_status = match result.and_then(|(details, events)| {
+                parse_all_instrument_payloads(
+                    &http,
+                    &details,
+                    events.as_deref(),
+                    binary_options.as_ref(),
+                    publish,
+                )
+            }) {
                 Ok(parsed) => parsed,
                 Err(e) => {
                     log::error!("Failed to fetch Lighter instruments: {e:?}");
+                    send_data_request_failed(&sender, request_id, format!("{e:#}"));
                     return;
                 }
             };
@@ -1515,11 +1699,7 @@ impl DataClient for LighterDataClient {
                     }
                 });
 
-                let ws_cache: Vec<(i64, InstrumentAny)> = instruments
-                    .iter()
-                    .filter_map(|i| registry.market_index(&i.id()).map(|idx| (idx, i.clone())))
-                    .collect();
-
+                let ws_cache = build_ws_instrument_cache(&instruments_cache, &registry);
                 if !ws_cache.is_empty() {
                     ws.cache_instruments(ws_cache);
                 }
@@ -1585,23 +1765,44 @@ impl DataClient for LighterDataClient {
         let publish = request.start.is_none() && request.end.is_none();
         let params = request.params;
         let clock = self.clock;
+        let binary_options_enabled = self.binary_options_config().is_some();
 
         self.spawn_task(async move {
             let _refresh_guard = instrument_refresh_lock.lock().await;
 
-            let result = http.fetch_instrument_details(Some(instrument_id)).await;
+            let fetched = match fetch_single_instrument_payload(
+                &http,
+                &registry,
+                instrument_id,
+                binary_options_enabled,
+            )
+            .await
+            {
+                Ok(fetched) => fetched,
+                Err(e) => {
+                    log::error!("Failed to fetch Lighter instrument {instrument_id}: {e:?}");
+                    send_data_request_failed(&sender, request_id, format!("{e:#}"));
+                    return;
+                }
+            };
+
             let _publish_guard = publish_lock.lock();
 
             if cancel.is_cancelled() {
                 return;
             }
 
-            let (instrument, status) = match result
-                .and_then(|response| http.parse_instrument_detail(response, instrument_id, publish))
-            {
+            let (instrument, status) = match parse_single_instrument_payload(
+                &http,
+                &registry,
+                fetched,
+                instrument_id,
+                publish,
+            ) {
                 Ok(parsed) => parsed,
                 Err(e) => {
                     log::error!("Failed to fetch Lighter instrument {instrument_id}: {e:?}");
+                    send_data_request_failed(&sender, request_id, format!("{e:#}"));
                     return;
                 }
             };

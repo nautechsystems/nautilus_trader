@@ -69,17 +69,23 @@ use nautilus_common::{
 };
 use nautilus_core::{UUID4, UnixNanos};
 use nautilus_lighter::{
-    common::{consts::LIGHTER_VENUE, enums::LighterFundingResolution},
-    config::LighterDataClientConfig,
+    common::{
+        consts::LIGHTER_VENUE,
+        enums::{LighterDeployment, LighterFundingResolution},
+    },
+    config::{LighterBinaryOptionsConfig, LighterDataClientConfig},
     data::LighterDataClient,
-    http::{client::LIGHTER_FUNDINGS_MAX_LIMIT, query::LighterFundingsQuery},
+    http::{
+        client::LIGHTER_FUNDINGS_MAX_LIMIT,
+        query::{LighterEventKind, LighterFundingsQuery},
+    },
 };
 use nautilus_live::{SocketReconnectRegistry, SocketReconnectRequestOutcome};
 use nautilus_model::{
     data::{BarSpecification, BarType, Data, OrderBookDeltas},
     enums::{AggregationSource, BarAggregation, BookAction, BookType, PriceType, RecordFlag},
     identifiers::{ClientId, InstrumentId, Venue},
-    instruments::Instrument,
+    instruments::{Instrument, InstrumentAny},
     orderbook::{OrderBook, analysis::book_check_integrity},
     types::Price,
 };
@@ -137,6 +143,10 @@ struct TestServerState {
     drop_after_next_subscribe: Arc<AtomicBool>,
     funding_cap: Arc<AtomicBool>,
     funding_calls: Arc<AtomicUsize>,
+    events_calls: Arc<AtomicUsize>,
+    events_queries: Arc<tokio::sync::Mutex<Vec<std::collections::HashMap<String, String>>>>,
+    events_responses: Arc<tokio::sync::Mutex<std::collections::VecDeque<Value>>>,
+    events_default_response: Arc<tokio::sync::Mutex<Option<Value>>>,
 }
 
 impl TestServerState {
@@ -244,6 +254,25 @@ async fn candles() -> Response {
         std::fs::read_to_string(data_path().join("http_candles.json")).unwrap(),
     )
         .into_response()
+}
+
+async fn events(
+    State(state): State<Arc<TestServerState>>,
+    Query(query): Query<std::collections::HashMap<String, String>>,
+) -> Response {
+    state.events_calls.fetch_add(1, Ordering::SeqCst);
+    state.events_queries.lock().await.push(query);
+
+    let queued = state.events_responses.lock().await.pop_front();
+    let body = if let Some(body) = queued {
+        body
+    } else if let Some(default_body) = state.events_default_response.lock().await.clone() {
+        default_body
+    } else {
+        json!({"code": 200, "next_cursor": 0, "events": []})
+    };
+
+    (StatusCode::OK, body.to_string()).into_response()
 }
 
 async fn handle_ws_upgrade(
@@ -366,6 +395,7 @@ fn build_router(state: Arc<TestServerState>) -> Router {
         .route("/api/v1/recentTrades", get(recent_trades))
         .route("/api/v1/fundings", get(fundings))
         .route("/api/v1/candles", get(candles))
+        .route("/api/v1/events", get(events))
         .route("/stream", get(handle_ws_upgrade))
         .with_state(state)
 }
@@ -2354,6 +2384,350 @@ async fn test_reconnect_replays_active_subscriptions() {
     let trade_count = subs.iter().filter(|s| s["channel"] == "trade/0").count();
     assert_eq!(book_count, 2, "book subscribe must replay");
     assert_eq!(trade_count, 2, "trade subscribe must replay");
+
+    client.disconnect().await.expect("disconnect");
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_disabled_discovery_and_robinhood_make_no_binary_endpoint_requests() {
+    let (addr, state) = start_server().await;
+
+    // Disabled discovery on Lighter Core must not call /api/v1/events.
+    let (mut core_client, mut rx) = build_client(build_config(addr));
+    core_client.connect().await.expect("connect core");
+    drain_pending(&mut rx);
+
+    core_client
+        .request_instruments(RequestInstruments::new(
+            None,
+            None,
+            Some(client_id()),
+            Some(*LIGHTER_VENUE),
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+        ))
+        .expect("request_instruments");
+
+    let _ = next_event_matching(&mut rx, Duration::from_secs(2), |event| {
+        matches!(event, DataEvent::Response(DataResponse::Instruments(_)))
+    })
+    .await
+    .expect("instruments response");
+
+    // Requesting a binary option ID when disabled must also make no /events call.
+    core_client
+        .request_instrument(RequestInstrument::new(
+            InstrumentId::from("EXAMPLE-A-4331-BO.LIGHTER"),
+            None,
+            None,
+            Some(client_id()),
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+        ))
+        .expect("request_instrument");
+    core_client.disconnect().await.expect("disconnect core");
+
+    // Robinhood Chain rejects opt-in binary options and makes no /events requests when disabled.
+    let mut rh_opt_in = build_config(addr);
+    rh_opt_in.deployment = LighterDeployment::Robinhood;
+    rh_opt_in.binary_options = Some(LighterBinaryOptionsConfig::default());
+    let err = LighterDataClient::new(client_id(), rh_opt_in).unwrap_err();
+    assert!(err.to_string().contains("Lighter Core deployment"));
+
+    let mut rh_config = build_config(addr);
+    rh_config.deployment = LighterDeployment::Robinhood;
+    let (mut rh_client, mut rh_rx) = build_client(rh_config);
+    rh_client.connect().await.expect("connect robinhood");
+    drain_pending(&mut rh_rx);
+    rh_client.disconnect().await.expect("disconnect robinhood");
+
+    assert_eq!(state.events_calls.load(Ordering::SeqCst), 0);
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_binary_options_discovery_rolling_windows_and_recovery_after_expiry() {
+    let (addr, state) = start_server().await;
+    let fixture = load_json("http_binary_option_events.json");
+
+    // Window 1 active on bootstrap.
+    let mut window1 = fixture["events"][1].clone();
+    window1["event_id"] = json!(20_001);
+    window1["tag"] = json!("eth-updown-15m");
+    window1["order_books"][0]["market_id"] = json!(41_001);
+    window1["order_books"][0]["symbol"] = json!("ETH-UPDOWN-15M-1797489900");
+    window1["order_books"][0]["status"] = json!("active");
+
+    // Window 2 rolled in on refresh.
+    let mut window2 = window1.clone();
+    window2["event_id"] = json!(20_002);
+    window2["start_at"] = json!(1_797_490_800_000_i64);
+    window2["end_at"] = json!(1_797_491_700_000_i64);
+    window2["order_books"][0]["market_id"] = json!(41_002);
+    window2["order_books"][0]["symbol"] = json!("ETH-UPDOWN-15M-1797490800");
+    window2["order_books"][0]["start_timestamp"] = json!(1_797_483_600_000_i64);
+    window2["order_books"][0]["end_timestamp"] = json!(1_797_491_700_000_i64);
+
+    // Settled expired market recovered by single-market lookup.
+    let settled_event = fixture["events"][0].clone();
+
+    {
+        let mut queue = state.events_responses.lock().await;
+        queue.push_back(json!({"code": 200, "next_cursor": 0, "events": [window1]}));
+        queue.push_back(json!({"code": 200, "next_cursor": 0, "events": [window2.clone()]}));
+        queue.push_back(json!({"code": 200, "next_cursor": 92, "events": [settled_event.clone()]}));
+        // Second filtered refresh after recovery must preserve 4331 in the WebSocket parser cache.
+        queue.push_back(json!({"code": 200, "next_cursor": 0, "events": [window2]}));
+        queue.push_back(json!({"code": 200, "next_cursor": 92, "events": [settled_event.clone()]}));
+        queue.push_back(json!({"code": 200, "next_cursor": 92, "events": [settled_event]}));
+    }
+
+    let mut config = build_config(addr);
+    config.binary_options = Some(
+        LighterBinaryOptionsConfig::builder()
+            .tag("eth-updown-15m".to_string())
+            .event_kind(LighterEventKind::Recurrent)
+            .build(),
+    );
+
+    let (mut client, mut rx) = build_client(config);
+    client.connect().await.expect("connect");
+
+    let mut bootstrapped_ids = Vec::new();
+
+    while let Ok(event) = rx.try_recv() {
+        if let DataEvent::Data(Data::Instrument(instrument)) = event {
+            bootstrapped_ids.push(instrument.id());
+        }
+    }
+
+    let w1_id = InstrumentId::from("ETH-UPDOWN-15M-1797489900-41001-BO.LIGHTER");
+    assert!(bootstrapped_ids.contains(&w1_id));
+
+    // Refresh via request_instruments discovers the rolled window 2.
+    client
+        .request_instruments(RequestInstruments::new(
+            None,
+            None,
+            Some(client_id()),
+            Some(*LIGHTER_VENUE),
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+        ))
+        .expect("request_instruments");
+
+    let w2_id = InstrumentId::from("ETH-UPDOWN-15M-1797490800-41002-BO.LIGHTER");
+
+    let event = next_event_matching(&mut rx, Duration::from_secs(2), |event| {
+        matches!(event, DataEvent::Response(DataResponse::Instruments(_)))
+    })
+    .await
+    .expect("instruments response");
+
+    let DataEvent::Response(DataResponse::Instruments(instruments_resp)) = event else {
+        panic!("expected InstrumentsResponse, was {event:?}");
+    };
+
+    assert!(instruments_resp.data.iter().any(|i| i.id() == w2_id));
+
+    // Recover an expired/settled binary option by single-market lookup.
+    let settled_id = InstrumentId::from("EXAMPLE-A-4331-BO.LIGHTER");
+    client
+        .request_instrument(RequestInstrument::new(
+            settled_id,
+            None,
+            None,
+            Some(client_id()),
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+        ))
+        .expect("request_instrument settled");
+
+    let event = next_event_matching(&mut rx, Duration::from_secs(2), |event| {
+        matches!(event, DataEvent::Response(DataResponse::Instrument(_)))
+    })
+    .await
+    .expect("instrument response");
+
+    let DataEvent::Response(DataResponse::Instrument(inst_resp)) = event else {
+        panic!("expected InstrumentResponse, was {event:?}");
+    };
+
+    let InstrumentAny::BinaryOption(recovered) = inst_resp.data else {
+        panic!("expected BinaryOption");
+    };
+
+    assert_eq!(recovered.id, settled_id);
+    assert_eq!(recovered.raw_symbol.as_str(), "EXAMPLE-A");
+    assert_eq!(recovered.price_precision, 3);
+    assert_eq!(
+        recovered.info.as_ref().unwrap().get_str("status"),
+        Some("settled")
+    );
+
+    // Filtered refresh after recovery must preserve recovered market 4331 in the WebSocket cache.
+    drain_pending(&mut rx);
+    client
+        .request_instruments(RequestInstruments::new(
+            None,
+            None,
+            Some(client_id()),
+            Some(*LIGHTER_VENUE),
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+        ))
+        .expect("request_instruments after recovery");
+    next_event_matching(&mut rx, Duration::from_secs(2), |event| {
+        matches!(event, DataEvent::Response(DataResponse::Instruments(_)))
+    })
+    .await
+    .expect("post-recovery instruments response");
+
+    let mut bo_book_frame = load_json("ws_order_book_subscribed.json");
+    bo_book_frame["channel"] = json!("order_book:4331");
+    bo_book_frame["order_book"]["bids"] = json!([{"price": "0.450", "size": "10.000"}]);
+    bo_book_frame["order_book"]["asks"] = json!([{"price": "0.550", "size": "10.000"}]);
+    state.enqueue_push(bo_book_frame).await;
+
+    client
+        .subscribe_book_deltas(SubscribeBookDeltas::new(
+            settled_id,
+            BookType::L2_MBP,
+            Some(client_id()),
+            None,
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+            false,
+            None,
+            None,
+        ))
+        .expect("subscribe_book_deltas recovered");
+
+    let bo_delta_event = next_event_matching(&mut rx, Duration::from_secs(2), |event| {
+        matches!(event, DataEvent::Data(Data::BookDeltas(_)))
+    })
+    .await
+    .expect("recovered instrument must remain in WebSocket parser cache across filtered refresh");
+
+    let DataEvent::Data(Data::BookDeltas(bo_deltas)) = bo_delta_event else {
+        panic!("expected BookDeltas, was {bo_delta_event:?}");
+    };
+
+    assert_eq!(bo_deltas.instrument_id, settled_id);
+
+    // Non-publishing bounded lookup returns settled market 4332 without emitting Data::Instrument.
+    drain_pending(&mut rx);
+    let bounded_id = InstrumentId::from("EXAMPLE-B-4332-BO.LIGHTER");
+    client
+        .request_instrument(RequestInstrument::new(
+            bounded_id,
+            Some("1969-12-31T23:59:59Z".parse().unwrap()),
+            None,
+            Some(client_id()),
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+        ))
+        .expect("request_instrument bounded");
+
+    let mut emitted_bounded = false;
+
+    let event = next_event_matching(&mut rx, Duration::from_secs(2), |event| {
+        if let DataEvent::Data(Data::Instrument(inst)) = event
+            && inst.id() == bounded_id
+        {
+            emitted_bounded = true;
+        }
+
+        matches!(event, DataEvent::Response(DataResponse::Instrument(_)))
+    })
+    .await
+    .expect("bounded instrument response");
+
+    assert!(!emitted_bounded);
+
+    let DataEvent::Response(DataResponse::Instrument(bounded_resp)) = event else {
+        panic!("expected InstrumentResponse, was {event:?}");
+    };
+
+    assert_eq!(bounded_resp.data.id(), bounded_id);
+
+    // Mismatched symbol or venue must emit correlated DataRequestFailed without polluting cache.
+    drain_pending(&mut rx);
+    let wrong_venue = InstrumentId::from("EXAMPLE-B-4332-BO.OTHER_VENUE");
+    let wrong_venue_req_id = UUID4::new();
+    client
+        .request_instrument(RequestInstrument::new(
+            wrong_venue,
+            None,
+            None,
+            Some(client_id()),
+            wrong_venue_req_id,
+            UnixNanos::default(),
+            None,
+        ))
+        .expect("request_instrument wrong venue");
+
+    let wrong_venue_failed = next_event_matching(
+        &mut rx,
+        Duration::from_secs(2),
+        |event| matches!(event, DataEvent::RequestFailed(f) if f.request_id == wrong_venue_req_id),
+    )
+    .await
+    .expect("wrong venue request must emit RequestFailed");
+    assert!(matches!(wrong_venue_failed, DataEvent::RequestFailed(_)));
+
+    let wrong_symbol = InstrumentId::from("WRONG-4332-BO.LIGHTER");
+    let wrong_symbol_req_id = UUID4::new();
+    client
+        .request_instrument(RequestInstrument::new(
+            wrong_symbol,
+            None,
+            None,
+            Some(client_id()),
+            wrong_symbol_req_id,
+            UnixNanos::default(),
+            None,
+        ))
+        .expect("request_instrument wrong symbol");
+
+    let wrong_symbol_failed = next_event_matching(
+        &mut rx,
+        Duration::from_secs(2),
+        |event| matches!(event, DataEvent::RequestFailed(f) if f.request_id == wrong_symbol_req_id),
+    )
+    .await
+    .expect("wrong symbol request must emit RequestFailed");
+    assert!(matches!(wrong_symbol_failed, DataEvent::RequestFailed(_)));
+
+    let queries = state.events_queries.lock().await;
+    assert_eq!(queries.len(), 6);
+    assert_eq!(
+        queries[0].get("tag").map(String::as_str),
+        Some("eth-updown-15m")
+    );
+    assert_eq!(queries[0].get("active").map(String::as_str), Some("true"));
+    assert_eq!(
+        queries[2].get("market_ids").map(String::as_str),
+        Some("4331")
+    );
+    assert_eq!(queries[2].get("active"), None);
+    assert_eq!(
+        queries[4].get("market_ids").map(String::as_str),
+        Some("4332")
+    );
+    assert_eq!(queries[4].get("active"), None);
+    assert_eq!(
+        queries[5].get("market_ids").map(String::as_str),
+        Some("4332")
+    );
 
     client.disconnect().await.expect("disconnect");
 }

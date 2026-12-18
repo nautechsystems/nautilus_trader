@@ -26,10 +26,12 @@ from nautilus_trader.adapters.lighter import LIGHTER
 from nautilus_trader.adapters.lighter import LIGHTER_CLIENT_ID
 from nautilus_trader.adapters.lighter import LIGHTER_ROBINHOOD
 from nautilus_trader.adapters.lighter import LIGHTER_ROBINHOOD_CLIENT_ID
+from nautilus_trader.adapters.lighter import LighterBinaryOptionsConfig
 from nautilus_trader.adapters.lighter import LighterDataClientConfig
 from nautilus_trader.adapters.lighter import LighterDataClientFactory
 from nautilus_trader.adapters.lighter import LighterDeployment
 from nautilus_trader.adapters.lighter import LighterEnvironment
+from nautilus_trader.adapters.lighter import LighterEventKind
 from nautilus_trader.adapters.lighter import LighterExecutionClientConfig
 from nautilus_trader.adapters.lighter import LighterExecutionClientFactory
 from nautilus_trader.common import Environment
@@ -129,6 +131,72 @@ def test_lighter_configs_expose_deployment_and_custom_venue() -> None:
     assert data_config.venue == venue
     assert exec_config.deployment == LighterDeployment.ROBINHOOD
     assert exec_config.venue == venue
+    assert data_config.binary_options is None
+    assert exec_config.binary_options is None
+
+
+def test_lighter_binary_options_config_in_python_and_live_node() -> None:
+    """
+    Test Lighter binary options discovery config in Python and LiveNode builder.
+    """
+    assert "LighterBinaryOptionsConfig" in lighter.__all__
+    assert "LighterEventKind" in lighter.__all__
+
+    bo_config = LighterBinaryOptionsConfig(
+        creator_account_index=11,
+        operator_account_index=17,
+        market_deployer="example",
+        tag="eth-updown-15m",
+        event_kind=LighterEventKind.RECURRENT,
+        market_ids=[4249],
+        active=None,
+    )
+
+    assert bo_config.creator_account_index == 11
+    assert bo_config.operator_account_index == 17
+    assert bo_config.market_deployer == "example"
+    assert bo_config.tag == "eth-updown-15m"
+    assert bo_config.event_kind == LighterEventKind.RECURRENT
+    assert bo_config.market_ids == [4249]
+    assert bo_config.active is None
+
+    data_config = LighterDataClientConfig(
+        environment=LighterEnvironment.TESTNET,
+        binary_options=bo_config,
+    )
+
+    exec_config = LighterExecutionClientConfig(
+        account_id=AccountId.from_str("LIGHTER-001"),
+        environment=LighterEnvironment.TESTNET,
+        binary_options=bo_config,
+    )
+
+    assert data_config.binary_options == bo_config
+    assert exec_config.binary_options == bo_config
+
+    with pytest.raises(ValueError, match="Lighter Core deployment"):
+        LighterDataClientConfig(
+            deployment=LighterDeployment.ROBINHOOD,
+            binary_options=bo_config,
+        )
+
+    with pytest.raises(ValueError, match="Lighter Core deployment"):
+        LighterExecutionClientConfig(
+            account_id=AccountId.from_str("LIGHTER_ROBINHOOD-001"),
+            deployment=LighterDeployment.ROBINHOOD,
+            binary_options=bo_config,
+        )
+
+    trader_id = TraderId.from_str("TESTER-001")
+    node = (
+        LiveNode.builder("LIGHTER-BO-PYTEST-001", trader_id, Environment.LIVE)
+        .with_risk_engine_config(LiveRiskEngineConfig(bypass=True))
+        .with_reconciliation(False)
+        .add_data_client(None, LighterDataClientFactory(), data_config)
+        .add_exec_client(None, LighterExecutionClientFactory(), exec_config)
+        .build()
+    )
+    assert node.trader_id == trader_id
 
 
 def test_live_node_builder_accepts_lighter_data_factory() -> None:

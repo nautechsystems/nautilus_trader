@@ -20,7 +20,8 @@
 //! markets listed after the September 2026 upgrade take the next free index
 //! from `4095` for either product type, so product type must come from the
 //! venue's `market_type` field, never from the id. The mapping is populated
-//! at bootstrap from `GET /api/v1/orderBookDetails` and subsequently
+//! at bootstrap from `GET /api/v1/orderBookDetails` (and opt-in
+//! `GET /api/v1/events` for Lighter Core binary options) and subsequently
 //! consulted on every WebSocket frame and outbound transaction.
 
 use dashmap::DashMap;
@@ -40,11 +41,15 @@ pub const PERP_SUFFIX: &str = "-PERP";
 /// Suffix applied to spot instrument symbols on the Nautilus side.
 pub const SPOT_SUFFIX: &str = "-SPOT";
 
+/// Suffix applied to binary option instrument symbols on the Nautilus side.
+pub const BO_SUFFIX: &str = "-BO";
+
 /// Builds a Nautilus [`InstrumentId`] from a venue symbol and product type.
 ///
 /// The venue symbol is upper-cased and combined with the product suffix
-/// (`-PERP` or `-SPOT`) before being qualified by the Lighter venue.
-/// Unsupported product types get no suffix.
+/// (`-PERP`, `-SPOT`, or `-BO`) before being qualified by the Lighter venue.
+/// [`LighterProductType::Other`] gets no suffix. Binary option markets should use
+/// [`format_binary_option_instrument_id`] so non-unique venue symbols remain distinct by market ID.
 #[must_use]
 pub fn format_instrument_id(venue_symbol: &str, product_type: LighterProductType) -> InstrumentId {
     format_instrument_id_with_venue(venue_symbol, product_type, *LIGHTER_VENUE)
@@ -64,19 +69,71 @@ pub fn format_instrument_id_with_venue(
     InstrumentId::new(Symbol::from_str_unchecked(&symbol), venue)
 }
 
+/// Builds a Nautilus [`InstrumentId`] for a Lighter Core binary option market.
+///
+/// Appends `-{market_id}-BO` to the upper-cased venue symbol so markets that share a raw symbol
+/// remain uniquely identifiable and distinct from perpetual and spot symbols.
+#[must_use]
+pub fn format_binary_option_instrument_id(venue_symbol: &str, market_id: i64) -> InstrumentId {
+    format_binary_option_instrument_id_with_venue(venue_symbol, market_id, *LIGHTER_VENUE)
+}
+
+/// Builds a Nautilus [`InstrumentId`] for a Lighter Core binary option market on a specific venue.
+#[must_use]
+pub fn format_binary_option_instrument_id_with_venue(
+    venue_symbol: &str,
+    market_id: i64,
+    venue: Venue,
+) -> InstrumentId {
+    let trimmed = venue_symbol.trim();
+    let upper = trimmed.to_ascii_uppercase();
+    let symbol = format!("{upper}-{market_id}{BO_SUFFIX}");
+    InstrumentId::new(Symbol::from_str_unchecked(&symbol), venue)
+}
+
+/// Extracts the positive Lighter `market_id` encoded in a binary option [`InstrumentId`].
+#[must_use]
+pub fn binary_option_market_id_from_instrument_id(instrument_id: &InstrumentId) -> Option<i64> {
+    split_binary_option_symbol(instrument_id.symbol.as_str()).map(|(_, market_id)| market_id)
+}
+
 /// Returns the venue-native symbol for an instrument id by stripping any
-/// known product suffix. Returns the raw symbol unchanged when no suffix
-/// is present.
+/// known product suffix (`-PERP`, `-SPOT`, `-{market_id}-BO`, or `-BO`).
+/// Returns the raw symbol unchanged when no suffix is present.
 #[must_use]
 pub fn format_venue_symbol(instrument_id: &InstrumentId) -> &str {
     let s = instrument_id.symbol.as_str();
-    s.strip_suffix(PERP_SUFFIX)
-        .or_else(|| s.strip_suffix(SPOT_SUFFIX))
-        .unwrap_or(s)
+    if let Some(base) = s.strip_suffix(PERP_SUFFIX) {
+        return base;
+    }
+
+    if let Some(base) = s.strip_suffix(SPOT_SUFFIX) {
+        return base;
+    }
+
+    if let Some((prefix, _)) = split_binary_option_symbol(s) {
+        return prefix;
+    }
+
+    s.strip_suffix(BO_SUFFIX).unwrap_or(s)
+}
+
+fn split_binary_option_symbol(symbol: &str) -> Option<(&str, i64)> {
+    let stem = symbol.strip_suffix(BO_SUFFIX)?;
+    let (prefix, market_id_str) = stem.rsplit_once('-')?;
+    if prefix.is_empty()
+        || market_id_str.is_empty()
+        || !market_id_str.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+
+    let market_id = market_id_str.parse::<i64>().ok()?;
+    (market_id > 0).then_some((prefix, market_id))
 }
 
 /// Returns the [`LighterProductType`] implied by the instrument id's suffix,
-/// or `None` if the symbol carries neither suffix.
+/// or `None` if the symbol carries no known product suffix.
 #[must_use]
 pub fn product_type_from_instrument_id(instrument_id: &InstrumentId) -> Option<LighterProductType> {
     let s = instrument_id.symbol.as_str();
@@ -84,6 +141,8 @@ pub fn product_type_from_instrument_id(instrument_id: &InstrumentId) -> Option<L
         Some(LighterProductType::Perp)
     } else if s.ends_with(SPOT_SUFFIX) {
         Some(LighterProductType::Spot)
+    } else if s.ends_with(BO_SUFFIX) {
+        Some(LighterProductType::BinaryOptions)
     } else {
         None
     }
@@ -93,7 +152,8 @@ const fn product_suffix(product_type: LighterProductType) -> &'static str {
     match product_type {
         LighterProductType::Perp => PERP_SUFFIX,
         LighterProductType::Spot => SPOT_SUFFIX,
-        LighterProductType::BinaryOptions | LighterProductType::Other => "",
+        LighterProductType::BinaryOptions => BO_SUFFIX,
+        LighterProductType::Other => "",
     }
 }
 
@@ -180,7 +240,15 @@ impl MarketRegistry {
         venue_symbol: &str,
         product_type: LighterProductType,
     ) -> InstrumentId {
-        let instrument_id = format_instrument_id_with_venue(venue_symbol, product_type, self.venue);
+        let instrument_id = match product_type {
+            LighterProductType::BinaryOptions => format_binary_option_instrument_id_with_venue(
+                venue_symbol,
+                market_index,
+                self.venue,
+            ),
+            _ => format_instrument_id_with_venue(venue_symbol, product_type, self.venue),
+        };
+
         let canonical = canonical_symbol_key(venue_symbol);
 
         // Evict any prior mapping that shared this market_index but pointed
@@ -501,6 +569,54 @@ mod tests {
             registry.instrument_id_by_symbol("XYZ", LighterProductType::Perp),
             None,
         );
+    }
+
+    #[rstest]
+    fn format_binary_option_instrument_id_roundtrips_symbol_and_market_id() {
+        let id = format_binary_option_instrument_id("vd-bkaba-270614-628336-0", 4249);
+        assert_eq!(id.symbol.as_str(), "VD-BKABA-270614-628336-0-4249-BO");
+        assert_eq!(id.venue, *LIGHTER_VENUE);
+        assert_eq!(
+            product_type_from_instrument_id(&id),
+            Some(LighterProductType::BinaryOptions),
+        );
+        assert_eq!(binary_option_market_id_from_instrument_id(&id), Some(4249));
+        assert_eq!(format_venue_symbol(&id), "VD-BKABA-270614-628336-0");
+    }
+
+    #[rstest]
+    #[case("ETH-PERP.LIGHTER", None)]
+    #[case("ETH-BO.LIGHTER", None)]
+    #[case("-4249-BO.LIGHTER", None)]
+    #[case("EXAMPLE-0-BO.LIGHTER", None)]
+    #[case("EXAMPLE-+4249-BO.LIGHTER", None)]
+    #[case("EXAMPLE-4249-BO.LIGHTER", Some(4249))]
+    fn binary_option_market_id_from_instrument_id_validates_shape(
+        #[case] raw: &str,
+        #[case] expected: Option<i64>,
+    ) {
+        let id = InstrumentId::from(raw);
+        assert_eq!(binary_option_market_id_from_instrument_id(&id), expected);
+    }
+
+    #[rstest]
+    fn registry_keeps_duplicate_binary_option_symbols_distinct_by_market_id() {
+        let registry = MarketRegistry::new();
+        let first = registry.insert(4249, "FED-DEC26", LighterProductType::BinaryOptions);
+        let second = registry.insert(4250, "FED-DEC26", LighterProductType::BinaryOptions);
+        let perp = registry.insert(1, "BTC", LighterProductType::Perp);
+        let bo_named_like_perp =
+            registry.insert(4251, "BTC-PERP", LighterProductType::BinaryOptions);
+
+        assert_ne!(first, second);
+        assert_ne!(perp, bo_named_like_perp);
+        assert_eq!(registry.instrument_id(4249), Some(first));
+        assert_eq!(registry.instrument_id(4250), Some(second));
+        assert_eq!(registry.instrument_id(4251), Some(bo_named_like_perp));
+        assert_eq!(registry.market_index(&first), Some(4249));
+        assert_eq!(registry.market_index(&second), Some(4250));
+        assert_eq!(registry.market_index(&bo_named_like_perp), Some(4251));
+        assert_eq!(registry.len(), 4);
     }
 
     proptest! {

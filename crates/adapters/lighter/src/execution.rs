@@ -45,10 +45,13 @@ use nautilus_common::live::get_runtime;
 use nautilus_common::{
     clients::{ExecutionClient, ExecutionReportTask},
     enums::{LogColor, LogLevel},
-    live::runner::{get_exec_event_sender, try_get_exec_event_sender},
+    live::{
+        runner::{get_exec_event_sender, try_get_data_event_sender, try_get_exec_event_sender},
+        sender::EventSender,
+    },
     log_debug,
     messages::{
-        ExecutionReport,
+        DataEvent, ExecutionReport,
         execution::{
             BatchCancelOrders, BatchModifyOrders, CancelAllOrders, CancelOrder,
             GenerateFillReports, GenerateOrderStatusReport, GenerateOrderStatusReports,
@@ -107,10 +110,10 @@ use crate::{
         credential::{Credential, scrub_auth},
         deployment,
         enums::{
-            LighterAccountTier, LighterCancelAllTimeInForce, LighterGroupingType,
-            LighterOrderStatus, LighterPositionMarginMode, LighterProductType,
-            LighterSelfTradeBehaviorMode, LighterSelfTradeEqualityMode, LighterTxStatus,
-            LighterTxType,
+            LighterAccountTier, LighterCancelAllTimeInForce, LighterDeployment,
+            LighterGroupingType, LighterOrderStatus, LighterPositionMarginMode, LighterProductType,
+            LighterSelfTradeBehaviorMode, LighterSelfTradeEqualityMode, LighterTradeType,
+            LighterTxStatus, LighterTxType,
         },
         parse::{
             parse_optional_millis_to_nanos, parse_price_from_ticks, parse_quantity_from_ticks,
@@ -118,23 +121,28 @@ use crate::{
         },
         rate_limit::{LighterTxRateLimiter, await_tx_quota, build_tx_rate_limiter, resolve_quota},
         symbol::{
-            MARKET_ID_INFO_KEY, MarketRegistry, format_venue_symbol,
-            product_type_from_instrument_id,
+            MARKET_ID_INFO_KEY, MarketRegistry, binary_option_market_id_from_instrument_id,
+            format_binary_option_instrument_id_with_venue, format_instrument_id_with_venue,
+            format_venue_symbol, product_type_from_instrument_id,
         },
     },
     config::{
-        LighterExecutionClientConfig, validate_execution_venue, validate_execution_ws_url,
-        validate_market_order_slippage_bps, validate_proxy_url, validate_scheduled_cancel_timeout,
+        LighterBinaryOptionsConfig, LighterExecutionClientConfig,
+        validate_binary_options_for_deployment, validate_execution_venue,
+        validate_execution_ws_url, validate_market_order_slippage_bps, validate_proxy_url,
+        validate_scheduled_cancel_timeout,
     },
     http::{
         client::{LIGHTER_REST_PAGE_SIZE, LighterHttpClient, LighterRawHttpClient},
         error::LighterHttpError,
         models::{
-            LighterAccountDetail, LighterOrder, LighterSendTxRequest, LighterTrade, LighterTx,
+            LighterAccountDetail, LighterBinaryOptionPositions, LighterOrder, LighterSendTxRequest,
+            LighterTrade, LighterTx,
         },
         query::{
             LighterAccountActiveOrdersQuery, LighterAccountInactiveOrdersQuery,
-            LighterSortDirection, LighterTradeSortBy, LighterTradesQuery,
+            LighterOrderMarketType, LighterSortDirection, LighterTradeMarketType,
+            LighterTradeSortBy, LighterTradesQuery,
         },
     },
     signing::{
@@ -224,6 +232,8 @@ const NONCE_REFRESH_RETRY_MAX_DELAY: Duration = Duration::from_secs(30);
 // endpoint cannot stall connect for the HTTP retry budget.
 const ACCOUNT_SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(10);
 const REFERRAL_ATTRIBUTION_TIMEOUT: Duration = Duration::from_secs(10);
+const BINARY_OPTIONS_STARTUP_RECOVERY_TIMEOUT: Duration = Duration::from_secs(10);
+const BINARY_OPTIONS_STARTUP_HISTORY_MAX_PAGES: usize = 5;
 
 /// Attribution window for a bare venue error frame. The frame carries no
 /// `tx_hash` or cloid; if the oldest pending sendTx was submitted within
@@ -303,6 +313,7 @@ impl LighterExecutionClient {
         validate_execution_venue(config.venue)?;
         validate_execution_ws_url(config.base_url_ws.as_deref())?;
         validate_proxy_url(config.proxy_url.as_ref())?;
+        validate_binary_options_for_deployment(config.deployment, config.binary_options.as_ref())?;
         anyhow::ensure!(
             core.venue == config.resolved_venue(),
             "Lighter execution core venue {} does not match configured venue {}",
@@ -408,6 +419,12 @@ impl LighterExecutionClient {
     #[must_use]
     pub fn config(&self) -> &LighterExecutionClientConfig {
         &self.config
+    }
+
+    fn binary_options_config(&self) -> Option<&LighterBinaryOptionsConfig> {
+        (self.config.deployment == LighterDeployment::Lighter)
+            .then_some(self.config.binary_options.as_ref())
+            .flatten()
     }
 
     /// Returns `true` when the client holds resolved Lighter credentials.
@@ -808,17 +825,37 @@ impl LighterExecutionClient {
             .fetch_instrument_details(None)
             .await
             .context("failed to request Lighter instruments")?;
-        let instruments = self
+        let mut instruments = self
             .http_client
             .parse_instrument_details(&response, false)?;
+
+        if let Some(bo_config) = self.binary_options_config() {
+            let events = self
+                .http_client
+                .fetch_binary_option_events(bo_config)
+                .await
+                .context("failed to request Lighter binary option events")?;
+            let binary_options =
+                self.http_client
+                    .parse_binary_option_events(&events, Some(bo_config), false)?;
+            instruments.extend(binary_options);
+        }
+
         let count = instruments.len();
+        let data_sender = try_get_data_event_sender();
+
         for (instrument, _) in instruments {
             let current = LIGHTER_INSTRUMENT_CACHE
                 .get(&instrument.id())
                 .filter(|cached| cached.ts_init() > requested_at)
                 .map(|cached| cached.value().clone())
                 .unwrap_or(instrument);
-            Self::apply_instrument(&self.registry, &self.ws_client, current);
+            let is_binary_option = matches!(current, InstrumentAny::BinaryOption(_));
+            Self::apply_instrument(&self.registry, &self.ws_client, current.clone());
+            if is_binary_option && let Some(sender) = &data_sender {
+                let data = current.into();
+                let _ = sender.send(DataEvent::Data(data));
+            }
         }
 
         log::debug!(
@@ -956,6 +993,206 @@ impl LighterExecutionClient {
                 );
             }
             None => {}
+        }
+    }
+
+    async fn recover_account_binary_options(&self, detail: Option<&LighterAccountDetail>) {
+        if self.binary_options_config().is_none() {
+            return;
+        }
+
+        let mut missing_ids = Vec::new();
+
+        match detail.and_then(|detail| detail.bo_positions.as_ref()) {
+            Some(LighterBinaryOptionPositions::Positions(positions)) => {
+                for pos in positions {
+                    if pos.market_id > 0 && self.registry.instrument_id(pos.market_id).is_none() {
+                        missing_ids.push(pos.market_id);
+                    }
+                }
+            }
+            Some(LighterBinaryOptionPositions::Malformed(_)) => {
+                log::warn!(
+                    "Lighter account detail returned malformed bo_positions; skipping binary option position recovery",
+                );
+            }
+            None => {}
+        }
+
+        let Some(credential) = self.credential.as_ref() else {
+            return;
+        };
+
+        let data_sender = try_get_data_event_sender();
+        let result = tokio::time::timeout(
+            BINARY_OPTIONS_STARTUP_RECOVERY_TIMEOUT,
+            self.recover_account_binary_options_inner(
+                credential,
+                data_sender.as_ref(),
+                &mut missing_ids,
+            ),
+        )
+        .await;
+
+        match result {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                log::warn!(
+                    "Failed to recover Lighter binary option instruments during connect: {e:?}",
+                );
+            }
+            Err(_) => {
+                log::warn!("Timed out recovering Lighter binary option instruments during connect");
+            }
+        }
+    }
+
+    async fn recover_account_binary_options_inner(
+        &self,
+        credential: &Credential,
+        data_sender: Option<&EventSender<DataEvent>>,
+        missing_ids: &mut Vec<i64>,
+    ) -> anyhow::Result<()> {
+        // Recover known held bo_positions markets first so slow history probes cannot starve them.
+        if !missing_ids.is_empty() {
+            if let Err(e) = recover_binary_option_markets(
+                &self.http_client,
+                &self.registry,
+                &self.ws_client,
+                data_sender,
+                missing_ids,
+                None,
+                None,
+            )
+            .await
+            {
+                log::warn!(
+                    "Failed to recover held Lighter binary option markets during connect: {e:?}",
+                );
+            }
+
+            missing_ids.clear();
+        }
+
+        if let Ok(auth) = build_auth_token_for(credential) {
+            self.seed_bo_markets_from_inactive_orders(credential, &auth, missing_ids)
+                .await;
+            self.seed_bo_markets_from_trades(credential, &auth, missing_ids)
+                .await;
+        }
+
+        if missing_ids.is_empty() {
+            return Ok(());
+        }
+
+        recover_binary_option_markets(
+            &self.http_client,
+            &self.registry,
+            &self.ws_client,
+            data_sender,
+            missing_ids,
+            None,
+            None,
+        )
+        .await
+    }
+
+    async fn seed_bo_markets_from_inactive_orders(
+        &self,
+        credential: &Credential,
+        auth: &SecretString,
+        missing_ids: &mut Vec<i64>,
+    ) {
+        let mut cursor: Option<String> = None;
+        let mut seen_cursors = AHashSet::new();
+
+        for _ in 0..BINARY_OPTIONS_STARTUP_HISTORY_MAX_PAGES {
+            let inactive_query = Zeroizing::new(LighterAccountInactiveOrdersQuery {
+                authorization: None,
+                auth: Some(auth.clone()),
+                account_index: credential.account_index(),
+                market_id: None,
+                market_type: Some(LighterOrderMarketType::BinaryOptions),
+                ask_filter: None,
+                between_timestamps: None,
+                cursor: cursor.clone(),
+                limit: LIGHTER_REST_PAGE_SIZE,
+            });
+
+            let Ok(inactive) = self
+                .http_client
+                .get_account_inactive_orders(&inactive_query)
+                .await
+            else {
+                return;
+            };
+
+            for order in &inactive.orders {
+                if order.market_index > 0
+                    && self.registry.instrument_id(order.market_index).is_none()
+                {
+                    missing_ids.push(order.market_index);
+                }
+            }
+
+            match inactive.next_cursor {
+                Some(next) if !next.is_empty() && seen_cursors.insert(next.clone()) => {
+                    cursor = Some(next);
+                }
+                _ => break,
+            }
+        }
+    }
+
+    async fn seed_bo_markets_from_trades(
+        &self,
+        credential: &Credential,
+        auth: &SecretString,
+        missing_ids: &mut Vec<i64>,
+    ) {
+        let trades_query = Zeroizing::new(LighterTradesQuery {
+            authorization: None,
+            auth: Some(auth.clone()),
+            account_index: Some(credential.account_index()),
+            market_id: None,
+            sort_by: LighterTradeSortBy::Timestamp,
+            sort_dir: Some(LighterSortDirection::Desc),
+            cursor: None,
+            limit: LIGHTER_REST_PAGE_SIZE,
+            ..Default::default()
+        });
+
+        let Ok(trades) = self.http_client.get_trades(&trades_query).await else {
+            return;
+        };
+
+        for trade in &trades.trades {
+            if is_binary_option_trade(trade)
+                && trade.market_id > 0
+                && self.registry.instrument_id(trade.market_id).is_none()
+            {
+                missing_ids.push(trade.market_id);
+            }
+        }
+    }
+
+    async fn recover_startup_bo_markets(&self, startup_markets: &AHashSet<InstrumentId>) {
+        if self.binary_options_config().is_none() {
+            return;
+        }
+
+        let data_sender = try_get_data_event_sender();
+
+        for &instrument_id in startup_markets {
+            recover_binary_option_instrument_if_needed(
+                &self.http_client,
+                &self.registry,
+                &self.ws_client,
+                data_sender.as_ref(),
+                instrument_id,
+                None,
+            )
+            .await;
         }
     }
 
@@ -7117,15 +7354,52 @@ impl LighterExecutionClient {
         }
 
         let mut market_index = registry.market_index(&id);
-        if let Some(product_type) = product_type_from_instrument_id(&id)
+
+        let product_type = match &instrument {
+            InstrumentAny::CryptoPerpetual(_) => Some(LighterProductType::Perp),
+            InstrumentAny::CurrencyPair(_) => Some(LighterProductType::Spot),
+            InstrumentAny::BinaryOption(_) => Some(LighterProductType::BinaryOptions),
+            _ => product_type_from_instrument_id(&id),
+        };
+
+        if let Some(product_type) = product_type
             && let Some(venue_index) = instrument
                 .info()
                 .and_then(|info| info.get_i64(MARKET_ID_INFO_KEY))
-            && venue_index >= 0
             && market_index != Some(venue_index)
         {
-            registry.insert(venue_index, format_venue_symbol(&id), product_type);
-            market_index = Some(venue_index);
+            let valid_index = match product_type {
+                LighterProductType::BinaryOptions => venue_index > 0,
+                _ => venue_index >= 0,
+            };
+
+            if valid_index {
+                let raw_symbol = instrument.raw_symbol();
+
+                let (venue_symbol, expected_id) = match product_type {
+                    LighterProductType::BinaryOptions => (
+                        raw_symbol.as_str(),
+                        format_binary_option_instrument_id_with_venue(
+                            raw_symbol.as_str(),
+                            venue_index,
+                            registry.venue(),
+                        ),
+                    ),
+                    _ => {
+                        let symbol = format_venue_symbol(&id);
+
+                        (
+                            symbol,
+                            format_instrument_id_with_venue(symbol, product_type, registry.venue()),
+                        )
+                    }
+                };
+
+                if expected_id == id {
+                    registry.insert(venue_index, venue_symbol, product_type);
+                    market_index = Some(venue_index);
+                }
+            }
         }
 
         if let Some(market_index) = market_index {
@@ -7137,6 +7411,10 @@ impl LighterExecutionClient {
 
 #[async_trait(?Send)]
 impl ExecutionClient for LighterExecutionClient {
+    fn provides_bulk_position_coverage(&self, instrument_id: InstrumentId) -> bool {
+        product_type_from_instrument_id(&instrument_id) != Some(LighterProductType::BinaryOptions)
+    }
+
     fn is_connected(&self) -> bool {
         self.core.is_connected()
     }
@@ -7309,6 +7587,9 @@ impl ExecutionClient for LighterExecutionClient {
             )
             .await;
         }
+
+        self.recover_account_binary_options(account_detail.as_ref())
+            .await;
 
         if let Err(e) = self.submit_integrator_auto_approval().await {
             // Bail on venue 21149 ("integrator is not approved") so the
@@ -7745,18 +8026,16 @@ impl ExecutionClient for LighterExecutionClient {
         let cancellation_token = self.cancellation_token.clone();
         let client_order_id = cmd.client_order_id;
         let venue_order_id = cmd.venue_order_id;
+        let instrument_id = cmd.instrument_id;
+        let bo_ws_client = self
+            .binary_options_config()
+            .is_some()
+            .then(|| self.ws_client.clone());
+        let data_sender = try_get_data_event_sender();
         let child_context = self.child_probe_context();
         let collection_context = child_context.clone();
         let lookup_registry = Arc::clone(&registry);
         let collection_dispatch = dispatch.clone();
-
-        let lookup = OrderReportLookup::new(
-            &registry,
-            &dispatch,
-            cmd.instrument_id,
-            cmd.client_order_id.as_ref(),
-            cmd.venue_order_id.as_ref(),
-        );
 
         Some(ExecutionReportTask::new(
             async move {
@@ -7772,7 +8051,18 @@ impl ExecutionClient for LighterExecutionClient {
                     return Ok(None);
                 }
 
-                let lookup = lookup?;
+                let lookup = resolve_order_report_lookup(
+                    &http,
+                    &lookup_registry,
+                    bo_ws_client.as_ref(),
+                    data_sender.as_ref(),
+                    &collection_dispatch,
+                    instrument_id,
+                    client_order_id.as_ref(),
+                    venue_order_id.as_ref(),
+                )
+                .await?;
+
                 verify_key.await?;
                 let order = collect_order_for_report(
                     &http,
@@ -7907,7 +8197,7 @@ impl ExecutionClient for LighterExecutionClient {
     ) -> Option<ExecutionReportTask<Vec<FillReport>>> {
         let client = self.report_client();
         let verify_key = self.verify_report_api_key();
-        let instruments = self.report_instruments(cmd.instrument_id);
+        let mut instruments = self.report_instruments(cmd.instrument_id);
         let core = self.core.clone();
         let dispatch = self.dispatch.clone();
         let cancellation_token = self.cancellation_token.clone();
@@ -7919,7 +8209,7 @@ impl ExecutionClient for LighterExecutionClient {
                 verify_key.await?;
                 let mut markets = BTreeSet::new();
                 let result = client
-                    .collect_fill_reports(&command, &instruments, &mut markets, None)
+                    .collect_fill_reports(&command, &mut instruments, &mut markets, None)
                     .await;
                 Ok((markets, result))
             },
@@ -7986,6 +8276,21 @@ impl ExecutionClient for LighterExecutionClient {
         }
 
         self.bind_order_report_child(cmd);
+
+        if self.binary_options_config().is_some()
+            && let Some(instrument_id) = cmd.instrument_id
+        {
+            let data_sender = try_get_data_event_sender();
+            recover_binary_option_instrument_if_needed(
+                &self.http_client,
+                &self.registry,
+                &self.ws_client,
+                data_sender.as_ref(),
+                instrument_id,
+                None,
+            )
+            .await;
+        }
 
         let lookup = OrderReportLookup::new(
             &self.registry,
@@ -8187,7 +8492,16 @@ impl ExecutionClient for LighterExecutionClient {
                 &mut fills,
             )
             .await?;
-        let fill_reports = fills.reports;
+        // Omit binary option orders and fills from startup mass status until position and
+        // settlement reconciliation are implemented, preventing phantom open exposure.
+        order_reports.retain(|report| !is_binary_option_instrument(report.instrument_id));
+
+        let fill_reports: Vec<_> = fills
+            .reports
+            .into_iter()
+            .filter(|report| !is_binary_option_instrument(report.instrument_id))
+            .collect();
+
         self.publish_terminal_fill_bundles(&mut order_reports, &fill_reports)?;
 
         position_result
@@ -8693,16 +9007,29 @@ impl LighterExecutionClient {
         )
         .context("Lighter fill reconciliation failed")?;
 
+        // Retain settled binary option recovery above, then omit binary option fills from
+        // mass-status order fan-out until position and settlement reconciliation land.
+        fills
+            .reports
+            .retain(|report| !is_binary_option_instrument(report.instrument_id));
+        fills
+            .withheld_instruments
+            .retain(|id| !is_binary_option_instrument(*id));
+
         let fill_reports = &fills.reports;
         let withheld_instruments = &mut fills.withheld_instruments;
         Self::log_report_receipt(fill_reports.len(), "FillReport", fill_cmd.log_receipt_level);
+
+        self.recover_startup_bo_markets(startup_markets).await;
 
         let mut order_scope = if startup_markets.is_empty() {
             vec![None]
         } else {
             startup_markets
                 .iter()
-                .filter(|id| self.registry.market_index(id).is_some())
+                .filter(|id| {
+                    !is_binary_option_instrument(**id) && self.registry.market_index(id).is_some()
+                })
                 .map(|id| Some(*id))
                 .collect::<Vec<_>>()
         };
@@ -8956,11 +9283,17 @@ impl LighterExecutionClient {
             .registry
             .market_index(&report.instrument_id)
             .context("missing Lighter market for startup trade lookup")?;
+
         let instrument = self
             .core
             .cache()
             .instrument(&report.instrument_id)
             .cloned()
+            .or_else(|| {
+                LIGHTER_INSTRUMENT_CACHE
+                    .get(&report.instrument_id)
+                    .map(|entry| entry.value().clone())
+            })
             .context("missing Lighter instrument for startup trade lookup")?;
         let order_index = report.venue_order_id.as_str().parse()?;
         let account_index = context.credential.account_index();
@@ -9265,7 +9598,8 @@ impl LighterExecutionClient {
             .iter()
             .filter_map(|(_, order)| order.pending_status.as_deref())
             .filter(|report| {
-                report.order_status == OrderStatus::Filled
+                !is_binary_option_instrument(report.instrument_id)
+                    && report.order_status == OrderStatus::Filled
                     && report.ts_init >= ts_start
                     && report.account_id == self.core.account_id
                     && (scope.is_empty() || scope.contains(&report.instrument_id))
@@ -9416,10 +9750,20 @@ impl LighterExecutionClient {
         startup_trades_by_market(live)
             .into_iter()
             .find_map(|(id, trades)| {
-                if cache
-                    .instrument(&id)
-                    .is_some_and(|instrument| matches!(instrument, InstrumentAny::CurrencyPair(_)))
-                {
+                let is_non_perp =
+                    cache.instrument(&id).is_some_and(|instrument| {
+                        matches!(
+                            instrument,
+                            InstrumentAny::CurrencyPair(_) | InstrumentAny::BinaryOption(_)
+                        )
+                    }) || LIGHTER_INSTRUMENT_CACHE.get(&id).is_some_and(|instrument| {
+                        matches!(
+                            instrument.value(),
+                            InstrumentAny::CurrencyPair(_) | InstrumentAny::BinaryOption(_)
+                        )
+                    });
+
+                if is_non_perp {
                     return None;
                 }
 
@@ -9523,6 +9867,7 @@ impl LighterExecutionClient {
         self.dispatch
             .unowned_live_trades()
             .into_iter()
+            .filter(|(_, trade)| !is_binary_option_instrument(trade.fill.instrument_id))
             .filter(|(_, trade)| scope.is_empty() || scope.contains(&trade.fill.instrument_id))
             .filter(|(trade_id, trade)| {
                 cache
@@ -9828,7 +10173,9 @@ impl LighterExecutionClient {
         cmd: &GenerateOrderStatusReports,
         fills: Option<&[FillReport]>,
     ) -> anyhow::Result<Vec<OrderStatusReport>> {
-        let sweep = self.report_client().collect_order_status_reports(cmd).await;
+        let mut client = self.report_client();
+        client.exclude_binary_options = fills.is_some();
+        let sweep = client.collect_order_status_reports(cmd).await;
         if let Some(context) = self.child_probe_context() {
             request_child_report_recoveries(&self.core, &context, &sweep, fills);
             if fills.is_none() {
@@ -10016,12 +10363,16 @@ impl LighterExecutionClient {
     fn order_report_client(&self) -> LighterReportClient {
         LighterReportClient {
             http_client: self.http_client.clone(),
+            ws_client: self.ws_client.clone(),
+            data_sender: try_get_data_event_sender(),
             credential: self.credential.clone(),
             account_id: self.core.account_id,
             registry: Arc::clone(&self.registry),
             clock: self.clock,
             markets: self.dispatch.active_markets.clone(),
             dispatch: self.dispatch.clone(),
+            binary_options_enabled: self.binary_options_config().is_some(),
+            exclude_binary_options: false,
         }
     }
 
@@ -10030,7 +10381,7 @@ impl LighterExecutionClient {
         instrument_id: Option<InstrumentId>,
     ) -> AHashMap<InstrumentId, InstrumentAny> {
         let cache = self.core.cache();
-        match instrument_id {
+        let mut map: AHashMap<InstrumentId, InstrumentAny> = match instrument_id {
             Some(instrument_id) => cache
                 .instrument(&instrument_id)
                 .map(|instrument| (instrument_id, instrument.clone()))
@@ -10041,7 +10392,27 @@ impl LighterExecutionClient {
                 .into_iter()
                 .map(|instrument| (instrument.id(), instrument.clone()))
                 .collect(),
+        };
+
+        match instrument_id {
+            Some(instrument_id) => {
+                if !map.contains_key(&instrument_id)
+                    && let Some(instrument) = LIGHTER_INSTRUMENT_CACHE.get(&instrument_id)
+                {
+                    map.insert(instrument_id, instrument.value().clone());
+                }
+            }
+            None => {
+                for entry in LIGHTER_INSTRUMENT_CACHE.iter() {
+                    if entry.key().venue == self.core.venue {
+                        map.entry(*entry.key())
+                            .or_insert_with(|| entry.value().clone());
+                    }
+                }
+            }
         }
+
+        map
     }
 
     fn cached_position_reports(
@@ -10056,11 +10427,12 @@ impl LighterExecutionClient {
         cmd: &GenerateFillReports,
         changed_markets: Option<&AHashSet<InstrumentId>>,
     ) -> anyhow::Result<FillSweep> {
-        let client = self.report_client();
-        let instruments = self.report_instruments(cmd.instrument_id);
+        let mut client = self.report_client();
+        client.exclude_binary_options = changed_markets.is_some();
+        let mut instruments = self.report_instruments(cmd.instrument_id);
         let mut markets = BTreeSet::new();
         let result = client
-            .collect_fill_reports(cmd, &instruments, &mut markets, changed_markets)
+            .collect_fill_reports(cmd, &mut instruments, &mut markets, changed_markets)
             .await;
         let result = finish_fill_reports(&self.core, &self.dispatch, markets, result);
 
@@ -10103,12 +10475,16 @@ fn bind_modify_target(dispatch: &WsDispatchState, plan: &ModifyOrderPlan) -> any
 
 struct LighterReportClient {
     http_client: LighterHttpClient,
+    ws_client: LighterWebSocketClient,
+    data_sender: Option<EventSender<DataEvent>>,
     credential: Option<Credential>,
     account_id: AccountId,
     registry: Arc<MarketRegistry>,
     clock: &'static AtomicTime,
     markets: Arc<dashmap::DashSet<i64>>,
     dispatch: WsDispatchState,
+    binary_options_enabled: bool,
+    exclude_binary_options: bool,
 }
 
 #[derive(Default)]
@@ -10137,6 +10513,18 @@ impl LighterReportClient {
             .credential
             .as_ref()
             .context("Lighter query_order requires credentials")?;
+
+        if self.binary_options_enabled {
+            recover_binary_option_instrument_if_needed(
+                &self.http_client,
+                &self.registry,
+                &self.ws_client,
+                self.data_sender.as_ref(),
+                cmd.instrument_id,
+                None,
+            )
+            .await;
+        }
 
         let lookup = OrderReportLookup::new(
             &self.registry,
@@ -10268,6 +10656,12 @@ impl LighterReportClient {
             ..Default::default()
         };
 
+        if self.exclude_binary_options && cmd.instrument_id.is_none() {
+            sweep
+                .markets
+                .retain(|market_id| !is_binary_option_market(&self.registry, *market_id));
+        }
+
         sweep.error = self.collect_orders(cmd, &mut sweep).await.err();
         sweep
     }
@@ -10310,6 +10704,14 @@ impl LighterReportClient {
         sweep
             .markets
             .extend(self.markets.iter().map(|market| *market));
+        self.recover_order_report_bo_markets(cmd.instrument_id, &sweep.markets)
+            .await;
+
+        if self.exclude_binary_options && cmd.instrument_id.is_none() {
+            sweep
+                .markets
+                .retain(|market_id| !is_binary_option_market(&self.registry, *market_id));
+        }
 
         let market_indices = match cmd.instrument_id {
             Some(id) => match self.registry.market_index(&id) {
@@ -10346,6 +10748,52 @@ impl LighterReportClient {
         }
 
         Ok(())
+    }
+
+    async fn recover_order_report_bo_markets(
+        &self,
+        instrument_id: Option<InstrumentId>,
+        markets: &BTreeSet<i64>,
+    ) {
+        if !self.binary_options_enabled {
+            return;
+        }
+
+        if let Some(id) = instrument_id {
+            recover_binary_option_instrument_if_needed(
+                &self.http_client,
+                &self.registry,
+                &self.ws_client,
+                self.data_sender.as_ref(),
+                id,
+                None,
+            )
+            .await;
+            return;
+        }
+
+        let missing_ids: Vec<i64> = markets
+            .iter()
+            .copied()
+            .filter(|&market_id| market_id > 0 && self.registry.instrument_id(market_id).is_none())
+            .collect();
+
+        if !missing_ids.is_empty()
+            && let Err(e) = recover_binary_option_markets(
+                &self.http_client,
+                &self.registry,
+                &self.ws_client,
+                self.data_sender.as_ref(),
+                &missing_ids,
+                None,
+                None,
+            )
+            .await
+        {
+            log::warn!(
+                "Failed to recover Lighter binary option instruments for order reports: {e:?}",
+            );
+        }
     }
 
     async fn collect_orders_active(
@@ -10386,6 +10834,10 @@ impl LighterReportClient {
             };
 
             for order in &active.orders {
+                if self.exclude_binary_options && is_binary_option_order(order) {
+                    continue;
+                }
+
                 let report = match validate_order_report_owner(order, credential).and_then(|()| {
                     sweep.markets.insert(order.market_index);
                     record_child_order_fills(&self.dispatch, &self.registry, credential, order);
@@ -10428,6 +10880,12 @@ impl LighterReportClient {
         sweep
             .markets
             .extend(self.markets.iter().map(|market| *market));
+
+        if self.exclude_binary_options && cmd.instrument_id.is_none() {
+            sweep
+                .markets
+                .retain(|market_id| !is_binary_option_market(&self.registry, *market_id));
+        }
 
         let inactive_markets: Vec<i64> = match cmd.instrument_id {
             Some(id) => self.registry.market_index(&id).map_or_default(|m| vec![m]),
@@ -10513,6 +10971,10 @@ impl LighterReportClient {
         let mut inactive_errors = Vec::new();
 
         for order in orders {
+            if self.exclude_binary_options && is_binary_option_order(order) {
+                continue;
+            }
+
             record_child_order_fills(&self.dispatch, &self.registry, credential, order);
 
             if parse_optional_order_timestamp(order.updated_at)
@@ -10567,7 +11029,7 @@ impl LighterReportClient {
     async fn collect_fill_reports(
         &self,
         cmd: &GenerateFillReports,
-        instruments: &AHashMap<InstrumentId, InstrumentAny>,
+        instruments: &mut AHashMap<InstrumentId, InstrumentAny>,
         markets: &mut BTreeSet<i64>,
         scope: Option<&AHashSet<InstrumentId>>,
     ) -> anyhow::Result<FillSweep> {
@@ -10582,8 +11044,11 @@ impl LighterReportClient {
             });
         };
 
+        let ws_client = self.binary_options_enabled.then_some(&self.ws_client);
         collect_fill_reports(
             &self.http_client,
+            ws_client,
+            self.data_sender.as_ref(),
             &self.registry,
             &self.dispatch,
             credential,
@@ -10594,8 +11059,268 @@ impl LighterReportClient {
             markets,
             None,
             scope,
+            self.exclude_binary_options,
         )
         .await
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "order report lookup resolves optional binary option recovery before building lookup"
+)]
+async fn resolve_order_report_lookup(
+    http_client: &LighterHttpClient,
+    registry: &Arc<MarketRegistry>,
+    ws_client: Option<&LighterWebSocketClient>,
+    data_sender: Option<&EventSender<DataEvent>>,
+    dispatch: &WsDispatchState,
+    instrument_id: Option<InstrumentId>,
+    client_order_id: Option<&ClientOrderId>,
+    venue_order_id: Option<&VenueOrderId>,
+) -> anyhow::Result<OrderReportLookup> {
+    if let Some(ws_client) = ws_client
+        && let Some(instrument_id) = instrument_id
+    {
+        recover_binary_option_instrument_if_needed(
+            http_client,
+            registry,
+            ws_client,
+            data_sender,
+            instrument_id,
+            None,
+        )
+        .await;
+    }
+
+    OrderReportLookup::new(
+        registry,
+        dispatch,
+        instrument_id,
+        client_order_id,
+        venue_order_id,
+    )
+}
+
+fn is_binary_option_trade(trade: &LighterTrade) -> bool {
+    trade.market_kind.is_some_and(|kind| {
+        kind.as_str()
+            .eq_ignore_ascii_case(LighterTradeMarketType::BinaryOptions.as_ref())
+    })
+}
+
+fn is_binary_option_order(order: &LighterOrder) -> bool {
+    order.market_kind.is_some_and(|kind| {
+        kind.as_str()
+            .eq_ignore_ascii_case(LighterTradeMarketType::BinaryOptions.as_ref())
+    })
+}
+
+fn is_binary_option_settlement_trade(registry: &MarketRegistry, trade: &LighterTrade) -> bool {
+    trade.trade_type == LighterTradeType::MarketSettlement
+        && (is_binary_option_trade(trade) || is_binary_option_market(registry, trade.market_id))
+}
+
+fn scope_includes_market_id(
+    registry: &MarketRegistry,
+    scope: &AHashSet<InstrumentId>,
+    market_id: i64,
+) -> bool {
+    scope.iter().any(|id| {
+        id.venue == registry.venue()
+            && registry
+                .market_index(id)
+                .or_else(|| binary_option_market_id_from_instrument_id(id))
+                == Some(market_id)
+    })
+}
+
+async fn recover_binary_option_instrument_if_needed(
+    http_client: &LighterHttpClient,
+    registry: &MarketRegistry,
+    ws_client: &LighterWebSocketClient,
+    data_sender: Option<&EventSender<DataEvent>>,
+    instrument_id: InstrumentId,
+    local_instruments: Option<&mut AHashMap<InstrumentId, InstrumentAny>>,
+) {
+    if instrument_id.venue != registry.venue() {
+        return;
+    }
+
+    let Some(market_id) = binary_option_market_id_from_instrument_id(&instrument_id) else {
+        return;
+    };
+
+    let needs_registry = registry.market_index(&instrument_id).is_none();
+    let needs_local = local_instruments
+        .as_deref()
+        .is_some_and(|local| !local.contains_key(&instrument_id));
+
+    if !needs_registry && !needs_local {
+        return;
+    }
+
+    let Some(recovery_config) = LighterBinaryOptionsConfig::for_recovery_market_ids(&[market_id])
+    else {
+        return;
+    };
+
+    let events = match http_client
+        .fetch_binary_option_events(&recovery_config)
+        .await
+    {
+        Ok(events) => events,
+        Err(e) => {
+            log::warn!("Failed to recover Lighter binary option instrument {instrument_id}: {e:?}");
+            return;
+        }
+    };
+
+    let parsed =
+        match http_client.parse_binary_option_events(&events, Some(&recovery_config), false) {
+            Ok(parsed) => parsed,
+            Err(e) => {
+                log::warn!(
+                    "Failed to parse Lighter binary option instrument {instrument_id}: {e:?}"
+                );
+                return;
+            }
+        };
+
+    if let Some((instrument, _)) = parsed
+        .into_iter()
+        .find(|(instrument, _)| instrument.id() == instrument_id)
+    {
+        LighterExecutionClient::apply_instrument(registry, ws_client, instrument.clone());
+        let fallback_sender;
+
+        let sender = match data_sender {
+            Some(sender) => Some(sender),
+            None => {
+                fallback_sender = try_get_data_event_sender();
+                fallback_sender.as_ref()
+            }
+        };
+
+        if let Some(sender) = sender {
+            let data = instrument.clone().into();
+            let _ = sender.send(DataEvent::Data(data));
+        }
+
+        if let Some(local) = local_instruments {
+            local.insert(instrument_id, instrument);
+        }
+    }
+}
+
+async fn recover_binary_option_markets(
+    http_client: &LighterHttpClient,
+    registry: &MarketRegistry,
+    ws_client: &LighterWebSocketClient,
+    data_sender: Option<&EventSender<DataEvent>>,
+    market_ids: &[i64],
+    allowed_ids: Option<&AHashSet<InstrumentId>>,
+    mut local_instruments: Option<&mut AHashMap<InstrumentId, InstrumentAny>>,
+) -> anyhow::Result<()> {
+    let Some(recovery_config) = LighterBinaryOptionsConfig::for_recovery_market_ids(market_ids)
+    else {
+        return Ok(());
+    };
+
+    let events = http_client
+        .fetch_binary_option_events(&recovery_config)
+        .await?;
+    let parsed = http_client.parse_binary_option_events(&events, Some(&recovery_config), false)?;
+    let fallback_sender;
+
+    let sender = match data_sender {
+        Some(sender) => Some(sender),
+        None => {
+            fallback_sender = try_get_data_event_sender();
+            fallback_sender.as_ref()
+        }
+    };
+
+    for (instrument, _) in parsed {
+        let id = instrument.id();
+
+        if allowed_ids.is_some_and(|ids| !ids.contains(&id)) {
+            continue;
+        }
+
+        LighterExecutionClient::apply_instrument(registry, ws_client, instrument.clone());
+        if let Some(sender) = sender {
+            let data = instrument.clone().into();
+            let _ = sender.send(DataEvent::Data(data));
+        }
+
+        if let Some(local) = local_instruments.as_deref_mut() {
+            local.insert(id, instrument);
+        }
+    }
+
+    Ok(())
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "fill pagination passes scope, time bounds, and dedup state for on-demand recovery"
+)]
+async fn recover_missing_bo_trade_markets(
+    http_client: &LighterHttpClient,
+    registry: &MarketRegistry,
+    ws_client: &LighterWebSocketClient,
+    data_sender: Option<&EventSender<DataEvent>>,
+    trades: &[LighterTrade],
+    instruments: &mut AHashMap<InstrumentId, InstrumentAny>,
+    attempted: &mut AHashSet<i64>,
+    scope: Option<&AHashSet<InstrumentId>>,
+    start: Option<UnixNanos>,
+    end: Option<UnixNanos>,
+) {
+    let mut missing_bo_ids = Vec::new();
+
+    for trade in trades {
+        if !is_binary_option_trade(trade) || trade.market_id <= 0 {
+            continue;
+        }
+
+        if scope.is_some_and(|ids| !scope_includes_market_id(registry, ids, trade.market_id)) {
+            continue;
+        }
+
+        let outside_window = parse_optional_millis_to_nanos(trade.timestamp)
+            .ok()
+            .flatten()
+            .is_some_and(|ts| outside_report_window(ts, start, end));
+
+        if outside_window {
+            continue;
+        }
+
+        let missing_instrument = match registry.instrument_id(trade.market_id) {
+            Some(id) => !instruments.contains_key(&id),
+            None => true,
+        };
+
+        if missing_instrument && attempted.insert(trade.market_id) {
+            missing_bo_ids.push(trade.market_id);
+        }
+    }
+
+    if !missing_bo_ids.is_empty()
+        && let Err(e) = recover_binary_option_markets(
+            http_client,
+            registry,
+            ws_client,
+            data_sender,
+            &missing_bo_ids,
+            scope,
+            Some(instruments),
+        )
+        .await
+    {
+        log::warn!("Failed to recover Lighter binary option instruments for fill history: {e:?}",);
     }
 }
 
@@ -10605,17 +11330,34 @@ impl LighterReportClient {
 )]
 async fn collect_fill_reports(
     http_client: &LighterHttpClient,
+    ws_client: Option<&LighterWebSocketClient>,
+    data_sender: Option<&EventSender<DataEvent>>,
     registry: &Arc<MarketRegistry>,
     dispatch: &WsDispatchState,
     credential: &Credential,
     account_id: AccountId,
     clock: &AtomicTime,
     cmd: &GenerateFillReports,
-    instruments: &AHashMap<InstrumentId, InstrumentAny>,
+    instruments: &mut AHashMap<InstrumentId, InstrumentAny>,
     markets: &mut BTreeSet<i64>,
     order_index: Option<i64>,
     scope: Option<&AHashSet<InstrumentId>>,
+    exclude_binary_options: bool,
 ) -> anyhow::Result<FillSweep> {
+    if let Some(ws_client) = ws_client
+        && let Some(instrument_id) = cmd.instrument_id
+    {
+        recover_binary_option_instrument_if_needed(
+            http_client,
+            registry,
+            ws_client,
+            data_sender,
+            instrument_id,
+            Some(instruments),
+        )
+        .await;
+    }
+
     let market_id = match cmd.instrument_id {
         Some(instrument_id) => Some(registry.market_index(&instrument_id).ok_or_else(|| {
             anyhow::anyhow!("no Lighter market_index for fill instrument {instrument_id}",)
@@ -10631,6 +11373,7 @@ async fn collect_fill_reports(
     let mut trade_metadata = AHashMap::new();
     let mut cursor: Option<String> = None;
     let mut seen_cursors = AHashSet::new();
+    let mut attempted_bo_recovery = AHashSet::new();
     let mut pages = 0_usize;
     let mut oldest_served: Option<UnixNanos> = None;
     let mut covers_window = true;
@@ -10674,7 +11417,32 @@ async fn collect_fill_reports(
             }
         };
 
+        if let Some(ws_client) = ws_client {
+            recover_missing_bo_trade_markets(
+                http_client,
+                registry,
+                ws_client,
+                data_sender,
+                &response.trades,
+                instruments,
+                &mut attempted_bo_recovery,
+                scope,
+                cmd.start,
+                cmd.end,
+            )
+            .await;
+        }
+
         for trade in &response.trades {
+            // Skip binary option trades during startup mass status after instrument recovery
+            // so an unrecoverable or ineligible binary option book cannot abort perp/spot fills.
+            if exclude_binary_options
+                && (is_binary_option_trade(trade)
+                    || is_binary_option_market(registry, trade.market_id))
+            {
+                continue;
+            }
+
             if scope.is_some_and(|ids| {
                 !registry
                     .instrument_id(trade.market_id)
@@ -10791,6 +11559,11 @@ fn collect_scoped_fill_report(
     ts_init: UnixNanos,
     outside_window: bool,
 ) -> anyhow::Result<Option<FillReport>> {
+    // Binary option settlement rows have zero order IDs and are not order fills.
+    if is_binary_option_settlement_trade(registry, trade) {
+        return Ok(None);
+    }
+
     let instrument_id = registry.instrument_id(trade.market_id);
 
     let user_is_bidder = trade.bid_account_id == account_index;
@@ -10867,6 +11640,16 @@ fn cached_position_reports(
     filter_position_snapshot(core, dispatch, registry, cmd, reports, coverage)
 }
 
+fn is_binary_option_instrument(instrument_id: InstrumentId) -> bool {
+    product_type_from_instrument_id(&instrument_id) == Some(LighterProductType::BinaryOptions)
+}
+
+fn is_binary_option_market(registry: &MarketRegistry, market_id: i64) -> bool {
+    registry
+        .instrument_id(market_id)
+        .is_some_and(is_binary_option_instrument)
+}
+
 fn filter_position_snapshot(
     core: &ExecutionClientCore,
     dispatch: &WsDispatchState,
@@ -10882,6 +11665,14 @@ fn filter_position_snapshot(
     }
 
     let complete = match cmd.instrument_id {
+        Some(instrument_id)
+            if product_type_from_instrument_id(&instrument_id)
+                == Some(LighterProductType::BinaryOptions) =>
+        {
+            anyhow::bail!(
+                "Lighter binary option position reports are not yet supported: {instrument_id}",
+            );
+        }
         Some(instrument_id) => {
             let market_id = registry.market_index(&instrument_id).ok_or_else(|| {
                 anyhow::anyhow!(
@@ -12180,6 +12971,10 @@ async fn collect_active_markets_from_inactive_orders(
             .context("failed to seed Lighter active markets from inactive orders")?;
 
         for order in &response.orders {
+            if client.exclude_binary_options && is_binary_option_order(order) {
+                continue;
+            }
+
             record_child_order_fills(&client.dispatch, &client.registry, credential, order);
 
             if cmd.end.is_some_and(|end| {
@@ -12911,6 +13706,11 @@ fn dispatch_lighter_trade(
     account_index: Option<i64>,
     ts_init: UnixNanos,
 ) {
+    // Binary option settlement rows have zero order IDs and are not order fills.
+    if is_binary_option_settlement_trade(registry, trade) {
+        return;
+    }
+
     let mut events = dispatch.order_events.lock();
 
     let Some(account_index) = account_index else {
@@ -13409,18 +14209,22 @@ async fn recover_child_order(
         None,
     );
 
+    let mut instruments = instruments;
     let sweep = collect_fill_reports(
         &context.http_client,
+        None,
+        None,
         &context.registry,
         &context.dispatch,
         &context.credential,
         context.account_id,
         context.clock,
         &command,
-        &instruments,
+        &mut instruments,
         &mut BTreeSet::new(),
         Some(order.order_index),
         None,
+        false,
     )
     .await?;
 
@@ -15001,6 +15805,7 @@ mod tests {
             transport_backend: TransportBackend::default(),
             use_gtd,
             scheduled_cancel_timeout_secs: None,
+            binary_options: None,
         }
     }
 
@@ -39972,7 +40777,7 @@ mod tests {
 
         let server = serve_child_reports(&mut client, app).await;
         let report_client = client.report_client();
-        let instruments = client.report_instruments(Some(rig.instrument_id));
+        let mut instruments = client.report_instruments(Some(rig.instrument_id));
 
         let command = GenerateFillReports::new(
             UUID4::new(),
@@ -39987,7 +40792,7 @@ mod tests {
 
         let collection = tokio::spawn(async move {
             report_client
-                .collect_fill_reports(&command, &instruments, &mut BTreeSet::new(), None)
+                .collect_fill_reports(&command, &mut instruments, &mut BTreeSet::new(), None)
                 .await
         });
 

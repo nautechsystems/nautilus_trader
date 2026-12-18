@@ -15,36 +15,49 @@
 
 //! Parsers from Lighter REST payloads to Nautilus domain types.
 
-use ahash::AHashMap;
+use ahash::{AHashMap, AHashSet};
 use anyhow::Context;
 use nautilus_core::{Params, UnixNanos};
 use nautilus_model::{
     data::{
         Bar, BarType, BookOrder, FundingRateUpdate, OrderBookDelta, OrderBookDeltas, TradeTick,
     },
-    enums::{AggressorSide, BookAction, BookType, OrderSide, RecordFlag},
+    enums::{AggressorSide, AssetClass, BookAction, BookType, OrderSide, RecordFlag},
     identifiers::{InstrumentId, Symbol, TradeId},
-    instruments::{CryptoPerpetual, CurrencyPair, Instrument, InstrumentAny},
+    instruments::{BinaryOption, CryptoPerpetual, CurrencyPair, Instrument, InstrumentAny},
     orderbook::OrderBook,
     types::{Currency, Money, Price, Quantity},
 };
 use rust_decimal::Decimal;
+use ustr::Ustr;
 
 use crate::{
     common::{
         enums::{LighterMarketStatus, LighterProductType},
         parse::{
-            funding_rate_from_percent, parse_millis_to_nanos, parse_secs_to_nanos,
+            MAX_DECIMALS, funding_rate_from_percent, parse_millis_to_nanos, parse_secs_to_nanos,
             price_from_decimal, quantity_from_decimal,
         },
-        symbol::{MARKET_ID_INFO_KEY, MarketRegistry, format_instrument_id_with_venue},
+        symbol::{
+            MARKET_ID_INFO_KEY, MarketRegistry, format_binary_option_instrument_id_with_venue,
+            format_instrument_id_with_venue,
+        },
     },
-    http::models::{
-        LighterCandle, LighterFunding, LighterFundingDirection, LighterOrderBook,
-        LighterOrderBookOrders, LighterPerpOrderBookDetail, LighterSimpleOrder,
-        LighterSpotOrderBookDetail, LighterTrade,
+    config::LighterBinaryOptionsConfig,
+    http::{
+        models::{
+            LighterBinaryOptionBook, LighterCandle, LighterEvent, LighterFunding,
+            LighterFundingDirection, LighterOrderBook, LighterOrderBookOrders,
+            LighterPerpOrderBookDetail, LighterSimpleOrder, LighterSpotOrderBookDetail,
+            LighterTrade,
+        },
+        query::LighterEventKind,
     },
 };
+
+const LIGHTER_USDC_ASSET_ID: i16 = 3;
+const BINARY_OPTION_SETTLEMENT_TYPE_DISCRETE: i32 = 0;
+const BINARY_OPTION_SETTLEMENT_TYPE_CONTINUOUS: i32 = 1;
 
 pub fn register_order_books(registry: &MarketRegistry, order_books: &[LighterOrderBook]) {
     let rows = order_books.iter().map(|row| (row, row));
@@ -149,6 +162,95 @@ pub fn parse_order_book_details_instruments_with_status(
             "failed to parse any of {supported_len} Lighter instruments: {}",
             first_error.as_deref().unwrap_or("unknown parse error"),
         );
+    }
+
+    Ok(instruments)
+}
+
+/// Parses Lighter binary option events into YES-priced Nautilus [`BinaryOption`] instruments
+/// and registers eligible market IDs in `registry`.
+///
+/// Books outside `filter` or with unsupported payout caps, settlement types, assets, or invalid
+/// parameters are skipped without registering them. `filter.active` applies only to REST event
+/// queries and is not evaluated during parsing.
+///
+/// # Errors
+///
+/// Returns an error if `filter` fails validation.
+pub fn parse_binary_option_events_instruments(
+    registry: &MarketRegistry,
+    events: &[LighterEvent],
+    filter: Option<&LighterBinaryOptionsConfig>,
+    ts_init: UnixNanos,
+) -> anyhow::Result<Vec<InstrumentAny>> {
+    parse_binary_option_events_instruments_with_status(registry, events, filter, ts_init).map(
+        |instruments| {
+            instruments
+                .into_iter()
+                .map(|(instrument, _)| instrument)
+                .collect()
+        },
+    )
+}
+
+/// Parses Lighter binary option events into YES-priced Nautilus [`BinaryOption`] instruments
+/// with their venue statuses and registers eligible market IDs in `registry`.
+///
+/// Books outside `filter` or with unsupported payout caps, settlement types, assets, or invalid
+/// parameters are skipped without registering them. `filter.active` applies only to REST event
+/// queries and is not evaluated during parsing.
+///
+/// # Errors
+///
+/// Returns an error if `filter` fails validation.
+pub fn parse_binary_option_events_instruments_with_status(
+    registry: &MarketRegistry,
+    events: &[LighterEvent],
+    filter: Option<&LighterBinaryOptionsConfig>,
+    ts_init: UnixNanos,
+) -> anyhow::Result<Vec<(InstrumentAny, LighterMarketStatus)>> {
+    if let Some(filter) = filter {
+        filter.validate()?;
+    }
+
+    let filter_index = filter.map(BinaryOptionFilterIndex::from_config);
+    let mut instruments = Vec::new();
+    let mut seen_markets = AHashSet::new();
+
+    for event in events {
+        if filter_index
+            .as_ref()
+            .is_some_and(|index| !index.matches_event(event))
+        {
+            continue;
+        }
+
+        let event_ctx = BinaryOptionEventContext::from_event(event);
+
+        for book in &event.order_books {
+            let market_id = book.order_book.market_id;
+
+            if filter_index
+                .as_ref()
+                .is_some_and(|index| !index.matches_book(book))
+            {
+                continue;
+            }
+
+            if !seen_markets.insert(market_id) {
+                continue;
+            }
+
+            match parse_binary_option_instrument(registry, &event_ctx, book, ts_init) {
+                Ok(instrument) => instruments.push((instrument, book.order_book.status)),
+                Err(e) => {
+                    log::debug!(
+                        "Skipping Lighter binary option `{}` (market_id={market_id}): {e}",
+                        book.order_book.symbol,
+                    );
+                }
+            }
+        }
     }
 
     Ok(instruments)
@@ -629,6 +731,531 @@ fn parse_spot_instrument(
     );
 
     Ok(InstrumentAny::CurrencyPair(instrument))
+}
+
+struct BinaryOptionFilterIndex<'a> {
+    creator_account_index: Option<i64>,
+    operator_account_index: Option<i64>,
+    market_deployer: Option<&'a str>,
+    tag: Option<&'a str>,
+    event_kind: Option<LighterEventKind>,
+    event_ids: Option<AHashSet<i64>>,
+    market_ids: Option<AHashSet<i64>>,
+}
+
+impl<'a> BinaryOptionFilterIndex<'a> {
+    fn from_config(config: &'a LighterBinaryOptionsConfig) -> Self {
+        let event_ids = (!config.event_ids.is_empty())
+            .then(|| config.event_ids.iter().map(|&id| id as i64).collect());
+        let market_ids = (!config.market_ids.is_empty())
+            .then(|| config.market_ids.iter().map(|&id| id as i64).collect());
+
+        Self {
+            creator_account_index: config.creator_account_index.map(|v| v as i64),
+            operator_account_index: config.operator_account_index.map(|v| v as i64),
+            market_deployer: config.market_deployer.as_deref().map(str::trim),
+            tag: config.tag.as_deref().map(str::trim),
+            event_kind: config.event_kind,
+            event_ids,
+            market_ids,
+        }
+    }
+
+    fn matches_event(&self, event: &LighterEvent) -> bool {
+        if let Some(creator) = self.creator_account_index
+            && event.creator_account_index != creator
+        {
+            return false;
+        }
+
+        if let Some(tag) = self.tag
+            && event.tag != tag
+        {
+            return false;
+        }
+
+        if let Some(kind) = self.event_kind
+            && event.event_kind != kind
+        {
+            return false;
+        }
+
+        if let Some(event_ids) = &self.event_ids
+            && !event_ids.contains(&event.event_id)
+        {
+            return false;
+        }
+
+        true
+    }
+
+    fn matches_book(&self, book: &LighterBinaryOptionBook) -> bool {
+        if let Some(operator) = self.operator_account_index
+            && book.order_book.operator_account_index != Some(operator)
+        {
+            return false;
+        }
+
+        if let Some(deployer) = self.market_deployer
+            && book.order_book.market_deployer.as_deref() != Some(deployer)
+        {
+            return false;
+        }
+
+        if let Some(market_ids) = &self.market_ids
+            && !market_ids.contains(&book.order_book.market_id)
+        {
+            return false;
+        }
+
+        true
+    }
+}
+
+fn index_event_outcomes(metadata: &serde_json::Value) -> AHashMap<i64, &serde_json::Value> {
+    let Some(outcomes) = metadata
+        .get("outcomes")
+        .and_then(serde_json::Value::as_array)
+    else {
+        return AHashMap::new();
+    };
+
+    let mut by_market_id = AHashMap::with_capacity(outcomes.len());
+
+    for entry in outcomes {
+        if let Some(market_id) = json_market_id(entry.get("market_id")) {
+            by_market_id.entry(market_id).or_insert(entry);
+        }
+    }
+
+    by_market_id
+}
+
+fn json_market_id(value: Option<&serde_json::Value>) -> Option<i64> {
+    let value = value?;
+    if let Some(id) = value.as_i64() {
+        return (id > 0).then_some(id);
+    }
+
+    value
+        .as_str()
+        .and_then(|s| s.trim().parse::<i64>().ok())
+        .filter(|&id| id > 0)
+}
+
+const fn event_kind_label(event_kind: LighterEventKind) -> &'static str {
+    match event_kind {
+        LighterEventKind::OneOff => "one_off",
+        LighterEventKind::Recurrent => "recurrent",
+    }
+}
+
+struct BinaryOptionEventContext<'a> {
+    event: &'a LighterEvent,
+    event_id: Ustr,
+    event_kind: &'static str,
+    outcomes_by_market_id: AHashMap<i64, &'a serde_json::Value>,
+    event_rules: Option<&'a serde_json::Value>,
+    resolution: Option<&'a serde_json::Value>,
+}
+
+impl<'a> BinaryOptionEventContext<'a> {
+    fn from_event(event: &'a LighterEvent) -> Self {
+        Self {
+            event,
+            event_id: Ustr::from(&event.event_id.to_string()),
+            event_kind: event_kind_label(event.event_kind),
+            outcomes_by_market_id: index_event_outcomes(&event.metadata),
+            event_rules: event.metadata.get("rules").filter(|v| !v.is_null()),
+            resolution: event.metadata.get("resolution").filter(|v| !v.is_null()),
+        }
+    }
+
+    fn outcome_metadata(&self, market_id: i64) -> BinaryOptionOutcomeMetadata<'a> {
+        let entry = self.outcomes_by_market_id.get(&market_id).copied();
+        let label = entry
+            .and_then(|v| v.get("label"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let rules = entry.and_then(|v| v.get("rules")).filter(|v| !v.is_null());
+
+        BinaryOptionOutcomeMetadata {
+            label,
+            entry,
+            rules,
+        }
+    }
+}
+
+struct BinaryOptionOutcomeMetadata<'a> {
+    label: Option<&'a str>,
+    entry: Option<&'a serde_json::Value>,
+    rules: Option<&'a serde_json::Value>,
+}
+
+struct ValidatedBinaryOptionBook {
+    settlement_type: &'static str,
+    settlement_cap: i32,
+    full_payout: Decimal,
+    default_price_ticks: i32,
+    default_price: Decimal,
+    start_ms: i64,
+    end_ms: i64,
+    activation_ns: UnixNanos,
+    expiration_ns: UnixNanos,
+}
+
+fn validate_binary_option_book(
+    currency: Currency,
+    book: &LighterBinaryOptionBook,
+) -> anyhow::Result<ValidatedBinaryOptionBook> {
+    let order_book = &book.order_book;
+    anyhow::ensure!(
+        order_book.market_type == LighterProductType::BinaryOptions,
+        "unexpected market_type `{}`",
+        order_book.market_type,
+    );
+    anyhow::ensure!(
+        order_book.market_id > 0,
+        "non-positive market_id `{}`",
+        order_book.market_id,
+    );
+    anyhow::ensure!(
+        !order_book.symbol.trim().is_empty(),
+        "empty binary option symbol",
+    );
+    anyhow::ensure!(
+        currency == Currency::USDC(),
+        "binary options require USDC settlement currency, was {}",
+        currency.code,
+    );
+    anyhow::ensure!(
+        order_book.base_asset_id == LIGHTER_USDC_ASSET_ID
+            && order_book.quote_asset_id == LIGHTER_USDC_ASSET_ID,
+        "unsupported binary option assets: base={}, quote={}",
+        order_book.base_asset_id,
+        order_book.quote_asset_id,
+    );
+
+    let price_decimals = book.price_decimals;
+    let size_decimals = book.size_decimals;
+    anyhow::ensure!(
+        price_decimals > 0 && price_decimals <= MAX_DECIMALS,
+        "binary option price_decimals `{price_decimals}` must be in [1, {MAX_DECIMALS}]",
+    );
+    anyhow::ensure!(
+        size_decimals <= MAX_DECIMALS,
+        "binary option size_decimals `{size_decimals}` must be in [0, {MAX_DECIMALS}]",
+    );
+    anyhow::ensure!(
+        price_decimals == order_book.supported_price_decimals,
+        "price_decimals {price_decimals} does not match supported_price_decimals {}",
+        order_book.supported_price_decimals,
+    );
+    anyhow::ensure!(
+        size_decimals == order_book.supported_size_decimals,
+        "size_decimals {size_decimals} does not match supported_size_decimals {}",
+        order_book.supported_size_decimals,
+    );
+
+    let settlement_type = match order_book.settlement_type {
+        Some(BINARY_OPTION_SETTLEMENT_TYPE_DISCRETE) => "discrete",
+        Some(BINARY_OPTION_SETTLEMENT_TYPE_CONTINUOUS) => "continuous",
+        other => anyhow::bail!("unsupported settlement_type `{other:?}`"),
+    };
+
+    let settlement_cap = order_book
+        .settlement_cap
+        .context("missing settlement_cap")?;
+    anyhow::ensure!(
+        settlement_cap > 1,
+        "settlement_cap `{settlement_cap}` must exceed 1 tick",
+    );
+    let full_payout = Decimal::new(i64::from(settlement_cap), u32::from(price_decimals));
+    anyhow::ensure!(
+        full_payout == Decimal::ONE,
+        "unsupported full payout `{full_payout}` USDC (only 1 USDC is supported)",
+    );
+
+    let default_price_ticks = order_book.default_price.context("missing default_price")?;
+    anyhow::ensure!(
+        (0..=settlement_cap).contains(&default_price_ticks),
+        "default_price `{default_price_ticks}` outside [0, {settlement_cap}]",
+    );
+    let default_price = Decimal::new(i64::from(default_price_ticks), u32::from(price_decimals));
+
+    let start_ms = order_book
+        .start_timestamp
+        .context("missing start_timestamp")?;
+    let end_ms = order_book.end_timestamp.context("missing end_timestamp")?;
+    anyhow::ensure!(
+        start_ms >= 0 && end_ms > 0 && start_ms < end_ms,
+        "invalid trading window: start_timestamp={start_ms}, end_timestamp={end_ms}",
+    );
+    let activation_ns = parse_millis_to_nanos(start_ms as u64)?;
+    let expiration_ns = parse_millis_to_nanos(end_ms as u64)?;
+
+    Ok(ValidatedBinaryOptionBook {
+        settlement_type,
+        settlement_cap,
+        full_payout,
+        default_price_ticks,
+        default_price,
+        start_ms,
+        end_ms,
+        activation_ns,
+        expiration_ns,
+    })
+}
+
+fn parse_binary_option_instrument(
+    registry: &MarketRegistry,
+    event_ctx: &BinaryOptionEventContext<'_>,
+    book: &LighterBinaryOptionBook,
+    ts_init: UnixNanos,
+) -> anyhow::Result<InstrumentAny> {
+    let order_book = &book.order_book;
+    let currency = registry.settlement_currency();
+    let validated = validate_binary_option_book(currency, book)?;
+
+    let price_decimals = book.price_decimals;
+    let size_decimals = book.size_decimals;
+    let instrument_id = format_binary_option_instrument_id_with_venue(
+        order_book.symbol.as_str(),
+        order_book.market_id,
+        registry.venue(),
+    );
+    let raw_symbol = Symbol::from_ustr_unchecked(order_book.symbol);
+    let price_increment = price_increment(price_decimals)?;
+    let size_increment = quantity_increment(size_decimals)?;
+    let min_price = price_increment;
+    let max_price = Price::from_decimal_dp(
+        Decimal::new(
+            i64::from(validated.settlement_cap - 1),
+            u32::from(price_decimals),
+        ),
+        price_decimals,
+    )
+    .map_err(|e| anyhow::anyhow!("{e}"))?;
+
+    let outcome_meta = event_ctx.outcome_metadata(order_book.market_id);
+    let description = build_binary_option_description(event_ctx.event, outcome_meta.label);
+    let outcome = Ustr::from("YES");
+    let info = build_binary_option_info(event_ctx, order_book, &validated, &outcome_meta);
+
+    anyhow::ensure!(
+        order_book.min_quote_amount >= Decimal::ZERO,
+        "min_quote_amount must be non-negative, was {}",
+        order_book.min_quote_amount,
+    );
+    anyhow::ensure!(
+        order_book.order_quote_limit >= Decimal::ZERO,
+        "order_quote_limit must be non-negative, was {}",
+        order_book.order_quote_limit,
+    );
+    anyhow::ensure!(
+        order_book.order_quote_limit.is_zero()
+            || order_book.min_quote_amount <= order_book.order_quote_limit,
+        "min_quote_amount {} exceeds order_quote_limit {}",
+        order_book.min_quote_amount,
+        order_book.order_quote_limit,
+    );
+
+    let min_qty = min_quantity(order_book, size_decimals)?;
+    let max_notional_value = max_notional(order_book, currency)?;
+    let min_notional_value = min_notional(order_book, currency)?;
+
+    let instrument = BinaryOption::builder()
+        .instrument_id(instrument_id)
+        .raw_symbol(raw_symbol)
+        .asset_class(AssetClass::Alternative)
+        .currency(currency)
+        .activation_ns(validated.activation_ns)
+        .expiration_ns(validated.expiration_ns)
+        .price_precision(price_decimals)
+        .size_precision(size_decimals)
+        .price_increment(price_increment)
+        .size_increment(size_increment)
+        .event_id(event_ctx.event_id)
+        .outcome(outcome)
+        .maybe_description(description)
+        .maybe_min_quantity(min_qty)
+        .maybe_max_notional(max_notional_value)
+        .maybe_min_notional(min_notional_value)
+        .max_price(max_price)
+        .min_price(min_price)
+        .info(info)
+        .ts_event(ts_init)
+        .ts_init(ts_init)
+        .build()
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+
+    registry.insert(
+        order_book.market_id,
+        order_book.symbol.as_str(),
+        LighterProductType::BinaryOptions,
+    );
+
+    Ok(InstrumentAny::BinaryOption(instrument))
+}
+
+fn build_binary_option_description(
+    event: &LighterEvent,
+    outcome_label: Option<&str>,
+) -> Option<Ustr> {
+    let title = event.title.trim();
+    match (title.is_empty(), outcome_label) {
+        (false, Some(label)) => Some(Ustr::from(&format!("{title}: {label}"))),
+        (true, Some(label)) => Some(Ustr::from(label)),
+        (false, None) => Some(Ustr::from(title)),
+        (true, None) => {
+            let desc = event.description.trim();
+            (!desc.is_empty()).then(|| Ustr::from(desc))
+        }
+    }
+}
+
+fn build_binary_option_info(
+    event_ctx: &BinaryOptionEventContext<'_>,
+    order_book: &LighterOrderBook,
+    validated: &ValidatedBinaryOptionBook,
+    outcome: &BinaryOptionOutcomeMetadata<'_>,
+) -> Params {
+    let event = event_ctx.event;
+    let mut entries = Vec::with_capacity(32);
+    entries.push((
+        MARKET_ID_INFO_KEY.to_owned(),
+        serde_json::Value::from(order_book.market_id),
+    ));
+    entries.push((
+        "event_id".to_owned(),
+        serde_json::Value::from(event.event_id),
+    ));
+    entries.push((
+        "event_title".to_owned(),
+        serde_json::Value::from(event.title.clone()),
+    ));
+    entries.push((
+        "event_description".to_owned(),
+        serde_json::Value::from(event.description.clone()),
+    ));
+    entries.push(("tag".to_owned(), serde_json::Value::from(event.tag.clone())));
+    entries.push((
+        "event_kind".to_owned(),
+        serde_json::Value::from(event_ctx.event_kind),
+    ));
+    entries.push((
+        "recurrence_period_seconds".to_owned(),
+        serde_json::Value::from(event.recurrence_period_seconds),
+    ));
+    entries.push((
+        "creator_account_index".to_owned(),
+        serde_json::Value::from(event.creator_account_index),
+    ));
+    entries.push((
+        "event_start_at".to_owned(),
+        serde_json::Value::from(event.start_at),
+    ));
+    entries.push((
+        "event_end_at".to_owned(),
+        serde_json::Value::from(event.end_at),
+    ));
+    entries.push((
+        "start_timestamp".to_owned(),
+        serde_json::Value::from(validated.start_ms),
+    ));
+    entries.push((
+        "end_timestamp".to_owned(),
+        serde_json::Value::from(validated.end_ms),
+    ));
+    entries.push((
+        "settlement_type".to_owned(),
+        serde_json::Value::from(validated.settlement_type),
+    ));
+    entries.push((
+        "settlement_cap".to_owned(),
+        serde_json::Value::from(validated.settlement_cap),
+    ));
+    entries.push((
+        "full_payout".to_owned(),
+        serde_json::Value::from(validated.full_payout.to_string()),
+    ));
+    entries.push((
+        "default_price_ticks".to_owned(),
+        serde_json::Value::from(validated.default_price_ticks),
+    ));
+    entries.push((
+        "default_price".to_owned(),
+        serde_json::Value::from(validated.default_price.to_string()),
+    ));
+    entries.push((
+        "status".to_owned(),
+        serde_json::Value::from(order_book.status.as_ref()),
+    ));
+    entries.push((
+        "taker_fee".to_owned(),
+        serde_json::Value::from(order_book.taker_fee.to_string()),
+    ));
+    entries.push((
+        "maker_fee".to_owned(),
+        serde_json::Value::from(order_book.maker_fee.to_string()),
+    ));
+
+    let mut push_opt = |key: &str, value: Option<serde_json::Value>| {
+        if let Some(value) = value {
+            entries.push((key.to_owned(), value));
+        }
+    };
+
+    push_opt(
+        "operator_account_index",
+        order_book
+            .operator_account_index
+            .map(serde_json::Value::from),
+    );
+    push_opt(
+        "fee_collector_account_index",
+        order_book
+            .fee_collector_account_index
+            .map(serde_json::Value::from),
+    );
+    push_opt(
+        "market_deployer",
+        order_book
+            .market_deployer
+            .as_deref()
+            .map(serde_json::Value::from),
+    );
+    push_opt(
+        "is_frozen",
+        order_book.is_frozen.map(serde_json::Value::from),
+    );
+    push_opt(
+        "is_taker_fee_enabled",
+        order_book.is_taker_fee_enabled.map(serde_json::Value::from),
+    );
+    push_opt(
+        "is_maker_fee_enabled",
+        order_book.is_maker_fee_enabled.map(serde_json::Value::from),
+    );
+    push_opt(
+        "open_interest_limit",
+        order_book
+            .open_interest_limit
+            .map(|limit| serde_json::Value::from(limit.to_string())),
+    );
+    push_opt("outcome_label", outcome.label.map(serde_json::Value::from));
+    push_opt("outcome_metadata", outcome.entry.cloned());
+    push_opt("rules", outcome.rules.or(event_ctx.event_rules).cloned());
+    push_opt("event_rules", event_ctx.event_rules.cloned());
+    push_opt("resolution", event_ctx.resolution.cloned());
+    push_opt(
+        "event_metadata",
+        (!event.metadata.is_null()).then(|| event.metadata.clone()),
+    );
+
+    Params::new(entries.into_iter().collect())
 }
 
 fn spot_symbol_currencies(symbol: &str) -> anyhow::Result<(Currency, Currency)> {
@@ -1875,5 +2502,284 @@ mod tests {
         let tick = parse_trade_tick(&trade, &instrument, UnixNanos::from(1)).unwrap();
 
         assert_eq!(tick, expected);
+    }
+
+    const HTTP_BINARY_OPTION_EVENTS: &str =
+        include_str!("../../test_data/http_binary_option_events.json");
+
+    fn parse_fixture_events() -> Vec<LighterEvent> {
+        let payload: crate::http::models::LighterEvents =
+            serde_json::from_str(HTTP_BINARY_OPTION_EVENTS).unwrap();
+        payload.events
+    }
+
+    #[rstest]
+    fn test_parse_binary_option_events_maps_two_and_three_decimals_and_trading_window() {
+        let registry = MarketRegistry::new();
+        let events = parse_fixture_events();
+
+        let parsed = parse_binary_option_events_instruments_with_status(
+            &registry,
+            &events,
+            None,
+            UnixNanos::from(99),
+        )
+        .unwrap();
+
+        assert_eq!(parsed.len(), 3);
+
+        let (InstrumentAny::BinaryOption(book_a), status_a) = &parsed[0] else {
+            panic!("expected BinaryOption for book A");
+        };
+
+        assert_eq!(book_a.id, InstrumentId::from("EXAMPLE-A-4331-BO.LIGHTER"));
+        assert_eq!(book_a.raw_symbol, Symbol::new("EXAMPLE-A"));
+        assert_eq!(book_a.asset_class, AssetClass::Alternative);
+        assert_eq!(book_a.currency, Currency::USDC());
+        assert_eq!(book_a.event_id, Some(Ustr::from("92")));
+        assert_eq!(book_a.outcome, Some(Ustr::from("YES")));
+        assert_eq!(book_a.description, Some(Ustr::from("Two outcomes: A")));
+        assert_eq!(book_a.price_precision, 3);
+        assert_eq!(book_a.size_precision, 3);
+        assert_eq!(book_a.price_increment, Price::from("0.001"));
+        assert_eq!(book_a.size_increment, Quantity::from("0.001"));
+        assert_eq!(book_a.min_price, Some(Price::from("0.001")));
+        assert_eq!(book_a.max_price, Some(Price::from("0.999")));
+        assert_eq!(book_a.min_quantity, Some(Quantity::from("0.001")));
+        assert_eq!(
+            book_a.min_notional,
+            Some(Money::from_decimal(Decimal::ONE, Currency::USDC()).unwrap())
+        );
+        assert_eq!(
+            book_a.max_notional,
+            Some(Money::from_decimal(Decimal::from(100), Currency::USDC()).unwrap())
+        );
+        assert_eq!(
+            book_a.activation_ns,
+            UnixNanos::from(1_797_468_254_121_000_000_u64)
+        );
+        assert_eq!(
+            book_a.expiration_ns,
+            UnixNanos::from(1_797_503_400_000_000_000_u64)
+        );
+        assert_eq!(*status_a, LighterMarketStatus::Settled);
+        let info_a = book_a.info.as_ref().unwrap();
+        assert_eq!(info_a.get_i64(MARKET_ID_INFO_KEY), Some(4331));
+        assert_eq!(info_a.get_i64("event_id"), Some(92));
+        assert_eq!(info_a.get_str("outcome_label"), Some("A"));
+        assert_eq!(info_a.get_str("settlement_type"), Some("discrete"));
+        assert_eq!(info_a.get_str("full_payout"), Some("1.000"));
+        assert_eq!(info_a.get_str("default_price"), Some("0.500"));
+        assert_eq!(info_a.get_i64("operator_account_index"), Some(17));
+        assert_eq!(info_a.get_i64("creator_account_index"), Some(11));
+
+        // Recurrent 2-decimal Up/Down book uses trading window (start_timestamp),
+        // not observation window (start_at).
+        let (InstrumentAny::BinaryOption(updown), _) = &parsed[2] else {
+            panic!("expected BinaryOption for Up/Down book");
+        };
+
+        assert_eq!(
+            updown.id,
+            InstrumentId::from("ETH-UPDOWN-15M-1797489900-17815-BO.LIGHTER")
+        );
+        assert_eq!(updown.raw_symbol, Symbol::new("ETH-UPDOWN-15M-1797489900"));
+        assert_eq!(updown.price_precision, 2);
+        assert_eq!(updown.size_precision, 4);
+        assert_eq!(updown.price_increment, Price::from("0.01"));
+        assert_eq!(updown.size_increment, Quantity::from("0.0001"));
+        assert_eq!(updown.min_price, Some(Price::from("0.01")));
+        assert_eq!(updown.max_price, Some(Price::from("0.99")));
+        assert_eq!(
+            updown.activation_ns,
+            UnixNanos::from(1_797_482_700_000_000_000_u64)
+        );
+        assert_eq!(
+            updown.expiration_ns,
+            UnixNanos::from(1_797_490_800_000_000_000_u64)
+        );
+        assert_eq!(registry.market_index(&updown.id), Some(17815));
+        assert_eq!(registry.instrument_id(17815), Some(updown.id));
+    }
+
+    #[rstest]
+    fn test_parse_binary_option_events_filters_operator_separately_from_creator() {
+        let registry = MarketRegistry::new();
+        let mut events = parse_fixture_events();
+        events[0].order_books[0].order_book.market_deployer = Some("verdict".to_string());
+        events[0].order_books[1].order_book.market_deployer = Some("other".to_string());
+        let filter = LighterBinaryOptionsConfig::builder()
+            .creator_account_index(11)
+            .operator_account_index(17)
+            .active(None)
+            .build();
+
+        let instruments = parse_binary_option_events_instruments(
+            &registry,
+            &events,
+            Some(&filter),
+            UnixNanos::from(1),
+        )
+        .unwrap();
+
+        assert_eq!(instruments.len(), 1);
+        assert_eq!(
+            instruments[0].id(),
+            InstrumentId::from("EXAMPLE-A-4331-BO.LIGHTER")
+        );
+        assert_eq!(registry.instrument_id(4331), Some(instruments[0].id()));
+        assert_eq!(registry.instrument_id(4332), None);
+        assert_eq!(registry.instrument_id(17815), None);
+
+        // Verify market_deployer filters books separately from event creator.
+        let deployer_registry = MarketRegistry::new();
+        let deployer_filter = LighterBinaryOptionsConfig::builder()
+            .creator_account_index(11)
+            .market_deployer("verdict".to_string())
+            .active(None)
+            .build();
+        let deployer_instruments = parse_binary_option_events_instruments(
+            &deployer_registry,
+            &events,
+            Some(&deployer_filter),
+            UnixNanos::from(1),
+        )
+        .unwrap();
+
+        assert_eq!(deployer_instruments.len(), 1);
+        assert_eq!(
+            deployer_instruments[0].id(),
+            InstrumentId::from("EXAMPLE-A-4331-BO.LIGHTER")
+        );
+        assert_eq!(deployer_registry.instrument_id(4332), None);
+    }
+
+    #[rstest]
+    fn test_parse_binary_option_events_joins_independent_book_rules_and_nonstandard_defaults() {
+        let registry = MarketRegistry::new();
+        let mut events = parse_fixture_events();
+        let event = &mut events[0];
+        event.metadata = serde_json::json!({
+            "outcomes": [
+                {
+                    "market_id": 4331,
+                    "label": "Cavaliers -1.5",
+                    "rules": {"summary": "Cavaliers win by 2+"}
+                },
+                {
+                    "market_id": "4332",
+                    "label": "Over 227.5",
+                    "rules": {"summary": "Combined score 228+"}
+                }
+            ],
+            "rules": {"summary": "Event-level summary"}
+        });
+        event.order_books[0].order_book.settlement_type = Some(1); // continuous
+        event.order_books[0].order_book.default_price = Some(487); // 0.487 USDC (3dp)
+        event.order_books[1].order_book.start_timestamp = Some(0); // open from listing
+        event.order_books[1].order_book.default_price = Some(160); // 0.160 USDC (3dp)
+        events[1].order_books[0].order_book.default_price = Some(16); // 0.16 USDC (2dp)
+
+        let instruments =
+            parse_binary_option_events_instruments(&registry, &events, None, UnixNanos::from(1))
+                .unwrap();
+
+        assert_eq!(instruments.len(), 3);
+
+        let InstrumentAny::BinaryOption(spread) = &instruments[0] else {
+            panic!("expected BinaryOption");
+        };
+
+        let spread_info = spread.info.as_ref().unwrap();
+        assert_eq!(
+            spread.description,
+            Some(Ustr::from("Two outcomes: Cavaliers -1.5"))
+        );
+        assert_eq!(spread_info.get_str("settlement_type"), Some("continuous"));
+        assert_eq!(spread_info.get_str("default_price"), Some("0.487"));
+        assert_eq!(spread_info.get_i64("default_price_ticks"), Some(487));
+        assert_eq!(
+            spread_info.get("rules"),
+            Some(&serde_json::json!({"summary": "Cavaliers win by 2+"}))
+        );
+
+        let InstrumentAny::BinaryOption(total) = &instruments[1] else {
+            panic!("expected BinaryOption");
+        };
+
+        let total_info = total.info.as_ref().unwrap();
+        assert_eq!(
+            total.description,
+            Some(Ustr::from("Two outcomes: Over 227.5"))
+        );
+        assert_eq!(total.activation_ns, UnixNanos::from(0));
+        assert_eq!(total_info.get_str("default_price"), Some("0.160"));
+        assert_eq!(
+            total_info.get("rules"),
+            Some(&serde_json::json!({"summary": "Combined score 228+"}))
+        );
+
+        let InstrumentAny::BinaryOption(two_dp) = &instruments[2] else {
+            panic!("expected BinaryOption");
+        };
+
+        let two_dp_info = two_dp.info.as_ref().unwrap();
+        assert_eq!(two_dp.price_precision, 2);
+        assert_eq!(two_dp_info.get_str("default_price"), Some("0.16"));
+        assert_eq!(two_dp_info.get_i64("default_price_ticks"), Some(16));
+    }
+
+    #[rstest]
+    #[case::cap_above_one_usdc((Some(2000), Some(0), Some(500)), 3, (3, 3), (3, 3), Some(1_000), (1, 100))]
+    #[case::cap_below_one_usdc((Some(100), Some(0), Some(50)), 3, (3, 3), (3, 3), Some(1_000), (1, 100))]
+    #[case::missing_cap((None, Some(0), Some(500)), 3, (3, 3), (3, 3), Some(1_000), (1, 100))]
+    #[case::unsupported_settlement_type((Some(1000), Some(2), Some(500)), 3, (3, 3), (3, 3), Some(1_000), (1, 100))]
+    #[case::default_above_cap((Some(1000), Some(0), Some(1001)), 3, (3, 3), (3, 3), Some(1_000), (1, 100))]
+    #[case::non_usdc_asset((Some(1000), Some(0), Some(500)), 4, (3, 3), (3, 3), Some(1_000), (1, 100))]
+    #[case::mismatched_price_decimals((Some(1000), Some(0), Some(500)), 3, (3, 2), (3, 3), Some(1_000), (1, 100))]
+    #[case::price_decimals_overflow_scale((Some(1000), Some(0), Some(500)), 3, (29, 29), (3, 3), Some(1_000), (1, 100))]
+    #[case::size_decimals_overflow_scale((Some(1000), Some(0), Some(500)), 3, (3, 3), (29, 29), Some(1_000), (1, 100))]
+    #[case::inverted_trading_window((Some(1000), Some(0), Some(500)), 3, (3, 3), (3, 3), Some(1_797_503_400_000), (1, 100))]
+    #[case::negative_min_notional((Some(1000), Some(0), Some(500)), 3, (3, 3), (3, 3), Some(1_000), (-1, 100))]
+    #[case::negative_max_notional((Some(1000), Some(0), Some(500)), 3, (3, 3), (3, 3), Some(1_000), (1, -10))]
+    #[case::inverted_notional_bounds((Some(1000), Some(0), Some(500)), 3, (3, 3), (3, 3), Some(1_000), (200, 100))]
+    fn test_parse_binary_option_events_rejects_ineligible_books_without_registry_pollution(
+        #[case] settlement: (Option<i32>, Option<i32>, Option<i32>),
+        #[case] quote_asset_id: i16,
+        #[case] price_dp: (u8, u8),
+        #[case] size_dp: (u8, u8),
+        #[case] start_timestamp: Option<i64>,
+        #[case] notional_bounds: (i64, i64),
+    ) {
+        let registry = MarketRegistry::new();
+        let mut events = parse_fixture_events();
+        events[0].order_books[0].price_decimals = price_dp.0;
+        events[0].order_books[0].size_decimals = size_dp.0;
+        let bad = &mut events[0].order_books[0].order_book;
+        bad.settlement_cap = settlement.0;
+        bad.settlement_type = settlement.1;
+        bad.default_price = settlement.2;
+        bad.quote_asset_id = quote_asset_id;
+        bad.supported_price_decimals = price_dp.1;
+        bad.supported_size_decimals = size_dp.1;
+        bad.start_timestamp = start_timestamp;
+        bad.min_quote_amount = Decimal::from(notional_bounds.0);
+        bad.order_quote_limit = Decimal::from(notional_bounds.1);
+
+        let instruments = parse_binary_option_events_instruments(
+            &registry,
+            &events[..1],
+            None,
+            UnixNanos::from(1),
+        )
+        .unwrap();
+
+        assert_eq!(instruments.len(), 1);
+        assert_eq!(
+            instruments[0].id(),
+            InstrumentId::from("EXAMPLE-B-4332-BO.LIGHTER")
+        );
+        assert_eq!(registry.instrument_id(4331), None);
+        assert_eq!(registry.instrument_id(4332), Some(instruments[0].id()));
     }
 }

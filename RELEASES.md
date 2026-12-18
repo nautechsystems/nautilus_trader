@@ -9,6 +9,7 @@ Released on TBD (UTC).
 - Added `SplitAlgorithm` for immediate quantity-capped market and limit order splitting
 - Added a Deribit delta-neutral example for linear BTC options and the USDC perpetual
 - Added Lighter Core binary options REST event queries and typed REST and WebSocket wire models
+- Added opt-in Lighter Core binary options event discovery and `BinaryOption` instrument mapping
 - Added Polymarket `--v2-pusd-max` for maximum V2 pUSD approvals from an EOA
 
 ### Breaking Changes
