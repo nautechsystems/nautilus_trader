@@ -6543,21 +6543,29 @@ fn corrected_fill_report_totals<'a>(
         return Some((quantity, commission));
     }
 
-    // Match each historical price against the quantity and fee in effect at that time
+    // A netting flip records both fragments at the original price before any restatement
+    let mut restatements = fills
+        .skip_while(|fill| fill.last_px == source.last_px)
+        .peekable();
     let mut totals = (quantity, commission);
-    let mut applied = fills.peekable();
-    let mut price_matches = fill_matches_report_terms(original, report);
+    let mut order_fill = original;
+    let mut position_fill = source;
     let mut last_void = None;
     let mut matched = None;
 
+    // Match each historical price against the quantity and fee in effect at that time
     for event in events {
         match event {
             OrderEventAny::Filled(fill) if fill.trade_id == source.trade_id => {
-                // An order can accept a new price that the position rejected
-                price_matches = applied
-                    .next_if(|record| record.event_id == fill.event_id)
-                    .is_some_and(|record| fill_matches_report_terms(record, report))
-                    && fill_matches_report_terms(fill, report);
+                // A rejected restatement leaves the position at its prior price. The order can
+                // return to that price without the position recording another event.
+                order_fill = fill;
+
+                if let Some(applied) =
+                    restatements.next_if(|record| record.event_id == fill.event_id)
+                {
+                    position_fill = applied;
+                }
             }
             OrderEventAny::FillVoided(void) if void.trade_id == source.trade_id => {
                 let removed = (
@@ -6580,7 +6588,10 @@ fn corrected_fill_report_totals<'a>(
             _ => continue,
         }
 
-        if price_matches && totals == reported {
+        if totals == reported
+            && fill_matches_report_terms(order_fill, report)
+            && fill_matches_report_terms(position_fill, report)
+        {
             matched = Some(totals);
         }
     }
@@ -6593,7 +6604,7 @@ fn corrected_fill_report_totals<'a>(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use nautilus_common::{clock::VirtualClock, config::ConfigError, messages::ExecutionEvent};
     use nautilus_core::{DurationNanos, Params, time::get_atomic_clock_static};
     use nautilus_execution::{
@@ -10153,7 +10164,7 @@ mod tests {
     }
 
     #[cfg(feature = "node")]
-    mod node {
+    pub(crate) mod node {
         use nautilus_model::{
             accounts::stubs::margin_account,
             events::{
@@ -10780,7 +10791,11 @@ mod tests {
             );
         }
 
-        fn history_fill_void(fill: &OrderFilled, qty: &str, fee: Option<&str>) -> OrderFillVoided {
+        pub(crate) fn history_fill_void(
+            fill: &OrderFilled,
+            qty: &str,
+            fee: Option<&str>,
+        ) -> OrderFillVoided {
             OrderFillVoidedSpec::builder()
                 .trader_id(fill.trader_id)
                 .strategy_id(fill.strategy_id)
