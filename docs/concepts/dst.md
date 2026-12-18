@@ -760,16 +760,16 @@ The nightly workflow and local pre-flight use the same DST targets:
 
 `check-code-sim` runs pinned stable Clippy with `--features simulation` and `cfg(madsim)` across
 `nautilus-common`, `nautilus-core`, `nautilus-event-store`, `nautilus-network`,
-`nautilus-execution`, and `nautilus-live`. A separate `--no-default-features` leg compiles and lints
-each audited adapter without its default features in the standard-precision core leg.
+`nautilus-execution`, `nautilus-live`, and `nautilus-aperiodic`. A separate `--no-default-features`
+invocation compiles and lints the OKX, CoinAPI, Derive, FinFeed, and Kalshi adapters.
 
-`cargo-test-sim` uses three feature-coherent nextest invocations:
+`cargo-test-sim` runs nextest three times. The two standard-precision runs use the same package groups as Clippy.
 
-| Precision | Packages                                                                                                              | Features                    | Selection                                                                                                            |
-| --------- | --------------------------------------------------------------------------------------------------------------------- | --------------------------- | -------------------------------------------------------------------------------------------------------------------- |
-| Standard  | `nautilus-common`, `nautilus-core`, `nautilus-event-store`, `nautilus-network`, `nautilus-execution`, `nautilus-live` | `simulation`                | All compatible common, event-store, network, and execution tests, plus focused live and core tests.                  |
-| Standard  | Each audited adapter                                                                                                  | `simulation`                | Integration `dst` tests plus all compatible FinFeed library and integration tests, without adapter default features. |
-| High      | `nautilus-common`, `nautilus-execution`                                                                               | `simulation,high-precision` | All tests in both packages.                                                                                          |
+| Precision | Packages                                                                                                                                    | Features                    | Selection                                                                                                        |
+| --------- | ------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------- | ---------------------------------------------------------------------------------------------------------------- |
+| Standard  | `nautilus-common`, `nautilus-core`, `nautilus-event-store`, `nautilus-network`, `nautilus-execution`, `nautilus-live`, `nautilus-aperiodic` | `simulation`                | All compatible tests for common, event store, network, execution, and Aperiodic. Selected live and core tests.   |
+| Standard  | OKX, CoinAPI, Derive, FinFeed, and Kalshi                                                                                                   | `simulation`                | Library and integration tests matching `dst::`, plus all compatible FinFeed and Kalshi tests, with defaults off. |
+| High      | `nautilus-common`, `nautilus-execution`                                                                                                     | `simulation,high-precision` | All tests in both packages.                                                                                      |
 
 Nextest compiles the selected library and test targets, so the gate does not run a separate Cargo
 build. The invocations resolve each feature set once across their package sets. Together they
@@ -803,7 +803,10 @@ extending the static convention hook to event-store production code.
 
 #### Live startup reconciliation
 
-The focused `nautilus-live` regression runs under madsim. It verifies that a pending mass-status request
+The live selection covers `dst` and task tests, targeted report collection, and acceptance of bulk,
+position, and targeted reports.
+
+The startup reconciliation regression runs under madsim. It verifies that a pending mass-status request
 reaches its configured timeout and reports the expected error. It also verifies node cleanup.
 The full timeout and cleanup flow never enters a real Tokio timer.
 
@@ -833,16 +836,20 @@ The focused `nautilus-core` selection pins `wall_clock_now` against virtual time
 
 #### Adapter tests
 
-Each audited adapter runs its compatible integration `dst` tests under `simulation` without the crate's
-default features. These cases exercise transport wire fields and lifecycle behavior.
+Aperiodic runs its simulation-compatible tests alongside the core packages. The separate adapter run
+selects tests matching `dst::` in the library and `integration` targets for OKX, CoinAPI, and Derive
+with default features disabled. This includes Derive's WebSocket handler test for progress when both
+the command and frame queues are ready.
+These cases exercise transport wire fields and lifecycle behavior.
 See the tested scope for [OKX](../integrations/okx.md#deterministic-simulation-testing),
 [CoinAPI](https://github.com/nautechsystems/nautilus_trader/blob/develop/crates/adapters/coinapi/tests/integration/dst.rs), and
 [Derive](../integrations/derive.md#deterministic-simulation-testing).
 WebSocket paths include subscribe bytes and authentication frames.
 
-FinFeed also runs its simulation-compatible library tests and other integration modules, including
-request, polling, and lifecycle tests. Bar tests reset the process-wide atomic clock before each
-simulated runtime starts its tasks, so sequential in-process seed repetitions remain isolated.
+FinFeed and Kalshi run all simulation-compatible library and integration tests with default features
+disabled. FinFeed covers requests, polling, and lifecycle events. Its bar tests reset the process-wide
+atomic clock before each simulated runtime starts its tasks, so sequential in-process seed repetitions
+remain isolated.
 Its [conformance reference](https://github.com/nautechsystems/nautilus_trader/blob/develop/crates/adapters/finfeed/tests/README.md) maps exact HTTP request
 bytes, authentication and attribution headers, and domain output to the tested capabilities.
 

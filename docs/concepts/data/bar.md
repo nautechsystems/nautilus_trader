@@ -31,6 +31,8 @@ the complete bar from becoming visible before it formed. See
 
 ## Example
 
+This one-minute bar uses the interval open for `ts_event` and the close for `ts_init`.
+
 ```rust tab="Rust"
 use nautilus_core::UnixNanos;
 use nautilus_model::{
@@ -45,8 +47,8 @@ let bar = Bar::new(
     Price::from("0.64990"),
     Price::from("0.65005"),
     Quantity::from("1000000"),
-    UnixNanos::from(1_000_000_000),
-    UnixNanos::from(1_000_000_100),
+    UnixNanos::from(60_000_000_000),
+    UnixNanos::from(120_000_000_000),
 );
 ```
 
@@ -63,8 +65,8 @@ bar = Bar(
     low=Price.from_str("0.64990"),
     close=Price.from_str("0.65005"),
     volume=Quantity.from_int(1_000_000),
-    ts_event=1_000_000_000,
-    ts_init=1_000_000_100,
+    ts_event=60_000_000_000,
+    ts_init=120_000_000_000,
 )
 ```
 

@@ -188,7 +188,7 @@ an unacknowledged `SUBMITTED` order also stays unresolved when the policy or its
 | `SUBMITTED`        | *Not found*  | `REJECTED`   | Local rejection after missing reports, subject to submission retention. |
 | `ACCEPTED`         | *Not found*  | `REJECTED`   | Local rejection after missing reports. The venue outcome is unknown.    |
 | `ACCEPTED`         | `CANCELED`   | `CANCELED`   | Venue canceled the order (user action or venue-initiated).              |
-| `ACCEPTED`         | `EXPIRED`    | `EXPIRED`    | Order reached GTD expiration at venue.                                  |
+| `ACCEPTED`         | `EXPIRED`    | `EXPIRED`    | Venue reported expiry, for example at the GTD deadline.                 |
 | `ACCEPTED`         | `REJECTED`   | `REJECTED`   | Venue rejected after initial acceptance (rare but possible).            |
 | `PENDING_UPDATE`   | *Not found*  | *Unresolved* | Modification outcome stays unknown.                                     |
 | `PENDING_CANCEL`   | *Not found*  | *Unresolved* | Cancellation outcome stays unknown.                                     |

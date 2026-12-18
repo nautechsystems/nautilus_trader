@@ -591,18 +591,15 @@ restates the price that trade contributes to `avg_px` without changing quantity,
 
 #### Core engine path
 
-Before applying a fill, the `ExecutionEngine` calls `Order.is_duplicate_fill()`, which compares
-the latest fill for the `trade_id` on:
+Before applying a fill, the `ExecutionEngine` calls `Order.is_duplicate_fill()`. It finds the latest
+fill with the same `trade_id` and `order_side`. If `last_px` and `last_qty` also match, the engine
+logs a warning and skips the fill. Otherwise, `Order.apply()` still checks for a duplicate by trade ID
+and price.
 
-- `trade_id`
-- `order_side`
-- `last_px`
-- `last_qty`
-
-An exact match is skipped with a warning. If the `trade_id` matches but the price differs, the fill is a price
-restatement. The order restates its average price, and the engine restates the open position's average without
-applying quantity. If another field differs, `Order.apply()` rejects the reused ID, and the engine logs and
-drops the fill.
+The position's average changes only if the restated fill contributes to the open position's current
+entry price. The client order ID, trade ID, side, and quantity must match a recorded fill. For inverse
+positions with quantity adjustments, the engine accounts for those adjustments when determining how
+much of the trade still contributes to the entry price.
 
 #### Reconciliation path
 

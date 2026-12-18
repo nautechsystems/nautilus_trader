@@ -81,9 +81,14 @@ The data's granularity must match the order `book_type`. Nautilus **cannot gener
 data** (L2 or L3) from lower-level data such as quotes, trades, or bars.
 
 :::warning[L2 and L3 book data]
-If you specify `L2_MBP` or `L3_MBO` as the venue's `book_type`, quotes and bars will not update the
-book. Ensure you provide order book delta data, otherwise orders may appear as though they are never
-filled.
+For `L2_MBP` or `L3_MBO`, supply order book deltas or `OrderBookDepth` snapshots for each instrument
+with market data, including instruments with only `InstrumentStatus` or `InstrumentClose` events.
+The engine rejects the run unless the current batch contains book data for that instrument or the
+engine has already processed its book data during the run.
+
+Check that the replay window includes usable depth. Book data before the start time can pass validation
+for the current batch, but the engine skips it during replay. Quotes and bars do not update the book,
+so orders can remain unfilled.
 :::
 
 :::warning[L1 ignores order book deltas]

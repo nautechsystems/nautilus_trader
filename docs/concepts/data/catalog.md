@@ -446,8 +446,8 @@ All of these query methods use UNIX nanosecond time bounds and accept a DataFusi
 
 :::warning[Time-zone database mismatch]
 With the current `Cargo.lock`, DataFusion SQL temporal functions resolve named time zones with the
-transitive `chrono-tz` 0.10.4 database (IANA 2025b). Rust core time-zone operations use Jiff 0.2.38
-with its bundled IANA 2026e database. Zone results can differ when zone rules change or historical
+transitive `chrono-tz` 0.10.4 database (IANA 2025b). Rust core time-zone operations use Jiff 0.2.46
+with its bundled IANA 2026f database. Zone results can differ when zone rules change or historical
 data is corrected after 2025b until DataFusion migrates.
 
 Maintain the `chrono` and `chrono-tz` unmaintained advisory exceptions in `.cargo/audit.toml` and

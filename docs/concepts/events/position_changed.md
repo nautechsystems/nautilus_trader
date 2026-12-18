@@ -10,14 +10,14 @@ Handler: `on_position_changed`.
 See [Position event fields](index.md#position-event-fields) for the complete field matrix. In
 addition to the opening snapshot fields, `PositionChanged` exposes:
 
-| Field             | Python type       | Description                                                  |
-| ----------------- | ----------------- | ------------------------------------------------------------ |
-| `peak_quantity`   | `Quantity`        | The largest directional quantity reached by the position.    |
-| `avg_px_close`    | `float` or `None` | The average close price so far, if any quantity has closed.  |
-| `realized_return` | `float`           | The realized return for the position.                        |
-| `realized_pnl`    | `Money` or `None` | The realized PnL, if available.                              |
-| `unrealized_pnl`  | `Money`           | Set to zero by the engine, not a mark-to-market calculation. |
-| `ts_opened`       | `int`             | UNIX timestamp (nanoseconds) when the position opened.       |
+| Field             | Python type         | Description                                                  |
+| ----------------- | ------------------- | ------------------------------------------------------------ |
+| `peak_quantity`   | `Quantity`          | The largest directional quantity reached by the position.    |
+| `avg_px_close`    | `Decimal` or `None` | The average close price so far, if any quantity has closed.  |
+| `realized_return` | `float`             | The realized return for the position.                        |
+| `realized_pnl`    | `Money` or `None`   | The realized PnL, if available.                              |
+| `unrealized_pnl`  | `Money`             | Set to zero by the engine, not a mark-to-market calculation. |
+| `ts_opened`       | `int`               | UNIX timestamp (nanoseconds) when the position opened.       |
 
 ## Example
 

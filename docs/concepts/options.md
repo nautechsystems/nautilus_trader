@@ -12,9 +12,9 @@ The platform defines several option instrument types:
 | -------------------- | ---------------------------------------------------------------------------- |
 | `OptionContract`     | Exchange-traded option on an underlying with strike and expiry.              |
 | `OptionSpread`       | Exchange-defined multi-leg option strategy as one line.                      |
-| `CryptoOption`       | Crypto option with crypto quote/settlement, with inverse or quanto style.    |
+| `CryptoOption`       | Linear, inverse, or quanto option on a crypto underlying.                    |
 | `CryptoOptionSpread` | Crypto option spread with inverse, settlement currency, and fractional size. |
-| `BinaryOption`       | Fixed-payout option that settles to 0 or 1.                                  |
+| `BinaryOption`       | Binary outcome contract with venue-defined settlement rules.                 |
 
 Greeks-relevant metadata varies by instrument type:
 

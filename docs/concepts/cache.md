@@ -37,12 +37,12 @@ For the full step-by-step trace, see
 
 ### Basic example
 
-Within a strategy, access the shared `Cache` through `self.cache`:
+Within a strategy, access the shared `Cache` through `self.cache`. Index 0 holds the latest cached bar.
+During [warmup replay](actors.md#live-bars-during-bar-requests), the cache can already contain newer
+bars. Use the `bar` argument for the event that triggered `on_bar`.
 
 ```python
 def on_bar(self, bar: Bar) -> None:
-
-    # Read recent bars; index 0 is the same bar after a successful cache write
     last_bar = self.cache.bar(self.bar_type, index=0)
     previous_bar = self.cache.bar(self.bar_type, index=1)
     third_last_bar = self.cache.bar(self.bar_type, index=2)
@@ -536,16 +536,17 @@ bar_types = self.cache.bar_types(
 #### Simple example
 
 ```python
-from nautilus_trader.model import Bar, BarType
+from nautilus_trader.model import Bar, BarType, InstrumentId
 from nautilus_trader.trading import Strategy
 
 
 class MarketDataStrategy(Strategy):
     def on_start(self) -> None:
-
-        # Subscribe to 1-minute bars
+        self.instrument_id = InstrumentId.from_str("ETHUSDT-PERP.BINANCE")
         self.bar_type = BarType.from_str(f"{self.instrument_id}-1-MINUTE-LAST-EXTERNAL")
         self.subscribe_bars(self.bar_type)
+        self.subscribe_quotes(self.instrument_id)
+        self.subscribe_trades(self.instrument_id)
 
     def on_bar(self, bar: Bar) -> None:
         bars = (self.cache.bars(self.bar_type) or [])[:3]
