@@ -19,7 +19,6 @@ import signal
 import socket
 import subprocess
 from collections.abc import Sequence
-from typing import Any
 
 from nautilus_trader.adapters import interactive_brokers
 from nautilus_trader.common import Environment
@@ -235,10 +234,6 @@ def default_aapl_instrument_id() -> str:
     return "AAPL.XNAS"
 
 
-def default_aapl_raw_instrument_id() -> str:
-    return "AAPL=STK.SMART"
-
-
 def default_spx_index_instrument_id() -> str:
     return "^SPX.CBOE"
 
@@ -329,64 +324,6 @@ def default_stock_contracts() -> list[dict[str, object]]:
     ]
 
 
-def futures_contract(
-    *,
-    symbol: str = "ES",
-    exchange: str = "CME",
-    local_symbol: str | None = None,
-    expiry: str | None = None,
-) -> dict[str, object]:
-    """
-    Futures contract.
-    """
-    ib = interactive_brokers
-    default_local_symbol, _, default_expiry = default_es_future()
-
-    return {
-        "secType": ib.IbSecurityType.FUTURE.as_str(),
-        "symbol": symbol,
-        "exchange": exchange,
-        "localSymbol": local_symbol or default_local_symbol,
-        "lastTradeDateOrContractMonth": expiry or default_expiry,
-        "currency": "USD",
-    }
-
-
-def option_contract(
-    *,
-    symbol: str = "ES",
-    exchange: str = "CME",
-    local_symbol: str | None = None,
-    expiry: str | None = None,
-    right: Any | None = None,
-    strike: float | None = None,
-) -> dict[str, object]:
-    """
-    Option contract.
-    """
-    ib = interactive_brokers
-    if right is None:
-        right = ib.IbOptionRight.PUT
-    right_value = right.as_str() if isinstance(right, ib.IbOptionRight) else str(right)
-    default_local_symbol = default_es_put_option_local_symbol(strike or 6800.0)
-    _, _, default_expiry = default_es_future()
-
-    contract: dict[str, object] = {
-        "secType": ib.IbSecurityType.FUTURES_OPTION.as_str(),
-        "symbol": symbol,
-        "exchange": exchange,
-        "localSymbol": local_symbol or default_local_symbol,
-        "lastTradeDateOrContractMonth": expiry or default_expiry,
-        "right": right_value,
-        "currency": "USD",
-    }
-
-    if strike is not None:
-        contract["strike"] = strike
-
-    return contract
-
-
 def ib_order_tags(**values: object) -> str:
     """
     Ib order tags.
@@ -443,8 +380,8 @@ def docker_instrument_provider_config() -> (
         load_ids=[
             "EUR/USD.IDEALPRO",
             "BTC/USD.PAXOS",
-            "SPY.ARCA",
-            "V.NYSE",
+            "SPY.ARCX",
+            "V.XNYS",
             os.getenv("IB_V2_DOCKER_YM_INSTRUMENT_ID", default_ym_future_instrument_id()),
             os.getenv("IB_V2_DOCKER_CL_INSTRUMENT_ID", cl_instrument_id),
             os.getenv("IB_V2_DOCKER_ES_INSTRUMENT_ID", default_es_future_instrument_id()),

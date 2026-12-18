@@ -105,7 +105,7 @@ impl OrderTrackerState {
         }
     }
 
-    fn incarnation_member(&self, perm_id: i64) -> Option<&BrokerIncarnation> {
+    pub(super) fn incarnation_member(&self, perm_id: i64) -> Option<&BrokerIncarnation> {
         let parent = self.incarnation_parents.get(&perm_id)?;
         self.groups
             .get(parent)
@@ -162,7 +162,7 @@ impl OrderTrackerState {
                     parent.perm_id,
                     BrokerIncarnation {
                         route: Some((self.client_id, primary_order_id)),
-                        terminal: self.terminal_orders.contains_key(&primary_order_id),
+                        terminal: self.is_terminal_order(primary_order_id),
                         seen: false,
                         route_conflict: false,
                         filled_resolved: 0.0,
@@ -203,7 +203,7 @@ impl OrderTrackerState {
                         | OrderStatusKind::Cancelled
                         | OrderStatusKind::ApiCancelled
                 );
-            let route = (data.order.client_id, data.order_id);
+            let route = (data.order.client_id, data.order.order_id);
             member.route_conflict |= member.seen && member.route != Some(route);
             member.route = Some(route);
             member.terminal |= terminal;
@@ -227,7 +227,7 @@ impl OrderTrackerState {
         }
 
         if new_member {
-            tracing::warn!(
+            log::warn!(
                 "IB order {parent_id} has multiple permanent IDs: {} and {perm_id}; retaining separate broker orders",
                 parent.perm_id
             );
@@ -242,7 +242,7 @@ impl OrderTrackerState {
     ) -> anyhow::Result<Option<TrackedOrder>> {
         let correlation = self.correlate(
             data.order.client_id,
-            data.order_id,
+            data.order.order_id,
             data.order.perm_id,
             &data.order.order_ref,
         )?;
@@ -378,6 +378,43 @@ impl OrderTrackerState {
         (routes, unresolved)
     }
 
+    pub(super) fn order_notice_route_ambiguous(&self, order_id: i32) -> bool {
+        let route = Some((self.client_id, order_id));
+        let tracked_perm_id = self.active_orders.get(&order_id).map(|order| order.perm_id);
+
+        // A raw notice can follow the terminal status of another member on the same route
+        self.groups.values().any(|group| {
+            group.members.iter().any(|(perm_id, member)| {
+                member.route == route
+                    && (member.route_conflict || tracked_perm_id != Some(*perm_id))
+            })
+        })
+    }
+
+    /// Returns whether another working order at this raw route already shows the requested terms,
+    /// so an echo without a permanent ID cannot name the order it reports.
+    pub(super) fn sibling_shows_modify(
+        &self,
+        order_id: i32,
+        pending: &PendingModifyValues,
+        size_increment: Quantity,
+    ) -> bool {
+        let route = Some((self.client_id, order_id));
+        let tracked_perm_id = self.active_orders.get(&order_id).map(|order| order.perm_id);
+
+        self.groups.values().any(|group| {
+            group.members.iter().any(|(perm_id, member)| {
+                member.route == route
+                    && tracked_perm_id != Some(*perm_id)
+                    && !member.terminal
+                    && member
+                        .data
+                        .as_ref()
+                        .is_some_and(|data| pending.matches(&data.order, size_increment))
+            })
+        })
+    }
+
     pub(super) fn archive_finished_groups(&mut self) {
         let closed: Vec<_> = self
             .groups
@@ -396,6 +433,19 @@ impl OrderTrackerState {
                 for perm_id in group.members.keys() {
                     if let Ok(child) = duplicate_client_order_id(group.account_id, *perm_id) {
                         self.auxiliary_orders.remove(&child);
+                        // A child pending terminal recovery keeps its route until publication
+                        // evicts it
+                        if self
+                            .order_id_map
+                            .get(&child)
+                            .and_then(|order_id| self.active_orders.get(order_id))
+                            .is_some_and(|order| {
+                                order.client_order_id == child && order.terminal_pending.is_some()
+                            })
+                        {
+                            continue;
+                        }
+
                         if let Some(order_id) = self.order_id_map.remove(&child) {
                             if self
                                 .active_orders
@@ -425,36 +475,32 @@ impl OrderTrackerState {
     }
 }
 
-impl InteractiveBrokersExecutionClient {
+impl ExecutionSession {
     #[allow(clippy::too_many_arguments)] // Group cancel preserves command correlation and routing context.
     pub(super) async fn cancel_incarnation_group(
+        &self,
         parent_id: ClientOrderId,
         client: &Arc<Client>,
-        orders: &OrderTracker,
-        provider: &Arc<InteractiveBrokersInstrumentProvider>,
-        exec_sender: &EventSender<ExecutionEvent>,
         ts_init: UnixNanos,
-        account_id: AccountId,
-        ib_account: Ustr,
         request_timeout_secs: u64,
+        fetch_all_open_orders: bool,
         order_side: Option<OrderSide>,
         parent_pending_cancel: bool,
         causation_id: Option<UUID4>,
     ) -> Result<(), CommandFailure> {
-        let prepared = Self::prepare_incarnation_cancels(
-            parent_id,
-            client,
-            orders,
-            provider,
-            exec_sender,
-            ts_init,
-            account_id,
-            ib_account,
-            request_timeout_secs,
-            order_side,
-        )
-        .await
-        .map_err(|e| CommandFailure::not_sent(format!("Failed to resolve cancel routes: {e:#}")))?;
+        let prepared = self
+            .prepare_incarnation_cancels(
+                parent_id,
+                client,
+                ts_init,
+                request_timeout_secs,
+                fetch_all_open_orders,
+                order_side,
+            )
+            .await
+            .map_err(|e| {
+                CommandFailure::not_sent(format!("Failed to resolve cancel routes: {e:#}"))
+            })?;
 
         let Some((routes, parent)) = prepared else {
             return Ok(());
@@ -464,9 +510,12 @@ impl InteractiveBrokersExecutionClient {
         let mut sent = false;
 
         for (client_order_id, perm_id, order_id) in routes {
+            if let Ok(mut state) = self.orders.lock() {
+                state.open_request(order_id, OrderRequest::Cancel);
+            }
             let send = tokio::time::timeout(
                 Duration::from_secs(request_timeout_secs),
-                client.cancel_order(order_id, ""),
+                client.cancel_order(order_id),
             )
             .await;
 
@@ -483,7 +532,7 @@ impl InteractiveBrokersExecutionClient {
                         parent.strategy_id,
                         parent.instrument_id,
                         client_order_id,
-                        Some(account_id),
+                        Some(self.account_id),
                         UUID4::new(),
                         ts_init,
                         ts_init,
@@ -492,17 +541,27 @@ impl InteractiveBrokersExecutionClient {
                         causation_id,
                     );
 
-                    if let Err(e) =
-                        exec_sender.send(ExecutionEvent::Order(OrderEventAny::PendingCancel(event)))
+                    if let Err(e) = self
+                        .exec_sender
+                        .send(ExecutionEvent::Order(OrderEventAny::PendingCancel(event)))
                     {
-                        tracing::error!(
+                        log::error!(
                             "IB cancel was sent but pending state could not be delivered: {e}"
                         );
                     }
                 }
                 Ok(Err(e)) => {
-                    let failure = Self::classify_order_submit_error(&e);
-                    tracing::warn!("IB cancel failed for permanent ID {perm_id}: {failure:?}");
+                    let failure =
+                        InteractiveBrokersExecutionClient::classify_order_submit_error(&e);
+                    log::warn!("IB cancel failed for permanent ID {perm_id}: {failure:?}");
+
+                    if matches!(
+                        failure,
+                        CommandFailure::NotSent(_) | CommandFailure::VenueRejected(_)
+                    ) && let Ok(mut state) = self.orders.lock()
+                    {
+                        state.close_unsent_request(order_id, OrderRequest::Cancel);
+                    }
                     failures.push(failure);
                 }
                 Err(e) => {
@@ -513,7 +572,7 @@ impl InteractiveBrokersExecutionClient {
             }
         }
 
-        orders
+        self.orders
             .lock()
             .map_err(|e| {
                 CommandFailure::ambiguous(format!(
@@ -545,83 +604,67 @@ impl InteractiveBrokersExecutionClient {
         Ok(())
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "Route preparation uses the existing broker session and order ownership context"
-    )]
     async fn prepare_incarnation_cancels(
+        &self,
         parent_id: ClientOrderId,
         client: &Arc<Client>,
-        orders: &OrderTracker,
-        provider: &Arc<InteractiveBrokersInstrumentProvider>,
-        exec_sender: &EventSender<ExecutionEvent>,
         ts_init: UnixNanos,
-        account_id: AccountId,
-        ib_account: Ustr,
         request_timeout_secs: u64,
+        fetch_all_open_orders: bool,
         order_side: Option<OrderSide>,
     ) -> anyhow::Result<Option<(Vec<(ClientOrderId, i64, i32)>, TrackedOrder)>> {
-        {
-            let mut state = orders.lock()?;
+        ensure_order_listing_link(client)?;
+
+        let parent = {
+            let mut state = self.orders.lock()?;
             if let Some(group) = state.groups.get_mut(&parent_id) {
                 for member in group.members.values_mut() {
                     member.seen = false;
                     member.route_conflict = false;
                 }
+                group.parent.clone()
             } else {
                 return Ok(None);
             }
-        }
+        };
 
-        let refresh = Self::refresh_incarnation_cancel_routes(
+        let timeout_dur = Duration::from_secs(request_timeout_secs);
+        let refresh = self.refresh_incarnation_cancel_routes(
             parent_id,
             client,
-            orders,
-            provider,
-            exec_sender,
             ts_init,
-            account_id,
-            ib_account,
+            fetch_all_open_orders,
+            timeout_dur,
         );
-        let unresolved_fills =
-            tokio::time::timeout(Duration::from_secs(request_timeout_secs), refresh)
-                .await
-                .context("timed out refreshing IB order incarnations")??;
+        let unresolved_fills = tokio::time::timeout(timeout_dur, refresh)
+            .await
+            .context("timed out refreshing IB order incarnations")??;
 
-        let (routes, unresolved, parent) = {
-            let state = orders.lock()?;
-            let (routes, unresolved) = state.group_cancel_routes(parent_id, order_side);
-            let parent = state
-                .groups
-                .get(&parent_id)
-                .expect("group exists")
-                .parent
-                .clone();
-            (routes, unresolved, parent)
-        };
+        // Terminal statuses during the refresh can archive the group, which leaves no routes
+        let (routes, unresolved) = self
+            .orders
+            .lock()?
+            .group_cancel_routes(parent_id, order_side);
 
         for perm_id in unresolved_fills {
             let target = IbOrderSelector::PermId(perm_id);
 
-            if orders.lock()?.hold_fill(target, None) {
-                Self::resolve_held_fills(
+            if self.orders.lock()?.hold_fill(target, None) {
+                self.resolve_held_fills(
                     client,
                     target,
-                    parent.instrument_id,
-                    Some(duplicate_client_order_id(account_id, perm_id)?),
-                    Duration::from_secs(request_timeout_secs),
-                    orders,
-                    provider,
-                    exec_sender,
-                    account_id,
-                    ib_account,
+                    Some(parent.instrument_id),
+                    Some(duplicate_client_order_id(self.account_id, perm_id)?.into()),
+                    timeout_dur,
+                    timeout_dur,
+                    fetch_all_open_orders,
                 )
                 .await?;
             }
         }
 
         if !unresolved.is_empty() {
-            tracing::warn!(
+            log::warn!(
                 "IB cancellation for {parent_id} has unresolved or unbound permanent IDs {unresolved:?}; no group completion is inferred"
             );
         }
@@ -632,7 +675,7 @@ impl InteractiveBrokersExecutionClient {
                 let client_order_id = if perm_id == parent.perm_id {
                     parent_id
                 } else {
-                    duplicate_client_order_id(account_id, perm_id)?
+                    duplicate_client_order_id(self.account_id, perm_id)?
                 };
 
                 Ok((client_order_id, perm_id, order_id))
@@ -642,49 +685,39 @@ impl InteractiveBrokersExecutionClient {
         Ok::<_, anyhow::Error>(Some((routes, parent)))
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "Refresh uses the existing broker session and order ownership context"
-    )]
     async fn refresh_incarnation_cancel_routes(
+        &self,
         parent_id: ClientOrderId,
         client: &Arc<Client>,
-        orders: &OrderTracker,
-        provider: &Arc<InteractiveBrokersInstrumentProvider>,
-        exec_sender: &EventSender<ExecutionEvent>,
         ts_init: UnixNanos,
-        account_id: AccountId,
-        ib_account: Ustr,
+        fetch_all_open_orders: bool,
+        timeout: Duration,
     ) -> anyhow::Result<Vec<i64>> {
         let mut unresolved_fills = Vec::new();
 
         for completed in [false, true] {
-            let subscription = if completed {
-                client.completed_orders(false).await?
+            let rows = if completed {
+                collect_completed_order_data(
+                    client.completed_orders(ibapi::orders::ApiOnly::No).await?,
+                    timeout,
+                )
+                .await?
             } else {
-                client.all_open_orders().await?
+                collect_order_data(
+                    request_open_orders(client, fetch_all_open_orders).await?,
+                    timeout,
+                )
+                .await?
             };
 
-            let mut subscription = subscription.filter_data();
-            while let Some(item) = subscription.next().await {
-                let Orders::OrderData(data) = item? else {
-                    continue;
-                };
-
-                if data.order.account != ib_account {
+            for data in rows {
+                if data.order.account != self.ib_account {
                     continue;
                 }
 
-                if let Some(perm_id) = Self::observe_cancel_incarnation(
-                    parent_id,
-                    &data,
-                    completed,
-                    orders,
-                    provider,
-                    exec_sender,
-                    ts_init,
-                    account_id,
-                )? {
+                if let Some(perm_id) =
+                    self.observe_cancel_incarnation(parent_id, &data, completed, ts_init)?
+                {
                     unresolved_fills.push(perm_id);
                 }
             }
@@ -693,75 +726,83 @@ impl InteractiveBrokersExecutionClient {
         Ok(unresolved_fills)
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "Incarnation observation uses broker order and reporting ownership"
-    )]
     fn observe_cancel_incarnation(
+        &self,
         parent_id: ClientOrderId,
         data: &ibapi::orders::OrderData,
         completed: bool,
-        orders: &OrderTracker,
-        provider: &Arc<InteractiveBrokersInstrumentProvider>,
-        exec_sender: &EventSender<ExecutionEvent>,
         ts_init: UnixNanos,
-        account_id: AccountId,
     ) -> anyhow::Result<Option<i64>> {
-        let parent = {
-            let state = orders.lock()?;
+        let (parent, primary_id) = {
+            let state = self.orders.lock()?;
 
             let Some(group) = state.groups.get(&parent_id) else {
                 return Ok(None);
             };
 
             if !group.members.contains_key(&data.order.perm_id)
-                && parse::normalized_order_ref(&data.order.order_ref) != Some(parent_id.as_str())
+                && !parse::order_reference(&data.order.order_ref)
+                    .is_some_and(|reference| reference.names(parent_id))
             {
                 return Ok(None);
             }
 
-            group.parent.clone()
+            (group.parent.clone(), group.primary_order_id)
         };
 
-        let resolved = provider.resolve_instrument_id_for_contract(&data.contract)?;
         anyhow::ensure!(
-            resolved == parent.instrument_id,
+            self.instrument_provider.contract_identifies_instrument(
+                &data.contract,
+                parent.instrument_id,
+                ContractSource::OrderEcho,
+            )?,
             "IB shared order reference {parent_id} has conflicting instruments"
         );
-        let primary_id = orders
-            .lock()?
-            .groups
-            .get(&parent_id)
-            .expect("group exists")
-            .primary_order_id;
-        orders.lock()?.record_incarnation(
-            primary_id,
-            &parent,
-            account_id,
-            data.order.perm_id,
-            Some(data),
-            completed,
-        );
+        {
+            let mut state = self.orders.lock()?;
+
+            // Recording into a group archived since the check above would restore it
+            if !state.groups.contains_key(&parent_id) {
+                return Ok(None);
+            }
+
+            state.record_incarnation(
+                primary_id,
+                &parent,
+                self.account_id,
+                data.order.perm_id,
+                Some(data),
+                completed,
+            );
+        }
 
         if data.order.perm_id == parent.perm_id {
             return Ok(None);
         }
 
         let perm_id = data.order.perm_id;
-        let mut report =
-            parse_order_data_to_report(data, parent.instrument_id, account_id, provider, ts_init)?;
-        report.client_order_id = Some(duplicate_client_order_id(account_id, perm_id)?);
+        let report = parse_order_data_to_report(
+            data,
+            completed,
+            parent.instrument_id,
+            self.account_id,
+            &self.instrument_provider,
+            ts_init,
+        )?
+        .named(duplicate_client_order_id(self.account_id, perm_id)?);
 
         // Resolved after this open-orders stream ends
-        if orders
+        if self
+            .orders
             .lock()?
             .duplicate_fills_unresolved(perm_id, report.filled_qty.as_f64())
         {
             return Ok(Some(perm_id));
         } else {
-            exec_sender.send(ExecutionEvent::Report(ExecutionReport::Order(Box::new(
-                report,
-            ))))?;
+            self.exec_sender
+                .send(ExecutionEvent::Report(ExecutionReport::Order(Box::new(
+                    report,
+                ))))?;
         }
 
         Ok(None)

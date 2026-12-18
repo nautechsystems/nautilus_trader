@@ -17,13 +17,14 @@
 
 use std::{fmt::Display, str::FromStr};
 
+use ibapi::orders::OrderStatusKind;
 use nautilus_model::enums::{
     OrderSide, OrderStatus as NautilusOrderStatus, OrderType as NautilusOrderType,
     TimeInForce as NautilusTimeInForce,
 };
 
 /// Interactive Brokers execution/action side values.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, strum::Display)]
 #[cfg_attr(
     feature = "python",
     pyo3_stub_gen::derive::gen_stub_pyclass_enum(
@@ -40,16 +41,22 @@ use nautilus_model::enums::{
 )]
 pub enum IbAction {
     /// Buy action from order data.
+    #[strum(serialize = "BUY")]
     Buy,
     /// Bought side from execution data.
+    #[strum(serialize = "BOT")]
     Bought,
     /// Sell action from order data.
+    #[strum(serialize = "SELL")]
     Sell,
     /// Sold side from execution data.
+    #[strum(serialize = "SLD")]
     Sold,
     /// Sell short action from order data.
+    #[strum(serialize = "SSHORT")]
     SellShort,
     /// Sell long action from order data.
+    #[strum(serialize = "SLONG")]
     SellLong,
 }
 
@@ -111,21 +118,27 @@ impl From<ibapi::orders::Action> for IbAction {
     }
 }
 
-impl Display for IbAction {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            Self::Buy => "BUY",
-            Self::Bought => "BOT",
-            Self::Sell => "SELL",
-            Self::Sold => "SLD",
-            Self::SellShort => "SSHORT",
-            Self::SellLong => "SLONG",
-        })
+impl From<ibapi::orders::ExecutionSide> for IbAction {
+    fn from(value: ibapi::orders::ExecutionSide) -> Self {
+        match value {
+            ibapi::orders::ExecutionSide::Bought => Self::Bought,
+            ibapi::orders::ExecutionSide::Sold => Self::Sold,
+        }
+    }
+}
+
+impl From<ibapi::contracts::LegAction> for IbAction {
+    fn from(value: ibapi::contracts::LegAction) -> Self {
+        match value {
+            ibapi::contracts::LegAction::Buy => Self::Buy,
+            ibapi::contracts::LegAction::Sell => Self::Sell,
+            ibapi::contracts::LegAction::SellShort => Self::SellShort,
+        }
     }
 }
 
 /// Interactive Brokers order status values.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, strum::Display)]
 #[cfg_attr(
     feature = "python",
     pyo3_stub_gen::derive::gen_stub_pyclass_enum(
@@ -142,22 +155,31 @@ impl Display for IbAction {
 )]
 pub enum IbOrderStatus {
     /// Order is pending API processing.
+    #[strum(serialize = "ApiPending")]
     ApiPending,
     /// Order is pending submission.
+    #[strum(serialize = "PendingSubmit")]
     PendingSubmit,
     /// Order has been pre-submitted.
+    #[strum(serialize = "PreSubmitted")]
     PreSubmitted,
     /// Order has been submitted.
+    #[strum(serialize = "Submitted")]
     Submitted,
     /// Order is pending cancellation.
+    #[strum(serialize = "PendingCancel")]
     PendingCancel,
     /// Order was cancelled by the API.
+    #[strum(serialize = "ApiCancelled")]
     ApiCancelled,
     /// Order was cancelled.
+    #[strum(serialize = "Cancelled")]
     Cancelled,
     /// Order has been fully filled.
+    #[strum(serialize = "Filled")]
     Filled,
     /// Order is inactive.
+    #[strum(serialize = "Inactive")]
     Inactive,
 }
 
@@ -167,7 +189,6 @@ impl IbOrderStatus {
     pub const fn nautilus_status(self) -> NautilusOrderStatus {
         match self {
             Self::ApiPending | Self::PendingSubmit => NautilusOrderStatus::Submitted,
-            // IB accepted the order but holds it, for example until `goodAfterTime`
             Self::PreSubmitted | Self::Submitted => NautilusOrderStatus::Accepted,
             Self::PendingCancel => NautilusOrderStatus::PendingCancel,
             Self::ApiCancelled | Self::Cancelled => NautilusOrderStatus::Canceled,
@@ -179,7 +200,17 @@ impl IbOrderStatus {
     /// Returns whether this status means an order should be treated as accepted.
     #[must_use]
     pub const fn is_accepted(self) -> bool {
-        matches!(self, Self::Submitted | Self::PreSubmitted)
+        matches!(
+            self.acknowledgement_status(),
+            Some(NautilusOrderStatus::Accepted)
+        )
+    }
+
+    pub(crate) const fn acknowledgement_status(self) -> Option<NautilusOrderStatus> {
+        match self.nautilus_status() {
+            status @ (NautilusOrderStatus::Accepted | NautilusOrderStatus::Filled) => Some(status),
+            _ => None,
+        }
     }
 
     /// Returns whether this status is terminal for pending spread fill handling.
@@ -192,43 +223,27 @@ impl IbOrderStatus {
     }
 }
 
-impl FromStr for IbOrderStatus {
-    type Err = anyhow::Error;
+impl TryFrom<&OrderStatusKind> for IbOrderStatus {
+    type Error = anyhow::Error;
 
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
-        match value {
-            "ApiPending" => Ok(Self::ApiPending),
-            "PendingSubmit" => Ok(Self::PendingSubmit),
-            "PreSubmitted" => Ok(Self::PreSubmitted),
-            "Submitted" => Ok(Self::Submitted),
-            "PendingCancel" => Ok(Self::PendingCancel),
-            "ApiCancelled" => Ok(Self::ApiCancelled),
-            "Cancelled" => Ok(Self::Cancelled),
-            "Filled" => Ok(Self::Filled),
-            "Inactive" => Ok(Self::Inactive),
-            _ => anyhow::bail!("Unknown IB order status: {value}"),
-        }
-    }
-}
-
-impl Display for IbOrderStatus {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            Self::ApiPending => "ApiPending",
-            Self::PendingSubmit => "PendingSubmit",
-            Self::PreSubmitted => "PreSubmitted",
-            Self::Submitted => "Submitted",
-            Self::PendingCancel => "PendingCancel",
-            Self::ApiCancelled => "ApiCancelled",
-            Self::Cancelled => "Cancelled",
-            Self::Filled => "Filled",
-            Self::Inactive => "Inactive",
+    fn try_from(value: &OrderStatusKind) -> Result<Self, Self::Error> {
+        Ok(match value {
+            OrderStatusKind::ApiPending => Self::ApiPending,
+            OrderStatusKind::PendingSubmit => Self::PendingSubmit,
+            OrderStatusKind::PreSubmitted => Self::PreSubmitted,
+            OrderStatusKind::Submitted => Self::Submitted,
+            OrderStatusKind::PendingCancel => Self::PendingCancel,
+            OrderStatusKind::ApiCancelled => Self::ApiCancelled,
+            OrderStatusKind::Cancelled => Self::Cancelled,
+            OrderStatusKind::Filled => Self::Filled,
+            OrderStatusKind::Inactive => Self::Inactive,
+            OrderStatusKind::Unknown(value) => anyhow::bail!("Unknown IB order status: {value}"),
         })
     }
 }
 
 /// Interactive Brokers order type values.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, strum::Display, strum::IntoStaticStr)]
 #[cfg_attr(
     feature = "python",
     pyo3_stub_gen::derive::gen_stub_pyclass_enum(
@@ -245,87 +260,118 @@ impl Display for IbOrderStatus {
 )]
 pub enum IbOrderType {
     /// Market order.
+    #[strum(serialize = "MKT")]
     Market,
     /// Market-on-close order.
+    #[strum(serialize = "MOC")]
     MarketOnClose,
     /// Limit order.
+    #[strum(serialize = "LMT")]
     Limit,
     /// Limit-on-close order.
+    #[strum(serialize = "LOC")]
     LimitOnClose,
     /// Stop market order.
+    #[strum(serialize = "STP")]
     Stop,
     /// Stop limit order.
+    #[strum(serialize = "STP LMT")]
     StopLimit,
     /// Trailing stop market order.
+    #[strum(serialize = "TRAIL")]
     TrailingStop,
     /// Trailing stop limit order.
+    #[strum(serialize = "TRAIL LIMIT")]
     TrailingStopLimit,
     /// Market-if-touched order.
+    #[strum(serialize = "MIT")]
     MarketIfTouched,
     /// Limit-if-touched order.
+    #[strum(serialize = "LIT")]
     LimitIfTouched,
     /// Market-to-limit order.
+    #[strum(serialize = "MTL")]
     MarketToLimit,
     /// Market order with price protection.
+    #[strum(serialize = "MKT PRT")]
     MarketWithProtection,
     /// Stop order with price protection.
+    #[strum(serialize = "STP PRT")]
     StopWithProtection,
     /// Midprice order targeting the NBBO midpoint.
+    #[strum(serialize = "MIDPRICE")]
     Midprice,
     /// Pegged-to-market order.
+    #[strum(serialize = "PEG MKT")]
     PeggedToMarket,
     /// Pegged-to-stock order.
+    #[strum(serialize = "PEG STK")]
     PeggedToStock,
     /// Pegged-to-midpoint order.
+    #[strum(serialize = "PEG MID")]
     PeggedToMidpoint,
     /// Pegged-to-benchmark order.
+    #[strum(serialize = "PEG BENCH")]
     PeggedToBenchmark,
     /// Peg-to-best order.
+    #[strum(serialize = "PEG BEST")]
     PegBest,
     /// Relative order.
+    #[strum(serialize = "REL")]
     Relative,
     /// Passive relative order.
+    #[strum(serialize = "PASSV REL")]
     PassiveRelative,
     /// Volatility order.
+    #[strum(serialize = "VOL")]
     Volatility,
     /// Box-top order.
+    #[strum(serialize = "BOX TOP")]
     BoxTop,
     /// Relative plus limit combo order.
+    #[strum(serialize = "REL + LMT")]
     RelativeLimitCombo,
     /// Relative plus market combo order.
+    #[strum(serialize = "REL + MKT")]
     RelativeMarketCombo,
 }
 
 impl IbOrderType {
     /// Returns the IB wire string.
     #[must_use]
-    pub const fn as_str(self) -> &'static str {
+    pub fn as_str(self) -> &'static str {
+        self.into()
+    }
+
+    /// Converts to the rust-ibapi order type.
+    #[must_use]
+    pub const fn ibapi_order_type(self) -> ibapi::orders::OrderType {
         match self {
-            Self::Market => "MKT",
-            Self::MarketOnClose => "MOC",
-            Self::Limit => "LMT",
-            Self::LimitOnClose => "LOC",
-            Self::Stop => "STP",
-            Self::StopLimit => "STP LMT",
-            Self::TrailingStop => "TRAIL",
-            Self::TrailingStopLimit => "TRAIL LIMIT",
-            Self::MarketIfTouched => "MIT",
-            Self::LimitIfTouched => "LIT",
-            Self::MarketToLimit => "MTL",
-            Self::MarketWithProtection => "MKT PRT",
-            Self::StopWithProtection => "STP PRT",
-            Self::Midprice => "MIDPRICE",
-            Self::PeggedToMarket => "PEG MKT",
-            Self::PeggedToStock => "PEG STK",
-            Self::PeggedToMidpoint => "PEG MID",
-            Self::PeggedToBenchmark => "PEG BENCH",
-            Self::PegBest => "PEG BEST",
-            Self::Relative => "REL",
-            Self::PassiveRelative => "PASSV REL",
-            Self::Volatility => "VOL",
-            Self::BoxTop => "BOX TOP",
-            Self::RelativeLimitCombo => "REL + LMT",
-            Self::RelativeMarketCombo => "REL + MKT",
+            Self::Market => ibapi::orders::OrderType::Market,
+            Self::MarketOnClose => ibapi::orders::OrderType::MarketOnClose,
+            Self::Limit => ibapi::orders::OrderType::Limit,
+            Self::LimitOnClose => ibapi::orders::OrderType::LimitOnClose,
+            Self::Stop => ibapi::orders::OrderType::Stop,
+            Self::StopLimit => ibapi::orders::OrderType::StopLimit,
+            Self::TrailingStop => ibapi::orders::OrderType::TrailingStop,
+            Self::TrailingStopLimit => ibapi::orders::OrderType::TrailingStopLimit,
+            Self::MarketIfTouched => ibapi::orders::OrderType::MarketIfTouched,
+            Self::LimitIfTouched => ibapi::orders::OrderType::LimitIfTouched,
+            Self::MarketToLimit => ibapi::orders::OrderType::MarketToLimit,
+            Self::MarketWithProtection => ibapi::orders::OrderType::MarketWithProtection,
+            Self::StopWithProtection => ibapi::orders::OrderType::StopWithProtection,
+            Self::Midprice => ibapi::orders::OrderType::Midprice,
+            Self::PeggedToMarket => ibapi::orders::OrderType::PeggedToMarket,
+            Self::PeggedToStock => ibapi::orders::OrderType::PeggedToStock,
+            Self::PeggedToMidpoint => ibapi::orders::OrderType::PeggedToMidpoint,
+            Self::PeggedToBenchmark => ibapi::orders::OrderType::PeggedToBenchmark,
+            Self::PegBest => ibapi::orders::OrderType::PegBest,
+            Self::Relative => ibapi::orders::OrderType::Relative,
+            Self::PassiveRelative => ibapi::orders::OrderType::PassiveRelative,
+            Self::Volatility => ibapi::orders::OrderType::Volatility,
+            Self::BoxTop => ibapi::orders::OrderType::BoxTop,
+            Self::RelativeLimitCombo => ibapi::orders::OrderType::RelativeLimitCombo,
+            Self::RelativeMarketCombo => ibapi::orders::OrderType::RelativeMarketCombo,
         }
     }
 
@@ -426,14 +472,8 @@ impl FromStr for IbOrderType {
     }
 }
 
-impl Display for IbOrderType {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
 /// Interactive Brokers time-in-force values.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, strum::Display)]
 #[cfg_attr(
     feature = "python",
     pyo3_stub_gen::derive::gen_stub_pyclass_enum(
@@ -450,20 +490,28 @@ impl Display for IbOrderType {
 )]
 pub enum IbTimeInForce {
     /// Day order.
+    #[strum(serialize = "DAY")]
     Day,
     /// Good-till-cancelled order.
+    #[strum(serialize = "GTC")]
     GoodTilCanceled,
     /// Immediate-or-cancel order.
+    #[strum(serialize = "IOC")]
     ImmediateOrCancel,
     /// Good-till-date order.
+    #[strum(serialize = "GTD")]
     GoodTilDate,
     /// Opening auction order.
+    #[strum(serialize = "OPG")]
     OnOpen,
     /// Fill-or-kill order.
+    #[strum(serialize = "FOK")]
     FillOrKill,
     /// Day-till-cancelled order.
+    #[strum(serialize = "DTC")]
     DayTilCanceled,
     /// Auction order.
+    #[strum(serialize = "AUC")]
     Auction,
 }
 
@@ -523,11 +571,18 @@ impl From<ibapi::orders::TimeInForce> for IbTimeInForce {
             ibapi::orders::TimeInForce::Auction => Self::Auction,
             // Decoded as DAY before ibapi 4.2 modeled them
             ibapi::orders::TimeInForce::GoodTillCrossing => {
-                tracing::warn!("Unsupported IB time in force GTX; reporting DAY");
+                log::warn!("Unsupported IB time in force GTX; reporting DAY");
+                Self::Day
+            }
+            // IB's crypto limit order time in force, cancelled unfilled after 5 minutes: like
+            // DAY, it rests and then expires without a cancel, and IB reports it on every
+            // reconciliation of such an order
+            ibapi::orders::TimeInForce::Minutes => {
+                log::debug!("Reporting IB time in force Minutes as DAY");
                 Self::Day
             }
             ibapi::orders::TimeInForce::Unknown(raw) => {
-                tracing::warn!("Unknown IB time in force {raw}; reporting DAY");
+                log::warn!("Unknown IB time in force {raw}; reporting DAY");
                 Self::Day
             }
         }
@@ -552,23 +607,8 @@ impl FromStr for IbTimeInForce {
     }
 }
 
-impl Display for IbTimeInForce {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            Self::Day => "DAY",
-            Self::GoodTilCanceled => "GTC",
-            Self::ImmediateOrCancel => "IOC",
-            Self::GoodTilDate => "GTD",
-            Self::OnOpen => "OPG",
-            Self::FillOrKill => "FOK",
-            Self::DayTilCanceled => "DTC",
-            Self::Auction => "AUC",
-        })
-    }
-}
-
 /// Interactive Brokers builder time-in-force values.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, strum::Display, strum::IntoStaticStr)]
 #[cfg_attr(
     feature = "python",
     pyo3_stub_gen::derive::gen_stub_pyclass_enum(
@@ -584,31 +624,30 @@ impl Display for IbTimeInForce {
     )
 )]
 pub enum IbBuilderTimeInForce {
+    #[strum(serialize = "DAY")]
     Day,
+    #[strum(serialize = "GTC")]
     GoodTillCancel,
+    #[strum(serialize = "IOC")]
     ImmediateOrCancel,
+    #[strum(serialize = "GTD")]
     GoodTillDate,
+    #[strum(serialize = "FOK")]
     FillOrKill,
+    #[strum(serialize = "GTX")]
     GoodTillCrossing,
+    #[strum(serialize = "DTC")]
     DayTillCanceled,
+    #[strum(serialize = "AUC")]
     Auction,
+    #[strum(serialize = "OPG")]
     OpeningAuction,
 }
 
 impl IbBuilderTimeInForce {
     #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Day => "DAY",
-            Self::GoodTillCancel => "GTC",
-            Self::ImmediateOrCancel => "IOC",
-            Self::GoodTillDate => "GTD",
-            Self::FillOrKill => "FOK",
-            Self::GoodTillCrossing => "GTX",
-            Self::DayTillCanceled => "DTC",
-            Self::Auction => "AUC",
-            Self::OpeningAuction => "OPG",
-        }
+    pub fn as_str(self) -> &'static str {
+        self.into()
     }
 }
 
@@ -628,12 +667,6 @@ impl FromStr for IbBuilderTimeInForce {
             "OPG" => Ok(Self::OpeningAuction),
             _ => anyhow::bail!("Unknown IB builder time in force: {value}"),
         }
-    }
-}
-
-impl Display for IbBuilderTimeInForce {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.as_str())
     }
 }
 
@@ -679,7 +712,7 @@ impl IbComboLegOpenClose {
             Self::Same => ibapi::contracts::ComboLegOpenClose::Same,
             Self::Open => ibapi::contracts::ComboLegOpenClose::Open,
             Self::Close => ibapi::contracts::ComboLegOpenClose::Close,
-            Self::Unknown => ibapi::contracts::ComboLegOpenClose::Unknown,
+            Self::Unknown => ibapi::contracts::ComboLegOpenClose::Unknown(3),
         }
     }
 }
@@ -690,13 +723,13 @@ impl From<ibapi::contracts::ComboLegOpenClose> for IbComboLegOpenClose {
             ibapi::contracts::ComboLegOpenClose::Same => Self::Same,
             ibapi::contracts::ComboLegOpenClose::Open => Self::Open,
             ibapi::contracts::ComboLegOpenClose::Close => Self::Close,
-            ibapi::contracts::ComboLegOpenClose::Unknown => Self::Unknown,
+            ibapi::contracts::ComboLegOpenClose::Unknown(_) => Self::Unknown,
         }
     }
 }
 
 /// Interactive Brokers conditional order condition types.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, strum::Display, strum::IntoStaticStr)]
 #[cfg_attr(
     feature = "python",
     pyo3_stub_gen::derive::gen_stub_pyclass_enum(
@@ -713,31 +746,30 @@ impl From<ibapi::contracts::ComboLegOpenClose> for IbComboLegOpenClose {
 )]
 pub enum IbConditionKind {
     /// Price condition.
+    #[strum(serialize = "price")]
     Price,
     /// Time condition.
+    #[strum(serialize = "time")]
     Time,
     /// Margin condition.
+    #[strum(serialize = "margin")]
     Margin,
     /// Execution condition.
+    #[strum(serialize = "execution")]
     Execution,
     /// Volume condition.
+    #[strum(serialize = "volume")]
     Volume,
     /// Percent-change condition.
+    #[strum(serialize = "percent_change")]
     PercentChange,
 }
 
 impl IbConditionKind {
     /// Returns the JSON/tag string accepted by the adapter.
     #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Price => "price",
-            Self::Time => "time",
-            Self::Margin => "margin",
-            Self::Execution => "execution",
-            Self::Volume => "volume",
-            Self::PercentChange => "percent_change",
-        }
+    pub fn as_str(self) -> &'static str {
+        self.into()
     }
 }
 
@@ -757,14 +789,8 @@ impl FromStr for IbConditionKind {
     }
 }
 
-impl Display for IbConditionKind {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
 /// Interactive Brokers conditional order conjunction values.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, strum::Display, strum::IntoStaticStr)]
 #[cfg_attr(
     feature = "python",
     pyo3_stub_gen::derive::gen_stub_pyclass_enum(
@@ -781,19 +807,18 @@ impl Display for IbConditionKind {
 )]
 pub enum IbConditionConjunction {
     /// Logical AND.
+    #[strum(serialize = "and")]
     And,
     /// Logical OR.
+    #[strum(serialize = "or")]
     Or,
 }
 
 impl IbConditionConjunction {
     /// Returns the JSON/tag string accepted by the adapter.
     #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::And => "and",
-            Self::Or => "or",
-        }
+    pub fn as_str(self) -> &'static str {
+        self.into()
     }
 
     /// Returns whether this conjunction is the rust-ibapi `is_conjunction` flag.
@@ -812,12 +837,6 @@ impl FromStr for IbConditionConjunction {
             "or" | "o" => Ok(Self::Or),
             _ => anyhow::bail!("Unknown IB condition conjunction: {value}"),
         }
-    }
-}
-
-impl Display for IbConditionConjunction {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.as_str())
     }
 }
 
@@ -918,7 +937,7 @@ impl From<ibapi::orders::conditions::TriggerMethod> for IbTriggerMethod {
             ibapi::orders::conditions::TriggerMethod::LastOrBidAsk => Self::LastOrBidAsk,
             ibapi::orders::conditions::TriggerMethod::Midpoint => Self::Midpoint,
             ibapi::orders::conditions::TriggerMethod::Unknown(code) => {
-                tracing::warn!("Unknown IB trigger method {code}; using the default");
+                log::warn!("Unknown IB trigger method {code}; using the default");
                 Self::Default
             }
         }
@@ -1010,7 +1029,7 @@ impl From<ibapi::orders::OcaType> for IbOcaType {
             ibapi::orders::OcaType::ReduceWithBlock => Self::ReduceWithBlock,
             ibapi::orders::OcaType::ReduceWithoutBlock => Self::ReduceWithoutBlock,
             ibapi::orders::OcaType::Unknown(code) => {
-                tracing::warn!("Unknown IB OCA type {code}; reporting no OCA group handling");
+                log::warn!("Unknown IB OCA type {code}; reporting no OCA group handling");
                 Self::None
             }
         }
@@ -1018,87 +1037,6 @@ impl From<ibapi::orders::OcaType> for IbOcaType {
 }
 
 impl Display for IbOcaType {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}", self.as_i32())
-    }
-}
-
-/// Interactive Brokers execution liquidity values.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg_attr(
-    feature = "python",
-    pyo3_stub_gen::derive::gen_stub_pyclass_enum(
-        module = "nautilus_trader.adapters.interactive_brokers"
-    )
-)]
-#[cfg_attr(
-    feature = "python",
-    pyo3::pyclass(
-        module = "nautilus_trader.adapters.interactive_brokers",
-        from_py_object,
-        rename_all = "SCREAMING_SNAKE_CASE"
-    )
-)]
-pub enum IbLiquidity {
-    None,
-    AddedLiquidity,
-    RemovedLiquidity,
-    LiquidityRoutedOut,
-    /// An unrecognized value received from IB.
-    Unknown,
-}
-
-impl IbLiquidity {
-    /// Returns the IB integer code.
-    #[must_use]
-    pub const fn as_i32(self) -> i32 {
-        match self {
-            Self::None => 0,
-            Self::AddedLiquidity => 1,
-            Self::RemovedLiquidity => 2,
-            Self::LiquidityRoutedOut => 3,
-            Self::Unknown => -1,
-        }
-    }
-
-    /// Converts to the rust-ibapi execution liquidity enum.
-    #[must_use]
-    pub fn ibapi_liquidity(self) -> ibapi::orders::Liquidity {
-        ibapi::orders::Liquidity::from(self.as_i32())
-    }
-}
-
-impl From<i32> for IbLiquidity {
-    fn from(value: i32) -> Self {
-        match value {
-            0 => Self::None,
-            1 => Self::AddedLiquidity,
-            2 => Self::RemovedLiquidity,
-            3 => Self::LiquidityRoutedOut,
-            _ => {
-                tracing::warn!("IB execution used unknown liquidity code {value}");
-                Self::Unknown
-            }
-        }
-    }
-}
-
-impl From<ibapi::orders::Liquidity> for IbLiquidity {
-    fn from(value: ibapi::orders::Liquidity) -> Self {
-        match value {
-            ibapi::orders::Liquidity::None => Self::None,
-            ibapi::orders::Liquidity::AddedLiquidity => Self::AddedLiquidity,
-            ibapi::orders::Liquidity::RemovedLiquidity => Self::RemovedLiquidity,
-            ibapi::orders::Liquidity::LiquidityRoutedOut => Self::LiquidityRoutedOut,
-            ibapi::orders::Liquidity::Unknown(code) => {
-                tracing::warn!("IB execution used unknown liquidity code {code}");
-                Self::Unknown
-            }
-        }
-    }
-}
-
-impl Display for IbLiquidity {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{}", self.as_i32())
     }

@@ -23,7 +23,6 @@ use nautilus_model::{
     instruments::{CurrencyPair, InstrumentAny},
     types::{Currency, Price, Quantity},
 };
-use serde::Deserialize;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 /// Channel-backed stand-in for an ibapi subscription; items arrive as data.
@@ -34,10 +33,6 @@ impl<T> ChannelSubscription<T> {
         receiver: tokio::sync::mpsc::UnboundedReceiver<Result<T, Error>>,
     ) -> Self {
         Self(receiver)
-    }
-
-    pub(crate) fn close(&mut self) {
-        self.0.close();
     }
 }
 
@@ -78,7 +73,7 @@ pub(crate) fn currency_pair(
     InstrumentAny::from(pair)
 }
 
-#[derive(Deserialize)]
+#[derive(serde::Deserialize)]
 pub(crate) struct IbExchange {
     #[serde(skip)]
     pub(crate) request_body: Option<Vec<u8>>,
@@ -137,12 +132,12 @@ pub(crate) async fn serve_ib_exchanges(
     let mut magic = [0_u8; 4];
     socket.read_exact(&mut magic).await.unwrap();
     assert_eq!(magic, *b"API\0");
-    let _version = read_ib_frame(&mut socket).await;
+    let _version = read_ib_frame(&mut socket).await.unwrap();
     let handshake = b"213\x0020260924 12:03:00 UTC\0";
     socket.write_u32(handshake.len() as u32).await.unwrap();
     socket.write_all(handshake).await.unwrap();
     for exchange in exchanges {
-        let request = read_ib_frame(&mut socket).await;
+        let request = read_ib_frame(&mut socket).await.unwrap();
         let message_id = i32::from_be_bytes(request[..4].try_into().unwrap());
         assert_eq!(message_id, exchange.request);
         if let Some(expected) = exchange.request_body {
@@ -157,9 +152,217 @@ pub(crate) async fn serve_ib_exchanges(
     done.await.unwrap();
 }
 
-async fn read_ib_frame(socket: &mut tokio::net::TcpStream) -> Vec<u8> {
-    let length = socket.read_u32().await.unwrap();
-    let mut frame = vec![0; length as usize];
-    socket.read_exact(&mut frame).await.unwrap();
+// Protobuf field and frame encoders for fake TWS servers, as TWS frames messages from server
+// version 201
+fn proto_varint(buffer: &mut Vec<u8>, mut value: u64) {
+    while value >= 0x80 {
+        buffer.push((value as u8) | 0x80);
+        value >>= 7;
+    }
+    buffer.push(value as u8);
+}
+
+pub(crate) fn proto_varint_value(bytes: &[u8]) -> i32 {
+    let mut value = 0_u64;
+    for (index, byte) in bytes.iter().enumerate() {
+        value |= u64::from(byte & 0x7f) << (7 * index);
+        if byte & 0x80 == 0 {
+            break;
+        }
+    }
+    value as i32
+}
+
+pub(crate) fn proto_varint_field(buffer: &mut Vec<u8>, field: u64, value: u64) {
+    proto_varint(buffer, field << 3);
+    proto_varint(buffer, value);
+}
+
+pub(crate) fn proto_bytes_field(buffer: &mut Vec<u8>, field: u64, value: &[u8]) {
+    proto_varint(buffer, (field << 3) | 2);
+    proto_varint(buffer, value.len() as u64);
+    buffer.extend_from_slice(value);
+}
+
+pub(crate) fn proto_double_field(buffer: &mut Vec<u8>, field: u64, value: f64) {
+    proto_varint(buffer, (field << 3) | 1);
+    buffer.extend_from_slice(&value.to_le_bytes());
+}
+
+pub(crate) fn proto_frame(message_id: u32, body: &[u8]) -> Vec<u8> {
+    let mut frame = Vec::with_capacity(body.len() + 8);
+    frame.extend_from_slice(&(body.len() as u32 + 4).to_be_bytes());
+    frame.extend_from_slice(&message_id.to_be_bytes());
+    frame.extend_from_slice(body);
     frame
 }
+
+// One historical bars batch and its end marker. Each bar takes its open time and price.
+pub(crate) fn historical_batch_frames(request_id: i32, bars: &[(i64, f64)]) -> Vec<Vec<u8>> {
+    let mut body = Vec::new();
+    proto_varint_field(&mut body, 1, request_id as u64);
+
+    for (open, close) in bars {
+        proto_bytes_field(&mut body, 2, &historical_bar_proto(*open, *close));
+    }
+    let mut end = Vec::new();
+    proto_varint_field(&mut end, 1, request_id as u64);
+    proto_bytes_field(&mut end, 2, b"20261125 14:00:00 UTC");
+    proto_bytes_field(&mut end, 3, b"20261125 15:00:00 UTC");
+    vec![proto_frame(217, &body), proto_frame(308, &end)]
+}
+
+pub(crate) fn historical_update_frame(request_id: i32, open: i64, close: f64) -> Vec<u8> {
+    let mut body = Vec::new();
+    proto_varint_field(&mut body, 1, request_id as u64);
+    proto_bytes_field(&mut body, 2, &historical_bar_proto(open, close));
+    proto_frame(290, &body)
+}
+
+fn historical_bar_proto(open: i64, close: f64) -> Vec<u8> {
+    let mut bar = Vec::new();
+    proto_bytes_field(&mut bar, 1, open.to_string().as_bytes());
+    proto_double_field(&mut bar, 2, close);
+    proto_double_field(&mut bar, 3, close);
+    proto_double_field(&mut bar, 4, close);
+    proto_double_field(&mut bar, 5, close);
+    proto_bytes_field(&mut bar, 6, b"100");
+    proto_bytes_field(&mut bar, 7, b"1.1");
+    proto_varint_field(&mut bar, 8, 1);
+    bar
+}
+
+pub(crate) async fn read_ib_frame(socket: &mut tokio::net::TcpStream) -> Option<Vec<u8>> {
+    use tokio::io::AsyncReadExt;
+
+    let length = socket.read_u32().await.ok()?;
+    let mut frame = vec![0; length as usize];
+    socket.read_exact(&mut frame).await.ok()?;
+    Some(frame)
+}
+
+pub(crate) fn frame_message_id(frame: &[u8]) -> i32 {
+    i32::from_be_bytes(frame[..4].try_into().unwrap())
+}
+
+// Answers the handshake and StartApi as paper TWS does, then returns the socket
+pub(crate) async fn accept_fake_tws(listener: &tokio::net::TcpListener) -> tokio::net::TcpStream {
+    accept_fake_tws_with_accounts(listener, b"DU123").await
+}
+
+pub(crate) async fn accept_fake_tws_with_accounts(
+    listener: &tokio::net::TcpListener,
+    accounts: &[u8],
+) -> tokio::net::TcpStream {
+    accept_fake_tws_with_startup_frames(listener, accounts, &[]).await
+}
+
+pub(crate) async fn accept_fake_tws_with_startup_frames(
+    listener: &tokio::net::TcpListener,
+    accounts: &[u8],
+    startup_frames: &[u8],
+) -> tokio::net::TcpStream {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[derive(serde::Deserialize)]
+    struct RecordedExchange {
+        request: i32,
+        responses: Vec<Vec<u8>>,
+    }
+
+    let exchanges: Vec<RecordedExchange> =
+        serde_json::from_str(include_str!("../test_data/order_report_responses.json")).unwrap();
+    let start_api = exchanges.into_iter().next().unwrap();
+    let (mut socket, _) = listener.accept().await.unwrap();
+    let mut magic = [0_u8; 4];
+    socket.read_exact(&mut magic).await.unwrap();
+    read_ib_frame(&mut socket).await.unwrap();
+    let handshake = b"213\x0020260924 12:03:00 UTC\0";
+    socket.write_u32(handshake.len() as u32).await.unwrap();
+    socket.write_all(handshake).await.unwrap();
+    let frame = read_ib_frame(&mut socket).await.unwrap();
+    assert_eq!(frame_message_id(&frame), start_api.request);
+    socket.write_all(startup_frames).await.unwrap();
+
+    for response in start_api.responses {
+        if frame_message_id(&response[4..]) == 215 {
+            let mut payload = Vec::new();
+            proto_bytes_field(&mut payload, 1, accounts);
+            socket.write_all(&proto_frame(215, &payload)).await.unwrap();
+        } else {
+            socket.write_all(&response).await.unwrap();
+        }
+    }
+    socket
+}
+
+// One market depth row: `side` 1 is the bid, 0 the ask
+pub(crate) fn depth_frame(request_id: i32, side: u64, price: f64, size: &str) -> Vec<u8> {
+    let mut row = Vec::new();
+    proto_varint_field(&mut row, 1, 0);
+    proto_varint_field(&mut row, 2, 0);
+    proto_varint_field(&mut row, 3, side);
+    proto_double_field(&mut row, 4, price);
+    proto_bytes_field(&mut row, 5, size.as_bytes());
+    let mut body = Vec::new();
+    proto_varint_field(&mut body, 1, request_id as u64);
+    proto_bytes_field(&mut body, 2, &row);
+    proto_frame(212, &body)
+}
+
+// A TWS error or notice frame; `request_id` -1 for a notice of no request
+pub(crate) fn error_frame(request_id: i32, code: i32, message: &str) -> Vec<u8> {
+    let mut body = Vec::new();
+    proto_varint_field(&mut body, 1, request_id as i64 as u64);
+    proto_varint_field(&mut body, 3, code as u64);
+    proto_bytes_field(&mut body, 4, message.as_bytes());
+    proto_frame(204, &body)
+}
+
+// Answers the handshake, then sends `notice`, if any, at the first request and nothing else, as
+// TWS does with requests sent during an internet outage
+pub(crate) async fn serve_unanswering_venue(
+    listener: tokio::net::TcpListener,
+    done: tokio::sync::oneshot::Receiver<()>,
+    notice: Option<Vec<u8>>,
+) {
+    use tokio::io::AsyncWriteExt;
+
+    let mut socket = accept_fake_tws(&listener).await;
+    let mut notice = notice;
+    let mut done = done;
+
+    loop {
+        tokio::select! {
+            _ = &mut done => return,
+            frame = read_ib_frame(&mut socket) => {
+                if frame.is_none() {
+                    let _ = done.await;
+                    return;
+                }
+                if let Some(notice) = notice.take() {
+                    socket.write_all(&notice).await.unwrap();
+                }
+            }
+        }
+    }
+}
+
+/// The warnings and errors logged since a test installed this logger.
+pub(crate) struct WarningCapture(pub(crate) std::sync::Mutex<Vec<String>>);
+
+impl log::Log for WarningCapture {
+    fn enabled(&self, metadata: &log::Metadata) -> bool {
+        metadata.level() <= log::Level::Warn
+    }
+
+    fn log(&self, record: &log::Record) {
+        if self.enabled(record.metadata()) {
+            self.0.lock().unwrap().push(record.args().to_string());
+        }
+    }
+
+    fn flush(&self) {}
+}
+
+pub(crate) static WARNINGS: WarningCapture = WarningCapture(std::sync::Mutex::new(Vec::new()));

@@ -15,12 +15,23 @@
 
 //! Interactive Brokers contract enumerations.
 
-use std::{fmt::Display, str::FromStr};
+use std::str::FromStr;
 
 use nautilus_model::enums::OptionKind;
 
 /// Interactive Brokers security type values used by the adapter.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Hash,
+    serde::Serialize,
+    serde::Deserialize,
+    strum::Display,
+    strum::IntoStaticStr,
+)]
 #[serde(try_from = "String", into = "String")]
 #[cfg_attr(
     feature = "python",
@@ -38,58 +49,57 @@ use nautilus_model::enums::OptionKind;
 )]
 pub enum IbSecurityType {
     /// Stock or ETF.
+    #[strum(serialize = "STK")]
     Stock,
     /// Equity/index option.
+    #[strum(serialize = "OPT")]
     Option,
     /// Future.
+    #[strum(serialize = "FUT")]
     Future,
     /// Continuous future.
+    #[strum(serialize = "CONTFUT")]
     ContinuousFuture,
     /// Index.
+    #[strum(serialize = "IND")]
     Index,
     /// Futures option.
+    #[strum(serialize = "FOP")]
     FuturesOption,
     /// Forex pair.
+    #[strum(serialize = "CASH")]
     ForexPair,
     /// Combo/spread.
+    #[strum(serialize = "BAG")]
     Spread,
     /// Warrant.
+    #[strum(serialize = "WAR")]
     Warrant,
     /// Bond.
+    #[strum(serialize = "BOND")]
     Bond,
     /// Commodity.
+    #[strum(serialize = "CMDTY")]
     Commodity,
     /// News.
+    #[strum(serialize = "NEWS")]
     News,
     /// Mutual fund.
+    #[strum(serialize = "FUND")]
     MutualFund,
     /// Crypto currency.
+    #[strum(serialize = "CRYPTO")]
     Crypto,
     /// Contract for difference.
+    #[strum(serialize = "CFD")]
     Cfd,
 }
 
 impl IbSecurityType {
     /// Returns the IB wire string.
     #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Stock => "STK",
-            Self::Option => "OPT",
-            Self::Future => "FUT",
-            Self::ContinuousFuture => "CONTFUT",
-            Self::Index => "IND",
-            Self::FuturesOption => "FOP",
-            Self::ForexPair => "CASH",
-            Self::Spread => "BAG",
-            Self::Warrant => "WAR",
-            Self::Bond => "BOND",
-            Self::Commodity => "CMDTY",
-            Self::News => "NEWS",
-            Self::MutualFund => "FUND",
-            Self::Crypto => "CRYPTO",
-            Self::Cfd => "CFD",
-        }
+    pub fn as_str(self) -> &'static str {
+        self.into()
     }
 
     /// Converts to the rust-ibapi security type.
@@ -135,7 +145,11 @@ impl TryFrom<&ibapi::contracts::SecurityType> for IbSecurityType {
             ibapi::contracts::SecurityType::MutualFund => Ok(Self::MutualFund),
             ibapi::contracts::SecurityType::Crypto => Ok(Self::Crypto),
             ibapi::contracts::SecurityType::CFD => Ok(Self::Cfd),
-            ibapi::contracts::SecurityType::Other(value) => {
+            ibapi::contracts::SecurityType::StructuredProduct
+            | ibapi::contracts::SecurityType::EventContract => {
+                anyhow::bail!("Unsupported IB security type: {value}")
+            }
+            ibapi::contracts::SecurityType::Unknown(value) => {
                 anyhow::bail!("Unknown IB security type: {value}")
             }
         }
@@ -181,14 +195,8 @@ impl From<IbSecurityType> for String {
     }
 }
 
-impl Display for IbSecurityType {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
 /// Interactive Brokers option right values.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, strum::Display, strum::IntoStaticStr)]
 #[cfg_attr(
     feature = "python",
     pyo3_stub_gen::derive::gen_stub_pyclass_enum(
@@ -205,19 +213,18 @@ impl Display for IbSecurityType {
 )]
 pub enum IbOptionRight {
     /// Call option.
+    #[strum(serialize = "C")]
     Call,
     /// Put option.
+    #[strum(serialize = "P")]
     Put,
 }
 
 impl IbOptionRight {
     /// Returns the IB wire string.
     #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Call => "C",
-            Self::Put => "P",
-        }
+    pub fn as_str(self) -> &'static str {
+        self.into()
     }
 
     /// Converts this option right to a Nautilus option kind.
@@ -226,6 +233,15 @@ impl IbOptionRight {
         match self {
             Self::Call => OptionKind::Call,
             Self::Put => OptionKind::Put,
+        }
+    }
+}
+
+impl From<ibapi::contracts::OptionRight> for IbOptionRight {
+    fn from(value: ibapi::contracts::OptionRight) -> Self {
+        match value {
+            ibapi::contracts::OptionRight::Call => Self::Call,
+            ibapi::contracts::OptionRight::Put => Self::Put,
         }
     }
 }
@@ -239,11 +255,5 @@ impl FromStr for IbOptionRight {
             "P" | "PUT" => Ok(Self::Put),
             _ => anyhow::bail!("Unknown IB option right: {value}"),
         }
-    }
-}
-
-impl Display for IbOptionRight {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.as_str())
     }
 }

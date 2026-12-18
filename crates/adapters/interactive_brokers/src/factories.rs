@@ -53,15 +53,15 @@ impl ClientConfig for InteractiveBrokersExecutionClientConfig {
 #[derive(Clone, Debug)]
 #[cfg_attr(
     feature = "python",
-    pyo3::pyclass(
-        module = "nautilus_trader.adapters.interactive_brokers",
-        from_py_object
+    pyo3_stub_gen::derive::gen_stub_pyclass(
+        module = "nautilus_trader.adapters.interactive_brokers"
     )
 )]
 #[cfg_attr(
     feature = "python",
-    pyo3_stub_gen::derive::gen_stub_pyclass(
-        module = "nautilus_trader.adapters.interactive_brokers"
+    pyo3::pyclass(
+        module = "nautilus_trader.adapters.interactive_brokers",
+        from_py_object
     )
 )]
 pub struct InteractiveBrokersDataClientFactory;
@@ -103,10 +103,11 @@ impl DataClientFactory for InteractiveBrokersDataClientFactory {
         )?);
         instrument_provider.seed_from_cache(&cache.borrow());
 
-        let client = InteractiveBrokersDataClient::new(
+        let client = InteractiveBrokersDataClient::new_with_cache(
             ClientId::from(name),
             ib_config,
             instrument_provider,
+            Some(cache),
         )?;
         Ok(Box::new(client))
     }
@@ -124,15 +125,15 @@ impl DataClientFactory for InteractiveBrokersDataClientFactory {
 #[derive(Clone, Debug, Default)]
 #[cfg_attr(
     feature = "python",
-    pyo3::pyclass(
-        module = "nautilus_trader.adapters.interactive_brokers",
-        from_py_object
+    pyo3_stub_gen::derive::gen_stub_pyclass(
+        module = "nautilus_trader.adapters.interactive_brokers"
     )
 )]
 #[cfg_attr(
     feature = "python",
-    pyo3_stub_gen::derive::gen_stub_pyclass(
-        module = "nautilus_trader.adapters.interactive_brokers"
+    pyo3::pyclass(
+        module = "nautilus_trader.adapters.interactive_brokers",
+        from_py_object
     )
 )]
 pub struct InteractiveBrokersExecutionClientFactory;

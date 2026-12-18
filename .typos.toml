@@ -79,6 +79,9 @@ canceller = "canceller"
 # Industry standard abbreviations and technical terms
 CMO = "CMO" # Chande Momentum Oscillator
 BSE = "BSE" # Bombay Stock Exchange
+HSI = "HSI" # Hang Seng Index
+FLE = "FLE" # Windows time zone ID "FLE Standard Time"
+IST = "IST" # Ambiguous time zone abbreviation
 RTO = "RTO" # CME Russell 2000 quarterly option root
 Pn = "Pn" # Part of PnL (Profit and Loss)
 PnL = "PnL" # Profit and Loss

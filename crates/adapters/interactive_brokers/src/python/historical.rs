@@ -28,7 +28,8 @@ use nautilus_model::{
 use pyo3::{prelude::*, types::PyList};
 
 use crate::{
-    common::enums::IbHistoricalTickType, config::InteractiveBrokersDataClientConfig,
+    common::enums::{IbHistoricalTickType, IbHistoricalWhatToShow},
+    config::InteractiveBrokersDataClientConfig,
     historical::HistoricalInteractiveBrokersClient,
     providers::instruments::InteractiveBrokersInstrumentProvider,
     python::conversion::py_list_to_contracts,
@@ -53,15 +54,20 @@ impl HistoricalInteractiveBrokersClient {
 
     /// Request historical bars.
     ///
+    /// `timeout` is in seconds and covers all pages of one instrument request.
+    /// Increase it for longer requests. The default is 60 seconds.
+    /// The limit applies separately to each bar specification.
+    ///
     /// # Continuous futures
     ///
     /// Continuous futures (`CONTFUT`) reject an explicit end date/time with IB
-    /// error 10339. For these contracts the end date is dropped and only the
-    /// first duration segment is requested, anchored to the current time, so
-    /// the returned bars may fall outside `[start_date_time, end_date_time]`.
-    /// A warning is logged when the requested end date/time is in the past or
-    /// the range spans more than one duration segment.
-    #[pyo3(signature = (bar_specifications, end_date_time, start_date_time=None, duration=None, contracts=None, instrument_ids=None, use_rth=true, timeout=60))]
+    /// error 10339. With a start and no duration, the request runs from the start
+    /// to the current time and keeps bars up to `end_date_time`. A duration
+    /// request ends at the current time and can return later bars. The client
+    /// logs a warning if `end_date_time` is more than one second in the past.
+    /// `what_to_show` overrides the source for these bars. Use a `LAST` specification for
+    /// volatility ratios with zero traded volume.
+    #[pyo3(signature = (bar_specifications, end_date_time, start_date_time=None, duration=None, contracts=None, instrument_ids=None, use_rth=true, timeout=60, what_to_show=None))]
     #[pyo3(name = "request_bars")]
     #[allow(clippy::too_many_arguments)]
     fn py_request_bars<'py>(
@@ -75,6 +81,7 @@ impl HistoricalInteractiveBrokersClient {
         instrument_ids: Option<Vec<InstrumentId>>,
         use_rth: bool,
         timeout: u64,
+        what_to_show: Option<IbHistoricalWhatToShow>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let client = self.clone();
         let bar_specs = bar_specifications;
@@ -96,7 +103,7 @@ impl HistoricalInteractiveBrokersClient {
             // Convert Vec<String> to Vec<&str> for the request
             let bar_specs_refs: Vec<&str> = bar_specs.iter().map(|s| s.as_str()).collect();
             let bars: Vec<Bar> = client
-                .request_bars(
+                .request_bars_with_what_to_show(
                     bar_specs_refs,
                     end_date_time,
                     start_date_time,
@@ -105,6 +112,7 @@ impl HistoricalInteractiveBrokersClient {
                     instrument_ids,
                     use_rth,
                     timeout,
+                    what_to_show,
                 )
                 .await
                 .map_err(to_pyruntime_err)?;
@@ -114,6 +122,9 @@ impl HistoricalInteractiveBrokersClient {
     }
 
     /// Request historical ticks (quotes or trades).
+    ///
+    /// `timeout` is in seconds and covers all pages of one instrument request.
+    /// Increase it for longer requests. The default is 60 seconds.
     #[pyo3(signature = (tick_type, start_date_time, end_date_time, contracts=None, instrument_ids=None, use_rth=true, timeout=60, limit=0))]
     #[pyo3(name = "request_ticks")]
     #[allow(clippy::too_many_arguments)]

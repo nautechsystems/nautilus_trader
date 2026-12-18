@@ -13,11 +13,12 @@
 //  limitations under the License.
 // -------------------------------------------------------------------------------------------------
 
-//! Interactive Brokers subscription diagnostics delivered as custom data.
+//! Interactive Brokers data delivered as custom data.
 
 use nautilus_core::UnixNanos;
 use nautilus_model::{
     custom_data,
+    data::BarType,
     identifiers::{ClientId, InstrumentId},
 };
 
@@ -43,9 +44,36 @@ pub struct InteractiveBrokersSubscriptionIdle {
     pub ts_init: UnixNanos,
 }
 
+/// A historical volatility bar for the instrument and interval of `bar_type`.
+///
+/// The OHLC values are volatility ratios of the `what_to_show` series, `HISTORICAL_VOLATILITY`
+/// or `OPTION_IMPLIED_VOLATILITY`, not prices of the instrument.
+#[custom_data(pyo3, stub_module = "nautilus_trader.adapters.interactive_brokers")]
+pub struct InteractiveBrokersVolatilityBar {
+    /// The bar type that identifies the instrument and interval.
+    pub bar_type: BarType,
+    /// The IB historical data series of the values.
+    pub what_to_show: String,
+    /// The volatility at the open.
+    pub open: f64,
+    /// The highest volatility.
+    pub high: f64,
+    /// The lowest volatility.
+    pub low: f64,
+    /// The volatility at the close.
+    pub close: f64,
+    /// The UNIX timestamp (nanoseconds) when the bar closes.
+    pub ts_event: UnixNanos,
+    /// The UNIX timestamp (nanoseconds) when the data object was initialized.
+    pub ts_init: UnixNanos,
+}
+
 pub(crate) fn register_ib_custom_data() {
     let _ = nautilus_model::data::ensure_custom_data_json_registered::<
         InteractiveBrokersSubscriptionIdle,
+    >();
+    let _ = nautilus_model::data::ensure_custom_data_json_registered::<
+        InteractiveBrokersVolatilityBar,
     >();
 }
 
@@ -59,7 +87,7 @@ mod tests {
     fn subscription_idle_round_trip_preserves_every_field() {
         let event = InteractiveBrokersSubscriptionIdle {
             client_id: ClientId::from("IB-DATA-17"),
-            instrument_id: InstrumentId::from("AAPL=STK.SMART"),
+            instrument_id: InstrumentId::from("AAPL=STK.NASDAQ"),
             subscription: "trades".to_string(),
             idle_timeout_secs: 17,
             last_data_received_ns: Some(123),

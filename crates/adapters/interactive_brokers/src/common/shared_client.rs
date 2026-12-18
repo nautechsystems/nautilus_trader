@@ -16,21 +16,22 @@
 //! Shared IB API client connection per (host, port, `client_id`).
 //!
 //! Data, execution, and historical clients use a single TCP connection per logical
-//! connection to avoid client ID conflicts and redundant connections (parity with
-//! Python's `get_cached_ib_client`).
+//! connection to avoid client ID conflicts and redundant connections.
 
 use std::{
     collections::HashMap,
     fmt::Debug,
     future::Future,
+    net::SocketAddr,
     ops::Deref,
     sync::{Arc, LazyLock},
     time::Duration,
 };
 
 use anyhow::Context;
-use ibapi::{Error, client::Client};
+use ibapi::{Error, client::Client, market_data::historical::HistoricalPacer};
 use parking_lot::Mutex;
+use ustr::Ustr;
 
 /// Key for the connection registry: (host, port, `client_id`).
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -93,22 +94,22 @@ impl<T> Default for SharedRegistry<T> {
 }
 
 impl<T> SharedRegistry<T> {
-    async fn acquire<Connect, ConnectFuture, IsConnected>(
+    async fn acquire<Connect, ConnectFuture, IsLive>(
         &self,
         key: ConnectionKey,
-        is_connected: IsConnected,
+        is_live: IsLive,
         connect: Connect,
     ) -> anyhow::Result<Arc<T>>
     where
         Connect: FnOnce() -> ConnectFuture,
         ConnectFuture: Future<Output = anyhow::Result<T>>,
-        IsConnected: Fn(&T) -> bool,
+        IsLive: Fn(&T) -> bool,
     {
         let (flight, should_connect) = {
             let mut entries = self.entries.lock();
 
             match entries.get_mut(&key) {
-                Some(RegistryEntry::Connected { client, ref_count }) if is_connected(client) => {
+                Some(RegistryEntry::Connected { client, ref_count }) if is_live(client) => {
                     *ref_count = ref_count
                         .checked_add(1)
                         .context("Shared IB client reference count overflow")?;
@@ -257,9 +258,24 @@ impl<T> Drop for ConnectGuard<'_, T> {
     }
 }
 
+/// How long before the connection timeout ends the first connect stops retrying, leaving its
+/// last attempt, which ibapi starts as the retry budget ends, time to fail. A refused port or a
+/// reset handshake fails within it, so the attempt's error, or TWS's notice 10141, is reported
+/// rather than a timeout.
+const FIRST_CONNECT_LAST_ATTEMPT: Duration = Duration::from_secs(5);
+
 /// Global registry: one shared client per (host, port, `client_id`) with ref count.
 static REGISTRY: LazyLock<Arc<SharedRegistry<Client>>> =
     LazyLock::new(|| Arc::new(SharedRegistry::default()));
+
+#[derive(Debug, Eq, Hash, PartialEq)]
+enum HistoricalPacingScope {
+    Account(Ustr),
+    Endpoint(SocketAddr),
+}
+
+static HISTORICAL_PACERS: LazyLock<Mutex<HashMap<HistoricalPacingScope, HistoricalPacer>>> =
+    LazyLock::new(Mutex::default);
 
 /// Handle to a shared IB client; when dropped, ref count is decremented and the
 /// connection is removed from the registry when the count reaches zero.
@@ -308,7 +324,8 @@ impl Drop for SharedClientHandle {
 
 /// Returns a handle to the shared IB client for the given (host, port, `client_id`).
 /// If a connection already exists, its ref count is incremented and the same client
-/// is returned. Otherwise a new connection is established and registered.
+/// is returned. Otherwise a new connection is established and registered, bounding each
+/// one-shot request with `one_shot_timeout` (`ClientBuilder::one_shot_timeout`).
 ///
 /// # Errors
 ///
@@ -318,7 +335,29 @@ pub async fn get_or_connect(
     port: u16,
     client_id: i32,
     connection_timeout_secs: u64,
+    one_shot_timeout: Duration,
     max_reconnect_attempts: Option<u32>,
+) -> anyhow::Result<SharedClientHandle> {
+    get_or_connect_for_account(
+        host,
+        port,
+        client_id,
+        connection_timeout_secs,
+        one_shot_timeout,
+        max_reconnect_attempts,
+        None,
+    )
+    .await
+}
+
+pub(crate) async fn get_or_connect_for_account(
+    host: &str,
+    port: u16,
+    client_id: i32,
+    connection_timeout_secs: u64,
+    one_shot_timeout: Duration,
+    max_reconnect_attempts: Option<u32>,
+    account: Option<Ustr>,
 ) -> anyhow::Result<SharedClientHandle> {
     let key = ConnectionKey(host.to_string(), port, client_id);
     let registry = Arc::clone(&REGISTRY);
@@ -331,23 +370,39 @@ pub async fn get_or_connect(
     let connect_timeout = Duration::from_secs(connection_timeout_secs);
 
     let client = registry
-        .acquire(key.clone(), Client::is_connected, || async move {
+        .acquire(key.clone(), client_is_live, || async move {
             log::debug!(
                 "Establishing shared IB connection to {address} with timeout {connect_timeout:?}"
             );
-            let mut builder = Client::builder().address(address).client_id(client_id);
+            let mut builder = Client::builder()
+                .address(&address)
+                .client_id(client_id)
+                .one_shot_timeout(one_shot_timeout);
+
+            // ibapi retries a first connect that a starting TWS turns away, within the timeout
+            if let Some(budget) = first_connect_retry_budget(connect_timeout) {
+                builder = builder.connect_retry_for(budget);
+            }
+
             if let Some(attempts) = max_reconnect_attempts {
                 builder = builder.max_reconnect_attempts(attempts);
             }
-            tokio::time::timeout(connect_timeout, builder.connect())
-                .await
-                .map_err(|_| {
-                    anyhow::anyhow!(
-                        "Timed out connecting to IB Gateway/TWS after {connection_timeout_secs}s; verify socket API settings and use a TWS/IB Gateway version supported by the IB integration guide"
-                    )
-                })?
-                .map_err(connection_error)
-                .context("Failed to connect to IB Gateway/TWS")
+            let connect = async {
+                let pacer = historical_pacer(account, &address).await?;
+                builder
+                    .historical_pacer(pacer)
+                    .connect()
+                    .await
+                    .map_err(connection_error)
+                    .context("Failed to connect to IB Gateway/TWS")
+            };
+
+            match tokio::time::timeout(connect_timeout, connect).await {
+                Ok(result) => result,
+                Err(_) => anyhow::bail!(
+                    "Timed out connecting to IB Gateway/TWS within the connection timeout of {connection_timeout_secs}s; verify socket API settings and use a TWS/IB Gateway version supported by the IB integration guide"
+                ),
+            }
         })
         .await?;
 
@@ -355,14 +410,57 @@ pub async fn get_or_connect(
         log::debug!("Reusing shared IB client (host={host}, port={port}, client_id={client_id})");
     }
 
-    Ok(SharedClientHandle::new(client, registry, key))
+    // A reused client can be reconnecting; it is handed out once connected again. Dropping the
+    // handle on failure releases the reference
+    let handle = SharedClientHandle::new(client, registry, key);
+    match tokio::time::timeout(connect_timeout, handle.wait_connected()).await {
+        Ok(Ok(())) => Ok(handle),
+        Ok(Err(e)) => Err(anyhow::Error::new(e).context("Shared IB client did not reconnect")),
+        Err(_) => anyhow::bail!(
+            "Timed out waiting for the shared IB client to reconnect after {connection_timeout_secs}s"
+        ),
+    }
+}
+
+async fn historical_pacer(account: Option<Ustr>, address: &str) -> anyhow::Result<HistoricalPacer> {
+    let scope = if let Some(account) = account {
+        HistoricalPacingScope::Account(account)
+    } else {
+        // Pick the same IPv4 key when localhost resolves to both loopback families
+        let endpoint = tokio::net::lookup_host(address)
+            .await
+            .context("Failed to resolve the IB Gateway/TWS endpoint")?
+            .min()
+            .context("No socket addresses resolved for IB Gateway/TWS")?;
+        HistoricalPacingScope::Endpoint(endpoint)
+    };
+    Ok(HISTORICAL_PACERS.lock().entry(scope).or_default().clone())
+}
+
+// The first connect's retry budget: the connection timeout less the last attempt's margin, or
+// `None`, a single attempt, when the timeout leaves no time past the margin
+fn first_connect_retry_budget(connect_timeout: Duration) -> Option<Duration> {
+    Some(connect_timeout.saturating_sub(FIRST_CONNECT_LAST_ATTEMPT))
+        .filter(|budget| !budget.is_zero())
+}
+
+// A client that is connected or still reconnecting stays the key's client: a second connection
+// under its client ID would replace it at TWS. Only one whose reconnect gave up or that shut
+// down is replaced
+fn client_is_live(client: &Client) -> bool {
+    futures_util::FutureExt::now_or_never(client.wait_connected()).is_none_or(|state| state.is_ok())
 }
 
 fn connection_error(e: Error) -> anyhow::Error {
     match e {
-        Error::ServerVersion(required, actual, _) => anyhow::anyhow!(
+        Error::ServerVersion {
+            required, actual, ..
+        } => anyhow::anyhow!(
             "TWS/IB Gateway server protocol {actual} is unsupported; server protocol {required} or newer is required. Upgrade TWS/IB Gateway"
         ),
+        Error::Notice(notice) => {
+            anyhow::anyhow!("TWS/IB Gateway turned the connection away with notice {notice}")
+        }
         e => anyhow::Error::new(e),
     }
 }
@@ -374,13 +472,95 @@ mod tests {
         task::{Context as TaskContext, Waker},
     };
 
+    use ibapi::{
+        contracts::Contract,
+        market_data::historical::{BarSize, ToDuration, WhatToShow},
+    };
     use rstest::rstest;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     use super::*;
+    use crate::stubs::{accept_fake_tws, frame_message_id, read_ib_frame};
 
     #[derive(Debug)]
     struct TestClient;
+
+    #[rstest]
+    #[case::configured_account(Some(Ustr::from("DU1234")))]
+    #[case::resolved_endpoint(None)]
+    #[tokio::test]
+    async fn historical_pacing_shares_one_budget(#[case] account: Option<Ustr>) {
+        let first_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let first_port = first_listener.local_addr().unwrap().port();
+        let (second_listener, second_port) = if account.is_some() {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            (Some(listener), port)
+        } else {
+            (None, first_port)
+        };
+
+        let server = tokio::spawn(async move {
+            let first = accept_fake_tws(&first_listener).await;
+            let second = accept_fake_tws(second_listener.as_ref().unwrap_or(&first_listener)).await;
+            (first, second)
+        });
+        let first = get_or_connect_for_account(
+            "127.0.0.1",
+            first_port,
+            7,
+            5,
+            Duration::from_secs(5),
+            None,
+            account,
+        )
+        .await
+        .unwrap();
+        let second = get_or_connect_for_account(
+            "localhost",
+            second_port,
+            8,
+            5,
+            Duration::from_secs(5),
+            None,
+            account,
+        )
+        .await
+        .unwrap();
+        let (mut first_socket, mut second_socket) = server.await.unwrap();
+        let contract = Contract::forex("EUR", "USD").build();
+        let mut subscriptions = Vec::new();
+
+        for _ in 0..60 {
+            let subscription = first
+                .historical_data(&contract, BarSize::Sec5)
+                .duration(300.seconds())
+                .what_to_show(WhatToShow::MidPoint)
+                .subscribe_with_updates()
+                .await
+                .unwrap();
+            subscriptions.push(subscription);
+            let frame = read_ib_frame(&mut first_socket).await.unwrap();
+            assert_eq!(frame_message_id(&frame), 220);
+        }
+
+        let request = second
+            .historical_data(&contract, BarSize::Sec5)
+            .duration(300.seconds())
+            .what_to_show(WhatToShow::MidPoint)
+            .subscribe_with_updates();
+        let paced = tokio::time::timeout(Duration::from_millis(100), request).await;
+
+        drop(subscriptions);
+        first.disconnect().await;
+        second.disconnect().await;
+
+        assert!(
+            paced.is_err(),
+            "The second client did not wait for a shared slot"
+        );
+        assert_eq!(read_ib_frame(&mut second_socket).await, None);
+    }
 
     #[rstest]
     #[tokio::test]
@@ -651,7 +831,7 @@ mod tests {
         let mut errors = Vec::new();
         for _ in 0..2 {
             errors.push(
-                get_or_connect("127.0.0.1", port, 917, 1, None)
+                get_or_connect("127.0.0.1", port, 917, 1, Duration::from_secs(1), None)
                     .await
                     .unwrap_err()
                     .to_string(),
@@ -667,5 +847,295 @@ mod tests {
             REGISTRY.ref_count(&ConnectionKey("127.0.0.1".to_string(), port, 917)),
             None
         );
+    }
+
+    // TWS starting up first resets connections: one before the handshake completes, then one
+    // answered with notice 10141 (paper trading disclaimer) and reset. The first connect retries
+    // until TWS accepts, within the connection timeout
+    #[rstest]
+    #[tokio::test]
+    async fn first_connect_retries_while_tws_starts() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            socket.set_zero_linger().unwrap();
+            drop(socket);
+
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut magic = [0_u8; 4];
+            socket.read_exact(&mut magic).await.unwrap();
+            crate::stubs::read_ib_frame(&mut socket).await.unwrap();
+            let handshake = b"213\x0020260924 12:03:00 UTC\0";
+            socket.write_u32(handshake.len() as u32).await.unwrap();
+            socket.write_all(handshake).await.unwrap();
+            crate::stubs::read_ib_frame(&mut socket).await.unwrap();
+            socket
+                .write_all(&crate::stubs::error_frame(
+                    -1,
+                    10141,
+                    "Paper trading disclaimer must first be accepted for API connection.",
+                ))
+                .await
+                .unwrap();
+            socket.set_zero_linger().unwrap();
+            drop(socket);
+
+            let socket = crate::stubs::accept_fake_tws(&listener).await;
+            (listener, socket)
+        });
+
+        let handle = get_or_connect("127.0.0.1", port, 918, 10, Duration::from_secs(1), None)
+            .await
+            .unwrap();
+        let (_listener, _socket) = server.await.unwrap();
+
+        assert!(handle.is_connected());
+    }
+
+    // While TWS restarts it refuses the port; the first connect retries until it listens again
+    #[rstest]
+    #[tokio::test]
+    async fn first_connect_retries_while_port_refused() {
+        let port = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.local_addr().unwrap().port()
+        };
+
+        let server = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(600)).await;
+            let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
+                .await
+                .unwrap();
+            let socket = crate::stubs::accept_fake_tws(&listener).await;
+            (listener, socket)
+        });
+
+        let handle = get_or_connect("127.0.0.1", port, 919, 10, Duration::from_secs(1), None)
+            .await
+            .unwrap();
+        let (_listener, _socket) = server.await.unwrap();
+
+        assert!(handle.is_connected());
+    }
+
+    // A port that stays refused fails the first connect with the refusal, not a timeout, once
+    // its retries end; a 6 s timeout leaves 1 s of retries before the last attempt's margin
+    #[rstest]
+    #[tokio::test]
+    async fn first_connect_fails_when_refused_past_timeout() {
+        let port = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.local_addr().unwrap().port()
+        };
+
+        let error = get_or_connect("127.0.0.1", port, 920, 6, Duration::from_secs(1), None)
+            .await
+            .unwrap_err();
+
+        let refused = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap_err();
+        assert_eq!(refused.kind(), std::io::ErrorKind::ConnectionRefused);
+        assert_eq!(
+            error.to_string(),
+            format!("Failed to connect to IB Gateway/TWS: {refused}")
+        );
+    }
+
+    // A paper TWS waiting at its disclaimer sends notice 10141 before resetting each connection
+    #[rstest]
+    #[tokio::test]
+    async fn first_connect_fails_with_paper_disclaimer_error() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        let server = tokio::spawn(async move {
+            loop {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut magic = [0_u8; 4];
+                socket.read_exact(&mut magic).await.unwrap();
+                crate::stubs::read_ib_frame(&mut socket).await.unwrap();
+                let handshake = b"213\x0020260924 12:03:00 UTC\0";
+                socket.write_u32(handshake.len() as u32).await.unwrap();
+                socket.write_all(handshake).await.unwrap();
+                crate::stubs::read_ib_frame(&mut socket).await.unwrap();
+                socket
+                    .write_all(&crate::stubs::error_frame(
+                        -1,
+                        10141,
+                        "Paper trading disclaimer must first be accepted for API connection.",
+                    ))
+                    .await
+                    .unwrap();
+                socket.set_zero_linger().unwrap();
+                drop(socket);
+            }
+        });
+
+        // A 6 s timeout leaves 1 s of retries before the last attempt's margin
+        let error = get_or_connect("127.0.0.1", port, 921, 6, Duration::from_secs(1), None)
+            .await
+            .unwrap_err();
+        server.abort();
+
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "Failed to connect to IB Gateway/TWS: {}",
+                Error::PaperDisclaimerNotAccepted
+            )
+        );
+    }
+
+    #[rstest]
+    fn connection_error_names_the_notice_that_ended_the_connect() {
+        let error = connection_error(Error::Notice(ibapi::notices::Notice {
+            request_id: None,
+            code: 326,
+            message: "Unable to connect as the client id is already in use.".to_string(),
+            error_time: None,
+            advanced_order_reject_json: None,
+        }));
+
+        assert_eq!(
+            error.to_string(),
+            "TWS/IB Gateway turned the connection away with notice [326] Unable to connect as the client id is already in use."
+        );
+    }
+
+    // The first connect retries until the last attempt's margin before the connection timeout
+    // ends; a timeout no longer than the margin leaves a single attempt
+    #[rstest]
+    #[case::normal(Duration::from_secs(30), Some(Duration::from_secs(25)))]
+    #[case::tiny(Duration::from_secs(3), None)]
+    #[case::margin(Duration::from_secs(5), None)]
+    #[case::zero(Duration::ZERO, None)]
+    fn first_connect_retry_budget_leaves_the_last_attempt_its_margin(
+        #[case] connect_timeout: Duration,
+        #[case] expected: Option<Duration>,
+    ) {
+        assert_eq!(first_connect_retry_budget(connect_timeout), expected);
+    }
+
+    // A TWS that accepts the socket and never answers the handshake fails the first connect at
+    // the connection timeout itself, and a zero timeout fails it at once rather than as an invalid
+    // retry budget; the error names the configured timeout
+    #[rstest]
+    #[case::zero(0, 924)]
+    #[case::tiny(1, 925)]
+    #[tokio::test]
+    async fn first_connect_times_out_at_the_connection_timeout(
+        #[case] connection_timeout_secs: u64,
+        #[case] client_id: i32,
+    ) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        let server = tokio::spawn(async move {
+            let mut sockets = Vec::new();
+
+            loop {
+                let (socket, _) = listener.accept().await.unwrap();
+                sockets.push(socket);
+            }
+        });
+
+        let result = tokio::time::timeout(
+            Duration::from_secs(4),
+            get_or_connect(
+                "127.0.0.1",
+                port,
+                client_id,
+                connection_timeout_secs,
+                Duration::from_secs(1),
+                None,
+            ),
+        )
+        .await;
+        server.abort();
+
+        let error = result
+            .expect("the connect must end at the connection timeout")
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "Timed out connecting to IB Gateway/TWS within the connection timeout of {connection_timeout_secs}s; verify socket API settings and use a TWS/IB Gateway version supported by the IB integration guide"
+            )
+        );
+    }
+
+    // A connect for a key whose client is reconnecting reuses that client, as a second
+    // connection under the same client ID would replace the first at TWS, and waits for the
+    // reconnect within the connection timeout before handing it out
+    #[rstest]
+    #[case::reconnects(true)]
+    #[case::never_reconnects(false)]
+    #[tokio::test]
+    async fn reconnecting_client_is_reused_once_connected(#[case] reconnects: bool) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let client_id = if reconnects { 921 } else { 922 };
+        let (drop_tx, drop_rx) = tokio::sync::oneshot::channel::<()>();
+        // Serves the first connection and closes it, then serves the reconnect, or stops
+        // listening so every reconnect attempt fails
+        let server = tokio::spawn(async move {
+            let socket = crate::stubs::accept_fake_tws(&listener).await;
+            let _ = drop_rx.await;
+            drop(socket);
+
+            if reconnects {
+                Some(crate::stubs::accept_fake_tws(&listener).await)
+            } else {
+                drop(listener);
+                None
+            }
+        });
+        let first = get_or_connect(
+            "127.0.0.1",
+            port,
+            client_id,
+            5,
+            Duration::from_secs(5),
+            Some(5),
+        )
+        .await
+        .unwrap();
+        drop_tx.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while first.is_connected() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        let second = get_or_connect(
+            "127.0.0.1",
+            port,
+            client_id,
+            if reconnects { 10 } else { 1 },
+            Duration::from_secs(1),
+            Some(5),
+        )
+        .await;
+
+        let key = ConnectionKey(String::from("127.0.0.1"), port, client_id);
+        let references = REGISTRY.ref_count(&key);
+
+        if reconnects {
+            let second = second.unwrap();
+            assert!(Arc::ptr_eq(first.as_arc(), second.as_arc()));
+            assert!(second.is_connected());
+            assert_eq!(references, Some(2));
+        } else {
+            assert_eq!(
+                second.unwrap_err().to_string(),
+                "Timed out waiting for the shared IB client to reconnect after 1s"
+            );
+            assert_eq!(references, Some(1));
+        }
+        first.disconnect().await;
+        drop(server);
     }
 }

@@ -19,12 +19,10 @@ pub mod consts;
 pub mod contracts;
 pub mod enums;
 pub mod futures;
+pub mod resubscribing;
 pub mod shared_client;
 pub mod spreads;
 pub mod symbology;
 
-pub use contracts::{
-    contract_to_json_value, contract_to_params, parse_contract_from_json,
-    parse_contracts_from_json_array,
-};
+pub use contracts::{contract_to_json_value, parse_contract_from_json};
 pub use symbology::{Symbology, VENUE_MEMBERS};

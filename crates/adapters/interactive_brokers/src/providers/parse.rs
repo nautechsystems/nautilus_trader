@@ -18,12 +18,15 @@
 use std::str::FromStr;
 
 use anyhow::Context;
-use ibapi::contracts::SecurityType;
+use ibapi::{
+    WireTime,
+    contracts::{SecurityType, TradingSession},
+};
 use indexmap::IndexMap;
 use jiff::{
     Timestamp,
-    civil::DateTime,
-    tz::{AmbiguousOffset, Offset},
+    civil::{Date, DateTime, Time},
+    tz::{AmbiguousOffset, Offset, TimeZone},
 };
 use nautilus_core::{
     DurationNanos, UnixNanos, datetime::get_timezone, time::get_atomic_clock_realtime,
@@ -32,7 +35,10 @@ use nautilus_model::{
     enums::AssetClass,
     identifiers::{
         InstrumentId, Symbol,
-        futures::{format_futures_symbol, parse_futures_symbol, resolve_futures_year_from_expiry},
+        futures::{
+            FuturesYearDigits, format_futures_symbol, parse_futures_symbol,
+            resolve_futures_year_from_expiry,
+        },
     },
     instruments::{
         Cfd, Commodity, CurrencyPair, Equity, FuturesContract, FuturesSpread, IndexInstrument,
@@ -41,14 +47,24 @@ use nautilus_model::{
     types::{Currency, Price, Quantity},
 };
 use rust_decimal::Decimal;
+use time::PrimitiveDateTime;
 use ustr::Ustr;
 
 use crate::common::{
-    contract_to_json_value,
+    contracts::contract_to_json_with_legs,
     enums::{IbOptionRight, IbSecurityType},
+    symbology::expiry_text,
 };
 
 const NINETY_DAYS: DurationNanos = DurationNanos::from_days(90);
+
+pub(super) fn last_trade_zone(last_trade: Option<&WireTime>) -> Option<&str> {
+    match last_trade? {
+        WireTime::Utc(_) => Some("UTC"),
+        WireTime::Zoned { zone, .. } => Some(zone.trim()),
+        WireTime::Other(_) => None,
+    }
+}
 
 /// Convert tick size to precision value.
 #[must_use]
@@ -68,62 +84,17 @@ pub fn tick_size_to_precision(tick_size: f64) -> u8 {
     }
 }
 
-/// Moves the last trade time and zone that follow the date in `lastTradeDateOrContractMonth`
-/// (`20261218 08:30:00 US/Central`) to `last_trade_time` (`08:30:00 US/Central`), leaving the
-/// date alone in the contract.
-///
-/// IB Gateway 10.51 sends that form over protobuf, ibapi keeps it whole for every contract but a
-/// bond, and IB refuses it when the contract is sent back in a request (error 10372). IB's own
-/// API client moves only the time; the zone moves with it because the contract's `time_zone_id`
-/// may be empty or differ from it, and the expiration must stay the instant IB stated.
-///
-/// With the API setting "UTC format", IB sends `20261214-15:16:00` instead: the time after the
-/// dash is in UTC, so `last_trade_time` becomes `15:16:00 UTC`.
-pub(crate) fn split_last_trade_date(details: &mut ibapi::contracts::ContractDetails) {
-    if let Some(time_and_zone) = trim_last_trade_date(&mut details.contract) {
-        details.last_trade_time = time_and_zone;
-    }
-}
-
-/// Cuts `lastTradeDateOrContractMonth` to its date, returning the time and zone that followed
-/// it (see [`split_last_trade_date`]).
-pub(crate) fn trim_last_trade_date(contract: &mut ibapi::contracts::Contract) -> Option<String> {
-    // ibapi reads a bond's maturity, time and zone from the value and keeps it whole, as IB's
-    // own client does
-    if contract.security_type == SecurityType::Bond {
-        return None;
-    }
-
-    let expiry = &contract.last_trade_date_or_contract_month;
-    let (date, time_and_zone) = if let Some((date, time)) = split_utc_expiry(expiry) {
-        (date.to_string(), format!("{time} UTC"))
-    } else {
-        let mut parts = expiry.split_whitespace();
-        let date = parts.next()?.to_string();
-        (date, parts.collect::<Vec<_>>().join(" "))
-    };
-
-    if time_and_zone.is_empty() {
-        return None;
-    }
-    contract.last_trade_date_or_contract_month = date;
-
-    Some(time_and_zone)
-}
-
-// Splits IB's "UTC format" `YYYYMMDD-hh:mm:ss` at the dash right after the date, so a dash in a
-// zone name (`Etc/GMT-4`) is never taken for it
-fn split_utc_expiry(expiry: &str) -> Option<(&str, &str)> {
-    let (date, time) = expiry.split_once('-')?;
-    (date.len() == 8 && date.bytes().all(|byte| byte.is_ascii_digit())).then_some((date, time))
-}
-
 /// Convert timestamp string to `UnixNanos`.
 ///
-/// Handles formats like "20230101", "20230101 00:00:00 UTC" or "20230101-00:00:00", the last
-/// being IB's "UTC format", always in UTC. A date alone takes its time
-/// from the `last_trade_time` of `details` if it holds one, otherwise from its trading session.
-/// A time without a zone is in the contract's `time_zone_id`, or in UTC if that is empty.
+/// An explicit `YYYYMMDD-HH:MM:SS` string is in UTC. A spaced `YYYYMMDD HH:MM:SS` string
+/// can include a time zone, including names with a dash such as `Etc/GMT-4`.
+///
+/// A date alone takes its time from
+/// [`ContractDetails::last_trade_date_time`](ibapi::contracts::ContractDetails::last_trade_date_time)
+/// when the details hold one, or from the trading session. The decoder supplies the date
+/// and time separately. IB gives the last trade time of a US stock option in New York time
+/// even when the requested exchange has another US time zone. Other times without a zone
+/// use the contract's `time_zone_id` or UTC if it is empty.
 ///
 /// # Errors
 ///
@@ -131,6 +102,14 @@ fn split_utc_expiry(expiry: &str) -> Option<(&str, &str)> {
 pub fn expiry_timestring_to_unix_nanos(
     expiry: &str,
     details: Option<&ibapi::contracts::ContractDetails>,
+) -> anyhow::Result<UnixNanos> {
+    expiry_with_last_trade_zone(expiry, details, None)
+}
+
+fn expiry_with_last_trade_zone(
+    expiry: &str,
+    details: Option<&ibapi::contracts::ContractDetails>,
+    last_trade_time_zone: Option<&str>,
 ) -> anyhow::Result<UnixNanos> {
     if expiry.is_empty() {
         anyhow::bail!("Empty expiry string");
@@ -140,61 +119,59 @@ pub fn expiry_timestring_to_unix_nanos(
         .map(|details| details.time_zone_id.as_str())
         .filter(|timezone| !timezone.is_empty())
         .unwrap_or("UTC");
-    let last_trade_time = details
-        .map(|details| details.last_trade_time.as_str())
-        .filter(|time| !time.is_empty());
+    let last_trade = details
+        .map(ibapi::contracts::ContractDetails::last_trade_date_time)
+        .transpose()
+        .with_context(|| format!("Invalid last trade time for expiry {expiry}"))?
+        .flatten();
 
-    let (date, time, timezone) = if expiry.len() == 8
-        && let Some(last_trade_time) = last_trade_time
+    let (datetime, timezone) = if expiry.len() == 8
+        && let Some(last_trade) = last_trade
     {
-        let (time, timezone) = read_time_and_zone(
-            last_trade_time.split_whitespace(),
-            contract_timezone,
-            last_trade_time,
-        )?;
-        (expiry, time.to_string(), timezone)
+        let last_trade = civil_datetime(last_trade);
+
+        if details.is_some_and(|details| {
+            details.contract.security_type == Some(SecurityType::Option)
+                && details.underlying_security_type == Some(SecurityType::Stock)
+                && contract_timezone.starts_with("US/")
+        }) {
+            // IB labels the New York time with the contract's zone, and renders it in UTC or in
+            // the operator's zone by converting from that label, so the label's wall clock is
+            // the New York time
+            let new_york_time = match last_trade_time_zone {
+                Some(zone) => localize_expiry(last_trade, zone, expiry)?
+                    .to_zoned(expiry_timezone(contract_timezone, expiry)?)
+                    .datetime(),
+                None => last_trade,
+            };
+            (new_york_time, "US/Eastern")
+        } else {
+            (
+                last_trade,
+                last_trade_time_zone.unwrap_or(contract_timezone),
+            )
+        }
     } else if expiry.len() == 8 {
-        let session_end = details.and_then(|details| {
-            details
-                .trading_hours
-                .iter()
-                .find(|session| session.starts_with(expiry))
-                .and_then(|session| session.split_once('-'))
-                .map(|(_, end)| end)
-        });
-
-        let (date, time) = match session_end {
-            Some(end) => end.split_once(':').unwrap_or((expiry, end)),
-            // IB lists only the coming week of sessions, so a later expiry takes the
-            // closing time of the last listed session
-            None => (
-                expiry,
-                details.and_then(last_session_close).unwrap_or("0000"),
-            ),
-        };
-
-        let time = match time.len() {
-            4 => format!("{}:{}:00", &time[0..2], &time[2..4]),
-            _ => anyhow::bail!("Invalid expiry session end '{time}' for {expiry}"),
-        };
-
-        (date, time, contract_timezone)
+        (expiry_session_close(expiry, details)?, contract_timezone)
     } else if let Some((date, time)) = split_utc_expiry(expiry) {
-        (date, time.to_string(), "UTC")
+        (parse_expiry_datetime(date, time, expiry)?, "UTC")
     } else {
         let mut parts = expiry.split_whitespace();
         let date = parts.next().context("Expiry timestamp is missing a date")?;
         let (time, timezone) = read_time_and_zone(parts, contract_timezone, expiry)?;
 
-        (date, time.to_string(), timezone)
+        (parse_expiry_datetime(date, time, expiry)?, timezone)
     };
 
-    let datetime = DateTime::strptime("%Y%m%d %H:%M:%S", format!("{date} {time}"))
-        .with_context(|| format!("Invalid expiry timestamp: {expiry}"))?;
     let timestamp = localize_expiry(datetime, timezone, expiry)?;
     let nanos = u64::try_from(timestamp.as_nanosecond())
         .with_context(|| format!("Expiry timestamp precedes the Unix epoch: {expiry}"))?;
     Ok(UnixNanos::new(nanos))
+}
+
+fn split_utc_expiry(expiry: &str) -> Option<(&str, &str)> {
+    let (date, time) = expiry.split_once('-')?;
+    (date.len() == 8 && date.bytes().all(|byte| byte.is_ascii_digit())).then_some((date, time))
 }
 
 // Reads `HH:MM:SS [zone]` from the `parts` of `value`, the zone defaulting to
@@ -213,23 +190,70 @@ fn read_time_and_zone<'a>(
     Ok((time, timezone))
 }
 
-// Returns the `HHMM` closing time of the last listed trading session that is not closed
-fn last_session_close(details: &ibapi::contracts::ContractDetails) -> Option<&str> {
-    details.trading_hours.iter().rev().find_map(|session| {
-        let (_, end) = session.rsplit_once('-')?;
-        let close = end.rsplit_once(':').map_or(end, |(_, time)| time);
-        (close.len() == 4 && close.bytes().all(|byte| byte.is_ascii_digit())).then_some(close)
-    })
+fn parse_expiry_datetime(date: &str, time: &str, expiry: &str) -> anyhow::Result<DateTime> {
+    DateTime::strptime("%Y%m%d %H:%M:%S", format!("{date} {time}"))
+        .with_context(|| format!("Invalid expiry timestamp: {expiry}"))
+}
+
+// Returns the close of the trading session that ends on the `expiry` date. IB lists only the
+// coming week of sessions, so a later expiry takes the latest closing time of the listed open
+// sessions, which a half day in the week cannot shorten, and midnight when none is listed.
+// The close stands in for the last trade time IB omits, such as for a monthly US equity option,
+// and can differ from it by the gap between exchange closes (16:00 or 16:15 New York)
+fn expiry_session_close(
+    expiry: &str,
+    details: Option<&ibapi::contracts::ContractDetails>,
+) -> anyhow::Result<DateTime> {
+    let date = Date::strptime("%Y%m%d", expiry)
+        .with_context(|| format!("Invalid expiry timestamp: {expiry}"))?;
+    let sessions = match details.map(ibapi::contracts::ContractDetails::trading_sessions) {
+        Some(Ok(sessions)) => sessions,
+        Some(Err(e)) => {
+            log::warn!("Ignoring trading hours for expiry {expiry}: {e}");
+            Vec::new()
+        }
+        None => Vec::new(),
+    };
+    let closes: Vec<DateTime> = sessions
+        .iter()
+        .filter_map(|session| match session {
+            TradingSession::Open { end, .. } => Some(civil_datetime(*end)),
+            TradingSession::Closed(_) => None,
+        })
+        .collect();
+
+    Ok(closes
+        .iter()
+        .find(|close| close.date() == date)
+        .copied()
+        .or_else(|| {
+            closes
+                .iter()
+                .map(|close| close.time())
+                .max()
+                .map(|time| date.to_datetime(time))
+        })
+        .unwrap_or_else(|| date.to_datetime(Time::midnight())))
+}
+
+fn civil_datetime(value: PrimitiveDateTime) -> DateTime {
+    jiff::civil::datetime(
+        value.year() as i16,
+        u8::from(value.month()) as i8,
+        value.day() as i8,
+        value.hour() as i8,
+        value.minute() as i8,
+        value.second() as i8,
+        0,
+    )
 }
 
 fn localize_expiry(datetime: DateTime, timezone: &str, expiry: &str) -> anyhow::Result<Timestamp> {
-    if timezone.eq_ignore_ascii_case("UTC") || timezone.eq_ignore_ascii_case("Z") {
+    if is_utc_zone(timezone) {
         return Ok(Offset::UTC.to_timestamp(datetime)?);
     }
 
-    let zone = get_timezone(timezone).with_context(|| {
-        format!("Unknown IB contract timezone '{timezone}' for expiry {expiry}")
-    })?;
+    let zone = expiry_timezone(timezone, expiry)?;
 
     let ambiguous = zone.to_ambiguous_timestamp(datetime);
     match ambiguous.offset() {
@@ -241,25 +265,64 @@ fn localize_expiry(datetime: DateTime, timezone: &str, expiry: &str) -> anyhow::
     }
 }
 
+fn expiry_timezone(timezone: &str, expiry: &str) -> anyhow::Result<TimeZone> {
+    get_timezone(timezone)
+        .with_context(|| format!("Unknown IB contract timezone '{timezone}' for expiry {expiry}"))
+}
+
+fn is_utc_zone(timezone: &str) -> bool {
+    timezone.eq_ignore_ascii_case("UTC") || timezone.eq_ignore_ascii_case("Z")
+}
+
 /// Parse an IB `ContractDetails` to a Nautilus instrument.
+///
+/// A futures option names its underlying future as the future's instrument ID does: with two
+/// year digits under [`FuturesYearDigits::Two`], otherwise with IB's local symbol.
 ///
 /// # Errors
 ///
-/// Returns an error if parsing fails.
+/// Returns an error if IB reports no currency for the contract or parsing fails.
 pub fn parse_ib_contract_to_instrument(
     details: &ibapi::contracts::ContractDetails,
     instrument_id: InstrumentId,
+    futures_year_digits: FuturesYearDigits,
 ) -> anyhow::Result<InstrumentAny> {
-    let sec_type = &details.contract.security_type;
+    parse_ib_contract_with_last_trade_zone(details, None, instrument_id, futures_year_digits)
+}
+
+pub(super) fn parse_ib_contract_with_last_trade_zone(
+    details: &ibapi::contracts::ContractDetails,
+    last_trade_time_zone: Option<&str>,
+    instrument_id: InstrumentId,
+    futures_year_digits: FuturesYearDigits,
+) -> anyhow::Result<InstrumentAny> {
+    anyhow::ensure!(
+        !details.contract.currency.as_str().is_empty(),
+        "IB reported no currency for contract {} ({})",
+        details.contract.contract_id,
+        details.contract.local_symbol
+    );
+
+    let sec_type = details.contract.security_type.as_ref().with_context(|| {
+        format!(
+            "IB reported no security type for contract {}",
+            details.contract.contract_id
+        )
+    })?;
+
     match sec_type {
         SecurityType::Stock => parse_equity_contract(details, instrument_id),
         SecurityType::ForexPair => parse_forex_contract(details, instrument_id),
         SecurityType::Crypto => parse_crypto_contract(details, instrument_id),
         SecurityType::Future | SecurityType::ContinuousFuture => {
-            parse_futures_contract(details, instrument_id)
+            parse_futures_contract(details, last_trade_time_zone, instrument_id)
         }
-        SecurityType::Option => parse_option_contract(details, instrument_id),
-        SecurityType::FuturesOption => parse_option_contract(details, instrument_id), // FOP uses same parsing as OPT
+        SecurityType::Option | SecurityType::FuturesOption => parse_option_contract(
+            details,
+            last_trade_time_zone,
+            instrument_id,
+            futures_year_digits,
+        ),
         SecurityType::Index => parse_index_contract(details, instrument_id),
         SecurityType::CFD => parse_cfd_contract(details, instrument_id),
         SecurityType::Commodity => parse_commodity_contract(details, instrument_id),
@@ -269,11 +332,7 @@ pub fn parse_ib_contract_to_instrument(
 }
 
 fn ib_contract_info(details: &ibapi::contracts::ContractDetails) -> nautilus_core::Params {
-    let mut info = ib_contract_info_for_contract(&details.contract);
-    info.insert(
-        "priceMagnifier".to_string(),
-        serde_json::Value::from(details.price_magnifier),
-    );
+    let mut info = ib_contract_info_for_contract(&details.contract, details.price_magnifier);
     info.insert(
         "orderTypes".to_string(),
         serde_json::Value::from(details.order_types.join(",")),
@@ -283,12 +342,19 @@ fn ib_contract_info(details: &ibapi::contracts::ContractDetails) -> nautilus_cor
 
 fn ib_contract_info_for_contract(
     contract: &ibapi::contracts::Contract,
+    price_magnifier: i32,
 ) -> IndexMap<String, serde_json::Value> {
-    IndexMap::from([("contract".to_string(), contract_to_json_value(contract))])
+    IndexMap::from([
+        ("contract".to_string(), contract_to_json_with_legs(contract)),
+        (
+            "priceMagnifier".to_string(),
+            serde_json::Value::from(price_magnifier),
+        ),
+    ])
 }
 
-fn sec_type_to_asset_class(sec_type: &str) -> AssetClass {
-    match IbSecurityType::from_str(sec_type).ok() {
+fn sec_type_to_asset_class(sec_type: Option<&SecurityType>) -> AssetClass {
+    match sec_type.and_then(|sec_type| IbSecurityType::try_from(sec_type).ok()) {
         Some(IbSecurityType::Stock) => AssetClass::Equity,
         Some(IbSecurityType::Index) => AssetClass::Index,
         Some(IbSecurityType::ForexPair) => AssetClass::FX,
@@ -313,14 +379,24 @@ fn parse_equity_contract(
         .currency(Currency::from_str(details.contract.currency.as_str())?)
         .price_precision(price_precision)
         .price_increment(Price::new_checked(details.min_tick, price_precision)?)
-        // Standard lot size for stocks
-        .lot_size(Quantity::new(100.0, 0))
+        .lot_size(equity_lot_size(details))
         .info(ib_contract_info(details))
         .ts_event(timestamp)
         .ts_init(timestamp)
         .build()?;
 
     Ok(InstrumentAny::from(instrument))
+}
+
+// IB states a board lot, such as 400 shares of HSBC on SEHK, as a whole-share size increment; a
+// stock IB trades in fractions, as on US exchanges, keeps the standard lot of 100
+fn equity_lot_size(details: &ibapi::contracts::ContractDetails) -> Quantity {
+    match details.size_increment {
+        Some(increment) if increment >= 1.0 && increment.fract() == 0.0 => {
+            Quantity::new(increment, 0)
+        }
+        _ => Quantity::new(100.0, 0),
+    }
 }
 
 /// Parse forex contract (CASH).
@@ -378,13 +454,20 @@ fn parse_crypto_contract(
     Ok(InstrumentAny::from(instrument))
 }
 
+fn multiplier_text(details: &ibapi::contracts::ContractDetails) -> String {
+    details
+        .contract
+        .multiplier
+        .map_or_else(String::new, |multiplier| multiplier.to_string())
+}
+
 fn parse_contract_multiplier(multiplier: &str, default: f64) -> Quantity {
     if multiplier.is_empty() {
         return Quantity::new(default, 0);
     }
 
     Quantity::from_str(multiplier).unwrap_or_else(|e| {
-        tracing::warn!(
+        log::warn!(
             "Failed to parse IB contract multiplier '{multiplier}', using default {default}: {e}"
         );
         Quantity::new(default, 0)
@@ -394,23 +477,28 @@ fn parse_contract_multiplier(multiplier: &str, default: f64) -> Quantity {
 /// Parse futures contract (FUT).
 fn parse_futures_contract(
     details: &ibapi::contracts::ContractDetails,
+    last_trade_time_zone: Option<&str>,
     instrument_id: InstrumentId,
 ) -> anyhow::Result<InstrumentAny> {
     let price_precision = tick_size_to_precision(details.min_tick);
     let timestamp = get_atomic_clock_realtime().get_time_ns();
 
-    let expiry = &details.contract.last_trade_date_or_contract_month;
+    let expiry = expiry_text(&details.contract.last_trade_date_or_contract_month);
 
-    let expiration_ns = match expiry_timestring_to_unix_nanos(expiry, Some(details)) {
+    let expiration_ns = match expiry_with_last_trade_zone(
+        &expiry,
+        Some(details),
+        last_trade_time_zone,
+    ) {
         Ok(expiration_ns) => expiration_ns,
         // Continuous futures can report contract details without a last-trade date.
         Err(e)
             if matches!(
                 details.contract.security_type,
-                SecurityType::ContinuousFuture
+                Some(SecurityType::ContinuousFuture)
             ) =>
         {
-            tracing::warn!(
+            log::warn!(
                 "Continuous future {} reported expiry '{expiry}', defaulting to 90 days out: {e}",
                 details.contract.symbol.as_str(),
             );
@@ -423,10 +511,10 @@ fn parse_futures_contract(
 
     let activation_ns = activation_from_expiration(expiration_ns);
 
-    let multiplier = parse_contract_multiplier(&details.contract.multiplier, 1.0);
+    let multiplier = parse_contract_multiplier(&multiplier_text(details), 1.0);
     let raw_symbol = if matches!(
         details.contract.security_type,
-        SecurityType::ContinuousFuture
+        Some(SecurityType::ContinuousFuture)
     ) && !details.contract.symbol.as_str().is_empty()
     {
         details.contract.symbol.as_str()
@@ -438,9 +526,9 @@ fn parse_futures_contract(
         .instrument_id(instrument_id)
         .raw_symbol(Symbol::new_checked(raw_symbol)?)
         .asset_class(sec_type_to_asset_class(
-            details.under_security_type.as_str(),
+            details.underlying_security_type.as_ref(),
         ))
-        .underlying(Ustr::from(details.under_symbol.as_str()))
+        .underlying(Ustr::from(details.underlying_symbol.as_str()))
         .activation_ns(activation_ns)
         .expiration_ns(expiration_ns)
         .currency(Currency::from_str(details.contract.currency.as_str())?)
@@ -451,7 +539,8 @@ fn parse_futures_contract(
         .info(ib_contract_info(details))
         .ts_event(timestamp)
         .ts_init(timestamp)
-        .build()?;
+        .build()
+        .with_context(|| format!("Failed to build IB future {instrument_id}"))?;
 
     Ok(InstrumentAny::from(instrument))
 }
@@ -459,61 +548,57 @@ fn parse_futures_contract(
 /// Parse option contract (OPT).
 fn parse_option_contract(
     details: &ibapi::contracts::ContractDetails,
+    last_trade_time_zone: Option<&str>,
     instrument_id: InstrumentId,
+    futures_year_digits: FuturesYearDigits,
 ) -> anyhow::Result<InstrumentAny> {
     let price_precision = tick_size_to_precision(details.min_tick);
     let timestamp = get_atomic_clock_realtime().get_time_ns();
 
-    let expiry = &details.contract.last_trade_date_or_contract_month;
-    let expiration_ns = expiry_timestring_to_unix_nanos(expiry, Some(details))
+    let expiry = expiry_text(&details.contract.last_trade_date_or_contract_month);
+    let expiration_ns = expiry_with_last_trade_zone(&expiry, Some(details), last_trade_time_zone)
         .with_context(|| format!("Failed to parse option expiry '{expiry}'"))?;
 
     let activation_ns = activation_from_expiration(expiration_ns);
 
-    // Parse option kind (CALL or PUT)
     let option_kind = details
         .contract
         .right
-        .map(|right| IbOptionRight::from_str(right.as_str()))
-        .transpose()?
+        .map(IbOptionRight::from)
         .context("Option contract missing right")?
         .option_kind();
 
-    let multiplier = parse_contract_multiplier(&details.contract.multiplier, 100.0);
-    let asset_class = sec_type_to_asset_class(details.under_security_type.as_str());
+    let multiplier = parse_contract_multiplier(&multiplier_text(details), 100.0);
+    let asset_class = sec_type_to_asset_class(details.underlying_security_type.as_ref());
 
-    // IB reports a magnified contract's strike in the same sub-unit as its market data
-    let strike = details.contract.strike / f64::from(details.price_magnifier.max(1));
+    // Contract details report a magnified contract's strike in the currency unit, unlike its
+    // market data, which is in the magnified sub-unit
+    let strike = details.contract.strike.unwrap_or_default();
 
-    let underlying =
-        if details.under_security_type == "IND" && !details.under_symbol.starts_with('^') {
-            format!("^{}", details.under_symbol)
-        } else if details.under_security_type == "FUT" {
-            let option_code = instrument_id
-                .symbol
-                .as_str()
-                .split_once(' ')
-                .map(|(code, _)| code);
-            let digits = option_code
-                .and_then(parse_futures_symbol)
-                .map(|parsed| parsed.year_digits.len());
-
-            if digits == Some(2) {
-                parse_futures_symbol(&details.under_symbol)
-                    .and_then(|parsed| {
-                        let year = resolve_futures_year_from_expiry(
-                            parsed.year_digits,
-                            expiry.get(..4)?.parse::<i32>().ok()?,
-                        )?;
-                        format_futures_symbol(parsed.root, parsed.month_code, year, 2)
-                    })
-                    .unwrap_or_else(|| details.under_symbol.clone())
-            } else {
-                details.under_symbol.clone()
-            }
-        } else {
-            details.under_symbol.clone()
-        };
+    let underlying = if details.underlying_security_type == Some(SecurityType::Index)
+        && !details.underlying_symbol.starts_with('^')
+    {
+        format!("^{}", details.underlying_symbol)
+    } else if details.underlying_security_type == Some(SecurityType::Future)
+        && futures_year_digits == FuturesYearDigits::Two
+    {
+        parse_futures_symbol(&details.underlying_symbol)
+            .and_then(|parsed| {
+                let year = resolve_futures_year_from_expiry(
+                    parsed.year_digits,
+                    expiry.get(..4)?.parse::<i32>().ok()?,
+                )?;
+                format_futures_symbol(
+                    parsed.root,
+                    parsed.month_code,
+                    year,
+                    futures_year_digits.into(),
+                )
+            })
+            .unwrap_or_else(|| details.underlying_symbol.clone())
+    } else {
+        details.underlying_symbol.clone()
+    };
 
     let currency = Currency::from_str(details.contract.currency.as_str())?;
     let instrument = OptionContract::builder()
@@ -535,7 +620,8 @@ fn parse_option_contract(
         .info(ib_contract_info(details))
         .ts_event(timestamp)
         .ts_init(timestamp)
-        .build()?;
+        .build()
+        .with_context(|| format!("Failed to build IB option {instrument_id}"))?;
 
     Ok(InstrumentAny::from(instrument))
 }
@@ -598,7 +684,6 @@ fn parse_index_contract(
 
 /// Parse a spread instrument ID into an `OptionSpread` instrument.
 ///
-/// This implements the same logic as Python's `parse_spread_instrument_id`.
 /// Uses contract details from the first leg to determine spread properties.
 ///
 /// # Errors
@@ -606,7 +691,7 @@ fn parse_index_contract(
 /// Returns an error if parsing fails.
 pub fn parse_spread_instrument_id(
     instrument_id: InstrumentId,
-    leg_contract_details: &[(&ibapi::contracts::ContractDetails, i32)],
+    leg_contract_details: &[(&ibapi::contracts::ContractDetails, Option<&str>)],
     timestamp_ns: Option<UnixNanos>,
 ) -> anyhow::Result<OptionSpread> {
     if leg_contract_details.is_empty() {
@@ -617,23 +702,21 @@ pub fn parse_spread_instrument_id(
     let (first_details, _) = leg_contract_details[0];
     let first_contract = &first_details.contract;
 
-    // Extract properties from the first leg contract details
     let currency = Currency::from(first_contract.currency.to_string());
-    let underlying = if first_details.under_symbol.is_empty() {
+    let underlying = if first_details.underlying_symbol.is_empty() {
         Ustr::from(first_contract.symbol.as_str())
     } else {
-        Ustr::from(first_details.under_symbol.as_str())
+        Ustr::from(first_details.underlying_symbol.as_str())
     };
 
-    // Parse multiplier
-    let multiplier_str = first_contract.multiplier.clone();
+    let multiplier_str = multiplier_text(first_details);
     let multiplier =
         Quantity::from_str(&multiplier_str).unwrap_or_else(|_| Quantity::new(100.0, 0)); // Default to 100 for options
 
-    // Determine asset class based on security type
     let asset_class = match first_contract.security_type {
-        ibapi::contracts::SecurityType::FuturesOption => AssetClass::Index, // Futures options
-        _ => AssetClass::Equity,                                            // Equity options
+        Some(SecurityType::FuturesOption) => AssetClass::Index, // Futures options
+        None => anyhow::bail!("IB reported no security type for the first spread leg"),
+        _ => AssetClass::Equity, // Equity options
     };
 
     // Calculate price precision and increment from the finest leg tick.
@@ -649,18 +732,16 @@ pub fn parse_spread_instrument_id(
 
     // For options spreads, lot size equals multiplier (same as individual option contracts)
     let lot_size = multiplier;
+    let (activation_ns, expiration_ns) = spread_dates(leg_contract_details)?;
 
-    // Create the spread instrument
     let spread = OptionSpread::builder()
         .instrument_id(instrument_id)
         .raw_symbol(Symbol::from(instrument_id.symbol.as_str()))
         .asset_class(asset_class)
         .underlying(underlying)
         .strategy_type(Ustr::from("SPREAD"))
-        // activation_ns (spreads don't have single activation dates)
-        .activation_ns(UnixNanos::new(0))
-        // expiration_ns (spreads don't have single expiration dates)
-        .expiration_ns(UnixNanos::new(0))
+        .activation_ns(activation_ns)
+        .expiration_ns(expiration_ns)
         .currency(currency)
         .price_precision(price_precision)
         .price_increment(price_increment)
@@ -677,20 +758,22 @@ pub fn parse_spread_instrument_id(
 
 pub fn parse_option_spread_instrument_id(
     instrument_id: InstrumentId,
-    leg_contract_details: &[(&ibapi::contracts::ContractDetails, i32)],
+    leg_contract_details: &[(&ibapi::contracts::ContractDetails, Option<&str>)],
     bag_contract: Option<&ibapi::contracts::Contract>,
     timestamp_ns: Option<UnixNanos>,
 ) -> anyhow::Result<OptionSpread> {
     let mut spread = parse_spread_instrument_id(instrument_id, leg_contract_details, timestamp_ns)?;
     spread.info = bag_contract
-        .map(ib_contract_info_for_contract)
+        .map(|contract| {
+            ib_contract_info_for_contract(contract, leg_contract_details[0].0.price_magnifier)
+        })
         .map(nautilus_core::Params::new);
     Ok(spread)
 }
 
 pub fn parse_futures_spread_instrument_id(
     instrument_id: InstrumentId,
-    leg_contract_details: &[(&ibapi::contracts::ContractDetails, i32)],
+    leg_contract_details: &[(&ibapi::contracts::ContractDetails, Option<&str>)],
     bag_contract: Option<&ibapi::contracts::Contract>,
     timestamp_ns: Option<UnixNanos>,
 ) -> anyhow::Result<FuturesSpread> {
@@ -701,14 +784,14 @@ pub fn parse_futures_spread_instrument_id(
     let (first_details, _) = leg_contract_details[0];
     let first_contract = &first_details.contract;
     let currency = Currency::from(first_contract.currency.to_string());
-    let underlying = if first_details.under_symbol.is_empty() {
+    let underlying = if first_details.underlying_symbol.is_empty() {
         Ustr::from(first_contract.symbol.as_str())
     } else {
-        Ustr::from(first_details.under_symbol.as_str())
+        Ustr::from(first_details.underlying_symbol.as_str())
     };
 
-    let multiplier =
-        Quantity::from_str(&first_contract.multiplier).unwrap_or_else(|_| Quantity::new(1.0, 0));
+    let multiplier = Quantity::from_str(&multiplier_text(first_details))
+        .unwrap_or_else(|_| Quantity::new(1.0, 0));
     let min_tick = leg_contract_details
         .iter()
         .map(|(details, _)| details.min_tick)
@@ -716,6 +799,7 @@ pub fn parse_futures_spread_instrument_id(
     let price_precision = tick_size_to_precision(min_tick);
     let price_increment = Price::new(min_tick, price_precision);
     let timestamp = timestamp_ns.unwrap_or_else(|| get_atomic_clock_realtime().get_time_ns());
+    let (activation_ns, expiration_ns) = spread_dates(leg_contract_details)?;
 
     Ok(FuturesSpread::builder()
         .instrument_id(instrument_id)
@@ -723,8 +807,8 @@ pub fn parse_futures_spread_instrument_id(
         .asset_class(AssetClass::Index)
         .underlying(underlying)
         .strategy_type(Ustr::from("SPREAD"))
-        .activation_ns(UnixNanos::new(0))
-        .expiration_ns(UnixNanos::new(0))
+        .activation_ns(activation_ns)
+        .expiration_ns(expiration_ns)
         .currency(currency)
         .price_precision(price_precision)
         .price_increment(price_increment)
@@ -734,7 +818,9 @@ pub fn parse_futures_spread_instrument_id(
         .margin_maint(Decimal::ZERO)
         .maybe_info(
             bag_contract
-                .map(ib_contract_info_for_contract)
+                .map(|contract| {
+                    ib_contract_info_for_contract(contract, first_details.price_magnifier)
+                })
                 .map(nautilus_core::Params::new),
         )
         .ts_event(timestamp)
@@ -744,14 +830,14 @@ pub fn parse_futures_spread_instrument_id(
 
 pub fn parse_spread_instrument_any(
     instrument_id: InstrumentId,
-    leg_contract_details: &[(&ibapi::contracts::ContractDetails, i32)],
+    leg_contract_details: &[(&ibapi::contracts::ContractDetails, Option<&str>)],
     bag_contract: Option<&ibapi::contracts::Contract>,
     timestamp_ns: Option<UnixNanos>,
 ) -> anyhow::Result<InstrumentAny> {
     let has_future = leg_contract_details.iter().any(|(details, _)| {
         matches!(
             details.contract.security_type,
-            SecurityType::Future | SecurityType::ContinuousFuture
+            Some(SecurityType::Future | SecurityType::ContinuousFuture)
         )
     });
 
@@ -770,6 +856,49 @@ pub fn parse_spread_instrument_any(
             timestamp_ns,
         )?))
     }
+}
+
+pub(super) fn spread_dates(
+    legs: &[(&ibapi::contracts::ContractDetails, Option<&str>)],
+) -> anyhow::Result<(UnixNanos, UnixNanos)> {
+    let mut expiration: Option<UnixNanos> = None;
+
+    for &(details, last_trade_time_zone) in legs {
+        if !matches!(
+            details.contract.security_type,
+            Some(
+                SecurityType::Future
+                    | SecurityType::ContinuousFuture
+                    | SecurityType::Option
+                    | SecurityType::FuturesOption
+            )
+        ) {
+            continue;
+        }
+        let mut expiry = expiry_text(&details.contract.last_trade_date_or_contract_month);
+        if expiry.len() < 8
+            && let Some(date) = details.contract.last_trade_date
+        {
+            expiry = format!(
+                "{:04}{:02}{:02}",
+                date.year(),
+                u8::from(date.month()),
+                date.day()
+            );
+        }
+        let leg_expiration =
+            expiry_with_last_trade_zone(&expiry, Some(details), last_trade_time_zone)
+                .with_context(|| {
+                    format!(
+                        "Failed to parse expiry for spread leg {}",
+                        details.contract.local_symbol
+                    )
+                })?;
+        expiration =
+            Some(expiration.map_or(leg_expiration, |expiration| expiration.min(leg_expiration)));
+    }
+    let expiration = expiration.unwrap_or_default();
+    Ok((activation_from_expiration(expiration), expiration))
 }
 
 /// Parse CFD contract (CFD).
@@ -792,7 +921,7 @@ fn parse_cfd_contract(
         .instrument_id(instrument_id)
         .raw_symbol(Symbol::new_checked(details.contract.local_symbol.as_str())?)
         .asset_class(sec_type_to_asset_class(
-            details.under_security_type.as_str(),
+            details.underlying_security_type.as_ref(),
         ))
         .maybe_base_currency(base_currency)
         .quote_currency(Currency::from_str(details.contract.currency.as_str())?)
@@ -865,49 +994,46 @@ fn parse_bond_contract(
 
 #[cfg(test)]
 mod tests {
+    use std::{cell::RefCell, rc::Rc};
+
     use ibapi::contracts::{
         Contract, ContractDetails, Currency, Exchange, OptionRight, SecurityType, Symbol,
     };
+    use nautilus_common::{cache::Cache, clock::VirtualClock};
+    use nautilus_core::UnixNanos;
+    use nautilus_execution::{
+        matching_engine::{OrderMatchingEngine, config::OrderMatchingEngineConfig},
+        models::{
+            fee::{FeeModelAny, MakerTakerFeeModel},
+            fill::FillModelHandle,
+        },
+    };
     use nautilus_model::{
-        enums::AssetClass,
-        identifiers::{InstrumentId, Symbol as NautilusSymbol, Venue},
+        enums::{AccountType, AssetClass, BookType, OmsType, OrderSide, OrderType},
+        events::OrderEventAny,
+        identifiers::{
+            AccountId, InstrumentId, Symbol as NautilusSymbol, Venue, futures::FuturesYearDigits,
+        },
         instruments::{Instrument, InstrumentAny},
+        orders::OrderTestBuilder,
         types::{Price, Quantity},
     };
     use rstest::rstest;
     use ustr::Ustr;
 
     use super::{
-        expiry_timestring_to_unix_nanos, parse_contract_multiplier,
-        parse_ib_contract_to_instrument, parse_option_spread_instrument_id, split_last_trade_date,
+        expiry_timestring_to_unix_nanos, expiry_with_last_trade_zone, last_trade_zone,
+        parse_contract_multiplier, parse_ib_contract_to_instrument,
+        parse_ib_contract_with_last_trade_zone, parse_option_spread_instrument_id,
+        parse_spread_instrument_any,
     };
-
-    fn es_future_details(expiry: &str) -> ContractDetails {
-        ContractDetails {
-            contract: Contract {
-                symbol: Symbol::from("ES"),
-                security_type: SecurityType::Future,
-                exchange: Exchange::from("CME"),
-                currency: Currency::from("USD"),
-                local_symbol: String::from("ESZ6"),
-                last_trade_date_or_contract_month: expiry.to_string(),
-                multiplier: "50".to_string(),
-                ..Default::default()
-            },
-            min_tick: 0.25,
-            under_symbol: String::from("ES"),
-            under_security_type: String::from("IND"),
-            time_zone_id: String::from("US/Central"),
-            ..Default::default()
-        }
-    }
 
     #[rstest]
     fn test_parse_crypto_contract_creates_spot_currency_pair() {
         let details = ContractDetails {
             contract: Contract {
                 symbol: Symbol::from("BTC"),
-                security_type: SecurityType::Crypto,
+                security_type: Some(SecurityType::Crypto),
                 exchange: Exchange::from("PAXOS"),
                 currency: Currency::from("USD"),
                 local_symbol: String::from("BTC.USD"),
@@ -921,7 +1047,9 @@ mod tests {
 
         let instrument_id = InstrumentId::from("BTC/USD.PAXOS");
 
-        let instrument = parse_ib_contract_to_instrument(&details, instrument_id).unwrap();
+        let instrument =
+            parse_ib_contract_to_instrument(&details, instrument_id, FuturesYearDigits::DEFAULT)
+                .unwrap();
 
         let InstrumentAny::CurrencyPair(pair) = instrument else {
             panic!("expected spot currency pair");
@@ -959,9 +1087,14 @@ mod tests {
         vec!["20260928:1700-20260929:1600", "20260929:1700-20260930:1600"],
         "2026-10-30T20:00:00Z"
     )]
+    #[case::half_day_listed_last(
+        vec!["20261125:0930-20261125:1615", "20261126:CLOSED", "20261127:0930-20261127:1315"],
+        "2026-10-30T20:15:00Z"
+    )]
     #[case::only_closed_sessions(vec!["20261001:CLOSED"], "2026-10-30T04:00:00Z")]
     #[case::no_sessions(vec![], "2026-10-30T04:00:00Z")]
-    fn test_expiry_beyond_listed_sessions_uses_last_session_close(
+    #[case::malformed_sessions(vec!["20260929:0930-1600"], "2026-10-30T04:00:00Z")]
+    fn test_expiry_beyond_listed_sessions_uses_latest_session_close(
         #[case] trading_hours: Vec<&str>,
         #[case] expected: &str,
     ) {
@@ -981,16 +1114,62 @@ mod tests {
     }
 
     #[rstest]
-    fn test_expiry_date_takes_last_trade_time_over_session() {
+    fn test_expiry_overnight_session_closes_on_expiry_date() {
         let details = ContractDetails {
             time_zone_id: String::from("US/Central"),
+            trading_hours: vec![
+                String::from("20260928:1700-20260929:1600"),
+                String::from("20260929:1700-20260930:1600"),
+            ],
+            ..Default::default()
+        };
+
+        let expiry = expiry_timestring_to_unix_nanos("20260929", Some(&details)).unwrap();
+        let expected = "2026-09-29T21:00:00Z".parse::<jiff::Timestamp>().unwrap();
+
+        assert_eq!(
+            expiry.as_u64(),
+            u64::try_from(expected.as_nanosecond()).unwrap()
+        );
+    }
+
+    #[rstest]
+    #[case::future(SecurityType::Future, None, "US/Central", "2026-12-18T14:30:00Z")]
+    #[case::index_option(
+        SecurityType::Option,
+        Some(SecurityType::Index),
+        "US/Central",
+        "2026-12-18T14:30:00Z"
+    )]
+    #[case::non_us_stock_option(
+        SecurityType::Option,
+        Some(SecurityType::Stock),
+        "Europe/London",
+        "2026-12-18T08:30:00Z"
+    )]
+    #[case::bond(SecurityType::Bond, None, "US/Central", "2026-12-18T14:30:00Z")]
+    #[case::no_zone(SecurityType::Future, None, "", "2026-12-18T08:30:00Z")]
+    fn test_expiry_date_takes_last_trade_time_over_session(
+        #[case] security_type: SecurityType,
+        #[case] underlying_security_type: Option<SecurityType>,
+        #[case] time_zone_id: &str,
+        #[case] expected: &str,
+    ) {
+        let details = ContractDetails {
+            contract: Contract {
+                security_type: Some(security_type),
+                last_trade_date_or_contract_month: "20261218".parse().ok(),
+                ..Default::default()
+            },
+            underlying_security_type,
+            time_zone_id: time_zone_id.to_string(),
             last_trade_time: String::from("08:30:00"),
             trading_hours: vec![String::from("20261218:1700-20261219:1600")],
             ..Default::default()
         };
 
         let expiry = expiry_timestring_to_unix_nanos("20261218", Some(&details)).unwrap();
-        let expected = "2026-12-18T14:30:00Z".parse::<jiff::Timestamp>().unwrap();
+        let expected = expected.parse::<jiff::Timestamp>().unwrap();
 
         assert_eq!(
             expiry.as_u64(),
@@ -998,195 +1177,393 @@ mod tests {
         );
     }
 
+    // Paper TWS answered a query for the US Treasury 912810TM0 with this bond: no symbol, no
+    // currency, and the local symbol IBCID598796519
     #[rstest]
-    #[case::no_contract_timezone("")]
-    #[case::same_contract_timezone("US/Central")]
-    #[case::other_contract_timezone("Asia/Tokyo")]
-    fn test_expiry_date_takes_last_trade_time_zone_over_contract_timezone(
-        #[case] time_zone_id: &str,
-    ) {
+    fn test_contract_without_currency_is_an_error() {
         let details = ContractDetails {
-            time_zone_id: time_zone_id.to_string(),
-            last_trade_time: String::from("08:30:00 US/Central"),
+            contract: Contract {
+                contract_id: 598_796_519,
+                security_type: Some(SecurityType::Bond),
+                exchange: Exchange::from("SMART"),
+                currency: ibapi::contracts::Currency::from(""),
+                local_symbol: "IBCID598796519".to_string(),
+                trading_class: "US-T".to_string(),
+                ..Default::default()
+            },
+            min_tick: 0.00001,
             ..Default::default()
         };
 
-        let expiry = expiry_timestring_to_unix_nanos("20261218", Some(&details)).unwrap();
-        let expected = "2026-12-18T14:30:00Z".parse::<jiff::Timestamp>().unwrap();
-
-        assert_eq!(
-            expiry.as_u64(),
-            u64::try_from(expected.as_nanosecond()).unwrap()
+        let result = parse_ib_contract_to_instrument(
+            &details,
+            InstrumentId::from("IBCID598796519.SMART"),
+            FuturesYearDigits::DEFAULT,
         );
-    }
-
-    #[rstest]
-    fn test_expiry_rejects_last_trade_time_with_extra_token() {
-        let details = ContractDetails {
-            last_trade_time: String::from("08:30:00 US/Central extra"),
-            ..Default::default()
-        };
-
-        let result = expiry_timestring_to_unix_nanos("20261218", Some(&details));
 
         assert_eq!(
             result.unwrap_err().to_string(),
-            "Invalid expiry format: 08:30:00 US/Central extra"
+            "IB reported no currency for contract 598796519 (IBCID598796519)"
         );
     }
 
     #[rstest]
-    fn test_split_last_trade_date_moves_time_and_zone_out_of_expiry() {
-        let mut details = es_future_details("20261218 08:30:00 US/Central");
-
-        split_last_trade_date(&mut details);
-
+    #[case::dashed_utc("20261214-15:16:00", "US/Central", "2026-12-14T15:16:00Z")]
+    #[case::dashed_utc_no_metadata("20261214-15:16:00", "", "2026-12-14T15:16:00Z")]
+    #[case::dashed_utc_matching_metadata("20261214-15:16:00", "UTC", "2026-12-14T15:16:00Z")]
+    #[case::spaced_central("20261214 15:16:00 US/Central", "US/Central", "2026-12-14T21:16:00Z")]
+    #[case::spaced_offset("20261214 15:16:00 Etc/GMT-4", "US/Central", "2026-12-14T11:16:00Z")]
+    #[case::spaced_offset_no_metadata("20261214 15:16:00 Etc/GMT-4", "", "2026-12-14T11:16:00Z")]
+    #[case::spaced_offset_matching_metadata(
+        "20261214 15:16:00 Etc/GMT-4",
+        "Etc/GMT-4",
+        "2026-12-14T11:16:00Z"
+    )]
+    #[tokio::test]
+    async fn test_wire_future_expiry(
+        #[case] wire_expiry: &str,
+        #[case] metadata_zone: &str,
+        #[case] expected: &str,
+    ) {
+        let (instrument, details) = wire_future_expiry(wire_expiry, metadata_zone).await;
+        let expiry = instrument.expiration_ns().unwrap().to_datetime_utc();
+        assert_eq!(expiry, expected.parse::<jiff::Timestamp>().unwrap());
         assert_eq!(
             details.contract.last_trade_date_or_contract_month,
-            "20261218"
+            Some("20261214".parse().unwrap())
         );
-        assert_eq!(details.last_trade_time, "08:30:00 US/Central");
+        assert_eq!(details.last_trade_time, "15:16:00");
+        assert_eq!(details.time_zone_id, metadata_zone);
     }
 
+    // The contract details of both expiries are identical, so only the last-trade time the
+    // library keeps from the wire can tell the UTC instant from the US/Central one
     #[rstest]
-    fn test_split_last_trade_date_moves_utc_time_out_of_expiry() {
-        let mut details = es_future_details("20261214-15:16:00");
-
-        split_last_trade_date(&mut details);
-
+    #[tokio::test]
+    async fn test_wire_future_expiry_keeps_explicit_zone() {
+        let (utc, utc_details) = wire_future_expiry("20261214-15:16:00", "US/Central").await;
+        let (central, central_details) =
+            wire_future_expiry("20261214 15:16:00 US/Central", "US/Central").await;
+        assert_eq!(utc_details, central_details);
         assert_eq!(
-            details.contract.last_trade_date_or_contract_month,
-            "20261214"
+            utc.expiration_ns().unwrap().to_datetime_utc(),
+            "2026-12-14T15:16:00Z".parse::<jiff::Timestamp>().unwrap(),
         );
-        assert_eq!(details.last_trade_time, "15:16:00 UTC");
+        assert_eq!(
+            central.expiration_ns().unwrap().to_datetime_utc(),
+            "2026-12-14T21:16:00Z".parse::<jiff::Timestamp>().unwrap(),
+        );
+    }
+
+    async fn wire_future_expiry(
+        wire_expiry: &str,
+        metadata_zone: &str,
+    ) -> (InstrumentAny, ContractDetails) {
+        use tokio::io::AsyncWriteExt;
+
+        use crate::{
+            config::InteractiveBrokersInstrumentProviderConfig,
+            providers::instruments::InteractiveBrokersInstrumentProvider,
+            stubs::{
+                accept_fake_tws, frame_message_id, proto_bytes_field, proto_double_field,
+                proto_frame, proto_varint_field, proto_varint_value, read_ib_frame,
+            },
+        };
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let server = async {
+            let mut socket = accept_fake_tws(&listener).await;
+            let request = read_ib_frame(&mut socket).await.unwrap();
+            assert_eq!(frame_message_id(&request), 209);
+            let request_id = proto_varint_value(&request[5..]) as u64;
+
+            let mut contract = Vec::new();
+            proto_varint_field(&mut contract, 1, 515_416_632);
+            proto_bytes_field(&mut contract, 2, b"ES");
+            proto_bytes_field(&mut contract, 3, b"FUT");
+            proto_bytes_field(&mut contract, 4, wire_expiry.as_bytes());
+            proto_double_field(&mut contract, 7, 50.0);
+            proto_bytes_field(&mut contract, 8, b"CME");
+            proto_bytes_field(&mut contract, 10, b"USD");
+            proto_bytes_field(&mut contract, 11, b"ESZ6");
+
+            let mut details = Vec::new();
+            proto_bytes_field(&mut details, 2, b"0.25");
+            proto_bytes_field(&mut details, 12, metadata_zone.as_bytes());
+            proto_bytes_field(&mut details, 19, b"ES");
+            proto_bytes_field(&mut details, 20, b"IND");
+
+            let mut response = Vec::new();
+            proto_varint_field(&mut response, 1, request_id);
+            proto_bytes_field(&mut response, 2, &contract);
+            proto_bytes_field(&mut response, 3, &details);
+            socket
+                .write_all(&proto_frame(210, &response))
+                .await
+                .unwrap();
+
+            let mut end = Vec::new();
+            proto_varint_field(&mut end, 1, request_id);
+            socket.write_all(&proto_frame(252, &end)).await.unwrap();
+            assert!(read_ib_frame(&mut socket).await.is_none());
+        };
+        let query = async {
+            let client = ibapi::Client::connect(&address, 7).await.unwrap();
+            let provider = InteractiveBrokersInstrumentProvider::new(
+                InteractiveBrokersInstrumentProviderConfig::default(),
+            )
+            .unwrap();
+            let contract = Contract {
+                contract_id: 515_416_632,
+                ..Default::default()
+            };
+            let instrument = provider
+                .get_instrument(&client, &contract)
+                .await
+                .unwrap()
+                .unwrap();
+            client.disconnect().await;
+            let details = provider
+                .instrument_id_to_ib_contract_details(&instrument.id())
+                .unwrap();
+            (instrument, details)
+        };
+
+        let ((instrument, details), ()) =
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                tokio::join!(query, server)
+            })
+            .await
+            .unwrap();
+        (instrument, details)
     }
 
     #[rstest]
-    #[case::date("20261218")]
-    #[case::contract_month("202612")]
-    #[case::empty("")]
-    fn test_split_last_trade_date_keeps_expiry_without_time(#[case] expiry: &str) {
-        let mut details = es_future_details(expiry);
-
-        split_last_trade_date(&mut details);
-
-        assert_eq!(details.contract.last_trade_date_or_contract_month, expiry);
-        assert!(details.last_trade_time.is_empty());
-    }
-
-    #[rstest]
-    fn test_split_last_trade_date_keeps_bond_expiry() {
-        let mut details = ContractDetails {
+    #[case::central("20261218", "08:30:00", "US/Central", "2026-12-18T14:30:00Z")]
+    #[case::dashed_zone("20261214", "15:16:00", "Etc/GMT-4", "2026-12-14T11:16:00Z")]
+    #[case::spaced_central("20261214", "15:16:00", "US/Central", "2026-12-14T21:16:00Z")]
+    #[case::utc_metadata("20261214", "15:16:00", "UTC", "2026-12-14T15:16:00Z")]
+    #[case::no_zone_metadata("20261214", "15:16:00", "", "2026-12-14T15:16:00Z")]
+    fn test_parse_future_stores_expiry_date_and_uses_last_trade_time(
+        #[case] date: &str,
+        #[case] time: &str,
+        #[case] timezone: &str,
+        #[case] expected: &str,
+    ) {
+        let instrument_id = InstrumentId::from("ESZ6.CME");
+        let details = ContractDetails {
             contract: Contract {
-                security_type: SecurityType::Bond,
-                last_trade_date_or_contract_month: String::from("20301115 16:00:00 US/Eastern"),
+                symbol: Symbol::from("ES"),
+                security_type: Some(SecurityType::Future),
+                last_trade_date_or_contract_month: Some(date.parse().unwrap()),
+                exchange: Exchange::from("CME"),
+                currency: Currency::from("USD"),
+                local_symbol: String::from("ESZ6"),
+                multiplier: Some(50.0),
                 ..Default::default()
             },
+            min_tick: 0.25,
+            underlying_symbol: String::from("ES"),
+            underlying_security_type: Some(SecurityType::Index),
+            time_zone_id: timezone.to_string(),
+            last_trade_time: time.to_string(),
+            ..Default::default()
+        };
+        let instrument =
+            parse_ib_contract_to_instrument(&details, instrument_id, FuturesYearDigits::DEFAULT)
+                .unwrap();
+
+        let expected = expected.parse::<jiff::Timestamp>().unwrap();
+        assert_eq!(
+            instrument.expiration_ns().unwrap().as_u64(),
+            u64::try_from(expected.as_nanosecond()).unwrap()
+        );
+        let InstrumentAny::FuturesContract(future) = instrument else {
+            panic!("expected futures contract");
+        };
+        let info = future.info.unwrap();
+        assert_eq!(
+            info.get("contract")
+                .and_then(|contract| contract.get("lastTradeDateOrContractMonth")),
+            Some(&serde_json::Value::from(date))
+        );
+    }
+
+    #[rstest]
+    #[case::dashed_utc("20261214-15:16:00", "2026-12-14T15:16:00Z")]
+    #[case::dashed_zone("20261214 15:16:00 Etc/GMT-4", "2026-12-14T11:16:00Z")]
+    #[case::spaced_central("20261214 15:16:00 US/Central", "2026-12-14T21:16:00Z")]
+    fn test_expiry_timestring_with_explicit_time(#[case] expiry: &str, #[case] expected: &str) {
+        let expiry = expiry_timestring_to_unix_nanos(expiry, None).unwrap();
+        let expected = expected.parse::<jiff::Timestamp>().unwrap();
+
+        assert_eq!(
+            expiry.as_u64(),
+            u64::try_from(expected.as_nanosecond()).unwrap()
+        );
+    }
+
+    // AAPL 20261127 weekly requested on CBOE, as IB sends it: the New York last trade time
+    // under CBOE's zone
+    #[rstest]
+    #[case::cboe("US/Central", "2026-11-27T18:15:00Z")]
+    #[case::pse("US/Pacific", "2026-11-27T18:15:00Z")]
+    #[case::smart("US/Eastern", "2026-11-27T18:15:00Z")]
+    fn test_expiry_of_us_equity_option_is_new_york_last_trade_time(
+        #[case] time_zone_id: &str,
+        #[case] expected: &str,
+    ) {
+        let details = ContractDetails {
+            contract: Contract {
+                symbol: Symbol::from("AAPL"),
+                security_type: Some(SecurityType::Option),
+                exchange: Exchange::from("CBOE"),
+                last_trade_date_or_contract_month: "20261127".parse().ok(),
+                ..Default::default()
+            },
+            underlying_security_type: Some(SecurityType::Stock),
+            last_trade_time: String::from("13:15:00"),
+            time_zone_id: time_zone_id.to_string(),
             ..Default::default()
         };
 
-        split_last_trade_date(&mut details);
+        let expiration = expiry_timestring_to_unix_nanos("20261127", Some(&details)).unwrap();
 
+        let expected = expected.parse::<jiff::Timestamp>().unwrap();
         assert_eq!(
-            details.contract.last_trade_date_or_contract_month,
-            "20301115 16:00:00 US/Eastern"
+            expiration.as_u64(),
+            u64::try_from(expected.as_nanosecond()).unwrap()
         );
-        assert!(details.last_trade_time.is_empty());
     }
 
+    // Tag 4 of a stock option under each gateway date setting. On CBOE the New York time 16:15
+    // comes labeled US/Central, and TWS converts from that label, so the UTC and operator
+    // renderings carry the label's one-hour error. The December cases are as TWS sent them; the
+    // July cases apply the same conversion in summer time. Non-US exchanges label their own time
+    // with their own zone (VOD on ICEEU)
     #[rstest]
-    #[case::same_contract_timezone("US/Central", "")]
-    #[case::no_contract_timezone("", "")]
-    #[case::other_contract_timezone("America/New_York", "")]
-    #[case::other_last_trade_time("America/New_York", "10:00:00")]
-    fn test_parse_future_after_split_keeps_expiry_and_stores_date(
+    #[case::smart_instrument_zone(
+        "US/Eastern",
+        "20261218 16:15:00 US/Eastern",
+        "2026-12-18T21:15:00Z"
+    )]
+    #[case::smart_utc("US/Eastern", "20261218-21:15:00", "2026-12-18T21:15:00Z")]
+    #[case::smart_operator_zone(
+        "US/Eastern",
+        "20261218 21:15:00 Europe/London",
+        "2026-12-18T21:15:00Z"
+    )]
+    #[case::cboe_instrument_zone(
+        "US/Central",
+        "20261218 16:15:00 US/Central",
+        "2026-12-18T21:15:00Z"
+    )]
+    #[case::cboe_utc("US/Central", "20261218-22:15:00", "2026-12-18T21:15:00Z")]
+    #[case::cboe_operator_zone(
+        "US/Central",
+        "20261218 17:15:00 America/New_York",
+        "2026-12-18T21:15:00Z"
+    )]
+    #[case::summer_smart_utc("US/Eastern", "20260717-20:15:00", "2026-07-17T20:15:00Z")]
+    #[case::summer_cboe_instrument_zone(
+        "US/Central",
+        "20260717 16:15:00 US/Central",
+        "2026-07-17T20:15:00Z"
+    )]
+    #[case::summer_cboe_utc("US/Central", "20260717-21:15:00", "2026-07-17T20:15:00Z")]
+    #[case::summer_cboe_operator_zone(
+        "US/Central",
+        "20260717 17:15:00 America/New_York",
+        "2026-07-17T20:15:00Z"
+    )]
+    #[case::iceeu_instrument_zone("GB-Eire", "20261218 16:30:00 GB-Eire", "2026-12-18T16:30:00Z")]
+    #[case::iceeu_utc("GB-Eire", "20261218-16:30:00", "2026-12-18T16:30:00Z")]
+    #[case::iceeu_operator_zone(
+        "GB-Eire",
+        "20261218 11:30:00 America/New_York",
+        "2026-12-18T16:30:00Z"
+    )]
+    fn test_expiry_of_stock_option_with_explicit_last_trade_zone(
         #[case] time_zone_id: &str,
-        #[case] last_trade_time: &str,
+        #[case] tag_4: &str,
+        #[case] expected: &str,
     ) {
-        let instrument_id = InstrumentId::from("ESZ6.CME");
-        let mut details = es_future_details("20261218 08:30:00 US/Central");
-        details.time_zone_id = time_zone_id.to_string();
-        details.last_trade_time = last_trade_time.to_string();
-        let unsplit = parse_ib_contract_to_instrument(&details, instrument_id).unwrap();
-
-        split_last_trade_date(&mut details);
-        let instrument = parse_ib_contract_to_instrument(&details, instrument_id).unwrap();
-
-        let expected = "2026-12-18T14:30:00Z".parse::<jiff::Timestamp>().unwrap();
-        assert_eq!(
-            instrument.expiration_ns().unwrap().as_u64(),
-            u64::try_from(expected.as_nanosecond()).unwrap()
-        );
-        assert_eq!(instrument.expiration_ns(), unsplit.expiration_ns());
-        let InstrumentAny::FuturesContract(future) = instrument else {
-            panic!("expected futures contract");
+        let last_trade = ibapi::WireTime::parse(tag_4);
+        let expiry = &tag_4[..8];
+        // The time ibapi splits from tag 4 into `last_trade_time`
+        let last_trade_time = tag_4[9..17].to_string();
+        let details = ContractDetails {
+            contract: Contract {
+                security_type: Some(SecurityType::Option),
+                last_trade_date_or_contract_month: expiry.parse().ok(),
+                ..Default::default()
+            },
+            underlying_security_type: Some(SecurityType::Stock),
+            last_trade_time,
+            time_zone_id: time_zone_id.to_string(),
+            ..Default::default()
         };
-        let info = future.info.unwrap();
+
+        let expiration = expiry_with_last_trade_zone(
+            expiry,
+            Some(&details),
+            last_trade_zone(last_trade.as_ref()),
+        )
+        .unwrap();
+
+        let expected = expected.parse::<jiff::Timestamp>().unwrap();
         assert_eq!(
-            info.get("contract")
-                .and_then(|contract| contract.get("lastTradeDateOrContractMonth")),
-            Some(&serde_json::Value::from("20261218"))
+            expiration.as_u64(),
+            u64::try_from(expected.as_nanosecond()).unwrap()
         );
     }
 
+    // Zone names depend on the gateway host, and a Windows host names its zone with spaces. The
+    // wall clock of an unresolved zone has no known instant, so the instrument fails to load
     #[rstest]
-    #[case::no_contract_timezone("")]
-    #[case::same_contract_timezone("UTC")]
-    #[case::other_contract_timezone("US/Central")]
-    fn test_parse_future_reads_utc_expiry_before_and_after_split(#[case] time_zone_id: &str) {
-        let instrument_id = InstrumentId::from("ESZ6.CME");
-        let mut details = es_future_details("20261214-15:16:00");
-        details.time_zone_id = time_zone_id.to_string();
-        let unsplit = parse_ib_contract_to_instrument(&details, instrument_id).unwrap();
-
-        split_last_trade_date(&mut details);
-        let instrument = parse_ib_contract_to_instrument(&details, instrument_id).unwrap();
-
-        let expected = "2026-12-14T15:16:00Z".parse::<jiff::Timestamp>().unwrap();
-        assert_eq!(
-            instrument.expiration_ns().unwrap().as_u64(),
-            u64::try_from(expected.as_nanosecond()).unwrap()
-        );
-        assert_eq!(instrument.expiration_ns(), unsplit.expiration_ns());
-        let InstrumentAny::FuturesContract(future) = instrument else {
-            panic!("expected futures contract");
+    #[case::future(
+        SecurityType::Future,
+        None,
+        "Failed to parse futures expiry '20261218'"
+    )]
+    #[case::us_stock_option(
+        SecurityType::Option,
+        Some(SecurityType::Stock),
+        "Failed to parse option expiry '20261218'"
+    )]
+    fn test_parse_contract_with_unknown_last_trade_zone_fails(
+        #[case] security_type: SecurityType,
+        #[case] underlying_security_type: Option<SecurityType>,
+        #[case] context: &str,
+    ) {
+        let details = ContractDetails {
+            contract: Contract {
+                security_type: Some(security_type),
+                last_trade_date_or_contract_month: "20261218".parse().ok(),
+                exchange: Exchange::from("CBOE"),
+                currency: Currency::from("USD"),
+                ..Default::default()
+            },
+            underlying_security_type,
+            time_zone_id: String::from("US/Central"),
+            last_trade_time: String::from("08:30:00"),
+            min_tick: 0.01,
+            ..Default::default()
         };
-        let info = future.info.unwrap();
-        assert_eq!(
-            info.get("contract")
-                .and_then(|contract| contract.get("lastTradeDateOrContractMonth")),
-            Some(&serde_json::Value::from("20261214"))
+
+        let result = parse_ib_contract_with_last_trade_zone(
+            &details,
+            Some("Central Standard Time"),
+            InstrumentId::from("TEST.CBOE"),
+            FuturesYearDigits::DEFAULT,
         );
-    }
 
-    #[rstest]
-    #[case::no_contract_timezone("")]
-    #[case::other_contract_timezone("US/Central")]
-    fn test_parse_future_keeps_dashed_zone_before_and_after_split(#[case] time_zone_id: &str) {
-        let instrument_id = InstrumentId::from("ESZ6.CME");
-        let mut details = es_future_details("20261214 15:16:00 Etc/GMT-4");
-        details.time_zone_id = time_zone_id.to_string();
-        let unsplit = parse_ib_contract_to_instrument(&details, instrument_id).unwrap();
-
-        split_last_trade_date(&mut details);
-        let instrument = parse_ib_contract_to_instrument(&details, instrument_id).unwrap();
-
-        assert_eq!(details.last_trade_time, "15:16:00 Etc/GMT-4");
-        // Etc/GMT-4 is UTC+4 (POSIX sign)
-        let expected = "2026-12-14T11:16:00Z".parse::<jiff::Timestamp>().unwrap();
         assert_eq!(
-            instrument.expiration_ns().unwrap().as_u64(),
-            u64::try_from(expected.as_nanosecond()).unwrap()
-        );
-        assert_eq!(instrument.expiration_ns(), unsplit.expiration_ns());
-        let InstrumentAny::FuturesContract(future) = instrument else {
-            panic!("expected futures contract");
-        };
-        let info = future.info.unwrap();
-        assert_eq!(
-            info.get("contract")
-                .and_then(|contract| contract.get("lastTradeDateOrContractMonth")),
-            Some(&serde_json::Value::from("20261214"))
+            format!("{:#}", result.unwrap_err()),
+            format!(
+                "{context}: Unknown IB contract timezone 'Central Standard Time' for expiry 20261218: failed to find time zone `Central Standard Time` in time zone database"
+            )
         );
     }
 
@@ -1195,7 +1572,7 @@ mod tests {
         let details = ContractDetails {
             contract: Contract {
                 symbol: Symbol::from("ES"),
-                security_type: SecurityType::Future,
+                security_type: Some(SecurityType::Future),
                 exchange: Exchange::from("CME"),
                 currency: Currency::from("USD"),
                 local_symbol: String::from("ESZ6"),
@@ -1205,7 +1582,11 @@ mod tests {
             ..Default::default()
         };
 
-        let result = parse_ib_contract_to_instrument(&details, InstrumentId::from("ESZ6.CME"));
+        let result = parse_ib_contract_to_instrument(
+            &details,
+            InstrumentId::from("ESZ6.CME"),
+            FuturesYearDigits::DEFAULT,
+        );
 
         assert_eq!(
             result.unwrap_err().to_string(),
@@ -1218,19 +1599,19 @@ mod tests {
         let details = ContractDetails {
             contract: Contract {
                 symbol: Symbol::from("SPXW"),
-                security_type: SecurityType::Option,
+                security_type: Some(SecurityType::Option),
                 exchange: Exchange::from("SMART"),
                 currency: Currency::from("USD"),
                 local_symbol: "SPXW  260313P06630000".to_string(),
-                last_trade_date_or_contract_month: "20260313".to_string(),
+                last_trade_date_or_contract_month: "20260313".parse().ok(),
                 right: Some(OptionRight::Put),
-                strike: 6630.0,
-                multiplier: "100".to_string(),
+                strike: Some(6630.0),
+                multiplier: Some(100.0),
                 ..Default::default()
             },
             min_tick: 0.05,
-            under_symbol: "SPX".to_string(),
-            under_security_type: "IND".to_string(),
+            underlying_symbol: "SPX".to_string(),
+            underlying_security_type: Some(SecurityType::Index),
             ..Default::default()
         };
 
@@ -1239,7 +1620,9 @@ mod tests {
             Venue::from("SMART"),
         );
 
-        let instrument = parse_ib_contract_to_instrument(&details, instrument_id).unwrap();
+        let instrument =
+            parse_ib_contract_to_instrument(&details, instrument_id, FuturesYearDigits::DEFAULT)
+                .unwrap();
 
         let InstrumentAny::OptionContract(option) = instrument else {
             panic!("expected option contract");
@@ -1249,12 +1632,53 @@ mod tests {
         assert_eq!(option.underlying(), Some(Ustr::from("^SPX")));
     }
 
+    // Contract details without the underlying symbol cannot build an option or a future: the
+    // contract fails with an error that names it instead of panicking the task that loads it
+    #[rstest]
+    #[case::option(SecurityType::Option, "SPXW  260313P06630000", "SMART", "option")]
+    #[case::futures_option(SecurityType::FuturesOption, "OZCX6 C4630", "CBOT", "option")]
+    #[case::future(SecurityType::Future, "ESH6", "CME", "future")]
+    fn test_parse_derivative_without_underlying_fails(
+        #[case] security_type: SecurityType,
+        #[case] local_symbol: &str,
+        #[case] exchange: &str,
+        #[case] kind: &str,
+    ) {
+        let details = ContractDetails {
+            contract: Contract {
+                symbol: Symbol::from("SPXW"),
+                security_type: Some(security_type),
+                exchange: Exchange::from(exchange),
+                currency: Currency::from("USD"),
+                local_symbol: local_symbol.to_string(),
+                last_trade_date_or_contract_month: "20260313".parse().ok(),
+                right: Some(OptionRight::Put),
+                strike: Some(6630.0),
+                multiplier: Some(100.0),
+                ..Default::default()
+            },
+            min_tick: 0.05,
+            ..Default::default()
+        };
+        let instrument_id =
+            InstrumentId::new(NautilusSymbol::from(local_symbol), Venue::from(exchange));
+
+        let error =
+            parse_ib_contract_to_instrument(&details, instrument_id, FuturesYearDigits::DEFAULT)
+                .unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            format!("Failed to build IB {kind} {instrument_id}")
+        );
+    }
+
     #[rstest]
     fn test_parse_contract_preserves_price_magnifier_in_info() {
         let details = ContractDetails {
             contract: Contract {
                 symbol: Symbol::from("AAPL"),
-                security_type: SecurityType::Stock,
+                security_type: Some(SecurityType::Stock),
                 exchange: Exchange::from("SMART"),
                 primary_exchange: Exchange::from("NASDAQ"),
                 currency: Currency::from("USD"),
@@ -1268,7 +1692,9 @@ mod tests {
 
         let instrument_id = InstrumentId::new(NautilusSymbol::from("AAPL"), Venue::from("XNAS"));
 
-        let instrument = parse_ib_contract_to_instrument(&details, instrument_id).unwrap();
+        let instrument =
+            parse_ib_contract_to_instrument(&details, instrument_id, FuturesYearDigits::DEFAULT)
+                .unwrap();
 
         let InstrumentAny::Equity(equity) = instrument else {
             panic!("expected equity");
@@ -1280,12 +1706,54 @@ mod tests {
         );
     }
 
+    // Paper TWS contract details: SEHK trades HSBC (5) in board lots of 400 and Tencent (700) in
+    // lots of 100, TSE trades Toyota (7203) in lots of 100, and US stocks in fractions of a share
+    #[rstest]
+    #[case::sehk_hsbc("5", "SEHK", "HKD", Some(400.0), 400)]
+    #[case::sehk_tencent("700", "SEHK", "HKD", Some(100.0), 100)]
+    #[case::tse_toyota("7203", "TSEJ", "JPY", Some(100.0), 100)]
+    #[case::us_fractional("AAPL", "NASDAQ", "USD", Some(0.0001), 100)]
+    #[case::no_increment("AAPL", "NASDAQ", "USD", None, 100)]
+    fn test_parse_equity_lot_size_is_ib_whole_share_size_increment(
+        #[case] symbol: &str,
+        #[case] exchange: &str,
+        #[case] currency: &str,
+        #[case] size_increment: Option<f64>,
+        #[case] expected_lot_size: u64,
+    ) {
+        let details = ContractDetails {
+            contract: Contract {
+                symbol: Symbol::from(symbol),
+                security_type: Some(SecurityType::Stock),
+                exchange: Exchange::from(exchange),
+                primary_exchange: Exchange::from(exchange),
+                currency: Currency::from(currency),
+                local_symbol: String::from(symbol),
+                ..Default::default()
+            },
+            min_tick: 0.01,
+            min_size: size_increment,
+            size_increment,
+            ..Default::default()
+        };
+        let instrument_id = InstrumentId::new(NautilusSymbol::from(symbol), Venue::from(exchange));
+
+        let instrument =
+            parse_ib_contract_to_instrument(&details, instrument_id, FuturesYearDigits::DEFAULT)
+                .unwrap();
+
+        assert_eq!(
+            instrument.lot_size(),
+            Some(Quantity::new(expected_lot_size as f64, 0))
+        );
+    }
+
     #[rstest]
     fn test_parse_contract_preserves_order_types_in_info() {
         let details = ContractDetails {
             contract: Contract {
                 symbol: Symbol::from("AAPL"),
-                security_type: SecurityType::Stock,
+                security_type: Some(SecurityType::Stock),
                 exchange: Exchange::from("SMART"),
                 primary_exchange: Exchange::from("NASDAQ"),
                 currency: Currency::from("USD"),
@@ -1303,7 +1771,9 @@ mod tests {
 
         let instrument_id = InstrumentId::new(NautilusSymbol::from("AAPL"), Venue::from("XNAS"));
 
-        let instrument = parse_ib_contract_to_instrument(&details, instrument_id).unwrap();
+        let instrument =
+            parse_ib_contract_to_instrument(&details, instrument_id, FuturesYearDigits::DEFAULT)
+                .unwrap();
 
         let InstrumentAny::Equity(equity) = instrument else {
             panic!("expected equity");
@@ -1334,22 +1804,24 @@ mod tests {
         let details = ContractDetails {
             contract: Contract {
                 symbol: Symbol::from("ES"),
-                security_type: SecurityType::ContinuousFuture,
+                security_type: Some(SecurityType::ContinuousFuture),
                 exchange: Exchange::from("CME"),
                 currency: Currency::from("USD"),
                 local_symbol: String::new(),
-                multiplier: "50".to_string(),
+                multiplier: Some(50.0),
                 ..Default::default()
             },
             min_tick: 0.25,
-            under_symbol: "ES".to_string(),
-            under_security_type: "IND".to_string(),
+            underlying_symbol: "ES".to_string(),
+            underlying_security_type: Some(SecurityType::Index),
             ..Default::default()
         };
 
         let instrument_id = InstrumentId::new(NautilusSymbol::from("ES"), Venue::from("CME"));
 
-        let instrument = parse_ib_contract_to_instrument(&details, instrument_id).unwrap();
+        let instrument =
+            parse_ib_contract_to_instrument(&details, instrument_id, FuturesYearDigits::DEFAULT)
+                .unwrap();
 
         let InstrumentAny::FuturesContract(future) = instrument else {
             panic!("expected futures contract");
@@ -1363,39 +1835,41 @@ mod tests {
         let leg1 = ContractDetails {
             contract: Contract {
                 symbol: Symbol::from("SPY"),
-                security_type: SecurityType::Option,
+                security_type: Some(SecurityType::Option),
+                last_trade_date_or_contract_month: Some("20260120".parse().unwrap()),
                 exchange: Exchange::from("SMART"),
                 currency: Currency::from("USD"),
                 local_symbol: "SPY   260120C00400000".to_string(),
-                multiplier: "100".to_string(),
+                multiplier: Some(100.0),
                 ..Default::default()
             },
             min_tick: 0.05,
-            under_symbol: "SPY".to_string(),
+            underlying_symbol: "SPY".to_string(),
             ..Default::default()
         };
 
         let leg2 = ContractDetails {
             contract: Contract {
                 symbol: Symbol::from("SPY"),
-                security_type: SecurityType::Option,
+                security_type: Some(SecurityType::Option),
+                last_trade_date_or_contract_month: Some("20260120".parse().unwrap()),
                 exchange: Exchange::from("SMART"),
                 currency: Currency::from("USD"),
                 local_symbol: "SPY   260120C00410000".to_string(),
-                multiplier: "100".to_string(),
+                multiplier: Some(100.0),
                 ..Default::default()
             },
             min_tick: 0.01,
-            under_symbol: "SPY".to_string(),
+            underlying_symbol: "SPY".to_string(),
             ..Default::default()
         };
 
         let instrument_id =
-            InstrumentId::from("(1)SPY   260120C00400000_((-1))SPY   260120C00410000.SMART");
+            InstrumentId::from("(1)SPY   260120C00400000_((-1))SPY   260120C00410000.OPRA");
 
         let spread = parse_option_spread_instrument_id(
             instrument_id,
-            &[(&leg1, 1), (&leg2, -1)],
+            &[(&leg1, None), (&leg2, None)],
             None,
             None,
         )
@@ -1406,31 +1880,152 @@ mod tests {
     }
 
     #[rstest]
-    fn test_parse_futures_option_contract_divides_magnified_strike() {
+    #[case::futures(SecurityType::Future)]
+    #[case::options(SecurityType::FuturesOption)]
+    fn test_regression_calendar_spread_expires_at_first_leg_last_trade(
+        #[case] security_type: SecurityType,
+    ) {
+        let calendar_leg = |local_symbol: &str, expiry: &str| ContractDetails {
+            contract: Contract {
+                symbol: Symbol::from("ES"),
+                local_symbol: local_symbol.to_string(),
+                security_type: Some(security_type.clone()),
+                last_trade_date_or_contract_month: Some(expiry.parse().unwrap()),
+                exchange: Exchange::from("CME"),
+                currency: Currency::from("USD"),
+                multiplier: Some(50.0),
+                ..Default::default()
+            },
+            min_tick: 0.25,
+            time_zone_id: "US/Central".to_string(),
+            last_trade_time: "08:30:00".to_string(),
+            ..Default::default()
+        };
+        let december = calendar_leg("ESZ6", "20261218");
+        let march = calendar_leg("ESH7", "20270319");
+        let id = InstrumentId::from("(1)ESH7_(-1)ESZ6.XCME");
+        let spread =
+            parse_spread_instrument_any(id, &[(&march, None), (&december, None)], None, None)
+                .unwrap();
+        let expiration =
+            UnixNanos::from("2026-12-18T14:30:00Z".parse::<jiff::Timestamp>().unwrap());
+        let activation =
+            UnixNanos::from("2026-09-19T14:30:00Z".parse::<jiff::Timestamp>().unwrap());
+        let before_expiration = UnixNanos::from(expiration.as_u64() - 1);
+        let mut published = Vec::new();
+
+        for ts in [before_expiration, expiration] {
+            let clock = Rc::new(RefCell::new(VirtualClock::new()));
+            clock.borrow_mut().advance_time(ts, true);
+            let cache = Rc::new(RefCell::new(Cache::default()));
+            let mut engine = OrderMatchingEngine::new(
+                spread.clone(),
+                1,
+                FillModelHandle::default(),
+                FeeModelAny::MakerTaker(MakerTakerFeeModel::zero()).into(),
+                BookType::L1_MBP,
+                OmsType::Netting,
+                AccountType::Margin,
+                clock,
+                cache.clone(),
+                OrderMatchingEngineConfig::default(),
+            );
+            let events = Rc::new(RefCell::new(Vec::new()));
+            let received = events.clone();
+            engine.set_event_handler(Rc::new(move |event| received.borrow_mut().push(event)));
+            let mut order = OrderTestBuilder::new(OrderType::Limit)
+                .instrument_id(id)
+                .side(OrderSide::Buy)
+                .quantity(Quantity::from(1))
+                .price(Price::from("1.00"))
+                .submit(true)
+                .build();
+            cache
+                .borrow_mut()
+                .add_order(order.clone(), None, None, false)
+                .unwrap();
+            engine.process_order(&mut order, AccountId::from("XCME-001"));
+            published.extend(std::mem::take(&mut *events.borrow_mut()));
+        }
+
+        assert_eq!(spread.activation_ns(), Some(activation));
+        assert_eq!(spread.expiration_ns(), Some(expiration));
+        let [
+            OrderEventAny::Accepted(accepted),
+            OrderEventAny::Rejected(rejected),
+        ] = published.as_slice()
+        else {
+            panic!("Expected acceptance before expiry and rejection at expiry, was {published:?}");
+        };
+        assert_eq!(accepted.ts_event, before_expiration);
+        assert_eq!(rejected.ts_event, expiration);
+        assert_eq!(
+            rejected.reason.as_str(),
+            format!("Contract {id} has expired, expiration {expiration}")
+        );
+    }
+
+    fn zc_future_details() -> ContractDetails {
+        ContractDetails {
+            contract: Contract {
+                symbol: Symbol::from("ZC"),
+                security_type: Some(SecurityType::Future),
+                exchange: Exchange::from("CBOT"),
+                currency: Currency::from("USD"),
+                local_symbol: "ZCH7".to_string(),
+                last_trade_date_or_contract_month: "20270312".parse().ok(),
+                multiplier: Some(5000.0),
+                ..Default::default()
+            },
+            min_tick: 0.0025,
+            price_magnifier: 100,
+            underlying_symbol: "ZC".to_string(),
+            ..Default::default()
+        }
+    }
+
+    #[rstest]
+    fn test_parsed_magnified_future_keeps_price_increment() {
+        let instrument = parse_ib_contract_to_instrument(
+            &zc_future_details(),
+            InstrumentId::from("ZCH7.CBOT"),
+            FuturesYearDigits::DEFAULT,
+        )
+        .unwrap();
+
+        assert_eq!(instrument.price_increment(), Price::from("0.0025"));
+        assert_eq!(instrument.price_precision(), 4);
+        assert_eq!(instrument.tick_scheme(), None);
+    }
+
+    #[rstest]
+    fn test_parse_futures_option_contract_keeps_magnified_strike() {
         let details = ContractDetails {
             contract: Contract {
                 symbol: Symbol::from("ZC"),
-                security_type: SecurityType::FuturesOption,
+                security_type: Some(SecurityType::FuturesOption),
                 exchange: Exchange::from("CBOT"),
                 currency: Currency::from("USD"),
                 local_symbol: "OZCX6 C4630".to_string(),
-                last_trade_date_or_contract_month: "20261023".to_string(),
+                last_trade_date_or_contract_month: "20261023".parse().ok(),
                 right: Some(OptionRight::Call),
-                strike: 463.0,
-                multiplier: "5000".to_string(),
+                strike: Some(4.63),
+                multiplier: Some(5000.0),
                 ..Default::default()
             },
             min_tick: 0.00125,
             price_magnifier: 100,
-            under_symbol: "ZCZ6".to_string(),
-            under_security_type: "FUT".to_string(),
+            underlying_symbol: "ZCZ6".to_string(),
+            underlying_security_type: Some(SecurityType::Future),
             ..Default::default()
         };
 
         let instrument_id =
             InstrumentId::new(NautilusSymbol::from("OZCX6 C4630"), Venue::from("CBOT"));
 
-        let instrument = parse_ib_contract_to_instrument(&details, instrument_id).unwrap();
+        let instrument =
+            parse_ib_contract_to_instrument(&details, instrument_id, FuturesYearDigits::DEFAULT)
+                .unwrap();
 
         let InstrumentAny::OptionContract(option) = instrument else {
             panic!("expected option contract");
@@ -1446,23 +2041,25 @@ mod tests {
         let details = ContractDetails {
             contract: Contract {
                 symbol: Symbol::from("ZC"),
-                security_type: SecurityType::Future,
+                security_type: Some(SecurityType::Future),
                 exchange: Exchange::from("CBOT"),
                 currency: Currency::from("USD"),
                 local_symbol: "ZCZ6".to_string(),
-                last_trade_date_or_contract_month: "20261214".to_string(),
-                multiplier: "5000".to_string(),
+                last_trade_date_or_contract_month: "20261214".parse().ok(),
+                multiplier: Some(5000.0),
                 ..Default::default()
             },
             min_tick: 0.0025,
             price_magnifier: 100,
-            under_symbol: "ZC".to_string(),
+            underlying_symbol: "ZC".to_string(),
             ..Default::default()
         };
 
         let instrument_id = InstrumentId::new(NautilusSymbol::from("ZCZ6"), Venue::from("CBOT"));
 
-        let instrument = parse_ib_contract_to_instrument(&details, instrument_id).unwrap();
+        let instrument =
+            parse_ib_contract_to_instrument(&details, instrument_id, FuturesYearDigits::DEFAULT)
+                .unwrap();
 
         let InstrumentAny::FuturesContract(future) = instrument else {
             panic!("expected futures contract");
@@ -1473,36 +2070,73 @@ mod tests {
         assert_eq!(future.multiplier, Quantity::from(5000));
     }
 
+    // A futures option names its underlying as the future's ID: in futures form with two-digit
+    // years, also for HKFE options whose IDs are local symbols, and otherwise as IB's local
+    // symbol, which carries two year digits for an SGX future
     #[rstest]
-    #[case("EW1F26 P5000.XCME", "ESZ6", "20251231", "ESZ26")]
-    #[case("EW1F30 P5000.XCME", "ESH0", "20291231", "ESH30")]
-    #[case("EW1F6 P5000.XCME", "ESZ6", "20251231", "ESZ6")]
+    #[case(
+        "EW1F26 P5000.XCME",
+        "ESZ6",
+        "20251231",
+        FuturesYearDigits::Two,
+        "ESZ26"
+    )]
+    #[case(
+        "EW1F30 P5000.XCME",
+        "ESH0",
+        "20291231",
+        FuturesYearDigits::Two,
+        "ESH30"
+    )]
+    #[case("EW1F6 P5000.XCME", "ESZ6", "20251231", FuturesYearDigits::One, "ESZ6")]
+    #[case(
+        "PHS22000L6.HKFE",
+        "HSIZ6",
+        "20261218",
+        FuturesYearDigits::Two,
+        "HSIZ26"
+    )]
+    #[case(
+        "PHS22000L6.HKFE",
+        "HSIZ6",
+        "20261218",
+        FuturesYearDigits::One,
+        "HSIZ6"
+    )]
+    #[case(
+        "CNZ26 C12000.SGX",
+        "CNZ26",
+        "20261230",
+        FuturesYearDigits::One,
+        "CNZ26"
+    )]
     fn test_futures_option_uses_actual_underlying(
         #[case] instrument_id: InstrumentId,
         #[case] underlying: &str,
         #[case] expiry: &str,
+        #[case] futures_year_digits: FuturesYearDigits,
         #[case] expected: &str,
     ) {
         let details = ContractDetails {
             contract: Contract {
                 symbol: Symbol::from("ES"),
-                security_type: SecurityType::FuturesOption,
+                security_type: Some(SecurityType::FuturesOption),
                 currency: Currency::from("USD"),
                 local_symbol: "EW1F6 P5000".to_string(),
-                last_trade_date_or_contract_month: expiry.to_string(),
+                last_trade_date_or_contract_month: expiry.parse().ok(),
                 right: Some(OptionRight::Put),
-                strike: 5000.0,
-                multiplier: "50".to_string(),
+                strike: Some(5000.0),
+                multiplier: Some(50.0),
                 ..Default::default()
             },
             min_tick: 0.25,
-            under_symbol: underlying.to_string(),
-            under_security_type: "FUT".to_string(),
+            underlying_symbol: underlying.to_string(),
+            underlying_security_type: Some(SecurityType::Future),
             ..Default::default()
         };
 
         let InstrumentAny::OptionContract(option) =
-            parse_ib_contract_to_instrument(&details, instrument_id).unwrap()
+            parse_ib_contract_to_instrument(&details, instrument_id, futures_year_digits).unwrap()
         else {
             panic!("expected option contract");
         };

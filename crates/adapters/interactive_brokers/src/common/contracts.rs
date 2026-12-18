@@ -19,14 +19,18 @@ use std::str::FromStr;
 
 use anyhow::Context;
 use ibapi::contracts::{
-    Contract, Currency as IBCurrency, Exchange as IBExchange, OptionRight, SecurityIdType,
-    SecurityType, Symbol,
+    ComboLeg, Contract, Currency as IBCurrency, Exchange as IBExchange, Expiry, LegAction,
+    OptionRight, SecurityIdType, SecurityType, Symbol,
 };
 use indexmap::IndexMap;
 use nautilus_core::Params;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::common::enums::{IbOptionRight, IbSecurityType};
+use crate::common::{
+    enums::{IbOptionRight, IbSecurityType},
+    symbology::expiry_text,
+};
 
 pub(crate) const KEY_BUILD_OPTIONS_CHAIN: &str = "build_options_chain";
 pub(crate) const KEY_BUILD_FUTURES_CHAIN: &str = "build_futures_chain";
@@ -69,7 +73,7 @@ impl ConfiguredContract {
     /// Convert to the JSON representation used in configuration files.
     #[must_use]
     pub fn to_json_value(&self) -> Value {
-        let mut json = contract_to_json_value(&self.contract);
+        let mut json = contract_to_json_with_legs(&self.contract);
 
         if let Value::Object(map) = &mut json {
             for (key, value) in self.chain_entries() {
@@ -123,13 +127,13 @@ impl ConfiguredContract {
     }
 }
 
-/// Converts an IB contract into JSON metadata suitable for instrument `info["contract"]`.
+/// Converts an IB contract into JSON metadata without `comboLegs` and `deltaNeutralContract`.
 ///
-/// The metadata includes `comboLegsDescrip` and omits `comboLegs` and `deltaNeutralContract`.
+/// The metadata includes `comboLegsDescrip`. Instrument `info["contract"]` also carries `comboLegs`.
 #[must_use]
 pub fn contract_to_json_value(contract: &Contract) -> Value {
     serde_json::json!({
-        "secType": security_type_to_code(&contract.security_type),
+        "secType": contract.security_type.as_ref().map(security_type_to_code),
         "conId": contract.contract_id,
         "exchange": contract.exchange.to_string(),
         "primaryExchange": contract.primary_exchange.to_string(),
@@ -137,9 +141,9 @@ pub fn contract_to_json_value(contract: &Contract) -> Value {
         "localSymbol": contract.local_symbol,
         "currency": contract.currency.to_string(),
         "tradingClass": contract.trading_class,
-        "lastTradeDateOrContractMonth": contract.last_trade_date_or_contract_month,
-        "multiplier": contract.multiplier,
-        "strike": contract.strike,
+        "lastTradeDateOrContractMonth": expiry_text(&contract.last_trade_date_or_contract_month),
+        "multiplier": contract.multiplier.map_or_else(String::new, |multiplier| multiplier.to_string()),
+        "strike": contract.strike.unwrap_or_default(),
         "right": contract.right,
         "includeExpired": contract.include_expired,
         "secIdType": contract.security_id_type,
@@ -150,9 +154,55 @@ pub fn contract_to_json_value(contract: &Contract) -> Value {
     })
 }
 
+pub(crate) fn contract_to_json_with_legs(contract: &Contract) -> Value {
+    let mut json = contract_to_json_value(contract);
+    if !contract.combo_legs.is_empty() {
+        let legs: Vec<_> = contract
+            .combo_legs
+            .iter()
+            .map(ComboLegMetadata::from)
+            .collect();
+        json["comboLegs"] = serde_json::json!(legs);
+    }
+
+    json
+}
+
+#[derive(Deserialize, Serialize)]
+struct ComboLegMetadata {
+    #[serde(rename = "conId")]
+    contract_id: i32,
+    action: LegAction,
+    ratio: i32,
+    exchange: String,
+}
+
+impl From<&ComboLeg> for ComboLegMetadata {
+    fn from(leg: &ComboLeg) -> Self {
+        Self {
+            contract_id: leg.contract_id,
+            action: leg.action,
+            ratio: leg.ratio,
+            exchange: leg.exchange.clone(),
+        }
+    }
+}
+
+impl From<ComboLegMetadata> for ComboLeg {
+    fn from(leg: ComboLegMetadata) -> Self {
+        Self {
+            contract_id: leg.contract_id,
+            action: leg.action,
+            ratio: leg.ratio,
+            exchange: leg.exchange,
+            ..Default::default()
+        }
+    }
+}
+
 #[must_use]
 pub fn contract_to_params(contract: &Contract) -> Params {
-    let map = match contract_to_json_value(contract) {
+    let map = match contract_to_json_with_legs(contract) {
         Value::Object(map) => map.into_iter().collect(),
         _ => IndexMap::new(),
     };
@@ -160,7 +210,7 @@ pub fn contract_to_params(contract: &Contract) -> Params {
     Params::new(map)
 }
 
-fn security_type_to_code(security_type: &SecurityType) -> String {
+pub(crate) fn security_type_to_code(security_type: &SecurityType) -> String {
     IbSecurityType::try_from(security_type).map_or_else(
         |_| security_type.to_string(),
         |security_type| security_type.to_string(),
@@ -243,26 +293,37 @@ pub fn parse_contract_from_json(json: &Value) -> anyhow::Result<Contract> {
         }
     };
 
-    // Parse security type
     let sec_type_str = get_str("secType");
 
-    let security_type = if sec_type_str.is_empty() {
-        SecurityType::Stock
-    } else {
+    let security_type = (!sec_type_str.is_empty()).then(|| {
         IbSecurityType::from_str(&sec_type_str).map_or_else(
-            |_| SecurityType::Other(sec_type_str.clone()),
+            |_| SecurityType::Unknown(sec_type_str.clone()),
             IbSecurityType::ibapi_security_type,
         )
+    });
+
+    let multiplier = match get_str("multiplier").as_str() {
+        "" => None,
+        multiplier => Some(
+            multiplier
+                .parse::<f64>()
+                .with_context(|| format!("Invalid contract multiplier '{multiplier}'"))?,
+        ),
     };
+
+    let last_trade_date_or_contract_month = parse_json_expiry(
+        &get_str("lastTradeDateOrContractMonth"),
+        security_type.as_ref(),
+    )?;
 
     Ok(Contract {
         contract_id,
         symbol: Symbol::from(get_str("symbol")),
         security_type,
-        last_trade_date_or_contract_month: get_str("lastTradeDateOrContractMonth"),
-        strike: get_f64("strike"),
+        last_trade_date_or_contract_month,
+        strike: Some(get_f64("strike")).filter(|strike| *strike != 0.0),
         right: parse_option_right("right"),
-        multiplier: get_str("multiplier"),
+        multiplier,
         exchange: IBExchange::from(get_str("exchange")),
         currency: IBCurrency::from(get_str("currency")),
         local_symbol: get_str("localSymbol"),
@@ -278,6 +339,50 @@ pub fn parse_contract_from_json(json: &Value) -> anyhow::Result<Contract> {
         issuer_id: get_str("issuerId"),
         description: get_str("description"),
     })
+}
+
+pub(crate) fn parse_contract_with_legs(json: &Value) -> anyhow::Result<Contract> {
+    let mut contract = parse_contract_from_json(json)?;
+    contract.combo_legs = if contract.security_type == Some(SecurityType::Spread)
+        && let Some(legs) = json.get("comboLegs").filter(|value| !value.is_null())
+    {
+        serde_json::from_value::<Vec<ComboLegMetadata>>(legs.clone())
+            .context("Invalid contract comboLegs")?
+            .into_iter()
+            .map(ComboLeg::from)
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    Ok(contract)
+}
+
+// Reads `lastTradeDateOrContractMonth` from contract JSON. A date with a time and zone, as stored
+// by earlier versions, and a bond maturity are kept as text. Anything else that is not
+// `YYYYMMDD` or `YYYYMM` is a configuration error.
+fn parse_json_expiry(
+    raw: &str,
+    security_type: Option<&SecurityType>,
+) -> anyhow::Result<Option<Expiry>> {
+    if raw.is_empty() {
+        return Ok(None);
+    }
+
+    if let Ok(expiry) = raw.parse() {
+        return Ok(Some(expiry));
+    }
+
+    let has_date_prefix = raw
+        .split_whitespace()
+        .next()
+        .is_some_and(|date| date.parse::<Expiry>().is_ok());
+    anyhow::ensure!(
+        has_date_prefix || matches!(security_type, Some(SecurityType::Bond)),
+        "Invalid lastTradeDateOrContractMonth '{raw}', expected YYYYMMDD or YYYYMM"
+    );
+
+    Ok(Some(Expiry::Unknown(raw.to_string())))
 }
 
 /// Parse a configured IB contract with strict field and enum validation.
@@ -333,21 +438,23 @@ fn parse_contract_spec(json: &Value, configured: bool) -> anyhow::Result<Configu
         anyhow::bail!("Configured contract field 'includeExpired' must be a boolean");
     }
 
-    let contract = parse_contract_from_json(json)?;
+    let contract = parse_contract_with_legs(json)?;
 
-    match configured_string(obj, "secType")?.as_deref() {
-        Some(security_type) => {
+    match obj.get("secType") {
+        Some(Value::String(security_type)) => {
             IbSecurityType::from_str(security_type)?;
         }
-        None if contract.contract_id > 0 => {} // IB resolves the contract by conId
-        None if !configured
-            && (!contract.symbol.as_str().trim().is_empty()
-                || !contract.local_symbol.trim().is_empty()
-                || !contract.security_id.trim().is_empty()
-                || !contract.issuer_id.trim().is_empty()) => {}
-        None => anyhow::bail!(
+        None | Some(Value::Null) if contract.contract_id > 0 => {}
+        None | Some(Value::Null)
+            if !configured
+                && (!contract.symbol.as_str().trim().is_empty()
+                    || !contract.local_symbol.trim().is_empty()
+                    || !contract.security_id.trim().is_empty()
+                    || !contract.issuer_id.trim().is_empty()) => {}
+        None | Some(Value::Null) => anyhow::bail!(
             "Configured contract requires 'secType' as a known IB security type string, or a positive 'conId'"
         ),
+        Some(_) => anyhow::bail!("Configured contract field 'secType' must be a string"),
     }
 
     if let Some(value) = obj.get("right")
@@ -449,10 +556,10 @@ pub fn parse_contracts_from_json_array(json_str: &str) -> anyhow::Result<Vec<Con
     let mut contracts = Vec::new();
 
     for (idx, item) in array.iter().enumerate() {
-        match parse_contract_from_json(item) {
+        match parse_contract_with_legs(item) {
             Ok(contract) => contracts.push(contract),
             Err(e) => {
-                tracing::warn!("Failed to parse contract at index {}: {}", idx, e);
+                log::warn!("Failed to parse contract at index {idx}: {e}");
             }
         }
     }
@@ -489,6 +596,17 @@ mod tests {
     }
 
     #[rstest]
+    fn test_stock_contract_ignores_combo_legs() {
+        let contract =
+            parse_contract_from_json(&json!({"secType": "STK", "conId": 265_598, "comboLegs": {}}))
+                .unwrap();
+
+        assert_eq!(contract.contract_id, 265_598);
+        assert_eq!(contract.security_type, Some(SecurityType::Stock));
+        assert_eq!(contract.combo_legs, []);
+    }
+
+    #[rstest]
     #[case::absent(json!({"symbol": "AAPL"}), 0)]
     #[case::unqualified(json!({"conId": 0, "symbol": "AAPL"}), 0)]
     #[case::id_only(json!({"conId": 265_598}), 265_598)]
@@ -516,7 +634,7 @@ mod tests {
         };
 
         let contract = Contract {
-            security_type: SecurityType::Spread,
+            security_type: Some(SecurityType::Spread),
             combo_legs_description: "Option spread".to_string(),
             combo_legs: vec![leg],
             delta_neutral_contract: Some(delta_neutral_contract),

@@ -18,7 +18,13 @@
 use std::str::FromStr;
 
 use anyhow::Context;
-use ibapi::{contracts::TagValue, orders::Order as IBOrder};
+use ibapi::{
+    contracts::TagValue,
+    orders::{
+        DeltaNeutralHedge, HedgeShortSale, OcaType, Order as IBOrder, OrderOpenClose, OrderType,
+        ShortSaleSlot,
+    },
+};
 use serde_json::{Map, Value};
 use ustr::Ustr;
 
@@ -30,10 +36,14 @@ use crate::{
 pub(super) fn apply_ib_order_tags(
     ib_order: &mut IBOrder,
     tags: Option<&[Ustr]>,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<bool> {
     let Some(tags) = tags else {
-        return Ok(());
+        return Ok(false);
     };
+
+    let mut slot = ShortSaleSlotTags::default();
+    let mut hedge = HedgeTags::default();
+    let mut trigger_overridden = false;
 
     for tag in tags {
         let tag_str = tag.as_str();
@@ -44,27 +54,44 @@ pub(super) fn apply_ib_order_tags(
         let json_str = tag_str.trim_start_matches("IBOrderTags:");
         let tags_obj = serde_json::from_str::<Value>(json_str)
             .with_context(|| format!("Invalid IBOrderTags JSON: {json_str}"))?;
-        apply_ib_order_tag_json(ib_order, &tags_obj)?;
+        trigger_overridden |= apply_ib_order_tag_json(ib_order, &mut slot, &mut hedge, &tags_obj)?;
     }
 
-    Ok(())
+    apply_short_sale_slot_tags(ib_order, slot);
+    ib_order.delta_neutral = hedge.into_hedge()?;
+
+    // TWS reads a group sent without a type as ReduceWithoutBlock, which ibapi refuses to send
+    if !ib_order.oca_group.is_empty() && ib_order.oca_type == OcaType::None {
+        ib_order.oca_type = OcaType::ReduceWithoutBlock;
+    }
+
+    Ok(trigger_overridden)
 }
 
-fn apply_ib_order_tag_json(ib_order: &mut IBOrder, tags_obj: &Value) -> anyhow::Result<()> {
+fn apply_ib_order_tag_json(
+    ib_order: &mut IBOrder,
+    slot: &mut ShortSaleSlotTags,
+    hedge: &mut HedgeTags,
+    tags_obj: &Value,
+) -> anyhow::Result<bool> {
     let Some(tags_map) = tags_obj.as_object() else {
         anyhow::bail!("Invalid IBOrderTags payload: expected a JSON object");
     };
 
     let mut updated_order = ib_order.clone();
-    apply_ib_order_tag_overlay(&mut updated_order, tags_map)?;
+    apply_ib_order_tag_overlay(&mut updated_order, slot, hedge, tags_map)?;
     apply_ib_order_conditions(&mut updated_order, tags_obj)?;
 
     *ib_order = updated_order;
-    Ok(())
+    Ok(tags_map
+        .keys()
+        .any(|key| canonical_order_tag_key(key) == "trigger_method"))
 }
 
 fn apply_ib_order_tag_overlay(
     ib_order: &mut IBOrder,
+    slot: &mut ShortSaleSlotTags,
+    hedge: &mut HedgeTags,
     tags_map: &Map<String, Value>,
 ) -> anyhow::Result<()> {
     let mut order_value = serde_json::to_value(&*ib_order)
@@ -80,9 +107,33 @@ fn apply_ib_order_tag_overlay(
             anyhow::bail!("IBOrderTags cannot set {field}, which the adapter sets from the order");
         }
 
+        if field == "delta_neutral" {
+            anyhow::bail!(
+                "IBOrderTags cannot set the delta-neutral hedge as one {key} object; set it through the deltaNeutral* fields, starting with deltaNeutralOrderType"
+            );
+        }
+
+        if DELTA_NEUTRAL_TAG_FIELDS.contains(&field.as_str()) {
+            hedge.set(&field, value)?;
+            continue;
+        }
+
         if field == "non_guaranteed" {
             apply_non_guaranteed_combo_tag(ib_order, value)?;
             sync_order_field(&mut order_value, "smart_combo_routing_params", ib_order)?;
+            continue;
+        }
+
+        if field == "short_sale_slot" {
+            slot.code = Some(short_sale_slot_code(value)?);
+            continue;
+        }
+
+        if field == "designated_location" {
+            let Some(location) = value.as_str() else {
+                anyhow::bail!("Invalid IBOrderTags field {field}: {value}");
+            };
+            slot.designated_location = Some(location.to_string());
             continue;
         }
 
@@ -96,6 +147,197 @@ fn apply_ib_order_tag_overlay(
     }
 
     Ok(())
+}
+
+// The shortSaleSlot and designatedLocation tags, which ibapi holds together in one
+// `ShortSaleSlot`. They are gathered across all the tags of an order, as the hedge fields are, so
+// each may come in any tag; a later value of either replaces an earlier one
+#[derive(Debug, Default)]
+struct ShortSaleSlotTags {
+    code: Option<i32>,
+    designated_location: Option<String>,
+}
+
+fn short_sale_slot_code(value: &Value) -> anyhow::Result<i32> {
+    let code = normalize_i32_enum_value(
+        "short_sale_slot",
+        value,
+        &[(0, "None"), (1, "Broker"), (2, "ThirdParty")],
+    )
+    .and_then(|updates| updates.first().and_then(|(_, code)| code.as_i64()))
+    .and_then(|code| i32::try_from(code).ok());
+
+    code.with_context(|| format!("Invalid IBOrderTags field short_sale_slot: {value}"))
+}
+
+fn apply_short_sale_slot_tags(ib_order: &mut IBOrder, slot: ShortSaleSlotTags) {
+    let ShortSaleSlotTags {
+        code: slot_code,
+        designated_location,
+    } = slot;
+
+    if slot_code.is_none() && designated_location.is_none() {
+        return;
+    }
+
+    let (current_code, current_location) = match &ib_order.short_sale_slot {
+        ShortSaleSlot::None => (0, String::new()),
+        ShortSaleSlot::Broker => (1, String::new()),
+        ShortSaleSlot::ThirdParty {
+            designated_location,
+        } => (2, designated_location.clone()),
+        ShortSaleSlot::Unknown {
+            slot,
+            designated_location,
+        } => (*slot, designated_location.clone()),
+    };
+    let code = slot_code.unwrap_or(current_code);
+    let designated_location = designated_location.unwrap_or(current_location);
+
+    if matches!(code, 0 | 1) && !designated_location.is_empty() {
+        log::warn!(
+            "Ignoring IBOrderTags designatedLocation {designated_location}: shortSaleSlot {code} has no designated location"
+        );
+    }
+
+    ib_order.short_sale_slot = match code {
+        0 => ShortSaleSlot::None,
+        1 => ShortSaleSlot::Broker,
+        2 => ShortSaleSlot::ThirdParty {
+            designated_location,
+        },
+        slot => ShortSaleSlot::Unknown {
+            slot,
+            designated_location,
+        },
+    };
+}
+
+// The IBOrderTags fields of an order's delta-neutral hedge, which ibapi holds in
+// `Order::delta_neutral`, set only under a hedge order type. They are gathered across all the
+// tags of an order and the hedge is built once, so a field may come in any tag, in any order
+const DELTA_NEUTRAL_TAG_FIELDS: [&str; 10] = [
+    "delta_neutral_order_type",
+    "delta_neutral_aux_price",
+    "delta_neutral_con_id",
+    "delta_neutral_settling_firm",
+    "delta_neutral_clearing_account",
+    "delta_neutral_clearing_intent",
+    "delta_neutral_open_close",
+    "delta_neutral_short_sale",
+    "delta_neutral_short_sale_slot",
+    "delta_neutral_designated_location",
+];
+
+// The hedge as the flat IBOrderTags fields describe it
+#[derive(Default)]
+struct HedgeTags {
+    order_type: Option<OrderType>,
+    aux_price: Option<f64>,
+    con_id: i32,
+    settling_firm: String,
+    clearing_account: String,
+    clearing_intent: String,
+    open_close: String,
+    short_sale: bool,
+    short_sale_slot: i32,
+    designated_location: String,
+}
+
+impl HedgeTags {
+    fn set(&mut self, field: &str, value: &Value) -> anyhow::Result<()> {
+        let invalid =
+            |e: serde_json::Error| anyhow::anyhow!("Invalid IBOrderTags field {field}: {e}");
+        let value = value.clone();
+
+        match field {
+            "delta_neutral_order_type" => {
+                self.order_type = serde_json::from_value(value).map_err(invalid)?;
+            }
+            "delta_neutral_aux_price" => {
+                self.aux_price = serde_json::from_value(value).map_err(invalid)?;
+            }
+            "delta_neutral_con_id" => {
+                self.con_id = serde_json::from_value(value).map_err(invalid)?;
+            }
+            "delta_neutral_settling_firm" => {
+                self.settling_firm = serde_json::from_value(value).map_err(invalid)?;
+            }
+            "delta_neutral_clearing_account" => {
+                self.clearing_account = serde_json::from_value(value).map_err(invalid)?;
+            }
+            "delta_neutral_clearing_intent" => {
+                self.clearing_intent = serde_json::from_value(value).map_err(invalid)?;
+            }
+            "delta_neutral_open_close" => {
+                self.open_close = serde_json::from_value(value).map_err(invalid)?;
+            }
+            "delta_neutral_short_sale" => {
+                self.short_sale = serde_json::from_value(value).map_err(invalid)?;
+            }
+            "delta_neutral_short_sale_slot" => {
+                self.short_sale_slot = serde_json::from_value(value).map_err(invalid)?;
+            }
+            "delta_neutral_designated_location" => {
+                self.designated_location = serde_json::from_value(value).map_err(invalid)?;
+            }
+            _ => unreachable!("{field} is not a delta-neutral tag field"),
+        }
+
+        Ok(())
+    }
+
+    // A slot and a designated location mean something only on a short sale, and TWS ignores
+    // them otherwise
+    fn into_hedge(self) -> anyhow::Result<Option<DeltaNeutralHedge>> {
+        let Some(order_type) = self.order_type else {
+            anyhow::ensure!(
+                self.aux_price.is_none()
+                    && self.con_id == 0
+                    && self.settling_firm.is_empty()
+                    && self.clearing_account.is_empty()
+                    && self.clearing_intent.is_empty()
+                    && self.open_close.is_empty()
+                    && !self.short_sale
+                    && self.short_sale_slot == 0
+                    && self.designated_location.is_empty(),
+                "IBOrderTags delta-neutral hedge fields need delta_neutral_order_type"
+            );
+            return Ok(None);
+        };
+        let open_close = if self.open_close.is_empty() {
+            None
+        } else {
+            Some(
+                self.open_close
+                    .parse::<OrderOpenClose>()
+                    .context("Invalid IBOrderTags field delta_neutral_open_close")?,
+            )
+        };
+        let short_sale = match (self.short_sale, self.short_sale_slot) {
+            (false, _) => HedgeShortSale::No,
+            (true, 0) => HedgeShortSale::SlotUnset,
+            (true, 1) => HedgeShortSale::Broker,
+            (true, 2) => HedgeShortSale::ThirdParty {
+                designated_location: self.designated_location,
+            },
+            (true, slot) => HedgeShortSale::Unknown {
+                slot,
+                designated_location: self.designated_location,
+            },
+        };
+
+        Ok(Some(DeltaNeutralHedge {
+            order_type,
+            aux_price: self.aux_price,
+            contract_id: self.con_id,
+            settling_firm: self.settling_firm,
+            clearing_account: self.clearing_account,
+            clearing_intent: self.clearing_intent,
+            open_close,
+            short_sale,
+        }))
+    }
 }
 
 fn apply_order_field_update(
@@ -198,11 +440,6 @@ fn normalize_order_tag_update(field: &str, value: &Value) -> Option<Vec<(String,
             ],
         ),
         "origin" => normalize_i32_enum_value("origin", value, &[(0, "Customer"), (1, "Firm")]),
-        "short_sale_slot" => normalize_i32_enum_value(
-            "short_sale_slot",
-            value,
-            &[(0, "None"), (1, "Broker"), (2, "ThirdParty")],
-        ),
         "volatility_type" => {
             normalize_i32_enum_value("volatility_type", value, &[(1, "Daily"), (2, "Annual")])
         }
@@ -242,7 +479,7 @@ fn normalize_utc_datetime_value(field: &str, value: &Value) -> Option<Vec<(Strin
         return Some(vec![(field.to_string(), Value::String(value.to_string()))]);
     }
 
-    tracing::warn!(
+    log::warn!(
         "Ignoring invalid IBOrderTags value for {field}: expected '%Y%m%d %H:%M:%S UTC', received {value}"
     );
     None
@@ -273,7 +510,7 @@ fn normalize_order_type_update(value: &Value) -> Option<Vec<(String, Value)>> {
         _ => match parse_ib_order_type(order_type) {
             Some(parsed) => Some(vec![order_type_value(parsed)]),
             None => {
-                tracing::warn!("Ignoring unsupported IB orderType override: {order_type}");
+                log::warn!("Ignoring unsupported IB orderType override: {order_type}");
                 None
             }
         },
@@ -312,7 +549,7 @@ fn normalize_i32_enum_value(
     if let Some(value) = value.as_i64() {
         return variants
             .iter()
-            .find_map(|(raw, name)| (*raw == value).then_some(enum_update(field, name)))
+            .find_map(|(raw, _)| (*raw == value).then_some(enum_update(field, Value::from(*raw))))
             .or_else(|| warn_invalid_tag_value(field, &Value::from(value)));
     }
 
@@ -324,9 +561,8 @@ fn normalize_i32_enum_value(
     variants
         .iter()
         .find_map(|(raw, name)| {
-            let raw = raw.to_string();
-            (normalized == normalize_tag_value(name) || normalized == raw)
-                .then_some(enum_update(field, name))
+            (normalized == normalize_tag_value(name) || normalized == raw.to_string())
+                .then_some(enum_update(field, Value::from(*raw)))
         })
         .or_else(|| warn_invalid_tag_value(field, &Value::String(value.to_string())))
 }
@@ -349,37 +585,35 @@ fn normalize_string_enum_value(
         .iter()
         .find_map(|(wire, name)| {
             (normalized == normalize_tag_value(wire) || normalized == normalize_tag_value(name))
-                .then_some(enum_update(field, name))
+                .then_some(enum_update(field, Value::from(*wire)))
         })
         .or_else(|| warn_invalid_tag_value(field, &Value::String(value.to_string())))
 }
 
-fn enum_update(field: &str, variant: &str) -> Vec<(String, Value)> {
-    vec![(field.to_string(), Value::String(variant.to_string()))]
+// ibapi serializes its order enums in wire form: a code enum as its integer and a string enum
+// as its wire string
+fn enum_update(field: &str, wire: Value) -> Vec<(String, Value)> {
+    vec![(field.to_string(), wire)]
 }
 
 fn warn_invalid_tag_value<T>(field: &str, value: &Value) -> Option<T> {
-    tracing::warn!("Ignoring invalid IBOrderTags value for {field}: {value}");
+    log::warn!("Ignoring invalid IBOrderTags value for {field}: {value}");
     None
 }
 
 fn apply_ib_order_conditions(ib_order: &mut IBOrder, tags_obj: &Value) -> anyhow::Result<()> {
-    let Some(conditions_array) = tags_obj.get("conditions").and_then(|v| v.as_array()) else {
+    let Some(conditions_data) = tags_obj.get("conditions") else {
         return Ok(());
     };
 
-    if conditions_array.is_empty() {
-        return Ok(());
-    }
-
-    match create_ib_conditions(&Value::Array(conditions_array.clone())) {
+    match create_ib_conditions(conditions_data) {
         Ok(conditions) => {
             if conditions.is_empty() {
                 return Ok(());
             }
 
             ib_order.conditions = conditions;
-            tracing::debug!("Setting {} conditions on order", ib_order.conditions.len());
+            log::debug!("Setting {} conditions on order", ib_order.conditions.len());
 
             if let Some(conditions_cancel_order) = tags_obj
                 .get("conditionsCancelOrder")
@@ -472,8 +706,10 @@ fn canonical_order_tag_key(key: &str) -> String {
     match key {
         "timeInForce" | "time_in_force" => "tif".to_string(),
         "orderType" => "order_type".to_string(),
+        "lmtPriceOffset" | "lmt_price_offset" => "limit_price_offset".to_string(),
         "rule80A" | "rule_80A" | "Rule80A" => "rule_80_a".to_string(),
         "NonGuaranteed" => "non_guaranteed".to_string(),
+        "refFuturesConId" | "ref_futures_con_id" => "ref_futures_contract_id".to_string(),
         _ => lower_camel_or_pascal_to_snake(key),
     }
 }

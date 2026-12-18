@@ -15,14 +15,15 @@
 
 //! Parsing utilities for converting Interactive Brokers data to Nautilus types.
 
-use ibapi::contracts::{OptionComputation, tick_types::TickType};
+use ahash::AHashMap;
+use ibapi::{
+    contracts::{OptionComputation, OptionRight, tick_types::TickType},
+    market_data::realtime::DepthOperation,
+};
 use nautilus_core::UnixNanos;
 use nautilus_model::{
-    data::{
-        Bar, BarType, IndexPriceUpdate, QuoteTick, TradeTick, greeks::OptionGreekValues,
-        option_chain::OptionGreeks,
-    },
-    enums::{AggressorSide, BookAction, GreeksConvention},
+    data::{IndexPriceUpdate, QuoteTick, TradeTick, greeks::OptionGreekValues},
+    enums::{AggressorSide, BookAction},
     identifiers::{InstrumentId, TradeId},
     types::{Price, Quantity},
 };
@@ -52,7 +53,7 @@ fn checked_quantity(size: f64, precision: u8) -> anyhow::Result<Quantity> {
 /// The tolerance grows with the size: `Quantity::as_f64` divides a 128-bit raw by the fixed
 /// scalar, so it can be an ulp or two off the size (2.3e-10 for 1975139), which a fixed
 /// tolerance rejects.
-pub(super) fn is_representable_size(quantity: Quantity, size: f64, precision: u8) -> bool {
+pub(crate) fn is_representable_size(quantity: Quantity, size: f64, precision: u8) -> bool {
     let tolerance =
         (10_f64.powi(-i32::from(precision)) * 1e-9).max(size.abs() * 4.0 * f64::EPSILON);
     (quantity.as_f64() - size).abs() <= tolerance
@@ -62,6 +63,34 @@ pub(super) fn is_representable_size(quantity: Quantity, size: f64, precision: u8
 pub(crate) fn generate_ib_trade_id(ts_event: UnixNanos, price: f64, size: f64) -> TradeId {
     let ts_secs = ts_event.as_i64() / 1_000_000_000;
     TradeId::new(format!("{ts_secs}-{price}-{size}"))
+}
+
+/// Numbers the trade IDs of equal trades within one second.
+///
+/// IB sends a trade no identifier, so trades of one second, price, and size get one ID from
+/// [`generate_ib_trade_id`]. The first keeps it, and each later one appends `-1`, `-2`, and so
+/// on. A trade whose ID has no room for the suffix keeps the shared ID.
+#[derive(Debug, Default)]
+pub(crate) struct TradeIdOccurrences {
+    ts_event: UnixNanos,
+    counts: AHashMap<TradeId, u32>,
+}
+
+impl TradeIdOccurrences {
+    /// Numbers `trade`, the next one of its stream or response in time order.
+    pub(crate) fn number(&mut self, trade: &mut TradeTick) {
+        if trade.ts_event != self.ts_event {
+            self.ts_event = trade.ts_event;
+            self.counts.clear();
+        }
+        let count = self.counts.entry(trade.trade_id).or_insert(0);
+        if *count > 0
+            && let Ok(trade_id) = TradeId::new_checked(format!("{}-{count}", trade.trade_id))
+        {
+            trade.trade_id = trade_id;
+        }
+        *count += 1;
+    }
 }
 
 /// Parse IB tick price and size data into a `QuoteTick`.
@@ -141,15 +170,25 @@ pub fn parse_trade_tick(
 
 /// Returns whether a tick failed to parse only because its size is finer than the instrument's
 /// size precision, which the adapter drops by design.
-pub(super) fn is_expected_tick_drop(e: &anyhow::Error) -> bool {
+pub(crate) fn is_expected_tick_drop(e: &anyhow::Error) -> bool {
     e.is::<QuantityPrecisionError>()
 }
 
-pub(super) fn log_tick_parse_error(kind: &str, instrument_id: InstrumentId, e: &anyhow::Error) {
+pub(crate) fn log_tick_parse_error(kind: &str, instrument_id: InstrumentId, e: &anyhow::Error) {
     if is_expected_tick_drop(e) {
-        tracing::debug!("Dropping IB {kind} tick for {instrument_id}: {e}");
+        log::debug!("Dropping IB {kind} tick for {instrument_id}: {e}");
     } else {
-        tracing::warn!("Failed to parse IB {kind} tick for {instrument_id}: {e}");
+        log::warn!("Failed to parse IB {kind} tick for {instrument_id}: {e}");
+    }
+}
+
+// A download can hold many trades the instrument cannot represent, so one line reports them
+pub(crate) fn log_skipped_trades(instrument_id: InstrumentId, skipped: usize) {
+    if skipped > 0 {
+        let ticks = if skipped == 1 { "tick" } else { "ticks" };
+        log::warn!(
+            "Skipped {skipped} historical trade {ticks} for {instrument_id} with a size the instrument cannot represent"
+        );
     }
 }
 
@@ -173,93 +212,43 @@ pub fn parse_index_price(
     ))
 }
 
-/// Parse an IB option computation into Nautilus option greeks when the tick carries model greeks.
-#[must_use]
-pub fn parse_option_computation_to_option_greeks(
-    instrument_id: InstrumentId,
-    computation: &OptionComputation,
-    ts_event: UnixNanos,
-    ts_init: UnixNanos,
-) -> Option<OptionGreeks> {
-    match computation.field {
-        TickType::ModelOption | TickType::DelayedModelOption => Some(OptionGreeks {
-            instrument_id,
-            greeks: OptionGreekValues {
-                delta: computation.delta.unwrap_or_default(),
-                gamma: computation.gamma.unwrap_or_default(),
-                vega: computation.vega.unwrap_or_default(),
-                theta: computation.theta.unwrap_or_default(),
-                rho: 0.0, // IB does not publish rho in tickOptionComputation
-            },
-            convention: GreeksConvention::BlackScholes,
-            mark_iv: computation.implied_volatility,
-            bid_iv: None,
-            ask_iv: None,
-            underlying_price: computation.underlying_price,
-            open_interest: None,
-            ts_event,
-            ts_init,
-        }),
-        _ => None,
-    }
+/// The greeks of an IB option computation, or `None` when IB has not computed one of them.
+pub(crate) fn computed_greek_values(computation: &OptionComputation) -> Option<OptionGreekValues> {
+    Some(OptionGreekValues {
+        delta: computation.delta?,
+        gamma: computation.gamma?,
+        vega: computation.vega?,
+        theta: computation.theta?,
+        rho: 0.0, // IB does not publish rho in tickOptionComputation
+    })
 }
 
 /// Parse open interest from an IB tick type when present.
+///
+/// IB sends an option's open interest on the tick of its `right` and `0` on the other right's
+/// tick, so only the tick of `right` is read.
 #[must_use]
-pub fn parse_option_open_interest(tick_type: &TickType, value: f64) -> Option<f64> {
-    match tick_type {
-        TickType::OpenInterest
-        | TickType::OptionCallOpenInterest
-        | TickType::OptionPutOpenInterest => Some(value),
+pub fn parse_option_open_interest(
+    tick_type: &TickType,
+    value: f64,
+    right: Option<OptionRight>,
+) -> Option<f64> {
+    match (tick_type, right) {
+        (TickType::OpenInterest, _)
+        | (TickType::OptionCallOpenInterest, Some(OptionRight::Call))
+        | (TickType::OptionPutOpenInterest, Some(OptionRight::Put)) => Some(value),
         _ => None,
     }
-}
-
-/// Parse IB real-time bar data into a Bar.
-///
-/// # Errors
-///
-/// Returns an error if price or size conversion fails.
-#[allow(clippy::too_many_arguments)]
-pub fn parse_realtime_bar(
-    bar_type: BarType,
-    open: f64,
-    high: f64,
-    low: f64,
-    close: f64,
-    volume: f64,
-    prices: IbPriceConverter,
-    size_precision: u8,
-    ts_event: UnixNanos,
-    ts_init: UnixNanos,
-) -> anyhow::Result<Bar> {
-    let price_type = bar_type.spec().price_type;
-    let open_price = prices.bar_price(price_type, open)?;
-    let high_price = prices.bar_price(price_type, high)?;
-    let low_price = prices.bar_price(price_type, low)?;
-    let close_price = prices.bar_price(price_type, close)?;
-    let bar_volume = Quantity::new(volume, size_precision);
-
-    Ok(Bar::new(
-        bar_type,
-        open_price,
-        high_price,
-        low_price,
-        close_price,
-        bar_volume,
-        ts_event,
-        ts_init,
-    ))
 }
 
 /// Parse IB market depth operation to `BookAction`.
 #[must_use]
-pub fn parse_market_depth_operation(operation: i32) -> Option<BookAction> {
+pub fn parse_market_depth_operation(operation: DepthOperation) -> Option<BookAction> {
     match operation {
-        0 => Some(BookAction::Add),
-        1 => Some(BookAction::Update),
-        2 => Some(BookAction::Delete),
-        _ => None,
+        DepthOperation::Insert => Some(BookAction::Add),
+        DepthOperation::Update => Some(BookAction::Update),
+        DepthOperation::Delete => Some(BookAction::Delete),
+        DepthOperation::Unknown(_) => None,
     }
 }
 
@@ -267,11 +256,9 @@ pub fn parse_market_depth_operation(operation: i32) -> Option<BookAction> {
 
 #[cfg(test)]
 mod tests {
-    use ibapi::contracts::{OptionComputation, tick_types::TickType};
+    use ibapi::contracts::tick_types::TickType;
     use nautilus_core::UnixNanos;
     use nautilus_model::{
-        data::{BarSpecification, BarType},
-        enums::{AggregationSource, BarAggregation, PriceType},
         identifiers::{InstrumentId, Symbol, Venue},
         instruments::Instrument,
     };
@@ -347,6 +334,73 @@ mod tests {
         let quote = result.unwrap();
         assert_eq!(quote.bid_price.as_f64(), 0.0);
         assert_eq!(quote.ask_price.as_f64(), 0.0);
+    }
+
+    #[rstest]
+    fn test_trade_id_occurrences_number_equal_trades_within_a_second() {
+        let mut occurrences = TradeIdOccurrences::default();
+        let mut number = |second: u64, price: f64, size: f64| {
+            let ts_event = UnixNanos::new(second * 1_000_000_000);
+            let mut trade = parse_trade_tick(
+                create_test_instrument_id(),
+                price,
+                size,
+                IbPriceConverter::new(2),
+                8,
+                ts_event,
+                ts_event,
+                None,
+            )
+            .unwrap();
+            occurrences.number(&mut trade);
+            trade.trade_id.to_string()
+        };
+
+        let ids = [
+            number(100, 1543.8, 1.29550673),
+            number(100, 1543.8, 1.29550641),
+            number(100, 1543.8, 1.29550673),
+            number(100, 1543.9, 1.29550673),
+            number(100, 1543.8, 1.29550673),
+            number(101, 1543.8, 1.29550673),
+        ];
+
+        assert_eq!(
+            ids,
+            [
+                "100-1543.8-1.29550673",
+                "100-1543.8-1.29550641",
+                "100-1543.8-1.29550673-1",
+                "100-1543.9-1.29550673",
+                "100-1543.8-1.29550673-2",
+                "101-1543.8-1.29550673",
+            ]
+        );
+    }
+
+    // A trade ID holds 36 characters, which the base ID of these trades fills
+    #[rstest]
+    fn test_trade_id_occurrences_keep_an_id_without_room_for_a_suffix() {
+        let ts_event = UnixNanos::new(1_795_000_000 * 1_000_000_000);
+        let mut trade = parse_trade_tick(
+            create_test_instrument_id(),
+            12_345.25,
+            1_234_567.123_456_78,
+            IbPriceConverter::new(2),
+            8,
+            ts_event,
+            ts_event,
+            None,
+        )
+        .unwrap();
+        let base = trade.trade_id;
+        let mut occurrences = TradeIdOccurrences::default();
+
+        occurrences.number(&mut trade);
+        occurrences.number(&mut trade);
+
+        assert_eq!(base.to_string(), "1795000000-12345.25-1234567.12345678");
+        assert_eq!(trade.trade_id, base);
     }
 
     #[rstest]
@@ -530,57 +584,15 @@ mod tests {
     }
 
     #[rstest]
-    fn test_parse_realtime_bar() {
-        let instrument_id = create_test_instrument_id();
-
-        let bar_type = BarType::new(
-            instrument_id,
-            BarSpecification::new(1, BarAggregation::Minute, PriceType::Last),
-            AggregationSource::External,
-        );
-        let result = parse_realtime_bar(
-            bar_type,
-            150.0,
-            151.0,
-            149.0,
-            150.5,
-            1000.0,
-            IbPriceConverter::new(2),
-            0,
-            UnixNanos::new(0),
-            UnixNanos::new(0),
-        );
-        assert!(result.is_ok());
-        let bar = result.unwrap();
-        assert_eq!(bar.open.as_f64(), 150.0);
-        assert_eq!(bar.high.as_f64(), 151.0);
-        assert_eq!(bar.low.as_f64(), 149.0);
-        assert_eq!(bar.close.as_f64(), 150.5);
-        assert_eq!(bar.volume.as_f64(), 1000.0);
-    }
-
-    #[rstest]
-    fn test_parse_market_depth_operation_insert() {
-        let action = parse_market_depth_operation(0);
-        assert_eq!(action, Some(BookAction::Add));
-    }
-
-    #[rstest]
-    fn test_parse_market_depth_operation_update() {
-        let action = parse_market_depth_operation(1);
-        assert_eq!(action, Some(BookAction::Update));
-    }
-
-    #[rstest]
-    fn test_parse_market_depth_operation_delete() {
-        let action = parse_market_depth_operation(2);
-        assert_eq!(action, Some(BookAction::Delete));
-    }
-
-    #[rstest]
-    fn test_parse_market_depth_operation_unknown() {
-        let action = parse_market_depth_operation(99);
-        assert_eq!(action, None);
+    #[case(DepthOperation::Insert, Some(BookAction::Add))]
+    #[case(DepthOperation::Update, Some(BookAction::Update))]
+    #[case(DepthOperation::Delete, Some(BookAction::Delete))]
+    #[case(DepthOperation::Unknown(99), None)]
+    fn test_parse_market_depth_operation(
+        #[case] operation: DepthOperation,
+        #[case] expected: Option<BookAction>,
+    ) {
+        assert_eq!(parse_market_depth_operation(operation), expected);
     }
 
     #[rstest]
@@ -605,72 +617,30 @@ mod tests {
     }
 
     #[rstest]
-    fn test_parse_option_computation_to_option_greeks_from_model_tick() {
-        let instrument_id = create_test_instrument_id();
-
-        let greeks = parse_option_computation_to_option_greeks(
-            instrument_id,
-            &OptionComputation {
-                field: TickType::ModelOption,
-                implied_volatility: Some(0.25),
-                delta: Some(0.55),
-                gamma: Some(0.02),
-                vega: Some(0.15),
-                theta: Some(-0.05),
-                underlying_price: Some(155.0),
-                ..Default::default()
-            },
-            UnixNanos::new(10),
-            UnixNanos::new(11),
-        )
-        .unwrap();
-
-        assert_eq!(greeks.instrument_id, instrument_id);
-        assert_eq!(greeks.delta, 0.55);
-        assert_eq!(greeks.gamma, 0.02);
-        assert_eq!(greeks.vega, 0.15);
-        assert_eq!(greeks.theta, -0.05);
-        assert_eq!(greeks.rho, 0.0);
-        assert_eq!(greeks.mark_iv, Some(0.25));
-        assert_eq!(greeks.underlying_price, Some(155.0));
-        assert_eq!(greeks.open_interest, None);
-        assert_eq!(greeks.ts_event, UnixNanos::new(10));
-        assert_eq!(greeks.ts_init, UnixNanos::new(11));
-    }
-
-    #[rstest]
-    fn test_parse_option_computation_to_option_greeks_ignores_non_model_tick() {
-        let instrument_id = create_test_instrument_id();
-
-        let greeks = parse_option_computation_to_option_greeks(
-            instrument_id,
-            &OptionComputation {
-                field: TickType::BidOption,
-                implied_volatility: Some(0.24),
-                ..Default::default()
-            },
-            UnixNanos::new(10),
-            UnixNanos::new(11),
-        );
-
-        assert!(greeks.is_none());
-    }
-
-    #[rstest]
-    fn test_parse_option_open_interest_supports_option_interest_tick_types() {
+    #[case::call_tick_of_call(
+        TickType::OptionCallOpenInterest,
+        Some(OptionRight::Call),
+        Some(1234.0)
+    )]
+    #[case::put_tick_of_call(TickType::OptionPutOpenInterest, Some(OptionRight::Call), None)]
+    #[case::put_tick_of_put(TickType::OptionPutOpenInterest, Some(OptionRight::Put), Some(1234.0))]
+    #[case::call_tick_of_put(TickType::OptionCallOpenInterest, Some(OptionRight::Put), None)]
+    #[case::call_tick_without_right(TickType::OptionCallOpenInterest, None, None)]
+    #[case::open_interest(TickType::OpenInterest, None, Some(1234.0))]
+    #[case::other_tick(TickType::Bid, Some(OptionRight::Call), None)]
+    fn test_parse_option_open_interest_reads_the_tick_of_the_right(
+        #[case] tick_type: TickType,
+        #[case] right: Option<OptionRight>,
+        #[case] expected: Option<f64>,
+    ) {
         assert_eq!(
-            parse_option_open_interest(&TickType::OptionCallOpenInterest, 1234.0),
-            Some(1234.0)
+            parse_option_open_interest(&tick_type, 1234.0, right),
+            expected
         );
         assert_eq!(
-            parse_option_open_interest(&TickType::OptionPutOpenInterest, 5678.0),
-            Some(5678.0)
+            parse_option_open_interest(&tick_type, 0.0, right),
+            expected.map(|_| 0.0)
         );
-        assert_eq!(
-            parse_option_open_interest(&TickType::OpenInterest, 42.0),
-            Some(42.0)
-        );
-        assert_eq!(parse_option_open_interest(&TickType::Bid, 42.0), None);
     }
 
     #[rstest]
@@ -782,44 +752,6 @@ mod tests {
     }
 
     #[rstest]
-    #[case(PriceType::Bid, "1.12095", "1.12105", "1.12090", "1.12095")]
-    #[case(PriceType::Ask, "1.12100", "1.12110", "1.12095", "1.12100")]
-    #[case(PriceType::Mid, "1.12095", "1.12110", "1.12090", "1.12095")]
-    fn test_parse_realtime_bar_rounds_fx_prices_by_price_type(
-        #[case] price_type: PriceType,
-        #[case] open: &str,
-        #[case] high: &str,
-        #[case] low: &str,
-        #[case] close: &str,
-    ) {
-        let instrument = currency_pair("EUR", "USD", 5, "0.00005");
-        let bar_type = BarType::new(
-            instrument.id(),
-            BarSpecification::new(5, BarAggregation::Second, price_type),
-            AggregationSource::External,
-        );
-
-        let bar = parse_realtime_bar(
-            bar_type,
-            1.12097,
-            1.12109,
-            1.12091,
-            1.12096,
-            0.0,
-            IbPriceConverter::for_instrument(&instrument, 1),
-            0,
-            UnixNanos::new(0),
-            UnixNanos::new(0),
-        )
-        .unwrap();
-
-        assert_eq!(bar.open, Price::from(open));
-        assert_eq!(bar.high, Price::from(high));
-        assert_eq!(bar.low, Price::from(low));
-        assert_eq!(bar.close, Price::from(close));
-    }
-
-    #[rstest]
     fn test_parse_quote_tick_divides_magnified_prices() {
         let quote = parse_quote_tick(
             create_test_instrument_id(),
@@ -853,31 +785,5 @@ mod tests {
         .unwrap();
 
         assert_eq!(trade.price, Price::from("4.2525"));
-    }
-
-    #[rstest]
-    fn test_parse_realtime_bar_divides_magnified_prices() {
-        let bar_type = BarType::new(
-            create_test_instrument_id(),
-            BarSpecification::new(5, BarAggregation::Second, PriceType::Last),
-            AggregationSource::External,
-        );
-
-        let bar = parse_realtime_bar(
-            bar_type,
-            425.25,
-            430.0,
-            424.5,
-            428.5,
-            10.0,
-            IbPriceConverter::new(4).with_price_magnifier(100),
-            0,
-            UnixNanos::new(0),
-            UnixNanos::new(0),
-        )
-        .unwrap();
-
-        assert_eq!(bar.open, Price::from("4.2525"));
-        assert_eq!(bar.close, Price::from("4.2850"));
     }
 }

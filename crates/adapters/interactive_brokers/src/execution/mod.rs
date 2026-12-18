@@ -22,10 +22,18 @@ pub mod parse;
 pub mod transform;
 
 mod commands;
+mod fill_matcher;
 mod incarnations;
+mod order_meaning;
+mod order_references;
 mod order_state;
 mod reports;
+mod spec_gap;
 mod spreads;
+mod unconfirmed_orders;
 mod updates;
+
+#[cfg(test)]
+mod spec_evidence;
 
 pub use core::InteractiveBrokersExecutionClient;

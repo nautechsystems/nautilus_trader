@@ -16,7 +16,7 @@
 //! Python bindings for the Interactive Brokers instrument provider.
 
 use nautilus_common::python::config_error_to_pyvalue_err;
-use nautilus_core::python::to_pyruntime_err;
+use nautilus_core::python::{to_pyruntime_err, to_pyvalue_err};
 use nautilus_model::{identifiers::InstrumentId, python::instruments::instrument_any_to_pyobject};
 use pyo3::{prelude::*, types::PyList};
 
@@ -84,7 +84,9 @@ impl InteractiveBrokersInstrumentProvider {
     #[pyo3(name = "determine_venue")]
     fn py_determine_venue(&self, contract: &Bound<'_, PyAny>) -> PyResult<String> {
         let rust_contract = py_to_contract(contract)?;
-        Ok(self.determine_venue(&rust_contract, None).to_string())
+        self.determine_venue(&rust_contract, None)
+            .map(|venue| venue.to_string())
+            .ok_or_else(|| to_pyvalue_err("IB contract names no exchange"))
     }
 
     /// Convert an instrument ID to cached IB contract details.
