@@ -58,6 +58,7 @@ Released on TBD (UTC).
 - Fixed premature and double rounding when deserializing decimals in scientific notation
 - Fixed `YieldCurve::get_rate` returning the previous tenor's rate for closely spaced tenors
 - Fixed `iso8601_to_unix_nanos` accepting numeric strings as Unix timestamps
+- Fixed Feather staging for native Windows UNC paths and explicit UNC file URIs
 - Fixed Binance Futures algo order rejections dropping the venue reason
 - Fixed Binance Spot OCO list-status decoding after the SBE schema `3:6` rollout
 - Fixed `DeltaNeutralVol` strike selection, option entry pricing, and inverse hedge sizing

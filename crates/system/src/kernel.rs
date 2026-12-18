@@ -73,7 +73,7 @@ use nautilus_persistence::{
     common::paths::{create_local_directory, environment_directory},
     config::{DataCatalogConfig, StreamingConfig},
     writer::{
-        factory::{WriterConnectConfig, create_writer, replace_existing_writer_data},
+        factory::{WriterConnectConfig, create_writer, replace_existing_writer_data_for_backend},
         feather::WriterClock,
         filter::WriterRecordFilter,
         subscription::StreamingSinkSubscription,
@@ -214,8 +214,14 @@ impl NautilusKernel {
         config.validate()?;
 
         let writer_path = config.writer_path.trim_end_matches('/');
+        let separator = if writer_path.ends_with(std::path::is_separator) {
+            ""
+        } else {
+            "/"
+        };
+
         let uri = format!(
-            "{writer_path}/{}/{instance_id}",
+            "{writer_path}{separator}{}/{instance_id}",
             environment_directory(environment)
         );
         let catalog = config
@@ -231,6 +237,7 @@ impl NautilusKernel {
         connect.promote_on_close = config.promote_on_close;
         connect.delete_feather_after_promotion = config.delete_feather_after_promotion;
         connect.use_ts_event_for_ts_init = config.use_ts_event_for_ts_init;
+        let backend = config.writer_backend();
 
         if config.replace_existing {
             // Writer creation follows replacement, so open the catalog first to fail before the
@@ -246,12 +253,12 @@ impl NautilusKernel {
                 )?;
             }
 
-            replace_existing_writer_data(&connect)?;
+            replace_existing_writer_data_for_backend(&backend, &connect)?;
         }
 
         let (writer_clock, bridge) = WriterClock::from_shared_clock(clock);
         let sink = create_writer(
-            &config.writer_backend(),
+            &backend,
             &connect,
             writer_clock,
             &default_writer_factories(),
@@ -1480,7 +1487,7 @@ mod tests {
 
 #[cfg(all(test, feature = "streaming"))]
 mod streaming_tests {
-    use std::{cell::RefCell, rc::Rc, sync::Arc};
+    use std::{cell::RefCell, path::MAIN_SEPARATOR, rc::Rc, sync::Arc};
 
     use nautilus_common::{
         clock::VirtualClock,
@@ -1496,7 +1503,9 @@ mod streaming_tests {
         types::{Price, Quantity},
     };
     use nautilus_persistence::{
-        backend::parquet::catalog::ParquetDataCatalog, config::DataCatalogConfig,
+        backend::parquet::catalog::ParquetDataCatalog,
+        common::{paths::normalize_path_to_uri, storage::RUN_MANIFEST_FILENAME},
+        config::DataCatalogConfig,
         test_data::RustTestCustomData,
     };
     use nautilus_serialization::ensure_custom_data_registered;
@@ -1720,7 +1729,9 @@ mod streaming_tests {
     }
 
     #[rstest]
-    fn test_streaming_replace_existing_creates_missing_catalog_directory() {
+    #[case::native(false)]
+    #[case::file_uri(true)]
+    fn test_streaming_replace_existing_creates_missing_catalog_directory(#[case] file_uri: bool) {
         let directory = tempdir().unwrap();
         let instance_id = UUID4::new();
         let run_directory = directory
@@ -1731,9 +1742,15 @@ mod streaming_tests {
         let existing = run_directory.join("existing.feather");
         std::fs::write(&existing, b"replace").unwrap();
         let catalog_path = directory.path().join("catalog");
+        let writer_path = directory.path().to_str().unwrap();
+        let (writer_root, separator) = if file_uri {
+            (normalize_path_to_uri(writer_path).unwrap(), '/')
+        } else {
+            (writer_path.to_string(), MAIN_SEPARATOR)
+        };
 
         let streaming = StreamingConfig::new(
-            directory.path().to_string_lossy().into_owned(),
+            format!("{writer_root}{separator}"),
             Some(DataCatalogConfig::new(
                 catalog_path.to_string_lossy().into_owned(),
                 None,
@@ -1745,7 +1762,7 @@ mod streaming_tests {
         );
         let clock: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(VirtualClock::new()));
 
-        let (_, subscription) = NautilusKernel::setup_streaming_writer(
+        let (uri, subscription) = NautilusKernel::setup_streaming_writer(
             Environment::Backtest,
             instance_id,
             &streaming,
@@ -1754,7 +1771,15 @@ mod streaming_tests {
         .unwrap();
         subscription.close().unwrap();
 
-        assert!(!existing.exists());
+        let run_files = std::fs::read_dir(run_directory)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            uri,
+            format!("{writer_root}{separator}backtest/{instance_id}")
+        );
+        assert_eq!(run_files, [RUN_MANIFEST_FILENAME]);
         assert!(catalog_path.is_dir());
     }
 

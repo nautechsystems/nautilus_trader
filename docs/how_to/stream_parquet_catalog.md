@@ -27,10 +27,20 @@ engine_config = BacktestEngineConfig(streaming=streaming)
 Pass `engine_config` as the `engine` argument to `BacktestRunConfig`. The runtime owns the sink: a backtest closes it
 when the run ends, and a live node flushes it on stop and closes it on dispose, so events processed during shutdown are
 still staged. Run data stages under `<writer_path>/<backtest|sandbox|live>/<instance_id>`, which must be
-local because the writer appends to open files. The catalog holds the promoted data used by queries
-and can be local or remote, such as `DataCatalogConfig(path="bucket/catalog", fs_protocol="s3")`.
-The catalog's `catalog_backend` selects the writer that promotes into it. The Parquet writer
-creates a missing local catalog directory.
+local because the writer appends to open files.
+
+To stage files on a Windows network share, use `\\server\share\stream` or its equivalent
+`file:////server/share/stream` for `writer_path`. Both forms resolve to the same run directory.
+The `file://server/share/stream` form resolves relative to the working directory on Windows.
+When `replace_existing=True`, the writer clears that run directory before staging.
+For a `localhost` share, give the Parquet writer the local disk path behind the share.
+The writer rejects a `localhost` UNC target before clearing an existing run directory.
+
+The catalog holds the promoted data used by queries and can be local or remote, such as
+`DataCatalogConfig(path="bucket/catalog", fs_protocol="s3")`. The catalog's `catalog_backend`
+selects the writer that promotes into it. The Parquet writer creates a missing local catalog
+directory. To query a catalog on a Windows network share, map the share to a drive letter and use
+the drive path in `DataCatalogConfig.path`.
 
 | Setting                          | Default | Meaning                                                   |
 | -------------------------------- | ------- | --------------------------------------------------------- |
@@ -46,6 +56,8 @@ The runtime validates the config before it opens the writer. Without a `catalog`
 To stage runs inside the catalog directory, set `writer_path` and the catalog `path` to the same
 local directory. `ParquetDataCatalog.convert_stream_to_data()` writes into the catalog it is opened
 on, so manual conversion of a run staged elsewhere writes into a catalog opened at `writer_path`.
+For manual conversion on a Windows network share, map the share to a drive letter and pass the
+drive path to `ParquetDataCatalog`.
 
 ### Rotate files
 

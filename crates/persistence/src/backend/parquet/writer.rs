@@ -37,7 +37,7 @@ use crate::{
             catalog_data_type_from_session_feather_path, create_local_directory,
             environment_directory, identifier_from_session_feather_path, local_writer_directory,
         },
-        storage::{StorageBackend, create_storage_backend_from_path},
+        storage::{StorageBackend, create_writer_storage},
     },
     writer::{
         factory::{PARQUET_WRITER_FACTORY_NAME, WriterConnectConfig, WriterFactoryRegistry},
@@ -99,13 +99,13 @@ impl ParquetWriter {
         let catalog = config
             .required_catalog(PARQUET_WRITER_FACTORY_NAME)?
             .clone();
-        let storage = create_storage_backend_from_path(&config.uri, None)?;
+        let storage = create_writer_storage(&config.uri)?;
         let session = StagedFeatherWriter::<ParquetPromotionBackend>::required_session(
             &storage.original_uri,
             "Parquet writer URI",
         )?;
         let source_root = Self::promotion_root(&storage.original_uri, &session)?;
-        let source_storage = create_storage_backend_from_path(&source_root, None)?;
+        let source_storage = create_writer_storage(&source_root)?;
         let source =
             FeatherSessionSource::new(source_storage, session.environment, session.instance_id);
 
@@ -788,7 +788,10 @@ mod tests {
     use crate::{
         backend::parquet::{io::read_parquet_from_object_store, paths::timestamps_to_filename},
         catalog::traits::{CatalogQuery, CatalogReader},
-        common::{paths::normalize_path_to_uri, storage::RUN_MANIFEST_FILENAME},
+        common::{
+            paths::normalize_path_to_uri,
+            storage::{RUN_MANIFEST_FILENAME, create_storage_backend_from_path},
+        },
         config::{CatalogCompression, DataCatalogConfig},
         test_data::RustTestHashMapCustomData,
         writer::{
@@ -1075,6 +1078,8 @@ mod tests {
     #[case::windows_separators(r"file:///C:\catalog\backtest\run-1", "file:///C:/catalog")]
     #[case::windows_trailing_separator(r"file:///C:\catalog\backtest\run-1\", "file:///C:/catalog")]
     #[case::trailing_separator("file:///tmp/catalog/backtest/run-1/", "file:///tmp/catalog")]
+    #[case::relative_uri("file://stream/backtest/run-1", "file://stream/")]
+    #[case::nested_relative_uri("file://stream/./archive/backtest/run-1", "file://stream/archive")]
     #[case::parent_components(
         "file:///tmp/unused/../catalog/backtest/run-1",
         "file:///tmp/catalog"

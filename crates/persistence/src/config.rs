@@ -30,7 +30,10 @@ use strum::{Display, EnumIter, EnumString, FromRepr};
 
 use crate::{
     catalog::factory::{CatalogConnectConfig, PARQUET_CATALOG_FACTORY_NAME},
-    common::{backend_name::backend_type, paths::local_writer_directory},
+    common::{
+        backend_name::backend_type,
+        paths::{local_writer_directory, validate_writer_storage_directory},
+    },
     writer::factory::WriterBackendType,
 };
 
@@ -576,21 +579,7 @@ impl StreamingConfig {
     pub fn validate(&self) -> ConfigResult<()> {
         let mut errors = ConfigErrorCollector::new();
 
-        if self.writer_path.trim().is_empty() {
-            errors.push(ConfigError::empty_field("writer_path"));
-        } else {
-            errors.check(
-                local_writer_directory(&self.writer_path).is_ok(),
-                ConfigError::invalid_value(
-                    "writer_path",
-                    format!(
-                        "must be a local path because streaming appends to local files, was {}",
-                        self.writer_path
-                    ),
-                ),
-            );
-        }
-
+        errors.collect(self.validate_writer_path());
         let flush_interval_ms = self.flush_interval_ms;
         errors.check(
             flush_interval_ms > 0,
@@ -671,6 +660,29 @@ impl StreamingConfig {
         }
 
         errors.into_result()
+    }
+
+    fn validate_writer_path(&self) -> ConfigResult<()> {
+        if self.writer_path.trim().is_empty() {
+            return Err(ConfigError::empty_field("writer_path"));
+        }
+
+        let directory = local_writer_directory(&self.writer_path).map_err(|_| {
+            ConfigError::invalid_value(
+                "writer_path",
+                format!(
+                    "must be a local path because streaming appends to local files, was {}",
+                    self.writer_path
+                ),
+            )
+        })?;
+
+        if self.writer_backend().is_parquet() {
+            validate_writer_storage_directory(&directory)
+                .map_err(|e| ConfigError::invalid_value("writer_path", e.to_string()))?;
+        }
+
+        Ok(())
     }
 
     /// Returns the writer backend: `Feather` without a catalog, otherwise the catalog's backend.
@@ -1083,6 +1095,36 @@ read_only = true
                  files, was {writer_path}"
             ),
         );
+    }
+
+    #[cfg(windows)]
+    #[rstest]
+    #[case::native(r"\\localhost\share\stream", CatalogBackendType::Parquet)]
+    #[case::uri("file:////LOCALHOST/share/stream", CatalogBackendType::Parquet)]
+    #[case::verbatim(r"\\?\UNC\localhost\share\stream", CatalogBackendType::Parquet)]
+    #[case::registered_name(
+        "file:////localhost/share/stream",
+        CatalogBackendType::External(WriterBackendType::Parquet.to_string())
+    )]
+    fn streaming_config_rejects_localhost_unc_for_parquet(
+        #[case] writer_path: &str,
+        #[case] backend: CatalogBackendType,
+    ) {
+        let catalog = DataCatalogConfig::new("/data/catalog".to_string(), None, Some(backend));
+        let mut config = streaming_config(Some(catalog));
+        config.writer_path = writer_path.to_string();
+        config.replace_existing = true;
+
+        let error = config.validate().unwrap_err();
+        config.catalog = None;
+        let feather_validation = config.validate();
+
+        assert_eq!(
+            error.to_string(),
+            "invalid writer_path: Windows localhost UNC paths are unsupported for writer storage; \
+             use the local disk path",
+        );
+        assert_eq!(feather_validation, Ok(()));
     }
 
     #[rstest]
