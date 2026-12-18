@@ -290,17 +290,14 @@ impl OrderSubmitter {
             .await
         {
             Ok(response) => {
-                let outcome = submit_response_outcome(&response, time_in_force);
                 let earlier_attempt_unknown = saw_unknown_outcome.load(Ordering::Acquire);
 
-                if outcome == SubmitResponseOutcome::Unknown
-                    || (earlier_attempt_unknown
-                        && !submit_response_confirms_expected(
-                            &response,
-                            expected_venue_order_id,
-                            time_in_force,
-                        ))
-                {
+                if submit_response_is_unknown(
+                    &response,
+                    expected_venue_order_id,
+                    time_in_force,
+                    earlier_attempt_unknown,
+                ) {
                     return Err(UnknownSubmitError {
                         reason: submit_response_unknown_reason(
                             &response,
@@ -630,15 +627,13 @@ impl OrderSubmitter {
             Ok(response) => {
                 let time_in_force = TimeInForce::from(submission.order_type);
                 let earlier_attempt_unknown = saw_unknown_outcome.load(Ordering::Acquire);
-                let outcome = submit_response_outcome(&response, time_in_force);
-                if outcome == SubmitResponseOutcome::Unknown
-                    || (earlier_attempt_unknown
-                        && !submit_response_confirms_expected(
-                            &response,
-                            submission.expected_venue_order_id,
-                            time_in_force,
-                        ))
-                {
+
+                if submit_response_is_unknown(
+                    &response,
+                    submission.expected_venue_order_id,
+                    time_in_force,
+                    earlier_attempt_unknown,
+                ) {
                     Err(Error::decode(submit_response_unknown_reason(
                         &response,
                         earlier_attempt_unknown,
@@ -812,6 +807,19 @@ pub(super) fn submit_response_venue_order_id(response: &OrderResponse) -> Option
         .order_id
         .as_deref()
         .and_then(|order_id| VenueOrderId::new_checked(order_id).ok())
+}
+
+fn submit_response_is_unknown(
+    response: &OrderResponse,
+    expected_venue_order_id: VenueOrderId,
+    time_in_force: TimeInForce,
+    earlier_attempt_unknown: bool,
+) -> bool {
+    if earlier_attempt_unknown {
+        !submit_response_confirms_expected(response, expected_venue_order_id, time_in_force)
+    } else {
+        submit_response_outcome(response, time_in_force) == SubmitResponseOutcome::Unknown
+    }
 }
 
 fn submit_response_confirms_expected(

@@ -692,16 +692,9 @@ pub(super) fn handle_order_response(
     let buffered = fill_tracker.take_pending_reports(&venue_order_id);
 
     let activity_proves_accepted = !fills.is_empty()
-        || buffered.iter().any(|report| {
-            matches!(
-                report.order_status,
-                OrderStatus::Accepted
-                    | OrderStatus::PartiallyFilled
-                    | OrderStatus::Filled
-                    | OrderStatus::Canceled
-                    | OrderStatus::Expired
-            )
-        });
+        || buffered
+            .iter()
+            .any(|report| status_proves_acceptance(report.order_status));
 
     if !decision.emit_accepted
         && activity_proves_accepted
@@ -737,6 +730,17 @@ pub(super) fn handle_order_response(
     }
 
     None
+}
+
+fn status_proves_acceptance(status: OrderStatus) -> bool {
+    matches!(
+        status,
+        OrderStatus::Accepted
+            | OrderStatus::PartiallyFilled
+            | OrderStatus::Filled
+            | OrderStatus::Canceled
+            | OrderStatus::Expired
+    )
 }
 
 struct OrderResponseDecision {
@@ -1135,15 +1139,7 @@ fn handle_fok_rest_status(
         }
     }
 
-    if matches!(
-        order_status,
-        OrderStatus::Accepted
-            | OrderStatus::PartiallyFilled
-            | OrderStatus::Filled
-            | OrderStatus::Canceled
-            | OrderStatus::Expired
-    ) && ctx.order_contexts.mark_accepted(venue_order_id)
-    {
+    if status_proves_acceptance(order_status) && ctx.order_contexts.mark_accepted(venue_order_id) {
         ctx.emitter
             .emit_order_accepted(ctx.order, venue_order_id, ts_now);
     }

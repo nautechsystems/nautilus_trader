@@ -49,6 +49,10 @@ pub(crate) enum SettlementState {
 }
 
 impl SettlementState {
+    pub(crate) const fn is_confirmed(self) -> bool {
+        matches!(self, Self::StreamConfirmed | Self::RestConfirmed)
+    }
+
     /// Returns `true` once settlement was established by an admitted terminal REST result.
     pub(crate) const fn is_rest_terminal(self) -> bool {
         matches!(self, Self::RestConfirmed | Self::RestFailed)
@@ -218,6 +222,10 @@ impl SettlementRecord {
         self.legs.iter_mut().find(|leg| &leg.trade_id == trade_id)
     }
 
+    pub(crate) fn authorizes_terminal_bookkeeping(&self) -> bool {
+        self.hard_fault.is_none() && self.settlement.is_confirmed()
+    }
+
     /// Returns `true` while authorized fills of this trade may still be emitted.
     pub(crate) fn permits_application(&self) -> bool {
         self.hard_fault.is_none()
@@ -244,9 +252,7 @@ impl SettlementRecord {
     /// Order-status reports use [`Self::blocks_order_status`], so a leg that only awaits
     /// application does not fail the check.
     pub(crate) fn is_unresolved(&self) -> bool {
-        self.hard_fault.is_some()
-            || self.awaits_resolution()
-            || self.legs.iter().any(|leg| self.leg_awaits_application(leg))
+        self.blocks_order_status() || self.legs.iter().any(|leg| self.leg_awaits_application(leg))
     }
 
     pub(super) fn leg_awaits_application(&self, leg: &SettlementLeg) -> bool {

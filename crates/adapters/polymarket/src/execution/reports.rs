@@ -1501,8 +1501,6 @@ impl ReportState {
         let cached = resolved_client_order_id
             .and_then(|id| self.core.cache().order_owned(&id))
             .or_else(|| authority.cached_order.clone());
-        let cached_price = cached.as_ref().and_then(Order::price);
-
         let awaits_application = order_status_scope_awaits_application(
             &self.settlement,
             &[],
@@ -1516,39 +1514,57 @@ impl ReportState {
             .as_ref()
             .is_some_and(|order| self.settlement.order_status_keeps_cached_fill(order));
 
-        if collected.has_pending_target || awaits_application || keeps_cached_fill {
-            let Some(cached) = cached.as_ref() else {
+        let unsettled = collected.has_pending_target || awaits_application || keeps_cached_fill;
+
+        let Some(cached_order) = cached.as_ref() else {
+            if unsettled {
                 log::debug!(
                     "Order {venue_order_id} has unsettled trades but no cached order; deferring recovery"
                 );
-                return Ok(None);
-            };
+            } else if order_fills.is_empty() {
+                log::debug!(
+                    "Order {venue_order_id} not active at venue, no trades found, and no cached order; nothing to recover"
+                );
+            } else {
+                log::debug!(
+                    "Order {venue_order_id} has trades but no cached order; deferring to engine"
+                );
+            }
 
-            let order_status = order_status_recovery_status(
-                cached.status(),
-                cached.filled_qty().is_zero(),
-                keeps_cached_fill,
-            );
+            return Ok(None);
+        };
 
+        let quantity = cached_order.quantity();
+
+        let build_report = |order_status, filled_qty, ts_event| {
             let mut report = OrderStatusReport::new(
                 self.core.account_id,
                 instrument_id,
                 resolved_client_order_id,
                 venue_order_id,
-                cached.order_side().into(),
-                cached.order_type(),
-                cached.time_in_force(),
+                cached_order.order_side().into(),
+                cached_order.order_type(),
+                cached_order.time_in_force(),
                 order_status,
-                cached.quantity(),
-                cached.filled_qty(),
-                ts_init,
-                ts_init,
+                quantity,
+                filled_qty,
+                ts_event,
+                ts_event,
                 ts_init,
                 None,
             );
 
-            report.price = cached_price;
+            report.price = cached_order.price();
+            report
+        };
 
+        if unsettled {
+            let order_status = order_status_recovery_status(
+                cached_order.status(),
+                cached_order.filled_qty().is_zero(),
+                keeps_cached_fill,
+            );
+            let report = build_report(order_status, cached_order.filled_qty(), ts_init);
             log::debug!(
                 "Order {venue_order_id} has unsettled trades; reporting non-terminal {order_status}"
             );
@@ -1556,14 +1572,7 @@ impl ReportState {
         }
 
         if order_fills.is_empty() {
-            let Some(cached) = cached.as_ref() else {
-                log::debug!(
-                    "Order {venue_order_id} not active at venue, no trades found, and no cached order; nothing to recover"
-                );
-                return Ok(None);
-            };
-
-            if cached.ts_accepted().is_none() {
+            if cached_order.ts_accepted().is_none() {
                 return Ok(None);
             }
 
@@ -1571,36 +1580,12 @@ impl ReportState {
                 "Order {venue_order_id} not active at venue and no trades found; recovering as Canceled"
             );
 
-            let mut report = OrderStatusReport::new(
-                self.core.account_id,
-                instrument_id,
-                resolved_client_order_id,
-                venue_order_id,
-                cached.order_side().into(),
-                cached.order_type(),
-                cached.time_in_force(),
-                OrderStatus::Canceled,
-                cached.quantity(),
-                cached.filled_qty(),
-                ts_init,
-                ts_init,
-                ts_init,
-                None,
-            );
-
-            report.price = cached_price;
+            let mut report =
+                build_report(OrderStatus::Canceled, cached_order.filled_qty(), ts_init);
             report.cancel_reason = Some("ORDER_NOT_FOUND_AT_VENUE".to_string());
             return Ok(Some(report));
         }
 
-        let Some(cached_order) = cached.as_ref() else {
-            log::debug!(
-                "Order {venue_order_id} has trades but no cached order; deferring to engine"
-            );
-            return Ok(None);
-        };
-
-        let quantity = cached_order.quantity();
         let (filled_before, leg_quantity) =
             venue_leg_filled_before_and_quantity(cached_order, venue_order_id, size_prec)?;
         let avg_px = collected.avg_px;
@@ -1630,24 +1615,7 @@ impl ReportState {
             order_fills.len(),
         );
 
-        let mut report = OrderStatusReport::new(
-            self.core.account_id,
-            instrument_id,
-            resolved_client_order_id,
-            venue_order_id,
-            cached_order.order_side().into(),
-            cached_order.order_type(),
-            cached_order.time_in_force(),
-            order_status,
-            quantity,
-            filled_qty,
-            ts_event,
-            ts_event,
-            ts_init,
-            None,
-        );
-
-        report.price = cached_price;
+        let mut report = build_report(order_status, filled_qty, ts_event);
 
         report.avg_px = if filled_before.is_zero() {
             avg_px

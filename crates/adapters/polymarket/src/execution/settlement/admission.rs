@@ -377,7 +377,7 @@ fn admit_owned_taker_leg(
     let matches = if failed {
         Vec::new()
     } else {
-        validate_taker_matches(trade, &instrument, ctx)?
+        validate_taker_matches(trade, &instrument, ctx).map_err(AdmissionError::Invalid)?
     };
 
     admit_taker_leg(trade, &instrument, ctx, failed, &matches).map_err(AdmissionError::Invalid)
@@ -476,9 +476,9 @@ fn validate_taker_matches(
     trade: &NormalizedTrade<'_>,
     instrument: &InstrumentAny,
     ctx: &AdmissionContext<'_>,
-) -> Result<Vec<(Decimal, Decimal)>, AdmissionError> {
+) -> anyhow::Result<Vec<(Decimal, Decimal)>> {
     if !trade.maker_orders.is_empty() {
-        validate_maker_qty(trade).map_err(AdmissionError::Invalid)?;
+        validate_maker_qty(trade)?;
     }
 
     let mut matches = Vec::with_capacity(trade.maker_orders.len());
@@ -487,79 +487,73 @@ fn validate_taker_matches(
     for maker in trade.maker_orders {
         let maker_instrument = ctx.instruments.get_cloned(&maker.asset_id);
 
-        let validate = || -> anyhow::Result<(Decimal, Decimal)> {
-            // Outcome filters can leave only the traded token loaded
-            if let Some(maker_instrument) = &maker_instrument {
-                validate_instrument_binding(maker_instrument, trade.market, maker.outcome)?;
-            }
+        // Outcome filters can leave only the traded token loaded
+        if let Some(maker_instrument) = &maker_instrument {
+            validate_instrument_binding(maker_instrument, trade.market, maker.outcome)?;
+        }
 
-            check_valid_string_ascii(maker.asset_id.as_str(), "taker counterparty asset")?;
+        check_valid_string_ascii(maker.asset_id.as_str(), "taker counterparty asset")?;
+        anyhow::ensure!(
+            !maker.outcome.as_str().trim().is_empty(),
+            "taker counterparty outcome must not be empty",
+        );
+        checked_venue_order_id(&maker.order_id, "taker counterparty")?;
+        let same_asset = maker.asset_id == trade.asset_id;
+        anyhow::ensure!(
+            same_asset == (maker.outcome == trade.outcome),
+            "maker order {} outcome is inconsistent with the taker asset in trade {}",
+            maker.order_id,
+            trade.id,
+        );
+
+        if !same_asset {
+            let binding = (maker.asset_id, maker.outcome);
             anyhow::ensure!(
-                !maker.outcome.as_str().trim().is_empty(),
-                "taker counterparty outcome must not be empty",
-            );
-            checked_venue_order_id(&maker.order_id, "taker counterparty")?;
-            let same_asset = maker.asset_id == trade.asset_id;
-            anyhow::ensure!(
-                same_asset == (maker.outcome == trade.outcome),
-                "maker order {} outcome is inconsistent with the taker asset in trade {}",
-                maker.order_id,
+                complementary_binding.is_none_or(|previous| previous == binding),
+                "inconsistent complementary token evidence in trade {}",
                 trade.id,
             );
+            complementary_binding = Some(binding);
+        }
 
-            if !same_asset && let Some(binding) = complementary_binding {
-                anyhow::ensure!(
-                    binding == (maker.asset_id, maker.outcome),
-                    "inconsistent complementary token evidence in trade {}",
-                    trade.id,
-                );
-            }
+        let side = determine_order_side(
+            PolymarketLiquiditySide::Maker,
+            trade.side,
+            trade.asset_id.as_str(),
+            maker.asset_id.as_str(),
+        );
 
-            let side = determine_order_side(
-                PolymarketLiquiditySide::Maker,
-                trade.side,
-                trade.asset_id.as_str(),
-                maker.asset_id.as_str(),
+        if let Some(provider_side) = maker.side {
+            anyhow::ensure!(
+                OrderSide::from(provider_side) == side,
+                "provider maker order {} side {provider_side} contradicts derived side {side}",
+                maker.order_id,
             );
+        }
 
-            if let Some(provider_side) = maker.side {
-                anyhow::ensure!(
-                    OrderSide::from(provider_side) == side,
-                    "provider maker order {} side {provider_side} contradicts derived side {side}",
-                    maker.order_id,
-                );
-            }
+        validate_quantity_evidence(
+            maker.matched_amount,
+            instrument.size_precision(),
+            "taker counterparty matched amount",
+            false,
+        )?;
+        // Counterparty executions are historical evidence on both transports
+        let price_precision = maker_instrument
+            .as_deref()
+            .unwrap_or(instrument)
+            .price_precision();
+        validate_historical_price_evidence(
+            snap_settlement_price(maker.price, maker.matched_amount, price_precision),
+            "taker counterparty price",
+        )?;
 
-            validate_quantity_evidence(
-                maker.matched_amount,
-                instrument.size_precision(),
-                "taker counterparty matched amount",
-                false,
-            )?;
-            // Counterparty executions are historical evidence on both transports
-            let price_precision = maker_instrument
-                .as_deref()
-                .unwrap_or(instrument)
-                .price_precision();
-            validate_historical_price_evidence(
-                snap_settlement_price(maker.price, maker.matched_amount, price_precision),
-                "taker counterparty price",
-            )?;
-
-            let price = if same_asset {
-                maker.price
-            } else {
-                Decimal::ONE - maker.price
-            };
-
-            Ok((maker.matched_amount, price))
+        let price = if same_asset {
+            maker.price
+        } else {
+            Decimal::ONE - maker.price
         };
 
-        matches.push(validate().map_err(AdmissionError::Invalid)?);
-
-        if maker.asset_id != trade.asset_id {
-            complementary_binding = Some((maker.asset_id, maker.outcome));
-        }
+        matches.push((maker.matched_amount, price));
     }
 
     Ok(matches)

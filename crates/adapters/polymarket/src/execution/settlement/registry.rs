@@ -643,12 +643,7 @@ impl SettlementRegistry {
             .lock()
             .records
             .get(venue_trade_id)
-            .is_some_and(|record| {
-                matches!(
-                    record.settlement,
-                    SettlementState::StreamConfirmed | SettlementState::RestConfirmed
-                )
-            })
+            .is_some_and(|record| record.settlement.is_confirmed())
     }
 
     /// Returns whether confirmed settlement may authorize terminal order bookkeeping.
@@ -660,13 +655,7 @@ impl SettlementRegistry {
             .lock()
             .records
             .get(venue_trade_id)
-            .is_some_and(|record| {
-                record.hard_fault.is_none()
-                    && matches!(
-                        record.settlement,
-                        SettlementState::StreamConfirmed | SettlementState::RestConfirmed
-                    )
-            })
+            .is_some_and(SettlementRecord::authorizes_terminal_bookkeeping)
     }
 
     /// Returns whether the trade holds a sticky hard fault.
@@ -724,11 +713,7 @@ impl SettlementRegistry {
         quantity: Decimal,
     ) -> bool {
         self.inner.lock().records.iter().any(|(id, record)| {
-            record.hard_fault.is_none()
-                && matches!(
-                    record.settlement,
-                    SettlementState::StreamConfirmed | SettlementState::RestConfirmed
-                )
+            record.authorizes_terminal_bookkeeping()
                 && record.legs.iter().any(|leg| {
                     leg.venue_order_id == venue_order_id
                         && leg.liquidity_side == LiquiditySide::Taker
@@ -1299,13 +1284,7 @@ impl ConfirmedFills<'_> {
             .leg_trade_ids
             .get(trade_id)
             .and_then(|key| self.inner.records.get(key))
-            .is_some_and(|record| {
-                record.hard_fault.is_none()
-                    && matches!(
-                        record.settlement,
-                        SettlementState::StreamConfirmed | SettlementState::RestConfirmed
-                    )
-            })
+            .is_some_and(SettlementRecord::authorizes_terminal_bookkeeping)
     }
 }
 

@@ -10397,7 +10397,7 @@ async fn test_generate_order_status_report_recovers_canceled_with_partial_fill(
         client_order_id,
         OrderSide::Buy,
         Quantity::new(10.0, 4),
-        Price::from("0.5000"),
+        Price::from("0.5400"),
         TimeInForce::Gtc,
         None,
         false,
@@ -10434,17 +10434,32 @@ async fn test_generate_order_status_report_recovers_canceled_with_partial_fill(
         causation_id: None,
     };
 
+    let before = get_atomic_clock_realtime().get_time_ns();
     let report = mode
         .order_status_report(&client, &cmd)
         .await
         .unwrap()
         .expect("recovery should produce a report");
 
+    let after = get_atomic_clock_realtime().get_time_ns();
+    let match_time = UnixNanos::from(1_704_067_200_000_000_000);
+
+    assert_eq!(report.account_id, client.account_id());
+    assert_eq!(report.instrument_id, instrument_id);
+    assert_eq!(report.client_order_id, Some(client_order_id));
+    assert_eq!(report.venue_order_id, venue_order_id);
+    assert_eq!(report.order_side, Some(OrderSide::Buy));
+    assert_eq!(report.order_type, OrderType::Limit);
+    assert_eq!(report.time_in_force, TimeInForce::Gtc);
     assert_eq!(report.order_status, OrderStatus::Canceled);
     assert_eq!(report.filled_qty, Quantity::new(5.0, 4));
     assert_eq!(report.quantity, Quantity::new(10.0, 4));
+    assert_eq!(report.price, Some(Price::from("0.5400")));
     assert_eq!(report.avg_px, Some(dec!(0.5)));
     assert!(report.cancel_reason.is_none());
+    assert_eq!(report.ts_accepted, match_time);
+    assert_eq!(report.ts_last, match_time);
+    assert!((before..=after).contains(&report.ts_init));
 }
 
 #[rstest]
