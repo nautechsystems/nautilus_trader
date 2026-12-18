@@ -106,6 +106,10 @@ pub(crate) struct BookStreamRegistry {
 }
 
 impl BookStreamRegistry {
+    pub(crate) fn contains_key(&self, coin: &Ustr) -> bool {
+        self.streams.contains_key(coin)
+    }
+
     /// Records a logical use of the coin's book stream.
     pub(crate) fn register(
         &self,
@@ -166,6 +170,11 @@ impl BookStreamRegistry {
     /// Returns the precision options of the coin's active stream, if tracked.
     pub(crate) fn options(&self, coin: &Ustr) -> Option<BookStreamOptions> {
         self.streams.get(coin).map(|entry| entry.options)
+    }
+
+    /// Removes a coin's tracked stream entry without sending an unsubscribe.
+    pub(crate) fn remove(&self, coin: &Ustr) {
+        self.streams.remove(coin);
     }
 
     /// Clears all tracked streams.
