@@ -83,11 +83,11 @@ A self-contained dockerized Jupyter notebook server provides the fastest way to 
 NautilusTrader with no local setup. Deleting the container deletes any data.
 
 ```bash
-# Pull the latest image
-docker pull ghcr.io/nautechsystems/jupyterlab:nightly --platform linux/amd64
+# Pull the nightly image for your platform
+docker pull ghcr.io/nautechsystems/jupyterlab:nightly
 
 # Run the container
-docker run -p 8888:8888 ghcr.io/nautechsystems/jupyterlab:nightly
+docker run -p 127.0.0.1:8888:8888 ghcr.io/nautechsystems/jupyterlab:nightly
 ```
 
 Then open <http://localhost:8888> in your browser.

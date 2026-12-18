@@ -12,8 +12,8 @@
 # ## Prerequisites
 # - Python 3.13-3.15
 # - [NautilusTrader](https://pypi.org/project/nautilus_trader/) 2.x installed
-#   (`pip install -U --pre nautilus_trader`). The `--pre` flag is required while 2.x
-#   ships as `2.0.0rcN`.
+#   (`pip install -U --pre nautilus_trader`). Include `--pre` while 2.x ships as
+#   `2.0.0rcN` so pip considers release candidates.
 # - pandas (`pip install pandas`), used by the reports at the end. The wheel
 #   declares no runtime dependencies.
 
@@ -210,6 +210,10 @@ class EMACrossTWAP(Strategy):
     def on_stop(self) -> None:
         self.close_all_positions(self.config.instrument_id)
 
+    def on_reset(self) -> None:
+        self.fast_ema.reset()
+        self.slow_ema.reset()
+
 
 # %%
 # Configure and add the strategy
@@ -256,9 +260,12 @@ engine.run()
 # ## Post-run analysis
 #
 # The engine retains data and execution objects in memory for generating reports.
-# It also logs a tearsheet with default statistics; see the
-# [Portfolio statistics](../concepts/portfolio.md#portfolio-statistics) guide for
-# custom statistics.
+# The engine logs the default statistics at `INFO`. This example sets the log level to
+# `ERROR`, so use `get_result()` to inspect the statistics. See
+# [Portfolio statistics](../concepts/portfolio.md#portfolio-statistics) for custom statistics.
+
+# %%
+engine.get_result().stats_pnls
 
 # %%
 engine.generate_account_report(BINANCE)
@@ -272,8 +279,9 @@ engine.generate_positions_report()
 # %% [markdown]
 # ## Repeated runs
 #
-# Reset the engine for repeated runs. Instruments, data, and loaded components
-# persist across resets; loaded components have their internal state reset.
+# `engine.reset()` clears trading state and retains instruments, data, and registered
+# components. Reset strategy-owned state in `on_reset()` so both EMAs warm up from
+# the first bar on every run.
 
 # %%
 # For repeated backtest runs, reset the engine

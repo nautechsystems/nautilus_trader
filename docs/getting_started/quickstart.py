@@ -9,9 +9,9 @@
 # ## Prerequisites
 #
 # - Python 3.13-3.15
-# - NautilusTrader 2.x installed (`pip install -U --pre nautilus_trader`). The `--pre`
-#   flag is required while 2.x ships as `2.0.0rcN`; without it pip installs the 1.x
-#   line, whose Python API differs and cannot run this page.
+# - NautilusTrader 2.x installed (`pip install -U --pre nautilus_trader`). Include
+#   `--pre` while 2.x ships as `2.0.0rcN`. Otherwise pip can select a compatible
+#   1.x release, whose Python API cannot run this example.
 # - NumPy and pandas (`pip install numpy pandas`). The wheel declares no runtime
 #   dependencies, so it does not pull them in.
 
@@ -254,7 +254,9 @@ engine.run()
 #
 # The engine generates reports from the completed backtest. The account report
 # shows balance changes over time, the positions report lists each round-trip
-# trade with its realized PnL, and the order fills report shows every execution.
+# trade with its realized PnL, and the order fills report lists each order with a
+# positive filled quantity. Use `generate_fills_report()` for individual executions,
+# including partial fills.
 
 # %%
 engine.generate_account_report(venue=SIM)

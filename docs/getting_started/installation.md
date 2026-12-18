@@ -25,7 +25,10 @@ Continuous CI coverage comes from the GitHub Actions runners we build on:
 - `macOS (ARM64)` nightly wheels build on `macos-latest`, and stable wheels build on `depot-macos-26`.
 - `Windows (x86_64)` builds currently pin to `windows-2022` to keep the toolchain stable.
 
-On Linux, confirm your glibc version with `ldd --version` and ensure it reports 2.35 or newer before proceeding.
+On Linux, check glibc with `ldd --version`. The supported Ubuntu baseline uses glibc 2.35.
+The wheel's `manylinux` tag gives its minimum glibc version. For example, the
+[2.0.0rc11 Linux wheels](https://pypi.org/project/nautilus-trader/2.0.0rc11/#files)
+use `manylinux_2_34` for glibc 2.34 or newer.
 
 For PyPI binary wheels, use Python 3.13-3.15. Install [nautilus_trader](https://pypi.org/project/nautilus_trader/)
 in a virtual environment to isolate dependencies.
@@ -44,10 +47,9 @@ Conda and other Python distributions *may* work but aren't officially supported.
 ## From PyPI
 
 :::warning[Install the 2.x wheel for these docs]
-This documentation covers NautilusTrader 2.x. PyPI still resolves a plain
-`uv pip install nautilus_trader` to the 1.x line, whose Python API differs, so the code on these
-pages fails with `ImportError` and `TypeError` against a 1.x install. Pass `--pre` until `2.0.0`
-is released, and confirm that
+This documentation covers NautilusTrader 2.x. Without `--pre`, the installer can select a
+compatible stable 1.x release. Its Python API differs, so the examples can fail with
+`ImportError` or `TypeError`. Pass `--pre` until `2.0.0` is released and confirm that
 `python -c "import nautilus_trader; print(nautilus_trader.__version__)"` reports a `2.` version.
 :::
 
@@ -56,31 +58,32 @@ validation is in progress. To install the latest
 [nautilus_trader](https://pypi.org/project/nautilus_trader/) binary wheel (or sdist package):
 
 ```bash
-uv pip install --pre nautilus_trader
+uv pip install -U --pre nautilus_trader
 ```
 
-The `--pre` flag is required because these wheels are pre-release builds. The installed import name
-is still `nautilus_trader`.
+The `--pre` flag allows release candidates even when a stable release supports your Python version.
+The installed import name is still `nautilus_trader`.
 
 :::warning
 We do not recommend release candidates for production environments, such as live trading
 controlling real capital.
 :::
 
-Run this command outside a NautilusTrader source checkout. The repository's
-`python/pyproject.toml` sets an `exclude-newer` uv policy for reproducible development, which can
-filter out newly published wheels. Inside a source checkout, use
-[Build Python from source](#7-build-python-from-source) instead.
+Run this command outside the checkout's `python/` directory and its subdirectories.
+The `exclude-newer` policy in `python/pyproject.toml` can filter out newly published wheels.
+To use local code, follow [Build Python from source](#7-build-python-from-source).
 
 PyPI wheels target Python 3.13-3.15.
 Build from source when you need local Rust changes, a debug build, or a platform wheel that is not available.
 
 ### Stable 1.x wheels
 
-Omitting `--pre` installs the latest stable 1.x release:
+To install the latest compatible stable 1.x wheel, select 1.x explicitly.
+[Version 1.231.0](https://pypi.org/project/nautilus-trader/1.231.0/) supports Python 3.12-3.14.
+On Python 3.15, omitting `--pre` alone can still select a 2.x release candidate.
 
 ```bash
-uv pip install nautilus_trader
+uv pip install -U --prerelease disallow --only-binary nautilus-trader "nautilus_trader<2"
 ```
 
 A 1.x install cannot run the examples on these pages. See
@@ -93,7 +96,7 @@ Install the optional dependencies for Plotly-based interactive tearsheets and ch
 `visualization` extra:
 
 ```bash
-uv pip install --pre "nautilus_trader[visualization]"
+uv pip install -U --pre "nautilus_trader[visualization]"
 ```
 
 ## From the Nautech Systems package index
@@ -105,20 +108,24 @@ This enables users to install either the latest stable release or pre-release ve
 
 ### Stable wheels
 
-Stable wheels correspond to official releases of `nautilus_trader` on PyPI, and use standard
-versioning. As on PyPI, the latest stable release is still on the 1.x line. Unlike PyPI, this index
-also hosts development wheels, so adding `--pre` installs the newest development wheel rather than
-a release candidate. To install a 2.x release candidate, pin its version
-(`nautilus_trader==2.0.0rcN`).
+Stable wheels match the official PyPI releases. Use `--extra-index-url` so uv can fetch
+dependencies from PyPI. With only the Nautech Systems index, uv can skip 1.x because its
+dependencies are missing and select a development wheel even without `--pre`.
 
-To install the latest stable release:
+Use this command for the latest compatible stable 1.x wheel on Python 3.12-3.14.
 
 ```bash
-uv pip install nautilus_trader --index-url=https://packages.nautechsystems.io/simple
+uv pip install -U --prerelease disallow "nautilus_trader<2" --extra-index-url=https://packages.nautechsystems.io/simple
 ```
 
 :::tip
-Use `--extra-index-url` instead of `--index-url` if you want uv to fall back to PyPI automatically.
+To install a specific 2.x release candidate, omit `--prerelease disallow` and pin the version.
+This example installs `2.0.0rc11`.
+
+```bash
+uv pip install -U "nautilus_trader==2.0.0rc11" --extra-index-url=https://packages.nautechsystems.io/simple
+```
+
 :::
 
 ### Development wheels
@@ -145,18 +152,16 @@ We do not recommend using development wheels in production environments, such as
 controlling real capital.
 :::
 
-By default, uv will install the latest stable release. Adding the `--pre` flag ensures that pre-release versions, including development wheels, are considered.
-
-To install the latest available pre-release (including development wheels):
+Use `--pre` to include development wheels and release candidates. The following command
+installs the highest compatible version, which can be a release candidate.
 
 ```bash
-uv pip install nautilus_trader --pre --index-url=https://packages.nautechsystems.io/simple
+uv pip install -U --pre nautilus_trader --index-url=https://packages.nautechsystems.io/simple
 ```
 
-The installed import name is still `nautilus_trader`. Run this command outside a NautilusTrader
-source checkout so the repository's `exclude-newer` uv policy does not filter out newly published
-wheels. Build from source when you need local Rust changes, a debug build, or a platform wheel
-that is not available.
+The installed import name is still `nautilus_trader`. Run this command outside the checkout's
+`python/` directory and its subdirectories to avoid the [uv version filter](#uv-resolves-an-older-version-inside-the-repository).
+Build from source when you need local Rust changes, a debug build, or a platform wheel that is not available.
 
 ### Available versions
 
@@ -201,7 +206,14 @@ Development wheels from `develop` and `nightly` branches are also attested.
 
 ## From source
 
-It's possible to install from source using pip if you first install the build dependencies as specified in the `pyproject.toml`.
+The steps below use Git, Bash, GNU Make, and uv. You can also install with pip after installing
+the build dependencies in `python/pyproject.toml`.
+
+- On Ubuntu, install the [platform tools](../developer_guide/environment_setup.md#quick-setup)
+  before you start, including `build-essential`, `curl`, `git`, `make`, and `pkg-config`.
+- On macOS, run `xcode-select --install` for the command line tools.
+- On Windows, install Git for Windows and GNU Make. Use Git Bash for the Bash commands and
+  PowerShell for the Windows steps. Check that `make --version` works in Git Bash.
 
 ### 1. Install rustup
 
@@ -375,14 +387,16 @@ when porting a 1.x application.
 
 ### uv resolves an older version inside the repository
 
-The repository's `python/pyproject.toml` sets an `exclude-newer` policy for reproducible
-development, which hides recently published wheels. Run install commands from another directory, or
+When uv discovers `python/pyproject.toml`, its `exclude-newer` policy hides releases from
+the last seven days for reproducible development. Activate a separate virtual environment
+and run `uv pip install` from outside the checkout or from its root without `--project python`.
+For development in `python/.venv`,
 [build from source](#from-source).
 
 ### Wheel not found for your platform
 
-Check your Python version is 3.13-3.15 for PyPI or development wheels,
-and your platform is listed at the top of this page. On Linux, `ldd --version` must report glibc 2.35 or newer. Otherwise
+Check that you use Python 3.13-3.15 for 2.x wheels and a platform listed at the top of this page.
+On Linux, compare `ldd --version` with the wheel's `manylinux` tag. If no wheel matches,
 [build from source](#from-source).
 
 ## Versioning and releases
@@ -407,7 +421,7 @@ For a quick setup, we recommend using a [Redis Docker container](https://hub.doc
 or run the following command to start a container:
 
 ```bash
-docker run -d --name redis -p 6379:6379 redis:latest
+docker run -d --name redis -p 127.0.0.1:6379:6379 redis:latest
 ```
 
 This command will:
@@ -415,7 +429,7 @@ This command will:
 - Pull the latest version of Redis from Docker Hub if it's not already downloaded.
 - Run the container in detached mode (`-d`).
 - Name the container `redis` for easy reference.
-- Expose Redis on the default port 6379, making it accessible to NautilusTrader on your machine.
+- Publish Redis on `127.0.0.1:6379` for local connections.
 
 To manage the Redis container:
 
@@ -438,8 +452,9 @@ which differ in their internal bit-width and maximum decimal precision.
 By default, the official Python wheels ship in high-precision (128-bit) mode on all supported platforms.
 
 For pure Rust crates, high-precision works on all platforms (including Windows) since Rust handles
-`i128`/`u128` via software emulation. The default is standard-precision unless you explicitly enable
-the `high-precision` feature flag.
+`i128`/`u128` via software emulation. The `nautilus-model` crate defaults to standard precision.
+Other crates can enable `high-precision` through their default features, including
+`nautilus-binance` and `nautilus-bybit`.
 :::
 
 :::note
@@ -451,10 +466,13 @@ Performance benchmarks comparing the modes are pending.
 The precision mode is selected at compile time through the `high-precision` Rust feature flag.
 The Python package enables this flag in the maturin build features (see `python/pyproject.toml`),
 so source builds default to high-precision. For a standard-precision (64-bit) Python build,
-remove `high-precision` from the maturin feature list, then build as usual:
+remove `high-precision`, `defi`, and `hypersync` from the maturin feature list.
+HyperSync enables DeFi, which requires high precision. Rebuild and verify that the
+maximum decimal precision is 9.
 
 ```bash
 make build-debug
+uv run --project python --no-sync python -c "from nautilus_trader.model import FIXED_PRECISION; print(FIXED_PRECISION)"
 ```
 
 ### Rust feature flag

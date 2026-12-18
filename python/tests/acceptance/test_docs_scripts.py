@@ -60,6 +60,13 @@ def test_documentation_guide_runs(guide: str, tmp_path: Path) -> None:
     empty_data_dir = tmp_path / "data"
     empty_data_dir.mkdir()
 
+    existing_file = None
+
+    if script.name == "backtest_high_level.py":
+        existing_file = tmp_path / "catalog" / "existing.txt"
+        existing_file.parent.mkdir()
+        existing_file.write_text("user data", encoding="utf-8")
+
     result = subprocess.run(
         [sys.executable, str(script)],
         cwd=tmp_path,
@@ -72,6 +79,10 @@ def test_documentation_guide_runs(guide: str, tmp_path: Path) -> None:
     )
 
     assert result.returncode == 0, f"{guide} failed:\n{result.stdout}\n{result.stderr}"
+
+    if existing_file is not None:
+        assert list(existing_file.parent.iterdir()) == [existing_file]
+        assert existing_file.read_text(encoding="utf-8") == "user data"
 
 
 def test_sample_data_path_materializes_outside_a_source_checkout(
