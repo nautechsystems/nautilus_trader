@@ -82,7 +82,7 @@ impl Indicator for BollingerBands {
     }
 
     fn handle_quote(&mut self, quote: &QuoteTick) -> anyhow::Result<()> {
-        self.update_raw(quote.extract_price(PriceType::Mid)?.into());
+        self.update_raw(quote.extract_price_f64(PriceType::Mid)?);
         Ok(())
     }
 

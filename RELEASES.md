@@ -12,6 +12,7 @@ Released on TBD (UTC).
 
 ### Breaking Changes
 
+- Removed Python `PositionStatusReport.strategy_id`. Use `instrument_id` for the value it returned
 - Removed Hyperliquid `WsDispatchState::buffer_submission_rejection`. Route reports via `dispatch_order_event`
 - Renamed Polymarket `parse_trade_tick` to `parse_trade`
 - Changed `RateLimiter::await_keys_ready` to return `Result`. Handle `BurstCapacityError`
@@ -59,6 +60,15 @@ Released on TBD (UTC).
 - Fixed `YieldCurve::get_rate` returning the previous tenor's rate for closely spaced tenors
 - Fixed `iso8601_to_unix_nanos` accepting numeric strings as Unix timestamps
 - Fixed Feather staging for native Windows UNC paths and explicit UNC file URIs
+- Fixed L1 books keeping worse prices from depth snapshots
+- Fixed L3 `OrderBook` best sizes to sum each level and return `None` when the exact total cannot fit
+- Fixed C `orderbook_get_quantity_at_level` aborts on invalid queries. Check for `QUANTITY_UNDEF`
+- Fixed C `orderbook_get_all_crossed_levels` aborts on invalid queries. Check for a null `CVec.ptr`
+- Fixed Python order books applying deltas and depth snapshots for other instruments
+- Fixed incorrect scaling of order book quantities and quote midpoints at 17 and 18 decimal places
+- Fixed bid and ask rounding skipping valid prices on fixed and tiered tick grids
+- Fixed `BetPosition` realized PnL when reversing a position
+- Fixed pending order commands restoring `PARTIALLY_FILLED` after all fills were voided
 - Fixed Binance Futures algo order rejections dropping the venue reason
 - Fixed Binance Spot OCO list-status decoding after the SBE schema `3:6` rollout
 - Fixed `DeltaNeutralVol` strike selection, option entry pricing, and inverse hedge sizing

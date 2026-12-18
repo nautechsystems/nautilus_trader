@@ -39,7 +39,11 @@ use crate::{
         BookIntegrityError, InvalidBookOperation,
         ladder::{BookLadder, BookPrice},
     },
-    types::{Price, Quantity, fixed::check_fixed_precision, quantity::check_positive_quantity},
+    types::{
+        Price, Quantity,
+        fixed::{FIXED_PRECISION, check_fixed_precision},
+        quantity::check_positive_quantity,
+    },
 };
 
 /// Provides a high-performance, versatile order book.
@@ -339,7 +343,7 @@ impl OrderBook {
     ///
     /// An ambiguous no-side `Update` or `Delete` is skipped with a warning.
     pub fn apply_delta(&mut self, delta: &OrderBookDelta) -> Result<(), BookIntegrityError> {
-        if delta.instrument_id != self.instrument_id {
+        if !self.instrument_id.matches(&delta.instrument_id) {
             return Err(BookIntegrityError::InstrumentMismatch(
                 self.instrument_id,
                 delta.instrument_id,
@@ -351,10 +355,9 @@ impl OrderBook {
 
     /// Applies a single order book delta operation without instrument ID validation.
     ///
-    /// "Unchecked" refers only to skipping the instrument ID match - other validations
-    /// still apply and errors are still returned. This exists because `Ustr` interning
-    /// is not shared across FFI boundaries, causing pointer-based equality to fail even
-    /// when string values match. This limitation may be resolved in a future version.
+    /// The caller must ensure the delta belongs to this book. All other validations
+    /// still apply. Use [`Self::apply_delta`] to check the instrument ID, including
+    /// across FFI boundaries where the same ID can have different interned strings.
     ///
     /// # Errors
     ///
@@ -438,7 +441,7 @@ impl OrderBook {
     /// - The deltas' instrument ID does not match this book's instrument ID.
     /// - Any individual delta application fails (see [`Self::apply_delta`]).
     pub fn apply_deltas(&mut self, deltas: &OrderBookDeltas) -> Result<(), BookIntegrityError> {
-        if deltas.instrument_id != self.instrument_id {
+        if !self.instrument_id.matches(&deltas.instrument_id) {
             return Err(BookIntegrityError::InstrumentMismatch(
                 self.instrument_id,
                 deltas.instrument_id,
@@ -494,7 +497,7 @@ impl OrderBook {
         delta: &OrderBookDelta,
         observe: &mut dyn FnMut(&Self, &OrderBookDelta, BookDeltaObservation),
     ) -> Result<(), BookIntegrityError> {
-        if delta.instrument_id != self.instrument_id {
+        if !self.instrument_id.matches(&delta.instrument_id) {
             return Err(BookIntegrityError::InstrumentMismatch(
                 self.instrument_id,
                 delta.instrument_id,
@@ -518,7 +521,7 @@ impl OrderBook {
         deltas: &OrderBookDeltas,
         observe: &mut dyn FnMut(&Self, &OrderBookDelta, BookDeltaObservation),
     ) -> Result<(), BookIntegrityError> {
-        if deltas.instrument_id != self.instrument_id {
+        if !self.instrument_id.matches(&deltas.instrument_id) {
             return Err(BookIntegrityError::InstrumentMismatch(
                 self.instrument_id,
                 deltas.instrument_id,
@@ -667,7 +670,7 @@ impl OrderBook {
     ///
     /// Returns an error if the depth's instrument ID does not match this book's instrument ID.
     pub fn apply_depth(&mut self, depth: &OrderBookDepth) -> Result<(), BookIntegrityError> {
-        if depth.instrument_id != self.instrument_id {
+        if !self.instrument_id.matches(&depth.instrument_id) {
             return Err(BookIntegrityError::InstrumentMismatch(
                 self.instrument_id,
                 depth.instrument_id,
@@ -715,7 +718,7 @@ impl OrderBook {
             }
 
             let order = pre_process_order(self.book_type, order, depth.flags);
-            self.bids.add(order, depth.flags);
+            self.bids.add_depth_order(order, depth.flags);
         }
 
         for &order in &depth.asks {
@@ -740,7 +743,7 @@ impl OrderBook {
             }
 
             let order = pre_process_order(self.book_type, order, depth.flags);
-            self.asks.add(order, depth.flags);
+            self.asks.add_depth_order(order, depth.flags);
         }
 
         // Depth increments once per snapshot, so there is no per-level flood to suppress and
@@ -1075,20 +1078,66 @@ impl OrderBook {
         self.asks.top().map(|top| top.price.value)
     }
 
-    /// Returns the size at the best bid price if available.
+    /// Returns the aggregate size at the best bid price.
+    ///
+    /// Uses the highest precision among the orders, reducing it only when needed
+    /// to fit the exact total. Returns `None` if the level is absent or no exact total fits.
     #[must_use]
     pub fn best_bid_size(&self) -> Option<Quantity> {
-        self.bids
-            .top()
-            .and_then(|top| top.first().map(|order| order.size))
+        Self::best_size(self.bids.top()?)
     }
 
-    /// Returns the size at the best ask price if available.
+    /// Returns the aggregate size at the best ask price.
+    ///
+    /// Uses the highest precision among the orders, reducing it only when needed
+    /// to fit the exact total. Returns `None` if the level is absent or no exact total fits.
     #[must_use]
     pub fn best_ask_size(&self) -> Option<Quantity> {
-        self.asks
-            .top()
-            .and_then(|top| top.first().map(|order| order.size))
+        Self::best_size(self.asks.top()?)
+    }
+
+    fn best_size(level: &BookLevel) -> Option<Quantity> {
+        if level.len() == 1 {
+            return level.first().map(|order| order.size);
+        }
+
+        Self::size_precisions(level.size_precision())
+            .find_map(|precision| level.size_at_precision(precision).ok())
+    }
+
+    /// Returns the aggregate best bid and ask sizes at a common precision for a quote.
+    ///
+    /// For native-scale aggregates, prefers a lower instrument `size_precision` when
+    /// both totals fit exactly. Otherwise uses the highest precision across the levels
+    /// that fits both totals. Returns `None` if either side is absent or no exact pair fits.
+    #[must_use]
+    pub fn best_sizes(&self, size_precision: Option<u8>) -> Option<(Quantity, Quantity)> {
+        let bid = self.bids.top()?;
+        let ask = self.asks.top()?;
+        let preferred =
+            |precision| size_precision.filter(|&p| precision > FIXED_PRECISION && p < precision);
+
+        if bid.len() == 1 && ask.len() == 1 {
+            let sizes = (bid.first()?.size, ask.first()?.size);
+            if sizes.0.precision == sizes.1.precision && preferred(sizes.0.precision).is_none() {
+                return Some(sizes);
+            }
+        }
+
+        let precision = bid.size_precision().max(ask.size_precision());
+        preferred(precision)
+            .into_iter()
+            .chain(Self::size_precisions(precision))
+            .find_map(|precision| {
+                Some((
+                    bid.size_at_precision(precision).ok()?,
+                    ask.size_at_precision(precision).ok()?,
+                ))
+            })
+    }
+
+    fn size_precisions(precision: u8) -> impl Iterator<Item = u8> {
+        (precision.min(FIXED_PRECISION)..=precision).rev()
     }
 
     /// Returns the spread between best ask and bid prices if both exist.
@@ -1210,7 +1259,7 @@ impl OrderBook {
 
         let book_price = BookPrice::new(price, book_side);
         match levels.get(&book_price) {
-            Some(level) => Quantity::from_raw_checked(level.size_raw_checked()?, size_precision),
+            Some(level) => level.size_at_precision(size_precision),
             None => Quantity::from_raw_checked(0, size_precision),
         }
     }
@@ -1469,8 +1518,7 @@ impl OrderBook {
     /// Replays `deltas` through a fresh book of the given type and returns
     /// a [`QuoteTick`] for every best-bid/ask price change.
     ///
-    /// Both quote sizes use the maximum size precision at the best bid and ask.
-    /// Aggregation rescales quantities exactly without rounding.
+    /// Both quote sizes use the common precision selected by [`Self::best_sizes`].
     ///
     /// # Panics
     ///
@@ -1498,28 +1546,9 @@ impl OrderBook {
             }
 
             last_bbo = Some(bbo);
-            let bid_level = book.bids.top().unwrap();
-            let ask_level = book.asks.top().unwrap();
-            let precision = bid_level
-                .iter()
-                .chain(ask_level.iter())
-                .map(|order| order.size.precision)
-                .max()
-                .expect("Best bid and ask levels contain orders");
-
-            let [bid_sz, ask_sz] = [bid_level, ask_level].map(|level| {
-                level
-                    .iter()
-                    .fold(Quantity::zero(precision), |total, order| {
-                        let size = order
-                            .size
-                            .checked_rescale(precision)
-                            .expect("Book order size must fit the quote precision");
-                        total
-                            .checked_add(size)
-                            .expect("Total book size must fit the quote quantity")
-                    })
-            });
+            let (bid_sz, ask_sz) = book
+                .best_sizes(None)
+                .expect("Total book size must fit the quote quantity");
 
             let quote = QuoteTick::new(
                 instrument_id,

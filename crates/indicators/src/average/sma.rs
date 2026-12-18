@@ -68,7 +68,7 @@ impl Indicator for SimpleMovingAverage {
     }
 
     fn handle_quote(&mut self, quote: &QuoteTick) -> anyhow::Result<()> {
-        self.process_raw(quote.extract_price(self.price_type)?.into());
+        self.process_raw(quote.extract_price_f64(self.price_type)?);
         Ok(())
     }
 

@@ -16,7 +16,7 @@
 use std::fmt::Display;
 
 use nautilus_core::correctness::FAILED;
-use nautilus_model::{data::QuoteTick, identifiers::InstrumentId};
+use nautilus_model::{data::QuoteTick, enums::PriceType, identifiers::InstrumentId};
 
 use crate::indicator::Indicator;
 
@@ -72,7 +72,9 @@ impl Indicator for SpreadAnalyzer {
             return Ok(());
         }
 
-        // Check initialization
+        let bid = quote.extract_price_f64(PriceType::Bid)?;
+        let ask = quote.extract_price_f64(PriceType::Ask)?;
+
         if !self.initialized {
             self.has_inputs = true;
 
@@ -81,8 +83,6 @@ impl Indicator for SpreadAnalyzer {
             }
         }
 
-        let bid: f64 = quote.bid_price.into();
-        let ask: f64 = quote.ask_price.into();
         let spread = ask - bid;
 
         self.current = spread;

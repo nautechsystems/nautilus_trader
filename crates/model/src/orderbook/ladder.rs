@@ -253,6 +253,17 @@ impl BookLadder {
         }
     }
 
+    pub(crate) fn add_depth_order(&mut self, order: BookOrder, flags: u8) {
+        if self.book_type != BookType::L1_MBP {
+            self.add(order, flags);
+        } else if self
+            .top()
+            .is_none_or(|best| order.to_book_price() < best.price)
+        {
+            self.replace_l1(order);
+        }
+    }
+
     /// Adds an order to the ladder at its price level.
     ///
     /// For `L2_MBP` and `L3_MBO` books, an order ID lives at exactly one price

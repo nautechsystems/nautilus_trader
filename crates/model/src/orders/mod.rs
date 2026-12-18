@@ -1453,7 +1453,24 @@ impl OrderCore {
                 self.status = OrderStatus::Voided;
                 self.leaves_qty = working_leaves;
             }
-            OrderStatus::PendingUpdate | OrderStatus::PendingCancel | OrderStatus::Triggered => {
+            OrderStatus::PendingUpdate | OrderStatus::PendingCancel => {
+                if self.filled_qty.is_zero()
+                    && self.previous_status == Some(OrderStatus::PartiallyFilled)
+                {
+                    let restored = self
+                        .pending_previous_status
+                        .filter(|status| *status == OrderStatus::Triggered)
+                        .unwrap_or(OrderStatus::Accepted);
+                    self.previous_status = Some(restored);
+                    if self.pending_previous_status.is_some() {
+                        self.pending_previous_status = Some(restored);
+                    }
+                }
+
+                self.status = source_status;
+                self.leaves_qty = working_leaves;
+            }
+            OrderStatus::Triggered => {
                 self.status = source_status;
                 self.leaves_qty = working_leaves;
             }
@@ -5702,6 +5719,150 @@ mod tests {
         assert!(!order.has_pending_cancel_command());
         assert_eq!(order.quantity(), Quantity::from(10));
         assert_eq!(order.filled_qty(), Quantity::zero(0));
+    }
+
+    #[rstest]
+    #[case::cancel_before_acceptance(
+        OrderType::Limit,
+        OrderStatus::Submitted,
+        OrderStatus::PendingCancel,
+        true,
+        OrderStatus::Accepted
+    )]
+    #[case::update_before_acceptance(
+        OrderType::Limit,
+        OrderStatus::Submitted,
+        OrderStatus::PendingUpdate,
+        false,
+        OrderStatus::Accepted
+    )]
+    #[case(
+        OrderType::Limit,
+        OrderStatus::PartiallyFilled,
+        OrderStatus::PendingCancel,
+        true,
+        OrderStatus::Accepted
+    )]
+    #[case(
+        OrderType::Limit,
+        OrderStatus::PartiallyFilled,
+        OrderStatus::PendingUpdate,
+        false,
+        OrderStatus::Accepted
+    )]
+    #[case(
+        OrderType::StopLimit,
+        OrderStatus::Triggered,
+        OrderStatus::PendingUpdate,
+        true,
+        OrderStatus::Triggered
+    )]
+    #[case(
+        OrderType::StopLimit,
+        OrderStatus::PartiallyFilled,
+        OrderStatus::PendingCancel,
+        true,
+        OrderStatus::Accepted
+    )]
+    fn test_pending_command_after_fill_void(
+        #[case] order_type: OrderType,
+        #[case] before_pending: OrderStatus,
+        #[case] pending_status: OrderStatus,
+        #[case] reopened: bool,
+        #[case] restored: OrderStatus,
+    ) {
+        let triggered = order_type == OrderType::StopLimit;
+        let mut builder = OrderTestBuilder::new(order_type);
+        builder
+            .instrument_id(InstrumentId::test_default())
+            .quantity(Quantity::from(10))
+            .price(Price::from("98.00"))
+            .submit(true);
+
+        if triggered {
+            builder.trigger_price(Price::from("97.00"));
+        }
+
+        let mut order = builder.build();
+        if before_pending != OrderStatus::Submitted {
+            order
+                .apply(OrderEventAny::Accepted(
+                    OrderAcceptedSpec::builder().build(),
+                ))
+                .unwrap();
+        }
+
+        if triggered {
+            order
+                .apply(OrderEventAny::Triggered(
+                    OrderTriggeredSpec::builder().build(),
+                ))
+                .unwrap();
+        }
+
+        let fill = OrderFilledSpec::builder()
+            .order_type(order_type)
+            .last_qty(Quantity::from(4))
+            .last_px(Price::from("97.50"))
+            .build();
+        let id = UUID4::new();
+
+        let (pending, resolved) = if pending_status == OrderStatus::PendingUpdate {
+            (
+                OrderEventAny::PendingUpdate(OrderPendingUpdate {
+                    causation_id: Some(id),
+                    ..OrderPendingUpdateSpec::builder().build()
+                }),
+                OrderEventAny::Updated(OrderUpdated {
+                    causation_id: Some(id),
+                    ..OrderUpdatedSpec::builder()
+                        .quantity(Quantity::from(10))
+                        .price(Price::from("97.00"))
+                        .build()
+                }),
+            )
+        } else {
+            (
+                OrderEventAny::PendingCancel(OrderPendingCancel {
+                    causation_id: Some(id),
+                    ..OrderPendingCancelSpec::builder().build()
+                }),
+                OrderEventAny::CancelDenied(
+                    OrderCancelDeniedSpec::builder().causation_id(id).build(),
+                ),
+            )
+        };
+
+        if before_pending == OrderStatus::PartiallyFilled {
+            order.apply(OrderEventAny::Filled(fill.clone())).unwrap();
+        }
+
+        assert_eq!(order.status(), before_pending);
+        order.apply(pending).unwrap();
+        if before_pending != OrderStatus::PartiallyFilled {
+            order.apply(OrderEventAny::Filled(fill.clone())).unwrap();
+        }
+
+        order
+            .apply(OrderEventAny::FillVoided(OrderFillVoided {
+                is_reopened: reopened,
+                ..matching_fill_void(&fill, fill.last_qty, None)
+            }))
+            .unwrap();
+
+        assert_eq!(order.status(), pending_status);
+        order.apply(resolved).unwrap();
+
+        let replay = OrderAny::from_events(order.events_ref().to_vec()).unwrap();
+        for result in [&order, &replay] {
+            assert_eq!(result.status(), restored);
+            assert!(result.is_open());
+            assert_eq!(result.filled_qty(), Quantity::zero(0));
+            assert_eq!(
+                result.leaves_qty(),
+                Quantity::from(if reopened { 10 } else { 6 })
+            );
+        }
     }
 
     #[rstest]

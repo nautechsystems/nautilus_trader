@@ -490,8 +490,7 @@ impl PyCache {
     /// Returns `(bid_price, bid_size, ask_price, ask_size)`, or `None` if the book is
     /// missing, empty, or one-sided.
     ///
-    /// For L3 books, each size is the first order's size at the best level, not the
-    /// aggregate level size, consistent with the order book's best-size getters.
+    /// For L3 books, each size is the first order's size at the best level.
     ///
     /// Prefer this over `order_book()` in hot paths that only need top-of-book values, since
     /// `order_book()` clones the full book and its cost scales with depth.
@@ -502,11 +501,13 @@ impl PyCache {
     ) -> Option<(Price, Quantity, Price, Quantity)> {
         let cache = self.0.borrow();
         let book = cache.order_book(&instrument_id)?;
+        let bid = book.bids(Some(1)).next()?;
+        let ask = book.asks(Some(1)).next()?;
         Some((
-            book.best_bid_price()?,
-            book.best_bid_size()?,
-            book.best_ask_price()?,
-            book.best_ask_size()?,
+            bid.price.value,
+            bid.first()?.size,
+            ask.price.value,
+            ask.first()?.size,
         ))
     }
 
@@ -1618,14 +1619,14 @@ mod tests {
         let first_ask = book_order(OrderSide::Sell, "0.70010", "20", 3);
         book.add(first_bid, 0, 1, 1.into());
         book.add(
-            book_order(OrderSide::Buy, "0.70000", "30", 2),
+            book_order(OrderSide::Buy, "0.700000", "30", 2),
             0,
             2,
             2.into(),
         );
         book.add(first_ask, 0, 3, 3.into());
         book.add(
-            book_order(OrderSide::Sell, "0.70010", "40", 4),
+            book_order(OrderSide::Sell, "0.700100", "40", 4),
             0,
             4,
             4.into(),
@@ -1651,15 +1652,11 @@ mod tests {
             book.delete(first_ask, 0, 6, 6.into());
         }
 
-        assert_eq!(
-            cache.py_top_of_book(instrument_id),
-            Some((
-                Price::from("0.70000"),
-                Quantity::from("30"),
-                Price::from("0.70010"),
-                Quantity::from("40"),
-            ))
-        );
+        let (bid, bid_size, ask, ask_size) = cache.py_top_of_book(instrument_id).unwrap();
+        assert_eq!(bid.to_string(), "0.70000");
+        assert_eq!(bid_size, Quantity::from("30"));
+        assert_eq!(ask.to_string(), "0.70010");
+        assert_eq!(ask_size, Quantity::from("40"));
     }
 
     fn create_order_list() -> OrderList {

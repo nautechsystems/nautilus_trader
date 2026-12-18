@@ -669,11 +669,12 @@ impl DataActor for DeltaNeutralVol {
                 return Ok(());
             }
 
-            self.hedge_delta = if quote.bid_price.is_positive() && quote.ask_price.is_positive() {
-                hedge.multiplier().as_f64() / quote.extract_price(PriceType::Mid)?.as_f64()
-            } else {
-                0.0
-            };
+            self.hedge_delta = 0.0;
+
+            if quote.bid_price.is_positive() && quote.ask_price.is_positive() {
+                let mid = quote.extract_price_f64(PriceType::Mid)?;
+                self.hedge_delta = hedge.multiplier().as_f64() / mid;
+            }
 
             return Ok(());
         }

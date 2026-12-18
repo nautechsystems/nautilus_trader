@@ -131,7 +131,7 @@ pub const PRECISION_DIFF_SCALAR: f64 = 1.0;
 ///
 /// Index i contains 10^i. Table covers 10^0 through 10^16 (sufficient for `FIXED_PRECISION`).
 /// Used by `check_fixed_raw_*` functions to avoid runtime exponentiation.
-const POWERS_OF_10: [u64; 17] = [
+pub(crate) const POWERS_OF_10: [u64; 17] = [
     1,                      // 10^0
     10,                     // 10^1
     100,                    // 10^2

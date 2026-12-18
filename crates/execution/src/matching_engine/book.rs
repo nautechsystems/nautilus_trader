@@ -322,8 +322,15 @@ impl OrderMatchingEngine {
             self.check_size_precision(order.size.precision, "ask size")?;
         }
 
-        let top_bid = Self::first_valid_depth_order(&depth.bids, OrderSide::Buy);
-        let top_ask = Self::first_valid_depth_order(&depth.asks, OrderSide::Sell);
+        let (top_bid, top_ask) = if self.book_type == BookType::L1_MBP || self.config.queue_position
+        {
+            (
+                Self::best_depth_order(&depth.bids, OrderSide::Buy),
+                Self::best_depth_order(&depth.asks, OrderSide::Sell),
+            )
+        } else {
+            (None, None)
+        };
 
         // For L1 books, only apply top-of-book to avoid mispricing
         // against worst-level entries when full depth is applied
@@ -412,11 +419,12 @@ impl OrderMatchingEngine {
         }
     }
 
-    fn first_valid_depth_order(orders: &[BookOrder], side: OrderSide) -> Option<BookOrder> {
+    fn best_depth_order(orders: &[BookOrder], side: OrderSide) -> Option<BookOrder> {
         orders
             .iter()
+            .filter(|order| order.side == Some(side) && order.size.is_positive())
+            .min_by_key(|order| order.to_book_price())
             .copied()
-            .find(|order| order.side == Some(side) && order.size.is_positive())
     }
 
     fn depth_quote_price(order: Option<BookOrder>, price_precision: u8) -> Price {

@@ -490,7 +490,7 @@ impl BetPosition {
             std::cmp::Ordering::Greater => Ok((
                 bet.price,
                 checked_add(self.exposure, bet_exposure)?,
-                self.realized_after_close(bet)?,
+                self.total_pnl_checked(bet.price)?,
             )),
             std::cmp::Ordering::Equal => Ok((
                 Decimal::ZERO,
@@ -556,11 +556,7 @@ impl BetPosition {
                 self.exposure += bet.exposure();
             }
             std::cmp::Ordering::Greater => {
-                if let Some(self_bet) = self.as_bet() {
-                    let pnl = calc_bets_pnl(&[bet.clone(), self_bet]);
-                    self.realized_pnl += pnl;
-                }
-
+                self.realized_pnl = self.total_pnl(bet.price);
                 self.price = bet.price;
                 self.exposure += bet.exposure();
             }
@@ -1151,7 +1147,7 @@ mod tests {
         position.add_bet(bet2);
 
         assert_eq!(position.exposure, dec!(280_000.0));
-        assert_eq!(position.realized_pnl(), dec!(190_000));
+        assert_eq!(position.realized_pnl(), dec!(3333.333333333333333333333333));
         assert_eq!(
             position.unrealized_pnl(dec!(4.0)),
             dec!(-23333.33333333333333333333334)
@@ -1286,10 +1282,36 @@ mod tests {
         let back = Bet::new(dec!(5.0), dec!(100.0), BetSide::Back); // exposure +500
         let lay = Bet::new(dec!(4.0), dec!(130.0), BetSide::Lay); // exposure -520
         let mut position = BetPosition::default();
+        let mut checked = BetPosition::default();
+        checked.add_bet_checked(back.clone()).unwrap();
+        checked.add_bet_checked(lay.clone()).unwrap();
         position.add_bet(back);
         position.add_bet(lay);
-        // Expected realized pnl = 10
-        assert_eq!(position.realized_pnl, dec!(10.0));
+
+        for result in [position, checked] {
+            assert_eq!(result.realized_pnl, dec!(25));
+            assert_eq!(result.exposure, dec!(-20));
+            assert_eq!(result.price, dec!(4));
+        }
+    }
+
+    #[rstest]
+    #[case(BetSide::Back, BetSide::Lay)]
+    #[case(BetSide::Lay, BetSide::Back)]
+    fn test_flip_then_flat_at_same_odds(#[case] first: BetSide, #[case] opposite: BetSide) {
+        let mut checked = BetPosition::default();
+        let mut position = BetPosition::default();
+
+        for (side, stake) in [(first, dec!(100)), (opposite, dec!(150)), (first, dec!(50))] {
+            let bet = Bet::new(dec!(2), stake, side);
+            checked.add_bet_checked(bet.clone()).unwrap();
+            position.add_bet(bet);
+        }
+
+        assert_eq!(checked.exposure, Decimal::ZERO);
+        assert_eq!(checked.realized_pnl, Decimal::ZERO);
+        assert_eq!(position.exposure, Decimal::ZERO);
+        assert_eq!(position.realized_pnl, Decimal::ZERO);
     }
 
     #[rstest]

@@ -2143,6 +2143,72 @@ impl FeeModel for FailingFeeModel {
 }
 
 #[rstest]
+fn test_l1_depth_matches_unsorted_snapshot_and_queue() {
+    let instrument = InstrumentAny::CryptoPerpetual(crypto_perpetual_ethusdt());
+    let id = instrument.id();
+    let (mut engine, _) = get_queue_engine(instrument, BookType::L1_MBP);
+    let mut book = OrderBook::new(id, BookType::L1_MBP);
+
+    let bid = BookOrder::new(
+        OrderSide::Buy,
+        Price::from("1499.00"),
+        Quantity::from("2.000"),
+        2,
+    );
+
+    let ask = BookOrder::new(
+        OrderSide::Sell,
+        Price::from("1500.00"),
+        Quantity::from("3.000"),
+        4,
+    );
+
+    let depth = OrderBookDepth::new(
+        id,
+        [
+            BookOrder::new(
+                OrderSide::Buy,
+                Price::from("1498.00"),
+                Quantity::from("1.000"),
+                1,
+            ),
+            bid,
+        ],
+        [
+            BookOrder::new(
+                OrderSide::Sell,
+                Price::from("1501.00"),
+                Quantity::from("4.000"),
+                3,
+            ),
+            ask,
+            BookOrder::new(OrderSide::Sell, ask.price, Quantity::from("5.000"), 5),
+        ],
+        [1, 1],
+        [1, 1, 1],
+        0,
+        1,
+        2.into(),
+        3.into(),
+    );
+
+    book.apply_depth(&depth).unwrap();
+    engine.process_order_book_depth(&depth).unwrap();
+
+    assert_eq!(engine.best_bid_price(), book.best_bid_price());
+    assert_eq!(engine.best_ask_price(), book.best_ask_price());
+    assert_eq!(engine.book.best_bid_size(), book.best_bid_size());
+    assert_eq!(engine.book.best_ask_size(), book.best_ask_size());
+    assert_eq!(engine.last_quote_bid, Some(bid.price));
+    assert_eq!(engine.last_quote_ask, Some(ask.price));
+    assert_eq!(engine.prev_bid_price_raw, bid.price.raw());
+    assert_eq!(engine.prev_ask_price_raw, ask.price.raw());
+    assert_eq!(engine.book.best_bid_size(), Some(bid.size));
+    assert_eq!(engine.book.best_ask_size(), Some(ask.size));
+    assert!(engine.tob_initialized);
+}
+
+#[rstest]
 fn test_l1_depth_skips_padding_for_last_quote_tracking() {
     let instrument = InstrumentAny::CryptoPerpetual(crypto_perpetual_ethusdt());
     let cache = Rc::new(RefCell::new(Cache::default()));

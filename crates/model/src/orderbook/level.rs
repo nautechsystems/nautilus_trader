@@ -32,7 +32,7 @@ use crate::{
     data::order::{BookOrder, OrderId},
     enums::OrderSide,
     orderbook::{BookIntegrityError, BookPrice},
-    types::{fixed::checked_mul_div_fixed, price::PriceRaw, quantity::QuantityRaw},
+    types::{Quantity, fixed::checked_mul_div_fixed, price::PriceRaw, quantity::QuantityRaw},
 };
 
 /// Represents a discrete price level in an order book.
@@ -140,6 +140,44 @@ impl BookLevel {
             .ok_or_else(|| CorrectnessError::PredicateViolation {
                 message: "Overflow occurred when summing `BookLevel` raw size".to_string(),
             })
+    }
+
+    pub(crate) fn size_precision(&self) -> u8 {
+        self.iter()
+            .map(|order| order.size.precision)
+            .max()
+            .unwrap_or(0)
+    }
+
+    pub(crate) fn size_at_precision(&self, precision: u8) -> CorrectnessResult<Quantity> {
+        #[cfg(feature = "defi")]
+        let raw = {
+            use crate::{defi::orderbook::scaled_level_size_raw_checked, types::fixed::raw_scale};
+
+            let scale = self.size_precision().max(precision).max(FIXED_PRECISION);
+
+            let total = scaled_level_size_raw_checked(self, scale).ok_or_else(|| {
+                CorrectnessError::PredicateViolation {
+                    message: "Overflow occurred when summing scaled order book size".to_string(),
+                }
+            })?;
+
+            let factor = raw_scale(scale) / raw_scale(precision);
+            if !total.is_multiple_of(factor) {
+                return Err(CorrectnessError::PredicateViolation {
+                    message: format!(
+                        "Book level size cannot be represented at precision {precision}"
+                    ),
+                });
+            }
+
+            total / factor
+        };
+
+        #[cfg(not(feature = "defi"))]
+        let raw = self.size_raw_checked()?;
+
+        Quantity::from_raw_checked(raw, precision)
     }
 
     /// Returns the total size of all orders at this price level as a decimal.
