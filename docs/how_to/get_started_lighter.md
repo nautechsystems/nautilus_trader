@@ -32,7 +32,8 @@ The Rust and Python paths both use these pieces:
 
 ## Pure Rust starter
 
-Copy the quickstart into your own workspace:
+From the repository root, copy the quickstart into your own workspace. Use the Rust toolchain
+version listed in its `Cargo.toml`.
 
 ```bash
 cp -R examples/quickstarts/lighter-rust-data-client ~/lighter-rust-data-client
@@ -136,15 +137,21 @@ builder = LiveNode.builder(
 )
 ```
 
-Use the execution tester only after the data tester works:
+Use the execution tester only after the data tester works. Edit the `LIGHTER_DEPLOYMENT` and
+`LIGHTER_ENVIRONMENT` constants in `exec_tester.py` to select the deployment and network.
+The example defaults to Lighter Testnet.
+
+:::warning[Execution testers can submit orders]
+Both execution testers enable order submission by default. The Rust tester defaults to mainnet,
+and the Python tester defaults to testnet. Set `DRY_RUN` to `true` in Rust or `True` in Python
+to connect without submitting orders or sending shutdown cancel and close commands. Start on
+testnet. If you test on mainnet, use the smallest accepted size. Before enabling orders, confirm
+the instrument, deployment, network, account index, API key index, and credentials.
+:::
 
 ```bash
 uv run --project python --no-sync python examples/live/lighter/exec_tester.py
 ```
-
-The execution tester also connects immediately, and it places real orders by default
-(`dry_run=False`, with a warning at the top of the module). The default environment is testnet;
-set `LIGHTER_DEPLOYMENT` and `LIGHTER_ENVIRONMENT` to select the target deployment and environment.
 
 ## Move to a strategy
 
@@ -156,14 +163,6 @@ replace the tester with a strategy:
   Rust `CompositeMarketMaker` strategy.
 - Use [Composite market making on Lighter RWA][lighter-rwa-composite-mm] when you need the full
   Databento signal setup.
-
-:::warning
-The Rust execution example ships with `DRY_RUN = false` and can submit live orders as soon as you
-run it. Set `DRY_RUN` to `true` to connect without order submission. Python execution examples also
-submit live orders as soon as you run them. Start on testnet or use the smallest accepted size, and
-confirm the instrument, deployment, environment, account index, API key index, and private key
-before you run.
-:::
 
 For emergency cleanup, `cargo run --bin lighter-flatten -p nautilus-lighter` cancels open orders
 and closes positions for the selected deployment account. Stop other account writers and review

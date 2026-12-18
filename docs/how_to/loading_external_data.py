@@ -10,16 +10,14 @@
 # %% [markdown]
 # ## Prerequisites
 #
-# - Python 3.13+
-# - [NautilusTrader](https://pypi.org/project/nautilus_trader/) 2.x installed
-#   (`pip install -U --pre nautilus_trader`)
-# - pandas (`pip install pandas`), needed only for the histdata path below
+# - Python 3.13-3.15 and [NautilusTrader 2.x](../getting_started/installation.md#from-pypi).
+# - pandas (`pip install pandas`) if you load HistData CSV files.
 
 # %%
 import os
-import shutil
 from decimal import Decimal
 from pathlib import Path
+from tempfile import mkdtemp
 
 from nautilus_trader.backtest import BacktestNode
 from nautilus_trader.common import LogLevel
@@ -32,9 +30,9 @@ from nautilus_trader.config import LoggerConfig
 from nautilus_trader.execution import MakerTakerFeeModel
 from nautilus_trader.model import AccountType
 from nautilus_trader.model import Currency
+from nautilus_trader.model import NautilusDataType
 from nautilus_trader.model import OmsType
 from nautilus_trader.model import Quantity
-from nautilus_trader.model import NautilusDataType
 from nautilus_trader.persistence import ParquetDataCatalog
 from nautilus_trader.testkit.providers import TestDataProvider
 from nautilus_trader.testkit.providers import TestInstrumentProvider
@@ -44,30 +42,33 @@ from nautilus_trader.trading import EmaCrossConfig
 # %% [markdown]
 # ## Load and wrangle the data
 #
-# Place CSV tick files (e.g. from [histdata.com](https://www.histdata.com/))
-# into `~/Downloads/Data/HISTDATA/`. Set the `NAUTILUS_DATA_DIR` environment
-# variable to the parent directory if your data lives elsewhere.
-# `TestDataProvider.quotes_from_histdata_csv` converts the rows into Nautilus
-# `QuoteTick` objects. It expects the histdata ASCII tick format extracted from
-# the downloaded ZIP (`.csv` or `.csv.gz`). The how-to loads only the first
-# file in sorted order and labels it EUR/USD, so use a EUR/USD file or change
-# the instrument.
+# Extract an [EUR/USD HistData ASCII tick archive](https://www.histdata.com/download-free-forex-historical-data/?/ascii/tick-data-quotes/)
+# into `~/Downloads/Data/HISTDATA/`. To use another location, set `NAUTILUS_DATA_DIR`
+# to the parent of `HISTDATA`. The example loads the first `DAT_ASCII_EURUSD_T_*.csv`
+# or `.csv.gz` file in name order. For a renamed archive, set `file_pattern` to its
+# CSV filename, such as `EURUSD.csv`. To use a different pair, change the file pattern
+# and instrument together.
 #
-# Without a download, the how-to falls back to 20,000 sample AUD/USD quote
-# ticks so it still runs end to end.
+# HistData timestamps use UTC-05:00 year-round. Use a [source build](../getting_started/installation.md#from-source)
+# with the fixed-offset loader or a release that includes it. The 2.0.0rc11 wheel
+# treats raw HistData timestamps as UTC and replays ticks five hours early.
+#
+# With no CSV files in `HISTDATA`, the guide uses 20,000 sample AUD/USD quote ticks.
+# It reads them from `test_data/` in a checkout or downloads them when using a wheel.
 
 # %%
 DATA_DIR = Path(os.environ.get("NAUTILUS_DATA_DIR", "~/Downloads/Data")).expanduser() / "HISTDATA"
+file_pattern = "DAT_ASCII_EURUSD_T_*.csv*"
 
-raw_files = (
-    sorted(
-        f
-        for f in DATA_DIR.iterdir()
-        if f.is_file() and (f.suffix == ".csv" or f.name.endswith(".csv.gz"))
-    )
-    if DATA_DIR.is_dir()
-    else []
+csv_files = sorted(
+    path
+    for path in DATA_DIR.glob("*.csv*")
+    if path.is_file() and path.name.endswith((".csv", ".csv.gz"))
 )
+raw_files = [path for path in csv_files if path.match(file_pattern)]
+if csv_files and not raw_files:
+    raise ValueError(f"No CSV files in {DATA_DIR} match {file_pattern!r}. Check file_pattern.")
+
 raw_files
 
 # %%
@@ -82,26 +83,22 @@ else:
         max_rows=20_000,
     )
 
+if not quotes:
+    raise ValueError(f"No quotes in {raw_files[0] if raw_files else 'the AUD/USD sample'}")
+
 # Vendor exports are not always monotonic; the catalog requires ascending timestamps
 quotes.sort(key=lambda tick: tick.ts_init)
 
 # %% [markdown]
 # ## Write to the data catalog
 #
-# Create a `ParquetDataCatalog` and write the instrument definition and tick
-# data. The catalog stores data in Parquet format for efficient querying across
-# backtest runs. The how-to writes the catalog to `catalog/` under the working
-# directory and replaces that directory on each run.
+# Write the instrument and quote ticks to a new `external-data-catalog-*` directory
+# under the working directory. Use the printed path to reopen the catalog for future runs.
 
 # %%
-CATALOG_PATH = Path.cwd() / "catalog"
-
-# Clear if it already exists, then create fresh
-if CATALOG_PATH.exists():
-    shutil.rmtree(CATALOG_PATH)
-CATALOG_PATH.mkdir(parents=True)
-
-catalog = ParquetDataCatalog(str(CATALOG_PATH))
+catalog_path = mkdtemp(prefix="external-data-catalog-", dir=Path.cwd())
+print(f"Catalog: {catalog_path}")
+catalog = ParquetDataCatalog(catalog_path)
 
 # %%
 catalog.write_instruments([instrument])
@@ -112,8 +109,8 @@ catalog.write_quotes(quotes)
 catalog.instruments()
 
 # %%
-start = quotes[0].ts_event
-end = quotes[-1].ts_event + 1
+start = quotes[0].ts_init
+end = quotes[-1].ts_init
 
 quotes = catalog.query_quotes(identifiers=[instrument.id.value], start=start, end=end)
 quotes[:10]
@@ -144,7 +141,7 @@ venue_configs = [
 
 data_configs = [
     BacktestDataConfig(
-        catalog=DataCatalogConfig(path=str(CATALOG_PATH)),
+        catalog=DataCatalogConfig(path=catalog_path),
         data_type=NautilusDataType.QuoteTick,
         instrument_id=instrument.id,
         start_time=start,

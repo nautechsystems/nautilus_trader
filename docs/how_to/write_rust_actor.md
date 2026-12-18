@@ -32,9 +32,8 @@ pub struct SpreadMonitor {
 
 ## Implement the constructor
 
-Create a `DataActorConfig` with an actor ID, then pass it to `DataActorCore::new`.
-The config fields use `Option` with defaults, so `..Default::default()` covers
-everything except the actor ID.
+Create a `DataActorConfig` with a custom actor ID, then pass it to `DataActorCore::new`.
+`..Default::default()` keeps event and command logging enabled.
 
 ```rust
 impl SpreadMonitor {
@@ -86,7 +85,7 @@ impl DataActor for SpreadMonitor {
     }
 
     fn on_quote(&mut self, quote: &QuoteTick) -> anyhow::Result<()> {
-        let spread = quote.ask_price.as_f64() - quote.bid_price.as_f64();
+        let spread = quote.ask_price.as_decimal() - quote.bid_price.as_decimal();
         log::info!("Spread: {spread:.5}");
         Ok(())
     }
@@ -143,7 +142,7 @@ If you write code that accesses other actors in a callback, follow these
 rules:
 
 - Look up actors by ID each time; do not cache an `ActorRef`.
-- Drop the guard before the scope ends; never store it in a field.
+- Let the guard drop when you finish using the actor. Keep it out of struct fields.
 - Never hold a guard across an `.await` point.
 
 The subscription methods on `DataActorCore` handle this correctly by

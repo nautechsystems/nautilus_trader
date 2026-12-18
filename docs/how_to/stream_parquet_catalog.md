@@ -169,10 +169,11 @@ promotions skip it. The promotion that refuses a file fails and names it, and a 
 the run warns with every refused file. While a refused file remains, the run manifest records the
 run as `failed`, including when a writer reopens and closes the run. `read_live_run()` and
 `read_backtest()` still return the refused rows. When only the catalog's own files overlap, the
-staged file stays queued, so it promotes after the catalog is repaired. After resolving the overlap,
-remove the refused file's `.refused` suffix and restart the writer on the run, which promotes it. A
-running writer does not pick it up, and `ParquetDataCatalog.convert_stream_to_data()` stops at an
-earlier retained file the catalog already holds.
+staged file stays queued, so it promotes after the catalog is repaired. To retry a refused file,
+resolve the overlap, stop the writer, and remove the file's `.refused` suffix. Reopen the same run
+with `replace_existing=False` so the next configured interval or close-time promotion can pick it
+up. A running writer does not rescan for restored files. `ParquetDataCatalog.convert_stream_to_data()`
+can stop at an earlier retained file that overlaps data already in the catalog.
 
 A writer holds an exclusive lock on each `.feather.partial` file until it seals the file, so a
 crashed process leaves its open files unlocked. Recovery seals each unlocked regular partial file: it keeps
@@ -232,8 +233,8 @@ any catalog file from that Feather source is written. The staged Feather source 
 promotion identity is recorded for that source. Automatic promotion and
 `ParquetDataCatalog.convert_stream_to_data()` plan each Feather file the same way. A storage error
 after that check, or a later Feather file in the same run, can still leave files already written;
-promotion is not a snapshot transaction. A repeated promotion of a file that was already written is
-skipped.
+promotion is not a snapshot transaction. Automatic promotion skips sources whose successful
+promotion it has already recorded.
 
 See the [catalog guide](../concepts/data/catalog.md) for query and storage behavior and
 [Parquet migration](migrate_parquet_catalog.md) for importing older catalogs.

@@ -8,17 +8,19 @@ path and [tutorials](../tutorials/) first.
 
 ## Data workflows
 
-| Guide                                                 | Description                                  |
-| :---------------------------------------------------- | :------------------------------------------- |
-| [Loading external data][loading_external_data]        | Load CSV data into the Parquet data catalog. |
-| [Data catalog with Databento][data_catalog_databento] | Set up a catalog with Databento market data. |
+| Guide                                                           | Description                                  |
+| :-------------------------------------------------------------- | :------------------------------------------- |
+| [Loading External Data][loading_external_data]                  | Load CSV data into the Parquet data catalog. |
+| [Data Catalog with Databento][data_catalog_databento]           | Set up a catalog with Databento market data. |
+| [Migrate a Parquet catalog](migrate_parquet_catalog.md)         | Convert an existing catalog to v2 schemas.   |
+| [Stream Data Into a Parquet Catalog](stream_parquet_catalog.md) | Stage and promote live or backtest records.  |
 
 ## Live trading
 
 | Guide                                                   | Description                                          |
 | :------------------------------------------------------ | :--------------------------------------------------- |
-| [Configure a live trading node](configure_live_trading) | Set up LiveNodeConfig, execution engine, and venues. |
-| [Get started with Lighter](get_started_lighter)         | Start Lighter from Rust or Python.                   |
+| [Configure a Live Trading Node](configure_live_trading) | Set up LiveNodeConfig, execution engine, and venues. |
+| [Get Started with Lighter](get_started_lighter)         | Start Lighter from Rust or Python.                   |
 
 ## Rust
 

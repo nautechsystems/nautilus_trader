@@ -73,15 +73,13 @@ let mut node = LiveNode::builder(trader_id, Environment::Live)?
         Box::new(OKXExecutionClientFactory::new()),
         Box::new(exec_config),
     )?
-    .with_reconciliation(false) // Simplified; enable in production
     .with_delay_post_stop_secs(5)
     .build()?;
 ```
 
-:::warning
-This example disables reconciliation for simplicity. In production, remove
-`.with_reconciliation(false)` so the engine aligns cached state with the
-venue on startup. See [Execution reconciliation](../concepts/execution/reconciliation.md).
+:::warning[The strategy submits orders]
+Confirm the account and environment before running this node. OKX defaults to live trading.
+For a practice run, select the demo environment and use demo credentials.
 :::
 
 ## Add strategies and run
@@ -125,8 +123,9 @@ export OKX_API_SECRET="your_api_secret"
 export OKX_API_PASSPHRASE="your_passphrase"
 ```
 
-For demo trading, set `.environment(OKXEnvironment::Demo)` on both config builders and use demo
-API credentials from OKX.
+For demo trading, import `OKXEnvironment` from `nautilus_okx::common::enums`, set
+`.environment(OKXEnvironment::Demo)` on both client config builders, and use demo API credentials
+from OKX. The node still uses `Environment::Live`.
 
 Each adapter documents its required variables in the
 [integration guide](../integrations/) for that venue.
