@@ -838,6 +838,21 @@ impl HyperliquidDataClient {
                                 }
                                 NautilusWsMessage::Reconnected => {
                                     log::info!("WebSocket reconnected");
+                                    let removed_books = book_sync
+                                        .retain_instruments(|id| ws_client.has_book_stream(id));
+                                    if !removed_books.is_empty() {
+                                        let mut health = stream_health.lock();
+                                        for instrument_id in removed_books {
+                                            health.unsubscribe(
+                                                MarketDataChannel::Deltas,
+                                                instrument_id,
+                                            );
+                                            health.unsubscribe(
+                                                MarketDataChannel::Depth,
+                                                instrument_id,
+                                            );
+                                        }
+                                    }
                                     book::recovery::reset_on_reconnect(
                                         &book_sync,
                                         &ws_client,
