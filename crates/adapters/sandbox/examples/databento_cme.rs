@@ -124,6 +124,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         oto_full_trigger: false,
         price_protection_points: 0,
         order_priority_reset_policy: OrderPriorityResetPolicy::PriceChange,
+        liquidation_enabled: false,
+        liquidation_trigger_ratio: 1.0,
+        liquidation_cancel_open_orders: true,
     };
 
     let databento_factory = DatabentoDataClientFactory::new();

@@ -178,6 +178,9 @@ fn create_config(
         oto_full_trigger: false,
         price_protection_points: 0,
         order_priority_reset_policy: OrderPriorityResetPolicy::PriceChange,
+        liquidation_enabled: false,
+        liquidation_trigger_ratio: 1.0,
+        liquidation_cancel_open_orders: true,
     }
 }
 
@@ -4950,6 +4953,9 @@ fn test_instrument_close_sync_cleanup_handles_synchronous_position_closed_reentr
             oto_full_trigger: false,
             price_protection_points: 0,
             order_priority_reset_policy: OrderPriorityResetPolicy::PriceChange,
+            liquidation_enabled: false,
+            liquidation_trigger_ratio: 1.0,
+            liquidation_cancel_open_orders: true,
         };
         let core = ExecutionClientCore::new(
             trader_id,
@@ -6888,6 +6894,9 @@ fn test_submit_order_through_exec_engine_no_reentrant_panic(
         oto_full_trigger: false,
         price_protection_points: 0,
         order_priority_reset_policy: OrderPriorityResetPolicy::PriceChange,
+        liquidation_enabled: false,
+        liquidation_trigger_ratio: 1.0,
+        liquidation_cancel_open_orders: true,
     };
     let core = ExecutionClientCore::new(
         trader_id,

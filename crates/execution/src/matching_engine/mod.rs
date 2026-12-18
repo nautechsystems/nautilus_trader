@@ -18,6 +18,7 @@
 pub mod config;
 pub mod ids_generator;
 pub mod inflight;
+pub mod liquidation;
 pub mod orders;
 
 mod book;
@@ -2383,6 +2384,20 @@ impl OrderMatchingEngine {
         cancel_open_orders: bool,
         settlement_currency: Currency,
     ) {
+        self.liquidate_account_positions(ts_now, cancel_open_orders, settlement_currency, None);
+    }
+
+    /// Liquidates open positions as [`Self::liquidate_open_positions`] does, closing only those
+    /// held by `account_id` when given.
+    fn liquidate_account_positions(
+        &mut self,
+        ts_now: UnixNanos,
+        cancel_open_orders: bool,
+        settlement_currency: Currency,
+        account_id: Option<AccountId>,
+    ) {
+        let is_scoped = account_id.is_some();
+
         // Only liquidate positions settled in the breached currency.
         if self.instrument.settlement_currency() != settlement_currency {
             return;
@@ -2414,7 +2429,7 @@ impl OrderMatchingEngine {
         )> = {
             let cache = self.cache.borrow();
             cache
-                .positions_open(None, Some(&instrument_id), None, None, None)
+                .positions_open(None, Some(&instrument_id), None, account_id.as_ref(), None)
                 .into_iter()
                 .filter_map(|pos| {
                     OrderCore::closing_side(pos.side).map(|closing_side| {
@@ -2494,7 +2509,23 @@ impl OrderMatchingEngine {
             self.account_ids.insert(trader_id, account_id);
             self.generate_order_submitted(&order, account_id);
             self.generate_order_accepted(&order, venue_order_id);
-            self.fill_market_order(client_order_id);
+
+            // The order-to-position lookup for NETTING ignores the account, and still finds an
+            // earlier virtual position while its closing fill is in flight
+            let position = is_scoped
+                .then(|| {
+                    let cache = self.cache.borrow();
+                    cache
+                        .position(&position_id)
+                        .map(|position| position.clone_without_events())
+                })
+                .flatten();
+
+            let Some(order) = self.order_snapshot(client_order_id) else {
+                log::error!("Cannot fill market order: order {client_order_id} not found in cache");
+                continue;
+            };
+            let _ = self.fill_market_order_with_snapshot(order, position);
         }
     }
 
@@ -4612,10 +4643,15 @@ impl OrderMatchingEngine {
             log::warn!("Skipping local apply of accepted event for {client_order_id}: {e}");
         }
 
-        self.fill_market_order_with_snapshot(order)
+        self.fill_market_order_with_snapshot(order, None)
     }
 
-    fn fill_market_order_with_snapshot(&mut self, mut order: OrderAny) -> ControlFlow<()> {
+    // Fills into `position` when given, otherwise into the position which the order resolves to
+    fn fill_market_order_with_snapshot(
+        &mut self,
+        mut order: OrderAny,
+        position: Option<Position>,
+    ) -> ControlFlow<()> {
         if !self.prepare_order_fill(&mut order) {
             return ControlFlow::Continue(());
         }
@@ -4648,7 +4684,12 @@ impl OrderMatchingEngine {
             return ControlFlow::Continue(());
         }
 
-        let (venue_position_id, position) = match self.fill_position_for_order(&order, Some(true)) {
+        let destination = match position {
+            Some(position) => Ok((Some(position.id), Some(position))),
+            None => self.fill_position_for_order(&order, Some(true)),
+        };
+
+        let (venue_position_id, position) = match destination {
             Ok(destination) => destination,
             Err(e) => {
                 self.reject_market_fill(&order, &e);

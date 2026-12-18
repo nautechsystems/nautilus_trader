@@ -85,7 +85,6 @@ indexmap = { workspace = true }
 jiff = { workspace = true }
 log = { workspace = true }
 parking_lot = { workspace = true }
-ruint = { workspace = true }
 rust_decimal = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -107,6 +106,7 @@ nautilus-trading = { workspace = true, features = ["examples"] }
 criterion = { workspace = true }
 mimalloc = { workspace = true }
 rstest = { workspace = true }
+ruint = { workspace = true }
 rust_decimal_macros = { workspace = true }
 tempfile = { workspace = true }
 
