@@ -435,6 +435,7 @@ impl HyperliquidWebSocketClient {
         let cmd_tx_for_reconnect = cmd_tx.clone();
         let cloid_cache = Arc::clone(&self.cloid_cache);
         let post_router = Arc::clone(&self.post_router);
+        let quote_streams = Arc::clone(&self.quote_streams);
         let rate_limits = Arc::clone(&self.rate_limits);
         let client_id = self.client_id;
         let connection_permit = Arc::clone(&self.connection_permit);
@@ -474,6 +475,23 @@ impl HyperliquidWebSocketClient {
                     let Ok(mut subscription) = subscription else {
                         continue;
                     };
+
+                    if is_expired_outcome_subscription(
+                        &subscription,
+                        &instruments_guard,
+                        now_ns,
+                    ) {
+                        log::warn!(
+                            "Skipping resubscription to expired HIP-4 outcome: topic={topic}"
+                        );
+                        subscriptions.mark_unsubscribe(&topic);
+                        subscriptions.confirm_unsubscribe(&topic);
+                        rate_limits.release_subscription(client_id, &topic);
+                        if let Some(coin) = subscription_coin(&subscription) {
+                            book_streams.remove(&Ustr::from(coin));
+                        }
+                        continue;
+                    }
 
                     if is_expired_outcome_subscription(
                         &subscription,
@@ -1773,6 +1791,14 @@ impl HyperliquidWebSocketClient {
     /// Returns the count of confirmed subscriptions.
     pub fn subscription_count(&self) -> usize {
         self.subscriptions.len()
+    }
+
+    pub(crate) fn has_book_stream(&self, instrument_id: &InstrumentId) -> bool {
+        self.get_instrument(instrument_id)
+            .is_some_and(|instrument| {
+                self.book_streams
+                    .contains_key(&instrument.raw_symbol().inner())
+            })
     }
 
     pub(crate) async fn wait_for_subscriptions_confirmed(
